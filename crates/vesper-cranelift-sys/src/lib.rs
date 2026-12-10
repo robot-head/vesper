@@ -61,10 +61,11 @@ pub mod seam;
 pub mod seq_extras;
 pub mod trace;
 pub use extras::{
-    vcl_define_function_bytes, vcl_module_data_at, vcl_module_data_count, vcl_module_data_linkage,
-    vcl_module_data_name, vcl_module_function_at, vcl_module_function_linkage,
-    vcl_module_function_signature, vcl_module_last_call_sites, vcl_module_last_clif,
-    vcl_module_last_frame_size, vcl_module_last_relocs, vcl_sig_param_ext, vcl_sig_return_ext,
+    vcl_define_function_bytes, vcl_define_trampoline, vcl_module_data_at, vcl_module_data_count,
+    vcl_module_data_linkage, vcl_module_data_name, vcl_module_function_at,
+    vcl_module_function_linkage, vcl_module_function_signature, vcl_module_last_call_sites,
+    vcl_module_last_clif, vcl_module_last_frame_size, vcl_module_last_relocs, vcl_sig_param_ext,
+    vcl_sig_return_ext,
 };
 pub use lend::{
     Crossing, lend, lend_as, lend_module, lend_module_as, lend_with_readonly_data, vcl_call_arg,
@@ -204,6 +205,10 @@ pub struct Module {
     datas: Vec<DataId>,
     readonly_data: ReadOnlyData,
     lent_readonly_data: Option<NonNull<RefCell<ReadOnlyData>>>,
+    /// The C-ABI trampolines made so far ([`Trampolines`]); a lent module
+    /// uses the host's, which outlives each lend.
+    trampolines: Trampolines,
+    lent_trampolines: Option<NonNull<RefCell<Trampolines>>>,
     /// Made on first use, so a lent module costs no allocation.
     ctx: Option<Context>,
     error: Option<String>,
@@ -235,6 +240,11 @@ pub struct Module {
 
 /// Pool of data declarations for immutable payloads and their alignments.
 pub type ReadOnlyData = HashMap<u64, HashMap<Box<[u8]>, DataId>>;
+
+/// The C-ABI trampolines of a module: the index of the trampoline of a
+/// function (its module index) under a callback type's key, per
+/// (function, key).
+pub type Trampolines = HashMap<(u32, u64), u32>;
 
 /// What kind of module a handle is (`vcl_module_kind`): Cranelift's
 /// modules only differ in how they link, which a lowering must know to
@@ -336,6 +346,8 @@ impl Module {
             datas: Vec::new(),
             readonly_data: ReadOnlyData::new(),
             lent_readonly_data: None,
+            trampolines: Trampolines::new(),
+            lent_trampolines: None,
             ctx: None,
             error: None,
             keep_clif: false,
@@ -372,6 +384,26 @@ thread_local! {
     // Cranelift clears the context on successful finalization. Keep one per
     // thread so sequential builders reuse its allocations.
     static BUILDER_CONTEXT: Cell<Option<Box<FunctionBuilderContext>>> = const { Cell::new(None) };
+    // Set on a host's worker threads ([`mark_worker_thread`]).
+    static WORKER_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Edited builders of the worker threads. A worker leaves its builders to the
+/// thread that adopts them back (`vcl_builder_from_address`): that thread's
+/// next `vcl_builder_new` parks them, so a worker's thread-local list never
+/// holds a pointer the other thread frees. Addresses, not pointers, so the
+/// list is `Send`.
+static WORKER_EDITED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Mark the calling thread as one of a host's `parallel_for` workers
+/// (crates/vesper-stage2-runner): the builders it edits are parked by the
+/// next `vcl_builder_new` of any thread, not of its own.
+pub fn mark_worker_thread() {
+    WORKER_THREAD.with(|w| w.set(true));
+}
+
+fn worker_edited() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    WORKER_EDITED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A function under construction. `fb` borrows `func` and `fctx`, which are
@@ -433,6 +465,7 @@ impl Drop for Builder {
         }
         let this: *mut Builder = self;
         let _ = EDITED.try_with(|e| e.borrow_mut().retain(|p| *p != this));
+        worker_edited().retain(|p| *p != this as usize);
         // The builder borrows the boxes: end it first.
         self.fb = None;
         if let Some(f) = self.func.take() {
@@ -483,6 +516,13 @@ impl Builder {
     /// Remember finalized builder `b`, edited, to park at the next
     /// [`Builder::new`].
     pub(crate) fn note_edited(b: *mut Builder) {
+        if WORKER_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let mut list = worker_edited();
+            if !list.contains(&(b as usize)) {
+                list.push(b as usize);
+            }
+            return;
+        }
         let _ = EDITED.try_with(|e| {
             let mut e = e.borrow_mut();
             if !e.contains(&b) {
@@ -493,12 +533,20 @@ impl Builder {
     /// Stop listing `b`, which is about to be consumed.
     fn forget_edited(b: *mut Builder) {
         let _ = EDITED.try_with(|e| e.borrow_mut().retain(|p| *p != b));
+        worker_edited().retain(|p| *p != b as usize);
     }
     /// Park every builder [`Builder::note_edited`] listed.
     fn park_edited() {
-        let edited = EDITED
+        let mut edited = EDITED
             .try_with(|e| std::mem::take(&mut *e.borrow_mut()))
             .unwrap_or_default();
+        // The workers' builders. A host joins its workers before it creates
+        // the next builder, so no call on them is running.
+        edited.extend(
+            std::mem::take(&mut *worker_edited())
+                .into_iter()
+                .map(|a| a as *mut Builder),
+        );
         for b in edited {
             // SAFETY: a listed builder is live (Drop removes it) and no call
             // on it is running: this runs from `vcl_builder_new`.
@@ -1796,6 +1844,21 @@ pub unsafe extern "C" fn vcl_builder_new(m: *const Module, sig: u32) -> *mut Bui
         None => std::ptr::null_mut(),
     }
 }
+/// The address word of a builder, which stays alive: the `.vsys` sink only
+/// ends the caller's linear handle. A parallel pass passes the word to worker
+/// threads (`vcl_builder_from_address` adopts it there) and adopts it back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_builder_into_address(b: *mut Builder) -> u64 {
+    b as usize as u64
+}
+
+/// The builder at `address`, a word `vcl_builder_into_address` returned for a
+/// builder no other handle holds. Null for 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_builder_from_address(address: u64) -> *mut Builder {
+    address as usize as *mut Builder
+}
+
 /// Abandon a builder.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_builder_free(b: *mut Builder) {
@@ -3888,6 +3951,8 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_data_data_addr,
         vcl_builder_new,
         vcl_builder_free,
+        vcl_builder_into_address,
+        vcl_builder_from_address,
         vcl_builder_error,
         vcl_import_function,
         vcl_import_signature,
@@ -3980,6 +4045,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_module_function_at,
         vcl_module_function_linkage,
         vcl_module_function_signature,
+        vcl_define_trampoline,
         vcl_module_data_count,
         vcl_module_data_at,
         vcl_module_data_name,

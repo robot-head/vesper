@@ -54,7 +54,8 @@ use @vesper/ast::{
     type_at
 };
 use @vesper/check-collect::{
-    Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
+    Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
+    region_active
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
@@ -68,8 +69,9 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
-    checked_fields_of_deferred, injected_answers, names_beacon_types, option_try_module,
-    source_params, telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
+    injected_answers, names_beacon_types, option_try_module, source_params,
+    telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
 };
 use @vesper/check-diagnostics::linear::{
     HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
@@ -104,8 +106,10 @@ use self::atomics::{
     atomics_as_written, atomics_cell, atomics_mutant_count, atomics_section, ir_section, preludes
 };
 use self::consts::{const_diagnostics, member_rows};
-use self::editor_lens::{editor_lens_words};
-pub use self::editor_lens::{EditorLens, editor_lens_empty};
+use self::editor_lens::{editor_hover_rows, editor_lens_words, to_bytes};
+use self::editor_proof::{editor_proof_words};
+pub use self::editor_proof::{EditorProof};
+pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, sorted_syms};
@@ -116,10 +120,10 @@ pub use self::lint_input::{
     lint_sorted_functions
 };
 pub use self::lint_surface::{
-    SURFACE_ADMITTED, SURFACE_UNKNOWN, interface_scalar_only, lint_fn_node, lint_surface_ok,
-    lint_surface_text, lint_surface_verdict
+    SURFACE_ADMITTED, SURFACE_UNKNOWN, declares_no_functions, interface_scalar_only, lint_fn_node,
+    lint_surface_ok, lint_surface_text, lint_surface_verdict
 };
-use self::markers::{markers_text};
+use self::markers::{markers_text, with_marker_rows};
 use self::regions::{
     regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
     regions_section, regions_wide_tile
@@ -566,6 +570,67 @@ pub fn editor_facts_of(in source: Str, in a: Ast, inout code: u64) -> Option[Edi
 pub fn editor_lens_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorLens] {
     let t = typed_of(in source, in a, inout code)?;
     Option::Some(editor_lens_words(in t.ck))
+}
+
+// `editor_lens_of` for a module the checker rejects: the partial world
+// `check::check` leaves behind (`View::semantic`'s facts), the typing's rows
+// kept with its diagnostics. Declines, with the code in `code`, where the
+// world checks after errors decline (`error_world_rows`): a tensor program, a
+// collection diagnostic, a skipped function or a type left unknown.
+pub fn editor_lens_partial_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorLens] {
+    match elaborate_module(in a) {
+        TensorStage::NoTensors => (),
+        TensorStage::TensorLowered(_lowered) => {
+            code = DECLINED_WORLD;
+            return Option::None;
+        },
+        TensorStage::TensorRefused => {
+            code = DECLINED_WORLD;
+            return Option::None;
+        },
+        TensorStage::TensorDiagnosed(_rows) => {
+            code = DECLINED_WORLD;
+            return Option::None;
+        },
+    }
+    let typing = typing_input_words_of(in source, in a);
+    if word_at(in typing, 0) != PRODUCED {
+        code = DECLINED_WORLD;
+        return Option::None;
+    }
+    let w = checked_collected_of(in a);
+    let answers = ChunkSeq::new[u64]();
+    let answer_texts = ChunkSeq::new[u8]();
+    let t = typed_from_in(
+        sink w,
+        in typing,
+        false,
+        false,
+        true,
+        false,
+        in answers,
+        in answer_texts,
+        inout code
+    )?;
+    Option::Some(editor_lens_words(in t.ck))
+}
+
+// What the editor's hover reads of the module `a` (parsed from `source`): the
+// Lens view's checker part (for the obligations), the checked context (its
+// `expr_types` are `Checked::expression_types`) and the function table.
+pub struct EditorHover {
+    lens: EditorLens,
+    ctx: Ctx,
+    rows: HoverRows
+}
+
+// The hover facts of the module `a`, or None with the decline code in `code`
+// as `editor_facts_of`.
+pub fn editor_hover_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorHover] {
+    let t = typed_of(in source, in a, inout code)?;
+    let lens = editor_lens_words(in t.ck);
+    let rows = editor_hover_rows(in t.ck);
+    Option::Some(EditorHover { lens: lens, ctx: t.ck.ctx, rows: rows })
 }
 
 // `checked.expression_types.get(&(start, end))`.
@@ -1851,7 +1916,14 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
 // the generator-lowered module of a `gen fn`). Declines with the reason when
 // a rule is not ported.
 pub fn checked_all(in source: Str) -> CheckedFields {
-    let fields = match checked_fields_deferred(in source) {
+    let (deferred, found) = checked_markers_deferred(in source);
+    // A generator's lowered glue is generated code: its calls need no marker.
+    let markers = if found.len() != 0 && has_generator(in lower_source(in source).ast) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
@@ -1860,22 +1932,30 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
     if may_have_untyped_enum(in source) {
-        return with_member_rows(in lower_source(in source).ast, sink fields);
+        let more = with_member_rows(in lower_source(in source).ast, sink fields);
+        return with_marker_rows(sink more, in markers);
     }
-    fields
+    with_marker_rows(sink fields, in markers)
 }
 
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
-    let fields = match checked_fields_of_deferred(in source, in a) {
+    let (deferred, found) = checked_markers_deferred_of(in source, in a);
+    let markers = if found.len() != 0 && has_generator(in a) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
-    with_member_rows(in a, sink fields)
+    let more = with_member_rows(in a, sink fields);
+    with_marker_rows(sink more, in markers)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -2687,4 +2767,28 @@ pub fn tensor_module_of(in a: Ast) -> TensorModule {
         TensorStage::TensorDiagnosed(found) => TensorModule::TensorInvalid(found),
         TensorStage::TensorLowered(lowered) => TensorModule::TensorElaborated(lowered.ast),
     }
+}
+
+// What the editor's proof lens reads of the module `a` (parsed from
+// `source`): the input of the proof-model builder and the lens functions'
+// table (editor_proof.ves), or None with the decline code in `code`, or for a
+// module with a function outside its own text.
+pub fn editor_proof_of(in source: Str, in a: Ast, inout code: u64) -> Option[EditorProof] {
+    let t = typed_of(in source, in a, inout code)?;
+    editor_proof_words(in source, in a, in t.ck)
+}
+
+// The bytes of `lean_lower_input_words` of `source`, or none when the
+// host side declines the module (the extraction cannot run on it).
+pub fn lean_lower_input_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
+    let words = lean_lower_input_words(in source);
+    if word_at(in words, 0) != PRODUCED {
+        return Option::None;
+    }
+    // The stream after the status word, as the host's emit step sends it.
+    let mut stream = ChunkSeq::with_capacity[u64](words.len());
+    for i in 1..words.len() {
+        stream.push(words.try_get(i).unwrap_or(0));
+    }
+    Option::Some(to_bytes(in stream))
 }
