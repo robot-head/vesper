@@ -324,8 +324,8 @@ pub fn run_stage2_wasmtime_cli(
     );
     if std::env::var_os("TEST_SRCDIR").is_some() || std::env::var_os("WASMTIME_BIN").is_some() {
         assert!(
-            ver_str.contains("50.0.1"),
-            "expected pinned wasmtime 50.0.1 CLI, got: {ver_str}"
+            ver_str.contains("51.0.1"),
+            "expected pinned wasmtime 51.0.1 CLI, got: {ver_str}"
         );
     }
 
