@@ -32,8 +32,8 @@ use self::sets::{
     put_set_strings, set_add, set_clone, set_difference, set_has, set_remove, set_union
 };
 use self::emit::{
-    bytes_equal, bytes_less, is_scalar, push_bytes, push_hex_byte, push_word, put, put_json_string,
-    put_number
+    JSON_CLOSE_BRACKET, JSON_COMMA, JSON_OPEN_BRACKET, JSON_QUOTE, bytes_equal, bytes_less,
+    is_scalar, push_bytes, push_hex_byte, push_word, put, put_json_string, put_number
 };
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
@@ -106,6 +106,9 @@ const WIDEN_PREFIX: Str = "widen_";
 const BIT_PREFIX: Str = "bit_";
 const FAIL_RAISE: Str = "Fail::raise";
 const EFFECT_FAIL: Str = "Fail";
+// Effects the capability badges treat specially; rows naming them are declined.
+const EFFECT_ALLOC: Str = "Alloc";
+const EFFECT_CANCEL: Str = "Cancel";
 const TYPE_SLICE: Str = "Slice";
 const TYPE_CHUNK_SEQ: Str = "ChunkSeq";
 const TYPE_RUNTIME_ERROR: Str = "RuntimeError";
@@ -378,6 +381,11 @@ fn effects_ok(in a: Ast, gens: u32, row_id: u32) -> bool {
             if type_mentions_generic(in a, gens, arg) || type_mode(in a, gens, arg) == NO_MODE {
                 return false;
             }
+        } else if bytes_equal(in name.as_bytes(), in EFFECT_ALLOC.as_bytes())
+            || bytes_equal(in name.as_bytes(), in EFFECT_CANCEL.as_bytes())
+        {
+            // Alloc drops the zero_alloc badge and Cancel adds abortable_checkpoint evidence.
+            return false;
         } else if list_len(in a, e.args) != 0 || find_effect(in a, in name.as_bytes()) == none() {
             // Only the effects this module declares, with no arguments.
             return false;
@@ -480,9 +488,9 @@ fn row_texts(in a: Ast, id: u32) -> ChunkSeq[u8] {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         text.extend(in name.as_bytes());
         if is_fail_instance(in a, id, k) {
-            text.push(91);
+            text.push(JSON_OPEN_BRACKET);
             put_type_text(inout text, in a, row_arg(in a, id, k));
-            text.push(93);
+            text.push(JSON_CLOSE_BRACKET);
         }
         set_add(inout set, in text.as_slice());
     }
@@ -718,7 +726,7 @@ fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
         put(inout o, in "{\"Tuple\":[");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             put_type_json(inout o, in a, list_at(in a, n.a, i));
         }
@@ -731,7 +739,7 @@ fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     put(inout o, in ",[");
     for i in 0..list_len(in a, n.b) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_type_json(inout o, in a, list_at(in a, n.b, i));
     }
@@ -745,7 +753,7 @@ fn put_index_type(inout o: ChunkSeq[u8], in a: Ast, gens: u32, t: u32) {
         put(inout o, in "{\"tuple\":{\"items\":[");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             put_index_type(inout o, in a, gens, list_at(in a, n.a, i));
         }
@@ -764,7 +772,7 @@ fn put_index_type(inout o: ChunkSeq[u8], in a: Ast, gens: u32, t: u32) {
     put(inout o, in ",\"args\":[");
     for i in 0..list_len(in a, n.b) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_index_type(inout o, in a, gens, list_at(in a, n.b, i));
     }
@@ -788,14 +796,14 @@ fn put_type_text(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
     let name = name_text(in a, n.a);
     o.extend(in name.as_bytes());
     if list_len(in a, n.b) != 0 {
-        o.push(91);
+        o.push(JSON_OPEN_BRACKET);
         for i in 0..list_len(in a, n.b) {
             if i != 0 {
                 put(inout o, in ", ");
             }
             put_type_text(inout o, in a, list_at(in a, n.b, i));
         }
-        o.push(93);
+        o.push(JSON_CLOSE_BRACKET);
     }
 }
 
@@ -1307,7 +1315,7 @@ fn walk_function(in a: Ast, id: u32, in order: ChunkSeq[u32]) -> Walk {
 fn put_generics_json(inout o: ChunkSeq[u8], in a: Ast, gens: u32) {
     for i in 0..list_len(in a, gens) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let g = generic_node(in a, list_at(in a, gens, i));
         let name = name_text(in a, g.name);
@@ -1324,7 +1332,7 @@ fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     put(inout o, in "{\"instances\":[");
     for k in 0..row_len(in a, id) {
         if k != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let name = row_name(in a, id, k);
         put(inout o, in "{\"label\":null,\"name\":");
@@ -1355,7 +1363,7 @@ fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: To
     put(inout o, in "],\"parameters\":[");
     for i in 0..list_len(in a, f.params) {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let p = param_node(in a, list_at(in a, f.params, i));
         let pname = name_text(in a, p.name);
@@ -1380,11 +1388,11 @@ fn put_function(inout o: ChunkSeq[u8], in a: Ast, in source: Slice[u8], in t: To
     put(inout o, in ",\"effect_resumptions\":[");
     for k in 0..row_len(in a, id) {
         if k != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
-        o.push(34);
+        o.push(JSON_QUOTE);
         put(inout o, in row_resumption(in a, id, k));
-        o.push(34);
+        o.push(JSON_QUOTE);
     }
     put(inout o, in "],\"unsupported\":[");
     if list_len(in a, f.generics) != 0 {
@@ -1540,7 +1548,7 @@ fn insert_target(inout all: ChunkSeq[u64], in a: Ast, target: u64) {
 fn put_targets(inout o: ChunkSeq[u8], in a: Ast, in all: ChunkSeq[u64]) {
     for i in 0..all.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let target = all.try_get(i).unwrap_or(0);
         let name = target_name(in a, target);
@@ -1595,7 +1603,7 @@ fn put_doc_members(inout o: ChunkSeq[u8], in source: Slice[u8], in scan: DocScan
     put(inout o, in ",\"doc_comments\":[");
     for i in 0..scan.kind.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let from = widen_u64(scan.from.try_get(i).unwrap_or(0));
         let to = widen_u64(scan.to.try_get(i).unwrap_or(0));
@@ -1628,7 +1636,7 @@ fn put_effect_docs(
 ) {
     for i in 0..effects.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let id = effects.try_get(i).unwrap_or(none());
         let e = effect_decl(in a, id);
@@ -1643,7 +1651,7 @@ fn put_effect_docs(
         put(inout o, in ",\"operations\":[");
         for k in 0..op_count(in a, id) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             put_function(inout o, in a, in source, in t, op_id(in a, id, k));
         }
@@ -1668,7 +1676,7 @@ fn put_document(
     put_doc_members(inout o, in source, in scan);
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_function(inout o, in a, in source, in t, order.try_get(i).unwrap_or(none()));
     }
@@ -1687,7 +1695,7 @@ fn put_document(
         let f = fn_node(in a, id);
         if list_len(in a, f.generics) != 0 {
             if !first {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             first = false;
             let name = name_text(in a, f.name);
@@ -1701,7 +1709,7 @@ fn put_document(
     put(inout o, in "\"reachability\":[],\"limitations\":[");
     for i in 0..LIMITATION_COUNT {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         put_literal_string(inout o, in limitation(i));
     }
@@ -1715,7 +1723,7 @@ fn put_document(
 fn put_badges(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let name = fn_name(in a, order.try_get(i).unwrap_or(none()));
         put(inout o, in "{\"item\":");
@@ -1742,7 +1750,7 @@ fn put_may_use(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) -> boo
             return false;
         }
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let name = name_text(in a, f.name);
         put(inout o, in "{\"function\":");
@@ -1750,7 +1758,7 @@ fn put_may_use(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) -> boo
         put(inout o, in ",\"parameters\":[");
         for k in 0..list_len(in a, f.params) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let p = param_node(in a, list_at(in a, f.params, k));
             let pname = name_text(in a, p.name);
@@ -1823,7 +1831,7 @@ fn put_linear_capability(inout o: ChunkSeq[u8], in a: Ast, id: u32, in order: Ch
 fn put_capabilities(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let id = order.try_get(i).unwrap_or(none());
         let f = fn_node(in a, id);
@@ -1871,7 +1879,7 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     let name = name_text(in a, f.name);
     text.extend(in name.as_bytes());
     if list_len(in a, f.generics) != 0 {
-        text.push(91);
+        text.push(JSON_OPEN_BRACKET);
         for i in 0..list_len(in a, f.generics) {
             if i != 0 {
                 put(inout text, in ", ");
@@ -1885,7 +1893,7 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
                 put(inout text, in ": mod copy");
             }
         }
-        text.push(93);
+        text.push(JSON_CLOSE_BRACKET);
     }
     text.push(40);
     for i in 0..list_len(in a, f.params) {
@@ -1906,7 +1914,7 @@ fn put_signature(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
         put(inout text, in " eff [");
         let texts = row_texts(in a, id);
         put_joined_set(inout text, in texts.as_slice());
-        text.push(93);
+        text.push(JSON_CLOSE_BRACKET);
     }
     put_json_string(inout o, in text.as_slice());
 }
@@ -1915,7 +1923,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
     put(inout o, in "{\"format\":\"vesper-codex-search\",\"version\":2,\"entries\":[");
     for i in 0..order.len() {
         if i != 0 {
-            o.push(44);
+            o.push(JSON_COMMA);
         }
         let id = order.try_get(i).unwrap_or(none());
         let f = fn_node(in a, id);
@@ -1927,7 +1935,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in ",\"kind\":\"function\",\"file\":null,\"href\":null,\"generics\":[");
         for k in 0..list_len(in a, f.generics) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let g = generic_node(in a, list_at(in a, f.generics, k));
             let gname = name_text(in a, g.name);
@@ -1942,7 +1950,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
         put(inout o, in ",\"params\":[");
         for k in 0..list_len(in a, f.params) {
             if k != 0 {
-                o.push(44);
+                o.push(JSON_COMMA);
             }
             let p = param_node(in a, list_at(in a, f.params, k));
             let pname = name_text(in a, p.name);
