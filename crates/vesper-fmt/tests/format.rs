@@ -1317,3 +1317,14 @@ fn generator_ownership_does_not_prevent_formatting() {
     );
     assert!(format_source("gen fn values() -> u64 { yield 1;", Limits::default()).is_err());
 }
+
+#[test]
+fn linear_generator_with_test_block_uses_generator_syntax() {
+    let source = "linear gen fn values()->u64{yield 1;} test { @test fn smoke()->bool{true} }";
+    let output = format_source(source, Limits::default()).unwrap().output;
+    assert!(output.starts_with("linear gen fn values() -> u64 {"));
+    assert_eq!(
+        format_source(&output, Limits::default()).unwrap().output,
+        output
+    );
+}

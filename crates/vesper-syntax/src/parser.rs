@@ -1649,6 +1649,7 @@ impl<'a> Parser<'a> {
         }
         if self.surface
             && self.at_sugar_phrase()
+            && !self.at_generator_item(0)
             && !self.at_quotient(0)
             && !self.at_ghost_decl(0)
             && !self.at_ghost_measure()
