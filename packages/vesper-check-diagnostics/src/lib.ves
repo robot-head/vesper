@@ -45,7 +45,8 @@ use @vesper/ast::{
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::try_option::{desugar_option_tries, functions_end};
 use @vesper/check-collect::{
-    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
+    word32
 };
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
@@ -98,9 +99,10 @@ use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
+    wrapping_intrinsic
 };
-use self::ownership::{maybe_ownership_error, sorted_by_start};
+use self::ownership::{MOVE_CAUSE_WIDTH, maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
@@ -110,6 +112,7 @@ use self::pact_mono::{
     STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_reported, mono_plan_traced
 };
 use self::projections::{projections_of};
+use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
@@ -234,6 +237,12 @@ const MATCH_BORROW_END: Str = "' by an enclosing match";
 const MATCH_BORROW_ORIGIN: Str = "this match lends the place to its arms";
 const MATCH_BORROW_HELP: Str = "The bindings of a match on a borrowed place borrow its payloads; the place cannot be written, lent `inout` or moved until the match ends.";
 const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
+const VIEW_SOURCE_CODE: Str = "E1531";
+const VIEW_SOURCE_START: Str = "cannot write or lend 'inout' '";
+const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
+const VIEW_SOURCE_END: Str = "' of it is in scope";
+const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
+const VIEW_SOURCE_HELP: Str = "A bound view lives until the end of its block; change or move the source after that block, or copy what the view reads.";
 const REASON_UNWIND_ORDER: Str = "ownership-diagnostic-order";
 
 // Expression kinds of core typing (`E_*` in exprs.ves).
@@ -279,6 +288,11 @@ const REASON_VIEW_ARGS: Str = "view-args";
 // A `?` on `Result` that returns the error early: Rust checks the module
 // rewritten to a match.
 const REASON_EARLY_TRY: Str = "early-try";
+// A struct update (`C { a: 1, ..base }`): Rust checks the module again with
+// each as a destructuring `let` and a construction. Declined where this chain
+// cannot rewrite it (a bounded or conformance-only module, a type the rewrite
+// cannot spell).
+const REASON_STRUCT_UPDATE: Str = "struct-update";
 const REASON_CLEAN: Str = "post-checks";
 const REASON_UNKNOWN_TYPE: Str = "type-validity";
 const REASON_FROZEN: Str = "frozen-binding";
@@ -406,7 +420,9 @@ struct Diags {
     tensor_lowered: bool,
     // The missing passing markers core typing recorded, as `Ck::markers`
     // rows (`MARKER_WIDTH` words each), over every run of the chain.
-    markers: ChunkSeq[u64]
+    markers: ChunkSeq[u64],
+    // The first span the struct-update rewrite made up (NONE64 outside it).
+    synthetic_from: u64
 }
 
 fn diags_new() -> Diags {
@@ -423,7 +439,8 @@ fn diags_new() -> Diags {
         world_pending: ChunkSeq::new[u8](),
         clean: ChunkSeq::new[InjectedModule](),
         tensor_lowered: false,
-        markers: ChunkSeq::new[u64]()
+        markers: ChunkSeq::new[u64](),
+        synthetic_from: NONE64
     }
 }
 
@@ -1652,10 +1669,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    if method && !capability && possibly_frozen(in ck, in frozen, callee.x) {
-        if method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee) {
-            return true;
-        }
+    if method
+        && !capability
+        && possibly_frozen(in ck, in frozen, callee.x)
+        && (method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee))
+    {
+        return true;
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
@@ -1998,6 +2017,38 @@ fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(row);
 }
 
+// The row for a write or `inout` loan of the place a bound view reads, while
+// the view (`effect` names it, `binding_start..binding_end` binds it) is in
+// scope.
+fn report_view_source(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in VIEW_SOURCE_START.as_bytes());
+    write_place(in ck, unwind.name, inout text);
+    text.extend(in VIEW_SOURCE_MIDDLE.as_bytes());
+    ck.ctx.names.write(unwind.effect, inout text);
+    text.extend(in VIEW_SOURCE_END.as_bytes());
+    let mut row = new_diag(
+        inout d,
+        in VIEW_SOURCE_CODE.as_bytes(),
+        in text.as_slice(),
+        unwind.start,
+        unwind.end
+    );
+    let (origin_a, origin_b) = add_text(inout d, in VIEW_SOURCE_ORIGIN.as_bytes());
+    d.rels.push(Rel {
+        start: unwind.binding_start,
+        end: unwind.binding_end,
+        a: origin_a,
+        b: origin_b
+    });
+    row.rel_n = 1;
+    let (help_a, help_b) = add_text(inout d, in VIEW_SOURCE_HELP.as_bytes());
+    row.has_help = true;
+    row.help_a = help_a;
+    row.help_b = help_b;
+    d.rows.push(row);
+}
+
 // The name of the place expression `e`: its binding and field path
 // (`Place::display`).
 fn write_place(in ck: Ck, e: u32, inout text: ChunkSeq[u8]) {
@@ -2288,12 +2339,13 @@ fn assemble_rows(
             }
             d.rows.truncate(before);
             // After the last row that starts before the scope ends; a moved use
-            // is reported as its operand is read, so before the first row
-            // that starts after the use or belongs to the expression around it.
+            // (of an owner or through a borrowed parameter) is reported as its
+            // operand is read, so before the first row that starts after the
+            // use or belongs to the expression around it.
             let mut at: u64 = 0;
             for i in 0..group.len() {
                 let row = group.try_get(i).unwrap_or(no_diag());
-                if unwind.kind == FINDING_MOVED {
+                if unwind.kind == FINDING_MOVED || unwind.kind == FINDING_BORROWED_MOVE {
                     let around = row.start <= unwind.start
                         && row.end >= unwind.end
                         && !opens_scope(in d, row);
@@ -2431,6 +2483,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         report_match_borrow(inout d, in ck, unwind);
         return;
     }
+    if unwind.kind == FINDING_VIEW_SOURCE {
+        report_view_source(inout d, in ck, unwind);
+        return;
+    }
     if unwind.kind == FINDING_BORROWED_MOVE || unwind.kind == FINDING_SHARED_WRITE {
         report_param(inout d, in ck, unwind);
         return;
@@ -2504,6 +2560,25 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         let (cause_a, cause_b) = add_text(inout d, in cause.as_bytes());
         d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
         row.rel_n = 2;
+        if kind == FINDING_MOVED {
+            // Each further move the used place overlaps is a cause too.
+            let mut k: u64 = 0;
+            while k < ck.extra_move_causes.len() {
+                let at = u64_at(in ck.extra_move_causes, k);
+                if at == unwind.start
+                    && u64_at(in ck.extra_move_causes, wrapping_add(k, 1)) == unwind.end
+                {
+                    d.rels.push(Rel {
+                        start: u64_at(in ck.extra_move_causes, wrapping_add(k, 2)),
+                        end: u64_at(in ck.extra_move_causes, wrapping_add(k, 3)),
+                        a: cause_a,
+                        b: cause_b
+                    });
+                    row.rel_n = wrapping_add(row.rel_n, 1);
+                }
+                k = wrapping_add(k, MOVE_CAUSE_WIDTH);
+            }
+        }
     }
     let help = if kind == FINDING_FROZEN {
         FROZEN_HELP
@@ -3623,6 +3698,7 @@ fn checked_typed(
         FirstRun::Finished(reason) => return reason,
     };
     let mut ck = first;
+    ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
@@ -3633,7 +3709,42 @@ fn checked_typed(
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
-    d.markers.extend(in ck.markers.as_slice());
+    // Rust's pass 2 types the instances' copies of the source's calls: the
+    // markers are the first pass's.
+    if !second {
+        d.markers.extend(in ck.markers.as_slice());
+    }
+    if ck.struct_updates.len() != 0 && d.rows.len() == 0 {
+        // Typed without a diagnostic: Rust checks the module again with each
+        // update as a destructuring `let` and a construction, and its rows
+        // are that second round's. With a diagnostic they are this round's.
+        if plain || resolving || second {
+            return reason_text(in REASON_STRUCT_UPDATE);
+        }
+        let after = option_try_after(in a, in ck);
+        let mut why = WHY_NONE;
+        d.synthetic_from = after;
+        match struct_update_module(in a, inout ck, after, inout why) {
+            Option::Some(rewritten) => {
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    false,
+                    in rewritten,
+                    false,
+                    scan_len,
+                    false,
+                    inout d
+                );
+            },
+            Option::None => {
+                let mut text = reason_text(in REASON_STRUCT_UPDATE);
+                text.extend(in "-".as_bytes());
+                text.extend(in why_text(why).as_bytes());
+                return text;
+            },
+        }
+    }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
     // even where no function is bounded.
     if resolving && !second && (original.m_bounds.len() != 0 || ck.box_coercions.len() != 0) {
@@ -4362,10 +4473,9 @@ fn checked_package_injected(
             } else {
                 wrapping_add(own_items, extra_from)
             };
-            let reason = checked_core(
+            let reason = checked_core_tensors(
                 in text,
                 in merged,
-                true,
                 builtin_from,
                 injection.user_len,
                 inout d
@@ -4377,6 +4487,45 @@ fn checked_package_injected(
         },
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
+}
+
+// `checked_core` over a package's merged module `merged` that holds the builtin
+// items. A module that uses tensor types is lowered first, as `tensor_types::check`
+// lowers it before `pact_frontend::check_module` injects the builtin items; here
+// the items are merged in before the lowering, which copies them unchanged (the
+// lowered module holds the tensor prelude's items before them). A module the
+// lowering does not carry through is declined with the frontend's reason.
+fn checked_core_tensors(
+    in text: Str,
+    in merged: Ast,
+    builtin_from: u64,
+    user_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if !uses_tensor_types(in merged) {
+        return checked_core(in text, in merged, true, builtin_from, user_len, inout d);
+    }
+    match elaborate_module(in merged) {
+        TensorStage::NoTensors => {},
+        TensorStage::TensorRefused => return reason_text(in REASON_FRONTEND),
+        TensorStage::TensorDiagnosed(found) => {
+            report_tensor(inout d, in found);
+            return ChunkSeq::new[u8]();
+        },
+        TensorStage::TensorLowered(low) => {
+            let prelude = wrapping_sub(low.ast.m_items.len(), merged.m_items.len());
+            let from = if builtin_from == NO_BUILTINS {
+                NO_BUILTINS
+            } else {
+                wrapping_add(builtin_from, prelude)
+            };
+            d.tensor_lowered = true;
+            let reason = checked_core(in text, in low.ast, true, from, user_len, inout d);
+            remap_rows(inout d, in low);
+            return reason;
+        },
+    }
+    checked_core(in text, in merged, true, builtin_from, user_len, inout d)
 }
 
 // `checked`'s answer as `checked_fields`': the diagnostics in `push_diag_fields`'

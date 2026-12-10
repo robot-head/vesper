@@ -25,6 +25,10 @@ pub const SEED: &str = "bootstrap/stage2-seed/stage2.wasm";
 const LFS_POINTER: &[u8] = b"version https://git-lfs";
 /// The package Stage 2 is built from, relative to the repository.
 pub const STAGE2_PACKAGE: &str = "packages/vesper-stage2";
+
+/// The `wasmtime` CLI version `tools/bazel/wasmtime.bzl` pins (`wasmtime = "51"`
+/// in Cargo.toml); the gate refuses any other hermetic or `WASMTIME_BIN` CLI.
+pub const PINNED_WASMTIME_VERSION: &str = "51.0.1";
 /// Wasmtime fuel of a run that sets none.
 const DEFAULT_FUEL: u64 = 200_000_000;
 /// The stack of the thread a Stage 2 build runs on.
@@ -324,8 +328,8 @@ pub fn run_stage2_wasmtime_cli(
     );
     if std::env::var_os("TEST_SRCDIR").is_some() || std::env::var_os("WASMTIME_BIN").is_some() {
         assert!(
-            ver_str.contains("50.0.1"),
-            "expected pinned wasmtime 50.0.1 CLI, got: {ver_str}"
+            ver_str.contains(PINNED_WASMTIME_VERSION),
+            "expected pinned wasmtime {PINNED_WASMTIME_VERSION} CLI, got: {ver_str}"
         );
     }
 
@@ -644,11 +648,12 @@ impl Compiler {
         Ok(bytes)
     }
 
-    /// Like `next`, with the next compiler's heap widened to
-    /// [`WIDE_HEAP_PAGES`] pages: a build of `@vesper/cli` needs more than
-    /// 4 GiB of its compiler's heap (Bazel's `//:stage2_compiler` has the
-    /// same heap).
-    pub fn next_wide(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
+    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
+    /// next compiler of the chain, with a heap of [`WIDE_HEAP_PAGES`] pages
+    /// (Bazel's `//:stage2_compiler` has the same heap). A compiler's heap is
+    /// fixed when it is built: a 4 GiB compiler cannot build today's sources
+    /// once they outgrow 4 GiB, nor `@vesper/cli` (#7082).
+    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
         let out = dir.join(name);
         let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
         let bytes = self
@@ -659,17 +664,6 @@ impl Compiler {
                 Output::Component,
                 Some(WIDE_HEAP_PAGES),
             )
-            .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
-        Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
-    }
-
-    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
-    /// next compiler of the chain.
-    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
-        let out = dir.join(name);
-        let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
-        let bytes = self
-            .build(dir, &[STAGE2_PACKAGE, guest], &out)
             .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
         Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
     }
