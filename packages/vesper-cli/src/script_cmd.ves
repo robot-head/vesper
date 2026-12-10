@@ -22,6 +22,11 @@ const TAG_NAME: Str = "cmd";
 const FRESH_PREFIX: Str = "__vesper_cmd_";
 const FRESH_SUFFIX: Str = "_";
 const MAX_INTERPOLATIONS: u64 = 256;
+// The bytes of literal text all interpolation scans together may cover
+// (`MAX_TEMPLATE_WORK_BYTES`).
+const MAX_TEMPLATE_WORK_BYTES: u64 = 33554432;
+// The shortest token of a triple-quoted string: its two delimiters.
+const TRIPLE_QUOTED_MIN_BYTES: u64 = 6;
 const MAX_PREFIX_TRIES: u64 = 64;
 const DECIMAL_BASE: u64 = 10;
 const ASCII_ZERO: u64 = 48;
@@ -173,7 +178,10 @@ fn decode(in token: Slice[u8]) -> Option[ChunkSeq[u8]] {
     {
         return Option::None;
     }
-    if n >= 6 && token.try_get(1).unwrap_or(0) == QUOTE && token.try_get(2).unwrap_or(0) == QUOTE {
+    if n >= TRIPLE_QUOTED_MIN_BYTES
+        && token.try_get(1).unwrap_or(0) == QUOTE
+        && token.try_get(2).unwrap_or(0) == QUOTE
+    {
         return Option::None;
     }
     let mut text = ChunkSeq::new[u8]();
@@ -345,7 +353,12 @@ fn finish_word(inout st: Split) -> bool {
 }
 
 // `prepare_command` over `split_words`: false for every text Rust rejects.
-fn prepare(in text: Slice[u8], in prefix: Slice[u8], inout prepared: ChunkSeq[u8]) -> bool {
+fn prepare(
+    in text: Slice[u8],
+    in prefix: Slice[u8],
+    inout work: u64,
+    inout prepared: ChunkSeq[u8]
+) -> bool {
     let mut st = Split {
         prefix: ChunkSeq::new[u8](),
         emitted: ChunkSeq::new[u8](),
@@ -393,6 +406,13 @@ fn prepare(in text: Slice[u8], in prefix: Slice[u8], inout prepared: ChunkSeq[u8
                 return false;
             }
             let opening = if splice { wrapping_add(at, 1) } else { at };
+            // Each scan covers the rest of the text: the budget is shared by
+            // every literal, as Rust's is.
+            let scan = wrapping_sub(text.len(), opening);
+            if scan > work {
+                return false;
+            }
+            work = wrapping_sub(work, scan);
             let found = interpolation(in text, opening);
             if !found.ok {
                 return false;
@@ -571,6 +591,7 @@ pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
     push_str(inout lowered, in "write, append_splice as ");
     lowered.extend(in prefix.as_slice());
     push_str(inout lowered, in "splice}; ");
+    let mut work = MAX_TEMPLATE_WORK_BYTES;
     let mut at = header_end;
     for i in 0..literals.len() {
         let literal = match literals.try_get(i) {
@@ -581,6 +602,7 @@ pub fn lower_commands(in source: Slice[u8], header_end: u64) -> CmdLowering {
         if !prepare(
             in texts.as_slice()[literal.text_start..literal.text_end],
             in prefix.as_slice(),
+            inout work,
             inout prepared
         ) {
             return CmdLowering::CmdDecline;
