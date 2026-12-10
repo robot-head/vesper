@@ -4635,6 +4635,11 @@ const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
         "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
         false,
     ),
+    // A local shadowing a borrowed parameter is not that parameter.
+    (
+        "fn run(in r: Kind) { let r = Kind::Plain; match r { Kind::Plain => {}, Kind::Fancy => {} }; match r { Kind::Plain => {}, Kind::Fancy => {} }; }",
+        false,
+    ),
     (
         "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
         false,
