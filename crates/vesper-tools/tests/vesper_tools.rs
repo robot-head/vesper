@@ -4410,6 +4410,41 @@ const SHOT_FORMATS: &[&[&str]] = &[
     ],
 ];
 
+const SHOT_PNG_OUTPUT: &str = "out.png";
+/// A string of this many characters makes a card of about 2,600 pixels.
+const SHOT_WIDE_CHARS: usize = 300;
+/// Scaled by 4 it is wider than a pixmap fills at once; by 2 it is not.
+const SHOT_WIDE_DPIS: [&str; 2] = ["2", "4"];
+
+/// The PNG formats: both themes, every scale, text and JSON.
+const SHOT_PNG_FORMATS: &[&[&str]] = &[
+    &["--no-cache"],
+    &["--no-cache", "--json", "--theme", "dawn"],
+    &["--no-cache", "--dpi", "2"],
+    &["--no-cache", "--dpi", "3", "--json"],
+    &[
+        "--no-cache",
+        "--dpi",
+        "4",
+        "--theme",
+        "dawn",
+        "--title",
+        "A <b> & \"c\"",
+    ],
+];
+
+/// The cards drawn as PNG: queries and notes (callouts and pins), a linear
+/// token (the wavy underline), ligatures, other scripts, tabs and a long line.
+const SHOT_PNG_SOURCES: &[&[u8]] = &[
+    SHOT_QUERY,
+    SHOT_NOTES,
+    SHOT_COUNTER,
+    SHOT_LIGATURES,
+    SHOT_UNICODE,
+    SHOT_TABS,
+    SHOT_BLANKS,
+];
+
 /// The cases that vary in the source: each format over the sources that
 /// render, and the sources that do not.
 fn shot_generated() -> Vec<Case> {
@@ -4440,6 +4475,38 @@ fn shot_generated() -> Vec<Case> {
             let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
             cases.push(with_files(args, files, &[SHOT_OUTPUT]));
         }
+    }
+    // The same cards as PNG files: compared by decoded pixels.
+    for &source in SHOT_PNG_SOURCES {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_PNG_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+        }
+    }
+    // A card wider than the 8191 device pixels a pixmap is filled in one go.
+    let wide: &'static [u8] = Box::leak(
+        format!(
+            "fn main() {{ let s = \"{}\"; }}\n",
+            "w".repeat(SHOT_WIDE_CHARS)
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let files: &'static [(&'static str, &'static [u8])] = Box::leak(Box::new([(SHOT_FILE, wide)]));
+    for dpi in SHOT_WIDE_DPIS {
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "--no-cache",
+            "--dpi",
+            dpi,
+            SHOT_FILE,
+            "-o",
+            SHOT_PNG_OUTPUT,
+        ]));
+        cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
     }
     // The doctest verdict: passing, failing the run, failing the check, and
     // a fence in the example.
@@ -4834,6 +4901,55 @@ fn without_render_time(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A card written as a PNG: the encoder decides the byte count, so the
+/// tools are compared by what the image shows (its size and decoded pixels).
+const PNG_SUFFIX: &str = ".png";
+/// Where the byte count of a PNG card stands in what the tool prints.
+const PNG_BYTES_KEYS: &[&[u8]] = &[b"\"bytes\":", b".png ("];
+
+/// `bytes` with the digits after each of [`PNG_BYTES_KEYS`] replaced by 0.
+fn without_png_size(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    for key in PNG_BYTES_KEYS {
+        let mut next = vec![];
+        let mut rest = &out[..];
+        while let Some(at) = rest.windows(key.len()).position(|window| window == *key) {
+            let end = at + key.len();
+            next.extend_from_slice(&rest[..end]);
+            next.extend_from_slice(RENDER_TIME_ZERO);
+            let digits = rest[end..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            rest = &rest[end + digits..];
+        }
+        next.extend_from_slice(rest);
+        out = next;
+    }
+    out
+}
+
+/// The text standing for a PNG file: its size, sample layout and the digest
+/// of the decoded pixels; the bytes themselves when they do not decode.
+fn png_pixels(bytes: &[u8]) -> Vec<u8> {
+    decoded_png(bytes).map_or_else(|| bytes.to_vec(), String::into_bytes)
+}
+
+fn decoded_png(bytes: &[u8]) -> Option<String> {
+    let mut reader = png::Decoder::new(bytes).read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    Some(format!(
+        "png {}x{} {:?} {:?} pixels blake3:{}",
+        info.width,
+        info.height,
+        info.color_type,
+        info.bit_depth,
+        blake3::hash(&pixels).to_hex()
+    ))
+}
+
 /// What stands for the run directory in a message that names it (its name has
 /// the process number in it).
 const RUN_DIR: &[u8] = b"<run>";
@@ -5095,14 +5211,27 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
         .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     child.stdin.take().unwrap().write_all(case.stdin).unwrap();
     let output = child.wait_with_output().unwrap();
+    let writes_png = case.outputs.iter().any(|name| name.ends_with(PNG_SUFFIX));
+    let stdout = without_render_time(&without_run_dir(&output.stdout, dir));
     Outcome {
         status: output.status.code(),
-        stdout: without_render_time(&without_run_dir(&output.stdout, dir)),
+        stdout: if writes_png {
+            without_png_size(&stdout)
+        } else {
+            stdout
+        },
         stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs
             .iter()
-            .map(|name| fs::read(dir.join(name)).ok())
+            .map(|name| {
+                let file = fs::read(dir.join(name)).ok();
+                if name.ends_with(PNG_SUFFIX) {
+                    file.map(|bytes| png_pixels(&bytes))
+                } else {
+                    file
+                }
+            })
             .collect(),
     }
 }
