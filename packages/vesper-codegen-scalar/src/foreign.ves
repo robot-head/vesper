@@ -126,6 +126,22 @@ pub const PARAM_FLOAT: u64 = 12;
 // A consumed mapping (`sink`): its sequence's `(data, len)`, unregistered
 // before the call, its header freed after it; its word is the stride.
 pub const PARAM_MAPPING_SINK: u64 = 13;
+// A nullable pointer to a scalar (`Option[T]` in memory): `NULL` for `None`,
+// else a scratch word, written back after an `inout` call.
+pub const PARAM_OPTION_POINTER: u64 = 14;
+// A wire struct pointer marshalled through a buffer in its C layout: its
+// word is the struct's size, its layout is in the table after the fixed
+// words.
+pub const PARAM_STRUCT_POINTER: u64 = 15;
+// The field kinds of a wire layout's words.
+const WIRE_INTEGER: u64 = 0;
+const WIRE_BYTES: u64 = 1;
+const WIRE_PADDING: u64 = 2;
+const WIRE_STRUCT: u64 = 3;
+// A named function handed to C as a trampoline of a callback type
+// (`foreign_trampoline`): its word is the callback's key, and the callback's
+// C signature follows the parameters' other tail words (`FUNCTION_WORDS`).
+pub const PARAM_FUNCTION: u64 = 16;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target (`BODY_PARAM_VARIADIC_FIRST`): the call pads the integer argument
 // registers with zero words before it.
@@ -188,6 +204,9 @@ pub const SOURCE_SCALAR_INOUT: u64 = 11;
 // A word field of a split local (its leaf and the field's kind), read at
 // the call from the leaf's variable.
 pub const SOURCE_SPLIT: u64 = 12;
+// A function value handed to C as a trampoline: the call's index (the
+// request's callee word for it, `TRAMPOLINE_CALL` over the target's id).
+pub const SOURCE_FUNCTION: u64 = 14;
 
 // A call's argument words: pass, value, place root (+1, 0 for none),
 // place path (place-ir `Op::Call`).
@@ -199,6 +218,10 @@ const ARG_PATH: u64 = 3;
 const PASS_IN: u64 = 0;
 const PASS_INOUT: u64 = 1;
 const PASS_SINK: u64 = 2;
+
+// A callback signature's result flag when it returns nothing (`plan_probe`'s
+// `BODY_CALLBACK_NO_RESULT`).
+const CALLBACK_NO_RESULT: u64 = 0;
 
 const BYTE_BITS: u32 = 8;
 const WORD_BITS: u32 = 64;
@@ -305,6 +328,8 @@ impl Gen {
         inout self,
         in h: Header,
         i: InstRow,
+        call_index: u64,
+        inout builtin_calls: ChunkSeq[u64],
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64]
     ) -> bool {
@@ -343,6 +368,9 @@ impl Gen {
         };
         let mut enum_at = fixed;
         let mut refused = false;
+        // The function arguments: a call has one callee word, so it hands C
+        // at most one trampoline.
+        let mut functions: u64 = 0;
         extra.push(nargs);
         for k in 0..nargs {
             let marked_form = self.foreign.word(row, add(2, wrapping_mul(k, FORM_WORDS)));
@@ -400,11 +428,24 @@ impl Gen {
                 extra.push(SOURCE_SPLIT);
                 extra.push(first);
                 extra.push(self.body_kind(ty));
+            } else if form == PARAM_FUNCTION {
+                // `foreign_trampoline`: the argument's function value is
+                // read before the call, as any argument is; the call passes
+                // the address of the trampoline of its static target.
+                functions = inc(functions);
+                if (pass != PASS_IN && pass != PASS_SINK) || root != 0 || functions != 1 {
+                    return false;
+                }
+                extra.push(SOURCE_FUNCTION);
+                extra.push(call_index);
             } else if form == PARAM_HANDLE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
                 if !self.body_foreign_handle(in h, at, pass, root, inout ops, inout extra) {
                     return false;
                 }
-            } else if form == PARAM_POINTER || form == PARAM_PACKED_U32 {
+            } else if form == PARAM_POINTER
+                || form == PARAM_PACKED_U32
+                || form == PARAM_STRUCT_POINTER
+            {
                 let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
                 let packed = form == PARAM_PACKED_U32;
                 if (pass != PASS_IN && pass != PASS_INOUT)
@@ -419,7 +460,11 @@ impl Gen {
                     return false;
                 }
                 let ty = self.body_local_type(in h, l);
-                let native_size = if packed {
+                // A marshalled struct's native size is its own, not the
+                // wire's.
+                let native_size = if form == PARAM_STRUCT_POINTER {
+                    self.body_product_size(ty)
+                } else if packed {
                     wrapping_mul(size / U32_BYTES, WORD_BYTES)
                 } else {
                     size
@@ -468,8 +513,11 @@ impl Gen {
                     return false;
                 }
                 refused = refused || form == PARAM_CSTR || form == PARAM_CWSTR;
-            } else if (form != PARAM_SCALAR && form != PARAM_BOOL && form != PARAM_FLOAT)
-                || pass != PASS_IN
+            } else if (form != PARAM_SCALAR
+                && form != PARAM_BOOL
+                && form != PARAM_FLOAT
+                && form != PARAM_OPTION_POINTER)
+                || (pass != PASS_IN && !(form == PARAM_OPTION_POINTER && pass == PASS_INOUT))
             {
                 return false;
             } else if root == 0 {
@@ -518,11 +566,85 @@ impl Gen {
             }
             extra.push(marked_form);
             extra.push(self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1)));
+            if form == PARAM_OPTION_POINTER {
+                // The `Option`'s `Some` tag and payload offset, and whether
+                // the callee may write the scalar.
+                let option = self.body_two_variants(
+                    n32(u64_at(in h.vty, v)),
+                    in OPTION_SOME,
+                    in OPTION_NONE
+                );
+                if option.first == NONE64 || option.second == NONE64 {
+                    return false;
+                }
+                extra.push(option.first);
+                extra.push(option.first_offset);
+                extra.push(if pass == PASS_INOUT { 1 } else { 0 });
+                extra.push(option.size);
+            }
+            if form == PARAM_STRUCT_POINTER {
+                // Whether the callee may write the struct, then the wire
+                // layout with the source fields' offsets.
+                let ty = n32(u64_at(in h.vty, v));
+                let size = self.body_product_size(ty);
+                if size == 0 {
+                    return false;
+                }
+                let mark = self.layouts.mark();
+                let d = default_type(inout self.ctx.types, ty);
+                let l = layout_of(
+                    inout self.layouts,
+                    inout self.ctx.types,
+                    inout self.ctx.names,
+                    in self.ctx.world,
+                    d
+                );
+                extra.push(if pass == PASS_INOUT { 1 } else { 0 });
+                let ok = size != 0
+                    && size % WORD_BYTES == 0
+                    && l != NONE32
+                    && enum_at < enum_end
+                    && self.body_wire(row, inout enum_at, l, inout extra);
+                self.layouts.reset(mark);
+                if !ok {
+                    return false;
+                }
+            }
             if form == PARAM_ENUM {
                 let count = self.foreign.word(row, enum_at);
                 extra.push(count);
                 enum_at = inc(enum_at);
                 for _ in 0..count {
+                    extra.push(self.foreign.word(row, enum_at));
+                    enum_at = inc(enum_at);
+                }
+            }
+            if form == PARAM_FUNCTION {
+                // The callback's signature: its parameters' words, then
+                // whether it returns and the result's word.
+                if enum_at >= enum_end {
+                    return false;
+                }
+                let count = self.foreign.word(row, enum_at);
+                if count > wrapping_sub(enum_end, enum_at) {
+                    return false;
+                }
+                extra.push(count);
+                enum_at = inc(enum_at);
+                for _ in 0..count {
+                    extra.push(self.foreign.word(row, enum_at));
+                    enum_at = inc(enum_at);
+                }
+                if enum_at >= enum_end {
+                    return false;
+                }
+                let returns = self.foreign.word(row, enum_at);
+                extra.push(returns);
+                enum_at = inc(enum_at);
+                if returns != CALLBACK_NO_RESULT {
+                    if enum_at >= enum_end {
+                        return false;
+                    }
                     extra.push(self.foreign.word(row, enum_at));
                     enum_at = inc(enum_at);
                 }
@@ -601,7 +723,7 @@ impl Gen {
         } else if result == RESULT_FLOAT && errno == ERRNO_NONE {
             extra.push(result);
             extra.push(self.foreign.word(row, inc(at)));
-        } else if result == RESULT_NONNULL_HANDLE && errno == ERRNO_NONE && !refused {
+        } else if result == RESULT_NONNULL_HANDLE && errno == ERRNO_NONE {
             // The handle struct is kept in memory (its word stored at 0), or
             // is the word itself.
             let lane = self.body_lane(value_ty);
@@ -613,6 +735,9 @@ impl Gen {
             }
             extra.push(result);
             extra.push(size);
+            // A refusable call stores the handle into the `Ok` payload: whole
+            // when it is the word, else copied.
+            ok_size = size;
         } else if validated && !refused {
             let checked = self.body_two_variants(value_ty, in RESULT_OK, in RESULT_ERR);
             if checked.first == NONE64
@@ -687,6 +812,11 @@ impl Gen {
             }
         } else {
             extra.push(NO_REFUSAL);
+        }
+        // Emitted with no callee word, as a builtin is, unless it hands C a
+        // trampoline of the function its call's word names.
+        if functions == 0 {
+            builtin_calls.push(call_index);
         }
         true
     }
@@ -835,6 +965,27 @@ impl Gen {
         if pass != PASS_IN && pass != PASS_INOUT {
             return false;
         }
+        if root == 0 {
+            // A temporary of the value (`ir_temp`), such as another call's
+            // result: copied as `expr` copies an aggregate, or the word.
+            let v = self.body_value(in h, self.program.op(add(at, ARG_VALUE)));
+            if v == NONE64 || pass != PASS_IN {
+                return false;
+            }
+            let ty = n32(u64_at(in h.vty, v));
+            let lane = self.body_lane(ty);
+            if lane == LANE_PRODUCT {
+                extra.push(SOURCE_HANDLE_TEMP);
+                return true;
+            }
+            let read = self.body_kind(ty);
+            if lane != LANE_I64 || read == NONE64 {
+                return false;
+            }
+            extra.push(SOURCE_TEMP);
+            extra.push(read);
+            return true;
+        }
         let l = self.body_local(in h, wrapping_sub(root, 1));
         if l == NONE64 {
             return false;
@@ -870,6 +1021,75 @@ impl Gen {
             }
         );
         extra.push(l);
+        true
+    }
+
+    // A wire struct's layout words at `at` of the facts row (`wire_words`),
+    // each field with its source field's offset: the source struct's
+    // fields are the wire fields but padding, in order. `[size, count,
+    // field...]` with a field `[WIRE_INTEGER, offset, scalar, swap, native]`,
+    // `[WIRE_BYTES, offset, count, native...]` (one source offset per
+    // byte), `[WIRE_PADDING, offset]` or `[WIRE_STRUCT, offset, native,
+    // layout...]`.
+    fn body_wire(inout self, row: u64, inout at: u64, l: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind != L_PRODUCT {
+            return false;
+        }
+        let size = self.foreign.word(row, at);
+        let count = self.foreign.word(row, inc(at));
+        at = add(at, 2);
+        extra.push(size);
+        extra.push(count);
+        let mut native: u64 = 0;
+        for _ in 0..count {
+            let kind = self.foreign.word(row, at);
+            let offset = self.foreign.word(row, inc(at));
+            if kind == WIRE_PADDING {
+                extra.push(WIRE_PADDING);
+                extra.push(offset);
+                at = add(at, 2);
+                continue;
+            }
+            if native >= widen_u64(node.n) {
+                return false;
+            }
+            let field = self.layouts.lfield(add(widen_u64(node.a), native));
+            native = inc(native);
+            let field_at = wrapping_u64(widen_i64(field.offset));
+            if kind == WIRE_INTEGER {
+                extra.push(WIRE_INTEGER);
+                extra.push(offset);
+                extra.push(self.foreign.word(row, add(at, 2)));
+                extra.push(self.foreign.word(row, add(at, 3)));
+                extra.push(field_at);
+                at = add(at, 4);
+            } else if kind == WIRE_BYTES {
+                let bytes = self.foreign.word(row, add(at, 2));
+                let inner = self.layouts.node(field.layout);
+                if inner.kind != L_PRODUCT || widen_u64(inner.n) < bytes {
+                    return false;
+                }
+                extra.push(WIRE_BYTES);
+                extra.push(offset);
+                extra.push(bytes);
+                for j in 0..bytes {
+                    let element = self.layouts.lfield(add(widen_u64(inner.a), j));
+                    extra.push(add(field_at, wrapping_u64(widen_i64(element.offset))));
+                }
+                at = add(at, 3);
+            } else if kind == WIRE_STRUCT {
+                extra.push(WIRE_STRUCT);
+                extra.push(offset);
+                extra.push(field_at);
+                at = add(at, 2);
+                if !self.body_wire(row, inout at, field.layout, inout extra) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
         true
     }
 
