@@ -196,22 +196,15 @@ _SELF_HOST_MEMORY_RAISED = "resources:memory:7168"
 # self_host_check_regions_seqs were both Killed after 118 s on #6396 (#6414).
 _SELF_HOST_TEST_THREADS = "4"
 
-def _fix_label(label):
-    # rules_rs renders a path dependency on the workspace root crate as
-    # "//" + <absolute workspace path>; the root crate is //:vesper.
-    if label.startswith("///") or label.startswith("//") and ":" in label[2:4]:
-        return "//:vesper"
-    return label
-
 def _sanitize(crate_data):
     data = dict(crate_data)
     for kind in ["deps", "dev_deps", "build_deps"]:
-        data[kind] = [_fix_label(d) for d in data.get(kind, [])]
+        data[kind] = list(data.get(kind, []))
         data[kind + "_by_platform"] = {
-            p: [_fix_label(d) for d in deps]
+            p: list(deps)
             for p, deps in data.get(kind + "_by_platform", {}).items()
         }
-    data["aliases"] = {_fix_label(k): v for k, v in data.get("aliases", {}).items()}
+    data["aliases"] = dict(data.get("aliases", {}))
     return data
 
 def _without_dev_only(aliases, crate_data):
@@ -266,6 +259,25 @@ def _enabled(target, crate_data):
 
 def _strip_rs(src):
     return src[:-3] if src.endswith(".rs") else src
+
+def vesper_workspace_root(extra_files = []):
+    """Declares the root package, which is no longer a Cargo crate.
+
+    The Rust compiler (the root `vesper` crate) left with the tag
+    `rust-compiler-final`, so the root manifest is a virtual workspace and
+    has no `vesper_crate()`. `:files` stays: the whole package, for the
+    crates and gates that read docs/, examples/, lean/, scripts/, tests/ and
+    tools/.
+
+    Args:
+      extra_files: additional labels exported by the :files target.
+    """
+    loom_crate_packages()
+    native.filegroup(
+        name = "files",
+        srcs = native.glob(["**"], exclude = _NEVER) + extra_files,
+        visibility = ["//visibility:public"],
+    )
 
 def vesper_crate(
         compile_data = None,
