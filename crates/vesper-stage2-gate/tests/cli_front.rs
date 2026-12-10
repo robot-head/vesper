@@ -29,6 +29,7 @@ mod goldens;
 mod support;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::cli::Answer;
@@ -339,10 +340,33 @@ fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
 /// change their source (a decline is not counted).
 const MIN_CALL_MODE_REWRITES: usize = 20;
 /// At least this many of them rewrite a module of a package.
-const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 2;
+const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 3;
 /// A package whose modules call each other with their markers missing.
 const CALL_MODE_PACKAGE_MANIFEST: &str =
     "[package]\nname = \"@test/call-modes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CALL_MODE_BROKEN_PACKAGES: &[(&str, &[(&str, &str)])] = &[
+    // Another module does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { 1 }"),
+            ("src/broken.ves", "fn broken( -> u64 { 1 }"),
+        ],
+    ),
+    // The checker refuses the merged module.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { missing() }"),
+            ("src/util.ves", "pub fn bump(inout n: u64) { n = n +% 1; }"),
+        ],
+    ),
+    // The file itself does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[("src/main.ves", "fn main() -> u64 { 1 +")],
+    ),
+];
 const CALL_MODE_PACKAGE_MODULES: &[(&str, &str)] = &[
     (
         "src/main.ves",
@@ -489,6 +513,17 @@ const FAMILY_FORGE_INPUTS: &str = "helper-forge-inputs";
 const FAMILY_DOC_JSON_INPUTS: &str = "helper-doc-json";
 const FAMILY_TEE: &str = "helper-tee";
 const FAMILY_VERIFIED: &str = "helper-verified";
+/// The bootstrap's switch for the verified executable's result protocol
+/// (#6898): the Rust-free `vesper` honours it, the Rust CLI ignores it.
+const VERIFIED_PROTOCOL_VARIABLE: &str = "VESPER_VERIFIED_PROTOCOL";
+const VERIFIED_PROTOCOL_WORDS: &str = "words";
+/// A program whose result does not fit an exit status, and that result.
+const WORDS_PROGRAM: &str = "fn main() -> i64 { 123456789012 }\n";
+const WORDS_RESULT: i64 = 123_456_789_012;
+/// An exit status keeps one byte of a result.
+const EXIT_STATUS_MASK: i64 = 0xff;
+/// The mode of an executable file (`0o755`).
+const EXECUTABLE_MODE: u32 = 0o755;
 const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
@@ -1435,6 +1470,19 @@ fn check_call_modes(judge: &mut Judge) {
             tally.case(judge, &format!("call-handmade/{rel}"), text, write);
         }
     }
+    for (i, (manifest, modules)) in CALL_MODE_BROKEN_PACKAGES.iter().enumerate() {
+        let broken = dir.join(format!("call-broken-{i}"));
+        std::fs::create_dir_all(broken.join("src")).unwrap();
+        std::fs::write(broken.join("Loom.toml"), manifest).unwrap();
+        for (rel, text) in *modules {
+            std::fs::write(broken.join(rel), text).unwrap();
+        }
+        for (rel, text) in *modules {
+            for write in [false, true] {
+                tally.case(judge, &format!("call-broken-{i}/{rel}"), text, write);
+            }
+        }
+    }
     let in_packages = tally.rewrites - standalone;
     eprintln!(
         "migrate --call-modes: {} rewrites ({in_packages} in packages), {} handed off",
@@ -1615,6 +1663,61 @@ fn check_verified_programs(judge: &mut Judge) {
         FAMILY_VERIFIED,
         MIN_VERIFIED_ANSWERS + VERIFIED_FLAG_CASES.len(),
     );
+}
+
+/// With `VESPER_VERIFIED_PROTOCOL=words` the verified executable writes its
+/// result's eight little-endian bytes to standard output; without it the
+/// result is the exit status (its low byte) and nothing is written.
+fn check_verified_words(judge: &mut Judge) {
+    let Some(cli) = judge.cli else {
+        return;
+    };
+    let dir = judge.dir;
+    let source = dir.join("words.ves");
+    let target = dir.join("words.out");
+    std::fs::write(&source, WORDS_PROGRAM).unwrap();
+    let args: Vec<String> = [
+        "vesper",
+        "build",
+        "words.ves",
+        "--codegen",
+        "verified",
+        "--target",
+        LIB_TARGET,
+        "-o",
+        "words.out",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect();
+    for (env, expect_stdout) in [
+        (Vec::new(), Vec::new()),
+        (
+            vec![(VERIFIED_PROTOCOL_VARIABLE, VERIFIED_PROTOCOL_WORDS)],
+            WORDS_RESULT.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&target);
+        let built = cli
+            .prepared
+            .answer_with_env(&args, dir, &env)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        assert_eq!(built.code, 0, "words build: {}", show(&built));
+        // `chmod` is unsupported under WASI, so the build leaves it unmarked.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
+            .expect("mark the executable");
+        let run = Command::new(&target).output().expect("run the executable");
+        assert_eq!(run.stdout, expect_stdout, "stdout with env {env:?}");
+        if env.is_empty() {
+            assert_eq!(
+                run.status.code(),
+                Some((WORDS_RESULT & EXIT_STATUS_MASK) as i32),
+                "exit status without the switch"
+            );
+        } else {
+            assert_eq!(run.status.code(), Some(0), "exit status with words");
+        }
+    }
 }
 
 #[test]
@@ -2498,6 +2601,7 @@ fn run_helpers(judge: &mut Judge) {
     check_export_refusals(judge);
     check_tee_refusals(judge);
     check_verified_programs(judge);
+    check_verified_words(judge);
     check_call_modes(judge);
     check_forge_inputs(judge);
     check_doc_json(judge);
@@ -2661,7 +2765,120 @@ fn record_cli_front_goldens() {
 /// A valid program must never decline: the list only shrinks, and the test
 /// fails both when a source joins it and when one leaves it without being
 /// removed.
-const CHECK_VALID_DECLINES: &[&str] = &[
-    // by-value `for` over a linear generator (#6554)
-    "tests/fixtures/lean_extract/linear_generator.ves",
+const CHECK_VALID_DECLINES: &[&str] = &[];
+
+/// The `lean_extract` fixtures with generators that `emit --emit lean` answers
+/// in the Rust-free `vesper` (#6944): each answer is a Lean module.
+const LEAN_GENERATOR_ANSWERS: &[&str] = &[
+    "failing_generator",
+    "generator_captured_callback",
+    "generator_division",
+    "generator_effect_row",
+    "generator_integer_casts",
+    "generator_labeled_row",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_open_row",
+    "generator_overflow",
+    "generator_residual_callback",
+    "generator_residual_helper",
+    "generator_saturating_casts",
+    "generator_try",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
 ];
+
+/// The answers whose generator takes an effectful callback: the module models
+/// it first-order, as a code enum the frame holds and an invoke effect the
+/// polls interpret (#6973).
+const LEAN_CALLBACK_ANSWERS: &[&str] =
+    &["generator_captured_callback", "generator_residual_callback"];
+
+/// What marks that first-order model in the Lean the extraction writes.
+const LEAN_CALLBACK_MODEL: &str = "Effect_Generator_Invoke_readings";
+
+/// The fixtures with generators it still declines: none since the linear
+/// generator's by-value `for` checks (#6554).
+const LEAN_GENERATOR_DECLINES: &[&str] = &[];
+
+/// Valid variants of the callback fixtures that the first-order model does not
+/// cover (label, fixture, text to replace, replacement): a callback held in a
+/// local, and a closure that writes a captured local.
+const LEAN_CALLBACK_DECLINED_VARIANTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "callback-in-a-local",
+        "generator_residual_callback",
+        "let mut cursor = readings[eff [Offset]](supplied);",
+        "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    ),
+    (
+        "closure-writes-a-capture",
+        "generator_captured_callback",
+        "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    ),
+];
+
+/// The first line of every Lean module the extraction writes.
+const LEAN_MODULE_HEAD: &str = "import «Std»";
+
+#[test]
+fn cli_emit_lean_answers_generator_fixtures() {
+    with_large_stack(|| {
+        let repo = repo();
+        let dir = fresh("cli-lean-generators");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let emit_path = |path: &str| {
+            let argv: Vec<String> = ["vesper", "emit", path, "--emit", "lean"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            let answer = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            (argv, answer)
+        };
+        let emit = |name: &str| emit_path(&format!("tests/fixtures/lean_extract/{name}.ves"));
+        let mut wrong = Vec::new();
+        for name in LEAN_GENERATOR_ANSWERS {
+            let (_, answer) = emit(name);
+            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+            }
+            let text = String::from_utf8_lossy(&answer.stdout);
+            if LEAN_CALLBACK_ANSWERS.contains(name) && !text.contains(LEAN_CALLBACK_MODEL) {
+                wrong.push(format!("{name} should model its callback first-order"));
+            }
+        }
+        for name in LEAN_GENERATOR_DECLINES {
+            let (argv, answer) = emit(name);
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+            }
+        }
+        // A callback this model does not cover is declined, not modelled wrongly.
+        for (label, fixture, from, to) in LEAN_CALLBACK_DECLINED_VARIANTS {
+            let original = std::fs::read_to_string(
+                repo.join(format!("tests/fixtures/lean_extract/{fixture}.ves")),
+            )
+            .unwrap_or_else(|e| panic!("reading {fixture}: {e}"));
+            assert!(original.contains(from), "{fixture} has no `{from}`");
+            let path = dir.join(format!("{label}.ves"));
+            std::fs::write(&path, original.replace(from, to)).unwrap();
+            let (argv, answer) = emit_path(&path.to_string_lossy());
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{label} should decline:\n{}", show(&answer)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
