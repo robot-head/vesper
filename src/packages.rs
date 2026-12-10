@@ -3175,7 +3175,9 @@ impl Renamer<'_> {
                     *t = Type::Infer;
                 }
             }
-            Type::Named(n, _) if is_effect_grade(n) || n == GHOST_INDEX_EXPR => {}
+            Type::Named(n, args) if is_effect_grade(n) || n == GHOST_INDEX_EXPR => {
+                args.visit_spans(&mut |span| self.span(span));
+            }
             Type::Named(n, args) if n == QUOTIENT_TYPE => {
                 if let [_, repr, ..] = args.as_mut_slice() {
                     self.ty(repr, span);
@@ -3190,8 +3192,11 @@ impl Renamer<'_> {
                         | PARAM_INDEX_SELECTOR
                 ) =>
             {
-                if let Some(base) = args.first_mut() {
+                if let Some((base, terms)) = args.split_first_mut() {
                     self.ty(base, span);
+                    for term in terms {
+                        term.visit_spans(&mut |span| self.span(span));
+                    }
                 }
             }
             Type::Named(n, args) if n == LATER_TYPE => {
@@ -3255,6 +3260,7 @@ impl Renamer<'_> {
                 self.effects(effects, span);
             }
             Type::Row(e) => self.effects(e, span),
+            Type::PartITerm(_) => t.visit_spans(&mut |span| self.span(span)),
             Type::IntLiteral(_) | Type::Infer => {}
         }
     }
@@ -3389,13 +3395,15 @@ impl Renamer<'_> {
             t.name.as_str(),
             CLOCK_BOUND_TYPE | WHERE_PREDICATE | GHOST_DECL | GHOST_INDEX_BOUND | MODE_SPEC_TYPE
         ) {
+            t.args.visit_spans(&mut |span| self.span(span));
             self.span(&mut t.span);
             return;
         }
         let span = t.span.clone();
-        if let Some(streaming_trait) = t.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX) {
+        if let Some(streaming_trait) = crate::stream_effects::generator_stream_trait(t) {
             if let Some(name) = self.resolver.streaming_name(streaming_trait, Kind::Trait) {
                 t.name = name;
+                t.package = None;
             }
         } else if let Some(package) = &t.package {
             let mut path = format!("{package}::{}", t.name);

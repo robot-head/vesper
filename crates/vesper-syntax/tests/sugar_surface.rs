@@ -1,6 +1,45 @@
 //! Stage 1 classifies unexpanded sugar from syntax and trivia alone.
 use vesper_syntax::parser::{self, ParseLimits};
 
+fn annotation<'a>(ty: &'a vesper_syntax::ast::Type, name: &str) -> &'a [vesper_syntax::ast::Type] {
+    let vesper_syntax::ast::Type::Named(actual, args) = ty else {
+        panic!("expected annotation {name}, got {ty:?}");
+    };
+    assert_eq!(actual, name);
+    args
+}
+
+fn annotation_expr(ty: &vesper_syntax::ast::Type) -> &vesper_syntax::ast::Expr {
+    use vesper_syntax::ast::{PartITerm, Type};
+    if let Type::PartITerm(term) = ty
+        && let PartITerm::Expr(expr) = term.as_ref()
+    {
+        return expr;
+    }
+    panic!("expected an annotation expression, got {ty:?}");
+}
+
+fn assert_binary_annotation(
+    ty: &vesper_syntax::ast::Type,
+    source: &str,
+    operator: &str,
+    name: &str,
+    number: i128,
+) {
+    use vesper_syntax::ast::{ExprKind, Literal};
+    let expr = annotation_expr(ty);
+    let ExprKind::Binary(op, left, right) = &expr.kind else {
+        panic!("expected a binary operator, got {expr:?}");
+    };
+    assert_eq!(op.as_str(), operator);
+    assert_eq!(left.kind, ExprKind::Name(name.into()));
+    assert_eq!(right.kind, ExprKind::Literal(Literal::Int(number)));
+    assert_eq!(
+        &source[expr.span.clone()],
+        format!("{name} {operator} {number}")
+    );
+}
+
 fn surface(source: &str) -> parser::SyntaxNode {
     let parsed = parser::parse_surface_with_limits(source, ParseLimits::default()).unwrap();
     assert!(
@@ -256,7 +295,7 @@ fn ghost_arguments_keep_pass_markers_and_full_operands() {
 
 #[test]
 fn ghost_measures_and_refinement_indices_survive_lowering() {
-    use vesper_syntax::ast::{GHOST_INDEX_BOUND, GHOST_INDEX_EXPR, GHOST_MEASURE_TYPE, Item, Type};
+    use vesper_syntax::ast::{GHOST_INDEX_BOUND, GHOST_INDEX_EXPR, GHOST_MEASURE_TYPE, Item};
 
     let source = "ghost measure size[T](in value: T) -> u64 { 0 } struct Proof[@slot: u32] {} fn retain(value: Proof[@(slot + 1)]) {}";
     let parsed = parser::parse(source);
@@ -276,16 +315,9 @@ fn ghost_measures_and_refinement_indices_survive_lowering() {
         parsed.module.trait_bounds[0].trait_ref.name,
         GHOST_INDEX_BOUND
     );
-    assert_eq!(
-        retain.params[0].ty,
-        Type::Named(
-            "Proof".into(),
-            vec![Type::Named(
-                GHOST_INDEX_EXPR.into(),
-                vec![Type::named("slot + 1")]
-            )]
-        )
-    );
+    let args = annotation(&retain.params[0].ty, "Proof");
+    let terms = annotation(&args[0], GHOST_INDEX_EXPR);
+    assert_binary_annotation(&terms[0], source, "+", "slot", 1);
 }
 
 #[test]
@@ -423,7 +455,7 @@ fn quotient_preserves_congruence_attributes_by_method() {
 
 #[test]
 fn mixed_where_clause_retains_trait_bounds_and_predicates() {
-    use vesper_syntax::ast::{Type, WHERE_PREDICATE};
+    use vesper_syntax::ast::WHERE_PREDICATE;
 
     let source = "fn refine[T](x: u8) where T: Bound, x > 0, ensures x < 8 {}";
     let parsed = parser::parse(source);
@@ -433,7 +465,7 @@ fn mixed_where_clause_retains_trait_bounds_and_predicates() {
     assert_eq!(bounds.len(), 2);
     assert_eq!(bounds[0].trait_ref.name, "Bound");
     assert_eq!(bounds[1].trait_ref.name, WHERE_PREDICATE);
-    assert_eq!(bounds[1].trait_ref.args, [Type::named("x > 0")]);
+    assert_binary_annotation(&bounds[1].trait_ref.args[0], source, ">", "x", 0);
 }
 
 #[test]
@@ -446,13 +478,9 @@ fn ensures_clause_leaves_the_function_body_intact() {
     let Item::Function(function) = &parsed.module.items[0] else {
         panic!("expected function");
     };
-    assert_eq!(
-        function.result,
-        Type::Named(
-            ENSURES_TYPE.into(),
-            vec![Type::named("u8"), Type::named("x > 0")]
-        )
-    );
+    let parts = annotation(&function.result, ENSURES_TYPE);
+    assert_eq!(parts[0], Type::named("u8"));
+    assert_binary_annotation(&parts[1], source, ">", "x", 0);
     assert_eq!(
         &source[function.body.as_ref().unwrap().span.clone()],
         "{ x }"
@@ -462,7 +490,9 @@ fn ensures_clause_leaves_the_function_body_intact() {
 
 #[test]
 fn refinement_types_preserve_the_binder_predicate_and_pattern() {
-    use vesper_syntax::ast::{Item, PATTERN_REFINEMENT_TYPE, SUBSET_REFINEMENT_TYPE, Type};
+    use vesper_syntax::ast::{
+        Item, PATTERN_REFINEMENT_TYPE, PartITerm, PatternKind, SUBSET_REFINEMENT_TYPE, Type,
+    };
 
     let source = "fn refine(x: { n: u8 | n > 0 }, y: Option[u8] is Some(_)) {}";
     let parsed = parser::parse(source);
@@ -471,29 +501,39 @@ fn refinement_types_preserve_the_binder_predicate_and_pattern() {
     let Item::Function(function) = &parsed.module.items[0] else {
         panic!("expected function");
     };
+    let subset = annotation(&function.params[0].ty, SUBSET_REFINEMENT_TYPE);
+    assert_eq!(&subset[..2], [Type::named("u8"), Type::named("n")]);
+    assert_binary_annotation(&subset[2], source, ">", "n", 0);
+    let refinement = annotation(&function.params[1].ty, PATTERN_REFINEMENT_TYPE);
     assert_eq!(
-        function.params[0].ty,
-        Type::Named(
-            SUBSET_REFINEMENT_TYPE.into(),
-            vec![Type::named("u8"), Type::named("n"), Type::named("n > 0")]
-        )
+        refinement[0],
+        Type::Named("Option".into(), vec![Type::named("u8")])
     );
-    assert_eq!(
-        function.params[1].ty,
-        Type::Named(
-            PATTERN_REFINEMENT_TYPE.into(),
-            vec![
-                Type::Named("Option".into(), vec![Type::named("u8")]),
-                Type::named("Some(_)")
-            ]
-        )
-    );
+    let Type::PartITerm(term) = &refinement[1] else {
+        panic!("expected a term")
+    };
+    let PartITerm::Pattern(pattern) = term.as_ref() else {
+        panic!("expected a pattern")
+    };
+    let PatternKind::Constructor {
+        name,
+        fields,
+        named,
+    } = &pattern.kind
+    else {
+        panic!("expected a constructor pattern");
+    };
+    assert_eq!(name, "Some");
+    assert!(!named);
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].1.kind, PatternKind::Wild);
+    assert_eq!(&source[pattern.span.clone()], "Some(_)");
 }
 
 #[test]
 fn effect_grades_keep_the_comparator_and_operand() {
     use vesper_syntax::ast::{
-        BOUNDED_EFFECT_GRADE, EQUALITY_EFFECT_GRADE, EXACT_EFFECT_GRADE, Item, Type,
+        BOUNDED_EFFECT_GRADE, EQUALITY_EFFECT_GRADE, EXACT_EFFECT_GRADE, ExprKind, Item, Type,
     };
 
     let source =
@@ -507,19 +547,12 @@ fn effect_grades_keep_the_comparator_and_operand() {
     assert_eq!(function.effects.tail.as_deref(), Some("r"));
     let instances = &function.effects.instances;
     assert_eq!(instances[0].args, [Type::named(EXACT_EFFECT_GRADE)]);
+    let bound = annotation(&instances[1].args[0], BOUNDED_EFFECT_GRADE);
+    assert_binary_annotation(&bound[0], source, "+", "base", 8);
+    let equality = annotation(&instances[2].args[0], EQUALITY_EFFECT_GRADE);
     assert_eq!(
-        instances[1].args,
-        [Type::Named(
-            BOUNDED_EFFECT_GRADE.into(),
-            vec![Type::named("base + 8")]
-        )]
-    );
-    assert_eq!(
-        instances[2].args,
-        [Type::Named(
-            EQUALITY_EFFECT_GRADE.into(),
-            vec![Type::named("cap")]
-        )]
+        annotation_expr(&equality[0]).kind,
+        ExprKind::Name("cap".into())
     );
 }
 
@@ -553,7 +586,9 @@ fn clock_binder_keeps_its_name_and_kind() {
 
 #[test]
 fn out_parameters_preserve_open_intervals_and_index_lists() {
-    use vesper_syntax::ast::{Item, PARAM_INDEX_SELECTOR, Pass, Type};
+    use vesper_syntax::ast::{
+        ExprKind, Item, Literal, PARAM_INDEX_RANGE, PARAM_INDEX_SELECTOR, Pass, Type,
+    };
 
     let source = "fn init(out head[..mid]: u8, out tail[mid..]: u8, out cell[1, 2]: u8) {}";
     let parsed = parser::parse(source);
@@ -562,14 +597,30 @@ fn out_parameters_preserve_open_intervals_and_index_lists() {
     let Item::Function(function) = &parsed.module.items[0] else {
         panic!("expected function");
     };
-    for (parameter, selector) in function.params.iter().zip(["..mid", "mid..", "1, 2"]) {
+    for parameter in &function.params {
         assert_eq!(parameter.pass, Pass::Out);
         assert_eq!(
-            parameter.ty,
-            Type::Named(
-                PARAM_INDEX_SELECTOR.into(),
-                vec![Type::named("u8"), Type::named(selector)]
-            )
+            annotation(&parameter.ty, PARAM_INDEX_SELECTOR)[0],
+            Type::named("u8")
+        );
+    }
+    for (i, (missing, present)) in [(0, 1), (1, 0)].into_iter().enumerate() {
+        let selector = &annotation(&function.params[i].ty, PARAM_INDEX_SELECTOR)[1];
+        let endpoints = annotation(selector, PARAM_INDEX_RANGE);
+        assert_eq!(endpoints[missing], Type::Infer);
+        assert_eq!(
+            annotation_expr(&endpoints[present]).kind,
+            ExprKind::Name("mid".into())
+        );
+    }
+    let Type::Tuple(indices) = &annotation(&function.params[2].ty, PARAM_INDEX_SELECTOR)[1] else {
+        panic!("expected a tuple of indices");
+    };
+    assert_eq!(indices.len(), 2);
+    for (index, expected) in indices.iter().zip([1, 2]) {
+        assert_eq!(
+            annotation_expr(index).kind,
+            ExprKind::Literal(Literal::Int(expected))
         );
     }
 }

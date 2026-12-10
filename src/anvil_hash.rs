@@ -594,6 +594,16 @@ fn hash_type(h: &mut blake3::Hasher, ty: &Type) {
         Type::Infer => {
             hash_u8(h, 5);
         }
+        Type::PartITerm(term) => match term.as_ref() {
+            crate::ast::PartITerm::Expr(expr) => {
+                hash_u8(h, 6);
+                hash_expr(h, expr);
+            }
+            crate::ast::PartITerm::Pattern(pattern) => {
+                hash_u8(h, 7);
+                hash_pattern(h, pattern);
+            }
+        },
     }
 }
 

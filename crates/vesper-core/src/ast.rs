@@ -106,13 +106,28 @@ pub enum Type {
     },
     Row(Effects),
     Infer,
+    /// A term carried by a Part I annotation until its checker gate is implemented.
+    PartITerm(Box<PartITerm>),
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartITerm {
+    Expr(Expr),
+    Pattern(Pattern),
+}
+
 impl Type {
     pub fn named(name: &str) -> Self {
         Self::Named(name.into(), vec![])
     }
     pub fn unit() -> Self {
         Self::Tuple(vec![])
+    }
+    pub fn part_i_expr(expr: Expr) -> Self {
+        Self::PartITerm(Box::new(PartITerm::Expr(expr)))
+    }
+    pub fn part_i_pattern(pattern: Pattern) -> Self {
+        Self::PartITerm(Box::new(PartITerm::Pattern(pattern)))
     }
     pub fn name(&self) -> &str {
         match self {
@@ -159,6 +174,7 @@ impl std::fmt::Display for Type {
             ),
             Self::Row(e) => write!(f, "eff {:?}", e),
             Self::Infer => write!(f, "_"),
+            Self::PartITerm(term) => write!(f, "{term:?}"),
         }
     }
 }
@@ -220,7 +236,7 @@ pub struct Adt {
     pub wire: bool,
     pub span: Span,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub pass: Pass,
@@ -523,6 +539,7 @@ pub const PATTERN_REFINEMENT_TYPE: &str = "$pattern_refinement";
 pub const ENSURES_TYPE: &str = "$ensures";
 pub const WHERE_PREDICATE: &str = "$where_predicate";
 pub const PARAM_INDEX_SELECTOR: &str = "$param_index_selector";
+pub const PARAM_INDEX_RANGE: &str = "$param_index_range";
 
 /// A guarded type with a clock name followed by its delayed type.
 pub const LATER_TYPE: &str = "$later";
@@ -649,7 +666,7 @@ pub struct GeneratedFunction {
     /// Always false: generated bodies are never public source exports.
     pub public: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -672,7 +689,7 @@ impl Expr {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Literal {
     Int(i128),
     Float(#[serde(with = "float_literal_serde")] f64),
@@ -685,6 +702,24 @@ pub enum Literal {
     /// A read-only slice of exact bytes held in static storage.
     ByteString(Vec<u8>),
 }
+
+impl PartialEq for Literal {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Int(left), Self::Int(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => {
+                left == right || left.to_bits() == right.to_bits()
+            }
+            (Self::Bool(left), Self::Bool(right)) => left == right,
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::WideInt(left), Self::WideInt(right)) => left == right,
+            (Self::ByteString(left), Self::ByteString(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Literal {}
 
 /// Serializes the payload of `Literal::Float` without the variant wrapper.
 /// JSON sidecars use this to supply the payload to other IR emitters.
@@ -761,7 +796,7 @@ pub const PROJECTION_BRANCH_WORDS: usize = 2;
 pub const PROJECTION_BRANCH_MODE: usize = 0;
 pub const PROJECTION_BRANCH_PATH: usize = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Arg {
     pub pass: Pass,
     pub explicit: bool,
@@ -770,7 +805,7 @@ pub struct Arg {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projections: Vec<(Vec<String>, Pass)>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Statement {
     Let {
         pat: Pattern,
@@ -783,7 +818,7 @@ pub enum Statement {
     },
     Expr(Expr),
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Clause {
     pub name: String,
     pub pats: Vec<Pattern>,
@@ -849,8 +884,9 @@ pub const GENERATOR_EXHAUST_METHOD: &str = "$generator_exhaust";
 pub const GENERATOR_DRAIN_METHOD: &str = "drain";
 pub const GENERATOR_STATE_FIELD: &str = "$generator_state";
 pub const GENERATOR_STREAM_TRAIT_PREFIX: &str = "$generator_trait_";
+pub const GENERATOR_STREAM_PACKAGE: &str = "$generator_stream";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ExprKind {
     Literal(Literal),
     Name(String),
@@ -951,7 +987,7 @@ impl ExprKind {
         })
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
@@ -995,7 +1031,7 @@ impl Pattern {
             .or_else(|| self.float_kind.map(crate::numeric::FloatKind::name))
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PatternKind {
     Wild,
     Bind(String),

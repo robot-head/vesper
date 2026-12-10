@@ -790,7 +790,6 @@ pub fn reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracked_arena::TrackedArena;
 
     #[test]
     fn code_image_can_add_matches_rust() {

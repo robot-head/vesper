@@ -718,9 +718,12 @@ impl Parser<'_> {
         // Checked types, calls and moves use expression spans as keys. Keep
         // user expression locations and give each generated expression its
         // own key, anchored to this declaration after package assembly.
+        let mut next = self.source.len();
         let mut mark = |node: &mut Expr| {
+            generator_patterns(&mut node.kind, &span, &mut next);
             if node.span == span {
-                node.span = self.generator_span(&span);
+                next += 1;
+                node.span = span.start..next;
             }
         };
         super::walk_exprs(&mut initial, &mut mark);
@@ -925,6 +928,64 @@ fn plan_slots(steps: &mut [Step]) -> Result<Vec<Slot>, Diagnostic> {
     Ok(slots)
 }
 
+fn generator_patterns(kind: &mut ExprKind, origin: &Span, next: &mut usize) {
+    let mut mark = |pattern: &mut Pattern| mark_generator_pattern(pattern, origin, next);
+    match kind {
+        ExprKind::Block { statements, .. } => {
+            for statement in statements {
+                if let Statement::Let { pat, .. } = statement {
+                    mark(pat);
+                }
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for (pattern, _) in arms {
+                mark(pattern);
+            }
+        }
+        ExprKind::For { pat, .. } => mark(pat),
+        ExprKind::Handle {
+            state, ret, ops, ..
+        } => {
+            if let Some((pattern, _)) = state {
+                mark(pattern);
+            }
+            for clause in std::iter::once(ret.as_mut()).chain(ops.iter_mut()) {
+                for pattern in &mut clause.pats {
+                    mark(pattern);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_generator_pattern(pattern: &mut Pattern, origin: &Span, next: &mut usize) {
+    match &mut pattern.kind {
+        PatternKind::Tuple(patterns) => {
+            for pattern in patterns {
+                mark_generator_pattern(pattern, origin, next);
+            }
+        }
+        PatternKind::Constructor { fields, .. } => {
+            for (_, pattern) in fields {
+                mark_generator_pattern(pattern, origin, next);
+            }
+        }
+        PatternKind::Range { first, last } => {
+            mark_generator_pattern(first, origin, next);
+            mark_generator_pattern(last, origin, next);
+        }
+        _ => {}
+    }
+    if let PatternKind::Bind(name) = &pattern.kind
+        && (name.starts_with('$') || pattern.span == *origin)
+    {
+        *next += 1;
+        pattern.span = origin.start..*next;
+    }
+}
+
 fn expr(kind: ExprKind, span: &Span) -> Expr {
     Expr {
         kind,
@@ -1025,8 +1086,8 @@ fn stream_conformances(
         kind: ConformanceKind::Canonical,
         generics: generics.to_vec(),
         trait_ref: TraitRef {
-            package: None,
-            name: format!("{GENERATOR_STREAM_TRAIT_PREFIX}{stream_trait}"),
+            package: Some(GENERATOR_STREAM_PACKAGE.into()),
+            name: stream_trait.into(),
             args,
             span: span.clone(),
         },

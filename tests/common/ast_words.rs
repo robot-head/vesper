@@ -20,7 +20,9 @@ use std::{borrow::Cow, collections::HashMap};
 use vesper::ast::*;
 
 /// The format of the `parse_words` stream this writes the `ast` section of.
-pub const AST_WORDS_FORMAT: u64 = 2;
+pub const AST_WORDS_FORMAT: u64 = 3;
+pub const TYPE_PART_I_EXPR: u64 = 7;
+pub const TYPE_PART_I_PATTERN: u64 = 8;
 
 const NONE: u64 = u32::MAX as u64;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
@@ -234,6 +236,10 @@ impl<'m> Writer<'m> {
             }
             Type::Row(e) => [4, self.effects(e), 0, 0, 0],
             Type::Infer => [5, 0, 0, 0, 0],
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => [TYPE_PART_I_EXPR, self.expr(expr), 0, 0, 0],
+                PartITerm::Pattern(pattern) => [TYPE_PART_I_PATTERN, self.pat(pattern), 0, 0, 0],
+            },
             Type::IntLiteral(n) => {
                 let m = n.unsigned_abs();
                 let l = self.lits.push([1, b(*n < 0), m as u64, (m >> 64) as u64]);
