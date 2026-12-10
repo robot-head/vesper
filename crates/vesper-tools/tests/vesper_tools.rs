@@ -4411,6 +4411,30 @@ const SHOT_FORMATS: &[&[&str]] = &[
 ];
 
 const SHOT_PNG_OUTPUT: &str = "out.png";
+/// The cache store of the cache cases, in the case's directory.
+const SHOT_STORE: &str = "cache";
+/// The layout marker of a store, and the record of a card of
+/// `SHOT_VERIFY_OK` drawn as SVG with the default theme (in the shard its key
+/// gives), whose output object a store of these two files lacks.
+const SHOT_STORE_MARKER: &[u8] = b"vesper-loom-cas layout 1\n";
+const SHOT_RECORD_PATH: &str =
+    "cache/derivations/v1/c5/c58a99917b5de6408913f5f0c666ff71069452ace92798324907eabdde80cfba";
+const SHOT_RECORD: &[u8] = b"VLDR\x01\x00\x00\x00\x03\x01\x85\x9c\x09\xe2&\xb8\xb4\xb5\xef\xae\x1f\xf7Z\x9eu\x1d\xb3\xff\xd5h1f\x91\xf5\xa5\xfc$\xe1A=\xe9\xadVLDI\x01\x00\x00\x00\x03\x0b\x00\x00\x00vesper-shot\x13\x00\x00\x00vesper-shot-cache/1\x00\x02\x00\x00\x00\x06\x00\x00\x00format\x03\x00\x00\x00svg\x03\x00\x00\x00key@\x00\x00\x009b3909aa5a98748294e35fd317b5739d55cf2de05e2f42b7783e13b485c4a0ce\x01\x00\x00\x00\x06\x00\x00\x00source\x01\x01\xc1\x5c\xd9y\x09\x98\xc5{\xbc\x86\x1bg\x0d\xa4\xfdu\x0a:jIz\xc2\x92\x16\x12eEr\xae\xbaKZ";
+/// The flags of a run that draws into the store, and what changes between
+/// the run that fills it and the run that reads it: (first flags, second
+/// flags, output).
+const SHOT_CACHE_RUNS: &[(&[&str], &[&str], &str)] = &[
+    (&[], &[], SHOT_OUTPUT),
+    (&[], &["--json"], SHOT_OUTPUT),
+    (&["--json"], &["--json"], SHOT_OUTPUT),
+    (&[], &["--theme", "dawn"], SHOT_OUTPUT),
+    (&[], &["--embed-font", "--json"], SHOT_OUTPUT),
+    (&[], &["--title", "another"], SHOT_OUTPUT),
+    (&["--verify"], &["--verify", "--json"], SHOT_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2", "--json"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "3", "--json"], SHOT_PNG_OUTPUT),
+];
 /// A string of this many characters makes a card of about 2,600 pixels.
 const SHOT_WIDE_CHARS: usize = 300;
 /// Scaled by 4 it is wider than a pixmap fills at once; by 2 it is not.
@@ -4508,6 +4532,58 @@ fn shot_generated() -> Vec<Case> {
         ]));
         cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
     }
+    // The cache: a first run draws the card into the store, a second finds it
+    // there or, when the key differs, draws again.
+    let leaked = |parts: &[&'static str], tail: &[&'static str]| -> &'static [&'static str] {
+        let mut all: Vec<&'static str> = vec!["--store", SHOT_STORE];
+        all.extend(parts);
+        all.extend(tail);
+        Box::leak(all.into_boxed_slice())
+    };
+    for source in [SHOT_VERIFY_OK, SHOT_NOTES] {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for &(first, second, output) in SHOT_CACHE_RUNS {
+            let tail = [SHOT_FILE, "-o", output];
+            let setup: &'static [&'static [&'static str]] =
+                Box::leak(Box::new([leaked(first, &tail)]));
+            let outputs: &'static [&'static str] = Box::leak(Box::new([output]));
+            cases.push(after(setup, leaked(second, &tail), files, outputs));
+        }
+    }
+    // Stores that cannot be used, and records that do not hold up.
+    let bad_stores: [&'static [(&'static str, &'static [u8])]; 4] = [
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            (SHOT_STORE, b"not a directory"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", b"other layout\n"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, b"not a record"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, SHOT_RECORD),
+        ],
+    ];
+    for files in bad_stores {
+        cases.push(with_files(
+            leaked(&[], &[SHOT_FILE, "-o", SHOT_OUTPUT]),
+            files,
+            &[SHOT_OUTPUT],
+        ));
+    }
+    cases.push(with_files(
+        &["--store", "missing/store", SHOT_FILE, "-o", SHOT_OUTPUT],
+        Box::leak(Box::new([(SHOT_FILE, SHOT_VERIFY_OK)])),
+        &[SHOT_OUTPUT],
+    ));
     // The doctest verdict: passing, failing the run, failing the check, and
     // a fence in the example.
     for source in [
