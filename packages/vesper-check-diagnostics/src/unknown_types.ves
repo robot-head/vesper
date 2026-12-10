@@ -18,11 +18,12 @@ use @vesper/ast::{
     AdtNode, EffectDeclNode, FUNCTION_PARAM_TYPE, FUNCTION_PARAM_WORDS, StmtNode, TYPE_FUNCTION,
     TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, expr_at, list_at, list_len, none
 };
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{name_is, name_text};
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, is_capability_effect};
 use @vesper/check-core-typing::regions::{region_declared};
 use @vesper/check-data::world::{constructor};
 use @vesper-std/arena::{idx_from_raw};
+use self::callbacks::{put_type};
 use self::scopes::{type_uses_outside};
 
 const NONE32: u32 = 4294967295;
@@ -60,6 +61,29 @@ pub const FINDING_UNKNOWN_EFFECT: u8 = 3;
 // A type name written in an argument of an unknown effect: `valid_effects`
 // reads none of its arguments, so the name is no row (`name`).
 pub const FINDING_UNREAD: u8 = 4;
+// E1401 for a vector spelling that is no valid shape (`name` is the AST type
+// node, `count` its `VECTOR_BAD_*` status).
+pub const FINDING_VECTOR: u8 = 5;
+
+// `vector::is_vector_spelling` and `vector::type_error` of a type: no
+// vector spelling, a valid shape, a lane type that is none of the six
+// (`{n} lanes must be ...`) or a shape that is not 128, 256 or 512 bits.
+pub const VECTOR_NONE: u8 = 0;
+pub const VECTOR_VALID: u8 = 1;
+pub const VECTOR_BAD_LANE: u8 = 2;
+pub const VECTOR_BAD_SHAPE: u8 = 3;
+const VECTOR_ARGS: u64 = 2;
+const VECTOR_LANE_ARG: u64 = 0;
+const VECTOR_COUNT_ARG: u64 = 1;
+// `Shape::new`: a vector is 128, 256 or 512 bits; a lane count is a `u16`.
+const VECTOR_BITS_128: u64 = 128;
+const VECTOR_BITS_256: u64 = 256;
+const VECTOR_BITS_512: u64 = 512;
+const MAX_LANE_COUNT: u64 = 65535;
+const LANE_DECIMAL: u64 = 10;
+const BITS_8: u64 = 8;
+const BITS_32: u64 = 32;
+const BITS_64: u64 = 64;
 
 pub copy struct TypeFinding {
     kind: u8,
@@ -68,7 +92,7 @@ pub copy struct TypeFinding {
     count: u64
 }
 
-fn type_at(in a: Ast, t: u32) -> TypeNode {
+pub fn type_at(in a: Ast, t: u32) -> TypeNode {
     a.types.get_or(idx_from_raw[TypeNode](t), TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 })
 }
 
@@ -213,6 +237,82 @@ fn mentions_slice(in a: Ast, in ck: Ck, t: u32) -> bool {
     false
 }
 
+// The bits of a lane type (`Elem::bits`), or 0 for a name that is none of the
+// six.
+fn lane_bits(in a: Ast, sym: u32) -> u64 {
+    if name_is(in a, sym, "u8") {
+        BITS_8
+    } else if name_is(in a, sym, "u32") || name_is(in a, sym, "f32") {
+        BITS_32
+    } else if name_is(in a, sym, "u64") || name_is(in a, sym, "i64") || name_is(in a, sym, "f64") {
+        BITS_64
+    } else {
+        0
+    }
+}
+
+// The `VECTOR_*` status of the AST type `t`.
+pub fn vector_status(in a: Ast, t: u32) -> u8 {
+    let n = type_at(in a, t);
+    if n.kind != TYPE_NAMED || n.a == none() {
+        return VECTOR_NONE;
+    }
+    if !name_is(in a, n.a, "Vec") && !name_is(in a, n.a, "Mask") {
+        return VECTOR_NONE;
+    }
+    if list_len(in a, n.b) != VECTOR_ARGS {
+        return VECTOR_NONE;
+    }
+    let count = type_at(in a, list_at(in a, n.b, VECTOR_COUNT_ARG));
+    if count.kind != TYPE_NAMED || count.a == none() || list_len(in a, count.b) != 0 {
+        return VECTOR_NONE;
+    }
+    let digits = name_text(in a, count.a);
+    let bytes = digits.as_bytes();
+    if bytes.len() == 0 {
+        return VECTOR_NONE;
+    }
+    let mut lanes: u64 = 0;
+    let mut fits = true;
+    for i in 0..bytes.len() {
+        let c = bytes.try_get(i).unwrap_or(0);
+        if c < DIGIT_ZERO || c > DIGIT_NINE {
+            return VECTOR_NONE;
+        }
+        lanes = wrapping_add(wrapping_mul(lanes, LANE_DECIMAL), widen_u64(wrapping_sub(c, DIGIT_ZERO)));
+        if lanes > MAX_LANE_COUNT {
+            fits = false;
+            lanes = MAX_LANE_COUNT;
+        }
+    }
+    let lane = type_at(in a, list_at(in a, n.b, VECTOR_LANE_ARG));
+    if lane.kind != TYPE_NAMED || lane.a == none() || list_len(in a, lane.b) != 0 {
+        return VECTOR_BAD_LANE;
+    }
+    let bits = lane_bits(in a, lane.a);
+    if bits == 0 {
+        return VECTOR_BAD_LANE;
+    }
+    let total = wrapping_mul(bits, lanes);
+    if fits && (total == VECTOR_BITS_128 || total == VECTOR_BITS_256 || total == VECTOR_BITS_512) {
+        VECTOR_VALID
+    } else {
+        VECTOR_BAD_SHAPE
+    }
+}
+
+// How many type nodes of `a` are vector spellings of no valid shape.
+pub fn invalid_vector_types(in a: Ast) -> u64 {
+    let mut invalid: u64 = 0;
+    for i in 0..a.types.len() {
+        let status = vector_status(in a, wrapping_u32(i));
+        if status == VECTOR_BAD_LANE || status == VECTOR_BAD_SHAPE {
+            invalid = wrapping_add(invalid, 1);
+        }
+    }
+    invalid
+}
+
 // `Checker::valid_effects` for the effects `e`: the type arguments of every
 // effect the module declares, in order. Anything the walk does not model
 // (an effect row not in scope, a repeated label, a capability or unknown
@@ -344,10 +444,30 @@ pub fn type_names(
         return true;
     }
     let k = ck.ctx.world.k;
+    // A vector spelling is checked as a whole (E1401) and its arguments are
+    // never read.
+    let shape = vector_status(in a, t);
+    if shape == VECTOR_BAD_LANE || shape == VECTOR_BAD_SHAPE {
+        // The message prints the type: a spelling this cannot print refuses.
+        let mut printed = ChunkSeq::new[u8]();
+        if !put_type(in a, t, inout printed) {
+            return false;
+        }
+        found.push(TypeFinding {
+            kind: FINDING_VECTOR,
+            name: t,
+            other: none(),
+            count: widen_u64(shape)
+        });
+        return true;
+    }
+    if shape == VECTOR_VALID {
+        return true;
+    }
     let known = ck_name(in a, in ck, n.a);
     let args = list_len(in a, n.b);
     if known != NONE32 {
-        // Vector spellings are checked as a whole (E1401), elsewhere.
+        // Other spellings of `Vec` and `Mask` are no vectors.
         if known == k.vec || known == k.mask {
             return true;
         }
@@ -790,6 +910,19 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         return Option::None;
     }
     let bytes = source.as_bytes();
+    // Every invalid vector spelling of the module is one of the sites walked.
+    let mut vectors: u64 = 0;
+    for i in 0..found.len() {
+        let seen = found
+            .try_get(i)
+            .unwrap_or(TypeFinding { kind: 0, name: none(), other: none(), count: 0 });
+        if seen.kind == FINDING_VECTOR {
+            vectors = wrapping_add(vectors, 1);
+        }
+    }
+    if vectors != invalid_vector_types(in a) {
+        return Option::None;
+    }
     let mut explained = ChunkSeq::new[u32]();
     for i in 0..found.len() {
         let finding = found
