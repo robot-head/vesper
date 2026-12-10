@@ -697,11 +697,17 @@ impl Parser<'_> {
         let mut methods = vec![next];
         let mut conformances = Vec::new();
         if mode == Mode::Linear {
-            methods.push(drain_method(
-                state_type.clone(),
-                methods[0].effects.clone(),
-                &span,
-            ));
+            if !known_linear_item(
+                &constructor.result,
+                &constructor.generics,
+                &self.record_fields,
+            ) {
+                methods.push(drain_method(
+                    state_type.clone(),
+                    methods[0].effects.clone(),
+                    &span,
+                ));
+            }
             if let Some(linear) = linear {
                 adt.variants[0].fields[0].ty = linear.state;
                 let ExprKind::Struct { fields, .. } = &mut initial.kind else {
@@ -815,6 +821,23 @@ fn is_copy_generator_capture(ty: &Type, generics: &[Generic]) -> bool {
         Type::Tuple(types) => types
             .iter()
             .all(|ty| is_copy_generator_capture(ty, generics)),
+        _ => false,
+    }
+}
+
+// Declarations outside the parser's scope are still resolved by the checker,
+// which removes the generated drain when the yielded type is linear.
+fn known_linear_item(ty: &Type, generics: &[Generic], records: &RecordFields) -> bool {
+    match ty {
+        Type::Named(name, _) => {
+            !generics.iter().any(|generic| generic.name == *name)
+                && records
+                    .get(name)
+                    .is_some_and(|record| record.mode == Mode::Linear)
+        }
+        Type::Tuple(items) => items
+            .iter()
+            .any(|item| known_linear_item(item, generics, records)),
         _ => false,
     }
 }

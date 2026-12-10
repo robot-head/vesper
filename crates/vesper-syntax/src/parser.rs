@@ -743,6 +743,7 @@ impl SyntaxBuilder {
 }
 
 struct RecordSignature {
+    mode: Mode,
     parameters: Vec<String>,
     fields: std::collections::BTreeMap<String, Type>,
 }
@@ -1574,6 +1575,7 @@ impl<'a> Parser<'a> {
                     self.record_fields.insert(
                         adt.name.clone(),
                         RecordSignature {
+                            mode: adt.mode,
                             parameters: adt.generics.iter().map(|p| p.name.clone()).collect(),
                             fields: variant
                                 .fields
