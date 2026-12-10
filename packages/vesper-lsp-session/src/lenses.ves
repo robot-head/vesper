@@ -14,7 +14,7 @@
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{
-    EditorProof, declares_no_functions, editor_proof_of, lean_lower_input_bytes
+    EditorProof, FOREIGN_START, declares_no_functions, editor_proof_of, lean_lower_input_bytes
 };
 use @vesper/lean-extract::{extract_text_bytes_from_lowering};
 use @vesper/lsp-features::{proof_lenses_bytes, proof_models_bytes};
@@ -23,6 +23,11 @@ use self::answer::{Answer, Found, document_uri, find_document, invalid_params};
 use self::lens::{put_index_limits, put_word};
 use self::publish::{Standing, analyze};
 
+// The error of a lens whose function span is outside the document
+// (`ServerError::internal`).
+const SPAN_INVALID_ERROR: Str = "{\"code\":-32603,\"message\":\"function span is invalid\"}";
+// A generator function's keyword pair.
+const GENERATOR_KEYWORD: Str = "gen fn";
 // The answer when there is no lens.
 const NO_LENSES: Str = "[]";
 // `PROOF_LEDGER_ENTRIES` and `MODEL_PROOF_LEDGER_ENTRIES` of src/lsp/session.rs.
@@ -116,7 +121,21 @@ fn defines(in text: Slice[u8], in blob: Slice[u8], name_at: u64, name_len: u64) 
 
 // The functions the proof lens covers, in source order: those with a body the
 // extraction defines, at most `MAX_LENS_FUNCTIONS`. The indexes into `proof`.
-fn lens_functions(in proof: EditorProof, in lean: Slice[u8]) -> ChunkSeq[u64] {
+// Whether `text` holds `pattern`.
+fn mentions(in text: Slice[u8], in pattern: Slice[u8]) -> bool {
+    let n = pattern.len();
+    if text.len() < n {
+        return false;
+    }
+    for at in 0..wrapping_add(wrapping_sub(text.len(), n), 1) {
+        if has_at(in text, at, in pattern) {
+            return true;
+        }
+    }
+    false
+}
+
+fn lens_functions(in proof: EditorProof, in lean: Slice[u8], all: bool) -> ChunkSeq[u64] {
     let mut picked = ChunkSeq::new[u64]();
     for i in 0..proof.name_at.len() {
         if proof.body.try_get(i) != Option::Some(1) {
@@ -124,7 +143,7 @@ fn lens_functions(in proof: EditorProof, in lean: Slice[u8]) -> ChunkSeq[u64] {
         }
         let at = proof.name_at.try_get(i).unwrap_or(0);
         let len = proof.name_len.try_get(i).unwrap_or(0);
-        if !defines(in lean, in proof.names.as_slice(), at, len) {
+        if !all && !defines(in lean, in proof.names.as_slice(), at, len) {
             continue;
         }
         // Insert by span start, after equal starts (a stable sort).
@@ -318,11 +337,27 @@ fn proof_lenses(
         Option::Some(b) => b,
         Option::None => return Answer::AnsDeclined,
     };
+    // Without an extraction every function with a body is a lens function.
     let (extracted, lean) = extract_text_bytes_from_lowering(in lean_input.as_slice());
-    if !extracted {
+    if !extracted && mentions(in text, in GENERATOR_KEYWORD.as_bytes()) {
+        // Stage 2's generator frames are not Rust's: its refusal over them
+        // is not Rust's.
         return Answer::AnsDeclined;
     }
-    let picked = lens_functions(in proof, in lean.as_slice());
+    let picked = lens_functions(in proof, in lean.as_slice(), !extracted);
+    if proof.foreign {
+        // A prelude function the lens lists has a span in the prelude's text,
+        // past the document: the lens cannot place it.
+        for i in 0..picked.len() {
+            let f = picked.try_get(i).unwrap_or(0);
+            if proof.start.try_get(f).unwrap_or(0) >= FOREIGN_START {
+                result.truncate(0);
+                result.extend(in SPAN_INVALID_ERROR.as_bytes());
+                return Answer::AnsError;
+            }
+        }
+        return Answer::AnsDeclined;
+    }
     let records = proof_models_bytes(in proof.models.as_slice());
     let models = read_models(in records.as_slice());
     let input = lenses_input(in uri, found.version, in text, in proof, in picked, in models);
