@@ -1768,8 +1768,10 @@ fn frozen_binding_guard_respects_owned_constructor_operands() {
             {binding} let packet = Packet::Value(payload); payload.bytes.len()
         }}"
     );
-    assert!(rust(&reused).unwrap().iter().any(|d| d.code == "E0303"));
-    assert_eq!(vesper_fields(&reused), Err("ownership-move".into()));
+    // The use is a place of the moved binding: the row names `payload.bytes`.
+    let rows = rust(&reused).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0303"));
+    assert_eq!(vesper(&reused), Answer::Rows(rows_of(&rows)));
 }
 
 #[test]
@@ -4321,7 +4323,7 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
              take(sink token);
              token.id
          }",
-        false,
+        true,
     ),
     // Moved in one branch, used after the branches.
     (
@@ -7641,12 +7643,12 @@ const LET_VIEW_SOURCES: &[(&str, bool)] = &[
     ),
     (
         "fn f(in s: ChunkSeq[ChunkSeq[u8]]) -> u64 { let v = s.as_slice(); let mut t: u64 = 0; for b in v { t = 1; } t }",
-        false,
+        true,
     ),
 ];
 
 /// The valid sources of [`LET_VIEW_SOURCES`].
-const MIN_LET_VIEW_CERTIFIED: usize = 7;
+const MIN_LET_VIEW_CERTIFIED: usize = 8;
 
 #[test]
 fn let_bound_view_for_loops_match_rust_or_decline() {
@@ -7688,6 +7690,96 @@ fn let_bound_view_for_loops_match_rust_or_decline() {
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(certified >= MIN_LET_VIEW_CERTIFIED, "{certified} certified");
+}
+
+/// Writes and `inout` loans of the place a bound view reads, while the view
+/// is in scope: Rust's E1531 at the place written. `true` sources are valid
+/// (a disjoint field); the others must answer Rust's rows.
+const VIEW_SOURCE_ROW_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s[0..1]; s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.ops.push(1); v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.n = 1; v.len() }",
+        true,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.push(1); s.push(2); v.len() }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { let mut s = ChunkSeq::new[u8](); let v = s.as_slice(); s.push(1); v.len() }",
+        false,
+    ),
+    (
+        "fn g(inout x: ChunkSeq[u8]) { x.push(1); } fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); g(inout s); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8], c: bool) -> u64 { let v = s.as_slice(); if c { s.push(1); } v.len() }",
+        false,
+    ),
+    (
+        "pub struct G { pub ops: ChunkSeq[u64], pub n: u64 } fn f(inout g: G) -> u64 { let v = g.ops.as_slice(); g.ops.push(1); g.n = 2; v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s = ChunkSeq::new[u8](); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); s.clear(); v.len() }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let k = s.len(); s.push(1); wrapping_add(k, v.len()) }",
+        false,
+    ),
+    (
+        "fn f(inout s: ChunkSeq[u8]) -> u64 { let v = s.as_slice(); let n = v.len(); s.push(1); n }",
+        false,
+    ),
+];
+
+#[test]
+fn writes_of_a_viewed_place_answer_e1531() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, (source, valid)) in VIEW_SOURCE_ROW_SOURCES.iter().enumerate() {
+        let name = format!("view source {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                vesper(source),
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        } else {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert_eq!(
+                vesper(source),
+                Answer::Rows(rows_of(&rows)),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("view source rows");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
 /// Sources with `?` on `Result` (and `Option`) that returns early, `?` in
@@ -7942,13 +8034,205 @@ fn first_left(in v: Slice[Pair]) -> u64 eff [Fail[RuntimeError]] {
 "##,
         false,
     ),
+    (
+        r##"// `?` whose operand leaves its payload or error open: Rust annotates it
+// (`let $try_valueK: Result[default(T), E] = e`, E the function's error) before
+// the match. The Rust-free chain declined every such `?` (reason `early-try`).
+struct Failure {
+    code: u64,
+}
+
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+
+fn literal_err() -> Result[u64, u64] {
+    Result::Err(3)?;
+    Result::Ok(1)
+}
+
+fn failing() -> Result[u64, Failure] {
+    Result::Err(Failure { code: 7 })?;
+    Result::Ok(2)
+}
+
+fn pair(n: u64) -> Result[(u64, bool), u64] {
+    let p = Result::Ok((n, true))?;
+    Result::Ok(p)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// An annotated `?` next to type errors: Rust's rows are those of the
+// rewritten module.
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    let b: bool = a;
+    Result::Ok(a)
+}
+
+fn narrow(n: u64) -> Result[u8, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+"##,
+        false,
+    ),
+    (
+        r##"// A literal payload takes its type from later uses in Rust (`u8` here, not
+// the default `i64`): the chain declines it rather than guess.
+fn literal() -> Result[u8, u64] {
+    let a = Result::Ok(5)?;
+    Result::Ok(a)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a region block: the rewrite's `return` is E0213.
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn arena_sum(in v: Slice[u64]) -> Result[u64, u64] {
+    region arena(4096) {
+        let a = first(in v)?;
+        Result::Ok(a)
+    }
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` in a handled body whose handler does not take the error: it returns from the function.
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn guarded(in v: Slice[u64]) -> Result[u64, u64] {
+    handle Fail[bool] in {
+        let a = first(in v)?;
+        Result::Ok(a)
+    } with {
+        return value => value,
+        raise(error, resume) => Result::Err(2),
+    }
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a handler clause: E0213 (and E0404 for the captured slice).
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn guarded(in v: Slice[u64]) -> Result[u64, u64] {
+    handle Fail[bool] in {
+        Result::Ok(3)
+    } with {
+        return value => value,
+        raise(error, resume) => {
+            let a = first(in v)?;
+            Result::Ok(a)
+        },
+    }
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` while an owned linear binding is live: the rewrite's `return` leaves
+// it unconsumed (E0302).
+linear struct Token {
+    id: u64,
+}
+
+fn first(in v: Slice[u64]) -> Result[u64, u64] {
+    match v.try_get(0) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(1),
+    }
+}
+
+fn holds(in v: Slice[u64]) -> Result[u64, u64] {
+    let t = Token { id: 1 };
+    let a = first(in v)?;
+    let Token { id } = t;
+    Result::Ok(wrapping_add(a, id))
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` in a closure with a declared result: the rewrite's `return` leaves the
+// closure, not the function.
+fn first(n: u64) -> Result[u64, u64] {
+    if n == 0 { Result::Err(1) } else { Result::Ok(n) }
+}
+
+fn apply(f: fn(u64) -> Result[u64, u64], n: u64) -> Result[u64, u64] {
+    f(n)
+}
+
+fn run(in v: Slice[u64], n: u64) -> Result[u64, u64] {
+    let f = |k: u64| -> Result[u64, u64] {
+        let a = first(k)?;
+        Result::Ok(a)
+    };
+    let g = apply(|m: u64| -> Result[u64, u64] {
+        let a = first(m)?;
+        Result::Ok(wrapping_add(a, n))
+    }, 3);
+    f(n)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// `?` in a closure whose result is inferred, and a closure `?` with a type
+// error: Rust's rows.
+fn first(n: u64) -> Result[u64, u64] {
+    if n == 0 { Result::Err(1) } else { Result::Ok(n) }
+}
+
+fn infer(n: u64) -> Result[u64, u64] {
+    let g = |k: u64| {
+        let a = first(k)?;
+        Result::Ok(a)
+    };
+    g(n)
+}
+
+fn wrong(n: u64) -> Result[u64, u64] {
+    let h = |k: u64| -> Result[u64, u64] {
+        let a = first(k)?;
+        let b: bool = a;
+        Result::Ok(a)
+    };
+    h(n)
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 3;
+const MIN_TRY_CERTIFIED: usize = 7;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 2;
+const MIN_TRY_MATCHED: usize = 5;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
@@ -7973,7 +8257,7 @@ fn early_returning_question_marks_match_rust_or_decline() {
         } else {
             assert!(
                 matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
-                "{name}: {answer:?} for {source}"
+                "{name}: {answer:?} vs Rust {rows:?} for {source}"
             );
         }
     }
@@ -7982,4 +8266,248 @@ fn early_returning_question_marks_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     assert!(certified >= MIN_TRY_CERTIFIED, "{certified} certified");
     assert!(tally.matched >= MIN_TRY_MATCHED, "{} match", tally.matched);
+}
+
+/// `for x in v` where `v` is an `in` slice binding or a `.as_slice()` view
+/// of an `in` parameter's place, with affine elements lent as `in` views, and
+/// bounded byte views and interval views of slice locals. `true` sources are
+/// valid; the others must match Rust or decline, never certify.
+const LENT_VIEW_SOURCES: &[(&str, bool)] = &[
+    (
+        "pub affine struct EnvG { pub name: String, pub row: bool } pub struct Env { pub generics: ChunkSeq[EnvG] } fn f(in env: Env) -> u64 { let mut t: u64 = 0; for g in env.generics.as_slice() { if g.row { t = wrapping_add(t, 1); } } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(in s: S) -> u64 { let retained = s.vals.as_slice(); let mut t: u64 = 0; for current in retained { t = wrapping_add(t, current.number); } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn f(in vs: Slice[V]) -> u64 { let mut t: u64 = 0; for v in vs { t = wrapping_add(t, v.number); } t }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in vs: Slice[V]) -> u64 { let mut t: u64 = 0; for v in vs { t = wrapping_add(t, keep(in v)); } t }",
+        true,
+    ),
+    (
+        "fn f(in name: Str) -> bool { let bytes = name.as_bytes(); if bytes.len() == 0 { return false; } for byte in bytes { if byte == 1 { return false; } } true }",
+        true,
+    ),
+    (
+        "pub copy struct Blk { p: u32, n: u32 } pub struct S { pub blks: ChunkSeq[Blk] } fn f(in s: S, b: u64) -> u32 { if b < s.blks.len() { let view = s.blks.as_slice(); for row in view[b..wrapping_add(b, 1)] { return row.p; } } 0 }",
+        true,
+    ),
+    (
+        "pub struct S { pub paths: ChunkSeq[u8] } fn f(in s: S, a: u64, b: u64) -> u64 { let path = s.paths[a..b]; let mut t: u64 = 0; for byte in path[1..path.len()] { t = wrapping_add(t, widen_u64(byte)); } t }",
+        true,
+    ),
+    (
+        "fn f(in pointer: ChunkSeq[u8], prefix: Str) -> bool { let suffix = pointer[prefix.len()..pointer.len()]; let mut empty = true; for byte in suffix { if byte == 47 { empty = false; } } empty }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn take(sink v: V) {} fn f(in s: S) -> u64 { let retained = s.vals.as_slice(); for current in retained { take(current); } 0 }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { s.clear(); t = wrapping_add(t, v.number); } t }",
+        false,
+    ),
+];
+
+/// The valid sources of [`LENT_VIEW_SOURCES`].
+const MIN_LENT_VIEW_CERTIFIED: usize = 8;
+
+#[test]
+fn lent_slice_and_byte_view_for_loops_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in LENT_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("lent view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else {
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("lent view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        certified >= MIN_LENT_VIEW_CERTIFIED,
+        "{certified} certified"
+    );
+}
+
+/// Match arms and `?` that bind a non-copy payload out of a borrowed
+/// (`in`) parameter. `true` sources only read or borrow the binding and are
+/// valid; the others move it out (Rust: E0305) and must match Rust or
+/// decline, never certify.
+const ARM_MOVE_SOURCES: &[(&str, bool)] = &[
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => v.number, Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> Option[u64] { let v = match o { Option::Some(x) => x, Option::None => return Option::None }; Option::Some(v.number) }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+        false,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => keep(in v), Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(sink o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } pub struct S { pub o: Option[V] } fn f(in s: S) -> u64 { match s.o { Option::Some(v) => v.number, Option::None => 0 } }",
+        true,
+    ),
+    (
+        "pub affine struct V { pub name: String, pub number: u64 } fn keep(in v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+        false,
+    ),
+];
+
+/// The valid sources of [`ARM_MOVE_SOURCES`].
+const MIN_ARM_MOVE_CERTIFIED: usize = 4;
+
+#[test]
+fn borrowed_arm_bindings_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    let mut certified = 0;
+    for (i, (source, valid)) in ARM_MOVE_SOURCES.iter().enumerate() {
+        let name = format!("arm move {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        let answer = vesper(source);
+        if *valid {
+            assert!(rows.is_empty(), "{name}: Rust rejects {source}: {rows:?}");
+            assert_eq!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+            certified += 1;
+        } else {
+            assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+            assert!(
+                matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+                "{name}: {answer:?} for {source}"
+            );
+            assert_ne!(
+                answer,
+                Answer::Declined(CERTIFIED.into()),
+                "{name}: {source}"
+            );
+        }
+    }
+    tally.report("arm move sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(certified >= MIN_ARM_MOVE_CERTIFIED, "{certified} certified");
+}
+
+/// `for` over a view of non-copy elements of a place the function may change
+/// (`inout`/`sink` parameters, `let mut` locals, their fields and intervals):
+/// Rust answers one E0213 and checks no more of the loop.
+const NON_COPY_VIEW_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(sink s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f() -> u64 { let mut s = ChunkSeq::new[V](); let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(inout g: S) -> u64 { let mut t: u64 = 0; for v in g.vals.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub vals: ChunkSeq[V] } fn f(sink g: S) -> u64 { let mut t: u64 = 0; for v in g.vals.as_slice() { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s[0..1] { t = wrapping_add(t, v.number); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { let k: bool = v.number; } t }",
+];
+
+#[test]
+fn views_of_changeable_places_with_non_copy_elements_answer_e0213() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in NON_COPY_VIEW_SOURCES.iter().enumerate() {
+        let name = format!("non-copy view {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{name}");
+    }
+    tally.report("non-copy view sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, NON_COPY_VIEW_SOURCES.len());
+}
+
+/// Moves out of `match` arm bindings of a borrowed parameter's place: Rust's
+/// E0305 (at the move, related at the binding), and E0303 for later uses.
+const ARM_MOVE_ROW_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[u64] { let v = match o { Option::Some(x) => x, Option::None => return Option::None }; Option::Some(v.number) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn take(sink v: V) -> u64 { v.number } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => take(sink v), Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[V] { match o { Option::Some(v) => Option::Some(v), Option::None => Option::None } }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub struct S { pub o: Option[V] } fn f(in s: S) -> u64 { match s.o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> u64 { match o { Option::Some(v) => { let k = v; let j = v; k.number }, Option::None => 0 } }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(in o: Option[V]) -> Option[u64] { let v = o?; Option::Some(v.number) }",
+];
+
+#[test]
+fn arm_binding_moves_answer_e0305() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in ARM_MOVE_ROW_SOURCES.iter().enumerate() {
+        let name = format!("arm move row {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("arm move rows");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }

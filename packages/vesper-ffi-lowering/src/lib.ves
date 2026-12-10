@@ -225,6 +225,8 @@ pub copy struct Fun {
     link: u32,
     // `-> ForeignVal[Option[M[len]]]`: the result is a mapping
     mapped: bool,
+    // the parameter giving the mapping's length
+    mapping_length: u64,
 }
 
 // A `ParameterType`. Pointees and slice elements are a scalar (`elem_scalar`) or
@@ -616,7 +618,8 @@ impl S {
                     lib: 0,
                     indirect: false,
                     link: NONE,
-                    mapped: false
+                    mapped: false,
+                    mapping_length: 0
                 },
         }
     }
@@ -1142,9 +1145,10 @@ fn read_function(
     }
     let result = read_value(inout reader, in bytes, inout state);
     let mapped = peek_is(in reader, in bytes, in "mapping/length-from");
+    let mut mapping_length: u64 = 0;
     if mapped {
         let marker = reader.field(in bytes);
-        let length = reader.count(in bytes);
+        mapping_length = reader.count(in bytes);
     }
     let errno = peek_is(in reader, in bytes, in "errno/after-call");
     if errno {
@@ -1175,7 +1179,8 @@ fn read_function(
         lib: lib,
         indirect: indirect,
         link: link,
-        mapped: mapped
+        mapped: mapped,
+        mapping_length: mapping_length
     });
 }
 
@@ -3067,6 +3072,14 @@ pub const BODY_PARAM_ENUM: u64 = 10;
 // A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, which C may
 // keep after the call.
 pub const BODY_PARAM_PINNED: u64 = 11;
+pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
+pub const BODY_PARAM_OPTION_POINTER: u64 = 14;
+pub const BODY_PARAM_STRUCT_POINTER: u64 = 15;
+// The field kinds of a wire layout's words.
+pub const BODY_WIRE_INTEGER: u64 = 0;
+pub const BODY_WIRE_BYTES: u64 = 1;
+pub const BODY_WIRE_PADDING: u64 = 2;
+pub const BODY_WIRE_STRUCT: u64 = 3;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target: Apple arm64 passes variadic arguments on the stack, so the call
 // fills the integer argument registers the fixed words leave with zero words
@@ -3078,6 +3091,8 @@ pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
 pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+// Where a mapping result's word keeps the C argument index of its length.
+const BODY_MAPPING_LENGTH_SHIFT: u32 = 8;
 // A borrowed nullable wide C string, copied to an owned ChunkSeq[u16].
 pub const BODY_RESULT_CWSTR: u64 = 3;
 // A C string: an `Option` of a `ChunkSeq[u8]` copy, `None` for `NULL`.
@@ -3310,6 +3325,56 @@ fn identical_struct(in state: S, lib: u64, name: u32) -> u64 {
     0
 }
 
+// A wire struct's layout words (`plan_probe::wire_words`): its size, its
+// field count, then per field `[BODY_WIRE_INTEGER, offset, scalar, swap]`,
+// `[BODY_WIRE_BYTES, offset, size]`, `[BODY_WIRE_PADDING, offset]` or
+// `[BODY_WIRE_STRUCT, offset, layout...]`. Every target is little-endian,
+// so only big-endian integers wider than a byte are swapped.
+fn wire_words(in state: S, lib: u64, row: u64, inout words: ChunkSeq[u64]) -> bool {
+    let wire = state.ws(row);
+    words.push(wire.size);
+    words.push(wire.field_count);
+    for j in 0..wire.field_count {
+        let f = state.wf(add(wire.field_start, j));
+        if f.kind == F_INT {
+            words.push(BODY_WIRE_INTEGER);
+            words.push(f.offset);
+            words.push(
+                if f.signed {
+                    f.bits | BODY_SIGNED
+                } else {
+                    f.bits
+                }
+            );
+            words.push(
+                if f.endian == E_BIG && f.bits > BITS_8 {
+                    1
+                } else {
+                    0
+                }
+            );
+        } else if f.kind == F_BYTES {
+            words.push(BODY_WIRE_BYTES);
+            words.push(f.offset);
+            words.push(f.size);
+        } else if f.kind == F_PAD {
+            words.push(BODY_WIRE_PADDING);
+            words.push(f.offset);
+        } else {
+            let inner = lib_ws(in state, lib, f.struct_name);
+            if inner == NONE64 {
+                return false;
+            }
+            words.push(BODY_WIRE_STRUCT);
+            words.push(f.offset);
+            if !wire_words(in state, lib, inner, inout words) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
     let row = lib_ws(in state, lib, name);
     if row == NONE64 {
@@ -3417,7 +3482,7 @@ pub fn body_call(
     // fixed one.
     let mut plain = lib_row.handler == H_DIRECT
         && !(apple && func.has_variadic && func.indirect)
-        && !func.mapped;
+        && (!func.mapped || (func.result.tag == VT_HANDLE && func.result.nullable));
     let mut enums = ChunkSeq::new[u64]();
     for k in 0..func.param_count {
         let form_at = words.len();
@@ -3447,6 +3512,17 @@ pub fn body_call(
             words.push(body_float_bits(in state, p.value_ty.name));
         } else if p.tag == P_HANDLE && !is_mapping(in state, lib, p.type_name) {
             words.push(BODY_PARAM_HANDLE);
+            words.push(0);
+        } else if p.tag == P_HANDLE && p.access == A_SINK {
+            // A consumed mapping: the word is its element size.
+            let stride = mapping_bytes(in state, lib, p.type_name);
+            if stride == 0 {
+                plain = false;
+            }
+            words.push(BODY_PARAM_MAPPING_SINK);
+            words.push(stride);
+        } else if p.tag == P_HANDLE {
+            words.push(BODY_PARAM_PINNED);
             words.push(0);
         } else if p.tag == P_SLICE {
             words.push(BODY_PARAM_SLICE);
@@ -3479,9 +3555,26 @@ pub fn body_call(
         {
             words.push(BODY_PARAM_PACKED_U32);
             words.push(packed_u32_struct_size(in state, lib, p.type_name));
+        } else if p.tag == P_POINTER
+            && !p.nullable
+            && p.elem_is_struct
+            && lib_ws(in state, lib, p.type_name) != NONE64
+        {
+            // Any other wire struct is marshalled through a buffer in its C
+            // layout, and its layout joins the tables.
+            let row = lib_ws(in state, lib, p.type_name);
+            words.push(BODY_PARAM_STRUCT_POINTER);
+            words.push(state.ws(row).size);
+            if !wire_words(in state, lib, row, inout enums) {
+                plain = false;
+            }
         } else if p.tag == P_POINTER && !p.nullable && !p.elem_is_struct {
             // A scalar lent through a word of scratch (#2909).
             words.push(BODY_PARAM_SCALAR_POINTER);
+            words.push(body_scalar(p.elem_scalar));
+        } else if p.tag == P_POINTER && p.nullable && !p.elem_is_struct {
+            // An `Option` of a scalar: `NULL` or a scratch word.
+            words.push(BODY_PARAM_OPTION_POINTER);
             words.push(body_scalar(p.elem_scalar));
         } else {
             plain = false;
@@ -3497,6 +3590,23 @@ pub fn body_call(
     } else if func.result.tag == VT_SCALAR {
         words.push(BODY_RESULT_SCALAR);
         words.push(body_scalar(func.result.scalar));
+    } else if func.result.tag == VT_HANDLE && func.result.nullable && func.mapped {
+        // A mapping result: the element's bytes and the C argument index of
+        // its length.
+        let stride = mapping_bytes(in state, lib, func.result.name);
+        if stride == 0 {
+            plain = false;
+        }
+        let mut at: u64 = 0;
+        for k in 0..func.mapping_length {
+            let before = state.par(add(func.param_start, k));
+            let buffer = before.tag == P_SLICE
+                || before.tag == P_PINNED
+                || (before.tag == P_HANDLE && is_mapping(in state, lib, before.type_name));
+            at = add(at, if buffer { 2 } else { 1 });
+        }
+        words.push(BODY_RESULT_OPTION_HANDLE);
+        words.push(stride | wrapping_shl_u64(at, BODY_MAPPING_LENGTH_SHIFT));
     } else if func.result.tag == VT_HANDLE && func.result.nullable {
         words.push(BODY_RESULT_OPTION_HANDLE);
         words.push(0);
@@ -3603,7 +3713,10 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             key.push(BITS_8);
         } else if form == BODY_PARAM_FLOAT {
             key.push(wrapping_add(SIGNATURE_FLOAT, word));
-        } else if form == BODY_PARAM_SLICE || form == BODY_PARAM_PINNED {
+        } else if form == BODY_PARAM_SLICE
+            || form == BODY_PARAM_PINNED
+            || form == BODY_PARAM_MAPPING_SINK
+        {
             key.push(BITS_64);
             key.push(BITS_64);
         } else if form == BODY_PARAM_HANDLE
@@ -3612,6 +3725,8 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             || form == BODY_PARAM_CWSTR
             || form == BODY_PARAM_POINTER
             || form == BODY_PARAM_SCALAR_POINTER
+            || form == BODY_PARAM_OPTION_POINTER
+            || form == BODY_PARAM_STRUCT_POINTER
             || form == BODY_PARAM_PACKED_U32
         {
             key.push(BITS_64);
@@ -3707,6 +3822,24 @@ fn put_carrier(inout state: S, lib: u64, value_ty: Vt) -> bool {
 }
 
 // Whether extern type `name` of library row `lib` is a mapping.
+// The bytes of one element of the mapping handle `name` of library `lib`:
+// its element type is a scalar's name.
+fn mapping_bytes(in state: S, lib: u64, name: u32) -> u64 {
+    let lib_row = state.lib(lib);
+    for i in 0..lib_row.extern_count {
+        let ext_type = state.xt(add(lib_row.extern_start, i));
+        if ext_type.name == name && ext_type.mapping != NONE {
+            for code in 0..SC_COUNT {
+                let scalar = wrapping_u8(widen_u64(code));
+                if ext_type.mapping == sym8(scalar) {
+                    return (body_scalar(scalar) & BODY_BITS_MASK) / BITS_8;
+                }
+            }
+        }
+    }
+    0
+}
+
 fn is_mapping(in state: S, lib: u64, name: u32) -> bool {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.extern_count {
