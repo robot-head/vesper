@@ -196,6 +196,7 @@ impl AstEnc {
             }
             Type::Infer => [5, 0, 0, 0, 0],
             Type::IntLiteral(_) => [6, 0, 0, 0, 0],
+            Type::PartITerm(_) => panic!("gated Part I term in checked tensor types"),
         };
         let id = self.types.len() as u32;
         self.types.push(row);

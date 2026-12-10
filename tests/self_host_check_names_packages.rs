@@ -155,6 +155,7 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            Type::PartITerm(_) => self.line(d, &format!("T {t}")),
         }
     }
 
