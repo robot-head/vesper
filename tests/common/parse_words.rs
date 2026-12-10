@@ -15,6 +15,7 @@ const NONE: u32 = u32::MAX;
 /// Diagnostic codes of the Vesper parser (`parse.ves`) beyond `E0001` to `E0003`.
 const GENERATOR_RETURN_DIAGNOSTIC: u64 = 220;
 const YIELD_CONTEXT_DIAGNOSTIC: u64 = 222;
+const GENERATOR_BORROW_DIAGNOSTIC: u64 = 320;
 const TYPE_ALIAS_ARENA: u64 = u64::MAX;
 const TYPE_ALIAS_WORDS: usize = 5;
 const TYPE_KIND: usize = 0;
@@ -179,6 +180,7 @@ pub fn decode(words: &[u64]) -> DecodedParse {
             3 => "E0003",
             GENERATOR_RETURN_DIAGNOSTIC => "E0220",
             YIELD_CONTEXT_DIAGNOSTIC => "E0222",
+            GENERATOR_BORROW_DIAGNOSTIC => "E0320",
             other => panic!("parse_words diagnostic code {other}"),
         };
         let start = r.count();
