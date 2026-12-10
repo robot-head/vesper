@@ -2078,6 +2078,9 @@ pub mod plan_probe {
                     words.extend([BODY_PARAM_SCALAR, scalar(*s)])
                 }
                 ParameterType::Value(sys::ValueType::Bool) => words.extend([BODY_PARAM_BOOL, 0]),
+                ParameterType::Value(sys::ValueType::Float(f)) => {
+                    words.extend([BODY_PARAM_FLOAT, float_bits(*f)])
+                }
                 ParameterType::Value(sys::ValueType::Enum(e)) => {
                     words.extend([BODY_PARAM_ENUM, scalar(e.scalar())]);
                     enums.push(e.variants().len() as u64);
@@ -2085,6 +2088,18 @@ pub mod plan_probe {
                 }
                 ParameterType::Handle { handle, .. } if handle.mapping().is_none() => {
                     words.extend([BODY_PARAM_HANDLE, 0])
+                }
+                // A mapping passes its sequence's `(data, len)` as a pinned
+                // buffer does; a consumed one is also unregistered before the
+                // call and its header freed after it (the word is the stride).
+                ParameterType::Handle { handle, access }
+                    if let Some(element) = handle.mapping() =>
+                {
+                    if *access == sys::HandleAccess::Sink {
+                        words.extend([BODY_PARAM_MAPPING_SINK, u64::from(element.bits()) / 8])
+                    } else {
+                        words.extend([BODY_PARAM_PINNED, 0])
+                    }
                 }
                 ParameterType::Slice { element, .. } => {
                     words.extend([BODY_PARAM_SLICE, element.size() as u64])
@@ -2125,11 +2140,47 @@ pub mod plan_probe {
             sys::ValueType::Unit => words.extend([BODY_RESULT_UNIT, 0]),
             sys::ValueType::Scalar(s) => words.extend([BODY_RESULT_SCALAR, scalar(*s)]),
             sys::ValueType::CWStr => words.extend([BODY_RESULT_CWSTR, 0]),
+            // A mapping result (`Option[M[len]]`) is built over the memory
+            // the library returned: its word is the element's bytes and
+            // the C argument that gives the length.
+            sys::ValueType::Handle {
+                handle,
+                nullable: true,
+            } if let (Some(element), Some(length)) =
+                (handle.mapping(), function.mapping_length()) =>
+            {
+                let at = function.parameters()[..length]
+                    .iter()
+                    .map(|p| match p.ty() {
+                        ParameterType::Slice { .. } | ParameterType::Pinned { .. } => 2,
+                        ParameterType::Handle { handle, .. } if handle.mapping().is_some() => 2,
+                        _ => 1,
+                    })
+                    .sum::<u64>();
+                words.extend([
+                    BODY_RESULT_OPTION_HANDLE,
+                    (u64::from(element.bits()) / 8) | (at << BODY_MAPPING_LENGTH_SHIFT),
+                ])
+            }
             sys::ValueType::Handle { nullable: true, .. } => {
                 words.extend([BODY_RESULT_OPTION_HANDLE, 0])
             }
             // A C string result: a `ChunkSeq[u8]` copy of it, in an `Option`.
             sys::ValueType::CStr => words.extend([BODY_RESULT_CSTR, 0]),
+            sys::ValueType::Float(f) => words.extend([BODY_RESULT_FLOAT, float_bits(*f)]),
+            sys::ValueType::Bool => words.extend([BODY_RESULT_BOOL, 0]),
+            sys::ValueType::Enum(e) => {
+                words.extend([BODY_RESULT_ENUM, scalar(e.scalar())]);
+                enums.push(e.variants().len() as u64);
+                enums.extend(e.variants().iter().map(|(_, value)| *value));
+            }
+            sys::ValueType::NonNullHandle { handle } if handle.mapping().is_none() => {
+                words.extend([BODY_RESULT_NONNULL_HANDLE, 0])
+            }
+            sys::ValueType::Handle {
+                handle,
+                nullable: false,
+            } if handle.mapping().is_none() => words.extend([BODY_RESULT_HANDLE, 0]),
             _ => return Some((symbol, vec![BODY_CALL_OTHER])),
         }
         let errno = if function.reads_errno() {
@@ -2150,7 +2201,11 @@ pub mod plan_probe {
         // call is a fixed one.
         let plain = plan.handler == Handler::Direct
             && !(apple && function.variadic_from().is_some() && function.is_indirect())
-            && function.mapping_length().is_none()
+            && (function.mapping_length().is_none()
+                || matches!(
+                    function.result(),
+                    sys::ValueType::Handle { nullable: true, .. }
+                ))
             && (function.is_indirect()
                 || cpu::code_for(&symbol, architecture).is_ok_and(|c| c.is_none()));
         if !plain {
@@ -2188,6 +2243,9 @@ pub mod plan_probe {
     /// A 64-bit word's carrier, and a `u8`'s (a `bool`'s).
     const SIGNATURE_WORD: u64 = 64;
     const SIGNATURE_BOOL: u64 = 8;
+    /// A float's carrier: its width above this mark, so that no integer
+    /// carrier (`bits | signed << 8`, below it) is the same.
+    const SIGNATURE_FLOAT: u64 = 1 << 16;
     /// A scalar word's bits (`bits | signed << 8`).
     const SCALAR_BITS: u64 = 0xff;
     /// The C signature of a direct call's [`body_call`] words, as the
@@ -2220,7 +2278,8 @@ pub mod plan_probe {
             match *form {
                 BODY_PARAM_SCALAR | BODY_PARAM_ENUM => key.push(carrier(*word)),
                 BODY_PARAM_BOOL => key.push(SIGNATURE_BOOL),
-                BODY_PARAM_SLICE | BODY_PARAM_PINNED => {
+                BODY_PARAM_FLOAT => key.push(SIGNATURE_FLOAT | *word),
+                BODY_PARAM_SLICE | BODY_PARAM_PINNED | BODY_PARAM_MAPPING_SINK => {
                     key.extend([SIGNATURE_WORD, SIGNATURE_WORD])
                 }
                 BODY_PARAM_HANDLE
@@ -2237,8 +2296,15 @@ pub mod plan_probe {
         match rest {
             [BODY_RESULT_UNIT, ..] => {}
             [BODY_RESULT_SCALAR, word, ..] => key.push(carrier(*word)),
+            [BODY_RESULT_FLOAT, word, ..] => key.push(SIGNATURE_FLOAT | *word),
+            [BODY_RESULT_BOOL, ..] => key.push(SIGNATURE_BOOL),
+            [BODY_RESULT_ENUM, word, ..] => key.push(carrier(*word)),
             [
-                BODY_RESULT_OPTION_HANDLE | BODY_RESULT_CWSTR | BODY_RESULT_CSTR,
+                BODY_RESULT_OPTION_HANDLE
+                | BODY_RESULT_CWSTR
+                | BODY_RESULT_CSTR
+                | BODY_RESULT_NONNULL_HANDLE
+                | BODY_RESULT_HANDLE,
                 ..,
             ] => key.push(SIGNATURE_WORD),
             _ => return None,
@@ -2275,17 +2341,43 @@ pub mod plan_probe {
     /// A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, C's to
     /// keep after the call.
     pub const BODY_PARAM_PINNED: u64 = 11;
+    /// A consumed mapping (`sink`): `(data, len)`, its range unregistered
+    /// before the call and its header freed after it; the word is the
+    /// element size in bytes.
+    pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
     /// Or-ed into the form of the first variadic parameter of a call on an
     /// Apple target: Apple arm64 passes variadic arguments on the stack, so
     /// the call fills the integer argument registers the fixed words leave
     /// with zero words first (`sys::Variadic`, `foreign_perform`).
     pub const BODY_PARAM_VARIADIC_FIRST: u64 = 256;
+    /// A floating-point value: its word is the width, 32 or 64.
+    pub const BODY_PARAM_FLOAT: u64 = 12;
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+    /// Where a mapping result's word keeps the C argument index of its
+    /// length, over the element's bytes.
+    pub const BODY_MAPPING_LENGTH_SHIFT: u32 = 8;
     pub const BODY_RESULT_CWSTR: u64 = 3;
     /// A C string: an `Option` of a `ChunkSeq[u8]` copy, `None` for `NULL`.
     pub const BODY_RESULT_CSTR: u64 = 4;
+    /// A floating-point value: its word is the width, 32 or 64.
+    pub const BODY_RESULT_FLOAT: u64 = 5;
+    /// A `bool`, validated: `Result[bool, ForeignInvalid]`.
+    pub const BODY_RESULT_BOOL: u64 = 6;
+    /// A wire enum, validated: `Result[E, ForeignInvalid]`; its word is the
+    /// scalar carrier, and its ordinal-to-discriminant table follows the
+    /// parameters' (like a parameter's).
+    pub const BODY_RESULT_ENUM: u64 = 7;
+    /// A handle the library promised (`NonNull`): `NULL` traps. Its word is
+    /// the handle struct's bytes when it is kept in memory, else 0.
+    pub const BODY_RESULT_NONNULL_HANDLE: u64 = 8;
+    /// A handle that may not be `NULL`, validated:
+    /// `Result[Handle, ForeignInvalid]`.
+    pub const BODY_RESULT_HANDLE: u64 = 9;
+    /// A float's width in bits (`BODY_PARAM_FLOAT`, `BODY_RESULT_FLOAT`).
+    const FLOAT_BITS_F32: u64 = 32;
+    const FLOAT_BITS_F64: u64 = 64;
     /// [`body_call`]'s OS error words: none, or the code read after the
     /// call through `__errno_location`, `__error` or `GetLastError`.
     pub const BODY_ERRNO_NONE: u64 = 0;
@@ -2294,6 +2386,14 @@ pub mod plan_probe {
     pub const BODY_ERRNO_LAST_ERROR: u64 = 3;
     /// The bit of a scalar word above its width: whether it is signed.
     const SIGNED_SHIFT: u32 = 8;
+
+    /// A float's width in bits.
+    fn float_bits(f: sys::Float) -> u64 {
+        match f {
+            sys::Float::F32 => FLOAT_BITS_F32,
+            sys::Float::F64 => FLOAT_BITS_F64,
+        }
+    }
 
     /// `op_plan` of operation `op` of `effect`, with the plan
     /// `ForeignChecked::object` installs for `target` (libraries the target

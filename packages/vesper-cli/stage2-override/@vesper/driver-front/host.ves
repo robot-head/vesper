@@ -11,25 +11,34 @@ use @vesper/ffi-rewrite::{BridgeLowered, bridge_declined, bridge_lower};
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::callbacks::{callback_source};
+use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
-    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of, lean_lower_input_words_of,
-    optimizer_types, run_lower_input_words_of, tensor_diagnostics_debug, tensor_module_of
+    TensorModule, checked_all, checked_all_of, emit_ir_input_words_of,
+    lean_lower_input_words_lowered_of, lean_lower_input_words_of, handler_scopes_ambiguous,
+    lean_lower_input_words_pact, optimizer_types, optimizer_types_pact, pact_lowering_module,
+    pact_with_module, optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug,
+    tensor_module_of
 };
-use @vesper/check-collect::{decls_bytes_of, has_generator};
+use @vesper/check-collect::{
+    decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
+};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
 use @vesper/run-input::{lowered_entry_error, run_checked};
 use super::ir::{IrStatus, optimize_program};
-use super::world::{run_entry_error, world_of};
+use super::interface::{interface_projections};
+use super::world::{any_effects, interface_stream, run_entry_error, world_of};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper/optimize::{optimize_checked};
 use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
 use @vesper/ast::merge::{ast_merge};
-use super::{read_args, step_run, step_vsys_run, value};
+use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
 use self::front::{report_of};
 
@@ -40,6 +49,9 @@ const STREAM_STDOUT: u32 = 1;
 // A pass's answers: done (no count), failed with the session's text.
 const PASS_DONE: i64 = 0;
 const PASS_FAILED: i64 = -1;
+// `error_word` adds this to an `IoError` word so that 0 stays "no error"
+// (`io_error_text` of lib.ves takes the word without it).
+const IO_ERROR_WORD_BIAS: u64 = 2;
 // `dh_front_begin`: the driver parses a standalone source itself.
 const FRONT_IN_DRIVER: u32 = 1;
 // The passes this host answers (`step_*` of lib.ves and `part_*` of
@@ -68,6 +80,10 @@ const INPUT_PRODUCED: u64 = 1;
 // when the session's text holds it (`EMIT_LEAN_LOWER_RESULT`).
 const EMIT_LEAN_LOWER_INPUT: u8 = 1;
 const EMIT_LEAN_LOWER_RESULT: i64 = 1;
+// The same, for a module with generators: Stage 2 lowers them to its own
+// frames, so the extraction may refuse what Rust's does not, and the command
+// answers that as a decline.
+const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
 
 // The session: a pass's text, the source the load read, the package graph
 // the load read (the `Graph` step's argument) and whether it is the
@@ -102,7 +118,9 @@ pub struct HostSession {
     exclusive: bool,
     // The load reports no diagnostics itself: an engine that loads a
     // package (@vesper/test-engine) words them its own way.
-    quiet: bool
+    quiet: bool,
+    // The first package diagnostic, as `code: message`, of a quiet load.
+    first: ChunkSeq[u8]
 }
 
 // An empty session.
@@ -129,13 +147,21 @@ pub fn host_session_new() -> HostSession {
         vsys: false,
         command: 0,
         exclusive: false,
-        quiet: false
+        quiet: false,
+        first: ChunkSeq::new[u8]()
     }
 }
 
 // Make the session's package load report no diagnostics.
 pub fn dh_set_quiet(inout s: HostSession) {
     s.quiet = true;
+}
+
+// The first diagnostic of a quiet load, as `code: message`.
+pub fn dh_first_diagnostic(in s: HostSession) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    text.extend(in s.first.as_slice());
+    text
 }
 
 // Record that the loaded package carries `.vsys` libraries.
@@ -317,7 +343,17 @@ fn session_has_generator(in s: HostSession) -> bool {
 // shipped compiler lowers the module it checked, as it would without the
 // optimizer.
 fn optimized_ast(in text: Str, sink ast: Ast) -> Option[(Ast, bool)] {
-    let (ast, codes, inferred) = match optimizer_types(in text, sink ast) {
+    optimized_ast_of(in text, sink ast, false)
+}
+
+// `optimized_ast` of a module whose generators were lowered when `lowered`.
+fn optimized_ast_of(in text: Str, sink ast: Ast, lowered: bool) -> Option[(Ast, bool)] {
+    let typed = if lowered {
+        optimizer_types_lowered(in text, sink ast)
+    } else {
+        optimizer_types(in text, sink ast)
+    };
+    let (ast, codes, inferred) = match typed {
         Option::Some(t) => (t.ast, t.codes, t.inferred),
         Option::None => return Option::None,
     };
@@ -476,6 +512,34 @@ const OPTIMIZER_VALIDATION_FAILED: Str = "optimizer validation failed: ";
 // is checked again first, where an annotation the optimizer wrote can fail
 // (`Tensor` spelled without its arguments, `check::check`'s E0761).
 fn lowering_module(in s: HostSession) -> Lowering {
+    lowering_module_of(in s, false)
+}
+
+// The session's parse for lowering: the module as `session_ast` parses it
+// and whether it holds generators. A module with generators is answered when
+// `generators` and the source is one file, lowered by `lower_shells` (its
+// deferred shells become frames and `next` bodies as Rust's parser lowers
+// them); otherwise it is None, which the lowering passes decline.
+fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(Ast, bool)] {
+    let parsed = match session_ast(in s, in text) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    if !has_generator(in parsed) {
+        return Option::Some((parsed, false));
+    }
+    if !generators || s.packaged {
+        return Option::None;
+    }
+    match lower_shells(in text, sink parsed) {
+        ShellLowering::Lowered(lowered) => Option::Some((lowered, true)),
+        ShellLowering::Refused(_) => Option::None,
+    }
+}
+
+// `lowering_module`, answering a single-file module with generators when
+// `generators` (the Lean extraction's world holds their frames).
+fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
     if s.expansion.len() != 0 || s.include_tests {
         return Lowering::LowerDeclined;
     }
@@ -483,16 +547,27 @@ fn lowering_module(in s: HostSession) -> Lowering {
         Option::Some(t) => t,
         Option::None => return Lowering::LowerDeclined,
     };
-    let parsed = match session_ast(in s, in text.as_str()) {
-        Option::Some(a) => a,
+    // A generator with a callback parameter is modelled first-order for the
+    // Lean extraction (its frame cannot hold an effectful function value).
+    let text = if generators {
+        match callback_source(in text.as_str()) {
+            Option::Some(modelled) => modelled,
+            Option::None => text,
+        }
+    } else {
+        text
+    };
+    let (parsed, lowered_generators) = match lowering_parse(in s, in text.as_str(), generators) {
+        Option::Some(parse) => parse,
         Option::None => return Lowering::LowerDeclined,
     };
-    if has_generator(in parsed) {
-        return Lowering::LowerDeclined;
-    }
     let mut rewritten = false;
     let parsed = if s.ast_optimize {
-        let (optimized, changed) = match optimized_ast(in text.as_str(), sink parsed) {
+        let (optimized, changed) = match optimized_ast_of(
+            in text.as_str(),
+            sink parsed,
+            lowered_generators
+        ) {
             Option::Some(result) => result,
             Option::None => return Lowering::LowerDeclined,
         };
@@ -506,15 +581,15 @@ fn lowering_module(in s: HostSession) -> Lowering {
             rewritten = true;
             optimized
         } else {
-            match session_ast(in s, in text.as_str()) {
-                Option::Some(a) => a,
+            match lowering_parse(in s, in text.as_str(), generators) {
+                Option::Some((a, _)) => a,
                 Option::None => return Lowering::LowerDeclined,
             }
         }
     } else {
         parsed
     };
-    if s.packaged {
+    if s.packaged || lowered_generators {
         return Lowering::LowerModule(text, parsed);
     }
     match tensor_module_of(in parsed) {
@@ -569,34 +644,200 @@ fn emit_lean_input(inout s: HostSession, in arg: Slice[u8]) -> i64 {
     if arg.try_get(0).unwrap_or(0) != EMIT_LEAN_LOWER_INPUT {
         return not_yet(inout s);
     }
-    let (text, parsed) = match lowering_module(in s) {
+    match pact_lean_words(in s) {
+        PactLean::PactNone => {},
+        PactLean::PactDeclined => return not_yet(inout s),
+        PactLean::PactWords(words) => {
+            s.text.clear();
+            push_word_bytes(inout s.text, in words, 1);
+            return EMIT_LEAN_GENERATOR_RESULT;
+        },
+    }
+    let (text, parsed) = match lowering_module_of(in s, true) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
         Lowering::LowerDeclined => return not_yet(inout s),
     };
-    let words = lean_lower_input_words_of(in text.as_str(), in parsed);
+    let generators = has_generator(in parsed);
+    // A linear generator's frame holds its owned values in `Option` captures
+    // that its `next` takes with a one-armed `match`; the extraction writes the
+    // `none` case itself (an exhausted poll, `slot_take_gap` of lean-extract).
+    let words = if generators {
+        lean_lower_input_words_lowered_of(in text.as_str(), in parsed)
+    } else {
+        lean_lower_input_words_of(in text.as_str(), in parsed)
+    };
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
     }
     s.text.clear();
     push_word_bytes(inout s.text, in words, 1);
+    if generators {
+        return EMIT_LEAN_GENERATOR_RESULT;
+    }
     EMIT_LEAN_LOWER_RESULT
+}
+
+// What `pact_lean_words` finds.
+enum PactLean {
+    // The module needs no Pact front end (or holds no generator): the plain
+    // lowering reads it.
+    PactNone,
+    // The front end or the optimizer does not answer the module yet.
+    PactDeclined,
+    // The lowering input (`INPUT_PRODUCED`, then the words).
+    PactWords(ChunkSeq[u64])
+}
+
+// The lowering input of a single-file module with generators that needs the
+// Pact front end (trait bounds, conformances): the module its front end ends
+// with, the instances in place of the bounded functions, is what the AST
+// optimizer and the extraction read, as Rust's elaborated world is.
+fn pact_lean_words(in s: HostSession) -> PactLean {
+    if s.expansion.len() != 0 || s.include_tests || s.packaged {
+        return PactLean::PactNone;
+    }
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return PactLean::PactNone,
+    };
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return PactLean::PactNone,
+    };
+    if !has_generator(in parsed) {
+        return PactLean::PactNone;
+    }
+    let ambiguous = handler_scopes_ambiguous(in parsed);
+    let lowered = match lower_shells(in text.as_str(), sink parsed) {
+        ShellLowering::Lowered(lowered) => lowered,
+        ShellLowering::Refused(_) => return PactLean::PactNone,
+    };
+    if !typing_declined_with_lowered_generators(in text.as_str(), in lowered) {
+        return PactLean::PactNone;
+    }
+    if ambiguous {
+        return PactLean::PactDeclined;
+    }
+    let first = match pact_lowering_module(in text.as_str(), in lowered) {
+        Option::Some(m) => m,
+        Option::None => return PactLean::PactDeclined,
+    };
+    let m = if s.ast_optimize {
+        let typed = match optimizer_types_pact(in first) {
+            Option::Some(t) => t,
+            Option::None => return PactLean::PactDeclined,
+        };
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred
+        );
+        if changed {
+            pact_with_module(sink first, sink optimized)
+        } else {
+            first
+        }
+    } else {
+        first
+    };
+    if has_linear_capture(in m.module) {
+        return PactLean::PactDeclined;
+    }
+    let words = lean_lower_input_words_pact(in m);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return PactLean::PactDeclined;
+    }
+    PactLean::PactWords(words)
+}
+
+// The frame field prefix of a lowered `linear gen fn`'s owned captures.
+const LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
+
+// Whether a lowered generator keeps an owned value in a linear capture slot
+// (`$generator_linear_capture_N`, the frame field of a `linear gen fn`).
+fn has_linear_capture(in a: Ast) -> bool {
+    for i in 0..a.names.len() {
+        let text = name_text(in a, wrapping_u32(i));
+        if text.as_bytes().len() >= LINEAR_CAPTURE_PREFIX.as_bytes().len()
+            && starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn starts_with_prefix(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The interface projections of the script lock for the dependencies of
+// `deps` (`name NUL export prefix NUL` records): the session's world as the
+// collector gives it, exported under `package`, with the module's public
+// items as the dependencies' exports. None when the collector declines the
+// module (a generator, an unused trait, say).
+pub fn dh_interface_projections(
+    in s: HostSession,
+    in package: Str,
+    in deps: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    let text = match session_text(in s) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    let parsed = match session_ast(in s, in text.as_str()) {
+        Option::Some(a) => a,
+        Option::None => return Option::None,
+    };
+    if has_generator(in parsed) {
+        return Option::None;
+    }
+    let mut publics: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..parsed.m_public.len() {
+        let (from, to) = parsed
+            .names
+            .span(symbol_from_id(parsed.m_public.try_get(i).unwrap_or(none())));
+        for k in from..to {
+            publics.push(parsed.names.text_byte(k).unwrap_or(0));
+        }
+        publics.push(0);
+    }
+    let d = match decls_bytes_of(in text.as_str(), sink parsed) {
+        Option::Some(d) => d,
+        Option::None => return Option::None,
+    };
+    let w = world_of(sink d);
+    let input = interface_stream(in w, in package.as_bytes());
+    Option::Some(interface_projections(in input.as_slice(), in publics.as_slice(), in deps))
 }
 
 const RUN_DECLINED_PREFIX: Str = "the Vesper run evaluator declined this program: ";
 
 fn run_program(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, true)
+    run_program_with(inout s, true, false)
 }
 
 // The evaluator's answer of the session's entry, without printing it: `Done`
 // with the answer's text in the session's text, or the pass's failure. The
 // script launcher (`vesper script.ves`) exits with the entry's value.
 pub fn dh_run_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
-    run_program_with(inout s, false)
+    run_program_with(inout s, false, false)
 }
 
-fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
+// `dh_run_value` of a program whose world the collector gives and leaves no
+// effect unhandled in a signature; any other program is `NOT_YET`. A script
+// with dependencies runs here: its capability ceiling excludes effects.
+pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    run_program_with(inout s, false, true)
+}
+
+fn run_program_with(inout s: HostSession, print: bool, pure: bool) -> i64 eff [Ffi[StdFs]] {
     let (text, parsed) = match lowering_module(in s) {
         Lowering::LowerModule(text, parsed) => (text, parsed),
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
@@ -609,6 +850,9 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
     match decls_bytes_of(in text.as_str(), sink parsed) {
         Option::Some(d) => {
             let w = world_of(sink d);
+            if pure && any_effects(in w) {
+                return not_yet(inout s);
+            }
             let message = run_entry_error(in w, in s.entry.as_slice());
             if message.len() != 0 {
                 s.text.clear();
@@ -617,7 +861,11 @@ fn run_program_with(inout s: HostSession, print: bool) -> i64 eff [Ffi[StdFs]] {
             }
             entry_checked = true;
         },
-        Option::None => {},
+        Option::None => {
+            if pure {
+                return not_yet(inout s);
+            }
+        },
     }
     if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
         return not_yet(inout s);
@@ -931,6 +1179,19 @@ fn graph_file(in graph: Slice[u8], file: u64) -> GraphFile {
 // root package's, in the graph's module order), as a count and then each
 // name's length and bytes: the files `vesper test` runs the tests of
 // (`root_package_files` of src/packages.rs).
+// The files of the loaded graph (`DiagnosticFiles`): their count, then each
+// one's base in the joined source, its shown path and its text, the last two
+// with their length first.
+pub fn dh_graph_files(in s: HostSession) -> ChunkSeq[u8] {
+    graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles)
+}
+
+// The displays of the files whose local sugar the loader expanded: their
+// joined text differs from the text on disk.
+pub fn dh_expanded_files(in s: HostSession) -> ChunkSeq[u8] {
+    graph_text(in s.graph.as_slice(), GraphText::ExpandedFiles)
+}
+
 pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
     let graph = s.graph.as_slice();
     let mut names: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1138,7 +1399,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 // the file's base).
 copy enum GraphText {
     DiagnosticFiles,
-    JoinedSource
+    JoinedSource,
+    ExpandedFiles
 }
 
 // The text of every file of the graph the session kept, from the input's
@@ -1222,16 +1484,30 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
         }
     }
     let originals = read_word(in graph, inout tail);
+    let mut expanded: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..originals {
         let original = read_word(in graph, inout tail);
         let (start, end) = read_range(in graph, inout tail);
         let row = wrapping_mul(original, GRAPH_FILE_ROW);
         if original < files {
+            expanded.push(original);
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_START), start);
             let _ = table.try_set(wrapping_add(row, GRAPH_TEXT_END), end);
         }
     }
     let mut result = ChunkSeq::new[u8]();
+    if kind == GraphText::ExpandedFiles {
+        // The displays of the files whose sugar the loader expanded.
+        put_u64(inout result, expanded.len());
+        for k in 0..expanded.len() {
+            let f = expanded.try_get(k).unwrap_or(0);
+            let row = wrapping_mul(f, GRAPH_FILE_ROW);
+            let display_start = table.try_get(row).unwrap_or(0);
+            let display_end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            put_len_bytes(inout result, in graph[display_start..display_end]);
+        }
+        return result;
+    }
     let joined = kind == GraphText::JoinedSource;
     if !joined {
         put_u64(inout result, files);
@@ -1407,6 +1683,33 @@ fn graph_root_name(in graph: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     name.extend(in graph[wrapping_add(input_start, start)..wrapping_add(input_start, end)]);
     Option::Some(name)
+}
+
+// The session's merged module after the Bridge lowering of its `.vsys`
+// libraries (the module `check` types against them), for an engine that
+// checks it itself; none when the Bridge port declines the package.
+pub fn dh_vsys_ast(in s: HostSession) -> Option[Ast] {
+    let texts = match graph_vsys_sources(in s.graph.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    if bridge_declined(in texts) != 0 {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let copy = match s.merged.try_get(0) {
+        Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
+        Option::None => return Option::None,
+    };
+    let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
+    let source = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Option::None,
+    };
+    match bridge_lower(in texts, in source.as_str(), sink copy) {
+        BridgeLowered::BridgeModule(a) => Option::Some(a),
+        BridgeLowered::BridgeDeclined(_reason) => Option::None,
+    }
 }
 
 // `VsysRun` for a package with `.vsys` libraries: `check` against them. The
@@ -1669,6 +1972,11 @@ pub fn dh_assembled(
         } else {
             ChunkSeq::new[u8]()
         };
+        if s.first.len() == 0 {
+            s.first.extend(in code.as_slice());
+            s.first.extend(in ": ".as_bytes());
+            s.first.extend(in message.as_slice());
+        }
         let located = graph_file(in s.graph.as_slice(), file);
         if !located.found {
             return not_yet(inout s);
@@ -1724,8 +2032,23 @@ pub fn dh_front_begin() -> u32 {
     FRONT_IN_DRIVER
 }
 
-// `text` on stdout as the command's output.
+// `text` on stdout as the command's output: `PASS_DONE`, or `PASS_FAILED` with
+// the write error (`No space left on device (os error 28)`) as the session's
+// text, which the command prints as `vesper: <error>` and exits 1, as the Rust
+// CLI's `write_all` error does.
 pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
-    dh_print(STREAM_STDOUT, in text);
-    PASS_DONE
+    let failed = handle Fail[IoError] in {
+        write_stdout(in text);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if failed == 0 {
+        return PASS_DONE;
+    }
+    let detail = io_error_text(wrapping_sub(failed, IO_ERROR_WORD_BIAS));
+    s.text.clear();
+    s.text.extend(in detail.as_slice());
+    PASS_FAILED
 }

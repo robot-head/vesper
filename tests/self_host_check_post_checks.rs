@@ -760,17 +760,55 @@ fn error_world_sources_match_rust_or_decline() {
     assert!(tally.matched >= 3, "{} match", tally.matched);
 }
 
+/// Or-patterns: each alternative opens a secret's payload on its own (E0707
+/// once per alternative) and binds the same types (E0763 for tensor shapes).
+/// The CLI path answers Rust's rows for every one (#6998), valid or not.
+const OR_PATTERN_SOURCES: &[&str] = &[
+    "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 { match s { Option::Some(Secret { value }) | Option::Some(Secret { value }) => value, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::None => 0 } } fn main() -> u64 { 0 }",
+    "copy struct Secret[T] { value: T } fn f(s: Option[Secret[u64]]) -> u64 { match s { Option::Some(Secret { value }) => value, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) } fn select(sink value: Shape) -> Tensor[F32, [2]] { match value { Shape::A(t) | Shape::B(t) => t } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [2]]) } fn select(sink value: Shape) -> Tensor[F32, [2]] { match value { Shape::A(t) | Shape::B(t) => t } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]) } fn select(sink value: Shape) -> u64 { match value { Shape::A(_) | Shape::B(_) => 1 } } fn main() -> u64 { 0 }",
+    "enum E { A(u64), B(bool) } fn f(e: E) -> u64 { match e { E::A(x) | E::B(x) => 0 } } fn main() -> u64 { 0 }",
+    "enum E { A(u64), B(u64), C } fn f(e: E) -> u64 { match e { E::A(x) | E::B(x) => x, E::C => 0 } } fn main() -> u64 { 0 }",
+    "fn f(p: (Option[u64], Option[u64])) -> u64 { match p { (Option::Some(x), _) | (_, Option::Some(x)) => x, _ => 0 } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::None => x } } fn main() -> u64 { 0 }",
+    "fn f(s: Option[u64]) -> u64 { match s { Option::Some(x) | Option::Some(y) => x, Option::None => 0 } } fn main() -> u64 { 0 }",
+    "enum Shape { A(Tensor[F32, [2]]), B(Tensor[F32, [3]]), C } fn select(sink value: Shape) -> u64 { match value { Shape::A(t) | Shape::C => 1, Shape::B(u) => 2 } } fn main() -> u64 { 0 }",
+];
+
+const MIN_OR_PATTERN_MATCHED: usize = 9;
+
+#[test]
+fn or_pattern_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, source) in OR_PATTERN_SOURCES.iter().enumerate() {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            tally.left_out += 1;
+            continue;
+        };
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => tally.matched += 1,
+            Ok(Ok(_)) => tally.differ.push(format!("{i}: rust {:?}", r)),
+            Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+            Err(_) => tally.differ.push(format!("{i}: the Vesper chain failed")),
+        }
+    }
+    tally.report("or-pattern sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_OR_PATTERN_MATCHED,
+        "{} match",
+        tally.matched
+    );
+}
+
 /// The valid corpus files the CLI's `check` still declines, each with the
 /// cause and the lane that owns it. The test fails when a file leaves the list
 /// (delete its line) or joins it, so the list only shrinks.
-const VALID_DECLINES: &[&str] = &[
-    // by-value `for` over a linear generator (#6554)
-    "tests/fixtures/lean_extract/linear_generator.ves",
-    // `b[lo..hi].cmp(in b[..])`: the ownership walk counts the interval
-    // receiver as a loan the argument from the same slice conflicts with
-    // ("ownership-call", #6770)
-    "tests/fixtures/seq/interval_methods.ves",
-];
+const VALID_DECLINES: &[&str] = &[];
 
 /// Every valid program (Rust finds no diagnostic) certifies on the path the
 /// CLI's `check` takes, and whatever that path answers for any corpus file
@@ -1007,4 +1045,68 @@ fn string_receiver_views_match_rust() {
         assert!(!rows.is_empty(), "{name}: Rust accepts it");
         assert_eq!(complete(source), Ok(hybrid_fields(&rows)), "{name}");
     }
+}
+
+/// Untyped value enums (`enum E: _ { A = 1 }`): duplicate members (E0100), a
+/// type and an enum of one name (E1542), a non-literal member (E1541) and its
+/// uses (E0201/E0206) answer Rust's rows; valid enums certify (#6998).
+const UNTYPED_ENUM_SOURCES: &[(&str, bool)] = &[
+    (
+        "enum E: _ { A = 1, B, C = 6 } fn main() -> u64 { E::B }",
+        true,
+    ),
+    ("enum E: _ { A = 1 } fn main() -> u64 { E::A }", true),
+    (
+        "enum E: _ { A = 1, A = 2 } fn main() -> u64 { E::A }",
+        false,
+    ),
+    (
+        "struct E { x: u64 } enum E: _ { A = 1 } fn main() -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { 0 }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f() } fn main() -> u64 { E::A }",
+        false,
+    ),
+    (
+        "fn f() -> u64 { 3 } enum E: _ { A = f(), B = 2 } fn main() -> u64 { E::B + E::A }",
+        false,
+    ),
+    (
+        "enum E: _ { A = 1, B = 2 } fn main() -> u64 { E::A + E::B + 1 }",
+        true,
+    ),
+    ("enum E: _ { A = 1 } fn main() -> u64 { E::Z }", false),
+];
+
+const MIN_UNTYPED_ENUM_MATCHED: usize = 6;
+
+#[test]
+fn untyped_enum_rows_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally::default();
+    for (i, (source, valid)) in UNTYPED_ENUM_SOURCES.iter().enumerate() {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            tally.left_out += 1;
+            continue;
+        };
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) if fields == hybrid_fields(&r) => tally.matched += 1,
+            Ok(Ok(_)) => tally.differ.push(format!("{i}: rust {:?}", r)),
+            Ok(Err(reason)) if *valid => tally.differ.push(format!("{i}: declined {reason}")),
+            Ok(Err(reason)) => *tally.declined.entry(reason).or_default() += 1,
+            Err(_) => tally.differ.push(format!("{i}: the Vesper chain failed")),
+        }
+    }
+    tally.report("untyped enum sources");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert!(
+        tally.matched >= MIN_UNTYPED_ENUM_MATCHED,
+        "{} match",
+        tally.matched
+    );
 }

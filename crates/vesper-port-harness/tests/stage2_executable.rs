@@ -13,9 +13,15 @@
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
 //! and passes, unless it runs under Bazel.
+//!
+//! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate, #6826) drops the
+//! byte comparison of `stage2_executables_match_rust`' objects, which the
+//! Vesper backend can never reproduce, and keeps the behaviour comparison
+//! of the linked executables; see [`Backend`].
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use vesper_port_harness::stage2::backend::Backend;
 use vesper_port_harness::stage2::link_record::{
     ARGUMENT_SEPARATOR, COMPILE_FLAG, COMPILES_FILE, LINK_ARGS_FILE, LINK_OBJECT_FILE, OUTPUT_FLAG,
     RECORD_DIR_ENV,
@@ -33,6 +39,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("wide_rotations", true),
     ("checked_wide", true),
     ("checked_unsigned_product", true),
+    ("mul_wide", true),
     ("checked_wide_negation", true),
     ("mixed_enum_words", true),
     ("truncate_owned", true),
@@ -58,6 +65,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("unreached", true),
     ("entry_inline", true),
     ("entry_table", true),
+    ("check_table", true),
     ("packed_enum_result", true),
     ("owned_string_result", true),
     ("constructor_join", true),
@@ -294,6 +302,10 @@ fn compare(
         }
     }
     let rust_object = dir.join("rust.o");
+    // The SH7 backend's objects differ from Cranelift's by design: the two
+    // executables' exit status and output are the check (#6826).
+    let backend = Backend::from_environment()?;
+    let compare_objects = compare_objects && backend.objects_equal_rust();
     if compare_objects {
         checked(
             Command::new(compiler)
@@ -803,7 +815,7 @@ const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["
 /// What the Rust-free `vesper` prints for a command it does not answer yet.
 const SCRIPT_NOT_YET_TEXT: &str = "not yet in the Rust-free vesper";
 /// The least script cases that the Rust-free `vesper` must answer (not decline).
-const SCRIPT_MIN_COMPARED: usize = 28;
+const SCRIPT_MIN_COMPARED: usize = 49;
 /// Dependency-free scripts (#6624): exit status, output and the launcher's
 /// errors match the Rust compiler's.
 const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
@@ -872,6 +884,129 @@ const SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
     ("not_utf8.ves", b"fn main() -> i64 { 6 }\n// \xff\n"),
     ("lock.ves", b"fn main() -> i64 { 2 }\n"),
     ("lock.ves.lock", b"x"),
+    // Path dependencies (slice 3): a chain of two libraries, one with a
+    // capability ceiling, and scripts that use them.
+    (
+        "deps/lib1/Loom.toml",
+        b"[package]\nname = \"@x/one\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@x/two\" = { version = \"0.1.0\", path = \"../lib2\" }\n",
+    ),
+    (
+        "deps/lib1/src/lib.ves",
+        b"use @x/two::{two};\npub fn one() -> i64 { two() }\n",
+    ),
+    (
+        "deps/lib2/Loom.toml",
+        b"[package]\nname = \"@x/two\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    ("deps/lib2/src/lib.ves", b"pub fn two() -> i64 { 42 }\n"),
+    (
+        "deps/ceil/Loom.toml",
+        b"[package]\nname = \"@x/ceil\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\"]\n",
+    ),
+    ("deps/ceil/src/lib.ves", b"pub fn c() -> i64 { 1 }\n"),
+    (
+        "dep1.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "dep_unused.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nfn main() -> i64 { 4 }\n",
+    ),
+    (
+        "sub/dep_sub.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"^0.1\", path = \"../deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    (
+        "dep_ceil.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/ceil\" = { version = \"0.1.0\", path = \"deps/ceil\" }\n//! ```\nuse @x/ceil::{c};\nfn main() -> i64 { c() }\n",
+    ),
+    (
+        "dep_missing.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/none\" = { version = \"0.1.0\", path = \"none\" }\n//! ```\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "dep_undeclared.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 { two() }\n",
+    ),
+    // Locks (slice 4): inline and companion, by source digest (the
+    // interface digest of a lock that `resolve --embed` writes is left to
+    // the Rust launcher).
+    (
+        "lock_nomif.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_src_bad.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"b2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_short.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_name.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"other.lock\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "comp_bad.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp_bad.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"b2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "comp_both.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"comp_both.ves.lock\"\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "comp_both.ves.lock",
+        b"[lock.\"@x/one\"]\nsource_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n\n[lock.\"@x/two\"]\nsource_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n",
+    ),
+    (
+        "lock_embed.ves",
+        b"//! ```loom\n//! [dependencies.\"@x/one\"]\n//! version = \"^0.1.0\"\n//! effects = []\n//! optional = false\n//! features = []\n//! path = \"deps/lib1\"\n//!\n//! [script]\n//! lock = \"inline\"\n//!\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! interface_mif = \"mif:blake3:1e098a0fd36497a2d94b8b6e526fd4c2ef8cb1e4501e6cf18b1ba18b7edb664b\"\n//!\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! interface_mif = \"mif:blake3:e36d0509380f51237296245342564117addfc4a13cf19eaf9b2211dde0b63680\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "deps/lib3/Loom.toml",
+        b"[package]\nname = \"@x/rich\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+    ),
+    (
+        "deps/lib3/src/lib.ves",
+        b"use self::shapes::{area};\n\npub struct Point { pub x: i64, pub y: i64 }\npub enum Shape { Dot(Point), Box(Point, Point), Empty }\npub struct Pair[T] { pub left: T, pub right: T }\n\npub fn origin() -> Point { Point { x: 0, y: 0 } }\n\npub fn size(s: Shape) -> i64 {\n    match s {\n        Shape::Dot(_) => 1,\n        Shape::Box(a, b) => area(wrapping_sub(b.x, a.x), wrapping_sub(b.y, a.y)),\n        Shape::Empty => 0,\n    }\n}\n\npub fn clamp(v: i64, lo: i64, hi: i64) -> i64 {\n    if v < lo { lo } else if v > hi { hi } else { v }\n}\n\nfn hidden() -> i64 { 3 }\n",
+    ),
+    (
+        "deps/lib3/src/shapes.ves",
+        b"pub fn area(w: i64, h: i64) -> i64 { wrapping_mul(w, h) }\npub fn secret() -> i64 { 9 }\n",
+    ),
+    (
+        "lock_rich.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/rich\" = { version = \"0.1.0\", path = \"lib3\" }\n//! [script]\n//! lock = \"inline\"\n//! [lock.\"@x/rich\"]\n//! source_blake3 = \"0759256bacf90aecd0a19e068e2f6c2685e808dd0493f8c838173ae0c143c96e\"\n//! interface_mif = \"mif:blake3:d0c43599f91cf6d3a5e7923dcd6a29bc59c7e85c4a71f752435131d73fc15a43\"\n//! ```\nuse @x/rich::{origin, Point, Shape, size, clamp};\nfn main() -> i64 { wrapping_add(size(Shape::Box(origin(), Point { x: 3, y: 4 })), clamp(100, 0, 30)) }\n",
+    ),
+    (
+        "lock_mif_bad.ves",
+        b"//! ```loom\n//! [dependencies.\"@x/one\"]\n//! version = \"^0.1.0\"\n//! effects = []\n//! optional = false\n//! features = []\n//! path = \"lib1\"\n//!\n//! [script]\n//! lock = \"inline\"\n//!\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! interface_mif = \"mif:blake3:1e088a0fd36497a2d94b8b6e526fd4c2ef8cb1e4501e6cf18b1ba18b7edb664b\"\n//!\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! interface_mif = \"mif:blake3:e36d0509380f51237296245342564117addfc4a13cf19eaf9b2211dde0b63680\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_mif_bad2.ves",
+        b"//! ```loom\n//! [dependencies.\"@x/one\"]\n//! version = \"^0.1.0\"\n//! effects = []\n//! optional = false\n//! features = []\n//! path = \"lib1\"\n//!\n//! [script]\n//! lock = \"inline\"\n//!\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! interface_mif = \"mif:blake3:1e098a0fd36497a2d94b8b6e526fd4c2ef8cb1e4501e6cf18b1ba18b7edb664b\"\n//!\n//! [lock.\"@x/two\"]\n//! source_blake3 = \"87e5e53979e11e329cec63f4ddb9a092bb2ada39e992e6c8f7a5fe1cf9354267\"\n//! interface_mif = \"mif:blake3:e36e0509380f51237296245342564117addfc4a13cf19eaf9b2211dde0b63680\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "lock_nodep.ves",
+        b"//! ```loom\n//! [lock.\"@x/one\"]\n//! source_blake3 = \"a2e9cdc2ed91901d2b21cd52dcd409860550d1d78f78ea00df2f6d0300fa2d43\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "dep_effect.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/two\" = { version = \"0.1.0\", path = \"deps/lib2\" }\n//! ```\nuse @x/two::{two};\nfn main() -> i64 eff [Alloc] { two() }\n",
+    ),
 ];
 /// Launcher argument lists over `SCRIPT_FIXTURES`.
 const SCRIPT_CASES: &[&[&str]] = &[
@@ -931,6 +1066,37 @@ const SCRIPT_CASES: &[&[&str]] = &[
     &["doc_header.ves"],
     &["not_utf8.ves"],
     &["lock.ves"],
+    &["run", "--locked", "seven.ves"],
+    &["dep1.ves"],
+    &["run", "--jit", "dep1.ves"],
+    &["--aot", "dep1.ves"],
+    &["--jit", "dep1.ves"],
+    &["run", "dep1.ves", "--", "x"],
+    &["run", "--locked", "dep1.ves"],
+    &["dep_unused.ves"],
+    &["sub/dep_sub.ves"],
+    &["dep_ceil.ves"],
+    &["dep_missing.ves"],
+    &["dep_undeclared.ves"],
+    &["run", "--locked", "dep_undeclared.ves"],
+    &["dep_effect.ves"],
+    &["lock_nomif.ves"],
+    &["lock_src_bad.ves"],
+    &["lock_short.ves"],
+    &["lock_name.ves"],
+    &["comp.ves"],
+    &["comp_bad.ves"],
+    &["comp_both.ves"],
+    &["lock_embed.ves"],
+    &["lock_rich.ves"],
+    &["lock_mif_bad.ves"],
+    &["lock_mif_bad2.ves"],
+    &["run", "--locked", "lock_rich.ves"],
+    &["lock_nodep.ves"],
+    &["run", "--locked", "comp.ves"],
+    &["run", "--locked", "lock_nomif.ves"],
+    &["run", "--locked", "lock_short.ves"],
+    &["run", "--locked", "dep_unused.ves"],
 ];
 
 /// Sources for `vesper jit FILE` (#6757): `main` values of each kind, an entry
@@ -999,6 +1165,106 @@ fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     );
 }
 
+/// Scripts for `vesper resolve --embed` (#6921), run over the dependency
+/// packages of `SCRIPT_FIXTURES`: the fence the Rust launcher writes, byte
+/// for byte, for line endings, shebangs, doc headers, and dependency forms.
+const EMBED_FIXTURES: &[(&str, &[u8])] = &[
+    ("e_plain.ves", b"fn main() -> i64 { 7 }\n"),
+    (
+        "e_shebang.ves",
+        b"#!/usr/bin/env vesper\n// hi\nfn main() -> i64 { 7 }\n",
+    ),
+    ("e_doc.ves", b"//! A doc.\n\nfn main() -> i64 { 7 }\n"),
+    ("e_crlf.ves", b"fn main() -> i64 { 7 }\r\n"),
+    ("e_bom.ves", b"\xef\xbb\xbffn main() -> i64 { 7 }\n"),
+    ("e_nonl.ves", b"//! A doc.\nfn main() -> i64 { 7 }\n"),
+    (
+        "e_edition.ves",
+        b"//! ```loom\n//! edition = \"2026\"\n//! # comment\n//! [script]\n//! tier = \"jit\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_aot.ves",
+        b"#!/usr/bin/env vesper\n//! ```loom\n//! [script]\n//! tier = \"aot\"\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_dep.ves",
+        b"//! ```loom\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! [script]\n//! lock = \"inline\"\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
+    (
+        "e_dep_crlf.ves",
+        b"//! ```loom\r\n//! [dependencies]\r\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\r\n//! ```\r\nuse @x/one::{one};\r\nfn main() -> i64 { one() }\r\n",
+    ),
+    (
+        "e_rich.ves",
+        b"//! Rich.\n//! ```loom\n//! [dependencies]\n//! \"@x/rich\" = { version = \"~0.1\", path = \"deps/lib3\" }\n//! \"@x/one\" = { version = \"=0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/rich::{origin, Point, Shape, size, clamp};\nuse @x/one::{one};\nfn main() -> i64 { wrapping_add(wrapping_add(size(Shape::Box(origin(), Point { x: 3, y: 4 })), clamp(100, 0, 30)), one()) }\n",
+    ),
+];
+/// Fewest embed cases (each run twice: the second must change nothing) that
+/// must be answered rather than declined.
+const EMBED_MIN_COMPARED: usize = 10;
+
+/// `vesper resolve --embed SCRIPT.ves`: the native Rust-free `vesper`
+/// rewrites each script as the Rust compiler does (a decline is skipped).
+fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
+    let make = |name: &str| {
+        let dir = scratch.join(name);
+        for (file, text) in SCRIPT_FIXTURES.iter().chain(EMBED_FIXTURES) {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    };
+    let (ours_dir, theirs_dir) = (make("embed-ours"), make("embed-theirs"));
+    let mut compared = 0;
+    for (name, _) in EMBED_FIXTURES {
+        for round in 0..2 {
+            let args = ["resolve", "--embed", name];
+            let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
+            if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+                // The default fence of a script with none carries a ceiling,
+                // which a second pass declines.
+                break;
+            }
+            let theirs = run(Command::new(compiler).args(args).current_dir(&theirs_dir)).unwrap();
+            assert_eq!(
+                (ours.status.code(), &ours.stdout, &ours.stderr),
+                (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+                "vesper resolve --embed {name} (round {round}) answers differently"
+            );
+            assert_eq!(
+                std::fs::read(ours_dir.join(name)).unwrap(),
+                std::fs::read(theirs_dir.join(name)).unwrap(),
+                "vesper resolve --embed {name} (round {round}) writes a different script"
+            );
+            if round == 0 {
+                compared += 1;
+            }
+        }
+    }
+    for args in [
+        &["resolve", "--embed"][..],
+        &["resolve", "--embed", "missing.ves"],
+        &["resolve", "--embed", "e_plain.ves", "extra"],
+    ] {
+        let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(Command::new(compiler).args(args).current_dir(&theirs_dir)).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {args:?} answers differently"
+        );
+    }
+    assert!(
+        compared >= EMBED_MIN_COMPARED,
+        "only {compared} of {} embed scripts ran in the Rust-free vesper",
+        EMBED_FIXTURES.len()
+    );
+}
+
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
 /// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
 /// manifest and dependency forms decline and are skipped.
@@ -1006,7 +1272,9 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in SCRIPT_FIXTURES {
-        std::fs::write(dir.join(name), text).unwrap();
+        let file = dir.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
     }
     let mut compared = 0;
     for case in SCRIPT_CASES {
@@ -1026,6 +1294,149 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
         compared >= SCRIPT_MIN_COMPARED,
         "only {compared} of {} script cases ran in the Rust-free vesper",
         SCRIPT_CASES.len()
+    );
+}
+
+/// Scripts of `check_std_script` (#6624 slice 5): standard scripting imports,
+/// which the Rust-free `vesper` builds natively and runs.
+const STD_SCRIPT_FIXTURES: &[(&str, &[u8])] = &[
+    (
+        "hello.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/env::{arg_count};\n\nfn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {\n    handle Fail[IoError] in {\n        write_stdout(\"hello from a script\\n\".as_bytes());\n        wrapping_i64(wrapping_add(arg_count(), 40))\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "args.ves",
+        b"use @vesper-std/fs::{IoError, write_stdout};\nuse @vesper-std/env::{arg_bytes, arg_count};\n\nfn main() -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {\n    handle Fail[IoError] in {\n        let mut i: u64 = 0;\n        loop {\n            if i >= arg_count() {\n                break;\n            }\n            match arg_bytes(i) {\n                Option::Some(a) => {\n                    write_stdout(a.as_slice());\n                    write_stdout(\"\\n\".as_bytes());\n                },\n                Option::None => {},\n            }\n            i = wrapping_add(i, 1);\n        }\n        wrapping_i64(arg_count())\n    } with {\n        return v => v,\n        raise(_e, _) => 1,\n    }\n}\n",
+    ),
+    (
+        "exit7.ves",
+        b"use @vesper-std/process::{exit};\n\nfn main() -> i64 eff [Ffi[StdProcess]] {\n    exit(7);\n    0\n}\n",
+    ),
+    (
+        "bad.ves",
+        b"use @vesper-std/fs::{write_stdout};\n\nfn main() -> i64 {\n    nope\n}\n",
+    ),
+];
+
+/// Launcher argument lists over `STD_SCRIPT_FIXTURES`.
+const STD_SCRIPT_CASES: &[&[&str]] = &[
+    &["hello.ves"],
+    &["hello.ves", "a", "b"],
+    &["--aot", "hello.ves", "q"],
+    &["run", "hello.ves", "--", "x"],
+    &["run", "--aot", "args.ves", "--", "p", "q r"],
+    &["args.ves", "x", "y z"],
+    &["args.ves"],
+    &["exit7.ves"],
+    &["bad.ves"],
+    &["run", "--locked", "hello.ves"],
+];
+/// The fewest standard-import cases the Rust-free `vesper` must run.
+const STD_SCRIPT_MIN_COMPARED: usize = 7;
+
+/// Scripts that import the standard scripting libraries: the native
+/// Rust-free `vesper` builds and runs them with the script's path as its
+/// program name, as the Rust compiler's default tier does.
+fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/vesper-std");
+    if !std_dir.join("fs/Loom.toml").is_file() {
+        eprintln!("skipped the standard-import scripts: no packages/vesper-std");
+        return;
+    }
+    let dir = scratch.join("std-script");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in STD_SCRIPT_FIXTURES {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let cache = scratch.join("std-script-cache");
+    let mut compared = 0;
+    for case in STD_SCRIPT_CASES {
+        let mut ours = Command::new(exe);
+        ours.args(*case).current_dir(&dir);
+        let mut theirs = Command::new(compiler);
+        theirs.args(*case).current_dir(&dir);
+        for command in [&mut ours, &mut theirs] {
+            command
+                .env("VESPER_STD_PATH", &std_dir)
+                .env("VESPER_SCRIPT_CACHE", &cache);
+        }
+        let ours = run(&mut ours).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run(&mut theirs).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper {case:?} answers differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= STD_SCRIPT_MIN_COMPARED,
+        "only {compared} of {} standard-import cases ran in the Rust-free vesper",
+        STD_SCRIPT_CASES.len()
+    );
+}
+
+/// The request streams `vesper sim-host` serves in `check_sim_host`: a
+/// program, the protocol's errors, malformed lines and framing.
+const SIM_HOST_STREAMS: &[&str] = &[
+    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n",
+    "{\"load\":{\"source\":\"fn main() -> u64 { nope }\"}}\n{\"load\":{\"source\":\"fn main() -> u64 { 7 }\"}}\n",
+    "{\"load\":{\"source\":\"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }\"}}\n{\"begin\":{\"machine\":3,\"entry\":\"main\",\"arguments\":[],\"fuel\":100000,\"optimize\":true}}\n{\"write\":{\"machine\":3,\"index\":0,\"value\":{\"u\":[41,64]}}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n{\"drop\":{\"machine\":3}}\n{\"resume\":{\"machine\":3,\"value\":{\"b\":true}}}\n",
+    "{\"load\":{\"source\":\"fn main( {\"}}\n",
+    "{\"begin\":{\"machine\":1,\"entry\":\"main\",\"arguments\":[]}}\n{\"zz\":1}\n[]\n{}\n",
+    "\n  \n{\"drop\":{\"machine\":1}}\r\n{\"write\":{\"machine\":1,\"index\":0,\"value\":{\"u\":[1,64]}}}\r\n",
+    "{\"resume\":{\"machine\":1,\"value\":{\"d\":[\"T\",\"C\",{},true]}}}\n{\"resume\":{\"machine\":1,\"value\":{\"q\":1}}}",
+    "{\"zz\":1}\nnot json\n{\"zz\":2}\n",
+    "",
+];
+/// The fewest streams the Rust-free `vesper sim-host` must answer.
+const SIM_HOST_MIN_COMPARED: usize = 7;
+
+/// Runs `command` with `stream` on its standard input.
+fn run_with_input(command: &mut Command, stream: &str) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    let mut input = child.stdin.take().ok_or("no standard input")?;
+    input
+        .write_all(stream.as_bytes())
+        .map_err(|e| format!("{command:?}: {e}"))?;
+    drop(input);
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{command:?}: {e}"))
+}
+
+/// `vesper sim-host` (#6622): the native Rust-free `vesper` reads its
+/// requests from standard input and answers each as the Rust compiler's host
+/// does; a stream it declines (a request that needs a machine) is skipped.
+fn check_sim_host(exe: &Path, compiler: &Path) {
+    let mut compared = 0;
+    for stream in SIM_HOST_STREAMS {
+        let ours = run_with_input(Command::new(exe).arg("sim-host"), stream).unwrap();
+        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+            continue;
+        }
+        let theirs = run_with_input(Command::new(compiler).arg("sim-host"), stream).unwrap();
+        assert_eq!(
+            (ours.status.code(), &ours.stdout, &ours.stderr),
+            (theirs.status.code(), &theirs.stdout, &theirs.stderr),
+            "vesper sim-host answers {stream:?} differently"
+        );
+        compared += 1;
+    }
+    assert!(
+        compared >= SIM_HOST_MIN_COMPARED,
+        "only {compared} of {} sim-host streams ran in the Rust-free vesper",
+        SIM_HOST_STREAMS.len()
     );
 }
 
@@ -1086,6 +1497,8 @@ fn stage2_builds_the_rust_free_vesper() {
         );
     }
     check_script(&exe, &compiler, scratch);
+    check_embed(&exe, &compiler, scratch);
+    check_std_script(&exe, &compiler, scratch);
     check_jit_source(&exe, &compiler, scratch);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {
@@ -1103,6 +1516,7 @@ fn stage2_builds_the_rust_free_vesper() {
     }
     check_ebpf_load(&exe, &compiler, scratch);
     check_verify_extract(&exe, &compiler, scratch);
+    check_sim_host(&exe, &compiler);
     let input = scratch.join("usage-mode.ves");
     let source = "fn id[T: mod copy](value: T) -> T { value }\n";
     std::fs::write(&input, source).unwrap();

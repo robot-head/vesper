@@ -23,6 +23,35 @@ const KEY_DEPENDENCIES: Str = "dependencies";
 const KEY_SCRIPT: Str = "script";
 const KEY_LOCK: Str = "lock";
 const KEY_TIER: Str = "tier";
+const KEY_VERSION: Str = "version";
+const KEY_SOURCE_BLAKE3: Str = "source_blake3";
+const KEY_INTERFACE_MIF: Str = "interface_mif";
+const FLAG_SET: u8 = 49;
+const FLAG_CLEAR: u8 = 48;
+const COLON: u8 = 58;
+const KEY_PATH: Str = "path";
+const KEY_EFFECTS: Str = "effects";
+const KEY_FEATURES: Str = "features";
+const KEY_OPTIONAL: Str = "optional";
+const FIELD_END: u8 = 0;
+const SCOPE_MARK: u8 = 64;
+const SCOPE_SEPARATOR: u8 = 47;
+const DOT: u8 = 46;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+const CARET: u8 = 94;
+const TILDE: u8 = 126;
+const EQUALS: u8 = 61;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+// A version requirement has one to three numeric parts.
+const MAX_VERSION_PARTS: u64 = 3;
+// The std libraries are not path dependencies of a script.
+const STD_SCOPE: Str = "@vesper-std/";
 const TIER_AOT: Str = "aot";
 const TIER_JIT: Str = "jit";
 const TIER_SANDBOX: Str = "sandbox";
@@ -78,9 +107,30 @@ pub struct Front {
     pub edition: ChunkSeq[u8],
     // The names in `capability_ceiling`.
     pub ceiling_count: u64,
+    // `[dependencies]`: how many, and each as `name NUL version NUL path
+    // NUL` in source order.
+    pub dep_count: u64,
+    pub deps: ChunkSeq[u8],
+    // `script.lock` when given.
+    pub has_lock_name: bool,
+    pub lock_name: ChunkSeq[u8],
+    // `[lock]`: how many entries, each as `name NUL source_blake3 NUL
+    // flag mif NUL` (flag `1` when `interface_mif` is given, else `0`).
+    pub lock_count: u64,
+    pub locks: ChunkSeq[u8],
+    // Whether the fence gave a `capability_ceiling` or `forbid_unsafe_ffi`
+    // (`resolve --embed` writes neither back).
+    pub has_ceiling: bool,
+    pub has_forbid: bool,
+    // The byte range of the whole fence (its lines, newlines included), and
+    // where the `//!` header ends.
+    pub has_fence: bool,
+    pub fence_start: u64,
+    pub fence_end: u64,
+    pub header_end: u64,
 }
 
-fn front_new(kind: u64) -> Front {
+pub fn front_new(kind: u64) -> Front {
     Front {
         kind: kind,
         message: ChunkSeq::new[u8](),
@@ -89,6 +139,18 @@ fn front_new(kind: u64) -> Front {
         has_edition: false,
         edition: ChunkSeq::new[u8](),
         ceiling_count: 0,
+        dep_count: 0,
+        deps: ChunkSeq::new[u8](),
+        has_lock_name: false,
+        lock_name: ChunkSeq::new[u8](),
+        lock_count: 0,
+        locks: ChunkSeq::new[u8](),
+        has_ceiling: false,
+        has_forbid: false,
+        has_fence: false,
+        fence_start: 0,
+        fence_end: 0,
+        header_end: 0,
     }
 }
 
@@ -101,6 +163,10 @@ fn fault(in text: Slice[u8]) -> Front {
     f.message.extend(in INVALID_PACKAGE.as_bytes());
     f.message.extend(in text);
     f
+}
+
+pub fn has_bom(in source: Slice[u8]) -> bool {
+    starts_with(in source, in UTF8_BOM)
 }
 
 pub fn bom_len() -> u64 {
@@ -278,6 +344,9 @@ pub fn read_front(in source: Slice[u8]) -> Front {
     let mut has_body = false;
     let mut open = false;
     let mut pos = start;
+    let mut fence_start: u64 = 0;
+    let mut fence_end: u64 = 0;
+    let mut has_fence = false;
     loop {
         if pos >= source.len() || !starts_with(in source[pos..source.len()], in INNER_DOC_PREFIX) {
             break;
@@ -311,8 +380,11 @@ pub fn read_front(in source: Slice[u8]) -> Front {
             }
             open = true;
             has_body = true;
+            fence_start = pos;
         } else if open && eq(in line, in CLOSE_FENCE) {
             open = false;
+            has_fence = true;
+            fence_end = end;
         } else if open {
             body.extend(in doc);
             body.push(LF);
@@ -328,25 +400,24 @@ pub fn read_front(in source: Slice[u8]) -> Front {
         return declined();
     }
     if !has_body {
-        return front_new(front_none());
+        let mut none = front_new(front_none());
+        none.header_end = pos;
+        return none;
     }
-    manifest(in body.as_slice())
+    let mut f = manifest(in body.as_slice());
+    f.has_fence = has_fence;
+    f.fence_start = fence_start;
+    f.fence_end = fence_end;
+    f.header_end = pos;
+    f
 }
 
 // How many values the table `id` holds (`none` for a value that is not a
 // table).
-fn table_len(in d: Doc, id: u32) -> Option[u64] {
+pub fn table_len(in d: Doc, id: u32) -> Option[u64] {
     match d.table_values(id) {
         Option::Some(values) => Option::Some(values.len()),
         Option::None => Option::None,
-    }
-}
-
-// A table that has no entries (`[dependencies]` of a script with none).
-fn empty_table(in d: Doc, id: u32) -> bool {
-    match table_len(in d, id) {
-        Option::Some(n) => n == 0,
-        Option::None => false,
     }
 }
 
@@ -384,6 +455,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_CEILING) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
+            f.has_ceiling = true;
             let names = match d.array_values(id) {
                 Option::Some(v) => v,
                 Option::None => return declined(),
@@ -400,6 +472,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_FORBID_UNSAFE_FFI) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
+            f.has_forbid = true;
             match d.boolean(id) {
                 Option::Some(_) => (),
                 Option::None => return declined(),
@@ -410,7 +483,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_DEPENDENCIES) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            if !empty_table(in d, id) {
+            if !dependencies(in d, id, inout f) {
                 return declined();
             }
         },
@@ -419,7 +492,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_LOCK) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            if !empty_table(in d, id) {
+            if !lock_entries(in d, id, inout f) {
                 return declined();
             }
         },
@@ -428,8 +501,7 @@ fn manifest(in text: Slice[u8]) -> Front {
     match d.field(root, KEY_SCRIPT) {
         Option::Some(id) => {
             known = wrapping_add(known, 1);
-            f.tier = script_options(in d, id);
-            if f.tier == DECLINED_TIER {
+            if !script_options(in d, id, inout f) {
                 return declined();
             }
         },
@@ -441,6 +513,178 @@ fn manifest(in text: Slice[u8]) -> Front {
     f
 }
 
+fn lower_alnum(c: u8) -> bool {
+    (c >= LOWER_A && c <= LOWER_Z) || (c >= DIGIT_ZERO && c <= DIGIT_NINE)
+}
+
+// `@scope/name` in the plain lowercase spelling.
+pub fn plain_package_name(in name: Slice[u8]) -> bool {
+    if name.len() < 4 || name.try_get(0).unwrap_or(0) != SCOPE_MARK {
+        return false;
+    }
+    if starts_with(in name, in STD_SCOPE) {
+        return false;
+    }
+    let mut separators: u64 = 0;
+    for i in 1..name.len() {
+        let c = name.try_get(i).unwrap_or(0);
+        if c == SCOPE_SEPARATOR {
+            separators = wrapping_add(separators, 1);
+            if i == 1 || i == wrapping_sub(name.len(), 1) {
+                return false;
+            }
+        } else if !(lower_alnum(c) || c == DASH || c == UNDERSCORE) {
+            return false;
+        }
+    }
+    separators == 1
+}
+
+// `N`, `N.N` or `N.N.N`, optionally led by `^`, `~` or `=`.
+pub fn plain_version(in v: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    if v.len() > 0 {
+        let c = v.try_get(0).unwrap_or(0);
+        if c == CARET || c == TILDE || c == EQUALS {
+            i = 1;
+        }
+    }
+    let mut parts: u64 = 0;
+    let mut digits: u64 = 0;
+    loop {
+        if i >= v.len() {
+            break;
+        }
+        let c = v.try_get(i).unwrap_or(0);
+        if c >= DIGIT_ZERO && c <= DIGIT_NINE {
+            digits = wrapping_add(digits, 1);
+        } else if c == DOT && digits > 0 {
+            parts = wrapping_add(parts, 1);
+            digits = 0;
+        } else {
+            return false;
+        }
+        i = wrapping_add(i, 1);
+    }
+    if digits == 0 {
+        return false;
+    }
+    wrapping_add(parts, 1) <= MAX_VERSION_PARTS
+}
+
+// A path made of letters, digits, `_`, `-`, `.` and `/`.
+pub fn plain_path(in p: Slice[u8]) -> bool {
+    if p.len() == 0 {
+        return false;
+    }
+    for i in 0..p.len() {
+        let c = p.try_get(i).unwrap_or(0);
+        let ok = lower_alnum(c)
+            || (c >= UPPER_A && c <= UPPER_Z)
+            || c == DASH
+            || c == UNDERSCORE
+            || c == DOT
+            || c == SCOPE_SEPARATOR;
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// A string field `key` of table `id`.
+pub fn string_field(in d: Doc, id: u32, in key: Str) -> Option[ChunkSeq[u8]] {
+    match d.field(id, key) {
+        Option::Some(value) => d.string_bytes(value),
+        Option::None => Option::None,
+    }
+}
+
+// The `[dependencies]` table: path dependencies written as `{ version =
+// "N.N.N", path = "..." }` and nothing else (features, effects and registry
+// dependencies are left to the Rust loader). False for any other shape.
+fn dependencies(in d: Doc, id: u32, inout f: Front) -> bool {
+    let n = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for i in 0..n {
+        let name = match d.entry_name(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let value = match d.entry_value(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_package_name(in name.as_slice()) {
+            return false;
+        }
+        // `version` and `path`, and the keys `resolve --embed` spells out
+        // with their defaults: `effects = []`, `optional = false` and
+        // `features = []`.
+        let total = match table_len(in d, value) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let mut known: u64 = 2;
+        match d.field(value, KEY_EFFECTS) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                if !empty_array(in d, id) {
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+        match d.field(value, KEY_FEATURES) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                if !empty_array(in d, id) {
+                    return false;
+                }
+            },
+            Option::None => (),
+        }
+        match d.field(value, KEY_OPTIONAL) {
+            Option::Some(id) => {
+                known = wrapping_add(known, 1);
+                match d.boolean(id) {
+                    Option::Some(optional) => {
+                        if optional {
+                            return false;
+                        }
+                    },
+                    Option::None => return false,
+                }
+            },
+            Option::None => (),
+        }
+        if total != known {
+            return false;
+        }
+        let version = match string_field(in d, value, in KEY_VERSION) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let path = match string_field(in d, value, in KEY_PATH) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_version(in version.as_slice()) || !plain_path(in path.as_slice()) {
+            return false;
+        }
+        f.deps.extend(in name.as_slice());
+        f.deps.push(FIELD_END);
+        f.deps.extend(in version.as_slice());
+        f.deps.push(FIELD_END);
+        f.deps.extend(in path.as_slice());
+        f.deps.push(FIELD_END);
+    }
+    f.dep_count = n;
+    true
+}
+
 fn is_none_string(in d: Doc, id: u32) -> bool {
     match d.string_bytes(id) {
         Option::Some(_) => false,
@@ -448,40 +692,129 @@ fn is_none_string(in d: Doc, id: u32) -> bool {
     }
 }
 
-// A value no driver tier takes: `[script]` holds more than a known tier.
-const DECLINED_TIER: u64 = 255;
-
-// The `[script]` table: only `tier = "aot" | "jit" | "sandbox"`.
-fn script_options(in d: Doc, id: u32) -> u64 {
+// The `[script]` table: `tier = "aot" | "jit" | "sandbox"` and `lock = "..."`.
+// False for any other shape.
+fn script_options(in d: Doc, id: u32, inout f: Front) -> bool {
     let total = match table_len(in d, id) {
         Option::Some(n) => n,
-        Option::None => return DECLINED_TIER,
+        Option::None => return false,
     };
-    let mut tier = script_tier_none();
+    let mut known: u64 = 0;
     match d.field(id, KEY_TIER) {
         Option::Some(value) => {
-            if total != 1 {
-                return DECLINED_TIER;
-            }
+            known = wrapping_add(known, 1);
             let v = match d.string_bytes(value) {
                 Option::Some(v) => v,
-                Option::None => return DECLINED_TIER,
+                Option::None => return false,
             };
             if eq(in v.as_slice(), in TIER_AOT) {
-                tier = script_tier_aot();
+                f.tier = script_tier_aot();
             } else if eq(in v.as_slice(), in TIER_JIT) {
-                tier = script_tier_jit();
+                f.tier = script_tier_jit();
             } else if eq(in v.as_slice(), in TIER_SANDBOX) {
-                tier = script_tier_sandbox();
+                f.tier = script_tier_sandbox();
             } else {
-                return DECLINED_TIER;
+                return false;
             }
         },
-        Option::None => {
-            if total != 0 {
-                return DECLINED_TIER;
-            }
-        },
+        Option::None => (),
     }
-    tier
+    match d.field(id, KEY_LOCK) {
+        Option::Some(value) => {
+            known = wrapping_add(known, 1);
+            match d.string_bytes(value) {
+                Option::Some(v) => {
+                    f.has_lock_name = true;
+                    f.lock_name.extend(in v.as_slice());
+                },
+                Option::None => return false,
+            }
+        },
+        Option::None => (),
+    }
+    known == total
+}
+
+// The `[lock]` table (or a companion lock's): `"@scope/name" = {
+// source_blake3 = "...", interface_mif = "..." }`, appended to `f.locks`.
+// False for any other shape.
+pub fn lock_entries(in d: Doc, id: u32, inout f: Front) -> bool {
+    let n = match table_len(in d, id) {
+        Option::Some(n) => n,
+        Option::None => return false,
+    };
+    for i in 0..n {
+        let name = match d.entry_name(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let value = match d.entry_value(id, i) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        if !plain_package_name(in name.as_slice()) {
+            return false;
+        }
+        let total = match table_len(in d, value) {
+            Option::Some(t) => t,
+            Option::None => return false,
+        };
+        let source = match string_field(in d, value, in KEY_SOURCE_BLAKE3) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let mif = string_field(in d, value, in KEY_INTERFACE_MIF);
+        let expected = match mif {
+            Option::Some(_) => 2,
+            Option::None => 1,
+        };
+        if total != expected || !plain_digest_text(in source.as_slice()) {
+            return false;
+        }
+        f.locks.extend(in name.as_slice());
+        f.locks.push(FIELD_END);
+        f.locks.extend(in source.as_slice());
+        f.locks.push(FIELD_END);
+        match mif {
+            Option::Some(text) => {
+                if !plain_digest_text(in text.as_slice()) {
+                    return false;
+                }
+                f.locks.push(FLAG_SET);
+                f.locks.extend(in text.as_slice());
+            },
+            Option::None => f.locks.push(FLAG_CLEAR),
+        }
+        f.locks.push(FIELD_END);
+    }
+    f.lock_count = n;
+    true
+}
+
+// A digest's text: printable ASCII without quotes or backslashes.
+fn plain_digest_text(in v: Slice[u8]) -> bool {
+    for i in 0..v.len() {
+        let c = v.try_get(i).unwrap_or(0);
+        let ok = lower_alnum(c) || c == COLON;
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// An array with no element.
+fn empty_array(in d: Doc, id: u32) -> bool {
+    match d.array_values(id) {
+        Option::Some(values) => values.len() == 0,
+        Option::None => false,
+    }
+}
+
+// Whether table `id` holds exactly `count` entries.
+pub fn has_fields(in d: Doc, id: u32, count: u64) -> bool {
+    match table_len(in d, id) {
+        Option::Some(n) => n == count,
+        Option::None => false,
+    }
 }

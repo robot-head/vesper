@@ -178,10 +178,17 @@ pub const FINDING_KEPT: u8 = 12;
 // An access of a sequence a `for` loop iterates in place that writes, lends
 // it `inout` or moves it (E0301).
 pub const FINDING_LOOP_PLACE: u8 = 13;
+// The same access against the match a lent `for` loop lowers to (E0301, the
+// second row of a lent loop's conflict).
+pub const FINDING_MATCH_BORROW: u8 = 14;
 // A mutation of a `let` binding without `mut` (E0313).
 pub const FINDING_FROZEN: u8 = 4;
 // Two `inout` arguments naming one binding (two E0301 rows).
 pub const FINDING_LOAN: u8 = 6;
+// An `inout` argument and a later shared `in` argument of a call naming one
+// aggregate binding (E0301, the overlap row only: the shared access is not an
+// active-loan conflict).
+pub const FINDING_OVERLAP: u8 = 15;
 
 // `moved_start` of a binding whose consumption has several causes (both
 // branches of an `if` consumed it): a later use cannot name them.
@@ -366,6 +373,18 @@ pub fn copy_slice_iter(inout ck: Ck, e: u32) -> bool {
     } else {
         iter
     };
+    // An interval view of a field path (`g.operations[a..b]`) is a slice.
+    if iter.kind == E_INDEX && iter.y != 0 && base.kind == E_FIELD {
+        let ty = ex_type(in ck, e);
+        if ty == NONE32 {
+            return false;
+        }
+        let node = ck.ctx.types.node(ty);
+        return node.kind == TyKind::Named
+            && node.name == ck.ctx.world.k.slice
+            && node.n == 1
+            && mode_at(inout ck, ck.ctx.types.arg(ty, 0), iter.start) == TyMode::Copy;
+    }
     // A field path of a binding (`g.operations`) is a place as well.
     let field = iter.kind == E_FIELD;
     if base.kind != E_NAME && !field {
@@ -432,13 +451,44 @@ pub fn seq_place_iter(inout ck: Ck, e: u32) -> bool {
     node.kind == TyKind::Tuple || node.name == ck.ctx.world.k.chunk_seq
 }
 
-// The place a `for` iterates: the receiver of a whole view, else `e`.
+// The place a `for` iterates: the receiver of a whole view or the base of an
+// interval view (`Place`'s `view_base`), else `e`.
 pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
     let view = shared_view_base(in ck, e);
     if view != NONE32 {
         return view;
     }
+    let iter = ck.ex(e);
+    if iter.kind == E_INDEX && iter.y != 0 {
+        return iter.x;
+    }
     e
+}
+
+// The place a mention of a binding belongs to: the name `e` extended by the
+// field accesses around it, up to a method name (`g.ops` in `g.ops.push(1)`).
+pub fn mention_place(in ck: Ck, e: u32) -> u32 {
+    let mut at = e;
+    loop {
+        let parent = field_parent(in ck, at);
+        if parent == NONE32 || is_callee(in ck, parent) {
+            return at;
+        }
+        at = parent;
+    }
+    at
+}
+
+// Whether the field paths `a` and `b` of one binding overlap: one is a
+// prefix of the other.
+pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        if u32_at(in a, i) != u32_at(in b, i) {
+            return false;
+        }
+    }
+    true
 }
 
 // The expression whose field `x` is `e` (an `E_FIELD`), or NONE32.
@@ -506,16 +556,31 @@ pub fn loop_place_touched(in ck: Ck, e: u32, start: u64, end: u64) -> bool {
     false
 }
 
+// Whether the lent loop `e` iterates a sequence place (not a slice binding
+// or a view, which no write can reach).
+pub fn lent_seq_place(inout ck: Ck, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named && node.name == ck.ctx.world.k.chunk_seq
+}
+
 // Whether `e` iterates a sequence place of affine elements with a name or
 // `_` pattern: the loop lends each element as an `in` view
 // (`Plan::Seq { lend }`).
 pub fn lent_iter(inout ck: Ck, e: u32, pat: u32) -> bool {
     let iter = ck.ex(e);
-    if iter.kind != E_NAME && iter.kind != E_FIELD {
+    // A shared whole view of a place (`env.generics.as_slice()`) lends from
+    // a slice, as does a slice binding.
+    let view = shared_view_base(in ck, e);
+    if iter.kind != E_NAME && iter.kind != E_FIELD && view == NONE32 {
         return false;
     }
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if place_of(in ck, e, inout path) == NONE32 {
+    let place = if view != NONE32 { view } else { e };
+    if place_of(in ck, place, inout path) == NONE32 {
         return false;
     }
     let ty = ex_type(in ck, e);
@@ -523,7 +588,9 @@ pub fn lent_iter(inout ck: Ck, e: u32, pat: u32) -> bool {
         return false;
     }
     let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named || node.name != ck.ctx.world.k.chunk_seq || node.n != 1 {
+    let sequence = node.name == ck.ctx.world.k.chunk_seq && view == NONE32;
+    let slice = node.name == ck.ctx.world.k.slice && (iter.kind == E_NAME || view != NONE32);
+    if node.kind != TyKind::Named || !(sequence || slice) || node.n != 1 {
         return false;
     }
     let kind = ck.pats.pat(pat).kind;
@@ -2000,6 +2067,14 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
             if ty == NONE32 {
                 ty = s.ty;
             }
+            // A linear annotation binds a linear value though the value is typed
+            // otherwise (an unknown annotated type the value does not fit).
+            if !is_infer(in ck, s.ty)
+                && lin_of(inout ck, st.scope, ty) != LIN_YES
+                && lin_of(inout ck, st.scope, s.ty) == LIN_YES
+            {
+                ty = s.ty;
+            }
             let node = ck.ctx.types.node(ty);
             // A bound view (`bind_view`) borrows its source.
             if ty != NONE32 && node.kind == TyKind::Named && node.name == ck.ctx.world.k.slice {
@@ -2328,9 +2403,16 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
             return;
         }
     }
+    // A borrowed parameter owes no consumption (`Checker::closure` binds it
+    // `in`), and a body that names it types an expression at its linear type
+    // (above).
     for i in 0..ck.params.len() {
         let p = ck.param(i);
-        if p.start >= ex.start && p.end <= ex.end && lin_of(inout ck, st.scope, p.ty) != LIN_NO {
+        if p.start >= ex.start
+            && p.end <= ex.end
+            && p.pass != P_IN
+            && lin_of(inout ck, st.scope, p.ty) != LIN_NO
+        {
             st.ok = false;
             return;
         }
@@ -2391,7 +2473,7 @@ fn handled_type(inout ck: Ck, ex: Ex, ty: u32) -> u32 {
 }
 
 // Whether the pattern `pat` binds `name`.
-fn pattern_binds(in ck: Ck, pat: u32, name: u32) -> bool {
+pub fn pattern_binds(in ck: Ck, pat: u32, name: u32) -> bool {
     let p = ck.pats.pat(pat);
     if p.kind == PAT_BIND {
         return match ck.pat_extras.try_get(widen_u64(pat)) {
@@ -2486,7 +2568,7 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     st.frame_id = frame_id;
 }
 
-fn known_scalar(in ck: Ck, ty: u32) -> bool {
+pub fn known_scalar(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -2788,6 +2870,21 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
         // A `match` of a value with no type binds its payloads at generic
         // (linear) types.
         if ex.kind == E_MATCH && is_infer(in ck, ex_type(in ck, ex.x)) {
+            return true;
+        }
+    }
+    // A `let` whose annotation is linear binds a linear value whatever its value
+    // is typed (an unknown annotated type, or a mismatched value).
+    for i in 0..ck.stmts.len() {
+        let s = match ck.stmts.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if !s.is_let || is_infer(in ck, s.ty) {
+            continue;
+        }
+        let value = ck.ex(s.value);
+        if value.start >= lo && value.end <= hi && lin_of(inout ck, lo, s.ty) == LIN_YES {
             return true;
         }
     }
