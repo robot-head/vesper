@@ -24,6 +24,8 @@
 //! (rewritten IR, tensor, eBPF, wasm, export refusals, `--tee`, verified
 //! codegen, call modes, forge inputs, tool-facts), whose answers are the
 //! `helper-*` families.
+#[path = "support/forge_programs.rs"]
+mod forge_programs;
 #[path = "support/goldens.rs"]
 mod goldens;
 mod support;
@@ -834,9 +836,97 @@ fn main() -> i64 {
         r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
 "#,
     ),
+    (
+        "macro_he01",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_he02",
+        r#"macro k($x: expr, $y: expr) -> expr { quote { add2($x, $y) } }
+fn add2(a: i64, b: i64) -> i64 { a }
+fn main() -> i64 { k!(one, two) }
+"#,
+    ),
+    (
+        "macro_he03",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he04",
+        r#"macro k() -> expr { quote { { let a = 1; a } } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he05",
+        r#"macro k() -> expr { quote { zz } }
+macro j() -> expr { quote { yy } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he06",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn a() -> i64 { k!(first) }
+fn b() -> i64 { k!(second) }
+"#,
+    ),
+    (
+        "macro_he07",
+        r#"macro k($x: expr) -> expr { quote { { let q = $x; q } } }
+fn main(a: i64) -> i64 { k!(a::b) }
+"#,
+    ),
+    (
+        "macro_he08",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main(a: i64) -> i64 { let b = k!(a); k!(c) }
+"#,
+    ),
+    (
+        "macro_he09",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nope(1)) }
+"#,
+    ),
+    (
+        "macro_he10",
+        r#"macro k() -> expr { quote { let } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_hf01",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn __forge_local_0(a: i64) -> i64 { a }
+fn main(x: i64) -> i64 { let y = k!(x); y }
+"#,
+    ),
+    (
+        "macro_hf02",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(x: i64) -> i64 { let __forge_local_0 = 1; let z = k!(__forge_local_0); z }
+"#,
+    ),
+    (
+        "macro_hf03",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(__forge_local_1: i64, b: i64) -> i64 { let __forge_local_0 = k!(b); __forge_local_1 }
+"#,
+    ),
+    (
+        "macro_hf04",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(a: i64, b: i64) -> i64 { let __forge_local_2 = k!(a); let __forge_local_0 = k!(b); __forge_local_2 }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 415;
+const MIN_FORGE_INPUT_ANSWERS: usize = 510;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
@@ -1347,11 +1437,84 @@ fn check_forge_inputs(judge: &mut Judge) {
     judge.assert_family("forge input", FAMILY_FORGE_INPUTS, MIN_FORGE_INPUT_ANSWERS);
 }
 
+/// The actions every forge program runs.
+const FORGE_ACTIONS: [&str; 4] = ["check", "expand", "lean", "migrate"];
+/// The family of the macro programs of the root forge tests (#7079).
+const FAMILY_FORGE_PROGRAMS: &str = "helper-forge-programs";
+/// Program cases the Rust-free `vesper forge` must answer (not decline).
+const MIN_FORGE_PROGRAM_ANSWERS: usize = 73;
+
+/// The arguments of every `forge` case over the macro programs of the root
+/// forge tests ([`forge_programs`]), run in `dir`: each program under the
+/// default policy and under each of its grants.
+fn forge_program_cases(dir: &Path) -> Vec<Vec<String>> {
+    let write = |name: &str, text: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let deep = forge_programs::deep_program();
+    let mut programs: Vec<(String, String, &[forge_programs::Grant])> = forge_programs::PROGRAMS
+        .iter()
+        .map(|p| (p.name.to_string(), p.source.to_string(), p.grants))
+        .collect();
+    programs.push(("tuples_deep_nesting".into(), deep, &[]));
+    let mut cases = Vec::new();
+    for (name, source, grants) in &programs {
+        let path = write(&format!("{name}.ves"), source);
+        for action in FORGE_ACTIONS {
+            cases.push(vec!["forge".to_string(), action.to_string(), path.clone()]);
+        }
+        for grant in *grants {
+            let policy = write(
+                &format!("{name}.{}.policy.json", grant.label),
+                &forge_programs::policy_text(grant),
+            );
+            for action in FORGE_ACTIONS {
+                cases.push(vec![
+                    "forge".to_string(),
+                    action.to_string(),
+                    path.clone(),
+                    "--policy".to_string(),
+                    policy.clone(),
+                ]);
+            }
+        }
+    }
+    cases
+}
+
+/// `forge` over the macro programs of the root forge tests answers as the
+/// shipped compiler did, or declines (#7079).
+fn check_forge_programs(judge: &mut Judge) {
+    let (repo, dir) = (judge.repo, judge.dir);
+    let work = dir.join("forge-programs");
+    std::fs::create_dir_all(&work).unwrap();
+    for args in forge_program_cases(&work) {
+        judge.run(FAMILY_FORGE_PROGRAMS, &args, repo, &Settle::default());
+    }
+    eprintln!(
+        "forge programs: {} answered, {} declined",
+        judge.answered(FAMILY_FORGE_PROGRAMS),
+        judge
+            .declined
+            .get(FAMILY_FORGE_PROGRAMS)
+            .copied()
+            .unwrap_or(0)
+    );
+    judge.assert_family(
+        "forge program",
+        FAMILY_FORGE_PROGRAMS,
+        MIN_FORGE_PROGRAM_ANSWERS,
+    );
+}
+
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// `with_struct` and the nested, linear and generic types are outside it and
-/// are declined, so are the doc comments with a link or a non-ASCII text.
+/// Structs and enums of scalar fields are in it (slice 4); nested, linear and
+/// generic types are outside it and declined, so are the doc comments with a
+/// link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1429,10 +1592,10 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 17;
+const MIN_DOC_JSON_ANSWERS: usize = 36;
 
-/// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
-/// compiler, byte for byte, or declines.
+/// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
+/// from the shipped compiler, byte for byte, or decline.
 fn check_doc_json(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("doc-json");
@@ -1440,12 +1603,14 @@ fn check_doc_json(judge: &mut Judge) {
     for (name, text) in DOC_JSON_SOURCES {
         let path = work.join(format!("{name}.ves"));
         std::fs::write(&path, text).unwrap();
-        let args = vec![
-            String::from("doc"),
-            String::from("--json"),
-            path.to_string_lossy().into_owned(),
-        ];
-        judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        for json in [true, false] {
+            let mut args = vec![String::from("doc")];
+            if json {
+                args.push(String::from("--json"));
+            }
+            args.push(path.to_string_lossy().into_owned());
+            judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "doc json: {} answered, {} declined",
@@ -2998,6 +3163,7 @@ fn run_helpers(judge: &mut Judge) {
     check_verified_words(judge);
     check_call_modes(judge);
     check_forge_inputs(judge);
+    check_forge_programs(judge);
     check_doc_json(judge);
     check_tool_facts(judge);
 }
@@ -3020,7 +3186,7 @@ fn cli_front_answers_as_recorded() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-front");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
@@ -3232,7 +3398,7 @@ fn cli_emit_lean_answers_generator_fixtures() {
     with_large_stack(|| {
         let repo = repo();
         let dir = fresh("cli-lean-generators");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
             .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)

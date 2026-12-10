@@ -422,10 +422,6 @@ thread_local! {
     static USED: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     /// The typed error behind a backend failure in [`op_plan`].
     static FAULT: RefCell<Option<FfiError>> = const { RefCell::new(None) };
-    /// The C-ABI trampolines the module being built has, by (Vesper
-    /// function instance, library, callback type): one each (§16.3).
-    pub(crate) static TRAMPOLINES: RefCell<BTreeMap<(String, String, String), u32>> =
-        const { RefCell::new(BTreeMap::new()) };
 }
 /// The call of callback type `callback` of `library` (its signature, with
 /// the pointer first), for the trampoline that lets C call a Vesper
@@ -451,7 +447,6 @@ impl Drop for PlanGuard {
         PLAN.with(|p| *p.borrow_mut() = None);
         USED.with(|u| u.borrow_mut().clear());
         FAULT.with(|f| *f.borrow_mut() = None);
-        TRAMPOLINES.with(|t| t.borrow_mut().clear());
     }
 }
 /// The foreign symbols [`ForeignChecked::jit`] binds for the JIT module
@@ -2101,8 +2096,35 @@ pub mod plan_probe {
                         words.extend([BODY_PARAM_PINNED, 0])
                     }
                 }
-                ParameterType::Slice { element, .. } => {
-                    words.extend([BODY_PARAM_SLICE, element.size() as u64])
+                ParameterType::Slice {
+                    element,
+                    access,
+                    nullable,
+                } => {
+                    words.extend([BODY_PARAM_SLICE, element.size() as u64]);
+                    // A sequence view is lent in place; a tuple (or an
+                    // `Option` of one) is marshalled by its element: the
+                    // table says how.
+                    let (identical, kind) = match element {
+                        sys::Pointee::Scalar(s) => (s.bits() == 64, SLICE_SCALAR),
+                        sys::Pointee::Struct(w) => (
+                            crate::native::ffi::identical_struct(w.layout(), little),
+                            SLICE_STRUCT,
+                        ),
+                    };
+                    enums.push(
+                        u64::from(*nullable)
+                            | u64::from(*access == sys::Access::Inout) << SLICE_WRITES_SHIFT
+                            | u64::from(identical) << SLICE_IDENTICAL_SHIFT,
+                    );
+                    enums.push(kind);
+                    match element {
+                        sys::Pointee::Scalar(s) => enums.push(scalar(*s)),
+                        sys::Pointee::Struct(w) if !identical => {
+                            wire_words(w.layout(), little, &mut enums)
+                        }
+                        sys::Pointee::Struct(_) => {}
+                    }
                 }
                 // A pinned buffer passes its sequence's `(data, len)`.
                 ParameterType::Pinned { .. } => words.extend([BODY_PARAM_PINNED, 0]),
@@ -2150,6 +2172,16 @@ pub mod plan_probe {
                     nullable: true,
                     ..
                 } => words.extend([BODY_PARAM_OPTION_POINTER, scalar(*s)]),
+                // A named Vesper function handed to C as a trampoline of the
+                // callback type: its identity, then its C signature after the
+                // call's other tail words.
+                ParameterType::Function { callback, .. } => {
+                    let Some((key, tail)) = callback_words(&plan.library, callback.name()) else {
+                        return Some((symbol, vec![BODY_CALL_OTHER]));
+                    };
+                    words.extend([BODY_PARAM_FUNCTION, key]);
+                    enums.extend(tail);
+                }
                 _ => return Some((symbol, vec![BODY_CALL_OTHER])),
             }
             if apple && function.variadic_from() == Some(index) {
@@ -2404,6 +2436,14 @@ pub mod plan_probe {
     /// the word is the struct's size, its layout words are in the table
     /// after the fixed words, in parameter order with the enum tables.
     pub const BODY_PARAM_STRUCT_POINTER: u64 = 15;
+    /// A slice parameter's table words: flags (nullable, writable shifted by
+    /// [`SLICE_WRITES_SHIFT`], already in its C layout shifted by
+    /// [`SLICE_IDENTICAL_SHIFT`]), the element kind ([`SLICE_SCALAR`] and its
+    /// scalar, or [`SLICE_STRUCT`] and, unless identical, its wire layout).
+    pub const SLICE_WRITES_SHIFT: u64 = 1;
+    pub const SLICE_IDENTICAL_SHIFT: u64 = 2;
+    pub const SLICE_SCALAR: u64 = 0;
+    pub const SLICE_STRUCT: u64 = 1;
     /// Field kinds in a wire layout's words.
     pub const WIRE_INTEGER: u64 = 0;
     pub const WIRE_BYTES: u64 = 1;
@@ -2416,6 +2456,22 @@ pub mod plan_probe {
     pub const BODY_PARAM_VARIADIC_FIRST: u64 = 256;
     /// A floating-point value: its word is the width, 32 or 64.
     pub const BODY_PARAM_FLOAT: u64 = 12;
+    /// A function handed to C through a callback type (`foreign_trampoline`):
+    /// its word identifies the callback type ([`callback_key`]), and the
+    /// callback's C signature follows the call's other tail words:
+    /// [`callback_words`].
+    pub const BODY_PARAM_FUNCTION: u64 = 16;
+    /// Or-ed into a callback signature word of a float: its width is below.
+    pub const BODY_CARRIER_FLOAT: u64 = 1 << 16;
+    /// A callback signature's result word when it returns nothing.
+    pub const BODY_CALLBACK_NO_RESULT: u64 = 0;
+    /// The result word's presence flag: a callback that returns a value.
+    pub const BODY_CALLBACK_RESULT: u64 = 1;
+    /// The FNV-1a 64-bit offset basis and prime of [`callback_key`].
+    const CALLBACK_KEY_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const CALLBACK_KEY_PRIME: u64 = 0x0100_0000_01b3;
+    /// The separator of `library::callback` in [`callback_key`].
+    const CALLBACK_KEY_SEPARATOR: &str = "::";
     pub const BODY_RESULT_UNIT: u64 = 0;
     pub const BODY_RESULT_SCALAR: u64 = 1;
     pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
@@ -2457,6 +2513,50 @@ pub mod plan_probe {
             sys::Float::F32 => FLOAT_BITS_F32,
             sys::Float::F64 => FLOAT_BITS_F64,
         }
+    }
+
+    /// The identity of callback type `callback` of `library` in a trampoline's
+    /// memo: FNV-1a over `library::callback`.
+    pub fn callback_key(library: &str, callback: &str) -> u64 {
+        [library, CALLBACK_KEY_SEPARATOR, callback]
+            .iter()
+            .flat_map(|part| part.bytes())
+            .fold(CALLBACK_KEY_BASIS, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(CALLBACK_KEY_PRIME)
+            })
+    }
+
+    /// A [`BODY_PARAM_FUNCTION`]'s words: the callback type's key and the
+    /// tail `[n, parameter..., result flag, result?]` of its C signature
+    /// (a scalar word, or [`BODY_CARRIER_FLOAT`] and the width). `None`
+    /// for a callback the body plans leave to the walk: a parameter or
+    /// result other than a scalar or float, or the RISC-V convention that
+    /// extends narrow unsigned words.
+    fn callback_words(library: &str, callback: &str) -> Option<(u64, Vec<u64>)> {
+        let descriptor = super::callback_plan(library, callback).ok()?;
+        if descriptor.abi().convention == sys::CallingConvention::Lp64d {
+            return None;
+        }
+        let word = |t: &sys::ValueType| match t {
+            sys::ValueType::Scalar(s) => {
+                Some(u64::from(s.bits()) | u64::from(s.signed()) << SIGNED_SHIFT)
+            }
+            sys::ValueType::Float(f) => Some(BODY_CARRIER_FLOAT | float_bits(*f)),
+            _ => None,
+        };
+        // The callback's own parameters follow its pointer (`is_indirect`).
+        let mut tail = vec![descriptor.parameters().len() as u64 - 1];
+        for p in &descriptor.parameters()[1..] {
+            let ParameterType::Value(t) = p.ty() else {
+                return None;
+            };
+            tail.push(word(t)?);
+        }
+        match descriptor.result() {
+            sys::ValueType::Unit => tail.push(BODY_CALLBACK_NO_RESULT),
+            t => tail.extend([BODY_CALLBACK_RESULT, word(t)?]),
+        }
+        Some((callback_key(library, callback), tail))
     }
 
     /// `op_plan` of operation `op` of `effect`, with the plan
