@@ -16,13 +16,10 @@ exports_files([
 
 # The tools written in Vesper (#6647): packages/vesper-tool-<name>, built by
 # the shipped compiler's `vesper build` (tools/bazel/vesper_tool.bzl) on every
-# platform, as `vesper-<name>.exe` on Windows. Each replaces the Rust
-# `vesper-<name>` below, except the tools in `_RUST_ON_WINDOWS`. Each is
-# checked against the recorded answers of its Rust twin
-# (crates/vesper-tools/tests/vesper_tools.rs, goldens/, #6970); the Rust
-# binaries stay in crates/vesper-tools until the CI jobs that build them with
-# Cargo (the hybrid CLI suites, the shipped-compiler task) take these tools
-# instead.
+# platform, as `vesper-<name>.exe` on Windows. Each replaced the Rust
+# `vesper-<name>` (deleted for all but simd, #6970) and is checked against the
+# recorded answers of that twin (crates/vesper-tools/tests/vesper_tools.rs,
+# goldens/).
 _VESPER_TOOLS = [
     "audit",
     "cas",
@@ -36,10 +33,6 @@ _VESPER_TOOLS = [
     "tee",
     "traceparent",
 ]
-
-# The tools whose Vesper package has no Windows source yet: they keep the Rust
-# binary there.
-_RUST_ON_WINDOWS = []
 
 [
     vesper_tool(
@@ -57,18 +50,6 @@ _RUST_ON_WINDOWS = []
         actual = ":vesper_tool_" + tool,
     )
     for tool in _VESPER_TOOLS
-    if tool not in _RUST_ON_WINDOWS
-]
-
-[
-    alias(
-        name = "shipped_tool_" + tool,
-        actual = select({
-            "@platforms//os:windows": "//crates/vesper-tools:bin/vesper-" + tool,
-            "//conditions:default": ":vesper_tool_" + tool,
-        }),
-    )
-    for tool in _RUST_ON_WINDOWS
 ]
 
 # The `vesper-<tool>` binaries (crates/vesper-tools, self-hosting SH0 lane 2).
@@ -173,23 +154,13 @@ copy_file(
     is_executable = True,
 )
 
-copy_file(
-    name = "vesperw_shipped_windows",
-    src = ":bin/vesperw",
-    out = "shipped/vesperw.exe",
-    is_executable = True,
-)
-
 filegroup(
     name = "vesper_shipped",
     srcs = select({
         "@platforms//os:windows": [":vesper_shipped_windows"],
         "//conditions:default": [":vesper_shipped_unix"],
     }) + _SHIPPED_CHECKER,
-    data = _TOOLS + select({
-        "@platforms//os:windows": [":vesperw_shipped_windows"],
-        "//conditions:default": [],
-    }),
+    data = _TOOLS,
     visibility = ["//visibility:public"],
 )
 
@@ -267,8 +238,9 @@ vesper_crate(
     ],
     # `vesper <tool>` runs `vesper-<tool>` (crates/vesper-tools, self-hosting
     # SH0 lane 2, #1124); the tests find them on PATH. They are not run-time
-    # data of //:bin/vesper: every `vesper_port_object` runs //:bin/vesper,
-    # so a tool linking a port-backed crate would be a cycle (#2925).
+    # data of the compiler: every `vesper_port_object` runs
+    # //:vesper_shipped_compiler, so a tool linking a port-backed crate would
+    # be a cycle (#2925).
     # //:vesper_shipped, the compiler scripts and tasks run, carries them.
     extra_test_path_binaries = _TOOLS,
     integration_compile_data = [
@@ -794,6 +766,8 @@ vesper_crate(
         ]) + _LOOM_FILES,
         # #5807: the first-pass module of the trait frontend, in Vesper.
         "test/self_host_pact_pass1": _LOOM_FILES,
+        # #7033: struct updates in the Vesper checker, against Rust's rows.
+        "test/self_host_struct_updates": _LOOM_FILES,
         # #1179 slice 4f: the post-check diagnostics from source alone, on
         # the same corpus.
         "test/self_host_check_post_checks": glob([
@@ -1020,7 +994,9 @@ vesper_crate(
         ]) + loom_files("packages/vesper-lsp") + loom_files("packages/vesper-driver-engines") + ["//packages/vesper-lsp-server:package", "//packages/vesper-lsp-session:package"] + loom_files("packages/vesper-lsp-session") + loom_files("packages/vesper-memo") + loom_files("packages/vesper-std") + [
             # The Vesper session's publish seam is @vesper/cli's override of the
             # engines module (#6625 slice 2b); the test copies it into the loop.
-            "//packages/vesper-cli:stage2-override/@vesper/driver-engines/engines.ves",
+            # The package's .ves filegroup, because the override file itself
+            # is not exported from its generated BUILD.bazel.
+            "//packages/vesper-cli:vesper_sources",
             "//crates/vesper-serde:files",
             "//crates/vesper-span:files",
         ],
@@ -1879,8 +1855,8 @@ stage2_port_builder(
 # writes the module that imports its shared memory (`VESPER_STAGE2_THREADS`)
 # instead of a component, and crates/vesper-stage2-runner runs it and serves
 # `vesper:cranelift/vcl` itself, so no Cranelift component is composed in. Its
-# memory is a 32-bit shared one, so the heap stays at Stage 2's default (4 GiB):
-# it builds the libraries that fit there, not the 8 GiB `hybrid_driver` object.
+# memory is shared and, with the same 8 GiB heap as `port_builder`, 64-bit
+# (#6991), so it builds the `hybrid_driver` and cli objects too.
 # Three workers beside the main thread fill the 4 CPUs of a cloud container; the
 # runner starts at most as many as it is told to (`--max-threads`).
 STAGE2_PORT_BUILDER_THREADS = 3
@@ -1889,6 +1865,7 @@ stage2_port_builder(
     name = "port_builder_threaded",
     out = "vesper-port-builder-threaded.wasm",
     compiler = ":stage2_compiler",
+    heap_pages = STAGE2_PORT_BUILDER_HEAP_PAGES,
     package = "//packages/vesper-port-builder:package",
     tags = ["manual"],
     threads = STAGE2_PORT_BUILDER_THREADS,

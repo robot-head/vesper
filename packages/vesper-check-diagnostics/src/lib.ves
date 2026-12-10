@@ -98,8 +98,8 @@ use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_NESTED_LOAN, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED, FailUnwind,
-    ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
+    FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{maybe_ownership_error, sorted_by_start};
 use @vesper/ast::lower::{lower_source};
@@ -111,6 +111,7 @@ use self::pact_mono::{
     STAGE_NOT_OK, STAGE_PASS1, STAGE_TYPING, mono_plan_reported, mono_plan_traced
 };
 use self::projections::{projections_of};
+use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::scopes::{stray_numeric_type, unscoped_generic};
 use self::telemetry::{telemetry_rows};
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
@@ -280,6 +281,11 @@ const REASON_VIEW_ARGS: Str = "view-args";
 // A `?` on `Result` that returns the error early: Rust checks the module
 // rewritten to a match.
 const REASON_EARLY_TRY: Str = "early-try";
+// A struct update (`C { a: 1, ..base }`): Rust checks the module again with
+// each as a destructuring `let` and a construction. Declined where this chain
+// cannot rewrite it (a bounded or conformance-only module, a type the rewrite
+// cannot spell).
+const REASON_STRUCT_UPDATE: Str = "struct-update";
 const REASON_CLEAN: Str = "post-checks";
 const REASON_UNKNOWN_TYPE: Str = "type-validity";
 const REASON_FROZEN: Str = "frozen-binding";
@@ -1931,14 +1937,30 @@ fn report_flow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     d.rows.push(row);
 }
 
+// The loaned place of an `inout` loan finding: the place expression in
+// `effect` (a projected loan), else the binding's name.
+fn write_loaned(in ck: Ck, unwind: FailUnwind, inout text: ChunkSeq[u8]) {
+    if unwind.effect != NONE32 {
+        write_place(in ck, unwind.effect, inout text);
+    } else {
+        ck.ctx.names.write(unwind.name, inout text);
+    }
+}
+
 // Two `inout` arguments of one binding: Rust's overlap row, then the row
 // for the access conflicting with the first argument's active loan.
 fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
+    report_overlap(inout d, in ck, unwind);
+    report_active_loan(inout d, in ck, unwind);
+}
+
+// The first E0301 row of an overlapping pair of arguments.
+fn report_overlap(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut overlap = ChunkSeq::new[u8]();
     overlap.extend(in LOAN_OVERLAP_START.as_bytes());
-    ck.ctx.names.write(unwind.name, inout overlap);
+    write_loaned(in ck, unwind, inout overlap);
     overlap.extend(in LOAN_OVERLAP_MIDDLE.as_bytes());
-    ck.ctx.names.write(unwind.name, inout overlap);
+    write_loaned(in ck, unwind, inout overlap);
     overlap.extend(in LOAN_OVERLAP_END.as_bytes());
     let mut first = new_diag(
         inout d,
@@ -1955,7 +1977,6 @@ fn report_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     first.help_a = help_a;
     first.help_b = help_b;
     d.rows.push(first);
-    report_active_loan(inout d, in ck, unwind);
 }
 
 // The row for a write, `inout` loan or move of a sequence in the body of the
@@ -2026,9 +2047,9 @@ fn report_match_borrow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 fn report_active_loan(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut active = ChunkSeq::new[u8]();
     active.extend(in LOAN_ACTIVE_START.as_bytes());
-    ck.ctx.names.write(unwind.name, inout active);
+    write_loaned(in ck, unwind, inout active);
     active.extend(in LOAN_ACTIVE_MIDDLE.as_bytes());
-    ck.ctx.names.write(unwind.name, inout active);
+    write_loaned(in ck, unwind, inout active);
     active.extend(in NAME_QUOTE.as_bytes());
     let mut second = new_diag(
         inout d,
@@ -2395,6 +2416,10 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     }
     if unwind.kind == FINDING_LOAN {
         report_loan(inout d, in ck, unwind);
+        return;
+    }
+    if unwind.kind == FINDING_OVERLAP {
+        report_overlap(inout d, in ck, unwind);
         return;
     }
     if unwind.kind == FINDING_KEPT {
@@ -3615,7 +3640,41 @@ fn checked_typed(
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
-    d.markers.extend(in ck.markers.as_slice());
+    // Rust's pass 2 types the instances' copies of the source's calls: the
+    // markers are the first pass's.
+    if !second {
+        d.markers.extend(in ck.markers.as_slice());
+    }
+    if ck.struct_updates.len() != 0 && d.rows.len() == 0 {
+        // Typed without a diagnostic: Rust checks the module again with each
+        // update as a destructuring `let` and a construction, and its rows
+        // are that second round's. With a diagnostic they are this round's.
+        if plain || resolving || second {
+            return reason_text(in REASON_STRUCT_UPDATE);
+        }
+        let after = option_try_after(in a, in ck);
+        let mut why = WHY_NONE;
+        match struct_update_module(in a, inout ck, after, inout why) {
+            Option::Some(rewritten) => {
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    false,
+                    in rewritten,
+                    false,
+                    scan_len,
+                    false,
+                    inout d
+                );
+            },
+            Option::None => {
+                let mut text = reason_text(in REASON_STRUCT_UPDATE);
+                text.extend(in "-".as_bytes());
+                text.extend(in why_text(why).as_bytes());
+                return text;
+            },
+        }
+    }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
     // even where no function is bounded.
     if resolving && !second && (original.m_bounds.len() != 0 || ck.box_coercions.len() != 0) {
