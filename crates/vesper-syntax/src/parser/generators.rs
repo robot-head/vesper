@@ -800,7 +800,9 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
         return None;
     };
     if let Some(tail) = tail {
-        if matches!(&tail.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER) {
+        if matches!(&tail.kind, ExprKind::Unary(op, _) if op == YIELD_MARKER)
+            || matches!(&tail.kind, ExprKind::Return(_))
+        {
             statements.push(Statement::Expr(*tail));
         } else {
             let span = tail.span.clone();
@@ -811,6 +813,10 @@ fn split_steps(body: Expr, suspensions: usize) -> Option<Vec<Step>> {
     let mut pending = vec![];
     for stmt in statements {
         match stmt {
+            Statement::Expr(Expr {
+                kind: ExprKind::Return(_),
+                ..
+            }) => break,
             Statement::Expr(Expr {
                 kind: ExprKind::Unary(op, item),
                 ..

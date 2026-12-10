@@ -28,7 +28,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
-use @vesper/front::diag::{diag_push_limit};
+use @vesper/front::diag::{diag_push_limit, GENERATOR_BORROW_DIAG};
 use @vesper/front::kinds::{k_inout, k_arrow};
 
 pub const GENERATOR_KEYWORD_NODE: u32 = 229;
@@ -113,8 +113,6 @@ const RESULT_FAILURE_BARE: Str = "Err";
 const PAYLOAD_FIELD: Str = "0";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
-const GENERATOR_RETURN_VALUE_CODE: u8 = 220;
-const GENERATOR_RETURN_VALUE_MESSAGE: Str = "a generator can only return without a value. Use `yield` to produce an item.";
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
 const RESULT_TYPE_ARGUMENTS: u64 = 2;
 pub const INFERRED_TYPE: u8 = 5;
@@ -204,7 +202,8 @@ copy struct GeneratorFrame {
     item: u32,
     result: u32,
     captures: u32,
-    capture_flow: u32
+    capture_flow: u32,
+    entry: Option[u64]
 }
 
 copy struct GeneratorCapture {
@@ -313,19 +312,6 @@ pub fn generator_method(inout l: L, start: u64, receiver_ty: u32, generic_impl: 
     id
 }
 
-// E0220 at the value of a generator's `return value;`.
-fn generator_return_value_diagnostic(inout l: L, returning: ExprNode) {
-    let written = ex(in l, returning.a);
-    diag_push_limit(
-        inout l.p.d,
-        GENERATOR_RETURN_VALUE_CODE,
-        w(written.start),
-        w(written.end),
-        in GENERATOR_RETURN_VALUE_MESSAGE.as_bytes(),
-        l.p.max_diag
-    );
-}
-
 // The surface profile keeps a generator as the function the user wrote, its
 // body still holding the `yield` markers and its written effects dropped, as
 // the Rust parser's `lower_generator` returns it under `Parser::surface`.
@@ -340,9 +326,6 @@ fn generator_surface_function(inout l: L, id: u32, constructor: FnNode, body_ran
         let node = n32(i);
         let x = ex(in l, node);
         if x.kind == EX_RETURN {
-            if x.a != none() {
-                generator_return_value_diagnostic(inout l, x);
-            }
             let value = mk(inout l, EX_NAME, w(x.start), w(x.start), absent, none(), none());
             let mut returning = x;
             returning.a = value;
@@ -556,6 +539,26 @@ fn lower_generator(
     let mut constructor = constructor;
     let start = w(constructor.start);
     let linear = written_mode == LINEAR_AST_MODE;
+    if (linear || written_mode == NO_AST_MODE || written_mode == AFFINE_AST_MODE)
+        && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+    {
+        for i in 0..list_len(in l.ast, constructor.params) {
+            let id_param = list_at(in l.ast, constructor.params, i);
+            if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id_param)) {
+                if param.pass == TyPass::Inout || param.projections != 0 {
+                    reject_generator_borrow(
+                        inout l,
+                        id,
+                        constructor,
+                        w(param.start),
+                        w(param.end),
+                        in "generator parameters are captured before stepping and cannot retain mutable borrows or views"
+                    );
+                    return false;
+                }
+            }
+        }
+    }
     let yield_symbol = l.ast.names.intern(in GENERATOR_YIELD).id();
     let delegate = l.ast.names.intern(in GENERATOR_DELEGATE).id();
     let borrowed = l.ast.names.intern(in GENERATOR_BORROW_DELEGATE).id();
@@ -654,6 +657,22 @@ fn lower_generator(
         let node = n32(i);
         let x = ex(in l, node);
         i = inc(i);
+        if x.kind == EX_UNARY
+            && x.a == borrowed
+            && !generator_borrow_place(in l, x.b)
+            && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE
+        {
+            let source = ex(in l, x.b);
+            reject_generator_borrow(
+                inout l,
+                id,
+                constructor,
+                w(source.start),
+                w(source.end),
+                in "borrowed generator delegation requires a mutable local or field place"
+            );
+            return false;
+        }
         if x.kind == EX_UNARY && (x.a == yield_symbol || x.a == delegate || x.a == borrowed) {
             expected = inc(expected);
             control_nodes.push(node);
@@ -661,7 +680,7 @@ fn lower_generator(
         if x.kind == EX_RETURN {
             returns = inc(returns);
             if x.a != none() {
-                generator_return_value_diagnostic(inout l, x);
+                // The front end has already diagnosed the written operand.
                 let mut valueless = x;
                 valueless.a = none();
                 l.ast.exprs.set(idx_from_raw[ExprNode](node), valueless);
@@ -684,7 +703,37 @@ fn lower_generator(
         inout flat_returns
     );
     let structured = supported && (steps.len() != inc(expected) || flat_returns != returns);
-    if structured {
+    let mut entry = Option::None;
+    if structured
+        && !linear && !method
+        && captures == 0
+        && scalar_generator_parameters(in l, constructor.params)
+    {
+        let mut planned = ChunkSeq::new[GeneratorStep]();
+        let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
+        entry = plan_generator_branches(
+            inout l,
+            constructor.body,
+            done,
+            yield_symbol,
+            inout planned
+        );
+        let mut yields: u64 = 0;
+        for i in 0..planned.len() {
+            if let Option::Some(step) = planned.try_get(i) {
+                if let GeneratorAction::YieldGenerator(_) = step.action {
+                    yields = inc(yields);
+                }
+            }
+        }
+        if yields == expected && entry.is_some() {
+            steps = planned;
+            locals = ChunkSeq::new[GeneratorLocal]();
+        } else {
+            entry = Option::None;
+        }
+    }
+    if structured && entry.is_none() {
         let flow = plan_generator_flow(
             inout l,
             constructor,
@@ -699,7 +748,7 @@ fn lower_generator(
         supported = flow.supported && flow.controls == expected +% jumps;
         steps = flow.steps;
         locals = flow.locals;
-    } else {
+    } else if !structured {
         supported = flat;
     }
     supported = supported && generator_local_owners_supported(in l, captures, in locals, linear);
@@ -795,7 +844,8 @@ fn lower_generator(
         method,
         linear,
         captures,
-        capture_flow
+        capture_flow,
+        entry
     );
     if !method
         && (linear || generator_owned_capture(in l.ast, constructor.generics, constructor.result))
@@ -809,6 +859,184 @@ fn lower_generator(
         });
     }
     true
+}
+
+fn generator_borrow_place(in l: L, id: u32) -> bool {
+    let node = ex(in l, id);
+    node.kind == EX_NAME || (node.kind == EX_FIELD && generator_borrow_place(in l, node.a))
+}
+
+fn reject_generator_borrow(
+    inout l: L,
+    id: u32,
+    constructor: FnNode,
+    start: u64,
+    end: u64,
+    in message: Str
+) {
+    let mut rejected = constructor;
+    rejected.body = none();
+    rejected.effects = effects_node(inout l, 0, none());
+    l.ast.fns.set(idx_from_raw[FnNode](id), rejected);
+    diag_push_limit(
+        inout l.p.d,
+        GENERATOR_BORROW_DIAG,
+        start,
+        end,
+        in message.as_bytes(),
+        l.p.max_diag
+    );
+}
+
+// Branch-only generators never save a local across suspension. Plan these
+// states from the continuation back to the entry, as the Rust flow graph
+// does, so either compiler emits identical dispatch edges and frame state.
+fn scalar_generator_parameters(in l: L, params: u32) -> bool {
+    for i in 0..list_len(in l.ast, params) {
+        let id = list_at(in l.ast, params, i);
+        if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id)) {
+            if !scalar_generator_type(in l.ast, param.ty) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn scalar_generator_type(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, ty.a) {
+            if !scalar_generator_type(in ast, list_at(in ast, ty.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ty.kind != TYPE_NAMED || ty.b != 0 {
+        return false;
+    }
+    let mut name = String::new();
+    let found = ast.names.resolve_into(symbol_from_id(ty.a), inout name);
+    let text = name.as_str();
+    found
+        && (integer_fold_bounds(in text).is_some()
+            || text == "i128"
+            || text == "u128"
+            || text == "f32"
+            || text == "f64"
+            || text == "bool"
+            || text == "Unit"
+            || text == "Never")
+}
+
+fn append_branch_step(
+    inout steps: ChunkSeq[GeneratorStep],
+    item: u32,
+    action: GeneratorAction
+) -> u64 {
+    let index = steps.len();
+    steps.push(sink GeneratorStep {
+        statements: ChunkSeq::new[u32](),
+        item,
+        restore: 0,
+        save: 0,
+        action
+    });
+    index
+}
+
+fn plan_generator_branches(
+    inout l: L,
+    id: u32,
+    next: u64,
+    yield_symbol: u32,
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    if id == none() {
+        return Option::Some(next);
+    }
+    let node = ex(in l, id);
+    if node.kind == EX_BLOCK {
+        let mut continuation = plan_generator_branches(
+            inout l,
+            node.b,
+            next,
+            yield_symbol,
+            inout steps
+        )?;
+        let count = list_len(in l.ast, node.a);
+        for i in 0..count {
+            let statement = generator_statement(in l, list_at(in l.ast, node.a, count -% inc(i)));
+            if statement.kind != STMT_EXPR {
+                return Option::None;
+            }
+            continuation = plan_generator_branches(
+                inout l,
+                statement.value,
+                continuation,
+                yield_symbol,
+                inout steps
+            )?;
+        }
+        Option::Some(continuation)
+    } else if node.kind == EX_UNARY && node.a == yield_symbol {
+        Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
+    } else if node.kind == EX_IF {
+        let yes = plan_generator_branches(inout l, node.b, next, yield_symbol, inout steps)?;
+        let no = plan_generator_branches(inout l, node.c, next, yield_symbol, inout steps)?;
+        if yes == next && no == next {
+            return Option::None;
+        }
+        let yes_pc = generator_number(inout l, w(node.start), false, yes);
+        let no_pc = generator_number(inout l, w(node.start), false, no);
+        let choose = mk(inout l, EX_IF, w(node.start), generator_at(in l), node.a, yes_pc, no_pc);
+        Option::Some(append_branch_step(
+            inout steps,
+            none(),
+            GeneratorAction::SelectGenerator(choose)
+        ))
+    } else if node.kind == EX_MATCH {
+        let arms = mark(in l);
+        let mut changed = false;
+        for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+            let at = i *% GENERATOR_MATCH_ARM_WORDS;
+            let pattern = list_at(in l.ast, node.b, at);
+            let mut bindings = ChunkSeq::new[u32]();
+            collect_pattern_bindings(in l.ast, pattern, inout bindings);
+            if bindings.len() != 0 {
+                break;
+            }
+            let value = list_at(in l.ast, node.b, inc(at));
+            let target = match plan_generator_branches(
+                inout l,
+                value,
+                next,
+                yield_symbol,
+                inout steps
+            ) {
+                Option::Some(target) => target,
+                Option::None => break,
+            };
+            changed = changed || target != next;
+            let pc = generator_number(inout l, w(node.start), false, target);
+            push(inout l, pattern);
+            push(inout l, pc);
+        }
+        let expected = list_len(in l.ast, node.b);
+        let arms = list_from(inout l, arms);
+        if !changed || list_len(in l.ast, arms) != expected {
+            return Option::None;
+        }
+        let choose = mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none());
+        Option::Some(append_branch_step(
+            inout steps,
+            none(),
+            GeneratorAction::SelectGenerator(choose)
+        ))
+    } else {
+        Option::None
+    }
 }
 
 // Keep a generator the planner cannot yet lower as an ordinary function whose
@@ -4124,6 +4352,68 @@ fn generator_flow_stop(inout l: L, frame: GeneratorFrame, value: u32) -> u32 {
     mk(inout l, EX_BREAK, frame.start, generator_at(in l), output, none(), none())
 }
 
+fn branch_generator_jump(inout l: L, frame: GeneratorFrame, pc_name: u32, target: u32) -> u32 {
+    let start = frame.start;
+    let pc = generator_name(inout l, start, pc_name);
+    let equals = l.ast.names.intern(in "=").id();
+    let assign = mk(inout l, EX_ASSIGN, start, generator_at(in l), equals, pc, target);
+    let statements = mark(in l);
+    let stmt = expr_stmt(inout l, assign);
+    push(inout l, stmt);
+    let statements = list_from(inout l, statements);
+    let again = mk(inout l, EX_CONTINUE, start, generator_at(in l), none(), none(), none());
+    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, again, none())
+}
+
+fn branch_generator_segment(
+    inout l: L,
+    frame: GeneratorFrame,
+    params: u32,
+    in step: GeneratorStep,
+    pc_name: u32
+) -> u32 {
+    let statements = mark(in l);
+    generator_capture_params(inout l, frame, params);
+    let statements = list_from(inout l, statements);
+    let start = frame.start;
+    let tail = match step.action {
+        GeneratorAction::YieldGenerator(next) => {
+            let pending = mark(in l);
+            let name = l.ast.names.intern(in GENERATOR_ITEM).id();
+            let bind = generator_binding(inout l, start, name, frame.item, step.item);
+            push(inout l, bind);
+            let save = generator_set_pc(inout l, frame, false, next);
+            push(inout l, save);
+            let pending = list_from(inout l, pending);
+            let item = generator_name(inout l, start, name);
+            let finish = generator_flow_stop(inout l, frame, item);
+            mk(inout l, EX_BLOCK, start, generator_at(in l), pending, finish, none())
+        },
+        GeneratorAction::SelectGenerator(choose) => {
+            let node = ex(in l, choose);
+            if node.kind == EX_IF {
+                let yes = branch_generator_jump(inout l, frame, pc_name, node.b);
+                let no = branch_generator_jump(inout l, frame, pc_name, node.c);
+                mk(inout l, EX_IF, start, generator_at(in l), node.a, yes, no)
+            } else {
+                let arms = mark(in l);
+                for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+                    let at = i *% GENERATOR_MATCH_ARM_WORDS;
+                    let pattern = list_at(in l.ast, node.b, at);
+                    let target = list_at(in l.ast, node.b, inc(at));
+                    let jump = branch_generator_jump(inout l, frame, pc_name, target);
+                    push(inout l, pattern);
+                    push(inout l, jump);
+                }
+                let arms = list_from(inout l, arms);
+                mk(inout l, EX_MATCH, start, generator_at(in l), node.a, arms, none())
+            }
+        },
+        _ => generator_flow_stop(inout l, frame, none()),
+    };
+    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, tail, none())
+}
+
 fn generator_visible_params(
     inout l: L,
     params: u32,
@@ -4453,7 +4743,9 @@ fn generator_next(
         if let Option::Some(step) = steps.try_get(pc) {
             let lit = lit(inout l, LIT_INT, false, pc);
             let pat = mkp(inout l, PAT_LITERAL, frame.start, frame.start, lit, none(), none());
-            let body = if structured {
+            let body = if frame.entry.is_some() {
+                branch_generator_segment(inout l, frame, original.params, in step, pc_name)
+            } else if structured {
                 generator_flow_segment(
                     inout l,
                     frame,
@@ -4948,7 +5240,8 @@ fn generator_frame(
     method: bool,
     linear: bool,
     captures: u32,
-    capture_flow: u32
+    capture_flow: u32,
+    entry: Option[u64]
 ) -> u32 {
     let extra_start = l.extra.len();
     let mut original = original;
@@ -4976,7 +5269,8 @@ fn generator_frame(
         item: original.result,
         result,
         captures,
-        capture_flow
+        capture_flow,
+        entry
     };
     let fields = mark(in l);
     let tag = l.ast.fields.alloc(FieldNode {
@@ -5084,8 +5378,8 @@ fn generator_frame(
     }
     let initial = mark(in l);
     push(inout l, state);
-    let zero = generator_number(inout l, frame.start, false, 0);
-    push(inout l, zero);
+    let initial_pc = generator_number(inout l, frame.start, false, entry.unwrap_or(0));
+    push(inout l, initial_pc);
     for i in 0..list_len(in l.ast, original.params) {
         if let Option::Some(param) = l.ast
             .params
