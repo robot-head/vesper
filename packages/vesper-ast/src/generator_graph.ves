@@ -4,11 +4,14 @@ use self::{
     Ast, ParamNode, list_len, list_at, type_at, none, TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY,
     EX_IF
 };
-use self::lower::{L, ex, inc, w, u32_at, integer_fold_bounds, mk, mark, push, list_from};
+use self::lower::{
+    L, ex, inc, w, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit
+};
 use self::generators::{
-    GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, STMT_EXPR, EX_LOOP,
-    EX_MATCH, EX_BREAK, EX_CONTINUE, generator_statement, generator_number, generator_at,
-    generator_capture_edges, collect_pattern_bindings
+    GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
+    STMT_EXPR, EX_LOOP, EX_MATCH, EX_BREAK, EX_CONTINUE, EX_RETURN, generator_statement,
+    generator_number, generator_at, generator_capture_edges, collect_pattern_bindings,
+    generator_binding
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -77,6 +80,7 @@ pub fn plan_generator_branches(
     next: u64,
     yield_symbol: u32,
     targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep]
 ) -> Option[u64] {
     if id == none() {
@@ -84,30 +88,51 @@ pub fn plan_generator_branches(
     }
     let node = ex(in l, id);
     if node.kind == EX_BLOCK {
-        let mut continuation = plan_generator_branches(
-            inout l,
-            node.b,
-            next,
-            yield_symbol,
-            targets,
-            inout steps
-        )?;
+        let mut pending = ChunkSeq::new[u32]();
+        let mut continuation = next;
+        if node.b != none() {
+            if branch_control(in l, node.b, targets, in controls) {
+                continuation = plan_generator_branches(
+                    inout l,
+                    node.b,
+                    next,
+                    yield_symbol,
+                    targets,
+                    in controls,
+                    inout steps
+                )?;
+            } else {
+                let name = l.ast.names.intern(in GENERATOR_BODY).id();
+                let ty = unit(inout l);
+                let tail = ex(in l, node.b);
+                let statement = generator_binding(inout l, w(tail.start), name, ty, node.b);
+                pending.push(statement);
+            }
+        }
         let count = list_len(in l.ast, node.a);
         for i in 0..count {
-            let statement = generator_statement(in l, list_at(in l.ast, node.a, count -% inc(i)));
+            let stmt = list_at(in l.ast, node.a, count -% inc(i));
+            let statement = generator_statement(in l, stmt);
+            let controls_flow = branch_control(in l, statement.value, targets, in controls);
             if statement.kind != STMT_EXPR {
                 return Option::None;
             }
-            continuation = plan_generator_branches(
-                inout l,
-                statement.value,
-                continuation,
-                yield_symbol,
-                targets,
-                inout steps
-            )?;
+            if controls_flow {
+                let target = flush_branch_statements(inout pending, continuation, inout steps);
+                continuation = plan_generator_branches(
+                    inout l,
+                    statement.value,
+                    target,
+                    yield_symbol,
+                    targets,
+                    in controls,
+                    inout steps
+                )?;
+            } else {
+                pending.push(stmt);
+            }
         }
-        Option::Some(continuation)
+        Option::Some(flush_branch_statements(inout pending, continuation, inout steps))
     } else if node.kind == EX_UNARY && node.a == yield_symbol {
         Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
     } else if node.kind == EX_IF {
@@ -117,6 +142,7 @@ pub fn plan_generator_branches(
             next,
             yield_symbol,
             targets,
+            in controls,
             inout steps
         )?;
         let no = plan_generator_branches(
@@ -125,6 +151,7 @@ pub fn plan_generator_branches(
             next,
             yield_symbol,
             targets,
+            in controls,
             inout steps
         )?;
         if yes == next && no == next {
@@ -156,6 +183,7 @@ pub fn plan_generator_branches(
                 next,
                 yield_symbol,
                 targets,
+                in controls,
                 inout steps
             ) {
                 Option::Some(target) => target,
@@ -186,6 +214,7 @@ pub fn plan_generator_branches(
             repeat,
             yield_symbol,
             targets,
+            in controls,
             inout steps
         )?;
         if let Option::Some(step) = steps.try_get_mut(repeat) {
@@ -198,9 +227,53 @@ pub fn plan_generator_branches(
     } else if node.kind == EX_CONTINUE {
         let control = targets?;
         Option::Some(control.again)
+    } else if !branch_control(in l, id, targets, in controls) {
+        let mut pending = ChunkSeq::new[u32]();
+        pending.push(expr_stmt(inout l, id));
+        Option::Some(flush_branch_statements(inout pending, next, inout steps))
     } else {
         Option::None
     }
+}
+
+fn branch_control(
+    in l: L,
+    id: u32,
+    targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32]
+) -> bool {
+    let node = ex(in l, id);
+    for i in 0..controls.len() {
+        let control = ex(in l, u32_at(in controls, i));
+        if node.start <= control.start && control.end <= node.end {
+            if control.kind == EX_UNARY
+                || control.kind == EX_RETURN
+                || (targets.is_some() && node.kind != EX_LOOP)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn flush_branch_statements(
+    inout pending: ChunkSeq[u32],
+    next: u64,
+    inout steps: ChunkSeq[GeneratorStep]
+) -> u64 {
+    let count = pending.len();
+    if count == 0 {
+        return next;
+    }
+    let id = append_branch_step(inout steps, none(), GeneratorAction::JumpGenerator(next));
+    if let Option::Some(step) = steps.try_get_mut(id) {
+        for i in 0..count {
+            step.statements.push(u32_at(in pending, count -% inc(i)));
+        }
+    }
+    pending.clear();
+    id
 }
 
 // Coalesce a jump only when it is the target's sole predecessor. Preserve
@@ -230,19 +303,21 @@ pub fn merge_branch_jumps(inout l: L, first: u64, inout steps: ChunkSeq[Generato
             if target == i || u32_at(in incoming, target) != 1 {
                 break;
             }
-            let (action, item) = match steps.try_get_mut(target) {
+            let (action, item, statements) = match steps.try_get_mut(target) {
                 Option::Some(step) => {
                     let action = step.action;
                     let item = step.item;
                     step.action = GeneratorAction::EndGenerator;
                     step.item = none();
-                    (action, item)
+                    let statements = replace(inout step.statements, sink ChunkSeq::new[u32]());
+                    (action, item, statements)
                 },
                 Option::None => break,
             };
             if let Option::Some(step) = steps.try_get_mut(i) {
                 step.action = action;
                 step.item = item;
+                step.statements.extend(in statements.as_slice());
             }
         }
     }
