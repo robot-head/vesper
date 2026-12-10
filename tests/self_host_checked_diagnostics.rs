@@ -4657,6 +4657,10 @@ const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
         false,
     ),
     (
+        "fn run(sink r: Rig) { let k = r.kind; let g = |x: u64| r.count; }",
+        false,
+    ),
+    (
         "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
         false,
     ),
