@@ -8,6 +8,8 @@
 //! - `check-seed-lock FILE` validates a seed lock.
 //! - `record-stage1 ROOT EVIDENCE_DIR TARGET SEED_BINARY RUNNER_PATH OUT` records the Stage 1
 //!   lock from the Rust-free runner's evidence directory (see `stage1_record`).
+//! - `measure-stage1 ROOT WORK TARGET VESPER` builds and runs the Stage 1 programs with the
+//!   Rust-free `vesper` process VESPER and writes `WORK/evidence` (see `stage1_measure`).
 //! - `check-lock FILE` validates a §42.2 `stage3_ddc.lock`.
 #![forbid(unsafe_code)]
 
@@ -161,6 +163,15 @@ fn run(args: &[String]) -> Result<bool, String> {
             }
             Ok(true)
         }
+        Some("measure-stage1") if args.len() == 5 => {
+            vesper_codegen_verified::stage1_measure::measure(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                &args[3],
+                Path::new(&args[4]),
+            )?;
+            Ok(true)
+        }
         Some("compare-stage1-outcome") if args.len() == 3 => {
             use vesper_codegen_verified::stage1::Stage1Lock;
             let reference = Stage1Lock::parse(&read(Path::new(&args[1]))?).map_err(|e| e.to_string())?;
@@ -186,7 +197,7 @@ fn run(args: &[String]) -> Result<bool, String> {
             Ok(true)
         }
         _ => Err(
-            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | record-stage1 ROOT EVIDENCE TARGET SEED RUNNER OUT | compare-stage1-outcome REFERENCE FRESH | check-lock FILE".into(),
+            "usage: vesper-bootstrap seed-lock ... | check-seed-lock FILE | check-stage1-lock FILE | record-stage1 ROOT EVIDENCE TARGET SEED RUNNER OUT | measure-stage1 ROOT WORK TARGET VESPER | compare-stage1-outcome REFERENCE FRESH | check-lock FILE".into(),
         ),
     }
 }

@@ -3035,7 +3035,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
 
 // ---- the Stage 1 front end, built to wasm, under the C runner ------------
 
-/// The Stage 1 front-end sources, in bootstrap/stage1.rs's order.
+/// The Stage 1 front-end sources, in the order of `FRONTEND` of `stage1_record`.
 const FRONTEND: [&str; 5] = [
     "packages/vesper-compiler/src/lexer.ves",
     "packages/vesper-compiler/src/cursor.ves",
@@ -3050,7 +3050,7 @@ const STAGE1_PROGRAMS: usize = 11;
 /// digests of bootstrap/corpus programs).
 const BYTE_CLASSES: &str = "lexer-byte-classes";
 
-/// bootstrap/stage1.rs's `source_module`: the input as `source_len()` and
+/// `source_module` of `stage1_measure`: the input as `source_len()` and
 /// `source_byte(i)`, in 64-byte leaves under eight-way nodes.
 fn source_module(bytes: &[u8]) -> String {
     const EFFECTS: &str = "eff [Fail[RuntimeError], Fail[ArithOverflow]]";

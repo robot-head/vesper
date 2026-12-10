@@ -3,41 +3,34 @@
 load("./lib/process.axl", "check", "root_path")
 load("./lib/task-fixture.axl", "contains", "equal", "fixture_launcher", "fixture_workspace", "invoke_fixture", "write_fixture")
 
-_ARTIFACTS = [
-    "debug/libvesper.rlib", "debug/libvesper_codegen_verified.rlib", "debug/deps/foo.rmeta",
-    "debug/deps/lib.so", "debug/build/pkg/out/libbar.rlib", "debug/apple/lib.dylib",
-    "debug/windows/lib.dll", "debug/unrelated/not-an-artifact.txt",
-]
-
 def _copy_executable(ctx, output, source = None):
     ctx.std.fs.create_dir_all(output.rpartition("/")[0])
     ctx.std.fs.copy(source or ctx.std.env.var("VESPER_FIXTURE_LAUNCHER"), output)
     ctx.std.fs.set_permissions(output, 0o755)
 
 def _mock_stage1(ctx, root, cwd, tool, argv):
-    log = json.encode([tool, argv, ctx.std.env.var("CARGO_ENCODED_RUSTFLAGS"), ctx.std.env.var("SOURCE_DATE_EPOCH")])
+    log = json.encode([tool, argv, ctx.std.env.var("SOURCE_DATE_EPOCH")])
     equal(ctx.std.fs.try_append(root + "/stage1.log", log + "\n"), True)
     if tool == "cargo":
-        equal(argv[:4], ["build", "--locked", "--profile", "dev"])
-        equal(argv[6:], ["--lib", "-p", "vesper", "-p", "vesper-codegen-verified"])
-        target = argv[5]
-        equal(ctx.std.fs.exists(target + "/stale"), False)
-        for path in _ARTIFACTS:
-            write_fixture(ctx, target + "/" + path, "")
+        equal(argv, ["build", "--locked", "-p", "vesper-codegen-verified", "--bin", "vesper-bootstrap"])
+        _copy_executable(ctx, root + "/other target/debug/vesper-bootstrap")
     elif tool == "rustc":
-        if argv == ["-vV"]:
-            ctx.std.io.stdout.write("rustc fixture\nhost: fixture-host\n")
-        else:
-            equal(argv[:4], ["--edition=2024", "-O", root + "/bootstrap/stage1.rs", "-o"])
-            _copy_executable(ctx, root_path(cwd, argv[4]))
+        equal(argv, ["-vV"])
+        ctx.std.io.stdout.write("rustc fixture\nhost: fixture-host\n")
     else:
-        equal(tool, "stage1-runner")
-        equal(argv[2], "fixture-host")
-        if argv[4:] == ["--record"]:
-            mismatch = ctx.std.env.var("REPRO_MISMATCH") and "repro-b" in argv[3]
-            ctx.std.fs.write(root_path(cwd, argv[3]), "changed" if mismatch else "same lock")
+        equal(tool, "vesper-bootstrap")
+        if argv[0] == "measure-stage1":
+            equal(argv[1], root)
+            equal(argv[3:], ["fixture-host", root + "/shipped vesper"])
+            write_fixture(ctx, argv[2] + "/evidence/a.result", "1")
+        elif argv[0] == "record-stage1":
+            equal(argv[1], root)
+            equal(argv[2].rpartition("/")[2], "evidence")
+            equal(argv[3:6], ["fixture-host", root + "/shipped vesper", "crates/vesper-codegen-verified/src/stage1_measure.rs"])
+            mismatch = ctx.std.env.var("REPRO_MISMATCH") and "run-b" in argv[6]
+            ctx.std.fs.write(argv[6], "changed" if mismatch else "same lock")
         else:
-            return int(ctx.std.env.var("FINAL_RUNNER_STATUS") or "0")
+            return int(ctx.std.env.var("FINAL_STATUS") or "0")
     return 0
 
 def _mock_stage0(ctx, root, cwd, tool, argv):
@@ -115,58 +108,39 @@ def mock_bootstrap(ctx, cwd, tool, argv):
 
 def _stage1(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
+    write_fixture(ctx, root + "/shipped vesper", "")
+    write_fixture(ctx, root + "/manifest", "//:vesper_shipped shipped vesper\n")
     env = dict(launcher, FIXTURE_ROOT = root, VESPER_FIXTURE_CASE = "bootstrap-stage1", WORK = "work scratch",
-               OUT = "my lock", PROFILE = "dev", CARGO_HOME = "cargo home", CARGO_TARGET_DIR = "other target",
-               SOURCE_DATE_EPOCH = "", CARGO_ENCODED_RUSTFLAGS = "", REPRO_MISMATCH = "", FINAL_RUNNER_STATUS = "")
+               OUT = "my lock", CARGO_TARGET_DIR = "other target", SOURCE_DATE_EPOCH = "1717",
+               REPRO_MISMATCH = "", FINAL_STATUS = "", VESPER_BAZEL_EXECUTABLES = "manifest", VESPER_BIN = "")
     work = root + "/work scratch"
-    write_fixture(ctx, root + "/bootstrap/stage1.rs", "fixture")
-    write_fixture(ctx, work + "/repro-a/target/stale", "")
     log = root + "/stage1.log"
     ctx.std.fs.write(log, "")
+    write_fixture(ctx, root + "/my lock", "same lock")
     command = ["bootstrap", "run", "--", "stage1"]
 
     def run(options, status = 0, variables = env):
         return invoke_fixture(ctx, command + options, cwd, status, variables)
 
-    result = run(["--reproduce", "--outcome", "--require-cross-backend"], 36, dict(env, FINAL_RUNNER_STATUS = "36"))
-    contains("two clean builds recorded identical locks", result.stdout)
+    result = run(["--reproduce", "--outcome", "--require-cross-backend"], 36, dict(env, FINAL_STATUS = "36"))
+    contains("two measurements recorded identical locks", result.stdout)
     rows = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
-    equal([row[0] for row in rows], ["rustc", "cargo", "rustc", "stage1-runner", "cargo", "rustc", "stage1-runner", "stage1-runner"])
-    for side, offset in [("a", 1), ("b", 4)]:
-        cargo, rustc, runner = rows[offset:offset + 3]
-        directory = work + "/repro-" + side
-        target = directory + "/target"
-        equal(ctx.std.fs.exists(target), False)
-        equal(cargo[1][5], target)
-        equal(cargo[2].split("\x1f"), [
-            "--remap-path-prefix=" + root + "=/vesper",
-            "--remap-path-prefix=" + root + "/cargo home=/cargo",
-            "--remap-path-prefix=" + target + "=/target",
-        ])
-        equal(cargo[3], "1794650795")
-        profile = target + "/debug"
-        expected = [
-            "--remap-path-prefix=" + root + "=/vesper", "--remap-path-prefix=" + target + "=/target",
-            "--extern", "vesper=" + profile + "/libvesper.rlib",
-            "--extern", "vesper_codegen_verified=" + profile + "/libvesper_codegen_verified.rlib",
-        ]
-        for suffix in ["", "/apple", "/build/pkg/out", "/deps", "/windows"]:
-            expected.extend(["-L", "dependency=" + profile + suffix])
-        equal(rustc[1][5:], expected)
-        equal(runner[1], [root, directory + "/work", "fixture-host", directory + "/stage1.lock", "--record"])
-    equal(rows[-1][1], [root, work, "fixture-host", "my lock", "--outcome", "--require-cross-backend"])
+    equal([row[1][0] if row[0] == "vesper-bootstrap" else row[0] for row in rows], [
+        "rustc", "cargo", "measure-stage1", "record-stage1", "measure-stage1", "record-stage1", "compare-stage1-outcome",
+    ])
+    equal(rows[2][1][2], work + "/run-a")
+    equal(rows[4][1][2], work + "/run-b")
+    equal(rows[-1][1], ["compare-stage1-outcome", root + "/my lock", work + "/stage1.fresh.lock"])
+    equal(ctx.std.fs.read_to_string(work + "/stage1.fresh.lock"), "same lock")
     contains("ReproducibilityMismatch", run(["--reproduce", "--outcome"], 1, dict(env, REPRO_MISMATCH = "1")).stderr)
+    # Exact mode compares the fresh lock with the committed one byte for byte.
+    run([])
+    contains("DigestMismatch", run([], 1, dict(env, OUT = "other lock")).stderr)
     ctx.std.fs.write(log, "")
     run(["--record"])
-    rows = [json.decode(line) for line in ctx.std.fs.read_to_string(log).splitlines()]
-    equal(rows[1][1][5], root + "/other target")
-    equal(rows[-1][1][-1], "--record")
-    compile_argv = ["bootstrap", "compile-stage1", "--"]
-    invoke_fixture(ctx, compile_argv + [root + "/other target/debug", root + "/bootstrap/stage1.rs", "adapter", "--test"], cwd, env = env)
-    contains("--test", json.decode(ctx.std.fs.read_to_string(log).splitlines()[-1])[1])
+    equal(ctx.std.fs.read_to_string(root + "/my lock"), "same lock")
     run(["--unknown"], 2)
-    run([], 2, dict(env, PROFILE = "invalid"))
-    invoke_fixture(ctx, compile_argv + ["p", "s", "o", "--invalid"], cwd, 2, env)
+    run(["--record", "--outcome"], 2)
 
 def _stage0(ctx, workspace, launcher):
     root, cwd = workspace.root, workspace.cwd
