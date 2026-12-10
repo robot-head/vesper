@@ -763,14 +763,7 @@ fn error_world_sources_match_rust_or_decline() {
 /// The valid corpus files the CLI's `check` still declines, each with the
 /// cause and the lane that owns it. The test fails when a file leaves the list
 /// (delete its line) or joins it, so the list only shrinks.
-const VALID_DECLINES: &[&str] = &[
-    // by-value `for` over a linear generator (#6554)
-    "tests/fixtures/lean_extract/linear_generator.ves",
-    // `b[lo..hi].cmp(in b[..])`: the ownership walk counts the interval
-    // receiver as a loan the argument from the same slice conflicts with
-    // ("ownership-call", #6770)
-    "tests/fixtures/seq/interval_methods.ves",
-];
+const VALID_DECLINES: &[&str] = &[];
 
 /// Every valid program (Rust finds no diagnostic) certifies on the path the
 /// CLI's `check` takes, and whatever that path answers for any corpus file

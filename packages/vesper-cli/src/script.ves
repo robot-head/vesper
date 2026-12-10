@@ -24,21 +24,30 @@ use @vesper/driver-front::{
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{FrontParse, parse_front};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_front_begin, dh_open_args, dh_parsed, dh_run_value, host_session_new
+    HostSession, dh_close, dh_front_begin, dh_interface_projections, dh_open_args, dh_parsed,
+    dh_run_pure_value, dh_run_value, host_session_new
 };
 use @vesper/driver-front::world::{
     any_effects, function, is_none, main_result, param_count, world_of
 };
 use self::frontmatter::{
-    bom_len, contains, front_declined, front_error, front_none, read_front, starts_with, trim,
-    valid_utf8
+    Front, bom_len, contains, front_declined, front_error, front_none, read_front, starts_with,
+    trim, valid_utf8
 };
+use self::script_deps::{plain_graph, scratch_manifest, script_directory};
+use self::script_embed::{embedded_source};
+use self::script_lock::{
+    LockCheck, closure_digests, interface_deps, interface_digests, needs_digests, verify_lock
+};
+use @vesper/driver-front::load::{closure_inputs};
+use self::single::{package_new_with, package_remove, scratch_directory};
 use @vesper-std/env::{var_bytes};
-use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path};
+use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path};
 
 const COMMAND_RUN: Str = "run";
 const COMMAND_JIT: Str = "jit";
 const RESOLVE: Str = "resolve";
+const EMBED_USAGE: Str = "usage: vesper resolve --embed SCRIPT.ves";
 const EMBED_FLAG: Str = "--embed";
 const SCRIPT_EXTENSION: Str = ".ves";
 const SHEBANG: Str = "#!";
@@ -55,6 +64,8 @@ const TIER_PATH: Str = "a direct tier flag must be followed by a script path";
 const GRANTS_NEED_SANDBOX: Str = "--allow-read, --allow-write, --allow-env and --fuel require --sandbox for a script";
 const MAIN_MISSING: Str = "missing main function";
 const MAIN_INVALID: Str = "script main must take no arguments and return an integer or Unit";
+// The synthetic package name of a script (src/packages/script.rs).
+const SCRIPT_PACKAGE: Str = "@script/root";
 const ENTRY: Str = "main";
 const ERROR_COLON: Str = ": ";
 const NOT_UTF8: Str = "stream did not contain valid UTF-8";
@@ -254,7 +265,11 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
     if eq(in name, in RESOLVE) && n > 1 {
         let second = arg_bytes_at(in args, 1);
         if eq(in second.as_slice(), in EMBED_FLAG) {
-            return Launched::LaunchDeclined;
+            if n != 3 {
+                return Launched::LaunchStatus(wrapping_u64(error(in EMBED_USAGE.as_bytes())));
+            }
+            let target = arg_bytes_at(in args, 2);
+            return resolve_embed(in target.as_slice());
         }
     }
     let direct_tier = eq(in name, in TIER_AOT)
@@ -279,7 +294,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
                 tier = direct_tier_of(in name);
             }
         }
-        return run_script(in script_path.as_slice(), tier, false, false, false);
+        return run_script(in script_path.as_slice(), tier, false, false, false, false);
     }
     let cli_run = eq(in name, in COMMAND_RUN);
     let cli_jit = eq(in name, in COMMAND_JIT);
@@ -327,6 +342,7 @@ pub fn launch(in args: Args) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Hybri
         tier,
         o.script_grants || o.script_fuel,
         o.script_has_ceiling,
+        o.script_locked,
         true
     )
 }
@@ -368,14 +384,6 @@ fn io_text_failed(
     Launched::LaunchStatus(wrapping_u64(error(in message.as_slice())))
 }
 
-// Whether `PATH.lock`, the script's companion lock, is a file.
-fn has_companion_lock(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
-    let mut lock: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    lock.extend(in path);
-    lock.extend(in COMPANION_LOCK_SUFFIX.as_bytes());
-    is_file_path(in lock.as_slice())
-}
-
 fn io_failed(in path: Slice[u8], word: u64) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
     let reason = io_error_text(word);
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -392,6 +400,7 @@ fn run_script(
     tier: u64,
     grants: bool,
     cli_ceiling: bool,
+    locked: bool,
     launcher: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let failure = read_failure(in path);
@@ -414,9 +423,8 @@ fn run_script(
     if front.kind == front_error() {
         return io_text_failed(in path, in front.message.as_slice());
     }
-    // Scripting syntax, and a companion `PATH.lock` the loader would read,
-    // are not handled here.
-    if may_have_script_syntax(in bytes.as_slice()) || has_companion_lock(in path) {
+    // Scripting syntax is not handled here.
+    if may_have_script_syntax(in bytes.as_slice()) {
         return Launched::LaunchDeclined;
     }
     let mut resolved = tier;
@@ -444,14 +452,19 @@ fn run_script(
         message.extend(in front.edition.as_slice());
         return io_text_failed(in path, in message.as_slice());
     }
-    run_pure(in path, bytes)
+    if front.dep_count != 0 {
+        return run_with_dependencies(in path, bytes, in front, locked);
+    }
+    run_pure(in path, bytes, in front, locked)
 }
 
 // The front end of the script as `run` of a file, then its world and the
 // evaluator.
 fn run_pure(
     in path: Slice[u8],
-    source: ChunkSeq[u8]
+    source: ChunkSeq[u8],
+    in front: Front,
+    locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut front_args = args_new();
     args_push(inout front_args, in FRONT_COMMAND.as_bytes());
@@ -467,7 +480,7 @@ fn run_pure(
     if !dh_open_args(inout s, in front_args) {
         return Launched::LaunchDeclined;
     }
-    let got = run_in_session(inout s, in o, in path, source);
+    let got = run_in_session(inout s, in o, in path, source, in front, locked);
     dh_close(inout s);
     got
 }
@@ -476,7 +489,9 @@ fn run_in_session(
     inout s: HostSession,
     in o: Options,
     in path: Slice[u8],
-    source: ChunkSeq[u8]
+    source: ChunkSeq[u8],
+    in front: Front,
+    locked: bool
 ) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
@@ -492,10 +507,53 @@ fn run_in_session(
         },
         _ => return Launched::LaunchDeclined,
     }
+    // A script with no dependency has an empty closure.
+    let ended = lock_ends_run(in path, in front, locked, in "".as_bytes(), in "".as_bytes(), true);
+    if !is_none_launch(in ended) {
+        return ended;
+    }
     if check(inout s) != 0 {
         return Launched::LaunchDeclined;
     }
-    if is_failure(world_decls(inout s, in source.as_slice(), true)) {
+    run_checked(inout s, in source.as_slice(), true)
+}
+
+// Whether `launched` is `LaunchNone`: the lock check let the run go on.
+fn is_none_launch(in launched: Launched) -> bool {
+    match launched {
+        Launched::LaunchNone => true,
+        _ => false,
+    }
+}
+
+// The lock of the script at `path` against the closure's `digests` (none
+// for a script with no dependency): `LaunchNone` when it holds or none is
+// asked for, else the error or decline that ends the run.
+fn lock_ends_run(
+    in path: Slice[u8],
+    in front: Front,
+    locked: bool,
+    in digests: Slice[u8],
+    in interfaces: Slice[u8],
+    interfaces_known: bool
+) -> Launched eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    if !needs_digests(in path, in front, locked) {
+        return Launched::LaunchNone;
+    }
+    match verify_lock(in path, in front, locked, in digests, in interfaces, interfaces_known) {
+        LockCheck::LockOk => Launched::LaunchNone,
+        LockCheck::LockError(message) => io_text_failed(in path, in message.as_slice()),
+        LockCheck::LockDeclined => Launched::LaunchDeclined,
+    }
+}
+
+// The checked session's world, then the evaluator on `main`.
+fn run_checked(
+    inout s: HostSession,
+    in source: Slice[u8],
+    held: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    if is_failure(world_decls(inout s, in source, held)) {
         return Launched::LaunchDeclined;
     }
     let decls = text(in s);
@@ -516,6 +574,130 @@ fn run_in_session(
     // comes back in it.
     let r = dh_run_value(inout s);
     if is_failure(r) {
+        return Launched::LaunchDeclined;
+    }
+    let answer = text(in s);
+    match exit_status(in answer.as_slice()) {
+        Option::Some(status) => Launched::LaunchStatus(status),
+        Option::None => Launched::LaunchDeclined,
+    }
+}
+
+// A script with path dependencies: its source as the root module of a
+// scratch package that lists them (script_deps.ves), run as a package.
+fn run_with_dependencies(
+    in path: Slice[u8],
+    source: ChunkSeq[u8],
+    in front: Front,
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let records = front.deps.as_slice();
+    let base = match script_directory(in path) {
+        Option::Some(b) => b,
+        Option::None => return Launched::LaunchDeclined,
+    };
+    if !plain_graph(in base.as_slice(), in records) {
+        return Launched::LaunchDeclined;
+    }
+    let manifest = scratch_manifest(in base.as_slice(), in records);
+    let scratch = scratch_directory();
+    let root = match package_new_with(
+        in scratch.as_slice(),
+        in manifest.as_slice(),
+        in source.as_slice()
+    ) {
+        Option::Some(r) => r,
+        Option::None => return Launched::LaunchDeclined,
+    };
+    let got = run_package(in path, in root.as_slice(), in front, locked);
+    package_remove(in root.as_slice());
+    got
+}
+
+fn run_package(
+    in path: Slice[u8],
+    in root: Slice[u8],
+    in front: Front,
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in root);
+    args_push(inout front_args, in FRONT_FUEL_OPTION.as_bytes());
+    args_push(inout front_args, in SCRIPT_FUEL.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return Launched::LaunchDeclined;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return Launched::LaunchDeclined;
+    }
+    let got = run_package_session(inout s, in o, in path, in root, in front, locked);
+    dh_close(inout s);
+    got
+}
+
+fn run_package_session(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    in root: Slice[u8],
+    in front: Front,
+    locked: bool
+) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || !package {
+        return Launched::LaunchDeclined;
+    }
+    // The lock is read once the graph has loaded (a faulty one is
+    // declined above) and before the script is checked.
+    if needs_digests(in path, in front, locked) {
+        let mut reader = host_session_new();
+        let inputs = match closure_inputs(inout reader, in root) {
+            Option::Some(i) => i,
+            Option::None => {
+                dh_close(inout reader);
+                return Launched::LaunchDeclined;
+            },
+        };
+        dh_close(inout reader);
+        let digests = match closure_digests(in inputs.as_slice()) {
+            Option::Some(d) => d,
+            Option::None => return Launched::LaunchDeclined,
+        };
+        // The interface digests of the script's world, for the entries that
+        // carry an `interface_mif`.
+        let deps = interface_deps(in digests.as_slice());
+        let mut interfaces: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let mut interfaces_known = false;
+        match dh_interface_projections(in s, in SCRIPT_PACKAGE, in deps.as_slice()) {
+            Option::Some(projections) => {
+                interfaces = interface_digests(in projections.as_slice());
+                interfaces_known = true;
+            },
+            Option::None => {},
+        }
+        let ended = lock_ends_run(
+            in path,
+            in front,
+            locked,
+            in digests.as_slice(),
+            in interfaces.as_slice(),
+            interfaces_known
+        );
+        if !is_none_launch(in ended) {
+            return ended;
+        }
+    }
+    if check(inout s) != 0 {
+        return Launched::LaunchDeclined;
+    }
+    // The package's world is the host's to check (an effect in a signature
+    // or a faulty `main` is not run here).
+    if is_failure(dh_run_pure_value(inout s)) {
         return Launched::LaunchDeclined;
     }
     let answer = text(in s);
@@ -556,4 +738,221 @@ fn exit_status(in answer: Slice[u8]) -> Option[u64] {
         v = wrapping_sub(0, v);
     }
     Option::Some(v & EXIT_STATUS_MASK)
+}
+
+// `vesper resolve --embed PATH`: the script's fence rewritten with the lock
+// of its dependency closure (script_embed.ves). Scripts this port does not
+// resolve (a ceiling, `--sandbox`, anything the loader would diagnose) are
+// declined.
+fn resolve_embed(in path: Slice[u8]) -> Launched eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let failure = read_failure(in path);
+    if failure != 0 {
+        return io_failed(in path, failure);
+    }
+    let bytes = handle Fail[IoError] in {
+        read_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if !valid_utf8(in bytes.as_slice()) {
+        return Launched::LaunchDeclined;
+    }
+    let front = read_front(in bytes.as_slice());
+    if front.kind == front_declined() || front.kind == front_error() {
+        return Launched::LaunchDeclined;
+    }
+    if may_have_script_syntax(in bytes.as_slice())
+        || front.has_ceiling
+        || front.has_forbid
+        || front.tier == script_tier_sandbox()
+    {
+        return Launched::LaunchDeclined;
+    }
+    if front.has_edition && !eq(in front.edition.as_slice(), in EDITION) {
+        return Launched::LaunchDeclined;
+    }
+    let mut digests: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut interfaces: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let resolved = if front.dep_count != 0 {
+        embed_inputs_with_dependencies(
+            in path,
+            bytes.as_slice(),
+            in front,
+            inout digests,
+            inout interfaces
+        )
+    } else {
+        embed_inputs_pure(in path, in bytes.as_slice())
+    };
+    if !resolved {
+        return Launched::LaunchDeclined;
+    }
+    let output = embedded_source(
+        in bytes.as_slice(),
+        in front,
+        in digests.as_slice(),
+        in interfaces.as_slice()
+    );
+    if same_text(in output.as_slice(), in bytes.as_slice()) {
+        return Launched::LaunchStatus(0);
+    }
+    let written = handle Fail[IoError] in {
+        write_path(in path, in output.as_slice());
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if written != 0 {
+        return io_failed(in path, written);
+    }
+    Launched::LaunchStatus(0)
+}
+
+fn same_text(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+// A script with no dependency: its front end parses and checks clean.
+fn embed_inputs_pure(
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in path);
+    args_push(inout front_args, in FRONT_FUEL_OPTION.as_bytes());
+    args_push(inout front_args, in SCRIPT_FUEL.as_bytes());
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return false;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return false;
+    }
+    let clean = embed_session_clean(inout s, in o, in path, in source);
+    dh_close(inout s);
+    clean
+}
+
+fn embed_session_clean(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8],
+    in source: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || package {
+        return false;
+    }
+    let mut copy: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    copy.extend(in source);
+    dh_front_begin();
+    match parse_front(in copy, in path, false, false) {
+        FrontParse::ParsedClean(words) => {
+            if is_failure(dh_parsed(inout s, in words.as_slice(), in source)) {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+    check(inout s) == 0
+}
+
+// A script with path dependencies: the scratch package's closure digests and
+// the script world's interface digests, the package checked clean.
+fn embed_inputs_with_dependencies(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in front: Front,
+    inout digests: ChunkSeq[u8],
+    inout interfaces: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let records = front.deps.as_slice();
+    let base = match script_directory(in path) {
+        Option::Some(b) => b,
+        Option::None => return false,
+    };
+    if !plain_graph(in base.as_slice(), in records) {
+        return false;
+    }
+    let manifest = scratch_manifest(in base.as_slice(), in records);
+    let scratch = scratch_directory();
+    let root = match package_new_with(in scratch.as_slice(), in manifest.as_slice(), in source) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    let got = embed_package_inputs(in root.as_slice(), inout digests, inout interfaces);
+    package_remove(in root.as_slice());
+    got
+}
+
+fn embed_package_inputs(
+    in root: Slice[u8],
+    inout digests: ChunkSeq[u8],
+    inout interfaces: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+    let mut front_args = args_new();
+    args_push(inout front_args, in FRONT_COMMAND.as_bytes());
+    args_push(inout front_args, in root);
+    let p = parse(in front_args);
+    if p.status != parsed_ok() {
+        return false;
+    }
+    let o = p.options;
+    let mut s = host_session_new();
+    if !dh_open_args(inout s, in front_args) {
+        return false;
+    }
+    let mut loaded: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout loaded, inout package) != 0 || !package {
+        dh_close(inout s);
+        return false;
+    }
+    let mut reader = host_session_new();
+    let inputs = match closure_inputs(inout reader, in root) {
+        Option::Some(i) => i,
+        Option::None => {
+            dh_close(inout reader);
+            dh_close(inout s);
+            return false;
+        },
+    };
+    dh_close(inout reader);
+    let found = match closure_digests(in inputs.as_slice()) {
+        Option::Some(d) => d,
+        Option::None => {
+            dh_close(inout s);
+            return false;
+        },
+    };
+    let deps = interface_deps(in found.as_slice());
+    let projections = match dh_interface_projections(in s, in SCRIPT_PACKAGE, in deps.as_slice()) {
+        Option::Some(p) => p,
+        Option::None => {
+            dh_close(inout s);
+            return false;
+        },
+    };
+    let clean = check(inout s) == 0;
+    dh_close(inout s);
+    if !clean {
+        return false;
+    }
+    digests.extend(in found.as_slice());
+    interfaces.extend(in interface_digests(in projections.as_slice()).as_slice());
+    true
 }

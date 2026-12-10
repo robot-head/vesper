@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 /// The most a run may print on each stream.
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
-/// Wasmtime fuel of one command.
-const COMMAND_FUEL: u64 = 20_000_000_000;
+/// Wasmtime fuel of one command. `check packages/vesper-driver-engines` takes
+/// 23 billion since the checker runs over packages that name `Telemetrable`
+/// (#6730).
+const COMMAND_FUEL: u64 = 40_000_000_000;
 
 /// What one run of the program answered.
 #[derive(Debug, PartialEq, Eq)]
@@ -22,12 +24,25 @@ impl PreparedComponent {
     /// `.` and `/` preopened as itself, so relative and absolute paths both
     /// resolve as they do for a native process.
     pub fn answer(&self, args: &[String], cwd: &std::path::Path) -> Result<Answer, String> {
+        self.answer_with_env(args, cwd, &[])
+    }
+
+    /// `answer` with the environment variables `env` set (name, value).
+    pub fn answer_with_env(
+        &self,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> Result<Answer, String> {
         use wasmtime::component::Val;
         use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
         let stdout = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let stderr = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let mut b = wasmtime_wasi::WasiCtxBuilder::new();
         b.args(args);
+        for (name, value) in env {
+            b.env(name, value);
+        }
         b.stdout(stdout.clone());
         b.stderr(stderr.clone());
         for (host, guest) in [(cwd.to_path_buf(), "."), (PathBuf::from("/"), "/")] {
