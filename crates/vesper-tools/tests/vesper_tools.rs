@@ -80,6 +80,42 @@ struct Tool {
     rust: &'static str,
     package: &'static str,
     cases: &'static [Case],
+    /// Cases built at run time, from tables of file contents.
+    generated: fn() -> Vec<Case>,
+}
+
+/// No generated cases.
+fn no_generated() -> Vec<Case> {
+    Vec::new()
+}
+
+/// The audit cases that vary only in one input: each catalog, policy or
+/// snapshot of the error tables, with the example for the other two.
+fn audit_generated() -> Vec<Case> {
+    fn leak(
+        bytes: &'static [u8],
+        at: usize,
+        name: &'static str,
+    ) -> &'static [(&'static str, &'static [u8])] {
+        let mut files: [(&'static str, &'static [u8]); 3] = [
+            (AUDIT_SNAPSHOT, AUDIT_SOLUTION_JSON),
+            (AUDIT_CATALOG, AUDIT_CATALOG_JSON),
+            (AUDIT_POLICY, AUDIT_POLICY_JSON),
+        ];
+        files[at] = (name, bytes);
+        Box::leak(Box::new(files))
+    }
+    let mut cases = vec![];
+    for (at, name, table) in [
+        (0, AUDIT_SNAPSHOT, AUDIT_SNAPSHOT_ERRORS),
+        (1, AUDIT_CATALOG, AUDIT_CATALOG_ERRORS),
+        (2, AUDIT_POLICY, AUDIT_POLICY_ERRORS),
+    ] {
+        for bytes in table {
+            cases.push(with_files(AUDIT_ARGS, leak(bytes, at, name), &[]));
+        }
+    }
+    cases
 }
 
 const VALID: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -285,6 +321,213 @@ macro_rules! sv_interface {
             r#"},"external_types":{"#,
             $external,
             "}}"
+        )
+        .as_bytes()
+    };
+}
+
+const LOOM_TOML: &str = "Loom.toml";
+const CATALOG_JSON: &str = "catalog.json";
+const LOOM_LOCK: &str = "Loom.lock";
+const OLD_LOCK: &str = "old.lock";
+const APP_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/math" = { version = "^1", effects = [] }
+
+[features.extra]
+"#;
+/// The same application with `Fs` allowed on its edge and its ceiling.
+const FS_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+capability_ceiling = ["Fs"]
+
+[dependencies]
+"@test/math" = { version = "^1", effects = ["Fs"] }
+
+[features.extra]
+"#;
+/// Every table the manifest has, with a build metadata version and a native
+/// requirement.
+const BIG_MANIFEST_TEXT: &str = r#"[package]
+name = "@test/app"
+version = "1.0.0+build.5"
+edition = "2026"
+license = "MIT \"quoted\" é ☃ \u0001 \\ \t"
+capability_ceiling = ["Fs", "Net"]
+forbid_unsafe_ffi = false
+vsys = ["a.vsys"]
+objects = ["x.o"]
+
+[dependencies]
+"@test/math" = { version = "^1", effects = ["Fs"], features = ["fast"] }
+"@test/opt" = { version = ">=1, <3", optional = true, features = ["a"] }
+"@test/local" = { version = "*", path = "../local" }
+
+[features.extra]
+deps = ["@test/opt"]
+enables_effects = ["Net"]
+features = ["more"]
+sys_deps = ["libz >=1.2"]
+
+[features.more]
+
+[build-sandbox]
+script = "build.wasm"
+wasi_read_paths = ["data"]
+fuel_limit = 1000
+allow_network = false
+
+[verification]
+export_lean4_specs = ["Spec"]
+"#;
+const BIG_MANIFEST: &[u8] = BIG_MANIFEST_TEXT.as_bytes();
+const POLICY_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[resolver.policy]
+optimize = ["zero_cve", "min_staleness"]
+min_repro_attestations = 2
+block_unvetted_namespaces = false
+"#;
+const UNSAT_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/math" = { version = "^3" }
+"@test/none" = { version = "*" }
+"#;
+const CONFLICT_MANIFEST: &[u8] = br#"[package]
+name = "@test/app"
+version = "1.0.0"
+edition = "2026"
+
+[dependencies]
+"@test/a" = { version = "*" }
+"@test/b" = { version = "*" }
+"@test/c" = { version = "*" }
+"#;
+const SYNTAX_MANIFEST: &[u8] = b"[package\nname = 1";
+const UNKNOWN_FIELD_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.0.0"
+edition = "2026"
+bogus = 1
+"#;
+const BAD_NAME_MANIFEST: &[u8] = br#"[package]
+name = "nope"
+version = "1.0.0"
+edition = "2026"
+"#;
+const BAD_VERSION_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.x"
+edition = "2026"
+"#;
+/// Parses, then fails validation in several places.
+const INVALID_MANIFEST: &[u8] = br#"[package]
+name = "@t/a"
+version = "1.0.0"
+edition = "2026"
+capability_ceiling = ["Bogus Cap"]
+
+[features.f]
+deps = ["@t/missing"]
+features = ["nofeature"]
+sys_deps = ["bad req"]
+
+[build-sandbox]
+allow_network = true
+"#;
+const NON_UTF8_MANIFEST: &[u8] = b"[package]\nname = \"@t/\xff\"\n";
+
+/// A catalog of `@test/math` versions, each a bare package.
+macro_rules! math_catalog {
+    ($($version:literal),+) => {
+        concat!(
+            r#"{"schema_version":1,"packages":["#,
+            math_catalog!(@list $($version),+),
+            "]}"
+        ).as_bytes()
+    };
+    (@list $first:literal $(, $rest:literal)*) => {
+        concat!(
+            r#"{"package":{"name":"@test/math","version":""#, $first, r#"","edition":"2026"}}"#
+            $(, ",", r#"{"package":{"name":"@test/math","version":""#, $rest, r#"","edition":"2026"}}"#)*
+        )
+    };
+}
+
+const MATH_CATALOG: &[u8] = math_catalog!("1.0.0", "1.2.0", "2.0.0");
+const LOW_CATALOG: &[u8] = math_catalog!("1.0.0");
+const HIGH_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/math","version":"1.5.0","edition":"2026","capability_ceiling":["Fs"]}}]}"#;
+const FFI_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/math","version":"1.5.0","edition":"2026","capability_ceiling":["Fs"],"forbid_unsafe_ffi":false}}]}"#;
+const BIG_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/math","version":"1.2.0","edition":"2026","capability_ceiling":["Fs"]},"features":{"fast":{}}},
+ {"package":{"name":"@test/math","version":"1.1.0","edition":"2026"},"features":{"fast":{}}},
+ {"package":{"name":"@test/opt","version":"1.1.0","edition":"2026","license":"Apache-2.0"},"features":{"a":{"enables_effects":[]}}},
+ {"package":{"name":"@test/opt","version":"2.0.0","edition":"2026"},"features":{"a":{}},"dependencies":{"@test/math":{"version":"^1.1"}}},
+ {"package":{"name":"@test/opt","version":"3.0.0","edition":"2026"}},
+ {"package":{"name":"@test/local","version":"1.0.0","edition":"2026"},"build-sandbox":{"script":"s.wasm","wasi_read_paths":["x","y"],"fuel_limit":5,"allow_network":false},"verification":{"export_lean4_specs":["B","A"]}}
+],"system_packages":[{"name":"libz","version":"1.3.0"},{"name":"libz","version":"1.2.0"},{"name":"libpng","version":"1.6.0"}]}"#;
+const POLICY_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/local","version":"1.0.0","edition":"2026"},"resolver":{"policy":{"optimize":["min_trust_cost"],"min_repro_attestations":null}}}]}"#;
+const CONFLICT_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[
+ {"package":{"name":"@test/a","version":"1.0.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^1"}}},
+ {"package":{"name":"@test/a","version":"0.9.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^1"}}},
+ {"package":{"name":"@test/b","version":"1.0.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^2"}}},
+ {"package":{"name":"@test/b","version":"0.9.0","edition":"2026"},"dependencies":{"@test/c":{"version":"^2"}}},
+ {"package":{"name":"@test/c","version":"1.0.0","edition":"2026"}},
+ {"package":{"name":"@test/c","version":"2.0.0","edition":"2026"}}
+]}"#;
+const SYSTEM_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"libz","version":"1.3.0"}]}"#;
+const DUPLICATE_SYSTEM_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"libz","version":"1.3.0"},{"name":"libz","version":"1.3.0"}]}"#;
+const EMPTY_SYSTEM_NAME_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}],"system_packages":[{"name":"","version":"1.3.0"}]}"#;
+const ROOT_TWICE_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/app","version":"1.0.0","edition":"2026"}},{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+const SCHEMA_TWO_CATALOG: &[u8] = br#"{"schema_version":2,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+const DUPLICATE_CANDIDATE_CATALOG: &[u8] = br#"{"schema_version":1,"packages":[{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}},{"package":{"name":"@test/math","version":"1.0.0","edition":"2026"}}]}"#;
+
+/// A run over a catalog serde rejects.
+macro_rules! bad_catalog {
+    ($catalog:expr) => {
+        resolve_case!(
+            &["--catalog", CATALOG_JSON],
+            &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, $catalog)],
+        )
+    };
+}
+
+macro_rules! app_manifest_json {
+    () => {
+        r#"{"package":{"name":"@test/app","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{"extra":{"enables_effects":[],"deps":[],"features":[],"sys_deps":[]}},"dependencies":{"@test/math":{"version":"^1","effects":[],"optional":false,"features":[]}},"build-sandbox":null,"resolver":null,"verification":null}"#
+    };
+}
+
+/// A lockfile of the application over `@test/math` at `$math`, with the
+/// root requesting `$root_features`.
+macro_rules! lock {
+    ($root_features:literal, $math:literal) => {
+        concat!(
+            r#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0","features":"#,
+            $root_features,
+            r#"}],"packages":[{"manifest":"#,
+            app_manifest_json!(),
+            r#","features":[]},{"manifest":{"package":{"name":"@test/math","version":""#,
+            $math,
+            r#"","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{},"dependencies":{},"build-sandbox":null,"resolver":null,"verification":null},"features":[]}],"system_packages":[]}"#
         )
         .as_bytes()
     };
@@ -1384,42 +1627,1724 @@ const CAS_CASES: &[Case] = &[
     ),
 ];
 
+const GRAMMAR_INPUT: &str = "input.bin";
+const GRAMMAR_SCHEMA: &str = "schema.json";
+/// The Arrow IPC reference streams of the grammar crate's tests.
+const ARROW_MODERN: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/modern-v5.arrow");
+const ARROW_LEGACY: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/legacy-v4.arrow");
+const ARROW_SCHEMA_ONLY: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/schema-only.arrow");
+const ARROW_EMPTY_SCHEMA: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/empty-schema.arrow");
+const ARROW_SUM_OVERFLOW: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/sum-overflow.arrow");
+const ARROW_COMPRESSED: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/compressed.arrow");
+const ARROW_DICTIONARY: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/dictionary.arrow");
+const ARROW_INT32: &[u8] = include_bytes!("../../vesper-grammar/tests/fixtures/ipc/int32.arrow");
+const ARROW_UNSIGNED: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/unsigned.arrow");
+const ARROW_NESTED: &[u8] = include_bytes!("../../vesper-grammar/tests/fixtures/ipc/nested.arrow");
+const ARROW_CUSTOM_METADATA: &[u8] =
+    include_bytes!("../../vesper-grammar/tests/fixtures/ipc/custom-metadata.arrow");
+
+/// Two fields: a `u64` and a `string`.
+const PB_SCHEMA: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"u64"},{"number":2,"kind":"string"}]}]}"#;
+/// One field of every scalar kind, then a string and bytes.
+const PB_SCALARS: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"u32"},{"number":2,"kind":"u64"},{"number":3,"kind":"int32"},{"number":4,"kind":"int64"},{"number":5,"kind":"sint32"},{"number":6,"kind":"sint64"},{"number":7,"kind":"bool"},{"number":8,"kind":"fixed32"},{"number":9,"kind":"fixed64"},{"number":10,"kind":"sfixed32"},{"number":11,"kind":"sfixed64"},{"number":12,"kind":"string"},{"number":13,"kind":"bytes"}]}]}"#;
+/// A message field naming message 1, and a repeated packed `u32`.
+const PB_NESTED: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"message","message":1},{"number":2,"kind":"u32","repeated":true}]},{"fields":[{"number":1,"kind":"string"}]}]}"#;
+/// A repeated string.
+const PB_REPEATED: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"string","repeated":true}]}]}"#;
+/// Twenty `u32` fields, more than a preview shows.
+const PB_MANY: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"u32"},{"number":2,"kind":"u32"},{"number":3,"kind":"u32"},{"number":4,"kind":"u32"},{"number":5,"kind":"u32"},{"number":6,"kind":"u32"},{"number":7,"kind":"u32"},{"number":8,"kind":"u32"},{"number":9,"kind":"u32"},{"number":10,"kind":"u32"},{"number":11,"kind":"u32"},{"number":12,"kind":"u32"},{"number":13,"kind":"u32"},{"number":14,"kind":"u32"},{"number":15,"kind":"u32"},{"number":16,"kind":"u32"},{"number":17,"kind":"u32"},{"number":18,"kind":"u32"},{"number":19,"kind":"u32"},{"number":20,"kind":"u32"}]}]}"#;
+/// Every scalar of `PB_SCALARS` once.
+const PB_SCALARS_INPUT: &[u8] = b"\x08\x2a\x10\x96\x01\x18\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01\x20\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01\x28\x03\x30\x05\x38\x01\x45\x01\x00\x00\x00\x49\x02\x00\x00\x00\x00\x00\x00\x00\x55\xff\xff\xff\xff\x59\xfe\xff\xff\xff\xff\xff\xff\xff\x62\x02hi\x6a\x03\x01\x02\x03";
+/// A nested message with a string, and a packed run of `u32`.
+const PB_NESTED_INPUT: &[u8] = b"\x0a\x03abc\x12\x03\x01\x02\x03";
+/// Twenty `u32` values.
+const PB_MANY_INPUT: &[u8] = b"\x08\x01\x10\x02\x18\x03\x20\x04\x28\x05\x30\x06\x38\x07\x40\x08\x48\x09\x50\x0a\x58\x0b\x60\x0c\x68\x0d\x70\x0e\x78\x0f\x80\x01\x10\x88\x01\x11\x90\x01\x12\x98\x01\x13\xa0\x01\x14";
+/// Twenty repeated strings.
+const PB_REPEATED_INPUT: &[u8] = b"\x0a\x01a\x0a\x01b\x0a\x01c\x0a\x01d\x0a\x01e\x0a\x01f\x0a\x01g\x0a\x01h\x0a\x01i\x0a\x01j\x0a\x01k\x0a\x01l\x0a\x01m\x0a\x01n\x0a\x01o\x0a\x01p\x0a\x01q\x0a\x01r\x0a\x01s\x0a\x01t";
+
+/// `prefix`, `unit` `count` times, then `suffix`: the bytes of a generated
+/// fixture, `N` of them (see [`joined_len`]).
+const fn joined<const N: usize>(
+    prefix: &[u8],
+    unit: &[u8],
+    count: usize,
+    suffix: &[u8],
+) -> [u8; N] {
+    let mut bytes = [0; N];
+    let mut at = 0;
+    let mut i = 0;
+    while i < prefix.len() {
+        bytes[at] = prefix[i];
+        at += 1;
+        i += 1;
+    }
+    let mut repeat = 0;
+    while repeat < count {
+        let mut i = 0;
+        while i < unit.len() {
+            bytes[at] = unit[i];
+            at += 1;
+            i += 1;
+        }
+        repeat += 1;
+    }
+    let mut i = 0;
+    while i < suffix.len() {
+        bytes[at] = suffix[i];
+        at += 1;
+        i += 1;
+    }
+    bytes
+}
+
+const AUDIT_SNAPSHOT: &str = "snapshot.lock";
+const AUDIT_CATALOG: &str = "catalog.json";
+const AUDIT_POLICY: &str = "policy.json";
+const AUDIT_SOLUTION_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "roots": [{"name": "@org/app", "version": "^1", "features": ["native"]}],
+  "packages": [
+    {
+      "manifest": {
+        "package": {"name": "@org/app", "version": "1.0.0", "edition": "2026", "license": "MIT"},
+        "features": {"native": {"sys_deps": ["libdemo ^1"]}},
+        "dependencies": {},
+        "build-sandbox": null,
+        "resolver": null,
+        "verification": null
+      },
+      "features": []
+    }
+  ],
+  "system_packages": [{"name": "libdemo", "version": "1.0.0"}]
+}"#;
+const AUDIT_CATALOG_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "catalog_id": "example-local-catalog",
+  "advisories": [
+    {
+      "id": "LOCAL-2026-001",
+      "package": {"ecosystem": "native", "name": "libdemo"},
+      "affected": [{"introduced": "1.0.0", "fixed": "1.1.0", "include_prerelease": true}],
+      "severity": "high",
+      "summary": "Illustrative local advisory, not a real CVE claim"
+    }
+  ],
+  "native_licenses": [{"name": "libdemo", "version": "1.0.0", "expression": "MIT"}]
+}"#;
+const AUDIT_POLICY_JSON: &[u8] = br#"{
+  "schema_version": 1,
+  "minimum_severity": "high",
+  "allowed_licenses": ["MIT", "Apache-2.0", "GPL-2.0-only WITH Classpath-exception-2.0"]
+}"#;
+const AUDIT_CLEAN_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"empty","advisories":[],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"MIT"}]}"#;
+const AUDIT_DENY_POLICY_JSON: &[u8] =
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["Apache-2.0"]}"#;
+const AUDIT_UNKNOWN_LICENSE_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"Not-A-License"}]}"#;
+const AUDIT_NO_LICENSE_CATALOG_JSON: &[u8] =
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[]}"#;
+const AUDIT_PRERELEASE_CATALOG_JSON: &[u8] = br#"{"schema_version":1,"catalog_id":"pre","advisories":[{"id":"A-1","package":{"ecosystem":"vesper","name":"@org/app"},"affected":[{"introduced":"1.0.0-alpha.1+build.5","fixed":null,"include_prerelease":false},{"introduced":"0.1.0","fixed":"1.0.0","include_prerelease":true}],"severity":"critical","summary":"tab\there \"quoted\" \u00e9 \u0001"}],"native_licenses":[{"name":"libdemo","version":"1.0.0","expression":"MIT"}]}"#;
+/// A scalar of 2049 bytes (one over the string budget) as a catalog id.
+const AUDIT_LONG_ID_CATALOG_JSON: &[u8] = &audit_long_string::<2132>();
+const AUDIT_LONG_ID_LEN: usize = 2049;
+
+/// `{"schema_version":1,"catalog_id":"<2049 x>","advisories":[],"native_licenses":[]}`.
+const fn audit_long_string<const N: usize>() -> [u8; N] {
+    const HEAD: &[u8] = br#"{"schema_version":1,"catalog_id":""#;
+    const TAIL: &[u8] = br#"","advisories":[],"native_licenses":[]}"#;
+    let mut bytes = [b'x'; N];
+    let mut at = 0;
+    while at < HEAD.len() {
+        bytes[at] = HEAD[at];
+        at += 1;
+    }
+    let mut t = 0;
+    while t < TAIL.len() {
+        bytes[HEAD.len() + AUDIT_LONG_ID_LEN + t] = TAIL[t];
+        t += 1;
+    }
+    bytes
+}
+
+/// The length of [`joined`]'s result.
+const fn joined_len(prefix: &[u8], unit: &[u8], count: usize, suffix: &[u8]) -> usize {
+    prefix.len() + unit.len() * count + suffix.len()
+}
+
+/// `depth` nested empty SEQUENCEs: `N` is twice the depth.
+const fn der_nested<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    let mut level = 0;
+    while level < N / 2 {
+        bytes[2 * level] = 0x30;
+        bytes[2 * level + 1] = (2 * (N / 2 - 1 - level)) as u8;
+        level += 1;
+    }
+    bytes
+}
+
+/// The Protobuf profile header of a schema file.
+const PB_HEADER: &[u8] =
+    br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":["#;
+/// Field 2 holding 240 bytes of `a`.
+const PB_LONG_STRING: &[u8] = &joined::<243>(b"\x12\xf0\x01", b"a", 240, b"");
+/// A SEQUENCE of twenty NULLs, more children than a preview shows.
+const DER_WIDE: &[u8] = &joined::<42>(b"\x30\x28", b"\x05\x00", 20, b"");
+/// An OCTET STRING of 40 bytes.
+const DER_LONG: &[u8] = &joined::<42>(b"\x04\x28", b"a", 40, b"");
+/// Eight and thirty-three nested SEQUENCEs.
+const DER_DEEP: &[u8] = &der_nested::<16>();
+const DER_TOO_DEEP: &[u8] = &der_nested::<66>();
+/// A schema whose only field names its own message.
+const PB_CYCLE: &[u8] = br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":[{"number":1,"kind":"message","message":0}]}]}"#;
+/// One message of 129 fields, and 129 messages.
+const PB_WIDE_UNIT: &[u8] = br#"{"number":1,"kind":"u32"},"#;
+const PB_WIDE_LAST: &[u8] = br#"{"number":1,"kind":"u32"}]}]}"#;
+const PB_WIDE_PREFIX: &[u8] =
+    br#"{"profile":"vesper.protobuf.explicit-presence/1","root":0,"messages":[{"fields":["#;
+const PB_WIDE_TEXT: &[u8] = &joined::<
+    { joined_len(PB_WIDE_PREFIX, PB_WIDE_UNIT, 128, PB_WIDE_LAST) },
+>(PB_WIDE_PREFIX, PB_WIDE_UNIT, 128, PB_WIDE_LAST);
+const PB_MESSAGES_UNIT: &[u8] = br#"{"fields":[]},"#;
+const PB_MESSAGES_LAST: &[u8] = br#"{"fields":[]}]}"#;
+const PB_MESSAGES_TEXT: &[u8] = &joined::<
+    { joined_len(PB_HEADER, PB_MESSAGES_UNIT, 128, PB_MESSAGES_LAST) },
+>(PB_HEADER, PB_MESSAGES_UNIT, 128, PB_MESSAGES_LAST);
+/// An Arrow stream with a byte after its end, and one cut short.
+const ARROW_TRAILING: &[u8] = &joined::<{ ARROW_MODERN.len() + 1 }>(ARROW_MODERN, b"", 0, b"x");
+const ARROW_TRUNCATED: &[u8] = ARROW_MODERN.split_at(ARROW_MODERN.len() - 5).0;
+
+/// A run of the protobuf check over `schema` and `input`.
+macro_rules! pb_case {
+    ($schema:expr, $input:expr $(,)?) => {
+        with_files(
+            &[
+                "check",
+                "protobuf",
+                GRAMMAR_INPUT,
+                "--schema",
+                GRAMMAR_SCHEMA,
+                "--json",
+            ],
+            &[(GRAMMAR_INPUT, $input), (GRAMMAR_SCHEMA, $schema)],
+            &[],
+        )
+    };
+}
+
+/// A run of the DER check over `input` with these extra arguments.
+macro_rules! der_case {
+    ($args:expr, $input:expr $(,)?) => {
+        with_files($args, &[(GRAMMAR_INPUT, $input)], &[])
+    };
+}
+
+const GRAMMAR_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["check", "--help"]),
+    args(&["--json", "-h"]),
+    args(&[]),
+    args(&["--json"]),
+    args(&["bogus"]),
+    args(&["check"]),
+    args(&["check", "bogus"]),
+    args(&["check", "--json"]),
+    args(&["check", "der"]),
+    args(&["check", "der", "--json"]),
+    args(&["check", "der", GRAMMAR_INPUT, "extra"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--bogus"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--set-of", "--set-of"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--schema"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--schema", "a", "--schema", "b"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--schema", "a"]),
+    args(&["check", "der", GRAMMAR_INPUT, "--simd-alignment"]),
+    args(&["check", "arrow-ipc", GRAMMAR_INPUT, "--set-of"]),
+    args(&["check", "protobuf", GRAMMAR_INPUT]),
+    args(&["check", "protobuf", GRAMMAR_INPUT, "--json"]),
+    args(&["check", "protobuf", GRAMMAR_INPUT, "--schema", "missing.json", "--json"]),
+    args(&["check", "der", "missing.der"]),
+    args(&["check", "der", "missing.der", "--json"]),
+    args(&["check", "der", "dir", "--json"]),
+    with_files(&["check", "der", "dir"], &[("dir/file", b"x")], &[]),
+    der_case!(&["check", "der", GRAMMAR_INPUT], b"\x30\x06\x02\x01\x2a\x01\x01\xff"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x30\x06\x02\x01\x2a\x01\x01\xff"),
+    der_case!(&["check", "--json", "der", GRAMMAR_INPUT], b"\x30\x00"),
+    der_case!(&["check", "der", "--json", GRAMMAR_INPUT], b"\x30\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x0c\x03h\xc3\xa9"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x0c\x02\xc0\x80"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x16\x03abc"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x16\x02\xc3\xa9"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x13\x03A+1"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x13\x01@"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x01\x01\xff"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x01\x01\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x01\x01\x01"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x05\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x06\x03\x2a\x03\x04"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x03\x03\x04\xf0\xf0"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x04\x03abc"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x01\x80"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x08\x7f\xff\xff\xff\xff\xff\xff\xff"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x09\x00\xff\xff\xff\xff\xff\xff\xff\xff"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x08\x80\x00\x00\x00\x00\x00\x00\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x30\x80\x00\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\xa0\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x1f\x81\x00\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x31\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x30\x03\x02\x01"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b""),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x31\x06\x02\x01\x01\x02\x01\x02"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--set-of", "--json"], b"\x31\x06\x02\x01\x01\x02\x01\x02"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--set-of"], b"\x31\x06\x02\x01\x01\x02\x01\x02"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--set-of", "--json"], b"\x31\x06\x02\x01\x02\x02\x01\x01"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--set-of", "--json"], b"\x30\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x02\x00\x2a"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x81\x01\x2a"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x01\x01\x01\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], b"\x02\x01\x2a\x00"),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], DER_WIDE),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], DER_LONG),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], DER_DEEP),
+    der_case!(&["check", "der", GRAMMAR_INPUT, "--json"], DER_TOO_DEEP),
+    pb_case!(PB_SCHEMA, b"\x08\x2a"),
+    pb_case!(PB_SCHEMA, b""),
+    pb_case!(PB_SCHEMA, b"\x08\x00"),
+    pb_case!(PB_SCHEMA, b"\x08\x2a\x12\x03abc"),
+    pb_case!(PB_SCHEMA, b"\x08\xaa\x00"),
+    pb_case!(PB_SCHEMA, b"\x08\x01\x08\x02"),
+    pb_case!(PB_SCHEMA, b"\x18\x01"),
+    pb_case!(PB_SCHEMA, b"\x08\x80"),
+    pb_case!(PB_SCHEMA, b"\x12\x02\xc0\x80"),
+    pb_case!(PB_SCHEMA, b"\x12\x05abc"),
+    pb_case!(PB_SCHEMA, b"\x10\x01"),
+    pb_case!(PB_SCHEMA, b"\x12\x03\xc3\xa9\xe2"),
+    pb_case!(PB_SCHEMA, b"\x12\x01a\x08\x01"),
+    pb_case!(PB_SCHEMA, b"\x00\x01"),
+    pb_case!(PB_SCHEMA, b"\x08\x96\x01"),
+    pb_case!(PB_SCHEMA, b"\x08\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"),
+    pb_case!(PB_SCALARS, PB_SCALARS_INPUT),
+    pb_case!(PB_NESTED, PB_NESTED_INPUT),
+    pb_case!(PB_NESTED, b"\x12\x00"),
+    pb_case!(PB_NESTED, b"\x0a\x00"),
+    pb_case!(PB_NESTED, b"\x0a\x05abc"),
+    pb_case!(PB_NESTED, b"\x12\x03\x01\x02\x03\x12\x01\x04"),
+    pb_case!(PB_NESTED, b"\x10\x01\x10\x02"),
+    pb_case!(PB_REPEATED, PB_REPEATED_INPUT),
+    pb_case!(PB_REPEATED, b"\x0a\x01a\x12\x01b"),
+    pb_case!(PB_REPEATED, b"\x0a\x01b\x0a\x01a"),
+    pb_case!(PB_MANY, PB_MANY_INPUT),
+    pb_case!(PB_SCHEMA, PB_LONG_STRING),
+    with_files(
+        &["check", "protobuf", GRAMMAR_INPUT, "--schema", GRAMMAR_SCHEMA],
+        &[(GRAMMAR_INPUT, b"\x08\x2a"), (GRAMMAR_SCHEMA, PB_SCHEMA)],
+        &[],
+    ),
+    with_files(
+        &["--schema", GRAMMAR_SCHEMA, "check", "protobuf", GRAMMAR_INPUT],
+        &[(GRAMMAR_INPUT, b"\x08\x2a"), (GRAMMAR_SCHEMA, PB_SCHEMA)],
+        &[],
+    ),
+    with_files(
+        &["check", "protobuf", GRAMMAR_INPUT, "--schema", "dir", "--json"],
+        &[(GRAMMAR_INPUT, b"\x08\x2a"), ("dir/file", b"x")],
+        &[],
+    ),
+    with_files(
+        &["check", "protobuf", GRAMMAR_INPUT, "--schema", "missing.json", "--json"],
+        &[(GRAMMAR_INPUT, b"\x08\x2a")],
+        &[],
+    ),
+    pb_case!(b"", b"\x08\x2a"),
+    pb_case!(b"{", b"\x08\x2a"),
+    pb_case!(b"[]", b"\x08\x2a"),
+    pb_case!(b"null", b"\x08\x2a"),
+    pb_case!(b"1", b"\x08\x2a"),
+    pb_case!(b"1.5", b"\x08\x2a"),
+    pb_case!(b"\"x\"", b"\x08\x2a"),
+    pb_case!(b"true", b"\x08\x2a"),
+    pb_case!(b"{}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"x\"}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\"}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"x\",\"root\":0,\"messages\":[]}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[]}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":1,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[]}],\"extra\":1}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[],\"extra\":1}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"extra\":true}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u65\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":7}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":null}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":\"1\",\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":-1,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":4294967296,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1.5,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"repeated\":1}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"repeated\":null}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"message\":null}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"message\":0}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":5}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":0}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":0,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":19500,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":2,\"kind\":\"u64\"},{\"number\":1,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\"},{\"number\":1,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":1,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":null,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":\"0\",\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":-1,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":{}}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":1}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[1]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":1}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[1]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[\"x\"]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[null]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[true]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[null]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[\"a\\\"b\\n\"]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[],\"\\u0078\":1}", b""),
+    pb_case!(b"{\n  \"profile\":\"vesper.protobuf.explicit-presence/1\",\n  \"root\":0,\n  \"messages\":[ {\n \"fields\":[]\n, \"extra\" : 1 } ]\n}\n", b""),
+    pb_case!(b"{\n  \"profile\":\"vesper.protobuf.explicit-presence/1\",\n  \"root\":0\n}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"r\\u006fot\":0,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"\\u006eumber\":1,\"kind\":\"u64\"}]}]}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"message\":null}]}]}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"wrong\",\"root\":0,\"messages\":[],\"unknown\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[0]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\"}]}]}\n", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\"}]}]} x", b"\x08\x2a"),
+    pb_case!(b"\xff", b"\x08\x2a"),
+    pb_case!(&[b' '; 65537], b"\x08\x2a"),
+    pb_case!(&[b' '; 65536], b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":-0,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1e2,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1E2,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1.0,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":2.50,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1.5e300,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":0.5,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":-1.5,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":4294967295,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":18446744073709551615,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":18446744073709551616,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":-9223372036854775808,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":-9223372036854775809,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1e400,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":12345678901234567890123,\"kind\":\"u64\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":-0,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":1.5,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":18446744073709551615,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":18446744073709551616,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":-1,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":1e2,\"messages\":[{\"fields\":[]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":-0}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":1.5}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":18446744073709551615}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":18446744073709551616}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"message\",\"message\":-1}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u\\u0033\\u0032\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"\\u00e9\\n\\u0001\\t\\\\\\\"\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"\xc3\x83\xc2\xa9\\ud83d\\ude00\"}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"\\u00e9x\\\"y\":1}]}]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\",\"\xc3\x83\xc2\xa9\":1}]}]}", b""),
+    pb_case!(b"{\"profile\":\"a\\nb\xc3\x83\xc2\xa9\\u0001\",\"root\":\"\xc3\x83\xc2\xa9\\n\",\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":\"x\\u0000y\\u007f\",\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":[1],\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":{},\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":true,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"{\"profile\":false,\"root\":0,\"messages\":[]}", b""),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[{\"fields\":[[1,\"u64\"]]}]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\"],[2,\"string\",false]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"x\"]", b"\x08\x2a"),
+    pb_case!(b"[\"x\",0]", b"\x08\x2a"),
+    pb_case!(b"[1]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[],1]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[{\"fields\":[]},[]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\",true,null,9]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\",true,null]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"message\",false,0]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\",false,0]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\",1]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[[1,\"u64\",false,0,\"x\"],[2,\"u64\"]]]]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[{\"fields\":[],\"x\":1}]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[[[],1]]]", b"\x08\x2a"),
+    pb_case!(b"[1,0,[]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",\"0\",[]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,1]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,{}]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[1]]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[true]]", b"\x08\x2a"),
+    pb_case!(b"[\n  \"vesper.protobuf.explicit-presence/1\",\n  0\n]", b"\x08\x2a"),
+    pb_case!(b"[\"vesper.protobuf.explicit-presence/1\",0,[\n [ [\n [1,\n\"u64\"\n,false,\n\n 1,\n 2] ] ]\n]]", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\"\n,\"root\":0,\"messages\":[],\"extra\"\n\t\r :\n1}", b""),
+    pb_case!(b"{\r\n\t\"profile\":\"vesper.protobuf.explicit-presence/1\",\r\n\t\"root\":0\r\n}", b""),
+    pb_case!(b"{\"profile\":\"vesper.protobuf.explicit-presence/1\",\"root\":0,\"messages\":[{\"fields\":[{\"number\":1,\"kind\":\"u64\"\n   \n   }]\n\n}]\n\n\n}", b"\x08\x2a"),
+    pb_case!(b"{\"profile\":\"\xc3\x83\xc2\xa9\xc3\x83\xc2\xa9\",\"root\":0\n}", b""),
+    pb_case!(b"  {  \"profile\" : \"vesper.protobuf.explicit-presence/1\" , \"root\" : 0 , \"messages\" : [ { \"fields\" : [ { \"number\" : 1 , \"kind\" : \"u64\" , \"repeated\" : false } ] } ] }  \n", b"\x08\x2a"),
+    pb_case!(b"{\"messages\":[{\"fields\":[{\"repeated\":true,\"kind\":\"u64\",\"number\":1}]}],\"root\":0,\"profile\":\"vesper.protobuf.explicit-presence/1\"}", b"\x0a\x01\x2a"),
+    pb_case!(b"{\"messages\":[{\"fields\":[{\"repeated\":true,\"kind\":\"u64\",\"number\":1}]}],\"root\":0,\"profile\":\"vesper.protobuf.explicit-presence/1\"}", b"\x08\x2a\x08\x2b"),
+    pb_case!(b"{\"messages\":[{\"fields\":[{\"repeated\":true,\"kind\":\"u64\",\"number\":1}]}],\"root\":0,\"profile\":\"vesper.protobuf.explicit-presence/1\"}", b"\x0a\x03\x2a\x2b\x2c"),
+    pb_case!(PB_CYCLE, b""),
+    pb_case!(PB_WIDE_TEXT, b""),
+    pb_case!(PB_MESSAGES_TEXT, b""),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_MODERN)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT],
+        &[(GRAMMAR_INPUT, ARROW_MODERN)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_LEGACY)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--simd-alignment", "--json"],
+        &[(GRAMMAR_INPUT, ARROW_MODERN)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--simd-alignment", "--json"],
+        &[(GRAMMAR_INPUT, ARROW_LEGACY)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_SCHEMA_ONLY)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_EMPTY_SCHEMA)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_SUM_OVERFLOW)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_COMPRESSED)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_DICTIONARY)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_INT32)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_UNSIGNED)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_NESTED)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_CUSTOM_METADATA)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, b"not an Arrow stream")],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, b"")],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_TRAILING)],
+        &[],
+    ),
+    with_files(
+        &["check", "arrow-ipc", GRAMMAR_INPUT, "--json"],
+        &[(GRAMMAR_INPUT, ARROW_TRUNCATED)],
+        &[],
+    ),
+];
+
+/// A run of `args` over the snapshot, catalog and policy given.
+macro_rules! audit_case {
+    ($args:expr, $snapshot:expr, $catalog:expr, $policy:expr $(,)?) => {
+        with_files(
+            $args,
+            &[
+                (AUDIT_SNAPSHOT, $snapshot),
+                (AUDIT_CATALOG, $catalog),
+                (AUDIT_POLICY, $policy),
+            ],
+            &[],
+        )
+    };
+}
+
+/// Catalogs whose reading or validation fails, each audited with the
+/// example snapshot and policy.
+const AUDIT_CATALOG_ERRORS: &[&[u8]] = &[
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[],"x":1}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[]}"#,
+    br#"{"schema_version":"1","catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":-1,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":4294967296,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1.5,"catalog_id":"c","advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":1,"advisories":[],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":{},"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[1],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"x","name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"vesper","name":"bad"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"vesper"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n","extra":1},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":"bogus","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":3,"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":{"high":1},"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":{},"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[],"severity":["high"],"summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0.0","include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":1,"fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"1.0.0","fixed":null,"include_prerelease":0}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"01.0.0","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":"native","name":"n"},"affected":[{"introduced":"","fixed":null,"include_prerelease":false}],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[{"name":"n","version":"1.0.0"}]}"#,
+    br#"[1,"c",[],[]]"#,
+    br#"[1,"c",[],[],5]"#,
+    br#"["c"]"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native","n"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":[],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":["native","n","m"],"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":"native","affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[{"id":"a","package":{"ecosystem":1,"name":"n"},"affected":[],"severity":"low","summary":"s"}],"native_licenses":[]}"#,
+    br#"{"x":1,"catalog_id":2}"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[]} x"#,
+    br#"{"schema_version":1,"catalog_id":"c","advisories":[],"native_licenses":[],}"#,
+    br#"{"schema_version":1,"schema_version":2}"#,
+    br#"{"a":{"b":1,"b":2}}"#,
+    br#"null"#,
+    br#""x""#,
+    br#"12"#,
+    br#"-"#,
+    br#"tru"#,
+    br#"[1,,2]"#,
+    br#"{"a" 1}"#,
+    br#"{1:2}"#,
+    br#""#,
+    br#"   
+"#,
+    b"\xef\xbb\xbf{}",
+    br#"{"#,
+    br#"{"a""#,
+    br#"{"a":"#,
+    br#"[1"#,
+    br#"[1,"#,
+    br#"{"schema_version":1,"catalog_id":"\q"}"#,
+    br#"{"schema_version":1,"catalog_id":"\ud800"}"#,
+    br#"{"schema_version":1,"catalog_id":"\u12"}"#,
+    b"{\x22schema_version\x22:1,\x22catalog_id\x22:\x22a\x09b\x22}",
+    br#"{"schema_version":01}"#,
+    br#"{"schema_version":1e999}"#,
+    br#"{"schema_version":-0}"#,
+    br#"{"schema_version":1.0}"#,
+    br#"{"schema_version":18446744073709551616}"#,
+    br#"{"schema_version":nulx}"#,
+    br#"{
+  "schema_version": 1,
+  "catalog_id": [
+ 1,
+ 2 x]}"#,
+    br#"{
+  "a": 1,
+  "a" :
+ 2}"#,
+];
+
+/// Policies whose reading or validation fails (or that change the result).
+const AUDIT_POLICY_ERRORS: &[&[u8]] = &[
+    br#"{"schema_version":1,"minimum_severity":"low"}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":[]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT","MIT"]}"#,
+    br#"{"schema_version":2,"minimum_severity":"low","allowed_licenses":["MIT"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"High","allowed_licenses":["MIT"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["Weird-1.0"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT OR Apache-2.0"]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":[1]}"#,
+    br#"{"schema_version":1,"minimum_severity":"low","allowed_licenses":["MIT"],"x":1}"#,
+    br#"[1,"low",["MIT"]]"#,
+    br#"[1,"low"]"#,
+    br#"{"schema_version":1,"minimum_severity":{"high":null},"allowed_licenses":["MIT"]}"#,
+];
+
+/// Snapshots whose reading or validation fails.
+const AUDIT_SNAPSHOT_ERRORS: &[&[u8]] = &[
+    br#""#,
+    br#"{}"#,
+    br#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[],"zz":1}"#,
+    br#"{"schema_version":1}"#,
+    br#"{"schema_version":"a"}"#,
+    br#"{"schema_version":1,"schema_version":1}"#,
+    br#"{"schema_version":1,"roots":[],"packages":[],"system_packages":[]}"#,
+    br#"{"schema_version":1,"roots":[{"name":"x","version":"^1","features":[]}],"packages":[],"system_packages":[]}"#,
+    br#"{"schema_version":1,"roots":[{"name":"@a/b","version":"^x","features":[]}],"packages":[],"system_packages":[]}"#,
+    br#"{"system_packages":[],"packages":[],"roots":[{"name":"@a/b","version":"^1","features":[]}],"schema_version":1}"#,
+    br#"[1,[],[],[]]"#,
+    br#"[1,[],[]]"#,
+];
+
+const AUDIT_ARGS: &[&str] = &[
+    AUDIT_SNAPSHOT,
+    "--catalog",
+    AUDIT_CATALOG,
+    "--policy",
+    AUDIT_POLICY,
+];
+
+const AUDIT_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--bogus", "--help"]),
+    args(&["--help", "--bogus"]),
+    args(&["--catalog"]),
+    args(&["--policy"]),
+    args(&["--catalog", "a", "--catalog", "b"]),
+    args(&["--policy", "a", "--policy", "b"]),
+    args(&["--bogus"]),
+    args(&["-"]),
+    args(&["a", "b"]),
+    args(&[]),
+    args(&["--json"]),
+    args(&["--catalog", "c.json"]),
+    args(&["--policy", "p.json"]),
+    args(&["s.lock", "--catalog", "c.json", "--policy", "p.json"]),
+    args(&["--catalog", "c.json", "--policy", "p.json"]),
+    args(&["--catalog", "q\"c", "--policy", "p.json", "--json"]),
+    with_files(
+        &["--catalog", "dir", "--policy", "dir"],
+        &[("dir/f", b"1")],
+        &[],
+    ),
+    // The shipped example: a finding for the native library, and its
+    // variants.
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        &[
+            AUDIT_SNAPSHOT,
+            "--json",
+            "--catalog",
+            AUDIT_CATALOG,
+            "--policy",
+            AUDIT_POLICY
+        ],
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CATALOG_JSON,
+        AUDIT_POLICY_JSON,
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CLEAN_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_CLEAN_CATALOG_JSON,
+        AUDIT_DENY_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_UNKNOWN_LICENSE_CATALOG_JSON,
+        AUDIT_POLICY_JSON,
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_NO_LICENSE_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_PRERELEASE_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+    audit_case!(
+        AUDIT_ARGS,
+        AUDIT_SOLUTION_JSON,
+        AUDIT_LONG_ID_CATALOG_JSON,
+        AUDIT_POLICY_JSON
+    ),
+];
+
+const APP_LOCK: &[u8] = lock!("[]", "1.2.0");
+const OLD_MATH_LOCK: &[u8] = lock!("[]", "1.0.0");
+const FEATURE_LOCK: &[u8] = lock!(r#"["extra"]"#, "1.2.0");
+const OTHER_ROOT_LOCK: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@test/other","version":"=1.0.0","features":[]}],"packages":[]}"#;
+const NO_ROOTS_LOCK: &[u8] = br#"{"schema_version":1,"roots":[],"packages":[]}"#;
+const DANGLING_ROOT_LOCK: &[u8] =
+    br#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0"}],"packages":[]}"#;
+const WRONG_VERSION_LOCK: &[u8] = lock!("[]", "1.2.0");
+const UNKNOWN_FIELD_LOCK: &[u8] = br#"{"schema_version":1,"roots":[],"packages":[],"x":1}"#;
+/// The application with `Fs` allowed, over `@test/math` 1.0.0 without it.
+const FS_BASELINE: &[u8] = br#"{"schema_version":1,"roots":[{"name":"@test/app","version":"=1.0.0","features":[]}],"packages":[{"manifest":{"package":{"name":"@test/app","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":["Fs"],"forbid_unsafe_ffi":true},"features":{"extra":{"enables_effects":[],"deps":[],"features":[],"sys_deps":[]}},"dependencies":{"@test/math":{"version":"^1","effects":["Fs"],"optional":false,"features":[]}},"build-sandbox":null,"resolver":null,"verification":null},"features":[]},{"manifest":{"package":{"name":"@test/math","version":"1.0.0","edition":"2026","license":null,"capability_ceiling":[],"forbid_unsafe_ffi":true},"features":{},"dependencies":{},"build-sandbox":null,"resolver":null,"verification":null},"features":[]}],"system_packages":[]}"#;
+
+/// `vesper resolve` over the files of a case, where the first arguments are
+/// the manifest and the catalog (and so on); it reads back what it writes.
+macro_rules! resolve_case {
+    ($args:expr, $files:expr $(,)?) => {
+        with_files($args, $files, &[LOOM_LOCK])
+    };
+}
+
+const RESOLVE_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["--catalog", "x", "--help", "--bogus"]),
+    args(&["--bogus", "--help"]),
+    args(&[]),
+    args(&["--bogus"]),
+    args(&["-"]),
+    args(&["--catalog"]),
+    args(&["-o"]),
+    args(&["--features"]),
+    args(&["--max-decisions"]),
+    args(&["--max-decisions", "0"]),
+    args(&["--max-decisions", "x"]),
+    args(&["--max-decisions", "-1"]),
+    args(&["--max-decisions", "+"]),
+    args(&["--max-decisions", "18446744073709551616"]),
+    args(&["--baseline"]),
+    args(&["--lockfile"]),
+    args(&["--catalog", "c", "--features", "a,,b"]),
+    args(&["--catalog", "c", "--features", ""]),
+    args(&["--catalog", "c", "--features", "a,"]),
+    args(&["a", "b"]),
+    args(&["--lockfile", "x"]),
+    args(&["--locked", "-o", "x"]),
+    args(&["--locked", "--max-decisions", "3"]),
+    args(&["--locked", "--baseline", "x"]),
+    args(&["--baseline", "a", "--baseline", "b"]),
+    args(&["--lockfile", "a", "--lockfile", "b", "--locked"]),
+    args(&["--catalog", "missing.json"]),
+    with_files(
+        &["--catalog", CATALOG_JSON],
+        &[(CATALOG_JSON, MATH_CATALOG)],
+        &[],
+    ),
+    with_files(&["missing.toml", "--catalog", CATALOG_JSON], &[(CATALOG_JSON, MATH_CATALOG)], &[]),
+    with_files(
+        &["dir", "--catalog", CATALOG_JSON],
+        &[(CATALOG_JSON, MATH_CATALOG), ("dir/file", b"x")],
+        &[],
+    ),
+    with_files(
+        &[LOOM_TOML, "--catalog", "missing.json", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST)],
+        &[],
+    ),
+    with_files(
+        &[LOOM_TOML, "--catalog", "dir"],
+        &[(LOOM_TOML, APP_MANIFEST), ("dir/file", b"x")],
+        &[],
+    ),
+    // A fresh resolution.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "-o", LOOM_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "-o", LOOM_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "nofeature"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "nofeature", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--max-decisions", "+5", "--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--max-decisions", "1"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    // The manifest and the written file are named by path; the staging file
+    // of a failed write carries the process id, so no such run is compared.
+    with_files(
+        &["app.toml", "--catalog", CATALOG_JSON, "-o", "sub/out.lock"],
+        &[("app.toml", APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), ("sub/keep", b"")],
+        &["sub/out.lock"],
+    ),
+    resolve_case!(
+        &["--catalog", "a.json", "--catalog", CATALOG_JSON, "-o", "x", "-o", LOOM_LOCK],
+        &[
+            (LOOM_TOML, APP_MANIFEST),
+            ("a.json", b"not json"),
+            (CATALOG_JSON, MATH_CATALOG)
+        ],
+    ),
+    // Every table of a manifest, native packages and features.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "more,extra,more", "-o", LOOM_LOCK],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--max-decisions", "1"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--max-decisions", "2", "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, BIG_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, POLICY_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, BIG_MANIFEST), (CATALOG_JSON, POLICY_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, UNSAT_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, UNSAT_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--max-decisions", "3", "--json"],
+        &[(LOOM_TOML, CONFLICT_MANIFEST), (CATALOG_JSON, CONFLICT_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, SYSTEM_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, DUPLICATE_SYSTEM_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, EMPTY_SYSTEM_NAME_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, ROOT_TWICE_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, SCHEMA_TWO_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, DUPLICATE_CANDIDATE_CATALOG)],
+    ),
+    // The manifest and catalog serde and TOML reject.
+    bad_catalog!(b""),
+    bad_catalog!(b"{\"schema_version\":1,"),
+    bad_catalog!(b"[]"),
+    bad_catalog!(b"{\"packages\":[]}"),
+    bad_catalog!(br#"{"schema_version":1,"packages":[],"extra":1}"#),
+    bad_catalog!(br#"{"schema_version":"1","packages":[]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":{}}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[{"package":{"name":"bad","version":"1.0.0","edition":"2026"}}]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[{"package":{"name":"@t/a","version":"1.0","edition":"2026"}}]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[1]}"#),
+    bad_catalog!(br#"{"schema_version":1,"packages":[]} x"#),
+    bad_catalog!(br#"{"schema_version":4294967296,"packages":[]}"#),
+    bad_catalog!(b"
+
+  {\"schema_version\":1,
+ \"packages\":[nul]}"),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, SYNTAX_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, UNKNOWN_FIELD_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BAD_NAME_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, BAD_VERSION_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--json"],
+        &[(LOOM_TOML, INVALID_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, b""), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON],
+        &[(LOOM_TOML, NON_UTF8_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    // Locked validation.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OLD_MATH_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, FEATURE_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, FEATURE_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, WRONG_VERSION_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, NO_ROOTS_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, DANGLING_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OTHER_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, UNKNOWN_FIELD_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked", "--lockfile", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"[]")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--locked"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--features", "extra", "--locked", "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (LOOM_LOCK, FEATURE_LOCK)],
+    ),
+    // The upgrade guard.
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "-o", LOOM_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, LOW_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, HIGH_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, HIGH_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "-o", LOOM_LOCK],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, FFI_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, FS_MANIFEST), (CATALOG_JSON, FFI_CATALOG), (OLD_LOCK, FS_BASELINE)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, APP_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, OTHER_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, b"")],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, NO_ROOTS_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK, "--json"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, DANGLING_ROOT_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", OLD_LOCK],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG), (OLD_LOCK, UNKNOWN_FIELD_LOCK)],
+    ),
+    resolve_case!(
+        &["--catalog", CATALOG_JSON, "--baseline", "missing.lock"],
+        &[(LOOM_TOML, APP_MANIFEST), (CATALOG_JSON, MATH_CATALOG)],
+    ),
+];
+
+/// The signed fixture of the attest tool: an identity, a policy of two
+/// operators, their bundle and the artifact it signs (the files of
+/// crates/vesper-loom-trust/tests/fixtures), and variants that each break one
+/// thing. Most run at `--at 150`, inside the policy and statement windows;
+/// the `import` cases also read back the store.
+const ATTEST_FILES: &[(&str, &[u8])] = &[
+    (
+        "identity.json",
+        include_bytes!("fixtures/attest/identity.json"),
+    ),
+    ("policy.json", include_bytes!("fixtures/attest/policy.json")),
+    ("bundle.json", include_bytes!("fixtures/attest/bundle.json")),
+    (
+        "artifact.bin",
+        include_bytes!("fixtures/attest/artifact.bin"),
+    ),
+    (
+        "identity-tree.json",
+        include_bytes!("fixtures/attest/identity-tree.json"),
+    ),
+    (
+        "identity-other.json",
+        include_bytes!("fixtures/attest/identity-other.json"),
+    ),
+    (
+        "policy-three.json",
+        include_bytes!("fixtures/attest/policy-three.json"),
+    ),
+    (
+        "policy-revoked.json",
+        include_bytes!("fixtures/attest/policy-revoked.json"),
+    ),
+    (
+        "bundle-tampered.json",
+        include_bytes!("fixtures/attest/bundle-tampered.json"),
+    ),
+    ("other.bin", b"not the signed bytes"),
+    ("empty.json", b""),
+    ("brace.json", b"{"),
+    ("array.json", b"[]"),
+    ("extra.json", b"{\"package\":1}"),
+];
+
+/// A `verify` of the named identity, policy, bundle and artifact (and any
+/// further arguments) over [`ATTEST_FILES`].
+macro_rules! signed {
+    ($expected:expr, $policy:expr, $bundle:expr, $artifact:expr $(, $more:expr)*) => {
+        with_files(
+            &[
+                "verify",
+                "--expected",
+                $expected,
+                "--policy",
+                $policy,
+                "--bundle",
+                $bundle,
+                "--artifact",
+                $artifact,
+                $($more,)*
+            ],
+            ATTEST_FILES,
+            &[],
+        )
+    };
+}
+
+/// Where `import` puts the signed blob, and the layout marker.
+const ATTEST_OBJECT: &str = "store/objects/v1/artifact/blob/8d/8dcf0460049a0a16a51cafcf33facd9d53d4ac90744a780f641937b55f8036f3";
+const ATTEST_LAYOUT: &str = "store/LAYOUT";
+
+const ATTEST_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&[]),
+    args(&["bogus"]),
+    args(&["verify"]),
+    args(&["verify", "--expected"]),
+    args(&[
+        "verify",
+        "--expected",
+        "identity.json",
+        "--expected",
+        "identity.json",
+    ]),
+    args(&["verify", "--bogus"]),
+    args(&["verify", "--store", "store"]),
+    args(&["import"]),
+    args(&[
+        "import",
+        "--expected",
+        "identity.json",
+        "--policy",
+        "policy.json",
+        "--bundle",
+        "bundle.json",
+        "--artifact",
+        "artifact.bin",
+    ]),
+    args(&["import", "--store"]),
+    args(&["verify", "--at"]),
+    args(&["verify", "--at", "1", "--at", "2"]),
+    args(&["verify", "--at", "-1"]),
+    args(&["verify", "--at", "+5"]),
+    args(&["verify", "--at", "18446744073709551616"]),
+    args(&["verify", "--at", "x"]),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    with_files(
+        &[
+            "verify",
+            "--json",
+            "--artifact",
+            "artifact.bin",
+            "--bundle",
+            "bundle.json",
+            "--policy",
+            "policy.json",
+            "--expected",
+            "identity.json",
+            "--at",
+            "0150",
+        ],
+        ATTEST_FILES,
+        &[],
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "5"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "2000",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "other.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "other.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy-three.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy-revoked.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle-tampered.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity-other.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity-tree.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity-tree.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150",
+        "--json"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        "missing.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "missing.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "empty.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "brace.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "array.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "extra.json",
+        "policy.json",
+        "bundle.json",
+        "artifact.bin",
+        "--at",
+        "150"
+    ),
+    signed!(
+        "identity.json",
+        "policy.json",
+        "bundle.json",
+        ".",
+        "--at",
+        "150"
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "other.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "other.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle-tampered.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "5",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity-tree.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "missing.bin",
+            "--store",
+            "store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            ".",
+            "--store",
+            "store",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[ATTEST_OBJECT, ATTEST_LAYOUT],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "identity.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        ATTEST_FILES,
+        &[],
+    ),
+    with_files(
+        &[
+            "import",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--artifact",
+            "artifact.bin",
+            "--store",
+            "deep/er/store",
+            "--at",
+            "150",
+        ],
+        ATTEST_FILES,
+        &["deep/er/store/LAYOUT"],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "audit",
+        rust: env!("CARGO_BIN_EXE_vesper-audit"),
+        package: "vesper-tool-audit",
+        cases: AUDIT_CASES,
+        generated: audit_generated,
+    },
     Tool {
         name: "traceparent",
         rust: env!("CARGO_BIN_EXE_vesper-traceparent"),
         package: "vesper-tool-traceparent",
         cases: TRACEPARENT_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "tee",
         rust: env!("CARGO_BIN_EXE_vesper-tee"),
         package: "vesper-tool-tee",
         cases: TEE_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "grammar",
+        rust: env!("CARGO_BIN_EXE_vesper-grammar"),
+        package: "vesper-tool-grammar",
+        cases: GRAMMAR_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "json",
         rust: env!("CARGO_BIN_EXE_vesper-json"),
         package: "vesper-tool-json",
         cases: JSON_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "semver",
         rust: env!("CARGO_BIN_EXE_vesper-semver"),
         package: "vesper-tool-semver",
         cases: SEMVER_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "sbom",
         rust: env!("CARGO_BIN_EXE_vesper-sbom"),
         package: "vesper-tool-sbom",
         cases: SBOM_CASES,
+        generated: no_generated,
     },
     Tool {
         name: "cas",
         rust: env!("CARGO_BIN_EXE_vesper-cas"),
         package: "vesper-tool-cas",
         cases: CAS_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "resolve",
+        rust: env!("CARGO_BIN_EXE_vesper-resolve"),
+        package: "vesper-tool-resolve",
+        cases: RESOLVE_CASES,
+        generated: no_generated,
+    },
+    Tool {
+        name: "attest",
+        rust: env!("CARGO_BIN_EXE_vesper-attest"),
+        package: "vesper-tool-attest",
+        cases: ATTEST_CASES,
+        generated: no_generated,
     },
 ];
 
@@ -1438,6 +3363,40 @@ fn packages() -> PathBuf {
     panic!("no packages directory beside the test")
 }
 
+/// The tools that link `@vesper/crypto`, whose C library the build must be
+/// told where to find (see [`crypto_link_dir`]).
+const NEEDS_CRYPTO: &[&str] = &["attest"];
+
+/// The static library of `@vesper/crypto` (`libvesper_crypto_sys.a`), which
+/// a Vesper executable that verifies signatures links: the directory named by
+/// `VESPER_CRYPTO_SYS_DIR`, else one beside this test's target directory, else
+/// the Bazel runfiles.
+fn crypto_link_dir() -> Option<PathBuf> {
+    const LIBRARY: &str = "libvesper_crypto_sys.a";
+    if let Some(dir) = std::env::var_os("VESPER_CRYPTO_SYS_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    for dir in exe.ancestors().skip(1).take(3) {
+        if dir.join(LIBRARY).is_file() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    let runfiles = PathBuf::from(std::env::var_os("TEST_SRCDIR")?);
+    let mut pending = vec![runfiles];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == LIBRARY) {
+                return Some(dir);
+            }
+        }
+    }
+    None
+}
+
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vesper-tools-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -1447,7 +3406,7 @@ fn scratch(name: &str) -> PathBuf {
 
 /// What a run left behind: its output and the bytes of each file in
 /// `outputs` (`None` when missing).
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq)]
 struct Outcome {
     status: Option<i32>,
     stdout: Vec<u8>,
@@ -1480,6 +3439,20 @@ fn without_staging_names(bytes: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(rest);
     out
+}
+
+impl std::fmt::Debug for Outcome {
+    /// The output as text, so a difference can be read.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "status {:?} stdout {:?} stderr {:?} outputs {:?}",
+            self.status,
+            String::from_utf8_lossy(&self.stdout),
+            String::from_utf8_lossy(&self.stderr),
+            self.outputs
+        )
+    }
 }
 
 /// Run `exe` on `case` inside the fresh directory `dir`.
@@ -1549,20 +3522,36 @@ fn vesper_tools_match_their_rust_twins() {
             tool.name,
             std::env::consts::EXE_SUFFIX
         ));
-        let built = Command::new(&compiler)
+        let mut build = Command::new(&compiler);
+        build
             .arg("build")
             .arg(packages.join(tool.package))
             .arg("-o")
-            .arg(&exe)
-            .output()
-            .unwrap();
+            .arg(&exe);
+        if NEEDS_CRYPTO.contains(&tool.name) {
+            let Some(search) = crypto_link_dir() else {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no libvesper_crypto_sys.a under Bazel for vesper-{}",
+                    tool.name
+                );
+                eprintln!(
+                    "skipped vesper-{}: no libvesper_crypto_sys.a (set VESPER_CRYPTO_SYS_DIR)",
+                    tool.name
+                );
+                continue;
+            };
+            build.arg("--link-search").arg(search);
+        }
+        let built = build.output().unwrap();
         assert!(
             built.status.success(),
             "vesper build {}: {}",
             tool.package,
             String::from_utf8_lossy(&built.stderr)
         );
-        for case in tool.cases {
+        let generated = (tool.generated)();
+        for case in tool.cases.iter().chain(&generated) {
             // Both run in the same directory, one after the other: some
             // messages name it.
             let rust = run(Path::new(tool.rust), case, &dir.join("run"));
@@ -1577,4 +3566,584 @@ fn vesper_tools_match_their_rust_twins() {
     }
     let _ = fs::remove_dir_all(&dir);
     assert!(differences.is_empty(), "{}", differences.join("\n"));
+}
+
+/// The replay tool reads `.vchrono` bundles, which a table of constant bytes
+/// cannot hold: this test makes them with `vesper_chrono`, then runs the Rust
+/// and the Vesper `replay` over the same files and arguments.
+mod replay {
+    use super::*;
+    use vesper_chrono::{
+        Bundle, BundleKey, BundleLimits, FieldRule, FlightRecorder, HopKind, RecorderConfig,
+        RedactionPolicy,
+    };
+
+    const KEY: [u8; 32] = [7; 32];
+    const OTHER_KEY: [u8; 32] = [9; 32];
+    const KEY_HEX: &str = "0707070707070707070707070707070707070707070707070707070707070707";
+    const OTHER_KEY_HEX: &str = "0909090909090909090909090909090909090909090909090909090909090909";
+    const PLACE: u64 = 0xab;
+    const MAC_BYTES: usize = 32;
+    const MAGIC_BYTES: usize = 8;
+    const SECRET: &[u8] = b"hunter2-secret";
+    /// How many of the cases succeed and fail in the Rust tool, at least.
+    const MIN_OK_CASES: usize = 40;
+    const MIN_FAILED_CASES: usize = 60;
+    /// Bytes of one wire header of a record.
+    const HEADER_BYTES: usize = 32;
+    /// Offsets in the body, after the magic: version, flags, metadata length.
+    const VERSION_AT: usize = 8;
+    const FLAGS_AT: usize = 12;
+    const METADATA_LEN_AT: usize = 16;
+
+    fn key() -> BundleKey {
+        BundleKey::new(KEY)
+    }
+
+    fn recorder() -> FlightRecorder {
+        FlightRecorder::new(RecorderConfig::small()).unwrap()
+    }
+
+    fn export(rec: &FlightRecorder, policy: &RedactionPolicy, metadata: &[u8]) -> Vec<u8> {
+        Bundle::export(rec, policy, metadata, &key()).unwrap()
+    }
+
+    fn plain() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect(0, 10, 1, 2, b"first").unwrap();
+        rec.record_effect(1, 20, 3, 4, b"").unwrap();
+        rec.record_effect(300, 20, 0x7fff, 0, b"third payload")
+            .unwrap();
+        export(&rec, &RedactionPolicy::new(), b"meta")
+    }
+
+    fn lineage(finish: Option<HopKind>) -> Vec<u8> {
+        let mut rec = recorder();
+        let txn = rec.mint_obligation(0, 1, 10, None).unwrap();
+        rec.record_inout_write(0, 2, PLACE, 5).unwrap();
+        rec.record_obligation_hop(0, 3, txn, HopKind::SinkMove, 11)
+            .unwrap();
+        let page = rec.mint_obligation(1, 4, 12, Some(txn)).unwrap();
+        rec.record_inout_write(1, 5, PLACE, 6).unwrap();
+        rec.record_inout_write(2, 6, 0x1_0000_0000, 7).unwrap();
+        rec.record_obligation_hop(0, 7, txn, HopKind::Projection { place_hash: 77 }, 13)
+            .unwrap();
+        rec.record_obligation_hop(1, 8, page, HopKind::ChannelHandoff { to_fiber: 9 }, 14)
+            .unwrap();
+        rec.record_obligation_hop(0, 9, txn, HopKind::UnpackDischarge, 15)
+            .unwrap();
+        if let Some(kind) = finish {
+            rec.record_obligation_hop(1, 10, page, kind, 16).unwrap();
+        }
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn snapshots() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect(0, 1, 1, 0, b"a").unwrap();
+        rec.capture_snapshot(2, b"state after one").unwrap();
+        rec.record_inout_write(0, 3, PLACE, 1).unwrap();
+        rec.capture_snapshot(4, b"state after two").unwrap();
+        rec.record_effect(0, 5, 1, 0, b"b").unwrap();
+        export(&rec, &RedactionPolicy::new(), b"snap")
+    }
+
+    fn truncated() -> Vec<u8> {
+        let mut rec = FlightRecorder::new(RecorderConfig {
+            ring_bytes: 4096,
+            max_records: 8,
+            max_payload: 64,
+            snapshot_slots: 0,
+            snapshot_image_bytes: 0,
+        })
+        .unwrap();
+        let old = rec.mint_obligation(0, 0, 1, None).unwrap();
+        for t in 1..10 {
+            rec.record_effect(0, t, 1, 0, b"filler").unwrap();
+        }
+        let child = rec.mint_obligation(1, 10, 2, Some(old)).unwrap();
+        rec.record_obligation_hop(1, 11, old, HopKind::SinkMove, 3)
+            .unwrap();
+        rec.record_obligation_hop(1, 12, child, HopKind::UnpackDischarge, 4)
+            .unwrap();
+        rec.record_obligation_hop(1, 13, old, HopKind::UnpackDischarge, 5)
+            .unwrap();
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn redacted() -> Vec<u8> {
+        let mut rec = recorder();
+        let mut payload = b"user=".to_vec();
+        payload.extend_from_slice(SECRET);
+        rec.record_effect(0, 1, 5, 6, &payload).unwrap();
+        rec.record_effect(0, 2, 7, 8, b"0123456789").unwrap();
+        rec.capture_snapshot(3, &payload).unwrap();
+        let mut policy = RedactionPolicy::new();
+        policy.secret_value(SECRET).unwrap();
+        policy
+            .pii_field(FieldRule {
+                effect_id: 7,
+                op_tag: 8,
+                offset: 2,
+                len: 3,
+            })
+            .unwrap();
+        let mut metadata = b"token=".to_vec();
+        metadata.extend_from_slice(SECRET);
+        export(&rec, &policy, &metadata)
+    }
+
+    fn digest() -> Vec<u8> {
+        let mut rec = recorder();
+        rec.record_effect_digest(0, 1, 5, 6, b"outcome").unwrap();
+        rec.record_effect(0, 2, 5, 7, b"kept").unwrap();
+        export(&rec, &RedactionPolicy::new(), b"")
+    }
+
+    fn empty() -> Vec<u8> {
+        export(&recorder(), &RedactionPolicy::new(), b"")
+    }
+
+    /// The parsed bundle, changed, sealed again under the same key.
+    fn changed(bytes: &[u8], change: impl FnOnce(&mut Bundle)) -> Vec<u8> {
+        let mut bundle = Bundle::open(bytes, &key(), &BundleLimits::default()).unwrap();
+        change(&mut bundle);
+        bundle.seal(&key()).unwrap()
+    }
+
+    /// The bytes with the body changed in place, the MAC recomputed.
+    fn patched(bytes: &[u8], patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut body = bytes[..bytes.len() - MAC_BYTES].to_vec();
+        patch(&mut body);
+        let mac = blake3::keyed_hash(&KEY, &body);
+        body.extend_from_slice(mac.as_bytes());
+        body
+    }
+
+    fn put_u32(body: &mut [u8], at: usize, value: u32) {
+        body[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Where the records start: after the metadata and 28 bytes of counts.
+    fn records_at(body: &[u8]) -> usize {
+        let metadata = u32::from_le_bytes(
+            body[METADATA_LEN_AT..METADATA_LEN_AT + 4]
+                .try_into()
+                .unwrap(),
+        );
+        METADATA_LEN_AT + 4 + metadata as usize + 28
+    }
+
+    /// A name, the bundle it starts from and the change that breaks it.
+    type Damage<'a> = (&'a str, &'a [u8], fn(&mut Bundle));
+
+    fn files() -> Vec<(String, Vec<u8>)> {
+        let lineage_open = lineage(Some(HopKind::SinkMove));
+        let lineage_leak = lineage(Some(HopKind::Leak));
+        let lineage_done = lineage(Some(HopKind::UnpackDischarge));
+        let plain = plain();
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            ("plain.vchrono".into(), plain.clone()),
+            ("empty.vchrono".into(), empty()),
+            ("open.vchrono".into(), lineage_open),
+            ("leak.vchrono".into(), lineage_leak),
+            ("done.vchrono".into(), lineage_done.clone()),
+            ("snapshots.vchrono".into(), snapshots()),
+            ("truncated.vchrono".into(), truncated()),
+            ("redacted.vchrono".into(), redacted()),
+            ("digest.vchrono".into(), digest()),
+            ("key.raw".into(), KEY.to_vec()),
+            ("key.hex".into(), format!("  {KEY_HEX}\n").into_bytes()),
+            ("key.upper".into(), KEY_HEX.to_uppercase().into_bytes()),
+            ("key.short".into(), b"0707".to_vec()),
+            (
+                "key.nbsp".into(),
+                format!("\u{a0}{KEY_HEX}\u{3000}").into_bytes(),
+            ),
+            ("key.latin1".into(), vec![0xff; 40]),
+            ("other.raw".into(), OTHER_KEY.to_vec()),
+        ];
+        // Damage that the MAC catches.
+        let mut flipped = plain.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 1;
+        files.push(("flipped.vchrono".into(), flipped));
+        let mut bad_mac = plain.clone();
+        *bad_mac.last_mut().unwrap() ^= 1;
+        files.push(("badmac.vchrono".into(), bad_mac));
+        files.push((
+            "short.vchrono".into(),
+            plain[..MAGIC_BYTES + MAC_BYTES - 1].to_vec(),
+        ));
+        let mut bad_magic = plain.clone();
+        bad_magic[0] = b'X';
+        files.push(("magic.vchrono".into(), bad_magic));
+        files.push(("garbage.vchrono".into(), vec![0u8; 100]));
+        // Damage under a valid MAC.
+        files.push((
+            "version.vchrono".into(),
+            patched(&plain, |b| put_u32(b, VERSION_AT, 2)),
+        ));
+        files.push((
+            "flags.vchrono".into(),
+            patched(&plain, |b| put_u32(b, FLAGS_AT, 1)),
+        ));
+        files.push((
+            "metadata_limit.vchrono".into(),
+            patched(&plain, |b| put_u32(b, METADATA_LEN_AT, 2 << 20)),
+        ));
+        files.push((
+            "records_limit.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b) - 4;
+                put_u32(b, at, 5_000_000);
+            }),
+        ));
+        files.push((
+            "payload_limit.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b) + HEADER_BYTES - 4;
+                put_u32(b, at, 2 << 20);
+            }),
+        ));
+        files.push((
+            "truncated_body.vchrono".into(),
+            patched(&plain, |b| b.truncate(b.len() - 6)),
+        ));
+        files.push((
+            "trailing.vchrono".into(),
+            patched(&plain, |b| b.extend_from_slice(b"xx")),
+        ));
+        files.push((
+            "records_truncated.vchrono".into(),
+            patched(&plain, |b| {
+                let at = records_at(b);
+                b.truncate(at + 4);
+            }),
+        ));
+        // Validation failures of a well-formed encoding.
+        let bundle_cases: &[Damage] = &[
+            ("v_first_seq.vchrono", &plain, |b| b.evicted_records = 5),
+            ("v_range.vchrono", &plain, |b| b.next_seq += 1),
+            ("v_consecutive.vchrono", &plain, |b| {
+                b.records[1].lamport_seq = 9;
+            }),
+            ("v_time.vchrono", &plain, |b| b.records[1].time_ns = 1),
+            ("v_digest_size.vchrono", &plain, |b| {
+                b.records[0].digest = true
+            }),
+            ("v_inout_size.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff0)
+                    .unwrap();
+                b.records[at].payload.pop();
+            }),
+            ("v_obligation_size.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                b.records[at].payload.pop();
+            }),
+            ("v_hop_kind.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                b.records[at].payload[20] = 9;
+            }),
+            ("v_pad.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff0)
+                    .unwrap();
+                b.records[at].payload[13] = 1;
+            }),
+            ("v_reserved.vchrono", &plain, |b| {
+                b.records[0].effect_id = 0xfff9
+            }),
+            ("v_scheduler_digest.vchrono", &plain, |b| {
+                b.records[0].effect_id = 0xfff3;
+                b.records[0].digest = true;
+                b.records[0].payload = vec![0; 32];
+            }),
+            ("v_snapshot_zero.vchrono", &snapshots(), |b| {
+                b.snapshots[0].epoch_id = 0
+            }),
+            ("v_snapshot_after.vchrono", &snapshots(), |b| {
+                b.snapshots[1].start_lamport_seq = 99;
+            }),
+            ("v_snapshot_order.vchrono", &snapshots(), |b| {
+                b.snapshots.swap(0, 1)
+            }),
+            ("v_snapshot_marker.vchrono", &snapshots(), |b| {
+                b.snapshots[0].epoch_id = 9
+            }),
+            ("v_redaction_record.vchrono", &redacted(), |b| {
+                b.redactions[0].target = vesper_chrono::RedactionTarget::Record { lamport_seq: 99 };
+            }),
+            ("v_redaction_snapshot.vchrono", &redacted(), |b| {
+                b.redactions[0].target = vesper_chrono::RedactionTarget::Snapshot { epoch_id: 77 };
+            }),
+            ("v_redaction_range.vchrono", &redacted(), |b| {
+                b.redactions[0].len = 999
+            }),
+            // Replay-time lineage failures behind a valid bundle.
+            ("l_double_mint.vchrono", &lineage_done, |b| {
+                let at = b
+                    .records
+                    .iter()
+                    .position(|r| r.effect_id == 0xfff1)
+                    .unwrap();
+                let copy = b.records[at].clone();
+                let seq = b.records[at + 1].lamport_seq;
+                let mut dup = copy;
+                dup.lamport_seq = seq;
+                b.records[at + 1] = dup;
+            }),
+        ];
+        for (name, base, change) in bundle_cases {
+            files.push(((*name).into(), changed(base, change)));
+        }
+        files
+    }
+
+    fn cases() -> Vec<Vec<String>> {
+        let mut cases: Vec<Vec<String>> = Vec::new();
+        let mut add = |args: &[&str]| cases.push(args.iter().map(|s| (*s).to_owned()).collect());
+        for name in [
+            "plain",
+            "empty",
+            "open",
+            "leak",
+            "done",
+            "snapshots",
+            "truncated",
+            "redacted",
+            "digest",
+        ] {
+            let file = format!("{name}.vchrono");
+            add(&[&file, "--key", KEY_HEX]);
+            add(&[&file, "--key", KEY_HEX, "--timeline"]);
+            add(&["--timeline", "--key-file", "key.raw", &file]);
+            add(&[&file, "--key-file", "key.hex", "--watch", "0xab"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "171", "--before", "5"]);
+            add(&[
+                &file, "--key", KEY_HEX, "--watch", "0xAB", "--before", "0x2",
+            ]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "4"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "0xab", "--before", "0"]);
+            add(&[&file, "--key", KEY_HEX, "--watch", "0xab", "--before", "99"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "1"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "2"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "3"]);
+            add(&[&file, "--key", KEY_HEX, "--lineage", "0"]);
+            add(&[
+                &file,
+                "--key",
+                KEY_HEX,
+                "--timeline",
+                "--watch",
+                "0x1",
+                "--lineage",
+                "2",
+            ]);
+        }
+        for name in [
+            "flipped",
+            "badmac",
+            "short",
+            "magic",
+            "garbage",
+            "version",
+            "flags",
+            "metadata_limit",
+            "records_limit",
+            "payload_limit",
+            "truncated_body",
+            "trailing",
+            "records_truncated",
+            "v_first_seq",
+            "v_range",
+            "v_consecutive",
+            "v_time",
+            "v_digest_size",
+            "v_inout_size",
+            "v_obligation_size",
+            "v_hop_kind",
+            "v_pad",
+            "v_reserved",
+            "v_scheduler_digest",
+            "v_snapshot_zero",
+            "v_snapshot_after",
+            "v_snapshot_order",
+            "v_snapshot_marker",
+            "v_redaction_record",
+            "v_redaction_snapshot",
+            "v_redaction_range",
+            "l_double_mint",
+        ] {
+            let file = format!("{name}.vchrono");
+            add(&[&file, "--key", KEY_HEX]);
+        }
+        // Keys.
+        add(&["plain.vchrono", "--key", OTHER_KEY_HEX]);
+        add(&["plain.vchrono", "--key-file", "other.raw"]);
+        add(&["plain.vchrono", "--key-file", "key.upper"]);
+        add(&["plain.vchrono", "--key-file", "key.nbsp"]);
+        add(&["plain.vchrono", "--key-file", "key.short"]);
+        add(&["plain.vchrono", "--key-file", "key.latin1"]);
+        add(&["plain.vchrono", "--key-file", "missing.key"]);
+        add(&["plain.vchrono", "--key", "0707"]);
+        add(&["plain.vchrono", "--key", &format!(" {KEY_HEX} ")]);
+        add(&["plain.vchrono", "--key", &KEY_HEX.replace("07", "0g")]);
+        add(&["plain.vchrono", "--key", &format!("{KEY_HEX}00")]);
+        add(&["plain.vchrono", "--key", ""]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--key", OTHER_KEY_HEX]);
+        add(&["plain.vchrono", "--key", OTHER_KEY_HEX, "--key", KEY_HEX]);
+        // Arguments.
+        add(&[]);
+        add(&["--help"]);
+        add(&["-h"]);
+        add(&["plain.vchrono", "--help", "--bogus"]);
+        add(&["--bogus", "--help"]);
+        add(&["plain.vchrono"]);
+        add(&["--key", KEY_HEX]);
+        add(&["--key"]);
+        add(&["plain.vchrono", "--key"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "x"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "-1"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "+5"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "0x"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "0x+1"]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "18446744073709551615",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "18446744073709551616",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "0xffffffffffffffff",
+        ]);
+        add(&[
+            "plain.vchrono",
+            "--key",
+            KEY_HEX,
+            "--watch",
+            "0x10000000000000000",
+        ]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--watch", "1_0"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--before", "2"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--before", "bad"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--lineage", "-3"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "--bogus"]);
+        add(&["plain.vchrono", "--key", KEY_HEX, "-"]);
+        add(&["plain.vchrono", "other.vchrono", "--key", KEY_HEX]);
+        add(&["missing.vchrono", "--key", KEY_HEX]);
+        add(&[".", "--key", KEY_HEX]);
+        cases
+    }
+
+    fn run_owned(exe: &Path, args: &[String], files: &[(String, Vec<u8>)], dir: &Path) -> Outcome {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).unwrap();
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let output = Command::new(exe)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        Outcome {
+            status: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+            outputs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vesper_replay_matches_its_rust_twin() {
+        let compiler = match vesper_tools::compiler::locate() {
+            Ok(path) => path,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("TEST_SRCDIR").is_none(),
+                    "no shipped compiler under Bazel: {e}"
+                );
+                eprintln!("skipped: no shipped compiler ({e})");
+                return;
+            }
+        };
+        let dir = scratch("replay");
+        let exe = dir.join(format!("vesper-replay{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new(&compiler)
+            .arg("build")
+            .arg(packages().join("vesper-tool-replay"))
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "vesper build vesper-tool-replay: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let files = files();
+        let mut differences = vec![];
+        let mut compared = 0;
+        let mut succeeded = 0;
+        let mut failed = 0;
+        for args in cases() {
+            let rust = run_owned(
+                Path::new(env!("CARGO_BIN_EXE_vesper-replay")),
+                &args,
+                &files,
+                &dir.join("rust"),
+            );
+            let vesper = run_owned(&exe, &args, &files, &dir.join("vesper"));
+            compared += 1;
+            match rust.status {
+                Some(0) => succeeded += 1,
+                _ => failed += 1,
+            }
+            if rust != vesper {
+                differences.push(format!(
+                    "vesper-replay {args:?}\n  rust:   {rust:?}\n  vesper: {vesper:?}"
+                ));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            differences.is_empty(),
+            "{} of {compared} differ:\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
+        // The table must exercise both outcomes, or an empty comparison passes.
+        assert!(
+            succeeded >= MIN_OK_CASES && failed >= MIN_FAILED_CASES,
+            "{succeeded} ok, {failed} failed"
+        );
+    }
 }
