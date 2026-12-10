@@ -906,6 +906,8 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
 #[derive(Default)]
 struct Sweep {
     results: usize,
+    /// Results that are neither `[]` nor `null`.
+    nonempty: usize,
     errors: usize,
     declined: usize,
     differ: Vec<String>,
@@ -943,7 +945,12 @@ impl Sweep {
         match (vesper_request(flags, docs, method, params.clone()), rust) {
             (Reply::Declined, _) => self.declined += 1,
             (ours, theirs) if ours == theirs => match ours {
-                Reply::Result(_) => self.results += 1,
+                Reply::Result(body) => {
+                    self.results += 1;
+                    if body != "[]" && body != "null" {
+                        self.nonempty += 1;
+                    }
+                }
                 _ => self.errors += 1,
             },
             (Reply::Error(ours), Reply::Error(theirs))
@@ -959,8 +966,9 @@ impl Sweep {
 
     fn report(&self, name: &str) {
         eprintln!(
-            "{name}: {} results, {} errors, {} declined, {} differ, {} with other diagnostics",
+            "{name}: {} results ({} not empty), {} errors, {} declined, {} differ, {} with other diagnostics",
             self.results,
+            self.nonempty,
             self.errors,
             self.declined,
             self.differ.len(),
@@ -1556,7 +1564,7 @@ fn code_lenses_match_rust() {
             json!({"textDocument":{"uri":uri}}),
         );
     }
-    let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64 }\n";
+    let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64; }\n";
     let docs = [Open {
         uri: "file:///a.ves",
         version: 3,
@@ -1575,11 +1583,15 @@ fn code_lenses_match_rust() {
     }
     sweep.report("code lenses");
     assert!(
-        sweep.results >= MIN_LENS_ANSWERS,
-        "{} code lens results",
-        sweep.results
+        sweep.results >= MIN_LENS_ANSWERS && sweep.nonempty >= MIN_LENS_NONEMPTY,
+        "{} code lens results, {} with lenses",
+        sweep.results,
+        sweep.nonempty
     );
 }
 
 /// The least number of identical code lens results the sweep must see.
-const MIN_LENS_ANSWERS: usize = 50;
+const MIN_LENS_ANSWERS: usize = 500;
+
+/// The least number of identical code lens results that hold a lens.
+const MIN_LENS_NONEMPTY: usize = 500;
