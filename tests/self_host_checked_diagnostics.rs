@@ -7942,13 +7942,69 @@ fn first_left(in v: Slice[Pair]) -> u64 eff [Fail[RuntimeError]] {
 "##,
         false,
     ),
+    (
+        r##"// `?` whose operand leaves its payload or error open: Rust annotates it
+// (`let $try_valueK: Result[default(T), E] = e`, E the function's error) before
+// the match. The Rust-free chain declined every such `?` (reason `early-try`).
+struct Failure {
+    code: u64,
+}
+
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+
+fn literal_err() -> Result[u64, u64] {
+    Result::Err(3)?;
+    Result::Ok(1)
+}
+
+fn failing() -> Result[u64, Failure] {
+    Result::Err(Failure { code: 7 })?;
+    Result::Ok(2)
+}
+
+fn pair(n: u64) -> Result[(u64, bool), u64] {
+    let p = Result::Ok((n, true))?;
+    Result::Ok(p)
+}
+"##,
+        true,
+    ),
+    (
+        r##"// An annotated `?` next to type errors: Rust's rows are those of the
+// rewritten module.
+fn open_error(n: u64) -> Result[u64, u64] {
+    let a = Result::Ok(n)?;
+    let b: bool = a;
+    Result::Ok(a)
+}
+
+fn narrow(n: u64) -> Result[u8, u64] {
+    let a = Result::Ok(n)?;
+    Result::Ok(a)
+}
+"##,
+        false,
+    ),
+    (
+        r##"// A literal payload takes its type from later uses in Rust (`u8` here, not
+// the default `i64`): the chain declines it rather than guess.
+fn literal() -> Result[u8, u64] {
+    let a = Result::Ok(5)?;
+    Result::Ok(a)
+}
+"##,
+        true,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 3;
+const MIN_TRY_CERTIFIED: usize = 4;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 2;
+const MIN_TRY_MATCHED: usize = 3;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
@@ -7973,7 +8029,7 @@ fn early_returning_question_marks_match_rust_or_decline() {
         } else {
             assert!(
                 matches!(answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
-                "{name}: {answer:?} for {source}"
+                "{name}: {answer:?} vs Rust {rows:?} for {source}"
             );
         }
     }
