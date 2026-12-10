@@ -206,6 +206,7 @@ impl Port {
             stage2::WASMTIME_ENV,
             stage2::WASMTIME_FALLBACK_ENV,
             stage2::VERBOSE_ENV,
+            stage2::backend::BACKEND_ENV,
             &object_env,
             &binding_env,
         ] {
@@ -229,8 +230,18 @@ impl Port {
         println!("cargo:rustc-check-cfg=cfg({CFG})");
         println!("cargo:rustc-cfg={CFG}");
         let source = dir.join(&self.source);
-        for input in inputs(&source)? {
-            println!("cargo:rerun-if-changed={}", input.display());
+        match inputs(&source) {
+            Ok(found) => {
+                for input in found {
+                    println!("cargo:rerun-if-changed={}", input.display());
+                }
+            }
+            // The inputs only drive `rerun-if-changed`. A build that links a
+            // prebuilt object or compiles no port needs no source directory,
+            // and Bazel's build-script directory has no package beside the
+            // crate (a hybrid module that lives in packages/, #6811).
+            Err(_) if check_only_build() || prebuilt_env(&object_env, OBJECT_ENV).is_some() => {}
+            Err(e) => return Err(e),
         }
         if check_only_build() {
             return Ok(());
@@ -333,6 +344,15 @@ impl Port {
         };
         let outcome = stage2::build_cached(&request, &out.join("vesper-port-cas"));
         let built = matches!(outcome, Ok(o) if o.built());
+        let backend = stage2::backend::Backend::from_environment()?;
+        if !built && backend.forbids_fallback(&self.library) {
+            return Err(format!(
+                "the Stage 2 port builder did not build {} and {} forbids leaving it to the \
+                 Rust compiler: {outcome:?}",
+                self.library,
+                stage2::backend::BACKEND_ENV
+            ));
+        }
         if !built && std::env::var(stage2::VERBOSE_ENV).as_deref() == Ok("1") {
             println!(
                 "cargo:warning=vesper-port: the Stage 2 port builder left {} to the Rust compiler: {outcome:?}",

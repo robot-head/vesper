@@ -621,12 +621,68 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
     ),
     (
+        "vesper-sim-host",
+        "`vesper sim-host` of the Rust-free `vesper` (#6622): the JSON line protocol of src/sim_host.rs (`load` as the Rust host answers it, the requests that need no machine), built under Stage 2 inside @vesper/cli and compared with src/sim_host.rs's `serve` by tests/self_host_sim_host.rs; its machine requests wait for the evaluator's suspension at external operations (#2053)",
+    ),
+    (
+        "vesper-tool-grammar",
+        "@vesper/tool-grammar, `vesper-grammar` in Vesper (#6805, part of #6647): Protobuf, DER and Arrow IPC checks over @vesper/grammar and @vesper/serde, built by the shipped compiler and compared with the Rust tool on every invocation of GRAMMAR_CASES in crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-audit",
+        "@vesper/tool-audit, `vesper-audit` in Vesper (#6647, #6810): the offline dependency audit over @vesper/loom-audit with serde_json-exact readers, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-loom-admission",
+        "@vesper/loom-admission, configured-key admission of signed artifact bytes in Vesper (#6809): validated and reported over @vesper/loom-trust, built into `vesper-attest` by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-serde-typed",
+        "@vesper/serde-typed, a schema-table reader of derive-style serde_json inputs with serde_json's error texts (#6809): built into `vesper-attest` by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-attest",
+        "@vesper/tool-attest, `vesper-attest verify and import` in Vesper (#6809, part of #6647): built with `--link-search` for the crypto library by the shipped compiler and compared with the Rust tool on 50 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-json",
         "@vesper/tool-json, `vesper-json` in Vesper (#6647): the bounded JSON check over @vesper/serde's Doc, built by the shipped compiler and compared with the Rust tool on 36 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-kit",
         "@vesper/tool-kit, what the `vesper-<tool>` executables written in Vesper share (#6647): built into each of them by `vesper build`, run against the Rust tools by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-replay",
+        "@vesper/tool-replay, `vesper-replay` in Vesper (#6804, #6647): the bundle reader, timeline and lineage of @vesper/chrono with the Rust tool's output texts, built by the shipped compiler and compared with the Rust tool on generated bundles by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-semver",
+        "@vesper/tool-semver, `vesper-semver` in Vesper (#6647, #6800): serde_json's reader (texts and positions) over the Interface schema, the word-stream encoder and @vesper/semver's checker; built by the shipped compiler and compared with the Rust tool on 157 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-sbom",
+        "@vesper/tool-sbom, `vesper-sbom` in Vesper (#6806, part of #6647): the CycloneDX inventory of a Loom.lock written by @vesper/loom-calculus's lock_sbom, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-cas-fs",
+        "@vesper/cas-fs, the file system calls of @vesper/cas-store (#6808, #6883): over @vesper-std/fs and the C library (Linux, macOS) or over `kernel32` (Windows, src-windows); run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-cas-store",
+        "@vesper/cas-store, the loom CAS store for programs written in Vesper (#6808): a fork of @vesper/loom-cas's store whose file system calls are @vesper/cas-fs, so no Rust library is linked; run through `vesper-cas` by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-cas",
+        "@vesper/tool-cas, `vesper-cas` in Vesper (#6808, #6647): put-blob, put-tree, verify and materialize over @vesper/cas-store; built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-resolve",
+        "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
+        "vesper-tool-simd",
+        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of crates/vesper-simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
         "vesper-tool-tee",
@@ -642,7 +698,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cranelift-native",
-        "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, and Stage 2 builds it once the port builder drops the Cranelift component",
+        "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, its CLIF words and edit-script differentials (SH7 step 4, #6825) are `cranelift_native_writes_the_same_clif_words`, `cranelift_native_applies_the_same_clif_edits` and `cranelift_native_outlines_the_same_cold_regions` there, and Stage 2 builds it once the port builder drops the Cranelift component",
     ),
     (
         "vesper-exe-builder",
@@ -659,6 +715,14 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-stage2-native",
         "standalone Stage 2 native objects (SH7, #2209): the stage2_native_objects test uses a wide Stage 2 compiler to build it, then checks the objects and runs the C caller on x86-64 Linux",
+    ),
+    (
+        "vesper-native-backend",
+        "the x86-64, AArch64, ELF, COFF and Mach-O machine encoders (SH7, #3607; moved from crates/vesper-hybrid/modules/native_backend, #6811): built under Stage 2 as a dependency of @vesper/stage2-native (the stage2_native_objects test) and as the `hybrid_native_backend` object of crates/vesper-port-harness/tests/stage2_builder.rs",
+    ),
+    (
+        "vesper-parse-words",
+        "the `parse_words` stream of the parser (#1155; moved from crates/vesper-hybrid/modules/parse, #6811): built under Stage 2 as a dependency of @vesper/driver-front and as the `hybrid_parse` object of crates/vesper-port-harness/tests/stage2_builder.rs, compared with the Rust parser by crates/vesper-hybrid/tests/parse.rs",
     ),
     (
         "vesper-std",

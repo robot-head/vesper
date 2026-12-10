@@ -225,6 +225,8 @@ pub copy struct Fun {
     link: u32,
     // `-> ForeignVal[Option[M[len]]]`: the result is a mapping
     mapped: bool,
+    // the parameter giving the mapping's length
+    mapping_length: u64,
 }
 
 // A `ParameterType`. Pointees and slice elements are a scalar (`elem_scalar`) or
@@ -616,7 +618,8 @@ impl S {
                     lib: 0,
                     indirect: false,
                     link: NONE,
-                    mapped: false
+                    mapped: false,
+                    mapping_length: 0
                 },
         }
     }
@@ -1142,9 +1145,10 @@ fn read_function(
     }
     let result = read_value(inout reader, in bytes, inout state);
     let mapped = peek_is(in reader, in bytes, in "mapping/length-from");
+    let mut mapping_length: u64 = 0;
     if mapped {
         let marker = reader.field(in bytes);
-        let length = reader.count(in bytes);
+        mapping_length = reader.count(in bytes);
     }
     let errno = peek_is(in reader, in bytes, in "errno/after-call");
     if errno {
@@ -1175,7 +1179,8 @@ fn read_function(
         lib: lib,
         indirect: indirect,
         link: link,
-        mapped: mapped
+        mapped: mapped,
+        mapping_length: mapping_length
     });
 }
 
@@ -2923,6 +2928,34 @@ pub fn target_support(inout state: S, li: u64, target: u32) -> Err {
     no_err()
 }
 
+// The text Rust's `FfiError` displays (`{kind:?}: {message}`) when library
+// row `li` cannot be called from an object for `target`: empty when it can.
+pub fn target_refusal(inout state: S, li: u64, target: u32) -> ChunkSeq[u8] {
+    let e = target_support(inout state, li, target);
+    let mut text = ChunkSeq::new[u8]();
+    if e.msg == NONE {
+        return text;
+    }
+    let mark = state.r#out.len();
+    if e.kind == K_TARGET {
+        state.put(in REFUSAL_TARGET);
+    } else {
+        state.put(in REFUSAL_ISOLATION);
+    }
+    state.put(in REFUSAL_SEPARATOR);
+    state.put_name(e.msg);
+    for i in mark.. state.r#out.len() {
+        text.push(u8_at(in state.r#out, i));
+    }
+    state.r#out.truncate(mark);
+    text
+}
+
+// `FfiErrorKind`'s debug names, and what separates one from its message.
+const REFUSAL_TARGET: Str = "TargetMismatch";
+const REFUSAL_ISOLATION: Str = "IsolationUnavailable";
+const REFUSAL_SEPARATOR: Str = ": ";
+
 fn put_handler(inout state: S, handler: u64) {
     if handler == H_DIRECT {
         state.put(in "direct");
@@ -3039,19 +3072,37 @@ pub const BODY_PARAM_ENUM: u64 = 10;
 // A pinned buffer (`Pinned[T]`): its sequence's `(data, len)`, which C may
 // keep after the call.
 pub const BODY_PARAM_PINNED: u64 = 11;
+pub const BODY_PARAM_MAPPING_SINK: u64 = 13;
 // Or-ed into the form of the first variadic parameter of a call on an Apple
 // target: Apple arm64 passes variadic arguments on the stack, so the call
 // fills the integer argument registers the fixed words leave with zero words
 // first (`sys::Variadic`, `Codegen::foreign_perform`).
 pub const BODY_PARAM_VARIADIC_FIRST: u64 = 256;
+// A floating-point value: its word is the width, 32 or 64.
+pub const BODY_PARAM_FLOAT: u64 = 12;
 pub const BODY_RESULT_UNIT: u64 = 0;
 pub const BODY_RESULT_SCALAR: u64 = 1;
 // A nullable handle: an `Option` of its struct.
 pub const BODY_RESULT_OPTION_HANDLE: u64 = 2;
+// Where a mapping result's word keeps the C argument index of its length.
+const BODY_MAPPING_LENGTH_SHIFT: u32 = 8;
 // A borrowed nullable wide C string, copied to an owned ChunkSeq[u16].
 pub const BODY_RESULT_CWSTR: u64 = 3;
 // A C string: an `Option` of a `ChunkSeq[u8]` copy, `None` for `NULL`.
 pub const BODY_RESULT_CSTR: u64 = 4;
+// A floating-point value: its word is the width, 32 or 64.
+pub const BODY_RESULT_FLOAT: u64 = 5;
+// A `bool`, validated: `Result[bool, ForeignInvalid]`.
+pub const BODY_RESULT_BOOL: u64 = 6;
+// A wire enum, validated: `Result[E, ForeignInvalid]`. Its word is the scalar
+// carrier; its ordinal-to-discriminant table follows the parameters' rows.
+pub const BODY_RESULT_ENUM: u64 = 7;
+// A handle the library promised (`NonNull`): `NULL` traps.
+pub const BODY_RESULT_NONNULL_HANDLE: u64 = 8;
+// A handle that may not be `NULL`, validated: `Result[Handle, ForeignInvalid]`.
+pub const BODY_RESULT_HANDLE: u64 = 9;
+// The text of the float names.
+const NAME_F32: Str = "f32";
 // How a call reads the OS error code after it (`errno` imports, a
 // `(value, code)` pair): not at all, or through `__errno_location`
 // (Linux), `__error` (Darwin, FreeBSD) or `GetLastError` (Windows).
@@ -3374,7 +3425,7 @@ pub fn body_call(
     // fixed one.
     let mut plain = lib_row.handler == H_DIRECT
         && !(apple && func.has_variadic && func.indirect)
-        && !func.mapped;
+        && (!func.mapped || (func.result.tag == VT_HANDLE && func.result.nullable));
     let mut enums = ChunkSeq::new[u64]();
     for k in 0..func.param_count {
         let form_at = words.len();
@@ -3399,8 +3450,22 @@ pub fn body_call(
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_BOOL {
             words.push(BODY_PARAM_BOOL);
             words.push(0);
+        } else if p.tag == P_VALUE && p.value_ty.tag == VT_FLOAT {
+            words.push(BODY_PARAM_FLOAT);
+            words.push(body_float_bits(in state, p.value_ty.name));
         } else if p.tag == P_HANDLE && !is_mapping(in state, lib, p.type_name) {
             words.push(BODY_PARAM_HANDLE);
+            words.push(0);
+        } else if p.tag == P_HANDLE && p.access == A_SINK {
+            // A consumed mapping: the word is its element size.
+            let stride = mapping_bytes(in state, lib, p.type_name);
+            if stride == 0 {
+                plain = false;
+            }
+            words.push(BODY_PARAM_MAPPING_SINK);
+            words.push(stride);
+        } else if p.tag == P_HANDLE {
+            words.push(BODY_PARAM_PINNED);
             words.push(0);
         } else if p.tag == P_SLICE {
             words.push(BODY_PARAM_SLICE);
@@ -3451,6 +3516,23 @@ pub fn body_call(
     } else if func.result.tag == VT_SCALAR {
         words.push(BODY_RESULT_SCALAR);
         words.push(body_scalar(func.result.scalar));
+    } else if func.result.tag == VT_HANDLE && func.result.nullable && func.mapped {
+        // A mapping result: the element's bytes and the C argument index of
+        // its length.
+        let stride = mapping_bytes(in state, lib, func.result.name);
+        if stride == 0 {
+            plain = false;
+        }
+        let mut at: u64 = 0;
+        for k in 0..func.mapping_length {
+            let before = state.par(add(func.param_start, k));
+            let buffer = before.tag == P_SLICE
+                || before.tag == P_PINNED
+                || (before.tag == P_HANDLE && is_mapping(in state, lib, before.type_name));
+            at = add(at, if buffer { 2 } else { 1 });
+        }
+        words.push(BODY_RESULT_OPTION_HANDLE);
+        words.push(stride | wrapping_shl_u64(at, BODY_MAPPING_LENGTH_SHIFT));
     } else if func.result.tag == VT_HANDLE && func.result.nullable {
         words.push(BODY_RESULT_OPTION_HANDLE);
         words.push(0);
@@ -3459,6 +3541,35 @@ pub fn body_call(
         words.push(0);
     } else if func.result.tag == VT_CSTR {
         words.push(BODY_RESULT_CSTR);
+        words.push(0);
+    } else if func.result.tag == VT_FLOAT {
+        words.push(BODY_RESULT_FLOAT);
+        words.push(body_float_bits(in state, func.result.name));
+    } else if func.result.tag == VT_BOOL {
+        words.push(BODY_RESULT_BOOL);
+        words.push(0);
+    } else if func.result.tag == VT_ENUM {
+        if let Option::Some(row) = enum_of(in state, lib, func.result.name) {
+            if row.variant_count == 0 {
+                plain = false;
+            }
+            words.push(BODY_RESULT_ENUM);
+            words.push(body_scalar(row.scalar));
+            enums.push(row.variant_count);
+            for i in 0..row.variant_count {
+                enums.push(u64_at(in state.variant_values, add(row.variant_start, i)));
+            }
+        } else {
+            plain = false;
+        }
+    } else if func.result.tag == VT_NONNULL && !is_mapping(in state, lib, func.result.name) {
+        words.push(BODY_RESULT_NONNULL_HANDLE);
+        words.push(0);
+    } else if func.result.tag == VT_HANDLE
+        && !func.result.nullable
+        && !is_mapping(in state, lib, func.result.name)
+    {
+        words.push(BODY_RESULT_HANDLE);
         words.push(0);
     } else {
         plain = false;
@@ -3526,7 +3637,12 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
             key.push(body_carrier(word));
         } else if form == BODY_PARAM_BOOL {
             key.push(BITS_8);
-        } else if form == BODY_PARAM_SLICE || form == BODY_PARAM_PINNED {
+        } else if form == BODY_PARAM_FLOAT {
+            key.push(wrapping_add(SIGNATURE_FLOAT, word));
+        } else if form == BODY_PARAM_SLICE
+            || form == BODY_PARAM_PINNED
+            || form == BODY_PARAM_MAPPING_SINK
+        {
             key.push(BITS_64);
             key.push(BITS_64);
         } else if form == BODY_PARAM_HANDLE
@@ -3545,12 +3661,20 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
     key.push(BODY_SIGNATURE_RESULT);
     let result = words.try_get(k).unwrap_or(NONE64);
     let word = words.try_get(add(k, 1)).unwrap_or(0);
-    if result == BODY_RESULT_SCALAR {
+    if result == BODY_RESULT_SCALAR || result == BODY_RESULT_ENUM {
         key.push(body_carrier(word));
-    } else if result == BODY_RESULT_OPTION_HANDLE || result == BODY_RESULT_CWSTR {
+    } else if result == BODY_RESULT_OPTION_HANDLE
+        || result == BODY_RESULT_CWSTR
+        || result == BODY_RESULT_NONNULL_HANDLE
+        || result == BODY_RESULT_HANDLE
+    {
         key.push(BITS_64);
     } else if result == BODY_RESULT_CSTR {
         key.push(BITS_64);
+    } else if result == BODY_RESULT_FLOAT {
+        key.push(wrapping_add(SIGNATURE_FLOAT, word));
+    } else if result == BODY_RESULT_BOOL {
+        key.push(BITS_8);
     } else if result != BODY_RESULT_UNIT {
         return false;
     }
@@ -3560,6 +3684,19 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
 // `body_signature`'s mark between the parameters' carriers and the
 // result's.
 const BODY_SIGNATURE_RESULT: u64 = 18446744073709551615;
+// A float's carrier: its width above this mark, so that no integer carrier
+// (`bits | signed << 8`, below it) is the same.
+const SIGNATURE_FLOAT: u64 = 65536;
+
+// A float name's width in bits.
+fn body_float_bits(in state: S, name: u32) -> u64 {
+    let text = state.text[state.start(name).. state.end(name)];
+    if text.eq(in NAME_F32.as_bytes()) {
+        BITS_32
+    } else {
+        BITS_64
+    }
+}
 
 // A scalar word's carrier: a 64-bit one is the word, signed or not.
 fn body_carrier(word: u64) -> u64 {
@@ -3609,6 +3746,24 @@ fn put_carrier(inout state: S, lib: u64, value_ty: Vt) -> bool {
 }
 
 // Whether extern type `name` of library row `lib` is a mapping.
+// The bytes of one element of the mapping handle `name` of library `lib`:
+// its element type is a scalar's name.
+fn mapping_bytes(in state: S, lib: u64, name: u32) -> u64 {
+    let lib_row = state.lib(lib);
+    for i in 0..lib_row.extern_count {
+        let ext_type = state.xt(add(lib_row.extern_start, i));
+        if ext_type.name == name && ext_type.mapping != NONE {
+            for code in 0..SC_COUNT {
+                let scalar = wrapping_u8(widen_u64(code));
+                if ext_type.mapping == sym8(scalar) {
+                    return (body_scalar(scalar) & BODY_BITS_MASK) / BITS_8;
+                }
+            }
+        }
+    }
+    0
+}
+
 fn is_mapping(in state: S, lib: u64, name: u32) -> bool {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.extern_count {

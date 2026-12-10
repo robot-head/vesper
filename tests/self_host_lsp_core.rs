@@ -3931,6 +3931,107 @@ unsafe extern "C" fn lsp_engine_error(buf: *mut u8, len: usize) -> u64 {
     with_engine(|h| unsafe { copy_out(&h.error, buf, len) })
 }
 
+/// A byte slice of the C glue's `(pointer, length)` pair; an empty slice may
+/// carry a null pointer.
+///
+/// # Safety
+///
+/// `data` must address `len` readable bytes when `len` is not 0.
+unsafe fn c_bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: as the function requires.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+}
+
+/// `vesper_blake3_hash` of @vesper-std/hash-sys's C glue, which formatting
+/// reaches through @vesper/fmt once the Vesper session links @vesper/lsp-format.
+unsafe extern "C" fn blake3_hash(data: *const u8, len: usize, out: *mut u8, out_len: usize) {
+    // SAFETY: the JIT passes live slices of the stated lengths.
+    let (data, out) = unsafe {
+        (
+            c_bytes(data, len),
+            std::slice::from_raw_parts_mut(out, out_len),
+        )
+    };
+    blake3::Hasher::new().update(data).finalize_xof().fill(out);
+}
+
+/// `vesper_blake3_new`: a heap hasher.
+extern "C" fn blake3_new() -> *mut blake3::Hasher {
+    Box::into_raw(Box::new(blake3::Hasher::new()))
+}
+
+/// `vesper_blake3_new_keyed`: null unless the key is 32 bytes.
+unsafe extern "C" fn blake3_new_keyed(key: *const u8, len: usize) -> *mut blake3::Hasher {
+    // SAFETY: the JIT passes a live slice of the stated length.
+    let key: Result<[u8; blake3::KEY_LEN], _> = unsafe { c_bytes(key, len) }.try_into();
+    match key {
+        Ok(key) => Box::into_raw(Box::new(blake3::Hasher::new_keyed(&key))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `vesper_blake3_new_derive_key`: null unless the context is UTF-8.
+unsafe extern "C" fn blake3_new_derive_key(context: *const u8, len: usize) -> *mut blake3::Hasher {
+    // SAFETY: the JIT passes a live slice of the stated length.
+    match std::str::from_utf8(unsafe { c_bytes(context, len) }) {
+        Ok(context) => Box::into_raw(Box::new(blake3::Hasher::new_derive_key(context))),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// `vesper_blake3_update`.
+unsafe extern "C" fn blake3_update(h: *mut blake3::Hasher, data: *const u8, len: usize) {
+    // SAFETY: `h` is a live hasher of `blake3_new` and the slice is live.
+    unsafe { (*h).update(c_bytes(data, len)) };
+}
+
+/// `vesper_blake3_finalize`.
+unsafe extern "C" fn blake3_finalize(h: *const blake3::Hasher, out: *mut u8, out_len: usize) {
+    // SAFETY: `h` is a live hasher and `out` addresses `out_len` bytes.
+    unsafe {
+        (*h).finalize_xof()
+            .fill(std::slice::from_raw_parts_mut(out, out_len))
+    };
+}
+
+/// `vesper_blake3_free`.
+unsafe extern "C" fn blake3_free(h: *mut blake3::Hasher) {
+    // SAFETY: `h` is a live hasher the loop frees once.
+    drop(unsafe { Box::from_raw(h) });
+}
+
+/// `vesper_blake3_derive_key_hash`: 0 (writing nothing) unless the context is
+/// UTF-8, else 1.
+unsafe extern "C" fn blake3_derive_key_hash(
+    context: *const u8,
+    context_len: usize,
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> u32 {
+    // SAFETY: the JIT passes live slices of the stated lengths.
+    let (context, data, out) = unsafe {
+        (
+            c_bytes(context, context_len),
+            c_bytes(data, len),
+            std::slice::from_raw_parts_mut(out, out_len),
+        )
+    };
+    let Ok(context) = std::str::from_utf8(context) else {
+        return 0;
+    };
+    blake3::Hasher::new_derive_key(context)
+        .update(data)
+        .finalize_xof()
+        .fill(out);
+    1
+}
+
 /// A command engine of `HybridCommands` that the LSP loop never calls.
 extern "C" fn not_the_loop() -> u64 {
     panic!("the LSP loop called a command engine")
@@ -3971,10 +4072,11 @@ fn server_entry() -> &'static Entry {
     ENTRY.get_or_init(|| server_function("lsp_server_run"))
 }
 
-/// `lsp_session_run` of @vesper/lsp-server: the Vesper session (#6625).
+/// `lsp_session_run` of @vesper/lsp-server: the Vesper session (#6625), with
+/// the publish seam answering as @vesper/cli's override does.
 fn session_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
-    ENTRY.get_or_init(|| server_function("lsp_session_run"))
+    ENTRY.get_or_init(|| native_function("lsp_session_run"))
 }
 
 /// `lsp_server_live` of @vesper/lsp-server, bound to the host engine.
@@ -3983,8 +4085,114 @@ fn live_entry() -> &'static Entry {
     ENTRY.get_or_init(|| server_function("lsp_server_live"))
 }
 
+/// `lsp_server_live` of the loop with the Vesper publish seam: the live
+/// session's entry (#6625).
+fn native_live_entry() -> &'static Entry {
+    static ENTRY: OnceLock<Entry> = OnceLock::new();
+    ENTRY.get_or_init(|| native_function("lsp_server_live"))
+}
+
+/// The loop with the publish seam of @vesper/cli's override of
+/// @vesper/driver-engines (stage2-override), which the Rust loader never
+/// reads: the loop's package and @vesper/driver-engines are copied beside
+/// each other, the seam's stub in the copy replaced by the override's
+/// function and @vesper/lsp-session added to its dependencies.
+fn native_root() -> &'static std::path::Path {
+    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::env::temp_dir().join(format!("vesper-lsp-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engines = root.join("driver-engines");
+        copy_package(
+            &repo().join("packages/vesper-lsp-server"),
+            &root.join("lsp-server"),
+            Some(("@vesper/driver-engines", &engines)),
+        );
+        copy_package(
+            &repo().join("packages/vesper-driver-engines"),
+            &engines,
+            None,
+        );
+        let over = std::fs::read_to_string(repo().join(OVERRIDE_ENGINES)).unwrap();
+        let path = engines.join("src/engines.ves");
+        let mut patched = std::fs::read_to_string(&path).unwrap();
+        for seam_fn in SEAM_FNS {
+            let seam = &over[over.find(seam_fn).expect("the override's seam")..];
+            let seam = &seam[..seam.find("\n}\n").unwrap() + "\n}\n".len()];
+            let from = patched.find(seam_fn).expect("the stub's seam");
+            let to = from + patched[from..].find("\n}\n").unwrap() + "\n}\n".len();
+            patched = format!("{}{seam}{}", &patched[..from], &patched[to..]);
+        }
+        let patched = format!("use @vesper/lsp-session::{{{SEAM_IMPORTS}}};\n{patched}");
+        std::fs::write(&path, patched).unwrap();
+        let manifest = engines.join("Loom.toml");
+        let mut text = std::fs::read_to_string(&manifest).unwrap();
+        text.push_str(&format!(
+            "\"@vesper/lsp-session\" = {{ version = \"^0.1\", path = {:?} }}\n",
+            repo().join("packages/vesper-lsp-session")
+        ));
+        std::fs::write(&manifest, text).unwrap();
+        root
+    })
+}
+
+/// The override of the engines module and the seam's signature line.
+const OVERRIDE_ENGINES: &str =
+    "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
+/// The seams the override answers from @vesper/lsp-session: their signature
+/// lines, and the names the override imports for them.
+const SEAM_FNS: [&str; 2] = [
+    "pub fn lsp_publish_diagnostics(",
+    "pub fn lsp_session_request(",
+];
+const SEAM_IMPORTS: &str = "publish_diagnostics, session_request";
+
+/// Copy the package at `from` to `to`, its manifest's dependency paths made
+/// absolute, and the dependency `replaced` pointed at another directory.
+fn copy_package(
+    from: &std::path::Path,
+    to: &std::path::Path,
+    replaced: Option<(&str, &std::path::Path)>,
+) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        if source.is_dir() {
+            copy_package(&source, &target, replaced);
+        } else if entry.file_name() == "Loom.toml" {
+            let text = std::fs::read_to_string(&source).unwrap();
+            let text: Vec<String> = text
+                .lines()
+                .map(|line| match line.split_once("path = \"") {
+                    Some((head, rest)) => {
+                        let (relative, tail) = rest.split_once('"').unwrap();
+                        let dir = match replaced {
+                            Some((name, dir)) if head.contains(name) => dir.to_path_buf(),
+                            _ => from.join(relative).canonicalize().unwrap(),
+                        };
+                        format!("{head}path = {:?}{tail}", dir)
+                    }
+                    None => line.to_string(),
+                })
+                .collect();
+            std::fs::write(&target, text.join("\n") + "\n").unwrap();
+        } else {
+            std::fs::copy(&source, &target).unwrap();
+        }
+    }
+}
+
+fn native_function(name: &str) -> Entry {
+    server_function_in(&native_root().join("lsp-server"), name)
+}
+
 fn server_function(name: &str) -> Entry {
-    let assembled = vesper::packages::load(&repo().join("packages/vesper-lsp-server")).unwrap();
+    server_function_in(&repo().join("packages/vesper-lsp-server"), name)
+}
+
+fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
+    let assembled = vesper::packages::load(package).unwrap();
     assert!(assembled.ok(), "{:?}", assembled.diagnostics);
     let imports = assembled.imports(None).unwrap();
     let checked = vesper::ffi_lowering::check_module(&assembled.module, &imports)
@@ -3997,6 +4205,20 @@ fn server_function(name: &str) -> Entry {
         ("hc_lsp_engine_error", lsp_engine_error as *const u8),
         ("hc_lsp_engine_deadline", lsp_engine_deadline as *const u8),
         ("hc_lsp_engine_tick", lsp_engine_tick as *const u8),
+        ("vesper_blake3_hash", blake3_hash as *const u8),
+        ("vesper_blake3_new", blake3_new as *const u8),
+        ("vesper_blake3_new_keyed", blake3_new_keyed as *const u8),
+        (
+            "vesper_blake3_new_derive_key",
+            blake3_new_derive_key as *const u8,
+        ),
+        ("vesper_blake3_update", blake3_update as *const u8),
+        ("vesper_blake3_finalize", blake3_finalize as *const u8),
+        ("vesper_blake3_free", blake3_free as *const u8),
+        (
+            "vesper_blake3_derive_key_hash",
+            blake3_derive_key_hash as *const u8,
+        ),
     ];
     // The rest of the `HybridCommands` import: command engines the loop
     // never calls.
@@ -4119,7 +4341,11 @@ fn vesper_client_with(
     native: bool,
 ) -> (Vec<u8>, Result<(), String>) {
     // Compile the loop first, so a pause starts once it is reading.
-    let entry = live_entry();
+    let entry = if native {
+        native_live_entry()
+    } else {
+        live_entry()
+    };
     let (input_rd, mut input_wr) = std::io::pipe().unwrap();
     let (mut output_rd, output_wr) = std::io::pipe().unwrap();
     let feeder = std::thread::spawn(move || {
@@ -4284,6 +4510,8 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
     let source =
         "fn add(a: i64, b: i64) -> i64 {\n    a + b\n}\n\nfn main() -> i64 {\n    add(1, 2)\n}\n";
     let broken = "fn main( -> {\n";
+    // A program the checker accepts: `source`'s `a + b` needs `Fail[ArithOverflow]`.
+    let clean = "fn add(a: i64, b: i64) -> i64 {\n    wrapping_add(a, b)\n}\n\nfn main() -> i64 {\n    add(1, 2)\n}\n";
     let uri = "file:///work/main.ves";
     let caps = json!({
         "textDocument":{"publishDiagnostics":{"relatedInformation":true},
@@ -4404,6 +4632,73 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
             ]),
         ),
         (
+            "formatting",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, "fn main( )->i64{  0 }\n"),
+                srv_request(
+                    json!(2),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri},"options":{"tabSize":4,"insertSpaces":true}}),
+                ),
+                srv_request(
+                    json!(3),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":"file:///work/other.ves"}}),
+                ),
+                srv_request(json!(4), "textDocument/formatting", json!({})),
+                srv_request(
+                    json!(5),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":7}}),
+                ),
+                notify("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+                srv_request(
+                    json!(6),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "rejected buffer",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, "fn main() -> i64 {\n    missing\n}\n"),
+                srv_request(
+                    json!(2),
+                    "textDocument/documentSymbol",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                srv_request(json!(3), "textDocument/definition", position(1, 6)),
+                srv_request(
+                    json!(4),
+                    "textDocument/definition",
+                    json!({"textDocument":{"uri":uri},"position":{"line":-1,"character":0}}),
+                ),
+                srv_request(json!(5), "workspace/symbol", json!({"query":"main"})),
+                srv_request(json!(6), "workspace/symbol", json!({"query":9})),
+                srv_request(
+                    json!(7),
+                    "textDocument/formatting",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                did_open("file:///work/second.ves", clean),
+                srv_request(json!(8), "workspace/symbol", json!({"query":"add"})),
+                notify("textDocument/didClose", json!({"textDocument":{"uri":uri}})),
+                srv_request(json!(9), "workspace/symbol", json!({"query":"add"})),
+                srv_request(
+                    json!(10),
+                    "textDocument/documentSymbol",
+                    json!({"textDocument":{"uri":uri}}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
             "manifest",
             session(vec![
                 srv_initialize(json!({})),
@@ -4498,6 +4793,122 @@ fn server_sessions() -> Vec<(&'static str, Vec<u8>)> {
             ]),
         ),
         (
+            "diagnostics: valid document",
+            session(vec![
+                srv_initialize(caps.clone()),
+                notify("initialized", json!({})),
+                did_open(uri, clean),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: errors with related information and help",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(
+                    uri,
+                    "fn f() -> i64 { 1 }\nfn f() -> i64 { 2 }\nfn main() -> i64 { missing + f() }\n",
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: editing",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":2},"contentChanges":[
+                        {"range":{"start":{"line":5,"character":4},"end":{"line":5,"character":7}},"text":"nope"}
+                    ]}),
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":clean}]}),
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":4},"contentChanges":[
+                        {"text":"fn main() -> bool { 1 }\n"},
+                        {"range":{"start":{"line":0,"character":13},"end":{"line":0,"character":17}},"text":"i64"}
+                    ]}),
+                ),
+                notify("textDocument/didClose", doc(uri)),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: no publication capabilities",
+            session(vec![
+                srv_initialize(json!({})),
+                did_open(uri, "fn main() -> i64 { missing }\n"),
+                did_open("file:///work/two.ves", "fn main() -> i64 { 1 }\n"),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: unicode document and URI",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(
+                    "file:///work/\u{fc}n\u{ef}.ves",
+                    "// \u{1f600} \u{65e5}\u{672c}\nfn main() -> i64 { missing }\n",
+                ),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":"file:///work/\u{fc}n\u{ef}.ves","version":2},"contentChanges":[
+                        {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"text":"pub fn"}
+                    ]}),
+                ),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: rejected notifications",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                did_open(uri, clean),
+                notify(
+                    "textDocument/didChange",
+                    json!({"textDocument":{"uri":uri,"version":1},"contentChanges":[{"text":"x"}]}),
+                ),
+                notify("textDocument/didClose", doc("file:///work/never.ves")),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: manifest and parse failure",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open("file:///work/Loom.toml", "[package]\nname = \"x\"\n"),
+                did_open(uri, broken),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: navigation of an open document",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, clean),
+                srv_request(json!(2), "textDocument/documentSymbol", doc(uri)),
+                srv_request(json!(3), "textDocument/definition", position(5, 4)),
+                srv_request(json!(4), "workspace/symbol", json!({"query":"add"})),
+                notify("textDocument/didClose", doc(uri)),
+                srv_request(json!(5), "workspace/symbol", json!({"query":"add"})),
+                shutdown_exit(),
+            ]),
+        ),
+        (
+            "diagnostics: a document the checker leaves to Rust",
+            session(vec![
+                srv_initialize(caps.clone()),
+                did_open(uri, &format!("{}\n", "fn f() -> i64 { 1 }\n".repeat(400))),
+                shutdown_exit(),
+            ]),
+        ),
+        (
             "framing error",
             session(vec![
                 srv_initialize(json!({})),
@@ -4551,17 +4962,25 @@ const SESSION_DECLINED: &str = "is not available in the Rust-free vesper yet";
 /// The fewest of `server_sessions` the Vesper session must answer. A
 /// decline is not a difference, so this floor is what keeps a regression
 /// from turning answered sessions into declined ones.
-const MIN_SESSIONS_ANSWERED: usize = 11;
+const MIN_SESSIONS_ANSWERED: usize = 20;
 
 /// How a replay of one recorded session ended.
 enum Replay {
     /// The Vesper session answered and matched Rust byte for byte.
     Answered,
-    /// The Vesper session declined; what it wrote before is a prefix of
-    /// Rust's output.
-    Declined,
+    /// The Vesper session declined after writing this many frames, a prefix
+    /// of Rust's output.
+    Declined(usize),
     /// A difference, described.
     Differ(String),
+}
+
+/// How many frames `bytes` holds.
+fn frame_count(bytes: &[u8]) -> usize {
+    bytes
+        .windows(b"Content-Length".len())
+        .filter(|w| *w == b"Content-Length")
+        .count()
 }
 
 /// Compare the Vesper session's `(out, result)` with Rust's for one session.
@@ -4569,7 +4988,7 @@ fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), St
     let declined = matches!(&vesper.1, Err(text) if text.contains(SESSION_DECLINED));
     if declined {
         return if rust.0.starts_with(&vesper.0) {
-            Replay::Declined
+            Replay::Declined(frame_count(&vesper.0))
         } else {
             Replay::Differ("declined after frames Rust did not write".into())
         };
@@ -4596,21 +5015,22 @@ fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), St
 /// its result; one it declines is counted, not compared.
 #[test]
 fn session_matches_rust() {
-    let (mut answered, mut declined) = (0, 0);
+    let (mut answered, mut declined) = (0, vec![]);
     let mut differ = vec![];
     let sessions = server_sessions();
     for (name, stream) in &sessions {
         let rust = rust_server(stream);
         match replay(&rust, &vesper_session(stream)) {
             Replay::Answered => answered += 1,
-            Replay::Declined => declined += 1,
+            Replay::Declined(frames) => declined.push((*name, frames)),
             Replay::Differ(text) => differ.push(format!("{name}: {text}")),
         }
     }
     eprintln!(
-        "session: {} sessions, {answered} answered, {declined} declined, {} differ",
+        "session: {} sessions, {answered} answered, {} differ, {} declined: {declined:?}",
         sessions.len(),
-        differ.len()
+        differ.len(),
+        declined.len()
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
     assert!(
@@ -4633,7 +5053,7 @@ fn live_session_matches_rust() {
                 let vesper = vesper_client_with(vec![stream.clone()], chunk, waits, true);
                 match replay(&rust, &vesper) {
                     Replay::Answered => answered += 1,
-                    Replay::Declined => declined += 1,
+                    Replay::Declined(_) => declined += 1,
                     Replay::Differ(text) => {
                         differ.push(format!("{name} (chunk {chunk}, waits {waits}): {text}"))
                     }
