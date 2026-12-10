@@ -7,6 +7,7 @@
 //!   forty or-pattern arms is linear, not 2^40.
 //! * A local closure named like a builtin is called as the local, not the
 //!   builtin.
+//! * A rest pattern over a borrowed scrutinee borrows its linear fields.
 mod support;
 use serde_json::Value;
 use std::{
@@ -100,6 +101,24 @@ fn a_local_closure_named_like_a_builtin_is_called_as_the_local() {
         "fn main() -> i64 {
     let wrapping_add = |a: i64, b: i64| wrapping_mul(a, b);
     wrapping_add(6 + 0, 7 + 0)
+}",
+    );
+}
+
+#[test]
+fn a_rest_pattern_over_a_borrowed_scrutinee_borrows_its_linear_fields() {
+    Source::accepted(
+        "linear struct Ticket { id: u64 }
+struct Packet { ticket: Ticket, value: u64 }
+fn read(in packet: Packet) -> u64 {
+    match packet { Packet { value, .. } => value }
+}
+fn main() -> u64 {
+    let packet = Packet { ticket: Ticket { id: 0 }, value: 42 };
+    let n = read(packet);
+    let Packet { ticket, .. } = packet;
+    let Ticket { id } = ticket;
+    n +% id
 }",
     );
 }

@@ -29,6 +29,7 @@ mod goldens;
 mod support;
 
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use support::cli::Answer;
@@ -171,13 +172,18 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// since `forge` answers the input stages and the strict macro parse (#6623:
 /// 2,580 of the 4,296 corpus cases, with every `forge` option case), and
 /// about 17,000 once `doc` of a standalone file answers every error before it
-/// writes the page (#6617: 900 of 1,075 cases each, with and without `--json`).
+/// writes the page (#6617: 900 of 1,075 cases each, with and without `--json`),
+/// and 20,798 once `lint` of a standalone file answers the preflight,
+/// syntax and check errors (#7003, slice 4 of #6616: 957 of 1,106 cases each,
+/// with and without `--json`), and 20,940 once `lint` also answers
+/// `surface_expansion`'s refusals (#7012: 1,028 of the 1,106 cases each), and
+/// 20,956 once its facts cover generic functions and ADTs (1,036 of 1,106).
 /// The AST
 /// optimizer in Vesper (`emit hir` with it on) answers more (711 of the
 /// 1,008 sources' cases, measured before #4084). The default
 /// `emit --emit ir` answers a program the AST optimizer leaves unchanged
 /// (#4222; +150 on the 7141 base).
-const MIN_ANSWERED: usize = 16900;
+const MIN_ANSWERED: usize = 20916;
 /// Sources whose `emit --emit hir` the AST optimizer in Vesper rewrites to an
 /// equal-cost term other than the shipped compiler's (the `egg` extraction
 /// order between equal-cost terms, which the Vesper search does not emulate;
@@ -339,10 +345,33 @@ fn main() -> u64 { let ticket = Ticket { id: 42 }; ticket.redeem() }",
 /// change their source (a decline is not counted).
 const MIN_CALL_MODE_REWRITES: usize = 20;
 /// At least this many of them rewrite a module of a package.
-const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 2;
+const MIN_CALL_MODE_PACKAGE_REWRITES: usize = 3;
 /// A package whose modules call each other with their markers missing.
 const CALL_MODE_PACKAGE_MANIFEST: &str =
     "[package]\nname = \"@test/call-modes\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
+const CALL_MODE_BROKEN_PACKAGES: &[(&str, &[(&str, &str)])] = &[
+    // Another module does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { 1 }"),
+            ("src/broken.ves", "fn broken( -> u64 { 1 }"),
+        ],
+    ),
+    // The checker refuses the merged module.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[
+            ("src/main.ves", "fn main() -> u64 { missing() }"),
+            ("src/util.ves", "pub fn bump(inout n: u64) { n = n +% 1; }"),
+        ],
+    ),
+    // The file itself does not parse.
+    (
+        CALL_MODE_PACKAGE_MANIFEST,
+        &[("src/main.ves", "fn main() -> u64 { 1 +")],
+    ),
+];
 const CALL_MODE_PACKAGE_MODULES: &[(&str, &str)] = &[
     (
         "src/main.ves",
@@ -374,8 +403,9 @@ const FORGE_LONG_IDENTIFIER: usize = 300;
 /// The most bytes a source or policy file may hold, and one more.
 const FORGE_MAX_SOURCE_BYTES: usize = 131072;
 const FORGE_MAX_POLICY_BYTES: usize = 65536;
-/// Sources with no macro that `forge` binds, checks and derives itself (#6623
-/// slice 2): each outcome of the stages after the macro parse, by name.
+/// Sources that `forge` binds, checks and derives itself (#6623 slices 2 and
+/// 3): each outcome of the stages after the macro parse, by name; the
+/// `macro_*` ones are expanded first.
 const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
     ("plain_ok", "fn main() -> i64 { 42 }\n"),
     ("plain_blank", "\n\n  \n"),
@@ -469,9 +499,344 @@ const FORGE_PLAIN_SOURCES: &[(&str, &str)] = &[
         "derive_order",
         "fn zeta() -> i64 { Ok(1)? }\nfn alpha(sink f: fn @copy(i64) -> i64) -> i64 { 1 }\nfn main() -> i64 { 1 }\n",
     ),
+    (
+        "macro_d01",
+        r#"macro addone($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn main() -> i64 {
+    let a = addone!(1);
+    addone!(a)
+}
+"#,
+    ),
+    (
+        "macro_d02",
+        r#"macro addone($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn helper(in v: i64, in w: i64) -> i64 {
+    let t = addone!(v);
+    wrapping_add(t, w)
+}
+fn other() -> i64 { 7 }
+fn main() -> i64 { helper(addone!(2), addone!(other())) }
+"#,
+    ),
+    (
+        "macro_d03",
+        r#"macro pair($a: expr, $b: expr) -> expr { quote { ($a, $b) } }
+fn main() -> (i64, String) { pair!(1, "two") }
+"#,
+    ),
+    (
+        "macro_d04",
+        r#"macro pair($a: expr, $b: expr) -> expr { quote { ($b, $a) } }
+fn main() -> (i64, i64) { pair!(1, true) }
+"#,
+    ),
+    (
+        "macro_d05",
+        r#"fn broken() -> i64 { true }
+macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(1) }
+"#,
+    ),
+    (
+        "macro_d06",
+        r#"macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(keep!(1)) }
+"#,
+    ),
+    (
+        "macro_d07",
+        r#"macro keep($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { keep!(wrapping_add(1, 2)) }
+"#,
+    ),
+    (
+        "macro_d08",
+        r#"macro unused($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { 1 }
+"#,
+    ),
+    (
+        "macro_d09",
+        r#"// before λ 🦀
+macro k($x: expr) -> expr { quote { { let t = 5; wrapping_add(t, $x) } } }
+fn f(in t: i64) -> i64 { k!(t) }
+fn main() -> i64 { let t = 1; f(k!(t)) }
+"#,
+    ),
+    (
+        "macro_d10",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn f(in x: i64, in y: i64) -> i64 { k!(y) }
+fn main() -> i64 { f(1, 2) }
+"#,
+    ),
+    (
+        "macro_d11",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_d12",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_d13",
+        r#"macro k($x: expr) -> expr { quote { wrapping_mul($x, $x) } }
+fn main() -> i64 { let a = 3; let b = k!(a); let c = k!(b); c }
+"#,
+    ),
+    (
+        "macro_d14",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1, 2) } }
+fn main() -> i64 { k!(1) }
+"#,
+    ),
+    (
+        "macro_d15",
+        r#"macro k($x: expr) -> expr { quote { { let a = $x; let b = a; wrapping_add(a, b) } } }
+fn main() -> i64 { k!(4) }
+"#,
+    ),
+    (
+        "macro_d16",
+        r#"macro k() -> expr { quote { () } }
+fn main() { k!() }
+"#,
+    ),
+    (
+        "macro_d17",
+        r#"copy struct P { x: i64 }
+macro mk($x: expr) -> expr { quote { P { x: $x } } }
+fn main() -> P { mk!(1) }
+"#,
+    ),
+    (
+        "macro_d18",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn f(in x: i64) -> i64 eff [Fail[RuntimeError]] { x / 0 }
+fn main() -> i64 { k!(f(1)) }
+"#,
+    ),
+    (
+        "macro_d19",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn main() -> i64 {
+    k!(  1  )
+}
+
+"#,
+    ),
+    (
+        "macro_d20",
+        r#"macro k($x: expr) -> expr { quote { wrapping_add($x, 1) } }
+fn f(in a: i64) -> i64 { /* c */ k!( /* d */ a ) }
+fn main() -> i64 { f(1) }
+"#,
+    ),
+    (
+        "macro_t001",
+        r#"macro twice(/* slot */ $x: expr) -> expr { quote { wrapping_add(/* body */ $x, $x) } }
+fn main() -> u64 { twice!(21) }
+"#,
+    ),
+    (
+        "macro_t002",
+        r#"macro call()->expr{quote{helper()}} fn helper()->i64{42} fn target(in helper:i64)->i64{call!()} fn main()->i64{target(0)}
+"#,
+    ),
+    (
+        "macro_t003",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64)->i64{let n=keep!(n);n} fn main()->i64{target(42)}
+"#,
+    ),
+    (
+        "macro_t004",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in self:i64)->i64{keep!(self)}
+"#,
+    ),
+    (
+        "macro_t005",
+        r#"macro fixed()->expr{quote{42}} fn target(in unused:i64)->i64{fixed!()}
+"#,
+    ),
+    (
+        "macro_t006",
+        r#"linear struct Ticket{} macro keep($x:expr)->expr{quote{$x}} fn transfer(sink ticket:Ticket)->Ticket{keep!(ticket)} fn finish(sink ticket:Ticket)->i64{let Ticket{}=ticket;42} fn main()->i64{finish(transfer(Ticket{}))}
+"#,
+    ),
+    (
+        "macro_t007",
+        r#"linear struct Ticket{} macro discard($x:expr)->expr{quote{42}} fn target(sink ticket:Ticket)->i64{discard!(ticket)}
+"#,
+    ),
+    (
+        "macro_t008",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64,in n:i64)->i64{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t009",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target[T](in n:T)->T{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t010",
+        r#"copy struct Pair{x:i64} macro keep($x:expr)->expr{quote{$x}} fn target(in n.{x}:Pair)->i64{keep!(42)}
+"#,
+    ),
+    (
+        "macro_t011",
+        r#"macro call($x:expr)->expr{quote{helper($x)}} fn helper(in x:i64)->i64 eff[Fail[ArithOverflow]]{wrapping_add(x,1)} fn target(in n:i64)->i64 eff[Fail[ArithOverflow]]{call!(n)}
+"#,
+    ),
+    (
+        "macro_t012",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target(in n:i64)->i64{keep!(n)}
+"#,
+    ),
+    (
+        "macro_t013",
+        r#"macro values()->expr{quote{({let helper=0;helper},helper())}} fn helper()->i64{42} fn target(in helper:i64)->(i64,i64){values!()}
+"#,
+    ),
+    (
+        "macro_t014",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn target()->(i64,i64){keep!(({let hidden=1;hidden},hidden))}
+"#,
+    ),
+    (
+        "macro_t015",
+        r#"macro wrap($x:expr)->expr{quote{((helper($x),),())}} fn helper(in n:u64)->u64 eff[Fail[ArithOverflow]]{wrapping_add(n,1)} fn target(in n:u64)->((u64,),()) eff[Fail[ArithOverflow]]{wrap!(n)}
+"#,
+    ),
+    (
+        "macro_t016",
+        r#"macro wrap($x:expr)->expr{quote{($x,)}} fn helper(in n:u64)->u64 eff[Fail[ArithOverflow]]{n+1} fn target(in n:u64)->(u64,) eff[Fail[ArithOverflow]]{wrap!(helper(n))}
+"#,
+    ),
+    (
+        "macro_t017",
+        r#"linear struct Ticket{} macro build($x:expr)->expr{quote{($x,42)}} fn target(sink ticket:Ticket)->(Ticket,i64){build!(ticket)} fn consume(sink pair:(Ticket,i64))->i64{let (ticket,n)=pair;let Ticket{}=ticket;n} fn main()->i64{consume(target(Ticket{}))}
+"#,
+    ),
+    (
+        "macro_t018",
+        r#"linear struct Ticket{} macro twice($x:expr)->expr{quote{($x,$x)}} fn target(sink ticket:Ticket)->(Ticket,Ticket){twice!(ticket)}
+"#,
+    ),
+    (
+        "macro_t019",
+        r#"linear struct Ticket{} macro discard($x:expr)->expr{quote{()}} fn target(sink ticket:Ticket)->(){discard!(ticket)}
+"#,
+    ),
+    (
+        "macro_t020",
+        r#"macro bad()->expr{quote{(true,42)}} fn target()->(i64,i64){bad!()}
+"#,
+    ),
+    (
+        "macro_t021",
+        r#"macro values()->expr{quote{(0,1,2,3,4,5,6,7,8,42)}} fn target()->(i64,i64,i64,i64,i64,i64,i64,i64,i64,i64){values!()}
+"#,
+    ),
+    (
+        "macro_t022",
+        r#"macro value()->expr{quote{((42,),())}} fn target()->((i64,),()){value!()}
+"#,
+    ),
+    (
+        "macro_t023",
+        r#"macro v()->expr{quote{()}} fn target()->(){v!()}
+"#,
+    ),
+    (
+        "macro_t024",
+        r#"macro v()->expr{quote{(42)}} fn target()->i64{v!()}
+"#,
+    ),
+    (
+        "macro_t025",
+        r#"macro v()->expr{quote{(42,)}} fn target()->(i64,){v!()}
+"#,
+    ),
+    (
+        "macro_t026",
+        r#"macro v()->expr{quote{(1,42)}} fn target()->(i64,i64){v!()}
+"#,
+    ),
+    (
+        "macro_t027",
+        r#"macro v($x:expr)->expr{quote{($x,$x)}} fn target(in x:i64)->(i64,i64){v!(x)}
+"#,
+    ),
+    (
+        "macro_t028",
+        r#"macro v($x:expr)->expr{quote{($x,)}} fn target(in x:(i64,i64))->((i64,i64),){v!(x)}
+"#,
+    ),
+    (
+        "macro_t029",
+        r#"macro v()->expr{quote{({let helper=0;helper},helper())}} fn helper()->i64{42} fn target(in helper:i64)->(i64,i64){v!()}
+"#,
+    ),
+    (
+        "macro_t030",
+        r#"macro v()->expr{quote{((1,2),())}} fn target()->((i64,i64),()){v!()}
+"#,
+    ),
+    (
+        "macro_t031",
+        r#"macro bad($x: expr) -> expr {
+    quote {
+        wrapping_add($x, true)
+    }
+}
+fn main() -> i64 {
+    let n = 42;
+    bad!(n)
+}
+
+"#,
+    ),
+    (
+        "macro_t032",
+        r#"macro keep($x: expr) -> expr {
+    quote {
+        $x
+    }
+}
+fn other() -> i64 {
+    true
+}
+fn main() -> i64 {
+    let n = 42;
+    keep!(n)
+}
+
+"#,
+    ),
+    (
+        "macro_t033",
+        r#"macro answer()->expr{quote{helper()}} fn helper()->i64{42} fn main()->i64{let helper=0;answer!()}
+"#,
+    ),
+    (
+        "macro_t034",
+        r#"macro keep($x:expr)->expr{quote{$x}} fn main(){keep!({42;});}
+"#,
+    ),
+    (
+        "macro_t035",
+        r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 290;
+const MIN_FORGE_INPUT_ANSWERS: usize = 415;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
@@ -489,6 +854,17 @@ const FAMILY_FORGE_INPUTS: &str = "helper-forge-inputs";
 const FAMILY_DOC_JSON_INPUTS: &str = "helper-doc-json";
 const FAMILY_TEE: &str = "helper-tee";
 const FAMILY_VERIFIED: &str = "helper-verified";
+/// The bootstrap's switch for the verified executable's result protocol
+/// (#6898): the Rust-free `vesper` honours it, the Rust CLI ignores it.
+const VERIFIED_PROTOCOL_VARIABLE: &str = "VESPER_VERIFIED_PROTOCOL";
+const VERIFIED_PROTOCOL_WORDS: &str = "words";
+/// A program whose result does not fit an exit status, and that result.
+const WORDS_PROGRAM: &str = "fn main() -> i64 { 123456789012 }\n";
+const WORDS_RESULT: i64 = 123_456_789_012;
+/// An exit status keeps one byte of a result.
+const EXIT_STATUS_MASK: i64 = 0xff;
+/// The mode of an executable file (`0o755`).
+const EXECUTABLE_MODE: u32 = 0o755;
 const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
@@ -974,7 +1350,8 @@ fn check_forge_inputs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// last two are outside it (a type, a doc comment) and are declined.
+/// `with_struct` is outside it (a type) and is declined, so are the doc
+/// comments with a link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -998,9 +1375,24 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "struct Point { x: i64, y: i64 }\nfn origin() -> i64 { 0 }\n",
     ),
     ("docs", "/// The answer.\nfn answer() -> i64 { 42 }\n"),
+    (
+        "docs_attach",
+        "//! Mod docs\n//!   indented\n\n/// The answer.\n/// Second   line.\nfn answer() -> i64 { 42 }\n\n/// Other.\n\nfn other(x: u64) -> u64 { x }\n\n// plain\n/// after plain\nfn third() -> i64 { 1 }\n\n/// before code\n/// ////\n//// four\n/// last\nfn fourth() -> i64 { 2 }\n///\nfn fifth() -> i64 { 3 }\n",
+    ),
+    (
+        "docs_late_module",
+        "fn first() -> i64 { 1 }\n//! late module doc\n/// mid\nfn second() -> i64 { 2 }\n/// trailing doc at eof\n",
+    ),
+    (
+        "docs_escapes",
+        "/* block */\n/// after block\nfn a() -> i64 { 1 }\n/// tab\there\n/// quote \" back \\ end\nfn b(x: u8) -> u8 { x }\n",
+    ),
+    ("docs_module_only", "//! only module\nfn a() -> i64 { 1 }\n"),
+    ("docs_link", "/// has [link]\nfn a() -> i64 { 1 }\n"),
+    ("docs_unicode", "/// caf\u{e9}\nfn a() -> i64 { 1 }\n"),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 5;
+const MIN_DOC_JSON_ANSWERS: usize = 10;
 
 /// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
 /// compiler, byte for byte, or declines.
@@ -1435,6 +1827,19 @@ fn check_call_modes(judge: &mut Judge) {
             tally.case(judge, &format!("call-handmade/{rel}"), text, write);
         }
     }
+    for (i, (manifest, modules)) in CALL_MODE_BROKEN_PACKAGES.iter().enumerate() {
+        let broken = dir.join(format!("call-broken-{i}"));
+        std::fs::create_dir_all(broken.join("src")).unwrap();
+        std::fs::write(broken.join("Loom.toml"), manifest).unwrap();
+        for (rel, text) in *modules {
+            std::fs::write(broken.join(rel), text).unwrap();
+        }
+        for (rel, text) in *modules {
+            for write in [false, true] {
+                tally.case(judge, &format!("call-broken-{i}/{rel}"), text, write);
+            }
+        }
+    }
     let in_packages = tally.rewrites - standalone;
     eprintln!(
         "migrate --call-modes: {} rewrites ({in_packages} in packages), {} handed off",
@@ -1615,6 +2020,61 @@ fn check_verified_programs(judge: &mut Judge) {
         FAMILY_VERIFIED,
         MIN_VERIFIED_ANSWERS + VERIFIED_FLAG_CASES.len(),
     );
+}
+
+/// With `VESPER_VERIFIED_PROTOCOL=words` the verified executable writes its
+/// result's eight little-endian bytes to standard output; without it the
+/// result is the exit status (its low byte) and nothing is written.
+fn check_verified_words(judge: &mut Judge) {
+    let Some(cli) = judge.cli else {
+        return;
+    };
+    let dir = judge.dir;
+    let source = dir.join("words.ves");
+    let target = dir.join("words.out");
+    std::fs::write(&source, WORDS_PROGRAM).unwrap();
+    let args: Vec<String> = [
+        "vesper",
+        "build",
+        "words.ves",
+        "--codegen",
+        "verified",
+        "--target",
+        LIB_TARGET,
+        "-o",
+        "words.out",
+    ]
+    .iter()
+    .map(|word| word.to_string())
+    .collect();
+    for (env, expect_stdout) in [
+        (Vec::new(), Vec::new()),
+        (
+            vec![(VERIFIED_PROTOCOL_VARIABLE, VERIFIED_PROTOCOL_WORDS)],
+            WORDS_RESULT.to_le_bytes().to_vec(),
+        ),
+    ] {
+        let _ = std::fs::remove_file(&target);
+        let built = cli
+            .prepared
+            .answer_with_env(&args, dir, &env)
+            .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
+        assert_eq!(built.code, 0, "words build: {}", show(&built));
+        // `chmod` is unsupported under WASI, so the build leaves it unmarked.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
+            .expect("mark the executable");
+        let run = Command::new(&target).output().expect("run the executable");
+        assert_eq!(run.stdout, expect_stdout, "stdout with env {env:?}");
+        if env.is_empty() {
+            assert_eq!(
+                run.status.code(),
+                Some((WORDS_RESULT & EXIT_STATUS_MASK) as i32),
+                "exit status without the switch"
+            );
+        } else {
+            assert_eq!(run.status.code(), Some(0), "exit status with words");
+        }
+    }
 }
 
 #[test]
@@ -2498,6 +2958,7 @@ fn run_helpers(judge: &mut Judge) {
     check_export_refusals(judge);
     check_tee_refusals(judge);
     check_verified_programs(judge);
+    check_verified_words(judge);
     check_call_modes(judge);
     check_forge_inputs(judge);
     check_doc_json(judge);
@@ -2661,7 +3122,120 @@ fn record_cli_front_goldens() {
 /// A valid program must never decline: the list only shrinks, and the test
 /// fails both when a source joins it and when one leaves it without being
 /// removed.
-const CHECK_VALID_DECLINES: &[&str] = &[
-    // by-value `for` over a linear generator (#6554)
-    "tests/fixtures/lean_extract/linear_generator.ves",
+const CHECK_VALID_DECLINES: &[&str] = &[];
+
+/// The `lean_extract` fixtures with generators that `emit --emit lean` answers
+/// in the Rust-free `vesper` (#6944): each answer is a Lean module.
+const LEAN_GENERATOR_ANSWERS: &[&str] = &[
+    "failing_generator",
+    "generator_captured_callback",
+    "generator_division",
+    "generator_effect_row",
+    "generator_integer_casts",
+    "generator_labeled_row",
+    "generator_narrowing",
+    "generator_negation",
+    "generator_open_row",
+    "generator_overflow",
+    "generator_residual_callback",
+    "generator_residual_helper",
+    "generator_saturating_casts",
+    "generator_try",
+    "linear_generator",
+    "owned_effect_branch",
+    "owned_effect_nested",
+    "owned_effect_trace",
 ];
+
+/// The answers whose generator takes an effectful callback: the module models
+/// it first-order, as a code enum the frame holds and an invoke effect the
+/// polls interpret (#6973).
+const LEAN_CALLBACK_ANSWERS: &[&str] =
+    &["generator_captured_callback", "generator_residual_callback"];
+
+/// What marks that first-order model in the Lean the extraction writes.
+const LEAN_CALLBACK_MODEL: &str = "Effect_Generator_Invoke_readings";
+
+/// The fixtures with generators it still declines: none since the linear
+/// generator's by-value `for` checks (#6554).
+const LEAN_GENERATOR_DECLINES: &[&str] = &[];
+
+/// Valid variants of the callback fixtures that the first-order model does not
+/// cover (label, fixture, text to replace, replacement): a callback held in a
+/// local, and a closure that writes a captured local.
+const LEAN_CALLBACK_DECLINED_VARIANTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "callback-in-a-local",
+        "generator_residual_callback",
+        "let mut cursor = readings[eff [Offset]](supplied);",
+        "let cb: copy fn() -> i64 eff [Offset] = supplied; let mut cursor = readings[eff [Offset]](cb);",
+    ),
+    (
+        "closure-writes-a-capture",
+        "generator_captured_callback",
+        "wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment))",
+        "{ delta = wrapping_add(delta, 1); wrapping_add(Offset::offset(), wrapping_sub(delta, adjustment)) }",
+    ),
+];
+
+/// The first line of every Lean module the extraction writes.
+const LEAN_MODULE_HEAD: &str = "import «Std»";
+
+#[test]
+fn cli_emit_lean_answers_generator_fixtures() {
+    with_large_stack(|| {
+        let repo = repo();
+        let dir = fresh("cli-lean-generators");
+        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let out = dir.join("vesper-cli.wasm");
+        let bytes = b
+            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
+        let emit_path = |path: &str| {
+            let argv: Vec<String> = ["vesper", "emit", path, "--emit", "lean"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+            let answer = cli
+                .prepared
+                .answer(&argv, &repo)
+                .unwrap_or_else(|e| panic!("vesper {argv:?} trapped: {e}"));
+            (argv, answer)
+        };
+        let emit = |name: &str| emit_path(&format!("tests/fixtures/lean_extract/{name}.ves"));
+        let mut wrong = Vec::new();
+        for name in LEAN_GENERATOR_ANSWERS {
+            let (_, answer) = emit(name);
+            if answer.code != 0 || !answer.stdout.starts_with(LEAN_MODULE_HEAD.as_bytes()) {
+                wrong.push(format!("{name} should answer:\n{}", show(&answer)));
+            }
+            let text = String::from_utf8_lossy(&answer.stdout);
+            if LEAN_CALLBACK_ANSWERS.contains(name) && !text.contains(LEAN_CALLBACK_MODEL) {
+                wrong.push(format!("{name} should model its callback first-order"));
+            }
+        }
+        for name in LEAN_GENERATOR_DECLINES {
+            let (argv, answer) = emit(name);
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{name} should decline:\n{}", show(&answer)));
+            }
+        }
+        // A callback this model does not cover is declined, not modelled wrongly.
+        for (label, fixture, from, to) in LEAN_CALLBACK_DECLINED_VARIANTS {
+            let original = std::fs::read_to_string(
+                repo.join(format!("tests/fixtures/lean_extract/{fixture}.ves")),
+            )
+            .unwrap_or_else(|e| panic!("reading {fixture}: {e}"));
+            assert!(original.contains(from), "{fixture} has no `{from}`");
+            let path = dir.join(format!("{label}.ves"));
+            std::fs::write(&path, original.replace(from, to)).unwrap();
+            let (argv, answer) = emit_path(&path.to_string_lossy());
+            if !is_decline(&answer, &argv[1..]) {
+                wrong.push(format!("{label} should decline:\n{}", show(&answer)));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}
