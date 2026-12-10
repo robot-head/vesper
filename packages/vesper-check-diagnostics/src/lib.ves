@@ -45,7 +45,8 @@ use @vesper/ast::{
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::try_option::{desugar_option_tries, functions_end};
 use @vesper/check-collect::{
-    collected_of, name_text, plain_conformance_module, telemetrable_injected, word32
+    collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
+    word32
 };
 use @vesper/check-collect::boxes::{needs_atomics};
 use @vesper/check-collect::prelude::{needs_workers, uses_of};
@@ -419,7 +420,9 @@ struct Diags {
     tensor_lowered: bool,
     // The missing passing markers core typing recorded, as `Ck::markers`
     // rows (`MARKER_WIDTH` words each), over every run of the chain.
-    markers: ChunkSeq[u64]
+    markers: ChunkSeq[u64],
+    // The first span the struct-update rewrite made up (NONE64 outside it).
+    synthetic_from: u64
 }
 
 fn diags_new() -> Diags {
@@ -436,7 +439,8 @@ fn diags_new() -> Diags {
         world_pending: ChunkSeq::new[u8](),
         clean: ChunkSeq::new[InjectedModule](),
         tensor_lowered: false,
-        markers: ChunkSeq::new[u64]()
+        markers: ChunkSeq::new[u64](),
+        synthetic_from: NONE64
     }
 }
 
@@ -1665,10 +1669,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             }
         }
     }
-    if method && !capability && possibly_frozen(in ck, in frozen, callee.x) {
-        if method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee) {
-            return true;
-        }
+    if method
+        && !capability
+        && possibly_frozen(in ck, in frozen, callee.x)
+        && (method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee))
+    {
+        return true;
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
@@ -2333,12 +2339,13 @@ fn assemble_rows(
             }
             d.rows.truncate(before);
             // After the last row that starts before the scope ends; a moved use
-            // is reported as its operand is read, so before the first row
-            // that starts after the use or belongs to the expression around it.
+            // (of an owner or through a borrowed parameter) is reported as its
+            // operand is read, so before the first row that starts after the
+            // use or belongs to the expression around it.
             let mut at: u64 = 0;
             for i in 0..group.len() {
                 let row = group.try_get(i).unwrap_or(no_diag());
-                if unwind.kind == FINDING_MOVED {
+                if unwind.kind == FINDING_MOVED || unwind.kind == FINDING_BORROWED_MOVE {
                     let around = row.start <= unwind.start
                         && row.end >= unwind.end
                         && !opens_scope(in d, row);
@@ -3691,6 +3698,7 @@ fn checked_typed(
         FirstRun::Finished(reason) => return reason,
     };
     let mut ck = first;
+    ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
@@ -3715,6 +3723,7 @@ fn checked_typed(
         }
         let after = option_try_after(in a, in ck);
         let mut why = WHY_NONE;
+        d.synthetic_from = after;
         match struct_update_module(in a, inout ck, after, inout why) {
             Option::Some(rewritten) => {
                 return checked_typed(
@@ -4464,10 +4473,9 @@ fn checked_package_injected(
             } else {
                 wrapping_add(own_items, extra_from)
             };
-            let reason = checked_core(
+            let reason = checked_core_tensors(
                 in text,
                 in merged,
-                true,
                 builtin_from,
                 injection.user_len,
                 inout d
@@ -4479,6 +4487,45 @@ fn checked_package_injected(
         },
         ShellLowering::Refused(refusal) => reason_text(in refusal.reason()),
     }
+}
+
+// `checked_core` over a package's merged module `merged` that holds the builtin
+// items. A module that uses tensor types is lowered first, as `tensor_types::check`
+// lowers it before `pact_frontend::check_module` injects the builtin items; here
+// the items are merged in before the lowering, which copies them unchanged (the
+// lowered module holds the tensor prelude's items before them). A module the
+// lowering does not carry through is declined with the frontend's reason.
+fn checked_core_tensors(
+    in text: Str,
+    in merged: Ast,
+    builtin_from: u64,
+    user_len: u64,
+    inout d: Diags
+) -> ChunkSeq[u8] {
+    if !uses_tensor_types(in merged) {
+        return checked_core(in text, in merged, true, builtin_from, user_len, inout d);
+    }
+    match elaborate_module(in merged) {
+        TensorStage::NoTensors => {},
+        TensorStage::TensorRefused => return reason_text(in REASON_FRONTEND),
+        TensorStage::TensorDiagnosed(found) => {
+            report_tensor(inout d, in found);
+            return ChunkSeq::new[u8]();
+        },
+        TensorStage::TensorLowered(low) => {
+            let prelude = wrapping_sub(low.ast.m_items.len(), merged.m_items.len());
+            let from = if builtin_from == NO_BUILTINS {
+                NO_BUILTINS
+            } else {
+                wrapping_add(builtin_from, prelude)
+            };
+            d.tensor_lowered = true;
+            let reason = checked_core(in text, in low.ast, true, from, user_len, inout d);
+            remap_rows(inout d, in low);
+            return reason;
+        },
+    }
+    checked_core(in text, in merged, true, builtin_from, user_len, inout d)
 }
 
 // `checked`'s answer as `checked_fields`': the diagnostics in `push_diag_fields`'
