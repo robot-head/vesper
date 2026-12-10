@@ -1,6 +1,6 @@
 //! The Stage 2 port builder, judged without the Rust compiler (S5 of #6801;
 //! it began as bootstrap switch slice 3, lane E, #2666). Every library a port
-//! crate links (tests/self_host_codegen_export/ports.rs), and the machine
+//! crate links (tests/support/ports.rs), and the machine
 //! encoders of packages/vesper-native-backend ([`NATIVE_BACKEND_LIBRARY`]), is built by
 //! `vesper-port-builder.wasm` under the pinned wasmtime CLI, as the harness
 //! builds it. The test compiles no Rust and runs no Rust compiler.
@@ -52,10 +52,10 @@
 //! also the size of both lists of stage2_objects.bzl, so the listed-library
 //! check of each shard covers it exactly.
 #[allow(dead_code)]
-#[path = "../../../tests/common/corpus_shard.rs"]
+#[path = "support/corpus_shard.rs"]
 mod corpus_shard;
 #[allow(dead_code)]
-#[path = "../../../tests/self_host_codegen_export/ports.rs"]
+#[path = "support/ports.rs"]
 mod ports;
 
 use corpus_shard::Shard;
