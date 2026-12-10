@@ -3,7 +3,7 @@ use self::merge::{copy_function_into};
 use self::generator_loans::{check_generator_sequence_loans};
 use self::generator_graph::{
     scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps,
-    rename_branch_locals, lower_flat_generator_returns, plan_copy_slots, restore_copy_slots
+    plan_branch_locals, lower_flat_generator_returns, plan_copy_slots, restore_copy_slots
 };
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
@@ -748,6 +748,7 @@ fn lower_generator(
         }
     }
     let mut entry: Option[u64] = Option::None;
+    let mut copy_slots = 0;
     if structured && scalar_dispatch {
         let mut planned = ChunkSeq::new[GeneratorStep]();
         let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
@@ -773,9 +774,10 @@ fn lower_generator(
         }
         if let Option::Some(start) = entry {
             merge_branch_jumps(inout l, start, inout planned);
-            if rename_branch_locals(inout l, constructor.params, in planned) {
+            if let Option::Some(plan) = plan_branch_locals(inout l, constructor, in planned) {
                 steps = planned;
-                locals = ChunkSeq::new[GeneratorLocal]();
+                locals = plan.locals;
+                copy_slots = plan.rows;
             } else {
                 entry = Option::None;
             }
@@ -810,7 +812,6 @@ fn lower_generator(
         0
     };
     supported = supported && capture_flow != none();
-    let mut copy_slots = 0;
     if supported
         && !structured
         && scalar_dispatch
@@ -1513,7 +1514,7 @@ fn generator_local_type(
     none()
 }
 
-fn generator_local(
+pub fn generator_local(
     inout l: L,
     ty: u32,
     mutable: bool,
@@ -4339,12 +4340,7 @@ fn generator_segment(
         let bind = generator_binding(inout l, frame.start, name, frame.item, step.item);
         push(inout l, bind);
         if frame.copy_slots != 0 {
-            let row = list_at(in l.ast, frame.copy_slots, pc);
-            for i in 0..list_len(in l.ast, row) {
-                if let Option::Some(local) = locals.try_get(w(list_at(in l.ast, row, i))) {
-                    generator_save(inout l, frame, local, local.name);
-                }
-            }
+            save_copy_slots(inout l, frame, in locals, pc);
         } else {
             for i in 0..step.save {
                 if let Option::Some(local) = locals.try_get(i) {
@@ -4462,12 +4458,20 @@ fn generator_flow_stop(inout l: L, frame: GeneratorFrame, value: u32) -> u32 {
     mk(inout l, EX_BREAK, frame.start, generator_at(in l), output, none(), none())
 }
 
-fn branch_generator_jump(inout l: L, frame: GeneratorFrame, pc_name: u32, target: u32) -> u32 {
+fn branch_generator_jump(
+    inout l: L,
+    frame: GeneratorFrame,
+    pc_name: u32,
+    target: u32,
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
     let start = frame.start;
     let pc = generator_name(inout l, start, pc_name);
     let equals = l.ast.names.intern(in "=").id();
     let assign = mk(inout l, EX_ASSIGN, start, generator_at(in l), equals, pc, target);
     let statements = mark(in l);
+    let next = w(generator_pc_literal(in l, target));
+    save_copy_slots(inout l, frame, in locals, next);
     let stmt = expr_stmt(inout l, assign);
     push(inout l, stmt);
     let statements = list_from(inout l, statements);
@@ -4480,10 +4484,14 @@ fn branch_generator_segment(
     frame: GeneratorFrame,
     params: u32,
     in step: GeneratorStep,
-    pc_name: u32
+    pc_name: u32,
+    in locals: ChunkSeq[GeneratorLocal],
+    pc: u64
 ) -> u32 {
     let statements = mark(in l);
     generator_capture_params(inout l, frame, params);
+    let row = list_at(in l.ast, frame.copy_slots, pc);
+    let (saved, pattern) = restore_copy_slots(inout l, frame, in locals, row);
     for i in 0..step.statements.len() {
         push(inout l, u32_at(in step.statements, i));
     }
@@ -4492,13 +4500,14 @@ fn branch_generator_segment(
     let tail = match step.action {
         GeneratorAction::JumpGenerator(next) => {
             let target = generator_number(inout l, start, false, next);
-            branch_generator_jump(inout l, frame, pc_name, target)
+            branch_generator_jump(inout l, frame, pc_name, target, in locals)
         },
         GeneratorAction::YieldGenerator(next) => {
             let pending = mark(in l);
             let name = l.ast.names.intern(in GENERATOR_ITEM).id();
             let bind = generator_binding(inout l, start, name, frame.item, step.item);
             push(inout l, bind);
+            save_copy_slots(inout l, frame, in locals, next);
             let save = generator_set_pc(inout l, frame, false, next);
             push(inout l, save);
             let pending = list_from(inout l, pending);
@@ -4509,8 +4518,8 @@ fn branch_generator_segment(
         GeneratorAction::SelectGenerator(choose) => {
             let node = ex(in l, choose);
             if node.kind == EX_IF {
-                let yes = branch_generator_jump(inout l, frame, pc_name, node.b);
-                let no = branch_generator_jump(inout l, frame, pc_name, node.c);
+                let yes = branch_generator_jump(inout l, frame, pc_name, node.b, in locals);
+                let no = branch_generator_jump(inout l, frame, pc_name, node.c, in locals);
                 mk(inout l, EX_IF, start, generator_at(in l), node.a, yes, no)
             } else {
                 let arms = mark(in l);
@@ -4518,7 +4527,7 @@ fn branch_generator_segment(
                     let at = i *% GENERATOR_MATCH_ARM_WORDS;
                     let pattern = list_at(in l.ast, node.b, at);
                     let target = list_at(in l.ast, node.b, inc(at));
-                    let jump = branch_generator_jump(inout l, frame, pc_name, target);
+                    let jump = branch_generator_jump(inout l, frame, pc_name, target, in locals);
                     push(inout l, pattern);
                     push(inout l, jump);
                 }
@@ -4528,7 +4537,28 @@ fn branch_generator_segment(
         },
         _ => generator_flow_stop(inout l, frame, none()),
     };
-    mk(inout l, EX_BLOCK, start, generator_at(in l), statements, tail, none())
+    let body = mk(inout l, EX_BLOCK, start, generator_at(in l), statements, tail, none());
+    if saved == none() {
+        return body;
+    }
+    let wildcard = mkp(inout l, PAT_WILD, start, start, none(), none(), none());
+    let absent = generator_flow_stop(inout l, frame, none());
+    let arms = option_arms(inout l, pattern, body, wildcard, absent);
+    mk(inout l, EX_MATCH, start, generator_at(in l), saved, arms, none())
+}
+
+fn save_copy_slots(
+    inout l: L,
+    frame: GeneratorFrame,
+    in locals: ChunkSeq[GeneratorLocal],
+    pc: u64
+) {
+    let row = list_at(in l.ast, frame.copy_slots, pc);
+    for i in 0..list_len(in l.ast, row) {
+        if let Option::Some(local) = locals.try_get(w(list_at(in l.ast, row, i))) {
+            generator_save(inout l, frame, local, local.name);
+        }
+    }
 }
 
 fn generator_visible_params(
@@ -4861,7 +4891,15 @@ fn generator_next(
             let lit = lit(inout l, LIT_INT, false, pc);
             let pat = mkp(inout l, PAT_LITERAL, frame.start, frame.start, lit, none(), none());
             let body = if frame.entry.is_some() {
-                branch_generator_segment(inout l, frame, original.params, in step, pc_name)
+                branch_generator_segment(
+                    inout l,
+                    frame,
+                    original.params,
+                    in step,
+                    pc_name,
+                    in locals,
+                    pc
+                )
             } else if structured {
                 generator_flow_segment(
                     inout l,
