@@ -14,7 +14,9 @@
 // here; the clean corpus needs none of them for its expression types.
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
-use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, REGION_DEREF_WORD};
+use @vesper/check-data::names::{
+    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
+};
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
 };
@@ -1071,6 +1073,56 @@ fn blank(kind: u8, start: u64, end: u64) -> Ex {
     }
 }
 
+// `rest_patterns::expand_pattern`: a named constructor pattern that ends in
+// the `..` marker (`$pattern_rest`) matches each field it does not name with
+// a wildcard at the marker's span. The marker is dropped even when the
+// constructor is unknown (E0201 reports that); a constructor without named
+// fields is E0211.
+fn expand_rest(
+    inout ck: Ck,
+    qualifier: u32,
+    short_name: u32,
+    inout kids: ChunkSeq[u32],
+    inout kid_names: ChunkSeq[u32]
+) {
+    let last = wrapping_sub(kids.len(), 1);
+    let wildcard = u32_at(in kids, last);
+    kids.truncate(last);
+    kid_names.truncate(last);
+    let ctor = ctor_of(in ck, qualifier, short_name);
+    if ctor == NONE64 {
+        return;
+    }
+    let wild_extra = ck.patx(wildcard);
+    let variant = ck.ctx.world.variant(ctor & 4294967295);
+    if !variant.named {
+        error(
+            inout ck,
+            "E0211 a rest pattern requires a constructor with named fields",
+            wild_extra.start,
+            wild_extra.end
+        );
+        return;
+    }
+    for i in 0..w(variant.fc) {
+        let field = ck.ctx.world.field(add(w(variant.fa), i));
+        let mut named = false;
+        for j in 0..kid_names.len() {
+            if u32_at(in kid_names, j) == field.name {
+                named = true;
+            }
+        }
+        if named {
+            continue;
+        }
+        let no_kids: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        let id = ck.pats.add(P_WILD, 0, in no_kids, in no_kids);
+        ck.pat_extras.push(wild_extra);
+        kids.push(id);
+        kid_names.push(field.name);
+    }
+}
+
 // One pattern (the harness's `encode_pattern`), into `pats` and `pat_extras`.
 fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
     let kind = wrapping_u8(reader.word(in bytes));
@@ -1126,6 +1178,14 @@ fn read_xpat(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             kid_names.push(sym(in ck.ctx, reader.word(in bytes)));
             let kid = read_xpat(inout reader, in bytes, inout ck);
             kids.push(kid);
+        }
+        let last_name = if kid_count != 0 {
+            u32_at(in kid_names, wrapping_sub(kid_count, 1))
+        } else {
+            NONE32
+        };
+        if last_name != NONE32 && ck.ctx.names.spells(last_name, in PATTERN_REST.as_bytes()) {
+            expand_rest(inout ck, extra.qualifier, short_name, inout kids, inout kid_names);
         }
     }
     let id = ck.pats.add(kind, short_name, in kids, in kid_names);
@@ -2758,6 +2818,16 @@ fn construct(
     end: u64
 ) -> u32 {
     let hole = ck.ctx.types.infer;
+    // A struct update (`C { a: 1, ..base }`) carries its base as a field named
+    // `$struct_base`. Rust types it, then rewrites it to a destructuring `let`
+    // and checks again (`struct_updates::desugar`): not ported, so the module
+    // is declined rather than reporting the marker as an unknown field.
+    for i in 0..fields.len() {
+        if ck.ctx.names.spells(u32_at(in fields, i), in STRUCT_BASE.as_bytes()) {
+            ck.skip = true;
+            return hole;
+        }
+    }
     let ctor = ctor_of(in ck, qualifier, short_name);
     if ctor == NONE64 {
         fail(
@@ -4033,11 +4103,25 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         );
     }
     let mut result = named(inout ck, known.never);
+    // The alternatives of one or-pattern share an arm body, and are
+    // consecutive: the body is typed once, under the first alternative's
+    // bindings, as `Checker::expr` does (`rows.chunk_by` on the body's span).
+    // Typing it per alternative costs twice as much for each match nested in
+    // an or-pattern arm.
+    let mut previous_body = NONE32;
     for i in 0..arm_pats.len() {
         let pat = u32_at(in arm_pats, i);
         let body = u32_at(in arm_bodies, i);
         let mark = ck.env.len();
         bind_mode(inout ck, pat, scrutinee_ty, P_SINK);
+        if body == previous_body {
+            ck.env.truncate(mark);
+            if ck.skip {
+                return hole;
+            }
+            continue;
+        }
+        previous_body = body;
         let guarded = match_guard(in ck, body);
         let arm_body = if guarded != NONE32 {
             // `Expr::match_guard`: the guard is a `bool` condition and the
@@ -6538,7 +6622,9 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
     {
         return wrapping_call(inout ck, ex, expected);
     }
-    if callee.kind == E_NAME && lookup(in ck, callee.x) != NONE32 && ex.y == 0 {
+    if callee.kind == E_NAME && lookup(in ck, callee.x) != NONE32 {
+        // A local shadows a builtin of the same name, so `ex.y` (the callee's
+        // spelling is special) no longer applies.
         return value_call(inout ck, ex, expected);
     }
     if callee.kind == E_NAME && lookup(in ck, callee.x) == NONE32 && is_box_new(in ck, ex) {
