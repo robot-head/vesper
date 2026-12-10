@@ -3,7 +3,7 @@
 //! (slice 3 of #6872) emits modules for it.
 use std::sync::mpsc;
 use std::time::Duration;
-use vesper_stage2_runner::ctl::{CTL_ACTIVE_WORKERS, CTL_EPOCH, WASM_PAGE_BYTES};
+use vesper_stage2_runner::ctl::{CTL_ACTIVE_WORKERS, CTL_EPOCH, CTL_TRAP_FLAG, WASM_PAGE_BYTES};
 use vesper_stage2_runner::{RunOptions, run};
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
@@ -138,9 +138,15 @@ fn run_function(main: Main) -> Function {
         f.instruction(&Instruction::Drop);
     }
     if matches!(main, Main::WaitBarrier) {
-        // while (active != 0) wait32(active, seen, forever)
+        // while (active != 0) { if trap flag { unreachable }; wait32(active, seen, forever) }
+        // (the wasm backend's pool code polls the flag the same way)
         f.instruction(&Instruction::Block(BlockType::Empty));
         f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(CTL_TRAP_FLAG as i32));
+        f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::Unreachable);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::I32Const(CTL_ACTIVE_WORKERS as i32));
         f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
         f.instruction(&Instruction::LocalSet(0));
@@ -232,6 +238,27 @@ fn workers_share_the_world_memory_and_keep_their_own_scratch() {
     // Each worker added its tid; thread 0's own scratch memory stayed zero.
     assert_eq!(r.exit, i64::from(TID_SUM));
     assert_eq!(r.threads_started, WORKERS);
+}
+
+#[test]
+fn workers_run_in_a_module_compiled_without_epoch_checks() {
+    let opts = RunOptions {
+        epoch_interrupts: false,
+        ..options()
+    };
+    let r = run_with_timeout(module(Worker::Barrier, Main::WaitBarrier), opts).unwrap();
+    assert_eq!(r.exit, i64::from(TID_SUM));
+    assert_eq!(r.threads_started, WORKERS);
+}
+
+#[test]
+fn a_worker_trap_still_fails_the_run_without_epoch_checks() {
+    let opts = RunOptions {
+        epoch_interrupts: false,
+        ..options()
+    };
+    let e = run_with_timeout(module(Worker::Trap, Main::WaitBarrier), opts).unwrap_err();
+    assert!(e.contains("unreachable"), "{e}");
 }
 
 #[test]
