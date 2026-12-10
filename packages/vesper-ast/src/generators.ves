@@ -9,11 +9,11 @@ use self::{
     EXPLICIT_PASS_BASE
 };
 use self::lower::{
-    L, ValueBinding, GeneratorChild, inc, n32, w, u32_at, kind, cur_start, bump, eat, intern_buf,
-    push_name, push_decimal, mark, push, list_from, lit, mk, mk5, mkp, mkt, named, infer, unit,
-    join_names, bound_at, push_bound, effects_node, ex, fn_at, item_node, mode, receiver_marker,
-    function_with_result, ty, effects, block, let_stmt, expr_stmt, expr, ends_value,
-    option_payload_patterns, option_arms, node_ahead, at_text, begin_inline_captures,
+    L, ValueBinding, GeneratorChild, note_inline_reference, inc, n32, w, u32_at, kind, cur_start,
+    bump, eat, intern_buf, push_name, push_decimal, mark, push, list_from, lit, mk, mk5, mkp, mkt,
+    named, infer, unit, join_names, bound_at, push_bound, effects_node, ex, fn_at, item_node, mode,
+    receiver_marker, function_with_result, ty, effects, block, let_stmt, expr_stmt, expr,
+    ends_value, option_payload_patterns, option_arms, node_ahead, at_text, begin_inline_captures,
     l_for_assembled, integer_fold_bounds, capture_literal_type
 };
 use self::generator_types::{
@@ -428,7 +428,7 @@ pub fn inline_generator(inout l: L) -> u32 {
     l.capture_scope = outer_scope;
     for i in 0..captures.len() {
         if let Option::Some(capture) = captures.try_get(i) {
-            if capture.ty == none() || !generator_copy_capture(in l.ast, 0, capture.ty) {
+            if capture.ty == none() || !generator_owned_capture(in l.ast, 0, capture.ty) {
                 l.generator_children.truncate(body_range.children);
                 diag_push_limit(
                     inout l.p.d,
@@ -479,6 +479,13 @@ pub fn inline_generator(inout l: L) -> u32 {
         l.extra.truncate(extra);
     }
     l.capture_scope = outer_scope;
+    // The call passes each capture by name, so an enclosing inline generator
+    // captures them too.
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            note_inline_reference(inout l, capture.name);
+        }
+    }
     l.generator_children.truncate(body_range.children);
     l.generator_children.push(GeneratorChild { first: body_range.first, end: l.ast.exprs.len() });
     let callee = generator_name(inout l, start, name);
@@ -581,11 +588,7 @@ fn lower_generator(
     // wait for the probe pass: affine functions whose type parameters are all
     // copy-bounded, with no nested inline body and capturable parameters.
     let defers_generics = generator_copy_generics(in l.ast, constructor.generics, false);
-    let mut deferrable = defer
-        && supported
-        && !linear && !method
-        && defers_generics
-        && body_range.children == l.generator_children.len();
+    let mut deferrable = defer && supported && !linear && !method && defers_generics;
     // A borrowed parameter that cannot be copied into a frame sends the
     // generator down the push-style path (see `clone_expression`).
     let mut borrowed_params = false;
@@ -844,6 +847,16 @@ fn defer_generator(
         };
         let value = generator_number(inout l, start, false, field);
         push(inout l, value);
+    }
+    // The nested inline bodies this generator skips, as (first, end) pairs.
+    let children = l.generator_children.len();
+    for i in body_range.children..children {
+        if let Option::Some(child) = l.generator_children.try_get(i) {
+            let first = generator_number(inout l, start, false, child.first);
+            push(inout l, first);
+            let last = generator_number(inout l, start, false, child.end);
+            push(inout l, last);
+        }
     }
     let elements = list_from(inout l, tuple_mark);
     let tuple = mk(inout l, EX_TUPLE, start, generator_at(in l), elements, none(), none());
@@ -5186,6 +5199,9 @@ const GENERATOR_INFER_MESSAGE: Str = "E0200 cannot infer a common generator item
 const SHELL_MODE_FIELD: u64 = 0;
 const SHELL_FIRST_FIELD: u64 = 1;
 const SHELL_END_FIELD: u64 = 2;
+// Each nested inline body adds its first and end expressions: the extra
+// fields come in pairs, so their count has no low bit.
+const SHELL_PAIR_MASK: u64 = 1;
 
 // The tags of a type the Stage 2 probe pass hands back.
 pub const ORACLE_NAMED: u32 = 1;
@@ -5209,7 +5225,10 @@ pub copy struct GeneratorShell {
     pub mode: u8,
     pub first: u64,
     pub end: u64,
-    pub body: u32
+    pub body: u32,
+    // The marker's field list, which also holds the nested inline bodies'
+    // (first, end) pairs after the fixed fields; none for a copied proxy.
+    pub fields: u32
 }
 
 fn shell_statement(in ast: Ast, id: u32) -> StmtNode {
@@ -5243,14 +5262,58 @@ pub fn generator_shell(in ast: Ast, id: u32) -> Option[GeneratorShell] {
         return Option::None;
     }
     let fields = expr_at(in ast, marker.value);
-    if fields.kind != EX_TUPLE || list_len(in ast, fields.a) != GENERATOR_SHELL_FIELDS {
+    if fields.kind != EX_TUPLE
+        || list_len(in ast, fields.a) < GENERATOR_SHELL_FIELDS
+        || wrapping_sub(list_len(in ast, fields.a), GENERATOR_SHELL_FIELDS) & SHELL_PAIR_MASK != 0
+    {
         return Option::None;
     }
     let mode = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_MODE_FIELD)).a).bits;
     let first = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_FIRST_FIELD)).a)
         .bits;
     let end = lit_at(in ast, expr_at(in ast, list_at(in ast, fields.a, SHELL_END_FIELD)).a).bits;
-    Option::Some(GeneratorShell { id, mode: wrapping_u8(mode), first, end, body: block.b })
+    Option::Some(GeneratorShell {
+        id,
+        mode: wrapping_u8(mode),
+        first,
+        end,
+        body: block.b,
+        fields: fields.a
+    })
+}
+
+// The nested inline bodies a deferred shell skips.
+fn shell_children(in ast: Ast, shell: GeneratorShell) -> ChunkSeq[GeneratorChild] {
+    let mut children = ChunkSeq::new[GeneratorChild]();
+    if shell.fields == none() {
+        return children;
+    }
+    let total = list_len(in ast, shell.fields);
+    let mut at = GENERATOR_SHELL_FIELDS;
+    while at < total {
+        let first = lit_at(in ast, expr_at(in ast, list_at(in ast, shell.fields, at)).a).bits;
+        let end = lit_at(
+            in ast,
+            expr_at(in ast, list_at(in ast, shell.fields, wrapping_add(at, 1))).a
+        )
+            .bits;
+        children.push(GeneratorChild { first, end });
+        at = wrapping_add(at, 2);
+    }
+    children
+}
+
+// Whether expression `id` lies inside one of the nested inline bodies in
+// `l.generator_children[from..]`.
+fn in_nested_body(in l: L, from: u64, id: u64) -> bool {
+    for i in from..l.generator_children.len() {
+        if let Option::Some(child) = l.generator_children.try_get(i) {
+            if id >= child.first && id < child.end {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Every deferred shell of `ast`, in declaration order.
@@ -5348,6 +5411,10 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
         let mut constructor = fn_at(in l, shell.id);
         constructor.body = shell.body;
         l.ast.fns.set(idx_from_raw[FnNode](shell.id), constructor);
+        // The nested inline bodies this shell skips, as the first pass saw them.
+        let base = l.generator_children.len();
+        let nested = shell_children(in l.ast, shell);
+        l.generator_children.extend(in nested.as_slice());
         let added = l.ast.exprs.len();
         desugar_range_loops(inout l, in oracle, shell, yield_symbol);
         annotate_shell(inout l, shell, yield_symbol, inout constructor);
@@ -5358,10 +5425,20 @@ pub fn lower_deferred_generators(sink ast: Ast, in oracle: GeneratorOracle) -> (
             end: shell.end,
             extra_first: added,
             extra_end: l.ast.exprs.len(),
-            children: l.generator_children.len()
+            children: base
         };
         let diagnostics = l.p.d.code.len();
-        if !lower_generator(inout l, shell.id, constructor, range, shell.mode, false, false) {
+        let lowered = lower_generator(
+            inout l,
+            shell.id,
+            constructor,
+            range,
+            shell.mode,
+            false,
+            false
+        );
+        l.generator_children.truncate(base);
+        if !lowered {
             let infer = l.p.d.code.len() > diagnostics
                 && match l.p.d.code.try_get(wrapping_sub(l.p.d.code.len(), 1))
             {
@@ -5395,6 +5472,9 @@ fn annotate_shell(inout l: L, shell: GeneratorShell, yield_symbol: u32, inout co
     let mut item = none();
     let mut consistent = true;
     for i in shell.first..shell.end {
+        if in_nested_body(in l, 0, i) {
+            continue;
+        }
         let x = ex(in l, n32(i));
         if x.kind == EX_BLOCK {
             for j in 0..list_len(in l.ast, x.a) {
@@ -5460,6 +5540,9 @@ fn generator_call2(inout l: L, start: u64, callee: u32, first: u32, second: u32)
 // Whether a suspension lies inside expression `x` (by span).
 fn shell_suspends_in(in l: L, shell: GeneratorShell, yield_symbol: u32, x: ExprNode) -> bool {
     for i in shell.first..shell.end {
+        if in_nested_body(in l, 0, i) {
+            continue;
+        }
         let inner = ex(in l, n32(i));
         if inner.kind == EX_UNARY
             && (inner.a == yield_symbol
@@ -5486,6 +5569,9 @@ fn desugar_range_loops(
     yield_symbol: u32
 ) {
     for id in shell.first..shell.end {
+        if in_nested_body(in l, 0, id) {
+            continue;
+        }
         let x = ex(in l, n32(id));
         if x.kind != EX_FOR {
             continue;
@@ -5944,7 +6030,14 @@ fn clone_delegate(inout l: L, n: ExprNode, inout env: CloneEnv) -> u32 {
         return n.b;
     }
     let mut found = none();
-    let mut target = GeneratorShell { id: none(), mode: 0, first: 0, end: 0, body: none() };
+    let mut target = GeneratorShell {
+        id: none(),
+        mode: 0,
+        first: 0,
+        end: 0,
+        body: none(),
+        fields: none()
+    };
     for i in 0..env.shells.len() {
         if let Option::Some(shell) = env.shells.try_get(i) {
             if shell.mode == PUSH_AST_MODE && fn_at(in l, shell.id).name == callee.a {
@@ -6365,7 +6458,8 @@ pub fn import_push_shells(
                 mode: proxy.mode,
                 first: 0,
                 end: 0,
-                body: proxy.body
+                body: proxy.body,
+                fields: none()
             });
         } else {
             accepted = false;
