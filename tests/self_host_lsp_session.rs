@@ -906,6 +906,8 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
 #[derive(Default)]
 struct Sweep {
     results: usize,
+    /// Results that are neither `[]` nor `null`.
+    nonempty: usize,
     errors: usize,
     declined: usize,
     differ: Vec<String>,
@@ -943,7 +945,12 @@ impl Sweep {
         match (vesper_request(flags, docs, method, params.clone()), rust) {
             (Reply::Declined, _) => self.declined += 1,
             (ours, theirs) if ours == theirs => match ours {
-                Reply::Result(_) => self.results += 1,
+                Reply::Result(body) => {
+                    self.results += 1;
+                    if body != "[]" && body != "null" {
+                        self.nonempty += 1;
+                    }
+                }
                 _ => self.errors += 1,
             },
             (Reply::Error(ours), Reply::Error(theirs))
@@ -959,8 +966,9 @@ impl Sweep {
 
     fn report(&self, name: &str) {
         eprintln!(
-            "{name}: {} results, {} errors, {} declined, {} differ, {} with other diagnostics",
+            "{name}: {} results ({} not empty), {} errors, {} declined, {} differ, {} with other diagnostics",
             self.results,
+            self.nonempty,
             self.errors,
             self.declined,
             self.differ.len(),
@@ -1300,23 +1308,17 @@ fn inlay_ranges(text: &str) -> Vec<((u64, u64), (u64, u64))> {
     ]
 }
 
-/// The fewest member completions and inlay hint lists the sweep must
-/// compare.
-const MIN_LENS_RESULTS: usize = 150;
-
-/// `textDocument/completion` and `textDocument/inlayHint` over the Lens
-/// documents, their mutations and bad parameters.
-#[test]
-fn completion_and_inlay_hints_match_rust() {
+/// Completion at every position of `completion_positions` and inlay hints
+/// over every range of `inlay_ranges`, for each of `documents` (opened under
+/// rotating URIs and versions).
+fn sweep_lens_documents(documents: &[String], completion: &mut Sweep, inlay: &mut Sweep) {
     use serde_json::json;
     let uris = [
         "file:///work/a.ves",
         "file:///w k/ü\"x\\y.ves",
         "untitled:Untitled-1",
     ];
-    let mut completion = Sweep::default();
-    let mut inlay = Sweep::default();
-    for (n, text) in lens_documents().iter().enumerate() {
+    for (n, text) in documents.iter().enumerate() {
         let uri = uris[n % uris.len()];
         let docs = [Open {
             uri,
@@ -1344,6 +1346,20 @@ fn completion_and_inlay_hints_match_rust() {
             );
         }
     }
+}
+
+/// The fewest member completions and inlay hint lists the sweep must
+/// compare.
+const MIN_LENS_RESULTS: usize = 150;
+
+/// `textDocument/completion` and `textDocument/inlayHint` over the Lens
+/// documents, their mutations and bad parameters.
+#[test]
+fn completion_and_inlay_hints_match_rust() {
+    use serde_json::json;
+    let mut completion = Sweep::default();
+    let mut inlay = Sweep::default();
+    sweep_lens_documents(&lens_documents(), &mut completion, &mut inlay);
     let text = "fn main() -> u64 { 0 }\n";
     let docs = [Open {
         uri: "file:///a.ves",
@@ -1395,6 +1411,48 @@ fn completion_and_inlay_hints_match_rust() {
     inlay.report("inlay hints");
     assert!(
         completion.results >= MIN_LENS_RESULTS && inlay.results >= MIN_LENS_RESULTS,
+        "only {} completion and {} inlay results",
+        completion.results,
+        inlay.results
+    );
+}
+
+/// Rejected variants of the Lens documents: each body with a type error
+/// before it, with a linear binding left unconsumed, and with a function the
+/// checker rejects after it, so the partial world still holds the linear
+/// bindings, their methods and the effect.
+fn rejected_lens_documents() -> Vec<String> {
+    let mut documents = Vec::new();
+    for body in LENS_BODIES {
+        let tail = format!("{body}}}\n");
+        let head = format!("{LENS_PREFIX}\nfn main() -> u64 eff [Storage] {{\n");
+        documents.push(format!("{head}    let oops: bool = 1;\n{tail}"));
+        documents.push(format!("{head}    let leaked = open_txn(9);\n{tail}"));
+        documents.push(format!("{head}{tail}fn broken() -> bool {{ 1 }}\n"));
+        documents.push(format!(
+            "{head}{tail}fn broken2() -> u64 {{ missing_name(1) }}\n"
+        ));
+        documents.push(format!("{head}    let x = open_txn(1).nothing();\n{tail}"));
+    }
+    documents
+}
+
+/// The fewest completion and inlay results the rejected buffers must
+/// compare identical, so they stay answered.
+const MIN_REJECTED_LENS_RESULTS: usize = 100;
+
+/// Completion and inlay hints over rejected buffers: the session builds the
+/// partial world of the buffer the checker rejects, as `View::semantic` does.
+#[test]
+fn rejected_buffer_lens_matches_rust() {
+    let mut completion = Sweep::default();
+    let mut inlay = Sweep::default();
+    sweep_lens_documents(&rejected_lens_documents(), &mut completion, &mut inlay);
+    completion.report("rejected completion");
+    inlay.report("rejected inlay hints");
+    assert!(
+        completion.results >= MIN_REJECTED_LENS_RESULTS
+            && inlay.results >= MIN_REJECTED_LENS_RESULTS,
         "only {} completion and {} inlay results",
         completion.results,
         inlay.results
@@ -1528,3 +1586,163 @@ fn code_actions_match_rust() {
 
 /// The least number of identical code action results the sweep must see.
 const MIN_ACTION_RESULTS: usize = 100;
+
+/// The most hover positions tried in one document.
+const MAX_HOVER_POSITIONS: usize = 60;
+
+/// Hover positions of `text`: the start and the middle of every word, the
+/// ends of lines, the end of the text and past it.
+fn hover_positions(text: &str) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut previous_word = false;
+    let mut word_start = 0;
+    for (i, c) in text.char_indices() {
+        let word = c.is_alphanumeric() || c == '_';
+        if word && !previous_word {
+            word_start = i;
+            out.push(lsp_position(text, i));
+        } else if word && i == word_start + c.len_utf8() {
+            out.push(lsp_position(text, i));
+        }
+        previous_word = word;
+    }
+    for (i, _) in text.match_indices('\n').step_by(7) {
+        out.push(lsp_position(text, i));
+    }
+    let stride = out.len().div_ceil(MAX_HOVER_POSITIONS).max(1);
+    let mut out: Vec<_> = out.into_iter().step_by(stride).collect();
+    out.push(lsp_position(text, text.len()));
+    out.push((text.matches('\n').count() as u64 + 3, 0));
+    out.push((0, 9_999));
+    out
+}
+
+/// The fewest hover answers (a hover or null) the sweep must compare.
+const MIN_HOVERS: usize = 400;
+
+/// `textDocument/hover` over the Lens documents, their mutations and bad
+/// parameters.
+#[test]
+fn hover_matches_rust() {
+    use serde_json::json;
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut hover = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        for (line, character) in hover_positions(text) {
+            hover.compare(
+                json!({}),
+                0,
+                &docs,
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+            );
+        }
+    }
+    let text = "fn id(x: u64) -> u64 { x }\nfn main() -> u64 { id(1) }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text,
+    }];
+    let doc = json!({"uri":"file:///a.ves"});
+    let at = |l: serde_json::Value, c: serde_json::Value| json!({"textDocument":doc,"position":{"line":l,"character":c}});
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"},"position":{"line":0,"character":0}}),
+        json!({"textDocument":doc}),
+        json!({"textDocument":doc,"position":1}),
+        json!({"textDocument":doc,"position":{"line":0}}),
+        json!({"textDocument":doc,"position":{"character":0}}),
+        at(json!(-1), json!(0)),
+        at(json!(0), json!("x")),
+        at(json!(4294967296u64), json!(0)),
+        at(json!(0), json!(3)),
+        at(json!(0), json!(6)),
+        at(json!(0), json!(8)),
+        at(json!(0), json!(16)),
+        at(json!(1), json!(4)),
+        at(json!(1), json!(20)),
+        at(json!(2), json!(0)),
+        at(json!(9), json!(0)),
+    ] {
+        hover.compare(json!({}), 0, &docs, "textDocument/hover", params);
+    }
+    hover.report("hover");
+    assert!(
+        hover.results >= MIN_HOVERS,
+        "only {} hover results",
+        hover.results
+    );
+}
+
+/// `textDocument/codeLens` answered by the session: the parameter errors, a
+/// buffer the checker rejects and a checked module with no function give the
+/// Rust server's answer; a module with functions is declined.
+#[test]
+fn code_lenses_match_rust() {
+    use serde_json::json;
+    let uris = [
+        "file:///work/a.ves",
+        "file:///w k/ü\"x\\y.ves",
+        "untitled:Untitled-1",
+    ];
+    let mut sweep = Sweep::default();
+    for (n, text) in lens_documents().iter().enumerate() {
+        let uri = uris[n % uris.len()];
+        let docs = [Open {
+            uri,
+            version: 1 + (n as i64 % 9),
+            text,
+        }];
+        sweep.compare(
+            json!({}),
+            0,
+            &docs,
+            "textDocument/codeLens",
+            json!({"textDocument":{"uri":uri}}),
+        );
+    }
+    let types_only = "struct Point { x: u64, y: u64 }\neffect Log { fn note(n: u64) -> u64; }\n";
+    let docs = [Open {
+        uri: "file:///a.ves",
+        version: 3,
+        text: types_only,
+    }];
+    for params in [
+        json!({}),
+        json!({"textDocument":1}),
+        json!({"textDocument":{}}),
+        json!({"textDocument":{"uri":1}}),
+        json!({"textDocument":{"uri":"file:///other.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"}}),
+        json!({"textDocument":{"uri":"file:///a.ves"},"extra":1}),
+    ] {
+        sweep.compare(json!({}), 0, &docs, "textDocument/codeLens", params);
+    }
+    sweep.report("code lenses");
+    assert!(
+        sweep.results >= MIN_LENS_ANSWERS && sweep.nonempty >= MIN_LENS_NONEMPTY,
+        "{} code lens results, {} with lenses",
+        sweep.results,
+        sweep.nonempty
+    );
+}
+
+/// The least number of identical code lens results the sweep must see.
+const MIN_LENS_ANSWERS: usize = 500;
+
+/// The least number of identical code lens results that hold a lens.
+const MIN_LENS_NONEMPTY: usize = 500;
