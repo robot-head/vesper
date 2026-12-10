@@ -681,6 +681,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-resolve, `vesper-resolve` in Vesper (#6807): offline Loom resolution and locked validation over @vesper/loom-calculus and @vesper/loom-solver, built by the shipped compiler and compared with the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-tool-simd",
+        "@vesper/tool-simd, `vesper-simd` in Vesper (#6647): the delimiter-count/XOR scan of a file in 64 KiB chunks as a Vesper loop with the fixed Baseline128 scanner metadata of crates/vesper-simd, built by the shipped compiler and compared with the Rust tool on every invocation of its case table by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
+    ),
+    (
         "vesper-tool-tee",
         "@vesper/tool-tee, `vesper-tee` in Vesper (#6647): BLAKE3 from @vesper-std/hash, SHA-384 and SHA-512 in its src/sha512.ves; built by the shipped compiler and compared with the Rust tool on 16 invocations by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
@@ -695,6 +699,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-cranelift-native",
         "`@vesper/cranelift`'s builder API in Vesper (SH7 slice 6, #2216), not yet used by Stage 2: its JIT differential is crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs `cranelift_native_builds_the_same_functions`, its CLIF words and edit-script differentials (SH7 step 4, #6825) are `cranelift_native_writes_the_same_clif_words`, `cranelift_native_applies_the_same_clif_edits` and `cranelift_native_outlines_the_same_cold_regions` there, and Stage 2 builds it once the port builder drops the Cranelift component",
+    ),
+    (
+        "vesper-backend-checks-input",
+        "`@vesper/backend-checks`'s CLIF input written from SH7's tables (#6829, part of #6828), not yet used by Stage 2: it depends on `@vesper/cranelift-native` above, and its differentials against Cranelift's opcodes and `backend_checks_input::clif` are in crates/vesper-codegen-swap-test/tests/self_host_native_lib.rs",
     ),
     (
         "vesper-exe-builder",
