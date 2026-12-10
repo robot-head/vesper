@@ -967,6 +967,9 @@ const FOREIGN_CALL_SHARED: u64 = 3;
 // A `@vesper-std/cpu` function: a local leaf the object defines from machine
 // code the first time a call needs it (`foreign_code`).
 const FOREIGN_CALL_CPU: u64 = 4;
+// A direct call of a symbol the module declared with another C signature:
+// called through that declaration's address (`foreign_import`).
+const FOREIGN_CALL_VIA_FIRST: u64 = 5;
 // The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
 const FOREIGN_CPU_X86_64: u64 = 0;
 // The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
@@ -981,6 +984,8 @@ const FOREIGN_SOURCE_STRUCT_INOUT: u64 = 10;
 // An integer local lent `inout` through a C pointer (#2909): its address,
 // a word of scratch copied back after the call, the local restored.
 const FOREIGN_SOURCE_SCALAR_INOUT: u64 = 11;
+// The same lent word passed `in`: nothing is copied back, the local stays.
+const FOREIGN_SOURCE_SCALAR_IN: u64 = 13;
 // A word field of a split local: its leaf's variable, coerced to the field's
 // kind.
 const FOREIGN_SOURCE_SPLIT: u64 = 12;
@@ -2976,6 +2981,7 @@ impl Body {
         let indirect = call == FOREIGN_CALL_INDIRECT;
         let shared = call == FOREIGN_CALL_SHARED;
         let cpu = call == FOREIGN_CALL_CPU;
+        let via_first = call == FOREIGN_CALL_VIA_FIRST;
         let mut shared_params: u64 = 0;
         let mut shared_returns = false;
         if shared {
@@ -3181,7 +3187,7 @@ impl Body {
                 }
                 ti = wrapping_add(ti, 1);
                 Value { id: invalid() }
-            } else if source == FOREIGN_SOURCE_SCALAR_INOUT {
+            } else if source == FOREIGN_SOURCE_SCALAR_INOUT || source == FOREIGN_SOURCE_SCALAR_IN {
                 // `expr` of the local, then its address
                 // (`Codegen::address`: its own, or a scratch word holding
                 // the register's value), restored after the call.
@@ -3204,8 +3210,10 @@ impl Body {
                     ins_store(inout b, PLAIN, v, scratch, 0);
                     scratch
                 };
-                lent.push(l);
-                lent_ptrs.push(ptr.id);
+                if source == FOREIGN_SOURCE_SCALAR_INOUT {
+                    lent.push(l);
+                    lent_ptrs.push(ptr.id);
+                }
                 ptr
             } else if source == FOREIGN_SOURCE_TEMP {
                 let read = w.next();
@@ -3321,11 +3329,13 @@ impl Body {
                     ins_ireduce(inout b, foreign_carrier(scalar), word)
                 };
                 ins_store(inout b, PLAIN, narrowed, buffer, 0);
-                copy_guards.push(invalid());
-                copy_buffers.push(buffer.id);
-                copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
-                copy_scalars.push(scalar);
-                copy_wires.push(0);
+                if source != FOREIGN_SOURCE_SCALAR_IN {
+                    copy_guards.push(invalid());
+                    copy_buffers.push(buffer.id);
+                    copy_targets.push(at32(in lent_ptrs, wrapping_sub(lent_ptrs.len(), 1)));
+                    copy_scalars.push(scalar);
+                    copy_wires.push(0);
+                }
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
                 args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
@@ -3529,6 +3539,16 @@ impl Body {
             let f = import_function(inout b, inout m, id);
             pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
             import_signature(inout b, in m, sig).id
+        } else if via_first {
+            // The module's declaration of the symbol stays as it was first
+            // made; the call goes through its address with this signature.
+            let first = match module_get_function(inout m, in name.as_slice()) {
+                Option::Some(id) => id,
+                Option::None => return Value { id: invalid() },
+            };
+            let f = import_function(inout b, inout m, first);
+            pointer = ins_func_addr(inout b, module_pointer_type(in m), f);
+            import_signature(inout b, in m, sig).id
         } else if cpu {
             // A local leaf defined once per module from its machine code.
             let defined = match module_get_function(inout m, in name.as_slice()) {
@@ -3594,7 +3614,7 @@ impl Body {
                 return Value { id: invalid() };
             }
         }
-        if indirect || shared {
+        if indirect || shared || via_first {
             let _ = ins_call_indirect(inout b, SigRef { id: callee }, pointer, in args.as_slice());
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in args.as_slice());
