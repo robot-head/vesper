@@ -2,7 +2,7 @@
 use self::merge::{copy_function_into};
 use self::generator_graph::{
     scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps,
-    rename_branch_locals
+    rename_branch_locals, lower_flat_generator_returns
 };
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
@@ -106,7 +106,7 @@ const GENERATOR_CAPTURE_WORDS: u64 = 3;
 const NAMED_PATTERN_FIELD_WORDS: u64 = 2;
 const OPTION_TYPE: Str = "Option";
 const EFFECT_OPERATION_SEPARATOR: Str = "::";
-const OPTION_ABSENT: Str = "Option::None";
+pub const OPTION_ABSENT: Str = "Option::None";
 const OPTION_PRESENT: Str = "Option::Some";
 const OPTION_PRESENT_BARE: Str = "Some";
 const RESULT_TYPE: Str = "Result";
@@ -717,7 +717,11 @@ fn lower_generator(
         inout flat,
         inout flat_returns
     );
-    let structured = supported && (steps.len() != inc(expected) || flat_returns != returns);
+    let scalar_dispatch = !linear && !method
+        && captures == 0
+        && scalar_generator_parameters(in l, constructor.params);
+    let structured = supported
+        && (steps.len() != inc(expected) || (!scalar_dispatch && flat_returns != returns));
     if !structured && !flat && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE {
         if let Option::Some(view) = suspended_view_binding(in l, in steps) {
             let pattern = pat_at(in l.ast, view);
@@ -733,11 +737,7 @@ fn lower_generator(
         }
     }
     let mut entry = Option::None;
-    if structured
-        && !linear && !method
-        && captures == 0
-        && scalar_generator_parameters(in l, constructor.params)
-    {
+    if structured && scalar_dispatch {
         let mut planned = ChunkSeq::new[GeneratorStep]();
         let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
         entry = plan_generator_branches(
@@ -770,6 +770,7 @@ fn lower_generator(
             }
         }
     }
+    let mut flat_controls = ChunkSeq::new[u32]();
     if structured && entry.is_none() {
         let flow = plan_generator_flow(
             inout l,
@@ -786,6 +787,9 @@ fn lower_generator(
         steps = flow.steps;
         locals = flow.locals;
     } else if !structured {
+        if flat && scalar_dispatch && flat_returns != returns {
+            flat_controls = control_nodes;
+        }
         supported = flat;
     }
     supported = supported && generator_local_owners_supported(in l, captures, in locals, linear);
@@ -870,6 +874,9 @@ fn lower_generator(
             l.p.max_diag
         );
         return false;
+    }
+    if flat_controls.len() != 0 {
+        lower_flat_generator_returns(inout l, in flat_controls);
     }
     let frame = generator_frame(
         inout l,

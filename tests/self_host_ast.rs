@@ -1872,6 +1872,8 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "fn f(x: u64) -> u64 { /* retain trivia */ x + 1 }",
         "gen fn values() -> u64 { yield 1; }",
         "gen fn values() -> u64 { return 1; }",
+        "gen fn values(in stop: bool) -> u64 { yield 1; if stop { return; } yield 2; }",
+        "gen fn values(in stop: bool) { yield 1; if stop { return; } yield 2; }",
         "gen fn values(inout n: u64) -> u64 { yield n; }",
         "gen fn values() -> u64 { yield from inout compute(); }",
         "gen fn values(in first: u64) -> u64 { if first > 0 { yield first; } yield 2; }",
