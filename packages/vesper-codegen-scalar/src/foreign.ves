@@ -95,6 +95,12 @@ const CALL_INDIRECT: u64 = 2;
 // the form words end with the runtime's parameter count and result flag.
 const CALL_SHARED: u64 = 3;
 const SHARED_WORDS: u64 = 2;
+// A `@vesper-std/cpu` function, a local leaf defined from machine code: the
+// form words end with the code packed into words, its length in bytes and
+// its architecture.
+const CALL_CPU: u64 = 4;
+const CPU_TAIL_WORDS: u64 = 2;
+const CPU_WORD_BYTES: u64 = 8;
 pub const PARAM_SCALAR: u64 = 0;
 pub const PARAM_BOOL: u64 = 1;
 pub const PARAM_HANDLE: u64 = 2;
@@ -338,7 +344,7 @@ impl Gen {
             return false;
         }
         let call = self.foreign.word(row, 0);
-        if call != CALL_DIRECT && call != CALL_INDIRECT && call != CALL_SHARED {
+        if call != CALL_DIRECT && call != CALL_INDIRECT && call != CALL_SHARED && call != CALL_CPU {
             return false;
         }
         let nparams = self.foreign.word(row, 1);
@@ -361,11 +367,29 @@ impl Gen {
         }
         let fixed = add(add(2, wrapping_mul(nargs, FORM_WORDS)), inc(FORM_WORDS));
         let rows_end = u64_at(in self.foreign.n, row);
-        let enum_end = if call == CALL_SHARED {
-            wrapping_sub(rows_end, SHARED_WORDS)
-        } else {
-            rows_end
-        };
+        let mut tail_words: u64 = 0;
+        if call == CALL_SHARED {
+            tail_words = SHARED_WORDS;
+        } else if call == CALL_CPU {
+            // The architecture and length words end the row, the packed
+            // code before them.
+            if rows_end < CPU_TAIL_WORDS {
+                return false;
+            }
+            let arch = self.foreign.word(row, wrapping_sub(rows_end, 1));
+            let length = self.foreign.word(row, wrapping_sub(rows_end, CPU_TAIL_WORDS));
+            let code_words = (add(length, wrapping_sub(CPU_WORD_BYTES, 1))) / CPU_WORD_BYTES;
+            tail_words = add(CPU_TAIL_WORDS, code_words);
+            if rows_end < tail_words {
+                return false;
+            }
+            extra.push(arch);
+            extra.push(length);
+            for k in 0..code_words {
+                extra.push(self.foreign.word(row, add(wrapping_sub(rows_end, tail_words), k)));
+            }
+        }
+        let enum_end = wrapping_sub(rows_end, tail_words);
         let mut enum_at = fixed;
         let mut refused = false;
         // The function arguments: a call has one callee word, so it hands C
