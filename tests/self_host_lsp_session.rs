@@ -1250,7 +1250,11 @@ fn lens_documents() -> Vec<String> {
     ];
     let mut rng = Lcg(0x6c);
     let seeds: Vec<String> = documents.clone();
-    for source in seeds.iter().take(LENS_BODIES.len()).chain(seeds.iter().step_by(9)) {
+    for source in seeds
+        .iter()
+        .take(LENS_BODIES.len())
+        .chain(seeds.iter().step_by(9))
+    {
         for _ in 0..3 {
             documents.push(mutate(&mut rng, source, &words));
         }
@@ -1347,9 +1351,7 @@ fn completion_and_inlay_hints_match_rust() {
         text,
     }];
     let doc = json!({"uri":"file:///a.ves"});
-    let at = |l: serde_json::Value, c: serde_json::Value| {
-        json!({"textDocument":doc,"position":{"line":l,"character":c}})
-    };
+    let at = |l: serde_json::Value, c: serde_json::Value| json!({"textDocument":doc,"position":{"line":l,"character":c}});
     for params in [
         json!({}),
         json!({"textDocument":1}),
@@ -1369,9 +1371,7 @@ fn completion_and_inlay_hints_match_rust() {
     ] {
         completion.compare(json!({}), 0, &docs, "textDocument/completion", params);
     }
-    let range = |a: serde_json::Value, b: serde_json::Value| {
-        json!({"textDocument":doc,"range":{"start":a,"end":b}})
-    };
+    let range = |a: serde_json::Value, b: serde_json::Value| json!({"textDocument":doc,"range":{"start":a,"end":b}});
     let zero = json!({"line":0,"character":0});
     for params in [
         json!({}),
@@ -1462,9 +1462,7 @@ fn code_actions_match_rust() {
     let only = |kinds: serde_json::Value| json!({"diagnostics":[],"only":kinds});
     let many: Vec<String> = (0..17).map(|i| format!("k{i}")).collect();
     let long = "x".repeat(129);
-    let with_range = |r: serde_json::Value| {
-        json!({"textDocument":doc,"range":r,"context":context})
-    };
+    let with_range = |r: serde_json::Value| json!({"textDocument":doc,"range":r,"context":context});
     let at = |l: serde_json::Value, c: serde_json::Value| {
         with_range(json!({"start":{"line":l,"character":c},"end":zero}))
     };
@@ -1511,7 +1509,13 @@ fn code_actions_match_rust() {
         json!({"textDocument":{"codeAction":{"codeActionLiteralSupport":{}}}}),
     ] {
         for params in [json!({}), at(json!(0), json!(0))] {
-            sweep.compare(capabilities.clone(), 0, &docs, "textDocument/codeAction", params);
+            sweep.compare(
+                capabilities.clone(),
+                0,
+                &docs,
+                "textDocument/codeAction",
+                params,
+            );
         }
     }
     sweep.report("code actions");
