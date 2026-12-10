@@ -17,13 +17,16 @@ exports_files([
 # The tools written in Vesper (#6647): packages/vesper-tool-<name>, built by
 # the shipped compiler's `vesper build` (tools/bazel/vesper_tool.bzl) on every
 # platform, as `vesper-<name>.exe` on Windows. Each replaced the Rust
-# `vesper-<name>` (deleted, #6970) and is checked against the
+# `vesper-<name>` (deleted for all but attest and top, #6970), except on
+# Windows for the tools in `_RUST_ON_WINDOWS`, and is checked against the
 # recorded answers of that twin (crates/vesper-tools/tests/vesper_tools.rs,
 # goldens/).
 _VESPER_TOOLS = [
+    "attest",
     "audit",
     "cas",
     "grammar",
+    "highlight",
     "json",
     "replay",
     "resolve",
@@ -31,13 +34,26 @@ _VESPER_TOOLS = [
     "semver",
     "simd",
     "tee",
+    "top",
     "traceparent",
 ]
+
+# The tools whose Vesper package has no Windows source yet: they keep the Rust
+# binary there. `attest` links the crypto library, whose Windows link has not
+# been run (#6809). `top` runs the compiler through @vesper-std/process, whose
+# Windows build of this tool has not been run (#7073).
+_RUST_ON_WINDOWS = ["attest", "top"]
+
+# The native libraries a tool's package links (`vesper build --link-search`).
+_TOOL_LINK_LIBRARIES = {
+    "attest": ["//crates/vesper-crypto-sys:vesper-crypto-sys-static"],
+}
 
 [
     vesper_tool(
         name = "vesper_tool_" + tool,
         compiler = ":vesper_shipped_compiler",
+        link_libraries = _TOOL_LINK_LIBRARIES.get(tool, []),
         package = "//packages/vesper-tool-%s:package" % tool,
         tool = "vesper-" + tool,
     )
@@ -50,17 +66,29 @@ _VESPER_TOOLS = [
         actual = ":vesper_tool_" + tool,
     )
     for tool in _VESPER_TOOLS
+    if tool not in _RUST_ON_WINDOWS
+]
+
+[
+    alias(
+        name = "shipped_tool_" + tool,
+        actual = select({
+            "@platforms//os:windows": "//crates/vesper-tools:bin/vesper-" + tool,
+            "//conditions:default": ":vesper_tool_" + tool,
+        }),
+    )
+    for tool in _RUST_ON_WINDOWS
 ]
 
 # The `vesper-<tool>` binaries (crates/vesper-tools, self-hosting SH0 lane 2).
 _TOOLS = [
-    "//crates/vesper-tools:bin/vesper-attest",
+    ":shipped_tool_attest",
     ":shipped_tool_audit",
     "//crates/vesper-tools:bin/vesper-bench",
     ":shipped_tool_cas",
     "//crates/vesper-tools:bin/vesper-fuzz",
     ":shipped_tool_grammar",
-    "//crates/vesper-tools:bin/vesper-highlight",
+    ":shipped_tool_highlight",
     ":shipped_tool_json",
     "//crates/vesper-tools:bin/vesper-migrate",
     "//crates/vesper-tools:bin/vesper-publish",
@@ -73,7 +101,7 @@ _TOOLS = [
     ":shipped_tool_semver",
     ":shipped_tool_simd",
     ":shipped_tool_tee",
-    "//crates/vesper-tools:bin/vesper-top",
+    ":shipped_tool_top",
     ":shipped_tool_traceparent",
 ]
 
@@ -154,13 +182,26 @@ copy_file(
     is_executable = True,
 )
 
+# The Windows GUI-subsystem launcher, written in Vesper (#7036): its
+# manifest's `windows_subsystem = "windows"` links it without a console, and it
+# sits beside `shipped/vesper.exe`, which it starts.
+vesper_tool(
+    name = "vesperw_shipped_windows",
+    compiler = ":vesper_shipped_compiler",
+    package = "//packages/vesper-vesperw:package",
+    tool = "vesperw",
+)
+
 filegroup(
     name = "vesper_shipped",
     srcs = select({
         "@platforms//os:windows": [":vesper_shipped_windows"],
         "//conditions:default": [":vesper_shipped_unix"],
     }) + _SHIPPED_CHECKER,
-    data = _TOOLS,
+    data = _TOOLS + select({
+        "@platforms//os:windows": [":vesperw_shipped_windows"],
+        "//conditions:default": [],
+    }),
     visibility = ["//visibility:public"],
 )
 
@@ -774,6 +815,9 @@ vesper_crate(
             "examples/**",
             "tests/fixtures/**",
         ]) + _LOOM_FILES,
+        # #7057: moves of projected places in the Vesper checker, against
+        # Rust's rows.
+        "test/self_host_projected_moves": _LOOM_FILES,
         # SH2 lane 8 (#1180): @vesper/check-effects against capability_effects.
         "test/self_host_check_effects": glob([
             "examples/**",
