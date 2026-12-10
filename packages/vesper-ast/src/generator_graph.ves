@@ -1,0 +1,249 @@
+// Build continuation-ordered dispatch graphs for scalar generators that do
+// not need to save locals across suspension.
+use self::{
+    Ast, ParamNode, list_len, list_at, type_at, none, TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY,
+    EX_IF
+};
+use self::lower::{L, ex, inc, w, u32_at, integer_fold_bounds, mk, mark, push, list_from};
+use self::generators::{
+    GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, STMT_EXPR, EX_LOOP,
+    EX_MATCH, EX_BREAK, EX_CONTINUE, generator_statement, generator_number, generator_at,
+    generator_capture_edges, collect_pattern_bindings
+};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper-std/intern::{symbol_from_id};
+
+// Branch-only generators never save a local across suspension. Plan these
+// states from the continuation back to the entry, as the Rust flow graph
+// does, so either compiler emits identical dispatch edges and frame state.
+pub fn scalar_generator_parameters(in l: L, params: u32) -> bool {
+    for i in 0..list_len(in l.ast, params) {
+        let id = list_at(in l.ast, params, i);
+        if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id)) {
+            if !scalar_generator_type(in l.ast, param.ty) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn scalar_generator_type(in ast: Ast, id: u32) -> bool {
+    let ty = type_at(in ast, id);
+    if ty.kind == TYPE_TUPLE {
+        for i in 0..list_len(in ast, ty.a) {
+            if !scalar_generator_type(in ast, list_at(in ast, ty.a, i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ty.kind != TYPE_NAMED || ty.b != 0 {
+        return false;
+    }
+    let mut name = String::new();
+    let found = ast.names.resolve_into(symbol_from_id(ty.a), inout name);
+    let text = name.as_str();
+    found
+        && (integer_fold_bounds(in text).is_some()
+            || text == "i128"
+            || text == "u128"
+            || text == "f32"
+            || text == "f64"
+            || text == "bool"
+            || text == "Unit"
+            || text == "Never")
+}
+
+pub fn append_branch_step(
+    inout steps: ChunkSeq[GeneratorStep],
+    item: u32,
+    action: GeneratorAction
+) -> u64 {
+    let index = steps.len();
+    steps.push(sink GeneratorStep {
+        statements: ChunkSeq::new[u32](),
+        item,
+        restore: 0,
+        save: 0,
+        action
+    });
+    index
+}
+
+pub fn plan_generator_branches(
+    inout l: L,
+    id: u32,
+    next: u64,
+    yield_symbol: u32,
+    targets: Option[GeneratorLoop],
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    if id == none() {
+        return Option::Some(next);
+    }
+    let node = ex(in l, id);
+    if node.kind == EX_BLOCK {
+        let mut continuation = plan_generator_branches(
+            inout l,
+            node.b,
+            next,
+            yield_symbol,
+            targets,
+            inout steps
+        )?;
+        let count = list_len(in l.ast, node.a);
+        for i in 0..count {
+            let statement = generator_statement(in l, list_at(in l.ast, node.a, count -% inc(i)));
+            if statement.kind != STMT_EXPR {
+                return Option::None;
+            }
+            continuation = plan_generator_branches(
+                inout l,
+                statement.value,
+                continuation,
+                yield_symbol,
+                targets,
+                inout steps
+            )?;
+        }
+        Option::Some(continuation)
+    } else if node.kind == EX_UNARY && node.a == yield_symbol {
+        Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
+    } else if node.kind == EX_IF {
+        let yes = plan_generator_branches(
+            inout l,
+            node.b,
+            next,
+            yield_symbol,
+            targets,
+            inout steps
+        )?;
+        let no = plan_generator_branches(
+            inout l,
+            node.c,
+            next,
+            yield_symbol,
+            targets,
+            inout steps
+        )?;
+        if yes == next && no == next {
+            return Option::None;
+        }
+        let yes_pc = generator_number(inout l, w(node.start), false, yes);
+        let no_pc = generator_number(inout l, w(node.start), false, no);
+        let choose = mk(inout l, EX_IF, w(node.start), generator_at(in l), node.a, yes_pc, no_pc);
+        Option::Some(append_branch_step(
+            inout steps,
+            none(),
+            GeneratorAction::SelectGenerator(choose)
+        ))
+    } else if node.kind == EX_MATCH {
+        let arms = mark(in l);
+        let mut changed = false;
+        for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
+            let at = i *% GENERATOR_MATCH_ARM_WORDS;
+            let pattern = list_at(in l.ast, node.b, at);
+            let mut bindings = ChunkSeq::new[u32]();
+            collect_pattern_bindings(in l.ast, pattern, inout bindings);
+            if bindings.len() != 0 {
+                break;
+            }
+            let value = list_at(in l.ast, node.b, inc(at));
+            let target = match plan_generator_branches(
+                inout l,
+                value,
+                next,
+                yield_symbol,
+                targets,
+                inout steps
+            ) {
+                Option::Some(target) => target,
+                Option::None => break,
+            };
+            changed = changed || target != next;
+            let pc = generator_number(inout l, w(node.start), false, target);
+            push(inout l, pattern);
+            push(inout l, pc);
+        }
+        let expected = list_len(in l.ast, node.b);
+        let arms = list_from(inout l, arms);
+        if !changed || list_len(in l.ast, arms) != expected {
+            return Option::None;
+        }
+        let choose = mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none());
+        Option::Some(append_branch_step(
+            inout steps,
+            none(),
+            GeneratorAction::SelectGenerator(choose)
+        ))
+    } else if node.kind == EX_LOOP {
+        let repeat = append_branch_step(inout steps, none(), GeneratorAction::EndGenerator);
+        let targets = Option::Some(GeneratorLoop { again: repeat, exit: next });
+        let first = plan_generator_branches(
+            inout l,
+            node.a,
+            repeat,
+            yield_symbol,
+            targets,
+            inout steps
+        )?;
+        if let Option::Some(step) = steps.try_get_mut(repeat) {
+            step.action = GeneratorAction::JumpGenerator(first);
+        }
+        Option::Some(repeat)
+    } else if node.kind == EX_BREAK && node.a == none() {
+        let control = targets?;
+        Option::Some(control.exit)
+    } else if node.kind == EX_CONTINUE {
+        let control = targets?;
+        Option::Some(control.again)
+    } else {
+        Option::None
+    }
+}
+
+// Coalesce a jump only when it is the target's sole predecessor. Preserve
+// the target index as an exhausted state, matching the Rust flow graph.
+pub fn merge_branch_jumps(inout l: L, first: u64, inout steps: ChunkSeq[GeneratorStep]) {
+    let mut incoming = ChunkSeq::new[u32]();
+    incoming.resize(steps.len(), 0);
+    incoming.try_set(first, 1);
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            let edges = generator_capture_edges(inout l, step.action);
+            for j in 0..list_len(in l.ast, edges) {
+                let pc = w(list_at(in l.ast, edges, j));
+                incoming.try_set(pc, u32_at(in incoming, pc) +% 1);
+            }
+        }
+    }
+    for i in 0..steps.len() {
+        for _ in 0..steps.len() {
+            let target = match steps.try_get(i) {
+                Option::Some(step) => match step.action {
+                    GeneratorAction::JumpGenerator(target) => target,
+                    _ => break,
+                },
+                Option::None => break,
+            };
+            if target == i || u32_at(in incoming, target) != 1 {
+                break;
+            }
+            let (action, item) = match steps.try_get_mut(target) {
+                Option::Some(step) => {
+                    let action = step.action;
+                    let item = step.item;
+                    step.action = GeneratorAction::EndGenerator;
+                    step.item = none();
+                    (action, item)
+                },
+                Option::None => break,
+            };
+            if let Option::Some(step) = steps.try_get_mut(i) {
+                step.action = action;
+                step.item = item;
+            }
+        }
+    }
+}

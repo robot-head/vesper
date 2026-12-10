@@ -1,5 +1,8 @@
 // Lower the standalone generator subset to ordinary constructors and stream frames.
 use self::merge::{copy_function_into};
+use self::generator_graph::{
+    scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps
+};
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
     EffectDeclNode, FieldNode, VariantNode, AdtNode, FnNode, ImplNode, ItemNode, TraitRefNode,
@@ -42,7 +45,7 @@ const GENERATOR_STRING_NEW: Str = "String::new";
 const GENERATOR_TARGET: Str = "$generator_target";
 pub const GENERATOR_YIELD: Str = "$generator_yield";
 pub const GENERATOR_DELEGATE: Str = "$generator_yield_from";
-pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_inout";
+pub const GENERATOR_BORROW_DELEGATE: Str = "$generator_yield_from_borrowed";
 const GENERATOR_DELEGATE_BINDING: Str = "$generator_delegate";
 // The binding that marks a deferred generator shell: the first statement of
 // its body, bound to `(written mode, first expression, end expression)`.
@@ -80,22 +83,22 @@ const EX_STRUCT: u8 = 4;
 const EX_INDEX: u8 = 8;
 const EX_TRY: u8 = 9;
 const EX_ASSIGN: u8 = 12;
-const EX_MATCH: u8 = 14;
+pub const EX_MATCH: u8 = 14;
 const EX_CLOSURE: u8 = 15;
 const EX_HANDLE: u8 = 16;
-const EX_LOOP: u8 = 17;
+pub const EX_LOOP: u8 = 17;
 pub const EX_FOR: u8 = 18;
 const EX_RANGE: u8 = 19;
-const EX_BREAK: u8 = 20;
+pub const EX_BREAK: u8 = 20;
 const EX_RETURN: u8 = 21;
-const EX_CONTINUE: u8 = 22;
+pub const EX_CONTINUE: u8 = 22;
 const STMT_LET: u8 = 1;
 pub const STMT_EXPR: u8 = 2;
 const PAT_WILD: u8 = 1;
 pub const PAT_BIND: u8 = 2;
 const PAT_LITERAL: u8 = 3;
 const PAT_TUPLE: u8 = 4;
-const GENERATOR_MATCH_ARM_WORDS: u64 = 2;
+pub const GENERATOR_MATCH_ARM_WORDS: u64 = 2;
 const GENERATOR_SPAN_STRIDE: u64 = 2;
 const GENERATOR_BOUND_ARM_WORDS: u64 = 3;
 const GENERATOR_CAPTURE_WORDS: u64 = 3;
@@ -138,7 +141,7 @@ fn closed_body(in l: L, body: GeneratorBody) -> GeneratorBody {
     }
 }
 
-struct GeneratorStep {
+pub struct GeneratorStep {
     statements: ChunkSeq[u32],
     item: u32,
     restore: u64,
@@ -146,7 +149,7 @@ struct GeneratorStep {
     action: GeneratorAction
 }
 
-copy enum GeneratorAction {
+pub copy enum GeneratorAction {
     FlatSegment,
     EndGenerator,
     JumpGenerator(u64),
@@ -741,6 +744,7 @@ fn lower_generator(
             constructor.body,
             done,
             yield_symbol,
+            Option::None,
             inout planned
         );
         let mut yields: u64 = 0;
@@ -751,11 +755,13 @@ fn lower_generator(
                 }
             }
         }
-        if yields == expected && entry.is_some() {
+        if yields != expected {
+            entry = Option::None;
+        }
+        if let Option::Some(start) = entry {
+            merge_branch_jumps(inout l, start, inout planned);
             steps = planned;
             locals = ChunkSeq::new[GeneratorLocal]();
-        } else {
-            entry = Option::None;
         }
     }
     if structured && entry.is_none() {
@@ -1058,157 +1064,6 @@ fn reject_generator_context(inout l: L, id: u32, constructor: FnNode) -> bool {
     false
 }
 
-// Branch-only generators never save a local across suspension. Plan these
-// states from the continuation back to the entry, as the Rust flow graph
-// does, so either compiler emits identical dispatch edges and frame state.
-fn scalar_generator_parameters(in l: L, params: u32) -> bool {
-    for i in 0..list_len(in l.ast, params) {
-        let id = list_at(in l.ast, params, i);
-        if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id)) {
-            if !scalar_generator_type(in l.ast, param.ty) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn scalar_generator_type(in ast: Ast, id: u32) -> bool {
-    let ty = type_at(in ast, id);
-    if ty.kind == TYPE_TUPLE {
-        for i in 0..list_len(in ast, ty.a) {
-            if !scalar_generator_type(in ast, list_at(in ast, ty.a, i)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if ty.kind != TYPE_NAMED || ty.b != 0 {
-        return false;
-    }
-    let mut name = String::new();
-    let found = ast.names.resolve_into(symbol_from_id(ty.a), inout name);
-    let text = name.as_str();
-    found
-        && (integer_fold_bounds(in text).is_some()
-            || text == "i128"
-            || text == "u128"
-            || text == "f32"
-            || text == "f64"
-            || text == "bool"
-            || text == "Unit"
-            || text == "Never")
-}
-
-fn append_branch_step(
-    inout steps: ChunkSeq[GeneratorStep],
-    item: u32,
-    action: GeneratorAction
-) -> u64 {
-    let index = steps.len();
-    steps.push(sink GeneratorStep {
-        statements: ChunkSeq::new[u32](),
-        item,
-        restore: 0,
-        save: 0,
-        action
-    });
-    index
-}
-
-fn plan_generator_branches(
-    inout l: L,
-    id: u32,
-    next: u64,
-    yield_symbol: u32,
-    inout steps: ChunkSeq[GeneratorStep]
-) -> Option[u64] {
-    if id == none() {
-        return Option::Some(next);
-    }
-    let node = ex(in l, id);
-    if node.kind == EX_BLOCK {
-        let mut continuation = plan_generator_branches(
-            inout l,
-            node.b,
-            next,
-            yield_symbol,
-            inout steps
-        )?;
-        let count = list_len(in l.ast, node.a);
-        for i in 0..count {
-            let statement = generator_statement(in l, list_at(in l.ast, node.a, count -% inc(i)));
-            if statement.kind != STMT_EXPR {
-                return Option::None;
-            }
-            continuation = plan_generator_branches(
-                inout l,
-                statement.value,
-                continuation,
-                yield_symbol,
-                inout steps
-            )?;
-        }
-        Option::Some(continuation)
-    } else if node.kind == EX_UNARY && node.a == yield_symbol {
-        Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
-    } else if node.kind == EX_IF {
-        let yes = plan_generator_branches(inout l, node.b, next, yield_symbol, inout steps)?;
-        let no = plan_generator_branches(inout l, node.c, next, yield_symbol, inout steps)?;
-        if yes == next && no == next {
-            return Option::None;
-        }
-        let yes_pc = generator_number(inout l, w(node.start), false, yes);
-        let no_pc = generator_number(inout l, w(node.start), false, no);
-        let choose = mk(inout l, EX_IF, w(node.start), generator_at(in l), node.a, yes_pc, no_pc);
-        Option::Some(append_branch_step(
-            inout steps,
-            none(),
-            GeneratorAction::SelectGenerator(choose)
-        ))
-    } else if node.kind == EX_MATCH {
-        let arms = mark(in l);
-        let mut changed = false;
-        for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
-            let at = i *% GENERATOR_MATCH_ARM_WORDS;
-            let pattern = list_at(in l.ast, node.b, at);
-            let mut bindings = ChunkSeq::new[u32]();
-            collect_pattern_bindings(in l.ast, pattern, inout bindings);
-            if bindings.len() != 0 {
-                break;
-            }
-            let value = list_at(in l.ast, node.b, inc(at));
-            let target = match plan_generator_branches(
-                inout l,
-                value,
-                next,
-                yield_symbol,
-                inout steps
-            ) {
-                Option::Some(target) => target,
-                Option::None => break,
-            };
-            changed = changed || target != next;
-            let pc = generator_number(inout l, w(node.start), false, target);
-            push(inout l, pattern);
-            push(inout l, pc);
-        }
-        let expected = list_len(in l.ast, node.b);
-        let arms = list_from(inout l, arms);
-        if !changed || list_len(in l.ast, arms) != expected {
-            return Option::None;
-        }
-        let choose = mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none());
-        Option::Some(append_branch_step(
-            inout steps,
-            none(),
-            GeneratorAction::SelectGenerator(choose)
-        ))
-    } else {
-        Option::None
-    }
-}
-
 // Keep a generator the planner cannot yet lower as an ordinary function whose
 // suspensions are still `$generator_yield*` nodes. The probe pass of Stage 2
 // types it, and `lower_deferred_generator` lowers it with those types. The
@@ -1432,7 +1287,7 @@ fn standalone_yield_type(
     none()
 }
 
-fn generator_statement(in l: L, id: u32) -> StmtNode {
+pub fn generator_statement(in l: L, id: u32) -> StmtNode {
     l.ast.stmts.get_or(
         idx_from_raw[StmtNode](id),
         StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false }
@@ -1765,7 +1620,7 @@ struct GeneratorFlow {
     supported: bool
 }
 
-copy struct GeneratorLoop {
+pub copy struct GeneratorLoop {
     again: u64,
     exit: u64
 }
@@ -3773,7 +3628,7 @@ fn generator_expr_type(in l: L, id: u32) -> u32 {
 }
 
 // The pattern ids of the names `id` binds, outermost first.
-fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
+pub fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     let pat = pat_at(in ast, id);
     if pat.kind == PAT_BIND {
         bound.push(id);
@@ -3789,7 +3644,7 @@ fn collect_pattern_bindings(in ast: Ast, id: u32, inout bound: ChunkSeq[u32]) {
     }
 }
 
-fn generator_at(in l: L) -> u64 {
+pub fn generator_at(in l: L) -> u64 {
     l.span_base +% inc(l.ast.exprs.len() *% GENERATOR_SPAN_STRIDE)
 }
 
@@ -3804,7 +3659,7 @@ fn generator_name(inout l: L, start: u64, name: u32) -> u32 {
     mk(inout l, EX_NAME, start, generator_at(in l), name, none(), none())
 }
 
-fn generator_number(inout l: L, start: u64, negative: bool, n: u64) -> u32 {
+pub fn generator_number(inout l: L, start: u64, negative: bool, n: u64) -> u32 {
     let number = lit(inout l, LIT_INT, negative, n);
     mk(inout l, EX_LITERAL, start, generator_at(in l), number, none(), none())
 }
@@ -4077,7 +3932,7 @@ fn generator_pc_literal(in l: L, id: u32) -> u32 {
     n32(value.bits)
 }
 
-fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
+pub fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
     let edges = mark(in l);
     match action {
         GeneratorAction::JumpGenerator(next) | GeneratorAction::BindGenerator(_, next)
@@ -4547,6 +4402,10 @@ fn branch_generator_segment(
     let statements = list_from(inout l, statements);
     let start = frame.start;
     let tail = match step.action {
+        GeneratorAction::JumpGenerator(next) => {
+            let target = generator_number(inout l, start, false, next);
+            branch_generator_jump(inout l, frame, pc_name, target)
+        },
         GeneratorAction::YieldGenerator(next) => {
             let pending = mark(in l);
             let name = l.ast.names.intern(in GENERATOR_ITEM).id();
