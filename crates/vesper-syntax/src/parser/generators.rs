@@ -602,9 +602,10 @@ impl Parser<'_> {
                 })
                 .collect(),
         );
+        // Copy captures can stay in frame fields even when the stream itself is linear.
         let straight = if constructor.params.iter().all(|p| {
             is_direct_generator_capture(&p.ty, &constructor.generics, &self.record_fields)
-                || (mode == Mode::Affine && is_copy_generator_capture(&p.ty, &constructor.generics))
+                || is_copy_generator_capture(&p.ty, &constructor.generics)
         }) {
             split_steps(body.clone(), suspensions)
                 .and_then(|mut steps| plan_slots(&mut steps).ok().map(|slots| (steps, slots)))
