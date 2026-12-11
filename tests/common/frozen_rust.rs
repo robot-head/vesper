@@ -16,58 +16,128 @@ pub fn frozen_rust_gap(text: &str) -> bool {
     has_generator_item(&code) || has_value_enum(&code)
 }
 
-/// `text` with every comment and string literal blanked out, so a word in
-/// either never reads as a declaration. Newlines stay, and a block comment
-/// nests as Vesper's does.
+/// `text` with every comment and literal blanked out, so a word in one never
+/// reads as a declaration. The literal forms are `packages/vesper-front/src/
+/// lex.ves`'s: strings, `"""` multiline strings, `r#"..."#` raw strings,
+/// characters, and the `b` byte forms (whose quotes are handled as the plain
+/// ones). A block comment nests as Vesper's does.
 fn code_only(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (c, chars.peek().copied()) {
+    let mut at = 0;
+    while at < chars.len() {
+        let c = chars[at];
+        let next = chars.get(at + 1).copied();
+        let after_word = at > 0 && is_word_char(chars[at - 1]);
+        at = match (c, next) {
             ('/', Some('/')) => {
-                while let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        break;
-                    }
-                    chars.next();
+                while at < chars.len() && chars[at] != '\n' {
+                    at += 1;
                 }
                 out.push(' ');
+                at
             }
             ('/', Some('*')) => {
-                chars.next();
-                let mut depth = 1usize;
-                while depth > 0 {
-                    match (chars.next(), chars.peek().copied()) {
-                        (Some('/'), Some('*')) => {
-                            chars.next();
-                            depth += 1;
-                        }
-                        (Some('*'), Some('/')) => {
-                            chars.next();
-                            depth -= 1;
-                        }
-                        (None, _) => break,
-                        _ => {}
-                    }
-                }
                 out.push(' ');
+                block_comment_end(&chars, at + 2)
             }
             ('"', _) => {
-                while let Some(next) = chars.next() {
-                    match next {
-                        '\\' => {
-                            chars.next();
-                        }
-                        '"' => break,
-                        _ => {}
-                    }
-                }
                 out.push(' ');
+                string_end(&chars, at)
             }
-            _ => out.push(c),
-        }
+            ('\'', _) => {
+                out.push(' ');
+                character_end(&chars, at)
+            }
+            ('r', Some('"' | '#')) if !after_word => match raw_string_end(&chars, at) {
+                Some(end) => {
+                    out.push(' ');
+                    end
+                }
+                None => {
+                    out.push(c);
+                    at + 1
+                }
+            },
+            _ => {
+                out.push(c);
+                at + 1
+            }
+        };
     }
     out
+}
+
+/// The index after the block comment whose body starts at `at`.
+fn block_comment_end(chars: &[char], mut at: usize) -> usize {
+    let mut depth = 1usize;
+    while depth > 0 && at < chars.len() {
+        match (chars[at], chars.get(at + 1).copied()) {
+            ('/', Some('*')) => {
+                depth += 1;
+                at += 2;
+            }
+            ('*', Some('/')) => {
+                depth -= 1;
+                at += 2;
+            }
+            _ => at += 1,
+        }
+    }
+    at
+}
+
+/// The index after the string (or `"""` multiline string) opened at `at`.
+fn string_end(chars: &[char], at: usize) -> usize {
+    let multiline = chars.get(at + 1) == Some(&'"') && chars.get(at + 2) == Some(&'"');
+    let mut i = at + if multiline { 3 } else { 1 };
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '"' if !multiline => return i + 1,
+            '"' if chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') => {
+                return i + 3;
+            }
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The index after the character literal opened at `at`: its escapes are
+/// skipped, and an unclosed one ends at the line break.
+fn character_end(chars: &[char], at: usize) -> usize {
+    let mut i = at + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '\'' => return i + 1,
+            '\n' => return i,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The index after the raw string `r#*"..."#*` opened at `at`, or `None` when
+/// the `r` does not open one.
+fn raw_string_end(chars: &[char], at: usize) -> Option<usize> {
+    let mut i = at + 1;
+    while chars.get(i) == Some(&'#') {
+        i += 1;
+    }
+    if chars.get(i) != Some(&'"') {
+        return None;
+    }
+    let hashes = i - at - 1;
+    i += 1;
+    while i < chars.len() {
+        if chars[i] == '"' && (1..=hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+            return Some(i + hashes + 1);
+        }
+        i += 1;
+    }
+    Some(chars.len())
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -146,6 +216,15 @@ mod tests {
         assert!(!frozen_rust_gap("/* gen fn */ fn k() {}"));
         assert!(!frozen_rust_gap("fn k() -> Str { \"enum E { A = 1 }\" }"));
         assert!(frozen_rust_gap("// enum\nenum E { A = 1 }"));
+        // A quote inside a character, a raw string or a multiline string does
+        // not swallow the declarations after it.
+        assert!(frozen_rust_gap("const Q: u32 = '\"';\ngen fn f() {}"));
+        assert!(frozen_rust_gap("const Q: u32 = '\\'';\ngen fn f() {}"));
+        assert!(frozen_rust_gap("const S: Str = r#\"a\\\"#;\ngen fn f() {}"));
+        assert!(frozen_rust_gap(
+            "const S: Str = \"\"\"a \" b\"\"\";\ngen fn f() {}"
+        ));
+        assert!(!frozen_rust_gap("const S: Str = r#\"gen fn f() {}\"#;"));
         assert!(!frozen_rust_gap("fn f(gen: u64) -> u64 { gen }"));
         assert!(!frozen_rust_gap(
             "enum E { A(u64), B }\nfn f(a: u64) -> bool { a == 1 }"
