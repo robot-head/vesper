@@ -159,6 +159,7 @@ pub copy enum GeneratorAction {
     BindGenerator(u64, u64),
     YieldGenerator(u64),
     DelegateGenerator(GeneratorPoll),
+    BranchDelegateGenerator(u64, u64),
     SelectGenerator(u32),
     MatchGenerator(GeneratorMatch)
 }
@@ -762,6 +763,8 @@ fn lower_generator(
         let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
         let context = BranchContext {
             yield_symbol,
+            delegate,
+            borrowed,
             params: constructor.params,
             body: constructor.body,
             first: body_range.first,
@@ -779,8 +782,12 @@ fn lower_generator(
         let mut yields: u64 = 0;
         for i in 0..planned.len() {
             if let Option::Some(step) = planned.try_get(i) {
-                if let GeneratorAction::YieldGenerator(_) = step.action {
-                    yields = inc(yields);
+                match step.action {
+                    GeneratorAction::YieldGenerator(_)
+                    | GeneratorAction::BranchDelegateGenerator(_, _) => {
+                        yields = inc(yields);
+                    },
+                    _ => (),
                 }
             }
         }
@@ -4126,6 +4133,10 @@ pub fn generator_capture_edges(inout l: L, action: GeneratorAction) -> u32 {
             push(inout l, n32(poll.again));
             push(inout l, n32(poll.target));
         },
+        GeneratorAction::BranchDelegateGenerator(poll, next) => {
+            push(inout l, n32(poll));
+            push(inout l, n32(next));
+        },
         _ => push(inout l, none()),
     }
     list_from(inout l, edges)
@@ -4611,6 +4622,40 @@ fn branch_generator_segment(
             let item = generator_name(inout l, start, name);
             let finish = generator_flow_stop(inout l, frame, item);
             mk(inout l, EX_BLOCK, start, generator_at(in l), pending, finish, none())
+        },
+        GeneratorAction::BranchDelegateGenerator(poll, next) => {
+            let method = l.ast.names.intern(in GENERATOR_NEXT).id();
+            let value = generator_method_call_with(
+                inout l,
+                start,
+                step.item,
+                method,
+                TyPass::Inout,
+                0
+            );
+            let item = l.ast.names.intern(in GENERATOR_ITEM).id();
+            let payload = generator_bind_pattern(inout l, start, item);
+            let (some, absent) = option_payload_patterns(inout l, payload, start);
+            let pending = mark(in l);
+            save_copy_slots(inout l, frame, in locals, poll);
+            let save = generator_set_pc(inout l, frame, false, poll);
+            push(inout l, save);
+            let pending = list_from(inout l, pending);
+            let item = generator_name(inout l, start, item);
+            let finish = generator_flow_stop(inout l, frame, item);
+            let some_body = mk(
+                inout l,
+                EX_BLOCK,
+                start,
+                generator_at(in l),
+                pending,
+                finish,
+                none()
+            );
+            let target = generator_number(inout l, start, false, next);
+            let absent_body = branch_generator_jump(inout l, frame, pc_name, target, in locals);
+            let arms = option_arms(inout l, some, some_body, absent, absent_body);
+            mk(inout l, EX_MATCH, start, generator_at(in l), value, arms, none())
         },
         GeneratorAction::SelectGenerator(choose) => {
             let node = ex(in l, choose);
