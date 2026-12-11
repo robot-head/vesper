@@ -1,8 +1,8 @@
 // Invert a variadic rule through bounded fixed-arity views of its fragments.
 // The original declaration still performs forward expansion for the replay.
 use @vesper/front::kinds::{
-    k_colon, k_comma, k_dollar, k_dot, k_dot_dot, k_eq, k_l_paren, k_let, k_lower, k_plus,
-    k_r_brace, k_r_paren, k_semi, k_star
+    k_colon, k_comma, k_dollar, k_dot, k_dot_dot, k_eq, k_l_brace, k_l_bracket, k_l_paren, k_let,
+    k_lower, k_plus, k_r_brace, k_r_paren, k_semi, k_star
 };
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
 use self::template::{add, inc, sub};
@@ -15,6 +15,10 @@ pub const NESTED_VARIANTS: u64 = 85;
 const NESTED_RADIX: u64 = 4;
 const MAX_REVERSE_REPEAT_DEPTH: u64 = 6;
 const MAX_SPECIALIZED_BYTES: u64 = 16384;
+const MAX_ADAPTIVE_SHAPES: u64 = 24;
+const NESTED_SHAPE_WORK: u64 = 8192;
+const NESTED_SLOT_WIDTH: u64 = 4;
+const NESTED_SLOT_MASK: u64 = 15;
 
 copy struct Repeat {
     first: u64,
@@ -135,10 +139,7 @@ copy struct RepeatExtent {
     rows: u64,
 }
 
-fn repeat_extent(variant: u64, nested: bool) -> RepeatExtent {
-    if !nested {
-        return RepeatExtent { root: variant, rows: 0 };
-    }
+pub fn nested_variant(variant: u64) -> (u64, u64) {
     let mut remaining = variant;
     let mut arity: u64 = 0;
     let mut combinations: u64 = 1;
@@ -147,15 +148,252 @@ fn repeat_extent(variant: u64, nested: bool) -> RepeatExtent {
         arity = inc(arity);
         combinations = wrapping_mul(combinations, NESTED_RADIX);
     }
-    RepeatExtent { root: arity, rows: remaining }
+    let mut rows: u64 = 0;
+    let mut reverse: u64 = 0;
+    for _ in 0..arity {
+        reverse = (reverse << NESTED_SLOT_WIDTH) | (remaining % NESTED_RADIX);
+        remaining = remaining / NESTED_RADIX;
+    }
+    for _ in 0..arity {
+        rows = (rows << NESTED_SLOT_WIDTH) | (reverse & NESTED_SLOT_MASK);
+        reverse = reverse >> NESTED_SLOT_WIDTH;
+    }
+    (arity, rows)
 }
 
 fn nested_arity(extent: RepeatExtent, outer: u64) -> u64 {
     let mut rows = extent.rows;
     for _ in 0..outer {
-        rows = rows / NESTED_RADIX;
+        rows = rows >> NESTED_SLOT_WIDTH;
     }
-    rows % NESTED_RADIX
+    rows & NESTED_SLOT_MASK
+}
+
+fn list_open(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_bracket() || k == k_l_paren()
+}
+
+fn list_separator(k: u8) -> bool {
+    k == k_comma() || k == k_semi()
+}
+
+fn item_end(in toks: Toks, start: u64, stop: u64, inout budget: u64) -> u64 {
+    let mut at = start;
+    while at < stop && budget != 0 && !list_separator(kind(in toks, at)) {
+        budget = sub(budget, 1);
+        at = tree_end(in toks, at);
+    }
+    at
+}
+
+fn list_width(in toks: Toks, opener: u64, inout budget: u64) -> Option[u64] {
+    let end = sub(tree_end(in toks, opener), 1);
+    let mut start = inc(opener);
+    let mut width: u64 = 0;
+    while start < end {
+        let stop = item_end(in toks, start, end, inout budget);
+        if stop == start || budget == 0 || width == NESTED_SLOT_MASK {
+            return Option::None;
+        }
+        width = inc(width);
+        start = inc(stop);
+    }
+    Option::Some(width)
+}
+
+fn packed_rows(reversed: u64, arity: u64) -> u64 {
+    let mut reverse = reversed;
+    let mut rows: u64 = 0;
+    for _ in 0..arity {
+        rows = (rows << NESTED_SLOT_WIDTH) | (reverse & NESTED_SLOT_MASK);
+        reverse = reverse >> NESTED_SLOT_WIDTH;
+    }
+    rows
+}
+
+fn source_extent(in toks: Toks, opener: u64, inout budget: u64) -> Option[(u64, u64)] {
+    let end = sub(tree_end(in toks, opener), 1);
+    let mut start = inc(opener);
+    let mut arity: u64 = 0;
+    let mut rev_rows: u64 = 0;
+    let mut wide = false;
+    while start < end {
+        let stop = item_end(in toks, start, end, inout budget);
+        if stop == start || budget == 0 || arity == MAX_REVERSE_ARITY {
+            return Option::None;
+        }
+        if !list_open(kind(in toks, start)) || tree_end(in toks, start) != stop {
+            return Option::None;
+        }
+        let width = list_width(in toks, start, inout budget)?;
+        wide = wide || width >= NESTED_RADIX;
+        arity = inc(arity);
+        rev_rows = (rev_rows << NESTED_SLOT_WIDTH) | width;
+        start = inc(stop);
+    }
+    if !wide && arity < NESTED_RADIX {
+        return Option::None;
+    }
+    Option::Some((arity, packed_rows(rev_rows, arity)))
+}
+
+fn push_source_extent(arity: u64, rows: u64, inout extents: ChunkSeq[u64]) {
+    if (extents.len() >> 1) >= MAX_ADAPTIVE_SHAPES {
+        return;
+    }
+    for row in 0..(extents.len() >> 1) {
+        let index = row << 1;
+        if extents.try_get(index) == Option::Some(arity)
+            && extents.try_get(inc(index)) == Option::Some(rows)
+        {
+            return;
+        }
+    }
+    extents.push(arity);
+    extents.push(rows);
+}
+
+// A template can surround a repetition with fixed row fields. Try a
+// small constant offset across all rows and leave recognition to replay.
+fn row_offset(arity: u64, rows: u64, offset: u64) -> Option[u64] {
+    let mut input = rows;
+    let mut reversed: u64 = 0;
+    for _ in 0..arity {
+        let width = input & NESTED_SLOT_MASK;
+        if width < offset || sub(width, offset) > MAX_REVERSE_ARITY {
+            return Option::None;
+        }
+        reversed = (reversed << NESTED_SLOT_WIDTH) | sub(width, offset);
+        input = input >> NESTED_SLOT_WIDTH;
+    }
+    Option::Some(packed_rows(reversed, arity))
+}
+
+fn call_token(in toks: Toks, at: u64) -> bool {
+    kind(in toks, at) == k_lower() && kind(in toks, inc(at)) == k_l_paren()
+}
+
+fn call_anchors(in template: ChunkSeq[u8], in tt: Toks) -> Option[(u64, u64)] {
+    for at in 0..len(in tt) {
+        if repeat_start(in tt, at) {
+            let outer = repetition(in tt, at)?;
+            if !call_token(in tt, outer.first) {
+                return Option::None;
+            }
+            for inside in outer.first..outer.close {
+                if repeat_start(in tt, inside) {
+                    let inner = repetition(in tt, inside)?;
+                    if call_token(in tt, inner.first)
+                        && !same_text(
+                            in template,
+                            in tt,
+                            outer.first,
+                            in template,
+                            in tt,
+                            inner.first
+                        )
+                    {
+                        return Option::Some((outer.first, inner.first));
+                    }
+                    return Option::None;
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn statement_extent(
+    in source: ChunkSeq[u8],
+    in toks: Toks,
+    opener: u64,
+    in template: ChunkSeq[u8],
+    in tt: Toks,
+    outer: u64,
+    inner: u64,
+    inout budget: u64
+) -> Option[(u64, u64)] {
+    let limit = sub(tree_end(in toks, opener), 1);
+    let mut at = inc(opener);
+    let mut arity: u64 = 0;
+    let mut width: u64 = 0;
+    let mut reversed: u64 = 0;
+    let mut wide = false;
+    while at < limit && budget != 0 {
+        budget = sub(budget, 1);
+        if call_token(in toks, at) {
+            if same_text(in source, in toks, at, in template, in tt, outer) {
+                if arity == MAX_REVERSE_ARITY {
+                    return Option::None;
+                }
+                if arity != 0 {
+                    reversed = (reversed << NESTED_SLOT_WIDTH) | width;
+                }
+                width = 0;
+                arity = inc(arity);
+            } else if same_text(in source, in toks, at, in template, in tt, inner) {
+                if arity == 0 || width == MAX_REVERSE_ARITY {
+                    return Option::None;
+                }
+                width = inc(width);
+                wide = wide || width >= NESTED_RADIX;
+            }
+        }
+        at = tree_end(in toks, at);
+    }
+    if arity == 0 || budget == 0 || (!wide && arity < NESTED_RADIX) {
+        return Option::None;
+    }
+    reversed = (reversed << NESTED_SLOT_WIDTH) | width;
+    Option::Some((arity, packed_rows(reversed, arity)))
+}
+
+// Lists of grouped rows nominate larger arities without enumerating their
+// Cartesian product. The specialized rule and exact forward replay both
+// have to accept the resulting invocation.
+pub fn nested_source_extents(in source: ChunkSeq[u8], in template: ChunkSeq[u8]) -> ChunkSeq[u64] {
+    let mut extents = ChunkSeq::new[u64]();
+    let toks = match reverse_tokens(in source) {
+        Option::Some(value) => value,
+        Option::None => return extents,
+    };
+    let tt = match reverse_tokens(in template) {
+        Option::Some(value) => value,
+        Option::None => return extents,
+    };
+    let anchors = call_anchors(in template, in tt);
+    let mut budget = NESTED_SHAPE_WORK;
+    let mut at: u64 = 0;
+    while at < len(in toks) && budget != 0 && (extents.len() >> 1) < MAX_ADAPTIVE_SHAPES {
+        budget = sub(budget, 1);
+        if list_open(kind(in toks, at)) {
+            if let Option::Some((arity, rows)) = source_extent(in toks, at, inout budget) {
+                for offset in 0..NESTED_RADIX {
+                    if let Option::Some(adjusted) = row_offset(arity, rows, offset) {
+                        push_source_extent(arity, adjusted, inout extents);
+                    }
+                }
+            }
+            if kind(in toks, at) == k_l_brace() {
+                if let Option::Some((outer, inner)) = anchors {
+                    if let Option::Some((arity, rows)) = statement_extent(
+                        in source,
+                        in toks,
+                        at,
+                        in template,
+                        in tt,
+                        outer,
+                        inner,
+                        inout budget
+                    ) {
+                        push_source_extent(arity, rows, inout extents);
+                    }
+                }
+            }
+        }
+        at = inc(at);
+    }
+    extents
 }
 
 fn ancestor_coordinate(coordinate: u64, levels: u64) -> u64 {
@@ -291,7 +529,8 @@ fn render_repeat(
 fn specialize(
     in pattern: ChunkSeq[u8],
     in template: ChunkSeq[u8],
-    variant: u64
+    root: u64,
+    rows: u64
 ) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
     let pt = reverse_tokens(in pattern)?;
     let tt = reverse_tokens(in template)?;
@@ -317,14 +556,7 @@ fn specialize(
     if !captures(in pt, group, 1, inout names, inout depths) || names.len() == 0 {
         return Option::None;
     }
-    let mut nested = false;
-    for at in group.first..group.close {
-        if repeat_start(in pt, at) {
-            nested = true;
-            break;
-        }
-    }
-    let extent = repeat_extent(variant, nested);
+    let extent = RepeatExtent { root, rows };
     let mut new_pattern = ChunkSeq::new[u8]();
     new_pattern.extend(in pattern[0..tok_s(in pt, first)]);
     if !render_repeat(
@@ -409,6 +641,16 @@ fn sequence_sort(in pattern: ChunkSeq[u8], in tokens: Toks, sort: u64) -> u8 {
     }
 }
 
+pub fn terminal_scope(in pattern: ChunkSeq[u8]) -> bool {
+    if let Option::Some(tokens) = reverse_tokens(in pattern) {
+        let stop = len(in tokens);
+        return stop >= 5
+            && sequence_start(in tokens, sub(stop, 5))
+            && sequence_sort(in pattern, in tokens, sub(stop, 1)) == SEQUENCE_SCOPE;
+    }
+    false
+}
+
 // Number of independent extents to enumerate. A repetition group drives
 // all its template repetitions with the same extent.
 pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
@@ -426,7 +668,7 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
             let sort = sequence_sort(in pattern, in toks, add(i, 4));
             if kind(in toks, add(i, 3)) != k_colon()
                 || sort == 0
-                || ((sort == SEQUENCE_BODY || sort == SEQUENCE_SCOPE) && add(i, 5) == len(in toks))
+                || (sort == SEQUENCE_BODY && add(i, 5) == len(in toks))
             {
                 // Tail forms have dedicated checked handling.
                 return 0;
@@ -474,6 +716,7 @@ fn render_sequences(
     let mut cursor: u64 = 0;
     let mut at: u64 = 0;
     let mut scope_binder = len(in toks);
+    let mut unwind_scope = false;
     let mut resumed = false;
     while at < len(in toks) {
         if !sequence_start(in toks, at) {
@@ -481,9 +724,13 @@ fn render_sequences(
                 && scope_resume_at(in fragment, in toks, scope_binder, at)
             {
                 output.extend(in fragment[cursor..tok_s(in toks, at)]);
-                output.extend(in "{ let __vesper_rev_scope_value = ".as_bytes());
-                output.extend(in fragment[tok_s(in toks, at)..tok_e(in toks, at)]);
-                output.extend(in "; __vesper_rev_scope_value }".as_bytes());
+                if unwind_scope {
+                    output.extend(in "$__vesper_rev_scope_resume".as_bytes());
+                } else {
+                    output.extend(in "{ let __vesper_rev_scope_value = ".as_bytes());
+                    output.extend(in fragment[tok_s(in toks, at)..tok_e(in toks, at)]);
+                    output.extend(in "; __vesper_rev_scope_value }".as_bytes());
+                }
                 at = add(at, 5);
                 cursor = tok_e(in toks, sub(at, 1));
                 resumed = true;
@@ -497,11 +744,11 @@ fn render_sequences(
         let sort = sequence_sort(in pattern, in pt, add(names.try_get(slot)?, 2));
         let count = if slot == 0 { first } else { second };
         let comma_list = sort == SEQUENCE_ARGS || sort == SEQUENCE_PATS;
-        if sort == 0 || (!comma_list && count > 1) {
+        if sort == 0 || (!comma_list && sort != SEQUENCE_SCOPE && count > 1) {
             return Option::None;
         }
         if sort == SEQUENCE_SCOPE {
-            if count != 1 {
+            if count == 0 || count > 2 {
                 return Option::None;
             }
             if !is_pattern {
@@ -515,6 +762,7 @@ fn render_sequences(
                     return Option::None;
                 }
                 scope_binder = sub(at, 2);
+                unwind_scope = count == 2;
             }
         }
         let mut start = tok_s(in toks, at);
@@ -530,7 +778,8 @@ fn render_sequences(
             return Option::None;
         }
         output.extend(in fragment[cursor..start]);
-        for row in 0..count {
+        let rows = if sort == SEQUENCE_SCOPE { 1u64 } else { count };
+        for row in 0..rows {
             if row != 0 {
                 output.extend(in ", ".as_bytes());
             }
@@ -544,7 +793,11 @@ fn render_sequences(
                 } else if sort == SEQUENCE_PATS {
                     output.extend(in ":pat".as_bytes());
                 } else if sort == SEQUENCE_SCOPE {
-                    output.extend(in ":scope_syntax".as_bytes());
+                    if count == 2 {
+                        output.extend(in ":scope_unwind_syntax".as_bytes());
+                    } else {
+                        output.extend(in ":scope_syntax".as_bytes());
+                    }
                 } else {
                     // Forward replay validates the original sort. Keep a
                     // whole authored statement, scope or item list intact.
@@ -569,7 +822,7 @@ pub fn specialize_arity(
     second: u64
 ) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
     if has_repeat(in pattern) {
-        return specialize(in pattern, in template, first);
+        return specialize(in pattern, in template, first, second);
     }
     let pt = reverse_tokens(in pattern)?;
     let tt = reverse_tokens(in template)?;

@@ -37,6 +37,7 @@ pub const LINT_DECLINED_TYPE: u64 = 3;
 pub const LINT_DECLINED_CALLEE: u64 = 4;
 pub const LINT_DECLINED_BODY: u64 = 5;
 pub const LINT_DECLINED_SHORTHAND: u64 = 6;
+pub const LINT_DECLINED_TYPE_COMPLEXITY: u64 = 7;
 
 // `ItemNode` kinds.
 const ITEM_FUNCTION: u8 = 2;
@@ -57,6 +58,7 @@ const ACTION_ACCESS: u64 = 2;
 const ACTION_OPAQUE: u64 = 3;
 // The deepest type written (`MAX_ENCODED_DEPTH`).
 const MAX_WIRE_DEPTH: u64 = 40;
+const MAX_LINT_TYPE_DEPTH: u64 = 32;
 // `Pass` words.
 const PASS_IN: u64 = 0;
 const PASS_INOUT: u64 = 1;
@@ -120,6 +122,7 @@ pub fn lint_opaque_text(code: u8) -> Str {
 // A lowered world and the call instantiations core typing recorded.
 pub struct LintWorld {
     l: L,
+    private_effects: ChunkSeq[u32],
     calls: ChunkSeq[u64],
     call_vars: ChunkSeq[u32]
 }
@@ -324,6 +327,57 @@ fn put_literal(inout o: Out, neg: bool, bits: u64) {
 }
 
 // ---------------------------------------------------------------- checked types
+
+copy struct TypeVisit {
+    ty: u32,
+    depth: u64,
+}
+
+// A checked type may be shared by many signatures and instantiations.
+// Revisit it only when a deeper path leaves less depth for its children.
+pub fn lint_types_within_depth(in types: Types) -> bool {
+    let count = types.nodes.len();
+    let mut seen = ChunkSeq::with_capacity[u8](count);
+    seen.resize(count, 0);
+    let mut stack = ChunkSeq::new[TypeVisit]();
+    // Interned parents generally follow their children in the arena.
+    for root in 0..count {
+        let ty = n32(wrapping_sub(wrapping_sub(count, 1), root));
+        stack.push(TypeVisit { ty, depth: 0 });
+        while let Option::Some(visit) = stack.pop() {
+            let index = w(visit.ty);
+            if index >= count || widen_u64(seen.try_get(index).unwrap_or(0)) > visit.depth {
+                continue;
+            }
+            if visit.depth > MAX_LINT_TYPE_DEPTH {
+                return false;
+            }
+            let child_depth = wrapping_add(visit.depth, 1);
+            let _ = seen.try_set(index, wrapping_u8(child_depth));
+            for i in 0..types.arity(visit.ty) {
+                stack.push(TypeVisit { ty: types.arg(visit.ty, i), depth: child_depth });
+            }
+            let node = types.node(visit.ty);
+            if node.kind == TyKind::Fn {
+                stack.push(TypeVisit { ty: node.r, depth: child_depth });
+            }
+            if node.kind == TyKind::Fn || node.kind == TyKind::Row {
+                let row = types.row(node.r2);
+                for i in 0..w(row.n) {
+                    let effect = types.effect_at(wrapping_add(w(row.a), i));
+                    for j in 0..w(effect.n) {
+                        let arg = types
+                            .items
+                            .try_get(wrapping_add(w(effect.a), j))
+                            .unwrap_or(NONE32);
+                        stack.push(TypeVisit { ty: arg, depth: child_depth });
+                    }
+                }
+            }
+        }
+    }
+    true
+}
 
 fn put_ctx_effects(inout o: Out, in names: Names, in types: Types, row: u32, depth: u64) -> bool {
     let r = types.row(row);
@@ -1242,6 +1296,9 @@ pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
 }
 
 fn checked_lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
+    if !lint_types_within_depth(in w.l.ctx.types) {
+        return declined(LINT_DECLINED_TYPE_COMPLEXITY);
+    }
     let ids = sorted_entries(in a);
     // The world's functions are the module's own: the lowered program has
     // those and the functions lifted from closures and handlers, nothing else.

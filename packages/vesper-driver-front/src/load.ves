@@ -34,8 +34,9 @@ use self::VERIFICATION_FAILED;
 use @vesper/verify-source::boolean_contract::{prepare, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper-std/fs::{
-    IoError, error_text, read_path, read_path_limit, canonicalize_path, metadata_path, is_dir_path,
-    is_file_path, kind_dir, kind_file, kind_symlink, arch, arch_x86_64, arch_aarch64
+    IoError, error_text, read_path, read_path_limit, read_nofollow_limit, canonicalize_path,
+    metadata_path, is_dir_path, is_file_path, kind_dir, kind_file, kind_symlink, arch, arch_x86_64,
+    arch_aarch64
 };
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper/front::lex::{
@@ -176,6 +177,8 @@ struct Ld {
     lint_path: ChunkSeq[u8],
     lint_module: u64,
     lint_manifest: ChunkSeq[u8],
+    lint_source_budget: u64,
+    lint_source_too_large: bool,
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -539,6 +542,14 @@ fn fail_io(inout l: Ld, in path: Slice[u8], e: IoError) eff [Ffi[StdFs]] {
 }
 
 fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    read_text_with_budget(inout l, in path, 0)
+}
+
+fn read_text_with_budget(
+    inout l: Ld,
+    in path: Slice[u8],
+    budget: u64
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     if l.overlays.len() != 0 {
         let identity = handle Fail[IoError] in {
             canonicalize_path(in path)
@@ -551,6 +562,11 @@ fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
                 if eq(in path, in edit.path.as_slice())
                     || eq(in identity.as_slice(), in edit.path.as_slice())
                 {
+                    if budget != 0 && edit.text.len() > budget {
+                        l.lint_source_too_large = true;
+                        l.failed = true;
+                        return ChunkSeq::new[u8]();
+                    }
                     return copy(in edit.text.as_slice(), 0, edit.text.len());
                 }
             }
@@ -558,7 +574,19 @@ fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     }
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let r = handle Fail[IoError] in {
-        bytes = read_path(in path);
+        if budget == 0 {
+            bytes = read_path(in path);
+        } else {
+            let opened = read_nofollow_limit(in path, inc(budget));
+            if !opened.id.regular {
+                fail_at(inout l, in path, in "lint input must be a regular file".as_bytes());
+            } else if opened.id.size > budget || opened.bytes.len() > budget {
+                l.lint_source_too_large = true;
+                l.failed = true;
+            } else {
+                bytes = opened.bytes;
+            }
+        }
         IoEnd::IoDone
     } with {
         return v => v,
@@ -1695,7 +1723,11 @@ fn package(
                 };
             }
         }
-        let read = read_text(inout l, in path_seq.as_slice());
+        let budget = l.lint_source_budget;
+        let read = read_text_with_budget(inout l, in path_seq.as_slice(), budget);
+        if l.failed {
+            return 0;
+        }
         // Inactive test declarations are not in the checked AST. Refuse
         // absence claims on any possible test block (including comments).
         if index == ROOT_PACKAGE
@@ -1703,9 +1735,6 @@ fn package(
             && contains(in read.as_slice(), in "test".as_bytes())
         {
             l.lint_manifest.truncate(0);
-        }
-        if l.failed {
-            return 0;
         }
         // The loader expands a module's `include_str` calls as it reads it
         // (`packages::expand_includes`); a call it rejects ends the load
@@ -3538,6 +3567,7 @@ fn append_standard_catalog(
     let os = copy(in l.os.as_slice(), 0, l.os.len());
     let mut catalog = new_ld(l.wasi, false, sink os, l.windows);
     catalog.freestanding = l.freestanding;
+    catalog.lint_source_budget = l.lint_source_budget;
     catalog.standard_profile = true;
     catalog.standard_root_known = true;
     catalog.standard_root.extend(in l.standard_root.as_slice());
@@ -3942,7 +3972,9 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         overlays: ChunkSeq::new[SourceOverlay](),
         lint_path: ChunkSeq::new[u8](),
         lint_module: NO_ROW,
-        lint_manifest: ChunkSeq::new[u8]()
+        lint_manifest: ChunkSeq::new[u8](),
+        lint_source_budget: 0,
+        lint_source_too_large: false,
     }
 }
 
@@ -4045,6 +4077,7 @@ pub enum GraphRead {
     // The loader's error that ended the load (`Err` of
     // `packages::load_for_target`).
     GraphLoadFailed(ChunkSeq[u8]),
+    GraphSourceLimit,
     // The Rust loader reads the graph instead.
     GraphHandedBack,
 }
@@ -4127,6 +4160,32 @@ pub fn read_graph_overlays(
         sink overlays,
         in none.as_slice(),
         in none.as_slice(),
+        0,
+        inout lint
+    )
+}
+
+// Load only the selected target modules, with a bounded read for each source.
+pub fn read_lint_package_graph(
+    inout s: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    sink overlays: ChunkSeq[SourceOverlay],
+    source_budget: u64
+) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    read_graph_internal(
+        inout s,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        sink overlays,
+        in "".as_bytes(),
+        in "".as_bytes(),
+        source_budget,
         inout lint
     )
 }
@@ -4140,6 +4199,7 @@ pub fn read_lint_graph(
     windows: bool,
     in file: Slice[u8],
     in source: Slice[u8],
+    source_budget: u64,
     inout lint: Option[LintSugarGraph]
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
     read_lint_graph_with(
@@ -4150,6 +4210,7 @@ pub fn read_lint_graph(
         in file,
         in source,
         false,
+        source_budget,
         inout lint
     )
 }
@@ -4162,8 +4223,12 @@ pub fn read_lint_graph_with(
     in file: Slice[u8],
     in source: Slice[u8],
     overlay: bool,
+    source_budget: u64,
     inout lint: Option[LintSugarGraph]
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    if source_budget != 0 && source.len() > source_budget {
+        return GraphRead::GraphSourceLimit;
+    }
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     if overlay {
         overlays.push(SourceOverlay {
@@ -4181,6 +4246,7 @@ pub fn read_lint_graph_with(
         sink overlays,
         in file,
         in source,
+        source_budget,
         inout lint
     )
 }
@@ -4195,6 +4261,7 @@ fn read_graph_internal(
     sink overlays: ChunkSeq[SourceOverlay],
     in lint_path: Slice[u8],
     in lint_source: Slice[u8],
+    source_budget: u64,
     inout lint: Option[LintSugarGraph]
 ) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
     lint = Option::None;
@@ -4207,6 +4274,7 @@ fn read_graph_internal(
     l.freestanding = has_target && is_freestanding(in target);
     l.overlays = overlays;
     l.lint_path = copy(in lint_path, 0, lint_path.len());
+    l.lint_source_budget = source_budget;
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)
@@ -4214,6 +4282,9 @@ fn read_graph_internal(
         unix_zero(in input)
     };
     let _ = package(inout s, inout l, in input, in shown.as_slice());
+    if l.lint_source_too_large {
+        return GraphRead::GraphSourceLimit;
+    }
     if l.failed {
         return GraphRead::GraphLoadFailed(l.error);
     }

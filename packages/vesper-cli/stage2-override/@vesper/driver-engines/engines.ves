@@ -15,14 +15,14 @@ use @vesper/doc-engine::{doc_packed, error_envelope};
 use @vesper/driver-front::host::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/forge-engine::{forge_source};
 use @vesper/lint-engine::{
-    MAX_SOURCE_BYTES, lint_prepare_with_provenance, lint_prepare_with_target, lint_refusal,
-    read_generated_ranges
+    MAX_SOURCE_BYTES, SOURCE_LIMIT, lint_preflight_refusal, lint_prepare_with_provenance,
+    lint_prepare_with_target, lint_refusal, read_generated_ranges
 };
 use @vesper/lsp-session::{publish_diagnostics, session_request};
 use @vesper/test-engine::{run_unit_tests};
 use self::lint_package::{
-    batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths, lint_recheck_batch,
-    native_regions_for_target
+    LINT_WORD_BYTES, batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths,
+    lint_recheck_batch, native_regions_for_target
 };
 use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::{
@@ -139,7 +139,7 @@ pub fn lint_run(
     json: bool,
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[HybridCommands], Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[HybridCommands], Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
     }
@@ -249,7 +249,17 @@ pub fn lint_run(
     }
     // A standalone source the preflight, the parser or the checker refuses ends
     // with Rust's error (#7003), as the shipped compiler reports it.
-    if !in_package {
+    if in_package {
+        let refusal = lint_preflight_refusal(in source.bytes.as_slice());
+        if refusal.found {
+            return lint_invalid_bytes(
+                json,
+                in refusal.error.as_slice(),
+                found_config,
+                in config_path.as_slice()
+            );
+        }
+    } else {
         let refusal = lint_refusal(in source.bytes.as_slice());
         if refusal.found {
             return lint_invalid_bytes(
@@ -348,17 +358,17 @@ pub fn lint_run(
     lint_output(in run.stdout.as_slice(), run.denied)
 }
 
-fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    let unwritten = handle Fail[PrintFailed] in {
+fn write_lint_report(in output: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
+    handle Fail[PrintFailed] in {
         print(stdout_stream(), in output);
-        false
     } with {
         return v => v,
-        raise(_e, _) => true,
+        raise(failure, _) => Fail::raise(failure.error),
     };
-    if unwritten {
-        return failed_print();
-    }
+}
+
+fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+    write_lint_report(in output);
     let mut error = ChunkSeq::new[u8]();
     if denied {
         error.extend(in "lint policy denied remaining findings or unavailable analysis".as_bytes());
@@ -375,30 +385,24 @@ fn lint_batch(
     json: bool,
     fix: bool,
     semver_safe: bool
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     let mut no_parent = false;
     let mut directory = parent(in manifest, windows, inout no_parent);
     if directory.len() == 0 {
         directory.push(DOT);
     }
     let root = directory.as_slice();
-    let mut paths = ChunkSeq::with_capacity[u8](MAX_LINT_SOURCE_BYTES);
-    let mut has_sugar = false;
-    if !lint_package_paths(
+    let mut paths = ChunkSeq::with_capacity[u8](MAX_LINT_PATH_BYTES);
+    let has_sugar = match lint_package_paths(
         in root,
         in target,
         windows,
         inout paths,
-        MAX_LINT_SOURCE_BYTES,
-        inout has_sugar
+        MAX_LINT_PATH_BYTES
     ) {
-        return lint_invalid(
-            json,
-            in "package lint requires a checked package graph",
-            true,
-            in config_path
-        );
-    }
+        Result::Ok(value) => value,
+        Result::Err(message) => return lint_invalid(json, in message, true, in config_path),
+    };
     let mut at = LINT_WORD_BYTES;
     let count = paths.as_slice().try_read_u64_le(0).unwrap_or(0);
     let mut edits = ChunkSeq::new[PackageEdit]();
@@ -415,6 +419,10 @@ fn lint_batch(
             Result::Err(message) =>
                 return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
         };
+        let refusal = lint_preflight_refusal(in original.bytes.as_slice());
+        if refusal.found {
+            return lint_invalid_bytes(json, in refusal.error.as_slice(), true, in config_path);
+        }
         if !lint_buffered_plan(
             has_sugar,
             in root,
@@ -537,8 +545,6 @@ fn lint_batch(
     lint_output(in output.as_slice(), denied)
 }
 
-const LINT_WORD_BYTES: u64 = 8;
-
 const SLASH: u8 = 47;
 const BACKSLASH: u8 = 92;
 const COLON: u8 = 58;
@@ -546,7 +552,7 @@ const DASH: u8 = 45;
 const DOT: u8 = 46;
 const MANIFEST_NAME: Str = "Loom.toml";
 const LINT_STAGE_PREFIX: Str = ".vesper-lint-";
-const MAX_LINT_SOURCE_BYTES: u64 = 1048576;
+const MAX_LINT_PATH_BYTES: u64 = 1048576;
 const MAX_LINT_CONFIG_BYTES: u64 = 65536;
 const MAX_LINT_CONFIG_PATH_BYTES: u64 = 4096;
 // `SourceLimits::default().max_ancestors`.
@@ -564,7 +570,7 @@ fn lint_invalid(
     in message: Str,
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     lint_invalid_bytes(json, in message.as_bytes(), has_config, in config)
 }
 
@@ -573,7 +579,7 @@ fn lint_invalid_bytes(
     in message: Slice[u8],
     has_config: bool,
     in config: Slice[u8]
-) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if json {
         let mut output = ChunkSeq::new[u8]();
         output.extend(in "{\"config\":".as_bytes());
@@ -586,16 +592,7 @@ fn lint_invalid_bytes(
         output.extend(in ",\"error\":".as_bytes());
         json_string(inout output, in message);
         output.extend(in ",\"schema_version\":1,\"status\":\"invalid\"}\n".as_bytes());
-        let unwritten = handle Fail[PrintFailed] in {
-            print(stdout_stream(), in output.as_slice());
-            false
-        } with {
-            return v => v,
-            raise(_e, _) => true,
-        };
-        if unwritten {
-            return failed_print();
-        }
+        write_lint_report(in output.as_slice());
     }
     let mut result = ChunkSeq::new[u8]();
     result.extend(in message);
@@ -655,7 +652,7 @@ fn read_lint_file(
     let limit = if config {
         MAX_LINT_CONFIG_BYTES
     } else {
-        MAX_LINT_SOURCE_BYTES
+        MAX_SOURCE_BYTES
     };
     let opened = handle Fail[IoError] in {
         LintOpen::LintOpened(read_nofollow_limit(in path, wrapping_add(limit, 1)))
@@ -673,13 +670,13 @@ fn read_lint_file(
                 in "lint config must be a bounded regular file (64 KiB)"
             ));
         }
-        return Result::Err(lint_message(in "lint input is not a bounded regular file (1 MiB)"));
+        return Result::Err(lint_message(in SOURCE_LIMIT));
     }
     if input.bytes.len() > limit {
         if config {
             return Result::Err(lint_message(in "lint config exceeds 64 KiB"));
         }
-        return Result::Err(lint_message(in "lint source exceeds 1 MiB"));
+        return Result::Err(lint_message(in SOURCE_LIMIT));
     }
     Result::Ok(input)
 }

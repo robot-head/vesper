@@ -4,15 +4,16 @@ use @vesper/ast::{
     list_len, lit_at, none, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME,
     EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT, LIT_WIDE_INT
 };
+use @vesper/check-data::names::{sequence_empty_name};
 use @vesper/check-data::types::{TyKind};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 
 use @vesper/front::kinds::{
-    k_amp, k_bang, k_block_comment, k_comment, k_dot_dot, k_dot_dot_eq, k_else, k_eq, k_false, k_if,
-    k_int, k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren, k_suffixed_int, k_true,
-    k_upper, k_whitespace
+    k_amp, k_bang, k_block_comment, k_comment, k_dot, k_dot_dot, k_dot_dot_eq, k_else, k_eq,
+    k_eq_eq, k_false, k_if, k_int, k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren,
+    k_suffixed_int, k_true, k_upper, k_whitespace
 };
 use @vesper/place-ir::{InstRow, Lit, Op};
 use @vesper-std/arena::{idx_from_raw};
@@ -328,7 +329,8 @@ fn scan_binary(
     {
         add_finding(inout r#out, IDENTICAL, fi, inst.s0, inst.s1, 0);
     }
-    if equality
+    if inst.s0 < inst.s1
+        && equality
         && ((zero(in world, left) && standard_length(in world, right))
             || (zero(in world, right) && standard_length(in world, left)))
     {
@@ -1186,6 +1188,85 @@ pub fn idiom_findings(
 // Only rewrite the exact single-token condition form, with no comments or
 // synthetic tokens. In this form no surrounding parse can change which
 // subexpressions the replacement evaluates or how often it evaluates them.
+const LENGTH_TEST_TOKENS: u64 = 7;
+const LENGTH_CALL_TOKENS: u64 = 5;
+const LENGTH_METHOD_OFFSET: u64 = 2;
+const LENGTH_OPEN_OFFSET: u64 = 3;
+const LENGTH_CLOSE_OFFSET: u64 = 4;
+const ZERO_FIRST_RECEIVER: u64 = 2;
+
+pub fn length_zero_replacement(
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    if finding.end > bytes.len() {
+        return Option::None;
+    }
+    let k = world.l.ctx.world.k;
+    for ty in [k.chunk_seq, k.slice, k.string, k.str_] {
+        let method = sequence_empty_name(in world.l.ctx.names, ty);
+        if method != none() && world.l.ast.fn_index(method) != NO_INDEX {
+            return Option::None;
+        }
+    }
+    let mut significant = ChunkSeq::new[u64]();
+    let mut at = token_at(in tokens, finding.start);
+    while tokens_start(in tokens, at) < finding.end {
+        let kind = token_kind(in tokens, at);
+        if kind == k_comment()
+            || kind == k_block_comment()
+            || significant.len() > LENGTH_TEST_TOKENS
+        {
+            return Option::None;
+        }
+        if kind != k_whitespace() {
+            significant.push(at);
+        }
+        at = wrapping_add(at, 1);
+    }
+    if significant.len() != LENGTH_TEST_TOKENS {
+        return Option::None;
+    }
+    let first = significant.try_get(0)?;
+    let last = significant.try_get(wrapping_sub(LENGTH_TEST_TOKENS, 1))?;
+    if tokens_start(in tokens, first) != finding.start
+        || token_end(in tokens, last) != finding.end
+    {
+        return Option::None;
+    }
+    let (base, compare, zero) = if token_kind(in tokens, first) == k_lower() {
+        (0, significant.try_get(LENGTH_CALL_TOKENS)?, last)
+    } else {
+        (ZERO_FIRST_RECEIVER, significant.try_get(1)?, first)
+    };
+    let receiver = significant.try_get(base)?;
+    let dot = significant.try_get(wrapping_add(base, 1))?;
+    let method = significant.try_get(wrapping_add(base, LENGTH_METHOD_OFFSET))?;
+    let open = significant.try_get(wrapping_add(base, LENGTH_OPEN_OFFSET))?;
+    let close = significant.try_get(wrapping_add(base, LENGTH_CLOSE_OFFSET))?;
+    let method_start = tokens_start(in tokens, method);
+    let method_end = token_end(in tokens, method);
+    let zero_kind = token_kind(in tokens, zero);
+    if token_kind(in tokens, receiver) != k_lower()
+        || token_kind(in tokens, dot) != k_dot()
+        || !bytes[method_start..method_end].eq(in "len".as_bytes())
+        || token_kind(in tokens, open) != k_l_paren()
+        || token_kind(in tokens, close) != k_r_paren()
+        || token_kind(in tokens, compare) != k_eq_eq()
+        || (zero_kind != k_int() && zero_kind != k_suffixed_int())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    let start = tokens_start(in tokens, receiver);
+    let end = token_end(in tokens, receiver);
+    replacement.extend(in bytes[start..end]);
+    replacement.extend(in ".is_empty()".as_bytes());
+    Option::Some(sink replacement)
+}
+
 pub fn idiom_boolean_replacement(
     in _ast: Ast,
     in tokens: Tokens,
