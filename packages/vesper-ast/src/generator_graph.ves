@@ -17,8 +17,8 @@ use self::generators::{
     collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
     INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
     PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local, generator_payload_type,
-    generator_call_result, generator_struct_field_type, generator_option, generator_take,
-    AFFINE_AST_MODE, EX_STRUCT, NAMED_PATTERN_FIELD_WORDS, EX_FOR, EX_RANGE
+    generator_call_result, generator_struct_field_type, generator_option, generator_option_type,
+    generator_take, AFFINE_AST_MODE, EX_STRUCT, NAMED_PATTERN_FIELD_WORDS, EX_FOR, EX_RANGE
 };
 use self::generator_types::{COPY_AST_MODE, generator_local_mode, same_generator_type};
 use @vesper/check-data::types::{TyPass};
@@ -29,6 +29,9 @@ const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_OPERAND_PREFIX: Str = "$generator_operand_";
 const GENERATOR_RANGE_CURSOR_PREFIX: Str = "$generator_range_cursor_";
 const GENERATOR_RANGE_BOUND_PREFIX: Str = "$generator_range_bound_";
+const GENERATOR_ARRAY_SOURCE_PREFIX: Str = "$generator_array_source_";
+const GENERATOR_ARRAY_INDEX_PREFIX: Str = "$generator_array_index_";
+const GENERATOR_ARRAY_POLL_PREFIX: Str = "$generator_array_poll_";
 const GENERATOR_SLOT_PREFIX: Str = "$generator_slot_";
 const GENERATOR_SAVED_PREFIX: Str = "$generator_saved_";
 
@@ -243,7 +246,10 @@ enum BranchBindingOrder: _ {
     Operand = 0,
     RangeCursor = 1,
     RangeBound = 2,
-    Source = 3
+    ArraySource = 3,
+    ArrayIndex = 4,
+    ArrayPoll = 5,
+    Source = 6
 }
 
 copy struct BranchLocal {
@@ -367,7 +373,9 @@ pub copy struct BranchContext {
     params: u32,
     body: u32,
     first: u64,
-    item: u32
+    item: u32,
+    start: u32,
+    end: u32
 }
 
 pub fn plan_generator_branches(
@@ -537,6 +545,8 @@ pub fn plan_generator_branches(
         && branch_control(in l, id, Option::None, in controls)
     {
         plan_branch_range(inout l, node, next, context, in controls, inout steps)
+    } else if node.kind == EX_FOR && branch_control(in l, node.c, Option::None, in controls) {
+        plan_branch_array(inout l, node, next, context, targets, in controls, inout steps)
     } else if node.kind == EX_LOOP {
         let repeat = append_branch_step(inout steps, none(), GeneratorAction::EndGenerator);
         let targets = Option::Some(GeneratorLoop { again: repeat, exit: next });
@@ -705,6 +715,150 @@ fn branch_numeric_name_for_kind(in l: L, kind: u32) -> bool {
     let mut text = String::new();
     l.ast.names.resolve_into(symbol_from_id(kind), inout text)
         && branch_numeric_name(in text.as_str(), false)
+}
+
+fn plan_branch_array(
+    inout l: L,
+    node: ExprNode,
+    finish: u64,
+    context: BranchContext,
+    targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32],
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    let source = ex(in l, node.b);
+    if !branch_array_source(in l, source, context) {
+        return Option::None;
+    }
+    let source_type = branch_initializer_type(inout l, node.b, context);
+    let item = branch_array_item_type(in l.ast, source_type);
+    if item == none() {
+        return Option::None;
+    }
+    let at = w(ex(in l, node.c).end);
+    let position = branch_synthetic_name(inout l, in GENERATOR_ARRAY_INDEX_PREFIX, node.b);
+    let polled = branch_synthetic_name(inout l, in GENERATOR_ARRAY_POLL_PREFIX, node.b);
+    let cursor = branch_synthetic_name(inout l, in GENERATOR_ARRAY_SOURCE_PREFIX, node.b);
+    let array_id = if source.kind == EX_NAME {
+        node.b
+    } else {
+        generator_name(inout l, at, cursor)
+    };
+    let unsigned = l.ast.names.intern(in "u64").id();
+    let index_type = named(inout l, unsigned, 0);
+    let option_type = generator_option_type(inout l, item);
+    let repeat = append_branch_step(inout steps, none(), GeneratorAction::EndGenerator);
+    let loop_ = Option::Some(GeneratorLoop { again: repeat, exit: finish });
+    let body = plan_generator_branches(
+        inout l,
+        node.c,
+        repeat,
+        context,
+        loop_,
+        in controls,
+        inout steps
+    )?;
+
+    let increment = branch_index_increment(inout l, at, position);
+    let iteration = append_branch_step(inout steps, none(), GeneratorAction::JumpGenerator(body));
+    if let Option::Some(step) = steps.try_get_mut(iteration) {
+        step.statements.push(increment);
+    }
+    let (some, absent) = option_payload_patterns(inout l, node.a, w(context.start));
+    for id in [some, absent] {
+        let mut pattern = pat_at(in l.ast, id);
+        pattern.end = context.end;
+        l.ast.pats.set(idx_from_raw[PatNode](id), pattern);
+    }
+    let yes = generator_number(inout l, at, false, iteration);
+    let no = generator_number(inout l, at, false, finish);
+    let arms = mark(in l);
+    push(inout l, some);
+    push(inout l, yes);
+    push(inout l, absent);
+    push(inout l, no);
+    let arms = list_from(inout l, arms);
+    let empty = mk(inout l, EX_BREAK, at, generator_at(in l), none(), none(), none());
+    let source_arms = mark(in l);
+    push(inout l, some);
+    push(inout l, node.c);
+    push(inout l, absent);
+    push(inout l, empty);
+    let source_arms = list_from(inout l, source_arms);
+    let subject = generator_name(inout l, at, polled);
+    let choice = mk(inout l, EX_MATCH, at, generator_at(in l), subject, arms, source_arms);
+    let select = append_branch_step(inout steps, none(), GeneratorAction::SelectGenerator(choice));
+    let length = list_len(in l.ast, type_at(in l.ast, source_type).a);
+    let value = branch_array_poll(inout l, at, array_id, position, length, item);
+    let poll_pattern = mkp(inout l, PAT_BIND, at, at, polled, none(), none());
+    let poll = let_stmt(inout l, poll_pattern, option_type, value, false);
+    let check = append_branch_step(inout steps, none(), GeneratorAction::JumpGenerator(select));
+    if let Option::Some(step) = steps.try_get_mut(check) {
+        step.statements.push(poll);
+    }
+    if let Option::Some(step) = steps.try_get_mut(repeat) {
+        step.action = GeneratorAction::JumpGenerator(check);
+    }
+
+    let index = mkp(inout l, PAT_BIND, at, at, position, none(), none());
+    let zero = generator_number(inout l, at, false, 0);
+    let start = let_stmt(inout l, index, index_type, zero, true);
+    let initialize = append_branch_step(
+        inout steps,
+        none(),
+        GeneratorAction::JumpGenerator(repeat)
+    );
+    let source_pattern = mkp(inout l, PAT_BIND, at, at, cursor, none(), none());
+    let suspends = branch_control(in l, node.b, Option::None, in controls);
+    if let Option::Some(step) = steps.try_get_mut(initialize) {
+        if source.kind != EX_NAME && !suspends {
+            let initialize_source = let_stmt(inout l, source_pattern, source_type, node.b, false);
+            step.statements.push(initialize_source);
+        }
+        step.statements.push(start);
+    }
+    if suspends {
+        let initialize_source = StmtNode {
+            kind: STMT_LET,
+            pat: source_pattern,
+            ty: source_type,
+            value: node.b,
+            mutable: false
+        };
+        return plan_branch_initializer(
+            inout l,
+            initialize_source,
+            initialize,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
+    Option::Some(initialize)
+}
+
+fn branch_index_increment(inout l: L, at: u64, position: u32) -> u32 {
+    let index = generator_name(inout l, at, position);
+    let one = generator_number(inout l, at, false, 1);
+    let add = l.ast.names.intern(in "+%").id();
+    let sum = mk(inout l, EX_BINARY, at, generator_at(in l), add, index, one);
+    let place = generator_name(inout l, at, position);
+    let eq = l.ast.names.intern(in "=").id();
+    let increment = mk(inout l, EX_ASSIGN, at, generator_at(in l), eq, place, sum);
+    expr_stmt(inout l, increment)
+}
+
+fn branch_array_poll(inout l: L, at: u64, array: u32, index: u32, length: u64, item: u32) -> u32 {
+    let position = generator_name(inout l, at, index);
+    let limit = generator_number(inout l, at, false, length);
+    let lt = l.ast.names.intern(in "<").id();
+    let within = mk(inout l, EX_BINARY, at, generator_at(in l), lt, position, limit);
+    let position = generator_name(inout l, at, index);
+    let element = mk(inout l, EX_INDEX, at, generator_at(in l), array, position, none());
+    let found = generator_option(inout l, at, item, element);
+    let absent = generator_option(inout l, at, item, none());
+    mk(inout l, EX_IF, at, generator_at(in l), within, found, absent)
 }
 
 fn branch_boolean(inout l: L, value: bool, start: u64) -> u32 {
@@ -1407,21 +1561,7 @@ fn plan_branch_index(
     in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep]
 ) -> Option[u64] {
-    let base = ex(in l, value.a);
-    if base.kind == EX_NAME {
-        if let Option::Some((declaration, _)) = branch_visible_declaration(in l, base, context) {
-            if declaration.mutable {
-                return Option::None;
-            }
-        } else if branch_parameter_type(in l, base.a, context) == none() {
-            return Option::None;
-        }
-    } else if base.kind != EX_TUPLE
-        && base.kind != EX_CALL
-        && base.kind != EX_BLOCK
-        && base.kind != EX_IF
-        && base.kind != EX_MATCH
-    {
+    if !branch_array_source(in l, ex(in l, value.a), context) {
         return Option::None;
     }
     let base_type = branch_initializer_type(inout l, value.a, context);
@@ -1489,6 +1629,20 @@ fn plan_branch_index(
         },
     }
     plan_branch_initializer(inout l, saved_base, after, context, targets, in controls, inout steps)
+}
+
+fn branch_array_source(in l: L, base: ExprNode, context: BranchContext) -> bool {
+    if base.kind == EX_NAME {
+        if let Option::Some((declaration, _)) = branch_visible_declaration(in l, base, context) {
+            return !declaration.mutable;
+        }
+        return branch_parameter_type(in l, base.a, context) != none();
+    }
+    base.kind == EX_TUPLE
+        || base.kind == EX_CALL
+        || base.kind == EX_BLOCK
+        || base.kind == EX_IF
+        || base.kind == EX_MATCH
 }
 
 fn branch_narrow_integer(in l: L, name: u32) -> bool {
@@ -1907,6 +2061,12 @@ fn branch_binding_order(in l: L, name: u32) -> u8 {
         BranchBindingOrder::RangeCursor
     } else if branch_name_has_prefix(in l, name, in GENERATOR_RANGE_BOUND_PREFIX) {
         BranchBindingOrder::RangeBound
+    } else if branch_name_has_prefix(in l, name, in GENERATOR_ARRAY_SOURCE_PREFIX) {
+        BranchBindingOrder::ArraySource
+    } else if branch_name_has_prefix(in l, name, in GENERATOR_ARRAY_INDEX_PREFIX) {
+        BranchBindingOrder::ArrayIndex
+    } else if branch_name_has_prefix(in l, name, in GENERATOR_ARRAY_POLL_PREFIX) {
+        BranchBindingOrder::ArrayPoll
     } else {
         BranchBindingOrder::Source
     }
@@ -2375,13 +2535,11 @@ fn collect_branch_arm_locals(
     }
     if pat.kind == PAT_CONSTRUCTOR && list_len(in l.ast, pat.b) == 2 {
         let child = list_at(in l.ast, pat.b, 1);
-        if pat_at(in l.ast, child).kind == PAT_BIND {
-            let ty = branch_match_type(inout l, params, subject, in locals);
-            let parent = type_at(in l.ast, ty);
-            if parent.kind == TYPE_NAMED {
-                let payload = generator_payload_type(in l, parent, pat.a);
-                return add_branch_arm_local(in l, child, payload, arm, inout locals);
-            }
+        let ty = branch_match_type(inout l, params, subject, in locals);
+        let parent = type_at(in l.ast, ty);
+        if parent.kind == TYPE_NAMED {
+            let payload = generator_payload_type(in l, parent, pat.a);
+            return add_branch_typed_arm_locals(in l, child, payload, arm, inout locals);
         }
     }
     if pat.kind == PAT_TUPLE && value.kind == EX_TUPLE {
@@ -2401,6 +2559,42 @@ fn collect_branch_arm_locals(
     let mut bindings = ChunkSeq::new[u32]();
     collect_pattern_bindings(in l.ast, pattern, inout bindings);
     bindings.len() == 0
+}
+
+fn add_branch_typed_arm_locals(
+    in l: L,
+    pattern: u32,
+    ty: u32,
+    arm: BranchArm,
+    inout locals: ChunkSeq[BranchLocal]
+) -> bool {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND {
+        return add_branch_arm_local(in l, pattern, ty, arm, inout locals);
+    }
+    if pat.kind == PAT_WILD {
+        return true;
+    }
+    let tuple = type_at(in l.ast, ty);
+    if pat.kind != PAT_TUPLE
+        || tuple.kind != TYPE_TUPLE
+        || list_len(in l.ast, pat.a) != list_len(in l.ast, tuple.a)
+    {
+        return false;
+    }
+    for i in 0..list_len(in l.ast, pat.a) {
+        let child = list_at(in l.ast, pat.a, i);
+        if !add_branch_typed_arm_locals(
+            in l,
+            child,
+            list_at(in l.ast, tuple.a, i),
+            arm,
+            inout locals
+        ) {
+            return false;
+        }
+    }
+    true
 }
 
 fn add_branch_arm_local(
