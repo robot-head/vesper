@@ -481,6 +481,44 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn part_one_feature_rejection_matches_rust() {
+    for (source, code) in [
+        ("fn update(inout value: u64 ~> u8) {}", "E1599"),
+        ("fn refine(x: u8) -> u8 ensures x > 0 { x }", "E1599"),
+        ("fn refine(x: u8) where x > 0 {}", "E1599"),
+        ("fn refine(value: { n: u8 | n > 0 }) {}", "E1599"),
+        ("fn refine(value: Option[u8] is Some(_)) {}", "E1599"),
+        ("fn budget() eff [Stack @ <= base + 8] {}", "E1594"),
+        ("fn delayed(value: Later[k, u64]) {}", "E1598"),
+        ("fn delayed[k: clock]() {}", "E1598"),
+        ("quotient Key = repr u8 modulo same {}", "E1598"),
+        ("fn init(out result: u64) {}", "E1595"),
+        ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
+        ("linear + portable struct Handle {}", "E1596"),
+        ("fn isolate[T: portable](value: T) {}", "E1596"),
+        ("fn proof() { ghost true }", "E1597"),
+        ("ghost struct Proof {}", "E1597"),
+        ("ghost measure size(in value: u8) -> u64 { 0 }", "E1597"),
+        ("struct Proof[@slot: u32] {}", "E1597"),
+        ("fn proof() { let ghost value = true; }", "E1597"),
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, code, "{source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&diagnostics)),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(source),
+            Ok(hybrid_fields(&diagnostics)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn break_and_continue_outside_loop_match_rust() {
     for source in [
         "fn f() -> i64 { break; 0 }",
@@ -1572,8 +1610,9 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
     let overlap = format!(
         "{fields} fn append_end(inout args: Args) {{ args.ends.extend(in args.ends.as_slice()); }}"
     );
-    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
-    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+    let rows = rust(&overlap).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Ok(hybrid_fields(&rows)));
 }
 
 #[test]
@@ -1665,21 +1704,26 @@ fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
         assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
     }
 
-    for (bad, code, reason) in [
-        (
-            "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }",
-            "E0301",
-            "ownership-call",
-        ),
-        (
-            "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }",
-            "E0307",
-            "ownership-shared",
-        ),
-    ] {
-        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err(reason.into()), "{bad}");
-    }
+    // `s.extend(s)`: core typing's E0301 row is Rust's whole answer.
+    let extend_self = "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }";
+    let rows = rust(extend_self).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"), "{extend_self}");
+    assert_eq!(
+        vesper_fields(extend_self),
+        Ok(hybrid_fields(&rows)),
+        "{extend_self}"
+    );
+
+    let shared = "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }";
+    assert!(
+        rust(shared).unwrap().iter().any(|d| d.code == "E0307"),
+        "{shared}"
+    );
+    assert_eq!(
+        vesper_fields(shared),
+        Err("ownership-shared".into()),
+        "{shared}"
+    );
 }
 
 #[test]
@@ -1944,7 +1988,7 @@ const LINEAR_ACCEPTED: &[&str] = &[
 ];
 
 /// How many of `LINEAR_REJECTED` match Rust's rows exactly.
-const LINEAR_REJECTED_MATCHED: usize = 3;
+const LINEAR_REJECTED_MATCHED: usize = 5;
 
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
@@ -1959,8 +2003,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    // Only sources whose every row is core typing's own (the lent linear
-    // temporary) answer; the rest decline.
+    // Sources whose rows are core typing's own (the lent linear temporary)
+    // or moved uses placed among them answer; the rest decline.
     assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
@@ -4351,7 +4395,7 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
                  take(sink token);
              }
          }",
-        false,
+        true,
     ),
     // The same binding as two arguments of one call (E0301 first).
     (
@@ -6889,6 +6933,7 @@ fn rust_markers(source: &str) -> Option<String> {
         let pass = match m.pass {
             Pass::Inout => PASS_INOUT,
             Pass::Sink => PASS_SINK,
+            Pass::Out => Pass::OUT_WIRE_TAG as _,
             Pass::In => unreachable!(),
         };
         text.push_str(&format!(
