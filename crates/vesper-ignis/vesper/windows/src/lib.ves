@@ -5698,6 +5698,10 @@ const STORAGE_SOURCE_FILE: u64 = 0;
 const STORAGE_MIN_QUEUE_CAPACITY: u16 = 128;
 const STORAGE_PRIORITY_NORMAL: i8 = 0;
 const STORAGE_COMPRESSION_GDEFLATE: u8 = 1;
+const STORAGE_COMPRESSION_GPU_OPTIMIZED: u32 = 0x01;
+const STORAGE_COMPRESSION_GPU_FALLBACK: u32 = 0x02;
+const STORAGE_COMPRESSION_GPU_PATHS: u32 = STORAGE_COMPRESSION_GPU_OPTIMIZED
+    | STORAGE_COMPRESSION_GPU_FALLBACK;
 
 pub copy enum StorageNativeError {
     StorageUnavailable(EntryPointStatus),
@@ -5721,6 +5725,61 @@ pub copy enum StorageNativeError {
     ShaderSamplingFailed(ShaderDeliveryError),
     StorageCodecFailed(i32),
     StorageCodecMemory,
+    StorageGpuDecompressionUnavailable(u32),
+    StorageConfigurationFailed(i32),
+}
+
+pub copy enum StorageGDeflatePolicy {
+    RuntimeSelected,
+    RequireGpu,
+}
+
+const SET_STORAGE_CONFIGURATION: Str = "DStorageSetConfiguration";
+
+/// Keeps the configured DirectStorage runtime loaded for the current process.
+pub linear struct StorageCpuFallbackRuntime {
+    module: u64,
+}
+
+/// Opts the process into the built-in CPU path before creating any factory.
+pub fn open_storage_cpu_fallback_runtime()
+    -> Result[StorageCpuFallbackRuntime, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let module = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
+    };
+    let set = match IgnisWin32::resolve_set_storage_configuration(
+        module,
+        in SET_STORAGE_CONFIGURATION.as_bytes()
+    ) {
+        Result::Ok(Option::Some(set)) => set,
+        _ => {
+            let _ = IgnisWin32::FreeLibrary(module);
+            return Result::Err(StorageNativeError::InvalidStorageInterface);
+        },
+    };
+    let configuration = StorageConfiguration {
+        submit_threads: 0,
+        cpu_decompression_threads: 0,
+        force_mapping: 0,
+        disable_bypass: 0,
+        disable_telemetry: 0,
+        disable_metacommand: 0,
+        disable_gpu_decompression: 1
+    };
+    let status = IgnisWin32::SetStorageConfiguration(set, in configuration);
+    if status < 0 {
+        let _ = IgnisWin32::FreeLibrary(module);
+        return Result::Err(StorageNativeError::StorageConfigurationFailed(status));
+    }
+    Result::Ok(StorageCpuFallbackRuntime { module: module })
+}
+
+pub fn close_storage_cpu_fallback_runtime(
+    sink runtime: StorageCpuFallbackRuntime
+) -> bool eff [Ffi[IgnisWin32]] {
+    let StorageCpuFallbackRuntime { module } = runtime;
+    IgnisWin32::FreeLibrary(module) != 0
 }
 
 const CREATE_STORAGE_CODEC: Str = "DStorageCreateCompressionCodec";
@@ -5977,6 +6036,22 @@ fn storage_compression_support(
         Option::None => return Result::Err(StorageNativeError::InvalidStorageInterface),
     };
     Result::Ok(IgnisWin32::QueryStorageCompression(query, queue, STORAGE_COMPRESSION_GDEFLATE))
+}
+
+fn check_storage_gpu_decompression(
+    queue: u64,
+    gdeflate: bool,
+    policy: StorageGDeflatePolicy
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    if !gdeflate || policy == StorageGDeflatePolicy::RuntimeSelected {
+        return Result::Ok(());
+    }
+    let flags = storage_compression_support(queue)?;
+    let gpu_paths = flags & STORAGE_COMPRESSION_GPU_PATHS;
+    if gpu_paths == 0 {
+        return Result::Err(StorageNativeError::StorageGpuDecompressionUnavailable(flags));
+    }
+    Result::Ok(())
 }
 
 fn close_storage_queue(queue: u64) -> bool eff [Ffi[IgnisWin32]] {
@@ -8592,9 +8667,17 @@ fn stream_storage_words(
     in path: Str,
     in ranges: Slice[StorageBufferRange],
     slot_bytes: u32,
-    texture: Option[StorageTextureBinding]
+    texture: Option[StorageTextureBinding],
+    policy: StorageGDeflatePolicy
 ) -> Result[ChunkSeq[u64], StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     open_storage_word_objects(storage, device, inout objects, in path, slot_bytes, texture)?;
+    let mut compressed = false;
+    for i in 0..ranges.len() {
+        if let Option::Some(range) = ranges.try_get(i) {
+            compressed = compressed || range.gdeflate;
+        }
+    }
+    check_storage_gpu_decompression(objects.queue, compressed, policy)?;
     let port = match iocp_new_checked() {
         Result::Ok(port) => port,
         Result::Err(error) => return Result::Err(StorageNativeError::CompletionPortFailed(error)),
@@ -9698,6 +9781,7 @@ pub linear struct StorageTextureSession {
     heap: u64,
     quarantined: bool,
     heap_policy: StorageHeapPolicy,
+    decompression_policy: StorageGDeflatePolicy,
 }
 
 pub copy enum StorageHeapPolicy {
@@ -9722,6 +9806,22 @@ pub fn open_storage_texture_session_with_heap_policy(
     sdk: u32,
     in sdk_path: Str,
     heap_policy: StorageHeapPolicy
+) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    open_storage_texture_session_with_policies(
+        sdk,
+        in sdk_path,
+        heap_policy,
+        StorageGDeflatePolicy::RuntimeSelected
+    )
+}
+
+/// A GPU-only policy rejects GDeflate loads before enqueue if the actual
+/// file queue selects a CPU path.
+pub fn open_storage_texture_session_with_policies(
+    sdk: u32,
+    in sdk_path: Str,
+    heap_policy: StorageHeapPolicy,
+    decompression_policy: StorageGDeflatePolicy
 ) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
     let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
         Result::Ok(storage) => storage,
@@ -9756,7 +9856,8 @@ pub fn open_storage_texture_session_with_heap_policy(
         device: device,
         heap: heap,
         quarantined: false,
-        heap_policy: heap_policy
+        heap_policy: heap_policy,
+        decompression_policy: decompression_policy
     })
 }
 
@@ -9807,7 +9908,8 @@ pub fn sample_storage_texture(
         in path,
         in ranges.as_slice(),
         binding.bytes,
-        Option::Some(binding)
+        Option::Some(binding),
+        session.decompression_policy
     );
     let result = match words {
         Result::Ok(words) => match words.try_get(0) {
@@ -10168,13 +10270,22 @@ fn enqueue_storage_graph_loads(
             Option::None
         ) {
             Result::Ok(_) =>
-                begin_buffer_range(
-                    inout dispatcher,
-                    session.device,
-                    objects,
-                    input.range,
-                    generation
-                ),
+                match check_storage_gpu_decompression(
+                    objects.queue,
+                    input.range.gdeflate,
+                    session.decompression_policy
+                )
+            {
+                Result::Ok(_) =>
+                    begin_buffer_range(
+                        inout dispatcher,
+                        session.device,
+                        objects,
+                        input.range,
+                        generation
+                    ),
+                Result::Err(error) => Result::Err(error),
+            },
             Result::Err(error) => Result::Err(error),
         };
         match begun {
@@ -10446,7 +10557,8 @@ pub fn close_storage_texture_session(
         device,
         heap,
         quarantined,
-        heap_policy: _
+        heap_policy: _,
+        decompression_policy: _
     } = session;
     if quarantined {
         return Result::Err(StorageNativeError::StorageReleaseFailed);
@@ -10747,7 +10859,8 @@ fn probe_storage_words_with_shader(
                 in path,
                 in ranges,
                 first.buffer_bytes,
-                texture
+                texture,
+                StorageGDeflatePolicy::RuntimeSelected
             ),
     };
     let result = match result {
