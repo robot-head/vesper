@@ -365,6 +365,42 @@ fn main() -> u64 {
     });
 }
 
+/// Every index a call borrows through is evaluated before its other operands,
+/// as in Rust's `element_paths`: `ys[j]` names element 0 though `bump` then
+/// sets `j` to 1. The element writes are 9 and 10, so the answer is 10.
+#[test]
+fn element_path_indices_are_evaluated_before_the_operands() {
+    with_large_stack(|| {
+        let source = r#"
+pub struct W {
+    ticks: u64,
+}
+fn bump(inout j: u64) -> u64 {
+    j = 1;
+    9
+}
+fn set_both(inout a: W, inout b: W, v: u64) {
+    a.ticks = v;
+    b.ticks = wrapping_add(v, 1);
+}
+fn two(inout xs: ChunkSeq[W], inout ys: ChunkSeq[W], inout j: u64) -> u64 eff [Fail[RuntimeError]] {
+    set_both(inout xs[0], inout ys[j], bump(inout j));
+    wrapping_add(ys[0].ticks, wrapping_mul(ys[1].ticks, 100))
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[W] = ChunkSeq::new();
+    xs.push(W { ticks: 0 });
+    let mut ys: ChunkSeq[W] = ChunkSeq::new();
+    ys.push(W { ticks: 0 });
+    ys.push(W { ticks: 0 });
+    let mut j: u64 = 0;
+    handle Fail[RuntimeError] in { two(inout xs, inout ys, inout j) } with { return x => x, raise(e, k) => 5000 }
+}
+"#;
+        check_answers("element-path-indices", &[source], &["10"], &[]);
+    });
+}
+
 /// Narrow integers: wrapping, bit, rotate and checked arithmetic.
 const NARROW_PROGRAMS: &[&str] = &[
     r#"fn main() -> u64 {
