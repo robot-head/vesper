@@ -26,14 +26,15 @@ use @vesper/ignis-windows::{
     BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
     CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal, StorageBufferGraphOutcome,
     execute_storage_buffer_copy_graph, BufferGraphPass, BufferGraphTextureCopy,
-    BufferGraphTextureDirection, execute_agility_transfer_graph
+    BufferGraphTextureDirection, execute_agility_transfer_graph,
+    execute_agility_profiled_transfer_graph, encode_graph_pass_timings
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
     iocp_new_checked, scheduler_is_idle, scheduler_new, scheduler_pop_ready, scheduler_spawn
 };
 use @vesper-std/env::{arg, var_bytes};
-use @vesper-std/fs::{IoError, create_new, remove_file};
+use @vesper-std/fs::{IoError, create_new, remove_file, write_path};
 use self::compute::{
     bound_compute_roundtrip, compute_roundtrip_with_delivery, write_compute_acceptance_database,
     graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
@@ -41,6 +42,7 @@ use self::compute::{
 
 const PATH_ARGUMENT: u64 = 1;
 const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
+const GPU_TRACE_PATH_ENV: Str = "VESPER_IGNIS_GPU_TRACE_PATH";
 const REQUIRE_DIRECT_HEAP_ENABLED: u8 = 49;
 const SDK_PATH_ARGUMENT: u64 = 2;
 const DATABASE_PATH_ARGUMENT: u64 = 3;
@@ -852,8 +854,9 @@ fn directstorage_shader_roundtrip(
 fn texture_graph_roundtrip(
     in sdk_path: Str,
     producer_kind: BufferGraphQueueKind,
-    consumer_kind: BufferGraphQueueKind
-) -> bool eff [Ffi[IgnisWin32]] {
+    consumer_kind: BufferGraphQueueKind,
+    in trace_path: Slice[u8]
+) -> bool eff [Ffi[IgnisWin32], Ffi[StdFs], Fail[IoError]] {
     let pitch = 256;
     let expected = 81985529216486895;
     let upload = 0;
@@ -922,6 +925,34 @@ fn texture_graph_roundtrip(
     let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
     let barriers = ChunkSeq::new[CopyPlanBarrier]();
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    if trace_path.len() != 0 {
+        let mut selected = ChunkSeq::new[u64]();
+        for i in 0..passes.len() {
+            selected.push(i);
+        }
+        let (word, timings) = match execute_agility_profiled_transfer_graph(
+            AGILITY_SDK_VERSION,
+            in sdk_path,
+            in selected.as_slice(),
+            in queues.as_slice(),
+            in resources.as_slice(),
+            in passes.as_slice(),
+            in commands.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            readback,
+            inout signals
+        ) {
+            Result::Ok(profile) => profile,
+            Result::Err(_) => return false,
+        };
+        if word != expected || signals.len() != 2 || timings.len() != selected.len() {
+            return false;
+        }
+        let encoded = encode_graph_pass_timings(in timings.as_slice());
+        write_path(in trace_path, in encoded.as_slice());
+        return true;
+    }
     match execute_agility_transfer_graph(
         AGILITY_SDK_VERSION,
         in sdk_path,
@@ -978,15 +1009,22 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs
                 if graphics != 0 {
                     return graphics;
                 }
+                let trace_path = match var_bytes(in GPU_TRACE_PATH_ENV) {
+                    Option::Some(path) => path,
+                    Option::None => ChunkSeq::new[u8](),
+                };
+                let no_trace = ChunkSeq::new[u8]();
                 if !texture_graph_roundtrip(
                     in sdk_path.as_str(),
                     BufferGraphQueueKind::BufferGraphCopy,
-                    BufferGraphQueueKind::BufferGraphDirect
+                    BufferGraphQueueKind::BufferGraphDirect,
+                    in trace_path.as_slice()
                 )
                     || !texture_graph_roundtrip(
                         in sdk_path.as_str(),
                         BufferGraphQueueKind::BufferGraphDirect,
-                        BufferGraphQueueKind::BufferGraphCopy
+                        BufferGraphQueueKind::BufferGraphCopy,
+                        in no_trace.as_slice()
                     )
                 {
                     return TEXTURE_GRAPH_ERROR;
