@@ -20,7 +20,9 @@ use self::driver::{
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
 use self::reverse_ensure::{ensure_effect, ensure_fold, ensure_statement_fold, ensure_template};
 use self::reverse_guard::{guard_fold, guard_template};
-use self::reverse_repeat::{MAX_REVERSE_ARITY, specialize_arity, variable_extents};
+use self::reverse_repeat::{
+    MAX_REVERSE_ARITY, NESTED_EXTENT, NESTED_VARIANTS, specialize_arity, variable_extents
+};
 use self::reverse_tail::{TailFold, tail_tokens_match};
 use self::template::{add, b8, inc, sub, w64};
 
@@ -39,6 +41,8 @@ const PATTERN_HOLE: u8 = 3;
 const IDENT_HOLE: u8 = 4;
 const TYPE_HOLE: u8 = 5;
 const PLACE_HOLE: u8 = 6;
+const SEQUENCE_HOLE: u8 = 7;
+const SCOPE_HOLE: u8 = 8;
 const ENSURE_TAIL: u8 = 1;
 const GUARD_TAIL: u8 = 2;
 
@@ -109,6 +113,7 @@ struct Rule {
     tail: u8,
     checked_candidate: bool,
     variadic: bool,
+    scope_slot: u64,
     // A stmt template ending in ';' includes the original terminator in the edit.
     semi: bool,
 }
@@ -283,6 +288,10 @@ fn compile_rule(
     }
     let pattern = fragment(in source, in cst, w64(in p, 0));
     let template = fragment(in source, in cst, w64(in t, 0));
+    let variadic = match arity {
+        Option::Some(_) => true,
+        Option::None => false
+    };
     let (pattern, template) = match arity {
         Option::Some((first, second)) => {
             specialize_arity(in pattern, in template, first, second)?
@@ -324,6 +333,7 @@ fn compile_rule(
     if !checked_candidate && !handler && tail == 0 && header.effect_start != NO_NODE {
         return Option::None;
     }
+    let mut scope_slot = NO_NODE;
     let mut holes = ChunkSeq::new[Hole]();
     let mut at = if tail != 0 {
         len(in pt)
@@ -376,6 +386,14 @@ fn compile_rule(
             TYPE_HOLE
         } else if checked_candidate && text_is(in pattern, in pt, sort_at, in "place".as_bytes()) {
             PLACE_HOLE
+        } else if variadic && text_is(in pattern, in pt, sort_at, in "scope_syntax".as_bytes()) {
+            if scope_slot != NO_NODE {
+                return Option::None;
+            }
+            scope_slot = holes.len();
+            SCOPE_HOLE
+        } else if variadic && text_is(in pattern, in pt, sort_at, in "sequence_syntax".as_bytes()) {
+            SEQUENCE_HOLE
         } else {
             return Option::None;
         };
@@ -446,10 +464,8 @@ fn compile_rule(
         import_id: import_id,
         tail: tail,
         checked_candidate: checked_candidate,
-        variadic: match arity {
-            Option::Some(_) => true,
-            Option::None => false
-        },
+        variadic: variadic,
+        scope_slot: scope_slot,
         semi: semi,
     };
     if tail != 0 {
@@ -689,9 +705,36 @@ fn binder_reference(
     false
 }
 
+// Anchor an opaque splice to its suffix within the enclosing token tree.
+fn sequence_boundary(
+    in rule: Rule,
+    next: u64,
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    stop: u64,
+    inout work: u64
+) -> u64 {
+    let expected = kind(in rule.tt, next);
+    let mut scan = first;
+    let mut boundary = first;
+    while scan < stop && spend(inout work, 1) {
+        let current = kind(in tokens, scan);
+        if current == expected
+            && same_text(in rule.template, in rule.tt, next, in source, in tokens, scan)
+        {
+            boundary = scan;
+        }
+        if current == k_r_paren() || current == k_r_brace() || current == k_r_bracket() {
+            break;
+        }
+        scan = tree_end(in tokens, scan);
+    }
+    boundary
+}
+
 // Match the literal skeleton. A block hole takes one braced tree; an expression
-// hole takes balanced tokens up to the next template boundary and may unwrap a
-// single non-tuple grouping pair `(x)` when proven safe by roundtrip + AST check.
+// hole takes balanced tokens up to the next template boundary.
 fn captures_template(
     in rule: Rule,
     in source: ChunkSeq[u8],
@@ -756,7 +799,7 @@ fn captures_template(
                     return Option::None;
                 }
                 (inc(token), tok_s(in tokens, token), tok_e(in tokens, token), true)
-            } else if hole.sort == BLOCK_HOLE {
+            } else if hole.sort == BLOCK_HOLE || hole.sort == SCOPE_HOLE {
                 if kind(in tokens, token) != k_l_brace() {
                     return Option::None;
                 }
@@ -790,6 +833,16 @@ fn captures_template(
                         scan = tree_end(in tokens, scan);
                     }
                     scan
+                } else if hole.sort == SEQUENCE_HOLE {
+                    sequence_boundary(
+                        in rule,
+                        next_at,
+                        in source,
+                        in tokens,
+                        token,
+                        stop,
+                        inout work
+                    )
                 } else {
                     let next_kind = kind(in rule.tt, next_at);
                     let mut scan = token;
@@ -811,7 +864,8 @@ fn captures_template(
                 if limit <= token || limit > stop {
                     return Option::None;
                 }
-                let wrapped = kind(in tokens, token) == k_l_paren()
+                let wrapped = hole.sort != SEQUENCE_HOLE
+                    && kind(in tokens, token) == k_l_paren()
                     && tree_end(in tokens, token) == limit
                     && sub(limit, token) > 2
                     && !has_top_comma(in tokens, token, limit);
@@ -1445,6 +1499,22 @@ fn sequence_trace(
     true
 }
 
+fn normal_scope_forwarding(in src: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
+    let body = range_of(in src, lo, hi);
+    if let Option::Some(toks) = reverse_tokens(in body) {
+        return len(in toks) == 8
+            && kind(in toks, 0) == k_l_brace()
+            && kind(in toks, 1) == k_let()
+            && kind(in toks, 2) == k_lower()
+            && kind(in toks, 3) == k_eq()
+            && kind(in toks, 4) == k_lower()
+            && kind(in toks, 5) == k_semi()
+            && same_text(in body, in toks, 2, in body, in toks, 6)
+            && kind(in toks, 7) == k_r_brace();
+    }
+    false
+}
+
 fn full_roundtrip(
     in source: ChunkSeq[u8],
     in imports: Imports,
@@ -1510,8 +1580,43 @@ fn full_roundtrip(
             return false;
         }
         let mut expected: u64 = 0;
-        for index in 0..hole_count {
+        let mut actual_count = hole_count;
+        let mut scope_lo = NO_NODE;
+        let mut scope_hi = NO_NODE;
+        if rule.scope_slot != NO_NODE {
+            // Normal scope lowering appends a forwarding block and a duplicate
+            // body span to the substitution metadata. Check both before comparing
+            // the original capture occurrences.
+            if hole_count < 3 {
+                return false;
+            }
+            actual_count = sub(hole_count, 2);
+            let (resume_lo, resume_hi) = reverse_hole(
+                in after.state,
+                add(hole_first, actual_count)
+            );
+            if !spend(inout work, sub(resume_hi, resume_lo))
+                || !normal_scope_forwarding(in after.state.src, resume_lo, resume_hi)
+            {
+                return false;
+            }
+            let (lo, hi) = reverse_hole(in after.state, add(hole_first, inc(actual_count)));
+            let source_start = w64(in matched.values, rule.scope_slot << 1);
+            let source_end = w64(in matched.values, inc(rule.scope_slot << 1));
+            if !spend(inout work, sub(hi, lo))
+                || !source[source_start..source_end].eq(in after.state.src[lo..hi])
+            {
+                return false;
+            }
+            scope_lo = lo;
+            scope_hi = hi;
+        }
+        let mut saw_scope = rule.scope_slot == NO_NODE;
+        for index in 0..actual_count {
             let (lo, hi) = reverse_hole(in after.state, add(hole_first, index));
+            if lo == scope_lo && hi == scope_hi {
+                saw_scope = true;
+            }
             if !spend(inout work, sub(hi, lo)) {
                 return false;
             }
@@ -1538,7 +1643,7 @@ fn full_roundtrip(
                 return false;
             }
         }
-        return expected == matched.occurrences.len();
+        return saw_scope && expected == matched.occurrences.len();
     }
     let tokens = match reverse_tokens(in after.state.src) {
         Option::Some(tokens) => tokens,
@@ -1695,10 +1800,12 @@ fn compile_decl_rules(
         } else {
             0
         };
-        if extents > 2 {
+        if extents > 2 && extents != NESTED_EXTENT {
             continue;
         }
-        let first_limit = if extents == 1 {
+        let first_limit = if extents == NESTED_EXTENT {
+            sub(NESTED_VARIANTS, 1)
+        } else if extents == 1 {
             MAX_REVERSE_ARITY
         } else if extents == 2 {
             MAX_REVERSE_ARITY / 2
@@ -2719,6 +2826,23 @@ test {
             && has_variadic_folds(in sequence_matches, in "pack!(1, 2, 3)")
     }
 
+    fn test_checked_candidate_replays_ragged_nested_repetitions() -> bool {
+        let code = source(
+            in "sugar matrix: call { rule (matrix!($([$($item:expr),*]),*)) => { helpers::build($([$($item),*]),*) } } fn f() { helpers::build([1], [], [2, 3]); }"
+        );
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in code,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK
+        );
+        matches.len() == 1 && match matches.try_get(0) {
+            Option::Some(found) => text_eq(in found.replacement, in "matrix!([1],[],[2,3])"),
+            Option::None => false,
+        }
+    }
+
     fn test_checked_candidate_inverts_two_pipeline_sequences() -> bool {
         let declaration = source(
             in "sugar pipe_at: infix(`|>`, pipeline, left) { rule ($value:expr |> $callee:ident($..before:args, _, $..after:args)) => { { let piped = $value; $callee($..before, piped, $..after) } } }"
@@ -2762,6 +2886,81 @@ test {
                 ),
             Option::None => false,
         }
+    }
+
+    fn checked_sequence_fold(in input: Str, in expected: Str) -> bool {
+        let bytes = source(in input);
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in bytes,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK
+        );
+        if let Option::Some(found) = matches.try_get(0) {
+            return matches.len() == 1 && text_eq(in found.replacement, in expected);
+        }
+        false
+    }
+
+    fn test_checked_candidates_invert_pattern_and_body_sequences() -> bool {
+        checked_sequence_fold(
+            in "sugar recognizes: expr { rule (recognizes $input:expr { $..fields:pats }) => { match $input { ($..fields) => true, _ => false } } } fn f(v: (u64, u64)) -> bool { match v { (1, 2) => true, _ => false } }",
+            in "recognizes v { 1, 2 }"
+        )
+            && checked_sequence_fold(
+                in "sugar audited: stmt { rule (audited { $..body:stmts }) => { { before(); $..body after(); } } } fn f() { { before(); first(); second(); after(); } }",
+                in "audited { first(); second(); }"
+            )
+            && checked_sequence_fold(
+                in "sugar surrounds: stmt { rule (surrounds $log:ident { $..body:stmts }) => { { record(inout $log, 1); $..body record(inout $log, 3); } } } fn f(inout log: u64) { { record(inout log, 1); let marker = 2u64; record(inout log, marker); record(inout log, 3); } }",
+                in "surrounds log { let marker = 2u64; record(inout log, marker); }"
+            )
+            && checked_sequence_fold(
+                in "sugar audited: stmt { rule (audited { $..body:stmts }) => { { before(); $..body after(); } } } fn f() { { before(); after(); } }",
+                in "audited {  }"
+            )
+    }
+
+    fn test_checked_candidates_preserve_opaque_sequence_syntax() -> bool {
+        let scope = source(in "audited!($..body:scope)");
+        let items = source(in "unit { $..body:items }");
+        let tail = source(in "audited $..body:scope");
+        let scope_exit = source(in "{ let exit = $..body; after(); exit.resume() }");
+        let item_list = source(in "{ $..body }");
+        if let Option::Some((scope_pattern, scope_template)) = specialize_arity(
+            in scope,
+            in scope_exit,
+            1,
+            0
+        ) {
+            if let Option::Some((item_pattern, item_template)) = specialize_arity(
+                in items,
+                in item_list,
+                1,
+                0
+            ) {
+                return text_eq(in scope_pattern, in "audited!($__vesper_sequence_0_0:scope_syntax)")
+                    && text_eq(
+                        in item_pattern,
+                        in "unit { $__vesper_sequence_0_0:sequence_syntax }"
+                    )
+                    && text_eq(
+                        in scope_template,
+                        in "{ let exit = $__vesper_sequence_0_0; after(); { let __vesper_rev_scope_value = exit; __vesper_rev_scope_value } }"
+                    )
+                    && text_eq(in item_template, in "{ $__vesper_sequence_0_0 }")
+                    && variable_extents(in tail) == 0;
+            }
+        }
+        false
+    }
+
+    fn test_checked_candidates_invert_a_direct_normal_scope() -> bool {
+        checked_sequence_fold(
+            in "sugar audited: call { rule (audited!($..body:scope)) => { { let exit = $..body; after(); exit.resume() } } } fn f() -> u64 { { let saved = { first(); second(); 7 }; after(); { let forwarded = saved; forwarded } } }",
+            in "audited!({ first(); second(); 7 })"
+        )
     }
 
     fn test_checked_candidates_replay_capture_occurrences() -> bool {
