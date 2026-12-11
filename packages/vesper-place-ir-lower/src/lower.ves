@@ -1462,6 +1462,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         if target.kind == X_INDEX && array_type(in l, l.ast.ex(target.a)) != NONE32 {
             return array_index_assign(inout l, ex, target);
         }
+        let (site, pass) = element_site(inout l, ex);
+        if site != NONE64 {
+            return lower_element_site(inout l, id, ex, site, pass);
+        }
         let value = expr(inout l, ex.c);
         let mut syms: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let root = place(inout l, ex.b, inout syms, false);
@@ -1484,6 +1488,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return block(inout l, ex);
     }
     if kind == X_CALL {
+        let (site, pass) = element_site(inout l, ex);
+        if site != NONE64 {
+            return lower_element_site(inout l, id, ex, site, pass);
+        }
         return call(inout l, ex, id);
     }
     if kind == X_TRY {
@@ -1513,6 +1521,242 @@ pub fn expr(inout l: L, id: u64) -> u32 {
         return lower_match(inout l, ex);
     }
     control(inout l, ex)
+}
+
+// ----- field paths through sequence elements (`src/seq/element_paths.rs`) ------------
+//
+// `xs[i].f = v`, `xs[i].f.push(t)` and `g(inout xs[i].f)` borrow one element of
+// a sequence in place. Rust lowers the module its checker rewrote, in which
+// each is `match xs.try_get_mut(i) { Option::Some($elem) => <the form on
+// $elem.f>, Option::None => Fail::raise(RuntimeError::IndexOutOfBounds) }`. This
+// is the same lowering without the rewrite: the element view (`Seq TryGet` and
+// the match on it) is emitted here, and the form is lowered with `xs[i]` read as
+// the view's binding. A read of a non-copy element, an interval and an index
+// of an array place keep their own lowering.
+
+const ELEMENT_ALIAS_PREFIX: Str = "$elem";
+const OPTION_TYPE_NAME: Str = "Option";
+const OPTION_SOME_CTOR: Str = "Option::Some";
+const OPTION_NONE_CTOR: Str = "Option::None";
+const TRY_GET_LABEL: Str = "TryGet";
+const RUNTIME_ERROR_TYPE: Str = "RuntimeError";
+const INDEX_ERROR_CTOR: Str = "RuntimeError::IndexOutOfBounds";
+const RAISE_OPERATION: Str = "Fail::raise";
+const PAYLOAD_FIELD: Str = "0";
+// The low byte of a call argument's mode word is its pass.
+const CALL_ARG_PASS_MASK: u64 = 255;
+const CALL_ARG_EXPLICIT_BIT: u64 = 256;
+// The receiver's pass in a `Seq` instruction's operands: after the pool
+// entry and the argument count.
+const ELEMENT_VIEW_PASS_WORD: u64 = 2;
+
+// Whether `index`, the index operand of an `Index`, is an interval `lo..hi`.
+fn element_interval(in l: L, index: Ex) -> bool {
+    index.kind == X_RANGE || (index.kind == X_BINARY && n32(index.a) == l.dotdot_sym)
+}
+
+// `Rewriter::bottom`: the `Index` of a sequence or slice place that the
+// field and index chain `e` goes through, nearest the root, where `e` is `xs[i]`
+// followed by at least one field or index; NONE64 when there is none.
+fn element_bottom(inout l: L, e: u64) -> u64 {
+    let mut cur = e;
+    let mut found = NONE64;
+    loop {
+        if cur == NONE64 {
+            break;
+        }
+        let ex = l.ast.ex(cur);
+        if ex.kind == X_FIELD {
+            cur = ex.a;
+        } else if ex.kind == X_INDEX {
+            if element_interval(in l, l.ast.ex(ex.b)) {
+                break;
+            }
+            if cur != e {
+                let base = l.ast.ex(ex.a);
+                let ty = span_type(in l, base.s0, base.s1);
+                if is_seq_type(in l.ctx, ty) || is_slice_type(in l.ctx, ty) {
+                    let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                    if place(inout l, ex.a, inout path, false) != NONE32 {
+                        found = cur;
+                    }
+                }
+            }
+            cur = ex.a;
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+// Whether the elements of the sequence indexed at `site` are copy.
+fn element_copy(inout l: L, site: u64) -> bool {
+    let index = l.ast.ex(site);
+    let base = l.ast.ex(index.a);
+    let ty = span_type(in l, base.s0, base.s1);
+    let elem = l.ctx.types.arg(ty, 0);
+    elem != l.ctx.types.infer && copy_type(inout l, elem)
+}
+
+// `Rewriter::receiver_pass`: how the method of the call `ex` borrows its
+// receiver `callee.a`.
+fn element_receiver_pass(inout l: L, ex: Ex, callee: Ex) -> u8 {
+    let seq_res = resolve_seq_call(inout l.ctx, in l.ast, ex, callee, false);
+    if seq_res.matched && seq_res.has_receiver {
+        return seq_res.receiver_pass;
+    }
+    let base = l.ast.ex(callee.a);
+    let base_ty = span_type(in l, base.s0, base.s1);
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    path_text(in l, l.ctx.types.name(base_ty), n32(callee.b), inout text);
+    let qualified = l.ctx.names.lookup(in text.as_slice());
+    if qualified != NONE32 && is_fn(in l, qualified) {
+        let range = callee_params(inout l, qualified);
+        if (range & LOW32) != 0 {
+            return l.ast.param(wrapping_shr_u64(range, 32)).pass;
+        }
+    }
+    TyPass::In
+}
+
+// The element `Index` that the assignment or call `ex` borrows through, or
+// NONE64, and how it borrows it: a view is made where the form changes the
+// element (`inout`), or the element is not copy.
+fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
+    if ex.kind == X_ASSIGN {
+        return (element_bottom(inout l, ex.b), TyPass::Inout);
+    }
+    let callee = l.ast.ex(ex.a);
+    if callee.kind == X_FIELD {
+        let site = element_bottom(inout l, callee.a);
+        if site != NONE64 {
+            let pass = element_receiver_pass(inout l, ex, callee);
+            if pass == TyPass::Inout || !element_copy(inout l, site) {
+                return (site, pass);
+            }
+        }
+    }
+    for i in 0..ex.n {
+        let pair_at = add(ex.b, wrapping_mul(i, 2));
+        let mode = l.ast.x(pair_at);
+        let pass = wrapping_u8(mode & CALL_ARG_PASS_MASK);
+        if (mode & CALL_ARG_EXPLICIT_BIT) != 0 && pass != TyPass::Sink {
+            let site = element_bottom(inout l, l.ast.x(inc(pair_at)));
+            if site != NONE64 && (pass == TyPass::Inout || !element_copy(inout l, site)) {
+                return (site, pass);
+            }
+        }
+    }
+    (NONE64, TyPass::In)
+}
+
+// The anchor `id` (the assignment or call `ex`) lowered inside the view of
+// the element `site` it borrows through:
+// `match base.try_get_mut(index) { Some($elem) => <anchor on $elem>,
+// None => Fail::raise(RuntimeError::IndexOutOfBounds) }`.
+fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
+    let at = l.ast.ex(site);
+    let base = l.ast.ex(at.a);
+    let base_ty = span_type(in l, base.s0, base.s1);
+    let elem_ty = default_type(inout l.ctx.types, l.ctx.types.arg(base_ty, 0));
+    let option = intern(inout l.ctx, OPTION_TYPE_NAME);
+    let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    targs.push(elem_ty);
+    let option_ty = l.ctx.types.named(option, in targs);
+    let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    args.push(argument(inout l, at.a, TyPass::In, 0, 0));
+    args.push(argument(inout l, at.b, TyPass::Sink, 0, 0));
+    let label = intern(inout l.ctx, TRY_GET_LABEL);
+    let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
+    let view_at = l.operands.len();
+    put(inout l, pool_id, Tag::Pool);
+    put_args(inout l, in args);
+    if pass == TyPass::Inout && !l.native_scalar_handlers {
+        // The Wasm backend lends the receiver of the view of an element the
+        // form changes (`try_get_mut`) `inout`, as it does the views of a
+        // written `match xs.try_get_mut(i)` (`mark_mut_element_views`). The
+        // native backend reads views from their uses.
+        let lent = l.operands.try_set(add(view_at, ELEMENT_VIEW_PASS_WORD), widen_u64(TyPass::Inout));
+    }
+    let view = emit_at(inout l, Op::Seq, view_at, at.s0, at.s1, option_ty);
+
+    let some = intern(inout l.ctx, OPTION_SOME_CTOR);
+    let absent = intern(inout l.ctx, OPTION_NONE_CTOR);
+    let field = intern(inout l.ctx, PAYLOAD_FIELD);
+    let join = new_block(inout l);
+    let joined = fresh(inout l);
+    let out_ty = type_at(inout l, ex.s0, ex.s1);
+    set_val(inout l, joined, out_ty);
+    set_param(inout l, join, joined);
+    let some_block = new_block(inout l);
+    let none_block = new_block(inout l);
+    let ops_start = l.operands.len();
+    put(inout l, w(view), Tag::Value);
+    put(inout l, 2, Tag::Raw);
+    try_pattern(inout l, at, some, field, NONE32);
+    put(inout l, some_block, Tag::Block);
+    try_pattern(inout l, at, absent, NONE32, NONE32);
+    put(inout l, none_block, Tag::Block);
+    set_term(inout l, l.cur_block, Term::Match, ops_start);
+
+    // The `Some` arm binds the element to a fresh name, which the index
+    // expression takes the place of while the anchor is lowered.
+    let mark = l.alias_trail.len();
+    l.cur_block = some_block;
+    let number = fresh(inout l);
+    let element = slot_name(inout l, ELEMENT_ALIAS_PREFIX, number, NONE32, "");
+    let slot = slot_name(inout l, "$slot", number, element, "");
+    set_local(inout l, slot, elem_ty);
+    let bind_at = l.operands.len();
+    put(inout l, w(view), Tag::Value);
+    try_pattern(inout l, at, some, field, slot);
+    let _bound = emit_at(inout l, Op::Bind, bind_at, at.s0, at.s1, l.ctx.types.unit);
+    set_alias(inout l, element, slot);
+    let named = Ex {
+        kind: X_NAME,
+        s0: at.s0,
+        s1: at.s1,
+        a: widen_u64(element),
+        b: 0,
+        c: 0,
+        n: 0,
+        m: 0,
+        x: 0
+    };
+    let patched = l.ast.exs.try_set(site, named);
+    let value = expr(inout l, id);
+    let restored = l.ast.exs.try_set(site, at);
+    jump(inout l, l.cur_block, join, value);
+    restore(inout l, mark);
+
+    // Past the end the element raises as `xs[i]` does.
+    l.cur_block = none_block;
+    let error_type = intern(inout l.ctx, RUNTIME_ERROR_TYPE);
+    let error_ty = l.ctx.types.named0(error_type);
+    let error_ctor = intern(inout l.ctx, INDEX_ERROR_CTOR);
+    let data_at = l.operands.len();
+    put(inout l, w(error_ctor), Tag::Name);
+    put(inout l, 0, Tag::Raw);
+    let error = emit_at(inout l, Op::Data, data_at, at.s0, at.s1, error_ty);
+    let never = l.ctx.types.named0(l.ctx.world.k.never);
+    let raise = intern(inout l.ctx, RAISE_OPERATION);
+    let mut raise_args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
+    raise_args.push(Arg { pass: TyPass::Sink, value: error, root: 0, path: 0 });
+    let call_at = l.operands.len();
+    put(inout l, w(raise), Tag::Name);
+    put_args(inout l, in raise_args);
+    put(inout l, 1, Tag::Raw);
+    put(inout l, w(error_ty), Tag::Type);
+    put(inout l, 0, Tag::OptName);
+    let _raised = emit_at(inout l, Op::Call, call_at, at.s0, at.s1, never);
+    set_term(inout l, l.cur_block, Term::Unreachable, l.operands.len());
+    let dead = after_jump(inout l, at);
+    jump(inout l, l.cur_block, join, dead);
+
+    l.cur_block = join;
+    restore(inout l, mark);
+    joined
 }
 
 // `a.set(i, v)` on an array (a tuple of one repeated type): the element
