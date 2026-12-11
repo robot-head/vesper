@@ -1216,3 +1216,16 @@ fn whole_program_rejections_match_rust() {
     }
     assert!(differ.is_empty(), "{differ:#?}");
 }
+
+// A store into a shared slice whose offset reads the slice adds an E0301 loan
+// row to Rust's E0308 + E0307 that the Vesper walk does not model: it declines
+// the combination instead of answering the incomplete pair.
+#[test]
+fn shared_slice_store_beside_a_loan_read_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn f(in s: Slice[u32]) eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Vec::store(s, s.len(), Vec::splat[u32, 4](1))\n}";
+    let rows = rust(source).expect("rejected");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].code, "E0301");
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
