@@ -22,23 +22,24 @@ use @vesper/ignis-windows::{
     finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
     StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
     StorageTextureEvictionOutcome, StorageTextureLoadOutcome, begin_agility_storage_texture_load,
-    begin_agility_storage_texture_chain_load, complete_storage_texture_load,
-    discard_storage_texture_load, poll_storage_texture_load, ResidentStorageFileTexture,
-    evict_resident_storage_texture, quarantine_storage_file_texture, read_resident_storage_texture,
-    probe_resident_storage_texture_eviction, evict_resident_storage_buffer,
-    quarantine_storage_file_buffer, read_resident_storage_buffer, begin_resident_storage_readback,
-    poll_resident_storage_readback, finish_resident_storage_readback, StorageFileReloadOutcome,
-    reload_resident_storage_buffer, open_storage_buffer_pool, read_storage_buffer_pool_slot,
-    close_storage_buffer_pool, begin_storage_pool_readback, finish_storage_pool_readback,
-    quarantine_storage_buffer_pool, StoragePoolSubmitOutcome, submit_storage_pool_consumer,
-    poll_storage_pool_consumer, StoragePoolDiscardOutcome, discard_storage_pool_readback,
-    StoragePoolTryReadbackOutcome, try_finish_storage_pool_readback, poll_storage_pool_load,
-    StoragePoolCloseOutcome, StoragePoolReadbackOutcome, BufferGraphAllocation,
-    PendingStoragePoolReadback, StorageBufferPool, quarantine_storage_pool_readback,
-    BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind,
-    BufferGraphResource, CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal,
-    StorageBufferGraphOutcome, execute_storage_buffer_copy_graph, BufferGraphPass,
-    BufferGraphTextureCopy, BufferGraphTextureDirection, execute_agility_transfer_graph,
+    begin_agility_storage_texture_chain_load, begin_agility_sampled_storage_texture_load,
+    complete_storage_texture_load, discard_storage_texture_load, poll_storage_texture_load,
+    ResidentStorageFileTexture, evict_resident_storage_texture, quarantine_storage_file_texture,
+    read_resident_storage_texture, probe_resident_storage_texture_eviction,
+    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
+    begin_resident_storage_readback, poll_resident_storage_readback,
+    finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
+    open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
+    begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
+    StoragePoolSubmitOutcome, submit_storage_pool_consumer, poll_storage_pool_consumer,
+    StoragePoolDiscardOutcome, discard_storage_pool_readback, StoragePoolTryReadbackOutcome,
+    try_finish_storage_pool_readback, poll_storage_pool_load, StoragePoolCloseOutcome,
+    StoragePoolReadbackOutcome, BufferGraphAllocation, PendingStoragePoolReadback,
+    StorageBufferPool, quarantine_storage_pool_readback, BufferGraphBarrierBatch,
+    BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
+    CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal, StorageBufferGraphOutcome,
+    execute_storage_buffer_copy_graph, BufferGraphPass, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, execute_agility_transfer_graph,
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings, sample_storage_texture,
     close_storage_texture_session, dispatch_shared_heap_word,
     execute_shared_heap_compute_graph_with_inputs, execute_storage_heap_compute_graph_batch,
@@ -143,7 +144,9 @@ fn directstorage_roundtrip(
     };
     let mut footprint = ChunkSeq::new[u8]();
     let expected: u64 = 81985529216486895;
+    let shader_texel: u64 = 123;
     footprint.resize(272, 0);
+    footprint.try_write_u64_le(0, shader_texel);
     footprint.try_write_u64_le(264, expected);
     let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
         Result::Ok(bytes) => bytes,
@@ -162,6 +165,8 @@ fn directstorage_roundtrip(
         if outcome == 0 {
             outcome = match iocp_new_checked() {
                 Result::Ok(port) => {
+                    let mut sampled_mip = mip;
+                    sampled_mip.target.slice = 0;
                     let passed = resident_texture_roundtrip(
                         port,
                         in path,
@@ -177,6 +182,14 @@ fn directstorage_roundtrip(
                             bytes,
                             ResidentTextureTarget::Mip(mip),
                             Option::None
+                        )
+                        && resident_texture_roundtrip(
+                            port,
+                            in path,
+                            0,
+                            bytes,
+                            ResidentTextureTarget::ShaderMip(sampled_mip),
+                            Option::Some(shader_texel + TABLE_READBACK_TAG)
                         );
                     iocp_close(in port);
                     if passed { 0 } else { READBACK_ERROR }
@@ -192,6 +205,7 @@ fn directstorage_roundtrip(
 copy enum ResidentTextureTarget {
     Mip(StorageTextureMip),
     Chain(StorageTextureChain),
+    ShaderMip(StorageTextureMip),
 }
 
 fn resident_texture_roundtrip(
@@ -241,6 +255,32 @@ fn resident_texture_roundtrip(
                 in "",
                 policy
             ),
+        ResidentTextureTarget::ShaderMip(mip) => {
+            let shader = match compile_native_dxc(
+                DxcStage::DxcComputeCompatible,
+                in TAGGED_TABLE_SOURCE,
+                in "main"
+            ) {
+                Result::Ok(value) if value.status >= 0 => value,
+                _ => return false,
+            };
+            let empty = ChunkSeq::new[u8]();
+            begin_agility_sampled_storage_texture_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                mip,
+                0,
+                in "",
+                policy,
+                in empty.as_slice(),
+                in shader.dxil.as_slice()
+            )
+        },
     };
     let pending = match started {
         Result::Ok(pending) => pending,
