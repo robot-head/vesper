@@ -229,6 +229,8 @@ copy struct BranchLocal {
     pat: u32,
     step: u64,
     statement: u64,
+    statement_id: u32,
+    scope_end: u32,
     ty: u32,
     mutable: bool,
     outer: bool
@@ -539,7 +541,6 @@ pub fn plan_branch_locals(
                         return Option::None;
                     }
                 }
-                names.push(pattern.a);
                 let mut outer = false;
                 for k in 0..list_len(in l.ast, root.a) {
                     if list_at(in l.ast, root.a, k) == id {
@@ -569,6 +570,8 @@ pub fn plan_branch_locals(
                     pat: stmt.pat,
                     step: i,
                     statement: j,
+                    statement_id: id,
+                    scope_end: 0,
                     ty,
                     mutable: stmt.mutable,
                     outer
@@ -580,6 +583,9 @@ pub fn plan_branch_locals(
     }
     if locals.len() == 0 {
         return Option::Some(sink CopySlotPlan { locals: ChunkSeq::new[GeneratorLocal](), rows: 0 });
+    }
+    if !resolve_branch_shadow_scopes(in l, original.body, inout locals) {
+        return Option::None;
     }
     let mut reads = ChunkSeq::new[BranchRead]();
     let mut live = ChunkSeq::new[bool]();
@@ -600,7 +606,15 @@ pub fn plan_branch_locals(
                     } else {
                         local.outer && ex(in l, stmt.value).start > binding.start
                     };
-                    if !branch_local_reads(in l, stmt.value, name, in_scope, inout uses) {
+                    if !branch_scoped_reads(
+                        in l,
+                        stmt.value,
+                        name,
+                        i,
+                        in_scope,
+                        in locals,
+                        inout uses
+                    ) {
                         return Option::None;
                     }
                 }
@@ -610,7 +624,7 @@ pub fn plan_branch_locals(
                 };
                 let in_scope = j == local.step
                     || (local.outer && ex(in l, value).start > binding.start);
-                if !branch_local_reads(in l, value, name, in_scope, inout uses) {
+                if !branch_scoped_reads(in l, value, name, i, in_scope, in locals, inout uses) {
                     return Option::None;
                 }
                 live.push(j != local.step && uses.len() > before);
@@ -754,6 +768,103 @@ pub fn plan_branch_locals(
     }
     let rows = list_from(inout l, rows);
     Option::Some(sink CopySlotPlan { rows, locals: saved })
+}
+
+fn resolve_branch_shadow_scopes(in l: L, root: u32, inout locals: ChunkSeq[BranchLocal]) -> bool {
+    for i in 0..locals.len() {
+        let Option::Some(local) = locals.try_get(i) else {
+            return false;
+        };
+        let binding = pat_at(in l.ast, local.pat);
+        let mut shadowed = false;
+        for j in 0..locals.len() {
+            if let Option::Some(other) = locals.try_get(j) {
+                if i != j && pat_at(in l.ast, other.pat).a == binding.a {
+                    shadowed = true;
+                    break;
+                }
+            }
+        }
+        if !shadowed {
+            continue;
+        }
+        // The source block is allocated after the initializer it contains.
+        let statement = generator_statement(in l, local.statement_id);
+        let mut end = 0;
+        for id in inc(w(statement.value))..inc(w(root)) {
+            let node = ex(in l, n32(id));
+            if node.kind != EX_BLOCK {
+                continue;
+            }
+            for slot in 0..list_len(in l.ast, node.a) {
+                if list_at(in l.ast, node.a, slot) == local.statement_id {
+                    end = node.end;
+                    break;
+                }
+            }
+            if end != 0 {
+                break;
+            }
+        }
+        if end == 0 {
+            return false;
+        }
+        let mut scoped = local;
+        scoped.scope_end = end;
+        locals.try_set(i, scoped);
+    }
+    true
+}
+
+fn branch_scoped_reads(
+    in l: L,
+    id: u32,
+    name: u32,
+    owner: u64,
+    allowed: bool,
+    in locals: ChunkSeq[BranchLocal],
+    inout uses: ChunkSeq[u32]
+) -> bool {
+    let Option::Some(local) = locals.try_get(owner) else {
+        return false;
+    };
+    if local.scope_end == 0 {
+        return branch_local_reads(in l, id, name, allowed, inout uses);
+    }
+    let mut candidates = ChunkSeq::new[u32]();
+    if !branch_local_reads(in l, id, name, true, inout candidates) {
+        return false;
+    }
+    for i in 0..candidates.len() {
+        let read = u32_at(in candidates, i);
+        let position = ex(in l, read).start;
+        let mut selected: Option[u64] = Option::None;
+        let mut latest = 0;
+        for j in 0..locals.len() {
+            if let Option::Some(candidate) = locals.try_get(j) {
+                let binding = pat_at(in l.ast, candidate.pat);
+                let initializer = generator_statement(in l, candidate.statement_id).value;
+                if binding.a == name
+                    && ex(in l, initializer).end <= position
+                    && position < candidate.scope_end
+                    && binding.start >= latest
+                {
+                    latest = binding.start;
+                    selected = Option::Some(j);
+                }
+            }
+        }
+        let Option::Some(selected) = selected else {
+            return false;
+        };
+        if selected == owner {
+            if !allowed {
+                return false;
+            }
+            uses.push(read);
+        }
+    }
+    true
 }
 
 fn branch_local_reads(
