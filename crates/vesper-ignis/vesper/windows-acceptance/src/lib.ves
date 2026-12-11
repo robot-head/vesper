@@ -28,7 +28,8 @@ use @vesper/ignis-windows::{
     CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal, StorageBufferGraphOutcome,
     execute_storage_buffer_copy_graph, BufferGraphPass, BufferGraphTextureCopy,
     BufferGraphTextureDirection, execute_agility_transfer_graph,
-    execute_agility_profiled_transfer_graph, encode_graph_pass_timings
+    execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
+    open_storage_texture_session, sample_storage_texture, close_storage_texture_session
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -790,14 +791,22 @@ fn directstorage_shader_roundtrip(
         in sdk_path,
         in compiled.dxil.as_slice()
     );
-    let indexed = probe_storage_shader_readback(
+    let mut session = match open_storage_texture_session(AGILITY_SDK_VERSION, in sdk_path) {
+        Result::Ok(session) => session,
+        Result::Err(_) => {
+            remove_file(in path);
+            return SHADER_READBACK_ERROR;
+        },
+    };
+    let no_primary = ChunkSeq::new[u8]();
+    let indexed = sample_storage_texture(
+        inout session,
         in path,
         0,
         wrapping_u32(compressed.len()),
         mip,
-        AGILITY_SDK_VERSION,
-        in sdk_path,
-        in bindless.dxil.as_slice()
+        in bindless.dxil.as_slice(),
+        in no_primary.as_slice()
     );
     let automatic = execute_storage_texture_shader(
         in path,
@@ -809,17 +818,25 @@ fn directstorage_shader_roundtrip(
         in bindless.dxil.as_slice(),
         in compiled.dxil.as_slice()
     );
-    let no_primary = ChunkSeq::new[u8]();
-    let selected_table = execute_storage_texture_shader(
+    let selected_table = sample_storage_texture(
+        inout session,
         in path,
         0,
         wrapping_u32(compressed.len()),
         mip,
-        AGILITY_SDK_VERSION,
-        in sdk_path,
         in no_primary.as_slice(),
         in compiled.dxil.as_slice()
     );
+    let reused = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let closed = close_storage_texture_session(sink session);
     let rejected = execute_storage_texture_shader(
         in path,
         0,
@@ -842,6 +859,8 @@ fn directstorage_shader_roundtrip(
                     ))
         && automatic == Result::Ok(expected)
         && selected_table == Result::Ok(expected)
+        && reused == Result::Ok(expected)
+        && closed == Result::Ok(())
         && rejected
             == Result::Err(
                 StorageNativeError::ShaderSamplingFailed(ShaderDeliveryError::DeliveryInvalidInput)

@@ -7926,19 +7926,22 @@ fn open_storage_word_objects(
         Result::Ok(resource) => resource,
         Result::Err(error) => return Result::Err(StorageNativeError::Device(error)),
     };
-    if let Option::Some(_) = texture {
-        objects
-            .shader_view_heap = create_descriptor_heap(
-                device,
-                SHADER_VIEW_HEAP_KIND,
-                if storage_texture_slot(objects.sample) == STORAGE_DIRECT_INPUT_SLOT {
-                    RESOURCE_DESCRIPTOR_HEAP_CAPACITY
-                } else {
-                    STORAGE_SHADER_DESCRIPTOR_COUNT
-                },
-                SHADER_VISIBLE_HEAP
-            )?;
-    }
+    match texture {
+        Option::Some(_) if objects.shader_view_heap == 0 => {
+            objects
+                .shader_view_heap = create_descriptor_heap(
+                    device,
+                    SHADER_VIEW_HEAP_KIND,
+                    if storage_texture_slot(objects.sample) == STORAGE_DIRECT_INPUT_SLOT {
+                        RESOURCE_DESCRIPTOR_HEAP_CAPACITY
+                    } else {
+                        STORAGE_SHADER_DESCRIPTOR_COUNT
+                    },
+                    SHADER_VISIBLE_HEAP
+                )?;
+        },
+        _ => (),
+    };
     Result::Ok(())
 }
 
@@ -9230,6 +9233,141 @@ pub fn execute_storage_texture_shader(
         Option::Some(word) => Result::Ok(word),
         Option::None => Result::Err(StorageNativeError::InvalidRequestSize),
     }
+}
+
+/// A device and its shader-visible resource heap shared by texture sampling
+/// workloads. Borrow the session exclusively until each workload retires.
+pub linear struct StorageTextureSession {
+    storage: u64,
+    module: u64,
+    device: u64,
+    heap: u64,
+    quarantined: bool,
+}
+
+pub fn open_storage_texture_session(
+    sdk: u32,
+    in sdk_path: Str
+) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
+        Result::Ok(storage) => storage,
+        Result::Err(error) => return Result::Err(StorageNativeError::StorageUnavailable(error)),
+    };
+    let (module, device) = match storage_device(sdk, in sdk_path, true) {
+        Result::Ok(device) => device,
+        Result::Err(error) => {
+            let _ = IgnisWin32::FreeLibrary(storage);
+            return Result::Err(StorageNativeError::Device(error));
+        },
+    };
+    let heap = match create_descriptor_heap(
+        device,
+        SHADER_VIEW_HEAP_KIND,
+        RESOURCE_DESCRIPTOR_HEAP_CAPACITY,
+        SHADER_VISIBLE_HEAP
+    ) {
+        Result::Ok(heap) => heap,
+        Result::Err(error) => {
+            let _ = IgnisWin32::FreeLibrary(storage);
+            if !release_interface(device) {
+                return Result::Err(StorageNativeError::StorageReleaseFailed);
+            }
+            let _ = IgnisWin32::FreeLibrary(module);
+            return Result::Err(error);
+        },
+    };
+    Result::Ok(StorageTextureSession {
+        storage: storage,
+        module: module,
+        device: device,
+        heap: heap,
+        quarantined: false
+    })
+}
+
+pub fn sample_storage_texture(
+    inout session: StorageTextureSession,
+    in path: Str,
+    offset: u64,
+    compressed_size: u32,
+    mip: StorageTextureMip,
+    in shader: Slice[u8],
+    in table_fallback: Slice[u8]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    if session.quarantined {
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    let binding = match storage_texture_binding(mip, 1, 0) {
+        Option::Some(value) => value,
+        Option::None => return Result::Err(StorageNativeError::InvalidRequestSize),
+    };
+    let range = StorageBufferRange {
+        file_offset: offset,
+        file_bytes: compressed_size,
+        buffer_bytes: binding.bytes,
+        read_offset: 0,
+        gdeflate: true
+    };
+    if !storage_range_valid(range, binding.bytes) {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let sample = match open_storage_sampling_pipeline(
+        session.device,
+        in shader,
+        in table_fallback
+    ) {
+        Result::Ok(Option::Some(sample)) => sample,
+        Result::Ok(Option::None) => return Result::Err(StorageNativeError::ShaderViewUnavailable),
+        Result::Err(error) => return Result::Err(StorageNativeError::ShaderSamplingFailed(error)),
+    };
+    let mut objects = empty_storage_word_objects(Option::Some(sample));
+    objects.shader_view_heap = session.heap;
+    let mut ranges = ChunkSeq::new[StorageBufferRange]();
+    ranges.push(range);
+    let words = stream_storage_words(
+        session.storage,
+        session.device,
+        inout objects,
+        in path,
+        in ranges.as_slice(),
+        binding.bytes,
+        Option::Some(binding)
+    );
+    let result = match words {
+        Result::Ok(words) => match words.try_get(0) {
+            Option::Some(word) => Result::Ok(word),
+            Option::None => Result::Err(StorageNativeError::InvalidRequestSize),
+        },
+        Result::Err(error) if storage_release_uncertain(error) => {
+            session.quarantined = true;
+            return Result::Err(error);
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    objects.shader_view_heap = 0;
+    if !close_storage_objects(objects) {
+        session.quarantined = true;
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    result
+}
+
+/// Quarantines the native device and heap if completion became uncertain.
+pub fn close_storage_texture_session(
+    sink session: StorageTextureSession
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let StorageTextureSession { storage, module, device, heap, quarantined } = session;
+    if quarantined {
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    let heap_closed = release_interface(heap);
+    let device_closed = release_interface(device);
+    if !heap_closed || !device_closed {
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    let _ = IgnisWin32::FreeLibrary(storage);
+    let _ = IgnisWin32::FreeLibrary(module);
+    Result::Ok(())
 }
 
 fn storage_device(
