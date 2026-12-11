@@ -14076,6 +14076,26 @@ const RAY_VERTICES_PER_TRIANGLE: u64 = 3;
 const RAY_VERTEX_F32X3_BYTES: u64 = 12;
 const RAY_VERTEX_F32X3_FORMAT: u32 = 6;
 const RAY_GEOMETRY_BYTES: u64 = 56;
+const RAY_GEOMETRY_HEADER_BYTES: u64 = 8;
+const RAY_GEOMETRY_OMM_TRIANGLES: u32 = 2;
+const RAY_OMM_ARRAY: u32 = 2;
+const RAY_OMM_ARRAY_DESC_BYTES: u64 = 40;
+const RAY_OMM_LINKAGE_BYTES: u64 = 32;
+const RAY_OMM_DESC_BYTES: u64 = 8;
+const RAY_OMM_DESC_LEVEL: u64 = 4;
+const RAY_OMM_DESC_FORMAT_SHIFT: u32 = 16;
+const RAY_OMM_HISTOGRAM_BYTES: u64 = 12;
+const RAY_OMM_HISTOGRAM_LEVEL: u64 = 4;
+const RAY_OMM_HISTOGRAM_FORMAT: u64 = 8;
+const RAY_OMM_MAX_SUBDIVISION: u32 = 12;
+const RAY_OMM_TWO_STATE: u32 = 1;
+const RAY_OMM_FOUR_STATE: u32 = 2;
+const RAY_OMM_FORMAT_COUNT: u64 = 2;
+const RAY_OMM_SUBDIVISION_SHIFT: u32 = 2;
+const RAY_OMM_BITS_PER_BYTE: u64 = 8;
+const RAY_OMM_TRIANGLES_OFFSET: u64 = RAY_GEOMETRY_BYTES;
+const RAY_OMM_LINKAGE_OFFSET: u64 = RAY_OMM_TRIANGLES_OFFSET + RAY_GEOMETRY_BYTES;
+const RAY_OMM_GEOMETRY_BYTES: u64 = RAY_OMM_LINKAGE_OFFSET + RAY_OMM_LINKAGE_BYTES;
 const RAY_INSTANCE_BYTES: u64 = 64;
 const RAY_INSTANCE_ID_MASK_OFFSET: u64 = 48;
 const RAY_INSTANCE_BLAS_OFFSET: u64 = 56;
@@ -14091,6 +14111,84 @@ const RESOURCE_BARRIER_TYPE_UAV: u32 = 2;
 copy struct NativeRayScene {
     bottom: u64,
     top: u64,
+    micromaps: u64,
+}
+
+pub copy enum OpacityMicromapFormat {
+    OpacityTwoState,
+    OpacityFourState,
+}
+
+pub copy struct OpacityMicromap {
+    pub byte_offset: u32,
+    pub subdivision_level: u32,
+    pub format: OpacityMicromapFormat,
+}
+
+struct EncodedOpacityMicromaps {
+    descriptors: ChunkSeq[u8],
+    histogram: ChunkSeq[u8],
+}
+
+fn encode_opacity_micromaps(
+    in maps: Slice[OpacityMicromap],
+    data_bytes: u64
+) -> Result[EncodedOpacityMicromaps, ShaderDeliveryError] {
+    let mut descriptors = ChunkSeq::new[u8]();
+    let mut histogram = ChunkSeq::new[u8]();
+    let mut counts = ChunkSeq::new[u32]();
+    let levels = widen_u64(wrapping_add(RAY_OMM_MAX_SUBDIVISION, 1));
+    counts.resize(wrapping_mul(levels, RAY_OMM_FORMAT_COUNT), 0);
+    descriptors.resize(wrapping_mul(maps.len(), RAY_OMM_DESC_BYTES), 0);
+    for i in 0..maps.len() {
+        let Option::Some(map) = maps.try_get(i) else {
+            return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+        };
+        if map.subdivision_level > RAY_OMM_MAX_SUBDIVISION {
+            return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+        }
+        let format = match map.format {
+            OpacityMicromapFormat::OpacityTwoState => RAY_OMM_TWO_STATE,
+            OpacityMicromapFormat::OpacityFourState => RAY_OMM_FOUR_STATE,
+        };
+        let shift = wrapping_mul(map.subdivision_level, RAY_OMM_SUBDIVISION_SHIFT);
+        let bits = wrapping_mul(wrapping_shl_u64(1, shift), widen_u64(format));
+        let bytes = wrapping_add(bits, wrapping_sub(RAY_OMM_BITS_PER_BYTE, 1))
+            / RAY_OMM_BITS_PER_BYTE;
+        let offset = widen_u64(map.byte_offset);
+        if offset > data_bytes || bytes > wrapping_sub(data_bytes, offset) {
+            return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+        }
+        let bucket = wrapping_add(
+            wrapping_mul(widen_u64(map.subdivision_level), RAY_OMM_FORMAT_COUNT),
+            widen_u64(wrapping_sub(format, 1))
+        );
+        let count = counts.try_get(bucket).unwrap_or(0);
+        counts.try_set(bucket, wrapping_add(count, 1));
+        let entry = wrapping_mul(i, RAY_OMM_DESC_BYTES);
+        descriptors.try_write_u32_le(entry, map.byte_offset);
+        descriptors.try_write_u32_le(
+            wrapping_add(entry, RAY_OMM_DESC_LEVEL),
+            map.subdivision_level | wrapping_shl_u32(format, RAY_OMM_DESC_FORMAT_SHIFT)
+        );
+    }
+    for bucket in 0..counts.len() {
+        let count = counts.try_get(bucket).unwrap_or(0);
+        if count != 0 {
+            let entry = histogram.len();
+            histogram.resize(wrapping_add(entry, RAY_OMM_HISTOGRAM_BYTES), 0);
+            histogram.try_write_u32_le(entry, count);
+            histogram.try_write_u32_le(
+                wrapping_add(entry, RAY_OMM_HISTOGRAM_LEVEL),
+                wrapping_u32(bucket / RAY_OMM_FORMAT_COUNT)
+            );
+            histogram.try_write_u32_le(
+                wrapping_add(entry, RAY_OMM_HISTOGRAM_FORMAT),
+                wrapping_u32(wrapping_add(bucket % RAY_OMM_FORMAT_COUNT, 1))
+            );
+        }
+    }
+    Result::Ok(EncodedOpacityMicromaps { descriptors: descriptors, histogram: histogram })
 }
 
 pub linear struct NativeRaytracingPipeline {
@@ -14385,7 +14483,7 @@ pub fn open_verified_raytracing_pipeline_with_tables(
                 records: records,
                 has_miss: miss.len() != 0,
                 has_hit: hit_group.len() != 0,
-                scene: NativeRayScene { bottom: 0, top: 0 },
+                scene: NativeRayScene { bottom: 0, top: 0, micromaps: 0 },
                 quarantined: false
             }),
         Result::Err(error) => {
@@ -14524,12 +14622,17 @@ copy struct RaySceneUploads {
     bottom_scratch: u64,
     top_scratch: u64,
     geometry: u64,
+    omm_data: u64,
+    omm_records: u64,
+    omm_descriptor: u64,
+    omm_scratch: u64,
 }
 
 fn release_ray_scene(scene: NativeRayScene) -> bool eff [Ffi[IgnisWin32]] {
     let top_released = release_if_present(scene.top);
     let bottom_released = release_if_present(scene.bottom);
-    top_released && bottom_released
+    let micromaps_released = release_if_present(scene.micromaps);
+    top_released && bottom_released && micromaps_released
 }
 
 fn release_ray_scene_uploads(uploads: RaySceneUploads) -> bool eff [Ffi[IgnisWin32]] {
@@ -14538,7 +14641,19 @@ fn release_ray_scene_uploads(uploads: RaySceneUploads) -> bool eff [Ffi[IgnisWin
     let bottom_scratch = release_if_present(uploads.bottom_scratch);
     let top_scratch = release_if_present(uploads.top_scratch);
     let geometry = free_local_if_present(uploads.geometry);
-    vertices && instances && bottom_scratch && top_scratch && geometry
+    let omm_data = release_if_present(uploads.omm_data);
+    let omm_records = release_if_present(uploads.omm_records);
+    let omm_scratch = release_if_present(uploads.omm_scratch);
+    let omm_desc = free_local_if_present(uploads.omm_descriptor);
+    vertices
+        && instances
+        && bottom_scratch
+        && top_scratch
+        && geometry
+        && omm_data
+        && omm_records
+        && omm_scratch
+        && omm_desc
 }
 
 fn record_ray_structure_barrier(
@@ -14655,10 +14770,136 @@ fn ray_scene_instance(bottom_address: u64) -> ChunkSeq[u8] {
     bytes
 }
 
+fn upload_scene_bytes(
+    device: u64,
+    in bytes: Slice[u8],
+    inout resource: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let mut padded = ChunkSeq::new[u8]();
+    padded.extend(in bytes);
+    let mask = wrapping_sub(BUFFER_BYTES, 1);
+    padded.resize(wrapping_add(bytes.len(), mask) & ~mask, 0);
+    resource = create_buffer(device, HEAP_UPLOAD, RESOURCE_STATE_GENERIC_READ, padded.len())?;
+    upload_aligned_words(in padded, resource)
+}
+
+fn record_opacity_micromaps(
+    device: u64,
+    list: u64,
+    in data: Slice[u8],
+    in maps: EncodedOpacityMicromaps,
+    inout scene: NativeRayScene,
+    inout uploads: RaySceneUploads
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    upload_scene_bytes(device, in data, inout uploads.omm_data)?;
+    upload_scene_bytes(device, in maps.descriptors.as_slice(), inout uploads.omm_records)?;
+    uploads
+        .omm_descriptor = IgnisWin32::LocalAlloc(
+            LOCAL_ALLOC_FIXED,
+            wrapping_add(RAY_OMM_ARRAY_DESC_BYTES, maps.histogram.len())
+        );
+    if uploads.omm_descriptor == 0 {
+        return Result::Err(FenceProbeError::InvalidResourceAllocation);
+    }
+    let histogram = wrapping_add(uploads.omm_descriptor, RAY_OMM_ARRAY_DESC_BYTES);
+    let process = IgnisWin32::GetCurrentProcess();
+    let mut written = 0;
+    let ok = IgnisWin32::write_process_bytes(
+        process,
+        histogram,
+        in maps.histogram.as_slice(),
+        inout written
+    );
+    if ok == 0 || written != maps.histogram.len() {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    let desc = RayOmmArray {
+        histogram_count: wrapping_u32(maps.histogram.len() / RAY_OMM_HISTOGRAM_BYTES),
+        pad: 0,
+        histogram: histogram,
+        data: native_buffer_address(uploads.omm_data)?,
+        records: native_buffer_address(uploads.omm_records)?,
+        stride: RAY_OMM_DESC_BYTES
+    };
+    written = 0;
+    let ok = IgnisWin32::write_ray_omm_array(
+        process,
+        uploads.omm_descriptor,
+        in desc,
+        RAY_OMM_ARRAY_DESC_BYTES,
+        inout written
+    );
+    if ok == 0 || written != RAY_OMM_ARRAY_DESC_BYTES {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    let inputs = RayBuildInputs {
+        kind: RAY_OMM_ARRAY,
+        flags: RAY_BUILD_DEFAULT,
+        count: 1,
+        layout: RAY_ELEMENTS_ARRAY,
+        inputs: uploads.omm_descriptor
+    };
+    record_ray_structure(device, list, in inputs, inout scene.micromaps, inout uploads.omm_scratch)
+}
+
+fn write_omm_triangle_geometry(
+    address: u64,
+    vertex_address: u64,
+    vertex_count: u32,
+    opacity_array: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let triangles = wrapping_add(address, RAY_OMM_TRIANGLES_OFFSET);
+    let linkage = wrapping_add(address, RAY_OMM_LINKAGE_OFFSET);
+    write_triangle_geometry(triangles, vertex_address, vertex_count)?;
+    let linkage_desc = RayOmmLinkage {
+        indices: 0,
+        stride: 0,
+        format: RAY_NO_INDICES,
+        base: 0,
+        array: opacity_array
+    };
+    let process = IgnisWin32::GetCurrentProcess();
+    let mut written = 0;
+    let ok = IgnisWin32::write_ray_omm_linkage(
+        process,
+        linkage,
+        in linkage_desc,
+        RAY_OMM_LINKAGE_BYTES,
+        inout written
+    );
+    if ok == 0 || written != RAY_OMM_LINKAGE_BYTES {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    let geometry = RayOmmGeometry {
+        kind: RAY_GEOMETRY_OMM_TRIANGLES,
+        flags: 0,
+        triangles: wrapping_add(triangles, RAY_GEOMETRY_HEADER_BYTES),
+        linkage: linkage,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        pad3: 0
+    };
+    written = 0;
+    let ok = IgnisWin32::write_ray_omm_geometry(
+        process,
+        address,
+        in geometry,
+        RAY_GEOMETRY_BYTES,
+        inout written
+    );
+    if ok == 0 || written != RAY_GEOMETRY_BYTES {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    Result::Ok(())
+}
+
 fn build_ray_scene(
     device: u64,
     in vertices: Slice[u8],
     vertex_count: u32,
+    in data: Slice[u8],
+    in maps: EncodedOpacityMicromaps,
     inout scene: NativeRayScene,
     inout uploads: RaySceneUploads,
     inout copy: CopyObjects
@@ -14668,22 +14909,31 @@ fn build_ray_scene(
     copy.fence = create_fence(device, 0)?;
     copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
     copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
-    let mut padded = ChunkSeq::new[u8]();
-    padded.extend(in vertices);
-    let alignment_mask = wrapping_sub(BUFFER_BYTES, 1);
-    padded.resize(wrapping_add(vertices.len(), alignment_mask) & ~alignment_mask, 0);
-    uploads
-        .vertices = create_buffer(device, HEAP_UPLOAD, RESOURCE_STATE_GENERIC_READ, padded.len())?;
-    upload_aligned_words(in padded, uploads.vertices)?;
-    uploads.geometry = IgnisWin32::LocalAlloc(LOCAL_ALLOC_FIXED, RAY_GEOMETRY_BYTES);
+    upload_scene_bytes(device, in vertices, inout uploads.vertices)?;
+    let with_omm = maps.descriptors.len() != 0;
+    if with_omm {
+        record_opacity_micromaps(device, copy.list, in data, in maps, inout scene, inout uploads)?;
+    }
+    let geometry_bytes = if with_omm {
+        RAY_OMM_GEOMETRY_BYTES
+    } else {
+        RAY_GEOMETRY_BYTES
+    };
+    uploads.geometry = IgnisWin32::LocalAlloc(LOCAL_ALLOC_FIXED, geometry_bytes);
     if uploads.geometry == 0 {
         return Result::Err(FenceProbeError::InvalidResourceAllocation);
     }
-    write_triangle_geometry(
-        uploads.geometry,
-        native_buffer_address(uploads.vertices)?,
-        vertex_count
-    )?;
+    let vertex_address = native_buffer_address(uploads.vertices)?;
+    if with_omm {
+        write_omm_triangle_geometry(
+            uploads.geometry,
+            vertex_address,
+            vertex_count,
+            native_buffer_address(scene.micromaps)?
+        )?;
+    } else {
+        write_triangle_geometry(uploads.geometry, vertex_address, vertex_count)?;
+    }
     let bottom = RayBuildInputs {
         kind: RAY_BOTTOM_LEVEL,
         flags: RAY_BUILD_DEFAULT,
@@ -14727,6 +14977,25 @@ pub fn build_native_raytracing_scene(
     inout pipeline: NativeRaytracingPipeline,
     in vertices: Slice[u8]
 ) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let data = ChunkSeq::new[u8]();
+    let maps = ChunkSeq::new[OpacityMicromap]();
+    build_native_raytracing_scene_with_opacity(
+        inout pipeline,
+        in vertices,
+        in data.as_slice(),
+        in maps.as_slice()
+    )
+}
+
+/// Builds a triangle scene with one packed DXR micromap descriptor per triangle.
+/// An empty descriptor list builds opaque geometry. The raytracing pipeline
+/// must enable opacity micromaps when a scene carries them.
+pub fn build_native_raytracing_scene_with_opacity(
+    inout pipeline: NativeRaytracingPipeline,
+    in vertices: Slice[u8],
+    in data: Slice[u8],
+    in maps: Slice[OpacityMicromap]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let count = vertices.len() / RAY_VERTEX_F32X3_BYTES;
     if pipeline.quarantined
         || pipeline.scene.top != 0
@@ -14734,16 +15003,22 @@ pub fn build_native_raytracing_scene(
         || count != widen_u64(wrapping_u32(count))
         || count % RAY_VERTICES_PER_TRIANGLE != 0
         || vertices.len() % RAY_VERTEX_F32X3_BYTES != 0
+        || (maps.len() != 0 && maps.len() != count / RAY_VERTICES_PER_TRIANGLE)
     {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let mut scene = NativeRayScene { bottom: 0, top: 0 };
+    let encoded = encode_opacity_micromaps(in maps, data.len())?;
+    let mut scene = NativeRayScene { bottom: 0, top: 0, micromaps: 0 };
     let mut uploads = RaySceneUploads {
         vertices: 0,
         instances: 0,
         bottom_scratch: 0,
         top_scratch: 0,
-        geometry: 0
+        geometry: 0,
+        omm_data: 0,
+        omm_records: 0,
+        omm_descriptor: 0,
+        omm_scratch: 0
     };
     let mut copy = CopyObjects {
         queue: 0,
@@ -14760,6 +15035,8 @@ pub fn build_native_raytracing_scene(
         pipeline.device,
         in vertices,
         wrapping_u32(count),
+        in data,
+        in encoded,
         inout scene,
         inout uploads,
         inout copy

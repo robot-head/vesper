@@ -6,7 +6,7 @@
 //! from the shader cache prepared by the first run.
 
 use @vesper/ignis-shader::cache::{
-    ShaderCacheError, ShaderLayoutSelection, copy_shader_diagnostics, shader_program
+    ShaderCacheError, ShaderLayoutSelection, VerifiedShader, copy_shader_diagnostics, shader_program
 };
 use @vesper/ignis-shader::metadata::{MetadataError, WireField};
 use @vesper/ignis-shader::wire::{read_shader_wire_layout};
@@ -23,7 +23,8 @@ use @vesper/ignis-windows::{
     BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphPass,
     BufferGraphQueue, BufferGraphQueueKind, BufferGraphRaygenPass, BufferGraphResource,
     CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
-    ShaderDeliveryError, build_native_raytracing_scene, close_native_raytracing_pipeline,
+    OpacityMicromap, OpacityMicromapFormat, ShaderDeliveryError, build_native_raytracing_scene,
+    build_native_raytracing_scene_with_opacity, close_native_raytracing_pipeline,
     execute_native_raygen_word, execute_native_raygen_plan,
     open_verified_raytracing_pipeline_with_tables, store_verified_compute_shader_database,
     verify_compute_shader_delivery
@@ -59,6 +60,8 @@ const RAYTRACING_SCENE_ERROR: i32 = 16;
 const RAYTRACING_MISS_ERROR: i32 = 17;
 const RAYTRACING_PLAN_ERROR: i32 = 18;
 const RAYTRACING_CLOSE_ERROR: i32 = 19;
+const RAYTRACING_OMM_BUILD_ERROR: i32 = 20;
+const RAYTRACING_OMM_READBACK_ERROR: i32 = 21;
 const EXHAUSTED_FUEL: u64 = 1;
 const WASM_VERSION_OFFSET: u64 = 4;
 const WASM_CORE_VERSION: u32 = 1;
@@ -73,7 +76,7 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; TriangleHitGroup HitGroup = { \"\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit) : write(caller, miss, closesthit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; dx::HitObject hit = dx::HitObject::TraceRay(Scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, outcome); }";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig1 PipelineConfig = { 1, RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS }; TriangleHitGroup HitGroup = { \"\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit) : write(caller, miss, closesthit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; dx::HitObject hit = dx::HitObject::TraceRay(Scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, outcome); }";
 // The pinned DXC reflects the payload and triangle attributes ahead of Params.
 const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 3)";
 const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 3)";
@@ -83,6 +86,7 @@ const HIT_GROUP_EXPORT: Str = "HitGroup";
 const CLOSEST_HIT_EXPORT: Str = "Closest";
 const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
 const RAYGEN_PLAN_EXPECTED: u64 = 0x3f0000000000001b;
+const RAYGEN_TRANSPARENT_PLAN_EXPECTED: u64 = 0x0000000200000014;
 const TRIANGLE_NEGATIVE_HALF: u32 = 0xbf000000;
 const TRIANGLE_POSITIVE_HALF: u32 = 0x3f000000;
 const TRIANGLE_COORDINATE_BYTES: u64 = 4;
@@ -99,7 +103,10 @@ const RAYGEN_FENCE: u64 = 7;
 const RAYGEN_COPY_FENCE: u64 = 11;
 const RAYGEN_OUTPUT_BYTES: u64 = 8;
 
-fn verify_raygen_plan(inout pipeline: NativeRaytracingPipeline) -> bool eff [Ffi[IgnisWin32]] {
+fn verify_raygen_plan(
+    inout pipeline: NativeRaytracingPipeline,
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32]] {
     let mut queues = ChunkSeq::new[BufferGraphQueue]();
     queues.push(BufferGraphQueue {
         kind: BufferGraphQueueKind::BufferGraphDirect,
@@ -164,7 +171,7 @@ fn verify_raygen_plan(inout pipeline: NativeRaytracingPipeline) -> bool eff [Ffi
         RAYGEN_READBACK,
         inout signals
     );
-    result == Result::Ok(RAYGEN_PLAN_EXPECTED)
+    result == Result::Ok(expected)
         && signals.len() == queues.len()
         && signals.try_get(0)
             == Option::Some(ObservedQueueSignal { queue: RAYGEN_QUEUE, value: RAYGEN_FENCE })
@@ -226,7 +233,7 @@ fn verify_raytracing_library(
     if shader_program(in shader).shader_model != ARTIFACT_SHADER_MODEL {
         return RAYTRACING_LIBRARY_ERROR;
     }
-    match compile_shader_declaration(
+    let cached = match compile_shader_declaration(
         in store,
         in component,
         in declaration.as_slice(),
@@ -234,7 +241,7 @@ fn verify_raytracing_library(
         in vectors.as_slice(),
         0
     ) {
-        Result::Ok(CachedShader::CacheHit(_)) => (),
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
         _ => return RAYTRACING_LIBRARY_ERROR,
     };
     match compile_shader_declaration(
@@ -283,8 +290,57 @@ fn verify_raytracing_library(
         != Result::Ok(RAYGEN_EXPECTED)
     {
         RAYTRACING_MISS_ERROR
-    } else if !verify_raygen_plan(inout pipeline) {
+    } else if !verify_raygen_plan(inout pipeline, RAYGEN_PLAN_EXPECTED) {
         RAYTRACING_PLAN_ERROR
+    } else {
+        0
+    };
+    let closed = close_native_raytracing_pipeline(sink pipeline);
+    if result == 0 && closed != Result::Ok(()) {
+        return RAYTRACING_CLOSE_ERROR;
+    }
+    if result != 0 {
+        return result;
+    }
+    verify_opacity_micromaps(sink cached, in sdk_path, in triangle.as_slice())
+}
+
+fn verify_opacity_micromaps(
+    sink shader: VerifiedShader,
+    in sdk_path: Str,
+    in triangle: Slice[u8]
+) -> i32 eff [Ffi[IgnisWin32]] {
+    let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
+        AGILITY_VERSION,
+        in sdk_path,
+        sink shader,
+        in RAYGEN_EXPORT,
+        in MISS_EXPORT,
+        in HIT_GROUP_EXPORT,
+        in CLOSEST_HIT_EXPORT
+    ) {
+        Result::Ok(pipeline) => pipeline,
+        Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
+        Result::Err(_) => return RAYTRACING_OPEN_ERROR,
+    };
+    let mut masks = ChunkSeq::new[u8]();
+    masks.push(0);
+    let mut maps = ChunkSeq::new[OpacityMicromap]();
+    maps.push(OpacityMicromap {
+        byte_offset: 0,
+        subdivision_level: 1,
+        format: OpacityMicromapFormat::OpacityTwoState
+    });
+    let built = build_native_raytracing_scene_with_opacity(
+        inout pipeline,
+        in triangle,
+        in masks.as_slice(),
+        in maps.as_slice()
+    );
+    let result = if built != Result::Ok(()) {
+        RAYTRACING_OMM_BUILD_ERROR
+    } else if !verify_raygen_plan(inout pipeline, RAYGEN_TRANSPARENT_PLAN_EXPECTED) {
+        RAYTRACING_OMM_READBACK_ERROR
     } else {
         0
     };
