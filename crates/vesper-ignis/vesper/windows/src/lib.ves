@@ -301,6 +301,13 @@ fn create_and_read_fence(
 }
 
 fn open_device(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    open_device_on_adapter(module, 0)
+}
+
+fn open_device_on_adapter(
+    module: u64,
+    adapter: u64
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let create = match IgnisWin32::resolve_open_device(module, in CREATE_DEVICE.as_bytes()) {
         Result::Ok(Option::Some(value)) => value,
         Result::Ok(Option::None) =>
@@ -311,7 +318,7 @@ fn open_device(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]
     };
     let iid = device_iid();
     let mut device = 0;
-    let status = IgnisWin32::OpenDevice(create, 0, FEATURE_LEVEL_12_0, in iid, inout device);
+    let status = IgnisWin32::OpenDevice(create, adapter, FEATURE_LEVEL_12_0, in iid, inout device);
     if status < 0 {
         return Result::Err(FenceProbeError::DeviceCreateFailed(status));
     }
@@ -319,6 +326,95 @@ fn open_device(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]
         return Result::Err(FenceProbeError::InvalidInterface);
     }
     Result::Ok(device)
+}
+
+const DXGI_DLL: Str = "dxgi.dll";
+const CREATE_DXGI_FACTORY: Str = "CreateDXGIFactory2";
+const FACTORY_ENUM_WARP_SLOT: u64 = 27;
+
+fn open_dxgi_factory4(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let create = match IgnisWin32::resolve_create_dxgi_factory(
+        module,
+        in CREATE_DXGI_FACTORY.as_bytes()
+    ) {
+        Result::Ok(Option::Some(value)) => value,
+        Result::Ok(Option::None) =>
+            return Result::Err(FenceProbeError::RuntimeUnavailable(
+                EntryPointStatus::MissingEntryPoint
+            )),
+        Result::Err(_) => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let iid = Guid {
+        data1: 0x1bc6ea02,
+        data2: 0xef36,
+        data3: 0x464f,
+        byte0: 0xbf,
+        byte1: 0x0c,
+        byte2: 0x21,
+        byte3: 0xca,
+        byte4: 0x39,
+        byte5: 0xe5,
+        byte6: 0x16,
+        byte7: 0x8a
+    };
+    let mut factory = 0;
+    let status = IgnisWin32::CreateDxgiFactory(create, 0, in iid, inout factory);
+    created_object(status, factory)
+}
+
+fn dxgi_warp_adapter(factory: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let method = compute_method(factory, FACTORY_ENUM_WARP_SLOT)?;
+    let Option::Some(enumerate) = IgnisWin32::decode_enum_warp_adapter(method) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let iid = Guid {
+        data1: 0x2411e7e1,
+        data2: 0x12ac,
+        data3: 0x4ccf,
+        byte0: 0xbd,
+        byte1: 0x14,
+        byte2: 0x97,
+        byte3: 0x98,
+        byte4: 0xe8,
+        byte5: 0x53,
+        byte6: 0x4d,
+        byte7: 0xc0
+    };
+    let mut adapter = 0;
+    let status = IgnisWin32::EnumWarpAdapter(enumerate, factory, in iid, inout adapter);
+    created_object(status, adapter)
+}
+
+fn open_system_warp_device(module: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let dxgi = match load(in DXGI_DLL, SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
+    };
+    let result = open_warp_device_from_factory(module, dxgi);
+    let _ = IgnisWin32::FreeLibrary(dxgi);
+    result
+}
+
+fn open_warp_device_from_factory(
+    module: u64,
+    dxgi: u64
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let factory = open_dxgi_factory4(dxgi)?;
+    let adapter = dxgi_warp_adapter(factory);
+    let released = release_interface(factory);
+    let adapter = adapter?;
+    if !released {
+        let _ = release_interface(adapter);
+        return Result::Err(FenceProbeError::ReleaseFailed);
+    }
+    let device = open_device_on_adapter(module, adapter);
+    if !release_interface(adapter) {
+        if let Result::Ok(device) = device {
+            let _ = release_interface(device);
+        }
+        return Result::Err(FenceProbeError::ReleaseFailed);
+    }
+    device
 }
 
 fn open_sdk_factory(
@@ -10096,6 +10192,58 @@ fn open_storage_sampling_pipeline(
             storage_sample_pipeline(device, policy, in table_fallback),
         _ => Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
     }
+}
+
+/// Checks automatic shader selection against the system WARP adapter.
+/// Returns true for direct indexing and false for a descriptor table.
+pub fn probe_warp_storage_sampling_uses_direct_heap(
+    in primary: Slice[u8],
+    in table_fallback: Slice[u8]
+) -> Result[bool, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if storage_sample_binding(in primary)
+        != Option::Some(StorageSampleBinding::StorageSampleDirectHeap)
+        || storage_sample_binding(in table_fallback)
+            != Option::Some(StorageSampleBinding::StorageSampleDescriptorTable)
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        Result::Err(error) =>
+            return Result::Err(ShaderDeliveryError::DeliveryRuntime(
+                FenceProbeError::RuntimeUnavailable(error)
+            )),
+    };
+    let device = match open_system_warp_device(module) {
+        Result::Ok(device) => device,
+        Result::Err(error) => {
+            let _ = IgnisWin32::FreeLibrary(module);
+            return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
+        },
+    };
+    let result = match open_storage_sampling_pipeline(
+        device,
+        StorageHeapPolicy::PreferDirectHeap,
+        in primary,
+        in table_fallback
+    ) {
+        Result::Ok(Option::Some(pipeline)) => {
+            let released_pipeline = release_interface(pipeline.pipeline);
+            let released_root = release_interface(pipeline.root);
+            if released_pipeline && released_root {
+                Result::Ok(pipeline.binding == StorageSampleBinding::StorageSampleDirectHeap)
+            } else {
+                Result::Err(ShaderDeliveryError::DeliveryRelease)
+            }
+        },
+        Result::Ok(Option::None) => Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
+        Result::Err(error) => Result::Err(error),
+    };
+    if !release_interface(device) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    let _ = IgnisWin32::FreeLibrary(module);
+    result
 }
 
 fn direct_heap_supported(

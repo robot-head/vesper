@@ -48,9 +48,13 @@ use self::compute::{
     graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
 };
 use self::mesh_plan::verify_mesh_plan;
-use @vesper/ignis-windows::{StorageHeapPolicy, open_storage_texture_session_with_heap_policy};
+use @vesper/ignis-windows::{
+    StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
+    probe_warp_storage_sampling_uses_direct_heap
+};
 
 const PATH_ARGUMENT: u64 = 1;
+const WARP_FALLBACK_ENV: Str = "VESPER_IGNIS_WARP_FALLBACK";
 const MESH_PREVIEW_ENV: Str = "VESPER_IGNIS_MESH_PREVIEW";
 const MESH_PREVIEW_SDK: u32 = 715;
 const MESH_RECORD_BYTES: u32 = 4;
@@ -87,6 +91,7 @@ const PARALLEL_READBACK_ERROR: i32 = 10;
 const FIBER_READBACK_ERROR: i32 = 11;
 const POOL_READBACK_ERROR: i32 = 12;
 const TEXTURE_GRAPH_ERROR: i32 = 18;
+const WARP_DIRECT_HEAP_AVAILABLE: i32 = 19;
 const FIBER_COMPLETION_TIMEOUT_MS: u32 = 10000;
 const POOL_CONSUMER_POLL_BUDGET: u64 = 65536;
 const AGILITY_SDK_VERSION: u32 = 620;
@@ -1425,7 +1430,39 @@ fn mesh_state_acceptance(in sdk_path: Str) -> i32 eff [Ffi[IgnisWin32]] {
     }
 }
 
+fn warp_fallback_acceptance() -> i32 eff [Ffi[IgnisWin32]] {
+    let primary = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in DIRECT_HEAP_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let table = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    match probe_warp_storage_sampling_uses_direct_heap(
+        in primary.dxil.as_slice(),
+        in table.dxil.as_slice()
+    ) {
+        Result::Ok(false) => 0,
+        Result::Ok(true) => WARP_DIRECT_HEAP_AVAILABLE,
+        Result::Err(_) => SHADER_READBACK_ERROR,
+    }
+}
+
 pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs]] {
+    if let Option::Some(value) = var_bytes(in WARP_FALLBACK_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            return warp_fallback_acceptance();
+        }
+    }
     let path = match arg(PATH_ARGUMENT) {
         Option::Some(path) => path,
         Option::None => return USAGE_ERROR,
