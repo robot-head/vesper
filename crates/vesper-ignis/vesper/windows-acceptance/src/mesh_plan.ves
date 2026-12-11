@@ -3,8 +3,8 @@
 use @vesper/ignis-windows::{
     BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphMeshWorkGraphPass, BufferGraphPass,
     BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource, BufferGraphTextureCopy,
-    BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, NativeWorkGraph,
-    ObservedQueueSignal, TextureSubresource, execute_native_mesh_render_plan
+    BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, MeshWorkGraphExtent,
+    NativeWorkGraph, ObservedQueueSignal, TextureSubresource, execute_native_mesh_render_target_plan
 };
 
 const WAIT: u32 = 0;
@@ -15,13 +15,15 @@ const DRAW_SYNC: u32 = 0x40;
 const NO_ACCESS: u32 = 0x80000000;
 const DRAW_ACCESS: u32 = 0x8;
 const TEXEL_BYTES: u64 = 8;
-const TEXEL_FOOTPRINT: u64 = 256;
+const COPY_ROW_ALIGNMENT: u64 = 256;
 
 pub fn verify_mesh_plan(
     inout graph: NativeWorkGraph,
     in records: Slice[u8],
     record_count: u32,
-    expected: u64
+    extent: MeshWorkGraphExtent,
+    expected_first: u64,
+    expected_last: u64
 ) -> bool eff [Ffi[IgnisWin32]] {
     let direct = 0;
     let copy = 1;
@@ -30,6 +32,10 @@ pub fn verify_mesh_plan(
     let before_draw = 0;
     let before_copy = 2;
     let terminal = 1;
+    let pixels = wrapping_mul(widen_u64(extent.width), widen_u64(extent.height));
+    let row_bytes = wrapping_mul(widen_u64(extent.width), TEXEL_BYTES);
+    let mask = wrapping_sub(COPY_ROW_ALIGNMENT, 1);
+    let row_pitch = wrapping_add(row_bytes, mask) & ~mask;
     let mut queues = ChunkSeq::new[BufferGraphQueue]();
     queues.push(BufferGraphQueue {
         kind: BufferGraphQueueKind::BufferGraphDirect,
@@ -39,14 +45,14 @@ pub fn verify_mesh_plan(
     let mut resources = ChunkSeq::new[BufferGraphResource]();
     resources.push(BufferGraphResource {
         allocation: BufferGraphAllocation::BufferGraphRenderTarget(TextureSubresource {
-            mip: 0,
-            slice: 0
+            mip: 1,
+            slice: 1
         }),
-        bytes: TEXEL_BYTES
+        bytes: wrapping_mul(pixels, TEXEL_BYTES)
     });
     resources.push(BufferGraphResource {
         allocation: BufferGraphAllocation::BufferGraphReadback,
-        bytes: TEXEL_FOOTPRINT
+        bytes: wrapping_mul(row_pitch, widen_u64(extent.height))
     });
     let mut passes = ChunkSeq::new[BufferGraphPass]();
     passes.push(BufferGraphPass::BoundMeshWorkGraph(BufferGraphMeshWorkGraphPass {
@@ -90,10 +96,11 @@ pub fn verify_mesh_plan(
         access_after: NO_ACCESS
     });
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
-    let result = execute_native_mesh_render_plan(
+    let Result::Ok(result) = execute_native_mesh_render_target_plan(
         inout graph,
         in records,
         record_count,
+        extent,
         in queues.as_slice(),
         in resources.as_slice(),
         in passes.as_slice(),
@@ -102,8 +109,12 @@ pub fn verify_mesh_plan(
         in barriers.as_slice(),
         readback,
         inout signals
-    );
-    result == Result::Ok(expected)
+    ) else {
+        return false;
+    };
+    result.len() == pixels
+        && result.try_get(0) == Option::Some(expected_first)
+        && result.try_get(wrapping_sub(pixels, 1)) == Option::Some(expected_last)
         && signals.try_get(0)
             == Option::Some(ObservedQueueSignal { queue: direct, value: terminal })
         && signals.try_get(1) == Option::Some(ObservedQueueSignal { queue: copy, value: terminal })
