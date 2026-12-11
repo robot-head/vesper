@@ -10,7 +10,9 @@ use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_block_comment, k_comma, k_comment, k_eof, k_l_brace, k_lower, k_r_brace, k_semi, k_upper
 };
-use @vesper/front::lex::{lex_raw, token_end, trivia_kind};
+use @vesper/front::lex::{
+    lex_sugar_raw_with_limits, max_diagnostics, max_tokens, token_end, trivia_kind
+};
 use @vesper/front::util::{push_decimal};
 use @vesper/sugar::driver::{
     HelperAlias, Imports, PackageSugarCandidate, PackageSugarTier, expand_bounded, imports_none
@@ -265,7 +267,13 @@ pub fn plan_sugar_import(
         return Option::None;
     }
     let mut d = diags_new();
-    let tokens = lex_raw(in source.as_slice(), inout d);
+    let tokens = lex_sugar_raw_with_limits(
+        in source.as_slice(),
+        inout d,
+        MAX_SOURCE_BYTES,
+        max_tokens(),
+        max_diagnostics()
+    );
     if tokens.rejected || tokens.limited || d.code.len() != 0 {
         return Option::None;
     }
@@ -355,7 +363,11 @@ pub fn plan_sugar_import(
                 continue;
             }
             if probes == MAX_IMPORT_PROBES {
-                // An unexamined candidate could tie or outrank the selected one.
+                // Unexamined imports cannot tie an existing lexical binding.
+                // The checked overlay still verifies the selected fold.
+                if best_rank == rank(PackageSugarTier::Lex) {
+                    return finish_plan(sink best, sink alternatives);
+                }
                 return Option::None;
             }
             probes = wrapping_add(probes, 1);
@@ -543,7 +555,13 @@ test {
     fn edited_header(in source: Str) -> ChunkSeq[u8] {
         let mut diagnostics = diags_new();
         let bytes = source.as_bytes();
-        let tokens = lex_raw(in bytes, inout diagnostics);
+        let tokens = lex_sugar_raw_with_limits(
+            in bytes,
+            inout diagnostics,
+            MAX_SOURCE_BYTES,
+            max_tokens(),
+            max_diagnostics()
+        );
         let edit = import_edit(
             in bytes,
             in tokens,
@@ -1690,8 +1708,22 @@ test {
         let before = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
         let shifted = "// A different source position for every lifted function.\ncopy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
         let different = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 3, Marker::Later => 2 } } }";
-        compare(in before, in shifted).unwrap_or(false)
+        has_handler_payload(in before).unwrap_or(false)
+            && compare(in before, in shifted).unwrap_or(false)
             && !compare(in before, in different).unwrap_or(true)
+    }
+
+    fn has_handler_payload(in source: Str) -> Option[bool] {
+        let lower = lower_source(in source);
+        let world = lint_sugar_world(in source, in lower.ast, false)?;
+        if world.l.ast.hds.len() != 1 {
+            return Option::Some(false);
+        }
+        let pool = world.l.ast.handler(0).pool;
+        Option::Some(
+            pool < world.l.program.pool_count()
+                && world.l.program.pool_row(pool).kind == PoolKind::Expr
+        )
     }
 
     fn test_checked_sugar_equivalence_preserves_box_overwrite_timing() -> bool {
