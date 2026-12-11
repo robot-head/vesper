@@ -10048,39 +10048,6 @@ fn run_shared_heap_compute_graph(
     }
 }
 
-fn load_shared_graph_input(
-    inout objects: StorageWordObjects,
-    in session: StorageTextureSession,
-    in path: Str,
-    range: StorageBufferRange
-) -> Result[ResidentAsset, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    open_storage_word_objects(
-        session.storage,
-        session.device,
-        inout objects,
-        in path,
-        range.buffer_bytes,
-        Option::None
-    )?;
-    let port = match iocp_new_checked() {
-        Result::Ok(port) => port,
-        Result::Err(error) => return Result::Err(StorageNativeError::CompletionPortFailed(error)),
-    };
-    let mut dispatcher = iocp_dispatcher_new(port, widen_u64(STORAGE_STATUS_COUNT));
-    let request = storage_request(objects, range, Option::None);
-    let resident = submit_storage_buffer(
-        inout dispatcher,
-        session.device,
-        objects.queue,
-        objects.fence,
-        objects.status,
-        STORAGE_FENCE_VALUE,
-        in request
-    );
-    iocp_close(in port);
-    resident
-}
-
 /// Streams a buffer into VRAM, then binds it as the graph's read-only SRV.
 /// The resource and its lease remain live until all graph queues retire.
 pub fn execute_storage_heap_compute_graph(
@@ -10168,6 +10135,144 @@ linear struct StorageGraphLease {
     resident: ResidentAsset,
     objects: StorageWordObjects,
     next: Option[Box[StorageGraphLease]],
+}
+
+linear struct PendingStorageGraphLoad {
+    input: StorageGraphInput,
+    objects: StorageWordObjects,
+    flight: PendingStorageRequest,
+    generation: u64,
+    next: Option[Box[PendingStorageGraphLoad]],
+}
+
+fn enqueue_storage_graph_loads(
+    in session: StorageTextureSession,
+    in path: Str,
+    in streamed: Slice[StorageGraphInput],
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    inout pending: Option[Box[PendingStorageGraphLoad]]
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    for i in 0..streamed.len() {
+        let Option::Some(input) = streamed.try_get(i) else {
+            return Result::Err(StorageNativeError::InvalidRequestSize);
+        };
+        let mut objects = empty_storage_word_objects(Option::None);
+        let generation = wrapping_add(STORAGE_FENCE_VALUE, i);
+        let begun = match open_storage_word_objects(
+            session.storage,
+            session.device,
+            inout objects,
+            in path,
+            input.range.buffer_bytes,
+            Option::None
+        ) {
+            Result::Ok(_) =>
+                begin_buffer_range(
+                    inout dispatcher,
+                    session.device,
+                    objects,
+                    input.range,
+                    generation
+                ),
+            Result::Err(error) => Result::Err(error),
+        };
+        match begun {
+            Result::Ok(flight) => {
+                scheduler_apply_step(inout scheduler, StepKind::Io(generation));
+                let next = replace(inout pending, Option::None);
+                let node = PendingStorageGraphLoad {
+                    input: input,
+                    objects: objects,
+                    flight: flight,
+                    generation: generation,
+                    next: next
+                };
+                let empty = replace(inout pending, Option::Some(Box::new(sink node)));
+                // The slot was emptied immediately above.
+                abandon_storage_graph_loads(inout dispatcher, sink empty);
+            },
+            Result::Err(error) => {
+                if !close_storage_objects(objects) {
+                    return Result::Err(StorageNativeError::StorageReleaseFailed);
+                }
+                return Result::Err(error);
+            },
+        }
+    }
+    Result::Ok(())
+}
+
+fn abandon_storage_graph_loads(
+    inout dispatcher: IocpDispatcher,
+    sink pending: Option[Box[PendingStorageGraphLoad]]
+) eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match pending {
+        Option::None => (),
+        Option::Some(Box(PendingStorageGraphLoad {
+            input: _,
+            objects: _,
+            flight,
+            generation: _,
+            next
+        })) => {
+            abandon_storage_buffer(inout dispatcher, sink flight);
+            abandon_storage_graph_loads(inout dispatcher, sink next);
+        },
+    }
+}
+
+fn finish_storage_graph_loads(
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    sink pending: Option[Box[PendingStorageGraphLoad]],
+    inout imported: ChunkSeq[BufferGraphImportedBuffer],
+    inout leases: Option[Box[StorageGraphLease]],
+    inout outcome: Result[Unit, StorageNativeError]
+) eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match pending {
+        Option::None => (),
+        Option::Some(Box(PendingStorageGraphLoad { input, objects, flight, generation, next })) => {
+            match complete_storage_buffer(
+                inout dispatcher,
+                inout scheduler,
+                sink flight,
+                generation
+            ) {
+                Result::Ok(resident) => {
+                    imported.push(BufferGraphImportedBuffer {
+                        index: widen_u64(input.view.resource),
+                        resource: objects.resource
+                    });
+                    let previous = replace(inout leases, Option::None);
+                    let lease = StorageGraphLease {
+                        resident: resident,
+                        objects: objects,
+                        next: previous
+                    };
+                    let empty = replace(inout leases, Option::Some(Box::new(sink lease)));
+                    let _ = release_storage_graph_leases(sink empty, false);
+                },
+                Result::Err(error) => {
+                    if storage_release_uncertain(error) {
+                        outcome = Result::Err(error);
+                    } else if !close_storage_objects(objects) {
+                        outcome = Result::Err(StorageNativeError::StorageReleaseFailed);
+                    } else if outcome == Result::Ok(()) {
+                        outcome = Result::Err(error);
+                    }
+                },
+            }
+            finish_storage_graph_loads(
+                inout dispatcher,
+                inout scheduler,
+                sink next,
+                inout imported,
+                inout leases,
+                inout outcome
+            );
+        },
+    }
 }
 
 fn validate_storage_graph_input(
@@ -10274,40 +10379,40 @@ pub fn execute_storage_heap_compute_graph_batch(
         inputs.push(source.view);
     }
     inputs.extend(in additional_inputs);
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(error) => return Result::Err(StorageNativeError::CompletionPortFailed(error)),
+    };
+    let mut dispatcher = iocp_dispatcher_new(port, streamed.len());
+    let mut scheduler = scheduler_new();
+    let mut pending: Option[Box[PendingStorageGraphLoad]] = Option::None;
+    let mut outcome = enqueue_storage_graph_loads(
+        in session,
+        in path,
+        in streamed,
+        inout dispatcher,
+        inout scheduler,
+        inout pending
+    );
     let mut imported = ChunkSeq::new[BufferGraphImportedBuffer]();
     let mut leases: Option[Box[StorageGraphLease]] = Option::None;
-    for i in 0..streamed.len() {
-        // The preflight checked each row before any native request.
-        let Option::Some(source) = streamed.try_get(i) else {
-            break;
-        };
-        let mut objects = empty_storage_word_objects(Option::None);
-        match load_shared_graph_input(inout objects, in session, in path, source.range) {
-            Result::Ok(resident) => {
-                imported.push(BufferGraphImportedBuffer {
-                    index: widen_u64(source.view.resource),
-                    resource: objects.resource
-                });
-                let previous = replace(inout leases, Option::None);
-                let lease = StorageGraphLease {
-                    resident: resident,
-                    objects: objects,
-                    next: previous
-                };
-                let empty = replace(inout leases, Option::Some(Box::new(sink lease)));
-                let _ = release_storage_graph_leases(sink empty, false);
-            },
-            Result::Err(error) => {
-                let uncertain = storage_release_uncertain(error);
-                let current_released = uncertain || close_storage_objects(objects);
-                let earlier_released = release_storage_graph_leases(sink leases, uncertain);
-                session.quarantined = uncertain || !current_released || !earlier_released;
-                if !current_released || !earlier_released {
-                    return Result::Err(StorageNativeError::StorageReleaseFailed);
-                }
-                return Result::Err(error);
-            },
+    finish_storage_graph_loads(
+        inout dispatcher,
+        inout scheduler,
+        sink pending,
+        inout imported,
+        inout leases,
+        inout outcome
+    );
+    iocp_close(in port);
+    if let Result::Err(error) = outcome {
+        let uncertain = storage_release_uncertain(error);
+        let released = release_storage_graph_leases(sink leases, uncertain);
+        session.quarantined = uncertain || !released;
+        if !released {
+            return Result::Err(StorageNativeError::StorageReleaseFailed);
         }
+        return Result::Err(error);
     }
     let result = run_shared_heap_compute_graph(
         inout session,
