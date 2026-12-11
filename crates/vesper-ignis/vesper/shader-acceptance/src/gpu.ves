@@ -1,6 +1,7 @@
 //! Executes the cached WASI output on the native Windows backend.
 
 use @vesper/ignis-shader::{ShaderArtifactError};
+use @vesper/ignis-shader::material::material_shader;
 use @vesper/ignis-shader::cache::{ShaderCacheError, ShaderLayoutSelection};
 use @vesper/ignis-shader::metadata::{MetadataError};
 use @vesper/ignis-shader::wire::{read_shader_wire_layout_with_vectors};
@@ -24,7 +25,22 @@ const WORD_VECTOR_FIELD: u64 = 0;
 const WORD_ANNOTATION_ROOT: u64 = 0;
 const WORD_ANNOTATION_STRUCTURE: u64 = 1;
 const EXPECTED_WORD: u64 = 0xcafecafecafe00d5;
-const MATERIAL_SHADER: Str = "struct Word { vector<uint16_t, 8> lanes; uint trailer; }; RWStructuredBuffer<Word> output : register(u0); [RootSignature(\"UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { vector<float,8> latent; [unroll] for (uint lane = 0; lane < 8; ++lane) { latent[lane] = float(id.x + lane + 1); } float4 decoded = max(0.0, float4(dot(latent, vector<float,8>(1,0,1,0,1,0,1,0)) - 3.0, dot(latent, vector<float,8>(0,1,0,1,0,1,0,1)) - 2.0, dot(latent, vector<float,8>(-1,-1,-1,-1,1,1,1,1)) + 6.0, dot(latent, (vector<float,8>)1.0) - 40.0)); Word item; item.lanes = (vector<uint16_t,8>)0; item.lanes[0] = (uint16_t)decoded.r; item.lanes[1] = (uint16_t)decoded.g; item.lanes[2] = (uint16_t)decoded.b; item.lanes[3] = (uint16_t)decoded.a; item.trailer = id.x; output[id.x] = item; }";
+const MATERIAL_SHADER: Str = r#"
+struct Word { vector<uint16_t,8> lanes; uint trailer; };
+RWStructuredBuffer<Word> output : register(u0);
+[RootSignature("UAV(u0)")] [numthreads(8,1,1)]
+void main(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+    uint4 result = decodeMaterial(float(101 + lane + group.x), lane);
+    if (lane == 0) {
+        Word item;
+        item.lanes = (vector<uint16_t,8>)0;
+        [unroll] for (uint channel = 0; channel < 4; ++channel)
+            item.lanes[channel] = (uint16_t)result[channel];
+        item.trailer = group.x;
+        output[group.x] = item;
+    }
+}
+"#;
 const MATERIAL_DECODED_WORD: u64 = 0x000000160012000d;
 const STREAM_WAIT: u32 = 0;
 const STREAM_EXECUTE: u32 = 2;
@@ -117,12 +133,20 @@ pub fn verify_gpu_roundtrip(
         size: wire.size,
         alignment: wire.alignment,
     };
-    let (hlsl, expected) = if material_decode(in delivery) {
-        (MATERIAL_SHADER, MATERIAL_DECODED_WORD)
+    let (declaration, expected) = if material_decode(in delivery) {
+        let Option::Some(hlsl) = material_shader(in MATERIAL_SHADER) else {
+            return false;
+        };
+        (
+            shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in hlsl.as_str()),
+            MATERIAL_DECODED_WORD
+        )
     } else {
-        (WORD_SHADER, EXPECTED_WORD)
+        (
+            shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in WORD_SHADER),
+            EXPECTED_WORD
+        )
     };
-    let declaration = shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in hlsl);
     let Option::Some(source) = String::from_utf8(in declaration.as_slice()) else {
         return false;
     };
