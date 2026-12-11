@@ -58,7 +58,8 @@ use self::compute::{
 };
 use self::mesh_plan::verify_mesh_plan;
 use @vesper/ignis-shader::material::streamed_material_shader;
-use @vesper/ignis-windows::meshlets::{ClipVertex, Meshlet, append_meshlet, MESHLET_GRAPH};
+use @vesper/ignis-windows::meshlets::{ClipVertex, append_depth_meshlet, MESHLET_GRAPH};
+use @vesper/ignis-windows::depth::{new_depth_pyramid, refresh_depth, DepthBounds};
 use @vesper/ignis-windows::{
     StorageGDeflatePolicy, StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
     open_storage_texture_session_with_policies, probe_warp_storage_sampling_uses_direct_heap,
@@ -328,7 +329,12 @@ fn resident_texture_roundtrip(
         },
         StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => return false,
     };
-    match stream_texture(sink pending, inout dispatcher, inout scheduler, FIBER_COMPLETION_TIMEOUT_MS) {
+    match stream_texture(
+        sink pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    ) {
         StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
             let (texture, first) = match read_resident_storage_texture(sink texture) {
                 Result::Ok(result) => result,
@@ -554,7 +560,12 @@ fn directstorage_pool_roundtrip(
     let last_slot = wrapping_sub(slot_count, 1);
     let middle_slot = 1;
     let budget = wrapping_mul(widen_u64(slot_count), BUFFER_PLACEMENT_ALIGNMENT);
-    let mut pool = match open_budgeted_storage_pool(in path, wrapping_add(budget, 1), wrapping_add(slot_count, 1), first.buffer_bytes) {
+    let mut pool = match open_budgeted_storage_pool(
+        in path,
+        wrapping_add(budget, 1),
+        wrapping_add(slot_count, 1),
+        first.buffer_bytes
+    ) {
         Result::Ok(pool) => pool,
         Result::Err(_) => return false,
     };
@@ -1690,18 +1701,30 @@ fn meshlet_case(
     depth: u32,
     visible: bool
 ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let item = Meshlet {
-        a: clip_point(left, CLIP_ONE),
-        b: clip_point(right, CLIP_ONE),
-        c: clip_point(left, CLIP_LEFT),
-        d: clip_point(right, CLIP_LEFT),
-        depth00: 0,
-        depth01: 0,
-        depth10: 0,
-        depth11: depth
+    let width = widen_u64(MESH_TARGET_WIDTH);
+    let height = widen_u64(MESH_TARGET_HEIGHT);
+    let Option::Some(history) = new_depth_pyramid(width, height) else {
+        return false;
     };
+    let mut pyramid = history;
+    let mut samples = ChunkSeq::new[u32]();
+    let count = wrapping_mul(width, height);
+    samples.resize(count, 0);
+    samples.try_set(wrapping_sub(count, 1), depth);
+    if !refresh_depth(inout pyramid, in samples.as_slice()) {
+        return false;
+    }
+    let bounds = DepthBounds { left: 0, top: 0, right: width, bottom: height };
     let mut bytes = ChunkSeq::new[u8]();
-    if !append_meshlet(inout bytes, in item) {
+    if !append_depth_meshlet(
+        inout bytes,
+        in pyramid,
+        bounds,
+        clip_point(left, CLIP_ONE),
+        clip_point(right, CLIP_ONE),
+        clip_point(left, CLIP_LEFT),
+        clip_point(right, CLIP_LEFT)
+    ) {
         return false;
     }
     let extent = MeshWorkGraphExtent { width: MESH_TARGET_WIDTH, height: MESH_TARGET_HEIGHT };
