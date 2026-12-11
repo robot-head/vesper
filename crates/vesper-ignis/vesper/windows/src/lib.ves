@@ -139,6 +139,7 @@ const IUNKNOWN_RELEASE_SLOT: u64 = 2;
 const DEVICE_CREATE_FENCE_SLOT: u64 = 36;
 const DEVICE_CHECK_FEATURE_SUPPORT_SLOT: u64 = 13;
 const FENCE_GET_COMPLETED_VALUE_SLOT: u64 = 8;
+const FENCE_SET_EVENT_SLOT: u64 = 9;
 const D3D12_FENCE_FLAG_NONE: u32 = 0;
 const D3D12_DEVICE_REMOVED_VALUE: u64 = 18446744073709551615;
 const D3D12_FEATURE_OPTIONS12: u32 = 41;
@@ -2993,6 +2994,98 @@ fn retire_recorded_submission(
     }
 }
 
+const GRAPH_FENCE_COMPLETION_KEY: u64 = 2;
+
+fn await_graph_fence_packet(
+    inout dispatcher: IocpDispatcher,
+    point: RecordedSignal,
+    token: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let arm = match encoded_method(point.fence, FENCE_SET_EVENT_SLOT) {
+        Option::Some(pointer) => IgnisWin32::decode_set_fence_event(pointer),
+        Option::None => Option::None,
+    };
+    let arm = match arm {
+        Option::Some(arm) => arm,
+        Option::None => return Result::Err(FenceProbeError::QueueCompletionUncertain),
+    };
+    let (event, _) = IgnisWin32::CreateEventW(0, 0, 0, 0);
+    if event == 0 {
+        return Result::Err(FenceProbeError::QueueCompletionUncertain);
+    }
+    let watch = match iocp_dispatch_watch(
+        inout dispatcher,
+        event,
+        GRAPH_FENCE_COMPLETION_KEY,
+        token
+    ) {
+        Result::Ok(watch) => watch,
+        Result::Err(_) => {
+            let _ = IgnisWin32::CloseHandle(event);
+            return Result::Err(FenceProbeError::QueueCompletionUncertain);
+        },
+    };
+    if IgnisWin32::SetFenceEvent(arm, point.fence, point.value, event) < 0 {
+        let delivered = iocp_dispatch_forget(inout dispatcher, GRAPH_FENCE_COMPLETION_KEY, token);
+        let _ = iocp_close_event_watch(sink watch, delivered);
+        let _ = IgnisWin32::CloseHandle(event);
+        return Result::Err(FenceProbeError::QueueCompletionUncertain);
+    }
+    match iocp_dispatch_poll(
+        inout dispatcher,
+        GRAPH_FENCE_COMPLETION_KEY,
+        token,
+        wrapping_u32(CROSS_QUEUE_PROBE_TIMEOUT_MS)
+    ) {
+        Result::Ok(Option::Some(packet)) => {
+            let _ = iocp_close_event_watch(sink watch, true);
+            let _ = IgnisWin32::CloseHandle(event);
+            if !packet.ok {
+                return Result::Err(FenceProbeError::QueueCompletionUncertain);
+            }
+            match completed_value(point.fence) {
+                Result::Ok(value) if value >= point.value => Result::Ok(()),
+                Result::Err(FenceProbeError::DeviceRemoved) =>
+                    Result::Err(FenceProbeError::DeviceRemoved),
+                _ => Result::Err(FenceProbeError::QueueCompletionUncertain),
+            }
+        },
+        missing => {
+            let delivered = iocp_dispatch_forget(
+                inout dispatcher,
+                GRAPH_FENCE_COMPLETION_KEY,
+                token
+            );
+            let _ = iocp_close_event_watch(sink watch, delivered);
+            if delivered {
+                let _ = IgnisWin32::CloseHandle(event);
+            }
+            // The D3D12 runtime may still signal an armed event.
+            match missing {
+                Result::Ok(_) => Result::Err(FenceProbeError::QueueCompletionTimeout),
+                Result::Err(_) => Result::Err(FenceProbeError::QueueCompletionUncertain),
+            }
+        },
+    }
+}
+
+fn retire_recorded_submission_iocp(
+    inout progress: NativeSubmissionProgress,
+    inout dispatcher: IocpDispatcher,
+    inout observed: ChunkSeq[ObservedQueueSignal]
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    while progress.next < progress.signals.len() {
+        let point = match progress.signals.try_get(progress.next) {
+            Option::Some(point) => point,
+            Option::None => return Result::Err(FenceProbeError::QueueCompletionUncertain),
+        };
+        await_graph_fence_packet(inout dispatcher, point, wrapping_add(progress.next, 1))?;
+        observed.push(ObservedQueueSignal { queue: point.queue, value: point.value });
+        progress.next = wrapping_add(progress.next, 1);
+    }
+    Result::Ok(())
+}
+
 fn record_cross_queue_probe(
     device: u64,
     inout probe: CrossQueueProbe,
@@ -3281,7 +3374,56 @@ pub fn finish_cross_queue_readback(
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
     let mut progress = progress;
-    let result = match retire_recorded_submission(inout progress, inout signals) {
+    let retired = retire_recorded_submission(inout progress, inout signals);
+    collect_cross_queue_readback(
+        module,
+        device,
+        objects,
+        in queues.as_slice(),
+        in progress,
+        retired
+    )
+}
+
+/// Waits on a Pulse IOCP dispatcher before mapping and releasing the graph.
+pub fn finish_cross_queue_readback_iocp(
+    sink pending: PendingCrossQueueReadback,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
+    let mut progress = progress;
+    let retired = match iocp_new_checked() {
+        Result::Ok(port) => {
+            let mut dispatcher = iocp_dispatcher_new(port, 1);
+            let result = retire_recorded_submission_iocp(
+                inout progress,
+                inout dispatcher,
+                inout signals
+            );
+            iocp_close(in port);
+            result
+        },
+        Result::Err(_) => Result::Err(FenceProbeError::QueueCompletionUncertain),
+    };
+    collect_cross_queue_readback(
+        module,
+        device,
+        objects,
+        in queues.as_slice(),
+        in progress,
+        retired
+    )
+}
+
+fn collect_cross_queue_readback(
+    module: u64,
+    device: u64,
+    objects: CrossQueueProbe,
+    in queues: Slice[RecordedQueue],
+    in progress: NativeSubmissionProgress,
+    retired: Result[Unit, FenceProbeError]
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let result = match retired {
         Result::Ok(_) if objects.readback != 0 => transfer_cpu_word(objects.readback, false, 0),
         Result::Ok(_) => {
             let mut value = 0;
@@ -3306,7 +3448,7 @@ pub fn finish_cross_queue_readback(
         | Result::Err(FenceProbeError::QueueCompletionUncertain) =>
             result,
         _ => {
-            release_cross_queue_readback(module, device, objects, in queues.as_slice())?;
+            release_cross_queue_readback(module, device, objects, in queues)?;
             result
         },
     }
