@@ -2,8 +2,9 @@
 use self::merge::{copy_function_into};
 use self::generator_loans::{check_generator_sequence_loans};
 use self::generator_graph::{
-    scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps,
-    plan_branch_locals, lower_generator_returns, plan_copy_slots, restore_copy_slots, BranchContext
+    branch_generator_parameters, branch_owned_parameter, append_branch_step,
+    plan_generator_branches, merge_branch_jumps, plan_branch_locals, lower_generator_returns,
+    plan_copy_slots, restore_copy_slots, BranchContext
 };
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
@@ -189,7 +190,8 @@ pub copy struct GeneratorLocal {
     mutable: bool,
     owned: bool,
     tracked: bool,
-    linear: bool
+    linear: bool,
+    parameter: bool
 }
 
 pub copy struct GeneratorSource {
@@ -727,7 +729,10 @@ fn lower_generator(
     let mut flat_returns: u64 = 0;
     let scalar_dispatch = !linear && !method
         && captures == 0
-        && scalar_generator_parameters(in l, constructor.params, constructor.generics);
+        && branch_generator_parameters(in l, constructor.params, constructor.generics, false);
+    let branch_dispatch = scalar_dispatch
+        || (!linear && !method
+            && branch_generator_parameters(in l, constructor.params, constructor.generics, true));
     let mut requires_copy_slots = false;
     let mut steps = generator_steps(
         inout l,
@@ -740,7 +745,7 @@ fn lower_generator(
         inout flat_returns,
         inout requires_copy_slots
     );
-    let structured = supported
+    let mut structured = supported
         && (steps.len() != inc(expected) || (!scalar_dispatch && flat_returns != returns));
     if !structured && !flat && type_at(in l.ast, constructor.result).kind != INFERRED_TYPE {
         if let Option::Some(view) = suspended_view_binding(in l, in steps) {
@@ -758,7 +763,7 @@ fn lower_generator(
     }
     let mut entry: Option[u64] = Option::None;
     let mut copy_slots = 0;
-    if structured && scalar_dispatch {
+    if supported && branch_dispatch && (structured || !scalar_dispatch) {
         let mut planned = ChunkSeq::new[GeneratorStep]();
         let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
         let context = BranchContext {
@@ -807,6 +812,7 @@ fn lower_generator(
                 steps = planned;
                 locals = plan.locals;
                 copy_slots = plan.rows;
+                structured = true;
             } else {
                 entry = Option::None;
             }
@@ -836,7 +842,9 @@ fn lower_generator(
     } else {
         ordinary_controls = control_nodes;
     }
-    supported = supported && generator_local_owners_supported(in l, captures, in locals, linear);
+    let owner_captures = if entry.is_some() { 0 } else { captures };
+    supported = supported
+        && generator_local_owners_supported(in l, owner_captures, in locals, linear);
     let capture_flow = if supported
         && entry.is_none()
         && (captures != 0 || generator_has_local_owners(in locals))
@@ -1652,7 +1660,8 @@ pub fn generator_local(
         mutable,
         owned: tracked || cursor.is_some(),
         tracked,
-        linear
+        linear,
+        parameter: false
     }
 }
 
@@ -4503,7 +4512,9 @@ fn generator_capture_params(inout l: L, frame: GeneratorFrame, params: u32) {
     for i in 0..list_len(in l.ast, params) {
         let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)));
         if let Option::Some(param) = param {
-            if generator_capture_index(in l, frame.captures, param.name, false) != none() {
+            if generator_capture_index(in l, frame.captures, param.name, false) != none()
+                || (frame.entry.is_some() && branch_owned_parameter(in l.ast, param))
+            {
                 continue;
             }
             let value = if generator_slot_owner_type(in l.ast, param.ty) {
@@ -5632,6 +5643,9 @@ fn generator_frame(
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
+            if entry.is_some() && branch_owned_parameter(in l.ast, param) {
+                continue;
+            }
             let index = generator_capture_index(in l, captures, param.name, false);
             let (field_name, field_ty) = if index == none() {
                 (param.name, param.ty)
@@ -5736,6 +5750,9 @@ fn generator_frame(
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
+            if entry.is_some() && branch_owned_parameter(in l.ast, param) {
+                continue;
+            }
             let value = generator_name(inout l, frame.start, param.name);
             let index = generator_capture_index(in l, captures, param.name, false);
             if index != none() {
@@ -5752,8 +5769,13 @@ fn generator_frame(
     for i in 0..locals.len() {
         if let Option::Some(local) = locals.try_get(i) {
             push(inout l, local.field);
-            let empty = generator_option(inout l, frame.start, local.ty, none());
-            push(inout l, empty);
+            let value = if local.parameter {
+                generator_name(inout l, frame.start, local.name)
+            } else {
+                none()
+            };
+            let stored = generator_option(inout l, frame.start, local.ty, value);
+            push(inout l, stored);
         }
     }
     let initial = list_from(inout l, initial);
