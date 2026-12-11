@@ -2621,6 +2621,10 @@ fn check_verified_words(judge: &mut Judge) {
             .answer_with_env(&args, dir, &env)
             .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
         assert_eq!(built.code, 0, "words build: {}", show(&built));
+        // The executable is for LIB_TARGET; only that host can run it.
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            continue;
+        }
         // `chmod` is unsupported under WASI, so the build leaves it unmarked.
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
             .expect("mark the executable");
@@ -3570,7 +3574,7 @@ fn cli_front_answers_as_recorded() {
         let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         let mut families = Families(BTreeMap::new());
@@ -3782,7 +3786,7 @@ fn cli_emit_lean_answers_generator_fixtures() {
         let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         let emit_path = |path: &str| {
