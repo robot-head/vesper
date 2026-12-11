@@ -14054,6 +14054,8 @@ const RAY_SHADER_IDENTIFIER_SLOT: u64 = 3;
 const RAY_GLOBAL_ROOT_SLOT: u64 = 9;
 const RAY_SHADER_IDENTIFIER_BYTES: u64 = 32;
 const RAY_SHADER_TABLE_ALIGNMENT: u64 = 64;
+const RAY_MISS_TABLE_OFFSET: u64 = RAY_SHADER_TABLE_ALIGNMENT;
+const RAY_HIT_TABLE_OFFSET: u64 = RAY_MISS_TABLE_OFFSET + RAY_SHADER_TABLE_ALIGNMENT;
 const LIST_SET_RAY_PIPELINE_SLOT: u64 = 75;
 const LIST_DISPATCH_RAYS_SLOT: u64 = 76;
 const RAY_CONSTANTS_ROOT: u32 = 0;
@@ -14097,6 +14099,8 @@ pub linear struct NativeRaytracingPipeline {
     state: u64,
     root: u64,
     records: ChunkSeq[u8],
+    has_miss: bool,
+    has_hit: bool,
     scene: NativeRayScene,
     quarantined: bool,
 }
@@ -14191,7 +14195,45 @@ fn raytracing_root(
     };
     let iid = root_signature_iid();
     let status = IgnisWin32::GetWorkGraphRoot(get_root, properties, name, in iid, inout root);
+    if status < 0 {
+        return Result::Err(ShaderDeliveryError::DeliveryRootSignature(status));
+    }
     let _ = delivery_object(status, root)?;
+    Result::Ok(())
+}
+
+fn append_raytracing_record(
+    properties: u64,
+    in export: Str,
+    in root_shader: Str,
+    root: u64,
+    offset: u64,
+    inout records: ChunkSeq[u8]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if export.len() == 0 {
+        return Result::Ok(());
+    }
+    let name = shader_delivery_utf16(in export)?;
+    let identifier = raytracing_identifier(properties, name);
+    if !free_local_if_present(name) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    let identifier = identifier?;
+    let name = shader_delivery_utf16(in root_shader)?;
+    let mut export_root = 0;
+    let resolved = raytracing_root(properties, name, inout export_root);
+    let matched = root == export_root;
+    let name_released = free_local_if_present(name);
+    let root_released = release_if_present(export_root);
+    if !name_released || !root_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    resolved?;
+    if !matched {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    records.resize(offset, 0);
+    records.extend(in identifier.as_slice());
     Result::Ok(())
 }
 
@@ -14199,29 +14241,28 @@ fn raytracing_records(
     properties: u64,
     raygen: u64,
     in miss: Str,
+    in hit_group: Str,
+    in closest_hit: Str,
     inout root: u64
 ) -> Result[ChunkSeq[u8], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let mut records = raytracing_identifier(properties, raygen)?;
     raytracing_root(properties, raygen, inout root)?;
-    if miss.len() != 0 {
-        let name = shader_delivery_utf16(in miss)?;
-        let identifier = raytracing_identifier(properties, name);
-        let mut miss_root = 0;
-        let resolved = raytracing_root(properties, name, inout miss_root);
-        let matched = root == miss_root;
-        let name_released = free_local_if_present(name);
-        let root_released = release_if_present(miss_root);
-        if !name_released || !root_released {
-            return Result::Err(ShaderDeliveryError::DeliveryRelease);
-        }
-        let identifier = identifier?;
-        resolved?;
-        if !matched {
-            return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
-        }
-        records.resize(RAY_SHADER_TABLE_ALIGNMENT, 0);
-        records.extend(in identifier.as_slice());
-    }
+    append_raytracing_record(
+        properties,
+        in miss,
+        in miss,
+        root,
+        RAY_MISS_TABLE_OFFSET,
+        inout records
+    )?;
+    append_raytracing_record(
+        properties,
+        in hit_group,
+        in closest_hit,
+        root,
+        RAY_HIT_TABLE_OFFSET,
+        inout records
+    )?;
     Result::Ok(records)
 }
 
@@ -14230,6 +14271,8 @@ fn initialize_raytracing_pipeline(
     in dxil: Slice[u8],
     name: u64,
     in miss: Str,
+    in hit_group: Str,
+    in closest_hit: Str,
     inout state: u64,
     inout root: u64
 ) -> Result[ChunkSeq[u8], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
@@ -14240,7 +14283,14 @@ fn initialize_raytracing_pipeline(
     stage_raytracing_state(device, in dxil, inout state)?;
     let iid = state_object_properties2_iid();
     let properties = work_graph_interface(state, in iid)?;
-    let export = raytracing_records(properties, name, in miss, inout root);
+    let export = raytracing_records(
+        properties,
+        name,
+        in miss,
+        in hit_group,
+        in closest_hit,
+        inout root
+    );
     if !release_interface(properties) {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
@@ -14267,8 +14317,34 @@ pub fn open_verified_raytracing_pipeline_with_miss(
     in raygen: Str,
     in miss: Str
 ) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    open_verified_raytracing_pipeline_with_tables(
+        version,
+        in sdk_path,
+        sink shader,
+        in raygen,
+        in miss,
+        in "",
+        in ""
+    )
+}
+
+/// Resolves ray-generation, optional miss and optional hit-group exports
+/// under one global root signature. For a triangle hit group, supply its
+/// closest-hit shader for the root lookup and the group name for the record.
+pub fn open_verified_raytracing_pipeline_with_tables(
+    version: u32,
+    in sdk_path: Str,
+    sink shader: VerifiedShader,
+    in raygen: Str,
+    in miss: Str,
+    in hit_group: Str,
+    in closest_hit: Str
+) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let program = shader_program(in shader);
-    if program.shader_kind != LIBRARY_SHADER_KIND || program.shader_model != TARGET_SHADER_MODEL {
+    if program.shader_kind != LIBRARY_SHADER_KIND
+        || program.shader_model != TARGET_SHADER_MODEL
+        || (hit_group.len() == 0) != (closest_hit.len() == 0)
+    {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     let iid = device5_iid();
@@ -14286,6 +14362,8 @@ pub fn open_verified_raytracing_pipeline_with_miss(
                 in dxil.as_slice(),
                 name,
                 in miss,
+                in hit_group,
+                in closest_hit,
                 inout state,
                 inout root
             );
@@ -14305,6 +14383,8 @@ pub fn open_verified_raytracing_pipeline_with_miss(
                 state: state,
                 root: root,
                 records: records,
+                has_miss: miss.len() != 0,
+                has_hit: hit_group.len() != 0,
                 scene: NativeRayScene { bottom: 0, top: 0 },
                 quarantined: false
             }),
@@ -14324,6 +14404,7 @@ copy struct RaygenBinding {
     root: u64,
     table: u64,
     has_miss: bool,
+    has_hit: bool,
     scene: u64,
 }
 
@@ -14332,7 +14413,8 @@ fn raygen_binding(in pipeline: NativeRaytracingPipeline, table: u64) -> RaygenBi
         state: pipeline.state,
         root: pipeline.root,
         table: table,
-        has_miss: pipeline.records.len() > RAY_SHADER_IDENTIFIER_BYTES,
+        has_miss: pipeline.has_miss,
+        has_hit: pipeline.has_hit,
         scene: pipeline.scene.top
     }
 }
@@ -14371,7 +14453,12 @@ fn record_raygen(
         return Result::Err(FenceProbeError::InvalidInterface);
     }
     let (miss_address, miss_bytes) = if binding.has_miss {
-        (wrapping_add(table_address, RAY_SHADER_TABLE_ALIGNMENT), RAY_SHADER_IDENTIFIER_BYTES)
+        (wrapping_add(table_address, RAY_MISS_TABLE_OFFSET), RAY_SHADER_IDENTIFIER_BYTES)
+    } else {
+        (0, 0)
+    };
+    let (hit_address, hit_bytes) = if binding.has_hit {
+        (wrapping_add(table_address, RAY_HIT_TABLE_OFFSET), RAY_SHADER_IDENTIFIER_BYTES)
     } else {
         (0, 0)
     };
@@ -14381,9 +14468,9 @@ fn record_raygen(
         miss_address: miss_address,
         miss_bytes: miss_bytes,
         miss_stride: miss_bytes,
-        hit_address: 0,
-        hit_bytes: 0,
-        hit_stride: 0,
+        hit_address: hit_address,
+        hit_bytes: hit_bytes,
+        hit_stride: hit_bytes,
         callable_address: 0,
         callable_bytes: 0,
         callable_stride: 0,
@@ -14858,7 +14945,7 @@ fn dispatch_raygen_word(
 }
 
 /// Dispatches a single ray-generation shader with four root constants and one
-/// output word. The pipeline can carry one miss record.
+/// output word. The pipeline can carry one miss and one hit-group record.
 pub fn execute_native_raygen_word(
     inout pipeline: NativeRaytracingPipeline,
     in constants: Slice[u32]
@@ -14905,6 +14992,8 @@ pub fn close_native_raytracing_pipeline(
         state,
         root,
         records: _,
+        has_miss: _,
+        has_hit: _,
         scene,
         quarantined
     } = pipeline;
