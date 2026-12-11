@@ -836,9 +836,412 @@ fn main() -> i64 {
         r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
 "#,
     ),
+    (
+        "macro_he01",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_he02",
+        r#"macro k($x: expr, $y: expr) -> expr { quote { add2($x, $y) } }
+fn add2(a: i64, b: i64) -> i64 { a }
+fn main() -> i64 { k!(one, two) }
+"#,
+    ),
+    (
+        "macro_he03",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he04",
+        r#"macro k() -> expr { quote { { let a = 1; a } } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he05",
+        r#"macro k() -> expr { quote { zz } }
+macro j() -> expr { quote { yy } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he06",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn a() -> i64 { k!(first) }
+fn b() -> i64 { k!(second) }
+"#,
+    ),
+    (
+        "macro_he07",
+        r#"macro k($x: expr) -> expr { quote { { let q = $x; q } } }
+fn main(a: i64) -> i64 { k!(a::b) }
+"#,
+    ),
+    (
+        "macro_he08",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main(a: i64) -> i64 { let b = k!(a); k!(c) }
+"#,
+    ),
+    (
+        "macro_he09",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nope(1)) }
+"#,
+    ),
+    (
+        "macro_he10",
+        r#"macro k() -> expr { quote { let } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_hf01",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn __forge_local_0(a: i64) -> i64 { a }
+fn main(x: i64) -> i64 { let y = k!(x); y }
+"#,
+    ),
+    (
+        "macro_hf02",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(x: i64) -> i64 { let __forge_local_0 = 1; let z = k!(__forge_local_0); z }
+"#,
+    ),
+    (
+        "macro_hf03",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(__forge_local_1: i64, b: i64) -> i64 { let __forge_local_0 = k!(b); __forge_local_1 }
+"#,
+    ),
+    (
+        "macro_hf04",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(a: i64, b: i64) -> i64 { let __forge_local_2 = k!(a); let __forge_local_0 = k!(b); __forge_local_2 }
+"#,
+    ),
+    (
+        "macro_iag01",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro bump() -> expr { quote { inc(41) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { bump!() }
+"#,
+    ),
+    (
+        "macro_iag02",
+        r#"fn f(x: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / 2 + 1 }
+macro k() -> expr { quote { f(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag04",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k() -> expr { quote { { let a = inc(1); inc(a) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag05",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr) -> expr { quote { inc($x) } }
+fn a() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn b() -> u64 eff [Fail[ArithOverflow]] { let q = k!(2); k!(q) }
+"#,
+    ),
+    (
+        "macro_iag06",
+        r#"fn neg(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x }
+macro k() -> expr { quote { neg(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag07",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn two(x: u64) -> u64 eff [Fail[ArithOverflow]] { inc(inc(x)) }
+macro k() -> expr { quote { two(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag09",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x * 2 - 1 % 3 }
+macro k() -> expr { quote { m(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah01",
+        r#"fn d(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+macro k() -> expr { quote { d(4, 2) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah02",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn l(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn r(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { l(x); r(x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { a(x) / x }
+macro k() -> expr { quote { b(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah04",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($v: expr) -> expr { quote { a($v) } }
+macro j() -> expr { quote { a(7) } }
+fn one() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn two() -> u64 eff [Fail[ArithOverflow]] { j!() }
+"#,
+    ),
+    (
+        "macro_iah05",
+        r#"fn z(x: u64) -> u64 eff [Fail[RuntimeError]] { x / 0 }
+macro k() -> expr { quote { z(3) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah06",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x - 1 }
+macro k() -> expr { quote { { let a = s(2); let b = s(a); b } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah07",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 1 }
+macro k($x: expr) -> expr { quote { s($x) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(s(2)) }
+"#,
+    ),
+    (
+        "macro_iah09",
+        r#"fn f(x: u64) -> u64 { x }
+fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { f(x) + 1 }
+macro k() -> expr { quote { g(0) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah10",
+        r#"fn s(x: u64) -> u64 eff [Fail[RuntimeError]] { x % 7 / 2 }
+macro k() -> expr { quote { s(2) } }
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_iai01",
+        r#"fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn f(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { f(g(x), x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai02",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 2 }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { b(a(x)) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr, $y: expr) -> expr { quote { { let p = a($x); a($y) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(1, 2) }
+fn other() -> u64 eff [Fail[ArithOverflow]] { k!(3, 4) }
+"#,
+    ),
+    (
+        "macro_iai04",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { 0 - x }
+fn t(x: i64) -> i64 { x }
+macro k() -> expr { quote { { let a = t(1); n(a) } } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibo01",
+        r#"// leading comment
+fn helper(a: u64) -> u64 { a }
+
+macro twice(
+    $x: expr,
+    $y: expr
+) -> expr {
+    quote {
+        helper($x)
+    }
+}
+
+// between
+fn main() -> u64 {
+    twice!(
+        1,
+        2
+    )
+}
+"#,
+    ),
+    (
+        "macro_ibo02",
+        r#"macro  k ( $x : expr )  ->  expr  {  quote  {  wrapping_add( $x , 1 )  }  }
+fn main() -> u64 { k!( 5 ) }"#,
+    ),
+    (
+        "macro_ibo03",
+        r#"macro k($x: expr) -> expr { quote { $x } } // trailing
+/* block */ macro j() -> expr { quote { 1 } }
+fn main() -> u64 { k!(j!()) }
+"#,
+    ),
+    (
+        "macro_ibo04",
+        r#"macro a($x: expr, $y: expr, $z: expr) -> expr { quote { wrapping_add($x, wrapping_mul($y, $z)) } }
+macro unused() -> expr { quote { 7 } }
+fn f() -> u64 { a!(1, 2, 3) }
+fn g() -> u64 { a!(4, 5, 6) }
+"#,
+    ),
+    (
+        "macro_ibo05",
+        "macro k($x: expr) -> expr { quote { $x } }\r\nfn main() -> u64 { k!(1) }\r\n",
+    ),
+    (
+        "macro_ibo06",
+        r#"macro k() -> expr {
+    quote {
+        // inside comment
+        1
+    }
+}
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_ibm01",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { { let a = f(1); f(a) } } }
+fn main() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm02",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+fn b() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm03",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm04",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k($y: expr) -> expr { quote { f($y) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!(f(2)) }
+"#,
+    ),
+    (
+        "macro_ibm05",
+        r#"fn g(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { g(x) }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_icp01",
+        r#"fn safe() -> u64 { 1+1 } macro make() -> expr { quote { safe() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp02",
+        r#"fn s() -> u64 { 2 * 3 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp03",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { 1 + 2 + x } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp04",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 + 1 } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp05",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { 1 + 2 * x } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp06",
+        r#"fn s() -> u64 { let a = 1 + 1; a } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp09",
+        r#"fn s() -> u64 { 8 / 2 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq01",
+        r#"fn n() -> i64 { -1 } macro make() -> expr { quote { n() } } fn main() -> i64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq02",
+        r#"fn s() -> u8 eff [Fail[ArithOverflow]] { 200 + 200 } macro make() -> expr { quote { s() } } fn main() -> u8 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq03",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { -5 + x } macro make() -> expr { quote { n(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq04",
+        r#"fn s() -> u64 { 1 + 254 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq06",
+        r#"fn s(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x } macro make() -> expr { quote { s(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq07",
+        r#"fn s() -> i64 { let a = -7; a } macro make() -> expr { quote { s() } } fn main() -> i64 { make!() }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 415;
+const MIN_FORGE_INPUT_ANSWERS: usize = 682;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
@@ -876,6 +1279,9 @@ const FAMILY_TOOL_FACTS_REFUSALS: &str = "helper-tool-facts-refusals";
 const FAMILY_BUILD_PREFIX: &str = "helper-build-";
 /// Where the tool-facts syntax-error copies go under the scratch directory.
 const TOOL_FACTS_BROKEN_DIR: &str = "tool-facts-broken";
+/// Where the source lists of the `tool-facts lint` cases go under the
+/// fixtures directory.
+const TOOL_FACTS_LISTS_DIR: &str = "lint-lists";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -1424,8 +1830,9 @@ fn check_forge_programs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// `with_struct` and the nested, linear and generic types are outside it and
-/// are declined, so are the doc comments with a link or a non-ASCII text.
+/// Structs and enums of scalar fields are in it (slice 4); nested, linear and
+/// generic types are outside it and declined, so are the doc comments with a
+/// link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1501,12 +1908,53 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "types_generic",
         "struct G[T] { a: T }\nfn f() -> i64 { 0 }\n",
     ),
+    (
+        "effects_plain",
+        "effect Plain {\n    fn a() -> bool;\n}\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_sorted_docs",
+        "effect Zed { fn z(x: u8, y: i64) -> u8; fn a() -> bool; }\nlinear effect Tok { fn take() -> i64; }\n/// docs\neffect Plain {\n    /// op docs\n    fn a() -> bool;\n}\nfn work(x: u64) -> u64 eff [Plain, Fail[ArithOverflow]] { Plain::a(); x + 1 }\nfn idle(x: u64) -> u64 eff [Plain] { x }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_linear_handled",
+        "linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick() -> i64 eff [Counter] { Counter::next() }\n\nfn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Counter state counter = 0 in {\n            tick() + Counter::next()\n        } with {\n            return (value, counter) => value + counter,\n            next(counter, resume) => resume(counter, wrapping_add(counter, 1)),\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => -1,\n    }\n}\n",
+    ),
+    (
+        "effects_handled_row",
+        "effect Log { fn put(x: u32) -> bool; }\nfn emit(x: u32) -> bool eff [Log] { Log::put(x) }\nfn twice(x: u32) -> bool eff [Log] { emit(x); emit(x) }\nfn quiet(x: u32) -> bool { handle Log in { twice(x) } with { return v => v, put(x, resume) => resume(true) } }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_row_order",
+        "effect A { fn a() -> bool; }\neffect B { fn b(x: u8) -> u8; }\nfn both() -> u8 eff [B, A] { A::a(); B::b(1) }\nfn only_b() -> u8 eff [B, A] { B::b(2) }\n",
+    ),
+    (
+        "effects_name_clash",
+        "effect A { fn a() -> bool; }\nfn a() -> i64 { 1 }\nstruct A { x: u8 }\n",
+    ),
+    (
+        "effects_generic",
+        "effect G[T] { fn g(x: T) -> bool; }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("effects_only", "effect Only { fn go(x: u8) -> u8; }\n"),
+    (
+        "effects_alloc_row",
+        "effect Alloc { fn alloc() -> i64; }\nfn f() -> i64 eff [Alloc] { Alloc::alloc() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_cancel_row",
+        "effect Cancel { fn check() -> bool; }\nfn f() -> bool eff [Cancel] { Cancel::check() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_local_handle",
+        "effect E { fn op(x: u64) -> u64; }\nstruct S { a: u8 }\nfn f(v: u64) -> u64 eff [E] { let x = E::op(v); handle E in { E::op(2) } with { return r => r, op(x, resume) => resume(x) } }\n",
+    ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 17;
+const MIN_DOC_JSON_ANSWERS: usize = 50;
 
-/// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
-/// compiler, byte for byte, or declines.
+/// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
+/// from the shipped compiler, byte for byte, or decline.
 fn check_doc_json(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("doc-json");
@@ -1514,12 +1962,14 @@ fn check_doc_json(judge: &mut Judge) {
     for (name, text) in DOC_JSON_SOURCES {
         let path = work.join(format!("{name}.ves"));
         std::fs::write(&path, text).unwrap();
-        let args = vec![
-            String::from("doc"),
-            String::from("--json"),
-            path.to_string_lossy().into_owned(),
-        ];
-        judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        for json in [true, false] {
+            let mut args = vec![String::from("doc")];
+            if json {
+                args.push(String::from("--json"));
+            }
+            args.push(path.to_string_lossy().into_owned());
+            judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "doc json: {} answered, {} declined",
@@ -2587,6 +3037,28 @@ fn check_tool_facts(judge: &mut Judge) {
                 &path.to_string_lossy(),
                 "--package",
                 TOOL_FACTS_PACKAGES[at],
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        );
+    }
+    // `lint`: the facts of each source (and of its syntax-error twin) from a
+    // list of one path. A source the Rust-free `vesper` does not answer hands
+    // the whole command back, which the judge counts as a decline.
+    let lists = fixtures.join(TOOL_FACTS_LISTS_DIR);
+    std::fs::create_dir_all(&lists).unwrap();
+    for (label, path) in &inputs {
+        let list = lists.join(format!("{}.txt", label.replace('/', "__")));
+        std::fs::write(&list, format!("{}\n", path.display())).unwrap();
+        cases.push(
+            [
+                "tool-facts",
+                "lint",
+                "--source",
+                &list.to_string_lossy(),
                 "--out",
                 "{out}",
             ]

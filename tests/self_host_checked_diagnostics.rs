@@ -4641,7 +4641,8 @@ impl Rig {
 /// Loans on field places, each with whether Rust accepts it (the accepted ones
 /// must certify): an `inout` receiver reserves its place while the arguments
 /// evaluate, so an argument that only reads, or views a disjoint field, is
-/// fine; a match borrows a non-copy scrutinee place, not a copy one.
+/// fine; a match borrows a non-copy scrutinee place of a borrowed parameter (its
+/// arms may still read the rest of the record), not a copy one.
 const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
     ("fn run(inout r: Rig) { r.dst.push(r.peek(0)); }", true),
     (
@@ -4659,6 +4660,43 @@ const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
     (
         "fn run(inout r: Rig) { match r.dst.try_get(0) { Option::Some(x) => { r.dst.push(x); }, Option::None => {} } }",
         true,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { r.dst.push(2); } } }",
+        true,
+    ),
+    (
+        "fn run(in r: Rig) -> u64 { match r.kind { Kind::Plain => r.count, Kind::Fancy => r.total() } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
+        false,
+    ),
+    // A local shadowing a borrowed parameter is not that parameter.
+    (
+        "fn run(in r: Kind) { let r = Kind::Plain; match r { Kind::Plain => {}, Kind::Fancy => {} }; match r { Kind::Plain => {}, Kind::Fancy => {} }; }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { r.dst.push(2); } } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; r.dst.push(1); match k { Kind::Plain => {}, Kind::Fancy => {} } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; match r.kind { Kind::Plain => {}, Kind::Fancy => {} } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; let g = |x: u64| r.count; }",
+        false,
     ),
     (
         "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
@@ -8373,13 +8411,114 @@ fn wrong(n: u64) -> Result[u64, u64] {
 "##,
         false,
     ),
+    (
+        r##"// `break`, `continue` and `return` inside the arguments of a call that holds
+// an `inout` loan: E0402 each, as in Rust.
+fn put(inout acc: ChunkSeq[u64], x: u64) {
+    acc.push(x);
+}
+
+fn jumps(in v: Slice[u64]) -> u64 {
+    let mut acc = ChunkSeq::new[u64]();
+    for i in 0..v.len() {
+        put(inout acc, if i == 0 { break } else { i });
+        put(inout acc, if i == 1 { continue } else { i });
+    }
+    put(inout acc, if v.len() == 0 { return 0 } else { 1 });
+    acc.len()
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` inside a bounded generic function and its instances (Pact pass 2).
+copy struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Ord for Point {}
+
+fn first(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(0)
+}
+
+fn parse(in v: Slice[i64], at: u64) -> Result[i64, u64] {
+    match v.try_get(at) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(at),
+    }
+}
+
+fn larger[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Option[T] where T: Ord {
+    let x = first(in v)?;
+    match a.cmp(b) {
+        Less => Option::Some(b),
+        _ => Option::Some(a)
+    }
+}
+
+fn parsed[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Result[T, u64] where T: Ord {
+    let x = parse(in v, 0)?;
+    match a.cmp(b) {
+        Less => Result::Ok(b),
+        _ => Result::Ok(a)
+    }
+}
+
+fn use_it(in v: Slice[i64]) -> Option[Point] {
+    larger(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+
+fn use_parsed(in v: Slice[i64]) -> Result[Point, u64] {
+    parsed(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+"##,
+        true,
+    ),
+    (
+        include_str!("fixtures/option_try/question_mark_errors.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans_rejected.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans.ves"),
+        true,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn wrong(in v: Slice[u64]) -> u64 {
+    first(in v)?
+}
+"##,
+        false,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn mismatch(in v: Slice[u64]) -> Option[u64] {
+    let a = first(in v)?;
+    let b: bool = a;
+    Option::Some(a)
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 7;
+const MIN_TRY_CERTIFIED: usize = 9;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 5;
+const MIN_TRY_MATCHED: usize = 10;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
@@ -8690,4 +8829,85 @@ fn returns_refused_in_clauses_match_rust_or_decline() {
     tally.report("clause return sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Lent `for` loops whose body writes the iterated sequence, in modules that
+/// also hold a rewrite Rust applies after the loops (`?`, a boxed object):
+/// the second E0301 row's span is the loops' own, from the module as it was
+/// before the rewrite.
+const LENT_REWRITE_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn g(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; for v in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } Option::Some(wrapping_add(x, t)) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { for v in s { s.clear(); } let x = o?; for w in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub trait Shape { fn area(in self) -> u64; } pub struct Sq { pub side: u64 } impl Shape for Sq { fn area(in self) -> u64 { self.side } } fn f(inout s: ChunkSeq[V]) -> u64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Sq { side: 2 }); for v in s { s.clear(); } b.area() }",
+];
+
+#[test]
+fn lent_loops_beside_later_rewrites_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in LENT_REWRITE_SOURCES.iter().enumerate() {
+        let name = format!("lent rewrite {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("lent rewrite sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Wrong answers of the Rust-free `check` on tests/reject fixtures (#7212):
+/// the text of E0210 for a `for` over a sequence, an array or a slice (the
+/// rewritten `let`'s, but the range form keeps the `for`'s). The bool is
+/// whether the answer must be Rust's rows exactly.
+const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "fn f() -> u64 { let mut q: ChunkSeq[Option[u64]] = ChunkSeq::new(); q.push(Option::None); for Option::Some(x) in q {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let a: [Option[u64]; 2] = [Option::None, Option::None]; for Option::Some(x) in a {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f(in s: Slice[Option[u64]]) -> u64 { for Option::Some(x) in s {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { for Option::Some(x) in 0..3 {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn loop_rejections_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    for (i, (source, exact)) in LOOP_REJECT_SOURCES.iter().enumerate() {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "loop reject {i}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *exact {
+            assert_eq!(
+                answer,
+                Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(&answer, Answer::Declined(reason) if reason != CERTIFIED)
+                    || answer == Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {answer:?} for {source}"
+            );
+        }
+    }
 }
