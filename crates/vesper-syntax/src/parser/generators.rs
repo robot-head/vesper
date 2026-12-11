@@ -726,6 +726,15 @@ impl Parser<'_> {
         } else {
             conformances =
                 stream_conformances(&state_type, &constructor.generics, &methods[0], &span);
+            if owner.is_none()
+                && self.source.contains("try_next")
+                && let Some(instance) = conformances
+                    .iter()
+                    .find(|instance| instance.trait_ref.name == "TryStream")
+            {
+                // Stage 2 dispatches this qualified stream call through the frame.
+                methods.push(instance.methods[0].clone());
+            }
         }
         // The user body executes inside next. Each generated entry point
         // must carry the evidence originally available on the constructor.
