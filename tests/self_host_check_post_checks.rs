@@ -1430,6 +1430,34 @@ fn f(inout p: Program) {
 }
 fn main() -> u64 { 0 }
 "#,
+    // A frozen `let` named like a parameter, an `inout` method named like an
+    // `in` one of another type, and a slice read: no lend of a frozen binding.
+    r#"struct Names { n: u64 }
+struct Out { msg: ChunkSeq[u8] }
+impl Names {
+    pub fn size(in self, s: u32) -> u64 { widen_u64(s) }
+}
+impl Out {
+    pub fn size(inout self, s: u32) -> u64 {
+        self.msg.push(1);
+        widen_u64(s)
+    }
+}
+fn word(in b: Slice[u8], pos: u64) -> u64 {
+    b.try_read_u64_le(pos).unwrap_or(0)
+}
+fn reads(in names: Names, in b: Slice[u8]) -> u64 {
+    let w = word(in b, 0);
+    wrapping_add(names.size(3), w)
+}
+fn owner() -> u64 {
+    let names = Names { n: 1 };
+    let b = ChunkSeq::new[u8]();
+    let mut outp = Out { msg: ChunkSeq::new[u8]() };
+    wrapping_add(reads(in names, in b.as_slice()), wrapping_add(outp.size(2), names.n))
+}
+fn main() -> u64 { owner() }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1442,6 +1470,20 @@ impl Buf {
     }
 }
 fn main() -> u64 { 0 }
+"#,
+    // A real E0313: an `inout` method on a `let` without `mut`.
+    r#"struct Out { msg: ChunkSeq[u8] }
+impl Out {
+    pub fn size(inout self, s: u32) -> u64 {
+        self.msg.push(1);
+        widen_u64(s)
+    }
+}
+fn owner() -> u64 {
+    let outp = Out { msg: ChunkSeq::new[u8]() };
+    outp.size(2)
+}
+fn main() -> u64 { owner() }
 "#,
 ];
 
