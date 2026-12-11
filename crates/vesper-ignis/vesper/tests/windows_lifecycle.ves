@@ -8,7 +8,9 @@ use @vesper/ignis-windows::{
     BufferGraphTextureDirection, TextureSubresource, execute_agility_transfer_graph,
     BufferGraphRenderTargetClear, BufferGraphAllocation, BufferGraphBarrierBatch,
     BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
-    FenceProbeError, execute_bound_buffer_copy_graph, execute_agility_timed_transfer_graph
+    FenceProbeError, execute_bound_buffer_copy_graph, execute_agility_timed_transfer_graph,
+    DxcStage, ShaderDeliveryError, compile_native_dxc, open_native_work_graph,
+    native_work_graph_info, close_native_work_graph
 };
 use @vesper-std/env::arg;
 use self::compute::{execute_compute_acceptance, execute_graphics_acceptance, DRAW_OUTPUT_WORD};
@@ -22,7 +24,11 @@ const LIFECYCLE_TEST_READBACK_ERROR: i32 = 3;
 const LIFECYCLE_TEST_CROSS_QUEUE_ERROR: i32 = 4;
 const LIFECYCLE_TEST_COMPUTE_ERROR: i32 = 5;
 const LIFECYCLE_TEST_COMPUTE_ARGUMENT: u64 = 1;
+const LIFECYCLE_TEST_REQUIRE_WORK_GRAPHS_ARGUMENT: u64 = 2;
 const LIFECYCLE_TEST_DRAW_ERROR: i32 = 6;
+const LIFECYCLE_TEST_WORK_GRAPH_ERROR: i32 = 7;
+const WORK_GRAPH_PROGRAM: Str = "IgnisAcceptanceGraph";
+const WORK_GRAPH_SOURCE: Str = "[Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1, 1, 1)] [NumThreads(1, 1, 1)] void Entry() {}";
 
 copy enum LifecycleFixturePass {
     LifecycleBufferCopy,
@@ -49,6 +55,13 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[StdEnv]] {
         return LIFECYCLE_TEST_CROSS_QUEUE_ERROR;
     }
     if let Option::Some(_) = arg(LIFECYCLE_TEST_COMPUTE_ARGUMENT) {
+        let require_work_graphs = match arg(LIFECYCLE_TEST_REQUIRE_WORK_GRAPHS_ARGUMENT) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        if !work_graph_acceptance(require_work_graphs) {
+            return LIFECYCLE_TEST_WORK_GRAPH_ERROR;
+        }
         if !lifecycle_native_compute_readback() {
             return LIFECYCLE_TEST_COMPUTE_ERROR;
         }
@@ -94,6 +107,29 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[StdEnv]] {
     } else {
         LIFECYCLE_TEST_READBACK_ERROR
     }
+}
+
+fn work_graph_acceptance(required: bool) -> bool eff [Ffi[IgnisWin32]] {
+    let object = match compile_native_dxc(DxcStage::DxcLibrary, in WORK_GRAPH_SOURCE, in "") {
+        Result::Ok(object) if object.status >= 0 => object,
+        _ => return false,
+    };
+    let graph = match open_native_work_graph(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        in object.dxil.as_slice(),
+        in WORK_GRAPH_PROGRAM
+    ) {
+        Result::Ok(graph) => graph,
+        Result::Err(ShaderDeliveryError::DeliveryWorkGraphsUnsupported) => return !required,
+        Result::Err(_) => return false,
+    };
+    let info = native_work_graph_info(in graph);
+    let released = close_native_work_graph(sink graph);
+    released == Result::Ok(())
+        && info.tier != 0
+        && info.entrypoints == 1
+        && info.minimum_backing_bytes <= info.maximum_backing_bytes
 }
 
 fn native_multi_queue_split_copy() -> bool eff [Ffi[IgnisWin32]] {
