@@ -815,7 +815,7 @@ copy struct OpenBufferGraphSplit {
 
 struct BufferGraphObjects {
     force_legacy_barriers: bool,
-    timestamps: Option[GraphTimestampTarget],
+    timestamps: ChunkSeq[GraphTimestampTarget],
     queues: ChunkSeq[RecordedQueue],
     resources: ChunkSeq[u64],
     allocators: ChunkSeq[u64],
@@ -1030,7 +1030,7 @@ fn execute_bound_buffer_graph_on_runtime(
     result
 }
 
-fn buffer_graph_completion_uncertain(in result: Result[u64, FenceProbeError]) -> bool {
+fn buffer_graph_completion_uncertain[T](in result: Result[T, FenceProbeError]) -> bool {
     match result {
         Result::Err(FenceProbeError::QueueCompletionTimeout)
         | Result::Err(FenceProbeError::QueueCompletionUncertain) =>
@@ -1061,7 +1061,7 @@ fn execute_buffer_graph_on_device(
         borrowed,
         graphics,
         imported,
-        Option::None,
+        sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,
         in passes,
@@ -1086,7 +1086,7 @@ fn execute_buffer_graph_with_timestamps(
     borrowed: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
     imported: Option[BufferGraphImportedBuffer],
-    timestamps: Option[GraphTimestampTarget],
+    sink timestamps: ChunkSeq[GraphTimestampTarget],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
     in passes: Slice[BufferGraphPass],
@@ -1096,7 +1096,7 @@ fn execute_buffer_graph_with_timestamps(
     in shader: Slice[u8],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[(u64, Option[TimedCopyReadback]), FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
     let mut objects = BufferGraphObjects {
         force_legacy_barriers: force_legacy_barriers,
         timestamps: timestamps,
@@ -1126,17 +1126,11 @@ fn execute_buffer_graph_with_timestamps(
     if buffer_graph_completion_uncertain(in result) {
         return match result {
             Result::Err(error) => Result::Err(error),
-            Result::Ok(word) => Result::Ok((word, Option::None)),
+            Result::Ok(word) => Result::Ok((word, ChunkSeq::new[GraphPassTiming]())),
         };
     }
     let measured = match result {
-        Result::Ok(word) => match timestamps {
-            Option::Some(target) => match read_graph_timestamps(device, in objects, target, word) {
-                Result::Ok(timing) => Result::Ok((word, Option::Some(timing))),
-                Result::Err(error) => Result::Err(error),
-            },
-            Option::None => Result::Ok((word, Option::None)),
-        },
+        Result::Ok(word) => read_graph_pass_timings(device, in objects, word),
         Result::Err(error) => Result::Err(error),
     };
     if let Option::Some(_) = borrowed {
@@ -1264,10 +1258,7 @@ fn run_bound_buffer_copy_graph(
             _ => only_copy = false,
         }
     }
-    let timing = match objects.timestamps {
-        Option::Some(_) => true,
-        Option::None => false,
-    };
+    let timing = objects.timestamps.len() != 0;
     if only_copy
         && !objects.force_legacy_barriers
         && !timing
@@ -4790,6 +4781,66 @@ fn read_graph_timestamps(
     }
 }
 
+pub copy struct GraphPassTiming {
+    pub pass_index: u64,
+    pub readback: TimedCopyReadback,
+}
+
+copy struct GraphTimestampSelection {
+    pass_index: u64,
+    kind: BufferGraphQueueKind,
+}
+
+fn read_graph_pass_timings(
+    device: u64,
+    in objects: BufferGraphObjects,
+    word: u64
+) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let mut timings = ChunkSeq::new[GraphPassTiming]();
+    for i in 0..objects.timestamps.len() {
+        let target = match objects.timestamps.try_get(i) {
+            Option::Some(target) => target,
+            Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+        };
+        let timing = read_graph_timestamps(device, in objects, target, word)?;
+        timings.push(GraphPassTiming { pass_index: target.pass_index, readback: timing });
+    }
+    Result::Ok((word, timings))
+}
+
+fn profiled_pass_queue(
+    pass_index: u64,
+    in queues: Slice[BufferGraphQueue],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand]
+) -> Result[BufferGraphQueueKind, FenceProbeError] {
+    let queue = match passes.try_get(pass_index) {
+        Option::Some(BufferGraphPass::BoundBufferCopy(pass)) => pass.queue,
+        Option::Some(BufferGraphPass::BoundTextureCopy(pass)) => pass.queue,
+        Option::Some(BufferGraphPass::BoundRenderTargetClear(pass)) => pass.queue,
+        _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+    };
+    let queue_kind = match queues.try_get(widen_u64(queue)) {
+        Option::Some(config) => config.kind,
+        _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+    };
+    let mut count = 0;
+    for i in 0..commands.len() {
+        if let Option::Some(command) = commands.try_get(i) {
+            if command.tag == IGNIS_COMMAND_EXECUTE
+                && command.a == pass_index
+                && command.queue == queue
+            {
+                count = wrapping_add(count, 1);
+            }
+        }
+    }
+    if count != 1 {
+        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+    }
+    Result::Ok(queue_kind)
+}
+
 /// Returns the transfer readback and timing of one pass. The pass must occur
 /// exactly once in the submission. Copy queues require timestamp support.
 pub fn execute_agility_timed_transfer_graph(
@@ -4805,16 +4856,41 @@ pub fn execute_agility_timed_transfer_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[TimedCopyReadback, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let queue = match passes.try_get(pass_index) {
-        Option::Some(BufferGraphPass::BoundBufferCopy(pass)) => pass.queue,
-        Option::Some(BufferGraphPass::BoundTextureCopy(pass)) => pass.queue,
-        Option::Some(BufferGraphPass::BoundRenderTargetClear(pass)) => pass.queue,
-        _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
-    };
-    let queue_kind = match queues.try_get(widen_u64(queue)) {
-        Option::Some(config) => config.kind,
-        _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
-    };
+    let mut selected = ChunkSeq::new[u64]();
+    selected.push(pass_index);
+    let (_, timings) = execute_agility_profiled_transfer_graph(
+        sdk,
+        in sdk_path,
+        in selected.as_slice(),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    )?;
+    match timings.try_get(0) {
+        Option::Some(timing) => Result::Ok(timing.readback),
+        Option::None => Result::Err(FenceProbeError::InvalidInterface),
+    }
+}
+
+/// Profiles distinct, increasing pass indices in one fenced graph submission.
+pub fn execute_agility_profiled_transfer_graph(
+    sdk: u32,
+    in sdk_path: Str,
+    in pass_indices: Slice[u64],
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
     match resources.try_get(widen_u64(readback)) {
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphReadback,
@@ -4823,68 +4899,82 @@ pub fn execute_agility_timed_transfer_graph(
             (),
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     }
-    let mut count = 0;
-    for i in 0..commands.len() {
-        if let Option::Some(command) = commands.try_get(i) {
-            if command.tag == IGNIS_COMMAND_EXECUTE
-                && command.a == pass_index
-                && command.queue == queue
-            {
-                count = wrapping_add(count, 1);
+    if pass_indices.len() == 0 {
+        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+    }
+    let mut selections = ChunkSeq::new[GraphTimestampSelection]();
+    let mut previous: Option[u64] = Option::None;
+    for i in 0..pass_indices.len() {
+        let pass_index = match pass_indices.try_get(i) {
+            Option::Some(index) => index,
+            Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+        };
+        if let Option::Some(index) = previous {
+            if pass_index <= index {
+                return Result::Err(FenceProbeError::UnsupportedCopyPlan);
             }
         }
-    }
-    if count != 1 {
-        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+        let kind = profiled_pass_queue(pass_index, in queues, in passes, in commands)?;
+        selections.push(GraphTimestampSelection { pass_index: pass_index, kind: kind });
+        previous = Option::Some(pass_index);
     }
     let iid = device15_iid();
     let (module, device) = open_agility_device_iid(sdk, in sdk_path, in iid)?;
-    let mut heap = 0;
-    let result = match create_cpu_timestamp_heap(device, queue_kind) {
-        Result::Ok(created) => {
-            heap = created;
-            let shader = ChunkSeq::new[u8]();
-            execute_buffer_graph_with_timestamps(
-                device,
-                false,
-                Option::None,
-                Option::None,
-                Option::None,
-                Option::Some(GraphTimestampTarget { heap: heap, pass_index: pass_index }),
-                in queues,
-                in resources,
-                in passes,
-                in commands,
-                in batches,
-                in barriers,
-                in shader.as_slice(),
-                readback,
-                inout signals
-            )
-        },
-        Result::Err(error) => Result::Err(error),
-    };
-    match result {
-        Result::Err(FenceProbeError::QueueCompletionTimeout)
-        | Result::Err(FenceProbeError::QueueCompletionUncertain) =>
-            return match result
-        {
-            Result::Err(error) => Result::Err(error),
-            Result::Ok(_) => Result::Err(FenceProbeError::InvalidInterface),
-        },
-        _ => (),
-    };
-    let heap_released = heap == 0 || release_interface(heap);
+    let mut targets = ChunkSeq::new[GraphTimestampTarget]();
+    let mut heaps = ChunkSeq::new[u64]();
+    let mut result: Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] = Result::Err(
+        FenceProbeError::InvalidInterface
+    );
+    for i in 0..pass_indices.len() {
+        let selection = match selections.try_get(i) {
+            Option::Some(selection) => selection,
+            Option::None => break,
+        };
+        match create_cpu_timestamp_heap(device, selection.kind) {
+            Result::Ok(heap) => {
+                heaps.push(heap);
+                targets.push(GraphTimestampTarget { heap: heap, pass_index: selection.pass_index });
+            },
+            Result::Err(error) => {
+                result = Result::Err(error);
+                break;
+            },
+        }
+    }
+    if heaps.len() == pass_indices.len() {
+        let shader = ChunkSeq::new[u8]();
+        result = execute_buffer_graph_with_timestamps(
+            device,
+            false,
+            Option::None,
+            Option::None,
+            Option::None,
+            sink targets,
+            in queues,
+            in resources,
+            in passes,
+            in commands,
+            in batches,
+            in barriers,
+            in shader.as_slice(),
+            readback,
+            inout signals
+        );
+    }
+    if buffer_graph_completion_uncertain(in result) {
+        return result;
+    }
+    let mut released = true;
+    for i in 0..heaps.len() {
+        let closed = release_if_present(heaps.try_get(i).unwrap_or(0));
+        released = released && closed;
+    }
     let device_released = release_interface(device);
-    if !heap_released || !device_released {
+    if !released || !device_released {
         return Result::Err(FenceProbeError::ReleaseFailed);
     }
     let _ = IgnisWin32::FreeLibrary(module);
-    match result {
-        Result::Ok((_, Option::Some(timing))) => Result::Ok(timing),
-        Result::Ok((_, Option::None)) => Result::Err(FenceProbeError::InvalidInterface),
-        Result::Err(error) => Result::Err(error),
-    }
+    result
 }
 
 fn record_graph_pass_timestamp(
@@ -4892,7 +4982,11 @@ fn record_graph_pass_timestamp(
     list: u64,
     index: u32
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    if let Option::Some(target) = objects.timestamps {
+    for i in 0..objects.timestamps.len() {
+        let target = match objects.timestamps.try_get(i) {
+            Option::Some(target) => target,
+            Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+        };
         if wrapping_add(target.pass_index, 1) == objects.lists.len() {
             let end_query = match IgnisWin32::decode_end_timestamp_query(
                 compute_method(list, LIST_END_QUERY_SLOT)?
