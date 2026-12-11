@@ -4,7 +4,9 @@ use @vesper/ignis-shader::{ShaderArtifactError};
 use @vesper/ignis-shader::cache::{ShaderCacheError, ShaderLayoutSelection};
 use @vesper/ignis-shader::metadata::{MetadataError};
 use @vesper/ignis-shader::wire::{read_shader_wire_layout_with_vectors};
-use @vesper/ignis-shader-store::{CachedShader, CachedShaderError, ShaderStore, compile_hlsl_cached};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, ShaderStore, compile_hlsl_cached, compile_shader_module
+};
 use @vesper/ignis-shader-wasi::{DxcProfile, ShaderCompileError};
 use @vesper/ignis-windows::{
     BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphComputePass, BufferGraphCopyPass,
@@ -14,6 +16,7 @@ use @vesper/ignis-windows::{
     close_verified_compute_session, execute_cached_buffer_graph,
     verified_compute_cache_availability, store_verified_compute_shader_database
 };
+use super::shader_declaration;
 
 const WORD_SCHEMA: Str = "sys library GraphFields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Lanes { a: u16le, b: u16le, c: u16le, d: u16le, e: u16le, f: u16le, g: u16le, h: u16le } wire struct ShortLanes { a: u16le, b: u16le, c: u16le, d: u16le, e: u16le, f: u16le } wire struct Word { lanes: Lanes, trailer: u32le } wire struct WrongWord { lanes: ShortLanes, pad: ZeroPad[4], trailer: u32le } }";
 const WORD_SHADER: Str = "struct Word { vector<uint16_t, 8> lanes; uint trailer; }; RWStructuredBuffer<Word> output : register(u0); [RootSignature(\"UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { Word item; item.lanes = (vector<uint16_t, 8>)(id.x + 51966); item.lanes[0] = 213; item.trailer = id.x; output[id.x] = item; }";
@@ -103,19 +106,28 @@ pub fn verify_gpu_roundtrip(
         size: wire.size,
         alignment: wire.alignment,
     };
-    let shader = match compile_hlsl_cached(
+    let declaration = shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in WORD_SHADER);
+    let Option::Some(source) = String::from_utf8(in declaration.as_slice()) else {
+        return false;
+    };
+    let infer = ChunkSeq::new[u64]();
+    let Result::Ok(shaders) = compile_shader_module(
         in store,
         in component,
-        DxcProfile::ProfileCompute,
-        in "main",
-        in WORD_SHADER,
-        fuel,
-        layout,
-        in wire.names.as_slice(),
-        in wire.fields.as_slice()
-    ) {
-        Result::Ok(CachedShader::Compiled(value)) if fuel != 0 => value.shader,
-        Result::Ok(CachedShader::CacheHit(value)) => value,
+        in source.as_str(),
+        in WORD_SCHEMA.as_bytes(),
+        in infer.as_slice(),
+        fuel
+    ) else {
+        return false;
+    };
+    let mut shaders = shaders;
+    let Option::Some(shader) = shaders.pop() else {
+        return false;
+    };
+    let shader = match shader.artifact {
+        CachedShader::Compiled(value) if fuel != 0 => value.shader,
+        CachedShader::CacheHit(value) => value,
         _ => return false,
     };
     let cache = match delivery {
