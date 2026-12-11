@@ -19,7 +19,11 @@ use @vesper/ignis-shader-wasi::{
     DxcProfile, ShaderCompileError, ShaderGuestError, build_dxc_shader_component,
     compile_verified_shader, encode_dxc_request
 };
-use @vesper/ignis-windows::{store_verified_compute_shader_database, verify_compute_shader_delivery};
+use @vesper/ignis-windows::{
+    ShaderDeliveryError, close_native_raytracing_pipeline, execute_native_raygen_word,
+    open_verified_raytracing_pipeline, store_verified_compute_shader_database,
+    verify_compute_shader_delivery
+};
 use @vesper-std/env::arg;
 use @vesper-std/fs::{IoError, read};
 use self::gpu::{GpuDelivery, verify_gpu_roundtrip};
@@ -60,14 +64,24 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"CBV(b0), UAV(u0)\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = (red + green + blue) * count; }";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = uint2((red + green + blue) * count, count); }";
 const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 1)";
 const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 1)";
+const RAYGEN_EXPORT: Str = "RayGen";
+const RAYGEN_EXPECTED: u64 = 0x0000000400000018;
 
 fn verify_raytracing_library(
     in store: ShaderStore,
-    in component: Slice[u8]
-) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    in component: Slice[u8],
+    in sdk_path: Str
+) -> bool eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32]
+] {
     let declaration = shader_declaration(in RAYTRACING_ANNOTATION, in RAYTRACING_SHADER);
     let wrong = shader_declaration(in RAYTRACING_WRONG_ANNOTATION, in RAYTRACING_SHADER);
     let vectors = ChunkSeq::new[u64]();
@@ -110,9 +124,30 @@ fn verify_raytracing_library(
                 MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
             ))
         ))) =>
-            true,
-        _ => false,
+            (),
+        _ => return false,
+    };
+    if sdk_path.len() == 0 {
+        return true;
     }
+    let mut pipeline = match open_verified_raytracing_pipeline(
+        AGILITY_VERSION,
+        in sdk_path,
+        sink shader,
+        in RAYGEN_EXPORT
+    ) {
+        Result::Ok(pipeline) => pipeline,
+        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return true,
+        Result::Err(_) => return false,
+    };
+    let mut constants = ChunkSeq::new[u32]();
+    constants.push(1);
+    constants.push(2);
+    constants.push(3);
+    constants.push(4);
+    let readback = execute_native_raygen_word(inout pipeline, in constants.as_slice());
+    let closed = close_native_raytracing_pipeline(sink pipeline);
+    readback == Result::Ok(RAYGEN_EXPECTED) && closed == Result::Ok(())
 }
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
@@ -378,7 +413,7 @@ fn run_acceptance(
     {
         return WORK_GRAPH_ROUNDTRIP_ERROR;
     }
-    if verify_sandbox && !verify_raytracing_library(in store, in component) {
+    if verify_sandbox && !verify_raytracing_library(in store, in component, in sdk_path) {
         return RAYTRACING_LIBRARY_ERROR;
     }
     if verify_sandbox && database_path.len() != 0 {

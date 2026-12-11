@@ -11280,6 +11280,7 @@ pub copy enum ShaderDeliveryError {
     DeliveryDirectHeapUnsupported,
     DeliveryWorkGraphsUnsupported,
     DeliveryMeshWorkGraphsUnsupported,
+    DeliveryRaytracingUnsupported,
     DeliveryPath,
     DeliveryMemory,
     DeliveryNative(i32),
@@ -13385,12 +13386,19 @@ fn create_state(
         wrapping_add(STATE_GRAPH_DESC, GRAPH_FLAGS_FIELD),
         INCLUDE_ALL_AVAILABLE_NODES
     );
-    submit_work_graph_state(device, native_args, STATE_SUBOBJECT_COUNT, in bytes.as_slice())
+    submit_shader_state(
+        device,
+        native_args,
+        STATE_OBJECT_EXECUTABLE,
+        STATE_SUBOBJECT_COUNT,
+        in bytes.as_slice()
+    )
 }
 
-fn submit_work_graph_state(
+fn submit_shader_state(
     device: u64,
     native_args: u64,
+    kind: u32,
     count: u32,
     in bytes: Slice[u8]
 ) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
@@ -13422,11 +13430,7 @@ fn submit_work_graph_state(
     if ok == 0 || written != bytes.len() {
         return Result::Err(ShaderDeliveryError::DeliveryMemory);
     }
-    let desc = WorkGraphStateDesc {
-        kind: STATE_OBJECT_EXECUTABLE,
-        count: count,
-        subobjects: native_args
-    };
+    let desc = WorkGraphStateDesc { kind: kind, count: count, subobjects: native_args };
     let mut state = 0;
     let status = IgnisWin32::CreateWorkGraphState(create, device, in desc, in iid, inout state);
     delivery_object(status, state)
@@ -13559,7 +13563,13 @@ fn create_mesh_state(
         wrapping_add(MESH_STATE_PROGRAM_SUBOBJECTS, NATIVE_POINTER_BYTES),
         wrapping_add(args, wrapping_mul(MESH_DEPTH_INDEX, STATE_SUBOBJECT_BYTES))
     );
-    submit_work_graph_state(device, args, MESH_STATE_SUBOBJECT_COUNT, in bytes.as_slice())
+    submit_shader_state(
+        device,
+        args,
+        STATE_OBJECT_EXECUTABLE,
+        MESH_STATE_SUBOBJECT_COUNT,
+        in bytes.as_slice()
+    )
 }
 
 fn inspect_graph_in_state(
@@ -14020,12 +14030,363 @@ fn work_graph_interface(
     delivery_object(status, native)
 }
 
-fn work_graph_program_and_root(
+const STATE_OBJECT_RAYTRACING_PIPELINE: u32 = 3;
+const RAY_LIBRARY_SUBOBJECT_COUNT: u32 = 1;
+const RAY_LIBRARY_DESC: u64 = STATE_SUBOBJECT_BYTES;
+const RAY_DXIL_LIBRARY_DESC_BYTES: u64 = 32;
+const RAY_STATE_ARGS_BYTES: u64 = RAY_LIBRARY_DESC + RAY_DXIL_LIBRARY_DESC_BYTES;
+const RAY_SHADER_IDENTIFIER_SLOT: u64 = 3;
+const RAY_GLOBAL_ROOT_SLOT: u64 = 9;
+const RAY_SHADER_IDENTIFIER_BYTES: u64 = 32;
+const RAY_SHADER_TABLE_ALIGNMENT: u64 = 64;
+const LIST_SET_RAY_PIPELINE_SLOT: u64 = 75;
+const LIST_DISPATCH_RAYS_SLOT: u64 = 76;
+const RAY_CONSTANTS_ROOT: u32 = 0;
+const RAY_OUTPUT_ROOT: u32 = 1;
+const RAY_CONSTANT_COUNT: u32 = 4;
+
+pub linear struct NativeRaytracingPipeline {
+    module: u64,
+    device: u64,
     state: u64,
+    root: u64,
+    identifier: ChunkSeq[u8],
+    quarantined: bool,
+}
+
+fn create_raytracing_state(
+    device: u64,
+    args: u64,
+    library: u64,
+    library_bytes: u64
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(RAY_STATE_ARGS_BYTES, 0);
+    bytes.try_write_u32_le(SUBOBJECT_TYPE, DXIL_LIBRARY_SUBOBJECT);
+    bytes.try_write_u64_le(SUBOBJECT_DESC, wrapping_add(args, RAY_LIBRARY_DESC));
+    bytes.try_write_u64_le(RAY_LIBRARY_DESC, library);
+    bytes.try_write_u64_le(wrapping_add(RAY_LIBRARY_DESC, LIBRARY_LENGTH_FIELD), library_bytes);
+    submit_shader_state(
+        device,
+        args,
+        STATE_OBJECT_RAYTRACING_PIPELINE,
+        RAY_LIBRARY_SUBOBJECT_COUNT,
+        in bytes.as_slice()
+    )
+}
+
+fn stage_raytracing_state(
+    device: u64,
+    in dxil: Slice[u8],
+    inout state: u64
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let mut library = 0;
+    let uploaded = delivery_upload(in dxil, inout library);
+    let args = IgnisWin32::LocalAlloc(LOCAL_ALLOC_FIXED, RAY_STATE_ARGS_BYTES);
+    let result = match uploaded {
+        Result::Ok(_) if args != 0 =>
+            match create_raytracing_state(device, args, library, dxil.len())
+        {
+            Result::Ok(created) => {
+                state = created;
+                Result::Ok(())
+            },
+            Result::Err(error) => Result::Err(error),
+        },
+        _ => Result::Err(ShaderDeliveryError::DeliveryMemory),
+    };
+    let args_released = free_local_if_present(args);
+    let library_released = free_local_if_present(library);
+    if !args_released || !library_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
+}
+
+fn raytracing_export(
+    properties: u64,
     name: u64,
     inout root: u64
-) -> Result[NativeProgramId, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
-    let iid = Guid {
+) -> Result[ChunkSeq[u8], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let get_id = IgnisWin32::decode_get_ray_shader_identifier(
+        work_graph_method(properties, RAY_SHADER_IDENTIFIER_SLOT)?
+    );
+    let get_root = IgnisWin32::decode_get_work_graph_root(
+        work_graph_method(properties, RAY_GLOBAL_ROOT_SLOT)?
+    );
+    let (Option::Some(get_id), Option::Some(get_root)) = (get_id, get_root) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface);
+    };
+    let address = IgnisWin32::GetRayShaderIdentifier(get_id, properties, name);
+    if address == 0 {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let mut identifier = ChunkSeq::new[u8]();
+    identifier.resize(RAY_SHADER_IDENTIFIER_BYTES, 0);
+    let mut read = 0;
+    let ok = IgnisWin32::read_process_bytes(
+        IgnisWin32::GetCurrentProcess(),
+        address,
+        inout identifier.as_slice_mut(),
+        inout read
+    );
+    if ok == 0 || read != RAY_SHADER_IDENTIFIER_BYTES {
+        return Result::Err(ShaderDeliveryError::DeliveryMemory);
+    }
+    let iid = root_signature_iid();
+    let status = IgnisWin32::GetWorkGraphRoot(get_root, properties, name, in iid, inout root);
+    let _ = delivery_object(status, root)?;
+    Result::Ok(identifier)
+}
+
+fn initialize_raytracing_pipeline(
+    device: u64,
+    in dxil: Slice[u8],
+    name: u64,
+    inout state: u64,
+    inout root: u64
+) -> Result[ChunkSeq[u8], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let caps = query_raytracing_capabilities(device)?;
+    if !native_dxr_1_2_available(in caps) {
+        return Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported);
+    }
+    stage_raytracing_state(device, in dxil, inout state)?;
+    let iid = state_object_properties2_iid();
+    let properties = work_graph_interface(state, in iid)?;
+    let export = raytracing_export(properties, name, inout root);
+    if !release_interface(properties) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    export
+}
+
+/// Loads a verified DXIL library with embedded DXR pipeline and root-signature
+/// subobjects and resolves its named ray-generation shader.
+pub fn open_verified_raytracing_pipeline(
+    version: u32,
+    in sdk_path: Str,
+    sink shader: VerifiedShader,
+    in raygen: Str
+) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let program = shader_program(in shader);
+    if program.shader_kind != LIBRARY_SHADER_KIND || program.shader_model != TARGET_SHADER_MODEL {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let iid = device5_iid();
+    let (module, device) = match open_agility_device_iid(version, in sdk_path, in iid) {
+        Result::Ok(objects) => objects,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let dxil = take_verified_dxil(sink shader);
+    let mut state = 0;
+    let mut root = 0;
+    let result = match shader_delivery_utf16(in raygen) {
+        Result::Ok(name) => {
+            let initialized = initialize_raytracing_pipeline(
+                device,
+                in dxil.as_slice(),
+                name,
+                inout state,
+                inout root
+            );
+            if free_local_if_present(name) {
+                initialized
+            } else {
+                Result::Err(ShaderDeliveryError::DeliveryRelease)
+            }
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    match result {
+        Result::Ok(identifier) =>
+            Result::Ok(NativeRaytracingPipeline {
+                module: module,
+                device: device,
+                state: state,
+                root: root,
+                identifier: identifier,
+                quarantined: false
+            }),
+        Result::Err(error) => {
+            let root_released = root == 0 || release_interface(root);
+            release_graph_runtime(module, device, state)?;
+            if !root_released {
+                return Result::Err(ShaderDeliveryError::DeliveryRelease);
+            }
+            Result::Err(error)
+        },
+    }
+}
+
+fn record_raygen(
+    list: u64,
+    in pipeline: NativeRaytracingPipeline,
+    table: u64,
+    output: u64,
+    in constants: Slice[u32]
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let set_root = IgnisWin32::decode_set_compute_object(
+        compute_method(list, LIST_SET_COMPUTE_ROOT_SIGNATURE_SLOT)?
+    );
+    let set_pipeline = IgnisWin32::decode_set_compute_object(
+        compute_method(list, LIST_SET_RAY_PIPELINE_SLOT)?
+    );
+    let set_constant = IgnisWin32::decode_set_compute_root_constant(
+        compute_method(list, LIST_SET_COMPUTE_ROOT_CONSTANT_SLOT)?
+    );
+    let set_uav = IgnisWin32::decode_set_compute_address(
+        compute_method(list, LIST_SET_COMPUTE_ROOT_UAV_SLOT)?
+    );
+    let dispatch = IgnisWin32::decode_dispatch_rays(compute_method(list, LIST_DISPATCH_RAYS_SLOT)?);
+    let (
+        Option::Some(set_root),
+        Option::Some(set_pipeline),
+        Option::Some(set_constant),
+        Option::Some(set_uav),
+        Option::Some(dispatch)
+    ) = (set_root, set_pipeline, set_constant, set_uav, dispatch) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let table_address = native_buffer_address(table)?;
+    let output_address = native_buffer_address(output)?;
+    if table_address % RAY_SHADER_TABLE_ALIGNMENT != 0 {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    }
+    let desc = DispatchRaysDesc {
+        raygen_address: table_address,
+        raygen_bytes: RAY_SHADER_IDENTIFIER_BYTES,
+        miss_address: 0,
+        miss_bytes: 0,
+        miss_stride: 0,
+        hit_address: 0,
+        hit_bytes: 0,
+        hit_stride: 0,
+        callable_address: 0,
+        callable_bytes: 0,
+        callable_stride: 0,
+        width: 1,
+        height: 1,
+        depth: 1,
+        tail_pad: 0
+    };
+    IgnisWin32::SetComputeObject(set_pipeline, list, pipeline.state);
+    IgnisWin32::SetComputeObject(set_root, list, pipeline.root);
+    for i in 0..RAY_CONSTANT_COUNT {
+        let value = constants.try_get(widen_u64(i)).unwrap_or(0);
+        IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, value, i);
+    }
+    IgnisWin32::SetComputeAddress(set_uav, list, RAY_OUTPUT_ROOT, output_address);
+    IgnisWin32::DispatchRays(dispatch, list, in desc);
+    Result::Ok(())
+}
+
+fn dispatch_raygen_word(
+    in pipeline: NativeRaytracingPipeline,
+    in constants: Slice[u32],
+    inout copy: CopyObjects
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    prepare_work_graph_dispatch(pipeline.device, BUFFER_BYTES, inout copy)?;
+    copy.upload = create_buffer(
+        pipeline.device,
+        HEAP_UPLOAD,
+        RESOURCE_STATE_GENERIC_READ,
+        RAY_SHADER_IDENTIFIER_BYTES
+    )?;
+    for i in 0..(RAY_SHADER_IDENTIFIER_BYTES / BUFFER_BYTES) {
+        let offset = wrapping_mul(i, BUFFER_BYTES);
+        let Option::Some(word) = pipeline.identifier.try_read_u64_le(offset) else {
+            return Result::Err(FenceProbeError::InvalidInterface);
+        };
+        let _ = transfer_cpu_word_at(copy.upload, true, word, offset)?;
+    }
+    record_raygen(copy.list, in pipeline, copy.upload, copy.intermediate, in constants)?;
+    record_legacy_transition(
+        copy.list,
+        copy.intermediate,
+        RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        RESOURCE_STATE_UNORDERED_ACCESS,
+        RESOURCE_STATE_COPY_SOURCE
+    )?;
+    write_buffer_copy_region(
+        copy.list,
+        BufferCopyRegion {
+            source: copy.intermediate,
+            source_offset: 0,
+            destination: copy.readback,
+            destination_offset: 0,
+            bytes: BUFFER_BYTES
+        }
+    )?;
+    let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
+    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    transfer_cpu_word_at(copy.readback, false, 0, 0)
+}
+
+/// Dispatches a single ray-generation shader with four root constants and one
+/// output word. Its shader has no miss, hit-group, or callable table.
+pub fn execute_native_raygen_word(
+    inout pipeline: NativeRaytracingPipeline,
+    in constants: Slice[u32]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if pipeline.quarantined || constants.len() != widen_u64(RAY_CONSTANT_COUNT) {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let mut copy = CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
+    };
+    let result = dispatch_raygen_word(in pipeline, in constants, inout copy);
+    match result {
+        Result::Err(error) if error == FenceProbeError::QueueCompletionTimeout
+            || error == FenceProbeError::QueueCompletionUncertain =>
+        {
+            pipeline.quarantined = true;
+            return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
+        },
+        _ => (),
+    };
+    if !release_copy_objects(copy) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    match result {
+        Result::Ok(word) => Result::Ok(word),
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    }
+}
+
+pub fn close_native_raytracing_pipeline(
+    sink pipeline: NativeRaytracingPipeline
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let NativeRaytracingPipeline {
+        module,
+        device,
+        state,
+        root,
+        identifier: _,
+        quarantined
+    } = pipeline;
+    if quarantined {
+        return Result::Err(ShaderDeliveryError::DeliveryRuntime(
+            FenceProbeError::QueueCompletionUncertain
+        ));
+    }
+    let root_released = release_interface(root);
+    release_graph_runtime(module, device, state)?;
+    if !root_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    Result::Ok(())
+}
+
+fn state_object_properties2_iid() -> Guid {
+    Guid {
         data1: 0xd5e82917,
         data2: 0xf0f1,
         data3: 0x44cf,
@@ -14037,7 +14398,31 @@ fn work_graph_program_and_root(
         byte5: 0xd0,
         byte6: 0xb8,
         byte7: 0x84
-    };
+    }
+}
+
+fn root_signature_iid() -> Guid {
+    Guid {
+        data1: 0xc54a6b66,
+        data2: 0x72df,
+        data3: 0x4ee8,
+        byte0: 0x8b,
+        byte1: 0xe5,
+        byte2: 0xa9,
+        byte3: 0x46,
+        byte4: 0xa1,
+        byte5: 0x42,
+        byte6: 0x92,
+        byte7: 0x14
+    }
+}
+
+fn work_graph_program_and_root(
+    state: u64,
+    name: u64,
+    inout root: u64
+) -> Result[NativeProgramId, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let iid = state_object_properties2_iid();
     let properties = work_graph_interface(state, in iid)?;
     let id = match encoded_method(properties, STATE_PROPERTIES_PROGRAM_ID_SLOT) {
         Option::Some(method) => IgnisWin32::decode_get_work_graph_program_id(method),
@@ -14054,19 +14439,7 @@ fn work_graph_program_and_root(
             if (identifier.a | identifier.b | identifier.c | identifier.d) == 0 {
                 Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
             } else {
-                let iid = Guid {
-                    data1: 0xc54a6b66,
-                    data2: 0x72df,
-                    data3: 0x4ee8,
-                    byte0: 0x8b,
-                    byte1: 0xe5,
-                    byte2: 0xa9,
-                    byte3: 0x46,
-                    byte4: 0xa1,
-                    byte5: 0x42,
-                    byte6: 0x92,
-                    byte7: 0x14
-                };
+                let iid = root_signature_iid();
                 let status = IgnisWin32::GetWorkGraphRoot(
                     get_root,
                     properties,
