@@ -252,7 +252,8 @@ enum BranchBindingOrder: _ {
     ArraySource = 3,
     ArrayIndex = 4,
     ArrayPoll = 5,
-    Source = 6
+    Source = 6,
+    Parameter = 7
 }
 
 copy struct BranchLocal {
@@ -272,21 +273,23 @@ struct BranchRead {
     expr: u32
 }
 
-// Branch-only generators never save a local across suspension. Plan these
-// states from the continuation back to the entry, as the Rust flow graph
-// does, so either compiler emits identical dispatch edges and frame state.
-pub fn scalar_generator_parameters(in l: L, params: u32, generics: u32) -> bool {
+pub fn branch_generator_parameters(in l: L, params: u32, generics: u32, allow_owned: bool) -> bool {
     for i in 0..list_len(in l.ast, params) {
         let id = list_at(in l.ast, params, i);
         if let Option::Some(param) = l.ast.params.get(idx_from_raw[ParamNode](id)) {
             if !scalar_generator_type(in l.ast, param.ty)
                 && (generics != 0 || !empty_copy_adt(in l.ast, param.ty))
+                && !(allow_owned && branch_owned_parameter(in l.ast, param))
             {
                 return false;
             }
         }
     }
     true
+}
+
+pub fn branch_owned_parameter(in ast: Ast, param: ParamNode) -> bool {
+    param.pass == TyPass::Sink && generator_local_mode(in ast, 0, param.ty) == AFFINE_AST_MODE
 }
 
 fn empty_copy_adt(in ast: Ast, id: u32) -> bool {
@@ -730,7 +733,10 @@ fn plan_branch_indexed_loop(
     inout steps: ChunkSeq[GeneratorStep]
 ) -> Option[u64] {
     let source = ex(in l, node.b);
-    let source_type = branch_initializer_type(inout l, node.b, context);
+    let mut source_type = branch_initializer_type(inout l, node.b, context);
+    if source_type == none() && source.kind == EX_NAME {
+        source_type = branch_loop_parameter_type(in l, node.a, source, context);
+    }
     let sequence = generator_sequence_type(in l.ast, source_type);
     let place = generator_borrow_place(in l, node.b);
     if (!place || (!sequence && source.kind == EX_NAME))
@@ -1917,6 +1923,34 @@ fn branch_parameter_type(in l: L, name: u32, context: BranchContext) -> u32 {
     none()
 }
 
+fn branch_loop_parameter_type(
+    in l: L,
+    pattern: u32,
+    value: ExprNode,
+    context: BranchContext
+) -> u32 {
+    if branch_visible_declaration(in l, value, context).is_some() {
+        return none();
+    }
+    let body = ex(in l, context.body);
+    for i in 0..l.ast.pats.len() {
+        let id = n32(i);
+        let pat = pat_at(in l.ast, id);
+        if pat.kind == PAT_BIND
+            && pat.a == value.a
+            && body.start <= pat.start
+            && pat.end <= value.start
+            && !branch_pattern_contains(in l, pattern, id)
+        {
+            return none();
+        }
+    }
+    if let Option::Some(param) = branch_parameter(in l, value.a, context) {
+        return param.ty;
+    }
+    none()
+}
+
 fn branch_visible_declaration(
     in l: L,
     value: ExprNode,
@@ -2115,6 +2149,28 @@ pub fn plan_branch_locals(
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
             names.push(param.name);
+            if branch_owned_parameter(in l.ast, param) {
+                let binding = mkp(
+                    inout l,
+                    PAT_BIND,
+                    w(param.start),
+                    w(param.end),
+                    param.name,
+                    none(),
+                    none()
+                );
+                locals.push(BranchLocal {
+                    pat: binding,
+                    step: steps.len(),
+                    statement_id: none(),
+                    scope_start: original.start,
+                    scope_end: root.end,
+                    ty: param.ty,
+                    mutable: false,
+                    outer: true,
+                    order: BranchBindingOrder::Parameter
+                });
+            }
         }
     }
     for i in 0..steps.len() {
@@ -2329,6 +2385,11 @@ pub fn plan_branch_locals(
     for i in 0..locals.len() {
         let local = locals.try_get(i)?;
         let mut pattern = pat_at(in l.ast, local.pat);
+        if local.order == BranchBindingOrder::Parameter {
+            symbols.push(pattern.a);
+            order.push(n32(i));
+            continue;
+        }
         let mut ordinal: u64 = 0;
         for j in 0..locals.len() {
             if let Option::Some(other) = locals.try_get(j) {
@@ -2413,6 +2474,7 @@ pub fn plan_branch_locals(
                 l.buf.push_str(in GENERATOR_SLOT_PREFIX);
                 push_decimal(inout l.buf, w(slot));
                 field.field = l.ast.names.intern(in l.buf.as_str()).id();
+                field.parameter = local.order == BranchBindingOrder::Parameter;
                 saved.push(field);
                 slots.try_set(i, slot);
             }
