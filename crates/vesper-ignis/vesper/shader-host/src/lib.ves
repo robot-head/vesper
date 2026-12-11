@@ -2,7 +2,8 @@
 
 use @vesper/front::lex::max_source_bytes;
 use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan};
-use @vesper/ignis-shader::cache::{copy_shader_diagnostics, take_verified_dxil};
+use @vesper/ignis-shader::cache::{copy_shader_diagnostics, shader_program, take_verified_dxil};
+use @vesper/ignis-windows::{DXIL_COMPUTE_SHADER_KIND};
 use @vesper/ignis-shader-store::{
     CachedShader, CachedShaderError, CompiledModuleShader, ShaderModuleError, compile_shader_module,
     open_shader_store
@@ -13,13 +14,21 @@ use @vesper-std/env::arg;
 use @vesper-std/fs::{
     IoError, create_staged, error_text, read_nofollow_limit, write_stderr, write_stdout
 };
+use self::psdb::{OfflineDelivery, publish_compute_psdb};
 
 const COMPONENT_ARG: u64 = 1;
 const SOURCE_ARG: u64 = 2;
 const WIRE_ARG: u64 = 3;
 const CACHE_ARG: u64 = 4;
 const OUTPUT_ARG: u64 = 5;
-const END_ARG: u64 = 6;
+const PSDB_OPTION_ARG: u64 = 6;
+const PSDB_SDK_ARG: u64 = 7;
+const PSDB_COMPILER_ARG: u64 = 8;
+const PSDB_APP_ARG: u64 = 9;
+const PSDB_NAME_ARG: u64 = 10;
+const PSDB_EXE_ARG: u64 = 11;
+const PSDB_ADAPTER_ARG: u64 = 12;
+const PSDB_END_ARG: u64 = 13;
 const MAX_COMPONENT_SIZE: u64 = 134217728;
 const WASM_VERSION_OFFSET: u64 = 4;
 const WASM_CORE_VERSION: u32 = 1;
@@ -114,8 +123,10 @@ fn report_module(sink error: ShaderModuleError) -> i32 eff [Ffi[StdFs]] {
 
 fn publish(
     sink shaders: ChunkSeq[CompiledModuleShader],
-    in directory: Str
-) -> i32 eff [Ffi[StdFs]] {
+    in directory: Str,
+    in cache: Str,
+    in offline: OfflineDelivery
+) -> i32 eff [Ffi[StdFs], Ffi[IgnisWin32], Ffi[StdProcess]] {
     if shaders.len() == 0 {
         return report(in "source has no Ignis shader annotations".as_bytes(), Option::None);
     }
@@ -140,8 +151,18 @@ fn publish(
             },
             CachedShader::Compiled(value) => (value.shader, value.diagnostics, false),
         };
-        let dxil = take_verified_dxil(sink shader);
         let span = result.span;
+        let psdb = if offline.compiler.len() != 0
+            && shader_program(in shader).shader_kind == DXIL_COMPUTE_SHADER_KIND
+        {
+            match publish_compute_psdb(in offline, in shader, in cache, index) {
+                Result::Ok(path) => path,
+                Result::Err(message) => return report(in message.as_bytes(), Option::Some(span)),
+            }
+        } else {
+            ""
+        };
+        let dxil = take_verified_dxil(sink shader);
         let written = handle Fail[IoError] in {
             create_staged(in path.as_slice(), in dxil.as_slice(), ARTIFACT_PERMISSIONS);
             true
@@ -163,6 +184,10 @@ fn publish(
         put_string(inout json, in result.name.as_bytes());
         put(inout json, in ",\"path\":");
         put_string(inout json, in path.as_slice());
+        if psdb.len() != 0 {
+            put(inout json, in ",\"psdb\":");
+            put_string(inout json, in psdb.as_bytes());
+        }
         put(inout json, in ",\"span\":");
         put_span(inout json, result.span);
         put(inout json, in ",\"cached\":");
@@ -184,10 +209,53 @@ fn publish(
 
 fn usage() -> i32 eff [Ffi[StdFs]] {
     let _ = report(
-        in "usage: ignis-shader-host COMPONENT SOURCE WIRE CACHE OUTPUT_DIRECTORY".as_bytes(),
+        in "usage: ignis-shader-host COMPONENT SOURCE WIRE CACHE OUTPUT_DIRECTORY [--psdb SDK_DIRECTORY OFFLINE_COMPILER APP_ID APP_NAME EXE_NAME ADAPTER]"
+            .as_bytes(),
         Option::None
     );
     USAGE_EXIT
+}
+
+fn offline_delivery() -> Option[OfflineDelivery] eff [Ffi[StdEnv]] {
+    let Option::Some(option) = arg(PSDB_OPTION_ARG) else {
+        return Option::Some(OfflineDelivery {
+            sdk_path: "",
+            compiler: "",
+            app_id: "",
+            application: "",
+            executable: "",
+            adapter: ""
+        });
+    };
+    if option != "--psdb" {
+        return Option::None;
+    }
+    if let Option::Some(_) = arg(PSDB_END_ARG) {
+        return Option::None;
+    }
+    let sdk_path = arg(PSDB_SDK_ARG)?;
+    let compiler = arg(PSDB_COMPILER_ARG)?;
+    let app_id = arg(PSDB_APP_ARG)?;
+    let application = arg(PSDB_NAME_ARG)?;
+    let executable = arg(PSDB_EXE_ARG)?;
+    let adapter = arg(PSDB_ADAPTER_ARG)?;
+    if sdk_path.len() == 0
+        || compiler.len() == 0
+        || app_id.len() == 0
+        || application.len() == 0
+        || executable.len() == 0
+        || adapter.len() == 0
+    {
+        return Option::None;
+    }
+    Option::Some(OfflineDelivery {
+        sdk_path: sdk_path,
+        compiler: compiler,
+        app_id: app_id,
+        application: application,
+        executable: executable,
+        adapter: adapter
+    })
 }
 
 pub fn main()
@@ -197,7 +265,9 @@ pub fn main()
         Ffi[CasSys],
         Ffi[Blake3],
         Ffi[IgnisWasmtime],
-        Ffi[IgnisWasiWin32]
+        Ffi[IgnisWasiWin32],
+        Ffi[IgnisWin32],
+        Ffi[StdProcess]
     ] {
     let Option::Some(component_path) = arg(COMPONENT_ARG) else {
         return usage();
@@ -214,9 +284,9 @@ pub fn main()
     let Option::Some(directory) = arg(OUTPUT_ARG) else {
         return usage();
     };
-    if let Option::Some(_) = arg(END_ARG) {
+    let Option::Some(offline) = offline_delivery() else {
         return usage();
-    }
+    };
     if directory.len() == 0 {
         return usage();
     }
@@ -262,7 +332,8 @@ pub fn main()
         in vectors.as_slice(),
         SHADER_FUEL
     ) {
-        Result::Ok(shaders) => publish(sink shaders, in directory.as_str()),
+        Result::Ok(shaders) =>
+            publish(sink shaders, in directory.as_str(), in cache_path.as_str(), in offline),
         Result::Err(error) => report_module(sink error),
     }
 }
