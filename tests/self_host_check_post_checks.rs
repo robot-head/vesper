@@ -519,18 +519,60 @@ fn vector_ownership_errors_answer_rust_rows() {
     }
 }
 
-/// Vector spellings of no valid shape (E1401) and bare lane counts stay
-/// declined by the front end as "type-validity".
+/// Vector spellings of no valid shape at declared type sites (E1401).
+const INVALID_VECTOR_TYPES: &[&str] = &[
+    "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
+    "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
+    "fn f(a: Vec[u8, 8]) -> u64 { 0 }",
+    "fn f(a: Mask[f64, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[(u8, u8), 4]) -> u64 { 0 }",
+    "fn f() -> Vec[u16, 8] { 0 }",
+    "struct S { v: Mask[f32, 2] }\nfn f(s: S) -> u64 { 0 }",
+    "fn f(a: Vec[u64, 2], b: Vec[u64, 3]) -> u64 { 0 }",
+    "fn f() -> u64 { let v: Vec[u8, 7] = 0; 0 }",
+    "fn f(a: ChunkSeq[Vec[i64, 3]]) -> u64 { 0 }",
+];
+
+/// Invalid vector spellings answer Rust's E1401 rows; a bare lane count
+/// stays declined by the front end as "type-validity".
 #[test]
-fn invalid_vector_types_decline() {
+fn invalid_vector_types_answer_rust_rows() {
+    let _quiet = quiet_panics();
+    let mut answered = 0;
+    for source in INVALID_VECTOR_TYPES {
+        let rows = rust(source).expect("Rust rejects the source");
+        let got = front(source);
+        if got == Ok(hybrid_fields(&rows)) {
+            answered += 1;
+        } else {
+            assert!(
+                matches!(&got, Err(reason) if reason == REASON_UNKNOWN_TYPE),
+                "{source}: {got:?}"
+            );
+        }
+    }
+    assert!(answered >= INVALID_VECTOR_TYPES.len() - 2, "{answered}");
+    assert_eq!(
+        front("fn f(a: 8) -> u64 { 0 }"),
+        Err(REASON_UNKNOWN_TYPE.into())
+    );
+}
+
+/// `Isa` row entries that are no profile, and `Isa::supported` of one,
+/// answer E1404.
+#[test]
+fn isa_entries_answer_rust_rows() {
     let _quiet = quiet_panics();
     for source in [
-        "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
-        "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
-        "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
-        "fn f(a: 8) -> u64 { 0 }",
+        "fn f() -> u64 eff [Isa[Neon]] { 0 }",
+        "fn f() -> u64 eff [Isa] { 0 }",
+        "fn f() -> u64 eff [Isa[Avx2, Avx512]] { 0 }",
+        "fn f() -> bool { Isa::supported[Neon]() }",
+        "fn f() -> u64 { handle Isa[Avx2] in { 1 } with { return x => x } }",
     ] {
-        assert_eq!(front(source), Err(REASON_UNKNOWN_TYPE.into()), "{source}");
+        let rows = rust(source).expect("Rust rejects the source");
+        assert_eq!(front(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 

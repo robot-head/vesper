@@ -210,6 +210,18 @@ fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
     if found { pass } else { P_SINK }
 }
 
+// Whether the checker left the call `ex` untyped (an intrinsic whose shape it
+// rejected).
+fn call_type_is_hole(in ck: Ck, ex: Ex) -> bool {
+    for e in 0..ck.exs.len() {
+        let one = ck.ex(wrapping_u32(e));
+        if one.kind == ex.kind && one.start == ex.start && one.end == ex.end && one.x == ex.x {
+            return ex_type(in ck, wrapping_u32(e)) == ck.ctx.types.infer;
+        }
+    }
+    false
+}
+
 // The pass of argument `i` of the call `ex`.
 fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     let callee = ck.ex(ex.x);
@@ -245,8 +257,9 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         if f != NONE32 {
             return param_pass(in ck, f, i);
         }
-        // A vector intrinsic borrows its text or sequence operand.
-        if is_vector_intrinsic(in ck, callee.x) {
+        // A vector intrinsic borrows its text or sequence operand, unless its
+        // shape was rejected: Rust then evaluates the operands as plain values.
+        if is_vector_intrinsic(in ck, callee.x) && !call_type_is_hole(in ck, ex) {
             let operand = ex_type(in ck, arg.expr);
             if operand != NONE32 && (is_text(in ck, operand) || is_seq_or_slice(in ck, operand)) {
                 return P_IN;
@@ -1603,6 +1616,21 @@ fn access_writes(inout ck: Ck, idx: u32) -> bool {
             if arg.expr == idx {
                 return arg_pass(inout ck, call, j, arg) != P_IN;
             }
+        }
+    }
+    false
+}
+
+// Whether a finding is the E0301 of an access at `start..end` that conflicts
+// with an argument loan.
+fn loan_access_found(in found: ChunkSeq[FailUnwind], start: u64, end: u64) -> bool {
+    for i in 0..found.len() {
+        let seen = match found.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if seen.kind == FINDING_NESTED_LOAN && seen.start == start && seen.end == end {
+            return true;
         }
     }
     false
@@ -2991,6 +3019,10 @@ pub fn maybe_ownership_error(
         }
         let value_mode = mode_at(inout ck, ex_type(in ck, e), ex.start);
         if value_mode == TyMode::Copy {
+            continue;
+        }
+        // The access an argument loan reports (E0301) is its own finding.
+        if loan_access_found(in found, ex.start, ex.end) {
             continue;
         }
         let matched = marked(in scrutinees, e);
