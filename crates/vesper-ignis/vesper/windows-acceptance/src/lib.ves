@@ -7,15 +7,16 @@
 //! Set VESPER_IGNIS_GPU_TRACE_PATH=- to stream binary GPU frames on stdout.
 
 use @vesper/ignis-windows::{
-    FenceProbeError, DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain,
-    StorageTextureMip, TextureSubresource, compile_native_dxc, compress_storage_gdeflate,
-    probe_storage_buffer_pair, probe_storage_shader_readback, probe_storage_texture_array,
-    probe_storage_texture_chain, execute_storage_texture_shader, ShaderDeliveryError,
-    probe_storage_texture_mip, StorageFileReadbackOutcome, begin_agility_storage_file_readback,
-    discard_storage_file_readback, finish_storage_file_readback, poll_storage_file_readback,
-    ResidentStorageFileBuffer, StorageFileEvictionOutcome, StorageFileLoadOutcome,
-    complete_storage_file_load, evict_resident_storage_buffer, quarantine_storage_file_buffer,
-    read_resident_storage_buffer, begin_resident_storage_readback, poll_resident_storage_readback,
+    open_native_mesh_work_graph, native_work_graph_info, close_native_work_graph, FenceProbeError,
+    DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain, StorageTextureMip,
+    TextureSubresource, compile_native_dxc, compress_storage_gdeflate, probe_storage_buffer_pair,
+    probe_storage_shader_readback, probe_storage_texture_array, probe_storage_texture_chain,
+    execute_storage_texture_shader, ShaderDeliveryError, probe_storage_texture_mip,
+    StorageFileReadbackOutcome, begin_agility_storage_file_readback, discard_storage_file_readback,
+    finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
+    StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
+    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
+    begin_resident_storage_readback, poll_resident_storage_readback,
     finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
     open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
     begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
@@ -46,6 +47,13 @@ use self::compute::{
 };
 
 const PATH_ARGUMENT: u64 = 1;
+const MESH_PREVIEW_ENV: Str = "VESPER_IGNIS_MESH_PREVIEW";
+const MESH_PREVIEW_SDK: u32 = 715;
+const MESH_RECORD_BYTES: u32 = 4;
+const MESH_GRAPH_NAME: Str = "MeshGraph";
+const MESH_EXPORT: Str = "Mesh";
+const MESH_PIXEL_EXPORT: Str = "Pixel";
+const MESH_SOURCE: Str = "GlobalRootSignature GraphRoot = { \"RootFlags(0)\" }; struct Payload { uint tint; }; struct Vertex { float4 position : SV_Position; }; [Shader(\"node\")] [NodeLaunch(\"mesh\")] [NodeIsProgramEntry] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] [OutputTopology(\"triangle\")] void Mesh(DispatchNodeInputRecord<Payload> p, out vertices Vertex vertices[3], out indices uint3 triangles[1]) {     SetMeshOutputCounts(3, 1);     float side = p.Get().tint != 0 ? 1.0 : -1.0;     vertices[0].position = float4(-1.0, -1.0, 0.0, 1.0);     vertices[1].position = float4(-1.0, 3.0, 0.0, 1.0);     vertices[2].position = float4(3.0 * side, -1.0, 0.0, 1.0);     triangles[0] = uint3(0, 1, 2); } uint2 Pixel() : SV_Target { return uint2(41, 7); }";
 const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
 const GPU_TRACE_PATH_ENV: Str = "VESPER_IGNIS_GPU_TRACE_PATH";
 const GPU_TRACE_STDOUT: u8 = 45;
@@ -1196,11 +1204,50 @@ fn texture_graph_roundtrip(
     }
 }
 
+fn mesh_state_acceptance(in sdk_path: Str) -> i32 eff [Ffi[IgnisWin32]] {
+    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in MESH_SOURCE, in "") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let pixel = match compile_native_dxc(DxcStage::DxcPixel, in MESH_SOURCE, in MESH_PIXEL_EXPORT) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let graph = match open_native_mesh_work_graph(
+        MESH_PREVIEW_SDK,
+        in sdk_path,
+        true,
+        in mesh.dxil.as_slice(),
+        in pixel.dxil.as_slice(),
+        in MESH_EXPORT,
+        in MESH_PIXEL_EXPORT,
+        in MESH_GRAPH_NAME
+    ) {
+        Result::Ok(graph) => graph,
+        Result::Err(_) => return SHADER_READBACK_ERROR,
+    };
+    let info = native_work_graph_info(in graph);
+    let released = close_native_work_graph(sink graph);
+    if info.entrypoints == 1
+        && info.first_entry_record_bytes == MESH_RECORD_BYTES
+        && released == Result::Ok(())
+    {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
 pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs]] {
     let path = match arg(PATH_ARGUMENT) {
         Option::Some(path) => path,
         Option::None => return USAGE_ERROR,
     };
+    if let Option::Some(value) = var_bytes(in MESH_PREVIEW_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            return mesh_state_acceptance(in path.as_str());
+        }
+    }
     handle Fail[IoError] in {
         let result = directstorage_roundtrip(in path.as_str());
         let result = if result != 0 {
