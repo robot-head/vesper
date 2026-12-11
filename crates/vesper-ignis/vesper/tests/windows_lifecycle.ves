@@ -10,7 +10,8 @@ use @vesper/ignis-windows::{
     BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
     FenceProbeError, execute_bound_buffer_copy_graph, execute_agility_timed_transfer_graph,
     DxcStage, ShaderDeliveryError, compile_native_dxc, open_native_work_graph,
-    native_work_graph_info, close_native_work_graph, execute_native_work_graph_word
+    native_work_graph_info, close_native_work_graph, execute_native_work_graph_word,
+    execute_native_work_graph_records
 };
 use @vesper-std/env::arg;
 use self::compute::{execute_compute_acceptance, execute_graphics_acceptance, DRAW_OUTPUT_WORD};
@@ -28,7 +29,10 @@ const LIFECYCLE_TEST_REQUIRE_WORK_GRAPHS_ARGUMENT: u64 = 2;
 const LIFECYCLE_TEST_DRAW_ERROR: i32 = 6;
 const LIFECYCLE_TEST_WORK_GRAPH_ERROR: i32 = 7;
 const WORK_GRAPH_PROGRAM: Str = "IgnisAcceptanceGraph";
-const WORK_GRAPH_SOURCE: Str = "GlobalRootSignature Global = { \"UAV(u0)\" }; RWStructuredBuffer<uint2> output : register(u0); struct InputRecord { uint2 data; }; [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1, 1, 1)] [NumThreads(1, 1, 1)] void Entry(DispatchNodeInputRecord<InputRecord> record) { output[0] = record.Get().data; }";
+const WORK_GRAPH_SOURCE: Str = "GlobalRootSignature Global = { \"UAV(u0)\" }; RWStructuredBuffer<uint2> output : register(u0); struct InputRecord { uint lo; uint hi; uint slot; }; [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1, 1, 1)] [NumThreads(1, 1, 1)] void Entry(DispatchNodeInputRecord<InputRecord> record) { InputRecord item = record.Get(); output[item.slot] = uint2(item.lo, item.hi); }";
+const WORK_GRAPH_RECORD_BYTES: u64 = 12;
+const WORK_GRAPH_RECORD_SLOT_OFFSET: u64 = 8;
+const WORK_GRAPH_RECORD_PAIR: u32 = 2;
 
 copy enum LifecycleFixturePass {
     LifecycleBufferCopy,
@@ -125,25 +129,40 @@ fn work_graph_acceptance(required: bool) -> bool eff [Ffi[IgnisWin32]] {
         Result::Err(_) => return false,
     };
     let info = native_work_graph_info(in graph);
-    let record_bytes = 8;
     let first_word = 0x123456789abcdeff;
     let second_word = 0xf0e1d2c3b4a59687;
     let mut record = ChunkSeq::new[u8]();
     let invalid = execute_native_work_graph_word(inout graph, in record.as_slice());
-    record.resize(record_bytes, 0);
+    record.resize(WORK_GRAPH_RECORD_BYTES, 0);
     record.try_write_u64_le(0, first_word);
     let first = execute_native_work_graph_word(inout graph, in record.as_slice());
     record.try_write_u64_le(0, second_word);
     let second = execute_native_work_graph_word(inout graph, in record.as_slice());
+    record.resize(wrapping_mul(WORK_GRAPH_RECORD_BYTES, widen_u64(WORK_GRAPH_RECORD_PAIR)), 0);
+    record.try_write_u32_le(WORK_GRAPH_RECORD_SLOT_OFFSET, 1);
+    record.try_write_u64_le(WORK_GRAPH_RECORD_BYTES, first_word);
+    let pair = match execute_native_work_graph_records(
+        inout graph,
+        in record.as_slice(),
+        WORK_GRAPH_RECORD_PAIR,
+        WORK_GRAPH_RECORD_PAIR
+    ) {
+        Result::Ok(words) =>
+            words.len() == widen_u64(WORK_GRAPH_RECORD_PAIR)
+                && words.try_get(0) == Option::Some(first_word)
+                && words.try_get(1) == Option::Some(second_word),
+        Result::Err(_) => false,
+    };
     let released = close_native_work_graph(sink graph);
     released == Result::Ok(())
         && info.tier != 0
         && info.entrypoints == 1
-        && widen_u64(info.first_entry_record_bytes) == record_bytes
+        && widen_u64(info.first_entry_record_bytes) == WORK_GRAPH_RECORD_BYTES
         && info.minimum_backing_bytes <= info.maximum_backing_bytes
         && invalid == Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
         && first == Result::Ok(first_word)
         && second == Result::Ok(second_word)
+        && pair
 }
 
 fn native_multi_queue_split_copy() -> bool eff [Ffi[IgnisWin32]] {

@@ -11985,13 +11985,14 @@ fn record_native_work_graph(
 
 fn prepare_work_graph_dispatch(
     device: u64,
+    output_bytes: u64,
     inout objects: CopyObjects
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     objects.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
     objects.fence = create_fence(device, 0)?;
     objects.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
     objects.list = create_list(device, objects.allocator, COMMAND_LIST_DIRECT, false, true)?;
-    let mut output = buffer_desc(BUFFER_BYTES);
+    let mut output = buffer_desc(output_bytes);
     output.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     objects
         .intermediate = create_committed_resource(
@@ -12001,18 +12002,19 @@ fn prepare_work_graph_dispatch(
             in output
         )?;
     objects
-        .readback = create_buffer(device, HEAP_READBACK, RESOURCE_STATE_COPY_DEST, BUFFER_BYTES)?;
+        .readback = create_buffer(device, HEAP_READBACK, RESOURCE_STATE_COPY_DEST, output_bytes)?;
     Result::Ok(())
 }
 
-fn dispatch_work_graph_word(
+fn dispatch_work_graph_records(
     inout graph: NativeWorkGraph,
     root: u64,
     identifier: NativeProgramId,
-    record: u64,
+    in input: WorkGraphDispatchCpu,
+    output_bytes: u64,
     inout copy: CopyObjects
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    prepare_work_graph_dispatch(graph.device, inout copy)?;
+) -> Result[ChunkSeq[u64], FenceProbeError] eff [Ffi[IgnisWin32]] {
+    prepare_work_graph_dispatch(graph.device, output_bytes, inout copy)?;
     let backing_address = if graph.backing == 0 {
         0
     } else {
@@ -12034,15 +12036,6 @@ fn dispatch_work_graph_word(
         local_bytes: 0,
         local_stride: 0
     };
-    let input = WorkGraphDispatchCpu {
-        mode: NATIVE_WORK_GRAPH_CPU_INPUT,
-        pad: 0,
-        entry: 0,
-        record_count: 1,
-        records: record,
-        stride: widen_u64(graph.info.first_entry_record_bytes),
-        tail: 0
-    };
     record_native_work_graph(copy.list, root, copy.intermediate, in program, in input)?;
     record_legacy_transition(
         copy.list,
@@ -12058,13 +12051,18 @@ fn dispatch_work_graph_word(
             source_offset: 0,
             destination: copy.readback,
             destination_offset: 0,
-            bytes: BUFFER_BYTES
+            bytes: output_bytes
         }
     )?;
     let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
     let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
     graph.initialized = true;
-    transfer_cpu_word(copy.readback, false, 0)
+    let mut words = ChunkSeq::new[u64]();
+    for i in 0..(output_bytes / BUFFER_BYTES) {
+        let word = transfer_cpu_word_at(copy.readback, false, 0, wrapping_mul(i, BUFFER_BYTES))?;
+        words.push(word);
+    }
+    Result::Ok(words)
 }
 
 /// Runs entry zero with one CPU record and reads the word written to the
@@ -12074,9 +12072,27 @@ pub fn execute_native_work_graph_word(
     inout graph: NativeWorkGraph,
     in record: Slice[u8]
 ) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let words = execute_native_work_graph_records(inout graph, in record, 1, 1)?;
+    match words.try_get(0) {
+        Option::Some(word) => Result::Ok(word),
+        Option::None => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    }
+}
+
+/// Dispatches a contiguous batch of records to entry zero. The caller's
+/// shader writes within the sized output UAV, which is read after retirement.
+pub fn execute_native_work_graph_records(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    output_words: u32
+) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let stride = widen_u64(graph.info.first_entry_record_bytes);
     if graph.quarantined
         || graph.info.entrypoints == 0
-        || record.len() != widen_u64(graph.info.first_entry_record_bytes)
+        || record_count == 0
+        || output_words == 0
+        || records.len() != wrapping_mul(widen_u64(record_count), stride)
     {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
@@ -12097,8 +12113,8 @@ pub fn execute_native_work_graph_word(
         };
     }
     let mut native_record = 0;
-    if record.len() != 0 {
-        delivery_upload(in record, inout native_record)?;
+    if records.len() != 0 {
+        delivery_upload(in records, inout native_record)?;
     }
     let mut copy = CopyObjects {
         queue: 0,
@@ -12112,18 +12128,34 @@ pub fn execute_native_work_graph_word(
         readback: 0
     };
     let mut root = 0;
+    let input = WorkGraphDispatchCpu {
+        mode: NATIVE_WORK_GRAPH_CPU_INPUT,
+        pad: 0,
+        entry: 0,
+        record_count: record_count,
+        records: native_record,
+        stride: stride,
+        tail: 0
+    };
+    let output_bytes = wrapping_mul(widen_u64(output_words), BUFFER_BYTES);
     let result = match work_graph_program_and_root(graph.state, graph.name, inout root) {
         Result::Ok(id) => {
-            let result = dispatch_work_graph_word(inout graph, root, id, native_record, inout copy);
-            if buffer_graph_completion_uncertain(in result) {
-                graph.quarantined = true;
-                return match result {
-                    Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
-                    Result::Ok(_) => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
-                };
-            }
+            let result = dispatch_work_graph_records(
+                inout graph,
+                root,
+                id,
+                in input,
+                output_bytes,
+                inout copy
+            );
             match result {
-                Result::Ok(word) => Result::Ok(word),
+                Result::Ok(words) => Result::Ok(words),
+                Result::Err(error) if error == FenceProbeError::QueueCompletionTimeout
+                    || error == FenceProbeError::QueueCompletionUncertain =>
+                {
+                    graph.quarantined = true;
+                    return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
+                },
                 Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
             }
         },
