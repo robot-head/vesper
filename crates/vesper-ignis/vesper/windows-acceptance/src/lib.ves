@@ -7,15 +7,15 @@
 //! Set VESPER_IGNIS_GPU_TRACE_PATH=- to stream binary GPU frames on stdout.
 
 use @vesper/ignis-windows::{
-    DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain, StorageTextureMip,
-    TextureSubresource, compile_native_dxc, compress_storage_gdeflate, probe_storage_buffer_pair,
-    probe_storage_shader_readback, probe_storage_texture_array, probe_storage_texture_chain,
-    execute_storage_texture_shader, ShaderDeliveryError, probe_storage_texture_mip,
-    StorageFileReadbackOutcome, begin_agility_storage_file_readback, discard_storage_file_readback,
-    finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
-    StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
-    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
-    begin_resident_storage_readback, poll_resident_storage_readback,
+    FenceProbeError, DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain,
+    StorageTextureMip, TextureSubresource, compile_native_dxc, compress_storage_gdeflate,
+    probe_storage_buffer_pair, probe_storage_shader_readback, probe_storage_texture_array,
+    probe_storage_texture_chain, execute_storage_texture_shader, ShaderDeliveryError,
+    probe_storage_texture_mip, StorageFileReadbackOutcome, begin_agility_storage_file_readback,
+    discard_storage_file_readback, finish_storage_file_readback, poll_storage_file_readback,
+    ResidentStorageFileBuffer, StorageFileEvictionOutcome, StorageFileLoadOutcome,
+    complete_storage_file_load, evict_resident_storage_buffer, quarantine_storage_file_buffer,
+    read_resident_storage_buffer, begin_resident_storage_readback, poll_resident_storage_readback,
     finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
     open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
     begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
@@ -30,7 +30,8 @@ use @vesper/ignis-windows::{
     BufferGraphTextureDirection, execute_agility_transfer_graph,
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
     open_storage_texture_session, sample_storage_texture, close_storage_texture_session,
-    dispatch_shared_heap_word
+    dispatch_shared_heap_word, execute_shared_heap_compute_graph, StorageTextureSession,
+    BufferGraphComputePass
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -839,6 +840,7 @@ fn directstorage_shader_roundtrip(
         in compiled.dxil.as_slice()
     );
     let dispatched = dispatch_shared_heap_word(inout session, in compute.dxil.as_slice());
+    let planned = shared_heap_compute_roundtrip(inout session, in compute.dxil.as_slice());
     let reused = sample_storage_texture(
         inout session,
         in path,
@@ -879,6 +881,14 @@ fn directstorage_shader_roundtrip(
                             ShaderDeliveryError::DeliveryDirectHeapUnsupported
                         )
                     ))
+        && (planned == Result::Ok(SHARED_COMPUTE_OUTPUT)
+            || !require_direct_heap
+                && planned
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
         && reused == Result::Ok(expected)
         && closed == Result::Ok(())
         && rejected
@@ -890,6 +900,80 @@ fn directstorage_shader_roundtrip(
     } else {
         SHADER_READBACK_ERROR
     }
+}
+
+fn shared_heap_compute_roundtrip(
+    inout session: StorageTextureSession,
+    in shader: Slice[u8]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let compute_queue = 0;
+    let readback_queue = 1;
+    let first_output = 0;
+    let second_output = 1;
+    let readback = 2;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphCompute,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    for _ in 0..readback {
+        resources.push(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphUnordered,
+            bytes: TEXEL_BYTES
+        });
+    }
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    for output in first_output..wrapping_add(second_output, 1) {
+        passes.push(BufferGraphPass::BoundBufferCompute(BufferGraphComputePass {
+            queue: compute_queue,
+            output: output,
+            output_root: 0,
+            groups_x: 1,
+            groups_y: 1,
+            groups_z: 1
+        }));
+    }
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: readback_queue,
+        source: first_output,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: compute_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_WAIT, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_EXECUTE, a: 2, b: 0 });
+    commands.push(CopyPlanCommand { queue: readback_queue, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let word = execute_shared_heap_compute_graph(
+        inout session,
+        in shader,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    )?;
+    if signals.len() != queues.len() {
+        return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
+    }
+    Result::Ok(word)
 }
 
 fn gpu_trace_stdout(in path: Slice[u8]) -> bool {
