@@ -96,7 +96,7 @@ try {
         'name = "@vesper/ignis-lifecycle-acceptance"'
         'version = "0.1.0"'
         'edition = "2026"'
-        'capability_ceiling = ["Alloc", "Fail", "Ffi[IgnisWin32]", "Ffi[PulseSys]", "Ffi[StdEnv]"]'
+        'capability_ceiling = ["Alloc", "Fail", "Ffi[IgnisWin32]", "Ffi[IgnisDxgi]", "Ffi[PulseSys]", "Ffi[StdEnv]"]'
         ''
         '[dependencies]'
         ('"@vesper/ignis-windows" = { version = "^0.1", path = "' + $windows + '" }')

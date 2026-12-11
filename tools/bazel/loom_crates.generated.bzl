@@ -357,7 +357,10 @@ LOOM_CRATES = {
                 "//crates/vesper-pulse/vesper:package",
                 "//packages/vesper-std/hash:package",
             ],
-            vsys = ["win32.vsys"],
+            vsys = [
+                "dxgi.vsys",
+                "win32.vsys",
+            ],
         ),
         struct(
             name = "windows-acceptance_package",
@@ -369,6 +372,14 @@ LOOM_CRATES = {
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "winui-acceptance_package",
+            directory = "vesper/winui-acceptance",
+            deps = [
+                "//crates/vesper-aura:winui-probe_package",
+                "//crates/vesper-ignis:windows_package",
             ],
         ),
     ],
