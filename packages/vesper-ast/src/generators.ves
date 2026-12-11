@@ -25,7 +25,8 @@ use self::lower::{
 use self::generator_types::{
     same_generator_type, generator_copy_generics, generator_owned_generics, generator_copy_capture,
     generator_linear_item, generator_linear_capture, generator_owned_capture,
-    generator_sequence_type, generator_local_mode, generator_slot_owner_type, generator_string_type
+    generator_affine_parameter, generator_sequence_type, generator_local_mode,
+    generator_slot_owner_type, generator_string_type
 };
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, GENERATOR_LOCAL_SLOT_PREFIX, GENERATOR_STATE_FIELD,
@@ -211,6 +212,7 @@ pub copy struct GeneratorSource {
 }
 
 pub copy struct GeneratorFrame {
+    generics: u32,
     start: u64,
     state: u32,
     receiver: u32,
@@ -631,12 +633,13 @@ fn lower_generator(
             borrowed_params = borrowed_params
                 || (param.pass == TyPass::In
                     && !generator_copy_capture(in l.ast, constructor.generics, param.ty)
-                    && !branch_owned_parameter(in l.ast, param));
+                    && !branch_owned_parameter(in l.ast, constructor.generics, param));
             push_style = push_style && param.pass != TyPass::Inout && param.projections == 0;
             supported = supported && param.pass != TyPass::Inout && param.projections == 0;
             // Affine aggregates have no empty value to exchange with their
             // frame slot. Carry them in the same optional slots as linear owners.
             let affine_owner = param.pass == TyPass::Sink
+                && (linear || !generator_affine_parameter(in l.ast, constructor.generics, param.ty))
                 && !generator_slot_owner_type(in l.ast, param.ty)
                 && generator_local_mode(in l.ast, constructor.generics, param.ty)
                     == AFFINE_AST_MODE;
@@ -660,7 +663,7 @@ fn lower_generator(
             } else {
                 supported = supported
                     && (generator_param_capture(in l.ast, constructor.generics, param)
-                        || branch_owned_parameter(in l.ast, param));
+                        || branch_owned_parameter(in l.ast, constructor.generics, param));
             }
             deferrable = deferrable && supported;
         }
@@ -4559,7 +4562,8 @@ fn generator_capture_params(inout l: L, frame: GeneratorFrame, params: u32) {
         let param = l.ast.params.get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)));
         if let Option::Some(param) = param {
             if generator_capture_index(in l, frame.captures, param.name, false) != none()
-                || (frame.entry.is_some() && branch_owned_parameter(in l.ast, param))
+                || (frame.entry.is_some()
+                    && branch_owned_parameter(in l.ast, frame.generics, param))
             {
                 continue;
             }
@@ -5605,8 +5609,10 @@ fn generator_try_body(inout l: L, start: u64, step: u32, item: u32, args: u32) -
     let binder = l.ast.names.intern(in GENERATOR_ITEM).id();
     let payload = generator_bind_pattern(inout l, start, binder);
     let (some, absent) = option_payload_patterns(inout l, payload, start);
-    let ok = single_payload_pattern(inout l, start, "Result::Ok", payload);
-    let error = single_payload_pattern(inout l, start, "Result::Err", payload);
+    let ok_payload = generator_bind_pattern(inout l, start, binder);
+    let error_payload = generator_bind_pattern(inout l, start, binder);
+    let ok = single_payload_pattern(inout l, start, "Result::Ok", ok_payload);
+    let error = single_payload_pattern(inout l, start, "Result::Err", error_payload);
     let item_value = generator_name(inout l, start, binder);
     let optional = generator_option(inout l, start, item, item_value);
     let success = generator_variant(inout l, start, "Result::Ok", args, optional);
@@ -6088,6 +6094,7 @@ fn generator_frame(
     let state = l.ast.names.intern(in GENERATOR_STATE_FIELD).id();
     let receiver = l.ast.names.intern(in GENERATOR_RECEIVER).id();
     let frame = GeneratorFrame {
+        generics: original.generics,
         start: w(original.start),
         state,
         receiver,
@@ -6112,7 +6119,9 @@ fn generator_frame(
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
-            if linear_graph || (entry.is_some() && branch_owned_parameter(in l.ast, param)) {
+            if linear_graph
+                || (entry.is_some() && branch_owned_parameter(in l.ast, original.generics, param))
+            {
                 continue;
             }
             let index = generator_capture_index(in l, captures, param.name, false);
@@ -6181,9 +6190,16 @@ fn generator_frame(
     // gets the step, so other generators keep their exact items.
     if !linear && !method && source_names_try_next(in l) {
         let step = fn_at(in l, next);
-        if let Option::Some(try_step) = generator_try_step(inout l, state_ty, frame.item, step) {
-            let try_step = l.ast.fns.alloc(try_step);
-            push(inout l, try_step.raw());
+        if generator_pure(in l.ast, step.effects) {
+            if let Option::Some(try_step) = generator_try_step(
+                inout l,
+                state_ty,
+                frame.item,
+                step
+            ) {
+                let try_step = l.ast.fns.alloc(try_step);
+                push(inout l, try_step.raw());
+            }
         }
     }
     if linear {
@@ -6249,7 +6265,9 @@ fn generator_frame(
             .params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, i)))
         {
-            if linear_graph || (entry.is_some() && branch_owned_parameter(in l.ast, param)) {
+            if linear_graph
+                || (entry.is_some() && branch_owned_parameter(in l.ast, original.generics, param))
+            {
                 continue;
             }
             let value = generator_name(inout l, frame.start, param.name);
@@ -6335,7 +6353,7 @@ fn generator_owned_receiver(in l: L, original: FnNode) -> Option[u32] {
     {
         let ty = type_at(in l.ast, param.ty);
         if ty.kind == TYPE_NAMED
-            && branch_owned_parameter(in l.ast, param)
+            && branch_owned_parameter(in l.ast, original.generics, param)
             && l.ast.names.symbol_eq(symbol_from_id(param.name), in "self")
         {
             return Option::Some(ty.a);
