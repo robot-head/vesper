@@ -1,7 +1,9 @@
 //! Offline pipeline database publication for verified Forge shaders.
 
 use @vesper/ignis-shader::cache::{VerifiedShader, shader_key_digest, verified_shader_key};
-use @vesper/ignis-windows::{stage_verified_compute_shader_database};
+use @vesper/ignis-windows::{
+    store_verified_compute_shader_database, store_verified_graphics_shader_database
+};
 use @vesper/json-doc::json::{put, put_u64};
 use @vesper-std/fs::{
     IoError, create_dir, create_dir_all, is_file_path, process_id, remove_dir_all, rename
@@ -27,6 +29,11 @@ pub struct OfflineDelivery {
     pub adapter: String,
 }
 
+pub enum OfflinePipeline {
+    Compute(VerifiedShader),
+    Graphics(VerifiedShader, VerifiedShader),
+}
+
 fn join_path(in parent: Str, in name: Str) -> String {
     let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in parent.as_bytes());
@@ -38,11 +45,21 @@ fn join_path(in parent: Str, in name: Str) -> String {
     }
 }
 
-fn cache_filename(in config: OfflineDelivery, in shader: VerifiedShader) -> String {
+fn append_shader_key(in shader: VerifiedShader, inout bytes: ChunkSeq[u8]) {
     let mut key = String::new();
     digest_hex(shader_key_digest(verified_shader_key(in shader)), inout key);
-    let mut bytes = ChunkSeq::new[u8]();
     bytes.extend(in key.as_bytes());
+}
+
+fn cache_filename(in config: OfflineDelivery, in pipeline: OfflinePipeline) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    match pipeline {
+        OfflinePipeline::Compute(shader) => append_shader_key(in shader, inout bytes),
+        OfflinePipeline::Graphics(vertex, pixel) => {
+            append_shader_key(in vertex, inout bytes);
+            append_shader_key(in pixel, inout bytes);
+        },
+    };
     bytes.push(IDENTITY_FIELD_SEPARATOR);
     bytes.extend(in config.app_id.as_bytes());
     bytes.push(IDENTITY_FIELD_SEPARATOR);
@@ -81,19 +98,31 @@ fn run_offline_compiler(sink command: ProcCommand) -> bool eff [Ffi[StdProcess]]
 
 fn build_pipeline_database(
     in config: OfflineDelivery,
-    in shader: VerifiedShader,
+    sink pipeline: OfflinePipeline,
     in stage: Str,
     in destination: Str
 ) -> Result[Unit, String] eff [Ffi[IgnisWin32], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let sodb = join_path(in stage, in STATE_OBJECT_DATABASE_NAME);
     let psdb = join_path(in stage, in PIPELINE_DATABASE_NAME);
-    if let Result::Err(_) = stage_verified_compute_shader_database(
-        IGNIS_AGILITY_SDK,
-        in config.sdk_path.as_str(),
-        in sodb.as_str(),
-        in shader
-    ) {
-        return Result::Err("cannot stage the compute state object");
+    let staged = match pipeline {
+        OfflinePipeline::Compute(shader) =>
+            store_verified_compute_shader_database(
+                IGNIS_AGILITY_SDK,
+                in config.sdk_path.as_str(),
+                in sodb.as_str(),
+                sink shader
+            ),
+        OfflinePipeline::Graphics(vertex, pixel) =>
+            store_verified_graphics_shader_database(
+                IGNIS_AGILITY_SDK,
+                in config.sdk_path.as_str(),
+                in sodb.as_str(),
+                sink vertex,
+                sink pixel
+            ),
+    };
+    if let Result::Err(_) = staged {
+        return Result::Err("cannot stage the pipeline state object");
     }
     let mut identity = command_path(in config.compiler.as_bytes());
     stdio(inout identity, stdin_stream(), null());
@@ -131,14 +160,14 @@ fn build_pipeline_database(
     Result::Ok(())
 }
 
-pub fn publish_compute_psdb(
+pub fn publish_pipeline_psdb(
     in config: OfflineDelivery,
-    in shader: VerifiedShader,
+    sink pipeline: OfflinePipeline,
     in cache: Str,
     index: u64
 ) -> Result[String, String] eff [Ffi[IgnisWin32], Ffi[StdFs], Ffi[StdProcess]] {
     let pipeline_cache = join_path(in cache, in PIPELINE_CACHE_DIRECTORY);
-    let name = cache_filename(in config, in shader);
+    let name = cache_filename(in config, in pipeline);
     let destination = join_path(in pipeline_cache.as_str(), in name.as_str());
     let mut stage_name = ChunkSeq::new[u8]();
     put(inout stage_name, in ".staging-");
@@ -161,7 +190,12 @@ pub fn publish_compute_psdb(
         return Result::Err("cannot create the pipeline database staging directory");
     }
     let result = handle Fail[IoError] in {
-        build_pipeline_database(in config, in shader, in stage.as_str(), in destination.as_str())
+        build_pipeline_database(
+            in config,
+            sink pipeline,
+            in stage.as_str(),
+            in destination.as_str()
+        )
     } with {
         return value => value,
         raise(_, _) => Result::Err("cannot publish the pipeline database"),
