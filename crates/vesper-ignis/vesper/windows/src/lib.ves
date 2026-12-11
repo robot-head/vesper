@@ -872,6 +872,13 @@ pub copy enum BufferGraphPass {
     BoundRenderTargetClear(BufferGraphRenderTargetClear),
     BoundRenderTargetDraw(BufferGraphRenderTargetDraw),
     BoundMeshWorkGraph(BufferGraphMeshWorkGraphPass),
+    BoundRaygen(BufferGraphRaygenPass),
+}
+
+pub copy struct BufferGraphRaygenPass {
+    pub queue: u32,
+    pub output: u32,
+    pub constants: (u32, u32, u32, u32),
 }
 
 pub copy struct BufferGraphMeshWorkGraphPass {
@@ -937,6 +944,7 @@ struct BufferGraphObjects {
     graphics: Option[BufferGraphPipeline],
     imported: ChunkSeq[BufferGraphImportedBuffer],
     mesh: Option[BufferGraphMeshBinding],
+    raygen: Option[RaygenBinding],
     mesh_pixels: ChunkSeq[u64],
 }
 
@@ -1214,6 +1222,7 @@ fn execute_buffer_graph_on_device(
         in bindings.as_slice(),
         in inputs.as_slice(),
         Option::None,
+        Option::None,
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,
@@ -1242,6 +1251,7 @@ fn execute_buffer_graph_with_timestamps(
     in imported: Slice[BufferGraphImportedBuffer],
     in inputs: Slice[SharedGraphInput],
     mesh: Option[BufferGraphMeshBinding],
+    raygen: Option[RaygenBinding],
     sink timestamps: ChunkSeq[GraphTimestampTarget],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
@@ -1269,6 +1279,7 @@ fn execute_buffer_graph_with_timestamps(
         graphics: graphics,
         imported: bindings,
         mesh: mesh,
+        raygen: raygen,
         mesh_pixels: ChunkSeq::new[u64](),
     };
     let result = run_bound_buffer_copy_graph(
@@ -2143,6 +2154,8 @@ fn record_bound_buffer_graph_pass(
             record_render_target_draw(device, inout objects, in queues, in resources, draw),
         BufferGraphPass::BoundMeshWorkGraph(pass) =>
             record_mesh_work_graph_pass(device, inout objects, in queues, in resources, pass),
+        BufferGraphPass::BoundRaygen(pass) =>
+            record_buffer_graph_raygen(device, inout objects, in queues, in resources, pass),
     }
 }
 
@@ -5321,6 +5334,7 @@ pub fn execute_agility_profiled_transfer_graph(
             Option::None,
             in imported.as_slice(),
             in inputs.as_slice(),
+            Option::None,
             Option::None,
             sink targets,
             in queues,
@@ -10128,6 +10142,7 @@ fn run_shared_heap_compute_graph(
         in imported,
         in inputs,
         Option::None,
+        Option::None,
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,
@@ -14271,12 +14286,27 @@ pub fn open_verified_raytracing_pipeline_with_miss(
     }
 }
 
+copy struct RaygenBinding {
+    state: u64,
+    root: u64,
+    table: u64,
+    has_miss: bool,
+}
+
+fn raygen_binding(in pipeline: NativeRaytracingPipeline, table: u64) -> RaygenBinding {
+    RaygenBinding {
+        state: pipeline.state,
+        root: pipeline.root,
+        table: table,
+        has_miss: pipeline.records.len() > RAY_SHADER_IDENTIFIER_BYTES
+    }
+}
+
 fn record_raygen(
     list: u64,
-    in pipeline: NativeRaytracingPipeline,
-    table: u64,
+    binding: RaygenBinding,
     output: u64,
-    in constants: Slice[u32]
+    constants: (u32, u32, u32, u32)
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let set_root = IgnisWin32::decode_set_compute_object(
         compute_method(list, LIST_SET_COMPUTE_ROOT_SIGNATURE_SLOT)?
@@ -14300,12 +14330,12 @@ fn record_raygen(
     ) = (set_root, set_pipeline, set_constant, set_uav, dispatch) else {
         return Result::Err(FenceProbeError::InvalidInterface);
     };
-    let table_address = native_buffer_address(table)?;
+    let table_address = native_buffer_address(binding.table)?;
     let output_address = native_buffer_address(output)?;
     if table_address % RAY_SHADER_TABLE_ALIGNMENT != 0 {
         return Result::Err(FenceProbeError::InvalidInterface);
     }
-    let (miss_address, miss_bytes) = if pipeline.records.len() > RAY_SHADER_IDENTIFIER_BYTES {
+    let (miss_address, miss_bytes) = if binding.has_miss {
         (wrapping_add(table_address, RAY_SHADER_TABLE_ALIGNMENT), RAY_SHADER_IDENTIFIER_BYTES)
     } else {
         (0, 0)
@@ -14327,15 +14357,143 @@ fn record_raygen(
         depth: 1,
         tail_pad: 0
     };
-    IgnisWin32::SetComputeObject(set_pipeline, list, pipeline.state);
-    IgnisWin32::SetComputeObject(set_root, list, pipeline.root);
-    for i in 0..RAY_CONSTANT_COUNT {
-        let value = constants.try_get(widen_u64(i)).unwrap_or(0);
-        IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, value, i);
-    }
+    IgnisWin32::SetComputeObject(set_pipeline, list, binding.state);
+    IgnisWin32::SetComputeObject(set_root, list, binding.root);
+    let (first, second, third, fourth) = constants;
+    IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, first, 0);
+    IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, second, 1);
+    IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, third, 2);
+    IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, fourth, 3);
     IgnisWin32::SetComputeAddress(set_uav, list, RAY_OUTPUT_ROOT, output_address);
     IgnisWin32::DispatchRays(dispatch, list, in desc);
     Result::Ok(())
+}
+
+fn upload_raygen_records(
+    in bytes: ChunkSeq[u8],
+    upload: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    for i in 0..(bytes.len() / BUFFER_BYTES) {
+        let offset = wrapping_mul(i, BUFFER_BYTES);
+        let Option::Some(word) = bytes.try_read_u64_le(offset) else {
+            return Result::Err(FenceProbeError::InvalidInterface);
+        };
+        let _ = transfer_cpu_word_at(upload, true, word, offset)?;
+    }
+    Result::Ok(())
+}
+
+fn record_buffer_graph_raygen(
+    device: u64,
+    inout objects: BufferGraphObjects,
+    in queues: Slice[NativeQueueConfig],
+    in resources: Slice[BufferGraphResource],
+    pass: BufferGraphRaygenPass
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let Option::Some(queue) = queues.try_get(widen_u64(pass.queue)) else {
+        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+    };
+    if queue.kind != COMMAND_LIST_DIRECT && queue.kind != COMMAND_LIST_COMPUTE {
+        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+    }
+    let index = widen_u64(pass.output);
+    match resources.try_get(index) {
+        Option::Some(resource) if resource.allocation == BufferGraphAllocation::BufferGraphUnordered
+            && resource.bytes >= BUFFER_BYTES =>
+            (),
+        _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+    };
+    let Option::Some(binding) = objects.raygen else {
+        return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+    };
+    let iid = Guid {
+        data1: 0x8754318e,
+        data2: 0xd3a9,
+        data3: 0x4541,
+        byte0: 0x98,
+        byte1: 0xcf,
+        byte2: 0x64,
+        byte3: 0x5b,
+        byte4: 0x50,
+        byte5: 0xdc,
+        byte6: 0x48,
+        byte7: 0x74
+    };
+    let allocator = create_allocator(device, queue.kind)?;
+    objects.allocators.push(allocator);
+    let list = create_list_with_iid(device, allocator, queue.kind, in iid)?;
+    objects.lists.push(RecordedList { queue: pass.queue, list: list });
+    let output = objects.resources.try_get(index).unwrap_or(0);
+    record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
+    record_raygen(list, binding, output, pass.constants)?;
+    close_timed_graph_pass(in objects, list)
+}
+
+/// Binds the verified pipeline to the ray-generation passes in an Ignis plan.
+/// The plan owns resource ordering and fence values. Each ray-generation pass
+/// binds four root constants and writes one word into its output UAV.
+pub fn execute_native_raygen_plan(
+    inout pipeline: NativeRaytracingPipeline,
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if pipeline.quarantined {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let table = match create_buffer(
+        pipeline.device,
+        HEAP_UPLOAD,
+        RESOURCE_STATE_GENERIC_READ,
+        pipeline.records.len()
+    ) {
+        Result::Ok(table) => table,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let result = match upload_raygen_records(in pipeline.records, table) {
+        Result::Err(error) => Result::Err(error),
+        Result::Ok(_) => {
+            let shader = ChunkSeq::new[u8]();
+            let imported = ChunkSeq::new[BufferGraphImportedBuffer]();
+            let inputs = ChunkSeq::new[SharedGraphInput]();
+            let mut mesh_pixels = ChunkSeq::new[u64]();
+            execute_buffer_graph_with_timestamps(
+                pipeline.device,
+                false,
+                Option::None,
+                Option::None,
+                in imported.as_slice(),
+                in inputs.as_slice(),
+                Option::None,
+                Option::Some(raygen_binding(in pipeline, table)),
+                sink ChunkSeq::new[GraphTimestampTarget](),
+                in queues,
+                in resources,
+                in passes,
+                in commands,
+                in batches,
+                in barriers,
+                in shader.as_slice(),
+                readback,
+                inout signals,
+                inout mesh_pixels
+            )
+        },
+    };
+    if buffer_graph_completion_uncertain(in result) {
+        pipeline.quarantined = true;
+    } else if !release_interface(table) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    match result {
+        Result::Ok((word, _)) => Result::Ok(word),
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    }
 }
 
 fn dispatch_raygen_word(
@@ -14350,14 +14508,14 @@ fn dispatch_raygen_word(
         RESOURCE_STATE_GENERIC_READ,
         pipeline.records.len()
     )?;
-    for i in 0..(pipeline.records.len() / BUFFER_BYTES) {
-        let offset = wrapping_mul(i, BUFFER_BYTES);
-        let Option::Some(word) = pipeline.records.try_read_u64_le(offset) else {
-            return Result::Err(FenceProbeError::InvalidInterface);
-        };
-        let _ = transfer_cpu_word_at(copy.upload, true, word, offset)?;
-    }
-    record_raygen(copy.list, in pipeline, copy.upload, copy.intermediate, in constants)?;
+    upload_raygen_records(in pipeline.records, copy.upload)?;
+    let values = (
+        constants.try_get(0).unwrap_or(0),
+        constants.try_get(1).unwrap_or(0),
+        constants.try_get(2).unwrap_or(0),
+        constants.try_get(3).unwrap_or(0)
+    );
+    record_raygen(copy.list, raygen_binding(in pipeline, copy.upload), copy.intermediate, values)?;
     record_legacy_transition(
         copy.list,
         copy.intermediate,
@@ -15528,6 +15686,7 @@ pub fn execute_native_mesh_render_target_plan(
         in imported.as_slice(),
         in inputs.as_slice(),
         Option::Some(mesh),
+        Option::None,
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,

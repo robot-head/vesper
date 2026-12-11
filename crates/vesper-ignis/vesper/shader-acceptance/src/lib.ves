@@ -20,9 +20,12 @@ use @vesper/ignis-shader-wasi::{
     compile_verified_shader, encode_dxc_request
 };
 use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphPass,
+    BufferGraphQueue, BufferGraphQueueKind, BufferGraphRaygenPass, BufferGraphResource,
+    CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
     ShaderDeliveryError, close_native_raytracing_pipeline, execute_native_raygen_word,
-    open_verified_raytracing_pipeline_with_miss, store_verified_compute_shader_database,
-    verify_compute_shader_delivery
+    execute_native_raygen_plan, open_verified_raytracing_pipeline_with_miss,
+    store_verified_compute_shader_database, verify_compute_shader_delivery
 };
 use @vesper-std/env::arg;
 use @vesper-std/fs::{IoError, read};
@@ -71,6 +74,94 @@ const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 2)
 const RAYGEN_EXPORT: Str = "RayGen";
 const MISS_EXPORT: Str = "Miss";
 const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
+const RAYGEN_PLAN_EXPECTED: u64 = 0x0000000200000014;
+const RAYGEN_QUEUE: u32 = 0;
+const RAYGEN_COPY_QUEUE: u32 = 1;
+const RAYGEN_UAV: u32 = 0;
+const RAYGEN_READBACK: u32 = 1;
+const RAYGEN_PASS: u64 = 0;
+const RAYGEN_COPY_PASS: u64 = 1;
+const PLAN_WAIT: u32 = 0;
+const PLAN_EXECUTE: u32 = 2;
+const PLAN_SIGNAL: u32 = 3;
+const RAYGEN_FENCE: u64 = 7;
+const RAYGEN_COPY_FENCE: u64 = 11;
+const RAYGEN_OUTPUT_BYTES: u64 = 8;
+
+fn verify_raygen_plan(inout pipeline: NativeRaytracingPipeline) -> bool eff [Ffi[IgnisWin32]] {
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: RAYGEN_OUTPUT_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: RAYGEN_OUTPUT_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRaygen(BufferGraphRaygenPass {
+        queue: RAYGEN_QUEUE,
+        output: RAYGEN_UAV,
+        constants: (2, 3, 4, 2)
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: RAYGEN_COPY_QUEUE,
+        source: RAYGEN_UAV,
+        destination: RAYGEN_READBACK,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: RAYGEN_OUTPUT_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: RAYGEN_QUEUE, tag: PLAN_EXECUTE, a: RAYGEN_PASS, b: 0 });
+    commands.push(CopyPlanCommand { queue: RAYGEN_QUEUE, tag: PLAN_SIGNAL, a: 0, b: RAYGEN_FENCE });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_WAIT,
+        a: widen_u64(RAYGEN_QUEUE),
+        b: RAYGEN_FENCE
+    });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_EXECUTE,
+        a: RAYGEN_COPY_PASS,
+        b: 0
+    });
+    commands.push(CopyPlanCommand {
+        queue: RAYGEN_COPY_QUEUE,
+        tag: PLAN_SIGNAL,
+        a: 0,
+        b: RAYGEN_COPY_FENCE
+    });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let result = execute_native_raygen_plan(
+        inout pipeline,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        RAYGEN_READBACK,
+        inout signals
+    );
+    result == Result::Ok(RAYGEN_PLAN_EXPECTED)
+        && signals.len() == queues.len()
+        && signals.try_get(0)
+            == Option::Some(ObservedQueueSignal { queue: RAYGEN_QUEUE, value: RAYGEN_FENCE })
+        && signals.try_get(1)
+            == Option::Some(
+                ObservedQueueSignal { queue: RAYGEN_COPY_QUEUE, value: RAYGEN_COPY_FENCE }
+            )
+}
 
 fn verify_raytracing_library(
     in store: ShaderStore,
@@ -149,8 +240,9 @@ fn verify_raytracing_library(
     constants.push(3);
     constants.push(4);
     let readback = execute_native_raygen_word(inout pipeline, in constants.as_slice());
+    let planned = verify_raygen_plan(inout pipeline);
     let closed = close_native_raytracing_pipeline(sink pipeline);
-    readback == Result::Ok(RAYGEN_EXPECTED) && closed == Result::Ok(())
+    readback == Result::Ok(RAYGEN_EXPECTED) && planned && closed == Result::Ok(())
 }
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
