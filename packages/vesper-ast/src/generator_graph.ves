@@ -353,6 +353,8 @@ pub fn append_branch_step(
 
 pub copy struct BranchContext {
     yield_symbol: u32,
+    delegate: u32,
+    borrowed: u32,
     params: u32,
     body: u32,
     first: u64,
@@ -442,6 +444,21 @@ pub fn plan_generator_branches(
             );
         }
         Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
+    } else if node.kind == EX_UNARY && (node.a == context.delegate || node.a == context.borrowed) {
+        let poll = steps.len();
+        let action = GeneratorAction::BranchDelegateGenerator(poll, next);
+        if node.a == context.borrowed {
+            return Option::Some(append_branch_step(inout steps, node.b, action));
+        }
+        let ty = branch_initializer_type(inout l, node.b, context);
+        if generator_local_mode(in l.ast, 0, ty) != AFFINE_AST_MODE {
+            return Option::None;
+        }
+        let (capture, source) = branch_capture(inout l, node.b, ty);
+        let mut capture = capture;
+        capture.mutable = true;
+        let step = append_branch_step(inout steps, source, action);
+        plan_branch_initializer(inout l, capture, step, context, targets, in controls, inout steps)
     } else if node.kind == EX_IF {
         let yes = plan_generator_branches(
             inout l,
@@ -1791,7 +1808,7 @@ pub fn plan_branch_locals(
                 } else {
                     stmt.ty
                 };
-                let ty = if pattern.kind == PAT_TUPLE
+                let ty = if (pattern.kind == PAT_TUPLE || value.kind == EX_CALL)
                     && type_at(in l.ast, ty).kind == INFERRED_TYPE
                 {
                     branch_initializer_type(inout l, stmt.value, context)
@@ -2580,6 +2597,9 @@ pub fn merge_branch_jumps(inout l: L, first: u64, inout steps: ChunkSeq[Generato
             }
             let (action, item, statements) = match steps.try_get_mut(target) {
                 Option::Some(step) => {
+                    if let GeneratorAction::BranchDelegateGenerator(_, _) = step.action {
+                        break;
+                    }
                     let action = step.action;
                     let item = step.item;
                     step.action = GeneratorAction::EndGenerator;
