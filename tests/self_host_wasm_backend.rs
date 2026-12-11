@@ -2438,6 +2438,21 @@ fn threaded_off_builds_no_shared_memory() {
     );
 }
 
+/// 32 workers in a 1 GiB heap (16384 pages): their slabs share a quarter of the
+/// memory, so the module still builds and runs.
+#[test]
+fn many_workers_in_a_small_heap_share_a_quarter_of_it() {
+    const SMALL_HEAP_PAGES: u32 = 16_384;
+    const MANY_WORKERS: u64 = 32;
+    let options = WasmOptions {
+        max_memory_pages: SMALL_HEAP_PAGES,
+        ..WasmOptions::default()
+    };
+    let core = threaded_core_with(THREADED_ATOMICS_SOURCE, MANY_WORKERS, &options);
+    let (got, _) = run_threaded(&core);
+    assert_eq!(got, evaluator_number(THREADED_ATOMICS_SOURCE));
+}
+
 #[test]
 fn threaded_atomics_run_like_the_evaluator() {
     let core = threaded_core(THREADED_ATOMICS_SOURCE, 2);
@@ -2450,6 +2465,38 @@ fn threaded_atomics_run_like_the_evaluator() {
         "wasm vs evaluator"
     );
     assert_eq!(workers, 0, "no parallel_for, so no thread starts");
+}
+
+/// `parallel_for` in a module that is not threaded runs the prelude's
+/// sequential schedule: no pool, no import beyond the program's own.
+#[test]
+fn parallel_for_in_an_unthreaded_module_is_the_sequential_loop() {
+    use wasmtime::{Engine, Linker, Module, Store, Val};
+    let core = threaded_core(THREADED_POOL_SOURCE, 0);
+    let names = core_export_names(&core);
+    assert!(!names.iter().any(|n| n == "wasi_thread_start"), "{names:?}");
+    let engine = Engine::default();
+    let module = Module::new(&engine, &core).expect("the module validates");
+    let mut store = Store::new(&engine, ());
+    let instance = Linker::<()>::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("the module needs no host import");
+    let entry = names
+        .into_iter()
+        .find(|name| name.ends_with("main"))
+        .expect("an export of main");
+    let main = instance.get_func(&mut store, &entry).expect("main");
+    let mut results = vec![Val::I64(0); main.ty(&store).results().len()];
+    main.call(&mut store, &[], &mut results).expect("main runs");
+    let got = match results.as_slice() {
+        [Val::I64(v)] => (*v as u64).to_string(),
+        other => format!("{other:?}"),
+    };
+    assert_eq!(
+        got,
+        evaluator_number(THREADED_POOL_SOURCE),
+        "wasm vs evaluator"
+    );
 }
 
 #[test]

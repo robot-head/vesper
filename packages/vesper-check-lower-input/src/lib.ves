@@ -54,7 +54,8 @@ use @vesper/ast::{
     type_at
 };
 use @vesper/check-collect::{
-    Collected, checked_collected, checked_collected_of, lexical_regions_only, region_active
+    Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
+    region_active
 };
 use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
@@ -68,8 +69,10 @@ use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
-    checked_fields_of_deferred, injected_answers, names_beacon_types, option_try_module,
-    source_params, telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
+    injected_answers, names_beacon_types, option_try_module, source_params,
+    struct_update_lowering_module, telemetry_injected_module, use_spans, USE_HELP, USE_MESSAGE,
+    USE_OUTSIDE_PACKAGE
 };
 use @vesper/check-diagnostics::linear::{
     HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
@@ -106,22 +109,25 @@ use self::atomics::{
 use self::consts::{const_diagnostics, member_rows};
 use self::editor_lens::{editor_hover_rows, editor_lens_words, to_bytes};
 use self::editor_proof::{editor_proof_words};
-pub use self::editor_proof::{EditorProof};
+pub use self::editor_proof::{EditorProof, FOREIGN_START};
 pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
 use self::ircheck::{ir_body, name_ranks, sorted_syms};
 use self::isa::{isa_input};
 pub use self::lint_input::{
-    LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json, lint_facts,
-    lint_name_bytes, lint_opaque_text, lint_param_name, lint_shorthand_candidates,
-    lint_sorted_functions
+    LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
+    LINT_DECLINED_TYPE, LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json,
+    lint_entry_id, lint_entry_name, lint_entry_self_type, lint_expr_is_tuple, lint_facts,
+    lint_facts_unbudgeted, lint_name_bytes, lint_opaque_text, lint_param_name,
+    lint_shorthand_candidates, lint_sorted_entries, lint_sorted_functions
 };
 pub use self::lint_surface::{
     SURFACE_ADMITTED, SURFACE_UNKNOWN, declares_no_functions, interface_scalar_only, lint_fn_node,
-    lint_surface_ok, lint_surface_text, lint_surface_verdict
+    lint_last_function_end, lint_structure_ok, lint_surface_ok, lint_surface_text,
+    lint_surface_verdict
 };
-use self::markers::{markers_text};
+use self::markers::{markers_text, with_marker_rows};
 use self::regions::{
     regions_adt_mismatch, regions_as_written, regions_lined_up, regions_mutant_count,
     regions_section, regions_wide_tile
@@ -198,6 +204,11 @@ const DECLINED_JSON_EXTRAS: u64 = 18;
 // module with each as a match and return (`try_option::desugar`), which only
 // the post-checks of a module the caller rewrote (`post_checks_of`) read.
 const DECLINED_OPTION_TRY: u64 = 19;
+// A struct update `C { f: v, ..base }`: Rust lowers the module its checker
+// rewrote (`struct_updates::desugar`), while the lowering here reads the
+// `$struct_base` marker as a field, so the value would lack the fields the
+// base supplies.
+const DECLINED_STRUCT_UPDATE: u64 = 20;
 // The extras table of a program with no closure, handler or float literal:
 // no expression JSON, no float JSON.
 const NO_JSON_EXTRAS: u64 = 0;
@@ -515,7 +526,7 @@ fn typed_for_lowering(
     let w = checked_collected(in source);
     let answers = ChunkSeq::new[u64]();
     let answer_texts = ChunkSeq::new[u8]();
-    typed_from(
+    let t = typed_from(
         sink w,
         in typing,
         verification,
@@ -523,7 +534,12 @@ fn typed_for_lowering(
         in answers,
         in answer_texts,
         inout code
-    )
+    )?;
+    if t.ck.struct_updates.len() == 0 || verification || verification_regions {
+        return Option::Some(t);
+    }
+    let a = lower_source(in source).ast;
+    typed_lowering_of(in source, in a, inout code)
 }
 
 // The lowered world of `source` (the module `a` the caller parsed) with the
@@ -531,7 +547,10 @@ fn typed_for_lowering(
 // (lint_input.ves), or None with the decline code in `code`.
 pub fn lint_world_of(in source: Str, in a: Ast, inout code: u64) -> Option[LintWorld] {
     let mut t = typed_of(in source, in a, inout code)?;
-    let l = lowered_world(inout t, false, false, inout code)?;
+    // Rust numbers the hidden bindings of rewritten `for` loops from past the
+    // module's last function span (`after` in src/check.rs).
+    let after = wrapping_add(lint_last_function_end(in a), 1);
+    let l = lowered_world_from(inout t, false, false, after, inout code)?;
     Option::Some(LintWorld {
         l: l,
         calls: copy_seq(in t.ck.calls),
@@ -717,6 +736,21 @@ fn typed_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
     typed_of_kind(in source, in a, false, inout code)
 }
 
+// `typed_of` for a module that is lowered: Rust lowers the module its
+// checker rewrote for struct updates (`struct_updates::desugar`), so the
+// typed world is that module's. Where the rewrite is not taken the world
+// keeps its updates and `lowered_world` declines it.
+fn typed_lowering_of(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    let t = typed_of(in source, in a, inout code)?;
+    if t.ck.struct_updates.len() == 0 {
+        return Option::Some(t);
+    }
+    match struct_update_lowering_module(in source, in a) {
+        Option::Some(rewritten) => typed_of(in source, in rewritten, inout code),
+        Option::None => Option::Some(t),
+    }
+}
+
 // `typed_of`, for a module whose generators were lowered when `generators`.
 fn typed_of_kind(in source: Str, in a: Ast, generators: bool, inout code: u64) -> Option[Typed] {
     let typing = if generators {
@@ -832,7 +866,7 @@ fn lower_input(in source: Str) -> LowerInput {
 
 fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
     let mut code = PRODUCED;
-    let mut t = match typed_of(in source, in a, inout code) {
+    let mut t = match typed_lowering_of(in source, in a, inout code) {
         Option::Some(t) => t,
         Option::None => return declined(code),
     };
@@ -841,6 +875,9 @@ fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
 
 // `lower_input` of a typed world.
 fn lower_typed(inout t: Typed) -> LowerInput {
+    if t.ck.struct_updates.len() != 0 {
+        return declined(DECLINED_STRUCT_UPDATE);
+    }
     let facts = closure_facts(inout t.ck);
     let section = lowering_section(inout t.ck.ctx, in t.w, sink facts);
     if section.foreign {
@@ -1068,6 +1105,22 @@ fn lowered_world(
     verification_regions: bool,
     inout code: u64
 ) -> Option[L] {
+    lowered_world_from(inout t, verification_matches, verification_regions, 0, inout code)
+}
+
+// `lowered_world` whose first hidden `$for{k}` loop binding is `hidden_for`
+// (0: the order-only base the other consumers compare by).
+fn lowered_world_from(
+    inout t: Typed,
+    verification_matches: bool,
+    verification_regions: bool,
+    hidden_for: u64,
+    inout code: u64
+) -> Option[L] {
+    if t.ck.struct_updates.len() != 0 {
+        code = DECLINED_STRUCT_UPDATE;
+        return Option::None;
+    }
     let lowering = lower_typed(inout t);
     let first = word_at(in lowering.words, 0);
     if first != PRODUCED {
@@ -1086,6 +1139,9 @@ fn lowered_world(
     let mut l = l_new(sink ctx, sink ast);
     l.verification_matches = verification_matches;
     l.verification_regions = verification_regions && lexical_regions_only(in t.w);
+    if hidden_for != 0 {
+        l.hidden_for = hidden_for;
+    }
     lower_all(inout l);
     if l.skipped != 0 {
         code = DECLINED_LOWERING;
@@ -1914,7 +1970,14 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
 // the generator-lowered module of a `gen fn`). Declines with the reason when
 // a rule is not ported.
 pub fn checked_all(in source: Str) -> CheckedFields {
-    let fields = match checked_fields_deferred(in source) {
+    let (deferred, found) = checked_markers_deferred(in source);
+    // A generator's lowered glue is generated code: its calls need no marker.
+    let markers = if found.len() != 0 && has_generator(in lower_source(in source).ast) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
@@ -1923,22 +1986,30 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
     if may_have_untyped_enum(in source) {
-        return with_member_rows(in lower_source(in source).ast, sink fields);
+        let more = with_member_rows(in lower_source(in source).ast, sink fields);
+        return with_marker_rows(sink more, in markers);
     }
-    fields
+    with_marker_rows(sink fields, in markers)
 }
 
 // `checked_all` over the module `a` the caller lowered (a package graph's
 // merged module), `source` being the text its spans index.
 pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
-    let fields = match checked_fields_of_deferred(in source, in a) {
+    let (deferred, found) = checked_markers_deferred_of(in source, in a);
+    let markers = if found.len() != 0 && has_generator(in a) {
+        ChunkSeq::new[u64]()
+    } else {
+        found
+    };
+    let fields = match deferred {
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
         },
         DeferredFields::CleanModule(m) => post_checks_module(sink m),
     };
-    with_member_rows(in a, sink fields)
+    let more = with_member_rows(in a, sink fields);
+    with_marker_rows(sink more, in markers)
 }
 
 // The post-checks over the module a clean front end typed. A row of a module
@@ -2079,7 +2150,7 @@ pub fn lowered_from_source(in source: Str, inout code: u64) -> Option[L] {
 // backend inputs' start (@vesper/ebpf-input), or None with the decline code
 // in `code`.
 pub fn lowered_of(in source: Str, in a: Ast, inout code: u64) -> Option[L] {
-    let mut t = typed_of(in source, in a, inout code)?;
+    let mut t = typed_lowering_of(in source, in a, inout code)?;
     lowered_world(inout t, false, false, inout code)
 }
 
@@ -2092,7 +2163,7 @@ pub fn lowered_with_calls(
     inout code: u64,
     inout calls: ChunkSeq[u64]
 ) -> Option[L] {
-    let mut t = typed_of(in source, in a, inout code)?;
+    let mut t = typed_lowering_of(in source, in a, inout code)?;
     let l = lowered_world(inout t, false, false, inout code)?;
     let section = calls_words(in t.ck.calls, in t.ck.call_vars);
     calls.extend(in section.as_slice());

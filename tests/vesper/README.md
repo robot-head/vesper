@@ -11,8 +11,10 @@ Run it from the repository root:
 vesper test tests/vesper --engines all --no-cache --fuel 200000000
 ```
 
-`crates/vesper-cli-tests/tests/vesper_suite.rs` runs the same command under `cargo test` and
-`bazel test`, so every CI platform runs it.
+`vesper test DIR` takes at most 1,024 `.ves` sources per directory, and the suite is past that, so
+run one family at a time (`vesper test tests/vesper/arrays ...`).
+`crates/vesper-cli-tests/tests/vesper_suite.rs` runs that command for every family under
+`cargo test` and `bazel test`, so every CI platform runs it.
 
 ## Layout
 
@@ -23,6 +25,13 @@ names. A family converted by `aspect maintenance convert-rust-tests` has a
 `converted.json` that records the Rust file, the number of cases, the
 `#[test]` functions the cases cover completely, and the ones kept in Rust.
 `crates/vesper-cli-tests/tests/vesper_suite.rs` checks the case count, so a lost file fails CI.
+
+Some cases cannot be Vesper tests: an error the test runner cannot isolate to
+one function (a signature, a constant used in a type), a source that does not
+parse, a package, a fault and its exit status, an executable, or an emitted
+artifact. They are `vesper-cli-tests` cases, `crates/vesper-cli-tests/tests/conformance_*.rs`,
+with the helpers in `tests/support/conformance.rs`; each says which Rust test
+file it replaced.
 
 ## The two shapes
 
