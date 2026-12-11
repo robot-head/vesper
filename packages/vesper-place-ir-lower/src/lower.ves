@@ -1650,6 +1650,70 @@ fn element_site(inout l: L, ex: Ex) -> (u64, u8) {
     (NONE64, TyPass::In)
 }
 
+// Every element `Index` the assignment or call `ex` borrows through, in the
+// order `element_site` considers them.
+fn element_sites(inout l: L, ex: Ex) -> ChunkSeq[u64] {
+    let mut sites: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if ex.kind == X_ASSIGN {
+        let site = element_bottom(inout l, ex.b);
+        if site != NONE64 {
+            sites.push(site);
+        }
+        return sites;
+    }
+    let callee = l.ast.ex(ex.a);
+    if callee.kind == X_FIELD {
+        let site = element_bottom(inout l, callee.a);
+        if site != NONE64 {
+            let pass = element_receiver_pass(inout l, ex, callee);
+            if pass == TyPass::Inout || !element_copy(inout l, site) {
+                sites.push(site);
+            }
+        }
+    }
+    for i in 0..ex.n {
+        let pair_at = add(ex.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let mode = l.ast.x(pair_at);
+        let pass = call_arg_mode_pass(mode);
+        if call_arg_mode_explicit(mode) && pass != TyPass::Sink {
+            let site = element_bottom(inout l, l.ast.x(add(pair_at, CALL_ARG_VALUE_OFFSET)));
+            if site != NONE64 && (pass == TyPass::Inout || !element_copy(inout l, site)) {
+                sites.push(site);
+            }
+        }
+    }
+    sites
+}
+
+// Evaluates the expression `id` now and binds it to a fresh name that stands
+// in for it while the anchor is lowered. The node and what it was are
+// appended to `ids` and `olds`, to be put back afterwards.
+fn element_bind_operand(inout l: L, id: u64, inout ids: ChunkSeq[u64], inout olds: ChunkSeq[Ex]) {
+    let old = l.ast.ex(id);
+    let value = expr(inout l, id);
+    let operand_ty = type_at(inout l, old.s0, old.s1);
+    let number = fresh(inout l);
+    let alias = slot_name(inout l, OPERAND_ALIAS_PREFIX, number, NONE32, "");
+    let operand_slot = slot_name(inout l, "$slot", number, alias, "");
+    set_local(inout l, operand_slot, operand_ty);
+    bind_slot(inout l, operand_slot, value, old.s0, old.s1, l.ctx.types.unit);
+    set_alias(inout l, alias, operand_slot);
+    let named = Ex {
+        kind: X_NAME,
+        s0: old.s0,
+        s1: old.s1,
+        a: widen_u64(alias),
+        b: 0,
+        c: 0,
+        n: 0,
+        m: 0,
+        x: 0
+    };
+    let swapped = l.ast.exs.try_set(id, named);
+    ids.push(id);
+    olds.push(old);
+}
+
 // The name of the local the place `e` (a chain of fields and indexes) is
 // rooted in, or NONE32.
 fn element_root_name(inout l: L, e: u64) -> u32 {
@@ -1667,9 +1731,9 @@ fn element_root_name(inout l: L, e: u64) -> u32 {
 }
 
 // `Rewriter::hoisted`: whether the operand `e` of an anchor that views
-// elements of the sequence named `root` mentions it, so that it must run
+// elements of the sequences named `roots` mentions one, so that it must run
 // before the view lends the sequence.
-fn element_hoisted(inout l: L, e: u64, root: u32) -> bool {
+fn element_hoisted(inout l: L, e: u64, in roots: ChunkSeq[u32]) -> bool {
     if l.ast.ex(e).kind == X_LITERAL {
         return false;
     }
@@ -1678,8 +1742,10 @@ fn element_hoisted(inout l: L, e: u64, root: u32) -> bool {
         return true;
     }
     for i in 0..names.len() {
-        if names.try_get(i) == Option::Some(root) {
-            return true;
+        for j in 0..roots.len() {
+            if names.try_get(i) == roots.try_get(j) {
+                return true;
+            }
         }
     }
     false
@@ -1716,42 +1782,37 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
     let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     targs.push(elem_ty);
     let option_ty = l.ctx.types.named(option, in targs);
-    // The index is evaluated first, then the operands that mention the
-    // sequence, each bound to a name the anchor reads in its place, and only
-    // then is the sequence lent to the view.
-    let index_arg = argument(inout l, at.b, TyPass::Sink, 0, 0);
+    // Every index the anchor borrows through is evaluated first, then the
+    // operands that mention the sequence, each bound to a name the anchor
+    // reads in its place, and only then is the sequence lent to the view.
     let outer = l.alias_trail.len();
-    let root = element_root_name(inout l, at.a);
-    let operands = element_operands(inout l, ex);
     let mut bound_ids: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut bound_exs: ChunkSeq[Ex] = ChunkSeq::new[Ex]();
+    let sites = element_sites(inout l, ex);
+    for i in 0..sites.len() {
+        match sites.try_get(i) {
+            Option::Some(each) => {
+                let index = l.ast.ex(each).b;
+                if l.ast.ex(index).kind != X_LITERAL {
+                    element_bind_operand(inout l, index, inout bound_ids, inout bound_exs);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..sites.len() {
+        match sites.try_get(i) {
+            Option::Some(each) => roots.push(element_root_name(inout l, l.ast.ex(each).a)),
+            Option::None => {},
+        }
+    }
+    let operands = element_operands(inout l, ex);
     for i in 0..operands.len() {
         match operands.try_get(i) {
             Option::Some(operand) => {
-                if element_hoisted(inout l, operand, root) {
-                    let old = l.ast.ex(operand);
-                    let value = expr(inout l, operand);
-                    let operand_ty = type_at(inout l, old.s0, old.s1);
-                    let number = fresh(inout l);
-                    let alias = slot_name(inout l, OPERAND_ALIAS_PREFIX, number, NONE32, "");
-                    let operand_slot = slot_name(inout l, "$slot", number, alias, "");
-                    set_local(inout l, operand_slot, operand_ty);
-                    bind_slot(inout l, operand_slot, value, old.s0, old.s1, l.ctx.types.unit);
-                    set_alias(inout l, alias, operand_slot);
-                    let named_operand = Ex {
-                        kind: X_NAME,
-                        s0: old.s0,
-                        s1: old.s1,
-                        a: widen_u64(alias),
-                        b: 0,
-                        c: 0,
-                        n: 0,
-                        m: 0,
-                        x: 0
-                    };
-                    let swapped = l.ast.exs.try_set(operand, named_operand);
-                    bound_ids.push(operand);
-                    bound_exs.push(old);
+                if element_hoisted(inout l, operand, in roots) {
+                    element_bind_operand(inout l, operand, inout bound_ids, inout bound_exs);
                 }
             },
             Option::None => {},
@@ -1759,7 +1820,7 @@ fn lower_element_site(inout l: L, id: u64, ex: Ex, site: u64, pass: u8) -> u32 {
     }
     let mut args: ChunkSeq[Arg] = ChunkSeq::new[Arg]();
     args.push(argument(inout l, at.a, TyPass::In, 0, 0));
-    args.push(index_arg);
+    args.push(argument(inout l, at.b, TyPass::Sink, 0, 0));
     let label = intern(inout l.ctx, TRY_GET_LABEL);
     let pool_id = pool_entry(inout l, PoolKind::MakeSeq, label);
     let view_at = l.operands.len();
