@@ -1020,7 +1020,7 @@ pub fn execute_bound_buffer_copy_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let bound = copy_graph_passes(in passes);
     let shader = ChunkSeq::new[u8]();
     execute_bound_buffer_graph_on_runtime(
@@ -1050,7 +1050,7 @@ pub fn execute_agility_bound_buffer_copy_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let bound = copy_graph_passes(in passes);
     let shader = ChunkSeq::new[u8]();
     execute_bound_buffer_graph_on_runtime(
@@ -1083,7 +1083,7 @@ pub fn execute_agility_bound_buffer_graph(
     sink shader: VerifiedShader,
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let bytecode = take_verified_dxil(sink shader);
     execute_bound_buffer_graph_on_runtime(
         sdk_version,
@@ -1116,7 +1116,7 @@ pub fn execute_agility_transfer_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let shader = ChunkSeq::new[u8]();
     execute_bound_buffer_graph_on_runtime(
         sdk_version,
@@ -1147,7 +1147,7 @@ fn execute_bound_buffer_graph_on_runtime(
     in shader: Slice[u8],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let output = match resources.try_get(widen_u64(readback)) {
         Option::Some(resource) => resource,
         Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
@@ -1208,7 +1208,7 @@ fn execute_buffer_graph_on_device(
     in shader: Slice[u8],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut mesh_pixels = ChunkSeq::new[u64]();
     let inputs = ChunkSeq::new[SharedGraphInput]();
     let mut bindings = ChunkSeq::new[BufferGraphImportedBuffer]();
@@ -1264,7 +1264,10 @@ fn execute_buffer_graph_with_timestamps(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal],
     inout mesh_pixels: ChunkSeq[u64]
-) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
     let mut bindings = ChunkSeq::new[BufferGraphImportedBuffer]();
     bindings.extend(in imported);
     let mut objects = BufferGraphObjects {
@@ -1330,7 +1333,7 @@ fn run_bound_buffer_copy_graph(
     in shader: Slice[u8],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut configs = ChunkSeq::new[NativeQueueConfig]();
     for i in 0..queues.len() {
         if let Option::Some(queue) = queues.try_get(i) {
@@ -1710,7 +1713,7 @@ fn run_scoped_buffer_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut open = ChunkSeq::new[OpenBufferGraphSplit]();
     let mut grouped = ChunkSeq::new[CopyPlanCommand]();
     let mut batch_index = 0;
@@ -2980,18 +2983,18 @@ fn poll_native_submission(
 fn retire_recorded_submission(
     inout progress: NativeSubmissionProgress,
     inout observed: ChunkSeq[ObservedQueueSignal]
-) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let event_budget = progress.signals.len();
-    loop {
-        if poll_native_submission(inout progress, event_budget, inout observed)? {
-            return Result::Ok(());
-        }
-        let pending = match progress.signals.try_get(progress.next) {
-            Option::Some(point) => point,
-            Option::None => return Result::Err(FenceProbeError::QueueCompletionUncertain),
-        };
-        let _ = await_probe_fence(pending.fence, pending.value)?;
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    if progress.next == progress.signals.len() {
+        return Result::Ok(());
     }
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(_) => return Result::Err(FenceProbeError::QueueCompletionUncertain),
+    };
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let retired = retire_recorded_submission_iocp(inout progress, inout dispatcher, inout observed);
+    iocp_close(in port);
+    retired
 }
 
 const GRAPH_FENCE_COMPLETION_KEY: u64 = 2;
@@ -3297,14 +3300,17 @@ fn release_if_present(object: u64) -> bool eff [Ffi[IgnisWin32]] {
 
 /// Tests a copy-queue signal, a direct-queue wait on that signal and a
 /// terminal signal from the direct queue.
-pub fn probe_cross_queue_fences() -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+pub fn probe_cross_queue_fences()
+    -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
     let commands = cross_queue_commands(false);
     probe_cross_queue(Option::None, in commands.as_slice(), inout signals)
 }
 
 /// Copies through a copy queue and a direct queue with a GPU-side dependency.
-pub fn probe_cross_queue_copy(value: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+pub fn probe_cross_queue_copy(
+    value: u64
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
     probe_cross_queue_copy_signals(value, inout signals)
 }
@@ -3314,7 +3320,7 @@ pub fn probe_cross_queue_copy(value: u64) -> Result[u64, FenceProbeError] eff [F
 pub fn probe_cross_queue_copy_signals(
     value: u64,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let commands = cross_queue_commands(true);
     execute_cross_queue_copy_submission(value, in commands.as_slice(), inout signals)
 }
@@ -3326,7 +3332,7 @@ pub fn execute_cross_queue_copy_submission(
     value: u64,
     in commands: Slice[CopyPlanCommand],
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let pending = begin_cross_queue_copy_submission(value, in commands)?;
     finish_cross_queue_readback(sink pending, inout signals)
 }
@@ -3356,7 +3362,7 @@ pub fn poll_cross_queue_readback(
 /// same linear submission when another poll is needed, without waiting.
 pub fn try_finish_cross_queue_readback(
     sink pending: PendingCrossQueueReadback
-) -> CrossQueueReadbackOutcome eff [Ffi[IgnisWin32]] {
+) -> CrossQueueReadbackOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if pending.progress.next != pending.progress.signals.len() {
         return CrossQueueReadbackOutcome::ReadbackPending(pending);
     }
@@ -3367,44 +3373,14 @@ pub fn try_finish_cross_queue_readback(
     ))
 }
 
-/// Waits for any remaining signals before mapping and releasing the buffers.
+/// Waits for remaining fence packets before mapping and releasing the buffers.
 pub fn finish_cross_queue_readback(
-    sink pending: PendingCrossQueueReadback,
-    inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
-    let mut progress = progress;
-    let retired = retire_recorded_submission(inout progress, inout signals);
-    collect_cross_queue_readback(
-        module,
-        device,
-        objects,
-        in queues.as_slice(),
-        in progress,
-        retired
-    )
-}
-
-/// Waits on a Pulse IOCP dispatcher before mapping and releasing the graph.
-pub fn finish_cross_queue_readback_iocp(
     sink pending: PendingCrossQueueReadback,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let PendingCrossQueueReadback { module, device, objects, queues, progress } = pending;
     let mut progress = progress;
-    let retired = match iocp_new_checked() {
-        Result::Ok(port) => {
-            let mut dispatcher = iocp_dispatcher_new(port, 1);
-            let result = retire_recorded_submission_iocp(
-                inout progress,
-                inout dispatcher,
-                inout signals
-            );
-            iocp_close(in port);
-            result
-        },
-        Result::Err(_) => Result::Err(FenceProbeError::QueueCompletionUncertain),
-    };
+    let retired = retire_recorded_submission(inout progress, inout signals);
     collect_cross_queue_readback(
         module,
         device,
@@ -3492,7 +3468,7 @@ fn probe_cross_queue(
     payload: Option[u64],
     in commands: Slice[CopyPlanCommand],
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let prefix = ChunkSeq::new[CopyPlanCommand]();
     probe_cross_queue_batches(payload, in prefix.as_slice(), in commands, inout signals)
 }
@@ -3502,7 +3478,7 @@ fn probe_cross_queue_batches(
     in prefix: Slice[CopyPlanCommand],
     in commands: Slice[CopyPlanCommand],
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let pending = begin_cross_queue_readback(payload, in prefix, in commands)?;
     finish_cross_queue_readback(sink pending, inout signals)
 }
@@ -5378,7 +5354,7 @@ pub fn execute_agility_timed_transfer_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[TimedCopyReadback, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[TimedCopyReadback, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut selected = ChunkSeq::new[u64]();
     selected.push(pass_index);
     let (_, timings) = execute_agility_profiled_transfer_graph(
@@ -5413,7 +5389,10 @@ pub fn execute_agility_profiled_transfer_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [
+    Ffi[IgnisWin32],
+    Ffi[PulseSys]
+] {
     match resources.try_get(widen_u64(readback)) {
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphReadback,
@@ -6799,7 +6778,7 @@ pub fn execute_storage_graphics_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> StorageBufferGraphOutcome eff [Ffi[IgnisWin32]] {
+) -> StorageBufferGraphOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let stages = shader_program(in vertex).shader_kind == DXIL_VERTEX_SHADER_KIND
         && shader_program(in pixel).shader_kind == DXIL_PIXEL_SHADER_KIND;
     let vertex = take_verified_dxil(sink vertex);
@@ -6916,7 +6895,7 @@ pub fn execute_storage_buffer_copy_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> StorageBufferGraphOutcome eff [Ffi[IgnisWin32]] {
+) -> StorageBufferGraphOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let index = widen_u64(source);
     let valid_source = match resources.try_get(index) {
         Option::Some(BufferGraphResource {
@@ -10627,7 +10606,7 @@ pub fn execute_shared_heap_compute_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let mut inputs = ChunkSeq::new[SharedGraphInput]();
     if let Option::Some(input) = input {
         inputs.push(input);
@@ -10663,7 +10642,7 @@ pub fn execute_shared_heap_compute_graph_with_inputs(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let imported = ChunkSeq::new[BufferGraphImportedBuffer]();
     run_shared_heap_compute_graph(
         inout session,
@@ -10696,7 +10675,7 @@ fn run_shared_heap_compute_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if inputs.len() >= widen_u64(STORAGE_DIRECT_INPUT_SLOT) {
         return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
     }
@@ -12095,7 +12074,7 @@ pub fn execute_cached_buffer_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if session.quarantined {
         return Result::Err(FenceProbeError::QueueCompletionUncertain);
     }
@@ -13056,7 +13035,7 @@ pub fn execute_graphics_graph(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if session.quarantined {
         return Result::Err(FenceProbeError::QueueCompletionUncertain);
     }
@@ -15705,7 +15684,7 @@ pub fn execute_native_raygen_plan(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if pipeline.quarantined {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
@@ -16849,7 +16828,7 @@ pub fn execute_native_mesh_render_plan(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let extent = MeshWorkGraphExtent { width: 1, height: 1 };
     let pixels = execute_native_mesh_render_target_plan(
         inout graph,
@@ -16886,7 +16865,7 @@ pub fn execute_native_mesh_render_target_plan(
     in barriers: Slice[CopyPlanBarrier],
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
-) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if !valid_mesh_records(in graph, record_count, records.len()) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
@@ -17586,7 +17565,7 @@ test {
     }
 
     // @case d3d12_cross_queue_fences()
-    fn native_cross_queue_fences_complete() -> bool eff [Ffi[IgnisWin32]] {
+    fn native_cross_queue_fences_complete() -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
         match probe_cross_queue_fences() {
             Result::Ok(value) => value == 1,
             Result::Err(_) => false,
@@ -17594,7 +17573,9 @@ test {
     }
 
     // @case d3d12_cross_queue_copy(1153494538082247325)
-    fn native_cross_queue_copy_reads_gpu_result(value: u64) -> bool eff [Ffi[IgnisWin32]] {
+    fn native_cross_queue_copy_reads_gpu_result(
+        value: u64
+    ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
         probe_cross_queue_copy(value) == Result::Ok(value)
     }
 
@@ -17626,7 +17607,9 @@ test {
     }
 
     // @case d3d12_bound_copy_graph(1153494538082247325)
-    fn bound_copy_graph_moves_word_across_three_queues(value: u64) -> bool eff [Ffi[IgnisWin32]] {
+    fn bound_copy_graph_moves_word_across_three_queues(
+        value: u64
+    ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
         let copy = 0;
         let compute = 1;
         let direct = 2;
@@ -17838,7 +17821,9 @@ test {
     }
 
     // @case d3d12_reserved_cross_queue_fences(1153494538082247325)
-    fn cross_queue_copy_preserves_reserved_signals(value: u64) -> bool eff [Ffi[IgnisWin32]] {
+    fn cross_queue_copy_preserves_reserved_signals(
+        value: u64
+    ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
         let mut commands = cross_queue_commands(true);
         commands.try_set(0, CopyPlanCommand { queue: 0, tag: IGNIS_COMMAND_WAIT, a: 1, b: 21 });
         commands.try_set(2, CopyPlanCommand { queue: 0, tag: IGNIS_COMMAND_SIGNAL, a: 0, b: 11 });
@@ -17858,7 +17843,9 @@ test {
     }
 
     // @case d3d12_waits_on_prior_submission(1153494538082247325)
-    fn gpu_readback_waits_on_prior_submission(value: u64) -> bool eff [Ffi[IgnisWin32]] {
+    fn gpu_readback_waits_on_prior_submission(
+        value: u64
+    ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
         let producer = CROSS_QUEUE_COPY_PRODUCER;
         let consumer = CROSS_QUEUE_COPY_CONSUMER;
         let upload_fence = 41;
