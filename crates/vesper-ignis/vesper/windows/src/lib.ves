@@ -835,12 +835,15 @@ struct BufferGraphObjects {
     graphics: Option[BufferGraphPipeline],
     imported: Option[BufferGraphImportedBuffer],
     mesh: Option[BufferGraphMeshBinding],
+    mesh_pixels: ChunkSeq[u64],
 }
 
 copy struct BufferGraphMeshBinding {
     root: u64,
     program: WorkGraphSetProgram,
     input: WorkGraphDispatchCpu,
+    texture: u32,
+    extent: MeshWorkGraphExtent,
 }
 
 copy struct BufferGraphImportedBuffer {
@@ -1080,6 +1083,7 @@ fn execute_buffer_graph_on_device(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let mut mesh_pixels = ChunkSeq::new[u64]();
     let (word, _) = execute_buffer_graph_with_timestamps(
         device,
         force_legacy_barriers,
@@ -1096,7 +1100,8 @@ fn execute_buffer_graph_on_device(
         in barriers,
         in shader,
         readback,
-        inout signals
+        inout signals,
+        inout mesh_pixels
     )?;
     Result::Ok(word)
 }
@@ -1122,7 +1127,8 @@ fn execute_buffer_graph_with_timestamps(
     in barriers: Slice[CopyPlanBarrier],
     in shader: Slice[u8],
     readback: u32,
-    inout signals: ChunkSeq[ObservedQueueSignal]
+    inout signals: ChunkSeq[ObservedQueueSignal],
+    inout mesh_pixels: ChunkSeq[u64]
 ) -> Result[(u64, ChunkSeq[GraphPassTiming]), FenceProbeError] eff [Ffi[IgnisWin32]] {
     let mut objects = BufferGraphObjects {
         force_legacy_barriers: force_legacy_barriers,
@@ -1137,6 +1143,7 @@ fn execute_buffer_graph_with_timestamps(
         graphics: graphics,
         imported: imported,
         mesh: mesh,
+        mesh_pixels: ChunkSeq::new[u64](),
     };
     let result = run_bound_buffer_copy_graph(
         device,
@@ -1167,6 +1174,7 @@ fn execute_buffer_graph_with_timestamps(
     if !release_buffer_graph(in objects) {
         return Result::Err(FenceProbeError::ReleaseFailed);
     }
+    mesh_pixels = objects.mesh_pixels;
     measured
 }
 
@@ -1218,6 +1226,12 @@ fn run_bound_buffer_copy_graph(
                 let mut desc = texel_texture_desc(target);
                 if let BufferGraphAllocation::BufferGraphRenderTarget(_) = resource.allocation {
                     desc.flags = RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                    if let Option::Some(mesh) = objects.mesh {
+                        if widen_u64(mesh.texture) == i {
+                            desc.width = wrapping_shl_u64(widen_u64(mesh.extent.width), target.mip);
+                            desc.height = wrapping_shl_u32(mesh.extent.height, target.mip);
+                        }
+                    }
                 }
                 objects.resources.push(
                     create_committed_resource(device, HEAP_DEFAULT, RESOURCE_STATE_COMMON, in desc)?
@@ -1360,7 +1374,15 @@ fn run_bound_buffer_copy_graph(
         in recorded_barriers.as_slice()
     )?;
     retire_recorded_submission(inout progress, inout signals)?;
-    transfer_cpu_word(objects.resources.try_get(widen_u64(readback)).unwrap_or(0), false, 0)
+    let output = objects.resources.try_get(widen_u64(readback)).unwrap_or(0);
+    if let Option::Some(mesh) = objects.mesh {
+        let footprint = storage_mip_footprint(mesh.extent.width, mesh.extent.height);
+        let pixels = read_mesh_target(output, mesh.extent, footprint)?;
+        let pixel = pixels.try_get(0).unwrap_or(0);
+        objects.mesh_pixels = pixels;
+        return Result::Ok(pixel);
+    }
+    transfer_cpu_word(output, false, 0)
 }
 
 fn record_buffer_graph_barriers(
@@ -2373,8 +2395,17 @@ fn record_buffer_graph_texture(
             (target, true),
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
+    let extent = match objects.mesh {
+        Option::Some(mesh) if mesh.texture == pass.texture => mesh.extent,
+        _ => MeshWorkGraphExtent {
+            width: 1,
+            height: 1
+        },
+    };
+    let layout = storage_mip_footprint(extent.width, extent.height);
+    let bytes = wrapping_mul(widen_u64(layout.row_pitch), widen_u64(extent.height));
     let buffer = match resources.try_get(buffer_index) {
-        Option::Some(buffer) if buffer.bytes >= widen_u64(TEXTURE_COPY_ROW_PITCH) => buffer,
+        Option::Some(buffer) if buffer.bytes >= bytes => buffer,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
     let state = match (pass.direction, buffer.allocation) {
@@ -2411,10 +2442,13 @@ fn record_buffer_graph_texture(
     let subresource = texel_texture_subresource(target);
     let mut texture = texture_copy_location(texture_resource, TEXTURE_COPY_SUBRESOURCE);
     texture.offset = widen_u64(subresource);
-    let footprint = texture_copy_location(
+    let mut footprint = texture_copy_location(
         objects.resources.try_get(buffer_index).unwrap_or(0),
         TEXTURE_COPY_FOOTPRINT
     );
+    footprint.width = extent.width;
+    footprint.height = extent.height;
+    footprint.row_pitch = layout.row_pitch;
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
     let (enter, leave) = texture_graph_copy_barriers(target, state);
     if enhanced {
@@ -5153,6 +5187,7 @@ pub fn execute_agility_profiled_transfer_graph(
     }
     if heaps.len() == pass_indices.len() {
         let shader = ChunkSeq::new[u8]();
+        let mut mesh_pixels = ChunkSeq::new[u64]();
         result = execute_buffer_graph_with_timestamps(
             device,
             false,
@@ -5169,7 +5204,8 @@ pub fn execute_agility_profiled_transfer_graph(
             in barriers,
             in shader.as_slice(),
             readback,
-            inout signals
+            inout signals,
+            inout mesh_pixels
         );
     }
     if buffer_graph_completion_uncertain(in result) {
@@ -13553,8 +13589,7 @@ fn record_mesh_work_graph_pass(
         pass.texture,
         true
     )?;
-    let extent = MeshWorkGraphExtent { width: 1, height: 1 };
-    record_mesh_work_graph(list, mesh.root, handle, in mesh.program, in mesh.input, extent)?;
+    record_mesh_work_graph(list, mesh.root, handle, in mesh.program, in mesh.input, mesh.extent)?;
     close_timed_graph_pass(in objects, list)
 }
 
@@ -13978,29 +14013,51 @@ fn valid_mesh_records(in graph: NativeWorkGraph, count: u32, bytes: u64) -> bool
         && bytes == wrapping_mul(widen_u64(graph.info.first_entry_record_bytes), widen_u64(count))
 }
 
-fn single_mesh_dispatch(
+fn mesh_plan_target(
     in passes: Slice[BufferGraphPass],
-    in commands: Slice[CopyPlanCommand]
-) -> bool {
-    let mut pass_count: u64 = 0;
+    in commands: Slice[CopyPlanCommand],
+    readback: u32
+) -> Option[u32] {
+    let mut texture: Option[u32] = Option::None;
     for i in 0..passes.len() {
-        if let Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) = passes.try_get(i) {
-            pass_count = wrapping_add(pass_count, 1);
+        if let Option::Some(BufferGraphPass::BoundMeshWorkGraph(pass)) = passes.try_get(i) {
+            if texture.is_some() {
+                return Option::None;
+            }
+            texture = Option::Some(pass.texture);
         }
     }
+    let target = texture?;
     let mut executions: u64 = 0;
+    let mut copies: u64 = 0;
     for i in 0..commands.len() {
         if let Option::Some(command) = commands.try_get(i) {
             if command.tag == IGNIS_COMMAND_EXECUTE {
-                if let Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) = passes
-                    .try_get(command.a)
-                {
-                    executions = wrapping_add(executions, 1);
+                match passes.try_get(command.a) {
+                    Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) =>
+                        executions = wrapping_add(executions, 1),
+                    Option::Some(BufferGraphPass::BoundTextureCopy(pass)) if pass.direction
+                        == BufferGraphTextureDirection::TextureToBuffer
+                        && pass.buffer == readback =>
+                    {
+                        if pass.texture != target {
+                            return Option::None;
+                        }
+                        copies = wrapping_add(copies, 1);
+                    },
+                    Option::Some(BufferGraphPass::BoundBufferCopy(pass)) if pass.destination
+                        == readback =>
+                        return Option::None,
+                    _ => (),
                 }
             }
         }
     }
-    pass_count == 1 && executions == 1
+    if executions == 1 && copies == 1 {
+        texture
+    } else {
+        Option::None
+    }
 }
 
 /// Executes one mesh dispatch using the plan's render target, transitions,
@@ -14018,10 +14075,60 @@ pub fn execute_native_mesh_render_plan(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
-    if !valid_mesh_records(in graph, record_count, records.len())
-        || !single_mesh_dispatch(in passes, in commands)
-    {
+    let extent = MeshWorkGraphExtent { width: 1, height: 1 };
+    let pixels = execute_native_mesh_render_target_plan(
+        inout graph,
+        in records,
+        record_count,
+        extent,
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    )?;
+    match pixels.try_get(0) {
+        Option::Some(pixel) => Result::Ok(pixel),
+        Option::None => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    }
+}
+
+/// Renders and copies a caller-sized target under the bound queue plan.
+/// Returns tightly packed pixels in row-major order.
+pub fn execute_native_mesh_render_target_plan(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    extent: MeshWorkGraphExtent,
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if !valid_mesh_records(in graph, record_count, records.len()) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let Option::Some(texture) = mesh_plan_target(in passes, in commands, readback) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    match resources.try_get(widen_u64(texture)) {
+        Option::Some(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphRenderTarget(subresource),
+            bytes: _
+        }) if valid_texture_subresource(subresource)
+            && extent.width != 0
+            && extent.height != 0
+            && extent.width <= wrapping_shr_u32(TEXTURE_2D_DIMENSION_LIMIT, subresource.mip)
+            && extent.height <= wrapping_shr_u32(TEXTURE_2D_DIMENSION_LIMIT, subresource.mip) =>
+            (),
+        _ => return Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
     }
     ensure_work_graph_backing(inout graph)?;
     let id = mesh_work_graph_identifier(graph.state, graph.name)?;
@@ -14044,9 +14151,12 @@ pub fn execute_native_mesh_render_plan(
             records: native,
             stride: widen_u64(graph.info.first_entry_record_bytes),
             tail: 0
-        }
+        },
+        texture: texture,
+        extent: extent
     };
     let no_shader = ChunkSeq::new[u8]();
+    let mut pixels = ChunkSeq::new[u64]();
     let result = execute_buffer_graph_with_timestamps(
         graph.device,
         false,
@@ -14063,7 +14173,8 @@ pub fn execute_native_mesh_render_plan(
         in barriers,
         in no_shader.as_slice(),
         readback,
-        inout signals
+        inout signals,
+        inout pixels
     );
     if buffer_graph_completion_uncertain(in result) {
         graph.quarantined = true;
@@ -14072,9 +14183,9 @@ pub fn execute_native_mesh_render_plan(
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     match result {
-        Result::Ok((pixel, _)) => {
+        Result::Ok(_) => {
             graph.initialized = true;
-            Result::Ok(pixel)
+            Result::Ok(pixels)
         },
         Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     }
