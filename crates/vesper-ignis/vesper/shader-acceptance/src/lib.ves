@@ -1,0 +1,373 @@
+//! Windows acceptance for an Ignis DXC WASI component and fresh Loom CAS.
+//! Pass the component or pinned DXC core file and a directory for the cache.
+//! Pass an Agility SDK directory as the third argument to check GPU delivery.
+//! Pass an output SODB path as the fourth argument to stage the verified shader.
+//! Pass ready and missing PSDB paths as arguments five and six to run GPU delivery
+//! from the shader cache prepared by the first run.
+
+use @vesper/ignis-shader::cache::{ShaderCacheError, ShaderLayoutSelection, shader_program};
+use @vesper/ignis-shader::metadata::{MetadataError, WireField};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper/ignis-shader::{ShaderArtifactError};
+use @vesper/ignis-shader-store::{
+    CachedShader, CachedShaderError, ShaderStore, compile_hlsl_cached, open_shader_store
+};
+use @vesper/ignis-shader-wasi::{
+    DxcProfile, ShaderCompileError, ShaderGuestError, build_dxc_shader_component,
+    compile_verified_shader, encode_dxc_request
+};
+use @vesper/ignis-windows::{store_verified_compute_shader_database, verify_compute_shader_delivery};
+use @vesper-std/env::arg;
+use @vesper-std/fs::{IoError, read};
+use self::gpu::{GpuDelivery, verify_gpu_roundtrip};
+
+const COMPONENT_ARGUMENT: u64 = 1;
+const CACHE_ARGUMENT: u64 = 2;
+const SDK_ARGUMENT: u64 = 3;
+const DATABASE_ARGUMENT: u64 = 4;
+const READY_PSDB_ARGUMENT: u64 = 5;
+const MISSING_PSDB_ARGUMENT: u64 = 6;
+const AGILITY_VERSION: u32 = 620;
+const USAGE_ERROR: i32 = 1;
+const COMPONENT_FILE_ERROR: i32 = 2;
+const CACHE_OPEN_ERROR: i32 = 3;
+const COMPILE_ERROR: i32 = 4;
+const CACHE_HIT_ERROR: i32 = 5;
+const LAYOUT_ERROR: i32 = 6;
+const DIAGNOSTIC_ERROR: i32 = 7;
+const DELIVERY_ERROR: i32 = 8;
+const DATABASE_ERROR: i32 = 9;
+const COMPONENT_BUILD_ERROR: i32 = 10;
+const SANDBOX_ERROR: i32 = 11;
+const GPU_ROUNDTRIP_ERROR: i32 = 12;
+const EXHAUSTED_FUEL: u64 = 1;
+const WASM_VERSION_OFFSET: u64 = 4;
+const WASM_CORE_VERSION: u32 = 1;
+const FUEL_PER_COMPILE: u64 = 2000000000;
+const ARTIFACT_SHADER_MODEL: u64 = 0x69;
+const ENTRY: Str = "main";
+const PARAMS_STRUCT: Str = "Params";
+const WRONG_PARAMS_STRUCT: Str = "WrongParams";
+const PARAMS_ANNOTATION_ROOT: u64 = 0;
+const PARAMS_ANNOTATION_STRUCTURE: u64 = 1;
+const COUNT_FIELD_INDEX: u64 = 3;
+const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Params { red: u32, green: u32, blue: u32, count: u32 } wire struct WrongParams { red: u32, green: u32, blue: u32, count: i32 } }";
+const SHADER: Str = "cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
+const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
+const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
+
+fn verify_pinned_sandbox(
+    in component: Slice[u8],
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> bool eff [Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let valid = match encode_dxc_request(DxcProfile::ProfileCompute, in ENTRY, in SHADER) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match compile_verified_shader(
+        in component,
+        in valid.text.as_str(),
+        EXHAUSTED_FUEL,
+        valid.shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Err(ShaderCompileError::Guest(ShaderGuestError::RuntimeDiagnostic(
+            message
+        ))) if message
+            .len()
+            != 0 =>
+            (),
+        _ => return false,
+    }
+    let forbidden = match encode_dxc_request(
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in FILESYSTEM_SHADER
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    match compile_verified_shader(
+        in component,
+        in forbidden.text.as_str(),
+        FUEL_PER_COMPILE,
+        forbidden.shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Err(ShaderCompileError::CompilationFailed(message)) => message.len() != 0,
+        _ => false,
+    }
+}
+
+fn run_acceptance(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in sdk_path: Str,
+    in database_path: Str,
+    verify_sandbox: bool
+) -> i32 eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32],
+    Ffi[IgnisWin32]
+] {
+    let wire = match read_shader_wire_layout(
+        in PARAMS_SCHEMA.as_bytes(),
+        in PARAMS_STRUCT.as_bytes()
+    ) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return LAYOUT_ERROR,
+    };
+    let layout = ShaderLayoutSelection {
+        root: PARAMS_ANNOTATION_ROOT,
+        structure: PARAMS_ANNOTATION_STRUCTURE,
+        size: wire.size,
+        alignment: wire.alignment,
+    };
+
+    let compiled = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in SHADER,
+        FUEL_PER_COMPILE,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    );
+    match compiled {
+        Result::Ok(CachedShader::Compiled(value)) => {
+            if shader_program(in value.shader).shader_model != ARTIFACT_SHADER_MODEL {
+                return COMPILE_ERROR;
+            }
+            if !verify_sandbox && database_path.len() != 0 {
+                match store_verified_compute_shader_database(
+                    AGILITY_VERSION,
+                    in sdk_path,
+                    in database_path,
+                    sink value.shader
+                ) {
+                    Result::Ok(_) => (),
+                    Result::Err(_) => return DATABASE_ERROR,
+                }
+            }
+        },
+        _ => return COMPILE_ERROR,
+    };
+
+    let cached = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in SHADER,
+        0,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    );
+    match cached {
+        Result::Ok(CachedShader::CacheHit(value)) => {
+            if shader_program(in value).shader_model != ARTIFACT_SHADER_MODEL {
+                return CACHE_HIT_ERROR;
+            }
+            if sdk_path.len() != 0 {
+                match verify_compute_shader_delivery(AGILITY_VERSION, in sdk_path, sink value) {
+                    Result::Ok(_) => (),
+                    Result::Err(_) => return DELIVERY_ERROR,
+                }
+            }
+        },
+        _ => return CACHE_HIT_ERROR,
+    };
+
+    let wrong = match read_shader_wire_layout(
+        in PARAMS_SCHEMA.as_bytes(),
+        in WRONG_PARAMS_STRUCT.as_bytes()
+    ) {
+        Result::Ok(wire) => wire,
+        Result::Err(_) => return LAYOUT_ERROR,
+    };
+    let mismatch = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in SHADER,
+        FUEL_PER_COMPILE,
+        layout,
+        in wrong.names.as_slice(),
+        in wrong.fields.as_slice()
+    );
+    match mismatch {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+            ))
+        ))) =>
+            (),
+        _ => return LAYOUT_ERROR,
+    };
+
+    if verify_sandbox
+        && !verify_pinned_sandbox(
+            in component,
+            layout,
+            in wire.names.as_slice(),
+            in wire.fields.as_slice()
+        )
+    {
+        return SANDBOX_ERROR;
+    }
+    if verify_sandbox
+        && sdk_path.len() != 0
+        && !verify_gpu_roundtrip(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            FUEL_PER_COMPILE,
+            GpuDelivery::Immediate
+        )
+    {
+        return GPU_ROUNDTRIP_ERROR;
+    }
+    if verify_sandbox && database_path.len() != 0 {
+        let path = match String::from_utf8(in database_path.as_bytes()) {
+            Option::Some(path) => path,
+            Option::None => return DATABASE_ERROR,
+        };
+        if !verify_gpu_roundtrip(
+            in store,
+            in component,
+            AGILITY_VERSION,
+            in sdk_path,
+            0,
+            GpuDelivery::StageDatabase(path)
+        ) {
+            return DATABASE_ERROR;
+        }
+    }
+    let invalid = compile_hlsl_cached(
+        in store,
+        in component,
+        DxcProfile::ProfileCompute,
+        in ENTRY,
+        in INVALID_SHADER,
+        FUEL_PER_COMPILE,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    );
+    match invalid {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::CompilationFailed(
+            message
+        ))) => {
+            if message.len() == 0 {
+                DIAGNOSTIC_ERROR
+            } else {
+                0
+            }
+        },
+        _ => DIAGNOSTIC_ERROR,
+    }
+}
+
+pub fn main()
+    -> i32 eff [
+        Ffi[StdEnv],
+        Ffi[StdFs],
+        Ffi[CasSys],
+        Ffi[Blake3],
+        Ffi[IgnisWasmtime],
+        Ffi[IgnisWasiWin32],
+        Ffi[IgnisWin32]
+    ] {
+    let component_path = match arg(COMPONENT_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    let cache_path = match arg(CACHE_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    let component = handle Fail[IoError] in {
+        read(in component_path.as_str())
+    } with {
+        return bytes => bytes,
+        raise(_error, _resume) => ChunkSeq::new[u8](),
+    };
+    if component.len() == 0 {
+        return COMPONENT_FILE_ERROR;
+    }
+    let pinned = component.try_read_u32_le(WASM_VERSION_OFFSET) == Option::Some(WASM_CORE_VERSION);
+    let component = if pinned {
+        match build_dxc_shader_component(in component.as_slice()) {
+            Result::Ok(component) => component,
+            Result::Err(_) => return COMPONENT_BUILD_ERROR,
+        }
+    } else {
+        component
+    };
+    let store = match open_shader_store(in cache_path.as_bytes(), true) {
+        Result::Ok(store) => store,
+        Result::Err(_) => return CACHE_OPEN_ERROR,
+    };
+    if let Option::Some(ready) = arg(READY_PSDB_ARGUMENT) {
+        let sdk = match arg(SDK_ARGUMENT) {
+            Option::Some(path) => path,
+            Option::None => return USAGE_ERROR,
+        };
+        let missing = match arg(MISSING_PSDB_ARGUMENT) {
+            Option::Some(path) => path,
+            Option::None => return USAGE_ERROR,
+        };
+        if !pinned {
+            return USAGE_ERROR;
+        }
+        if !verify_gpu_roundtrip(
+            in store,
+            in component.as_slice(),
+            AGILITY_VERSION,
+            in sdk.as_str(),
+            0,
+            GpuDelivery::ReadyDatabase(ready)
+        )
+            || !verify_gpu_roundtrip(
+                in store,
+                in component.as_slice(),
+                AGILITY_VERSION,
+                in sdk.as_str(),
+                0,
+                GpuDelivery::MissingDatabase(missing)
+            )
+        {
+            return GPU_ROUNDTRIP_ERROR;
+        }
+        return 0;
+    }
+    match arg(SDK_ARGUMENT) {
+        Option::Some(path) => match arg(DATABASE_ARGUMENT) {
+            Option::Some(database) =>
+                run_acceptance(
+                    in store,
+                    in component.as_slice(),
+                    in path.as_str(),
+                    in database.as_str(),
+                    pinned
+                ),
+            Option::None =>
+                run_acceptance(in store, in component.as_slice(), in path.as_str(), in "", pinned),
+        },
+        Option::None => run_acceptance(in store, in component.as_slice(), in "", in "", pinned),
+    }
+}

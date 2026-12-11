@@ -1,0 +1,1059 @@
+//! Windows DirectStorage acceptance executable.
+//! Place the executable beside the DirectStorage runtime DLLs and pass an
+//! unused absolute path for the temporary compressed fixture.
+//! Pass the Agility SDK directory as the second argument to run the shader
+//! readback as well. That check also requires the DXC runtime DLLs.
+
+use @vesper/ignis-windows::{
+    DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain, StorageTextureMip,
+    TextureSubresource, compile_native_dxc, compress_storage_gdeflate, probe_storage_buffer_pair,
+    probe_storage_shader_readback, probe_storage_texture_array, probe_storage_texture_chain,
+    execute_storage_texture_shader, ShaderDeliveryError, probe_storage_texture_mip,
+    StorageFileReadbackOutcome, begin_agility_storage_file_readback, discard_storage_file_readback,
+    finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
+    StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
+    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
+    begin_resident_storage_readback, poll_resident_storage_readback,
+    finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
+    open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
+    begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
+    StoragePoolSubmitOutcome, submit_storage_pool_consumer, poll_storage_pool_consumer,
+    StoragePoolDiscardOutcome, discard_storage_pool_readback, StoragePoolTryReadbackOutcome,
+    try_finish_storage_pool_readback, poll_storage_pool_load, StoragePoolCloseOutcome,
+    StoragePoolReadbackOutcome, BufferGraphAllocation, PendingStoragePoolReadback,
+    StorageBufferPool, quarantine_storage_pool_readback, BufferGraphBarrierBatch,
+    BufferGraphCopyPass, BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource,
+    CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal, StorageBufferGraphOutcome,
+    execute_storage_buffer_copy_graph, BufferGraphPass, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, execute_agility_transfer_graph
+};
+use @vesper/pulse::{
+    FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
+    iocp_new_checked, scheduler_is_idle, scheduler_new, scheduler_pop_ready, scheduler_spawn
+};
+use @vesper-std/env::arg;
+use @vesper-std/fs::{IoError, create_new, remove_file};
+use self::compute::{
+    bound_compute_roundtrip, compute_roundtrip_with_delivery, write_compute_acceptance_database,
+    graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
+};
+
+const PATH_ARGUMENT: u64 = 1;
+const SDK_PATH_ARGUMENT: u64 = 2;
+const DATABASE_PATH_ARGUMENT: u64 = 3;
+const PSDB_PATH_ARGUMENT: u64 = 4;
+const MISSING_PSDB_ARGUMENT: u64 = 5;
+const USAGE_ERROR: i32 = 1;
+const COMPRESSION_ERROR: i32 = 2;
+const FILE_ERROR: i32 = 3;
+const READBACK_ERROR: i32 = 4;
+const REQUEST_ERROR: i32 = 5;
+const TEXTURE_ARRAY_ERROR: i32 = 6;
+const TEXTURE_CHAIN_ERROR: i32 = 7;
+const SHADER_COMPILE_ERROR: i32 = 8;
+const SHADER_READBACK_ERROR: i32 = 9;
+const PARALLEL_READBACK_ERROR: i32 = 10;
+const FIBER_READBACK_ERROR: i32 = 11;
+const POOL_READBACK_ERROR: i32 = 12;
+const TEXTURE_GRAPH_ERROR: i32 = 18;
+const FIBER_COMPLETION_TIMEOUT_MS: u32 = 10000;
+const POOL_CONSUMER_POLL_BUDGET: u64 = 65536;
+const AGILITY_SDK_VERSION: u32 = 620;
+const TEXEL_BYTES: u64 = 8;
+const STREAM_WAIT: u32 = 0;
+const STREAM_EXECUTE: u32 = 2;
+const STREAM_SIGNAL: u32 = 3;
+const SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(SRV(t0), UAV(u0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
+const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = pixels.Load(int3(0, 0, 0)); }";
+const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
+
+fn directstorage_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 2, slice: 1 },
+        width: 2,
+        height: 2,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let expected: u64 = 81985529216486895;
+    footprint.resize(272, 0);
+    footprint.try_write_u64_le(264, expected);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let result = probe_storage_texture_mip(in path, 0, bytes, true, mip);
+    let mut outcome = READBACK_ERROR;
+    if result == Result::Ok(expected) {
+        let failed = probe_storage_texture_mip(in path, compressed.len(), bytes, true, mip);
+        outcome = match failed {
+            Result::Err(StorageNativeError::RequestFailed(_)) => 0,
+            _ => REQUEST_ERROR,
+        };
+    }
+    remove_file(in path);
+    outcome
+}
+
+fn directstorage_array_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 1 },
+        width: 2,
+        height: 2,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let first: u64 = 81985529216486895;
+    let second: u64 = 1153494538082247325;
+    footprint.resize(784, 0);
+    footprint.try_write_u64_le(264, first);
+    footprint.try_write_u64_le(776, second);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let a = probe_storage_texture_array(in path, 0, bytes, true, mip, 2, 0);
+    let b = probe_storage_texture_array(in path, 0, bytes, true, mip, 2, 1);
+    remove_file(in path);
+    if a == Result::Ok(first) && b == Result::Ok(second) {
+        0
+    } else {
+        TEXTURE_ARRAY_ERROR
+    }
+}
+
+fn directstorage_chain_roundtrip(
+    in path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let mut chain = StorageTextureChain {
+        base_width: 4,
+        base_height: 4,
+        slice: 1,
+        first_mip: 1,
+        mip_count: 2,
+        read_mip: 1,
+        read_x: 1,
+        read_y: 1,
+    };
+    let mut footprint = ChunkSeq::new[u8]();
+    let first: u64 = 1153494538082247325;
+    let second: u64 = 81985529216486895;
+    footprint.resize(520, 0);
+    footprint.try_write_u64_le(264, first);
+    footprint.try_write_u64_le(512, second);
+    let compressed = match compress_storage_gdeflate(in footprint.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let bytes = wrapping_u32(compressed.len());
+    let a = probe_storage_texture_chain(in path, 0, bytes, true, chain);
+    chain.read_mip = 2;
+    chain.read_x = 0;
+    chain.read_y = 0;
+    let b = probe_storage_texture_chain(in path, 0, bytes, true, chain);
+    remove_file(in path);
+    if a == Result::Ok(first) && b == Result::Ok(second) {
+        0
+    } else {
+        TEXTURE_CHAIN_ERROR
+    }
+}
+
+fn directstorage_parallel_roundtrip(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let first_word = 81985529216486895;
+    let second_word = 1153494538082247325;
+    let mut source = ChunkSeq::new[u8]();
+    source.resize(TEXEL_BYTES, 0);
+    source.try_write_u64_le(0, first_word);
+    let mut payload = match compress_storage_gdeflate(in source.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    source.try_write_u64_le(0, second_word);
+    let second_blob = match compress_storage_gdeflate(in source.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return COMPRESSION_ERROR,
+    };
+    let offset = payload.len();
+    let first = StorageBufferRange {
+        file_offset: 0,
+        file_bytes: wrapping_u32(offset),
+        buffer_bytes: wrapping_u32(TEXEL_BYTES),
+        read_offset: 0,
+        gdeflate: true,
+    };
+    let second = StorageBufferRange {
+        file_offset: offset,
+        file_bytes: wrapping_u32(second_blob.len()),
+        buffer_bytes: wrapping_u32(TEXEL_BYTES),
+        read_offset: 0,
+        gdeflate: true,
+    };
+    payload.extend(in second_blob.as_slice());
+    create_new(in path, in payload.as_slice());
+    let result = probe_storage_buffer_pair(in path, first, second);
+    let mut past_eof = second;
+    past_eof.file_offset = payload.len();
+    let failed = probe_storage_buffer_pair(in path, first, past_eof);
+    let fiber_readback = match iocp_new_checked() {
+        Result::Ok(port) => {
+            let passed = directstorage_fiber_readback(
+                port,
+                in path,
+                in sdk_path,
+                first,
+                Option::Some(first_word),
+                Option::Some((second, second_word))
+            )
+                && directstorage_fiber_readback(
+                    port,
+                    in path,
+                    in sdk_path,
+                    past_eof,
+                    Option::None,
+                    Option::None
+                );
+            iocp_close(in port);
+            passed
+        },
+        Result::Err(_) => false,
+    };
+    let pool_readback = directstorage_pool_roundtrip(
+        in path,
+        first,
+        second,
+        past_eof,
+        first_word,
+        second_word
+    );
+    remove_file(in path);
+    if !fiber_readback {
+        return FIBER_READBACK_ERROR;
+    }
+    if !pool_readback {
+        return POOL_READBACK_ERROR;
+    }
+    match failed {
+        Result::Err(StorageNativeError::RequestFailed(_)) => (),
+        _ => return REQUEST_ERROR,
+    };
+    match result {
+        Result::Ok(words) => {
+            if words.len() == 2
+                && words.try_get(0) == Option::Some(first_word)
+                && words.try_get(1) == Option::Some(second_word)
+            {
+                0
+            } else {
+                PARALLEL_READBACK_ERROR
+            }
+        },
+        Result::Err(_) => PARALLEL_READBACK_ERROR,
+    }
+}
+
+fn directstorage_pool_roundtrip(
+    in path: Str,
+    first: StorageBufferRange,
+    second: StorageBufferRange,
+    past_eof: StorageBufferRange,
+    first_word: u64,
+    second_word: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let slot_count = 3;
+    let last_slot = wrapping_sub(slot_count, 1);
+    let middle_slot = 1;
+    let mut pool = match open_storage_buffer_pool(in path, slot_count, first.buffer_bytes) {
+        Result::Ok(pool) => pool,
+        Result::Err(_) => return false,
+    };
+    let first_pending = match begin_storage_pool_readback(inout pool, 0, first) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let mut last_pending = match begin_storage_pool_readback(inout pool, last_slot, second) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let busy = match read_storage_buffer_pool_slot(inout pool, 0, second) {
+        Result::Err(StorageNativeError::StoragePoolSlotBusy) => true,
+        _ => false,
+    };
+    let mut pool = match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => pool,
+        StoragePoolCloseOutcome::StoragePoolClosed(_) => {
+            quarantine_storage_pool_readback(sink first_pending);
+            quarantine_storage_pool_readback(sink last_pending);
+            return false;
+        },
+    };
+    let failed = match read_storage_buffer_pool_slot(inout pool, middle_slot, past_eof) {
+        Result::Err(StorageNativeError::RequestFailed(_)) => true,
+        _ => false,
+    };
+    let mut load_ready = poll_storage_pool_load(inout pool, inout last_pending, 0)
+        == Result::Ok(true);
+    for _ in 0..widen_u64(slot_count) {
+        if !load_ready {
+            load_ready = poll_storage_pool_load(
+                inout pool,
+                inout last_pending,
+                FIBER_COMPLETION_TIMEOUT_MS
+            )
+                == Result::Ok(true);
+        }
+    }
+    let load_still_ready = poll_storage_pool_load(inout pool, inout last_pending, 0)
+        == Result::Ok(true);
+    let last_pending = match submit_storage_pool_consumer(inout pool, sink last_pending) {
+        StoragePoolSubmitOutcome::StoragePoolConsumerSubmitted(pending) => pending,
+        StoragePoolSubmitOutcome::StoragePoolSubmitWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+        StoragePoolSubmitOutcome::StoragePoolSubmitFailed(_) => {
+            let _ = finish_pool_fixture(inout pool, sink first_pending);
+            let _ = close_pool_fixture(sink pool);
+            return false;
+        },
+    };
+    let polled = match poll_storage_pool_consumer(in last_pending) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let consumer_busy = match read_storage_buffer_pool_slot(inout pool, last_slot, first) {
+        Result::Err(StorageNativeError::StoragePoolSlotBusy) => true,
+        _ => false,
+    };
+    let first_read = finish_pool_fixture(inout pool, sink first_pending)
+        == Option::Some(first_word);
+    let mut pool = match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => pool,
+        StoragePoolCloseOutcome::StoragePoolClosed(_) => {
+            quarantine_storage_pool_readback(sink last_pending);
+            return false;
+        },
+    };
+    let mut ready = false;
+    for _ in 0..POOL_CONSUMER_POLL_BUDGET {
+        if poll_storage_pool_consumer(in last_pending) == Result::Ok(true) {
+            ready = true;
+            break;
+        }
+    }
+    let last_read = match try_finish_storage_pool_readback(inout pool, sink last_pending) {
+        StoragePoolTryReadbackOutcome::StoragePoolTryReadbackFinished(result) =>
+            result == Result::Ok(second_word),
+        StoragePoolTryReadbackOutcome::StoragePoolReadbackDeferred(pending) => {
+            let _ = finish_pool_fixture(inout pool, sink pending);
+            false
+        },
+        StoragePoolTryReadbackOutcome::StoragePoolTryReadbackWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            false
+        },
+    };
+    let reused = read_storage_buffer_pool_slot(inout pool, 0, second);
+    let recovered = read_storage_buffer_pool_slot(inout pool, middle_slot, first);
+    let discarded_load = discard_pool_fixture(inout pool, middle_slot, first, false);
+    let discarded_consumer = discard_pool_fixture(inout pool, middle_slot, second, true);
+    let reused_after_discard = read_storage_buffer_pool_slot(inout pool, middle_slot, first);
+    let closed = close_pool_fixture(sink pool);
+    first_read
+        && last_read
+        && busy
+        && load_ready
+        && load_still_ready
+        && polled
+        && ready
+        && consumer_busy
+        && failed
+        && reused == Result::Ok(second_word)
+        && recovered == Result::Ok(first_word)
+        && discarded_load
+        && discarded_consumer
+        && reused_after_discard == Result::Ok(first_word)
+        && closed == Result::Ok(())
+}
+
+fn close_pool_fixture(
+    sink pool: StorageBufferPool
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match close_storage_buffer_pool(sink pool) {
+        StoragePoolCloseOutcome::StoragePoolClosed(result) => result,
+        StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool) => {
+            quarantine_storage_buffer_pool(sink pool);
+            Result::Err(StorageNativeError::StoragePoolSlotBusy)
+        },
+    }
+}
+
+fn discard_pool_fixture(
+    inout pool: StorageBufferPool,
+    slot: u32,
+    range: StorageBufferRange,
+    submit: bool
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let pending = match begin_storage_pool_readback(inout pool, slot, range) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let pending = if submit {
+        match submit_storage_pool_consumer(inout pool, sink pending) {
+            StoragePoolSubmitOutcome::StoragePoolConsumerSubmitted(pending) => pending,
+            StoragePoolSubmitOutcome::StoragePoolSubmitFailed(_) => return false,
+            StoragePoolSubmitOutcome::StoragePoolSubmitWrongPool(pending) => {
+                quarantine_storage_pool_readback(sink pending);
+                return false;
+            },
+        }
+    } else {
+        pending
+    };
+    match discard_storage_pool_readback(inout pool, sink pending) {
+        StoragePoolDiscardOutcome::StoragePoolDiscarded(result) => result == Result::Ok(()),
+        StoragePoolDiscardOutcome::StoragePoolDiscardWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            false
+        },
+    }
+}
+
+fn finish_pool_fixture(
+    inout pool: StorageBufferPool,
+    sink pending: PendingStoragePoolReadback
+) -> Option[u64] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    match finish_storage_pool_readback(inout pool, sink pending) {
+        StoragePoolReadbackOutcome::StoragePoolReadbackFinished(Result::Ok(word)) =>
+            Option::Some(word),
+        StoragePoolReadbackOutcome::StoragePoolReadbackFinished(Result::Err(_)) => Option::None,
+        StoragePoolReadbackOutcome::StoragePoolReadbackWrongPool(pending) => {
+            quarantine_storage_pool_readback(sink pending);
+            Option::None
+        },
+    }
+}
+
+fn directstorage_fiber_readback(
+    port: IocpPort,
+    in path: Str,
+    in sdk_path: Str,
+    range: StorageBufferRange,
+    expected: Option[u64],
+    reload: Option[(StorageBufferRange, u64)]
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let generation = 17;
+    let fiber = 31;
+    let unrelated = 42;
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    scheduler_spawn(inout scheduler, unrelated);
+    let pending = match begin_agility_storage_file_readback(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        range,
+        AGILITY_SDK_VERSION,
+        in sdk_path
+    ) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let mut pending = match finish_storage_file_readback(sink pending) {
+        StorageFileReadbackOutcome::StorageReadbackPending(pending) => pending,
+        StorageFileReadbackOutcome::StorageReadbackFinished(_) => return false,
+    };
+    if poll_storage_file_readback(
+        inout pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    )
+        != Result::Ok(true)
+    {
+        let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+        return false;
+    }
+    let unrelated_ready = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) => entry.fiber_id == unrelated,
+        Option::None => false,
+    };
+    let event = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) if entry.fiber_id == fiber => Option::Some(entry.event),
+        _ => Option::None,
+    };
+    let readback = match complete_storage_file_load(sink pending) {
+        StorageFileLoadOutcome::StorageFileLoadReady(asset) => {
+            let (asset, draw_ok) = match (sdk_path.len() != 0, expected) {
+                (true, Option::Some(word)) => match draw_resident_acceptance(sink asset, word) {
+                    Result::Ok(value) => value,
+                    Result::Err(_) => return false,
+                },
+                _ => (asset, true),
+            };
+            let (asset, graph_ok) = match read_resident_in_graph(sink asset, range, expected) {
+                Result::Ok(value) => value,
+                Result::Err(_) => return false,
+            };
+            let (asset, reads_ok) = match read_resident_twice(sink asset, expected) {
+                Result::Ok(value) => value,
+                Result::Err(_) => return false,
+            };
+            let reloaded = match reload {
+                Option::Some((range, word)) =>
+                    storage_reload_roundtrip(
+                        sink asset,
+                        inout dispatcher,
+                        inout scheduler,
+                        fiber,
+                        wrapping_add(generation, 1),
+                        range,
+                        word
+                    ),
+                Option::None => evict_acceptance_asset(sink asset),
+            };
+            draw_ok && graph_ok && reads_ok && reloaded && match event {
+                Option::Some(FiberEvent::IoOk(_)) => true,
+                _ => false,
+            }
+        },
+        StorageFileLoadOutcome::StorageFileLoadFailed(StorageNativeError::RequestFailed(status)) =>
+            match (expected, event)
+        {
+            (Option::None, Option::Some(FiberEvent::IoErr(errno))) => errno == wrapping_u32(status),
+            _ => false,
+        },
+        StorageFileLoadOutcome::StorageFileLoadFailed(_) => false,
+        StorageFileLoadOutcome::StorageFileLoadPending(pending) => {
+            let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    };
+    unrelated_ready && readback && scheduler_is_idle(in scheduler)
+}
+
+fn read_resident_in_graph(
+    sink asset: ResidentStorageFileBuffer,
+    range: StorageBufferRange,
+    expected: Option[u64]
+) -> Result[(ResidentStorageFileBuffer, bool), Unit] eff [Ffi[IgnisWin32]] {
+    let source = 0;
+    let scratch = 1;
+    let readback = 2;
+    let producer = 0;
+    let consumer = 1;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: widen_u64(range.buffer_bytes)
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    let mut copies = ChunkSeq::new[BufferGraphCopyPass]();
+    copies.push(BufferGraphCopyPass {
+        queue: producer,
+        source: source,
+        destination: scratch,
+        source_offset: range.read_offset,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    });
+    copies.push(BufferGraphCopyPass {
+        queue: consumer,
+        source: scratch,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    });
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: consumer,
+        tag: STREAM_WAIT,
+        a: widen_u64(producer),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_storage_buffer_copy_graph(
+        sink asset,
+        source,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in copies.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    ) {
+        StorageBufferGraphOutcome::StorageBufferGraphRetained(retained, result) => {
+            let read_ok = match result {
+                Result::Ok(word) => expected == Option::Some(word),
+                Result::Err(_) => false,
+            };
+            let signaled = signals.len() == 2
+                && signals.try_get(0)
+                    == Option::Some(ObservedQueueSignal { queue: producer, value: terminal })
+                && signals.try_get(1)
+                    == Option::Some(ObservedQueueSignal { queue: consumer, value: terminal });
+            Result::Ok((retained, read_ok && signaled))
+        },
+        StorageBufferGraphOutcome::StorageBufferGraphQuarantined(_) => Result::Err(()),
+    }
+}
+
+fn read_resident_twice(
+    sink asset: ResidentStorageFileBuffer,
+    expected: Option[u64]
+) -> Result[(ResidentStorageFileBuffer, bool), Unit] eff [Ffi[IgnisWin32]] {
+    let (asset, first) = match read_resident_storage_buffer(sink asset) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Result::Err(()),
+    };
+    let pending = match begin_resident_storage_readback(sink asset) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return Result::Err(()),
+    };
+    let polled = match poll_resident_storage_readback(in pending) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let (asset, second) = match finish_resident_storage_readback(sink pending) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return Result::Err(()),
+    };
+    Result::Ok((asset, polled && expected == Option::Some(first) && first == second))
+}
+
+fn evict_acceptance_asset(sink asset: ResidentStorageFileBuffer) -> bool eff [Ffi[IgnisWin32]] {
+    match evict_resident_storage_buffer(sink asset) {
+        StorageFileEvictionOutcome::StorageFileEvicted(Result::Ok(_)) => true,
+        StorageFileEvictionOutcome::StorageFileEvicted(Result::Err(_)) => false,
+        StorageFileEvictionOutcome::StorageFileEvictionDeferred(_, retained) => {
+            quarantine_storage_file_buffer(sink retained);
+            false
+        },
+    }
+}
+
+fn storage_reload_roundtrip(
+    sink asset: ResidentStorageFileBuffer,
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    fiber: u64,
+    generation: u64,
+    range: StorageBufferRange,
+    word: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut pending = match reload_resident_storage_buffer(
+        sink asset,
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        range
+    ) {
+        StorageFileReloadOutcome::StorageFileReloadSubmitted(pending) => pending,
+        StorageFileReloadOutcome::StorageFileReloadDeferred(_, retained)
+        | StorageFileReloadOutcome::StorageFileReloadRejected(_, retained) => {
+            let _ = evict_acceptance_asset(sink retained);
+            return false;
+        },
+        StorageFileReloadOutcome::StorageFileReloadFailed(_) => return false,
+    };
+    if poll_storage_file_readback(
+        inout pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    )
+        != Result::Ok(true)
+    {
+        let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+        return false;
+    }
+    let ready = match scheduler_pop_ready(inout scheduler) {
+        Option::Some(entry) if entry.fiber_id == fiber => match entry.event {
+            FiberEvent::IoOk(_) => true,
+            _ => false,
+        },
+        _ => false,
+    };
+    match finish_storage_file_readback(sink pending) {
+        StorageFileReadbackOutcome::StorageReadbackFinished(result) =>
+            ready && result == Result::Ok(word),
+        StorageFileReadbackOutcome::StorageReadbackPending(pending) => {
+            let _ = discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    }
+}
+
+fn directstorage_shader_roundtrip(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let compiled = match compile_native_dxc(DxcStage::DxcCompute, in SAMPLE_SOURCE, in "main") {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let bindless = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in DIRECT_HEAP_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let reversed = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in REVERSED_SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 0 },
+        width: 1,
+        height: 1,
+        read_x: 0,
+        read_y: 0,
+    };
+    let expected = 81985529216486895;
+    let mut texel = ChunkSeq::new[u8]();
+    texel.resize(TEXEL_BYTES, 0);
+    texel.try_write_u64_le(0, expected);
+    let compressed = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(value) => value,
+        _ => return COMPRESSION_ERROR,
+    };
+    create_new(in path, in compressed.as_slice());
+    let result = probe_storage_shader_readback(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in compiled.dxil.as_slice()
+    );
+    let indexed = probe_storage_shader_readback(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in bindless.dxil.as_slice()
+    );
+    let automatic = execute_storage_texture_shader(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let no_primary = ChunkSeq::new[u8]();
+    let selected_table = execute_storage_texture_shader(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in no_primary.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    let rejected = execute_storage_texture_shader(
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in reversed.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
+    remove_file(in path);
+    if result == Result::Ok(expected)
+        && (indexed == Result::Ok(expected)
+            || indexed
+                == Result::Err(
+                    StorageNativeError::ShaderSamplingFailed(
+                        ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                    )
+                ))
+        && automatic == Result::Ok(expected)
+        && selected_table == Result::Ok(expected)
+        && rejected
+            == Result::Err(
+                StorageNativeError::ShaderSamplingFailed(ShaderDeliveryError::DeliveryInvalidInput)
+            )
+    {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn texture_graph_roundtrip(
+    in sdk_path: Str,
+    producer_kind: BufferGraphQueueKind,
+    consumer_kind: BufferGraphQueueKind
+) -> bool eff [Ffi[IgnisWin32]] {
+    let pitch = 256;
+    let expected = 81985529216486895;
+    let upload = 0;
+    let texture = 1;
+    let scratch = 2;
+    let readback = 3;
+    let producer = 0;
+    let consumer = 1;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue { kind: producer_kind, initial_fence: 0 });
+    queues.push(BufferGraphQueue { kind: consumer_kind, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(expected),
+        bytes: pitch
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphTexel(TextureSubresource {
+            mip: 1,
+            slice: 1
+        }),
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphDevice,
+        bytes: pitch
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: producer,
+        texture: texture,
+        buffer: upload,
+        direction: BufferGraphTextureDirection::BufferToTexture
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: consumer,
+        texture: texture,
+        buffer: scratch,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: consumer,
+        source: scratch,
+        destination: readback,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: TEXEL_BYTES
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: producer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand {
+        queue: consumer,
+        tag: STREAM_WAIT,
+        a: widen_u64(producer),
+        b: terminal
+    });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_EXECUTE, a: 2, b: 0 });
+    commands.push(CopyPlanCommand { queue: consumer, tag: STREAM_SIGNAL, a: 0, b: terminal });
+    let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    let barriers = ChunkSeq::new[CopyPlanBarrier]();
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_agility_transfer_graph(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        false,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    ) {
+        Result::Ok(word) => word == expected && signals.len() == 2,
+        Result::Err(_) => false,
+    }
+}
+
+pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs]] {
+    let path = match arg(PATH_ARGUMENT) {
+        Option::Some(path) => path,
+        Option::None => return USAGE_ERROR,
+    };
+    handle Fail[IoError] in {
+        let result = directstorage_roundtrip(in path.as_str());
+        let result = if result != 0 {
+            result
+        } else {
+            directstorage_array_roundtrip(in path.as_str())
+        };
+        let result = if result != 0 {
+            result
+        } else {
+            directstorage_chain_roundtrip(in path.as_str())
+        };
+        let result = if result != 0 {
+            result
+        } else {
+            match arg(SDK_PATH_ARGUMENT) {
+                Option::Some(sdk) =>
+                    directstorage_parallel_roundtrip(in path.as_str(), in sdk.as_str()),
+                Option::None => directstorage_parallel_roundtrip(in path.as_str(), in ""),
+            }
+        };
+        if result != 0 {
+            return result;
+        }
+        match arg(SDK_PATH_ARGUMENT) {
+            Option::Some(sdk_path) => {
+                let graphics = graphics_pipeline_roundtrip(
+                    AGILITY_SDK_VERSION,
+                    in sdk_path.as_str()
+                );
+                if graphics != 0 {
+                    return graphics;
+                }
+                if !texture_graph_roundtrip(
+                    in sdk_path.as_str(),
+                    BufferGraphQueueKind::BufferGraphCopy,
+                    BufferGraphQueueKind::BufferGraphDirect
+                )
+                    || !texture_graph_roundtrip(
+                        in sdk_path.as_str(),
+                        BufferGraphQueueKind::BufferGraphDirect,
+                        BufferGraphQueueKind::BufferGraphCopy
+                    )
+                {
+                    return TEXTURE_GRAPH_ERROR;
+                }
+                let storage = directstorage_shader_roundtrip(
+                    in path.as_str(),
+                    in sdk_path.as_str()
+                );
+                if storage != 0 {
+                    storage
+                } else {
+                    if let Option::Some(cache) = arg(PSDB_PATH_ARGUMENT) {
+                        let cached = compute_roundtrip_with_delivery(
+                            AGILITY_SDK_VERSION,
+                            in sdk_path.as_str(),
+                            in cache.as_str(),
+                            true
+                        );
+                        if cached != 0 {
+                            return cached;
+                        }
+                        let graphics_cached = graphics_roundtrip_with_delivery(
+                            AGILITY_SDK_VERSION,
+                            in sdk_path.as_str(),
+                            in cache.as_str(),
+                            true
+                        );
+                        if graphics_cached != 0 {
+                            return graphics_cached;
+                        }
+                        if let Option::Some(missing) = arg(MISSING_PSDB_ARGUMENT) {
+                            let fallback = compute_roundtrip_with_delivery(
+                                AGILITY_SDK_VERSION,
+                                in sdk_path.as_str(),
+                                in missing.as_str(),
+                                false
+                            );
+                            if fallback != 0 {
+                                return fallback;
+                            }
+                            return graphics_roundtrip_with_delivery(
+                                AGILITY_SDK_VERSION,
+                                in sdk_path.as_str(),
+                                in missing.as_str(),
+                                false
+                            );
+                        }
+                        return 0;
+                    }
+                    let compute = bound_compute_roundtrip(
+                        AGILITY_SDK_VERSION,
+                        in sdk_path.as_str()
+                    );
+                    if compute != 0 {
+                        compute
+                    } else {
+                        match arg(DATABASE_PATH_ARGUMENT) {
+                            Option::Some(database) =>
+                                write_compute_acceptance_database(
+                                    AGILITY_SDK_VERSION,
+                                    in sdk_path.as_str(),
+                                    in database.as_str()
+                                ),
+                            Option::None => 0,
+                        }
+                    }
+                }
+            },
+            Option::None => 0,
+        }
+    } with {
+        return result => result,
+        raise(_error, _resume) => FILE_ERROR,
+    }
+}

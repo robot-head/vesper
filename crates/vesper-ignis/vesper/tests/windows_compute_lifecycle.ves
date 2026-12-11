@@ -1,0 +1,190 @@
+// @case lifecycle_native_compute_readback()
+fn lifecycle_native_compute_readback() -> bool eff [Ffi[IgnisWin32]] {
+    let runtime = 1;
+    let graph_id = 1;
+    let word_bytes = 8;
+    let mut graph = graph_new();
+    let mut kinds = ChunkSeq::new[QueueKind]();
+    kinds.push(QueueKind::Compute);
+    kinds.push(QueueKind::Copy);
+    for i in 0..kinds.len() {
+        match graph_add_queue(inout graph, kinds.try_get(i).unwrap_or(QueueKind::Copy)) {
+            QueueOutcome::Added(_) => (),
+            _ => return false,
+        }
+    }
+    let output = match graph_add_buffer(inout graph, word_bytes) {
+        ResourceOutcome::Added(index) => index,
+        _ => return false,
+    };
+    let mut uses = ChunkSeq::new[UseDesc]();
+    let mut access = UseDesc {
+        foreign: false,
+        resource: output,
+        bytes: true,
+        offset: 0,
+        size: word_bytes,
+        range: empty_range(),
+        access: ACCESS_UNORDERED_ACCESS,
+        sync: SYNC_COMPUTE_SHADING,
+        has_layout: false,
+        layout: Layout::Undefined
+    };
+    uses.push(access);
+    match graph_add_pass(inout graph, 0, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    access.access = ACCESS_COPY_SOURCE;
+    access.sync = SYNC_COPY;
+    uses.try_set(0, access);
+    match graph_add_pass(inout graph, 1, in uses.as_slice()) {
+        PassOutcome::Added(_) => (),
+        _ => return false,
+    }
+    let planned = graph_plan(in graph, false);
+    match planned.fault {
+        PlanFault::None => (),
+        _ => return false,
+    }
+    let mut commands = ChunkSeq::new[PlanCmd]();
+    let mut streams = ChunkSeq::new[StreamInfo]();
+    let mut bindings = ChunkSeq::new[BindingRec]();
+    let mut initial = ChunkSeq::new[u64]();
+    for i in 0..kinds.len() {
+        let mut command_count = 0;
+        let mut barrier_count = 0;
+        let queue = wrapping_u32(i);
+        for j in 0..planned.cmds.len() {
+            if let Option::Some(cmd) = planned.cmds.try_get(j) {
+                if cmd.queue == queue {
+                    let barriers = if cmd.tag == SUBMIT_BARRIERS_TAG {
+                        cmd.b
+                    } else {
+                        0
+                    };
+                    commands.push(PlanCmd {
+                        stream: queue,
+                        tag: cmd.tag,
+                        graph: graph_id,
+                        index: wrapping_u32(cmd.a),
+                        value: cmd.b,
+                        barriers: barriers
+                    });
+                    command_count = wrapping_add(command_count, 1);
+                    barrier_count = wrapping_add(barrier_count, barriers);
+                }
+            }
+        }
+        streams.push(StreamInfo {
+            graph: graph_id,
+            queue: queue,
+            kind: kinds.try_get(i).unwrap_or(QueueKind::Copy),
+            commands: command_count,
+            barriers: barrier_count
+        });
+        bindings.push(BindingRec {
+            queue_graph: graph_id,
+            queue_index: queue,
+            runtime: runtime,
+            index: i,
+            alloc_runtime: runtime,
+            alloc_index: i
+        });
+        initial.push(0);
+    }
+    let limit = wrapping_add(kinds.len(), wrapping_add(planned.cmds.len(), planned.barriers.len()));
+    let limits = Limits {
+        max_queues: kinds.len(),
+        max_inflight: 1,
+        max_commands: limit,
+        max_scratch: 0,
+        max_poll_events: limit,
+        max_drain_polls: 1
+    };
+    let mut lifecycle = lifecycle_new(runtime, limits, in kinds.as_slice(), in initial.as_slice());
+    let scratch = ChunkSeq::new[ScratchRec]();
+    let flight = lifecycle_submit(
+        inout lifecycle,
+        runtime,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in commands.as_slice(),
+        in scratch.as_slice()
+    );
+    let projected = match lifecycle_queue_commands(
+        in flight,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in commands.as_slice()
+    ) {
+        Option::Some(projected) => projected,
+        Option::None => return false,
+    };
+    let mut native = ChunkSeq::new[CopyPlanCommand]();
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    for i in 0..projected.len() {
+        if let Option::Some(cmd) = projected.try_get(i) {
+            native.push(CopyPlanCommand { queue: cmd.queue, tag: cmd.tag, a: cmd.a, b: cmd.b });
+            if cmd.tag == SUBMIT_BARRIERS_TAG {
+                match planned.cmds.try_get(cmd.a) {
+                    Option::Some(source) =>
+                        batches.push(BufferGraphBarrierBatch {
+                            command: cmd.a,
+                            queue: cmd.queue,
+                            first: source.a,
+                            count: cmd.b
+                        }),
+                    Option::None => return false,
+                }
+            }
+        }
+    }
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    for i in 0..planned.barriers.len() {
+        if let Option::Some(barrier) = planned.barriers.try_get(i) {
+            barriers.push(CopyPlanBarrier {
+                texture: barrier.texture,
+                resource: barrier.resource,
+                sync_before: barrier.sync_before,
+                sync_after: barrier.sync_after,
+                access_before: barrier.access_before,
+                access_after: barrier.access_after
+            });
+        }
+    }
+    let mut observed = ChunkSeq::new[ObservedQueueSignal]();
+    match execute_compute_acceptance(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        in native.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        inout observed
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(_) => return false,
+    }
+    let accepted = 2;
+    lifecycle_settle(inout lifecycle, accepted);
+    let mut reports = ChunkSeq::new[StreamFenceSignal]();
+    for i in 0..observed.len() {
+        if let Option::Some(point) = observed.try_get(i) {
+            reports.push(StreamFenceSignal { stream: point.queue, value: point.value });
+        }
+    }
+    let mut retired = ChunkSeq::new[u64]();
+    match lifecycle_observe_stream_signals(
+        inout lifecycle,
+        in streams.as_slice(),
+        in bindings.as_slice(),
+        in reports.as_slice(),
+        inout retired
+    ) {
+        Result::Ok(_) =>
+            retired.len() == 1
+                && retired.try_get(0) == Option::Some(flight.ticket)
+                && lifecycle_inflight(in lifecycle) == 0,
+        Result::Err(_) => false,
+    }
+}

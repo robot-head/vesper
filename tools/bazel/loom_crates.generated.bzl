@@ -287,6 +287,76 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
         ),
+        struct(
+            name = "shader_package",
+            directory = "vesper/shader",
+            deps = [
+                "//packages/vesper-std/hash:package",
+                "//packages/vesper-vsys:package",
+            ],
+        ),
+        struct(
+            name = "shader-acceptance_package",
+            directory = "vesper/shader-acceptance",
+            deps = [
+                "//crates/vesper-ignis:shader-store_package",
+                "//crates/vesper-ignis:shader-wasi_package",
+                "//crates/vesper-ignis:shader_package",
+                "//crates/vesper-ignis:windows_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
+            name = "shader-store_package",
+            directory = "vesper/shader-store",
+            deps = [
+                "//crates/vesper-ignis:shader-wasi_package",
+                "//crates/vesper-ignis:shader_package",
+                "//crates/vesper-loom-cas:codec_package",
+                "//packages/vesper-cas-store:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
+        struct(
+            name = "shader-wasi_package",
+            directory = "vesper/shader-wasi",
+            deps = [
+                "//crates/vesper-ignis:shader_package",
+                "//packages/vesper-std/hash:package",
+            ],
+            vsys = [
+                "wasmtime.vsys",
+                "win32.vsys",
+            ],
+        ),
+        struct(
+            name = "storage_package",
+            directory = "vesper/storage",
+        ),
+        struct(
+            name = "windows_package",
+            directory = "vesper/windows",
+            deps = [
+                "//crates/vesper-ignis:shader_package",
+                "//crates/vesper-ignis:storage_package",
+                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-std/hash:package",
+            ],
+            vsys = ["win32.vsys"],
+        ),
+        struct(
+            name = "windows-acceptance_package",
+            directory = "vesper/windows-acceptance",
+            deps = [
+                "//crates/vesper-ignis:shader_package",
+                "//crates/vesper-ignis:windows_package",
+                "//crates/vesper-pulse/vesper:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/hash:package",
+            ],
+        ),
     ],
     "crates/vesper-kinetic": [
         struct(
