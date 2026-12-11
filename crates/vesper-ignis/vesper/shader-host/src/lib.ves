@@ -2,8 +2,13 @@
 
 use @vesper/front::lex::max_source_bytes;
 use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan};
-use @vesper/ignis-shader::cache::{copy_shader_diagnostics, shader_program, take_verified_dxil};
-use @vesper/ignis-windows::{DXIL_COMPUTE_SHADER_KIND};
+use @vesper/ignis-shader::cache::{
+    VerifiedShader, copy_shader_diagnostics, copy_verified_shader, shader_program,
+    take_verified_dxil
+};
+use @vesper/ignis-windows::{
+    DXIL_COMPUTE_SHADER_KIND, DXIL_PIXEL_SHADER_KIND, DXIL_VERTEX_SHADER_KIND
+};
 use @vesper/ignis-shader-store::{
     CachedShader, CachedShaderError, CompiledModuleShader, ShaderModuleError, compile_shader_module,
     open_shader_store
@@ -14,7 +19,7 @@ use @vesper-std/env::arg;
 use @vesper-std/fs::{
     IoError, create_staged, error_text, read_nofollow_limit, write_stderr, write_stdout
 };
-use self::psdb::{OfflineDelivery, publish_compute_psdb};
+use self::psdb::{OfflineDelivery, OfflinePipeline, publish_pipeline_psdb};
 
 const COMPONENT_ARG: u64 = 1;
 const SOURCE_ARG: u64 = 2;
@@ -121,6 +126,35 @@ fn report_module(sink error: ShaderModuleError) -> i32 eff [Ffi[StdFs]] {
     }
 }
 
+struct GraphicsPair {
+    vertex: Option[VerifiedShader],
+    pixel: Option[VerifiedShader],
+    vertex_count: u64,
+    pixel_count: u64,
+}
+
+fn collect_graphics_shader(in shader: VerifiedShader, inout pair: GraphicsPair) {
+    let kind = shader_program(in shader).shader_kind;
+    if kind == DXIL_VERTEX_SHADER_KIND {
+        if pair.vertex_count == 0 {
+            pair.vertex = Option::Some(copy_verified_shader(in shader));
+        }
+        pair.vertex_count = wrapping_add(pair.vertex_count, 1);
+    } else if kind == DXIL_PIXEL_SHADER_KIND {
+        if pair.pixel_count == 0 {
+            pair.pixel = Option::Some(copy_verified_shader(in shader));
+        }
+        pair.pixel_count = wrapping_add(pair.pixel_count, 1);
+    }
+}
+
+fn collect_graphics_artifact(in artifact: CachedShader, inout pair: GraphicsPair) {
+    match artifact {
+        CachedShader::CacheHit(shader) => collect_graphics_shader(in shader, inout pair),
+        CachedShader::Compiled(value) => collect_graphics_shader(in value.shader, inout pair),
+    }
+}
+
 fn publish(
     sink shaders: ChunkSeq[CompiledModuleShader],
     in directory: Str,
@@ -132,9 +166,40 @@ fn publish(
     }
     let mut shaders = shaders;
     let mut ordered = ChunkSeq::new[CompiledModuleShader]();
+    let mut pair = GraphicsPair {
+        vertex: Option::None,
+        pixel: Option::None,
+        vertex_count: 0,
+        pixel_count: 0
+    };
     while let Option::Some(shader) = shaders.pop() {
+        if offline.compiler.len() != 0 {
+            collect_graphics_artifact(in shader.artifact, inout pair);
+        }
         ordered.push(sink shader);
     }
+    let GraphicsPair { vertex, pixel, vertex_count, pixel_count } = pair;
+    let graphics_psdb = match (vertex, pixel) {
+        (Option::Some(vertex), Option::Some(pixel)) => {
+            if vertex_count != 1 || pixel_count != 1 {
+                return report(
+                    in "graphics PSDB requires one vertex and one pixel shader per module"
+                        .as_bytes(),
+                    Option::None
+                );
+            }
+            match publish_pipeline_psdb(
+                in offline,
+                sink OfflinePipeline::Graphics(vertex, pixel),
+                in cache,
+                0
+            ) {
+                Result::Ok(path) => path,
+                Result::Err(message) => return report(in message.as_bytes(), Option::None),
+            }
+        },
+        _ => "",
+    };
     let mut json = ChunkSeq::new[u8]();
     put(inout json, in "{\"schema\":\"vesper.forge.shaders/1\",\"shaders\":[");
     let mut index: u64 = 0;
@@ -152,10 +217,14 @@ fn publish(
             CachedShader::Compiled(value) => (value.shader, value.diagnostics, false),
         };
         let span = result.span;
-        let psdb = if offline.compiler.len() != 0
-            && shader_program(in shader).shader_kind == DXIL_COMPUTE_SHADER_KIND
-        {
-            match publish_compute_psdb(in offline, in shader, in cache, index) {
+        let kind = shader_program(in shader).shader_kind;
+        let psdb = if offline.compiler.len() != 0 && kind == DXIL_COMPUTE_SHADER_KIND {
+            match publish_pipeline_psdb(
+                in offline,
+                sink OfflinePipeline::Compute(copy_verified_shader(in shader)),
+                in cache,
+                index
+            ) {
                 Result::Ok(path) => path,
                 Result::Err(message) => return report(in message.as_bytes(), Option::Some(span)),
             }
@@ -187,6 +256,11 @@ fn publish(
         if psdb.len() != 0 {
             put(inout json, in ",\"psdb\":");
             put_string(inout json, in psdb.as_bytes());
+        } else if graphics_psdb.len() != 0
+            && (kind == DXIL_VERTEX_SHADER_KIND || kind == DXIL_PIXEL_SHADER_KIND)
+        {
+            put(inout json, in ",\"psdb\":");
+            put_string(inout json, in graphics_psdb.as_bytes());
         }
         put(inout json, in ",\"span\":");
         put_span(inout json, result.span);
