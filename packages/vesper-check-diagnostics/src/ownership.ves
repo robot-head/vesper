@@ -9,9 +9,9 @@
 // `linear_proof` (linear.ves), which also follows its moves.
 
 use @vesper/check-core-typing::exprs::{
-    Arg, Ck, Ex, LET_VIEW_BLOCK_END, LET_VIEW_LET_END, LET_VIEW_NAME, LET_VIEW_PAT_END,
-    LET_VIEW_PAT_START, LET_VIEW_PLACE, LET_VIEW_WIDTH, answered_diagnostic, answered_function,
-    ex_site, field_path, fn_index, place_of
+    Arg, Ck, Ex, LET_VIEW_BLOCK_END, SELF_SOURCE_WIDTH, LET_VIEW_LET_END, LET_VIEW_NAME,
+    LET_VIEW_PAT_END, LET_VIEW_PAT_START, LET_VIEW_PLACE, LET_VIEW_WIDTH, answered_diagnostic,
+    answered_function, ex_site, field_path, fn_index, place_of
 };
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic, is_vector_store};
 use @vesper/check-core-typing::methods::{
@@ -1169,8 +1169,8 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
 // Whether typing already reported the source argument at `start..end` as a
 // read of the sequence its call writes (E0301): Rust adds no loan row.
 fn self_source(in ck: Ck, start: u64, end: u64) -> bool {
-    for k in 0..ck.self_sources.len() / 2 {
-        let at = wrapping_mul(k, 2);
+    for k in 0..ck.self_sources.len() / SELF_SOURCE_WIDTH {
+        let at = wrapping_mul(k, SELF_SOURCE_WIDTH);
         if ck.self_sources.try_get(at).unwrap_or(0) == start
             && ck.self_sources.try_get(wrapping_add(at, 1)).unwrap_or(0) == end
         {
@@ -2352,6 +2352,21 @@ fn moving_loops(inout ck: Ck, e: u32, root: u32) -> ChunkSeq[u32] {
     loops
 }
 
+// Whether the loop `lp` holds a `break`, `continue` or `return`: a move in it
+// may not reach the back edge, which is not followed here.
+fn has_exit(in ck: Ck, lp: Ex) -> bool {
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if (inner.kind == E_BREAK || inner.kind == E_CONTINUE || inner.kind == E_RETURN)
+            && inner.start >= lp.start
+            && inner.end <= lp.end
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // A move of an affine binding inside one loop it is not bound in, nothing
 // else conflicting: Rust's E0312 at the loop (the proof's row for linear
 // values), with the move as its cause. Answers whether a finding was added.
@@ -2377,7 +2392,7 @@ fn loop_move_finding(
         return false;
     }
     let around = ck.ex(loops.try_get(0).unwrap_or(NONE32));
-    if around.kind == E_CLOSURE {
+    if around.kind == E_CLOSURE || has_exit(in ck, around) {
         return false;
     }
     let (binding_start, binding_end) = binder_span(in ck, root, root_site(in ck, e));
@@ -2396,6 +2411,36 @@ fn loop_move_finding(
         use_end: moved.end
     });
     true
+}
+
+// Whether a finding is a move of a bound view's source.
+fn has_view_move(in found: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..found.len() {
+        match found.try_get(i) {
+            Option::Some(u) => {
+                if u.kind == FINDING_VIEW_SOURCE && u.use_start == VIEW_SOURCE_MOVED {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// Whether a finding is a use of a moved place.
+fn has_moved_use(in found: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..found.len() {
+        match found.try_get(i) {
+            Option::Some(u) => {
+                if u.kind == FINDING_MOVED {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
 }
 
 // A loop move's cause label is dropped where the same move is already an
@@ -3267,6 +3312,10 @@ pub fn maybe_ownership_error(
     // A bound view of a place keeps it from being written or moved while the
     // view is in scope (E1531).
     if !view_source_findings(inout ck, in user, in spans, in writes, inout found) {
+        return OWNERSHIP_VIEW_SOURCE;
+    }
+    if has_view_move(in found) && has_moved_use(in found) {
+        // Rust records no move cause after E1531: the later use's label differs.
         return OWNERSHIP_VIEW_SOURCE;
     }
     found = without_viewed_causes(in found);

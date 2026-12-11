@@ -1715,6 +1715,16 @@ fn string_method_mutates(in ck: Ck, callee: Ex) -> bool {
         || is_method(in ck, callee.y, STRING_RESERVE)
 }
 
+// Whether the expression `e` has a function type: a local function value
+// that shadows an intrinsic's name.
+fn function_value(in ck: Ck, e: u32) -> bool {
+    if widen_u64(e) >= ck.ex_types.len() {
+        return false;
+    }
+    let ty = u32_at(in ck.ex_types, widen_u64(e));
+    ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
@@ -1748,7 +1758,8 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
         // An effect operation's parameters.
         f = op_index(in ck, callee.x);
         if f == NONE32
-            && (wrapping_intrinsic(inout ck, callee.x) || is_float_intrinsic(in ck, callee.x))
+            && (wrapping_intrinsic(inout ck, callee.x)
+                || (is_float_intrinsic(in ck, callee.x) && !function_value(in ck, ex.x)))
         {
             // Its operands are values.
             return false;
@@ -2387,6 +2398,17 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
 }
 
 // Whether the row's code is `want`.
+// Whether core typing wrote an arity row: it comes before its call's
+// arguments, which the placement of moved uses does not model.
+fn arity_row(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        if code_is(in d, diag_at(in d.rows, i), in CODE_ARITY) {
+            return true;
+        }
+    }
+    false
+}
+
 fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
     let bytes = want.as_bytes();
     if wrapping_sub(row.code_b, row.code_a) != bytes.len() {
@@ -2403,6 +2425,8 @@ fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
 // The codes of rows a function writes before the scopes inside it close: the
 // signature checks and a `match`'s coverage, which precede its arms.
 const CODE_COVERAGE_ROW: Str = "E0212";
+// A call's arity error, which Rust writes before it checks the arguments.
+const CODE_ARITY: Str = "E0207";
 
 // Whether a row that encloses a scope was written before the scope closed.
 fn opens_scope(in d: Diags, row: Diag) -> bool {
@@ -4341,6 +4365,7 @@ fn checked_typed(
         && found.len() == 0
         && unwinds.len() != 0
         && all_moved_uses(in unwinds)
+        && !arity_row(in d)
         && !mismatch_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds);
     if !clean
