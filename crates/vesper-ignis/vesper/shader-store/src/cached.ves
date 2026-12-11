@@ -7,7 +7,10 @@ use @vesper/ignis-shader::annotation::{
     parse_shader_annotation, parse_shader_declaration
 };
 use @vesper/ignis-shader::metadata::WireField;
-use @vesper/ignis-shader::wire::{ShaderWireError, read_shader_wire_layout_with_vectors};
+use @vesper/ignis-shader::wire::{
+    ShaderWireError, ShaderWireLayout, read_shader_wire_layout_infer_vectors,
+    read_shader_wire_layout_with_vectors
+};
 use @vesper/ignis-shader-wasi::{
     DxcProfile, DxcRequestError, ShaderCompileError, VerifiedCompilation, compile_verified_shader,
     encode_dxc_request, shader_component_key
@@ -42,6 +45,7 @@ pub enum ShaderModuleError {
 /// Expands the top-level shader annotations in source order. Each guest
 /// invocation receives its own fuel allowance. Verified cache entries may
 /// be reused even if a later declaration in the module fails to expand.
+/// An empty vector field list infers vectors separately for each wire type.
 pub fn compile_shader_module(
     in store: ShaderStore,
     in component: Slice[u8],
@@ -74,13 +78,39 @@ pub fn compile_shader_module(
                     CachedShaderError::AnnotationParseFailure(error)
                 )),
         };
-        match compile_parsed_annotation(
+        let annotation = declaration.annotation;
+        let wire = if vector_fields.len() == 0 {
+            read_shader_wire_layout_infer_vectors(
+                in wire_declarations,
+                in annotation.wire_name.as_slice()
+            )
+        } else {
+            read_shader_wire_layout_with_vectors(
+                in wire_declarations,
+                in annotation.wire_name.as_slice(),
+                in vector_fields
+            )
+        };
+        let wire = match wire {
+            Result::Ok(wire) => wire,
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(
+                    span,
+                    CachedShaderError::WireFailure(error)
+                )),
+        };
+        let selection = ShaderAnnotation {
+            profile: annotation.profile,
+            root_annotation: annotation.root,
+            structure_annotation: annotation.structure
+        };
+        match compile_with_wire(
             in store,
             in component,
-            in declaration.annotation,
+            selection,
+            in annotation.entry.as_str(),
             in declaration.hlsl.as_str(),
-            in wire_declarations,
-            in vector_fields,
+            in wire,
             fuel_per_shader
         ) {
             Result::Ok(artifact) =>
@@ -260,6 +290,24 @@ pub fn compile_annotated_shader(
         Result::Ok(wire) => wire,
         Result::Err(error) => return Result::Err(CachedShaderError::WireFailure(error)),
     };
+    compile_with_wire(in store, in component, annotation, in entry, in source, in wire, fuel)
+}
+
+fn compile_with_wire(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    annotation: ShaderAnnotation,
+    in entry: Str,
+    in source: Str,
+    in wire: ShaderWireLayout,
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
     let layout = ShaderLayoutSelection {
         root: annotation.root_annotation,
         structure: annotation.structure_annotation,
