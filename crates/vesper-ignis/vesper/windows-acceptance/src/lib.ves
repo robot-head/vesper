@@ -22,10 +22,11 @@ use @vesper/ignis-windows::{
     finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
     StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
     StorageTextureEvictionOutcome, StorageTextureLoadOutcome, begin_agility_storage_texture_load,
-    complete_storage_texture_load, discard_storage_texture_load, poll_storage_texture_load,
-    ResidentStorageFileTexture, evict_resident_storage_texture, quarantine_storage_file_texture,
-    read_resident_storage_texture, evict_resident_storage_buffer, quarantine_storage_file_buffer,
-    read_resident_storage_buffer, begin_resident_storage_readback, poll_resident_storage_readback,
+    begin_agility_storage_texture_chain_load, complete_storage_texture_load,
+    discard_storage_texture_load, poll_storage_texture_load, ResidentStorageFileTexture,
+    evict_resident_storage_texture, quarantine_storage_file_texture, read_resident_storage_texture,
+    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
+    begin_resident_storage_readback, poll_resident_storage_readback,
     finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
     open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
     begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
@@ -132,7 +133,7 @@ const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWS
 
 fn directstorage_roundtrip(
     in path: Str
-) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     let mip = StorageTextureMip {
         target: TextureSubresource { mip: 2, slice: 1 },
         width: 2,
@@ -166,7 +167,7 @@ fn directstorage_roundtrip(
                         in path,
                         0,
                         bytes,
-                        mip,
+                        ResidentTextureTarget::Mip(mip),
                         Option::Some(expected)
                     )
                         && resident_texture_roundtrip(
@@ -174,7 +175,7 @@ fn directstorage_roundtrip(
                             in path,
                             compressed.len(),
                             bytes,
-                            mip,
+                            ResidentTextureTarget::Mip(mip),
                             Option::None
                         );
                     iocp_close(in port);
@@ -188,31 +189,60 @@ fn directstorage_roundtrip(
     outcome
 }
 
+copy enum ResidentTextureTarget {
+    Mip(StorageTextureMip),
+    Chain(StorageTextureChain),
+}
+
 fn resident_texture_roundtrip(
     port: IocpPort,
     in path: Str,
     offset: u64,
     bytes: u32,
-    mip: StorageTextureMip,
+    target: ResidentTextureTarget,
     expected: Option[u64]
-) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv]] {
     let mut dispatcher = iocp_dispatcher_new(port, 1);
     let mut scheduler = scheduler_new();
     let fiber = 31;
     let generation = 17;
-    let pending = match begin_agility_storage_texture_load(
-        inout dispatcher,
-        inout scheduler,
-        fiber,
-        generation,
-        in path,
-        offset,
-        bytes,
-        mip,
-        0,
-        in "",
-        StorageGDeflatePolicy::RuntimeSelected
-    ) {
+    let policy = match var_bytes(in REQUIRE_GPU_GDEFLATE_ENV) {
+        Option::Some(value) if value.len() == 1
+            && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) =>
+            StorageGDeflatePolicy::RequireGpu,
+        _ => StorageGDeflatePolicy::RuntimeSelected,
+    };
+    let started = match target {
+        ResidentTextureTarget::Mip(mip) =>
+            begin_agility_storage_texture_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                mip,
+                0,
+                in "",
+                policy
+            ),
+        ResidentTextureTarget::Chain(chain) =>
+            begin_agility_storage_texture_chain_load(
+                inout dispatcher,
+                inout scheduler,
+                fiber,
+                generation,
+                in path,
+                offset,
+                bytes,
+                chain,
+                0,
+                in "",
+                policy
+            ),
+    };
+    let pending = match started {
         Result::Ok(pending) => pending,
         Result::Err(_) => return false,
     };
@@ -302,7 +332,7 @@ fn directstorage_array_roundtrip(
 
 fn directstorage_chain_roundtrip(
     in path: Str
-) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
     let mut chain = StorageTextureChain {
         base_width: 4,
         base_height: 4,
@@ -329,9 +359,23 @@ fn directstorage_chain_roundtrip(
     chain.read_mip = 2;
     chain.read_x = 0;
     chain.read_y = 0;
-    let b = probe_storage_texture_chain(in path, 0, bytes, true, chain);
+    let b = match iocp_new_checked() {
+        Result::Ok(port) => {
+            let passed = resident_texture_roundtrip(
+                port,
+                in path,
+                0,
+                bytes,
+                ResidentTextureTarget::Chain(chain),
+                Option::Some(second)
+            );
+            iocp_close(in port);
+            passed
+        },
+        Result::Err(_) => false,
+    };
     remove_file(in path);
-    if a == Result::Ok(first) && b == Result::Ok(second) {
+    if a == Result::Ok(first) && b {
         0
     } else {
         TEXTURE_CHAIN_ERROR
