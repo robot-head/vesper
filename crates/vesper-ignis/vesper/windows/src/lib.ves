@@ -6614,6 +6614,29 @@ pub enum StorageFileLoadOutcome {
     StorageFileLoadFailed(StorageNativeError),
 }
 
+/// A placed texture whose DirectStorage request has not been published.
+pub linear struct PendingStorageTextureLoad {
+    pending: PendingStorageFileReadback,
+    binding: StorageTextureBinding,
+}
+
+/// A loaded texture and the native fences protecting its allocation.
+pub linear struct ResidentStorageFileTexture {
+    asset: ResidentStorageFileBuffer,
+    binding: StorageTextureBinding,
+}
+
+pub enum StorageTextureLoadOutcome {
+    StorageTextureLoadPending(PendingStorageTextureLoad),
+    StorageTextureLoadReady(ResidentStorageFileTexture),
+    StorageTextureLoadFailed(StorageNativeError),
+}
+
+pub enum StorageTextureEvictionOutcome {
+    StorageTextureEvicted(Result[(), StorageNativeError]),
+    StorageTextureEvictionDeferred(ResidencyError, ResidentStorageFileTexture),
+}
+
 pub enum StorageBufferGraphOutcome {
     StorageBufferGraphRetained(ResidentStorageFileBuffer, Result[u64, FenceProbeError]),
     StorageBufferGraphQuarantined(FenceProbeError),
@@ -6838,6 +6861,7 @@ pub enum StorageFileReloadOutcome {
 pub linear struct PendingStorageGpuReadback {
     asset: ResidentStorageFileBuffer,
     copy: CopyObjects,
+    mapped_offset: u64,
 }
 
 /// Starts a file-to-GPU buffer load for a caller-owned Pulse fiber. The
@@ -6872,6 +6896,72 @@ pub fn begin_agility_storage_file_readback(
     sdk_version: u32,
     in sdk_path: Str
 ) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    begin_agility_storage_file_resource(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        range,
+        sdk_version,
+        in sdk_path,
+        Option::None,
+        StorageGDeflatePolicy::RuntimeSelected
+    )
+}
+
+/// Enqueues a compressed mip into a placed texture on the caller's IOCP route.
+pub fn begin_agility_storage_texture_load(
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    fiber: u64,
+    generation: u64,
+    in path: Str,
+    file_offset: u64,
+    file_bytes: u32,
+    mip: StorageTextureMip,
+    sdk_version: u32,
+    in sdk_path: Str,
+    policy: StorageGDeflatePolicy
+) -> Result[PendingStorageTextureLoad, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let binding = match storage_texture_binding(mip, 1, 0) {
+        Option::Some(binding) => binding,
+        Option::None => return Result::Err(StorageNativeError::InvalidRequestSize),
+    };
+    let range = StorageBufferRange {
+        gdeflate: true,
+        file_offset: file_offset,
+        file_bytes: file_bytes,
+        buffer_bytes: binding.bytes,
+        read_offset: storage_texture_read_offset(binding)
+    };
+    let pending = begin_agility_storage_file_resource(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        range,
+        sdk_version,
+        in sdk_path,
+        Option::Some(binding),
+        policy
+    )?;
+    Result::Ok(PendingStorageTextureLoad { pending: pending, binding: binding })
+}
+
+fn begin_agility_storage_file_resource(
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    fiber: u64,
+    generation: u64,
+    in path: Str,
+    range: StorageBufferRange,
+    sdk_version: u32,
+    in sdk_path: Str,
+    texture: Option[StorageTextureBinding],
+    policy: StorageGDeflatePolicy
+) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if generation == 0
         || generation == D3D12_DEVICE_REMOVED_VALUE
         || !storage_range_valid(range, range.buffer_bytes)
@@ -6890,15 +6980,32 @@ pub fn begin_agility_storage_file_readback(
         },
     };
     let mut objects = empty_storage_word_objects(Option::None);
-    let request = match open_storage_word_objects(
+    let opened = open_storage_word_objects(
         storage,
         device,
         inout objects,
         in path,
         range.buffer_bytes,
-        Option::None
-    ) {
-        Result::Ok(_) => begin_buffer_range(inout dispatcher, device, objects, range, generation),
+        texture
+    );
+    let request = match opened {
+        Result::Ok(_) =>
+            match check_storage_gpu_decompression(objects.queue, range.gdeflate, policy)
+        {
+            Result::Ok(_) => {
+                let request = storage_request(objects, range, texture);
+                begin_storage_buffer(
+                    inout dispatcher,
+                    device,
+                    objects.queue,
+                    objects.fence,
+                    objects.status,
+                    generation,
+                    in request
+                )
+            },
+            Result::Err(error) => Result::Err(error),
+        },
         Result::Err(error) => Result::Err(error),
     };
     match request {
@@ -7044,6 +7151,103 @@ pub fn complete_storage_file_load(
     }
 }
 
+/// Polls the texture request on the caller's completion port.
+pub fn poll_storage_texture_load(
+    inout pending: PendingStorageTextureLoad,
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    timeout_ms: u32
+) -> Result[bool, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    poll_storage_file_readback(inout pending.pending, inout dispatcher, inout scheduler, timeout_ms)
+}
+
+/// Waits for retirement and discards an unpublished texture.
+pub fn discard_storage_texture_load(
+    sink load: PendingStorageTextureLoad,
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState
+) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let PendingStorageTextureLoad { pending, binding: _ } = load;
+    discard_storage_file_readback(sink pending, inout dispatcher, inout scheduler)
+}
+
+/// Publishes the texture and its shader view after the request succeeds.
+pub fn complete_storage_texture_load(
+    sink load: PendingStorageTextureLoad
+) -> StorageTextureLoadOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let PendingStorageTextureLoad { pending, binding } = load;
+    match complete_storage_file_load(sink pending) {
+        StorageFileLoadOutcome::StorageFileLoadPending(pending) =>
+            StorageTextureLoadOutcome::StorageTextureLoadPending(
+                PendingStorageTextureLoad { pending: pending, binding: binding }
+            ),
+        StorageFileLoadOutcome::StorageFileLoadFailed(error) =>
+            StorageTextureLoadOutcome::StorageTextureLoadFailed(error),
+        StorageFileLoadOutcome::StorageFileLoadReady(asset) => {
+            let mut asset = asset;
+            let slot = storage_texture_slot(asset.objects.sample);
+            let view = create_storage_texture_view(
+                asset.device,
+                asset.objects.shader_view_heap,
+                asset.objects.resource,
+                binding,
+                slot
+            );
+            let error = match view {
+                Result::Ok(_) => {
+                    if bind_resident_descriptor(inout asset.resident, slot) == Result::Ok(()) {
+                        return StorageTextureLoadOutcome::StorageTextureLoadReady(
+                            ResidentStorageFileTexture { asset: asset, binding: binding }
+                        );
+                    }
+                    StorageNativeError::ShaderViewUnavailable
+                },
+                Result::Err(error) => error,
+            };
+            match evict_resident_storage_buffer(sink asset) {
+                StorageFileEvictionOutcome::StorageFileEvicted(Result::Err(cleanup)) =>
+                    StorageTextureLoadOutcome::StorageTextureLoadFailed(cleanup),
+                StorageFileEvictionOutcome::StorageFileEvicted(Result::Ok(_)) =>
+                    StorageTextureLoadOutcome::StorageTextureLoadFailed(error),
+                StorageFileEvictionOutcome::StorageFileEvictionDeferred(_, retained) => {
+                    quarantine_storage_file_buffer(sink retained);
+                    StorageTextureLoadOutcome::StorageTextureLoadFailed(error)
+                },
+            }
+        },
+    }
+}
+
+/// Reads a texel through the GPU and returns the lease for later consumers.
+pub fn read_resident_storage_texture(
+    sink texture: ResidentStorageFileTexture
+) -> Result[(ResidentStorageFileTexture, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let ResidentStorageFileTexture { asset, binding } = texture;
+    let pending = begin_resident_storage_resource_readback(sink asset, Option::Some(binding))?;
+    let (asset, texel) = finish_resident_storage_readback(sink pending)?;
+    Result::Ok((ResidentStorageFileTexture { asset: asset, binding: binding }, texel))
+}
+
+pub fn evict_resident_storage_texture(
+    sink texture: ResidentStorageFileTexture
+) -> StorageTextureEvictionOutcome eff [Ffi[IgnisWin32]] {
+    let ResidentStorageFileTexture { asset, binding } = texture;
+    match evict_resident_storage_buffer(sink asset) {
+        StorageFileEvictionOutcome::StorageFileEvicted(result) =>
+            StorageTextureEvictionOutcome::StorageTextureEvicted(result),
+        StorageFileEvictionOutcome::StorageFileEvictionDeferred(error, asset) =>
+            StorageTextureEvictionOutcome::StorageTextureEvictionDeferred(
+                error,
+                ResidentStorageFileTexture { asset: asset, binding: binding }
+            ),
+    }
+}
+
+pub fn quarantine_storage_file_texture(sink texture: ResidentStorageFileTexture) {
+    let ResidentStorageFileTexture { asset, binding: _ } = texture;
+    quarantine_storage_file_buffer(sink asset);
+}
+
 /// Copies one word through a new GPU consumer and returns the retained asset.
 pub fn read_resident_storage_buffer(
     sink asset: ResidentStorageFileBuffer
@@ -7056,6 +7260,13 @@ pub fn read_resident_storage_buffer(
 /// together in the returned lease.
 pub fn begin_resident_storage_readback(
     sink asset: ResidentStorageFileBuffer
+) -> Result[PendingStorageGpuReadback, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    begin_resident_storage_resource_readback(sink asset, Option::None)
+}
+
+fn begin_resident_storage_resource_readback(
+    sink asset: ResidentStorageFileBuffer,
+    texture: Option[StorageTextureBinding]
 ) -> Result[PendingStorageGpuReadback, StorageNativeError] eff [Ffi[IgnisWin32]] {
     let ResidentStorageFileBuffer {
         storage,
@@ -7070,7 +7281,7 @@ pub fn begin_resident_storage_readback(
         device,
         objects.resource,
         range.read_offset,
-        Option::None,
+        texture,
         Option::None,
         false,
         sink resident
@@ -7099,6 +7310,10 @@ pub fn begin_resident_storage_readback(
             consumers: consumers
         },
         copy: copy,
+        mapped_offset: match texture {
+            Option::Some(_) => range.read_offset,
+            Option::None => 0,
+        },
     })
 }
 
@@ -7114,14 +7329,14 @@ pub fn poll_resident_storage_readback(
 pub fn finish_resident_storage_readback(
     sink pending: PendingStorageGpuReadback
 ) -> Result[(ResidentStorageFileBuffer, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
-    let PendingStorageGpuReadback { asset, copy } = pending;
+    let PendingStorageGpuReadback { asset, copy, mapped_offset } = pending;
     if let Result::Err(error) = await_probe_fence(copy.fence, COPY_TERMINAL_VALUE) {
         quarantine_storage_file_buffer(sink asset);
         return Result::Err(StorageNativeError::Device(error));
     }
     let mut asset = asset;
     asset.consumers.push(copy);
-    match transfer_cpu_word(copy.readback, false, 0) {
+    match transfer_cpu_word_at(copy.readback, false, 0, mapped_offset) {
         Result::Ok(word) => Result::Ok((asset, word)),
         Result::Err(error) => {
             match evict_resident_storage_buffer(sink asset) {
@@ -9681,6 +9896,12 @@ pub fn probe_storage_texture_chain(
     probe_storage_texture_binding(in path, offset, size, gdeflate, binding)
 }
 
+fn storage_texture_read_offset(binding: StorageTextureBinding) -> u64 {
+    let row = wrapping_mul(widen_u64(binding.mip.read_y), widen_u64(binding.row_pitch));
+    let column = wrapping_mul(widen_u64(binding.mip.read_x), BUFFER_BYTES);
+    wrapping_add(row, column)
+}
+
 fn probe_storage_texture_binding(
     in path: Str,
     offset: u64,
@@ -9688,15 +9909,12 @@ fn probe_storage_texture_binding(
     gdeflate: bool,
     binding: StorageTextureBinding
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let mip = binding.mip;
-    let row = wrapping_mul(widen_u64(mip.read_y), widen_u64(binding.row_pitch));
-    let column = wrapping_mul(widen_u64(mip.read_x), BUFFER_BYTES);
     let mut ranges = ChunkSeq::new[StorageBufferRange]();
     ranges.push(StorageBufferRange {
         file_offset: offset,
         file_bytes: size,
         buffer_bytes: binding.bytes,
-        read_offset: wrapping_add(row, column),
+        read_offset: storage_texture_read_offset(binding),
         gdeflate: gdeflate,
     });
     let words = probe_storage_words(in path, in ranges.as_slice(), Option::Some(binding))?;
