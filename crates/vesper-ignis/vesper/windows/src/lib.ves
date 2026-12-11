@@ -145,6 +145,12 @@ const D3D12_FEATURE_OPTIONS12: u32 = 41;
 const D3D12_FEATURE_BINDING_OPTIONS: u32 = 0;
 const DEVICE_BINDING_OPTIONS_BYTES: u32 = 60;
 const D3D12_FEATURE_SHADER_MODEL: u32 = 7;
+const D3D12_FEATURE_OPTIONS5: u32 = 27;
+const D3D12_FEATURE_OPTIONS22: u32 = 65;
+const DEVICE_OPTIONS5_BYTES: u32 = 12;
+const DEVICE_OPTIONS22_BYTES: u32 = 16;
+const DXR_SHADER_MODEL: u32 = 0x69;
+const DXR_TIER_1_2: u32 = 12;
 const DEVICE_SHADER_MODEL_BYTES: u32 = 4;
 const RESOURCE_BINDING_TIER_3: u32 = 3;
 const DIRECT_HEAP_MIN_SHADER_MODEL: u32 = 0x66;
@@ -13268,6 +13274,92 @@ pub fn discover_native_work_graph_capabilities(
             }),
         Result::Err(error) => Result::Err(error),
     }
+}
+
+pub copy struct NativeRaytracingCapabilities {
+    pub tier: u32,
+    pub shader_model_6_9: bool,
+    pub ser_actually_reorders: bool,
+}
+
+pub fn native_dxr_1_2_available(in capabilities: NativeRaytracingCapabilities) -> bool {
+    capabilities.tier >= DXR_TIER_1_2 && capabilities.shader_model_6_9
+}
+
+/// Queries the Agility device selected by Ignis. Runtime support for SER and
+/// the driver's ability to reorder threads are independent results.
+pub fn discover_native_raytracing_capabilities(
+    version: u32,
+    in sdk_path: Str
+) -> Result[NativeRaytracingCapabilities, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let (module, device) = match open_agility_device(version, in sdk_path) {
+        Result::Ok(device) => device,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let capabilities = query_raytracing_capabilities(device);
+    release_graph_runtime(module, device, 0)?;
+    capabilities
+}
+
+fn query_raytracing_capabilities(
+    device: u64
+) -> Result[NativeRaytracingCapabilities, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let method = work_graph_method(device, DEVICE_CHECK_FEATURE_SUPPORT_SLOT)?;
+    let (check_tier, check_model, check_ser) = match (
+        IgnisWin32::decode_check_options5(method),
+        IgnisWin32::decode_check_device_shader_model(method),
+        IgnisWin32::decode_check_options22(method)
+    ) {
+        (Option::Some(tier), Option::Some(model), Option::Some(ser)) => (tier, model, ser),
+        _ => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    let mut dxr = Options5 { srv_only_tiled_tier3: 0, render_pass_tier: 0, raytracing_tier: 0 };
+    let tier_status = IgnisWin32::CheckOptions5(
+        check_tier,
+        device,
+        D3D12_FEATURE_OPTIONS5,
+        inout dxr,
+        DEVICE_OPTIONS5_BYTES
+    );
+    if tier_status < 0 && tier_status != E_INVALIDARG {
+        return Result::Err(ShaderDeliveryError::DeliveryNative(tier_status));
+    }
+    let mut model = DXR_SHADER_MODEL;
+    let model_status = IgnisWin32::CheckDeviceShaderModel(
+        check_model,
+        device,
+        D3D12_FEATURE_SHADER_MODEL,
+        inout model,
+        DEVICE_SHADER_MODEL_BYTES
+    );
+    if model_status < 0 && model_status != E_INVALIDARG {
+        return Result::Err(ShaderDeliveryError::DeliveryNative(model_status));
+    }
+    let mut ser = Options22 {
+        ser_actually_reorders: 0,
+        byte_offset_views: 0,
+        max_dispatch: 0,
+        max_dispatch_mesh: 0
+    };
+    let ser_status = IgnisWin32::CheckOptions22(
+        check_ser,
+        device,
+        D3D12_FEATURE_OPTIONS22,
+        inout ser,
+        DEVICE_OPTIONS22_BYTES
+    );
+    if ser_status < 0 && ser_status != E_INVALIDARG {
+        return Result::Err(ShaderDeliveryError::DeliveryNative(ser_status));
+    }
+    Result::Ok(NativeRaytracingCapabilities {
+        tier: if tier_status >= 0 {
+            dxr.raytracing_tier
+        } else {
+            0
+        },
+        shader_model_6_9: model_status >= 0 && model >= DXR_SHADER_MODEL,
+        ser_actually_reorders: ser_status >= 0 && ser.ser_actually_reorders != 0
+    })
 }
 
 fn create_state(
