@@ -1548,6 +1548,25 @@ fn main() -> u64 { owner() }
 }
 fn main() -> u64 { 0 }
 "#,
+    // A copy aggregate field is no scalar: `update(inout o, in o.p)` stays E0301.
+    r#"copy struct Pair { left: i64, right: i64 }
+struct Outer { p: Pair, n: i64 }
+fn update(inout o: Outer, in q: Pair) {}
+fn bad(inout o: Outer) { update(inout o, in o.p); }
+fn main() -> i64 { 0 }
+"#,
+    // Two explicit `inout` field arguments overlap.
+    r#"struct Outer { n: u64 }
+fn two(inout a: u64, inout b: u64) {}
+fn bad(inout w: Outer) { two(inout w.n, inout w.n); }
+fn main() -> i64 { 0 }
+"#,
+    // A read before the reserved `inout` loan is E0301 too.
+    r#"struct Outer { n: u64 }
+fn first(in a: u64, inout b: u64) {}
+fn bad(inout w: Outer) { first(in w.n, inout w.n); }
+fn main() -> i64 { 0 }
+"#,
 ];
 
 #[test]

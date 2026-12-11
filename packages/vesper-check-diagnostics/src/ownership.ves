@@ -951,6 +951,18 @@ fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
 
 // `reads_only`; `temporary`: the expression is an argument of a call whose
 // result keeps no view, so a view it makes dies within that call.
+// `check::is_scalar_type`: a value every backend passes as one word.
+fn scalar_value(inout ck: Ck, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Lit || node.kind == TyKind::Infer {
+        return true;
+    }
+    node.kind == TyKind::Named && node.n == 0 && ck.ctx.world.k.is_scalar(node.name)
+}
+
 fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
     let ex = ck.ex(e);
     if !names_inside(in ck, root, ex.start, ex.end) {
@@ -969,8 +981,10 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
         return true;
     }
     if ex.kind == E_FIELD {
-        // A copy field read, of a place or of an expression that only reads.
-        if mode_at(inout ck, ex_type(in ck, e), ex.start) != TyMode::Copy {
+        // A scalar field read (Rust's two-phase exemption is `is_scalar_type`:
+        // a copy aggregate may stay borrowed by address), of a place or of an
+        // expression that only reads.
+        if !scalar_value(inout ck, ex_type(in ck, e)) {
             return false;
         }
         let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1012,10 +1026,7 @@ fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
         }
         // A `copy` value passed `sink` is read, not moved.
         let pass = arg_pass(inout ck, ex, k, arg);
-        if pass != P_IN
-            && !(pass == P_SINK
-                && mode_at(inout ck, ex_type(in ck, arg.expr), a.start) == TyMode::Copy)
-        {
+        if pass != P_IN && !(pass == P_SINK && scalar_value(inout ck, ex_type(in ck, arg.expr))) {
             return false;
         }
         let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -1056,10 +1067,14 @@ fn names_outside_views(
                 continue;
             }
             let inside = ck.ex(arg.expr);
+            // Rust exempts a scalar read only after the reserved `inout` loan
+            // (argument order), and not an `inout` argument itself.
             if name.start >= inside.start
                 && name.end <= inside.end
                 && (disjoint_args(inout ck, in proj, call, call_id, i, j)
-                    || reads_only(inout ck, root, arg.expr))
+                    || (j > i
+                        && arg_pass(inout ck, call, j, arg) != P_INOUT
+                        && reads_only(inout ck, root, arg.expr)))
             {
                 covered = true;
             }
