@@ -21,7 +21,7 @@ use @vesper/ignis-shader-wasi::{
 };
 use @vesper/ignis-windows::{
     ShaderDeliveryError, close_native_raytracing_pipeline, execute_native_raygen_word,
-    open_verified_raytracing_pipeline, store_verified_compute_shader_database,
+    open_verified_raytracing_pipeline_with_miss, store_verified_compute_shader_database,
     verify_compute_shader_delivery
 };
 use @vesper-std/env::arg;
@@ -64,11 +64,13 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = uint2((red + green + blue) * count, count); }";
-const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 1)";
-const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 1)";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss) : write(caller, miss); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3(0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; dx::HitObject hit = dx::HitObject::MakeMiss(RAY_FLAG_NONE, 0, ray); dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, count); }";
+// The pinned DXC reflects MissPayload ahead of Params in this library.
+const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 2)";
+const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 2)";
 const RAYGEN_EXPORT: Str = "RayGen";
-const RAYGEN_EXPECTED: u64 = 0x0000000400000018;
+const MISS_EXPORT: Str = "Miss";
+const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
 
 fn verify_raytracing_library(
     in store: ShaderStore,
@@ -130,11 +132,12 @@ fn verify_raytracing_library(
     if sdk_path.len() == 0 {
         return true;
     }
-    let mut pipeline = match open_verified_raytracing_pipeline(
+    let mut pipeline = match open_verified_raytracing_pipeline_with_miss(
         AGILITY_VERSION,
         in sdk_path,
         sink shader,
-        in RAYGEN_EXPORT
+        in RAYGEN_EXPORT,
+        in MISS_EXPORT
     ) {
         Result::Ok(pipeline) => pipeline,
         Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return true,
