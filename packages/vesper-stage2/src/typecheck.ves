@@ -189,7 +189,8 @@ enum ProjectionError: _ {
     Overlapping = 4,
     InvalidPath = 5,
     DuplicatePath = 6,
-    LinearTemporary = 7
+    LinearTemporary = 7,
+    SequenceCopy = 8
 }
 
 copy struct ProjectionFault {
@@ -241,6 +242,7 @@ pub struct Tc {
     callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
+    sequence_match_subject: u64,
     projected_methods: ChunkSeq[bool],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -329,6 +331,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
+        sequence_match_subject: NONE64,
         projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -5272,7 +5275,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             });
             return tc.infer_ty;
         }
+        let previous_subject = tc.sequence_match_subject;
+        tc.sequence_match_subject = e.a;
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        tc.sequence_match_subject = previous_subject;
         if tc.sugar.policies.regions.len() != 0 {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
@@ -6046,6 +6052,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     let bt = check_projection_prefix(inout tc, in a, ce.a, tc.infer_ty);
                     let mname = n32(ce.b);
                     let tname = tc.types.name(bt);
+                    if eid != tc.sequence_match_subject
+                        && (tname == tc.world.k.chunk_seq || tname == tc.world.k.slice)
+                        && tc.types.arity(bt) == 1
+                        && is_op(in tc, mname, in "try_get")
+                    {
+                        let item = tc.types.arg(bt, 0);
+                        let bounds = stream_mode_bounds(in tc, in a);
+                        if tc.types.kind(item) != TyKind::Infer
+                            && mode_of(inout tc.types, in tc.names, in tc.world, item, in bounds)
+                                != TyMode::Copy
+                        {
+                            projection_fault(inout tc, e, ProjectionError::SequenceCopy);
+                        }
+                    }
                     if e.n == 0
                         && e.m == 0
                         && is_op(in tc, mname, in "to_bits")
@@ -6868,6 +6888,7 @@ fn dummy_tc(k: Known) -> Tc {
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
+        sequence_match_subject: NONE64,
         projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -7101,6 +7122,7 @@ fn copy_checked_rows(
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
+        sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -7220,6 +7242,7 @@ fn copy_checked_rows(
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
+        sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -7585,6 +7608,8 @@ pub fn typecheck_ast_traits(
             "E0301 overlapping projected parameter fields at "
         } else if fault.kind == ProjectionError::LinearTemporary {
             "E0306 destructure a temporary linear aggregate before projecting its fields at "
+        } else if fault.kind == ProjectionError::SequenceCopy {
+            "E1522 cannot copy a non-copy element out of a sequence at "
         } else {
             "E0304 place is outside the declared parameter projections at "
         };
