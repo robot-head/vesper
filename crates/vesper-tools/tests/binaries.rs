@@ -28,4 +28,3 @@ fn every_tool_prints_its_usage() {
         assert!(text.contains(usage), "{exe}: {text}");
     }
 }
-
