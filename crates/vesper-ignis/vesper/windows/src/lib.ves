@@ -361,6 +361,9 @@ pub copy enum CompositionSwapChainError {
 
 /// Owns the D3D12 queue, native swap chain and optional WinUI panel reference.
 pub linear struct CompositionSwapChain {
+    first: CompositionSlot,
+    second: CompositionSlot,
+    second_next: bool,
     dxgi: u64,
     d3d12: u64,
     device: u64,
@@ -481,6 +484,9 @@ pub fn open_composition_swap_chain(
                 Result::Ok(queue) => match create_composition_chain(dxgi, queue, width, height) {
                     Result::Ok(chain) =>
                         return Result::Ok(CompositionSwapChain {
+                            first: empty_composition_slot(),
+                            second: empty_composition_slot(),
+                            second_next: false,
                             dxgi: dxgi,
                             d3d12: d3d12,
                             device: device,
@@ -725,6 +731,218 @@ fn record_composition_readback(
     )
 }
 
+const ALLOCATOR_RESET_SLOT: u64 = 8;
+const GRAPHICS_LIST_RESET_SLOT: u64 = 10;
+
+copy struct CompositionSlot {
+    work: CopyObjects,
+    heap: u64,
+    target: u64,
+    terminal: u64,
+}
+
+fn empty_composition_slot() -> CompositionSlot {
+    CompositionSlot {
+        work: CopyObjects {
+            queue: 0,
+            fence: 0,
+            split_fence: 0,
+            allocator: 0,
+            list: 0,
+            upload: 0,
+            intermediate: 0,
+            independent: 0,
+            readback: 0
+        },
+        heap: 0,
+        target: 0,
+        terminal: 0
+    }
+}
+
+fn release_composition_slot(slot: CompositionSlot) -> bool eff [Ffi[IgnisWin32]] {
+    let mut work = slot.work;
+    work.queue = 0;
+    let released = release_copy_objects(work);
+    let heap = release_if_present(slot.heap);
+    let target = release_if_present(slot.target);
+    released && heap && target
+}
+
+fn retire_composition_slot(
+    slot: CompositionSlot
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    if slot.terminal != 0 {
+        let _ = await_probe_fence(slot.work.fence, slot.terminal)?;
+    }
+    Result::Ok(())
+}
+
+pub fn drain_composition_frames(
+    in session: CompositionSwapChain
+) -> Result[Unit, CompositionSwapChainError] eff [Ffi[IgnisWin32]] {
+    if session.quarantined {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(
+            FenceProbeError::QueueCompletionUncertain
+        ));
+    }
+    if let Result::Err(error) = retire_composition_slot(session.first) {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(error));
+    }
+    if let Result::Err(error) = retire_composition_slot(session.second) {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(error));
+    }
+    Result::Ok(())
+}
+
+fn reset_composition_slot(
+    inout slot: CompositionSlot
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let allocator = slot.work.allocator;
+    let list = slot.work.list;
+    let Option::Some(reset) = IgnisWin32::decode_reset_allocator(
+        compute_method(allocator, ALLOCATOR_RESET_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let Option::Some(begin) = IgnisWin32::decode_reset_graphics_list(
+        compute_method(list, GRAPHICS_LIST_RESET_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let status = IgnisWin32::ResetAllocator(reset, allocator);
+    if status < 0 {
+        return Result::Err(FenceProbeError::CommandFailed(status));
+    }
+    let opened = IgnisWin32::ResetGraphicsList(begin, list, allocator, 0);
+    if opened < 0 {
+        return Result::Err(FenceProbeError::CommandFailed(opened));
+    }
+    let old = slot.target;
+    slot.target = 0;
+    if !release_if_present(old) {
+        return Result::Err(FenceProbeError::ReleaseFailed);
+    }
+    Result::Ok(())
+}
+
+fn submit_composition_slot(
+    device: u64,
+    queue: u64,
+    chain: u64,
+    inout slot: CompositionSlot,
+    color: CompositionClearColor
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    if slot.terminal == 0 {
+        slot.work.queue = queue;
+        slot.work.fence = create_fence(device, 0)?;
+        slot.work.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+        slot.work
+            .list = create_list(device, slot.work.allocator, COMMAND_LIST_DIRECT, false, false)?;
+        slot.heap = match create_descriptor_heap(
+            device,
+            RENDER_TARGET_VIEW_HEAP_KIND,
+            SINGLE_RENDER_TARGET_VIEW,
+            DESCRIPTOR_HEAP_FLAG_NONE
+        ) {
+            Result::Ok(heap) => heap,
+            Result::Err(_) => return Result::Err(FenceProbeError::BarrierAllocationFailed),
+        };
+    } else {
+        reset_composition_slot(inout slot)?;
+    }
+    slot.target = composition_back_buffer(chain)?;
+    let handle = composition_rtv(device, slot.heap, slot.target)?;
+    let list = slot.work.list;
+    let Option::Some(clear) = IgnisWin32::decode_clear_render_target_view(
+        compute_method(list, LIST_CLEAR_RENDER_TARGET_VIEW_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let native = RenderTargetColor {
+        red: color.red_bits,
+        green: color.green_bits,
+        blue: color.blue_bits,
+        alpha: color.alpha_bits
+    };
+    record_legacy_transition(
+        list,
+        slot.target,
+        0,
+        RESOURCE_STATE_COMMON,
+        RESOURCE_STATE_RENDER_TARGET
+    )?;
+    IgnisWin32::ClearRenderTargetView(clear, list, handle, in native, 0, 0);
+    record_legacy_transition(
+        list,
+        slot.target,
+        0,
+        RESOURCE_STATE_RENDER_TARGET,
+        RESOURCE_STATE_COMMON
+    )?;
+    let prepared = prepare_copy_dispatch(queue, list)?;
+    let terminal = wrapping_add(slot.terminal, 1);
+    if terminal == D3D12_DEVICE_REMOVED_VALUE {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    }
+    submit_copy(slot.work, prepared, terminal)?;
+    slot.terminal = terminal;
+    Result::Ok(())
+}
+
+/// Reuse a slot only after its own terminal signal. Present queues behind
+/// the clear on the same direct queue without waiting on the current frame.
+pub fn present_composition_frame(
+    inout session: CompositionSwapChain,
+    color: CompositionClearColor,
+    interval: u32
+) -> Result[Unit, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    if session.quarantined {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(
+            FenceProbeError::QueueCompletionUncertain
+        ));
+    }
+    if interval > DXGI_MAX_SYNC_INTERVAL {
+        return Result::Err(CompositionSwapChainError::InvalidCompositionSyncInterval);
+    }
+    let second = session.second_next;
+    let mut slot = if second {
+        session.second
+    } else {
+        session.first
+    };
+    if let Result::Err(error) = retire_composition_slot(slot) {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(error));
+    }
+    let submitted = submit_composition_slot(
+        session.device,
+        session.queue,
+        session.chain,
+        inout slot,
+        color
+    );
+    if let Result::Err(error) = submitted {
+        if error == FenceProbeError::QueueCompletionUncertain {
+            session.quarantined = true;
+        } else {
+            let _ = release_composition_slot(slot);
+            if second {
+                session.second = empty_composition_slot();
+            } else {
+                session.first = empty_composition_slot();
+            }
+        }
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(error));
+    }
+    if second {
+        session.second = slot;
+    } else {
+        session.first = slot;
+    }
+    session.second_next = !second;
+    present_composition_swap_chain(in session, interval)
+}
+
 fn render_composition_clear(
     in session: CompositionSwapChain,
     inout frame: CopyObjects,
@@ -870,7 +1088,13 @@ pub fn close_composition_swap_chain(
     if let Result::Err(error) = detach_winui_swap_chain_panel(inout session) {
         return CompositionSwapChainClose::CompositionCloseDeferred(error, session);
     }
+    if let Result::Err(error) = drain_composition_frames(in session) {
+        return CompositionSwapChainClose::CompositionCloseDeferred(error, session);
+    }
     let CompositionSwapChain {
+        first,
+        second,
+        second_next: _,
         dxgi,
         d3d12,
         device,
@@ -882,12 +1106,21 @@ pub fn close_composition_swap_chain(
         height: _,
         quarantined: _
     } = session;
+    let released_first = release_composition_slot(first);
+    let released_second = release_composition_slot(second);
     let released_chain = release_interface(chain);
     let released_queue = release_interface(queue);
     let released_device = release_interface(device);
     let freed_d3d12 = IgnisWin32::FreeLibrary(d3d12) != 0;
     let freed_dxgi = IgnisWin32::FreeLibrary(dxgi) != 0;
-    if released_chain && released_queue && released_device && freed_d3d12 && freed_dxgi {
+    if released_first
+        && released_second
+        && released_chain
+        && released_queue
+        && released_device
+        && freed_d3d12
+        && freed_dxgi
+    {
         return CompositionSwapChainClose::CompositionClosed(Result::Ok(()));
     }
     CompositionSwapChainClose::CompositionClosed(Result::Err(
@@ -898,6 +1131,9 @@ pub fn close_composition_swap_chain(
 /// Consumes a session whose native objects cannot safely be detached.
 pub fn quarantine_composition_swap_chain(sink session: CompositionSwapChain) {
     let CompositionSwapChain {
+        first: _,
+        second: _,
+        second_next: _,
         dxgi: _,
         d3d12: _,
         device: _,
