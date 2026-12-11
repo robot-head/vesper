@@ -8,7 +8,7 @@ use self::{
 use self::lower::{
     L, ex, inc, w, n32, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit,
     push_decimal, mkp, let_stmt, option_payload_patterns, named, capture_literal_type, LIT_FLOAT,
-    lit
+    lit, mkt
 };
 use self::generators::{
     GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
@@ -882,6 +882,18 @@ fn plan_branch_initializer(
             inout steps
         );
     }
+    if value.kind == EX_INDEX && branch_control(in l, statement.value, Option::None, in controls) {
+        return plan_branch_index(
+            inout l,
+            statement,
+            value,
+            next,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
     if value.kind == EX_TRY && branch_control(in l, value.a, Option::None, in controls) {
         let operand_type = branch_initializer_type(inout l, value.a, context);
         if branch_try_result(in l, operand_type) == none() {
@@ -1210,6 +1222,123 @@ fn plan_branch_operands(
     Option::Some(after)
 }
 
+fn plan_branch_index(
+    inout l: L,
+    statement: StmtNode,
+    value: ExprNode,
+    next: u64,
+    context: BranchContext,
+    targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32],
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    let base = ex(in l, value.a);
+    if base.kind == EX_NAME {
+        if let Option::Some((declaration, _)) = branch_visible_declaration(in l, base, context) {
+            if declaration.mutable {
+                return Option::None;
+            }
+        } else if branch_parameter_type(in l, base.a, context) == none() {
+            return Option::None;
+        }
+    } else if base.kind != EX_TUPLE
+        && base.kind != EX_CALL
+        && base.kind != EX_BLOCK
+        && base.kind != EX_IF
+        && base.kind != EX_MATCH
+    {
+        return Option::None;
+    }
+    let base_type = branch_initializer_type(inout l, value.a, context);
+    if branch_array_item_type(in l.ast, base_type) == none() {
+        return Option::None;
+    }
+    let (saved_base, reference) = branch_capture(inout l, value.a, base_type);
+    let mut index = value.b;
+    let suspends = branch_control(in l, index, Option::None, in controls);
+    let mut saved_index: Option[StmtNode] = Option::None;
+    let mut prelude = none();
+    if suspends {
+        if let Option::Some((body, literal)) = branch_cast_literal(inout l, index) {
+            let operand = ex(in l, literal);
+            if lit_at(in l.ast, operand.a).kind == LIT_INT {
+                let ty = capture_literal_type(inout l, literal, operand);
+                let kind = type_at(in l.ast, ty);
+                if kind.kind == TYPE_NAMED && branch_narrow_integer(in l, kind.a) {
+                    prelude = body;
+                    index = literal;
+                }
+            }
+        }
+        if prelude == none() {
+            let ty = branch_initializer_type(inout l, index, context);
+            let kind = type_at(in l.ast, ty);
+            if kind.kind != TYPE_NAMED
+                || kind.b != 0
+                || !branch_narrow_integer(in l, kind.a)
+                || branch_has_contextual_operand(in l, index)
+            {
+                return Option::None;
+            }
+            let (capture, replacement) = branch_capture(inout l, index, ty);
+            saved_index = Option::Some(capture);
+            index = replacement;
+        }
+    }
+    let result = mk(inout l, EX_INDEX, w(value.start), w(value.end), reference, index, value.c);
+    let mut after = append_branch_assignment(inout l, statement, result, next, inout steps);
+    match saved_index {
+        Option::Some(capture) => {
+            after = plan_branch_initializer(
+                inout l,
+                capture,
+                after,
+                context,
+                targets,
+                in controls,
+                inout steps
+            )?;
+        },
+        Option::None => {
+            if prelude != none() {
+                after = plan_generator_branches(
+                    inout l,
+                    prelude,
+                    after,
+                    context,
+                    targets,
+                    in controls,
+                    inout steps
+                )?;
+            }
+        },
+    }
+    plan_branch_initializer(inout l, saved_base, after, context, targets, in controls, inout steps)
+}
+
+fn branch_narrow_integer(in l: L, name: u32) -> bool {
+    let mut text = String::new();
+    l.ast.names.resolve_into(symbol_from_id(name), inout text)
+        && integer_fold_bounds(in text.as_str()).is_some()
+}
+
+fn branch_array_item_type(in ast: Ast, ty: u32) -> u32 {
+    let tuple = type_at(in ast, ty);
+    if tuple.kind != TYPE_TUPLE || list_len(in ast, tuple.a) == 0 {
+        return none();
+    }
+    let item = list_at(in ast, tuple.a, 0);
+    if !scalar_generator_type(in ast, item) {
+        return none();
+    }
+    for i in 1..list_len(in ast, tuple.a) {
+        if !same_generator_type(in ast, item, list_at(in ast, tuple.a, i)) {
+            return none();
+        }
+    }
+    item
+}
+
 // Keep a raw numeric literal in the conversion's context after its block finishes.
 fn branch_cast_literal(inout l: L, id: u32) -> Option[(u32, u32)] {
     let value = ex(in l, id);
@@ -1318,6 +1447,27 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         }
         return none();
     }
+    if value.kind == EX_INDEX {
+        let base = branch_initializer_type(inout l, value.a, context);
+        return branch_array_item_type(in l.ast, base);
+    }
+    if value.kind == EX_TUPLE {
+        let mut types = ChunkSeq::new[u32]();
+        for i in 0..list_len(in l.ast, value.a) {
+            let item = list_at(in l.ast, value.a, i);
+            let ty = branch_initializer_type(inout l, item, context);
+            if ty == none() {
+                return none();
+            }
+            types.push(ty);
+        }
+        let start = mark(in l);
+        for i in 0..types.len() {
+            push(inout l, u32_at(in types, i));
+        }
+        let list = list_from(inout l, start);
+        return mkt(inout l, TYPE_TUPLE, list, 0, 0, 0);
+    }
     if value.kind == EX_BINARY {
         let op = symbol_from_id(value.a);
         if l.ast.names.symbol_eq(op, in "&&") || l.ast.names.symbol_eq(op, in "||") {
@@ -1409,7 +1559,11 @@ fn branch_parameter_type(in l: L, name: u32, context: BranchContext) -> u32 {
     none()
 }
 
-fn branch_visible_type(inout l: L, value: ExprNode, context: BranchContext) -> u32 {
+fn branch_visible_declaration(
+    in l: L,
+    value: ExprNode,
+    context: BranchContext
+) -> Option[(StmtNode, u32)] {
     let mut declaration: Option[StmtNode] = Option::None;
     let mut declared_at = 0;
     for id in context.first..inc(w(context.body)) {
@@ -1433,6 +1587,17 @@ fn branch_visible_type(inout l: L, value: ExprNode, context: BranchContext) -> u
         }
     }
     if let Option::Some(statement) = declaration {
+        return Option::Some((statement, declared_at));
+    }
+    Option::None
+}
+
+fn branch_visible_type(inout l: L, value: ExprNode, context: BranchContext) -> u32 {
+    if let Option::Some((statement, declared_at)) = branch_visible_declaration(
+        in l,
+        value,
+        context
+    ) {
         // A nearer pattern might be an arm or loop binding without a known type.
         for i in 0..l.ast.pats.len() {
             if let Option::Some(pattern) = l.ast.pats.get(idx_from_raw[PatNode](n32(i))) {
