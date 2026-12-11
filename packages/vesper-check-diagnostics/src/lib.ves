@@ -78,6 +78,13 @@ use @vesper/check-world::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
+use self::clock_quotient::{check_clock_quotient};
+use self::gate_diagnostic::{GateDiagnostic, gate_code, gate_message};
+use self::ghost::{check_ghost};
+use self::modes_4axis::{check_modes_4axis};
+use self::out_dest::{check_out_dest};
+use self::refinements::{check_refinements};
+use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
@@ -95,7 +102,8 @@ use self::dyn_lower::{
 use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
-    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
+    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported,
+    ConstructorRefusal, constructor_refusal
 };
 use self::callbacks::{put_type};
 use self::unknown_types::{
@@ -114,7 +122,8 @@ use self::linear::{
     span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{
-    MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, sorted_by_start, view_sources_only
+    MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
+    view_sources_only
 };
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
@@ -294,6 +303,11 @@ const REASON_SKIPPED: Str = "skipped-function";
 // A receiver written with a pass that the checker cannot vouch for
 // (`generators.ves`).
 const REASON_RECEIVER: Str = "receiver-pass";
+// A generator constructor captures a shared borrow of a non-copy parameter
+// (Rust's E0320).
+const REASON_GENERATOR_BORROW: Str = "generator-borrow";
+// A generator constructor drops a non-copy owned parameter (Rust's E0302).
+const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
@@ -1678,11 +1692,31 @@ fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
     from == 0 || byte_at(in f, wrapping_sub(from, 1)) != COLON
 }
 
-// Whether parameter `i` of some method named `method` is `inout`.
-fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
+// Whether parameter `i` of some method named `method` is `inout`: of the
+// methods of the receiver's type when it has one of that name (another type's
+// `inout` method of the same name is not the callee), else of any.
+fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool {
+    let mut typed = false;
+    if receiver != NONE32 {
+        for f in 0..ck.fns.len() {
+            let sig = ck.fsig(wrapping_u32(f));
+            if names_method(inout ck, sig.name, method)
+                && sig.param_count != 0
+                && ck.param(widen_u64(sig.param_start)).ty == receiver
+            {
+                typed = true;
+            }
+        }
+    }
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if names_method(inout ck, sig.name, method) && param_inout(in ck, wrapping_u32(f), i) {
+        if !names_method(inout ck, sig.name, method) {
+            continue;
+        }
+        if typed && (sig.param_count == 0 || ck.param(widen_u64(sig.param_start)).ty != receiver) {
+            continue;
+        }
+        if param_inout(in ck, wrapping_u32(f), i) {
             return true;
         }
     }
@@ -1691,9 +1725,12 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 
 // Whether the method `callee` of a sequence or slice receiver may lend it
 // `inout`: every builtin method but the known readers.
-fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
+fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     let receiver = ex_type(in ck, callee.x);
     if receiver == NONE32 || !is_seq_or_slice(in ck, receiver) {
+        return false;
+    }
+    if shared_builtin_read(inout ck, receiver, callee.y, ex) {
         return false;
     }
     !(
@@ -1791,8 +1828,8 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if method
         && !capability
         && possibly_frozen(in ck, in frozen, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0)
-            || seq_method_may_lend(in ck, callee)
+        && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+            || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
         return true;
@@ -1806,7 +1843,12 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             return true;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+            if method_param_inout(
+                inout ck,
+                callee.y,
+                wrapping_add(i, 1),
+                ex_type(in ck, callee.x)
+            ) {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -3209,6 +3251,26 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if check_out_dest(in a, inout gate)
+        || check_ghost(in a, inout gate)
+        || check_modes_4axis(in a, inout gate)
+        || check_refinements(in a, inout gate)
+        || check_clock_quotient(in a, inout gate)
+        || check_resource_grades(in a, inout gate)
+    {
+        if let Option::Some(rejection) = gate {
+            let diagnostic = new_diag(
+                inout d,
+                in gate_code(rejection.reason).as_bytes(),
+                in gate_message(rejection.reason).as_bytes(),
+                rejection.start,
+                rejection.end
+            );
+            d.rows.push(diagnostic);
+        }
+        return ChunkSeq::new[u8]();
+    }
     if standalone && builtin_from == NO_BUILTINS {
         // Function objects first (`check_prepared_package`): hidden traits,
         // closure structs and conformances, whose diagnostics are reported
@@ -3849,6 +3911,7 @@ fn typed_first(
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
+    let base = stage2_heap_mark();
     let (first, input_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
     if plain && !resolving {
@@ -3870,11 +3933,36 @@ fn typed_first(
             {
                 break;
             }
+            // The run that asked, and the session that answered it, are
+            // garbage once the answers are in: only they and the later runs
+            // sit above `base`.
+            free_superseded_run(base, inout answers, inout texts);
             let (next, _) = typed_run(in bytes, in answers, in texts);
             ck = next;
         }
     }
     FirstRun::Built(ck, input_types)
+}
+
+// Frees everything above `base` (the heap mark taken before the typing run
+// whose queries `answers` and `texts` now answer) but the answers: they are
+// copied above the garbage, the heap is reset, and they are copied back, as
+// `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`), or one the
+// copy would overlap, keeps the garbage.
+fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: ChunkSeq[u8]) {
+    if base == NO_HEAP_MARK {
+        return;
+    }
+    let top = stage2_heap_mark();
+    let high_answers = copy_words(in answers);
+    let high_texts = copy_text(in texts.as_slice());
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        return;
+    }
+    stage2_heap_reset(base);
+    answers = copy_words(in high_answers);
+    texts = copy_text(in high_texts.as_slice());
 }
 
 // What `scouted_tries` carries out of the first typing run of a module with a
@@ -4163,6 +4251,11 @@ fn checked_typed(
     ck.synthetic_from = d.synthetic_from;
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
+    }
+    match constructor_refusal(in a) {
+        ConstructorRefusal::Accepted => (),
+        ConstructorRefusal::SharedBorrow => return reason_text(in REASON_GENERATOR_BORROW),
+        ConstructorRefusal::DroppedOwner => return reason_text(in REASON_GENERATOR_DROP),
     }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
