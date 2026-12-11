@@ -21,8 +21,11 @@ use @vesper/ignis-windows::{
     StorageFileReadbackOutcome, begin_agility_storage_file_readback, discard_storage_file_readback,
     finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
     StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
-    evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
-    begin_resident_storage_readback, poll_resident_storage_readback,
+    StorageTextureEvictionOutcome, StorageTextureLoadOutcome, begin_agility_storage_texture_load,
+    complete_storage_texture_load, discard_storage_texture_load, poll_storage_texture_load,
+    ResidentStorageFileTexture, evict_resident_storage_texture, quarantine_storage_file_texture,
+    read_resident_storage_texture, evict_resident_storage_buffer, quarantine_storage_file_buffer,
+    read_resident_storage_buffer, begin_resident_storage_readback, poll_resident_storage_readback,
     finish_resident_storage_readback, StorageFileReloadOutcome, reload_resident_storage_buffer,
     open_storage_buffer_pool, read_storage_buffer_pool_slot, close_storage_buffer_pool,
     begin_storage_pool_readback, finish_storage_pool_readback, quarantine_storage_buffer_pool,
@@ -155,9 +158,114 @@ fn directstorage_roundtrip(
             Result::Err(StorageNativeError::RequestFailed(_)) => 0,
             _ => REQUEST_ERROR,
         };
+        if outcome == 0 {
+            outcome = match iocp_new_checked() {
+                Result::Ok(port) => {
+                    let passed = resident_texture_roundtrip(
+                        port,
+                        in path,
+                        0,
+                        bytes,
+                        mip,
+                        Option::Some(expected)
+                    )
+                        && resident_texture_roundtrip(
+                            port,
+                            in path,
+                            compressed.len(),
+                            bytes,
+                            mip,
+                            Option::None
+                        );
+                    iocp_close(in port);
+                    if passed { 0 } else { READBACK_ERROR }
+                },
+                Result::Err(_) => READBACK_ERROR,
+            };
+        }
     }
     remove_file(in path);
     outcome
+}
+
+fn resident_texture_roundtrip(
+    port: IocpPort,
+    in path: Str,
+    offset: u64,
+    bytes: u32,
+    mip: StorageTextureMip,
+    expected: Option[u64]
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    let fiber = 31;
+    let generation = 17;
+    let pending = match begin_agility_storage_texture_load(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        offset,
+        bytes,
+        mip,
+        0,
+        in "",
+        StorageGDeflatePolicy::RuntimeSelected
+    ) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => return false,
+    };
+    let mut pending = match complete_storage_texture_load(sink pending) {
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => pending,
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
+            let _ = retire_test_texture(sink texture);
+            return false;
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => return false,
+    };
+    if poll_storage_texture_load(
+        inout pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    )
+        != Result::Ok(true)
+    {
+        let _ = discard_storage_texture_load(sink pending, inout dispatcher, inout scheduler);
+        return false;
+    }
+    match complete_storage_texture_load(sink pending) {
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
+            let (texture, first) = match read_resident_storage_texture(sink texture) {
+                Result::Ok(result) => result,
+                Result::Err(_) => return false,
+            };
+            let (texture, second) = match read_resident_storage_texture(sink texture) {
+                Result::Ok(result) => result,
+                Result::Err(_) => return false,
+            };
+            let evicted = retire_test_texture(sink texture);
+            evicted && expected == Option::Some(first) && first == second
+        },
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(StorageNativeError::RequestFailed(_)) =>
+            expected == Option::None,
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => false,
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => {
+            let _ = discard_storage_texture_load(sink pending, inout dispatcher, inout scheduler);
+            false
+        },
+    }
+}
+
+fn retire_test_texture(sink texture: ResidentStorageFileTexture) -> bool eff [Ffi[IgnisWin32]] {
+    match evict_resident_storage_texture(sink texture) {
+        StorageTextureEvictionOutcome::StorageTextureEvicted(result) => result == Result::Ok(()),
+        StorageTextureEvictionOutcome::StorageTextureEvictionDeferred(_, texture) => {
+            quarantine_storage_file_texture(sink texture);
+            false
+        },
+    }
 }
 
 fn directstorage_array_roundtrip(
