@@ -55,7 +55,9 @@ const VTABLE_SEPARATOR: u8 = 36;
 const E_INT: u8 = 1;
 const E_BINARY: u8 = 12;
 const E_NAME: u8 = 5;
+const E_TUPLE: u8 = 6;
 const E_STRUCT: u8 = 7;
+const E_UNARY: u8 = 11;
 const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
@@ -903,19 +905,64 @@ fn disjoint_args(
 
 // Whether evaluating the expression `e` only reads `root`: every call on the
 // way to a mention passes it `in` (a place, or a nested expression with the
-// same property). Rust reserves the loan of an `inout` argument, so a later
-// argument that only reads the place does not conflict with it; a move, an
-// `inout` lend or a method receiver does, and answers false.
+// same property), a method call's receiver included. Rust reserves the loan
+// of an `inout` argument, so a later argument that only reads the place does
+// not conflict with it; a move, an `inout` lend or a `sink`/`inout` method
+// receiver does, and answers false.
 fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
+    reads_only_in(inout ck, root, e, false)
+}
+
+// `reads_only`; `temporary`: the expression is an argument of a call whose
+// result keeps no view, so a view it makes dies within that call.
+fn reads_only_in(inout ck: Ck, root: u32, e: u32, temporary: bool) -> bool {
     let ex = ck.ex(e);
     if !names_inside(in ck, root, ex.start, ex.end) {
         return true;
+    }
+    if ex.kind == E_BINARY {
+        return reads_only_in(inout ck, root, ex.x, temporary)
+            && reads_only_in(inout ck, root, ex.z, temporary);
+    }
+    if ex.kind == E_STRUCT {
+        for k in 0..widen_u64(ex.n) {
+            if !reads_only_in(inout ck, root, ck.kid(wrapping_add(widen_u64(ex.a), k)), temporary) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if ex.kind == E_FIELD {
+        // A copy field read, of a place or of an expression that only reads.
+        if mode_at(inout ck, ex_type(in ck, e), ex.start) != TyMode::Copy {
+            return false;
+        }
+        let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        return field_chain(in ck, e, inout path) != NONE32
+            || reads_only_in(inout ck, root, ex.x, temporary);
     }
     if ex.kind != E_CALL {
         return false;
     }
     let callee = ck.ex(ex.x);
-    if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
+    let copy_result = mode_at(inout ck, ex_type(in ck, e), ex.start) == TyMode::Copy;
+    let scalar = copy_result && !borrows_view(in ck, e);
+    if callee.kind == E_FIELD {
+        // A method call: its receiver is read when the method takes it `in`
+        // and its result keeps no view of it.
+        if receiver_pass(inout ck, e, ex, callee) != P_IN {
+            return false;
+        }
+        if !temporary && (borrows_view(in ck, e) || !copy_result) {
+            return false;
+        }
+        let mut receiver: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        if field_chain(in ck, callee.x, inout receiver) == NONE32
+            && !reads_only_in(inout ck, root, callee.x, true)
+        {
+            return false;
+        }
+    } else if callee.kind != E_NAME || names_inside(in ck, root, callee.start, callee.end) {
         return false;
     }
     for k in 0..widen_u64(ex.n) {
@@ -927,12 +974,17 @@ fn reads_only(inout ck: Ck, root: u32, e: u32) -> bool {
         if !names_inside(in ck, root, a.start, a.end) {
             continue;
         }
-        if arg_pass(inout ck, ex, k, arg) != P_IN {
+        // A `copy` value passed `sink` is read, not moved.
+        let pass = arg_pass(inout ck, ex, k, arg);
+        if pass != P_IN
+            && !(pass == P_SINK
+                && mode_at(inout ck, ex_type(in ck, arg.expr), a.start) == TyMode::Copy)
+        {
             return false;
         }
         let mut chain: ChunkSeq[u32] = ChunkSeq::new[u32]();
         if field_chain(in ck, arg.expr, inout chain) == NONE32
-            && !reads_only(inout ck, root, arg.expr)
+            && !reads_only_in(inout ck, root, arg.expr, scalar)
         {
             return false;
         }
@@ -1022,7 +1074,8 @@ fn borrows_view(in ck: Ck, e: u32) -> bool {
 // writes). Every mention is a field path read, an `in` method receiver or an
 // `in` argument, or reads a copy value; nothing assigns, lends `inout`, moves
 // or captures it, and the argument holds nothing but calls, names, fields,
-// integers and binary operators.
+// integers, struct literals, tuples, conditionals, blocks and unary and binary
+// operators.
 fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
     let count = ck.exs.len();
     let mut ok: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1060,7 +1113,15 @@ fn span_reads_only(inout ck: Ck, root: u32, lo: u64, hi: u64) -> bool {
                     return false;
                 }
             }
-        } else if x.kind != E_NAME && x.kind != E_INT && x.kind != E_BINARY {
+        } else if x.kind != E_NAME
+            && x.kind != E_INT
+            && x.kind != E_BINARY
+            && x.kind != E_STRUCT
+            && x.kind != E_TUPLE
+            && x.kind != E_UNARY
+            && x.kind != E_IF
+            && x.kind != E_BLOCK
+        {
             return false;
         }
     }
@@ -1134,7 +1195,9 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
         }
         place_id = arg.x;
         let root = place_root(in ck, receiver_id);
-        if bound_names(in ck, arg.z, root) || bound_names(in ck, arg.b, root) {
+        if bound_names(in ck, arg.z, root) && !reads_only(inout ck, root, arg.z)
+            || bound_names(in ck, arg.b, root) && !reads_only(inout ck, root, arg.b)
+        {
             return false;
         }
     }
@@ -1153,6 +1216,35 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
         return false;
     }
     ! paths_overlap(in receiver_path, in arg_path)
+}
+
+// Whether the argument `arg` (`arg_id`) of a method call on the field place
+// `receiver_id` is a method call whose `in` receiver is a field place disjoint
+// from it (`self.out.extend(in self.section.as_slice())`) and whose own
+// arguments do not name the binding.
+fn disjoint_method_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> bool {
+    if arg.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(arg.x);
+    if callee.kind != E_FIELD || receiver_pass(inout ck, arg_id, arg, callee) != P_IN {
+        return false;
+    }
+    let root = place_root(in ck, receiver_id);
+    if root == NONE32 {
+        return false;
+    }
+    for k in 0..widen_u64(arg.n) {
+        let inner = arg_at(in ck, wrapping_add(widen_u64(arg.a), k));
+        if widen_u64(inner.expr) >= ck.exs.len() {
+            continue;
+        }
+        let x = ck.ex(inner.expr);
+        if names_inside(in ck, root, x.start, x.end) {
+            return false;
+        }
+    }
+    disjoint_field_arg(inout ck, receiver_id, ck.ex(callee.x), callee.x)
 }
 
 fn call_conflicts(
@@ -1193,6 +1285,7 @@ fn call_conflicts(
                         if names_inside(in ck, root, a.start, a.end)
                             && !sibling_field_query(inout ck, callee.x, a)
                             && !disjoint_field_arg(inout ck, callee.x, a, arg.expr)
+                            && !disjoint_method_arg(inout ck, callee.x, a, arg.expr)
                             && !(place_root(in ck, arg.expr) == NONE32
                                 && !borrows_view(in ck, arg.expr)
                                 && span_reads_only(inout ck, root, a.start, a.end))
@@ -1245,8 +1338,18 @@ fn call_conflicts(
         if root == NONE32 {
             continue;
         }
-        // Another argument, or the receiver, naming the lent binding.
-        if !pair && names_outside_views(inout ck, in proj, root, lo, a.start, ex, e, i)
+        // Another argument, or the receiver, naming the lent binding; the
+        // receiver of a method that reads it `in` from a disjoint field place
+        // is not another loan.
+        let mut scan_lo = lo;
+        if callee.kind == E_FIELD
+            && lo == ex.start
+            && receiver_pass(inout ck, e, ex, callee) == P_IN
+            && disjoint_field_arg(inout ck, arg.expr, ck.ex(callee.x), callee.x)
+        {
+            scan_lo = ck.ex(callee.x).end;
+        }
+        if !pair && names_outside_views(inout ck, in proj, root, scan_lo, a.start, ex, e, i)
             || !pair && names_outside_views(inout ck, in proj, root, a.end, hi, ex, e, i)
         {
             return true;
