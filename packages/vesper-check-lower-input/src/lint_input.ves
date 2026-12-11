@@ -14,14 +14,14 @@ use @vesper/ast::{TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED, TYPE_ROW, TYPE_TU
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, TyMode, Types};
-use @vesper/check-data::util::{n32, w};
+use @vesper/check-data::util::{bytes_at, n32, w};
 use @vesper/check-data::world::{bounds_new, mode_of};
 use @vesper/place-ir::{FnRow, Op, Program};
 use @vesper/place-ir-lower::lower::{L};
 use self::effects::{call_key, sorted_calls};
 use self::lint_surface::{
     lint_bytes_eq, lint_effect_decl_node, lint_effect_node, lint_effects_node, lint_fn_node,
-    lint_impl_node, lint_impl_type_name, lint_param_node, lint_surface_ok
+    lint_facts_shape_ok, lint_impl_node, lint_impl_type_name, lint_param_node, lint_surface_ok
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ast::{FnNode, ItemNode, ParamNode};
@@ -584,7 +584,8 @@ fn effect_op(in a: Ast, decl: u32, in text: Slice[u8]) -> u32 {
 // (`fn_view` of @vesper/ir-opt).
 struct Header {
     value_types: ChunkSeq[u32],
-    locals: ChunkSeq[u32]
+    locals: ChunkSeq[u32],
+    effects: u32
 }
 
 // Words of a parameter record before its paths: name, pass and count; and
@@ -592,6 +593,31 @@ struct Header {
 const PARAM_HEAD: u64 = 3;
 const PARAM_TAIL: u64 = 3;
 const HEADER_RESULT_EFFECTS: u64 = 2;
+
+pub fn lint_checked_parameter_type(
+    in world: LintWorld,
+    in function_name: Slice[u8],
+    parameter: u64
+) -> u32 {
+    let fi = ir_function(in world.l, in function_name);
+    if fi == NONE64 {
+        return NONE32;
+    }
+    let f = world.l.program.function(fi);
+    if parameter >= world.l.program.op(f.ha) {
+        return NONE32;
+    }
+    let mut at = wrapping_add(f.ha, 1);
+    for i in 0..wrapping_add(parameter, 1) {
+        let paths = world.l.program.op(wrapping_add(at, wrapping_sub(PARAM_HEAD, 1)));
+        let ty = wrapping_add(at, wrapping_add(PARAM_HEAD, paths));
+        if i == parameter {
+            return n32(world.l.program.op(ty));
+        }
+        at = wrapping_add(ty, PARAM_TAIL);
+    }
+    NONE32
+}
 
 fn header_of(in p: Program, f: FnRow) -> Header {
     let mut at = f.ha;
@@ -601,6 +627,7 @@ fn header_of(in p: Program, f: FnRow) -> Header {
         let k = p.op(wrapping_add(at, 2));
         at = wrapping_add(at, wrapping_add(wrapping_add(PARAM_HEAD, PARAM_TAIL), k));
     }
+    let effects_type = n32(p.op(wrapping_add(at, 1)));
     at = wrapping_add(at, HEADER_RESULT_EFFECTS);
     let nb = p.op(at);
     at = wrapping_add(wrapping_add(at, 1), wrapping_mul(nb, 2));
@@ -631,7 +658,7 @@ fn header_of(in p: Program, f: FnRow) -> Header {
         locals.push(n32(p.op(at)));
         at = wrapping_add(at, 2);
     }
-    Header { value_types: vty, locals: locals }
+    Header { value_types: vty, locals: locals, effects: effects_type }
 }
 
 // ---------------------------------------------------------------- calls
@@ -840,6 +867,46 @@ const RAISE_NAME: Str = "raise";
 // The generic parameter of the prelude effect `Fail[E]`.
 const FAIL_GENERIC: Str = "E";
 
+// Fixed-vector lowering has already checked its ISA requirement. Retain
+// the declared witnesses, including stronger grades that cover a smaller
+// vector width. The lowered op does not record which witness discharged
+// the obligation, so keep every declared Isa when there is more than one.
+fn put_vector_isa(inout f: Facts, in l: L, effects_type: u32) -> bool {
+    if effects_type == NONE32 {
+        return true;
+    }
+    let row = l.ctx.types.row(l.ctx.types.node(effects_type).r2);
+    for i in 0..widen_u64(row.n) {
+        let effect = l.ctx.types.effect_at(wrapping_add(widen_u64(row.a), i));
+        if !l.ctx.names.spells(effect.name, in "Isa".as_bytes()) {
+            continue;
+        }
+        f.acts.words.push(ACTION_PERFORM);
+        put_ctx_opt_name(inout f.acts, in l.ctx.names, effect.label);
+        put_ctx_name(inout f.acts, in l.ctx.names, effect.name);
+        f.acts.words.push(widen_u64(effect.n));
+        for a in 0..widen_u64(effect.n) {
+            let ty = l.ctx
+                .types
+                .items
+                .try_get(wrapping_add(widen_u64(effect.a), a))
+                .unwrap_or(NONE32);
+            if !put_ctx_type(inout f.acts, in l.ctx.names, in l.ctx.types, ty, 0) {
+                return false;
+            }
+        }
+        count_action(inout f);
+    }
+    true
+}
+
+fn isa_probe(in l: L, at: u64) -> bool {
+    let sym = l.program.pool_row(l.program.op(at)).label;
+    let spelling = ctx_text(in l.ctx.names, sym);
+    let prefix = "IsaSupported(".as_bytes();
+    spelling.len() > prefix.len() && bytes_at(in spelling.as_slice(), 0, in prefix)
+}
+
 fn put_actions(
     inout f: Facts,
     inout l: L,
@@ -856,6 +923,7 @@ fn put_actions(
     f.acts.words.push(0);
     let first = f.actions;
     let bounds = bounds_new();
+    let mut vector_isa = false;
     for b in 0..row.bc {
         let bk = l.program.block(wrapping_add(row.b0, b));
         for k in 0..bk.ic {
@@ -1018,6 +1086,13 @@ fn put_actions(
                         }
                     }
                 }
+            } else if inst.op == Op::Vector {
+                if !vector_isa && !isa_probe(in l, at) {
+                    if !put_vector_isa(inout f, in l, header.effects) {
+                        return false;
+                    }
+                    vector_isa = true;
+                }
             } else if inst.op == Op::Read {
                 let root = n32(l.program.op(at));
                 let path = l.program.op(wrapping_add(at, READ_PATH));
@@ -1156,6 +1231,17 @@ pub fn lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_surface_ok(in a) {
         return declined(LINT_DECLINED_SURFACE);
     }
+    checked_lint_facts(in a, inout w)
+}
+
+pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
+    if !lint_facts_shape_ok(in a) {
+        return declined(LINT_DECLINED_SURFACE);
+    }
+    checked_lint_facts(in a, inout w)
+}
+
+fn checked_lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     let ids = sorted_entries(in a);
     // The world's functions are the module's own: the lowered program has
     // those and the functions lifted from closures and handlers, nothing else.
@@ -1432,9 +1518,7 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                     for r in 0..read_values.len() {
                         if read_values.try_get(r).unwrap_or(NONE32) == value {
                             if has_prefix_dollar(in fname.as_slice()) {
-                                let mut lifted: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                                lifted.push(NONE64);
-                                return lifted;
+                                continue;
                             }
                             rows.push(blob.len());
                             rows.push(fname.len());

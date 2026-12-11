@@ -1,11 +1,16 @@
 // Checked, diagnostic-only subsets of the §19.7 performance rules.
 use @vesper/ast::{
     Ast, AdtNode, ArgNode, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
-    pat_at, EX_BLOCK, EX_CALL, EX_IF, EX_LITERAL, LIT_INT
+    pat_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_UNARY, LIT_INT
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{push_decimal, same_bytes};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::{Tokens};
+use @vesper/front::lex::{token_end};
+use @vesper/front::kinds::{
+    k_block_comment, k_colon, k_comment, k_let, k_lower, k_upper, k_whitespace
+};
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
 use @vesper-std/arena::{idx_from_raw};
 use self::idioms::{IdiomFinding, push_children};
@@ -14,16 +19,26 @@ pub const UNRESERVED_PUSH: u64 = 611;
 pub const INTERMEDIATE_COLLECT: u64 = 612;
 pub const OVEROWNED_VIEW: u64 = 613;
 pub const LARGE_COPY: u64 = 614;
+const MISSING_SOURCE_OFFSET: u64 = 18446744073709551615;
 const SEQUENCE_VIEW: u8 = 1;
+const TEXT_VIEW_ADVICE: u8 = 2;
+const SEQUENCE_VIEW_ADVICE: u8 = 3;
 const STMT_LET: u8 = 1;
 const STMT_EXPR: u8 = 2;
 const PAT_BIND: u8 = 2;
 const EX_FOR: u8 = 18;
 const EX_RANGE: u8 = 19;
+const EX_ASSIGN: u8 = 12;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
+const FUSED_COLLECT: u8 = 1;
+const CONSTANT_COLLECT_LENGTH: u8 = 2;
+const COLLECT_AND_FOLD_STATEMENTS: u64 = 4;
 const CONSTRUCTOR_AND_LOOP: u64 = 2;
 const READ_PATH: u64 = 1;
 const READ_PASS: u64 = 2;
 const READ_PROJECTIONS: u64 = 3;
+const HANDLE_STATE_VALUE: u64 = 1;
 const BIND_KIND: u64 = 1;
 const BIND_SLOT: u64 = 4;
 const SEQ_ARG_COUNT: u64 = 1;
@@ -41,6 +56,38 @@ const BUILTIN_NEW: Str = "New";
 const BUILTIN_PUSH: Str = "Push";
 const BUILTIN_LEN: Str = "Len";
 
+struct PerfRepair {
+    start: u64,
+    end: u64,
+    bytes: ChunkSeq[u8]
+}
+
+copy struct PerfRepairSpan {
+    start: u64,
+    end: u64,
+    offset: u64,
+    length: u64
+}
+
+pub struct PerfRepairs {
+    spans: ChunkSeq[PerfRepairSpan],
+    bytes: ChunkSeq[u8]
+}
+
+pub fn perf_repairs_new() -> PerfRepairs {
+    PerfRepairs { spans: ChunkSeq::new[PerfRepairSpan](), bytes: ChunkSeq::new[u8]() }
+}
+
+fn push_repair(inout repairs: PerfRepairs, in repair: PerfRepair) {
+    repairs.spans.push(PerfRepairSpan {
+        start: repair.start,
+        end: repair.end,
+        offset: repairs.bytes.len(),
+        length: repair.bytes.len()
+    });
+    repairs.bytes.extend(in repair.bytes.as_slice());
+}
+
 pub fn perf_rule(code: u64) -> bool {
     code == UNRESERVED_PUSH
         || code == INTERMEDIATE_COLLECT
@@ -52,9 +99,13 @@ pub fn perf_message(item: IdiomFinding) -> Str {
     if item.code == UNRESERVED_PUSH {
         "sequence grows in a bounded loop; consider reserving with with_capacity"
     } else if item.code == INTERMEDIATE_COLLECT {
-        "temporary sequence is used only for its length; consider counting without collecting"
+        if item.variant == FUSED_COLLECT {
+            "temporary sequence is only used by a wrapping sum; accumulate directly in the producer loop"
+        } else {
+            "temporary sequence is used only for its length; consider counting without collecting"
+        }
     } else if item.code == OVEROWNED_VIEW {
-        if item.variant == SEQUENCE_VIEW {
+        if item.variant == SEQUENCE_VIEW || item.variant == SEQUENCE_VIEW_ADVICE {
             "parameter only uses shared slice operations; consider accepting Slice instead of ChunkSeq"
         } else {
             "parameter only uses shared text operations; consider accepting Str instead of String"
@@ -147,7 +198,17 @@ fn body_facts(in world: LintWorld, row: FnRow) -> BodyFacts {
     }
     for i in 0..f.insts.len() {
         if let Option::Some(inst) = f.insts.try_get(i) {
+            // A stateless Handle encodes a zero placeholder in the state
+            // operand. Its tag is Value, but it does not use SSA value zero.
+            let absent_state = if inst.op == Op::Handle && operand(in world, inst, 0) == 0 {
+                wrapping_add(inst.a, HANDLE_STATE_VALUE)
+            } else {
+                NO_INST
+            };
             for at in inst.a..wrapping_add(inst.a, inst.n) {
+                if at == absent_state {
+                    continue;
+                }
                 if world.l.program.tag(at) == Tag::Value {
                     count_use(inout f.uses, world.l.program.op(at));
                 }
@@ -392,9 +453,6 @@ fn view_operation(in world: LintWorld, row: InstRow, chunk: bool) -> bool {
 }
 
 fn view_only(in world: LintWorld, in body: BodyFacts, root: u64, ty: u32, chunk: bool) -> bool {
-    if body.lifted {
-        return false;
-    }
     let mut reads: u64 = 0;
     let mut approved: u64 = 0;
     for i in 0..body.insts.len() {
@@ -417,6 +475,41 @@ fn view_only(in world: LintWorld, in body: BodyFacts, root: u64, ty: u32, chunk:
     reads > 0 && reads == approved
 }
 
+fn nested_body_mentions(
+    in ast: Ast,
+    root: u32,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in name: Slice[u8]
+) -> bool {
+    let mut stack = ChunkSeq::new[u32]();
+    stack.push(root);
+    let mut visited = ChunkSeq::new[bool]();
+    visited.resize(ast.exprs.len(), false);
+    loop {
+        let id = match stack.pop() {
+            Option::Some(id) => id,
+            Option::None => return false,
+        };
+        let at = widen_u64(id);
+        if visited.try_get(at).unwrap_or(true) {
+            continue;
+        }
+        let _ = visited.try_set(at, true);
+        let e = expr_at(in ast, id);
+        if e.kind == EX_HANDLE || e.kind == EX_CLOSURE {
+            if widen_u64(e.end) > bytes.len()
+                || read_count(in tokens, in bytes, in name, widen_u64(e.start), widen_u64(e.end))
+                    > 0
+            {
+                return true;
+            }
+        } else {
+            push_children(in ast, e, inout stack);
+        }
+    }
+}
+
 fn private_free(in ast: Ast, f: FnNode, in world: LintWorld, sym: u32) -> bool {
     let source_name = lint_name_bytes(in ast, f.name);
     if world.l.ctx.names.lookup(in source_name.as_slice()) != sym {
@@ -430,13 +523,419 @@ fn private_free(in ast: Ast, f: FnNode, in world: LintWorld, sym: u32) -> bool {
     true
 }
 
+// A signature edit needs every caller to accept the change. Conservatively
+// offer the edit only when no source token can be a reference to this name.
+fn unreferenced(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut seen = false;
+    for i in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if kind != k_lower() && kind != k_upper() {
+            continue;
+        }
+        let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        let hi = token_end(in tokens, i);
+        if lo < hi && hi <= bytes.len() && bytes[lo..hi].eq(in name) {
+            if seen {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    seen
+}
+
+pub fn perf_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    item: IdiomFinding,
+    in repairs: PerfRepairs
+) -> Option[ChunkSeq[u8]] {
+    if item.code == UNRESERVED_PUSH || item.code == INTERMEDIATE_COLLECT {
+        for i in 0..repairs.spans.len() {
+            if let Option::Some(repair) = repairs.spans.try_get(i) {
+                if repair.start == item.start && repair.end == item.end {
+                    let mut rep = ChunkSeq::new[u8]();
+                    let end = wrapping_add(repair.offset, repair.length);
+                    rep.extend(in repairs.bytes[repair.offset..end]);
+                    return Option::Some(rep);
+                }
+            }
+        }
+        return Option::None;
+    }
+    if item.code != OVEROWNED_VIEW || item.variant >= TEXT_VIEW_ADVICE || item.end > bytes.len() {
+        return Option::None;
+    }
+    let old = if item.variant == SEQUENCE_VIEW {
+        "ChunkSeq"
+    } else {
+        "String"
+    };
+    let new = if item.variant == SEQUENCE_VIEW {
+        "Slice"
+    } else {
+        "Str"
+    };
+    let mut colon = false;
+    for i in 0..tokens.kind.len() {
+        let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if lo < item.start {
+            continue;
+        }
+        if lo >= item.end {
+            break;
+        }
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if !colon {
+            colon = kind == k_colon();
+            continue;
+        }
+        if kind == k_whitespace() {
+            continue;
+        }
+        let hi = token_end(in tokens, i);
+        if kind != k_upper() || hi > item.end || !bytes[lo..hi].eq(in old.as_bytes()) {
+            return Option::None;
+        }
+        let mut rep = ChunkSeq::new[u8]();
+        rep.extend(in bytes[item.start..lo]);
+        rep.extend(in new.as_bytes());
+        rep.extend(in bytes[hi..item.end]);
+        return Option::Some(rep);
+    }
+    Option::None
+}
+
+fn capacity_repair(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    init: ExprNode,
+    iter: ExprNode
+) -> Option[PerfRepair] {
+    let start = widen_u64(init.start);
+    let end = widen_u64(init.end);
+    if start >= end || end > bytes.len() || has_comments(in tokens, start, end) {
+        return Option::None;
+    }
+    let constructor = "new".as_bytes();
+    let mut new_at = end;
+    for i in 0..tokens.kind.len() {
+        let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if lo >= end {
+            break;
+        }
+        let hi = token_end(in tokens, i);
+        if lo >= start && hi <= end && bytes[lo..hi].eq(in constructor) {
+            new_at = lo;
+            break;
+        }
+    }
+    let name_end = wrapping_add(new_at, constructor.len());
+    let argument_at = wrapping_sub(end, 1);
+    if name_end >= argument_at || !bytes[argument_at..end].eq(in ")".as_bytes()) {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in bytes[start..new_at]);
+    rep.extend(in "with_capacity".as_bytes());
+    rep.extend(in bytes[name_end..argument_at]);
+    push_decimal(inout rep, range_count(in ast, iter));
+    rep.extend(in ")".as_bytes());
+    Option::Some(PerfRepair { start: start, end: end, bytes: rep })
+}
+
+fn range_count(in ast: Ast, iter: ExprNode) -> u64 {
+    let low = lit_at(in ast, expr_at(in ast, iter.a).a);
+    let high = lit_at(in ast, expr_at(in ast, iter.b).a);
+    wrapping_add(wrapping_sub(high.bits, low.bits), if iter.c == 0 { 0 } else { 1 })
+}
+
+fn call_arg(in ast: Ast, call: ExprNode, at: u64) -> Option[ExprNode] {
+    let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, call.c, at)))?;
+    if arg.explicit || list_len(in ast, arg.projections) != 0 {
+        return Option::None;
+    }
+    Option::Some(expr_at(in ast, arg.expr))
+}
+
+fn spelled(in ast: Ast, name: u32, in expected: Str) -> bool {
+    let spelling = lint_name_bytes(in ast, name);
+    same_bytes(in spelling.as_slice(), in expected.as_bytes())
+}
+
+fn local_named(e: ExprNode, name: u32) -> bool {
+    e.kind == EX_NAME && e.a == name
+}
+
+fn loop_element_read(in ast: Ast, e: ExprNode, name: u32) -> bool {
+    local_named(e, name) || e.kind == EX_FIELD && local_named(expr_at(in ast, e.a), name)
+}
+
+fn pure_projection(in ast: Ast, e: ExprNode, name: u32) -> bool {
+    if loop_element_read(in ast, e, name) {
+        return true;
+    }
+    if e.kind == EX_UNARY {
+        return spelled(in ast, e.a, in "widen_u64")
+            && loop_element_read(in ast, expr_at(in ast, e.b), name);
+    }
+    let callee = expr_at(in ast, e.a);
+    if e.kind != EX_CALL
+        || callee.kind != EX_NAME
+        || !spelled(in ast, callee.a, in "widen_u64")
+        || list_len(in ast, e.c) != 1
+    {
+        return false;
+    }
+    match call_arg(in ast, e, 0) {
+        Option::Some(arg) => loop_element_read(in ast, arg, name),
+        Option::None => false,
+    }
+}
+
+fn wrapping_operands(in ast: Ast, add: ExprNode) -> Option[(ExprNode, ExprNode)] {
+    if add.kind == EX_BINARY && spelled(in ast, add.a, in "wrapping_add") {
+        return Option::Some((expr_at(in ast, add.b), expr_at(in ast, add.c)));
+    }
+    let callee = expr_at(in ast, add.a);
+    if add.kind == EX_CALL
+        && callee.kind == EX_NAME
+        && spelled(in ast, callee.a, in "wrapping_add")
+        && list_len(in ast, add.c) == 2
+    {
+        return Option::Some((call_arg(in ast, add, 0)?, call_arg(in ast, add, 1)?));
+    }
+    Option::None
+}
+
+fn read_count(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8], lo: u64, hi: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if at >= hi {
+            break;
+        }
+        let end = token_end(in tokens, i);
+        if at >= lo && at < end && end <= hi && bytes[at..end].eq(in name) {
+            count = wrapping_add(count, 1);
+        }
+    }
+    count
+}
+
+fn let_start(in tokens: Tokens, before: u64) -> Option[u64] {
+    let mut last = MISSING_SOURCE_OFFSET;
+    for i in 0..tokens.kind.len() {
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if at >= before {
+            break;
+        }
+        if tokens.kind.try_get(i).unwrap_or(0) == k_let() {
+            last = at;
+        }
+    }
+    if last == MISSING_SOURCE_OFFSET {
+        Option::None
+    } else {
+        Option::Some(last)
+    }
+}
+
+fn has_comments(in tokens: Tokens, lo: u64, hi: u64) -> bool {
+    for i in 0..tokens.kind.len() {
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if at >= hi {
+            break;
+        }
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if at >= lo && (kind == k_comment() || kind == k_block_comment()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fuse_wrapping_fold(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    k: u64,
+    root: u64,
+    ty: u32
+) -> Option[PerfRepair] {
+    if wrapping_add(k, COLLECT_AND_FOLD_STATEMENTS) > list_len(in ast, block.a) {
+        return Option::None;
+    }
+    let builder = pat_at(in ast, statement(in ast, block, k).pat);
+    let producer = expr_at(in ast, statement(in ast, block, wrapping_add(k, 1)).value);
+    let initial = statement(in ast, block, wrapping_add(k, 2));
+    let consumer_stmt = statement(in ast, block, wrapping_add(k, 3));
+    let consumer = expr_at(in ast, consumer_stmt.value);
+    let element = pat_at(in ast, producer.a);
+    let saved = pat_at(in ast, consumer.a);
+    let acc = pat_at(in ast, initial.pat);
+    let source = expr_at(in ast, producer.b);
+    let zero = expr_at(in ast, initial.value);
+    if builder.kind != PAT_BIND
+        || element.kind != PAT_BIND
+        || saved.kind != PAT_BIND
+        || acc.kind != PAT_BIND
+        || acc.a == element.a
+        || acc.a == source.a
+        || acc.a == saved.a
+        || source.kind != EX_NAME
+        || source.a == builder.a
+        || element.a == builder.a
+        || initial.kind != STMT_LET
+        || !initial.mutable
+        || consumer_stmt.kind != STMT_EXPR
+        || consumer.kind != EX_FOR
+        || zero.kind != EX_LITERAL
+        || world.l.ctx.types.node(world.l.ctx.types.arg(ty, 0)).name != world.l.ctx.world.k.u64_
+    {
+        return Option::None;
+    }
+    let literal = lit_at(in ast, zero.a);
+    if literal.kind != LIT_INT || literal.bits != 0 || literal.hi != 0 || literal.neg {
+        return Option::None;
+    }
+    let direct = only_expression(in ast, expr_at(in ast, producer.c));
+    let push = if direct.kind == EX_IF
+        && direct.c == none()
+        && loop_element_read(in ast, expr_at(in ast, direct.a), element.a)
+    {
+        only_expression(in ast, expr_at(in ast, direct.b))
+    } else {
+        direct
+    };
+    if push.kind != EX_CALL || list_len(in ast, push.c) != 1 {
+        return Option::None;
+    }
+    let projection = call_arg(in ast, push, 0)?;
+    if !pure_projection(in ast, projection, element.a) {
+        return Option::None;
+    }
+    let view = expr_at(in ast, consumer.b);
+    let method = expr_at(in ast, view.a);
+    if view.kind != EX_CALL
+        || list_len(in ast, view.c) != 0
+        || method.kind != EX_FIELD
+        || !spelled(in ast, method.b, in "as_slice")
+        || !local_named(expr_at(in ast, method.a), builder.a)
+    {
+        return Option::None;
+    }
+    let assign = only_expression(in ast, expr_at(in ast, consumer.c));
+    let add = expr_at(in ast, assign.c);
+    let (prior, saved_read) = wrapping_operands(in ast, add)?;
+    if assign.kind != EX_ASSIGN
+        || !spelled(in ast, assign.a, in "=")
+        || !local_named(expr_at(in ast, assign.b), acc.a)
+        || !local_named(prior, acc.a)
+        || !local_named(saved_read, saved.a)
+    {
+        return Option::None;
+    }
+    let mut reads: u64 = 0;
+    let mut accepted: u64 = 0;
+    let mut add_checked = false;
+    let mut widen_checked = projection.kind != EX_UNARY && projection.kind != EX_CALL;
+    for i in 0..body.insts.len() {
+        if let Option::Some(inst) = body.insts.try_get(i) {
+            if inst.op == Op::Read && operand(in world, inst, 0) == root {
+                reads = wrapping_add(reads, 1);
+            } else if same_span(inst, push)
+                && builtin(in world, inst, in BUILTIN_PUSH)
+                && checked_receiver(in world, in body, inst, root, TyPass::Inout, ty)
+                || builtin(in world, inst, in "AsSlice")
+                    && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
+            {
+                accepted = wrapping_add(accepted, 1);
+            }
+            if inst.op == Op::Binary
+                && same_span(inst, add)
+                && world
+                    .l
+                    .ctx
+                    .names
+                    .spells(wrapping_u32(operand(in world, inst, 0)), in "wrapping_add".as_bytes())
+            {
+                add_checked = true;
+            }
+            if inst.op == Op::Unary
+                && same_span(inst, projection)
+                && world
+                    .l
+                    .ctx
+                    .names
+                    .spells(wrapping_u32(operand(in world, inst, 0)), in "widen_u64".as_bytes())
+            {
+                widen_checked = true;
+            }
+        }
+    }
+    if !add_checked
+        || !widen_checked
+        || reads < 2
+        || reads != accepted
+        || widen_u64(block.end) > bytes.len()
+    {
+        return Option::None;
+    }
+    let start = let_start(in tokens, widen_u64(builder.start))?;
+    let accumulator = let_start(in tokens, widen_u64(acc.start))?;
+    let end = widen_u64(consumer.end);
+    let builder_name = lint_name_bytes(in ast, builder.a);
+    // One declaration and two explicit receiver references. Lowering may
+    // synthesize additional AsSlice operations with synthetic spans.
+    let builder_occurrences = read_count(
+        in tokens,
+        in bytes,
+        in builder_name.as_slice(),
+        start,
+        widen_u64(block.end)
+    );
+    if !(start < widen_u64(producer.start)
+        && producer.start < push.start
+        && push.end < producer.end
+        && widen_u64(producer.end) <= accumulator
+        && accumulator < widen_u64(consumer.start)
+        && consumer.start < assign.start
+        && assign.start < saved_read.start
+        && saved_read.end < assign.end
+        && assign.end < consumer.end
+        && end <= bytes.len()
+        && projection.start < projection.end
+        && projection.end <= push.end)
+        || builder_occurrences != 3
+        || has_comments(in tokens, start, end)
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in bytes[accumulator..widen_u64(consumer.start)]);
+    replacement.extend(in bytes[widen_u64(producer.start)..widen_u64(push.start)]);
+    replacement.extend(in bytes[widen_u64(assign.start)..widen_u64(saved_read.start)]);
+    replacement.extend(in bytes[widen_u64(projection.start)..widen_u64(projection.end)]);
+    replacement.extend(in bytes[widen_u64(saved_read.end)..widen_u64(assign.end)]);
+    replacement.extend(in bytes[widen_u64(push.end)..widen_u64(producer.end)]);
+    Option::Some(PerfRepair { start: start, end: end, bytes: replacement })
+}
+
 fn scan_block(
     in ast: Ast,
     in world: LintWorld,
     in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
     block: ExprNode,
     fi: u64,
-    inout found: ChunkSeq[IdiomFinding]
+    inout found: ChunkSeq[IdiomFinding],
+    inout repairs: PerfRepairs
 ) {
     if block.kind != EX_BLOCK {
         return;
@@ -508,6 +1007,21 @@ fn scan_block(
         if pushes != 1 {
             continue;
         }
+        if let Option::Some(repair) = fuse_wrapping_fold(
+            in ast,
+            in world,
+            in body,
+            in tokens,
+            in bytes,
+            block,
+            wrapping_sub(k, 1),
+            root,
+            ty
+        ) {
+            found.push(finding(INTERMEDIATE_COLLECT, fi, repair.start, repair.end, FUSED_COLLECT));
+            push_repair(inout repairs, in repair);
+            continue;
+        }
         // For a collect-to-length, all actual accesses to the builder must be
         // the single push and length. Copy scalars have no element-drop costs.
         // A literal range and a literal projection avoid recommending that
@@ -522,6 +1036,33 @@ fn scan_block(
         {
             if let Option::Some(value) = arg {
                 if list_len(in ast, push.c) == 1 && expr_at(in ast, value.expr).kind == EX_LITERAL {
+                    let builder = pat_at(in ast, initial.pat);
+                    let end = widen_u64(tail.end);
+                    if direct.kind == EX_CALL {
+                        if let Option::Some(start) = let_start(
+                            in tokens,
+                            widen_u64(builder.start)
+                        ) {
+                            if start < widen_u64(init.start)
+                                && end <= bytes.len()
+                                && !has_comments(in tokens, start, end)
+                            {
+                                let mut rep = ChunkSeq::new[u8]();
+                                push_decimal(inout rep, range_count(in ast, iter));
+                                rep.extend(in "u64".as_bytes());
+                                let repair = PerfRepair { start: start, end: end, bytes: rep };
+                                push_repair(inout repairs, in repair);
+                                found.push(finding(
+                                    INTERMEDIATE_COLLECT,
+                                    fi,
+                                    start,
+                                    end,
+                                    CONSTANT_COLLECT_LENGTH
+                                ));
+                                continue;
+                            }
+                        }
+                    }
                     found.push(finding(
                         INTERMEDIATE_COLLECT,
                         fi,
@@ -533,10 +1074,12 @@ fn scan_block(
                 }
             }
         }
-        // Only the unconditional, direct push shape gives exactly one push per
-        // iteration. This is advice, not an edit that changes allocation timing.
+        // Only the unconditional, direct push shape gives one push per iteration.
         if direct.kind == EX_CALL && range_is_bounded(in ast, iter) {
             found.push(finding(UNRESERVED_PUSH, fi, widen_u64(init.start), widen_u64(init.end), 0));
+            if let Option::Some(repair) = capacity_repair(in ast, in tokens, in bytes, init, iter) {
+                push_repair(inout repairs, in repair);
+            }
         }
     }
 }
@@ -545,9 +1088,12 @@ fn scan_blocks(
     in ast: Ast,
     in world: LintWorld,
     in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
     root_expr: u32,
     fi: u64,
-    inout found: ChunkSeq[IdiomFinding]
+    inout found: ChunkSeq[IdiomFinding],
+    inout repairs: PerfRepairs
 ) {
     let mut visited = ChunkSeq::new[bool]();
     visited.resize(ast.exprs.len(), false);
@@ -568,7 +1114,17 @@ fn scan_blocks(
         let _ = visited.try_set(at, true);
         let e = expr_at(in ast, id);
         if e.kind == EX_BLOCK {
-            scan_block(in ast, in world, in body, e, fi, inout found);
+            scan_block(
+                in ast,
+                in world,
+                in body,
+                in tokens,
+                in bytes,
+                e,
+                fi,
+                inout found,
+                inout repairs
+            );
         }
         push_children(in ast, e, inout stack);
     }
@@ -577,10 +1133,11 @@ fn scan_blocks(
 pub fn perf_findings(
     in ast: Ast,
     in world: LintWorld,
-    in _tokens: Tokens,
+    in tokens: Tokens,
     in bytes: Slice[u8],
     in sorted: ChunkSeq[u32],
-    in facts: LintFacts
+    in facts: LintFacts,
+    inout repairs: PerfRepairs
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
     if facts.declined != 0 {
@@ -612,7 +1169,17 @@ pub fn perf_findings(
                 continue;
             }
             let body = body_facts(in world, row);
-            scan_blocks(in ast, in world, in body, f.body, fi, inout found);
+            scan_blocks(
+                in ast,
+                in world,
+                in body,
+                in tokens,
+                in bytes,
+                f.body,
+                fi,
+                inout found,
+                inout repairs
+            );
             let private = private_free(in ast, f, in world, sym);
             for j in 0..sig.param_count {
                 let p = world.l.ast.param(wrapping_add(sig.param_start, j));
@@ -638,12 +1205,35 @@ pub fn perf_findings(
                     if (chunk || string)
                         && view_only(in world, in body, widen_u64(p.name), p.ty, chunk)
                     {
+                        if body.lifted {
+                            let mut param_name = ChunkSeq::new[u8]();
+                            for at in 0..world.l.ctx.names.size(p.name) {
+                                param_name.push(world.l.ctx.names.byte(p.name, at));
+                            }
+                            if nested_body_mentions(
+                                in ast,
+                                f.body,
+                                in tokens,
+                                in bytes,
+                                in param_name.as_slice()
+                            ) {
+                                continue;
+                            }
+                        }
+                        let source_name = lint_name_bytes(in ast, f.name);
+                        let safe = unreferenced(in tokens, in bytes, in source_name.as_slice());
                         found.push(finding(
                             OVEROWNED_VIEW,
                             fi,
                             p.s0,
                             p.s1,
-                            if chunk { SEQUENCE_VIEW } else { 0 }
+                            if safe {
+                                if chunk { SEQUENCE_VIEW } else { 0 }
+                            } else if chunk {
+                                SEQUENCE_VIEW_ADVICE
+                            } else {
+                                TEXT_VIEW_ADVICE
+                            }
                         ));
                     }
                 }
@@ -674,13 +1264,15 @@ test {
         let sorted = lint_sorted_functions(in lowered.ast);
         let mut diags = diags_new();
         let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let mut repairs = perf_repairs_new();
         let findings = perf_findings(
             in lowered.ast,
             in world,
             in tokens,
             in source.as_bytes(),
             in sorted,
-            in facts
+            in facts,
+            inout repairs
         );
         if findings.len() != expected {
             return false;
@@ -722,6 +1314,57 @@ test {
             OVEROWNED_VIEW,
             2
         )
+    }
+
+    fn test_perf_view_before_stateless_handler() -> bool {
+        finds_only(
+            in "fn narrowed(in frames: ChunkSeq[u64]) -> u64 eff [Fail[u64]] { if frames.len() > 4096 { Fail::raise(7) } else { let n = frames.len(); handle Fail[u64] in { if n == 0 { Fail::raise(8) } else { n } } with { return v => v, raise(e, _) => e, } } }",
+            OVEROWNED_VIEW,
+            1
+        )
+    }
+
+    fn test_perf_fuses_filtered_wrapping_sum() -> bool {
+        let source = "copy struct Frame { ok: bool, len: u32 }\nfn calc(in xs: Slice[Frame]) -> u64 { let mut ys = ChunkSeq::new[u64](); for x in xs { if x.ok { ys.push(widen_u64(x.len)); } } let mut acc: u64 = 0; for n in ys.as_slice() { acc = wrapping_add(acc, n); } acc }";
+        let lowered = lower_source(in source);
+        let mut status = 0;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout status) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let mut repairs = perf_repairs_new();
+        let findings = perf_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts,
+            inout repairs
+        );
+        for i in 0..findings.len() {
+            if let Option::Some(item) = findings.try_get(i) {
+                if item.code == INTERMEDIATE_COLLECT {
+                    if let Option::Some(rep) = perf_replacement(
+                        in tokens,
+                        in source.as_bytes(),
+                        item,
+                        in repairs
+                    ) {
+                        return rep.as_slice()
+                            .eq(
+                                in "let mut acc: u64 = 0; for x in xs { if x.ok { acc = wrapping_add(acc, widen_u64(x.len)); } }"
+                                    .as_bytes()
+                            );
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn test_perf_owned_copy_size() -> bool {

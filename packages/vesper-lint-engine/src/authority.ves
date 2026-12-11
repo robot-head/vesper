@@ -1,11 +1,16 @@
-// L0401 for a closed, checked package with only literal and block expressions.
-// This very small subset admits no calls, effect operations, dynamic dispatch,
+// L0401 for closed, checked packages with call-free expression bodies.
+// This subset admits no calls, effect operations, dynamic dispatch,
 // foreign operations, or generated computation. Do not infer a transitive
 // effect closure merely from missing names in a general checked AST.
-use @vesper/ast::{Ast, ExprNode, expr_at, EX_BLOCK, EX_LITERAL};
+use @vesper/ast::{Ast, EX_BLOCK, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, expr_at};
 use @vesper-std/toml::{Doc, parse};
 
 pub const UNUSED_AUTHORITY: u64 = 401;
+
+const NO_CAPABILITY: u8 = 0;
+const FS_CAPABILITY: u8 = 1;
+const NET_CAPABILITY: u8 = 2;
+const ENV_CAPABILITY: u8 = 3;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -47,20 +52,62 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     true
 }
 
-fn host_capability(in name: Slice[u8]) -> bool {
-    name.eq(in "Fs".as_bytes()) || name.eq(in "Net".as_bytes()) || name.eq(in "Env".as_bytes())
+pub fn capability_name(code: u8) -> Str {
+    match code {
+        FS_CAPABILITY => "Fs",
+        NET_CAPABILITY => "Net",
+        ENV_CAPABILITY => "Env",
+        _ => "",
+    }
+}
+
+fn host_capability(in name: Slice[u8]) -> u8 {
+    if name.eq(in capability_name(FS_CAPABILITY).as_bytes()) {
+        FS_CAPABILITY
+    } else if name.eq(in capability_name(NET_CAPABILITY).as_bytes()) {
+        NET_CAPABILITY
+    } else if name.eq(in capability_name(ENV_CAPABILITY).as_bytes()) {
+        ENV_CAPABILITY
+    } else {
+        NO_CAPABILITY
+    }
+}
+
+// An unused entry contributes one byte to caller-owned storage. Its
+// capacity may be based on the manifest length, since every entry must be
+// spelled in the manifest.
+pub fn collect_authority(
+    in manifest: Slice[u8],
+    in checked: Ast,
+    inout unused: ChunkSeq[u8]
+) -> bool {
+    let audit = audit_authority(in manifest, in checked);
+    if audit.complete {
+        for i in 0..audit.unused.len() {
+            if let Option::Some(name) = audit.unused.try_get(i) {
+                unused.push(host_capability(in name.as_slice()));
+            }
+        }
+    }
+    audit.complete
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
     if manifest.len() == 0 {
         return unavailable();
     }
-    // Exhaustively admit only a self-contained constant-expression package.
+    // Scan all bodies, including nested expressions and unreachable functions.
     // AST arenas include nested expressions: encountering any unmodelled
     // node must decline the audit, not assume it has no host effects.
     for i in 0..checked.exprs.len() {
-        let e: ExprNode = expr_at(in checked, wrapping_u32(i));
-        if e.kind != EX_LITERAL && e.kind != EX_BLOCK {
+        let kind = expr_at(in checked, wrapping_u32(i)).kind;
+        if kind != EX_LITERAL
+            && kind != EX_BLOCK
+            && kind != EX_NAME
+            && kind != EX_IF
+            && kind != EX_TUPLE
+            && kind != EX_FIELD
+        {
             return unavailable();
         }
     }
@@ -93,7 +140,7 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
             Option::Some(value) => value,
             Option::None => return unavailable(),
         };
-        if host_capability(in value.as_slice())
+        if host_capability(in value.as_slice()) != NO_CAPABILITY
             && checked.names.lookup_view(in value.as_slice()) == Option::None
         {
             unused.push(sink value);
@@ -121,6 +168,15 @@ test {
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
         let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_audit_call_free_package() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn choose(flag: bool, a: u64, b: u64) -> (u64, u64) { if flag { (a, b) } else { (b, a) } }"
+        );
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        audit.complete && audit.unused.len() == 1
     }
 
     fn test_audit_refuses_target_specific_manifests() -> bool {

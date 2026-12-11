@@ -1,33 +1,58 @@
 // Advisory §19.6 lints. Match checked, unoptimized Place IR; source tokens
 // distinguish an explicit `sink` from Vesper's default by-value pass mode.
-// No L0204 without a checked Alloc allocation site; current heap intrinsics
-// do not request that effect. No L0301 without a witnessed refactor: an
-// intact, stationary inout loan can legally cross abortable arithmetic.
-use @vesper/ast::{Ast, FnNode, list_len, none};
+use @vesper/ast::{
+    ArgNode, Ast, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none, pat_at,
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_LITERAL, EX_NAME, LIT_INT
+};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
-use @vesper/check-data::world::{Adt, Variant};
-use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node};
+use @vesper/check-data::util::{bytes_at, push_decimal, same_bytes};
+use @vesper/check-data::world::{Adt, Variant, bounds_new, read_mode};
+use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper-std/arena::{idx_from_raw};
 use @vesper/front::{Tokens};
-use @vesper/front::kinds::{k_sink};
+use @vesper/front::kinds::{
+    k_block_comment, k_colon_colon, k_comma, k_comment, k_float, k_int, k_l_bracket, k_l_paren,
+    k_lower, k_r_bracket, k_r_paren, k_semi, k_sink, k_suffixed_float, k_suffixed_int, k_whitespace
+};
+use @vesper/front::lex::{token_end};
 use @vesper/lint::{LintFail, analyze_modes};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
-use self::idioms::{IdiomFinding};
+use self::idioms::{IdiomFinding, binary_local_replacement, nested_mask_replacement};
 
 const MODE: u64 = 103;
 const VIEW_COPY: u64 = 105;
+const ALLOC_TO_REGION: u64 = 204;
 const FIP_FIELD_LAYOUT: u64 = 205;
+const CHECKED_ARITH_HAZARD: u64 = 301;
 const CANONICAL: u64 = 302;
 
 const MODE_INOUT: u8 = 0;
 const MODE_SINK: u8 = 1;
+const ALLOC_GROWING_SEQUENCE: u8 = 1;
+const STMT_LET: u8 = 1;
+const STMT_EXPR: u8 = 2;
+const PAT_BIND: u8 = 2;
+const REGION_VALUE_NAME: Str = "lint_region_value";
+const REGION_NAME: Str = "lint_region";
+const REGION_CELL_NAME: Str = "lint_region_cell";
+const REGION_INDEX_NAME: Str = "lint_region_index";
 const CANONICAL_MASK: u8 = 0;
 const CANONICAL_NESTED_MASK: u8 = 1;
 const CANONICAL_SHIFT: u8 = 2;
+const CANONICAL_MASK_ON_LEFT: u8 = 3;
+const CANONICAL_OUTER_MASK: u8 = 4;
+const CANONICAL_SIMD_BROADCAST: u8 = 6;
+// The variant payload for a checked shift chain is the sum of its counts.
+const CANONICAL_SHIFT_CHAIN_BASE: u8 = 32;
+const VECTOR_ARGS: u64 = 2;
+const MAX_VECTOR_LANES: u64 = 64;
+const VECTOR_FROM: Str = "Lanes { intrinsic: From, shape: ";
 
 const MAX_FUNCTIONS: u64 = 256;
 const MAX_ACTIONS: u64 = 16384;
 const MAX_WORK: u64 = 1000000;
 const MAX_CALL_DEPTH: u64 = 64;
+const MAX_ESCAPE_ROOTS: u64 = 64;
 
 // `analyze_modes` result: work, count, then (function, start, end,
 // parameter, message length, packed message) per finding.
@@ -67,10 +92,27 @@ const COPY_SRC_SLICE: u64 = 4;
 const COPY_EXTEND: u64 = 5;
 const COPY_INSPECT_READ: u64 = 6;
 const COPY_LEN: u64 = 7;
+const COPY_INDEX_INSTS: u64 = 9;
+const COPY_SCAN_INSTS: u64 = 10;
+const SEQ_FIND_BYTE: Str = "FindByte";
 const SEQ_NEW: Str = "New";
 const SEQ_AS_SLICE: Str = "AsSlice";
 const SEQ_EXTEND: Str = "Extend";
 const SEQ_LEN: Str = "Len";
+const SLICE_LEN: Str = "SliceLen";
+const SLICE_GET: Str = "SliceGet";
+const SEQ_WITH_CAPACITY: Str = "WithCapacity";
+const SEQ_PUSH: Str = "Push";
+const SEQ_RESERVE: Str = "Reserve";
+const SEQ_POP: Str = "Pop";
+const SEQ_CLEAR: Str = "Clear";
+const SEQ_TRUNCATE: Str = "Truncate";
+const SEQ_RESIZE: Str = "Resize";
+const SEQ_LAST: Str = "Last";
+const SEQ_TRY_GET: Str = "TryGet";
+const SEQ_GET: Str = "Get";
+const SEQ_TRY_SET: Str = "TrySet";
+const FIELD_PATH_SEPARATOR: u8 = 46;
 const FIP_BOX_NEW: Str = "BoxNew";
 const BOX_PATTERN: Str = "Box";
 const QUALIFIED_BOX_PATTERN: Str = "Box::Box";
@@ -88,6 +130,9 @@ const DATA_FIELDS: u64 = 2;
 const DATA_FIELD_WORDS: u64 = 2;
 const DATA_FIELD_VALUE: u64 = 1;
 const MATCH_ARMS: u64 = 2;
+const DIAMOND_BLOCKS: u64 = 4;
+const BRANCH_YES: u64 = 1;
+const BRANCH_NO: u64 = 2;
 const JUMP_COUNT: u64 = 1;
 const JUMP_VALUE: u64 = 2;
 const LEFT: u64 = 1;
@@ -108,7 +153,37 @@ const WRAP_SHIFT_LEFT: Str = "<<%";
 const WRAP_SHIFT_RIGHT: Str = ">>%";
 
 pub fn substructural_rule(code: u64) -> bool {
-    code == MODE || code == VIEW_COPY || code == FIP_FIELD_LAYOUT || code == CANONICAL
+    code == MODE
+        || code == VIEW_COPY
+        || code == ALLOC_TO_REGION
+        || code == FIP_FIELD_LAYOUT
+        || code == CHECKED_ARITH_HAZARD
+        || code == CANONICAL
+}
+
+pub fn substructural_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    item: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    if item.code != CANONICAL {
+        return Option::None;
+    }
+    if item.variant >= CANONICAL_SHIFT_CHAIN_BASE {
+        return shift_chain_replacement(in tokens, in bytes, item);
+    }
+    if item.variant == CANONICAL_SIMD_BROADCAST {
+        return simd_broadcast_replacement(in tokens, in bytes, item);
+    }
+    if item.variant == CANONICAL_NESTED_MASK || item.variant == CANONICAL_OUTER_MASK {
+        return nested_mask_replacement(
+            in tokens,
+            in bytes,
+            item,
+            item.variant == CANONICAL_OUTER_MASK
+        );
+    }
+    binary_local_replacement(in tokens, in bytes, item, item.variant == CANONICAL_MASK_ON_LEFT)
 }
 
 pub fn substructural_message(item: IdiomFinding) -> Str {
@@ -118,13 +193,25 @@ pub fn substructural_message(item: IdiomFinding) -> Str {
         } else {
             "this inout parameter is never written; consider `in` and updating its callers"
         }
+    } else if item.code == ALLOC_TO_REGION {
+        if item.variant == ALLOC_GROWING_SEQUENCE {
+            "this sequence can allocate as it grows and stays local; consider a lexical Region if its growth bound and failure behavior can be preserved"
+        } else {
+            "this heap allocation stays local; consider a lexical Region if its capacity and failure behavior can be preserved"
+        }
     } else if item.code == VIEW_COPY {
-        "this byte buffer is copied only for inspection; consider binding a shared `as_slice()` view of the source"
+        "this buffer is copied only for inspection; consider binding a shared `as_slice()` view of the source"
     } else if item.code == FIP_FIELD_LAYOUT {
         "this reconstruction shifts retained fields in a size-compatible reuse slot; consider preserving their layout"
+    } else if item.code == CHECKED_ARITH_HAZARD {
+        "this checked arithmetic can raise Fail while a field is moved out in an inout refactor (E0402). Compute before moving the field or handle failure before unwinding"
     } else if item.variant == CANONICAL_SHIFT {
         "shifting this integer by zero leaves it unchanged"
-    } else if item.variant == CANONICAL_NESTED_MASK {
+    } else if item.variant >= CANONICAL_SHIFT_CHAIN_BASE {
+        "these same-direction shifts can be combined into one shift by their total count"
+    } else if item.variant == CANONICAL_SIMD_BROADCAST {
+        "these SIMD lanes repeat one scalar value; use `Vec::splat` to broadcast it"
+    } else if item.variant == CANONICAL_NESTED_MASK || item.variant == CANONICAL_OUTER_MASK {
         "one of these nested integer masks is redundant"
     } else {
         "this integer mask leaves its operand unchanged"
@@ -334,6 +421,14 @@ fn seq(in world: LintWorld, inst: InstRow, in label: Str, args: u64) -> bool {
     builtin(in world, inst, Op::Seq, PoolKind::MakeSeq, in label, args)
 }
 
+fn checked_sequence_get(in world: LintWorld, inst: InstRow) -> bool {
+    if inst.op != Op::Seq || inst.n != arg_offset(2) || operand(in world, inst, ARG_COUNT) != 2 {
+        return false;
+    }
+    let pool = world.l.program.pool_row(operand(in world, inst, 0));
+    pool.kind == PoolKind::MakeSeq && name_is(in world, widen_u64(pool.label), in SEQ_GET)
+}
+
 fn rooted_read(in world: LintWorld, inst: InstRow, root: u64, pass: u8) -> bool {
     inst.op == Op::Read
         && operand(in world, inst, 0) == root
@@ -377,20 +472,23 @@ fn parameter_has_type(in world: LintWorld, row: FnRow, read: InstRow, pass: u8) 
     false
 }
 
-fn byte_container(in world: LintWorld, ty: u32, container: u32) -> bool {
+fn scalar_container_element(in world: LintWorld, ty: u32, container: u32) -> Option[u32] {
     let t = world.l.ctx.types.node(ty);
     if t.kind != TyKind::Named || t.name != container || t.n != 1 {
-        return false;
+        return Option::None;
     }
     let elem = world.l.ctx.types.node(world.l.ctx.types.arg(ty, 0));
-    elem.kind == TyKind::Named && elem.n == 0 && elem.name == world.l.ctx.world.k.u8_
+    if elem.kind == TyKind::Named && elem.n == 0 && world.l.ctx.world.k.is_scalar(elem.name) {
+        Option::Some(elem.name)
+    } else {
+        Option::None
+    }
 }
 
 // Match the entire straight-line body, not just a copy followed by a read:
-// fresh bytes are extended once from a whole shared sequence parameter, then
-// only their length is returned. No alias can outlive the body, and no
-// write, escape or opaque call can intervene. An immutable source parameter
-// makes binding its shared view legal for the whole block.
+// A fresh buffer of copy scalars is extended once from a shared parameter,
+// then only inspected. Matching the body proves there is no intervening
+// write or escape. The shared parameter permits a view for the whole block.
 fn redundant_view_copy(
     in world: LintWorld,
     f: FnNode,
@@ -402,13 +500,24 @@ fn redundant_view_copy(
         return;
     }
     let block = world.l.program.block(row.b0);
-    if block.term != Term::Return || block.ic != COPY_LEN_INSTS {
+    if block.term != Term::Return
+        || (block.ic != COPY_LEN_INSTS
+            && block.ic != COPY_INDEX_INSTS
+            && block.ic != COPY_SCAN_INSTS)
+    {
         return;
     }
     let fresh = instruction_at(in world, block, 0);
     let bind = instruction_at(in world, block, COPY_BIND);
+    let element = match scalar_container_element(
+        in world,
+        fresh.ty,
+        world.l.ctx.world.k.chunk_seq
+    ) {
+        Option::Some(element) => element,
+        Option::None => return,
+    };
     if !seq(in world, fresh, in SEQ_NEW, 0)
-        || !byte_container(in world, fresh.ty, world.l.ctx.world.k.chunk_seq)
         || bind.op != Op::Bind
         || bind.n != SIMPLE_BIND_WORDS
         || operand(in world, bind, BIND_KIND) != Pat::Bind
@@ -430,7 +539,8 @@ fn redundant_view_copy(
         || src.ty != fresh.ty
         || !parameter_has_type(in world, row, src, TyPass::In)
         || !seq(in world, view, in SEQ_AS_SLICE, 1)
-        || !byte_container(in world, view.ty, world.l.ctx.world.k.slice)
+        || scalar_container_element(in world, view.ty, world.l.ctx.world.k.slice)
+            != Option::Some(element)
         || !uses_arg(in world, view, 0, src, TyPass::In, wrapping_add(src_root, 1))
         || !seq(in world, extend, in SEQ_EXTEND, 2)
         || !uses_arg(in world, extend, 0, dst, TyPass::Inout, tmp_place)
@@ -439,20 +549,648 @@ fn redundant_view_copy(
         return;
     }
     let inspect = instruction_at(in world, block, COPY_INSPECT_READ);
-    let length = instruction_at(in world, block, COPY_LEN);
-    if !rooted_read(in world, inspect, tmp, TyPass::In)
-        || inspect.ty != fresh.ty
-        || !uses_arg(in world, length, 0, inspect, TyPass::In, tmp_place)
-    {
+    if !rooted_read(in world, inspect, tmp, TyPass::In) || inspect.ty != fresh.ty {
         return;
     }
-    let returned = world.l.program.op(block.ta);
-    if !seq(in world, length, in SEQ_LEN, 1) || returned != widen_u64(length.dest) {
+    let probe = instruction_at(in world, block, wrapping_sub(block.ic, 1));
+    if world.l.program.op(block.ta) != widen_u64(probe.dest) {
+        return;
+    }
+    if block.ic != COPY_LEN_INSTS {
+        let argument = instruction_at(in world, block, wrapping_sub(block.ic, 2));
+        if (argument.op != Op::Read && argument.op != Op::Const)
+            || operand(in world, probe, wrapping_add(arg_offset(1), ARG_VALUE))
+                != widen_u64(argument.dest)
+        {
+            return;
+        }
+    }
+    let safe = if block.ic == COPY_LEN_INSTS {
+        seq(in world, probe, in SEQ_LEN, 1)
+            && uses_arg(in world, probe, 0, inspect, TyPass::In, tmp_place)
+    } else if block.ic == COPY_INDEX_INSTS {
+        seq(in world, probe, in SEQ_TRY_GET, 2)
+            && uses_arg(in world, probe, 0, inspect, TyPass::In, tmp_place)
+    } else {
+        let inspection_view = instruction_at(in world, block, COPY_LEN);
+        element == world.l.ctx.world.k.u8_
+            && seq(in world, inspection_view, in SEQ_AS_SLICE, 1)
+            && uses_arg(in world, inspection_view, 0, inspect, TyPass::In, tmp_place)
+            && seq(in world, probe, in SEQ_FIND_BYTE, 2)
+            && uses_arg(in world, probe, 0, inspection_view, TyPass::In, 0)
+    };
+    if !safe {
         return;
     }
     if extend.s0 < extend.s1 && extend.s0 >= widen_u64(f.start) && extend.s1 <= widen_u64(f.end) {
         finding(inout found, VIEW_COPY, fi, extend.s0, extend.s1, 0);
     }
+}
+
+// A checked use of an owned sequence at one of these operations keeps the
+// backing store local. Views are tracked separately from their owners.
+fn local_sequence_use(
+    in world: LintWorld,
+    inst: InstRow,
+    root: u64,
+    scalar_elements: bool
+) -> bool {
+    if inst.op != Op::Seq
+        || inst.n < arg_offset(1)
+        || operand(in world, inst, wrapping_add(ARG_START, ARG_ROOT)) != wrapping_add(root, 1)
+        || world.l.program.path(operand(in world, inst, wrapping_add(ARG_START, ARG_PATH))).n != 0
+    {
+        return false;
+    }
+    seq(in world, inst, in SEQ_LEN, 1)
+        || seq(in world, inst, in SEQ_AS_SLICE, 1)
+        || seq(in world, inst, in SEQ_PUSH, 2)
+        || seq(in world, inst, in SEQ_RESERVE, 2)
+        || seq(in world, inst, in SEQ_EXTEND, 2)
+        || seq(in world, inst, in SEQ_POP, 1)
+        || seq(in world, inst, in SEQ_CLEAR, 1)
+        || seq(in world, inst, in SEQ_TRUNCATE, 2)
+        || seq(in world, inst, in SEQ_RESIZE, 3)
+        || seq(in world, inst, in SEQ_TRY_SET, 3)
+        || (scalar_elements
+            && (seq(in world, inst, in SEQ_LAST, 1)
+                || seq(in world, inst, in SEQ_TRY_GET, 2)
+                || checked_sequence_get(in world, inst)))
+}
+
+fn local_view_use(in world: LintWorld, inst: InstRow, scalar_elements: bool) -> bool {
+    if inst.op != Op::Seq
+        || inst.n < arg_offset(1)
+        || operand(in world, inst, ARG_START) != widen_u64(TyPass::In)
+        || world.l.program.path(operand(in world, inst, wrapping_add(ARG_START, ARG_PATH))).n != 0
+    {
+        return false;
+    }
+    seq(in world, inst, in SLICE_LEN, 1)
+        || seq(in world, inst, in SEQ_FIND_BYTE, 2)
+        || (scalar_elements
+            && (seq(in world, inst, in SLICE_GET, 2)
+                || seq(in world, inst, in SEQ_TRY_GET, 2)
+                || seq(in world, inst, in SEQ_LAST, 1)))
+}
+
+fn track_value(inout values: ChunkSeq[u64], dest: u32, place: u64) -> bool {
+    let index = widen_u64(dest);
+    if index >= values.len() {
+        values.resize(wrapping_add(index, 1), 0);
+    }
+    if values.try_get(index).unwrap_or(0) != 0 {
+        return false;
+    }
+    let _ = values.try_set(index, place);
+    true
+}
+
+fn track_root(inout roots: ChunkSeq[u64], root: u64) -> bool {
+    if has_root(in roots, root) {
+        return false;
+    }
+    roots.push(root);
+    true
+}
+
+fn allocation_value(in values: ChunkSeq[u64], index: u64) -> u64 {
+    values.try_get(index).unwrap_or(0)
+}
+
+fn allocation_root(place: u64) -> u64 {
+    if place == NO_ROW {
+        NO_ROW
+    } else {
+        wrapping_sub(place, 1)
+    }
+}
+
+fn box_pattern_consumes(in world: LintWorld, inst: InstRow) -> bool {
+    if inst.op != Op::Bind
+        || inst.n <= PAT_FIELDS
+        || operand(in world, inst, BIND_KIND) != Pat::Constructor
+    {
+        return false;
+    }
+    let name = operand(in world, inst, wrapping_add(BIND_KIND, PAT_CTOR_NAME));
+    operand(in world, inst, wrapping_add(BIND_KIND, PAT_CTOR_COUNT)) == 1
+        && (name_is(in world, name, in BOX_PATTERN)
+            || name_is(in world, name, in QUALIFIED_BOX_PATTERN))
+}
+
+// A checked bind introduces a fresh place. Follow ownership through direct
+// binds, including those in CFG blocks emitted before their predecessor.
+// All other value uses must be known in-place operations or destructures.
+fn nonescaping_allocation(
+    in world: LintWorld,
+    row: FnRow,
+    fresh: InstRow,
+    boxed: bool,
+    scalar_elements: bool,
+    needs_growth: bool,
+    inout work: u64
+) -> bool {
+    let mut values = ChunkSeq::new[u64]();
+    let _ = track_value(inout values, fresh.dest, NO_ROW);
+    let mut views = ChunkSeq::new[u64]();
+    let mut roots = ChunkSeq::new[u64]();
+    let mut view_roots = ChunkSeq::new[u64]();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 0..row.bc {
+            let block = world.l.program.block(wrapping_add(row.b0, b));
+            for j in 0..block.ic {
+                let inst = instruction_at(in world, block, j);
+                work = wrapping_add(work, 1);
+                if work > MAX_WORK {
+                    return false;
+                }
+                if inst.op == Op::Bind
+                    && inst.n == SIMPLE_BIND_WORDS
+                    && operand(in world, inst, BIND_KIND) == Pat::Bind
+                {
+                    let value = operand(in world, inst, BIND_VALUE);
+                    let root = operand(in world, inst, BIND_SLOT);
+                    if allocation_value(in values, value) != 0 {
+                        changed = track_root(inout roots, root) || changed;
+                    } else if allocation_value(in views, value) != 0 {
+                        changed = track_root(inout view_roots, root) || changed;
+                    }
+                } else if inst.op == Op::Read {
+                    let root = operand(in world, inst, 0);
+                    let owner = has_root(in roots, root);
+                    let view = has_root(in view_roots, root);
+                    if !owner && !view {
+                        continue;
+                    }
+                    if world.l.program.path(operand(in world, inst, READ_PATH)).n != 0
+                        || operand(in world, inst, READ_PROJECTION_COUNT) != 0
+                    {
+                        return false;
+                    }
+                    let place = wrapping_add(root, 1);
+                    if owner {
+                        changed = track_value(inout values, inst.dest, place) || changed;
+                    } else {
+                        changed = track_value(inout views, inst.dest, place) || changed;
+                    }
+                } else if !boxed && seq(in world, inst, in SEQ_AS_SLICE, 1) {
+                    let arg = operand(in world, inst, wrapping_add(ARG_START, ARG_VALUE));
+                    let owner = allocation_value(in values, arg);
+                    if owner != 0
+                        && local_sequence_use(
+                            in world,
+                            inst,
+                            allocation_root(owner),
+                            scalar_elements
+                        )
+                    {
+                        changed = track_value(inout views, inst.dest, NO_ROW) || changed;
+                    }
+                }
+                if wrapping_add(roots.len(), view_roots.len()) > MAX_ESCAPE_ROOTS {
+                    return false;
+                }
+            }
+        }
+    }
+    let mut saw_growth = false;
+    let mut saw_sequence_use = false;
+    for b in 0..row.bc {
+        let block = world.l.program.block(wrapping_add(row.b0, b));
+        for j in 0..block.ic {
+            let inst = instruction_at(in world, block, j);
+            work = wrapping_add(work, wrapping_add(1, inst.n));
+            if work > MAX_WORK {
+                return false;
+            }
+            // These instructions can contain captures outside SSA operands.
+            if inst.op == Op::Closure
+                || inst.op == Op::Handle
+                || (inst.op == Op::Loop && inst.n != 0)
+            {
+                return false;
+            }
+            if inst.op == Op::Write {
+                let dest = wrapping_u32(operand(in world, inst, 0));
+                if write_touches_allocation(in world, dest, in roots)
+                    || (view_roots.len() != 0
+                        && write_touches_allocation(in world, dest, in view_roots))
+                {
+                    return false;
+                }
+            }
+            for i in 0..inst.n {
+                if world.l.program.tag(wrapping_add(inst.a, i)) != Tag::Value {
+                    continue;
+                }
+                let value = operand(in world, inst, i);
+                let owner = allocation_value(in values, value);
+                let view = allocation_value(in views, value) != 0;
+                if owner == 0 && !view {
+                    continue;
+                }
+                if i == BIND_VALUE
+                    && inst.op == Op::Bind
+                    && ((inst.n == SIMPLE_BIND_WORDS
+                        && operand(in world, inst, BIND_KIND) == Pat::Bind)
+                        || operand(in world, inst, BIND_KIND) == Pat::Wild
+                        || (boxed && box_pattern_consumes(in world, inst)))
+                {
+                    continue;
+                }
+                if i != wrapping_add(ARG_START, ARG_VALUE) {
+                    return false;
+                }
+                if view {
+                    if !local_view_use(in world, inst, scalar_elements) {
+                        return false;
+                    }
+                } else {
+                    if boxed
+                        || !local_sequence_use(
+                            in world,
+                            inst,
+                            allocation_root(owner),
+                            scalar_elements
+                        )
+                    {
+                        return false;
+                    }
+                    saw_sequence_use = true;
+                    if needs_growth && !saw_growth {
+                        saw_growth = seq(in world, inst, in SEQ_PUSH, 2)
+                            || ((seq(in world, inst, in SEQ_RESERVE, 2)
+                                || seq(in world, inst, in SEQ_RESIZE, 3))
+                                && positive_argument(in world, block, inst, j, 1, inout work));
+                    }
+                }
+            }
+        }
+        work = wrapping_add(work, wrapping_add(1, block.tn));
+        if work > MAX_WORK {
+            return false;
+        }
+        for i in 0..block.tn {
+            let at = wrapping_add(block.ta, i);
+            if world.l.program.tag(at) == Tag::Value {
+                let value = world.l.program.op(at);
+                if allocation_value(in views, value) != 0
+                    || (allocation_value(in values, value) != 0
+                        && !(boxed && i == 0 && block.term == Term::Match))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    boxed || (saw_sequence_use && (!needs_growth || saw_growth))
+}
+
+fn has_root(in roots: ChunkSeq[u64], root: u64) -> bool {
+    for i in 0..roots.len() {
+        if roots.try_get(i) == Option::Some(root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn write_touches_allocation(in world: LintWorld, dest: u32, in roots: ChunkSeq[u64]) -> bool {
+    let dest_len = world.l.ctx.names.size(dest);
+    if dest_len == 0 {
+        return true;
+    }
+    for j in 0..roots.len() {
+        let name = wrapping_u32(roots.try_get(j).unwrap_or(NO_ROW));
+        let len = world.l.ctx.names.size(name);
+        if dest == name {
+            return true;
+        }
+        if dest_len > len && world.l.ctx.names.byte(dest, len) == FIELD_PATH_SEPARATOR {
+            let mut same = true;
+            for i in 0..len {
+                same = same && world.l.ctx.names.byte(dest, i) == world.l.ctx.names.byte(name, i);
+            }
+            if same {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn positive_argument(
+    in world: LintWorld,
+    block: BlockRow,
+    call: InstRow,
+    index: u64,
+    arg: u64,
+    inout work: u64
+) -> bool {
+    let argument = operand(in world, call, wrapping_add(arg_offset(arg), ARG_VALUE));
+    let mut prev = index;
+    while prev > 0 && work < MAX_WORK {
+        prev = wrapping_sub(prev, 1);
+        work = wrapping_add(work, 1);
+        let inst = instruction_at(in world, block, prev);
+        if widen_u64(inst.dest) == argument {
+            return inst.op == Op::Const
+                && operand(in world, inst, 0) == Lit::Int
+                && operand(in world, inst, LITERAL_LOW) > 0
+                && operand(in world, inst, LITERAL_HIGH) == 0;
+        }
+    }
+    false
+}
+
+fn allocation_to_region(
+    in world: LintWorld,
+    f: FnNode,
+    row: FnRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+    inout work: u64
+) {
+    if f.fip {
+        return;
+    }
+    for b in 0..row.bc {
+        let block = world.l.program.block(wrapping_add(row.b0, b));
+        for j in 0..block.ic {
+            if work >= MAX_WORK {
+                return;
+            }
+            let inst = instruction_at(in world, block, j);
+            if inst.s0 >= inst.s1 || inst.s0 < widen_u64(f.start) || inst.s1 > widen_u64(f.end) {
+                continue;
+            }
+            let boxed = builtin(in world, inst, Op::Fip, PoolKind::MakeFip, in FIP_BOX_NEW, 1);
+            // Resolved heap constructors are allocation evidence even in the
+            // current prelude, where these intrinsics lack an explicit Alloc row.
+            let with_capacity = seq(in world, inst, in SEQ_WITH_CAPACITY, 1);
+            let seq_alloc = with_capacity
+                && positive_argument(in world, block, inst, j, 0, inout work);
+            let needs_growth = !seq_alloc && (with_capacity || seq(in world, inst, in SEQ_NEW, 0));
+            if !boxed && !seq_alloc && !needs_growth {
+                continue;
+            }
+            let ty = world.l.ctx.types.node(inst.ty);
+            let expected = if boxed {
+                world.l.ctx.world.k.box_
+            } else {
+                world.l.ctx.world.k.chunk_seq
+            };
+            if ty.kind != TyKind::Named || ty.name != expected || ty.n != 1 {
+                continue;
+            }
+            let element = world.l.ctx.types.node(world.l.ctx.types.arg(inst.ty, 0));
+            let scalar_elements = element.kind == TyKind::Named
+                && element.n == 0
+                && world.l.ctx.world.k.is_scalar(element.name);
+            if nonescaping_allocation(
+                in world,
+                row,
+                inst,
+                boxed,
+                scalar_elements,
+                needs_growth,
+                inout work
+            ) {
+                let variant = if needs_growth {
+                    ALLOC_GROWING_SEQUENCE
+                } else {
+                    0
+                };
+                finding(inout found, ALLOC_TO_REGION, fi, inst.s0, inst.s1, variant);
+            }
+        }
+    }
+}
+
+pub copy struct AllocationBody {
+    start: u64,
+    end: u64
+}
+
+fn allocation_stmt(in ast: Ast, body: ExprNode, i: u64) -> Option[StmtNode] {
+    ast.stmts.get(idx_from_raw[StmtNode](list_at(in ast, body.a, i)))
+}
+
+fn allocation_arg(in ast: Ast, call: ExprNode) -> Option[ExprNode] {
+    if call.kind != EX_CALL || list_len(in ast, call.c) != 1 {
+        return Option::None;
+    }
+    let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, call.c, 0)))?;
+    if arg.explicit || list_len(in ast, arg.projections) != 0 {
+        return Option::None;
+    }
+    Option::Some(expr_at(in ast, arg.expr))
+}
+
+fn allocation_method(in ast: Ast, call: ExprNode, binding: u32, in expected: Str) -> bool {
+    let method = expr_at(in ast, call.a);
+    let receiver = expr_at(in ast, method.a);
+    let name = lint_name_bytes(in ast, method.b);
+    method.kind == EX_FIELD
+        && receiver.kind == EX_NAME
+        && receiver.a == binding
+        && same_bytes(in name.as_slice(), in expected.as_bytes())
+}
+
+fn allocation_span(inst: InstRow, e: ExprNode) -> bool {
+    inst.s0 == widen_u64(e.start) && inst.s1 == widen_u64(e.end)
+}
+
+fn checked_word_sequence(
+    in world: LintWorld,
+    row: FnRow,
+    ctor: ExprNode,
+    push: ExprNode,
+    lookup: ExprNode,
+    in lookup_label: Str
+) -> bool {
+    let mut constructor = false;
+    let mut append = false;
+    let mut read = false;
+    for b in 0..row.bc {
+        let block = world.l.program.block(wrapping_add(row.b0, b));
+        for i in 0..block.ic {
+            let inst = instruction_at(in world, block, i);
+            if allocation_span(inst, ctor) && seq(in world, inst, in SEQ_WITH_CAPACITY, 1) {
+                let ty = world.l.ctx.types.node(inst.ty);
+                constructor = ty.kind == TyKind::Named
+                    && ty.name == world.l.ctx.world.k.chunk_seq
+                    && ty.n == 1
+                    && world.l.ctx.types.name(world.l.ctx.types.arg(inst.ty, 0))
+                        == world.l.ctx.world.k.u64_;
+            } else if allocation_span(inst, push) && seq(in world, inst, in SEQ_PUSH, 2) {
+                append = true;
+            } else if allocation_span(inst, lookup)
+                && (
+                    if lookup_label == SEQ_GET {
+                        checked_sequence_get(in world, inst)
+                    } else {
+                        seq(in world, inst, in SEQ_TRY_GET, 2)
+                    }
+                )
+            {
+                read = true;
+            }
+        }
+    }
+    constructor && append && read
+}
+
+fn region_source_names_free(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    for i in token_lower_bound(in tokens, start)..tokens.start.len() {
+        if simd_token_start(in tokens, i) >= end {
+            break;
+        }
+        let kind = simd_token_kind(in tokens, i);
+        if kind == k_comment() || kind == k_block_comment() {
+            return false;
+        }
+        let lo = simd_token_start(in tokens, i);
+        let hi = token_end(in tokens, i);
+        let relative = if wrapping_sub(hi, lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes()) {
+            wrapping_add(lo, 2)
+        } else {
+            lo
+        };
+        if bytes[relative..hi].eq(in REGION_NAME.as_bytes())
+            || bytes[relative..hi].eq(in REGION_CELL_NAME.as_bytes())
+            || bytes[relative..hi].eq(in REGION_VALUE_NAME.as_bytes())
+            || bytes[relative..hi].eq(in REGION_INDEX_NAME.as_bytes())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn allocation_mentions_owner(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in name: Slice[u8],
+    e: ExprNode
+) -> bool {
+    for i in token_lower_bound(in tokens, widen_u64(e.start))..tokens.start.len() {
+        let lo = simd_token_start(in tokens, i);
+        if lo >= widen_u64(e.end) {
+            break;
+        }
+        let hi = token_end(in tokens, i);
+        let raw = wrapping_sub(hi, lo) > 2 && bytes_at(in bytes, lo, in "r#".as_bytes());
+        let start = if raw { wrapping_add(lo, 2) } else { lo };
+        if bytes[start..hi].eq(in name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Keep the original reservation at the original point and through the same
+// scope. A failed allocator request must still exit before either operand is
+// evaluated. The append fits the reservation, and the region holds one word.
+pub fn allocation_region_replacement(
+    in ast: Ast,
+    in world: LintWorld,
+    in facts: LintFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    item: IdiomFinding,
+    inout replacement: ChunkSeq[u8]
+) -> Option[AllocationBody] {
+    if item.code != ALLOC_TO_REGION || item.variant == ALLOC_GROWING_SEQUENCE {
+        return Option::None;
+    }
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK || list_len(in ast, body.a) != 2 {
+        return Option::None;
+    }
+    let declaration = allocation_stmt(in ast, body, 0)?;
+    let append = allocation_stmt(in ast, body, 1)?;
+    let binding = pat_at(in ast, declaration.pat);
+    let ctor = expr_at(in ast, declaration.value);
+    let push = expr_at(in ast, append.value);
+    let lookup = expr_at(in ast, body.b);
+    let checked_lookup = allocation_method(in ast, lookup, binding.a, in "get");
+    if declaration.kind != STMT_LET
+        || !declaration.mutable
+        || binding.kind != PAT_BIND
+        || append.kind != STMT_EXPR
+        || item.start != widen_u64(ctor.start)
+        || item.end != widen_u64(ctor.end)
+        || !allocation_method(in ast, push, binding.a, in "push")
+        || !(checked_lookup || allocation_method(in ast, lookup, binding.a, in "try_get"))
+    {
+        return Option::None;
+    }
+    let capacity = allocation_arg(in ast, ctor)?;
+    let value = allocation_arg(in ast, push)?;
+    let index = allocation_arg(in ast, lookup)?;
+    let amount = lit_at(in ast, capacity.a);
+    let start = widen_u64(body.start);
+    let end = widen_u64(body.end);
+    if capacity.kind != EX_LITERAL
+        || amount.kind != LIT_INT
+        || amount.neg
+        || amount.hi != 0
+        || amount.bits == 0
+        || start >= end
+        || end > bytes.len()
+        || value.start >= value.end
+        || value.start < body.start
+        || value.end > body.end
+        || index.start >= index.end
+        || index.start < body.start
+        || index.end > body.end
+        || !region_source_names_free(in tokens, in bytes, widen_u64(f.start), end)
+    {
+        return Option::None;
+    }
+    let owner = lint_name_bytes(in ast, binding.a);
+    if allocation_mentions_owner(in tokens, in bytes, in owner.as_slice(), value)
+        || allocation_mentions_owner(in tokens, in bytes, in owner.as_slice(), index)
+    {
+        return Option::None;
+    }
+    let row = row_for(in world, in facts, item.function_index)?;
+    let label = if checked_lookup { SEQ_GET } else { SEQ_TRY_GET };
+    if !checked_word_sequence(in world, row, ctor, push, lookup, in label) {
+        return Option::None;
+    }
+    let mut delimiter = token_lower_bound(in tokens, widen_u64(ctor.end));
+    while simd_token_kind(in tokens, delimiter) == k_whitespace() {
+        delimiter = wrapping_add(delimiter, 1);
+    }
+    if simd_token_kind(in tokens, delimiter) != k_semi() {
+        return Option::None;
+    }
+    replacement.extend(in bytes[start..token_end(in tokens, delimiter)]);
+    replacement.extend(in " let lint_region_value: u64 = ".as_bytes());
+    replacement.extend(in bytes[widen_u64(value.start)..widen_u64(value.end)]);
+    replacement.extend(in "; let lint_region_index: u64 = ".as_bytes());
+    replacement.extend(in bytes[widen_u64(index.start)..widen_u64(index.end)]);
+    replacement.extend(in "; if lint_region_index == 0 { ".as_bytes());
+    if !checked_lookup {
+        replacement.extend(in "Option::Some(".as_bytes());
+    }
+    replacement.extend(
+        in "region lint_region(8) { let lint_region_cell = lint_region.box(lint_region_value); lint_region.get(lint_region_cell) }"
+            .as_bytes()
+    );
+    if checked_lookup {
+        replacement
+            .extend(in " } else { Fail::raise(RuntimeError::IndexOutOfBounds) } }".as_bytes());
+    } else {
+        replacement.extend(in ") } else { Option::None } }".as_bytes());
+    }
+    Option::Some(AllocationBody { start: start, end: end })
 }
 
 fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
@@ -477,12 +1215,16 @@ fn variant_index(in world: LintWorld, adt: Adt, qualified: u64) -> Option[u64] {
     Option::None
 }
 
-fn u64_field_index(in world: LintWorld, variant: Variant, name: u64) -> Option[u64] {
+fn same_width_field_index(
+    in world: LintWorld,
+    variant: Variant,
+    name: u64,
+    ty: u32
+) -> Option[u64] {
     for i in 0..widen_u64(variant.fc) {
         let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
         if widen_u64(field.name) == name {
-            let ty = world.l.ctx.types.node(field.ty);
-            if ty.kind == TyKind::Named && ty.n == 0 && ty.name == world.l.ctx.world.k.u64_ {
+            if field.ty == ty {
                 return Option::Some(i);
             }
             return Option::None;
@@ -492,8 +1234,8 @@ fn u64_field_index(in world: LintWorld, variant: Variant, name: u64) -> Option[u
 }
 
 // Only a straight arm which destructures Box(E::Variant { binds... }) and
-// returns Box::new(E::Other { those same bindings... }). Requiring u64
-// fields and equal arity proves equal size and that declaration index is
+// returns Box::new(E::Other { those same bindings... }). One scalar field
+// type and equal arity prove equal size and that declaration index is
 // proportional to byte offset (same enum tag and fixed-width fields).
 // The optimizer can already reuse by total size; this advisory does not
 // claim that a field offset change blocks BoxReuse.
@@ -544,6 +1286,14 @@ fn fip_arm(
     {
         return Option::None;
     }
+    let field_type = world.l.ctx.world.field(widen_u64(src.fa)).ty;
+    let field_node = world.l.ctx.types.node(field_type);
+    if field_node.kind != TyKind::Named
+        || field_node.n != 0
+        || !world.l.ctx.world.k.is_scalar(field_node.name)
+    {
+        return Option::None;
+    }
     let mut slots = ChunkSeq::new[u64]();
     slots.resize(n, NO_ROW);
     for i in 0..n {
@@ -551,7 +1301,7 @@ fn fip_arm(
         if operand(in world, bind, wrapping_add(at, 1)) != Pat::Bind {
             return Option::None;
         }
-        let index = u64_field_index(in world, src, operand(in world, bind, at))?;
+        let index = same_width_field_index(in world, src, operand(in world, bind, at), field_type)?;
         if slots.try_get(index).unwrap_or(0) != NO_ROW {
             return Option::None;
         }
@@ -580,7 +1330,12 @@ fn fip_arm(
     used.resize(n, false);
     for i in 0..n {
         let at = wrapping_add(DATA_FIELDS, wrapping_mul(i, DATA_FIELD_WORDS));
-        let to_index = u64_field_index(in world, dst, operand(in world, data, at))?;
+        let to_index = same_width_field_index(
+            in world,
+            dst,
+            operand(in world, data, at),
+            field_type
+        )?;
         let read = instruction_at(in world, block, wrapping_add(i, 1));
         let name = operand(in world, read, 0);
         if operand(in world, data, wrapping_add(at, DATA_FIELD_VALUE)) != widen_u64(read.dest)
@@ -664,6 +1419,205 @@ fn fip_layout(
     }
 }
 
+// A consuming update that returns the same record is an inout refactor
+// candidate. Moving one of its noncopy fields before the checkpoint would
+// leave the caller's place incomplete until the replacement is installed.
+// The entry's move dominates a single diamond when both arms meet at the
+// same return. Outlined handlers are separate functions and aren't scanned.
+fn hazard_return(in world: LintWorld, row: FnRow, entry: BlockRow) -> Option[BlockRow] {
+    if row.bc == 1 {
+        return if entry.term == Term::Return {
+            Option::Some(entry)
+        } else {
+            Option::None
+        };
+    }
+    if row.bc != DIAMOND_BLOCKS || entry.term != Term::Branch {
+        return Option::None;
+    }
+    let yes = world.l.program.op(wrapping_add(entry.ta, BRANCH_YES));
+    let no = world.l.program.op(wrapping_add(entry.ta, BRANCH_NO));
+    if yes == 0 || no == 0 || yes == no || yes >= row.bc || no >= row.bc {
+        return Option::None;
+    }
+    let left = world.l.program.block(wrapping_add(row.b0, yes));
+    let right = world.l.program.block(wrapping_add(row.b0, no));
+    let join = world.l.program.op(left.ta);
+    if left.term != Term::Jump
+        || right.term != Term::Jump
+        || world.l.program.op(right.ta) != join
+        || join == 0
+        || join == yes
+        || join == no
+        || join >= row.bc
+    {
+        return Option::None;
+    }
+    let exit = world.l.program.block(wrapping_add(row.b0, join));
+    if exit.term == Term::Return {
+        Option::Some(exit)
+    } else {
+        Option::None
+    }
+}
+
+fn checked_arithmetic_checkpoint(
+    in world: LintWorld,
+    f: FnNode,
+    inst: InstRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if (inst.op == Op::Unary || inst.op == Op::Binary)
+        && inst.fallible != 0
+        && inst.s0 < inst.s1
+        && inst.s0 >= widen_u64(f.start)
+        && inst.s1 <= widen_u64(f.end)
+    {
+        let ty = world.l.ctx.types.node(inst.ty);
+        if ty.kind == TyKind::Named && ty.n == 0 && world.l.ctx.world.k.is_integer(ty.name) {
+            finding(inout found, CHECKED_ARITH_HAZARD, fi, inst.s0, inst.s1, 0);
+        }
+    }
+}
+
+fn checked_arithmetic_hazard(
+    in ast: Ast,
+    in world: LintWorld,
+    f: FnNode,
+    row: FnRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    if row.bc == 0 || list_len(in ast, f.generics) != 0 {
+        return;
+    }
+    let block = world.l.program.block(row.b0);
+    let exit = match hazard_return(in world, row, block) {
+        Option::Some(value) => value,
+        Option::None => return,
+    };
+    if block.ic < 3 || exit.ic == 0 {
+        return;
+    }
+    let rebuild_at = wrapping_sub(exit.ic, 1);
+    let rebuild = instruction_at(in world, exit, rebuild_at);
+    if rebuild.op != Op::Data || world.l.program.op(exit.ta) != widen_u64(rebuild.dest) {
+        return;
+    }
+    let ty = world.l.ctx.types.node(rebuild.ty);
+    let adt_index = world.l.ctx.world.lookup(ty.name);
+    if ty.kind != TyKind::Named
+        || adt_index == none()
+        || rebuild.n < DATA_FIELDS
+        || operand(in world, rebuild, 0) != widen_u64(ty.name)
+    {
+        return;
+    }
+    let adt = world.l.ctx.world.adt(adt_index);
+    let total = widen_u64(world.l.ctx.world.variant(widen_u64(adt.va)).fc);
+    if adt.is_enum
+        || total == 0
+        || operand(in world, rebuild, DATA_COUNT) != total
+        || rebuild.n != wrapping_add(DATA_FIELDS, wrapping_mul(total, DATA_FIELD_WORDS))
+    {
+        return;
+    }
+    let fields_at = wrapping_add(BIND_KIND, PAT_FIELDS);
+    let entry_end = if row.bc == 1 { rebuild_at } else { block.ic };
+    let mut bind_at = NO_ROW;
+    for i in 1..entry_end {
+        let bind = instruction_at(in world, block, i);
+        let record = instruction_at(in world, block, wrapping_sub(i, 1));
+        if record.ty == rebuild.ty
+            && rooted_read(in world, record, operand(in world, record, 0), TyPass::Sink)
+            && parameter_has_type(in world, row, record, TyPass::Sink)
+            && bind.op == Op::Bind
+            && bind.n >= fields_at
+            && operand(in world, bind, BIND_KIND) == Pat::Constructor
+            && operand(in world, bind, BIND_VALUE) == widen_u64(record.dest)
+            && operand(in world, bind, wrapping_add(BIND_KIND, PAT_CTOR_NAME)) == widen_u64(ty.name)
+        {
+            bind_at = i;
+            break;
+        }
+    }
+    if bind_at == NO_ROW {
+        return;
+    }
+    let bind = instruction_at(in world, block, bind_at);
+    let count = operand(in world, bind, wrapping_add(BIND_KIND, PAT_CTOR_COUNT));
+    if bind.n != wrapping_add(fields_at, wrapping_mul(count, PAT_FIELD_BIND_WORDS)) {
+        return;
+    }
+    let mut fields = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let at = wrapping_add(fields_at, wrapping_mul(i, PAT_FIELD_BIND_WORDS));
+        if operand(in world, bind, wrapping_add(at, 1)) != Pat::Bind {
+            return;
+        }
+        fields.push(operand(in world, bind, wrapping_add(at, PAT_FIELD_SLOT)));
+    }
+    let bounds = bounds_new();
+    let mut moved_field = false;
+    for i in wrapping_add(bind_at, 1)..entry_end {
+        let inst = instruction_at(in world, block, i);
+        if !moved_field && inst.op == Op::Read {
+            for field in 0..fields.len() {
+                if rooted_read(
+                    in world,
+                    inst,
+                    fields.try_get(field).unwrap_or(NO_ROW),
+                    TyPass::Sink
+                ) {
+                    moved_field = read_mode(
+                        in world.l.ctx.types,
+                        in world.l.ctx.names,
+                        in world.l.ctx.world,
+                        inst.ty,
+                        in bounds
+                    )
+                        != TyMode::Copy;
+                    break;
+                }
+            }
+        } else if moved_field {
+            if inst.op == Op::Write {
+                return;
+            }
+            checked_arithmetic_checkpoint(in world, f, inst, fi, inout found);
+        }
+    }
+    if moved_field && row.bc == DIAMOND_BLOCKS {
+        // A write could restore the moved field before the checkpoint.
+        for i in 1..row.bc {
+            let next = world.l.program.block(wrapping_add(row.b0, i));
+            for j in 0..next.ic {
+                if instruction_at(in world, next, j).op == Op::Write {
+                    return;
+                }
+            }
+        }
+        for i in 1..row.bc {
+            let next = world.l.program.block(wrapping_add(row.b0, i));
+            let stop = if next.term == Term::Return {
+                rebuild_at
+            } else {
+                next.ic
+            };
+            for j in 0..stop {
+                checked_arithmetic_checkpoint(
+                    in world,
+                    f,
+                    instruction_at(in world, next, j),
+                    fi,
+                    inout found
+                );
+            }
+        }
+    }
+}
+
 // Width is known independently of the target. Do not infer an integer type
 // from a token, or assume that usize/isize are machine words of any one size.
 fn fixed_width(in world: LintWorld, ty: u32) -> u32 {
@@ -711,6 +1665,302 @@ fn literal_mask(in world: LintWorld, inst: InstRow, width: u32) -> Option[u64] {
     Option::Some(operand(in world, inst, LITERAL_LOW) & word_mask(width))
 }
 
+fn literal_shift_count(in world: LintWorld, inst: InstRow) -> Option[u64] {
+    if inst.op == Op::Const
+        && operand(in world, inst, 0) == Lit::Int
+        && operand(in world, inst, LITERAL_HIGH) == 0
+    {
+        Option::Some(operand(in world, inst, LITERAL_LOW))
+    } else {
+        Option::None
+    }
+}
+
+fn combinable_shift_counts(
+    in world: LintWorld,
+    in defs: ChunkSeq[u64],
+    outer: InstRow,
+    right: InstRow,
+    width: u32
+) -> Option[u64] {
+    let outer_count = literal_shift_count(in world, right)?;
+    let inner = definition(in world, in defs, operand(in world, outer, LEFT))?;
+    if inner.op != Op::Binary
+        || inner.fallible != 0
+        || inner.ty != outer.ty
+        || operand(in world, inner, 0) != operand(in world, outer, 0)
+    {
+        return Option::None;
+    }
+    let inner_right = definition(in world, in defs, operand(in world, inner, RIGHT))?;
+    let inner_count = literal_shift_count(in world, inner_right)?;
+    let bits = widen_u64(width);
+    if inner_count > 0
+        && outer_count > 0
+        && inner_count < bits
+        && outer_count < wrapping_sub(bits, inner_count)
+    {
+        Option::Some(wrapping_add(inner_count, outer_count))
+    } else {
+        Option::None
+    }
+}
+
+fn shift_chain_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    item: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    let max_chain_tokens: u64 = 10;
+    if item.end > bytes.len() {
+        return Option::None;
+    }
+    let mut significant = ChunkSeq::with_capacity[u64](max_chain_tokens);
+    for i in token_lower_bound(in tokens, item.start)..tokens.start.len() {
+        let start = simd_token_start(in tokens, i);
+        if start >= item.end {
+            break;
+        }
+        let kind = simd_token_kind(in tokens, i);
+        if kind == k_comment() || kind == k_block_comment() {
+            return Option::None;
+        }
+        if kind != k_whitespace() {
+            if significant.len() == max_chain_tokens {
+                return Option::None;
+            }
+            significant.push(i);
+        }
+    }
+    let local = significant.try_get(0)?;
+    let inner_op = significant.try_get(1)?;
+    let mut inner_at: u64 = 2;
+    while simd_token_kind(in tokens, significant.try_get(inner_at)?) != k_int() {
+        inner_at = wrapping_add(inner_at, 1);
+    }
+    let inner_count = significant.try_get(inner_at)?;
+    let inner_end = significant.try_get(wrapping_sub(inner_at, 1))?;
+    let next = wrapping_add(inner_at, 1);
+    let grouped = simd_token_kind(in tokens, significant.try_get(next)?) == k_r_paren();
+    let outer_at = wrapping_add(next, if grouped { 1 } else { 0 });
+    let last = wrapping_sub(significant.len(), 1);
+    if outer_at >= last {
+        return Option::None;
+    }
+    let outer_count = significant.try_get(last)?;
+    let outer_op = significant.try_get(outer_at)?;
+    let outer_end = significant.try_get(wrapping_sub(last, 1))?;
+    if simd_token_start(in tokens, local) != item.start
+        || simd_token_kind(in tokens, local) != k_lower()
+        || simd_token_kind(in tokens, outer_count) != k_int()
+        || token_end(in tokens, outer_count) != item.end
+        || !matching_shift_operators(
+            in bytes[simd_token_start(in tokens, inner_op)..token_end(in tokens, inner_end)],
+            in bytes[simd_token_start(in tokens, outer_op)..token_end(in tokens, outer_end)]
+        )
+    {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in bytes[item.start..simd_token_start(in tokens, inner_count)]);
+    push_decimal(inout rep, widen_u64(wrapping_sub(item.variant, CANONICAL_SHIFT_CHAIN_BASE)));
+    if grouped {
+        rep.extend(in ")".as_bytes());
+    }
+    Option::Some(rep)
+}
+
+fn matching_shift_operators(in inner: Slice[u8], in outer: Slice[u8]) -> bool {
+    inner.eq(in outer)
+        && (inner.eq(in SHIFT_LEFT.as_bytes())
+            || inner.eq(in SHIFT_RIGHT.as_bytes())
+            || inner.eq(in WRAP_SHIFT_LEFT.as_bytes())
+            || inner.eq(in WRAP_SHIFT_RIGHT.as_bytes()))
+}
+
+fn same_lane(in world: LintWorld, first: InstRow, other: InstRow) -> bool {
+    if first.op != other.op
+        || first.ty != other.ty
+        || first.n != other.n
+        || first.fallible != 0
+        || other.fallible != 0
+    {
+        return false;
+    }
+    if first.op == Op::Read {
+        return rooted_read(
+            in world,
+            first,
+            operand(in world, first, 0),
+            wrapping_u8(operand(in world, first, READ_PASS))
+        )
+            && rooted_read(
+                in world,
+                other,
+                operand(in world, first, 0),
+                wrapping_u8(operand(in world, first, READ_PASS))
+            );
+    }
+    if first.op != Op::Const {
+        return false;
+    }
+    let literal = operand(in world, first, 0);
+    if literal != Lit::Int && literal != Lit::Float && literal != Lit::WideInt {
+        return false;
+    }
+    for i in 0..first.n {
+        if operand(in world, first, i) != operand(in world, other, i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn simd_broadcast(in world: LintWorld, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
+    let count = operand(in world, inst, 1);
+    if inst.fallible != 0
+        || count < 2
+        || count > MAX_VECTOR_LANES
+        || inst.n != wrapping_add(VECTOR_ARGS, count)
+    {
+        return false;
+    }
+    let pool = world.l.program.pool_row(operand(in world, inst, 0));
+    let prefix = VECTOR_FROM.as_bytes();
+    let start = world.l.ctx.names.start(pool.label);
+    if pool.kind != PoolKind::MakeVector || world.l.ctx.names.size(pool.label) < prefix.len() {
+        return false;
+    }
+    if !bytes_at(in world.l.ctx.names.text.as_slice(), start, in prefix) {
+        return false;
+    }
+    let first = match definition(in world, in defs, operand(in world, inst, VECTOR_ARGS)) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    for i in 1..count {
+        let value = match definition(
+            in world,
+            in defs,
+            operand(in world, inst, wrapping_add(VECTOR_ARGS, i))
+        ) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        if !same_lane(in world, first, value) {
+            return false;
+        }
+    }
+    true
+}
+
+fn simd_token_start(in tokens: Tokens, at: u64) -> u64 {
+    widen_u64(tokens.start.try_get(at).unwrap_or(none()))
+}
+
+fn simd_token_kind(in tokens: Tokens, at: u64) -> u8 {
+    tokens.kind.try_get(at).unwrap_or(0)
+}
+
+fn simd_token_value(in bytes: Slice[u8], in tokens: Tokens, at: u64, in expected: Str) -> bool {
+    bytes[simd_token_start(in tokens, at)..token_end(in tokens, at)].eq(in expected.as_bytes())
+}
+
+fn token_lower_bound(in tokens: Tokens, offset: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = tokens.start.len();
+    while lo < hi {
+        let mid = wrapping_add(lo, wrapping_sub(hi, lo) >> 1);
+        if simd_token_start(in tokens, mid) < offset {
+            lo = wrapping_add(mid, 1);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// An exact source shape with no comments or per-lane expressions. The
+// checked intrinsic proves the retained scalar has the same contextual type.
+fn simd_broadcast_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    item: IdiomFinding
+) -> Option[ChunkSeq[u8]] {
+    let mut lo = token_lower_bound(in tokens, item.start);
+    if item.end > bytes.len() || simd_token_start(in tokens, lo) != item.start {
+        return Option::None;
+    }
+    let mut significant = ChunkSeq::new[u64]();
+    while lo < tokens.start.len() && simd_token_start(in tokens, lo) < item.end {
+        let kind = simd_token_kind(in tokens, lo);
+        if kind == k_comment() || kind == k_block_comment() {
+            return Option::None;
+        }
+        if kind != k_whitespace() {
+            significant.push(lo);
+            if significant.len() > wrapping_add(wrapping_mul(MAX_VECTOR_LANES, 2), 12) {
+                return Option::None;
+            }
+        }
+        lo = wrapping_add(lo, 1);
+    }
+    let vec = significant.try_get(0)?;
+    let sep = significant.try_get(1)?;
+    let method = significant.try_get(2)?;
+    let generic = significant.try_get(3)?;
+    let elem = significant.try_get(4)?;
+    let comma = significant.try_get(5)?;
+    let lane_count = significant.try_get(6)?;
+    let bracket = significant.try_get(7)?;
+    let open = significant.try_get(8)?;
+    let lane = significant.try_get(9)?;
+    let close_at = wrapping_sub(significant.len(), 1);
+    let close = significant.try_get(close_at)?;
+    if close_at < 12
+        || simd_token_kind(in tokens, sep) != k_colon_colon()
+        || simd_token_kind(in tokens, generic) != k_l_bracket()
+        || simd_token_kind(in tokens, elem) != k_lower()
+        || simd_token_kind(in tokens, comma) != k_comma()
+        || simd_token_kind(in tokens, lane_count) != k_int()
+        || simd_token_kind(in tokens, bracket) != k_r_bracket()
+        || simd_token_kind(in tokens, open) != k_l_paren()
+        || simd_token_kind(in tokens, close) != k_r_paren()
+        || token_end(in tokens, close) != item.end
+        || !simd_token_value(in bytes, in tokens, vec, in "Vec")
+        || !simd_token_value(in bytes, in tokens, method, in "from")
+    {
+        return Option::None;
+    }
+    let lane_kind = simd_token_kind(in tokens, lane);
+    if lane_kind != k_lower()
+        && lane_kind != k_int()
+        && lane_kind != k_suffixed_int()
+        && lane_kind != k_float()
+        && lane_kind != k_suffixed_float()
+    {
+        return Option::None;
+    }
+    let lane_end = token_end(in tokens, lane);
+    let value = bytes[simd_token_start(in tokens, lane)..lane_end];
+    for i in 10..close_at {
+        let at = significant.try_get(i)?;
+        if (i & 1) == 0 {
+            if simd_token_kind(in tokens, at) != k_comma() {
+                return Option::None;
+            }
+        } else if !bytes[simd_token_start(in tokens, at)..token_end(in tokens, at)].eq(in value) {
+            return Option::None;
+        }
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in bytes[item.start..simd_token_start(in tokens, method)]);
+    replacement.extend(in "splat".as_bytes());
+    replacement.extend(in bytes[token_end(in tokens, method)..lane_end]);
+    replacement.extend(in ")".as_bytes());
+    Option::Some(replacement)
+}
+
 // Single-step canonical representatives of bounded, typed bit/shift terms.
 // Only literal evaluations and operations proven non-fallible are removed;
 // the retained operand can have effects and is still evaluated exactly once.
@@ -721,6 +1971,12 @@ fn canonicalize(
     fi: u64,
     inout found: ChunkSeq[IdiomFinding]
 ) {
+    if inst.op == Op::Vector {
+        if simd_broadcast(in world, in defs, inst) {
+            finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_SIMD_BROADCAST);
+        }
+        return;
+    }
     if inst.op != Op::Binary || inst.fallible != 0 {
         return;
     }
@@ -743,12 +1999,23 @@ fn canonicalize(
         Option::None => return,
     };
     if shift {
-        if right.op == Op::Const
-            && operand(in world, right, 0) == Lit::Int
-            && operand(in world, right, LITERAL_LOW) == 0
-            && operand(in world, right, LITERAL_HIGH) == 0
-        {
+        if literal_shift_count(in world, right) == Option::Some(0) {
             finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_SHIFT);
+        } else if let Option::Some(total) = combinable_shift_counts(
+            in world,
+            in defs,
+            inst,
+            right,
+            width
+        ) {
+            finding(
+                inout found,
+                CANONICAL,
+                fi,
+                inst.s0,
+                inst.s1,
+                wrapping_add(CANONICAL_SHIFT_CHAIN_BASE, wrapping_u8(total))
+            );
         }
         return;
     }
@@ -760,7 +2027,12 @@ fn canonicalize(
     let lm = literal_mask(in world, left, width);
     let rm = literal_mask(in world, right, width);
     if lm == Option::Some(identity) || rm == Option::Some(identity) {
-        finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_MASK);
+        let variant = if rm == Option::Some(identity) {
+            CANONICAL_MASK
+        } else {
+            CANONICAL_MASK_ON_LEFT
+        };
+        finding(inout found, CANONICAL, fi, inst.s0, inst.s1, variant);
         return;
     }
     if !and
@@ -775,8 +2047,10 @@ fn canonicalize(
         if let Option::Some(inner) = definition(in world, in defs, operand(in world, left, RIGHT)) {
             if let Option::Some(mask) = literal_mask(in world, inner, width) {
                 let intersection = outer & mask;
-                if intersection == outer || intersection == mask {
+                if intersection == mask {
                     finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_NESTED_MASK);
+                } else if intersection == outer {
+                    finding(inout found, CANONICAL, fi, inst.s0, inst.s1, CANONICAL_OUTER_MASK);
                 }
             }
         }
@@ -796,6 +2070,7 @@ pub fn substructural_findings(
         return found;
     }
     inout_modes(in facts, sorted.len(), bytes.len(), inout found);
+    let mut allocation_work = 0;
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
@@ -806,7 +2081,9 @@ pub fn substructural_findings(
             Option::None => continue,
         };
         sink_modes(in ast, in world, in tokens, f, row, fi, inout found);
+        allocation_to_region(in world, f, row, fi, inout found, inout allocation_work);
         redundant_view_copy(in world, f, row, fi, inout found);
+        checked_arithmetic_hazard(in ast, in world, f, row, fi, inout found);
         // Only earlier same-block SSA definitions: no control-flow proof is
         // needed to locate the operands of a reported operation.
         let mut defs = ChunkSeq::new[u64]();
@@ -891,12 +2168,14 @@ test {
     }
 
     fn test_view_copy_requires_nonoverlapping_readonly_inspection() -> bool {
-        let copy = "fn inspect(in src: ChunkSeq[u8]) -> u64 { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf.len() }";
+        let copy = "fn inspect(in src: ChunkSeq[u8]) -> u64 { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf.len() } fn lookup(in src: ChunkSeq[u64], index: u64) -> Option[u64] { let mut buf = ChunkSeq::new[u64](); buf.extend(in src.as_slice()); buf.try_get(index) } fn scan(in src: ChunkSeq[u8], needle: u8) -> Option[u64] { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf.as_slice().find_byte(needle) }";
         let snapshot = "fn inspect(inout src: ChunkSeq[u8], needle: u8) -> Option[u64] { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); src.push(needle); buf.as_slice().find_byte(needle) }";
         let returned = "fn copy(in src: ChunkSeq[u8]) -> ChunkSeq[u8] { let mut buf = ChunkSeq::new[u8](); buf.extend(in src.as_slice()); buf }";
         match (run(in copy), run(in snapshot), run(in returned)) {
             (Option::Some(a), Option::Some(c), Option::Some(d)) =>
                 has(in a, VIEW_COPY, 0, 0)
+                    && has(in a, VIEW_COPY, 1, 0)
+                    && has(in a, VIEW_COPY, 2, 0)
                     && !has(in c, VIEW_COPY, 0, 0)
                     && !has(in d, VIEW_COPY, 0, 0),
             _ => false,
@@ -904,11 +2183,120 @@ test {
     }
 
     fn test_fip_reports_only_proven_layout_shift() -> bool {
-        let source = "affine enum Record { Cold { key: u64, stamp: u64 }, Hot { stamp: u64, key: u64 } }\nfn heat(sink record: Box[Record]) -> Box[Record] { match record { Box(Record::Cold { key, stamp }) => Box::new(Record::Hot { stamp, key }), Box(Record::Hot { stamp, key }) => Box::new(Record::Hot { stamp, key }) } }";
+        let source = "affine enum Record { Cold { key: u32, stamp: u32 }, Hot { stamp: u32, key: u32 } }\nfn heat(sink record: Box[Record]) -> Box[Record] { match record { Box(Record::Cold { key, stamp }) => Box::new(Record::Hot { stamp, key }), Box(Record::Hot { stamp, key }) => Box::new(Record::Hot { stamp, key }) } }";
         match run(in source) {
             Option::Some(found) => found.len() == 1 && has(in found, FIP_FIELD_LAYOUT, 0, 0),
             Option::None => false,
         }
+    }
+
+    fn test_region_advice_requires_a_nonescaping_heap_allocation() -> bool {
+        let local = "fn grow(x: u64) -> Option[u64] { let first = ChunkSeq::new[u64](); let mut items = first; items.push(x); items.try_get(0) } fn local(in src: Slice[u64], inout count: u64) { let mut items = ChunkSeq::with_capacity[u64](8); for x in src { items.push(x); } count = items.len(); }";
+        let boxed = "fn local(x: u64) -> u64 { let value = Box::new(x); match value { Box(y) => y } }";
+        let returned = "fn escape() -> ChunkSeq[u64] { let items = ChunkSeq::with_capacity[u64](8); items }";
+        let loan = "fn escape(inout dst: ChunkSeq[u64]) { let items = ChunkSeq::with_capacity[u64](8); dst = items; }";
+        let opaque = "fn inspect(in items: ChunkSeq[u64]) -> u64 { items.len() } fn local() -> u64 { let items = ChunkSeq::with_capacity[u64](8); inspect(in items) }";
+        let nonallocating = "effect Alloc {} fn unneeded() -> u64 eff [Alloc] { 0 } fn zero() -> u64 { let items = ChunkSeq::with_capacity[u64](0); items.len() }";
+        match (
+            run(in local),
+            run(in boxed),
+            run(in returned),
+            run(in loan),
+            run(in opaque),
+            run(in nonallocating)
+        ) {
+            (
+                Option::Some(a),
+                Option::Some(b),
+                Option::Some(c),
+                Option::Some(d),
+                Option::Some(e),
+                Option::Some(f)
+            ) =>
+                has(in a, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE)
+                    && has(in a, ALLOC_TO_REGION, 1, 0)
+                    && has(in b, ALLOC_TO_REGION, 0, 0)
+                    && !has(in c, ALLOC_TO_REGION, 0, 0)
+                    && !has(in d, ALLOC_TO_REGION, 0, 0)
+                    && !has(in e, ALLOC_TO_REGION, 1, 0)
+                    && f.len() == 0,
+            _ => false,
+        }
+    }
+
+    fn test_region_advice_tracks_local_views_and_nonzero_growth() -> bool {
+        let source = "fn count() -> u64 { let mut items = ChunkSeq::new[u8](); items.reserve(8); let view = items.as_slice(); view.len() } fn resize(x: u64) -> Option[u64] { let mut items = ChunkSeq::with_capacity[u64](0); items.resize(3, x); items.as_slice().try_get(2) } fn inspect(in view: Slice[u8]) -> u64 { view.len() } fn opaque(x: u8) -> u64 { let mut items = ChunkSeq::new[u8](); items.push(x); inspect(in items.as_slice()) } fn zero() -> u64 { let mut items = ChunkSeq::new[u8](); items.reserve(0); items.as_slice().len() }";
+        match run(in source) {
+            Option::Some(found) =>
+                has(in found, ALLOC_TO_REGION, 0, ALLOC_GROWING_SEQUENCE)
+                    && has(in found, ALLOC_TO_REGION, 3, ALLOC_GROWING_SEQUENCE)
+                    && !has(in found, ALLOC_TO_REGION, 2, ALLOC_GROWING_SEQUENCE)
+                    && !has(in found, ALLOC_TO_REGION, 4, ALLOC_GROWING_SEQUENCE),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_arithmetic_hazard_requires_a_moved_field_and_unhandled_failure() -> bool {
+        let source = "affine struct Cell { value: u64 }\naffine struct Record { cell: Cell }\nfn take(sink cell: Cell) -> u64 { let Cell { value } = cell; value }\nfn hazard(sink record: Record, add: u64) -> Record eff [Fail[ArithOverflow]] { let Record { cell } = record; let value = take(sink cell) + add; Record { cell: Cell { value } } }\nfn handled(sink record: Record, add: u64) -> Record { let Record { cell } = record; let old = take(sink cell); let value = handle Fail[ArithOverflow] in { old + add } with { return x => x, raise(_error, _resume) => 0 }; Record { cell: Cell { value } } }\nfn proven(sink record: Record) -> Record { let Record { cell } = record; let value = (take(sink cell) & 15) >> (2 + 1); Record { cell: Cell { value } } }\nfn stationary(inout record: Record, add: u64) eff [Fail[ArithOverflow]] { record.cell.value = record.cell.value + add; }";
+        match run(in source) {
+            Option::Some(found) =>
+                has(in found, CHECKED_ARITH_HAZARD, 1, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 0, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 2, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 3, 0),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_arithmetic_hazard_uses_concrete_field_modality_and_order() -> bool {
+        let source = "affine struct Cell[T: mod copy] { value: T }\naffine struct Record { cell: Cell[u64] }\ncopy struct CopyRecord { value: u64 }\nfn take(sink cell: Cell[u64]) -> u64 { let Cell { value } = cell; value }\nfn touch_copy(sink value: u64) -> u64 { value }\nfn generic_field(sink record: Record, add: u64) -> Record eff [Fail[ArithOverflow]] { let step = add +% 1; let Record { cell } = record; let value = take(sink cell) + step; Record { cell: Cell { value } } }\nfn copy_only(sink record: CopyRecord, add: u64) -> CopyRecord eff [Fail[ArithOverflow]] { let CopyRecord { value } = record; CopyRecord { value: touch_copy(sink value) + add } }\nfn arithmetic_first(sink record: Record, add: u64) -> Record eff [Fail[ArithOverflow]] { let step = add + 1; let Record { cell } = record; let value = take(sink cell) +% step; Record { cell: Cell { value } } }";
+        match run(in source) {
+            Option::Some(found) =>
+                has(in found, CHECKED_ARITH_HAZARD, 2, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 0, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 1, 0),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_arithmetic_hazard_requires_branch_dominance_and_a_common_rebuild() -> bool {
+        let source = "affine struct Cell { value: u64 }\naffine struct Record { cell: Cell }\nfn take(sink cell: Cell) -> u64 { let Cell { value } = cell; value }\nfn branch_update(sink record: Record, add: u64, change: bool) -> Record eff [Fail[ArithOverflow]] { let Record { cell } = record; let old = take(sink cell); let value = if change { old + add } else { old }; Record { cell: Cell { value } } }\nfn branch_handled(sink record: Record, add: u64, change: bool) -> Record { let Record { cell } = record; let old = take(sink cell); let value = if change { handle Fail[ArithOverflow] in { old + add } with { return n => n, raise(_error, _resume) => old } } else { old }; Record { cell: Cell { value } } }\nfn branch_unrelated(sink record: Record, add: u64, change: bool) -> Record eff [Fail[ArithOverflow]] { if change { let Record { cell } = record; let value = take(sink cell); Record { cell: Cell { value } } } else { let value = add + 1; let Record { cell } = record; let _ = take(sink cell); Record { cell: Cell { value } } } }";
+        match run(in source) {
+            Option::Some(found) =>
+                has(in found, CHECKED_ARITH_HAZARD, 2, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 0, 0)
+                    && !has(in found, CHECKED_ARITH_HAZARD, 1, 0),
+            Option::None => false,
+        }
+    }
+
+    fn test_canonicalizes_only_identical_simd_lanes() -> bool {
+        let source = "fn broadcast(x: u32) -> Vec[u32, 4] eff [Isa[Baseline128]] { Vec::from[u32, 4](x, x, x, x) }\nfn distinct(x: u32, y: u32) -> Vec[u32, 4] eff [Isa[Baseline128]] { Vec::from[u32, 4](x, x, y, x) }\nfn literal() -> Vec[u32, 4] eff [Isa[Baseline128]] { Vec::from[u32, 4](5, 5, 5, 5) }";
+        let found = match run(in source) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let mut replacements: u64 = 0;
+        for item in found {
+            if item.variant != CANONICAL_SIMD_BROADCAST || item.code != CANONICAL {
+                continue;
+            }
+            let expected = if item.function_index == 0 {
+                "Vec::splat[u32, 4](x)"
+            } else if item.function_index == 2 {
+                "Vec::splat[u32, 4](5)"
+            } else {
+                return false;
+            };
+            match substructural_replacement(in tokens, in source.as_bytes(), item) {
+                Option::Some(value) if value.as_slice().eq(in expected.as_bytes()) =>
+                    replacements = wrapping_add(replacements, 1),
+                _ => return false,
+            }
+        }
+        replacements == 2
     }
 
     fn test_canonicalizes_typed_masks_and_zero_shifts_only() -> bool {
@@ -920,6 +2308,58 @@ test {
                     && has(in found, CANONICAL, 1, CANONICAL_NESTED_MASK)
                     && has(in found, CANONICAL, 4, CANONICAL_SHIFT),
             Option::None => false,
+        }
+    }
+
+    fn canonical_repair(in source: Str, variant: u8) -> Option[ChunkSeq[u8]] {
+        let bytes = source.as_bytes();
+        let mut diags = diags_new();
+        let tokens = lex_raw(in bytes, inout diags);
+        let item = IdiomFinding {
+            code: CANONICAL,
+            function_index: 0,
+            start: 0,
+            end: bytes.len(),
+            variant: variant
+        };
+        substructural_replacement(in tokens, in bytes, item)
+    }
+
+    fn repair_matches(in actual: ChunkSeq[u8], in expected: Str) -> bool {
+        same_bytes(in actual.as_slice(), in expected.as_bytes())
+    }
+
+    fn test_canonical_repair_uses_the_surviving_local_and_preserves_comments() -> bool {
+        let left = canonical_repair(in "255 & x", CANONICAL_MASK_ON_LEFT);
+        let right = canonical_repair(in "x <<% 0", CANONICAL_SHIFT);
+        let annotated = canonical_repair(in "x | /* keep */ 0", CANONICAL_MASK);
+        match (left, right, annotated) {
+            (Option::Some(l), Option::Some(r), Option::None) =>
+                repair_matches(in l, in "x") && repair_matches(in r, in "x"),
+            _ => false,
+        }
+    }
+
+    fn test_nested_mask_repair_preserves_grouping_and_comments() -> bool {
+        let inner = canonical_repair(in "x & 7) & 15", CANONICAL_NESTED_MASK);
+        let outer = canonical_repair(in "x & 15 & 7", CANONICAL_OUTER_MASK);
+        let annotated = canonical_repair(in "x & 7) & /* reason */ 15", CANONICAL_NESTED_MASK);
+        match (inner, outer, annotated) {
+            (Option::Some(i), Option::Some(o), Option::None) =>
+                repair_matches(in i, in "x & 7)") && repair_matches(in o, in "x & 7"),
+            _ => false,
+        }
+    }
+
+    fn test_shift_chain_repair_keeps_external_grouping_and_declines_comments() -> bool {
+        let total_five = wrapping_add(CANONICAL_SHIFT_CHAIN_BASE, 5);
+        let plain = canonical_repair(in "x <<% 2 <<% 3", total_five);
+        let grouped = canonical_repair(in "x >>% 2) >>% 3", total_five);
+        let commented = canonical_repair(in "x <<% 2 <<% /* keep */ 3", total_five);
+        match (plain, grouped, commented) {
+            (Option::Some(l), Option::Some(r), Option::None) =>
+                repair_matches(in l, in "x <<% 5") && repair_matches(in r, in "x >>% 5)"),
+            _ => false,
         }
     }
 }

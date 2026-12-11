@@ -2,21 +2,39 @@
 // and exact authored bytes; the host checks the same graph before linting.
 use @vesper/driver-front::assemble::{assembled_words_from};
 use @vesper/driver-front::host::{
-    dh_assembled, dh_heap_mark, dh_heap_reset, dh_lint_package_clean, dh_session_ast, dh_set_quiet,
-    host_session_new
+    dh_assembled, stage2_heap_mark, stage2_heap_reset, dh_lint_expansion_matches,
+    dh_lint_package_clean, dh_lint_root_paths, dh_lint_has_sugar, dh_lint_module_base,
+    dh_session_ast, dh_session_text, dh_set_quiet, host_session_new, HostSession
 };
 use @vesper/driver-front::lint_sugar::{LintSugarGraph};
-use @vesper/driver-front::load::{GraphRead, read_lint_graph};
-use @vesper/lint-engine::{LintRun, lint_prepare_package};
-use @vesper-std/fs::{IoError, canonicalize_path};
+use @vesper/driver-front::load::{
+    GraphRead, SourceOverlay, has_standard_catalog, read_graph_overlays, read_graph_with,
+    read_lint_graph, read_lint_graph_with
+};
+use @vesper/lint-engine::{
+    LintRun, MAX_SOURCE_BYTES, collect_authority, lint_prepare_checked_graph,
+    lint_prepare_package_sugar, lint_prepare_package_with_authority, lint_prepare_with_provenance,
+    lint_prepare_package_body, lint_sugar_world, checked_sugar_equivalent, read_generated_ranges
+};
+use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path};
+use self::lint_transaction::{PackageEdit};
+
+pub fn native_regions_for_target(in target: Slice[u8]) -> bool {
+    arch() == arch_x86_64()
+        && (target.len() == 0 || target.eq(in "x86_64-unknown-linux-gnu".as_bytes()))
+}
 
 pub fn lint_checked_package(
     in root: Slice[u8],
+    in target: Slice[u8],
     windows: bool,
     in path: Slice[u8],
     in source: Slice[u8],
     json: bool,
-    in config: Str
+    in config: Str,
+    fix: bool,
+    semver_safe: bool,
+    inout expected_expansion: ChunkSeq[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let canonical = handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
@@ -28,12 +46,19 @@ pub fn lint_checked_package(
         Option::Some(value) => value,
         Option::None => return Option::None,
     };
-    let scratch = dh_heap_mark();
+    let generated = read_generated_ranges(in path, source.len());
+    let replay_buffers = if fix {
+        Option::Some(batch_buffers())
+    } else {
+        Option::None
+    };
+    let scratch = stage2_heap_mark();
     let mut session = host_session_new();
     let mut lint: Option[LintSugarGraph] = Option::None;
     match read_lint_graph(
         inout session,
         in root,
+        in target,
         windows,
         in file.as_slice(),
         in source,
@@ -43,40 +68,820 @@ pub fn lint_checked_package(
             let info = match lint {
                 Option::Some(info) => info,
                 Option::None => {
-                    dh_heap_reset(scratch);
+                    stage2_heap_reset(scratch);
                     return Option::None;
                 },
             };
-            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
-            dh_set_quiet(inout session);
-            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0
-                || !dh_lint_package_clean(inout session)
-            {
-                dh_heap_reset(scratch);
-                return Option::None;
-            }
-            // The package accessor clones the graph's merged AST, not the
-            // standalone source supplied to the non-package accessor.
-            match dh_session_ast(in session, in "") {
-                Option::Some(ast) =>
-                    Option::Some(lint_prepare_package(
-                        in source,
-                        json,
-                        in config,
-                        in info.imports,
-                        in info.candidates,
-                        in info.manifest.as_slice(),
-                        in ast
-                    )),
-                Option::None => {
-                    dh_heap_reset(scratch);
+            let mut unused = ChunkSeq::with_capacity[u8](info.manifest.len());
+            // The checker and the standalone lint lowerer each need a large
+            // temporary arena. Keep only the validated catalog and authority
+            // evidence across this boundary.
+            let check_scratch = stage2_heap_mark();
+            let checked = {
+                let words = assembled_words_from(
+                    sink assembly,
+                    in graph.as_slice(),
+                    in origins,
+                    true
+                );
+                dh_set_quiet(inout session);
+                if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+                    && dh_lint_package_clean(in session)
+                {
+                    match dh_session_ast(in session, in "") {
+                        Option::Some(ast) =>
+                            Option::Some(collect_authority(
+                                in info.manifest.as_slice(),
+                                in ast,
+                                inout unused
+                            )),
+                        Option::None => Option::None,
+                    }
+                } else {
                     Option::None
+                }
+            };
+            stage2_heap_reset(check_scratch);
+            let authority_complete = match checked {
+                Option::Some(complete) => complete,
+                Option::None => {
+                    stage2_heap_reset(scratch);
+                    return Option::None;
                 },
+            };
+            if let Option::Some(initial_buffers) = replay_buffers {
+                stage2_heap_reset(scratch);
+                let mut buffers = initial_buffers;
+                let planned = lint_buffered_plan(
+                    true,
+                    in root,
+                    in target,
+                    windows,
+                    in path,
+                    in source,
+                    json,
+                    in config,
+                    true,
+                    semver_safe,
+                    inout buffers
+                );
+                if !planned {
+                    if buffers.error.len() == 0 {
+                        return Option::None;
+                    }
+                    return Option::Some(LintRun {
+                        declined: false,
+                        stdout: ChunkSeq::new[u8](),
+                        candidate: ChunkSeq::new[u8](),
+                        denied: false,
+                        error: String::from_utf8(in buffers.error.as_slice())
+                            .unwrap_or(String::new())
+                    });
+                }
+                expected_expansion.extend(in buffers.expansion.as_slice());
+                return Option::Some(LintRun {
+                    declined: false,
+                    stdout: buffers.report,
+                    candidate: buffers.candidate,
+                    denied: buffers.denied,
+                    error: String::new()
+                });
             }
+            let report = lint_prepare_package_with_authority(
+                in source,
+                json,
+                in config,
+                in info.imports,
+                in info.candidates,
+                authority_complete,
+                in unused.as_slice(),
+                in generated.as_slice(),
+                false,
+                false,
+                inout expected_expansion
+            );
+            Option::Some(report)
         },
         _ => {
-            dh_heap_reset(scratch);
+            stage2_heap_reset(scratch);
             Option::None
         },
     }
+}
+
+pub fn lint_package_paths(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    inout paths: ChunkSeq[u8],
+    capacity: u64,
+    inout has_sugar: bool
+) -> bool eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let mut session = host_session_new();
+    let ok = match read_graph_overlays(
+        inout session,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        sink ChunkSeq::new[SourceOverlay]()
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+                && dh_lint_package_clean(in session)
+            {
+                let found = dh_lint_root_paths(in session);
+                if found.len() <= capacity {
+                    paths.extend(in found.as_slice());
+                    has_sugar = dh_lint_has_sugar(in session)
+                        || has_standard_catalog(in root, windows);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        },
+        _ => false,
+    };
+    stage2_heap_reset(scratch);
+    ok
+}
+
+const BATCH_REPORT_BYTES: u64 = 4194304;
+const BATCH_EXPANSION_BYTES: u64 = 1048576;
+const MAX_FIX_ROUNDS: u64 = 8;
+
+pub struct BatchBuffers {
+    pub report: ChunkSeq[u8],
+    pub candidate: ChunkSeq[u8],
+    pub expansion: ChunkSeq[u8],
+    pub fold_base: ChunkSeq[u8],
+    pub error: ChunkSeq[u8],
+    pub denied: bool,
+}
+
+pub fn batch_buffers() -> BatchBuffers {
+    BatchBuffers {
+        report: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
+        candidate: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
+        expansion: ChunkSeq::with_capacity[u8](BATCH_EXPANSION_BYTES),
+        fold_base: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
+        error: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
+        denied: false
+    }
+}
+
+// Copy the plan into already allocated storage before releasing the checker
+// scratch heap. The native allocator does not need the heap rewind.
+pub fn lint_buffered_plan(
+    has_sugar: bool,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    fix: bool,
+    semver_safe: bool,
+    inout buffers: BatchBuffers
+) -> bool eff [Ffi[StdFs]] {
+    buffers.fold_base.clear();
+    if !lint_plan_round(
+        has_sugar,
+        in root,
+        in target,
+        windows,
+        in path,
+        in source,
+        json,
+        in config,
+        fix,
+        semver_safe,
+        false,
+        inout buffers
+    ) {
+        return false;
+    }
+    if !fix || buffers.candidate.len() == 0 {
+        return true;
+    }
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if file.len() == 0 {
+        return false;
+    }
+    let mut current = ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES);
+    current.extend(in source);
+    let mut next = batch_buffers();
+    let mut verified_report = ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES);
+    let mut verified_expansion = ChunkSeq::with_capacity[u8](BATCH_EXPANSION_BYTES);
+    for _round in 1..MAX_FIX_ROUNDS {
+        if !check_overlay(
+            in root,
+            in target,
+            windows,
+            in file.as_slice(),
+            in current.as_slice(),
+            in buffers.candidate.as_slice(),
+            in buffers.expansion.as_slice(),
+            inout buffers.error
+        ) {
+            return false;
+        }
+        if buffers.expansion.len() == 0 {
+            current.clear();
+            current.extend(in buffers.candidate.as_slice());
+            if !lint_plan_round(
+                has_sugar,
+                in root,
+                in target,
+                windows,
+                in path,
+                in current.as_slice(),
+                json,
+                in config,
+                true,
+                semver_safe,
+                true,
+                inout next
+            ) {
+                buffers.error.extend(in next.error.as_slice());
+                return false;
+            }
+            if next.candidate.len() == 0 || next.candidate.as_slice().eq(in current.as_slice()) {
+                buffers.denied = next.denied;
+                return true;
+            }
+            buffers.report.clear();
+            buffers.report.extend(in next.report.as_slice());
+            buffers.candidate.clear();
+            buffers.candidate.extend(in next.candidate.as_slice());
+            buffers.expansion.clear();
+            buffers.expansion.extend(in next.expansion.as_slice());
+            buffers.denied = next.denied;
+            continue;
+        }
+        if buffers.fold_base.len() == 0 {
+            buffers.fold_base.extend(in current.as_slice());
+        }
+        // Keep the proved edit separately while discovering the next fold.
+        // The next plan reuses the graph scratch heap.
+        current.clear();
+        current.extend(in buffers.candidate.as_slice());
+        verified_report.clear();
+        verified_report.extend(in buffers.report.as_slice());
+        verified_expansion.clear();
+        verified_expansion.extend(in buffers.expansion.as_slice());
+        if !lint_plan_round(
+            has_sugar,
+            in root,
+            in target,
+            windows,
+            in path,
+            in current.as_slice(),
+            json,
+            in config,
+            true,
+            semver_safe,
+            true,
+            inout buffers
+        ) {
+            return false;
+        }
+        if buffers.candidate.len() == 0 || buffers.candidate.as_slice().eq(in current.as_slice()) {
+            buffers.report.clear();
+            buffers.report.extend(in verified_report.as_slice());
+            buffers.candidate.clear();
+            buffers.candidate.extend(in current.as_slice());
+            buffers.expansion.clear();
+            buffers.expansion.extend(in verified_expansion.as_slice());
+            return true;
+        }
+    }
+    buffers
+        .error
+        .extend(in "autofix did not converge within the package planning limit".as_bytes());
+    false
+}
+
+fn lint_plan_round(
+    has_sugar: bool,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    fix: bool,
+    semver_safe: bool,
+    overlay: bool,
+    inout buffers: BatchBuffers
+) -> bool eff [Ffi[StdFs]] {
+    buffers.report.clear();
+    buffers.candidate.clear();
+    buffers.expansion.clear();
+    buffers.error.clear();
+    buffers.denied = false;
+    let scratch = stage2_heap_mark();
+    let mut expanded = ChunkSeq::new[u8]();
+    let ok = match lint_batch_file(
+        has_sugar,
+        in root,
+        in target,
+        windows,
+        in path,
+        in source,
+        json,
+        in config,
+        fix,
+        semver_safe,
+        overlay,
+        inout expanded
+    ) {
+        Option::Some(run) => retain_batch_plan(in run, in expanded.as_slice(), inout buffers),
+        Option::None => false,
+    };
+    stage2_heap_reset(scratch);
+    if ok && has_sugar && fix {
+        if buffers.candidate.len() != 0 {
+            // Prefer authored typed edits while the module still has a
+            // contiguous source range. The next round rediscovers sugar
+            // against the checked overlay, including edited holes.
+            return lint_buffered_graph_body(
+                in root,
+                in target,
+                windows,
+                in path,
+                in source,
+                json,
+                in config,
+                semver_safe,
+                true,
+                inout buffers
+            );
+        }
+        // Ordinary repairs can run the lowerer twice. Reclaim the catalog
+        // graph and lint analysis before starting that independent plan.
+        let plain_scratch = stage2_heap_mark();
+        let generated = read_generated_ranges(in path, source.len());
+        let run = lint_prepare_package_body(
+            in source,
+            json,
+            in config,
+            true,
+            semver_safe,
+            in generated.as_slice(),
+            native_regions_for_target(in target)
+        );
+        let needs_graph = checked_analysis_required(in run);
+        let plain_ok = needs_graph || retain_batch_plan(in run, in "".as_bytes(), inout buffers);
+        stage2_heap_reset(plain_scratch);
+        if needs_graph {
+            return lint_buffered_graph_body(
+                in root,
+                in target,
+                windows,
+                in path,
+                in source,
+                json,
+                in config,
+                semver_safe,
+                false,
+                inout buffers
+            );
+        }
+        return plain_ok;
+    }
+    ok
+}
+
+fn lint_buffered_graph_body(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    semver_safe: bool,
+    only_edit: bool,
+    inout buffers: BatchBuffers
+) -> bool eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let retained = if let Option::Some(run) = lint_graph_body_plan(
+        in root,
+        in target,
+        windows,
+        in path,
+        in source,
+        json,
+        in config,
+        semver_safe
+    ) {
+        run.declined
+            || (only_edit && run.candidate.len() == 0)
+            || retain_batch_plan(in run, in "".as_bytes(), inout buffers)
+    } else {
+        true
+    };
+    stage2_heap_reset(scratch);
+    retained
+}
+
+fn lint_graph_body_plan(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    semver_safe: bool
+) -> Option[LintRun] eff [Ffi[StdFs]] {
+    let canonical = handle Fail[IoError] in {
+        Option::Some(canonicalize_path(in path))
+    } with {
+        raise(_e, _) => Option::None,
+    };
+    let file = canonical?;
+    let mut session = host_session_new();
+    let graph = read_graph_with(
+        inout session,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        in file.as_slice(),
+        in source
+    );
+    match graph {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
+                return Option::None;
+            }
+            let base = dh_lint_module_base(in session, in file.as_slice(), in source)?;
+            let text = dh_session_text(in session)?;
+            let ast = dh_session_ast(in session, in text.as_str())?;
+            let generated = read_generated_ranges(in path, source.len());
+            Option::Some(lint_prepare_checked_graph(
+                in source,
+                json,
+                in config,
+                true,
+                semver_safe,
+                in generated.as_slice(),
+                in text.as_str(),
+                in ast,
+                base,
+                native_regions_for_target(in target)
+            ))
+        },
+        _ => Option::None,
+    }
+}
+
+fn checked_analysis_required(in run: LintRun) -> bool {
+    run.error
+        .as_bytes()
+        .eq(in "autofix requires checked lint analysis; no changes were made".as_bytes())
+}
+
+fn retain_batch_plan(in run: LintRun, in expanded: Slice[u8], inout buffers: BatchBuffers) -> bool {
+    if run.error.as_bytes().len() != 0 {
+        if run.error.as_bytes().len() <= BATCH_REPORT_BYTES {
+            buffers.error.extend(in run.error.as_bytes());
+        }
+        return false;
+    }
+    if run.declined
+        || run.stdout.len() > BATCH_REPORT_BYTES
+        || run.candidate.len() > MAX_SOURCE_BYTES
+        || expanded.len() > BATCH_EXPANSION_BYTES
+    {
+        return false;
+    }
+    buffers.report.clear();
+    buffers.candidate.clear();
+    buffers.expansion.clear();
+    buffers.report.extend(in run.stdout.as_slice());
+    buffers.candidate.extend(in run.candidate.as_slice());
+    buffers.expansion.extend(in expanded);
+    buffers.denied = run.denied;
+    true
+}
+
+fn lint_batch_file(
+    has_sugar: bool,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    fix: bool,
+    semver_safe: bool,
+    overlay: bool,
+    inout expanded: ChunkSeq[u8]
+) -> Option[LintRun] eff [Ffi[StdFs]] {
+    let generated = read_generated_ranges(in path, source.len());
+    if !has_sugar {
+        let run = lint_prepare_package_body(
+            in source,
+            json,
+            in config,
+            fix,
+            semver_safe,
+            in generated.as_slice(),
+            native_regions_for_target(in target)
+        );
+        if fix && checked_analysis_required(in run) {
+            return Option::Some(lint_prepare_with_provenance(
+                in source,
+                json,
+                in config,
+                false,
+                false,
+                in generated.as_slice()
+            ));
+        }
+        return Option::Some(run);
+    }
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    let mut session = host_session_new();
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    match read_lint_graph_with(
+        inout session,
+        in root,
+        in target,
+        windows,
+        in file.as_slice(),
+        in source,
+        overlay,
+        inout lint
+    ) {
+        GraphRead::GraphReadDone(_, _, _, _) => {},
+        _ => return Option::None,
+    };
+    if let Option::Some(info) = lint {
+        return Option::Some(lint_prepare_package_sugar(
+            in source,
+            json,
+            in config,
+            in info.imports,
+            in info.candidates,
+            in generated.as_slice(),
+            fix,
+            semver_safe,
+            inout expanded
+        ));
+    }
+    Option::None
+}
+
+pub fn lint_recheck_batch(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    for i in 0..edits.len() {
+        if let Option::Some(edit) = edits.try_get(i) {
+            let mut path = ChunkSeq::new[u8]();
+            let mut text = ChunkSeq::new[u8]();
+            path.extend(in edit.identity.as_slice());
+            text.extend(in edit.candidate.as_slice());
+            overlays.push(SourceOverlay { path, text });
+        }
+    }
+    let mut session = host_session_new();
+    let checked = match read_graph_overlays(
+        inout session,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        sink overlays
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+                && dh_lint_package_clean(in session)
+                && batch_matches(in session, in edits)
+                && prove_batch_sugar(in root, in target, windows, in session, in edits)
+        },
+        _ => false,
+    };
+    stage2_heap_reset(scratch);
+    checked
+}
+
+fn batch_matches(
+    in session: @vesper/driver-front::host::HostSession,
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
+    for i in 0..edits.len() {
+        if let Option::Some(edit) = edits.try_get(i) {
+            if !dh_lint_expansion_matches(
+                in session,
+                in edit.identity.as_slice(),
+                in edit.candidate.as_slice(),
+                in edit.expansion.as_slice()
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Compare all pending sugar folds in the same final package. Keep ordinary
+// edits in the baseline on both sides, including edits in other modules.
+fn prove_batch_sugar(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in candidate: HostSession,
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
+    let mut has_fold = false;
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    for edit in edits {
+        let mut path = ChunkSeq::new[u8]();
+        let mut text = ChunkSeq::new[u8]();
+        path.extend(in edit.identity.as_slice());
+        if edit.fold_base.len() == 0 {
+            text.extend(in edit.candidate.as_slice());
+        } else {
+            text.extend(in edit.fold_base.as_slice());
+            has_fold = true;
+        }
+        overlays.push(SourceOverlay { path, text });
+    }
+    if !has_fold {
+        return true;
+    }
+    let mut baseline = host_session_new();
+    match read_graph_overlays(
+        inout baseline,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        sink overlays
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout baseline);
+            dh_assembled(inout baseline, in words.as_slice(), in bytes.as_slice()) == 0
+                && dh_lint_package_clean(in baseline)
+                && checked_graph_equivalence(
+                    in baseline,
+                    in candidate,
+                    native_regions_for_target(in target)
+                )
+                    .unwrap_or(false)
+        },
+        _ => false,
+    }
+}
+
+fn check_overlay(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in original: Slice[u8],
+    in candidate: Slice[u8],
+    in expected: Slice[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let mut session = host_session_new();
+    let graph = read_graph_with(
+        inout session,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        in file,
+        in candidate
+    );
+    let failure = match graph {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
+                "autofix candidate failed package assembly"
+            } else if !dh_lint_package_clean(in session) {
+                "autofix candidate failed package recheck"
+            } else if !dh_lint_expansion_matches(in session, in file, in candidate, in expected) {
+                "autofix candidate expansion differs in the package graph"
+            } else if expected.len() != 0
+                && !prove_sugar_overlay(
+                    in root,
+                    in target,
+                    windows,
+                    in file,
+                    in original,
+                    in session
+                )
+            {
+                "autofix could not prove checked equivalence of the sugar fold"
+            } else {
+                ""
+            }
+        },
+        _ => "autofix candidate failed to load its package graph",
+    };
+    stage2_heap_reset(scratch);
+    error.extend(in failure.as_bytes());
+    failure.as_bytes().len() == 0
+}
+
+// Replay the pre-fold module in the same package and target configuration.
+// A clean typecheck of the candidate alone does not establish that its
+// helper calls, control flow, loans or drop schedules were preserved.
+fn prove_sugar_overlay(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in original: Slice[u8],
+    in candidate: HostSession
+) -> bool eff [Ffi[StdFs]] {
+    prove_sugar_overlay_checked(in root, in target, windows, in file, in original, in candidate)
+        .unwrap_or(false)
+}
+
+fn prove_sugar_overlay_checked(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in original: Slice[u8],
+    in candidate: HostSession
+) -> Option[bool] eff [Ffi[StdFs]] {
+    let mut baseline = host_session_new();
+    match read_graph_with(
+        inout baseline,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        false,
+        in file,
+        in original
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout baseline);
+            if dh_assembled(inout baseline, in words.as_slice(), in bytes.as_slice()) != 0
+                || !dh_lint_package_clean(in baseline)
+            {
+                return Option::None;
+            }
+        },
+        _ => return Option::None,
+    }
+    checked_graph_equivalence(in baseline, in candidate, native_regions_for_target(in target))
+}
+
+fn checked_graph_equivalence(
+    in baseline: HostSession,
+    in candidate: HostSession,
+    native_regions: bool
+) -> Option[bool] {
+    let old_text = dh_session_text(in baseline)?;
+    let old_ast = dh_session_ast(in baseline, in old_text.as_str())?;
+    let old = lint_sugar_world(in old_text.as_str(), in old_ast, native_regions)?;
+    let new_text = dh_session_text(in candidate)?;
+    let new_ast = dh_session_ast(in candidate, in new_text.as_str())?;
+    let new = lint_sugar_world(in new_text.as_str(), in new_ast, native_regions)?;
+    Option::Some(checked_sugar_equivalent(in old, in new))
 }

@@ -269,6 +269,7 @@ const NATIVE_STATE_PREFIX: Str = "$handler_state";
 const VERIFICATION_STATE_PREFIX: Str = "$proof_handler_state";
 const REGION_RETURN: Str = "$region";
 const REGION_CAPACITY_PREFIX: Str = "$region:";
+const SCALAR_REGION_WORD_BYTES: u64 = 8;
 const ASCII_PLUS: u8 = 43;
 const ASCII_ZERO: u8 = 48;
 const ASCII_NINE: u8 = 57;
@@ -330,6 +331,7 @@ pub struct L {
     verification_matches: bool,
     verification_regions: bool,
     native_scalar_handlers: bool,
+    native_scalar_regions: bool,
     // Stage 2 stores row IDs in the original functions. Lifted functions
     // and functions from the checked wire store Row type IDs.
     native_effect_row_limit: u64,
@@ -450,6 +452,7 @@ pub fn l_new(sink ctx: Ctx, sink ast: Ast) -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        native_scalar_regions: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -1265,6 +1268,11 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             if let Option::Some(plan) = scalar_resume(in l, ex, false) {
                 let empty = ChunkSeq::new[HandlerTerm]();
                 return lower_scalar_handler(inout l, ex, sink plan, in empty, NONE64);
+            }
+        }
+        if l.native_scalar_regions && !nested_scalar {
+            if let Option::Some(value) = scalar_region_roundtrip(in l, ex) {
+                return expr(inout l, value);
             }
         }
         if l.native_scalar_handlers {
@@ -6625,6 +6633,59 @@ fn region_begin(in l: L, ex: Ex) -> Option[u32] {
     }
 }
 
+fn region_word_argument(in l: L, call: Ex, label: u64, in method: Str) -> Option[u64] {
+    if call.kind != X_CALL || call.n != 1 {
+        return Option::None;
+    }
+    let callee = l.ast.ex(call.a);
+    let receiver = l.ast.ex(callee.a);
+    if callee.kind != X_FIELD
+        || receiver.kind != X_NAME
+        || inc(receiver.a) != label
+        || !l.ctx.names.spells(n32(callee.b), in method.as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(l.ast.x(add(call.b, CALL_ARG_VALUE_OFFSET)))
+}
+
+// A fresh word box read immediately through the same capability is a copy
+// of its input. The fixed capacity covers the one allocation. No Region
+// value, allocation identity, or operation can escape this lexical block.
+fn scalar_region_roundtrip(in l: L, ex: Ex) -> Option[u64] {
+    let marker = region_begin(in l, ex)?;
+    let capacity = verification_region_capacity(in l.ctx.names, marker)?;
+    if capacity < SCALAR_REGION_WORD_BYTES {
+        return Option::None;
+    }
+    let h = l.ast.handler(ex.a);
+    let body = l.ast.ex(h.body);
+    if body.kind != X_BLOCK || body.n != 1 || body.b == NONE64 || l.ast.x(body.a) != BLOCK_LET {
+        return Option::None;
+    }
+    let binding = l.ast.pt(l.ast.x(add(body.a, BLOCK_STATEMENT_PATTERN_OFFSET)));
+    let boxed = l.ast.ex(l.ast.x(add(body.a, BLOCK_STATEMENT_VALUE_OFFSET)));
+    let read = l.ast.ex(body.b);
+    let cell = l.ast.ex(region_word_argument(in l, read, w(h.label), in "get")?);
+    let value = region_word_argument(in l, boxed, w(h.label), in "box")?;
+    let source = l.ast.ex(value);
+    let boxed_ty = span_type(in l, boxed.s0, boxed.s1);
+    if binding.kind != Pat::Bind
+        || cell.kind != X_NAME
+        || cell.a != binding.a
+        || source.kind != X_NAME
+        || inc(source.a) == w(h.label)
+        || !is_named(in l, boxed_ty, l.ctx.world.k.region_box)
+        || l.ctx.types.arity(boxed_ty) != 2
+        || !is_named(in l, l.ctx.types.arg(boxed_ty, 1), l.ctx.world.k.u64_)
+        || !is_named(in l, span_type(in l, source.s0, source.s1), l.ctx.world.k.u64_)
+        || !is_named(in l, span_type(in l, read.s0, read.s1), l.ctx.world.k.u64_)
+    {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
 // These verification-only calls carry the lexical boundary and capability
 // through Place IR. Calls to Region operations keep their ordinary operands.
 fn region_boundary(inout l: L, marker: u32, label: u32, start: u64, end: u64) {
@@ -6825,6 +6886,7 @@ fn dummy_low() -> L {
         verification_matches: false,
         verification_regions: false,
         native_scalar_handlers: false,
+        native_scalar_regions: false,
         native_effect_row_limit: 0,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: false,
@@ -6907,6 +6969,7 @@ fn rebuild_low(
         verification_matches,
         verification_regions,
         native_scalar_handlers,
+        native_scalar_regions,
         native_effect_row_limit,
         verification_region_labels: _verification_region_labels,
         expand_effect_tries,
@@ -6992,6 +7055,7 @@ fn rebuild_low(
         verification_matches: verification_matches,
         verification_regions: verification_regions,
         native_scalar_handlers: native_scalar_handlers,
+        native_scalar_regions: native_scalar_regions,
         native_effect_row_limit: native_effect_row_limit,
         verification_region_labels: ChunkSeq::new[u32](),
         expand_effect_tries: expand_effect_tries,
@@ -7113,7 +7177,24 @@ fn rebuild_fits(
 
 // Every world function, then the closures and handlers they nest (each
 // appended to the function table as it is prepared).
+fn lower_defined_fn(inout l: L, index: u64) {
+    let func = l.ast.function(index);
+    if func.has_body && scalar_constant(in l, func).is_none() {
+        lower_fn(inout l, index);
+    }
+}
+
 pub fn lower_all(inout l: L) {
+    // Small graphs do not need a batch arena. Lint may compare two such
+    // graphs in the same heap before publishing an edit.
+    if l.ast.fns.len() < LOWER_BATCH_SIZE {
+        let mut index: u64 = 0;
+        while index < l.ast.fns.len() {
+            lower_defined_fn(inout l, index);
+            index = inc(index);
+        }
+        return;
+    }
     let mut low_perm_buf = ChunkSeq::new[u8]();
     low_perm_buf.reserve(LOW_PERM_BYTES);
     let mut low_perm_end = stage2_heap_mark();
@@ -7180,10 +7261,7 @@ pub fn lower_all(inout l: L) {
         if func_index >= l.ast.fns.len() {
             break;
         }
-        let func = l.ast.function(func_index);
-        if func.has_body && scalar_constant(in l, func).is_none() {
-            lower_fn(inout l, func_index);
-        }
+        lower_defined_fn(inout l, func_index);
         if func_index % LOWER_BATCH_SIZE == LOWER_BATCH_SIZE - 1 {
             if l.program.fns.len() < max_fns
                 && l.program.blocks.len() < max_blocks

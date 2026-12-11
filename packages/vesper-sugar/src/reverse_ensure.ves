@@ -1,0 +1,226 @@
+use @vesper/front::diag::{diags_new};
+use @vesper/front::kinds::{
+    k_bang, k_block_comment, k_comment, k_else, k_if, k_l_brace, k_l_paren, k_r_brace, k_semi
+};
+use @vesper/front::lex::{lex_raw};
+use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
+use self::reverse_tail::{TailFold};
+use self::template::{inc, sub};
+
+const ENSURE_PATTERN: Str = "ensure $condition:expr else $error:expr; $..rest:stmts";
+const ENSURE_TEMPLATE: Str = "if $condition { $..rest } else { let failure = $error; Fail::raise(failure) }";
+const BINDER: Str = "__vesper_reverse_ensure_failure";
+
+fn spellings_equal(in fragment: ChunkSeq[u8], in expected: Str) -> bool {
+    let mut reference = ChunkSeq::new[u8]();
+    reference.extend(in expected.as_bytes());
+    let left = match reverse_tokens(in fragment) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let right = match reverse_tokens(in reference) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    if len(in left) != len(in right) {
+        return false;
+    }
+    for i in 0..len(in left) {
+        if kind(in left, i) != kind(in right, i)
+            || !same_text(in fragment, in left, i, in reference, in right, i)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// Only the shipped control-sugar law licenses moving the authored true
+// branch into the continuation and introducing the single-use failure binder.
+pub fn ensure_template(in pattern: ChunkSeq[u8], in template: ChunkSeq[u8]) -> bool {
+    spellings_equal(in pattern, in ENSURE_PATTERN)
+        && spellings_equal(in template, in ENSURE_TEMPLATE)
+}
+
+pub fn ensure_effect(in effect: ChunkSeq[u8]) -> bool {
+    spellings_equal(in effect, in "eff [Fail]")
+}
+
+fn raise_arguments(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    block: u64,
+    end: u64
+) -> Option[(u64, u64)] {
+    let fail = inc(block);
+    let member = inc(fail);
+    let raise = inc(member);
+    let args = inc(raise);
+    if args >= end
+        || !text_is(in source, in tokens, fail, in "Fail".as_bytes())
+        || !text_is(in source, in tokens, member, in "::".as_bytes())
+        || !text_is(in source, in tokens, raise, in "raise".as_bytes())
+        || kind(in tokens, args) != k_l_paren()
+    {
+        return Option::None;
+    }
+    let after = tree_end(in tokens, args);
+    let close = sub(end, 1);
+    if after <= inc(inc(args))
+        || (after != close && (inc(after) != close || kind(in tokens, after) != k_semi()))
+    {
+        return Option::None;
+    }
+    Option::Some((tok_s(in tokens, inc(args)), tok_e(in tokens, sub(after, 2))))
+}
+
+pub fn ensure_fold(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    end: u64,
+    in name: ChunkSeq[u8]
+) -> Option[TailFold] {
+    if kind(in tokens, first) != k_if() || kind(in tokens, end) != k_r_brace() {
+        return Option::None;
+    }
+    let test = inc(first);
+    let negated = kind(in tokens, test) == k_bang();
+    let condition = if negated { inc(test) } else { test };
+    let mut then_block = condition;
+    if negated {
+        if kind(in tokens, condition) != k_l_paren() {
+            return Option::None;
+        }
+        then_block = tree_end(in tokens, condition);
+    } else {
+        while then_block < end && kind(in tokens, then_block) != k_l_brace() {
+            then_block = tree_end(in tokens, then_block);
+        }
+    }
+    if then_block <= condition || then_block >= end || kind(in tokens, then_block) != k_l_brace() {
+        return Option::None;
+    }
+    let else_token = tree_end(in tokens, then_block);
+    let else_block = inc(else_token);
+    if else_block >= end
+        || kind(in tokens, else_token) != k_else()
+        || kind(in tokens, else_block) != k_l_brace()
+        || tree_end(in tokens, else_block) != end
+    {
+        return Option::None;
+    }
+    let (failure, failure_end, tail, tail_end) = if negated {
+        (then_block, else_token, else_block, end)
+    } else {
+        (else_block, end, then_block, else_token)
+    };
+    let (error_lo, error_hi) = match raise_arguments(in source, in tokens, failure, failure_end) {
+        Option::Some(bounds) => bounds,
+        Option::None => return Option::None,
+    };
+    let grouped = kind(in tokens, condition) == k_l_paren()
+        && tree_end(in tokens, condition) == then_block;
+    let condition_start = if grouped { inc(condition) } else { condition };
+    let condition_end = if grouped {
+        sub(then_block, 1)
+    } else {
+        then_block
+    };
+    if condition_start >= condition_end {
+        return Option::None;
+    }
+    let cond = source[tok_s(in tokens, condition_start)..tok_e(in tokens, sub(condition_end, 1))];
+    let error = source[error_lo..error_hi];
+    let rest = source[tok_e(in tokens, tail)..tok_s(in tokens, sub(tail_end, 1))];
+    Option::Some(build(in name, in cond, in error, in rest, tok_e(in tokens, sub(end, 1))))
+}
+
+// A diverging negated conditional can move the enclosing block's
+// following statements into the positive arm of ensure's expansion.
+pub fn ensure_statement_fold(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    first: u64,
+    end: u64,
+    in name: ChunkSeq[u8]
+) -> Option[TailFold] {
+    let bang = inc(first);
+    let condition = inc(bang);
+    if condition >= end
+        || kind(in tokens, first) != k_if()
+        || kind(in tokens, bang) != k_bang()
+        || kind(in tokens, condition) != k_l_paren()
+    {
+        return Option::None;
+    }
+    let failure = tree_end(in tokens, condition);
+    if failure >= end || failure <= inc(inc(condition)) || kind(in tokens, failure) != k_l_brace() {
+        return Option::None;
+    }
+    let failure_end = tree_end(in tokens, failure);
+    if failure_end >= end || kind(in tokens, failure_end) == k_else() {
+        return Option::None;
+    }
+    let last = if kind(in tokens, failure_end) == k_semi() {
+        failure_end
+    } else {
+        sub(failure_end, 1)
+    };
+    if inc(last) >= end {
+        return Option::None;
+    }
+    let (error_lo, error_hi) = match raise_arguments(in source, in tokens, failure, failure_end) {
+        Option::Some(bounds) => bounds,
+        Option::None => return Option::None,
+    };
+    let head_end = tok_e(in tokens, last);
+    let mut diagnostics = diags_new();
+    let authored = lex_raw(in source[tok_s(in tokens, first)..head_end], inout diagnostics);
+    for token in authored.kind.as_slice() {
+        if token == k_comment() || token == k_block_comment() {
+            return Option::None;
+        }
+    }
+    let tail_end = tok_s(in tokens, end);
+    Option::Some(build(
+        in name,
+        in source[tok_s(in tokens, inc(condition))..tok_e(in tokens, sub(failure, 2))],
+        in source[error_lo..error_hi],
+        in source[head_end..tail_end],
+        tail_end
+    ))
+}
+
+fn build(
+    in name: ChunkSeq[u8],
+    in cond: Slice[u8],
+    in error: Slice[u8],
+    in rest: Slice[u8],
+    end: u64
+) -> TailFold {
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in name.as_slice());
+    replacement.extend(in " ".as_bytes());
+    replacement.extend(in cond);
+    replacement.extend(in " else ".as_bytes());
+    replacement.extend(in error);
+    replacement.extend(in ";".as_bytes());
+    let call_len = replacement.len();
+    replacement.extend(in rest);
+    let mut binder = ChunkSeq::new[u8]();
+    binder.extend(in BINDER.as_bytes());
+    let mut canonical = ChunkSeq::new[u8]();
+    canonical.extend(in "if (".as_bytes());
+    canonical.extend(in cond);
+    canonical.extend(in ") {".as_bytes());
+    canonical.extend(in rest);
+    canonical.extend(in "} else { let ".as_bytes());
+    canonical.extend(in binder.as_slice());
+    canonical.extend(in " = (".as_bytes());
+    canonical.extend(in error);
+    canonical.extend(in "); Fail::raise(".as_bytes());
+    canonical.extend(in binder.as_slice());
+    canonical.extend(in ") }".as_bytes());
+    TailFold { replacement, canonical, binder, call_len, end }
+}

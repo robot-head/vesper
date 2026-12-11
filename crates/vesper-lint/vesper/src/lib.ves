@@ -1321,6 +1321,7 @@ fn projection_findings(
     in p: Prog,
     in blob: Str,
     fi: u64,
+    nested_candidates: bool,
     inout w: Work,
     inout r#out: ChunkSeq[u64],
     inout count: u64
@@ -1333,14 +1334,15 @@ fn projection_findings(
     }
     let mut writes = ChunkSeq::new[u32]();
     let mut reads = ChunkSeq::new[u32]();
+    let mut declared_used = ChunkSeq::new[bool]();
     for pi in 0..list_len(in p, f.facts) {
         let q = param_at(in p, list_at(in p, f.facts, pi));
-        if q.pass != PASS_INOUT
-            || list_len(in p, q.projections) != 0
-            || list_len(in p, q.fields) == 0
-        {
+        if q.pass != PASS_INOUT || list_len(in p, q.fields) == 0 {
             continue;
         }
+        let declared = list_len(in p, q.projections);
+        declared_used.clear();
+        declared_used.resize(declared, false);
         writes.clear();
         reads.clear();
         let mut blocked = false;
@@ -1357,6 +1359,24 @@ fn projection_findings(
                 blocked = true;
                 break;
             }
+            if declared != 0 {
+                let mut within = false;
+                for i in 0..declared {
+                    tick(inout w);
+                    let path = list_at(in p, q.projections, i);
+                    let inside = starts_with(in p, a.b, path);
+                    if inside {
+                        within = true;
+                    }
+                    if (!nested_candidates && inside) || starts_with(in p, path, a.b) {
+                        let _ = declared_used.try_set(i, true);
+                    }
+                }
+                if !within {
+                    blocked = true;
+                    break;
+                }
+            }
             if a.pass == PASS_INOUT {
                 if !contains_path(in p, f, in writes, a.b) {
                     writes.push(wrapping_u32(k));
@@ -1367,6 +1387,18 @@ fn projection_findings(
         }
         if blocked || writes.len() == 0 {
             continue;
+        }
+        if declared != 0 {
+            let mut narrowed = false;
+            for i in 0..declared {
+                if !declared_used.try_get(i).unwrap_or(true) {
+                    narrowed = true;
+                    break;
+                }
+            }
+            if !narrowed {
+                continue;
+            }
         }
         minimize(in p, in blob, f, inout writes);
         minimize(in p, in blob, f, inout reads);
@@ -1399,6 +1431,15 @@ fn projection_findings(
                 if list_len(in p, path) == 1 && list_at(in p, path, 0) == field {
                     whole = true;
                     break;
+                }
+            }
+            if !whole {
+                for j in 0..reads.len() {
+                    let path = act_path(in p, f, u32_at(in reads, j));
+                    if list_len(in p, path) == 1 && list_at(in p, path, 0) == field {
+                        whole = true;
+                        break;
+                    }
                 }
             }
             if !whole {
@@ -1447,6 +1488,31 @@ pub fn analyze(
     work: u64,
     call_depth: u64
 ) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+    analyze_impl(in facts, in blob, functions, actions, work, call_depth, false)
+}
+
+// The typed lint engine can prove whether a used parent projection still
+// contains an unused child. The port's flat field table cannot prove that.
+pub fn analyze_projection_candidates(
+    in facts: Slice[u64],
+    in blob: Str,
+    functions: u64,
+    actions: u64,
+    work: u64,
+    call_depth: u64
+) -> ChunkSeq[u64] eff [Fail[LintFail]] {
+    analyze_impl(in facts, in blob, functions, actions, work, call_depth, true)
+}
+
+fn analyze_impl(
+    in facts: Slice[u64],
+    in blob: Str,
+    functions: u64,
+    actions: u64,
+    work: u64,
+    call_depth: u64,
+    nested_candidates: bool
+) -> ChunkSeq[u64] eff [Fail[LintFail]] {
     let mut p = decode(in facts, in blob);
     check_limits(in p, functions, actions, work, call_depth);
     let mut w = Work { remaining: work, used: 0, depth: call_depth };
@@ -1483,7 +1549,15 @@ pub fn analyze(
             skipped.push(fi);
             skipped.push(req.reason);
         }
-        projection_findings(in p, in blob, fi, inout w, inout findings, inout nfindings);
+        projection_findings(
+            in p,
+            in blob,
+            fi,
+            nested_candidates,
+            inout w,
+            inout findings,
+            inout nfindings
+        );
     }
     let mut r#out = ChunkSeq::with_capacity[u64](wrapping_add(
         wrapping_add(findings.len(), skipped.len()),
