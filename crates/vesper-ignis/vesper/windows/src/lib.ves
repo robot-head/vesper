@@ -4398,7 +4398,7 @@ const DEVICE_CREATE_HEAP_SLOT: u64 = 28;
 const DEVICE_CREATE_PLACED_RESOURCE_SLOT: u64 = 29;
 const HEAP_ALLOW_ONLY_BUFFERS: u32 = 0xc0;
 const HEAP_ALLOW_ONLY_NON_RENDER_TARGET_TEXTURES: u32 = 0x44;
-const BUFFER_PLACEMENT_ALIGNMENT: u64 = 65536;
+pub const BUFFER_PLACEMENT_ALIGNMENT: u64 = 65536;
 const SINGLE_RESOURCE_DESCRIPTION: u32 = 1;
 const INVALID_ALLOCATION_BYTES: u64 = 0xffffffffffffffff;
 const QUEUE_EXECUTE_LISTS_SLOT: u64 = 10;
@@ -10177,6 +10177,34 @@ pub linear struct StorageBufferPool {
     next_generation: u64,
 }
 
+/// Size the native placed-resource heap in whole aligned slots. The slot
+/// ceiling bounds the number of independent queues and IOCP routes.
+pub fn open_budgeted_storage_pool(
+    in path: Str,
+    budget_bytes: u64,
+    slot_ceiling: u32,
+    slot_bytes: u32
+) -> Result[StorageBufferPool, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    if widen_u64(slot_bytes) < BUFFER_BYTES {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let stride = storage_buffer_slot_bytes(slot_bytes);
+    if stride == 0 {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let capacity = budget_bytes / stride;
+    let count = if capacity < widen_u64(slot_ceiling) {
+        wrapping_u32(capacity)
+    } else {
+        slot_ceiling
+    };
+    open_storage_buffer_pool(in path, count, slot_bytes)
+}
+
+pub fn storage_pool_budget_used(in pool: StorageBufferPool) -> u64 {
+    wrapping_mul(pool.slots.len(), storage_buffer_slot_bytes(pool.slot_bytes))
+}
+
 pub fn open_storage_buffer_pool(
     in path: Str,
     slot_count: u32,
@@ -10304,6 +10332,31 @@ pub fn read_storage_buffer_pool_slot(
 
 /// Queues a load without waiting. The returned request reserves its slot
 /// until the corresponding GPU readback has retired.
+pub fn begin_available_storage_readback(
+    inout pool: StorageBufferPool,
+    range: StorageBufferRange
+) -> Result[PendingStoragePoolReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    if !storage_range_valid(range, pool.slot_bytes) {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    let mut usable = false;
+    for index in 0..pool.slots.len() {
+        if let Option::Some(slot) = pool.slots.try_get(index) {
+            if !slot.quarantined {
+                usable = true;
+                if slot.generation == 0 {
+                    return begin_storage_pool_readback(inout pool, wrapping_u32(index), range);
+                }
+            }
+        }
+    }
+    if usable {
+        Result::Err(StorageNativeError::StoragePoolSlotBusy)
+    } else {
+        Result::Err(StorageNativeError::StorageReleaseFailed)
+    }
+}
+
 pub fn begin_storage_pool_readback(
     inout pool: StorageBufferPool,
     slot_index: u32,
