@@ -9352,6 +9352,71 @@ pub fn sample_storage_texture(
     result
 }
 
+/// Dispatches an output-only compute shader using the session's heap. The
+/// shader accepts the direct-index root constants and uses only the UAV index.
+pub fn dispatch_shared_heap_word(
+    inout session: StorageTextureSession,
+    in shader: Slice[u8]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    if session.quarantined {
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    if storage_sample_binding(in shader)
+        != Option::Some(StorageSampleBinding::StorageSampleDirectHeap)
+    {
+        return Result::Err(StorageNativeError::ShaderSamplingFailed(
+            ShaderDeliveryError::DeliveryInvalidInput
+        ));
+    }
+    let no_fallback = ChunkSeq::new[u8]();
+    let mut sample = match open_storage_sampling_pipeline(
+        session.device,
+        in shader,
+        in no_fallback.as_slice()
+    ) {
+        Result::Ok(Option::Some(sample)) => sample,
+        Result::Ok(Option::None) => return Result::Err(StorageNativeError::ShaderViewUnavailable),
+        Result::Err(error) => return Result::Err(StorageNativeError::ShaderSamplingFailed(error)),
+    };
+    sample.heap = session.heap;
+    let mut copy = CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
+    };
+    let result = match prepare_storage_sample_readback(session.device, inout copy, sample) {
+        Result::Ok(prepared) => {
+            let retired = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE);
+            if let Result::Err(error) = retired {
+                session.quarantined = true;
+                return Result::Err(StorageNativeError::Device(match error {
+                    FenceProbeError::QueueCompletionTimeout => error,
+                    _ => FenceProbeError::QueueCompletionUncertain,
+                }));
+            }
+            transfer_cpu_word_at(copy.readback, false, 0, 0)
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    let copy_closed = release_copy_objects(copy);
+    let pipeline_closed = release_interface(sample.pipeline);
+    let root_closed = release_interface(sample.root);
+    if !copy_closed || !pipeline_closed || !root_closed {
+        session.quarantined = true;
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    match result {
+        Result::Ok(word) => Result::Ok(word),
+        Result::Err(error) => Result::Err(StorageNativeError::Device(error)),
+    }
+}
+
 /// Quarantines the native device and heap if completion became uncertain.
 pub fn close_storage_texture_session(
     sink session: StorageTextureSession
