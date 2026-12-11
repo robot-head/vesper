@@ -20,6 +20,7 @@ use self::generators::{
     generator_call_result
 };
 use self::generator_types::{COPY_AST_MODE, same_generator_type};
+use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
@@ -840,6 +841,20 @@ fn plan_branch_initializer(
             inout steps
         );
     }
+    if (value.kind == EX_TUPLE || value.kind == EX_CALL)
+        && branch_control(in l, statement.value, Option::None, in controls)
+    {
+        return plan_branch_operands(
+            inout l,
+            statement,
+            value,
+            next,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
     if value.kind == EX_TRY && branch_control(in l, value.a, Option::None, in controls) {
         let operand_type = branch_initializer_type(inout l, value.a, context);
         if branch_try_result(in l, operand_type) == none() {
@@ -1074,6 +1089,100 @@ fn plan_branch_binary(
     Option::Some(after)
 }
 
+fn plan_branch_operands(
+    inout l: L,
+    statement: StmtNode,
+    value: ExprNode,
+    next: u64,
+    context: BranchContext,
+    targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32],
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    let call = value.kind == EX_CALL;
+    let operands = if call { value.c } else { value.a };
+    if call {
+        let callee = ex(in l, value.a);
+        if callee.kind != EX_NAME
+            || branch_pattern_binds(in l, callee.a, context)
+            || branch_parameter(in l, callee.a, context).is_some()
+        {
+            return Option::None;
+        }
+    }
+    let count = list_len(in l.ast, operands);
+    let mut prefix = 0;
+    for i in 0..count {
+        let id = list_at(in l.ast, operands, i);
+        let operand = if call {
+            let arg = l.ast.args.get(idx_from_raw[ArgNode](id))?;
+            arg.expr
+        } else {
+            id
+        };
+        if branch_control(in l, operand, Option::None, in controls) {
+            prefix = inc(i);
+        }
+    }
+    let mut rebuilt = ChunkSeq::new[u32]();
+    let mut captures = ChunkSeq::new[StmtNode]();
+    for i in 0..count {
+        let id = list_at(in l.ast, operands, i);
+        let mut arg = if call {
+            match l.ast.args.get(idx_from_raw[ArgNode](id)) {
+                Option::Some(arg) => arg,
+                Option::None => return Option::None,
+            }
+        } else {
+            ArgNode { pass: TyPass::Sink, explicit: true, expr: id, projections: 0 }
+        };
+        if i >= prefix || ex(in l, arg.expr).kind == EX_LITERAL {
+            rebuilt.push(id);
+            continue;
+        }
+        if call && (arg.pass != TyPass::Sink || !arg.explicit || arg.projections != 0) {
+            return Option::None;
+        }
+        let ty = branch_initializer_type(inout l, arg.expr, context);
+        if ty == none() {
+            return Option::None;
+        }
+        let (capture, reference) = branch_capture(inout l, arg.expr, ty);
+        captures.push(capture);
+        if call {
+            arg.expr = reference;
+            let saved = l.ast.args.alloc(arg);
+            rebuilt.push(saved.raw());
+        } else {
+            rebuilt.push(reference);
+        }
+    }
+    let start = mark(in l);
+    for i in 0..rebuilt.len() {
+        push(inout l, u32_at(in rebuilt, i));
+    }
+    let list = list_from(inout l, start);
+    let result = if call {
+        mk(inout l, EX_CALL, w(value.start), w(value.end), value.a, value.b, list)
+    } else {
+        mk(inout l, EX_TUPLE, w(value.start), w(value.end), list, value.b, value.c)
+    };
+    let mut after = append_branch_assignment(inout l, statement, result, next, inout steps);
+    for i in 0..captures.len() {
+        let capture = captures.try_get(captures.len() -% inc(i))?;
+        after = plan_branch_initializer(
+            inout l,
+            capture,
+            after,
+            context,
+            targets,
+            in controls,
+            inout steps
+        )?;
+    }
+    Option::Some(after)
+}
+
 // Keep a raw numeric literal in the conversion's context after its block finishes.
 fn branch_cast_literal(inout l: L, id: u32) -> Option[(u32, u32)] {
     let value = ex(in l, id);
@@ -1160,7 +1269,13 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
             && !branch_pattern_binds(in l, callee.a, context)
             && branch_parameter(in l, callee.a, context).is_none()
         {
-            return generator_call_result(inout l, value);
+            let declared = generator_call_result(inout l, value);
+            if declared != none() {
+                return declared;
+            }
+            if value.b == 0 && list_len(in l.ast, value.c) == 1 {
+                return branch_conversion_type(inout l, callee.a);
+            }
         }
         return none();
     }
@@ -1269,15 +1384,16 @@ fn branch_visible_type(inout l: L, value: ExprNode, context: BranchContext) -> u
         }
         for i in 0..list_len(in l.ast, block.a) {
             let statement = generator_statement(in l, list_at(in l.ast, block.a, i));
-            let pattern = pat_at(in l.ast, statement.pat);
-            if statement.kind == STMT_LET
-                && pattern.kind == PAT_BIND
-                && pattern.a == value.a
-                && pattern.start >= declared_at
-                && ex(in l, statement.value).end <= value.start
-            {
-                declaration = Option::Some(statement);
-                declared_at = pattern.start;
+            if statement.kind == STMT_LET && ex(in l, statement.value).end <= value.start {
+                let mut bindings = ChunkSeq::new[u32]();
+                collect_pattern_bindings(in l.ast, statement.pat, inout bindings);
+                for j in 0..bindings.len() {
+                    let pattern = pat_at(in l.ast, u32_at(in bindings, j));
+                    if pattern.a == value.a && pattern.start >= declared_at {
+                        declaration = Option::Some(statement);
+                        declared_at = pattern.start;
+                    }
+                }
             }
         }
     }
@@ -1294,13 +1410,33 @@ fn branch_visible_type(inout l: L, value: ExprNode, context: BranchContext) -> u
                 }
             }
         }
-        return if type_at(in l.ast, statement.ty).kind == INFERRED_TYPE {
+        let ty = if type_at(in l.ast, statement.ty).kind == INFERRED_TYPE {
             branch_initializer_type(inout l, statement.value, context)
         } else {
             statement.ty
         };
+        return branch_pattern_type(in l, statement.pat, ty, value.a);
     }
     branch_parameter_type(in l, value.a, context)
+}
+
+fn branch_pattern_type(in l: L, pattern: u32, ty: u32, name: u32) -> u32 {
+    let pat = pat_at(in l.ast, pattern);
+    if pat.kind == PAT_BIND && pat.a == name {
+        return ty;
+    }
+    let tuple = type_at(in l.ast, ty);
+    if pat.kind == PAT_TUPLE && tuple.kind == TYPE_TUPLE {
+        for i in 0..list_len(in l.ast, pat.a) {
+            let child = list_at(in l.ast, pat.a, i);
+            let child_ty = list_at(in l.ast, tuple.a, i);
+            let found = branch_pattern_type(in l, child, child_ty, name);
+            if found != none() {
+                return found;
+            }
+        }
+    }
+    none()
 }
 
 fn branch_numeric_name(in text: Str, floats: bool) -> bool {
@@ -1391,6 +1527,7 @@ fn is_branch_operand(in l: L, name: u32) -> bool {
 pub fn plan_branch_locals(
     inout l: L,
     original: FnNode,
+    context: BranchContext,
     in steps: ChunkSeq[GeneratorStep]
 ) -> Option[CopySlotPlan] {
     let mut locals = ChunkSeq::new[BranchLocal]();
@@ -1418,16 +1555,8 @@ pub fn plan_branch_locals(
                 {
                     continue;
                 }
-                if pattern.kind != PAT_BIND {
+                if pattern.kind != PAT_BIND && pattern.kind != PAT_TUPLE {
                     return Option::None;
-                }
-                if branch_local_declared(in locals, stmt.pat) {
-                    continue;
-                }
-                for k in 0..names.len() {
-                    if u32_at(in names, k) == pattern.a {
-                        return Option::None;
-                    }
                 }
                 let mut declaration = id;
                 let mut outer = false;
@@ -1457,22 +1586,44 @@ pub fn plan_branch_locals(
                 } else {
                     stmt.ty
                 };
-                let operand = is_branch_operand(in l, pattern.a);
-                locals.push(BranchLocal {
-                    pat: stmt.pat,
-                    step: i,
-                    statement_id: declaration,
-                    scope_start: if operand {
-                        pattern.end
-                    } else {
-                        ex(in l, generator_statement(in l, declaration).value).end
-                    },
-                    scope_end: if operand { root.end } else { 0 },
-                    ty,
-                    mutable: stmt.mutable,
-                    outer,
-                    operand
-                });
+                let ty = if pattern.kind == PAT_TUPLE
+                    && type_at(in l.ast, ty).kind == INFERRED_TYPE
+                {
+                    branch_initializer_type(inout l, stmt.value, context)
+                } else {
+                    ty
+                };
+                let mut bindings = ChunkSeq::new[u32]();
+                collect_pattern_bindings(in l.ast, stmt.pat, inout bindings);
+                for k in 0..bindings.len() {
+                    let binding_id = u32_at(in bindings, k);
+                    if branch_local_declared(in locals, binding_id) {
+                        continue;
+                    }
+                    let binding = pat_at(in l.ast, binding_id);
+                    for n in 0..names.len() {
+                        if u32_at(in names, n) == binding.a {
+                            return Option::None;
+                        }
+                    }
+                    let operand = is_branch_operand(in l, binding.a);
+                    let binding_type = branch_pattern_type(in l, stmt.pat, ty, binding.a);
+                    locals.push(BranchLocal {
+                        pat: binding_id,
+                        step: i,
+                        statement_id: declaration,
+                        scope_start: if operand {
+                            binding.end
+                        } else {
+                            ex(in l, generator_statement(in l, declaration).value).end
+                        },
+                        scope_end: if operand { root.end } else { 0 },
+                        ty: binding_type,
+                        mutable: stmt.mutable,
+                        outer,
+                        operand
+                    });
+                }
             }
         } else {
             return Option::None;
@@ -1523,7 +1674,7 @@ pub fn plan_branch_locals(
                     ) {
                         return Option::None;
                     }
-                    if stmt.kind == STMT_LET && stmt.pat == local.pat {
+                    if stmt.kind == STMT_LET && branch_pattern_contains(in l, stmt.pat, local.pat) {
                         if !assigned {
                             reads_before_assignment = uses.len() > before;
                         }
@@ -1700,6 +1851,21 @@ fn branch_local_declared(in locals: ChunkSeq[BranchLocal], pattern: u32) -> bool
     for i in 0..locals.len() {
         if let Option::Some(local) = locals.try_get(i) {
             if local.pat == pattern {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn branch_pattern_contains(in l: L, root: u32, binding: u32) -> bool {
+    if root == binding {
+        return true;
+    }
+    let pattern = pat_at(in l.ast, root);
+    if pattern.kind == PAT_TUPLE {
+        for i in 0..list_len(in l.ast, pattern.a) {
+            if branch_pattern_contains(in l, list_at(in l.ast, pattern.a, i), binding) {
                 return true;
             }
         }
