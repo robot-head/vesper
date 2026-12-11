@@ -435,6 +435,8 @@ fn masm_source_is_refused_for_other_targets() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper test` is not available in the Rust-free vesper yet")]
 fn test_runner_refuses_a_called_assembly_backed_library() {
     if !host_jit() {
         return;
