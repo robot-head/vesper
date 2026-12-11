@@ -308,6 +308,19 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "shader-host_package",
+            directory = "vesper/shader-host",
+            deps = [
+                "//crates/vesper-ignis:shader-store_package",
+                "//crates/vesper-ignis:shader-wasi_package",
+                "//crates/vesper-ignis:shader_package",
+                "//packages/vesper-front:package",
+                "//packages/vesper-json-doc:package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
+        ),
+        struct(
             name = "shader-store_package",
             directory = "vesper/shader-store",
             deps = [
@@ -315,6 +328,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis:shader_package",
                 "//crates/vesper-loom-cas:codec_package",
                 "//packages/vesper-cas-store:package",
+                "//packages/vesper-front:package",
                 "//packages/vesper-std/hash:package",
             ],
         ),
