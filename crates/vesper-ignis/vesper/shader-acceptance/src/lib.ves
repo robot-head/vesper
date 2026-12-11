@@ -25,7 +25,7 @@ use @vesper/ignis-windows::{
     CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
     ShaderDeliveryError, build_native_raytracing_scene, close_native_raytracing_pipeline,
     execute_native_raygen_word, execute_native_raygen_plan,
-    open_verified_raytracing_pipeline_with_miss, store_verified_compute_shader_database,
+    open_verified_raytracing_pipeline_with_tables, store_verified_compute_shader_database,
     verify_compute_shader_delivery
 };
 use @vesper-std/env::arg;
@@ -54,6 +54,11 @@ const SANDBOX_ERROR: i32 = 11;
 const GPU_ROUNDTRIP_ERROR: i32 = 12;
 const WORK_GRAPH_ROUNDTRIP_ERROR: i32 = 13;
 const RAYTRACING_LIBRARY_ERROR: i32 = 14;
+const RAYTRACING_OPEN_ERROR: i32 = 15;
+const RAYTRACING_SCENE_ERROR: i32 = 16;
+const RAYTRACING_MISS_ERROR: i32 = 17;
+const RAYTRACING_PLAN_ERROR: i32 = 18;
+const RAYTRACING_CLOSE_ERROR: i32 = 19;
 const EXHAUSTED_FUEL: u64 = 1;
 const WASM_VERSION_OFFSET: u64 = 4;
 const WASM_CORE_VERSION: u32 = 1;
@@ -68,14 +73,16 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss) : write(caller, miss); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; RayQuery<RAY_FLAG_NONE> query; query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xff, ray); while (query.Proceed()) {} if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) { output[DispatchRaysIndex().x] = uint2(data.value, asuint(query.CommittedRayT())); return; } dx::HitObject hit = dx::HitObject::MakeMiss(RAY_FLAG_NONE, 0, ray); dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, count); }";
-// The pinned DXC reflects MissPayload ahead of Params in this library.
-const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 2)";
-const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 2)";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; TriangleHitGroup HitGroup = { \"\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit) : write(caller, miss, closesthit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; dx::HitObject hit = dx::HitObject::TraceRay(Scene, RAY_FLAG_NONE, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, outcome); }";
+// The pinned DXC reflects the payload and triangle attributes ahead of Params.
+const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 3)";
+const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 3)";
 const RAYGEN_EXPORT: Str = "RayGen";
 const MISS_EXPORT: Str = "Miss";
+const HIT_GROUP_EXPORT: Str = "HitGroup";
+const CLOSEST_HIT_EXPORT: Str = "Closest";
 const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
-const RAYGEN_PLAN_EXPECTED: u64 = 0x3f00000000000012;
+const RAYGEN_PLAN_EXPECTED: u64 = 0x3f0000000000001b;
 const TRIANGLE_NEGATIVE_HALF: u32 = 0xbf000000;
 const TRIANGLE_POSITIVE_HALF: u32 = 0x3f000000;
 const TRIANGLE_COORDINATE_BYTES: u64 = 4;
@@ -193,7 +200,7 @@ fn verify_raytracing_library(
     in store: ShaderStore,
     in component: Slice[u8],
     in sdk_path: Str
-) -> bool eff [
+) -> i32 eff [
     Ffi[StdFs],
     Ffi[CasSys],
     Ffi[Blake3],
@@ -214,10 +221,10 @@ fn verify_raytracing_library(
     ) {
         Result::Ok(CachedShader::CacheHit(shader)) => shader,
         Result::Ok(CachedShader::Compiled(result)) => result.shader,
-        Result::Err(_) => return false,
+        Result::Err(_) => return RAYTRACING_LIBRARY_ERROR,
     };
     if shader_program(in shader).shader_model != ARTIFACT_SHADER_MODEL {
-        return false;
+        return RAYTRACING_LIBRARY_ERROR;
     }
     match compile_shader_declaration(
         in store,
@@ -228,7 +235,7 @@ fn verify_raytracing_library(
         0
     ) {
         Result::Ok(CachedShader::CacheHit(_)) => (),
-        _ => return false,
+        _ => return RAYTRACING_LIBRARY_ERROR,
     };
     match compile_shader_declaration(
         in store,
@@ -244,21 +251,24 @@ fn verify_raytracing_library(
             ))
         ))) =>
             (),
-        _ => return false,
+        _ => return RAYTRACING_LIBRARY_ERROR,
     };
     if sdk_path.len() == 0 {
-        return true;
+        return 0;
     }
-    let mut pipeline = match open_verified_raytracing_pipeline_with_miss(
+    let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
         AGILITY_VERSION,
         in sdk_path,
         sink shader,
         in RAYGEN_EXPORT,
-        in MISS_EXPORT
+        in MISS_EXPORT,
+        in HIT_GROUP_EXPORT,
+        in CLOSEST_HIT_EXPORT
     ) {
         Result::Ok(pipeline) => pipeline,
-        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return true,
-        Result::Err(_) => return false,
+        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return 0,
+        Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
+        Result::Err(_) => return RAYTRACING_OPEN_ERROR,
     };
     let mut constants = ChunkSeq::new[u32]();
     constants.push(1);
@@ -267,12 +277,22 @@ fn verify_raytracing_library(
     constants.push(4);
     let triangle = raygen_triangle();
     let built = build_native_raytracing_scene(inout pipeline, in triangle.as_slice());
-    let verified = built == Result::Ok(())
-        && execute_native_raygen_word(inout pipeline, in constants.as_slice())
-            == Result::Ok(RAYGEN_EXPECTED)
-        && verify_raygen_plan(inout pipeline);
+    let result = if built != Result::Ok(()) {
+        RAYTRACING_SCENE_ERROR
+    } else if execute_native_raygen_word(inout pipeline, in constants.as_slice())
+        != Result::Ok(RAYGEN_EXPECTED)
+    {
+        RAYTRACING_MISS_ERROR
+    } else if !verify_raygen_plan(inout pipeline) {
+        RAYTRACING_PLAN_ERROR
+    } else {
+        0
+    };
     let closed = close_native_raytracing_pipeline(sink pipeline);
-    verified && closed == Result::Ok(())
+    if result == 0 && closed != Result::Ok(()) {
+        return RAYTRACING_CLOSE_ERROR;
+    }
+    result
 }
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
@@ -538,8 +558,11 @@ fn run_acceptance(
     {
         return WORK_GRAPH_ROUNDTRIP_ERROR;
     }
-    if verify_sandbox && !verify_raytracing_library(in store, in component, in sdk_path) {
-        return RAYTRACING_LIBRARY_ERROR;
+    if verify_sandbox {
+        let raytracing = verify_raytracing_library(in store, in component, in sdk_path);
+        if raytracing != 0 {
+            return raytracing;
+        }
     }
     if verify_sandbox && database_path.len() != 0 {
         let path = match String::from_utf8(in database_path.as_bytes()) {
