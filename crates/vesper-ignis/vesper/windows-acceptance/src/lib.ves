@@ -4,6 +4,8 @@
 //! Pass the Agility SDK directory as the second argument to run the shader
 //! readback as well. That check also requires the DXC runtime DLLs.
 //! Set VESPER_IGNIS_REQUIRE_DIRECT_HEAP=1 to require direct-indexed GPU readback.
+//! Set VESPER_IGNIS_REQUIRE_GPU_GDEFLATE=1 to require GPU decompression.
+//! Set VESPER_IGNIS_TEST_CPU_GDEFLATE=1 to run the CPU fallback acceptance.
 //! Set VESPER_IGNIS_GPU_TRACE_PATH=- to stream binary GPU frames on stdout.
 
 use @vesper/ignis-windows::{
@@ -31,11 +33,10 @@ use @vesper/ignis-windows::{
     CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal, StorageBufferGraphOutcome,
     execute_storage_buffer_copy_graph, BufferGraphPass, BufferGraphTextureCopy,
     BufferGraphTextureDirection, execute_agility_transfer_graph,
-    execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
-    open_storage_texture_session, sample_storage_texture, close_storage_texture_session,
-    dispatch_shared_heap_word, execute_shared_heap_compute_graph_with_inputs,
-    execute_storage_heap_compute_graph_batch, StorageGraphInput, StorageTextureSession,
-    SharedGraphInput, BufferGraphComputePass
+    execute_agility_profiled_transfer_graph, encode_graph_pass_timings, sample_storage_texture,
+    close_storage_texture_session, dispatch_shared_heap_word,
+    execute_shared_heap_compute_graph_with_inputs, execute_storage_heap_compute_graph_batch,
+    StorageGraphInput, StorageTextureSession, SharedGraphInput, BufferGraphComputePass
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -49,8 +50,10 @@ use self::compute::{
 };
 use self::mesh_plan::verify_mesh_plan;
 use @vesper/ignis-windows::{
-    StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
-    probe_warp_storage_sampling_uses_direct_heap, SHARED_GRAPH_RAW_BUFFER_STRIDE
+    StorageGDeflatePolicy, StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
+    open_storage_texture_session_with_policies, probe_warp_storage_sampling_uses_direct_heap,
+    SHARED_GRAPH_RAW_BUFFER_STRIDE, open_storage_cpu_fallback_runtime,
+    close_storage_cpu_fallback_runtime
 };
 
 const PATH_ARGUMENT: u64 = 1;
@@ -71,6 +74,9 @@ const MESH_PIXEL_EXPORT: Str = "Pixel";
 const MESH_ROOT_SOURCE: Str = "[RootSignature(\"RootFlags(0)\")] uint2 Pixel() : SV_Target { return uint2(0, 0); }";
 const MESH_SOURCE: Str = "GlobalRootSignature GraphRoot = { \"RootFlags(0)\" }; struct Payload { uint tint; }; struct Vertex { float4 position : SV_Position; }; [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeIsProgramEntry] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] void Cull(DispatchNodeInputRecord<Payload> request, [MaxRecords(1)] [NodeID(\"Expand\")] NodeOutput<Payload> visible) { uint count = request.Get().tint != 0 ? 1 : 0; ThreadNodeOutputRecords<Payload> selected = visible.GetThreadNodeOutputRecords(count); if (count != 0) { selected.Get().tint = request.Get().tint; } selected.OutputComplete(); } [Shader(\"node\")] [NodeLaunch(\"broadcasting\")] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] void Expand(DispatchNodeInputRecord<Payload> cluster, [MaxRecords(1)] [NodeID(\"Mesh\")] NodeOutput<Payload> meshlets) { ThreadNodeOutputRecords<Payload> next = meshlets.GetThreadNodeOutputRecords(1); next.Get().tint = cluster.Get().tint; next.OutputComplete(); } [Shader(\"node\")] [NodeLaunch(\"mesh\")] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] [OutputTopology(\"triangle\")] void Mesh(DispatchNodeInputRecord<Payload> p, out vertices Vertex vertices[3], out indices uint3 triangles[1]) {     SetMeshOutputCounts(3, 1);     float side = p.Get().tint != 0 ? 1.0 : -1.0;     vertices[0].position = float4(-1.0, -1.0, 0.0, 1.0);     vertices[1].position = float4(-1.0, 3.0, 0.0, 1.0);     vertices[2].position = float4(3.0 * side, -1.0, 0.0, 1.0);     triangles[0] = uint3(0, 1, 2); } uint2 Pixel(float4 position : SV_Position) : SV_Target { return uint2(41, 7) + (uint2)position.xy; }";
 const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
+const REQUIRE_GPU_GDEFLATE_ENV: Str = "VESPER_IGNIS_REQUIRE_GPU_GDEFLATE";
+const TEST_CPU_GDEFLATE_ENV: Str = "VESPER_IGNIS_TEST_CPU_GDEFLATE";
+const STORAGE_CPU_FALLBACK_FLAG: u32 = 0x04;
 const GPU_TRACE_PATH_ENV: Str = "VESPER_IGNIS_GPU_TRACE_PATH";
 const GPU_TRACE_STDOUT: u8 = 45;
 const REQUIRE_DIRECT_HEAP_ENABLED: u8 = 49;
@@ -838,7 +844,8 @@ fn verify_storage_table_fallback(
 fn directstorage_shader_roundtrip(
     in path: Str,
     in sdk_path: Str,
-    require_direct_heap: bool
+    require_direct_heap: bool,
+    decompression_policy: StorageGDeflatePolicy
 ) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
     let compiled = match compile_native_dxc(
         DxcStage::DxcComputeCompatible,
@@ -921,7 +928,12 @@ fn directstorage_shader_roundtrip(
         in sdk_path,
         in compiled.dxil.as_slice()
     );
-    let mut session = match open_storage_texture_session(AGILITY_SDK_VERSION, in sdk_path) {
+    let mut session = match open_storage_texture_session_with_policies(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::PreferDirectHeap,
+        decompression_policy
+    ) {
         Result::Ok(session) => session,
         Result::Err(_) => {
             remove_file(in path);
@@ -1580,6 +1592,99 @@ fn warp_fallback_acceptance() -> i32 eff [Ffi[IgnisWin32]] {
     }
 }
 
+fn cpu_gdeflate_readback(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
+    let shader = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(shader) if shader.status >= 0 => shader,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let expected: u64 = 81985529216486895;
+    let mut texel = ChunkSeq::new[u8]();
+    texel.resize(TEXEL_BYTES, 0);
+    texel.try_write_u64_le(0, expected);
+    let compressed = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        _ => return COMPRESSION_ERROR,
+    };
+    let mip = StorageTextureMip {
+        target: TextureSubresource { mip: 0, slice: 0 },
+        width: 1,
+        height: 1,
+        read_x: 0,
+        read_y: 0
+    };
+    let no_primary = ChunkSeq::new[u8]();
+    let size = wrapping_u32(compressed.len());
+    create_new(in path, in compressed.as_slice());
+    let mut strict = match open_storage_texture_session_with_policies(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::DescriptorTablesOnly,
+        StorageGDeflatePolicy::RequireGpu
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => {
+            remove_file(in path);
+            return SHADER_READBACK_ERROR;
+        },
+    };
+    let rejected = match sample_storage_texture(
+        inout strict,
+        in path,
+        0,
+        size,
+        mip,
+        in no_primary.as_slice(),
+        in shader.dxil.as_slice()
+    ) {
+        Result::Err(StorageNativeError::StorageGpuDecompressionUnavailable(flags)) =>
+            (flags & STORAGE_CPU_FALLBACK_FLAG) != 0,
+        _ => false,
+    };
+    let closed = close_storage_texture_session(sink strict);
+    let loaded = probe_storage_shader_readback(
+        in path,
+        0,
+        size,
+        mip,
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        in shader.dxil.as_slice()
+    );
+    remove_file(in path);
+    if rejected && closed == Result::Ok(()) && loaded == Result::Ok(expected) {
+        0
+    } else {
+        SHADER_READBACK_ERROR
+    }
+}
+
+fn cpu_gdeflate_acceptance(
+    in path: Str,
+    in sdk_path: Str
+) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs]] {
+    let runtime = match open_storage_cpu_fallback_runtime() {
+        Result::Ok(runtime) => runtime,
+        Result::Err(_) => return SHADER_READBACK_ERROR,
+    };
+    let result = handle Fail[IoError] in {
+        cpu_gdeflate_readback(in path, in sdk_path)
+    } with {
+        return result => result,
+        raise(_error, _) => FILE_ERROR,
+    };
+    if !close_storage_cpu_fallback_runtime(sink runtime) {
+        return SHADER_READBACK_ERROR;
+    }
+    result
+}
+
 pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs]] {
     if let Option::Some(value) = var_bytes(in WARP_FALLBACK_ENV) {
         if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
@@ -1590,6 +1695,14 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs
         Option::Some(path) => path,
         Option::None => return USAGE_ERROR,
     };
+    if let Option::Some(value) = var_bytes(in TEST_CPU_GDEFLATE_ENV) {
+        if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
+            let Option::Some(sdk) = arg(SDK_PATH_ARGUMENT) else {
+                return USAGE_ERROR;
+            };
+            return cpu_gdeflate_acceptance(in path.as_str(), in sdk.as_str());
+        }
+    }
     if let Option::Some(value) = var_bytes(in MESH_PREVIEW_ENV) {
         if value.len() == 1 && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) {
             return mesh_state_acceptance(in path.as_str());
@@ -1657,10 +1770,17 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs
                             && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED),
                     Option::None => false,
                 };
+                let decompression_policy = match var_bytes(in REQUIRE_GPU_GDEFLATE_ENV) {
+                    Option::Some(value) if value.len() == 1
+                        && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED) =>
+                        StorageGDeflatePolicy::RequireGpu,
+                    _ => StorageGDeflatePolicy::RuntimeSelected,
+                };
                 let storage = directstorage_shader_roundtrip(
                     in path.as_str(),
                     in sdk_path.as_str(),
-                    require_direct_heap
+                    require_direct_heap,
+                    decompression_policy
                 );
                 if storage != 0 {
                     storage
