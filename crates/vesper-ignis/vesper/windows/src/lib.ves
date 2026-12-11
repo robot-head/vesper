@@ -14597,6 +14597,183 @@ fn mesh_plan_target(
     }
 }
 
+copy struct MeshHandoffSignal {
+    queue: u32,
+    value: u64,
+    target_epoch: u64,
+}
+
+fn mesh_target_transition(
+    command: CopyPlanCommand,
+    texture: u32,
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier]
+) -> Option[Option[u32]] {
+    for i in 0..batches.len() {
+        let batch = batches.try_get(i)?;
+        if batch.command != command.a {
+            continue;
+        }
+        if batch.queue != command.queue
+            || batch.count != command.b
+            || batch.first > barriers.len()
+            || batch.count > wrapping_sub(barriers.len(), batch.first)
+        {
+            return Option::None;
+        }
+        let mut layout: Option[u32] = Option::None;
+        for j in batch.first..wrapping_add(batch.first, batch.count) {
+            let barrier = barriers.try_get(j)?;
+            if barrier.texture && barrier.resource == texture {
+                let (after, _) = planned_texel_copy_state(
+                    barrier.sync_after,
+                    barrier.access_after
+                )?;
+                layout = Option::Some(after);
+            }
+        }
+        return Option::Some(layout);
+    }
+    Option::None
+}
+
+fn mesh_wait_epoch(
+    command: CopyPlanCommand,
+    in queues: Slice[BufferGraphQueue],
+    in signals: Slice[MeshHandoffSignal]
+) -> u64 {
+    if let Option::Some(queue) = queues.try_get(command.a) {
+        if command.b <= queue.initial_fence {
+            return 0;
+        }
+    }
+    // A wait is allowed to proceed at the first satisfying signal.
+    for i in 0..signals.len() {
+        if let Option::Some(signal) = signals.try_get(i) {
+            if widen_u64(signal.queue) == command.a && signal.value >= command.b {
+                return signal.target_epoch;
+            }
+        }
+    }
+    0
+}
+
+fn valid_mesh_copy_handoff(
+    texture: u32,
+    readback: u32,
+    in queues: Slice[BufferGraphQueue],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier]
+) -> bool {
+    let mut initial = ChunkSeq::new[u64]();
+    for i in 0..queues.len() {
+        let Option::Some(queue) = queues.try_get(i) else {
+            return false;
+        };
+        initial.push(queue.initial_fence);
+    }
+    let Result::Ok(order) = queue_submission_order_after(
+        wrapping_u32(queues.len()),
+        in commands,
+        in initial.as_slice()
+    ) else {
+        return false;
+    };
+    let mut known = ChunkSeq::new[u64]();
+    known.resize(queues.len(), 0);
+    let mut signals = ChunkSeq::new[MeshHandoffSignal]();
+    let mut epoch: u64 = 0;
+    let mut layout = BARRIER_LAYOUT_COMMON;
+    let mut dispatched = false;
+    for i in 0..order.len() {
+        let Option::Some(index) = order.try_get(i) else {
+            return false;
+        };
+        let Option::Some(command) = commands.try_get(index) else {
+            return false;
+        };
+        let queue = widen_u64(command.queue);
+        let observed = known.try_get(queue).unwrap_or(0);
+        if command.tag == IGNIS_COMMAND_WAIT {
+            let waited = mesh_wait_epoch(command, in queues, in signals.as_slice());
+            if waited > observed {
+                known.try_set(queue, waited);
+            }
+        } else if command.tag == IGNIS_COMMAND_SIGNAL {
+            signals.push(MeshHandoffSignal {
+                queue: command.queue,
+                value: command.b,
+                target_epoch: observed
+            });
+        } else if command.tag == IGNIS_COMMAND_BARRIERS {
+            let Option::Some(transition) = mesh_target_transition(
+                command,
+                texture,
+                in batches,
+                in barriers
+            ) else {
+                return false;
+            };
+            if let Option::Some(after) = transition {
+                if observed != epoch {
+                    return false;
+                }
+                layout = after;
+                epoch = wrapping_add(epoch, 1);
+                known.try_set(queue, epoch);
+            }
+        } else if command.tag == IGNIS_COMMAND_EXECUTE {
+            let target_written = match passes.try_get(command.a) {
+                Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) => {
+                    dispatched = true;
+                    true
+                },
+                Option::Some(BufferGraphPass::BoundRenderTargetClear(pass)) =>
+                    pass.texture == texture,
+                Option::Some(BufferGraphPass::BoundRenderTargetDraw(pass)) =>
+                    pass.texture == texture,
+                Option::Some(BufferGraphPass::BoundTextureCopy(pass)) if pass.texture
+                    == texture =>
+                {
+                    if pass.direction == BufferGraphTextureDirection::TextureToBuffer {
+                        let Option::Some(binding) = queues.try_get(queue) else {
+                            return false;
+                        };
+                        let copy_layout = layout == BARRIER_LAYOUT_COMMON
+                            || (binding.kind == BufferGraphQueueKind::BufferGraphDirect
+                                && layout == BARRIER_LAYOUT_COPY_SOURCE);
+                        if observed != epoch || !copy_layout {
+                            return false;
+                        }
+                        if pass.buffer == readback {
+                            return dispatched;
+                        }
+                        false
+                    } else {
+                        if observed != epoch || layout != BARRIER_LAYOUT_COPY_DEST {
+                            return false;
+                        }
+                        epoch = wrapping_add(epoch, 1);
+                        known.try_set(queue, epoch);
+                        false
+                    }
+                },
+                _ => false,
+            };
+            if target_written {
+                if observed != epoch || layout != BARRIER_LAYOUT_RENDER_TARGET {
+                    return false;
+                }
+                epoch = wrapping_add(epoch, 1);
+                known.try_set(queue, epoch);
+            }
+        }
+    }
+    false
+}
+
 /// Executes one mesh dispatch using the plan's render target, transitions,
 /// queue waits and signals. The graph backing stays owned until retirement.
 pub fn execute_native_mesh_render_plan(
@@ -14655,6 +14832,17 @@ pub fn execute_native_mesh_render_target_plan(
     let Option::Some(texture) = mesh_plan_target(in passes, in commands, readback) else {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     };
+    if !valid_mesh_copy_handoff(
+        texture,
+        readback,
+        in queues,
+        in passes,
+        in commands,
+        in batches,
+        in barriers
+    ) {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
     match resources.try_get(widen_u64(texture)) {
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphRenderTarget(subresource),
