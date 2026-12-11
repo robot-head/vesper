@@ -326,6 +326,45 @@ fn main() -> u64 {
     });
 }
 
+/// A value operand that mentions the viewed sequence runs before the view
+/// lends it, as in Rust's `element_paths`: `xs[0].ticks = add_first(inout xs)`
+/// on an empty `xs` adds the element first. 41 + (5 + 2).
+#[test]
+fn element_path_operands_that_mention_the_sequence_run_first() {
+    with_large_stack(|| {
+        let source = r#"
+pub struct W {
+    ticks: u64,
+}
+fn add_first(inout v: ChunkSeq[W]) -> u64 {
+    v.push(W { ticks: 0 });
+    41
+}
+fn put_one(inout v: ChunkSeq[W], t: u64) -> u64 {
+    v.push(W { ticks: t });
+    t
+}
+fn hoist(inout xs: ChunkSeq[W]) -> u64 eff [Fail[RuntimeError]] {
+    xs[0].ticks = add_first(inout xs);
+    xs[0].ticks
+}
+fn hoist_call(inout xs: ChunkSeq[W]) -> u64 eff [Fail[RuntimeError]] {
+    xs[1].ticks = wrapping_add(put_one(inout xs, 5), xs[0].ticks);
+    xs[1].ticks
+}
+fn main() -> u64 {
+    let mut xs: ChunkSeq[W] = ChunkSeq::new();
+    let a = handle Fail[RuntimeError] in { hoist(inout xs) } with { return x => x, raise(e, k) => 1000 };
+    let mut ys: ChunkSeq[W] = ChunkSeq::new();
+    ys.push(W { ticks: 2 });
+    let b = handle Fail[RuntimeError] in { hoist_call(inout ys) } with { return x => x, raise(e, k) => 2000 };
+    wrapping_add(a, b)
+}
+"#;
+        check_answers("element-path-operands", &[source], &["48"], &[]);
+    });
+}
+
 /// Narrow integers: wrapping, bit, rotate and checked arithmetic.
 const NARROW_PROGRAMS: &[&str] = &[
     r#"fn main() -> u64 {
