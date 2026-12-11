@@ -43,7 +43,7 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
-use @vesper/ast::try_option::{desugar_option_tries, functions_end};
+use @vesper/ast::try_option::{desugar_option_tries, desugar_view_args, functions_end};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
     word32
@@ -61,7 +61,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, STRUCT_BASE};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
@@ -78,6 +78,13 @@ use @vesper/check-world::{
 };
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
+use self::clock_quotient::{check_clock_quotient};
+use self::gate_diagnostic::{GateDiagnostic, gate_code, gate_message};
+use self::ghost::{check_ghost};
+use self::modes_4axis::{check_modes_4axis};
+use self::out_dest::{check_out_dest};
+use self::refinements::{check_refinements};
+use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
 use self::builtin_prelude::{
     Builtins, DeriveErrors, Injection, ModuleBuiltins, ModuleInjection, builtins_in_module,
@@ -95,7 +102,8 @@ use self::dyn_lower::{
 use @vesper/check-dyn::core::{D};
 use @vesper/check-dyn::fnobj::{relocate};
 use self::generators::{
-    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported
+    ShellLowering, lowered_standalone, lowered_standalone_with_limit, marked_receivers_supported,
+    ConstructorRefusal, constructor_refusal
 };
 use self::callbacks::{put_type};
 use self::unknown_types::{
@@ -103,16 +111,20 @@ use self::unknown_types::{
     invalid_isa_entries, invalid_vector_types, type_at
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, seq_elem};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_string, seq_elem};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
+use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_VIEW_SOURCE, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
-    wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
-use self::ownership::{MOVE_CAUSE_WIDTH, maybe_ownership_error, sorted_by_start};
+use self::ownership::{
+    MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
+    view_sources_only
+};
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
@@ -207,6 +219,11 @@ const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructur
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
 const FROZEN_CODE: Str = "E0313";
+// `strings::StrOp::mutates`: the `String` methods that update their receiver.
+const STRING_PUSH_STR: Str = "push_str";
+const STRING_PUSH_CHAR: Str = "push_char";
+const STRING_CLEAR: Str = "clear";
+const STRING_RESERVE: Str = "reserve";
 const FROZEN_MESSAGE_START: Str = "cannot mutate '";
 const FROZEN_MESSAGE_END: Str = "': it is bound by 'let' without 'mut'";
 const FROZEN_BINDING: Str = "binding introduced here";
@@ -244,6 +261,7 @@ const MATCH_BORROW_HELP: Str = "The bindings of a match on a borrowed place borr
 const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const VIEW_SOURCE_CODE: Str = "E1531";
 const VIEW_SOURCE_START: Str = "cannot write or lend 'inout' '";
+const VIEW_SOURCE_MOVE_START: Str = "cannot move '";
 const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
@@ -285,6 +303,11 @@ const REASON_SKIPPED: Str = "skipped-function";
 // A receiver written with a pass that the checker cannot vouch for
 // (`generators.ves`).
 const REASON_RECEIVER: Str = "receiver-pass";
+// A generator constructor captures a shared borrow of a non-copy parameter
+// (Rust's E0320).
+const REASON_GENERATOR_BORROW: Str = "generator-borrow";
+// A generator constructor drops a non-copy owned parameter (Rust's E0302).
+const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
@@ -562,6 +585,83 @@ fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
         }
     }
     kept
+}
+
+// Whether every finding is a use of a moved place or a move through a
+// borrowed parameter (E0303, E0305).
+fn all_moved_uses(in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(u) => {
+                if u.kind != FINDING_MOVED && u.kind != FINDING_BORROWED_MOVE {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+// Whether a vector-shape row (E1401) spans a finding: Rust checks the call's
+// shape before it reads the arguments, so that row comes first.
+fn shape_row_spans_finding(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        if !code_is(in d, row, in CODE_VECTOR_SHAPE) {
+            continue;
+        }
+        for k in 0..unwinds.len() {
+            match unwinds.try_get(k) {
+                Option::Some(u) => {
+                    if row.start <= u.start && u.end <= row.end {
+                        return true;
+                    }
+                },
+                Option::None => {},
+            }
+        }
+    }
+    false
+}
+
+// Whether a moved use and the move before it are arguments of one call
+// (`two(x, x)`): Rust writes that call's E0301 overlap first, which the
+// linear proof does not find.
+fn moved_within_one_call(in ck: Ck, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for k in 0..unwinds.len() {
+        let u = match unwinds.try_get(k) {
+            Option::Some(u) => u,
+            Option::None => continue,
+        };
+        if u.kind != FINDING_MOVED || u.use_start == NONE64 {
+            continue;
+        }
+        for i in 0..ck.exs.len() {
+            let ex = ex_at(in ck, i);
+            if ex.kind == E_CALL && call_has_args(in ck, ex, in u) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call `ex` has an argument at the moved use `u` and one at the
+// move before it.
+fn call_has_args(in ck: Ck, ex: Ex, in u: FailUnwind) -> bool {
+    let mut moved = false;
+    let mut used = false;
+    for j in 0..widen_u64(ex.n) {
+        let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), j));
+        if arg.expr == NONE32 {
+            continue;
+        }
+        let span = ex_at(in ck, widen_u64(arg.expr));
+        moved = moved || (span.start == u.use_start && span.end == u.use_end);
+        used = used || (span.start == u.start && span.end == u.end);
+    }
+    moved && used
 }
 
 // Whether the typing rows are exactly one E0308 pass-mode mismatch and the
@@ -986,6 +1086,27 @@ pub fn struct_update_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
     struct_update_module(in a, inout ck, after, inout why)
 }
 
+// The module Rust lowers in place of `a`, where a `ChunkSeq` place is passed
+// where a shared `Slice` is expected (`Checker::view_args`): each such place as
+// `place.as_slice()`, spans from the first one past the module. None when `a`
+// has no such place, or has another rewrite pending.
+pub fn view_args_lowering_module(in source: Str, in a: Ast) -> Option[Ast] {
+    let words = checked_typing_input_words_of(in source, in a);
+    if u64_at(in words, 0) != STREAM_BUILT {
+        return Option::None;
+    }
+    let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
+    let answers = ChunkSeq::new[u64]();
+    let texts = ChunkSeq::new[u8]();
+    let (typed, _) = typed_run(in bytes, in answers, in texts);
+    let mut ck = typed;
+    if ck.view_sites.len() == 0 || !view_rewrite_alone(inout ck) {
+        return Option::None;
+    }
+    let after = option_try_after(in a, in ck);
+    desugar_view_args(in a, in ck.view_sites, after)
+}
+
 // The first span past every function and typed expression of `a`, where the
 // spans of Rust's `for_sequences::desugar` start, for a module whose loops
 // are lowered before any other rewrite. NONE64 for a module with a rewrite
@@ -999,6 +1120,15 @@ fn lent_loop_after(in a: Ast, in ck: Ck, loops_after: u64) -> u64 {
         return loops_after;
     }
     option_try_after(in a, in ck)
+}
+
+// Whether the view rewrite is the only one the first typing run asks for.
+fn view_rewrite_alone(inout ck: Ck) -> bool {
+    ck.option_tries.len() == 0
+        && !ck.early_try
+        && ck.struct_updates.len() == 0
+        && ck.box_coercions.len() == 0
+        && !rewrites_element_paths(in ck)
 }
 
 // Whether Rust rewrites the `?` core typing recorded: a view rewrite comes
@@ -1598,8 +1728,30 @@ fn place_root(in ck: Ck, e: u32) -> u32 {
 
 // A typed place may resolve to a mutable binding which happens to share a
 // name with an unrelated frozen binding. Unknown places retain the guard.
-fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], e: u32) -> bool {
-    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE && contains32(in frozen, place_root(in ck, e))
+fn possibly_frozen(in ck: Ck, in frozen: ChunkSeq[u32], in binders: ChunkSeq[u64], e: u32) -> bool {
+    frozen_fact(in ck, e) != FROZEN_MUTABLE_PLACE
+        && contains32(in frozen, place_root(in ck, e))
+        && !bound_elsewhere(in ck, in binders, e)
+}
+
+// Whether the place `e` is rooted at a binding core typing resolved to a
+// site that is no `let` without `mut` binder (a parameter, a `mut` binding,
+// a pattern variable): it only shares its name with a frozen binding.
+fn bound_elsewhere(in ck: Ck, in binders: ChunkSeq[u64], e: u32) -> bool {
+    let root = root_expr(in ck, e);
+    if root == NONE32 {
+        return false;
+    }
+    let site = ex_site(in ck, root);
+    if site == NONE64 {
+        return false;
+    }
+    for k in 0..span_count(in binders) {
+        if span_start(in binders, k) == site {
+            return false;
+        }
+    }
+    true
 }
 
 fn arg_at(in ck: Ck, i: u64) -> Arg {
@@ -1653,11 +1805,31 @@ fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
     from == 0 || byte_at(in f, wrapping_sub(from, 1)) != COLON
 }
 
-// Whether parameter `i` of some method named `method` is `inout`.
-fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
+// Whether parameter `i` of some method named `method` is `inout`: of the
+// methods of the receiver's type when it has one of that name (another type's
+// `inout` method of the same name is not the callee), else of any.
+fn method_param_inout(inout ck: Ck, method: u32, i: u64, receiver: u32) -> bool {
+    let mut typed = false;
+    if receiver != NONE32 {
+        for f in 0..ck.fns.len() {
+            let sig = ck.fsig(wrapping_u32(f));
+            if names_method(inout ck, sig.name, method)
+                && sig.param_count != 0
+                && ck.param(widen_u64(sig.param_start)).ty == receiver
+            {
+                typed = true;
+            }
+        }
+    }
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if names_method(inout ck, sig.name, method) && param_inout(in ck, wrapping_u32(f), i) {
+        if !names_method(inout ck, sig.name, method) {
+            continue;
+        }
+        if typed && (sig.param_count == 0 || ck.param(widen_u64(sig.param_start)).ty != receiver) {
+            continue;
+        }
+        if param_inout(in ck, wrapping_u32(f), i) {
             return true;
         }
     }
@@ -1666,9 +1838,12 @@ fn method_param_inout(inout ck: Ck, method: u32, i: u64) -> bool {
 
 // Whether the method `callee` of a sequence or slice receiver may lend it
 // `inout`: every builtin method but the known readers.
-fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
+fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     let receiver = ex_type(in ck, callee.x);
     if receiver == NONE32 || !is_seq_or_slice(in ck, receiver) {
+        return false;
+    }
+    if shared_builtin_read(inout ck, receiver, callee.y, ex) {
         return false;
     }
     !(
@@ -1680,9 +1855,36 @@ fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
     )
 }
 
+// Whether the method `callee` of a `String` receiver updates it in place.
+fn string_method_mutates(in ck: Ck, callee: Ex) -> bool {
+    let receiver = ex_type(in ck, callee.x);
+    if receiver == NONE32 || !is_string(in ck, receiver) {
+        return false;
+    }
+    is_method(in ck, callee.y, STRING_PUSH_STR)
+        || is_method(in ck, callee.y, STRING_PUSH_CHAR)
+        || is_method(in ck, callee.y, STRING_CLEAR)
+        || is_method(in ck, callee.y, STRING_RESERVE)
+}
+
+// Whether the expression `e` has a function type: a local function value
+// that shadows an intrinsic's name.
+fn function_value(in ck: Ck, e: u32) -> bool {
+    if widen_u64(e) >= ck.ex_types.len() {
+        return false;
+    }
+    let ty = u32_at(in ck.ex_types, widen_u64(e));
+    ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
-fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
+fn call_borrows_frozen(
+    inout ck: Ck,
+    ex: Ex,
+    in frozen: ChunkSeq[u32],
+    in binders: ChunkSeq[u64]
+) -> bool {
     if frozen_fact(in ck, ex.x) == FROZEN_OWNED_CALLEE
         || frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE
     {
@@ -1712,7 +1914,10 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if callee.kind == E_NAME && f == NONE32 {
         // An effect operation's parameters.
         f = op_index(in ck, callee.x);
-        if f == NONE32 && wrapping_intrinsic(inout ck, callee.x) {
+        if f == NONE32
+            && (wrapping_intrinsic(inout ck, callee.x)
+                || (is_float_intrinsic(in ck, callee.x) && !function_value(in ck, ex.x)))
+        {
             // Its operands are values.
             return false;
         }
@@ -1721,7 +1926,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
             // its slice, through an explicit `inout`.
             for i in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-                if arg.pass == PASS_INOUT && possibly_frozen(in ck, in frozen, arg.expr) {
+                if arg.pass == PASS_INOUT
+                    && possibly_frozen(in ck, in frozen, in binders, arg.expr)
+                {
                     return true;
                 }
             }
@@ -1740,21 +1947,28 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     }
     if method
         && !capability
-        && possibly_frozen(in ck, in frozen, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee))
+        && possibly_frozen(in ck, in frozen, in binders, callee.x)
+        && (method_param_inout(inout ck, callee.y, 0, ex_type(in ck, callee.x))
+            || seq_method_may_lend(inout ck, ex, callee)
+            || string_method_mutates(in ck, callee))
     {
         return true;
     }
     for i in 0..widen_u64(ex.n) {
         let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), i));
-        if !possibly_frozen(in ck, in frozen, arg.expr) {
+        if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
             continue;
         }
         if arg.pass == PASS_INOUT || capability {
             return true;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, wrapping_add(i, 1)) {
+            if method_param_inout(
+                inout ck,
+                callee.y,
+                wrapping_add(i, 1),
+                ex_type(in ck, callee.x)
+            ) {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -1787,7 +2001,7 @@ fn borrows_frozen(
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
-            if possibly_frozen(in ck, in frozen, ex.x) {
+            if possibly_frozen(in ck, in frozen, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
                     Option::Some(finding) => found.push(finding),
@@ -1800,11 +2014,26 @@ fn borrows_frozen(
             if callee.kind == E_NAME {
                 f = fn_index(in ck, callee.x);
             }
+            // A `String` method that updates its receiver lends it `inout`;
+            // its other operands are reads.
+            if callee.kind == E_FIELD
+                && string_method_mutates(in ck, callee)
+                && possibly_frozen(in ck, in frozen, in binders, callee.x)
+            {
+                let receiver = ck.ex(callee.x);
+                match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
+                    Option::Some(finding) => {
+                        found.push(finding);
+                        continue;
+                    },
+                    Option::None => {},
+                }
+            }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
-            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, ex.x);
+            let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, in binders, ex.x);
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, wrapping_add(widen_u64(ex.a), k));
-                if !possibly_frozen(in ck, in frozen, arg.expr) {
+                if !possibly_frozen(in ck, in frozen, in binders, arg.expr) {
                     continue;
                 }
                 if extra_argument(in ck, f, k) {
@@ -1841,7 +2070,7 @@ fn borrows_frozen(
             }
             if direct.len() != 0 && !other {
                 found.extend(in direct.as_slice());
-            } else if call_borrows_frozen(inout ck, ex, in frozen) {
+            } else if call_borrows_frozen(inout ck, ex, in frozen, in binders) {
                 return true;
             }
         }
@@ -2006,10 +2235,12 @@ fn report_flow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     row.rel_n = 1;
     let mut help = SHADOW_HELP;
     if unwind.kind == FINDING_LOOP_MOVE {
+        help = LOOP_MOVE_HELP;
+    }
+    if unwind.kind == FINDING_LOOP_MOVE && unwind.use_end != 0 {
         let (cause_a, cause_b) = add_text(inout d, in LOOP_MOVE_CAUSE.as_bytes());
         d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
         row.rel_n = 2;
-        help = LOOP_MOVE_HELP;
     }
     let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
@@ -2091,7 +2322,11 @@ fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // scope.
 fn report_view_source(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut text = ChunkSeq::new[u8]();
-    text.extend(in VIEW_SOURCE_START.as_bytes());
+    if unwind.use_start == VIEW_SOURCE_MOVED {
+        text.extend(in VIEW_SOURCE_MOVE_START.as_bytes());
+    } else {
+        text.extend(in VIEW_SOURCE_START.as_bytes());
+    }
     write_place(in ck, unwind.name, inout text);
     text.extend(in VIEW_SOURCE_MIDDLE.as_bytes());
     ck.ctx.names.write(unwind.effect, inout text);
@@ -2326,6 +2561,24 @@ fn declaration_diag(inout d: Diags, in a: Ast, row: DeclRow) -> Diag {
     diag
 }
 
+// Whether core typing wrote an arity, pass-mode or pattern row: Rust orders
+// these against the call's arguments and the `let` initializer in ways the
+// placement of moved uses does not model.
+fn arity_row(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows, i);
+        if code_is(in d, row, in CODE_ARITY)
+            || code_is(in d, row, in CODE_TYPE_ARITY)
+            || code_is(in d, row, in MISMATCH_CODE)
+            || code_is(in d, row, in CODE_PATTERN_IRREFUTABLE)
+            || code_is(in d, row, in CODE_PATTERN_SHAPE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the row's code is `want`.
 fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
     let bytes = want.as_bytes();
@@ -2343,6 +2596,12 @@ fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
 // The codes of rows a function writes before the scopes inside it close: the
 // signature checks and a `match`'s coverage, which precede its arms.
 const CODE_COVERAGE_ROW: Str = "E0212";
+// A call's arity error, which Rust writes before it checks the arguments.
+const CODE_ARITY: Str = "E0207";
+const CODE_TYPE_ARITY: Str = "E0205";
+// Pattern rows, which Rust writes after the initializer they bind.
+const CODE_PATTERN_IRREFUTABLE: Str = "E0210";
+const CODE_PATTERN_SHAPE: Str = "E0211";
 
 // Whether a row that encloses a scope was written before the scope closed.
 fn opens_scope(in d: Diags, row: Diag) -> bool {
@@ -2528,6 +2787,21 @@ fn ordered_by_end(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
         r#out = spliced;
     }
     r#out
+}
+
+// Whether a finding is a write or move of a bound view's source.
+fn has_view_source(in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(u) => {
+                if u.kind == FINDING_VIEW_SOURCE {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
 }
 
 fn copy_unwinds(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
@@ -3097,6 +3371,26 @@ fn checked_core(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    let mut gate: Option[GateDiagnostic] = Option::None;
+    if check_out_dest(in a, inout gate)
+        || check_ghost(in a, inout gate)
+        || check_modes_4axis(in a, inout gate)
+        || check_refinements(in a, inout gate)
+        || check_clock_quotient(in a, inout gate)
+        || check_resource_grades(in a, inout gate)
+    {
+        if let Option::Some(rejection) = gate {
+            let diagnostic = new_diag(
+                inout d,
+                in gate_code(rejection.reason).as_bytes(),
+                in gate_message(rejection.reason).as_bytes(),
+                rejection.start,
+                rejection.end
+            );
+            d.rows.push(diagnostic);
+        }
+        return ChunkSeq::new[u8]();
+    }
     if standalone && builtin_from == NO_BUILTINS {
         // Function objects first (`check_prepared_package`): hidden traits,
         // closure structs and conformances, whose diagnostics are reported
@@ -3211,8 +3505,16 @@ fn checked_lowered(
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
     let builtins = builtin_from != NO_BUILTINS;
-    if standalone && rejected_pact_declarations(in source, in a, builtins, inout d) {
-        return ChunkSeq::new[u8]();
+    if standalone {
+        let from = stage2_heap_mark();
+        if rejected_pact_declarations(in source, in a, builtins, inout d) {
+            return ChunkSeq::new[u8]();
+        }
+        // The check kept nothing: its input words, session and answers are
+        // garbage (a compiler package's holds hundreds of MiB).
+        if from != NO_HEAP_MARK {
+            stage2_heap_reset(from);
+        }
     }
     // Plain conformances are `impl` blocks of their types for core typing.
     if standalone && !builtins {
@@ -3407,8 +3709,10 @@ fn diagnostic_past_source(in d: Diags, length: u64) -> bool {
 }
 
 // The most core typing runs the resolver loop makes: a chained trait call's
-// receiver type needs the answers of the calls before it, one run each.
-const MAX_RESOLVE_RUNS: u64 = 8;
+// receiver type needs the answers of the calls before it, one run each, and
+// a function stops at its first unanswered call, so a derived `Eq`/`Ord` of
+// a struct with many fields (one trait call per field) needs a run per field.
+const MAX_RESOLVE_RUNS: u64 = 64;
 
 // One run of core typing over the stream `bytes`, with `answers` for its
 // trait calls, and the number of types the input held.
@@ -3717,6 +4021,7 @@ fn typed_first(
     resolving: bool,
     inout d: Diags
 ) -> FirstRun {
+    let from = stage2_heap_mark();
     let words = if plain {
         plain_conformance_input_words_of(in source, in a)
     } else {
@@ -3734,9 +4039,13 @@ fn typed_first(
         }
         return FirstRun::Finished(reason_text(in REASON_FRONTEND));
     }
+    // The words are all the input lowering leaves; the rest of what it
+    // allocated (of the order of 35 bytes per source byte) is garbage.
+    let words = compact_words(from, in words);
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let mut answers = ChunkSeq::new[u64]();
     let mut texts = ChunkSeq::new[u8]();
+    let base = stage2_heap_mark();
     let (first, input_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
     if plain && !resolving {
@@ -3758,11 +4067,36 @@ fn typed_first(
             {
                 break;
             }
+            // The run that asked, and the session that answered it, are
+            // garbage once the answers are in: only they and the later runs
+            // sit above `base`.
+            free_superseded_run(base, inout answers, inout texts);
             let (next, _) = typed_run(in bytes, in answers, in texts);
             ck = next;
         }
     }
     FirstRun::Built(ck, input_types)
+}
+
+// Frees everything above `base` (the heap mark taken before the typing run
+// whose queries `answers` and `texts` now answer) but the answers: they are
+// copied above the garbage, the heap is reset, and they are copied back, as
+// `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`), or one the
+// copy would overlap, keeps the garbage.
+fn free_superseded_run(base: u64, inout answers: ChunkSeq[u64], inout texts: ChunkSeq[u8]) {
+    if base == NO_HEAP_MARK {
+        return;
+    }
+    let top = stage2_heap_mark();
+    let high_answers = copy_words(in answers);
+    let high_texts = copy_text(in texts.as_slice());
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        return;
+    }
+    stage2_heap_reset(base);
+    answers = copy_words(in high_answers);
+    texts = copy_text(in high_texts.as_slice());
 }
 
 // What `scouted_tries` carries out of the first typing run of a module with a
@@ -3773,6 +4107,102 @@ const SCOUT_KEEP: u64 = 0;
 const SCOUT_WORDS: u64 = 2;
 // `stage2_heap_mark` where Stage 2's heap is not in use.
 const NO_HEAP_MARK: u64 = 0;
+
+// The `Struct` expression kind of `@vesper/ast`: `b` is its list of
+// (field name, value) pairs.
+const AST_EX_STRUCT: u8 = 4;
+const AST_STRUCT_PAIR_WORDS: u64 = 2;
+
+// Whether `a` holds a struct update: a struct literal whose last field is the
+// `$struct_base` marker (the rewrite takes them out).
+fn has_struct_update(in a: Ast) -> bool {
+    let marker = match a.names.lookup(in STRUCT_BASE) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => return false,
+    };
+    for i in 0..a.exprs.len() {
+        match a.exprs.at(i) {
+            Option::Some(node) => {
+                if node.kind == AST_EX_STRUCT {
+                    let len = list_len(in a, node.b);
+                    if len >= AST_STRUCT_PAIR_WORDS
+                        && list_at(in a, node.b, wrapping_sub(len, AST_STRUCT_PAIR_WORDS)) == marker
+                    {
+                        return true;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
+}
+
+// The module Rust checks in place of `a` (with the first span past it), where
+// the first typing run of `a` answers no row but records struct updates; none
+// otherwise. The run's heap is freed again: the module is copied past it,
+// the heap reset, and the copy made again below (as `scouted_tries` does its
+// words).
+fn struct_update_scout(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = String::new();
+    let from = stage2_heap_mark();
+    let (found, after) = scout_struct_update(in source, in a, plain, in original, resolving);
+    let rewritten = match found {
+        Option::Some(rewritten) => rewritten,
+        Option::None => {
+            if from != NO_HEAP_MARK {
+                stage2_heap_reset(from);
+            }
+            return (Option::None, after);
+        },
+    };
+    let top = stage2_heap_mark();
+    let high = ast_clone_in_heap(in rewritten, inout scratch);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || need > wrapping_sub(top, from) {
+        return (Option::Some(high), after);
+    }
+    stage2_heap_reset(from);
+    (Option::Some(ast_clone_in_heap(in high, inout scratch)), after)
+}
+
+fn scout_struct_update(
+    in source: Str,
+    in a: Ast,
+    plain: bool,
+    in original: Ast,
+    resolving: bool
+) -> (Option[Ast], u64) {
+    let mut scratch = diags_new();
+    match typed_first(in source, in a, plain, in original, resolving, inout scratch) {
+        FirstRun::Built(first, _) => {
+            let mut ck = first;
+            if ck.struct_updates.len() == 0 || !marked_receivers_supported(in a, inout ck) {
+                return (Option::None, 0);
+            }
+            let world = collected_of(in a);
+            if world.c.diags.len() != 0 {
+                return (Option::None, 0);
+            }
+            if typing_rows(in ck.r#out.as_slice(), source.len(), inout scratch) {
+                return (Option::None, 0);
+            }
+            if scratch.rows.len() != 0 {
+                return (Option::None, 0);
+            }
+            let after = option_try_after(in a, in ck);
+            let mut why = WHY_NONE;
+            (struct_update_module(in a, inout ck, after, inout why), after)
+        },
+        FirstRun::Finished(_) => (Option::None, 0),
+    }
+}
 
 // The verdict and tries of the first typing run of `a`, with the heap the run
 // held freed again: the rewrite re-checks the whole module, and both runs
@@ -3821,6 +4251,24 @@ fn scout_words(
     }
     words.push(SCOUT_KEEP);
     words
+}
+
+// `words` with the heap above `from` (the mark taken before they were built)
+// freed: they are copied past the garbage, the heap reset, and the copy made
+// again, as `scouted_tries` does. A heap that does not move (`NO_HEAP_MARK`),
+// or one the copy would overlap, keeps the garbage.
+fn compact_words(from: u64, in words: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    if from == NO_HEAP_MARK {
+        return copy_words(in words);
+    }
+    let top = stage2_heap_mark();
+    let high = copy_words(in words);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < from || need > wrapping_sub(top, from) {
+        return high;
+    }
+    stage2_heap_reset(from);
+    copy_words(in high)
 }
 
 fn copy_words(in seq: ChunkSeq[u64]) -> ChunkSeq[u64] {
@@ -3896,6 +4344,50 @@ fn checked_typed(
             );
         }
     }
+    // Rust checks the module again with each struct update as a destructuring
+    // `let` and a construction. The first typing run is scouted first, with
+    // the heap it held freed again: both runs would not fit the heap of a
+    // large package. A Pact module's rewrite goes on under the same session
+    // (`original` names its declarations, which the rewrite does not touch),
+    // as the `?` rewrite does.
+    if !second && has_struct_update(in a) {
+        let (found, after) = struct_update_scout(in source, in a, plain, in original, resolving);
+        match found {
+            Option::Some(rewritten) => {
+                d.synthetic_from = after;
+                let loops = if loops_after != NONE64 {
+                    loops_after
+                } else {
+                    after
+                };
+                if !plain && !resolving {
+                    return checked_typed(
+                        in source,
+                        in rewritten,
+                        false,
+                        in rewritten,
+                        false,
+                        scan_len,
+                        false,
+                        loops,
+                        inout d
+                    );
+                }
+                return checked_typed(
+                    in source,
+                    in rewritten,
+                    plain,
+                    in original,
+                    resolving,
+                    scan_len,
+                    false,
+                    loops,
+                    inout d
+                );
+            },
+            Option::None => (),
+        }
+    }
     let (first, input_types) = match typed_first(
         in source,
         in a,
@@ -3912,6 +4404,11 @@ fn checked_typed(
     if !marked_receivers_supported(in a, inout ck) {
         return reason_text(in REASON_RECEIVER);
     }
+    match constructor_refusal(in a) {
+        ConstructorRefusal::Accepted => (),
+        ConstructorRefusal::SharedBorrow => return reason_text(in REASON_GENERATOR_BORROW),
+        ConstructorRefusal::DroppedOwner => return reason_text(in REASON_GENERATOR_DROP),
+    }
     // `World::collect`'s diagnostics come first: they seed the checker's.
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
@@ -3927,37 +4424,73 @@ fn checked_typed(
     if ck.struct_updates.len() != 0 && d.rows.len() == 0 {
         // Typed without a diagnostic: Rust checks the module again with each
         // update as a destructuring `let` and a construction, and its rows
-        // are that second round's. With a diagnostic they are this round's.
-        if plain || resolving || second {
-            return reason_text(in REASON_STRUCT_UPDATE);
-        }
+        // are that second round's (`struct_update_scout` answers those
+        // modules before the first run; this one has no rewrite to give).
         let after = option_try_after(in a, in ck);
         let mut why = WHY_NONE;
-        d.synthetic_from = after;
         match struct_update_module(in a, inout ck, after, inout why) {
-            Option::Some(rewritten) => {
-                return checked_typed(
-                    in source,
-                    in rewritten,
-                    false,
-                    in rewritten,
-                    false,
-                    scan_len,
-                    false,
-                    if loops_after != NONE64 {
-                        loops_after
-                    } else {
-                        after
-                    },
-                    inout d
-                );
-            },
+            Option::Some(_) => return reason_text(in REASON_STRUCT_UPDATE),
             Option::None => {
                 let mut text = reason_text(in REASON_STRUCT_UPDATE);
                 text.extend(in "-".as_bytes());
                 text.extend(in why_text(why).as_bytes());
                 return text;
             },
+        }
+    }
+    // A `ChunkSeq` place passed where a shared `Slice` is expected: Rust checks
+    // the module again with the place as `place.as_slice()` (`view_args`), and
+    // its rows are that second round's. The round runs into fresh rows, which
+    // replace this first round's (clean, and no other rewrite is pending).
+    if ck.view_sites.len() != 0 && !second && d.rows.len() == 0 && view_rewrite_alone(inout ck) {
+        let after = option_try_after(in a, in ck);
+        match desugar_view_args(in a, in ck.view_sites, after) {
+            Option::Some(rewritten) => {
+                let loops = if loops_after != NONE64 {
+                    loops_after
+                } else {
+                    after
+                };
+                let mut next = diags_new();
+                next.defer_world = d.defer_world;
+                next.tensor_lowered = d.tensor_lowered;
+                // The forwarded `dyn` arguments dyn lowering found before this
+                // chain: the second round checks them once pass 1 is clean.
+                next.dyn_forwards.extend(in d.dyn_forwards.as_slice());
+                next.synthetic_from = if d.synthetic_from != NONE64 {
+                    d.synthetic_from
+                } else {
+                    after
+                };
+                let answer = if !plain && !resolving {
+                    checked_typed(
+                        in source,
+                        in rewritten,
+                        false,
+                        in rewritten,
+                        false,
+                        scan_len,
+                        false,
+                        loops,
+                        inout next
+                    )
+                } else {
+                    checked_typed(
+                        in source,
+                        in rewritten,
+                        plain,
+                        in original,
+                        resolving,
+                        scan_len,
+                        false,
+                        loops,
+                        inout next
+                    )
+                };
+                let first_round = replace(inout d, sink next);
+                return answer;
+            },
+            Option::None => (),
         }
     }
     // A boxed object (`Box::new[dyn Trait](v)`) needs the plan's vtable check
@@ -4101,12 +4634,17 @@ fn checked_typed(
     }
     if frozen_found.len() != 0 {
         // The linear proof's findings come per function; one order for
-        // both kinds is not modelled.
-        if unwinds.len() != 0 {
+        // both kinds is not modelled. A bound view's source finding closes
+        // with its block, after the frozen rows inside it.
+        if unwinds.len() != 0
+            && (!view_sources_only(in unwinds) || !one_function(in ck, in frozen_found, in unwinds))
+        {
             return reason_text(in REASON_FROZEN);
         }
-        let ordered = sorted_by_start(in frozen_found);
-        unwinds.extend(in ordered.as_slice());
+        // The frozen rows come first: a bound view's finding closes later.
+        let mut ordered = sorted_by_start(in frozen_found);
+        ordered.extend(in unwinds.as_slice());
+        unwinds = ordered;
     }
     let mut found = ChunkSeq::new[DeclRow]();
     if type_rows || maybe_declaration_error(in a) {
@@ -4136,9 +4674,21 @@ fn checked_typed(
     // go where `check::check` writes them among core typing's.
     let mut placed_unwinds = false;
     let mut telemetry_module = false;
+    // Moved uses are reported as their operand is read: they go among the
+    // typing rows where `assemble_rows` places them.
+    let place_moved_uses = !clean
+        && found.len() == 0
+        && unwinds.len() != 0
+        && all_moved_uses(in unwinds)
+        && !arity_row(in d)
+        && !shape_row_spans_finding(in d, in unwinds)
+        && !moved_within_one_call(in ck, in unwinds)
+        && !mismatch_precedes(in d, in unwinds)
+        && !witness_precedes(in d, in unwinds);
     if !clean
         && found.len() == 0
         && unwinds.len() != 0
+        && !place_moved_uses
         && !mismatch_precedes(in d, in unwinds)
         && !store_pass_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds)
@@ -4147,7 +4697,7 @@ fn checked_typed(
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);
     }
-    if found.len() != 0 {
+    if found.len() != 0 || place_moved_uses {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {
@@ -4248,11 +4798,18 @@ fn finish_rows(
     in a: Ast,
     placed_unwinds: bool
 ) {
-    for i in 0..unwinds.len() {
+    // A bound view's source finding closes with its block: Rust writes it
+    // after the rows of everything inside.
+    let ordered = if has_view_source(in unwinds) {
+        ordered_by_end(in unwinds)
+    } else {
+        copy_unwinds(in unwinds)
+    };
+    for i in 0..ordered.len() {
         if placed_unwinds {
             break;
         }
-        match unwinds.try_get(i) {
+        match ordered.try_get(i) {
             Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
             Option::None => {},
         }

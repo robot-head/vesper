@@ -309,6 +309,8 @@ const EXTRA_ROW_WIDTH: u64 = 3;
 // the operands are the offset and length of its `CODE START END MESSAGE`
 // text in `Ck::answer_text`.
 // The words of one `Ck.let_views` row.
+// The words of one `Ck.self_sources` row: the argument's start and end.
+pub const SELF_SOURCE_WIDTH: u64 = 2;
 pub const LET_VIEW_WIDTH: u64 = 6;
 pub const LET_VIEW_PLACE: u64 = 0;
 pub const LET_VIEW_LET_END: u64 = 1;
@@ -550,6 +552,11 @@ pub copy struct LoopF {
     values_mark: u64,
 }
 
+// The words of one `checked_spans` entry: start, end, signature.
+const CHECKED_SPAN_WIDTH: u64 = 3;
+const CHECKED_SPAN_END: u64 = 1;
+const CHECKED_SPAN_SIGNATURE: u64 = 2;
+
 pub copy struct CheckedFunction {
     start: u64,
     end: u64,
@@ -580,6 +587,9 @@ pub struct Ck {
     // The function being checked (its `fns` index).
     current: u32,
     checked_functions: ChunkSeq[CheckedFunction],
+    // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
+    // scans without a record copy per entry (a package checks thousands).
+    checked_spans: ChunkSeq[u64],
     effect_decls: ChunkSeq[EffDecl],
     clauses: ChunkSeq[ClauseX],
     clause_pats: ChunkSeq[u32],
@@ -621,6 +631,8 @@ pub struct Ck {
     // expected (`shared_sequence_view`): Rust rewrites the module to borrow
     // the whole slice and checks that again (`Checker::view_args`).
     view_rewrite: bool,
+    // The `start, end` pairs of those places (`Checker::view_args`' keys).
+    view_sites: ChunkSeq[u64],
     // The span of a text view (`s.as_str()`) that is the receiver of another
     // string method: Rust registers views only as `in` call arguments and
     // let bindings, so one here is E1531. NONE64 when no such view is being
@@ -700,6 +712,10 @@ pub struct Ck {
     // expression, where the initializer ends and where the block ends. A
     // write or move of the place in between is Rust's E1531.
     let_views: ChunkSeq[u64],
+    // Per sequence operation whose source argument reads the sequence it
+    // writes (E0301): the argument's start and end. The loan walk adds no
+    // second row there.
+    self_sources: ChunkSeq[u64],
     // The next `for` binds its loop variable as an `in` element view.
     lent_loop: bool,
     skip: bool,
@@ -858,6 +874,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         inst_args: ChunkSeq::new[u32](),
         current: NONE32,
         checked_functions: ChunkSeq::new[CheckedFunction](),
+        checked_spans: ChunkSeq::new[u64](),
         effect_decls: ChunkSeq::new[EffDecl](),
         clauses: ChunkSeq::new[ClauseX](),
         clause_pats: ChunkSeq::new[u32](),
@@ -876,6 +893,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         effect_start: NONE64,
         effect_end: NONE64,
         view_rewrite: false,
+        view_sites: ChunkSeq::new[u64](),
         view_base_start: NONE64,
         view_base_end: NONE64,
         early_try: false,
@@ -903,6 +921,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         synthetic_from: NONE64,
         extra_move_causes: ChunkSeq::new[u64](),
         let_views: ChunkSeq::new[u64](),
+        self_sources: ChunkSeq::new[u64](),
         lent_loop: false,
         skip: false,
         lent_element: NONE64,
@@ -978,6 +997,39 @@ fn pats_dummy() -> Pats {
 // ----- decoding --------------------------------------------------------------
 
 impl Ck {
+    // The kind of expression `i`, a scalar answer: Stage 2's heap frees the
+    // `Option` the read makes as this returns, which `ex` (a record) cannot.
+    // Scans over every expression filter with it before they read a record.
+    pub fn ex_kind(in self, i: u32) -> u8 {
+        match self.exs.try_get(w(i)) {
+            Option::Some(x) => x.kind,
+            Option::None => E_OTHER,
+        }
+    }
+
+    // The span start and end and the operand of expression `i`, scalar
+    // answers like `ex_kind` for scans that filter by span or operand.
+    pub fn ex_start(in self, i: u32) -> u64 {
+        match self.exs.try_get(w(i)) {
+            Option::Some(x) => x.start,
+            Option::None => 0,
+        }
+    }
+
+    pub fn ex_end(in self, i: u32) -> u64 {
+        match self.exs.try_get(w(i)) {
+            Option::Some(x) => x.end,
+            Option::None => 0,
+        }
+    }
+
+    pub fn ex_x(in self, i: u32) -> u32 {
+        match self.exs.try_get(w(i)) {
+            Option::Some(x) => x.x,
+            Option::None => NONE32,
+        }
+    }
+
     pub fn ex(in self, i: u32) -> Ex {
         match self.exs.try_get(w(i)) {
             Option::Some(x) => x,
@@ -1938,15 +1990,17 @@ fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
 // the last function. Reuse only the checked signature covering this span.
 pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
     let mut sig = NONE32;
-    for i in 0..ck.checked_functions.len() {
-        if let Option::Some(f) = ck.checked_functions.try_get(i) {
-            if at >= f.start && at < f.end {
-                if sig != NONE32 && sig != f.signature {
-                    sig = NONE32;
-                    break;
-                }
-                sig = f.signature;
+    for i in 0..ck.checked_spans.len() / CHECKED_SPAN_WIDTH {
+        let base = wrapping_mul(i, CHECKED_SPAN_WIDTH);
+        if at >= u64_at(in ck.checked_spans, base)
+            && at < u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_END))
+        {
+            let signature = n32(u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_SIGNATURE)));
+            if sig != NONE32 && sig != signature {
+                sig = NONE32;
+                break;
             }
+            sig = signature;
         }
     }
     let bounds = if sig == NONE32 {
@@ -8946,6 +9000,9 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     }
     ck.checked_functions
         .push(CheckedFunction { start: start, end: end, signature: sig_index, body: body });
+    ck.checked_spans.push(start);
+    ck.checked_spans.push(end);
+    ck.checked_spans.push(widen_u64(sig_index));
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
@@ -9018,6 +9075,7 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
         ck.calls.truncate(0);
         ck.markers.truncate(0);
         ck.checked_functions.truncate(0);
+        ck.checked_spans.truncate(0);
         ck.call_vars.truncate(0);
         moves_clear(inout ck.moves);
         let mut updates: ChunkSeq[u32] = ChunkSeq::new[u32]();
