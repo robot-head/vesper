@@ -1513,6 +1513,24 @@ fn line(in b: Slice[u8], at: u64, end: u64) -> u64 {
 }
 fn main() -> u64 { 0 }
 "#,
+    // A `for` over a view of non-copy elements of an immutable `let` is bound
+    // and lends (Rust's `bind_view`).
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn total() -> u64 {
+    let rows = make();
+    let mut t: u64 = 0;
+    for row in rows.as_slice() {
+        t = wrapping_add(t, row.id);
+    }
+    t
+}
+fn main() -> u64 { total() }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1579,6 +1597,24 @@ fn main() -> i64 { 0 }
     o.len()
 }
 fn main() -> u64 { 0 }
+"#,
+    // The same view of a `let mut` place is not bound: E0213.
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn total() -> u64 {
+    let mut rows = make();
+    let mut t: u64 = 0;
+    for row in rows.as_slice() {
+        t = wrapping_add(t, row.id);
+    }
+    rows.push(Node { id: 2, kids: ChunkSeq::new[u64]() });
+    t
+}
+fn main() -> u64 { total() }
 "#,
 ];
 
