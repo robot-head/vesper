@@ -1106,13 +1106,17 @@ fn names_outside_views(
             }
             let inside = ck.ex(arg.expr);
             // Rust exempts a scalar read only after the reserved `inout` loan
-            // (argument order), and not an `inout` argument itself.
+            // (argument order), and not an `inout` argument itself. A scalar
+            // computed before it (`self.flags | flag()`) holds no loan: only
+            // a place argument stays lent across the call.
             if name.start >= inside.start
                 && name.end <= inside.end
                 && (disjoint_args(inout ck, in proj, call, call_id, i, j)
-                    || (j > i
-                        && arg_pass(inout ck, call, j, arg) != P_INOUT
-                        && reads_only(inout ck, root, arg.expr)))
+                    || (arg_pass(inout ck, call, j, arg) != P_INOUT
+                        && reads_only(inout ck, root, arg.expr)
+                        && (j > i
+                            || (place_root(in ck, arg.expr) == NONE32
+                                && scalar_value(inout ck, ex_type(in ck, arg.expr))))))
             {
                 covered = true;
             }
@@ -1336,6 +1340,26 @@ fn disjoint_method_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> 
     disjoint_field_arg(inout ck, receiver_id, ck.ex(callee.x), callee.x)
 }
 
+// Whether `xs.try_get(i)` (or the checked index) of a sequence or slice that
+// is a borrowed parameter views one non-copy element: a shared loan of the
+// parameter, no write to it.
+fn shared_element_view(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    ex: Ex,
+    callee: Ex
+) -> bool {
+    if !is_method(in ck, callee.y, "try_get") && !is_method(in ck, callee.y, CHECKED_INDEX) {
+        return false;
+    }
+    if !element_view_call(inout ck, ex) {
+        return false;
+    }
+    let root = place_root(in ck, callee.x);
+    root != NONE32 && borrowed_param(inout ck, in user, in spans, ex.start, root, false, false)
+}
+
 fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -1358,7 +1382,10 @@ fn call_conflicts(
         || slice_loan(inout ck, ex, inout found)
         || projected_pair(inout ck, in proj, e, ex, inout found);
     if callee.kind == E_FIELD {
-        let pass = receiver_pass(inout ck, e, ex, callee);
+        let mut pass = receiver_pass(inout ck, e, ex, callee);
+        if pass == P_INOUT && shared_element_view(inout ck, in user, in spans, ex, callee) {
+            pass = P_IN;
+        }
         if pass != P_SINK {
             mark(inout borrowed, callee.x);
         }

@@ -1576,6 +1576,53 @@ fn main() -> u64 {
     0
 }
 "#,
+    // A scalar computed before the `inout` view holds no loan (blake3 parent).
+    r#"struct Hasher { key: ChunkSeq[u32], r#out: ChunkSeq[u32], flags: u32 }
+fn flag() -> u32 { 4 }
+fn compress(in key: Slice[u32], flags: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, flags);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.key.as_slice(),
+            self.flags | flag(),
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { key: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), flags: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
+"#,
+    // A non-copy element of an `in` slice viewed by `try_get` is no write of it.
+    r#"fn same(in a: Slice[u8], in b: Slice[u8]) -> bool { a.len() == b.len() }
+fn has(in names: Slice[ChunkSeq[u8]], in needle: Slice[u8], start: u64) -> bool {
+    match names.try_get(start) {
+        Option::Some(name) => same(in name.as_slice(), in needle),
+        Option::None => false,
+    }
+}
+fn main() -> u64 {
+    let mut v: ChunkSeq[ChunkSeq[u8]] = ChunkSeq::new[ChunkSeq[u8]]();
+    v.push(ChunkSeq::new[u8]());
+    let n: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if has(v.as_slice(), n.as_slice(), 0) { 1 } else { 0 }
+}
+"#,
+    // A whole view of an `in` parameter is a shared read of it.
+    r#"fn same_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+fn main() -> u64 {
+    let x: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let y: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if same_bytes(x, y) { 1 } else { 0 }
+}
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1702,6 +1749,26 @@ fn main() -> u64 {
     h.block();
     0
 }
+"#,
+    // A place argument read before the `inout` one stays lent: E0301.
+    r#"struct W { n: u64, m: u64 }
+fn first(in a: u64, inout b: u64) { b = a; }
+fn go(inout w: W) {
+    first(in w.n, inout w.n);
+}
+fn main() -> u64 { 0 }
+"#,
+    // A write inside the match of an element view of the same place: E0301.
+    r#"fn bad(inout names: ChunkSeq[ChunkSeq[u8]]) -> bool {
+    match names.try_get(0) {
+        Option::Some(name) => {
+            names.push(ChunkSeq::new[u8]());
+            name.len() == 0
+        },
+        Option::None => false,
+    }
+}
+fn main() -> u64 { 0 }
 "#,
 ];
 
