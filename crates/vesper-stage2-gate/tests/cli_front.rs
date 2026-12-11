@@ -3312,6 +3312,14 @@ const TOP_LINEAR_FIXTURES: &[(&str, &str)] = &[
         "linear struct Ticket {}\ncopy enum Other {\n    Ticket\n}\nfn main() -> Other {\n    Other::Ticket\n}\n",
     ),
     (
+        "top-lin-view.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[Ticket] {\n    let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();\n    s.push(Ticket {});\n    match s.try_get(0) {\n        Option::Some(t) => match t {\n            Ticket {} => (),\n        },\n        Option::None => (),\n    }\n    s\n}\n",
+    ),
+    (
+        "top-lin-wrapper.ves",
+        "linear struct Ticket {}\nlinear enum Wrap {\n    Held { inner: Ticket },\n    Empty\n}\nfn main() -> i64 {\n    let o = Wrap::Held { inner: Ticket {} };\n    match o {\n        Wrap::Held { inner } => {\n            let Ticket {} = inner;\n            1\n        },\n        Wrap::Empty => 0,\n    }\n}\n",
+    ),
+    (
         "top-lin-guard.ves",
         "linear struct Ticket {}\nfn main() -> Ticket {\n    let t = Ticket {};\n    match t {\n        Ticket {} if false => Ticket {},\n        other => other,\n    }\n}\n",
     ),
