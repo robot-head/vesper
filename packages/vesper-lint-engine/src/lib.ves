@@ -8,7 +8,7 @@ use @vesper/check-data::util::{push_decimal};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-data::world::{field_step};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
-use @vesper/ast::{Ast, ConfNode, ItemNode, expr_at, list_at, list_len, none};
+use @vesper/ast::{Ast, ConfNode, ItemNode, EX_CALL, EX_NAME, expr_at, list_at, list_len, none};
 use @vesper/check-lower-input::{
     DECLINED_LINT_TYPE_COMPLEXITY, LintFacts, LintWorld, lint_body_start, lint_effect_count,
     lint_effect_json, lint_facts, lint_facts_in_graph, lint_fn_node, lint_name_bytes,
@@ -24,7 +24,7 @@ use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_block_comment, k_colon, k_comma, k_comment, k_dot, k_eff, k_eof, k_fn, k_inout, k_int,
-    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_r_brace, k_r_bracket, k_r_paren, k_upper,
+    k_l_brace, k_l_bracket, k_l_paren, k_lower, k_pipe, k_r_brace, k_r_bracket, k_r_paren, k_upper,
     k_whitespace
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
@@ -959,6 +959,21 @@ fn projection_signature_replacement(
     Option::None
 }
 
+// A row variable is the final lowercase token, separated from explicit
+// entries by a pipe (or a comma). Ignore nested rows inside type arguments.
+fn concrete_row_end(in t: Tokens, in row: ChunkSeq[u64]) -> u64 {
+    if row.len() < 2 {
+        return row.len();
+    }
+    let last = row.try_get(wrapping_sub(row.len(), 1)).unwrap_or(0);
+    let end = wrapping_sub(row.len(), 2);
+    let sep = t.kind.try_get(row.try_get(end).unwrap_or(0)).unwrap_or(0);
+    if t.kind.try_get(last).unwrap_or(0) == k_lower() && (sep == k_pipe() || sep == k_comma()) {
+        return end;
+    }
+    row.len()
+}
+
 fn effect_entries(
     in t: Tokens,
     from: u64,
@@ -1024,7 +1039,7 @@ fn effect_entries(
     let mut first: u64 = 0;
     let mut last: u64 = 0;
     depth = 0;
-    for r in 0..row.len() {
+    for r in 0..concrete_row_end(in t, in row) {
         let tok = row.try_get(r).unwrap_or(0);
         let k = t.kind.try_get(tok).unwrap_or(0);
         if k == k_l_bracket() || k == k_l_paren() {
@@ -1945,6 +1960,33 @@ fn analyze_package_pass(
     )
 }
 
+// A first-class function value retains its declared callable type. Mark
+// references by expression identity so explicit type arguments on a
+// direct call do not look like address-taking.
+fn value_references(in ast: Ast) -> ChunkSeq[bool] {
+    let mut direct = ChunkSeq::new[bool]();
+    direct.resize(ast.exprs.len(), false);
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.kind == EX_CALL {
+            let _ = direct.try_set(widen_u64(e.a), true);
+        }
+    }
+    let mut names = ChunkSeq::new[bool]();
+    names.resize(ast.names.len(), false);
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.kind == EX_NAME && !direct.try_get(i).unwrap_or(false) {
+            let _ = names.try_set(widen_u64(e.a), true);
+        }
+    }
+    names
+}
+
+// @vesper/lint analyzes a pinned body for local findings but charges
+// direct callers its entire declared row, including through recursion.
+const PINNED_EFFECT_BODY: u64 = 2;
+
 fn analyze_checked_pass(
     in bytes: Slice[u8],
     in levels: Slice[u64],
@@ -1972,7 +2014,7 @@ fn analyze_checked_pass(
             return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT)),
         Option::None => return empty_pass(true, String::new()),
     };
-    let facts = if package_graph {
+    let mut facts = if package_graph {
         lint_facts_in_graph(in ast, inout world)
     } else {
         lint_facts(in ast, inout world)
@@ -1982,6 +2024,29 @@ fn analyze_checked_pass(
     }
     if facts.declined != 0 {
         return empty_pass(true, String::new());
+    }
+    let sorted = lint_sorted_functions(in ast);
+    let referenced = value_references(in ast);
+    let effect_rule = rule_for_number(CODE_NUMBER_UNUSED_EFFECT);
+    for fi in 0..sorted.len() {
+        let id = sorted.try_get(fi).unwrap_or(none());
+        let node = lint_fn_node(in ast, id);
+        if node.body == none() || node.effects == none() {
+            continue;
+        }
+        let enabled = match map_span(in mappings, widen_u64(node.start), widen_u64(node.end)) {
+            Option::Some((lo, hi)) =>
+                effective_level(in scopes, in levels, effect_rule, lo, hi) > LEVEL_ALLOW,
+            Option::None => false,
+        };
+        if !enabled
+            || (expanded && !package_graph)
+            || referenced.try_get(widen_u64(node.name)).unwrap_or(true)
+            || (semver_safe && !private_function(in ast, id, node.name))
+        {
+            let offset = facts.body_words.try_get(fi).unwrap_or(NONE);
+            let _ = facts.words.try_set(offset, PINNED_EFFECT_BODY);
+        }
     }
     let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
         Option::Some(t) => t,
@@ -2007,8 +2072,6 @@ fn analyze_checked_pass(
     let findings = word(in result, 1);
     let mut tokens_diags = diags_new();
     let tokens = lex_raw(in checked_bytes, inout tokens_diags);
-    let sorted = lint_sorted_functions(in ast);
-
     let mut fn_spans = ChunkSeq::new[u64]();
     let mut fn_body_starts = ChunkSeq::new[u64]();
     let mut original_body_starts = ChunkSeq::new[u64]();
@@ -2099,7 +2162,9 @@ fn analyze_checked_pass(
             put(inout detail, in ",\n        \"effect_index\": ");
             push_decimal(inout detail, effect_index);
             put(inout detail, in "\n      }");
-            fixable = !expanded
+            emit = !referenced.try_get(widen_u64(node.name)).unwrap_or(true);
+            fixable = emit
+                && (!expanded || package_graph)
                 && (!semver_safe
                     || private_function(in ast, sorted.try_get(fi).unwrap_or(none()), node.name));
             if fixable {
@@ -2849,7 +2914,8 @@ fn collect_effect_row_edits(
     let mut start_tok: u64 = 0;
     let mut open = false;
     depth = 0;
-    for r in 0..row.len() {
+    let concrete_end = concrete_row_end(in tokens, in row);
+    for r in 0..concrete_end {
         let tok = row.try_get(r).unwrap_or(0);
         let k = tokens.kind.try_get(tok).unwrap_or(0);
         if k == k_l_bracket() || k == k_l_paren() {
@@ -2873,7 +2939,7 @@ fn collect_effect_row_edits(
     }
     if open {
         entry_starts.push(start_tok);
-        entry_ends.push(row.len());
+        entry_ends.push(concrete_end);
     }
     if entry_starts.len() != unused_mask.len() {
         return false;
@@ -2886,9 +2952,20 @@ fn collect_effect_row_edits(
         }
     }
     if all_unused {
-        // Elide the clause, not the trivia between its tokens; comments in
-        // the old row stay attached to the surrounding function header.
-        for idx in position..wrapping_add(j, 1) {
+        // Keep trivia and the tail. Removing the last named capability
+        // turns eff [Audit | r] into eff [r], preserving row polymorphism.
+        let has_tail = concrete_end < row.len();
+        let start = if has_tail {
+            wrapping_add(position, 2)
+        } else {
+            position
+        };
+        let end = if has_tail {
+            wrapping_sub(j, 1)
+        } else {
+            wrapping_add(j, 1)
+        };
+        for idx in start..end {
             let tok = header.try_get(idx).unwrap_or(0);
             planned.push(PlannedEdit {
                 finding: finding,
@@ -4106,6 +4183,34 @@ test {
             && contains(in recheck.stdout.as_slice(), in "\"diagnostics\": []")
     }
 
+    fn test_l0102_handler_clauses_and_recursive_calls() -> bool {
+        let source = "effect Ping { fn ping() -> i64; }\neffect Audit { fn event() -> i64; }\nfn nested() -> i64 eff [Ping,Audit] { handle Ping in { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(Ping::ping()) } } with { return v => v, ping(resume) => resume(Audit::event()) } }\nfn reraised() -> i64 eff [Ping,Audit] { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(Ping::ping()) } }\nfn leaf() -> i64 eff [Audit] { 1 }\nfn caller() -> i64 eff [Ping,Audit] { handle Ping in { if Ping::ping() == 0 { leaf() } else { 1 } } with { return v => v, ping(resume) => { let k = resume; k(1) } } }\nfn cycle(done: bool) -> i64 eff [Ping,Audit] { handle Ping in { if done { Ping::ping() } else { cycle(true) } } with { return v => v, ping(resume) => resume(1) } }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        let again = lint_prepare(in candidate, true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "fn nested() -> i64 eff [Audit]")
+            && contains(in candidate, in "fn reraised() -> i64 eff [Ping]")
+            && !contains(in candidate, in "fn leaf() -> i64 eff")
+            && !contains(in candidate, in "fn caller() -> i64 eff")
+            && !contains(in candidate, in "fn cycle(done: bool) -> i64 eff")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+    }
+
+    fn test_l0102_matches_the_handled_label_and_type() -> bool {
+        let source = "effect Ask { fn ask() -> u64; }\neffect Audit { fn event() -> u64; }\nfn labeled(flag: bool) -> u64 eff [left: Ask,right: Ask,Audit] { handle local: Ask in { if flag { local.ask() } else { right.ask() } } with { return value => value, ask(resume) => resume(42) } }\nfn fail(flag: bool) -> u64 eff [Fail[u64],stop: Fail[bool],Audit] { handle Fail[u64] in { if flag { Fail::raise(1) } else { stop.raise(false) } } with { return value => value, raise(value, _) => value } }\nfn checked(x: u64) -> u64 eff [Audit,Fail[ArithOverflow]] { handle Fail[ArithOverflow] in { x + 1 } with { return value => value, raise(_, _) => Audit::event() } }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "fn labeled(flag: bool) -> u64 eff [right: Ask]")
+            && contains(in candidate, in "fn fail(flag: bool) -> u64 eff [stop: Fail[bool]]")
+            && contains(in candidate, in "fn checked(x: u64) -> u64 eff [Audit]")
+    }
+
     fn test_l0104_shorthand_for_authored_handler_captures() -> bool {
         let source = "copy struct Receipt { total: u64, kept: u64, other: u64 }\nfn receipt(n: u64) -> Receipt { let total = n; let kept = 2; handle Fail[u64] in { if n == 0 { Fail::raise(1) } else { Receipt { total: total, kept: /* keep */ kept, other: total } } } with { return value => value, raise(_, _) => Receipt { total: 0, kept: 2, other: 0 }, } }";
         let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
@@ -4181,6 +4286,105 @@ test {
             && !repeat.declined
             && repeat.error.as_bytes().len() == 0
             && repeat.candidate.len() == 0
+    }
+
+    fn test_l0102_instantiated_tail_through_recursive_handler() -> bool {
+        let source = "linear effect Ask { fn ask() -> i64; }\nlinear effect Audit { fn event() -> i64; }\nfn apply[r: eff](sink f: fn() -> i64 eff [r]) -> i64 eff [Audit|r] { f() }\nfn looped(done: bool) -> i64 eff [Ask,Audit] { if done { apply(|| eff [Ask] Ask::ask()) } else { looped(true) } }\nfn main() -> i64 eff [Ask,Audit] { handle Ask in { looped(false) } with { return v => v, ask(k) => k(0), } }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        let again = lint_prepare(in candidate, true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "fn() -> i64 eff [r]) -> i64 eff [r]")
+            && contains(in candidate, in "fn looped(done: bool) -> i64 eff [Ask]")
+            && !contains(in candidate, in "fn main() -> i64 eff")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+    }
+
+    fn test_l0102_recursive_rows_reach_a_fixed_point() -> bool {
+        let source = "linear effect Ask { fn ask() -> i64; }\nlinear effect Audit { fn event() -> i64; }\nfn left(done: bool) -> i64 eff [Ask,Audit] { if done { 42 } else { right(true) } }\nfn right(done: bool) -> i64 eff [Ask,Audit] { if done { Ask::ask() } else { left(true) } }\nfn recur(done: bool) -> i64 eff [Audit] { if done { 42 } else { recur(true) } }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        let again = lint_prepare(in candidate, true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "fn left(done: bool) -> i64 eff [Ask]")
+            && contains(in candidate, in "fn right(done: bool) -> i64 eff [Ask]")
+            && contains(in candidate, in "fn recur(done: bool) -> i64")
+            && !contains(in candidate, in "eff [Audit]")
+            && !again.declined
+            && again.error.as_bytes().len() == 0
+            && again.candidate.len() == 0
+    }
+
+    fn test_l0102_address_taken_function_pins_callers() -> bool {
+        let source = "linear effect Ask { fn ask() -> i64; }\nlinear effect Audit { fn event() -> i64; }\nfn target() -> i64 eff [Ask] { 42 }\nfn direct() -> i64 eff [Ask,Audit] { target() }\nfn indirect() -> i64 eff [Ask,Audit] { let f: fn() -> i64 eff [Ask] = target; f() }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in candidate, in "fn target() -> i64 eff [Ask]")
+            && contains(in candidate, in "fn direct() -> i64 eff [Ask]")
+            && contains(in candidate, in "fn indirect() -> i64 eff [Ask]")
+    }
+
+    fn test_l0102_keeps_callback_rows_and_open_tails() -> bool {
+        let source = "effect Audit { fn event(); }\neffect Log { fn write(); }\nfn apply[r: eff](sink f: fn() eff [r]) eff [Audit/*keep*/|r] { f() }\nfn logged[r: eff](sink f: fn() eff [r]) eff [Log,Audit | r] { Log::write(); f() }";
+        let fixed = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, false);
+        let repeat = lint_prepare_with_semver(
+            in fixed.candidate.as_slice(),
+            true,
+            in "",
+            true,
+            false
+        );
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(in fixed.candidate.as_slice(), in "fn() eff [r]) eff [/*keep*/r]")
+            && contains(in fixed.candidate.as_slice(), in "fn() eff [r]) eff [Log | r]")
+            && !repeat.declined
+            && repeat.error.as_bytes().len() == 0
+            && repeat.candidate.len() == 0
+    }
+
+    fn test_l0102_indirect_invocation_and_latent_closure_effects() -> bool {
+        let source = "effect Audit { fn event(); }\neffect Ask { fn ask() -> u64; }\nfn apply(sink callback: fn(u64) -> u64 eff [Ask]) -> u64 eff [Ask,Audit] { callback(1) }\nfn called(n: u64) -> u64 eff [Ask,Audit] { let f = |x: u64| -> u64 eff [Ask] { wrapping_add(x, Ask::ask()) }; f(n) }\nfn latent(n: u64) -> u64 eff [Ask,Audit] { let f = |x: u64| -> u64 eff [Ask] { wrapping_add(n, Ask::ask()) }; n }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        if fixed.declined || fixed.error.as_bytes().len() != 0 || fixed.candidate.len() == 0 {
+            return false;
+        }
+        let candidate = fixed.candidate.as_slice();
+        let repeat = lint_prepare(in candidate, true, in "", true);
+        contains(
+            in candidate,
+            in "fn apply(sink callback: fn(u64) -> u64 eff [Ask]) -> u64 eff [Ask]"
+        )
+            && contains(in candidate, in "fn called(n: u64) -> u64 eff [Ask]")
+            && !contains(in candidate, in "fn latent(n: u64) -> u64 eff")
+            && contains(
+                in candidate,
+                in "|x: u64| -> u64 eff [Ask] { wrapping_add(n, Ask::ask()) }"
+            )
+            && !repeat.declined
+            && repeat.error.as_bytes().len() == 0
+            && repeat.candidate.len() == 0
+    }
+
+    fn test_l0102_preserves_resolved_labels_on_function_values() -> bool {
+        let source = "effect Ask { fn ask() -> u64; }\neffect Audit { fn event(); }\nfn named(n: u64) -> u64 eff [chosen:Ask] { wrapping_add(chosen.ask(), n) }\nfn bound(n: u64) -> u64 eff [chosen:Ask,other:Ask,Audit] {\n    let f = named;\n    f(n)\n}\nfn explicit(n: u64) -> u64 eff [chosen:Ask,other:Ask,Audit] {\n    let f = |x: u64| -> u64 eff [Ask] { wrapping_add(x, Ask::ask()) };\n    f(n)\n}\n";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().len() == 0
+            && contains(
+                in fixed.candidate.as_slice(),
+                in "fn bound(n: u64) -> u64 eff [chosen:Ask]"
+            )
+            && contains(
+                in fixed.candidate.as_slice(),
+                in "fn explicit(n: u64) -> u64 eff [other:Ask]"
+            )
     }
 
     fn test_semver_safe_fixes_public_bodies_and_private_effect_rows() -> bool {
