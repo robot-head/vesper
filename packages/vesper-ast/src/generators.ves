@@ -66,6 +66,8 @@ const GENERATOR_RAISE_PATH: Str = "Fail::raise";
 const GENERATOR_LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
 const GENERATOR_FRAME_PREFIX: Str = "_generator_frame_";
 const GENERATOR_METHOD_FRAME_PREFIX: Str = "_generator_frame_method_";
+const GENERATOR_OWNED_METHOD_FRAME_PREFIX: Str = "_generator_method_frame_";
+const GENERATOR_HEX_DIGITS: Str = "0123456789abcdef";
 const INLINE_GENERATOR_PREFIX: Str = "$inline_generator_";
 const GENERATOR_FOR_INDEX_PREFIX: Str = "$generator_for_index_";
 const GENERATOR_FOR_END_PREFIX: Str = "$generator_for_end_";
@@ -731,7 +733,7 @@ fn lower_generator(
         && captures == 0
         && branch_generator_parameters(in l, constructor.params, constructor.generics, false);
     let branch_dispatch = scalar_dispatch
-        || (!linear && !method
+        || (!linear && (!method || generator_owned_receiver(in l, constructor).is_some())
             && branch_generator_parameters(in l, constructor.params, constructor.generics, true));
     let mut requires_copy_slots = false;
     let mut steps = generator_steps(
@@ -763,6 +765,7 @@ fn lower_generator(
     }
     let mut entry: Option[u64] = Option::None;
     let mut copy_slots = 0;
+    let mut branch_item_types = 0;
     if supported && branch_dispatch && (structured || !scalar_dispatch) {
         let mut planned = ChunkSeq::new[GeneratorStep]();
         let done = append_branch_step(inout planned, none(), GeneratorAction::EndGenerator);
@@ -812,6 +815,7 @@ fn lower_generator(
                 steps = planned;
                 locals = plan.locals;
                 copy_slots = plan.rows;
+                branch_item_types = plan.item_types;
                 structured = true;
             } else {
                 entry = Option::None;
@@ -881,7 +885,8 @@ fn lower_generator(
                 in steps,
                 in locals,
                 structured,
-                entry.is_some()
+                entry.is_some(),
+                branch_item_types
             );
             if inferred != none() {
                 constructor.result = inferred;
@@ -905,20 +910,20 @@ fn lower_generator(
         return false;
     }
     if type_at(in l.ast, constructor.result).kind == INFERRED_TYPE {
-        constructor
-            .result = standalone_item_type(
-                inout l,
-                constructor.params,
-                in steps,
-                in locals,
-                structured,
-                entry.is_some()
-            );
-        if constructor.result == none() && deferrable {
+        let item = standalone_item_type(
+            inout l,
+            constructor.params,
+            in steps,
+            in locals,
+            structured,
+            entry.is_some(),
+            branch_item_types
+        );
+        if item == none() && deferrable {
             defer_generator(inout l, id, constructor, body_range, written_mode);
             return false;
         }
-        if constructor.result == none() {
+        if item == none() {
             diag_push_limit(
                 inout l.p.d,
                 GENERATOR_INFER_CODE,
@@ -930,6 +935,7 @@ fn lower_generator(
             );
             return false;
         }
+        constructor.result = item;
     }
     if linear && !generator_copy_capture(in l.ast, constructor.generics, constructor.result)
         && !generator_linear_item(in l.ast, constructor.result)
@@ -1291,7 +1297,8 @@ fn standalone_item_type(
     in steps: ChunkSeq[GeneratorStep],
     in locals: ChunkSeq[GeneratorLocal],
     structured: bool,
-    branch_dispatch: bool
+    branch_dispatch: bool,
+    branch_item_types: u32
 ) -> u32 {
     let mut item = none();
     let mut has_integer = false;
@@ -1308,6 +1315,14 @@ fn standalone_item_type(
             item = delegate.item;
             continue;
         }
+        if let GeneratorAction::BranchDelegateGenerator(_, _) = action {
+            let value = list_at(in l.ast, branch_item_types, i);
+            if value == none() || (item != none() && !same_generator_type(in l.ast, item, value)) {
+                return none();
+            }
+            item = value;
+            continue;
+        }
         if yielded == none() {
             continue;
         }
@@ -1322,6 +1337,9 @@ fn standalone_item_type(
             }
         }
         let mut value = standalone_yield_type(inout l, params, node, live, in locals, structured);
+        if value == none() {
+            value = list_at(in l.ast, branch_item_types, i);
+        }
         if value == none() && branch_dispatch && node.kind == EX_NAME {
             value = branch_yield_name_type(in l, node.a, in steps, in locals);
         }
@@ -5217,7 +5235,7 @@ fn generator_method_call(inout l: L, start: u64, receiver: u32, method: u32, pas
     generator_method_call_with(inout l, start, value, method, pass, 0)
 }
 
-fn generator_method_call_with(
+pub fn generator_method_call_with(
     inout l: L,
     start: u64,
     value: u32,
@@ -5229,6 +5247,25 @@ fn generator_method_call_with(
     let place = mk(inout l, EX_UNARY, start, generator_at(in l), mode, value, none());
     let callee = mk(inout l, EX_FIELD, start, generator_at(in l), place, method, none());
     mk(inout l, EX_CALL, start, generator_at(in l), callee, 0, arguments)
+}
+
+pub fn generator_method_result(in l: L, receiver: u32, in name: Str) -> u32 {
+    for i in 0..l.ast.impls.len() {
+        if let Option::Some(implementation) = l.ast.impls.get(idx_from_raw[ImplNode](n32(i))) {
+            if implementation.generics != 0
+                || !same_generator_type(in l.ast, implementation.ty, receiver)
+            {
+                continue;
+            }
+            for j in 0..list_len(in l.ast, implementation.methods) {
+                let method = fn_at(in l, list_at(in l.ast, implementation.methods, j));
+                if l.ast.names.symbol_eq(symbol_from_id(method.name), in name) {
+                    return method.result;
+                }
+            }
+        }
+    }
+    none()
 }
 
 fn generator_catch_poll(inout l: L, frame: GeneratorFrame, step: u32, effect: u32) -> u32 {
@@ -5604,8 +5641,15 @@ fn generator_frame(
     let mut original = original;
     l.buf.clear();
     if method {
-        l.buf.push_str(in GENERATOR_METHOD_FRAME_PREFIX);
-        push_decimal(inout l.buf, w(original.start));
+        if let Option::Some(owner) = generator_owned_receiver(in l, original) {
+            if entry.is_some() {
+                push_generator_method_frame_name(inout l, owner, original.name);
+            }
+        }
+        if l.buf.len() == 0 {
+            l.buf.push_str(in GENERATOR_METHOD_FRAME_PREFIX);
+            push_decimal(inout l.buf, w(original.start));
+        }
     } else {
         l.buf.push_str(in GENERATOR_FRAME_PREFIX);
         push_name(inout l, original.name);
@@ -5824,6 +5868,36 @@ fn generator_frame(
         }
     }
     state_ty
+}
+
+fn generator_owned_receiver(in l: L, original: FnNode) -> Option[u32] {
+    if let Option::Some(param) = l.ast
+        .params
+        .get(idx_from_raw[ParamNode](list_at(in l.ast, original.params, 0)))
+    {
+        let ty = type_at(in l.ast, param.ty);
+        if ty.kind == TYPE_NAMED
+            && branch_owned_parameter(in l.ast, param)
+            && l.ast.names.symbol_eq(symbol_from_id(param.name), in "self")
+        {
+            return Option::Some(ty.a);
+        }
+    }
+    Option::None
+}
+
+fn push_generator_method_frame_name(inout l: L, owner: u32, method: u32) {
+    let mut name = String::new();
+    l.ast.names.resolve_into(symbol_from_id(owner), inout name);
+    l.buf.push_str(in GENERATOR_OWNED_METHOD_FRAME_PREFIX);
+    for byte in name.as_str().as_bytes() {
+        let upper = widen_u64(byte >> 4);
+        let lower = widen_u64(byte & 0xf);
+        l.buf.push_str(in GENERATOR_HEX_DIGITS[upper..inc(upper)]);
+        l.buf.push_str(in GENERATOR_HEX_DIGITS[lower..inc(lower)]);
+    }
+    l.buf.push_str(in "_");
+    push_name(inout l, method);
 }
 
 // The Rust parser assigns generated keys in tree postorder. Arena allocation
