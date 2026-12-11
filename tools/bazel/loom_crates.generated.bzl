@@ -57,6 +57,16 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
         ),
+        struct(
+            name = "winui-probe_package",
+            directory = "vesper/winui-probe",
+            deps = ["//crates/vesper-aura:port_package"],
+            vsys = [
+                "com-windows.vsys",
+                "package-graph-windows.vsys",
+                "winrt-windows.vsys",
+            ],
+        ),
     ],
     "crates/vesper-beacon-arrow": [
         struct(
