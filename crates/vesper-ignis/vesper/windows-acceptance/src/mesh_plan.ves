@@ -1,0 +1,110 @@
+//! Exercises mesh dispatch through the native plan's direct and copy queues.
+
+use @vesper/ignis-windows::{
+    BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphMeshWorkGraphPass, BufferGraphPass,
+    BufferGraphQueue, BufferGraphQueueKind, BufferGraphResource, BufferGraphTextureCopy,
+    BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, NativeWorkGraph,
+    ObservedQueueSignal, TextureSubresource, execute_native_mesh_render_plan
+};
+
+const WAIT: u32 = 0;
+const BARRIERS: u32 = 1;
+const EXECUTE: u32 = 2;
+const SIGNAL: u32 = 3;
+const DRAW_SYNC: u32 = 0x40;
+const NO_ACCESS: u32 = 0x80000000;
+const DRAW_ACCESS: u32 = 0x8;
+const TEXEL_BYTES: u64 = 8;
+const TEXEL_FOOTPRINT: u64 = 256;
+
+pub fn verify_mesh_plan(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32]] {
+    let direct = 0;
+    let copy = 1;
+    let target = 0;
+    let readback = 1;
+    let before_draw = 0;
+    let before_copy = 2;
+    let terminal = 1;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphRenderTarget(TextureSubresource {
+            mip: 0,
+            slice: 0
+        }),
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: TEXEL_FOOTPRINT
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundMeshWorkGraph(BufferGraphMeshWorkGraphPass {
+        queue: direct,
+        texture: target
+    }));
+    passes.push(BufferGraphPass::BoundTextureCopy(BufferGraphTextureCopy {
+        queue: copy,
+        buffer: readback,
+        texture: target,
+        direction: BufferGraphTextureDirection::TextureToBuffer
+    }));
+    let mut commands = ChunkSeq::new[CopyPlanCommand]();
+    commands.push(CopyPlanCommand { queue: direct, tag: BARRIERS, a: before_draw, b: 1 });
+    commands.push(CopyPlanCommand { queue: direct, tag: EXECUTE, a: 0, b: 0 });
+    commands.push(CopyPlanCommand { queue: direct, tag: BARRIERS, a: before_copy, b: 1 });
+    commands.push(CopyPlanCommand { queue: direct, tag: SIGNAL, a: 0, b: terminal });
+    commands.push(CopyPlanCommand { queue: copy, tag: WAIT, a: widen_u64(direct), b: terminal });
+    commands.push(CopyPlanCommand { queue: copy, tag: EXECUTE, a: 1, b: 0 });
+    commands.push(CopyPlanCommand { queue: copy, tag: SIGNAL, a: 0, b: terminal });
+    let mut batches = ChunkSeq::new[BufferGraphBarrierBatch]();
+    batches
+        .push(BufferGraphBarrierBatch { command: before_draw, queue: direct, first: 0, count: 1 });
+    batches
+        .push(BufferGraphBarrierBatch { command: before_copy, queue: direct, first: 1, count: 1 });
+    let mut barriers = ChunkSeq::new[CopyPlanBarrier]();
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: target,
+        sync_before: 0,
+        sync_after: DRAW_SYNC,
+        access_before: NO_ACCESS,
+        access_after: DRAW_ACCESS
+    });
+    barriers.push(CopyPlanBarrier {
+        texture: true,
+        resource: target,
+        sync_before: DRAW_SYNC,
+        sync_after: 0,
+        access_before: DRAW_ACCESS,
+        access_after: NO_ACCESS
+    });
+    let mut signals = ChunkSeq::new[ObservedQueueSignal]();
+    let result = execute_native_mesh_render_plan(
+        inout graph,
+        in records,
+        record_count,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands.as_slice(),
+        in batches.as_slice(),
+        in barriers.as_slice(),
+        readback,
+        inout signals
+    );
+    result == Result::Ok(expected)
+        && signals.try_get(0)
+            == Option::Some(ObservedQueueSignal { queue: direct, value: terminal })
+        && signals.try_get(1) == Option::Some(ObservedQueueSignal { queue: copy, value: terminal })
+}

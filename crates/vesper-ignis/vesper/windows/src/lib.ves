@@ -769,6 +769,12 @@ pub copy enum BufferGraphPass {
     BoundTextureCopy(BufferGraphTextureCopy),
     BoundRenderTargetClear(BufferGraphRenderTargetClear),
     BoundRenderTargetDraw(BufferGraphRenderTargetDraw),
+    BoundMeshWorkGraph(BufferGraphMeshWorkGraphPass),
+}
+
+pub copy struct BufferGraphMeshWorkGraphPass {
+    pub queue: u32,
+    pub texture: u32,
 }
 
 pub copy struct BufferGraphRenderTargetDraw {
@@ -797,6 +803,8 @@ pub copy struct BufferGraphTextureCopy {
     pub queue: u32,
     pub buffer: u32,
     pub texture: u32,
+    /// A render target read by a copy queue must be handed off in COMMON
+    /// and synchronized by the plan before the copy executes.
     pub direction: BufferGraphTextureDirection,
 }
 
@@ -826,6 +834,13 @@ struct BufferGraphObjects {
     compute: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
     imported: Option[BufferGraphImportedBuffer],
+    mesh: Option[BufferGraphMeshBinding],
+}
+
+copy struct BufferGraphMeshBinding {
+    root: u64,
+    program: WorkGraphSetProgram,
+    input: WorkGraphDispatchCpu,
 }
 
 copy struct BufferGraphImportedBuffer {
@@ -1071,6 +1086,7 @@ fn execute_buffer_graph_on_device(
         borrowed,
         graphics,
         imported,
+        Option::None,
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,
@@ -1096,6 +1112,7 @@ fn execute_buffer_graph_with_timestamps(
     borrowed: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
     imported: Option[BufferGraphImportedBuffer],
+    mesh: Option[BufferGraphMeshBinding],
     sink timestamps: ChunkSeq[GraphTimestampTarget],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
@@ -1119,6 +1136,7 @@ fn execute_buffer_graph_with_timestamps(
         compute: borrowed,
         graphics: graphics,
         imported: imported,
+        mesh: mesh,
     };
     let result = run_bound_buffer_copy_graph(
         device,
@@ -1970,6 +1988,8 @@ fn record_bound_buffer_graph_pass(
             record_render_target_clear(device, inout objects, in queues, in resources, clear),
         BufferGraphPass::BoundRenderTargetDraw(draw) =>
             record_render_target_draw(device, inout objects, in queues, in resources, draw),
+        BufferGraphPass::BoundMeshWorkGraph(pass) =>
+            record_mesh_work_graph_pass(device, inout objects, in queues, in resources, pass),
     }
 }
 
@@ -2092,7 +2112,8 @@ fn prepare_render_target_pass(
     in queues: Slice[NativeQueueConfig],
     in resources: Slice[BufferGraphResource],
     queue: u32,
-    texture: u32
+    texture: u32,
+    mesh: bool
 ) -> Result[(u64, u64), FenceProbeError] eff [Ffi[IgnisWin32]] {
     match queues.try_get(widen_u64(queue)) {
         Option::Some(queue) if queue.kind == COMMAND_LIST_DIRECT => (),
@@ -2151,7 +2172,12 @@ fn prepare_render_target_pass(
     IgnisWin32::CreateRenderTargetView(view, device, resource, in desc, handle);
     let allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
     objects.allocators.push(allocator);
-    let list = create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?;
+    let list = if mesh {
+        let iid = mesh_work_graph_list_iid();
+        create_list_with_iid(device, allocator, COMMAND_LIST_DIRECT, in iid)?
+    } else {
+        create_list(device, allocator, COMMAND_LIST_DIRECT, false, false)?
+    };
     objects.lists.push(RecordedList { queue: queue, list: list });
     Result::Ok((list, handle))
 }
@@ -2169,7 +2195,8 @@ fn record_render_target_clear(
         in queues,
         in resources,
         pass.queue,
-        pass.texture
+        pass.texture,
+        false
     )?;
     let clear = match IgnisWin32::decode_clear_render_target_view(
         compute_method(list, LIST_CLEAR_RENDER_TARGET_VIEW_SLOT)?
@@ -2241,7 +2268,8 @@ fn record_render_target_draw(
         in queues,
         in resources,
         pass.queue,
-        pass.texture
+        pass.texture,
+        false
     )?;
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
     write_graphics_draw(list, handle, pipeline, address, pass)?;
@@ -2331,15 +2359,17 @@ fn record_buffer_graph_texture(
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphPlannedTexel(target),
             bytes: _
-        })
-        | Option::Some(
-            BufferGraphResource {
-                allocation: BufferGraphAllocation::BufferGraphRenderTarget(target),
-                bytes: _
-            }
-        ) if queue
+        }) if queue
             .kind
             == COMMAND_LIST_DIRECT =>
+            (target, true),
+        Option::Some(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphRenderTarget(target),
+            bytes: _
+        }) if queue
+            .kind
+            == COMMAND_LIST_DIRECT
+            || pass.direction == BufferGraphTextureDirection::TextureToBuffer =>
             (target, true),
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
@@ -5126,6 +5156,7 @@ pub fn execute_agility_profiled_transfer_graph(
         result = execute_buffer_graph_with_timestamps(
             device,
             false,
+            Option::None,
             Option::None,
             Option::None,
             Option::None,
@@ -13486,6 +13517,47 @@ fn read_mesh_target(
     Result::Ok(pixels)
 }
 
+fn mesh_work_graph_list_iid() -> Guid {
+    Guid {
+        data1: 0x7013c015,
+        data2: 0xd161,
+        data3: 0x4b63,
+        byte0: 0xa0,
+        byte1: 0x8c,
+        byte2: 0x23,
+        byte3: 0x85,
+        byte4: 0x52,
+        byte5: 0xdd,
+        byte6: 0x8a,
+        byte7: 0xcc
+    }
+}
+
+fn record_mesh_work_graph_pass(
+    device: u64,
+    inout objects: BufferGraphObjects,
+    in queues: Slice[NativeQueueConfig],
+    in resources: Slice[BufferGraphResource],
+    pass: BufferGraphMeshWorkGraphPass
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let mesh = match objects.mesh {
+        Option::Some(mesh) => mesh,
+        Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+    };
+    let (list, handle) = prepare_render_target_pass(
+        device,
+        inout objects,
+        in queues,
+        in resources,
+        pass.queue,
+        pass.texture,
+        true
+    )?;
+    let extent = MeshWorkGraphExtent { width: 1, height: 1 };
+    record_mesh_work_graph(list, mesh.root, handle, in mesh.program, in mesh.input, extent)?;
+    close_timed_graph_pass(in objects, list)
+}
+
 fn dispatch_mesh_work_graph_target(
     inout graph: NativeWorkGraph,
     heap: u64,
@@ -13498,19 +13570,7 @@ fn dispatch_mesh_work_graph_target(
     copy.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
     copy.fence = create_fence(device, 0)?;
     copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
-    let iid = Guid {
-        data1: 0x7013c015,
-        data2: 0xd161,
-        data3: 0x4b63,
-        byte0: 0xa0,
-        byte1: 0x8c,
-        byte2: 0x23,
-        byte3: 0x85,
-        byte4: 0x52,
-        byte5: 0xdd,
-        byte6: 0x8a,
-        byte7: 0xcc
-    };
+    let iid = mesh_work_graph_list_iid();
     copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
     let mut desc = texel_texture_desc(TextureSubresource { mip: 0, slice: 0 });
     desc.flags = RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -13833,12 +13893,7 @@ pub fn execute_native_mesh_work_graph_target(
     extent: MeshWorkGraphExtent
 ) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let stride = widen_u64(graph.info.first_entry_record_bytes);
-    if graph.quarantined
-        || !graph.mesh
-        || graph.info.entrypoints == 0
-        || record_count == 0
-        || record_count > graph.mesh_record_limit
-        || records.len() != wrapping_mul(stride, widen_u64(record_count))
+    if !valid_mesh_records(in graph, record_count, records.len())
         || extent.width == 0
         || extent.height == 0
         || extent.width > TEXTURE_2D_DIMENSION_LIMIT
@@ -13911,6 +13966,117 @@ pub fn execute_native_mesh_work_graph_target(
     match result {
         Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
         Result::Ok(pixels) => Result::Ok(pixels),
+    }
+}
+
+fn valid_mesh_records(in graph: NativeWorkGraph, count: u32, bytes: u64) -> bool {
+    !graph.quarantined
+        && graph.mesh
+        && graph.info.entrypoints != 0
+        && count != 0
+        && count <= graph.mesh_record_limit
+        && bytes == wrapping_mul(widen_u64(graph.info.first_entry_record_bytes), widen_u64(count))
+}
+
+fn single_mesh_dispatch(
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand]
+) -> bool {
+    let mut pass_count: u64 = 0;
+    for i in 0..passes.len() {
+        if let Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) = passes.try_get(i) {
+            pass_count = wrapping_add(pass_count, 1);
+        }
+    }
+    let mut executions: u64 = 0;
+    for i in 0..commands.len() {
+        if let Option::Some(command) = commands.try_get(i) {
+            if command.tag == IGNIS_COMMAND_EXECUTE {
+                if let Option::Some(BufferGraphPass::BoundMeshWorkGraph(_)) = passes
+                    .try_get(command.a)
+                {
+                    executions = wrapping_add(executions, 1);
+                }
+            }
+        }
+    }
+    pass_count == 1 && executions == 1
+}
+
+/// Executes one mesh dispatch using the plan's render target, transitions,
+/// queue waits and signals. The graph backing stays owned until retirement.
+pub fn execute_native_mesh_render_plan(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if !valid_mesh_records(in graph, record_count, records.len())
+        || !single_mesh_dispatch(in passes, in commands)
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    ensure_work_graph_backing(inout graph)?;
+    let id = mesh_work_graph_identifier(graph.state, graph.name)?;
+    let program = match work_graph_program(in graph, id) {
+        Result::Ok(program) => program,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let mut native = 0;
+    if records.len() != 0 {
+        delivery_upload(in records, inout native)?;
+    }
+    let mesh = BufferGraphMeshBinding {
+        root: graph.mesh_root,
+        program: program,
+        input: WorkGraphDispatchCpu {
+            mode: NATIVE_WORK_GRAPH_CPU_INPUT,
+            pad: 0,
+            entry: 0,
+            record_count: record_count,
+            records: native,
+            stride: widen_u64(graph.info.first_entry_record_bytes),
+            tail: 0
+        }
+    };
+    let no_shader = ChunkSeq::new[u8]();
+    let result = execute_buffer_graph_with_timestamps(
+        graph.device,
+        false,
+        Option::None,
+        Option::None,
+        Option::None,
+        Option::Some(mesh),
+        sink ChunkSeq::new[GraphTimestampTarget](),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        in no_shader.as_slice(),
+        readback,
+        inout signals
+    );
+    if buffer_graph_completion_uncertain(in result) {
+        graph.quarantined = true;
+    }
+    if !free_local_if_present(native) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    match result {
+        Result::Ok((pixel, _)) => {
+            graph.initialized = true;
+            Result::Ok(pixel)
+        },
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     }
 }
 
