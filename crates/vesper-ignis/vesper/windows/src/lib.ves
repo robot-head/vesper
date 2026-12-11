@@ -9704,6 +9704,7 @@ pub copy enum ShaderDeliveryError {
     DeliveryInvalidInterface,
     DeliveryInvalidInput,
     DeliveryDirectHeapUnsupported,
+    DeliveryWorkGraphsUnsupported,
     DeliveryPath,
     DeliveryMemory,
     DeliveryNative(i32),
@@ -11500,6 +11501,331 @@ pub fn compile_native_dxc(
         return Result::Err(DxcError::DxcReleaseFailed);
     }
     result
+}
+
+// Native executable Work Graph state and backing-memory requirements.
+const WORK_GRAPH_OPTIONS_FEATURE: u32 = 53;
+const WORK_GRAPH_OPTIONS_BYTES: u32 = 16;
+const WORK_GRAPH_TIER_NOT_SUPPORTED: u32 = 0;
+const DEVICE_CREATE_STATE_OBJECT_SLOT: u64 = 62;
+const PROPERTIES_GRAPH_INDEX_SLOT: u64 = 5;
+const PROPERTIES_ENTRYPOINT_COUNT_SLOT: u64 = 10;
+const PROPERTIES_MEMORY_REQUIREMENTS_SLOT: u64 = 14;
+const INVALID_GRAPH_INDEX: u32 = 0xffffffff;
+const LIBRARY_SHADER_KIND: u64 = 6;
+const TARGET_SHADER_MODEL: u64 = 0x69;
+const STATE_OBJECT_EXECUTABLE: u32 = 4;
+const DXIL_LIBRARY_SUBOBJECT: u32 = 5;
+const WORK_GRAPH_SUBOBJECT: u32 = 13;
+const INCLUDE_ALL_AVAILABLE_NODES: u32 = 1;
+const STATE_SUBOBJECT_COUNT: u32 = 2;
+const SUBOBJECT_TYPE: u64 = 0;
+const SUBOBJECT_DESC: u64 = 8;
+const SECOND_SUBOBJECT: u64 = 16;
+const STATE_DXIL_DESC: u64 = 32;
+const STATE_GRAPH_DESC: u64 = 64;
+const STATE_ARGUMENT_BYTES: u64 = 104;
+const LIBRARY_LENGTH_FIELD: u64 = 8;
+const GRAPH_FLAGS_FIELD: u64 = 8;
+
+pub copy struct NativeWorkGraphInfo {
+    pub tier: u32,
+    pub entrypoints: u32,
+    pub minimum_backing_bytes: u64,
+    pub maximum_backing_bytes: u64,
+    pub backing_granularity: u64,
+}
+
+/// Owns an executable state object and its device until explicitly closed.
+pub linear struct NativeWorkGraph {
+    module: u64,
+    device: u64,
+    state: u64,
+    info: NativeWorkGraphInfo,
+}
+
+fn work_graph_method(
+    object: u64,
+    slot: u64
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    match encoded_method(object, slot) {
+        Option::Some(method) => Result::Ok(method),
+        Option::None => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    }
+}
+
+fn device5_iid() -> Guid {
+    Guid {
+        data1: 0x8b4f173b,
+        data2: 0x2fea,
+        data3: 0x4b80,
+        byte0: 0x8f,
+        byte1: 0x58,
+        byte2: 0x43,
+        byte3: 0x07,
+        byte4: 0x19,
+        byte5: 0x1a,
+        byte6: 0xb9,
+        byte7: 0x5d
+    }
+}
+
+fn discover_tier(device: u64) -> Result[u32, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let method = work_graph_method(device, DEVICE_CHECK_FEATURE_SUPPORT_SLOT)?;
+    let check = match IgnisWin32::decode_check_work_graph_options(method) {
+        Option::Some(check) => check,
+        Option::None => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    let mut options = WorkGraphOptions {
+        tier: 0,
+        execute_indirect_tier: 0,
+        sample_compare_gradient_bias: 0,
+        extended_command_info: 0
+    };
+    let status = IgnisWin32::CheckWorkGraphOptions(
+        check,
+        device,
+        WORK_GRAPH_OPTIONS_FEATURE,
+        inout options,
+        WORK_GRAPH_OPTIONS_BYTES
+    );
+    if status == E_INVALIDARG {
+        return Result::Ok(WORK_GRAPH_TIER_NOT_SUPPORTED);
+    }
+    if status < 0 {
+        return Result::Err(ShaderDeliveryError::DeliveryNative(status));
+    }
+    Result::Ok(options.tier)
+}
+
+fn create_state(
+    device: u64,
+    native_args: u64,
+    library: u64,
+    library_bytes: u64,
+    program_name: u64
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let method = work_graph_method(device, DEVICE_CREATE_STATE_OBJECT_SLOT)?;
+    let create = match IgnisWin32::decode_create_work_graph_state(method) {
+        Option::Some(create) => create,
+        Option::None => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    let iid = Guid {
+        data1: 0x47016943,
+        data2: 0xfca8,
+        data3: 0x4594,
+        byte0: 0x93,
+        byte1: 0xea,
+        byte2: 0xaf,
+        byte3: 0x25,
+        byte4: 0x8b,
+        byte5: 0x55,
+        byte6: 0x34,
+        byte7: 0x6d
+    };
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(STATE_ARGUMENT_BYTES, 0);
+    bytes.try_write_u32_le(SUBOBJECT_TYPE, DXIL_LIBRARY_SUBOBJECT);
+    bytes.try_write_u64_le(SUBOBJECT_DESC, wrapping_add(native_args, STATE_DXIL_DESC));
+    bytes.try_write_u32_le(wrapping_add(SECOND_SUBOBJECT, SUBOBJECT_TYPE), WORK_GRAPH_SUBOBJECT);
+    bytes.try_write_u64_le(
+        wrapping_add(SECOND_SUBOBJECT, SUBOBJECT_DESC),
+        wrapping_add(native_args, STATE_GRAPH_DESC)
+    );
+    bytes.try_write_u64_le(STATE_DXIL_DESC, library);
+    bytes.try_write_u64_le(wrapping_add(STATE_DXIL_DESC, LIBRARY_LENGTH_FIELD), library_bytes);
+    bytes.try_write_u64_le(STATE_GRAPH_DESC, program_name);
+    bytes.try_write_u32_le(
+        wrapping_add(STATE_GRAPH_DESC, GRAPH_FLAGS_FIELD),
+        INCLUDE_ALL_AVAILABLE_NODES
+    );
+    let mut written = 0;
+    let ok = IgnisWin32::write_process_bytes(
+        IgnisWin32::GetCurrentProcess(),
+        native_args,
+        in bytes.as_slice(),
+        inout written
+    );
+    if ok == 0 || written != STATE_ARGUMENT_BYTES {
+        return Result::Err(ShaderDeliveryError::DeliveryMemory);
+    }
+    let desc = WorkGraphStateDesc {
+        kind: STATE_OBJECT_EXECUTABLE,
+        count: STATE_SUBOBJECT_COUNT,
+        subobjects: native_args
+    };
+    let mut state = 0;
+    let status = IgnisWin32::CreateWorkGraphState(create, device, in desc, in iid, inout state);
+    delivery_object(status, state)
+}
+
+fn inspect_graph_in_state(
+    properties: u64,
+    name: u64,
+    tier: u32
+) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let index = IgnisWin32::decode_get_work_graph_index(
+        work_graph_method(properties, PROPERTIES_GRAPH_INDEX_SLOT)?
+    );
+    let entries = IgnisWin32::decode_get_work_graph_entrypoints(
+        work_graph_method(properties, PROPERTIES_ENTRYPOINT_COUNT_SLOT)?
+    );
+    let memory = IgnisWin32::decode_get_work_graph_memory(
+        work_graph_method(properties, PROPERTIES_MEMORY_REQUIREMENTS_SLOT)?
+    );
+    match (index, entries, memory) {
+        (Option::Some(index), Option::Some(entries), Option::Some(memory)) => {
+            let graph = IgnisWin32::GetWorkGraphIndex(index, properties, name);
+            if graph == INVALID_GRAPH_INDEX {
+                return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+            }
+            let count = IgnisWin32::GetWorkGraphEntrypoints(entries, properties, graph);
+            let mut sizes = WorkGraphMemory { minimum: 0, maximum: 0, granularity: 0 };
+            IgnisWin32::GetWorkGraphMemory(memory, properties, graph, inout sizes);
+            Result::Ok(NativeWorkGraphInfo {
+                tier: tier,
+                entrypoints: count,
+                minimum_backing_bytes: sizes.minimum,
+                maximum_backing_bytes: sizes.maximum,
+                backing_granularity: sizes.granularity
+            })
+        },
+        _ => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    }
+}
+
+fn inspect_graph(
+    state: u64,
+    name: u64,
+    tier: u32
+) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let query = match IgnisWin32::decode_query_shader_statistics(
+        work_graph_method(state, IUNKNOWN_QUERY_INTERFACE_SLOT)?
+    ) {
+        Option::Some(query) => query,
+        Option::None => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    let iid = Guid {
+        data1: 0x065acf71,
+        data2: 0xf863,
+        data3: 0x4b89,
+        byte0: 0x82,
+        byte1: 0xf4,
+        byte2: 0x02,
+        byte3: 0xe4,
+        byte4: 0xd5,
+        byte5: 0x88,
+        byte6: 0x67,
+        byte7: 0x57
+    };
+    let mut properties = 0;
+    let status = IgnisWin32::QueryShaderStatistics(query, state, in iid, inout properties);
+    let _ = delivery_object(status, properties)?;
+    let result = inspect_graph_in_state(properties, name, tier);
+    if !release_interface(properties) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
+}
+
+fn initialize_state_arguments(
+    device: u64,
+    in dxil: Slice[u8],
+    name: u64,
+    inout state: u64
+) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let tier = discover_tier(device)?;
+    if tier == WORK_GRAPH_TIER_NOT_SUPPORTED {
+        return Result::Err(ShaderDeliveryError::DeliveryWorkGraphsUnsupported);
+    }
+    let mut library = 0;
+    let uploaded = delivery_upload(in dxil, inout library);
+    let args = IgnisWin32::LocalAlloc(LOCAL_ALLOC_FIXED, STATE_ARGUMENT_BYTES);
+    let result = match uploaded {
+        Result::Ok(_) if args != 0 => match create_state(device, args, library, dxil.len(), name) {
+            Result::Ok(created) => {
+                state = created;
+                inspect_graph(state, name, tier)
+            },
+            Result::Err(error) => Result::Err(error),
+        },
+        _ => Result::Err(ShaderDeliveryError::DeliveryMemory),
+    };
+    let args_released = free_local_if_present(args);
+    let library_released = free_local_if_present(library);
+    if !args_released || !library_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
+}
+
+pub fn open_native_work_graph(
+    version: u32,
+    in sdk_path: Str,
+    in dxil: Slice[u8],
+    in program: Str
+) -> Result[NativeWorkGraph, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    match read_dxil(in dxil) {
+        Result::Ok(shader) if shader.shader_kind == LIBRARY_SHADER_KIND
+            && shader.shader_model == TARGET_SHADER_MODEL =>
+            (),
+        _ => return Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
+    };
+    let iid = device5_iid();
+    let (module, device) = match open_agility_device_iid(version, in sdk_path, in iid) {
+        Result::Ok(objects) => objects,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let mut state = 0;
+    let built = match shader_delivery_utf16(in program) {
+        Result::Ok(name) => {
+            let result = initialize_state_arguments(device, in dxil, name, inout state);
+            if !free_local_if_present(name) {
+                Result::Err(ShaderDeliveryError::DeliveryRelease)
+            } else {
+                result
+            }
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    match built {
+        Result::Ok(info) =>
+            Result::Ok(NativeWorkGraph {
+                module: module,
+                device: device,
+                state: state,
+                info: info
+            }),
+        Result::Err(error) => {
+            release_graph_runtime(module, device, state)?;
+            Result::Err(error)
+        },
+    }
+}
+
+pub fn native_work_graph_info(in graph: NativeWorkGraph) -> NativeWorkGraphInfo {
+    graph.info
+}
+
+pub fn close_native_work_graph(
+    sink graph: NativeWorkGraph
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let NativeWorkGraph { module, device, state, info: _ } = graph;
+    release_graph_runtime(module, device, state)
+}
+
+fn release_graph_runtime(
+    module: u64,
+    device: u64,
+    state: u64
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let state_released = state == 0 || release_interface(state);
+    let device_released = release_interface(device);
+    if !state_released || !device_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    let _ = IgnisWin32::FreeLibrary(module);
+    Result::Ok(())
 }
 
 test {

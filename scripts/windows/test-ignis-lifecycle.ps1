@@ -14,6 +14,8 @@ param(
 
     [uint32]$AdapterIndex = 0,
 
+    [switch]$RequireWorkGraphs,
+
     [string]$Compiler = $env:VESPER_NATIVE_BINARY
 )
 
@@ -25,6 +27,9 @@ if ([bool]$DxcWasm -ne [bool]$WasmtimeLibraryDirectory) {
 }
 if ($DirectStorageDirectory -and !$DxcDirectory) {
     throw 'Pass -DxcDirectory with -DirectStorageDirectory to run the GPU residency checks.'
+}
+if ($RequireWorkGraphs -and !$DxcDirectory) {
+    throw 'Pass -DxcDirectory with -RequireWorkGraphs to compile the Work Graph library.'
 }
 if ($StateObjectCompiler -and !$DirectStorageDirectory -and !$DxcWasm) {
     throw 'Enable DirectStorage or WASI DXC acceptance to stage shaders for the offline compiler.'
@@ -108,6 +113,9 @@ try {
             Copy-Item -LiteralPath (Join-Path $dxc $dll) -Destination $scratch.FullName
         }
         $arguments = @('compute')
+        if ($RequireWorkGraphs) {
+            $arguments += 'require-work-graphs'
+        }
     }
 
     $exe = Join-Path $scratch.FullName 'ignis-lifecycle-acceptance.exe'
