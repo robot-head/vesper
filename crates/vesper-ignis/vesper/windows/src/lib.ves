@@ -955,11 +955,15 @@ copy struct BufferGraphPipeline {
     input: Option[SharedGraphInput],
 }
 
-/// A structured view of an immutable upload buffer in the graph resources.
+/// An immutable buffer view in the graph resources. Use
+/// `SHARED_GRAPH_RAW_BUFFER_STRIDE` for a byte-address view.
 pub copy struct SharedGraphInput {
     pub resource: u32,
     pub stride: u64,
 }
+
+/// Selects a byte-address buffer view for a shared-heap SRV or UAV.
+pub const SHARED_GRAPH_RAW_BUFFER_STRIDE: u64 = 0;
 
 fn copy_graph_passes(in copies: Slice[BufferGraphCopyPass]) -> ChunkSeq[BufferGraphPass] {
     let mut passes = ChunkSeq::new[BufferGraphPass]();
@@ -2159,7 +2163,7 @@ fn record_buffer_graph_compute(
         {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
-        let desc = graph_structured_uav_desc(output_bytes, pipeline.output_stride)?;
+        let desc = graph_buffer_uav_desc(output_bytes, pipeline.output_stride)?;
         create_shader_buffer_uav(device, pipeline.heap, output, wrapping_u32(slot), in desc)?;
         record_heap_compute_dispatch(
             list,
@@ -8135,19 +8139,28 @@ fn storage_output_uav_desc() -> ShaderBufferUavDesc {
 
 const STRUCTURED_UAV_STRIDE_ALIGNMENT: u64 = 4;
 const STRUCTURED_UAV_MAX_STRIDE: u64 = 2048;
+const RAW_VIEW_ELEMENT_BYTES: u64 = 4;
+const RAW_BUFFER_VIEW_FLAG: u32 = 1;
+const DXGI_FORMAT_R32_TYPELESS: u32 = 39;
 
-fn graph_structured_uav_desc(
-    bytes: u64,
-    stride: u64
-) -> Result[ShaderBufferUavDesc, FenceProbeError] {
-    let count = graph_structured_view_count(bytes, stride)?;
+fn graph_buffer_uav_desc(bytes: u64, stride: u64) -> Result[ShaderBufferUavDesc, FenceProbeError] {
+    let count = graph_buffer_view_count(bytes, stride)?;
     let mut desc = storage_output_uav_desc();
     desc.count = count;
     desc.stride = wrapping_u32(stride);
+    if stride == SHARED_GRAPH_RAW_BUFFER_STRIDE {
+        desc.format = DXGI_FORMAT_R32_TYPELESS;
+        desc.flags = RAW_BUFFER_VIEW_FLAG;
+    }
     Result::Ok(desc)
 }
 
-fn graph_structured_view_count(bytes: u64, stride: u64) -> Result[u32, FenceProbeError] {
+fn graph_buffer_view_count(bytes: u64, stride: u64) -> Result[u32, FenceProbeError] {
+    let stride = if stride == SHARED_GRAPH_RAW_BUFFER_STRIDE {
+        RAW_VIEW_ELEMENT_BYTES
+    } else {
+        stride
+    };
     if stride == 0 {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     }
@@ -8171,15 +8184,20 @@ fn create_graph_buffer_srv(
     bytes: u64,
     stride: u64
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let raw = stride == SHARED_GRAPH_RAW_BUFFER_STRIDE;
     let desc = ShaderBufferSrvDesc {
-        format: DXGI_FORMAT_UNKNOWN,
+        format: if raw {
+            DXGI_FORMAT_R32_TYPELESS
+        } else {
+            DXGI_FORMAT_UNKNOWN
+        },
         dimension: SRV_BUFFER_DIMENSION,
         component_mapping: DEFAULT_COMPONENT_MAPPING,
         pad: 0,
         first_element: 0,
-        count: graph_structured_view_count(bytes, stride)?,
+        count: graph_buffer_view_count(bytes, stride)?,
         stride: wrapping_u32(stride),
-        flags: 0,
+        flags: if raw { RAW_BUFFER_VIEW_FLAG } else { 0 },
         tail_pad: 0
     };
     let handle = shader_descriptor_cpu_handle(device, heap, SHARED_GRAPH_INPUT_SLOT)?;
@@ -10025,7 +10043,7 @@ pub fn execute_storage_heap_compute_graph(
     if !storage_range_valid(range, range.buffer_bytes) {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    if let Result::Err(error) = graph_structured_view_count(
+    if let Result::Err(error) = graph_buffer_view_count(
         widen_u64(range.buffer_bytes),
         input.stride
     ) {

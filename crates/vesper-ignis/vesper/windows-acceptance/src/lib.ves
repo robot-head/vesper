@@ -50,7 +50,7 @@ use self::compute::{
 use self::mesh_plan::verify_mesh_plan;
 use @vesper/ignis-windows::{
     StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
-    probe_warp_storage_sampling_uses_direct_heap
+    probe_warp_storage_sampling_uses_direct_heap, SHARED_GRAPH_RAW_BUFFER_STRIDE
 };
 
 const PATH_ARGUMENT: u64 = 1;
@@ -106,9 +106,12 @@ const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint in
 const SHARED_COMPUTE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint2(137, 0); }";
 const SHARED_COMPUTE_OUTPUT: u64 = 137;
 const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { StructuredBuffer<uint2> input = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(input[0].x + 12, 0, 0, 0); }";
+const RAW_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { ByteAddressBuffer input = ResourceDescriptorHeap[inputIndex]; RWByteAddressBuffer values = ResourceDescriptorHeap[outputIndex]; values.Store2(0, uint2(7, 0)); values.Store2(16, uint2(input.Load(4) + 12, 0)); }";
 const SHARED_GRAPH_INPUT: u64 = 407;
 const SHARED_GRAPH_OUTPUT: u64 = 419;
 const SHARED_STORAGE_GRAPH_OUTPUT: u64 = 0x89abcdfb;
+const RAW_GRAPH_OUTPUT: u64 = 12;
+const RAW_STORAGE_GRAPH_OUTPUT: u64 = 0x01234573;
 const SHARED_GRAPH_STRIDE: u64 = 16;
 const SHARED_GRAPH_BYTES: u64 = 32;
 const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
@@ -876,6 +879,14 @@ fn directstorage_shader_roundtrip(
         Result::Ok(value) if value.status >= 0 => value,
         _ => return SHADER_COMPILE_ERROR,
     };
+    let raw_compute = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in RAW_GRAPH_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
     let mip = StorageTextureMip {
         target: TextureSubresource { mip: 0, slice: 0 },
         width: 1,
@@ -942,7 +953,8 @@ fn directstorage_shader_roundtrip(
         inout session,
         in graph_compute.dxil.as_slice(),
         in path,
-        Option::None
+        Option::None,
+        false
     );
     let stream_range = StorageBufferRange {
         file_offset: 0,
@@ -957,7 +969,8 @@ fn directstorage_shader_roundtrip(
         inout session,
         in graph_compute.dxil.as_slice(),
         in path,
-        Option::Some(past_eof)
+        Option::Some(past_eof),
+        false
     ) {
         Result::Err(StorageNativeError::RequestFailed(_)) => true,
         _ => false,
@@ -966,7 +979,22 @@ fn directstorage_shader_roundtrip(
         inout session,
         in graph_compute.dxil.as_slice(),
         in path,
-        Option::Some(stream_range)
+        Option::Some(stream_range),
+        false
+    );
+    let raw_upload = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::None,
+        true
+    );
+    let raw_stream = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        true
     );
     let reused = sample_storage_texture(
         inout session,
@@ -1033,6 +1061,22 @@ fn directstorage_shader_roundtrip(
                             ShaderDeliveryError::DeliveryDirectHeapUnsupported
                         )
                     ))
+        && (raw_upload == Result::Ok(RAW_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && raw_upload
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
+        && (raw_stream == Result::Ok(RAW_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && raw_stream
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
         && reused == Result::Ok(expected)
         && policy_fallback
         && closed == Result::Ok(())
@@ -1051,7 +1095,8 @@ fn shared_heap_compute_roundtrip(
     inout session: StorageTextureSession,
     in shader: Slice[u8],
     in path: Str,
-    stream: Option[StorageBufferRange]
+    stream: Option[StorageBufferRange],
+    raw: bool
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let compute_queue = 0;
     let readback_queue = 1;
@@ -1113,7 +1158,17 @@ fn shared_heap_compute_roundtrip(
     let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
     let barriers = ChunkSeq::new[CopyPlanBarrier]();
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
-    let binding = SharedGraphInput { resource: input, stride: TEXEL_BYTES };
+    let input_stride = if raw {
+        SHARED_GRAPH_RAW_BUFFER_STRIDE
+    } else {
+        TEXEL_BYTES
+    };
+    let output_stride = if raw {
+        SHARED_GRAPH_RAW_BUFFER_STRIDE
+    } else {
+        SHARED_GRAPH_STRIDE
+    };
+    let binding = SharedGraphInput { resource: input, stride: input_stride };
     let result = match stream {
         Option::Some(range) =>
             execute_storage_heap_compute_graph(
@@ -1121,7 +1176,7 @@ fn shared_heap_compute_roundtrip(
                 in path,
                 range,
                 in shader,
-                SHARED_GRAPH_STRIDE,
+                output_stride,
                 binding,
                 in queues.as_slice(),
                 in resources.as_slice(),
@@ -1136,7 +1191,7 @@ fn shared_heap_compute_roundtrip(
             execute_shared_heap_compute_graph(
                 inout session,
                 in shader,
-                SHARED_GRAPH_STRIDE,
+                output_stride,
                 Option::Some(binding),
                 in queues.as_slice(),
                 in resources.as_slice(),
