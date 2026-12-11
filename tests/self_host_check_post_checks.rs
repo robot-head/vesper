@@ -1294,3 +1294,132 @@ fn argument_loan_beside_a_later_use_of_the_moved_binding_declines() {
     assert_eq!(codes, ["E0301", "E0303"]);
     assert!(all(source).is_err(), "answered an incomplete row set");
 }
+
+/// Calls whose `inout` receiver or argument is a field place, with another
+/// argument that only reads the binding (a struct literal, a method call on
+/// a sibling field, a copy field of a call result, a conditional, a view of a
+/// disjoint field): Rust accepts them, so the check must not decline them
+/// as `ownership-call` (#7255).
+const INOUT_CALL_READ_SOURCES: &[&str] = &[
+    r#"struct Row { end: u64, ra: u32 }
+struct Diags { rows: ChunkSeq[Row], text: ChunkSeq[u8], rel: ChunkSeq[u64] }
+fn n32(x: u64) -> u32 { wrapping_u32(x) }
+impl Diags {
+    pub fn close(inout self, a: u64) {
+        let h = self.text.len();
+        self.rows.push(Row { end: self.text.len(), ra: n32(self.rel.len()) });
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"struct W { names: ChunkSeq[u64], effects: ChunkSeq[u64] }
+fn put(inout m: ChunkSeq[u64], k: u64, v: u64) { m.push(v); }
+fn n32(x: u64) -> u32 { wrapping_u32(x) }
+fn inc32(x: u32) -> u64 { widen_u64(x) }
+fn load(inout world: W, name: u64) {
+    put(inout world.names, name, inc32(n32(world.effects.len())));
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"struct Db { in_state: ChunkSeq[u64], rev: u64 }
+struct Buf { dst: ChunkSeq[u8], section: ChunkSeq[u8], n: u64 }
+fn set_word(inout s: ChunkSeq[u64], i: u64, v: u64) { s.push(v); }
+fn word_at(in s: Slice[u64], i: u64) -> u64 { 0 }
+fn st(inout s: ChunkSeq[u64], i: u64, v: u64) { s.push(v); }
+fn g(in s: Slice[u64], i: u64) -> u64 { 0 }
+fn input_set(inout db: Db, row: u64) {
+    set_word(inout db.in_state, row, wrapping_add(word_at(in db.in_state.as_slice(), row), 1));
+    st(inout db.in_state, row, g(in db.in_state.as_slice(), row) | db.rev);
+}
+impl Buf {
+    fn flush(inout self) {
+        self.dst.extend(in self.section.as_slice());
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"struct Names { n: ChunkSeq[u64] }
+struct Report { text: ChunkSeq[u8] }
+struct World { f: ChunkSeq[u64] }
+struct Types { t: ChunkSeq[u64] }
+struct Ctx { names: Names, report: Report, world: World, types: Types, o: ChunkSeq[u8], flag: u64 }
+impl Names {
+    fn intern(inout self, in s: Slice[u8]) -> u32 { self.n.push(1); 0 }
+    fn write(in self, sym: u64, inout o: ChunkSeq[u8]) { o.push(wrapping_u8(sym)); }
+}
+impl World { fn field(in self, i: u64) -> Fld { Fld { ty: i } } }
+copy struct Fld { ty: u64 }
+fn substitute(inout t: Types, x: u64, in v: Slice[u64]) -> u64 { t.t.push(x); 0 }
+fn a(inout ctx: Ctx, at: u64) -> u32 {
+    ctx.names.intern(in ctx.report.text[at..ctx.report.text.len()])
+}
+fn c(inout ctx: Ctx, i: u64, in vars: Slice[u64]) -> u64 {
+    substitute(inout ctx.types, ctx.world.field(i).ty, in vars)
+}
+fn e(inout ctx: Ctx) {
+    ctx.names.write(ctx.flag, inout ctx.o);
+}
+struct Prog { ops: ChunkSeq[u64] }
+impl Prog { fn op(in self, i: u64) -> u64 { 0 } }
+fn f(inout prog: Prog, has: u64, at: u64) {
+    prog.ops.push(if has != 0 { wrapping_add(prog.op(at), 1) } else { prog.op(at) });
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"copy struct Inst { dest: u32, ty: u32, flags: u32 }
+struct Prog { insts: ChunkSeq[u32], unit_ty: u32, opaque: u32 }
+fn new_inst(inout prog: Prog, i: Inst) -> u32 { prog.insts.push(i.dest); 0 }
+fn go(inout prog: Prog) -> u32 {
+    new_inst(inout prog, Inst { dest: 1, ty: prog.unit_ty, flags: prog.opaque })
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"struct W { n: u64, m: u64 }
+fn bump(inout x: u64, y: u64) { x = wrapping_add(x, y); }
+fn same(inout w: W) { bump(inout w.n, w.n); }
+fn whole(inout w: W) { bump(inout w.n, w.m); }
+fn lend_whole(inout w: W) { take(inout w, w.n); }
+fn take(inout w: W, y: u64) { w.n = y; }
+fn main() -> u64 { 0 }
+"#,
+];
+
+/// The same shapes, but the argument reads the sequence the receiver writes:
+/// Rust rejects them (E0301), so the answer is Rust's rows or a decline.
+const INOUT_CALL_CONFLICT_SOURCES: &[&str] = &[
+    r#"struct Buf { dst: ChunkSeq[u8], section: ChunkSeq[u8], n: u64 }
+impl Buf {
+    fn bad(inout self) {
+        self.dst.extend(in self.dst.as_slice());
+    }
+}
+fn main() -> u64 { 0 }
+"#,
+];
+
+#[test]
+fn inout_call_arguments_that_read_certify() {
+    let _quiet = quiet_panics();
+    for source in INOUT_CALL_READ_SOURCES {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            panic!("Rust does not check {source}");
+        };
+        assert!(r.is_empty(), "Rust rejects {source}: {r:?}");
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) => assert_eq!(fields, hybrid_fields(&r), "{source}"),
+            Ok(Err(reason)) => panic!("declined {reason}: {source}"),
+            Err(_) => panic!("the Vesper chain failed: {source}"),
+        }
+    }
+    for source in INOUT_CALL_CONFLICT_SOURCES {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            panic!("Rust does not check {source}");
+        };
+        assert!(!r.is_empty(), "Rust accepts {source}");
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) => assert_eq!(fields, hybrid_fields(&r), "{source}"),
+            Ok(Err(_)) => {}
+            Err(_) => panic!("the Vesper chain failed: {source}"),
+        }
+    }
+}
