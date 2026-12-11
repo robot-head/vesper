@@ -1229,3 +1229,18 @@ fn shared_slice_store_beside_a_loan_read_declines() {
     assert_eq!(rows[2].code, "E0301");
     assert!(all(source).is_err(), "answered an incomplete row set");
 }
+
+// A string operand of a vector intrinsic is borrowed without an argument loan
+// (only slice I/O installs one), so a later mutation is Rust's IR overlap row,
+// never an E0301 from the checker walk.
+#[test]
+fn string_vector_operands_install_no_argument_loan() {
+    let _quiet = quiet_panics();
+    for source in [
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Mask::count(Mask::in_bounds[u8, 16](in s, change(inout s)))\n}",
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u8, 16](in s, change(inout s));\n    0\n}",
+    ] {
+        let rows = rust(source).expect("rejected");
+        assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
