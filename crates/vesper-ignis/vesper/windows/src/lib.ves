@@ -4062,14 +4062,6 @@ fn create_list(
     enhanced: bool,
     split: bool
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let method = match encoded_method(device, DEVICE_CREATE_COMMAND_LIST_SLOT) {
-        Option::Some(method) => method,
-        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
-    };
-    let create = match IgnisWin32::decode_create_list(method) {
-        Option::Some(create) => create,
-        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
-    };
     let iid = if split {
         Guid {
             data1: 0x823aee5b,
@@ -4088,6 +4080,23 @@ fn create_list(
         command_list7_iid()
     } else {
         command_list_iid()
+    };
+    create_list_with_iid(device, allocator, kind, in iid)
+}
+
+fn create_list_with_iid(
+    device: u64,
+    allocator: u64,
+    kind: i32,
+    in iid: Guid
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let method = match encoded_method(device, DEVICE_CREATE_COMMAND_LIST_SLOT) {
+        Option::Some(method) => method,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let create = match IgnisWin32::decode_create_list(method) {
+        Option::Some(create) => create,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
     };
     let mut object = 0;
     let status = IgnisWin32::CreateList(
@@ -12370,6 +12379,9 @@ const PROPERTIES_GRAPH_INDEX_SLOT: u64 = 5;
 const PROPERTIES_ENTRYPOINT_COUNT_SLOT: u64 = 10;
 const PROPERTIES_ENTRYPOINT_RECORD_BYTES_SLOT: u64 = 13;
 const PROPERTIES_MEMORY_REQUIREMENTS_SLOT: u64 = 14;
+const PROPERTIES_SET_MESH_RECORD_LIMIT_SLOT: u64 = 16;
+const MESH_GRAPH_RECORD_LIMIT: u32 = 1;
+const MESH_GRAPH_INPUT_LIMIT: u32 = 1;
 const STATE_PROPERTIES_PROGRAM_ID_SLOT: u64 = 7;
 const STATE_PROPERTIES_GLOBAL_ROOT_SLOT: u64 = 8;
 const LIST_SET_WORK_GRAPH_PROGRAM_SLOT: u64 = 84;
@@ -12448,6 +12460,7 @@ pub linear struct NativeWorkGraph {
     initialized: bool,
     quarantined: bool,
     mesh: bool,
+    mesh_root: u64,
 }
 
 fn work_graph_method(
@@ -12889,6 +12902,7 @@ pub fn open_native_work_graph(
                 initialized: false,
                 quarantined: false,
                 mesh: false,
+                mesh_root: 0,
             }),
         Result::Err(error) => {
             let name_released = free_local_if_present(name);
@@ -12974,21 +12988,87 @@ fn initialize_mesh_state(
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     let created = built?;
-    inspect_graph(created, name, tier)
+    inspect_mesh_graph(created, name, tier)
+}
+
+fn apply_mesh_record_limit(
+    properties: u64,
+    name: u64
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let get = IgnisWin32::decode_get_work_graph_index(
+        work_graph_method(properties, PROPERTIES_GRAPH_INDEX_SLOT)?
+    );
+    let set = IgnisWin32::decode_set_mesh_graph_record_limit(
+        work_graph_method(properties, PROPERTIES_SET_MESH_RECORD_LIMIT_SLOT)?
+    );
+    match (get, set) {
+        (Option::Some(get), Option::Some(set)) => {
+            let index = IgnisWin32::GetWorkGraphIndex(get, properties, name);
+            if index == INVALID_GRAPH_INDEX {
+                return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+            }
+            IgnisWin32::SetMeshGraphRecordLimit(
+                set,
+                properties,
+                index,
+                MESH_GRAPH_RECORD_LIMIT,
+                MESH_GRAPH_INPUT_LIMIT
+            );
+            Result::Ok(())
+        },
+        _ => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    }
+}
+
+fn inspect_mesh_graph(
+    state: u64,
+    name: u64,
+    tier: u32
+) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let iid = Guid {
+        data1: 0x5490ef66,
+        data2: 0x165f,
+        data3: 0x4b3f,
+        byte0: 0x96,
+        byte1: 0x58,
+        byte2: 0x74,
+        byte3: 0xe5,
+        byte4: 0xc6,
+        byte5: 0xd2,
+        byte6: 0xe1,
+        byte7: 0xd0
+    };
+    let properties = work_graph_interface(state, in iid)?;
+    let result = match apply_mesh_record_limit(properties, name) {
+        Result::Ok(_) => inspect_graph_in_state(properties, name, tier),
+        Result::Err(error) => Result::Err(error),
+    };
+    if !release_interface(properties) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
 }
 
 /// Opens a Tier 1.1 graph with one mesh program and an R32G32_UINT target.
 /// The supplied shader library and pixel shader must use SM 6.9.
+/// The root container supplies the graph's compatible graphics signature.
+/// Use a pixel shader compiled without an embedded root signature.
 pub fn open_native_mesh_work_graph(
     version: u32,
     in sdk_path: Str,
     experimental: bool,
     in mesh: Slice[u8],
     in pixel: Slice[u8],
+    in root_signature: Slice[u8],
     in mesh_export: Str,
     in pixel_export: Str,
     in program: Str
 ) -> Result[NativeWorkGraph, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    // The mesh preview runtime requires the generic program's pixel export
+    // to inherit the mesh library's global root association.
+    if let Result::Ok(_) = read_root_signature(in pixel) {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
     match (read_dxil(in mesh), read_dxil(in pixel)) {
         (Result::Ok(mesh), Result::Ok(pixel)) if mesh.shader_kind == LIBRARY_SHADER_KIND
             && mesh.shader_model == TARGET_SHADER_MODEL
@@ -13015,6 +13095,17 @@ pub fn open_native_mesh_work_graph(
         },
     };
     let mut state = 0;
+    let root = match open_shader_root_signature(device, in root_signature) {
+        Result::Ok(root) => root,
+        Result::Err(error) => {
+            let name_released = free_local_if_present(name);
+            release_graph_runtime(module, device, 0)?;
+            if !name_released {
+                return Result::Err(ShaderDeliveryError::DeliveryRelease);
+            }
+            return Result::Err(error);
+        },
+    };
     match initialize_mesh_state(
         device,
         in mesh,
@@ -13034,12 +13125,14 @@ pub fn open_native_mesh_work_graph(
                 backing: 0,
                 initialized: false,
                 quarantined: false,
-                mesh: true
+                mesh: true,
+                mesh_root: root
             }),
         Result::Err(error) => {
             let name_released = free_local_if_present(name);
+            let root_released = release_interface(root);
             release_graph_runtime(module, device, state)?;
-            if !name_released {
+            if !name_released || !root_released {
                 return Result::Err(ShaderDeliveryError::DeliveryRelease);
             }
             Result::Err(error)
@@ -13155,6 +13248,197 @@ fn native_buffer_address(buffer: u64) -> Result[u64, FenceProbeError] eff [Ffi[I
     Result::Ok(address)
 }
 
+fn mesh_work_graph_identifier(
+    state: u64,
+    name: u64
+) -> Result[NativeProgramId, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let iid = Guid {
+        data1: 0x460caac7,
+        data2: 0x1d24,
+        data3: 0x446a,
+        byte0: 0xa1,
+        byte1: 0x84,
+        byte2: 0xca,
+        byte3: 0x67,
+        byte4: 0xdb,
+        byte5: 0x49,
+        byte6: 0x41,
+        byte7: 0x38
+    };
+    let properties = work_graph_interface(state, in iid)?;
+    let method = match encoded_method(properties, STATE_PROPERTIES_PROGRAM_ID_SLOT) {
+        Option::Some(method) => IgnisWin32::decode_get_work_graph_program_id(method),
+        Option::None => Option::None,
+    };
+    let mut id = NativeProgramId { a: 0, b: 0, c: 0, d: 0 };
+    if let Option::Some(get) = method {
+        let _ = IgnisWin32::GetWorkGraphProgramId(get, properties, inout id, name);
+    }
+    if !release_interface(properties) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    if (id.a | id.b | id.c | id.d) == 0 {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface);
+    }
+    Result::Ok(id)
+}
+
+fn record_mesh_work_graph(
+    list: u64,
+    root: u64,
+    handle: u64,
+    in program: WorkGraphSetProgram,
+    in input: WorkGraphDispatchCpu
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let viewport = IgnisWin32::decode_set_draw_viewport(
+        compute_method(list, LIST_SET_VIEWPORT_SLOT)?
+    );
+    let scissor = IgnisWin32::decode_set_draw_scissor(compute_method(list, LIST_SET_SCISSOR_SLOT)?);
+    let clear = IgnisWin32::decode_clear_render_target_view(
+        compute_method(list, LIST_CLEAR_RENDER_TARGET_VIEW_SLOT)?
+    );
+    let target = IgnisWin32::decode_bind_render_targets(
+        compute_method(list, LIST_BIND_RENDER_TARGETS_SLOT)?
+    );
+    let root_call = IgnisWin32::decode_set_compute_object(
+        compute_method(list, LIST_SET_GRAPHICS_ROOT_SIGNATURE_SLOT)?
+    );
+    let program_call = IgnisWin32::decode_set_work_graph_program(
+        compute_method(list, LIST_SET_WORK_GRAPH_PROGRAM_SLOT)?
+    );
+    let dispatch = IgnisWin32::decode_dispatch_work_graph_cpu(
+        compute_method(list, LIST_DISPATCH_WORK_GRAPH_SLOT)?
+    );
+    match (viewport, scissor, clear, target, root_call, program_call, dispatch) {
+        (
+            Option::Some(viewport),
+            Option::Some(scissor),
+            Option::Some(clear),
+            Option::Some(target),
+            Option::Some(root_call),
+            Option::Some(program_call),
+            Option::Some(dispatch)
+        ) => {
+            let view = DrawViewport {
+                x: 0,
+                y: 0,
+                width: DRAW_UNIT_FLOAT_BITS,
+                height: DRAW_UNIT_FLOAT_BITS,
+                min_depth: 0,
+                max_depth: DRAW_UNIT_FLOAT_BITS
+            };
+            let rect = DrawScissor { left: 0, top: 0, right: 1, bottom: 1 };
+            let color = RenderTargetColor { red: 0, green: 0, blue: 0, alpha: 0 };
+            IgnisWin32::SetDrawViewport(viewport, list, 1, in view);
+            IgnisWin32::SetDrawScissor(scissor, list, 1, in rect);
+            IgnisWin32::ClearRenderTargetView(clear, list, handle, in color, 0, 0);
+            IgnisWin32::BindRenderTargets(target, list, SINGLE_RENDER_TARGET_VIEW, in handle, 0, 0);
+            IgnisWin32::SetComputeObject(root_call, list, root);
+            IgnisWin32::SetWorkGraphProgram(program_call, list, in program);
+            IgnisWin32::DispatchWorkGraphCpu(dispatch, list, in input);
+            Result::Ok(())
+        },
+        _ => Result::Err(FenceProbeError::InvalidInterface),
+    }
+}
+
+fn mesh_target_handle(
+    device: u64,
+    heap: u64,
+    resource: u64
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let start = IgnisWin32::decode_shader_view_heap_cpu_start(
+        compute_method(heap, DESCRIPTOR_HEAP_CPU_START_SLOT)?
+    );
+    let create = IgnisWin32::decode_create_render_target_view(
+        compute_method(device, DEVICE_CREATE_RENDER_TARGET_VIEW_SLOT)?
+    );
+    match (start, create) {
+        (Option::Some(start), Option::Some(create)) => {
+            let mut handle = 0;
+            let _ = IgnisWin32::ShaderViewHeapCpuStart(start, heap, inout handle);
+            if handle == 0 {
+                return Result::Err(FenceProbeError::InvalidInterface);
+            }
+            let view = RenderTargetViewDesc {
+                format: FORMAT_R32G32_UINT,
+                dimension: RTV_TEXTURE_2D,
+                mip: 0,
+                field1: 0,
+                field2: 0,
+                field3: 0
+            };
+            IgnisWin32::CreateRenderTargetView(create, device, resource, in view, handle);
+            Result::Ok(handle)
+        },
+        _ => Result::Err(FenceProbeError::InvalidInterface),
+    }
+}
+
+fn dispatch_mesh_work_graph_pixel(
+    inout graph: NativeWorkGraph,
+    heap: u64,
+    id: NativeProgramId,
+    in input: WorkGraphDispatchCpu,
+    inout copy: CopyObjects
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let device = graph.device;
+    copy.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
+    copy.fence = create_fence(device, 0)?;
+    copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+    let iid = Guid {
+        data1: 0x7013c015,
+        data2: 0xd161,
+        data3: 0x4b63,
+        byte0: 0xa0,
+        byte1: 0x8c,
+        byte2: 0x23,
+        byte3: 0x85,
+        byte4: 0x52,
+        byte5: 0xdd,
+        byte6: 0x8a,
+        byte7: 0xcc
+    };
+    copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
+    let mut desc = texel_texture_desc(TextureSubresource { mip: 0, slice: 0 });
+    desc.flags = RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    copy.intermediate = create_committed_resource(
+        device,
+        HEAP_DEFAULT,
+        RESOURCE_STATE_RENDER_TARGET,
+        in desc
+    )?;
+    copy.readback = create_buffer(
+        device,
+        HEAP_READBACK,
+        RESOURCE_STATE_COPY_DEST,
+        widen_u64(TEXTURE_COPY_ROW_PITCH)
+    )?;
+    let handle = mesh_target_handle(device, heap, copy.intermediate)?;
+    let program = work_graph_program(in graph, id)?;
+    record_mesh_work_graph(copy.list, graph.mesh_root, handle, in program, in input)?;
+    record_legacy_transition(
+        copy.list,
+        copy.intermediate,
+        RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        RESOURCE_STATE_RENDER_TARGET,
+        RESOURCE_STATE_COPY_SOURCE
+    )?;
+    let transfer = match IgnisWin32::decode_copy_texture(
+        compute_method(copy.list, LIST_COPY_TEXTURE_REGION_SLOT)?
+    ) {
+        Option::Some(transfer) => transfer,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let source = texture_copy_location(copy.intermediate, TEXTURE_COPY_SUBRESOURCE);
+    let destination = texture_copy_location(copy.readback, TEXTURE_COPY_FOOTPRINT);
+    IgnisWin32::CopyTextureRegion(transfer, copy.list, in destination, 0, 0, 0, in source, 0);
+    let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
+    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    graph.initialized = true;
+    transfer_cpu_word_at(copy.readback, false, 0, 0)
+}
+
 fn record_native_work_graph(
     list: u64,
     root: u64,
@@ -13214,21 +13498,16 @@ fn prepare_work_graph_dispatch(
     Result::Ok(())
 }
 
-fn dispatch_work_graph_records(
-    inout graph: NativeWorkGraph,
-    root: u64,
-    identifier: NativeProgramId,
-    in input: WorkGraphDispatchCpu,
-    output_bytes: u64,
-    inout copy: CopyObjects
-) -> Result[ChunkSeq[u64], FenceProbeError] eff [Ffi[IgnisWin32]] {
-    prepare_work_graph_dispatch(graph.device, output_bytes, inout copy)?;
+fn work_graph_program(
+    in graph: NativeWorkGraph,
+    identifier: NativeProgramId
+) -> Result[WorkGraphSetProgram, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let backing_address = if graph.backing == 0 {
         0
     } else {
         native_buffer_address(graph.backing)?
     };
-    let program = WorkGraphSetProgram {
+    Result::Ok(WorkGraphSetProgram {
         kind: NATIVE_WORK_GRAPH_PROGRAM_KIND,
         header_pad: 0,
         identifier: identifier,
@@ -13243,7 +13522,19 @@ fn dispatch_work_graph_records(
         locals: 0,
         local_bytes: 0,
         local_stride: 0
-    };
+    })
+}
+
+fn dispatch_work_graph_records(
+    inout graph: NativeWorkGraph,
+    root: u64,
+    identifier: NativeProgramId,
+    in input: WorkGraphDispatchCpu,
+    output_bytes: u64,
+    inout copy: CopyObjects
+) -> Result[ChunkSeq[u64], FenceProbeError] eff [Ffi[IgnisWin32]] {
+    prepare_work_graph_dispatch(graph.device, output_bytes, inout copy)?;
+    let program = work_graph_program(in graph, identifier)?;
     record_native_work_graph(copy.list, root, copy.intermediate, in program, in input)?;
     record_legacy_transition(
         copy.list,
@@ -13271,6 +13562,28 @@ fn dispatch_work_graph_records(
         words.push(word);
     }
     Result::Ok(words)
+}
+
+fn ensure_work_graph_backing(
+    inout graph: NativeWorkGraph
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let bytes = graph.info.maximum_backing_bytes;
+    if graph.backing == 0 && bytes != 0 {
+        let mut desc = buffer_desc(bytes);
+        desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        graph
+            .backing = match create_committed_resource(
+                graph.device,
+                HEAP_DEFAULT,
+                RESOURCE_STATE_UNORDERED_ACCESS,
+                in desc
+            )
+        {
+            Result::Ok(backing) => backing,
+            Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+        };
+    }
+    Result::Ok(())
 }
 
 /// Runs entry zero with one CPU record and reads the word written to the
@@ -13305,22 +13618,7 @@ pub fn execute_native_work_graph_records(
     {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let bytes = graph.info.maximum_backing_bytes;
-    if graph.backing == 0 && bytes != 0 {
-        let mut desc = buffer_desc(bytes);
-        desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        graph
-            .backing = match create_committed_resource(
-                graph.device,
-                HEAP_DEFAULT,
-                RESOURCE_STATE_UNORDERED_ACCESS,
-                in desc
-            )
-        {
-            Result::Ok(backing) => backing,
-            Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
-        };
-    }
+    ensure_work_graph_backing(inout graph)?;
     let mut native_record = 0;
     if records.len() != 0 {
         delivery_upload(in records, inout native_record)?;
@@ -13379,6 +13677,80 @@ pub fn execute_native_work_graph_records(
     result
 }
 
+/// Dispatches a single mesh record to a one-pixel integer target and reads
+/// it after the graphics queue has retired.
+pub fn execute_native_mesh_work_graph_pixel(
+    inout graph: NativeWorkGraph,
+    in record: Slice[u8]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if graph.quarantined
+        || !graph.mesh
+        || graph.info.entrypoints == 0
+        || record.len() != widen_u64(graph.info.first_entry_record_bytes)
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    ensure_work_graph_backing(inout graph)?;
+    let id = mesh_work_graph_identifier(graph.state, graph.name)?;
+    let mut native = 0;
+    if record.len() != 0 {
+        delivery_upload(in record, inout native)?;
+    }
+    let heap = match create_descriptor_heap(
+        graph.device,
+        RENDER_TARGET_VIEW_HEAP_KIND,
+        SINGLE_RENDER_TARGET_VIEW,
+        DESCRIPTOR_HEAP_FLAG_NONE
+    ) {
+        Result::Ok(heap) => heap,
+        Result::Err(error) => {
+            if !free_local_if_present(native) {
+                return Result::Err(ShaderDeliveryError::DeliveryRelease);
+            }
+            return Result::Err(ShaderDeliveryError::DeliveryRuntime(match error {
+                StorageNativeError::ShaderViewHeapFailed(status) =>
+                    FenceProbeError::CommandFailed(status),
+                _ => FenceProbeError::InvalidInterface,
+            }));
+        },
+    };
+    let input = WorkGraphDispatchCpu {
+        mode: NATIVE_WORK_GRAPH_CPU_INPUT,
+        pad: 0,
+        entry: 0,
+        record_count: MESH_GRAPH_RECORD_LIMIT,
+        records: native,
+        stride: record.len(),
+        tail: 0
+    };
+    let mut copy = CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
+    };
+    let result = dispatch_mesh_work_graph_pixel(inout graph, heap, id, in input, inout copy);
+    if buffer_graph_completion_uncertain(in result) {
+        graph.quarantined = true;
+    } else {
+        let copy_released = release_copy_objects(copy);
+        let heap_released = release_interface(heap);
+        let record_released = free_local_if_present(native);
+        if !copy_released || !heap_released || !record_released {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+    }
+    match result {
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+        Result::Ok(pixel) => Result::Ok(pixel),
+    }
+}
+
 pub fn close_native_work_graph(
     sink graph: NativeWorkGraph
 ) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
@@ -13391,15 +13763,17 @@ pub fn close_native_work_graph(
         backing,
         initialized: _,
         quarantined,
-        mesh: _
+        mesh: _,
+        mesh_root
     } = graph;
     if quarantined {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     let backing_released = backing == 0 || release_interface(backing);
     let name_released = free_local_if_present(name);
+    let root_released = release_if_present(mesh_root);
     release_graph_runtime(module, device, state)?;
-    if !backing_released || !name_released {
+    if !backing_released || !name_released || !root_released {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     Result::Ok(())

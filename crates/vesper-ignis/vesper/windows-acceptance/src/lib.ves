@@ -8,11 +8,12 @@
 
 use @vesper/ignis-windows::{
     open_native_mesh_work_graph, native_work_graph_info, close_native_work_graph, FenceProbeError,
-    DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain, StorageTextureMip,
-    TextureSubresource, compile_native_dxc, compress_storage_gdeflate, probe_storage_buffer_pair,
-    probe_storage_shader_readback, probe_storage_texture_array, probe_storage_texture_chain,
-    execute_storage_texture_shader, ShaderDeliveryError, probe_storage_texture_mip,
-    StorageFileReadbackOutcome, begin_agility_storage_file_readback, discard_storage_file_readback,
+    execute_native_mesh_work_graph_pixel, DxcStage, StorageBufferRange, StorageNativeError,
+    StorageTextureChain, StorageTextureMip, TextureSubresource, compile_native_dxc,
+    compress_storage_gdeflate, probe_storage_buffer_pair, probe_storage_shader_readback,
+    probe_storage_texture_array, probe_storage_texture_chain, execute_storage_texture_shader,
+    ShaderDeliveryError, probe_storage_texture_mip, StorageFileReadbackOutcome,
+    begin_agility_storage_file_readback, discard_storage_file_readback,
     finish_storage_file_readback, poll_storage_file_readback, ResidentStorageFileBuffer,
     StorageFileEvictionOutcome, StorageFileLoadOutcome, complete_storage_file_load,
     evict_resident_storage_buffer, quarantine_storage_file_buffer, read_resident_storage_buffer,
@@ -50,9 +51,12 @@ const PATH_ARGUMENT: u64 = 1;
 const MESH_PREVIEW_ENV: Str = "VESPER_IGNIS_MESH_PREVIEW";
 const MESH_PREVIEW_SDK: u32 = 715;
 const MESH_RECORD_BYTES: u32 = 4;
+const MESH_RECORD_DRAW: u32 = 1;
+const MESH_PIXEL_VALUE: u64 = 0x0000000700000029;
 const MESH_GRAPH_NAME: Str = "MeshGraph";
 const MESH_EXPORT: Str = "Mesh";
 const MESH_PIXEL_EXPORT: Str = "Pixel";
+const MESH_ROOT_SOURCE: Str = "[RootSignature(\"RootFlags(0)\")] uint2 Pixel() : SV_Target { return uint2(0, 0); }";
 const MESH_SOURCE: Str = "GlobalRootSignature GraphRoot = { \"RootFlags(0)\" }; struct Payload { uint tint; }; struct Vertex { float4 position : SV_Position; }; [Shader(\"node\")] [NodeLaunch(\"mesh\")] [NodeIsProgramEntry] [NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)] [OutputTopology(\"triangle\")] void Mesh(DispatchNodeInputRecord<Payload> p, out vertices Vertex vertices[3], out indices uint3 triangles[1]) {     SetMeshOutputCounts(3, 1);     float side = p.Get().tint != 0 ? 1.0 : -1.0;     vertices[0].position = float4(-1.0, -1.0, 0.0, 1.0);     vertices[1].position = float4(-1.0, 3.0, 0.0, 1.0);     vertices[2].position = float4(3.0 * side, -1.0, 0.0, 1.0);     triangles[0] = uint3(0, 1, 2); } uint2 Pixel() : SV_Target { return uint2(41, 7); }";
 const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
 const GPU_TRACE_PATH_ENV: Str = "VESPER_IGNIS_GPU_TRACE_PATH";
@@ -1213,12 +1217,38 @@ fn mesh_state_acceptance(in sdk_path: Str) -> i32 eff [Ffi[IgnisWin32]] {
         Result::Ok(value) if value.status >= 0 => value,
         _ => return SHADER_COMPILE_ERROR,
     };
-    let graph = match open_native_mesh_work_graph(
+    let root = match compile_native_dxc(
+        DxcStage::DxcPixel,
+        in MESH_ROOT_SOURCE,
+        in MESH_PIXEL_EXPORT
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
+    let incompatible = match open_native_mesh_work_graph(
+        MESH_PREVIEW_SDK,
+        in sdk_path,
+        true,
+        in mesh.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in root.dxil.as_slice(),
+        in MESH_EXPORT,
+        in MESH_PIXEL_EXPORT,
+        in MESH_GRAPH_NAME
+    ) {
+        Result::Ok(graph) => {
+            let _ = close_native_work_graph(sink graph);
+            false
+        },
+        Result::Err(error) => error == ShaderDeliveryError::DeliveryInvalidInput,
+    };
+    let mut graph = match open_native_mesh_work_graph(
         MESH_PREVIEW_SDK,
         in sdk_path,
         true,
         in mesh.dxil.as_slice(),
         in pixel.dxil.as_slice(),
+        in root.dxil.as_slice(),
         in MESH_EXPORT,
         in MESH_PIXEL_EXPORT,
         in MESH_GRAPH_NAME
@@ -1227,9 +1257,20 @@ fn mesh_state_acceptance(in sdk_path: Str) -> i32 eff [Ffi[IgnisWin32]] {
         Result::Err(_) => return SHADER_READBACK_ERROR,
     };
     let info = native_work_graph_info(in graph);
+    let mut record = ChunkSeq::new[u8]();
+    let empty = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
+    record.resize(widen_u64(MESH_RECORD_BYTES), 0);
+    record.try_write_u32_le(0, MESH_RECORD_DRAW);
+    let drawn = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
+    record.try_write_u32_le(0, 0);
+    let cleared = execute_native_mesh_work_graph_pixel(inout graph, in record.as_slice());
     let released = close_native_work_graph(sink graph);
-    if info.entrypoints == 1
+    if incompatible
+        && info.entrypoints == 1
         && info.first_entry_record_bytes == MESH_RECORD_BYTES
+        && empty == Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
+        && drawn == Result::Ok(MESH_PIXEL_VALUE)
+        && cleared == Result::Ok(0)
         && released == Result::Ok(())
     {
         0
