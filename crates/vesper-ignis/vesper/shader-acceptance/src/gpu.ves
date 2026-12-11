@@ -24,6 +24,8 @@ const WORD_VECTOR_FIELD: u64 = 0;
 const WORD_ANNOTATION_ROOT: u64 = 0;
 const WORD_ANNOTATION_STRUCTURE: u64 = 1;
 const EXPECTED_WORD: u64 = 0xcafecafecafe00d5;
+const MATERIAL_SHADER: Str = "struct Word { vector<uint16_t, 8> lanes; uint trailer; }; RWStructuredBuffer<Word> output : register(u0); [RootSignature(\"UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { vector<float,8> latent; [unroll] for (uint lane = 0; lane < 8; ++lane) { latent[lane] = float(id.x + lane + 1); } float4 decoded = max(0.0, float4(dot(latent, vector<float,8>(1,0,1,0,1,0,1,0)) - 3.0, dot(latent, vector<float,8>(0,1,0,1,0,1,0,1)) - 2.0, dot(latent, vector<float,8>(-1,-1,-1,-1,1,1,1,1)) + 6.0, dot(latent, (vector<float,8>)1.0) - 40.0)); Word item; item.lanes = (vector<uint16_t,8>)0; item.lanes[0] = (uint16_t)decoded.r; item.lanes[1] = (uint16_t)decoded.g; item.lanes[2] = (uint16_t)decoded.b; item.lanes[3] = (uint16_t)decoded.a; item.trailer = id.x; output[id.x] = item; }";
+const MATERIAL_DECODED_WORD: u64 = 0x000000160012000d;
 const STREAM_WAIT: u32 = 0;
 const STREAM_EXECUTE: u32 = 2;
 const STREAM_SIGNAL: u32 = 3;
@@ -34,9 +36,17 @@ const IDENTITY_VERSION: u64 = 1;
 
 pub enum GpuDelivery {
     Immediate,
+    MaterialDecode,
     StageDatabase(String),
     ReadyDatabase(String),
     MissingDatabase(String),
+}
+
+fn material_decode(in delivery: GpuDelivery) -> bool {
+    match delivery {
+        GpuDelivery::MaterialDecode => true,
+        _ => false,
+    }
 }
 
 fn rejects_short_vector(
@@ -106,7 +116,12 @@ pub fn verify_gpu_roundtrip(
         size: wire.size,
         alignment: wire.alignment,
     };
-    let declaration = shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in WORD_SHADER);
+    let (hlsl, expected) = if material_decode(in delivery) {
+        (MATERIAL_SHADER, MATERIAL_DECODED_WORD)
+    } else {
+        (WORD_SHADER, EXPECTED_WORD)
+    };
+    let declaration = shader_declaration(in "@hlsl_sm69(cs_6_9, main, Word, 0, 1)", in hlsl);
     let Option::Some(source) = String::from_utf8(in declaration.as_slice()) else {
         return false;
     };
@@ -146,6 +161,7 @@ pub fn verify_gpu_roundtrip(
             Option::Some((path, ShaderCacheAvailability::ShaderCacheReady)),
         GpuDelivery::MissingDatabase(path) =>
             Option::Some((path, ShaderCacheAvailability::ShaderCacheMissing)),
+        GpuDelivery::MaterialDecode => Option::None,
         GpuDelivery::Immediate => {
             if !rejects_short_vector(in store, in component, in vectors.as_slice(), layout, fuel) {
                 return false;
@@ -269,7 +285,7 @@ pub fn verify_gpu_roundtrip(
         },
     };
     match result {
-        Result::Ok(word) => word == EXPECTED_WORD && signals.len() == queues.len(),
+        Result::Ok(word) => word == expected && signals.len() == queues.len(),
         Result::Err(_) => false,
     }
 }
