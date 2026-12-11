@@ -77,6 +77,10 @@ const SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructured
 const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = pixels.Load(int3(0, 0, 0)); }";
 const SHARED_COMPUTE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint2(137, 0); }";
 const SHARED_COMPUTE_OUTPUT: u64 = 137;
+const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(419, 0, 0, 0); }";
+const SHARED_GRAPH_OUTPUT: u64 = 419;
+const SHARED_GRAPH_STRIDE: u64 = 16;
+const SHARED_GRAPH_BYTES: u64 = 32;
 const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
 
 fn directstorage_roundtrip(
@@ -778,6 +782,14 @@ fn directstorage_shader_roundtrip(
         Result::Ok(value) if value.status >= 0 => value,
         _ => return SHADER_COMPILE_ERROR,
     };
+    let graph_compute = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in SHARED_GRAPH_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return SHADER_COMPILE_ERROR,
+    };
     let mip = StorageTextureMip {
         target: TextureSubresource { mip: 0, slice: 0 },
         width: 1,
@@ -840,7 +852,7 @@ fn directstorage_shader_roundtrip(
         in compiled.dxil.as_slice()
     );
     let dispatched = dispatch_shared_heap_word(inout session, in compute.dxil.as_slice());
-    let planned = shared_heap_compute_roundtrip(inout session, in compute.dxil.as_slice());
+    let planned = shared_heap_compute_roundtrip(inout session, in graph_compute.dxil.as_slice());
     let reused = sample_storage_texture(
         inout session,
         in path,
@@ -881,7 +893,7 @@ fn directstorage_shader_roundtrip(
                             ShaderDeliveryError::DeliveryDirectHeapUnsupported
                         )
                     ))
-        && (planned == Result::Ok(SHARED_COMPUTE_OUTPUT)
+        && (planned == Result::Ok(SHARED_GRAPH_OUTPUT)
             || !require_direct_heap
                 && planned
                     == Result::Err(
@@ -922,7 +934,7 @@ fn shared_heap_compute_roundtrip(
     for _ in 0..readback {
         resources.push(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphUnordered,
-            bytes: TEXEL_BYTES
+            bytes: SHARED_GRAPH_BYTES
         });
     }
     resources.push(BufferGraphResource {
@@ -944,7 +956,7 @@ fn shared_heap_compute_roundtrip(
         queue: readback_queue,
         source: first_output,
         destination: readback,
-        source_offset: 0,
+        source_offset: SHARED_GRAPH_STRIDE,
         destination_offset: 0,
         bytes: TEXEL_BYTES
     }));
@@ -961,6 +973,7 @@ fn shared_heap_compute_roundtrip(
     let word = execute_shared_heap_compute_graph(
         inout session,
         in shader,
+        SHARED_GRAPH_STRIDE,
         in queues.as_slice(),
         in resources.as_slice(),
         in passes.as_slice(),
