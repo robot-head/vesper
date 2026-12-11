@@ -1382,6 +1382,54 @@ fn lend_whole(inout w: W) { take(inout w, w.n); }
 fn take(inout w: W, y: u64) { w.n = y; }
 fn main() -> u64 { 0 }
 "#,
+    // An `inout` receiver whose argument reads a copy field of it, and an
+    // argument that calls an `in` method of it.
+    r#"struct Tarjan { visit_index: u64, root: ChunkSeq[u64] }
+fn add(a: u64, b: u64) -> u64 { wrapping_add(a, b) }
+fn inc(a: u64) -> u64 { wrapping_add(a, 1) }
+impl Tarjan {
+    fn set_root(inout self, node: u32, root: u64) {
+        self.root.push(add(widen_u64(node), root));
+    }
+}
+fn visit(inout scc: Tarjan, node: u32) {
+    scc.set_root(node, scc.visit_index);
+    scc.visit_index = inc(scc.visit_index);
+}
+fn main() -> u64 { 0 }
+"#,
+    r#"struct Rr { a: u64 }
+struct Program { ops: ChunkSeq[u64], tags: ChunkSeq[u8] }
+fn inc(a: u64) -> u64 { wrapping_add(a, 1) }
+fn u64_at(in xs: ChunkSeq[u64], i: u64) -> u64 { match xs.try_get(i) { Option::Some(v) => v, Option::None => 0 } }
+impl Program {
+    pub fn op(in self, i: u64) -> u64 { u64_at(in self.ops, i) }
+    pub fn put(inout self, x: u64, tag: u8) { self.ops.push(x); self.tags.push(tag); }
+}
+fn f(inout p: Program, rr: Rr) {
+    p.put(inc(p.op(rr.a)), 3);
+    p.put(p.op(inc(rr.a)), 4);
+}
+fn main() -> u64 { 0 }
+"#,
+    // Two methods named alike on different types: the callee is the one of the
+    // receiver's type.
+    r#"struct Program { ops: ChunkSeq[u64] }
+struct Enc { words: ChunkSeq[u64] }
+impl Program {
+    pub fn op(in self, i: u64) -> u64 {
+        match self.ops.try_get(i) { Option::Some(x) => x, Option::None => 0 }
+    }
+    pub fn put(inout self, x: u64) { self.ops.push(x); }
+}
+impl Enc {
+    pub fn op(inout self, p: Program, i: u64) { self.words.push(p.op(i)); }
+}
+fn f(inout p: Program) {
+    p.put(p.op(0));
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
