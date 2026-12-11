@@ -1900,6 +1900,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "gen fn values(array: [u64; 2]) -> u64 { for value in array { yield value; } }",
         "gen fn values() -> u64 { let mut source = ChunkSeq::new[u64](); source.push(7); for value in source { yield value; } source.push(3); }",
         "gen fn values(sink source: ChunkSeq[u64]) -> u64 { for value in source { yield value; } }",
+        "gen fn child() -> u64 { yield 1; } gen fn values() { let mut source = child(); for value in inout source { yield value; break; } yield from inout source; }",
         "linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }",
         "gen fn values(in active: bool) -> u64 { if active { let value: u64 = 1; yield value; } yield 2; }",
         "gen fn values(in active: bool) -> u64 { if active { let first: u64 = 19; let second: u64 = first; yield second; } else { let other: u64 = 22; yield other; } yield 42; }",
