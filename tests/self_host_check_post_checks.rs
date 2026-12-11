@@ -519,18 +519,60 @@ fn vector_ownership_errors_answer_rust_rows() {
     }
 }
 
-/// Vector spellings of no valid shape (E1401) and bare lane counts stay
-/// declined by the front end as "type-validity".
+/// Vector spellings of no valid shape at declared type sites (E1401).
+const INVALID_VECTOR_TYPES: &[&str] = &[
+    "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
+    "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
+    "fn f(a: Vec[u8, 8]) -> u64 { 0 }",
+    "fn f(a: Mask[f64, 3]) -> u64 { 0 }",
+    "fn f(a: Vec[(u8, u8), 4]) -> u64 { 0 }",
+    "fn f() -> Vec[u16, 8] { 0 }",
+    "struct S { v: Mask[f32, 2] }\nfn f(s: S) -> u64 { 0 }",
+    "fn f(a: Vec[u64, 2], b: Vec[u64, 3]) -> u64 { 0 }",
+    "fn f() -> u64 { let v: Vec[u8, 7] = 0; 0 }",
+    "fn f(a: ChunkSeq[Vec[i64, 3]]) -> u64 { 0 }",
+];
+
+/// Invalid vector spellings answer Rust's E1401 rows; a bare lane count
+/// stays declined by the front end as "type-validity".
 #[test]
-fn invalid_vector_types_decline() {
+fn invalid_vector_types_answer_rust_rows() {
+    let _quiet = quiet_panics();
+    let mut answered = 0;
+    for source in INVALID_VECTOR_TYPES {
+        let rows = rust(source).expect("Rust rejects the source");
+        let got = front(source);
+        if got == Ok(hybrid_fields(&rows)) {
+            answered += 1;
+        } else {
+            assert!(
+                matches!(&got, Err(reason) if reason == REASON_UNKNOWN_TYPE),
+                "{source}: {got:?}"
+            );
+        }
+    }
+    assert!(answered >= INVALID_VECTOR_TYPES.len() - 2, "{answered}");
+    assert_eq!(
+        front("fn f(a: 8) -> u64 { 0 }"),
+        Err(REASON_UNKNOWN_TYPE.into())
+    );
+}
+
+/// `Isa` row entries that are no profile, and `Isa::supported` of one,
+/// answer E1404.
+#[test]
+fn isa_entries_answer_rust_rows() {
     let _quiet = quiet_panics();
     for source in [
-        "fn f(a: Vec[u32, 3]) -> u64 { 0 }",
-        "fn f(a: Vec[bool, 4]) -> u64 { 0 }",
-        "fn f(a: Mask[u8, 99999]) -> u64 { 0 }",
-        "fn f(a: 8) -> u64 { 0 }",
+        "fn f() -> u64 eff [Isa[Neon]] { 0 }",
+        "fn f() -> u64 eff [Isa] { 0 }",
+        "fn f() -> u64 eff [Isa[Avx2, Avx512]] { 0 }",
+        "fn f() -> bool { Isa::supported[Neon]() }",
+        "fn f() -> u64 { handle Isa[Avx2] in { 1 } with { return x => x } }",
     ] {
-        assert_eq!(front(source), Err(REASON_UNKNOWN_TYPE.into()), "{source}");
+        let rows = rust(source).expect("Rust rejects the source");
+        assert_eq!(front(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 
@@ -1130,14 +1172,17 @@ const REJECT_FIXTURES: &[&str] = &[
 ];
 
 /// Sources a clean front end used to accept: an effect operation called
-/// where the function's row (or no row at all) does not declare it, and
-/// arguments that need `inout` or `sink` markers.
+/// where the function's row (or no row at all) does not declare it,
+/// arguments that need `inout` or `sink` markers, and a trait impl whose
+/// parameter mode differs from the trait's (E0603) in a module with constants.
 const WHOLE_PROGRAM_SOURCES: &[&str] = &[
     "effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 { Log::note(x) }\nfn main() -> i64 { 0 }\n",
     "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nfn g(x: i64) -> i64 eff [] { Log::note(x) }\nfn main() -> i64 { g(1) }\n",
     "linear effect Log {\n    fn note(v: i64) -> i64;\n}\nstruct S { k: i64 }\ntrait Cb { fn call(in self, x: i64) -> i64 eff [Log]; }\nimpl Cb for S {\n    fn call(in self, x: i64) -> i64 eff [] { Log::note(x) }\n}\nfn main() -> i64 { 0 }\n",
     "fn bump(inout n: u64) { n = n + 1; }\nfn main() -> u64 { let mut x: u64 = 1; bump(x); x }\n",
     "affine struct P { a: u64 }\nfn take(sink p: P) -> u64 { p.a }\nfn main() -> u64 { let p = P { a: 1 }; take(p) }\n",
+    "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nconst LIMIT: u64 = 7;\nfn main() -> i64 { 0 }\n",
+    "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nstruct Shared { x: u64 }\nconst Shared: u64 = 1;\nfn main() -> i64 { 0 }\n",
 ];
 
 #[test]
@@ -1173,4 +1218,79 @@ fn whole_program_rejections_match_rust() {
         }
     }
     assert!(differ.is_empty(), "{differ:#?}");
+}
+
+// A store into a shared slice whose offset reads the slice adds an E0301 loan
+// row to Rust's E0308 + E0307 that the Vesper walk does not model: it declines
+// the combination instead of answering the incomplete pair.
+#[test]
+fn shared_slice_store_beside_a_loan_read_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn f(in s: Slice[u32]) eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Vec::store(s, s.len(), Vec::splat[u32, 4](1))\n}";
+    let rows = rust(source).expect("rejected");
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[2].code, "E0301");
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
+
+// A string operand of a vector intrinsic is borrowed without an argument loan
+// (only slice I/O installs one), so a later mutation is Rust's IR overlap row,
+// never an E0301 from the checker walk.
+#[test]
+fn string_vector_operands_install_no_argument_loan() {
+    let _quiet = quiet_panics();
+    for source in [
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    Mask::count(Mask::in_bounds[u8, 16](in s, change(inout s)))\n}",
+        "fn change(inout s: String) -> u64 { 0 }\nfn f(inout s: String) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u8, 16](in s, change(inout s));\n    0\n}",
+    ] {
+        let rows = rust(source).expect("rejected");
+        assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+// A later argument that consumes a borrowed sequence adds Rust's E0305 to the
+// E0301 of the argument loan; the walk declines instead of answering the
+// loan row alone.
+#[test]
+fn argument_loan_beside_a_borrowed_move_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn take(sink s: ChunkSeq[u32]) -> u64 { 0 }\nfn f(inout s: ChunkSeq[u32]) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u32, 4](in s, take(sink s));\n    0\n}";
+    let rows = rust(source).expect("rejected");
+    let codes: Vec<&str> = rows.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E0301", "E0305"]);
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
+
+/// Valid programs whose lowered function objects pass generated places to
+/// calls: those arguments are outside the source and need no marker.
+const FUNCTION_OBJECT_ACCEPT_SOURCES: &[&str] = &[
+    "affine struct Payload { amount: u64 }\nfn run(sink payload: Payload, inout f: dyn FnMut() -> u64) -> u64 { payload.amount +% f() }\nfn main() -> u64 { run(Payload { amount: 40 }, inout || 2) }\n",
+];
+
+#[test]
+fn function_object_calls_need_no_markers() {
+    let _quiet = quiet_panics();
+    for source in FUNCTION_OBJECT_ACCEPT_SOURCES {
+        let Ok(Some(r)) = std::panic::catch_unwind(|| rust(source)) else {
+            panic!("Rust does not check {source}");
+        };
+        assert!(r.is_empty(), "Rust rejects {source}: {r:?}");
+        match std::panic::catch_unwind(|| all(source)) {
+            Ok(Ok(fields)) => assert_eq!(fields, hybrid_fields(&r), "{source}"),
+            Ok(Err(reason)) => panic!("declined {reason}: {source}"),
+            Err(_) => panic!("the Vesper chain failed: {source}"),
+        }
+    }
+}
+
+// Rust records the move after reporting E0301, so a later use of the consumed
+// sequence adds E0303; the walk declines instead of answering the loan alone.
+#[test]
+fn argument_loan_beside_a_later_use_of_the_moved_binding_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn take(sink s: ChunkSeq[u32]) -> u64 { 0 }\nfn f(sink s: ChunkSeq[u32]) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u32, 4](in s, take(sink s));\n    s.len()\n}";
+    let rows = rust(source).expect("rejected");
+    let codes: Vec<&str> = rows.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E0301", "E0303"]);
+    assert!(all(source).is_err(), "answered an incomplete row set");
 }

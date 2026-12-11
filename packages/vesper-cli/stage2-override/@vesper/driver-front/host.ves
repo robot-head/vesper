@@ -42,7 +42,7 @@ use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, packag
 use @vesper/ast::merge::{ast_merge};
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
-use self::front::{report_of};
+use self::front::{expanded_source, expansion_map, report_of_colored, report_of_mapped};
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
@@ -53,7 +53,8 @@ const DECLINE_WHY_SEPARATOR: Str = ": ";
 const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
 const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
-const WHY_CHECK_SUGAR_OR_TESTS: Str = "check: the source is a sugar expansion or includes tests";
+const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
+const WHY_CHECK_EXPANSION_CLEAN: Str = "check: a sugar expansion with no diagnostics";
 const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
 const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
 const WHY_REPORT_SOURCE_NOT_UTF8: Str = "check report: the source is not UTF-8";
@@ -158,6 +159,7 @@ pub struct HostSession {
     fields: ChunkSeq[u8],
     file: ChunkSeq[u8],
     json: bool,
+    diagnostic_dawn: Option[bool],
     include_tests: bool,
     ast_optimize: bool,
     ir_optimize: bool,
@@ -194,6 +196,7 @@ pub fn host_session_new() -> HostSession {
         fields: ChunkSeq::new[u8](),
         file: ChunkSeq::new[u8](),
         json: false,
+        diagnostic_dawn: Option::None,
         include_tests: false,
         ast_optimize: true,
         ir_optimize: true,
@@ -206,6 +209,10 @@ pub fn host_session_new() -> HostSession {
         first: ChunkSeq::new[u8](),
         explain: false
     }
+}
+
+pub fn dh_set_diagnostic_dawn(inout s: HostSession, dawn: Option[bool]) {
+    s.diagnostic_dawn = dawn;
 }
 
 // Make the session's package load report no diagnostics.
@@ -337,21 +344,30 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
-// the source, when the parse was a sugar expansion, or with the test
-// blocks included.
+// the source or test blocks. For a sugar expansion we can report checked
+// errors in the original text before the remaining build passes decline it.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
         return check_package(inout s);
     }
-    if s.expansion.len() != 0 || s.include_tests {
-        return declined(inout s, WHY_CHECK_SUGAR_OR_TESTS);
+    if s.include_tests {
+        return declined(inout s, WHY_CHECK_TESTS_INCLUDED);
     }
-    let text = match String::from_utf8(in s.source.as_slice()) {
+    let expanded = expanded_source(in s.expansion);
+    let source = if s.expansion.len() != 0 {
+        expanded.as_slice()
+    } else {
+        s.source.as_slice()
+    };
+    let text = match String::from_utf8(in source) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
     match checked_all(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {
+            if s.expansion.len() != 0 && count == 0 {
+                return declined(inout s, WHY_CHECK_EXPANSION_CLEAN);
+            }
             s.count = count;
             s.fields = fields;
             PASS_DONE
@@ -376,7 +392,25 @@ fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     };
     let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
     fields.extend(in s.fields.as_slice());
-    s.text = report_of(in text.as_str(), in s.file.as_slice(), in fields, s.json);
+    s.text = if s.expansion.len() != 0 {
+        let map = expansion_map(in s.expansion);
+        report_of_mapped(
+            in text.as_str(),
+            in s.file.as_slice(),
+            in fields,
+            in map.as_slice(),
+            s.json,
+            s.diagnostic_dawn
+        )
+    } else {
+        report_of_colored(
+            in text.as_str(),
+            in s.file.as_slice(),
+            in fields,
+            s.json,
+            s.diagnostic_dawn
+        )
+    };
     wrapping_i64(s.count)
 }
 
@@ -1977,7 +2011,13 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         let mut fields: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_u64(inout fields, ONE_DIAGNOSTIC);
         fields.extend(in stream[fields_start..at]);
-        let report = report_of(in text.as_str(), in display, in fields, false);
+        let report = report_of_colored(
+            in text.as_str(),
+            in display,
+            in fields,
+            false,
+            s.diagnostic_dawn
+        );
         terminal.extend(in report_text(in report.as_slice()).as_slice());
     }
     dh_print(STREAM_STDERR, in terminal.as_slice());
@@ -2144,11 +2184,12 @@ pub fn dh_assembled(
                 Option::Some(t) => t,
                 Option::None => return declined(inout s, WHY_ASSEMBLED_TEXT_NOT_UTF8),
             };
-            let report = report_of(
+            let report = report_of_colored(
                 in text.as_str(),
                 in located.display.as_slice(),
                 in fields,
-                false
+                false,
+                s.diagnostic_dawn
             );
             terminal.extend(in report_text(in report.as_slice()).as_slice());
         }
