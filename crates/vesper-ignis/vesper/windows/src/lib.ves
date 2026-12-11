@@ -952,7 +952,7 @@ copy struct BufferGraphPipeline {
     pipeline: u64,
     heap: u64,
     output_stride: u64,
-    input: Option[SharedGraphInput],
+    input_base: u32,
 }
 
 /// An immutable buffer view in the graph resources. Use
@@ -1184,12 +1184,14 @@ fn execute_buffer_graph_on_device(
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let mut mesh_pixels = ChunkSeq::new[u64]();
+    let inputs = ChunkSeq::new[SharedGraphInput]();
     let (word, _) = execute_buffer_graph_with_timestamps(
         device,
         force_legacy_barriers,
         borrowed,
         graphics,
         imported,
+        in inputs.as_slice(),
         Option::None,
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
@@ -1217,6 +1219,7 @@ fn execute_buffer_graph_with_timestamps(
     borrowed: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
     imported: Option[BufferGraphImportedBuffer],
+    in inputs: Slice[SharedGraphInput],
     mesh: Option[BufferGraphMeshBinding],
     sink timestamps: ChunkSeq[GraphTimestampTarget],
     in queues: Slice[BufferGraphQueue],
@@ -1248,6 +1251,7 @@ fn execute_buffer_graph_with_timestamps(
     let result = run_bound_buffer_copy_graph(
         device,
         inout objects,
+        in inputs,
         in queues,
         in resources,
         in passes,
@@ -1281,6 +1285,7 @@ fn execute_buffer_graph_with_timestamps(
 fn run_bound_buffer_copy_graph(
     device: u64,
     inout objects: BufferGraphObjects,
+    in inputs: Slice[SharedGraphInput],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
     in passes: Slice[BufferGraphPass],
@@ -1366,7 +1371,11 @@ fn run_bound_buffer_copy_graph(
         }
     }
     if let Option::Some(pipeline) = objects.compute {
-        if let Option::Some(input) = pipeline.input {
+        for i in 0..inputs.len() {
+            let input = match inputs.try_get(i) {
+                Option::Some(input) => input,
+                Option::None => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+            };
             let index = widen_u64(input.resource);
             let bytes = match resources.try_get(index) {
                 Option::Some(BufferGraphResource {
@@ -1386,7 +1395,8 @@ fn run_bound_buffer_copy_graph(
                 _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
             };
             let resource = objects.resources.try_get(index).unwrap_or(0);
-            create_graph_buffer_srv(device, pipeline.heap, resource, bytes, input.stride)?;
+            let slot = wrapping_add(pipeline.input_base, wrapping_u32(i));
+            create_graph_buffer_srv(device, pipeline.heap, resource, bytes, input.stride, slot)?;
         }
     }
     let mut output_written = false;
@@ -2081,7 +2091,7 @@ fn create_buffer_graph_compute_pipeline(
                 pipeline: pipeline,
                 heap: 0,
                 output_stride: 0,
-                input: Option::None
+                input_base: 0
             }),
         Result::Err(_) => {
             if !release_interface(root) {
@@ -2158,9 +2168,7 @@ fn record_buffer_graph_compute(
     } else {
         // Each recorded pass owns a descriptor until all graph queues retire.
         let slot = wrapping_sub(objects.lists.len(), 1);
-        if slot >= widen_u64(SHARED_GRAPH_INPUT_SLOT)
-            || pass.output_root != SAMPLE_ROOT_HEAP_INDICES
-        {
+        if slot >= widen_u64(pipeline.input_base) || pass.output_root != SAMPLE_ROOT_HEAP_INDICES {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
         }
         let desc = graph_buffer_uav_desc(output_bytes, pipeline.output_stride)?;
@@ -2173,7 +2181,7 @@ fn record_buffer_graph_compute(
                 heap: pipeline.heap,
                 binding: StorageSampleBinding::StorageSampleDirectHeap
             },
-            SHARED_GRAPH_INPUT_SLOT,
+            pipeline.input_base,
             wrapping_u32(slot),
             (pass.groups_x, pass.groups_y, pass.groups_z)
         )?;
@@ -5287,6 +5295,7 @@ pub fn execute_agility_profiled_transfer_graph(
     }
     if heaps.len() == pass_indices.len() {
         let shader = ChunkSeq::new[u8]();
+        let inputs = ChunkSeq::new[SharedGraphInput]();
         let mut mesh_pixels = ChunkSeq::new[u64]();
         result = execute_buffer_graph_with_timestamps(
             device,
@@ -5294,6 +5303,7 @@ pub fn execute_agility_profiled_transfer_graph(
             Option::None,
             Option::None,
             Option::None,
+            in inputs.as_slice(),
             Option::None,
             sink targets,
             in queues,
@@ -8182,7 +8192,8 @@ fn create_graph_buffer_srv(
     heap: u64,
     resource: u64,
     bytes: u64,
-    stride: u64
+    stride: u64,
+    slot: u32
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let raw = stride == SHARED_GRAPH_RAW_BUFFER_STRIDE;
     let desc = ShaderBufferSrvDesc {
@@ -8200,7 +8211,7 @@ fn create_graph_buffer_srv(
         flags: if raw { RAW_BUFFER_VIEW_FLAG } else { 0 },
         tail_pad: 0
     };
-    let handle = shader_descriptor_cpu_handle(device, heap, SHARED_GRAPH_INPUT_SLOT)?;
+    let handle = shader_descriptor_cpu_handle(device, heap, slot)?;
     if let Option::Some(modern) = optional_device15(device)? {
         let result = match encoded_method(modern, DEVICE_TRY_CREATE_SHADER_RESOURCE_VIEW_SLOT) {
             Option::Some(method) => match IgnisWin32::decode_try_create_buffer_srv(method) {
@@ -9896,11 +9907,47 @@ pub fn execute_shared_heap_compute_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let mut inputs = ChunkSeq::new[SharedGraphInput]();
+    if let Option::Some(input) = input {
+        inputs.push(input);
+    }
+    execute_shared_heap_compute_graph_with_inputs(
+        inout session,
+        in shader,
+        output_stride,
+        in inputs.as_slice(),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    )
+}
+
+/// Binds immutable inputs in order. The shader's first root constant is
+/// the first SRV index and the second is the pass's output UAV index.
+pub fn execute_shared_heap_compute_graph_with_inputs(
+    inout session: StorageTextureSession,
+    in shader: Slice[u8],
+    output_stride: u64,
+    in inputs: Slice[SharedGraphInput],
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
     run_shared_heap_compute_graph(
         inout session,
         in shader,
         output_stride,
-        input,
+        in inputs,
         Option::None,
         in queues,
         in resources,
@@ -9917,7 +9964,7 @@ fn run_shared_heap_compute_graph(
     inout session: StorageTextureSession,
     in shader: Slice[u8],
     output_stride: u64,
-    input: Option[SharedGraphInput],
+    in inputs: Slice[SharedGraphInput],
     imported: Option[BufferGraphImportedBuffer],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
@@ -9928,6 +9975,14 @@ fn run_shared_heap_compute_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    if inputs.len() >= widen_u64(STORAGE_DIRECT_INPUT_SLOT) {
+        return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
+    }
+    let input_base = if inputs.len() == 0 {
+        SHARED_GRAPH_INPUT_SLOT
+    } else {
+        wrapping_sub(STORAGE_DIRECT_INPUT_SLOT, wrapping_u32(inputs.len()))
+    };
     match resources.try_get(widen_u64(readback)) {
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphReadback,
@@ -9938,7 +9993,8 @@ fn run_shared_heap_compute_graph(
     };
     let sample = open_shared_heap_compute(in session, in shader)?;
     let no_shader = ChunkSeq::new[u8]();
-    let result = execute_buffer_graph_on_device(
+    let mut mesh_pixels = ChunkSeq::new[u64]();
+    let result = execute_buffer_graph_with_timestamps(
         session.device,
         false,
         Option::Some(BufferGraphPipeline {
@@ -9946,10 +10002,13 @@ fn run_shared_heap_compute_graph(
             pipeline: sample.pipeline,
             heap: sample.heap,
             output_stride: output_stride,
-            input: input
+            input_base: input_base
         }),
         Option::None,
         imported,
+        in inputs,
+        Option::None,
+        sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
         in resources,
         in passes,
@@ -9958,7 +10017,8 @@ fn run_shared_heap_compute_graph(
         in barriers,
         in no_shader.as_slice(),
         readback,
-        inout signals
+        inout signals,
+        inout mesh_pixels
     );
     if buffer_graph_completion_uncertain(in result) {
         session.quarantined = true;
@@ -9971,7 +10031,7 @@ fn run_shared_heap_compute_graph(
         }
     }
     match result {
-        Result::Ok(word) => Result::Ok(word),
+        Result::Ok((word, _)) => Result::Ok(word),
         Result::Err(error) => Result::Err(StorageNativeError::Device(error)),
     }
 }
@@ -10018,6 +10078,45 @@ pub fn execute_storage_heap_compute_graph(
     in shader: Slice[u8],
     output_stride: u64,
     input: SharedGraphInput,
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let additional = ChunkSeq::new[SharedGraphInput]();
+    execute_storage_heap_compute_graph_with_inputs(
+        inout session,
+        in path,
+        range,
+        in shader,
+        output_stride,
+        input,
+        in additional.as_slice(),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    )
+}
+
+/// Places the resident DirectStorage SRV first, followed by the supplied
+/// immutable input views in descriptor order.
+pub fn execute_storage_heap_compute_graph_with_inputs(
+    inout session: StorageTextureSession,
+    in path: Str,
+    range: StorageBufferRange,
+    in shader: Slice[u8],
+    output_stride: u64,
+    input: SharedGraphInput,
+    in additional_inputs: Slice[SharedGraphInput],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
     in passes: Slice[BufferGraphPass],
@@ -10079,11 +10178,14 @@ pub fn execute_storage_heap_compute_graph(
             return Result::Err(error);
         },
     };
+    let mut inputs = ChunkSeq::new[SharedGraphInput]();
+    inputs.push(input);
+    inputs.extend(in additional_inputs);
     let result = run_shared_heap_compute_graph(
         inout session,
         in shader,
         output_stride,
-        Option::Some(input),
+        in inputs.as_slice(),
         Option::Some(BufferGraphImportedBuffer { index: index, resource: objects.resource }),
         in queues,
         in resources,
@@ -11071,7 +11173,7 @@ pub fn execute_cached_buffer_graph(
         pipeline: session.objects.pipeline,
         heap: 0,
         output_stride: 0,
-        input: Option::None
+        input_base: 0
     };
     let shader = ChunkSeq::new[u8]();
     let result = execute_buffer_graph_on_device(
@@ -11979,7 +12081,7 @@ fn materialize_graphics_pipeline(
                     pipeline: pipeline,
                     heap: 0,
                     output_stride: 0,
-                    input: Option::None
+                    input_base: 0
                 }
             ),
         _ => (),
@@ -14364,12 +14466,14 @@ pub fn execute_native_mesh_render_target_plan(
     };
     let no_shader = ChunkSeq::new[u8]();
     let mut pixels = ChunkSeq::new[u64]();
+    let inputs = ChunkSeq::new[SharedGraphInput]();
     let result = execute_buffer_graph_with_timestamps(
         graph.device,
         false,
         Option::None,
         Option::None,
         Option::None,
+        in inputs.as_slice(),
         Option::Some(mesh),
         sink ChunkSeq::new[GraphTimestampTarget](),
         in queues,
