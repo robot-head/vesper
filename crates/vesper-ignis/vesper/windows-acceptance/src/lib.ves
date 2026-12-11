@@ -30,8 +30,9 @@ use @vesper/ignis-windows::{
     BufferGraphTextureDirection, execute_agility_transfer_graph,
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
     open_storage_texture_session, sample_storage_texture, close_storage_texture_session,
-    dispatch_shared_heap_word, execute_shared_heap_compute_graph, StorageTextureSession,
-    SharedGraphInput, BufferGraphComputePass
+    dispatch_shared_heap_word, execute_shared_heap_compute_graph,
+    execute_storage_heap_compute_graph, StorageTextureSession, SharedGraphInput,
+    BufferGraphComputePass
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -80,6 +81,7 @@ const SHARED_COMPUTE_OUTPUT: u64 = 137;
 const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { StructuredBuffer<uint2> input = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(input[0].x + 12, 0, 0, 0); }";
 const SHARED_GRAPH_INPUT: u64 = 407;
 const SHARED_GRAPH_OUTPUT: u64 = 419;
+const SHARED_STORAGE_GRAPH_OUTPUT: u64 = 0x89abcdfb;
 const SHARED_GRAPH_STRIDE: u64 = 16;
 const SHARED_GRAPH_BYTES: u64 = 32;
 const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
@@ -853,7 +855,24 @@ fn directstorage_shader_roundtrip(
         in compiled.dxil.as_slice()
     );
     let dispatched = dispatch_shared_heap_word(inout session, in compute.dxil.as_slice());
-    let planned = shared_heap_compute_roundtrip(inout session, in graph_compute.dxil.as_slice());
+    let planned = shared_heap_compute_roundtrip(
+        inout session,
+        in graph_compute.dxil.as_slice(),
+        in path,
+        Option::None
+    );
+    let streamed = shared_heap_compute_roundtrip(
+        inout session,
+        in graph_compute.dxil.as_slice(),
+        in path,
+        Option::Some(StorageBufferRange {
+            file_offset: 0,
+            file_bytes: wrapping_u32(compressed.len()),
+            buffer_bytes: wrapping_u32(TEXEL_BYTES),
+            read_offset: 0,
+            gdeflate: true
+        })
+    );
     let reused = sample_storage_texture(
         inout session,
         in path,
@@ -902,6 +921,14 @@ fn directstorage_shader_roundtrip(
                             ShaderDeliveryError::DeliveryDirectHeapUnsupported
                         )
                     ))
+        && (streamed == Result::Ok(SHARED_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && streamed
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
         && reused == Result::Ok(expected)
         && closed == Result::Ok(())
         && rejected
@@ -917,8 +944,10 @@ fn directstorage_shader_roundtrip(
 
 fn shared_heap_compute_roundtrip(
     inout session: StorageTextureSession,
-    in shader: Slice[u8]
-) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    in shader: Slice[u8],
+    in path: Str,
+    stream: Option[StorageBufferRange]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let compute_queue = 0;
     let readback_queue = 1;
     let first_output = 0;
@@ -944,7 +973,10 @@ fn shared_heap_compute_roundtrip(
         bytes: TEXEL_BYTES
     });
     resources.push(BufferGraphResource {
-        allocation: BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_INPUT),
+        allocation: match stream {
+            Option::Some(_) => BufferGraphAllocation::BufferGraphDevice,
+            Option::None => BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_INPUT),
+        },
         bytes: TEXEL_BYTES
     });
     let mut passes = ChunkSeq::new[BufferGraphPass]();
@@ -976,20 +1008,42 @@ fn shared_heap_compute_roundtrip(
     let batches = ChunkSeq::new[BufferGraphBarrierBatch]();
     let barriers = ChunkSeq::new[CopyPlanBarrier]();
     let mut signals = ChunkSeq::new[ObservedQueueSignal]();
-    let word = execute_shared_heap_compute_graph(
-        inout session,
-        in shader,
-        SHARED_GRAPH_STRIDE,
-        Option::Some(SharedGraphInput { resource: input, stride: TEXEL_BYTES }),
-        in queues.as_slice(),
-        in resources.as_slice(),
-        in passes.as_slice(),
-        in commands.as_slice(),
-        in batches.as_slice(),
-        in barriers.as_slice(),
-        readback,
-        inout signals
-    )?;
+    let binding = SharedGraphInput { resource: input, stride: TEXEL_BYTES };
+    let result = match stream {
+        Option::Some(range) =>
+            execute_storage_heap_compute_graph(
+                inout session,
+                in path,
+                range,
+                in shader,
+                SHARED_GRAPH_STRIDE,
+                binding,
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                readback,
+                inout signals
+            ),
+        Option::None =>
+            execute_shared_heap_compute_graph(
+                inout session,
+                in shader,
+                SHARED_GRAPH_STRIDE,
+                Option::Some(binding),
+                in queues.as_slice(),
+                in resources.as_slice(),
+                in passes.as_slice(),
+                in commands.as_slice(),
+                in batches.as_slice(),
+                in barriers.as_slice(),
+                readback,
+                inout signals
+            ),
+    };
+    let word = result?;
     if signals.len() != queues.len() {
         return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
     }
