@@ -130,7 +130,8 @@ const DATA_FIELDS: u64 = 2;
 const DATA_FIELD_WORDS: u64 = 2;
 const DATA_FIELD_VALUE: u64 = 1;
 const MATCH_ARMS: u64 = 2;
-const DIAMOND_BLOCKS: u64 = 4;
+const HAZARD_MAX_BLOCKS: u64 = 64;
+const HAZARD_BRANCH_BLOCKS: u64 = 3;
 const BRANCH_YES: u64 = 1;
 const BRANCH_NO: u64 = 2;
 const JUMP_COUNT: u64 = 1;
@@ -1422,40 +1423,40 @@ fn fip_layout(
 // A consuming update that returns the same record is an inout refactor
 // candidate. Moving one of its noncopy fields before the checkpoint would
 // leave the caller's place incomplete until the replacement is installed.
-// The entry's move dominates a single diamond when both arms meet at the
-// same return. Outlined handlers are separate functions and aren't scanned.
+// The entry's move dominates a chain of diamonds when every pair of arms
+// rejoins and the chain covers the function. Outlined handlers have their
+// own rows and are outside this proof.
 fn hazard_return(in world: LintWorld, row: FnRow, entry: BlockRow) -> Option[BlockRow] {
-    if row.bc == 1 {
-        return if entry.term == Term::Return {
-            Option::Some(entry)
-        } else {
-            Option::None
-        };
-    }
-    if row.bc != DIAMOND_BLOCKS || entry.term != Term::Branch {
+    if row.bc > HAZARD_MAX_BLOCKS {
         return Option::None;
     }
-    let yes = world.l.program.op(wrapping_add(entry.ta, BRANCH_YES));
-    let no = world.l.program.op(wrapping_add(entry.ta, BRANCH_NO));
-    if yes == 0 || no == 0 || yes == no || yes >= row.bc || no >= row.bc {
-        return Option::None;
+    let mut current = entry;
+    let mut index: u64 = 0;
+    let mut covered: u64 = 1;
+    while current.term == Term::Branch {
+        let yes = world.l.program.op(wrapping_add(current.ta, BRANCH_YES));
+        let no = world.l.program.op(wrapping_add(current.ta, BRANCH_NO));
+        if yes <= index || no <= index || yes == no || yes >= row.bc || no >= row.bc {
+            return Option::None;
+        }
+        let left = world.l.program.block(wrapping_add(row.b0, yes));
+        let right = world.l.program.block(wrapping_add(row.b0, no));
+        let join = world.l.program.op(left.ta);
+        if left.term != Term::Jump
+            || right.term != Term::Jump
+            || world.l.program.op(right.ta) != join
+            || join <= yes
+            || join <= no
+            || join >= row.bc
+        {
+            return Option::None;
+        }
+        index = join;
+        current = world.l.program.block(wrapping_add(row.b0, index));
+        covered = wrapping_add(covered, HAZARD_BRANCH_BLOCKS);
     }
-    let left = world.l.program.block(wrapping_add(row.b0, yes));
-    let right = world.l.program.block(wrapping_add(row.b0, no));
-    let join = world.l.program.op(left.ta);
-    if left.term != Term::Jump
-        || right.term != Term::Jump
-        || world.l.program.op(right.ta) != join
-        || join == 0
-        || join == yes
-        || join == no
-        || join >= row.bc
-    {
-        return Option::None;
-    }
-    let exit = world.l.program.block(wrapping_add(row.b0, join));
-    if exit.term == Term::Return {
-        Option::Some(exit)
+    if current.term == Term::Return && covered == row.bc {
+        Option::Some(current)
     } else {
         Option::None
     }
@@ -1588,7 +1589,7 @@ fn checked_arithmetic_hazard(
             checked_arithmetic_checkpoint(in world, f, inst, fi, inout found);
         }
     }
-    if moved_field && row.bc == DIAMOND_BLOCKS {
+    if moved_field && row.bc > 1 {
         // A write could restore the moved field before the checkpoint.
         for i in 1..row.bc {
             let next = world.l.program.block(wrapping_add(row.b0, i));
@@ -2268,6 +2269,25 @@ test {
                     && !has(in found, CHECKED_ARITH_HAZARD, 1, 0),
             Option::None => false,
         }
+    }
+
+    fn test_checked_arithmetic_hazard_after_a_handled_branch() -> bool {
+        let source = "affine struct Cell { value: u64 }\naffine struct Record { cell: Cell }\nfn take(sink cell: Cell) -> u64 { let Cell { value } = cell; value }\nfn update(sink record: Record, add: u64, first: bool, second: bool) -> Record eff [Fail[ArithOverflow]] { let Record { cell } = record; let old = take(sink cell); let adjusted = if first { handle Fail[ArithOverflow] in { old + add } with { return n => n, raise(_error, _resume) => old } } else { old }; let value = if second { adjusted + add } else { adjusted }; Record { cell: Cell { value } } }";
+        let found = match run(in source) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let bytes = source.as_bytes();
+        let mut count: u64 = 0;
+        for item in found {
+            if item.code == CHECKED_ARITH_HAZARD {
+                if !bytes[item.start..item.end].eq(in "adjusted + add".as_bytes()) {
+                    return false;
+                }
+                count = wrapping_add(count, 1);
+            }
+        }
+        count == 1
     }
 
     fn test_canonicalizes_only_identical_simd_lanes() -> bool {
