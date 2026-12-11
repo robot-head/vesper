@@ -44,7 +44,10 @@ use self::authority::{UNUSED_AUTHORITY, capability_name};
 pub use self::authority::{collect_authority};
 use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_message};
 use self::flow_lints::{flow_findings, flow_message, flow_rule};
-use self::perf_lints::{perf_findings, perf_message, perf_repairs_new, perf_replacement, perf_rule};
+use self::perf_lints::{
+    OVEROWNED_VIEW, PerfRepairs, perf_findings, perf_message, perf_repairs_new, perf_replacement,
+    perf_rule, view_argument, view_argument_count
+};
 use self::substructural_lints::{
     allocation_region_replacement, substructural_findings, substructural_message,
     substructural_replacement, substructural_rule
@@ -472,6 +475,7 @@ copy struct Found {
 const EDIT_NONE: u64 = 0;
 const EDIT_EFFECT: u64 = 1;
 const EDIT_REPLACE: u64 = 2;
+const EDIT_VIEW: u64 = 3;
 
 fn no_found() -> Found {
     Found {
@@ -528,6 +532,7 @@ struct PassResult {
     skips: ChunkSeq[SkipEntry],
     skip_strings: ChunkSeq[u8],
     reps: ChunkSeq[u8],
+    view_edits: ChunkSeq[PlannedEdit],
     fn_spans: ChunkSeq[u64],
     fn_body_starts: ChunkSeq[u64],
     fn_names: ChunkSeq[u64],
@@ -1060,6 +1065,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         skips: ChunkSeq::new[SkipEntry](),
         skip_strings: ChunkSeq::new[u8](),
         reps: ChunkSeq::new[u8](),
+        view_edits: ChunkSeq::new[PlannedEdit](),
         fn_spans: ChunkSeq::new[u64](),
         fn_body_starts: ChunkSeq::new[u64](),
         fn_names: ChunkSeq::new[u64](),
@@ -1180,7 +1186,16 @@ fn apply_generated_ranges(
         } else {
             item.edit_start
         };
-        if item.has_edit && edit_floor < last_end {
+        let mut crosses_generated = edit_floor < last_end;
+        if item.edit_kind == EDIT_VIEW {
+            for edit in pass.view_edits.as_slice() {
+                if edit.finding == item.start && edit.start < last_end {
+                    crosses_generated = true;
+                    break;
+                }
+            }
+        }
+        if item.has_edit && crosses_generated {
             item.fixable = false;
             item.has_edit = false;
             item.edit_kind = EDIT_NONE;
@@ -1728,6 +1743,56 @@ fn map_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)]
     Option::None
 }
 
+// Use the owning parameter's source offset to carry its caller edits through
+// policy filtering. Every edit must map to an authored place in this file.
+fn map_view_argument_edits(
+    item: IdiomFinding,
+    owner: u64,
+    in repairs: PerfRepairs,
+    in mappings: Slice[u64],
+    in bytes: Slice[u8],
+    in checked_bytes: Slice[u8],
+    inout reps: ChunkSeq[u8],
+    inout edits: ChunkSeq[PlannedEdit]
+) -> bool {
+    let base = edits.len();
+    let rep_base = reps.len();
+    for i in 0..view_argument_count(in repairs) {
+        if let Option::Some(arg) = view_argument(in repairs, i) {
+            if arg.parameter != item.start {
+                continue;
+            }
+            let (start, end) = match map_span(in mappings, arg.start, arg.end) {
+                Option::Some(span) => span,
+                Option::None => {
+                    edits.truncate(base);
+                    reps.truncate(rep_base);
+                    return false;
+                },
+            };
+            if start >= end
+                || end > bytes.len()
+                || !bytes[start..end].eq(in checked_bytes[arg.start..arg.end])
+            {
+                edits.truncate(base);
+                reps.truncate(rep_base);
+                return false;
+            }
+            let rep_at = reps.len();
+            reps.extend(in bytes[start..end]);
+            put(inout reps, in ".as_slice()");
+            edits.push(PlannedEdit {
+                finding: owner,
+                start: start,
+                end: end,
+                rep_at: rep_at,
+                rep_len: wrapping_sub(reps.len(), rep_at)
+            });
+        }
+    }
+    true
+}
+
 fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
     let count = fn_spans.len() / FN_SPAN_WORDS;
     let mut best = NONE;
@@ -1982,6 +2047,7 @@ fn analyze_checked_pass(
     let mut items = ChunkSeq::new[Found]();
     let mut strings = ChunkSeq::new[u8]();
     let mut reps = ChunkSeq::new[u8]();
+    let mut view_edits = ChunkSeq::new[PlannedEdit]();
     let mut at: u64 = 2;
 
     for _k in 0..findings {
@@ -2395,6 +2461,7 @@ fn analyze_checked_pass(
         in checked_bytes,
         in sorted,
         in facts,
+        package_graph,
         inout perf_repairs
     );
     idioms.extend(in perf.as_slice());
@@ -2474,12 +2541,29 @@ fn analyze_checked_pass(
                     substructural_replacement(in tokens, in checked_bytes, item)
                 };
                 if let Option::Some(rep) = replacement {
-                    fixable = true;
-                    edit_kind = EDIT_REPLACE;
-                    rep_at = reps.len();
-                    rep_len = rep.len();
-                    reps.extend(in rep.as_slice());
-                    has_edit = true;
+                    if item.code != OVEROWNED_VIEW
+                        || map_view_argument_edits(
+                            item,
+                            orig_start,
+                            in perf_repairs,
+                            in mappings,
+                            in bytes,
+                            in checked_bytes,
+                            inout reps,
+                            inout view_edits
+                        )
+                    {
+                        fixable = true;
+                        edit_kind = if item.code == OVEROWNED_VIEW {
+                            EDIT_VIEW
+                        } else {
+                            EDIT_REPLACE
+                        };
+                        rep_at = reps.len();
+                        rep_len = rep.len();
+                        reps.extend(in rep.as_slice());
+                        has_edit = true;
+                    }
                 }
                 items.push(Found {
                     code: wrapping_add(CODE_CATALOG_BASE, rule),
@@ -2661,6 +2745,7 @@ fn analyze_checked_pass(
         skips: skips,
         skip_strings: skip_strings,
         reps: reps,
+        view_edits: view_edits,
         fn_spans: fn_spans,
         fn_body_starts: fn_body_starts,
         fn_names: fn_names,
@@ -2851,6 +2936,21 @@ fn overlaps_any(in scheduled: Slice[PlannedEdit], start: u64, end: u64) -> bool 
     for i in 0..scheduled.len() {
         let e = scheduled.try_get(i).unwrap_or(no_planned_edit());
         if start < e.end && e.start < end {
+            return true;
+        }
+    }
+    false
+}
+
+fn view_edit_overlap(
+    in before: PassResult,
+    in scheduled: ChunkSeq[PlannedEdit],
+    item: Found
+) -> bool {
+    for edit in before.view_edits.as_slice() {
+        if edit.finding == item.start
+            && overlaps_any(in scheduled.as_slice(), edit.start, edit.end)
+        {
             return true;
         }
     }
@@ -3470,7 +3570,10 @@ fn prepare_lint_pass(
     let mut body_order = ChunkSeq::new[u64]();
     for idx in 0..before.items.len() {
         let item = before.items.try_get(idx).unwrap_or(no_found());
-        if item.edit_kind == EDIT_REPLACE && item.has_edit && item.edit_start < item.edit_end {
+        if (item.edit_kind == EDIT_REPLACE || item.edit_kind == EDIT_VIEW)
+            && item.has_edit
+            && item.edit_start < item.edit_end
+        {
             body_order.push(idx);
         }
     }
@@ -3501,6 +3604,9 @@ fn prepare_lint_pass(
         let idx = body_order.try_get(x).unwrap_or(0);
         let item = before.items.try_get(idx).unwrap_or(no_found());
         if !overlaps_any(in scheduled.as_slice(), item.edit_start, item.edit_end) {
+            if item.edit_kind == EDIT_VIEW && view_edit_overlap(in before, in scheduled, item) {
+                continue;
+            }
             scheduled.push(PlannedEdit {
                 finding: idx,
                 start: item.edit_start,
@@ -3508,6 +3614,15 @@ fn prepare_lint_pass(
                 rep_at: item.rep_at,
                 rep_len: item.rep_len
             });
+            if item.edit_kind == EDIT_VIEW {
+                for edit in before.view_edits.as_slice() {
+                    if edit.finding == item.start {
+                        let mut caller = edit;
+                        caller.finding = idx;
+                        scheduled.push(caller);
+                    }
+                }
+            }
             let _ = scheduled_finding.try_set(idx, true);
         }
     }
@@ -3975,6 +4090,27 @@ test {
             && contains(in fixed.candidate.as_slice(), in "Pair { a }")
             && !recheck.declined
             && contains(in recheck.stdout.as_slice(), in "\"diagnostics\": []")
+    }
+
+    fn test_l0613_rewrites_all_direct_callers_with_the_private_signature() -> bool {
+        let source = "fn size(in values: ChunkSeq[u64]) -> u64 { values.len() }\npub fn pair(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> u64 { wrapping_add(size(in left), size(in right)) }";
+        let expected = "fn size(in values: Slice[u64]) -> u64 { values.len() }\npub fn pair(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> u64 { wrapping_add(size(in left.as_slice()), size(in right.as_slice())) }";
+        let lowered = lower_source(in source);
+        let run = lint_prepare_checked_graph(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            true,
+            in ChunkSeq::new[GeneratedRange]().as_slice(),
+            in source,
+            in lowered.ast,
+            0,
+            true
+        );
+        !run.declined
+            && run.error.as_bytes().len() == 0
+            && run.candidate.as_slice().eq(in expected.as_bytes())
     }
 
     fn test_l0101_narrows_private_projection_with_whole_argument_callers() -> bool {
