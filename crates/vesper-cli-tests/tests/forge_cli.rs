@@ -454,6 +454,8 @@ fn malformed_unsupported_and_resource_inputs_never_publish_partial_acceptance() 
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn package_and_bounded_policy_configuration_cannot_supply_approval_or_unknown_grants() {
     let fixture = Fixture::new(KEEP);
     assert_eq!(
@@ -488,6 +490,8 @@ fn package_and_bounded_policy_configuration_cannot_supply_approval_or_unknown_gr
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn ordinary_check_and_lsp_never_implicitly_expand_unchecked_original_source() {
     let fixture = Fixture::new(KEEP);
     let old = support::command(&binary())
@@ -607,6 +611,8 @@ fn mixed_expansion_enforces_sugar_and_macro_effect_authority() {
 }
 
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn call_and_infix_sugar_compose_in_both_directions() {
     let keep = "sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }";
     let inputs = [
