@@ -6,7 +6,7 @@ use self::{
 };
 use self::lower::{
     L, ex, inc, w, n32, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit,
-    push_decimal, mkp, let_stmt, option_payload_patterns, named
+    push_decimal, mkp, let_stmt, option_payload_patterns, named, capture_literal_type
 };
 use self::generators::{
     GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
@@ -230,6 +230,7 @@ copy struct BranchLocal {
     step: u64,
     statement: u64,
     statement_id: u32,
+    scope_start: u32,
     scope_end: u32,
     ty: u32,
     mutable: bool,
@@ -438,11 +439,6 @@ pub fn plan_generator_branches(
         for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
             let at = i *% GENERATOR_MATCH_ARM_WORDS;
             let pattern = list_at(in l.ast, node.b, at);
-            let mut bindings = ChunkSeq::new[u32]();
-            collect_pattern_bindings(in l.ast, pattern, inout bindings);
-            if bindings.len() != 0 {
-                break;
-            }
             let value = list_at(in l.ast, node.b, inc(at));
             let target = match plan_generator_branches(
                 inout l,
@@ -466,7 +462,8 @@ pub fn plan_generator_branches(
         if !changed || list_len(in l.ast, arms) != expected {
             return Option::None;
         }
-        let choose = mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, none());
+        // Keep the source arm list for the slot planner. Emission uses only the targets.
+        let choose = mk(inout l, EX_MATCH, w(node.start), generator_at(in l), node.a, arms, node.b);
         Option::Some(append_branch_step(
             inout steps,
             none(),
@@ -571,6 +568,7 @@ pub fn plan_branch_locals(
                     step: i,
                     statement: j,
                     statement_id: id,
+                    scope_start: value.end,
                     scope_end: 0,
                     ty,
                     mutable: stmt.mutable,
@@ -581,11 +579,16 @@ pub fn plan_branch_locals(
             return Option::None;
         }
     }
-    if locals.len() == 0 {
-        return Option::Some(sink CopySlotPlan { locals: ChunkSeq::new[GeneratorLocal](), rows: 0 });
-    }
     if !resolve_branch_shadow_scopes(in l, original.body, inout locals) {
         return Option::None;
+    }
+    if !collect_branch_match_locals(inout l, original.params, in steps, inout locals)
+        || !resolve_branch_shadow_scopes(in l, original.body, inout locals)
+    {
+        return Option::None;
+    }
+    if locals.len() == 0 {
+        return Option::Some(sink CopySlotPlan { locals: ChunkSeq::new[GeneratorLocal](), rows: 0 });
     }
     let mut reads = ChunkSeq::new[BranchRead]();
     let mut live = ChunkSeq::new[bool]();
@@ -601,7 +604,9 @@ pub fn plan_branch_locals(
                 let before = uses.len();
                 for k in 0..step.statements.len() {
                     let stmt = generator_statement(in l, u32_at(in step.statements, k));
-                    let in_scope = if j == local.step {
+                    let in_scope = if local.statement_id == none() {
+                        true
+                    } else if j == local.step {
                         k > local.statement
                     } else {
                         local.outer && ex(in l, stmt.value).start > binding.start
@@ -622,7 +627,8 @@ pub fn plan_branch_locals(
                     GeneratorAction::SelectGenerator(select) => ex(in l, select).a,
                     _ => step.item,
                 };
-                let in_scope = j == local.step
+                let in_scope = local.statement_id == none()
+                    || j == local.step
                     || (local.outer && ex(in l, value).start > binding.start);
                 if !branch_scoped_reads(in l, value, name, i, in_scope, in locals, inout uses) {
                     return Option::None;
@@ -770,6 +776,176 @@ pub fn plan_branch_locals(
     Option::Some(sink CopySlotPlan { rows, locals: saved })
 }
 
+copy struct BranchArm {
+    step: u64,
+    start: u32,
+    end: u32
+}
+
+copy struct BranchSelection {
+    step: u64,
+    node: ExprNode
+}
+
+fn collect_branch_match_locals(
+    inout l: L,
+    params: u32,
+    in steps: ChunkSeq[GeneratorStep],
+    inout locals: ChunkSeq[BranchLocal]
+) -> bool {
+    let mut matches = ChunkSeq::new[BranchSelection]();
+    for pc in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(pc) {
+            if let GeneratorAction::SelectGenerator(select) = step.action {
+                let node = ex(in l, select);
+                if node.kind != EX_MATCH {
+                    continue;
+                }
+                let selection = BranchSelection { step: pc, node };
+                let mut index = matches.len();
+                matches.push(selection);
+                // Graph states are numbered backwards. Resolve outer patterns before inner ones.
+                while index != 0 {
+                    let before = index -% 1;
+                    let Option::Some(prior) = matches.try_get(before) else {
+                        return false;
+                    };
+                    if prior.node.start <= node.start {
+                        break;
+                    }
+                    matches.try_set(index, prior);
+                    index = before;
+                }
+                matches.try_set(index, selection);
+            }
+        }
+    }
+    for index in 0..matches.len() {
+        let Option::Some(selection) = matches.try_get(index) else {
+            return false;
+        };
+        let node = selection.node;
+        for i in 0..(list_len(in l.ast, node.c) / GENERATOR_MATCH_ARM_WORDS) {
+            let at = i *% GENERATOR_MATCH_ARM_WORDS;
+            let pattern = list_at(in l.ast, node.c, at);
+            let body = ex(in l, list_at(in l.ast, node.c, inc(at)));
+            let arm = BranchArm { step: selection.step, start: body.start, end: body.end };
+            if !collect_branch_arm_locals(inout l, params, pattern, node.a, arm, inout locals) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_branch_arm_locals(
+    inout l: L,
+    params: u32,
+    pattern: u32,
+    subject: u32,
+    arm: BranchArm,
+    inout locals: ChunkSeq[BranchLocal]
+) -> bool {
+    let pat = pat_at(in l.ast, pattern);
+    let value = ex(in l, subject);
+    if pat.kind == PAT_BIND {
+        for i in 0..locals.len() {
+            if let Option::Some(local) = locals.try_get(i) {
+                if local.statement_id == none()
+                    && local.scope_start == arm.start
+                    && pat_at(in l.ast, local.pat).a == pat.a
+                {
+                    return false;
+                }
+            }
+        }
+        let ty = branch_match_type(inout l, params, subject, in locals);
+        if !scalar_generator_type(in l.ast, ty) {
+            return false;
+        }
+        locals.push(BranchLocal {
+            pat: pattern,
+            step: arm.step,
+            statement: 0,
+            statement_id: none(),
+            scope_start: arm.start,
+            scope_end: arm.end,
+            ty,
+            mutable: false,
+            outer: false
+        });
+        return true;
+    }
+    if pat.kind == PAT_TUPLE && value.kind == EX_TUPLE {
+        let count = list_len(in l.ast, pat.a);
+        if list_len(in l.ast, value.a) != count {
+            return false;
+        }
+        for i in 0..count {
+            let child = list_at(in l.ast, pat.a, i);
+            let element = list_at(in l.ast, value.a, i);
+            if !collect_branch_arm_locals(inout l, params, child, element, arm, inout locals) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut bindings = ChunkSeq::new[u32]();
+    collect_pattern_bindings(in l.ast, pattern, inout bindings);
+    bindings.len() == 0
+}
+
+fn branch_match_type(
+    inout l: L,
+    params: u32,
+    subject: u32,
+    in locals: ChunkSeq[BranchLocal]
+) -> u32 {
+    let value = ex(in l, subject);
+    if value.kind != EX_NAME {
+        if value.kind == EX_LITERAL && lit_at(in l.ast, value.a).kind == LIT_INT {
+            let integer = l.ast.names.intern(in "i64").id();
+            return named(inout l, integer, 0);
+        }
+        return capture_literal_type(inout l, subject, value);
+    }
+    let mut latest = 0;
+    let mut ty = none();
+    for i in 0..locals.len() {
+        if let Option::Some(local) = locals.try_get(i) {
+            let binding = pat_at(in l.ast, local.pat);
+            if binding.a == value.a
+                && local.scope_start <= value.start
+                && binding.start >= latest
+                && (
+                    if local.scope_end == 0 {
+                        local.outer
+                    } else {
+                        value.start < local.scope_end
+                    }
+                )
+            {
+                latest = binding.start;
+                ty = local.ty;
+            }
+        }
+    }
+    if ty != none() {
+        return ty;
+    }
+    for i in 0..list_len(in l.ast, params) {
+        if let Option::Some(param) = l.ast
+            .params
+            .get(idx_from_raw[ParamNode](list_at(in l.ast, params, i)))
+        {
+            if param.name == value.a {
+                return param.ty;
+            }
+        }
+    }
+    none()
+}
+
 fn resolve_branch_shadow_scopes(in l: L, root: u32, inout locals: ChunkSeq[BranchLocal]) -> bool {
     for i in 0..locals.len() {
         let Option::Some(local) = locals.try_get(i) else {
@@ -785,7 +961,7 @@ fn resolve_branch_shadow_scopes(in l: L, root: u32, inout locals: ChunkSeq[Branc
                 }
             }
         }
-        if !shadowed {
+        if !shadowed || local.scope_end != 0 {
             continue;
         }
         // The source block is allocated after the initializer it contains.
@@ -843,9 +1019,8 @@ fn branch_scoped_reads(
         for j in 0..locals.len() {
             if let Option::Some(candidate) = locals.try_get(j) {
                 let binding = pat_at(in l.ast, candidate.pat);
-                let initializer = generator_statement(in l, candidate.statement_id).value;
                 if binding.a == name
-                    && ex(in l, initializer).end <= position
+                    && candidate.scope_start <= position
                     && position < candidate.scope_end
                     && binding.start >= latest
                 {

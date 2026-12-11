@@ -1884,6 +1884,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "gen fn values(in active: bool) -> u64 { loop { if active { yield 1; } else { break; } } }",
         "gen fn values(limit: i64) -> i64 { let mut i = 0; while i < limit { yield i; i = wrapping_add(i, 1); } }",
         "gen fn values(stop: bool) -> i64 { let value: i64 = 2; if stop { let value: i64 = value +% 1; yield value; } yield value; }",
+        "gen fn values(input: bool) -> i64 { match (input, 2) { (true, value) => { yield value; }, (_, _) => {} } yield 9; }",
         "linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }",
         "gen fn values(in active: bool) -> u64 { if active { let value: u64 = 1; yield value; } yield 2; }",
         "gen fn values(in active: bool) -> u64 { if active { let first: u64 = 19; let second: u64 = first; yield second; } else { let other: u64 = 22; yield other; } yield 42; }",
