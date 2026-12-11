@@ -1458,6 +1458,61 @@ fn owner() -> u64 {
 }
 fn main() -> u64 { owner() }
 "#,
+    // Moves that reach only a `return`, a local shadowing a parameter, and a
+    // byte search of a slice view: no later use, no write of a parameter.
+    r#"struct Folded { live: ChunkSeq[u8], jumps: ChunkSeq[u8] }
+fn consume(sink f: Folded) -> u64 { f.live.len() }
+fn pick(inout acc: ChunkSeq[u8], inout have: bool, sink branch: ChunkSeq[u8]) {
+    if !have {
+        acc = branch;
+        have = true;
+        return;
+    }
+    acc.extend(in branch.as_slice());
+}
+fn build(n: u64) -> Folded {
+    let mut round: u64 = 0;
+    loop {
+        let current = Folded { live: ChunkSeq::new[u8](), jumps: ChunkSeq::new[u8]() };
+        if round == n {
+            return Folded { live: current.live, jumps: current.jumps };
+        }
+        round = wrapping_add(round, 1);
+        let k = consume(sink current);
+        if k > n {
+            break;
+        }
+    }
+    Folded { live: ChunkSeq::new[u8](), jumps: ChunkSeq::new[u8]() }
+}
+fn refuse(sink o: ChunkSeq[u8], flag: bool) -> Option[ChunkSeq[u8]] {
+    match flag {
+        true => {
+            return Option::Some(o);
+        },
+        _ => (),
+    }
+    o.push(1);
+    Option::None
+}
+fn trim(a: u64, b: u64) -> u64 {
+    let mut b = b;
+    loop {
+        if b <= a {
+            break;
+        }
+        b = wrapping_sub(b, 1);
+    }
+    b
+}
+fn line(in b: Slice[u8], at: u64, end: u64) -> u64 {
+    match b[at..end].find_byte(10) {
+        Option::Some(o) => o,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1484,6 +1539,14 @@ fn owner() -> u64 {
     outp.size(2)
 }
 fn main() -> u64 { owner() }
+"#,
+    // A use that follows the move before any `return` is still E0303.
+    r#"fn bad(sink o: ChunkSeq[u8]) -> u64 {
+    let a = o;
+    let n = o.len();
+    return wrapping_add(n, a.len());
+}
+fn main() -> u64 { 0 }
 "#,
 ];
 

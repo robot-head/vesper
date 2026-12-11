@@ -123,7 +123,9 @@ copy struct Write {
     start: u64,
     end: u64,
     // A move of the place, not a write or an `inout` loan.
-    moved: bool
+    moved: bool,
+    // The binder start of the written binding, or NONE64 when unresolved.
+    site: u64
 }
 
 // A sequence place (a name or a field path) a `for` iterates, whose body
@@ -728,6 +730,16 @@ pub fn shared_builtin_read(inout ck: Ck, ty: u32, method: u32, ex: Ex) -> bool {
     if seq && ex.n == 1 && wide_read(in ck, method) {
         return true;
     }
+    // The searches of a byte sequence or slice return an independent position.
+    if seq
+        && ex.n != 0
+        && (is_method(in ck, method, "find_byte")
+            || is_method(in ck, method, "find_either")
+            || is_method(in ck, method, "find_not_in")
+            || is_method(in ck, method, "eq_ignore_ascii_case"))
+    {
+        return true;
+    }
     // `a.cmp(in b)` and `a.eq(in b)` of byte sequences or slices read both
     // operands: the receiver is no write beside an argument of the same slice
     // (`b[lo..hi].cmp(in b[from..to])`).
@@ -1299,7 +1311,13 @@ fn call_conflicts(
         }
         if pass == P_INOUT {
             let root = place_root(in ck, callee.x);
-            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: false });
+            writes.push(Write {
+                root: root,
+                start: ex.start,
+                end: ex.end,
+                moved: false,
+                site: root_site(in ck, callee.x)
+            });
             if root != NONE32 {
                 let receiver = ck.ex(callee.x);
                 for i in 0..widen_u64(ex.n) {
@@ -1353,14 +1371,16 @@ fn call_conflicts(
             continue;
         }
         let mut root = place_root(in ck, arg.expr);
+        let mut site = root_site(in ck, arg.expr);
         if root == NONE32 && a.kind == E_CALL {
             let view = ck.ex(a.x);
             let ty = ex_type(in ck, view.x);
             if let Option::Some(_) = sequence_view_pass(in ck, a, view, ty) {
                 root = place_root(in ck, view.x);
+                site = root_site(in ck, view.x);
             }
         }
-        writes.push(Write { root: root, start: a.start, end: a.end, moved: false });
+        writes.push(Write { root: root, start: a.start, end: a.end, moved: false, site: site });
         if root == NONE32 {
             continue;
         }
@@ -2387,11 +2407,80 @@ fn move_conflicts(
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let site = root_site(in ck, e);
-    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, end, moved, e) {
+    let reach = reach_end(inout ck, e, end);
+    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e) {
         return true;
     }
     let (scope, _) = function_at(in spans, moved.start);
     move_blocked(inout ck, e, root, terminal, scope)
+}
+
+// The end of the code a move `e` can still reach before its function returns,
+// no further than `end`: the move inside a `return`'s operand reaches only
+// that operand, and a move followed by a `return` in its innermost block
+// reaches only up to that `return`. A move inside a closure or a handler
+// keeps `end`.
+fn reach_end(inout ck: Ck, e: u32, end: u64) -> u64 {
+    let moved = ck.ex(e);
+    let mut bound = end;
+    let mut block = NONE32;
+    let mut width = NONE64;
+    for i in 0..ck.exs.len() {
+        let x = ck.ex(wrapping_u32(i));
+        if x.start > moved.start || x.end < moved.end || wrapping_u32(i) == e {
+            continue;
+        }
+        if x.kind == E_CLOSURE || x.kind == E_HANDLE {
+            return end;
+        }
+        if x.kind == E_RETURN && x.end < bound {
+            bound = x.end;
+        }
+        let span = wrapping_sub(x.end, x.start);
+        if x.kind == E_BLOCK && span < width {
+            width = span;
+            block = wrapping_u32(i);
+        }
+    }
+    if block == NONE32 {
+        return bound;
+    }
+    let blk = ck.ex(block);
+    let count = widen_u64(blk.n);
+    let mut at = NONE64;
+    for j in 0..count {
+        let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+            Option::Some(x) => x,
+            Option::None => return bound,
+        };
+        let v = ck.ex(stmt.value);
+        if v.start <= moved.start && moved.end <= v.end {
+            at = j;
+        }
+    }
+    if at == NONE64 {
+        return bound;
+    }
+    for j in wrapping_add(at, 1)..count {
+        let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
+            Option::Some(x) => x,
+            Option::None => return bound,
+        };
+        let v = ck.ex(stmt.value);
+        if v.kind == E_RETURN {
+            if v.end < bound {
+                bound = v.end;
+            }
+            return bound;
+        }
+    }
+    if blk.x != NONE32 {
+        let tail = ck.ex(blk.x);
+        if tail.kind == E_RETURN && tail.end < bound {
+            bound = tail.end;
+        }
+    }
+    bound
 }
 
 // The conflicts of a move other than a later access of the binding: an
@@ -3072,7 +3161,8 @@ pub fn maybe_ownership_error(
                     root: place_root(in ck, ex.x),
                     start: ex.start,
                     end: ex.end,
-                    moved: false
+                    moved: false,
+                    site: root_site(in ck, ex.x)
                 });
             }
         } else if ex.kind == E_BINARY && ex.y >= B_EQ && ex.y <= B_GE {
@@ -3248,7 +3338,13 @@ pub fn maybe_ownership_error(
                 ex.start
             );
         if !matched && !proven {
-            writes.push(Write { root: root, start: ex.start, end: ex.end, moved: true });
+            writes.push(Write {
+                root: root,
+                start: ex.start,
+                end: ex.end,
+                moved: true,
+                site: root_site(in ck, e)
+            });
         }
     }
     // A bound view of a place keeps it from being written or moved while the
@@ -3326,7 +3422,10 @@ pub fn maybe_ownership_error(
         if wr.root == NONE32 {
             continue;
         }
-        if borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false) {
+        // A local that shadows a parameter's name is no write of the parameter.
+        if (wr.site == NONE64 || is_param_site(in ck, wr.root, wr.site))
+            && borrowed_param(inout ck, in user, in spans, wr.start, wr.root, false, false)
+        {
             return OWNERSHIP_SHARED;
         }
         for k in 0..count {
