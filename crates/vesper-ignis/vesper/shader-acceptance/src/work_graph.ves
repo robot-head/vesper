@@ -10,8 +10,8 @@ use @vesper/ignis-shader-store::{
 };
 use @vesper/ignis-shader-wasi::{DxcProfile, ShaderCompileError};
 use @vesper/ignis-windows::{
-    ShaderDeliveryError, open_verified_work_graph, execute_native_work_graph_word,
-    close_native_work_graph
+    ShaderDeliveryError, open_verified_scratch, initialize_scratch, dispatch_ready_graph,
+    close_scratch
 };
 
 use super::shader_declaration;
@@ -106,7 +106,7 @@ pub fn verify_wasi_work_graph(
             (),
         _ => return false,
     };
-    let mut graph = match open_verified_work_graph(sdk, in sdk_path, sink shader, in PROGRAM) {
+    let scratch = match open_verified_scratch(sdk, in sdk_path, sink shader, in PROGRAM) {
         Result::Ok(graph) => graph,
         Result::Err(ShaderDeliveryError::DeliveryWorkGraphsUnsupported) => return true,
         Result::Err(_) => return false,
@@ -114,7 +114,23 @@ pub fn verify_wasi_work_graph(
     let mut record = ChunkSeq::new[u8]();
     record.resize(wire.size, 0);
     record.try_write_u64_le(0, EXPECTED_WORD);
-    let word = execute_native_work_graph_word(inout graph, in record.as_slice());
-    let released = close_native_work_graph(sink graph);
-    word == Result::Ok(EXPECTED_WORD) && released == Result::Ok(())
+    let mut output = ChunkSeq::new[u64]();
+    let mut ready = match initialize_scratch(
+        sink scratch,
+        in record.as_slice(),
+        1,
+        1,
+        inout output
+    ) {
+        Result::Ok(ready) => ready,
+        Result::Err(_) => return false,
+    };
+    let next = wrapping_add(EXPECTED_WORD, 1);
+    record.try_write_u64_le(0, next);
+    let repeated = match dispatch_ready_graph(inout ready, in record.as_slice(), 1, 1) {
+        Result::Ok(words) => words.try_get(0) == Option::Some(next),
+        Result::Err(_) => false,
+    };
+    let released = close_scratch(sink ready);
+    output.try_get(0) == Option::Some(EXPECTED_WORD) && repeated && released == Result::Ok(())
 }
