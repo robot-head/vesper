@@ -1,6 +1,7 @@
 //! Decode the Ignis GPU timestamp export for render-graph submissions.
 
-use @vesper/tool-kit::{push_decimal, same};
+use @vesper/tool-kit::{print, push_decimal, same};
+use @vesper-std/process::{read_wait, stdin_handle};
 
 const LEGACY_HEADER: Str = "IGNISGPU1";
 const FRAME_HEADER: Str = "IGNISGPU2";
@@ -9,6 +10,81 @@ const RECORD_BYTES: u64 = 32;
 const BEGIN_OFFSET: u64 = 8;
 const END_OFFSET: u64 = 16;
 const FREQUENCY_OFFSET: u64 = 24;
+const WAIT_INDEFINITELY: i64 = -1;
+
+enum StreamRead {
+    GpuStreamComplete,
+    GpuStreamEnd,
+    GpuStreamFailed,
+}
+
+fn read_exact(
+    stream: u64,
+    inout bytes: ChunkSeq[u8],
+    size: u64
+) -> StreamRead eff [Ffi[StdProcess]] {
+    bytes.resize(size, 0);
+    let mut offset = 0;
+    while offset < size {
+        match read_wait(stream, inout bytes[offset..size], WAIT_INDEFINITELY) {
+            Result::Ok(count) if count > 0 => offset = wrapping_add(offset, wrapping_u64(count)),
+            Result::Ok(0) if offset == 0 => return StreamRead::GpuStreamEnd,
+            _ => return StreamRead::GpuStreamFailed,
+        }
+    }
+    StreamRead::GpuStreamComplete
+}
+
+/// Reads a sequence of version 2 frames from stdin and flushes each complete
+/// submission immediately. JSON mode emits one JSON object per submission.
+pub fn stream_gpu_trace(json: bool, maximum_bytes: u64) -> bool eff [Ffi[StdProcess], Ffi[StdFs]] {
+    let stream = stdin_handle();
+    let header_bytes = FRAME_HEADER.len();
+    let mut header = ChunkSeq::new[u8]();
+    let mut records = ChunkSeq::new[u8]();
+    let mut submission = 0;
+    loop {
+        match read_exact(stream, inout header, wrapping_add(header_bytes, COUNT_BYTES)) {
+            StreamRead::GpuStreamComplete => (),
+            StreamRead::GpuStreamEnd => return true,
+            StreamRead::GpuStreamFailed => return false,
+        };
+        if !same(in header[0..header_bytes], in FRAME_HEADER.as_bytes()) {
+            return false;
+        }
+        let count = header.try_read_u64_le(header_bytes).unwrap_or(0);
+        if count == 0 || count > maximum_bytes / RECORD_BYTES {
+            return false;
+        }
+        match read_exact(stream, inout records, wrapping_mul(count, RECORD_BYTES)) {
+            StreamRead::GpuStreamComplete => (),
+            _ => return false,
+        };
+        let mut rendered = ChunkSeq::new[u8]();
+        let mut needs_comma = false;
+        if json {
+            put(inout rendered, "{\"schema_version\":2,\"gpu_passes\":[");
+        } else if submission == 0 {
+            put(inout rendered, "Submission  GPU pass  Elapsed ticks  Ticks per second\n");
+        }
+        if !render_gpu_records(
+            in records.as_slice(),
+            json,
+            Option::Some(submission),
+            inout needs_comma,
+            inout rendered
+        ) {
+            return false;
+        }
+        if json {
+            put(inout rendered, "]}\n");
+        }
+        if !print(in rendered.as_slice()) {
+            return false;
+        }
+        submission = wrapping_add(submission, 1);
+    }
+}
 
 fn put(inout output: ChunkSeq[u8], in text: Str) {
     output.extend(in text.as_bytes());
