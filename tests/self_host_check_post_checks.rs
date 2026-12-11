@@ -1244,3 +1244,16 @@ fn string_vector_operands_install_no_argument_loan() {
         assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
+
+// A later argument that consumes a borrowed sequence adds Rust's E0305 to the
+// E0301 of the argument loan; the walk declines instead of answering the
+// loan row alone.
+#[test]
+fn argument_loan_beside_a_borrowed_move_declines() {
+    let _quiet = quiet_panics();
+    let source = "fn take(sink s: ChunkSeq[u32]) -> u64 { 0 }\nfn f(inout s: ChunkSeq[u32]) -> u64 eff [Isa[Baseline128], Fail[RuntimeError]] {\n    let v = Vec::load_masked[u32, 4](in s, take(sink s));\n    0\n}";
+    let rows = rust(source).expect("rejected");
+    let codes: Vec<&str> = rows.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E0301", "E0305"]);
+    assert!(all(source).is_err(), "answered an incomplete row set");
+}
