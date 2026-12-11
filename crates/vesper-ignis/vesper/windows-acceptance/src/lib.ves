@@ -3,6 +3,7 @@
 //! unused absolute path for the temporary compressed fixture.
 //! Pass the Agility SDK directory as the second argument to run the shader
 //! readback as well. That check also requires the DXC runtime DLLs.
+//! Set VESPER_IGNIS_REQUIRE_DIRECT_HEAP=1 to require direct-indexed GPU readback.
 
 use @vesper/ignis-windows::{
     DxcStage, StorageBufferRange, StorageNativeError, StorageTextureChain, StorageTextureMip,
@@ -31,7 +32,7 @@ use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
     iocp_new_checked, scheduler_is_idle, scheduler_new, scheduler_pop_ready, scheduler_spawn
 };
-use @vesper-std/env::arg;
+use @vesper-std/env::{arg, var_bytes};
 use @vesper-std/fs::{IoError, create_new, remove_file};
 use self::compute::{
     bound_compute_roundtrip, compute_roundtrip_with_delivery, write_compute_acceptance_database,
@@ -39,6 +40,8 @@ use self::compute::{
 };
 
 const PATH_ARGUMENT: u64 = 1;
+const REQUIRE_DIRECT_HEAP_ENV: Str = "VESPER_IGNIS_REQUIRE_DIRECT_HEAP";
+const REQUIRE_DIRECT_HEAP_ENABLED: u8 = 49;
 const SDK_PATH_ARGUMENT: u64 = 2;
 const DATABASE_PATH_ARGUMENT: u64 = 3;
 const PSDB_PATH_ARGUMENT: u64 = 4;
@@ -735,7 +738,8 @@ fn storage_reload_roundtrip(
 
 fn directstorage_shader_roundtrip(
     in path: Str,
-    in sdk_path: Str
+    in sdk_path: Str,
+    require_direct_heap: bool
 ) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
     let compiled = match compile_native_dxc(DxcStage::DxcCompute, in SAMPLE_SOURCE, in "main") {
         Result::Ok(value) if value.status >= 0 => value,
@@ -825,12 +829,13 @@ fn directstorage_shader_roundtrip(
     remove_file(in path);
     if result == Result::Ok(expected)
         && (indexed == Result::Ok(expected)
-            || indexed
-                == Result::Err(
-                    StorageNativeError::ShaderSamplingFailed(
-                        ShaderDeliveryError::DeliveryDirectHeapUnsupported
-                    )
-                ))
+            || !require_direct_heap
+                && indexed
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
         && automatic == Result::Ok(expected)
         && selected_table == Result::Ok(expected)
         && rejected
@@ -986,9 +991,16 @@ pub fn main() -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdEnv], Ffi[StdFs
                 {
                     return TEXTURE_GRAPH_ERROR;
                 }
+                let require_direct_heap = match var_bytes(in REQUIRE_DIRECT_HEAP_ENV) {
+                    Option::Some(value) =>
+                        value.len() == 1
+                            && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED),
+                    Option::None => false,
+                };
                 let storage = directstorage_shader_roundtrip(
                     in path.as_str(),
-                    in sdk_path.as_str()
+                    in sdk_path.as_str(),
+                    require_direct_heap
                 );
                 if storage != 0 {
                     storage
