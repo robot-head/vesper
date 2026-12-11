@@ -27,12 +27,13 @@ use self::projections::{
     projections_sound
 };
 use self::linear::{
-    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
-    FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHARED_WRITE, FINDING_VIEW_SOURCE, FailUnwind,
-    builtin_receiver, copy_slice_iter, ex_type, iterated_place, known_scalar, lent_iter,
-    lent_seq_place, linear_function, linear_proof, loop_place_touched, marked, mention_place,
-    mode_at, names_inside, names_method, paths_overlap, pattern_binds, place_root, row_spans,
-    seq_place_iter, span_count, span_end, span_start, streams_iter
+    FINDING_BORROWED_MOVE, FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE,
+    FINDING_MATCH_BORROW, FINDING_MOVED, FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHARED_WRITE,
+    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, VIEW_SOURCE_WRITTEN, builtin_receiver,
+    copy_slice_iter, ex_type, iterated_place, known_scalar, lent_iter, lent_seq_place,
+    linear_function, linear_proof, loop_place_touched, marked, mention_place, mode_at, names_inside,
+    names_method, paths_overlap, pattern_binds, place_root, row_spans, seq_place_iter, span_count,
+    span_end, span_start, streams_iter
 };
 
 const NONE32: u32 = 4294967295;
@@ -430,10 +431,11 @@ fn interval_of(in ck: Ck, e: u32) -> bool {
     false
 }
 
-// The writes and `inout` loans of a place a bound view (`let v = s.as_slice();`)
-// was taken of, inside the view's scope: one E1531 row each, at the place the
-// write names. A move, a write of an interval or of a place the view's
-// source does not own as a `sink`/`inout` binding declines (false).
+// The writes, `inout` loans and moves of a place a bound view
+// (`let v = s.as_slice();`) was taken of, inside the view's scope: one E1531
+// row each, at the place the access names. A write of an interval or of a
+// place the view's source does not own as a `sink`/`inout` binding declines
+// (false).
 fn view_source_findings(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -468,9 +470,7 @@ fn view_source_findings(
                 continue;
             }
             // Only a `sink` or `inout` source records the loan.
-            if wr.moved
-                || borrowed_param(inout ck, in user, in spans, wr.start, root, false, false)
-            {
+            if borrowed_param(inout ck, in user, in spans, wr.start, root, false, false) {
                 return false;
             }
             let mut mentioned = false;
@@ -504,8 +504,12 @@ fn view_source_findings(
                     name: at,
                     binding_start: pat_start,
                     binding_end: pat_end,
-                    use_start: pat_start,
-                    use_end: pat_end
+                    use_start: if wr.moved {
+                        VIEW_SOURCE_MOVED
+                    } else {
+                        VIEW_SOURCE_WRITTEN
+                    },
+                    use_end: 0
                 });
             }
             if !mentioned {
@@ -1155,6 +1159,20 @@ fn disjoint_field_arg(inout ck: Ck, receiver_id: u32, arg: Ex, arg_id: u32) -> b
     ! paths_overlap(in receiver_path, in arg_path)
 }
 
+// Whether typing already reported the source argument at `start..end` as a
+// read of the sequence its call writes (E0301): Rust adds no loan row.
+fn self_source(in ck: Ck, start: u64, end: u64) -> bool {
+    for k in 0..ck.self_sources.len() / 2 {
+        let at = wrapping_mul(k, 2);
+        if ck.self_sources.try_get(at).unwrap_or(0) == start
+            && ck.self_sources.try_get(wrapping_add(at, 1)).unwrap_or(0) == end
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn call_conflicts(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -1191,6 +1209,7 @@ fn call_conflicts(
                     if widen_u64(arg.expr) < ck.exs.len() {
                         let a = ck.ex(arg.expr);
                         if names_inside(in ck, root, a.start, a.end)
+                            && !self_source(in ck, a.start, a.end)
                             && !sibling_field_query(inout ck, callee.x, a)
                             && !disjoint_field_arg(inout ck, callee.x, a, arg.expr)
                             && !(place_root(in ck, arg.expr) == NONE32
@@ -1211,10 +1230,11 @@ fn call_conflicts(
             continue;
         }
         let pass = arg_pass(inout ck, ex, i, arg);
-        if pass != P_SINK {
+        let a = ck.ex(arg.expr);
+        // Typing reported a source read of the written sequence: no move.
+        if pass != P_SINK || self_source(in ck, a.start, a.end) {
             mark(inout borrowed, arg.expr);
         }
-        let a = ck.ex(arg.expr);
         let ty = ex_type(in ck, arg.expr);
         if ty != NONE32
             && ck.ctx.types.node(ty).kind == TyKind::Fn
@@ -2229,7 +2249,8 @@ fn move_conflicts(
     e: u32,
     root: u32,
     matched: bool,
-    returned: bool
+    returned: bool,
+    loops: bool
 ) -> bool {
     if root == NONE32 {
         return false;
@@ -2262,13 +2283,13 @@ fn move_conflicts(
         return true;
     }
     let (scope, _) = function_at(in spans, moved.start);
-    move_blocked(inout ck, e, root, terminal, scope)
+    move_blocked(inout ck, e, root, terminal, scope, loops)
 }
 
 // The conflicts of a move other than a later access of the binding: an
 // earlier access in a call around it, or a loop or closure the binding is
 // not bound in.
-fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64) -> bool {
+fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loops: bool) -> bool {
     let moved = ck.ex(e);
     let site = root_site(in ck, e);
     for i in 0..ck.exs.len() {
@@ -2288,7 +2309,8 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64) -> 
         }
         // The iterable of a `for` is evaluated once, before the loop.
         let iterable = around.kind == E_FOR && around.x == e;
-        if !terminal
+        if loops
+            && !terminal
             && !iterable
             && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
             && !bound_inside(in ck, root, site, around.start, around.end)
@@ -2298,6 +2320,105 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64) -> 
         }
     }
     false
+}
+
+// The loops around the move `e` of `root` that the binding is not bound in
+// and that the move does not leave (the ones `move_blocked` refuses).
+fn moving_loops(inout ck: Ck, e: u32, root: u32) -> ChunkSeq[u32] {
+    let moved = ck.ex(e);
+    let site = root_site(in ck, e);
+    let mut loops: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.exs.len() {
+        let around = ck.ex(wrapping_u32(i));
+        if around.start > moved.start || around.end < moved.end || wrapping_u32(i) == e {
+            continue;
+        }
+        let iterable = around.kind == E_FOR && around.x == e;
+        if !iterable
+            && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
+            && !bound_inside(in ck, root, site, around.start, around.end)
+            && (around.kind == E_CLOSURE || !leaves_loop(inout ck, e, wrapping_u32(i)))
+        {
+            loops.push(wrapping_u32(i));
+        }
+    }
+    loops
+}
+
+// A move of an affine binding inside one loop it is not bound in, nothing
+// else conflicting: Rust's E0312 at the loop (the proof's row for linear
+// values), with the move as its cause. Answers whether a finding was added.
+fn loop_move_finding(
+    inout ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    e: u32,
+    root: u32,
+    matched: bool,
+    returned: bool,
+    inout found: ChunkSeq[FailUnwind]
+) -> bool {
+    let moved = ck.ex(e);
+    if moved.kind != E_NAME || matched || returned {
+        return false;
+    }
+    if move_conflicts(inout ck, in user, in spans, e, root, matched, returned, false) {
+        return false;
+    }
+    let loops = moving_loops(inout ck, e, root);
+    if loops.len() != 1 {
+        return false;
+    }
+    let around = ck.ex(loops.try_get(0).unwrap_or(NONE32));
+    if around.kind == E_CLOSURE {
+        return false;
+    }
+    let (binding_start, binding_end) = binder_span(in ck, root, root_site(in ck, e));
+    if binding_start == NONE64 {
+        return false;
+    }
+    found.push(FailUnwind {
+        kind: FINDING_LOOP_MOVE,
+        effect: NONE32,
+        start: around.start,
+        end: around.end,
+        name: root,
+        binding_start: binding_start,
+        binding_end: binding_end,
+        use_start: moved.start,
+        use_end: moved.end
+    });
+    true
+}
+
+// A loop move's cause label is dropped where the same move is already an
+// E1531 finding (Rust records no move site for it).
+fn without_viewed_causes(in found: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
+    let mut r#out: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
+    for i in 0..found.len() {
+        let mut row = match found.try_get(i) {
+            Option::Some(x) => x,
+            Option::None => continue,
+        };
+        if row.kind == FINDING_LOOP_MOVE {
+            for j in 0..found.len() {
+                match found.try_get(j) {
+                    Option::Some(view) => {
+                        if view.kind == FINDING_VIEW_SOURCE
+                            && view.start == row.use_start
+                            && view.end == row.use_end
+                        {
+                            row.use_start = 0;
+                            row.use_end = 0;
+                        }
+                    },
+                    Option::None => {},
+                }
+            }
+        }
+        r#out.push(row);
+    }
+    r#out
 }
 
 // The body block of the loop `lp`.
@@ -2736,7 +2857,7 @@ fn affine_findings(
         }
         if hits.len() == 0 {
             if takes {
-                if move_blocked(inout ck, place, root, false, scope) {
+                if move_blocked(inout ck, place, root, false, scope, true) {
                     return false;
                 }
                 moves.push(place);
@@ -2916,7 +3037,7 @@ pub fn maybe_ownership_error(
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Copy
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Linear
                 && !lent_param(inout ck, in user, in spans, callee.start, callee.x)
-                && move_conflicts(inout ck, in user, in spans, ex.x, callee.x, false, false)
+                && move_conflicts(inout ck, in user, in spans, ex.x, callee.x, false, false, true)
             {
                 deferred.push(ex.x);
             }
@@ -3090,7 +3211,8 @@ pub fn maybe_ownership_error(
             e,
             root,
             matched,
-            marked(in returns, e)
+            marked(in returns, e),
+            true
         )
             && !affine_findings(
                 inout ck,
@@ -3103,6 +3225,16 @@ pub fn maybe_ownership_error(
                 in borrowed,
                 inout found,
                 inout reported
+            )
+            && !loop_move_finding(
+                inout ck,
+                in user,
+                in spans,
+                e,
+                root,
+                matched,
+                marked(in returns, e),
+                inout found
             )
         {
             return OWNERSHIP_MOVE;
@@ -3127,6 +3259,7 @@ pub fn maybe_ownership_error(
     if !view_source_findings(inout ck, in user, in spans, in writes, inout found) {
         return OWNERSHIP_VIEW_SOURCE;
     }
+    found = without_viewed_causes(in found);
     // Rust checks functions in name order, which rows of two functions would
     // follow instead of their position: not modelled.
     let mut view_function = NONE64;
@@ -3227,14 +3360,31 @@ pub fn maybe_ownership_error(
     }
     if found.len() != 0 {
         // Findings of the linear proof come per function; one order for both
-        // kinds is not modelled.
-        if unwinds.len() != 0 {
+        // kinds is modelled only for the rows of a bound view's source, which
+        // Rust writes where the access is, as the proof's rows are written
+        // where their scope ends.
+        if unwinds.len() != 0 && !view_sources_only(in found) {
             return OWNERSHIP_MOVE;
         }
         let ordered = sorted_by_start(in found);
         unwinds.extend(in ordered.as_slice());
     }
     ""
+}
+
+// Whether every finding is a write or move of a bound view's source.
+pub fn view_sources_only(in found: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..found.len() {
+        match found.try_get(i) {
+            Option::Some(row) => {
+                if row.kind != FINDING_VIEW_SOURCE {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
 }
 
 // `found` ordered by the start of each finding (evaluation order within the
