@@ -1,0 +1,107 @@
+//! Cache lookup and publication for the Windows WASI compiler path.
+
+use @vesper/ignis-shader::cache::{ShaderLayoutSelection, VerifiedShader};
+use @vesper/ignis-shader::metadata::WireField;
+use @vesper/ignis-shader-wasi::{
+    DxcProfile, DxcRequestError, ShaderCompileError, VerifiedCompilation, compile_verified_shader,
+    encode_dxc_request, shader_component_key
+};
+use super::{ShaderStore, ShaderStoreError, lookup_shader, publish_shader};
+
+pub enum CachedShader {
+    CacheHit(VerifiedShader),
+    Compiled(VerifiedCompilation),
+}
+
+pub enum CachedShaderError {
+    CacheFailure(ShaderStoreError),
+    CompileFailure(ShaderCompileError),
+    RequestFailure(DxcRequestError),
+}
+
+/// Compiles HLSL for the selected SM 6.9 profile or returns its verified
+/// cache entry. The profile determines the expected DXIL shader kind.
+pub fn compile_hlsl_cached(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    profile: DxcProfile,
+    in entry: Str,
+    in source: Str,
+    fuel: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let request = match encode_dxc_request(profile, in entry, in source) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::RequestFailure(error)),
+    };
+    compile_shader_cached(
+        in store,
+        in component,
+        request.text.as_str(),
+        fuel,
+        request.shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+/// Reads the cache before starting Wasmtime. Fuel applies only to cache misses.
+/// Both cached and freshly compiled objects pass the same wire verification.
+pub fn compile_shader_cached(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    request: Str,
+    fuel: u64,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let key = match shader_component_key(
+        in component,
+        request,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    match lookup_shader(in store, key, shader_kind, layout, in names, in fields) {
+        Result::Ok(Option::Some(shader)) => return Result::Ok(CachedShader::CacheHit(shader)),
+        Result::Ok(Option::None) => {},
+        Result::Err(error) => return Result::Err(CachedShaderError::CacheFailure(error)),
+    }
+    let output = match compile_verified_shader(
+        in component,
+        request,
+        fuel,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    match publish_shader(in store, in output.shader) {
+        Result::Ok(_) => Result::Ok(CachedShader::Compiled(output)),
+        Result::Err(error) => Result::Err(CachedShaderError::CacheFailure(error)),
+    }
+}
