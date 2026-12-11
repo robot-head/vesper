@@ -12381,7 +12381,7 @@ const PROPERTIES_ENTRYPOINT_COUNT_SLOT: u64 = 10;
 const PROPERTIES_ENTRYPOINT_RECORD_BYTES_SLOT: u64 = 13;
 const PROPERTIES_MEMORY_REQUIREMENTS_SLOT: u64 = 14;
 const PROPERTIES_SET_MESH_RECORD_LIMIT_SLOT: u64 = 16;
-const MESH_GRAPH_RECORD_LIMIT: u32 = 1;
+const DEFAULT_MESH_GRAPH_RECORD_LIMIT: u32 = 1;
 const MESH_GRAPH_INPUT_LIMIT: u32 = 1;
 const STATE_PROPERTIES_PROGRAM_ID_SLOT: u64 = 7;
 const STATE_PROPERTIES_GLOBAL_ROOT_SLOT: u64 = 8;
@@ -12463,6 +12463,7 @@ pub linear struct NativeWorkGraph {
     quarantined: bool,
     mesh: bool,
     mesh_root: u64,
+    mesh_record_limit: u32,
 }
 
 fn work_graph_method(
@@ -12910,6 +12911,7 @@ pub fn open_native_work_graph(
                 quarantined: false,
                 mesh: false,
                 mesh_root: 0,
+                mesh_record_limit: 0,
             }),
         Result::Err(error) => {
             let name_released = free_local_if_present(name);
@@ -12953,6 +12955,7 @@ fn initialize_mesh_state(
     in mesh_export: Str,
     in pixel_export: Str,
     name: u64,
+    record_limit: u32,
     inout state: u64
 ) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let tier = discover_tier(device)?;
@@ -12995,12 +12998,13 @@ fn initialize_mesh_state(
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     let created = built?;
-    inspect_mesh_graph(created, name, tier)
+    inspect_mesh_graph(created, name, tier, record_limit)
 }
 
 fn apply_mesh_record_limit(
     properties: u64,
-    name: u64
+    name: u64,
+    record_limit: u32
 ) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let get = IgnisWin32::decode_get_work_graph_index(
         work_graph_method(properties, PROPERTIES_GRAPH_INDEX_SLOT)?
@@ -13018,7 +13022,7 @@ fn apply_mesh_record_limit(
                 set,
                 properties,
                 index,
-                MESH_GRAPH_RECORD_LIMIT,
+                record_limit,
                 MESH_GRAPH_INPUT_LIMIT
             );
             Result::Ok(())
@@ -13030,7 +13034,8 @@ fn apply_mesh_record_limit(
 fn inspect_mesh_graph(
     state: u64,
     name: u64,
-    tier: u32
+    tier: u32,
+    record_limit: u32
 ) -> Result[NativeWorkGraphInfo, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let iid = Guid {
         data1: 0x5490ef66,
@@ -13046,7 +13051,7 @@ fn inspect_mesh_graph(
         byte7: 0xd0
     };
     let properties = work_graph_interface(state, in iid)?;
-    let result = match apply_mesh_record_limit(properties, name) {
+    let result = match apply_mesh_record_limit(properties, name, record_limit) {
         Result::Ok(_) => inspect_graph_in_state(properties, name, tier),
         Result::Err(error) => Result::Err(error),
     };
@@ -13071,6 +13076,37 @@ pub fn open_native_mesh_work_graph(
     in pixel_export: Str,
     in program: Str
 ) -> Result[NativeWorkGraph, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    open_native_mesh_work_graph_with_limit(
+        version,
+        in sdk_path,
+        experimental,
+        in mesh,
+        in pixel,
+        in root_signature,
+        in mesh_export,
+        in pixel_export,
+        in program,
+        DEFAULT_MESH_GRAPH_RECORD_LIMIT
+    )
+}
+
+/// Opens a mesh graph and sizes its backing memory for a bounded batch of
+/// records sent to one entrypoint per dispatch.
+pub fn open_native_mesh_work_graph_with_limit(
+    version: u32,
+    in sdk_path: Str,
+    experimental: bool,
+    in mesh: Slice[u8],
+    in pixel: Slice[u8],
+    in root_signature: Slice[u8],
+    in mesh_export: Str,
+    in pixel_export: Str,
+    in program: Str,
+    record_limit: u32
+) -> Result[NativeWorkGraph, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if record_limit == 0 {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
     // The mesh preview runtime requires the generic program's pixel export
     // to inherit the mesh library's global root association.
     if let Result::Ok(_) = read_root_signature(in pixel) {
@@ -13120,6 +13156,7 @@ pub fn open_native_mesh_work_graph(
         in mesh_export,
         in pixel_export,
         name,
+        record_limit,
         inout state
     ) {
         Result::Ok(info) =>
@@ -13133,7 +13170,8 @@ pub fn open_native_mesh_work_graph(
                 initialized: false,
                 quarantined: false,
                 mesh: true,
-                mesh_root: root
+                mesh_root: root,
+                mesh_record_limit: record_limit
             }),
         Result::Err(error) => {
             let name_released = free_local_if_present(name);
@@ -13690,18 +13728,31 @@ pub fn execute_native_mesh_work_graph_pixel(
     inout graph: NativeWorkGraph,
     in record: Slice[u8]
 ) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    execute_native_mesh_work_graph_records(inout graph, in record, 1)
+}
+
+/// Dispatches a contiguous batch through entry zero and returns the integer
+/// render target pixel after the graph's backing memory fence has retired.
+pub fn execute_native_mesh_work_graph_records(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let stride = widen_u64(graph.info.first_entry_record_bytes);
     if graph.quarantined
         || !graph.mesh
         || graph.info.entrypoints == 0
-        || record.len() != widen_u64(graph.info.first_entry_record_bytes)
+        || record_count == 0
+        || record_count > graph.mesh_record_limit
+        || records.len() != wrapping_mul(stride, widen_u64(record_count))
     {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     ensure_work_graph_backing(inout graph)?;
     let id = mesh_work_graph_identifier(graph.state, graph.name)?;
     let mut native = 0;
-    if record.len() != 0 {
-        delivery_upload(in record, inout native)?;
+    if records.len() != 0 {
+        delivery_upload(in records, inout native)?;
     }
     let heap = match create_descriptor_heap(
         graph.device,
@@ -13725,9 +13776,9 @@ pub fn execute_native_mesh_work_graph_pixel(
         mode: NATIVE_WORK_GRAPH_CPU_INPUT,
         pad: 0,
         entry: 0,
-        record_count: MESH_GRAPH_RECORD_LIMIT,
+        record_count: record_count,
         records: native,
-        stride: record.len(),
+        stride: stride,
         tail: 0
     };
     let mut copy = CopyObjects {
@@ -13771,7 +13822,8 @@ pub fn close_native_work_graph(
         initialized: _,
         quarantined,
         mesh: _,
-        mesh_root
+        mesh_root,
+        mesh_record_limit: _
     } = graph;
     if quarantined {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
