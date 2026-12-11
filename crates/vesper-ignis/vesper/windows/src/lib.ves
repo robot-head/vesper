@@ -1241,6 +1241,15 @@ fn run_bound_buffer_copy_graph(
                     bytes
                 }) =>
                     bytes,
+                Option::Some(BufferGraphResource {
+                    allocation: BufferGraphAllocation::BufferGraphDevice,
+                    bytes
+                }) =>
+                    match objects.imported
+                {
+                    Option::Some(imported) if imported.index == index => bytes,
+                    _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+                },
                 _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
             };
             let resource = objects.resources.try_get(index).unwrap_or(0);
@@ -9604,6 +9613,38 @@ pub fn execute_shared_heap_compute_graph(
     readback: u32,
     inout signals: ChunkSeq[ObservedQueueSignal]
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    run_shared_heap_compute_graph(
+        inout session,
+        in shader,
+        output_stride,
+        input,
+        Option::None,
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    )
+}
+
+fn run_shared_heap_compute_graph(
+    inout session: StorageTextureSession,
+    in shader: Slice[u8],
+    output_stride: u64,
+    input: Option[SharedGraphInput],
+    imported: Option[BufferGraphImportedBuffer],
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32]] {
     match resources.try_get(widen_u64(readback)) {
         Option::Some(BufferGraphResource {
             allocation: BufferGraphAllocation::BufferGraphReadback,
@@ -9625,7 +9666,7 @@ pub fn execute_shared_heap_compute_graph(
             input: input
         }),
         Option::None,
-        Option::None,
+        imported,
         in queues,
         in resources,
         in passes,
@@ -9650,6 +9691,125 @@ pub fn execute_shared_heap_compute_graph(
         Result::Ok(word) => Result::Ok(word),
         Result::Err(error) => Result::Err(StorageNativeError::Device(error)),
     }
+}
+
+fn load_shared_graph_input(
+    inout objects: StorageWordObjects,
+    in session: StorageTextureSession,
+    in path: Str,
+    range: StorageBufferRange
+) -> Result[ResidentAsset, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    open_storage_word_objects(
+        session.storage,
+        session.device,
+        inout objects,
+        in path,
+        range.buffer_bytes,
+        Option::None
+    )?;
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(error) => return Result::Err(StorageNativeError::CompletionPortFailed(error)),
+    };
+    let mut dispatcher = iocp_dispatcher_new(port, widen_u64(STORAGE_STATUS_COUNT));
+    let request = storage_request(objects, range, Option::None);
+    let resident = submit_storage_buffer(
+        inout dispatcher,
+        session.device,
+        objects.queue,
+        objects.fence,
+        objects.status,
+        STORAGE_FENCE_VALUE,
+        in request
+    );
+    iocp_close(in port);
+    resident
+}
+
+/// Streams a buffer into VRAM, then binds it as the graph's read-only SRV.
+/// The resource and its lease remain live until all graph queues retire.
+pub fn execute_storage_heap_compute_graph(
+    inout session: StorageTextureSession,
+    in path: Str,
+    range: StorageBufferRange,
+    in shader: Slice[u8],
+    output_stride: u64,
+    input: SharedGraphInput,
+    in queues: Slice[BufferGraphQueue],
+    in resources: Slice[BufferGraphResource],
+    in passes: Slice[BufferGraphPass],
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    readback: u32,
+    inout signals: ChunkSeq[ObservedQueueSignal]
+) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    if session.quarantined {
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    let index = widen_u64(input.resource);
+    match resources.try_get(index) {
+        Option::Some(BufferGraphResource {
+            allocation: BufferGraphAllocation::BufferGraphDevice,
+            bytes
+        }) if bytes
+            == widen_u64(range.buffer_bytes) =>
+            (),
+        _ => return Result::Err(StorageNativeError::InvalidRequestSize),
+    };
+    if !storage_range_valid(range, range.buffer_bytes) {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    }
+    for i in 0..passes.len() {
+        let writes_input = match passes.try_get(i) {
+            Option::Some(BufferGraphPass::BoundBufferCopy(pass)) =>
+                pass.destination == input.resource,
+            Option::Some(BufferGraphPass::BoundTextureCopy(pass)) =>
+                pass.buffer == input.resource
+                    && pass.direction == BufferGraphTextureDirection::TextureToBuffer,
+            Option::Some(BufferGraphPass::BoundBufferCompute(pass)) =>
+                pass.output == input.resource,
+            _ => false,
+        };
+        if writes_input {
+            return Result::Err(StorageNativeError::Device(FenceProbeError::UnsupportedCopyPlan));
+        }
+    }
+    let mut objects = empty_storage_word_objects(Option::None);
+    let resident = match load_shared_graph_input(inout objects, in session, in path, range) {
+        Result::Ok(resident) => resident,
+        Result::Err(error) => {
+            if storage_release_uncertain(error) || !close_storage_objects(objects) {
+                session.quarantined = true;
+            }
+            return Result::Err(error);
+        },
+    };
+    let result = run_shared_heap_compute_graph(
+        inout session,
+        in shader,
+        output_stride,
+        Option::Some(input),
+        Option::Some(BufferGraphImportedBuffer { index: index, resource: objects.resource }),
+        in queues,
+        in resources,
+        in passes,
+        in commands,
+        in batches,
+        in barriers,
+        readback,
+        inout signals
+    );
+    if session.quarantined {
+        quarantine_resident(sink resident);
+        return result;
+    }
+    let retired = retire_storage_asset(sink resident, objects.resource);
+    if retired != Result::Ok(()) || !close_storage_objects(objects) {
+        session.quarantined = true;
+        return Result::Err(StorageNativeError::StorageReleaseFailed);
+    }
+    result
 }
 
 /// Quarantines the native device and heap if completion became uncertain.
