@@ -2,7 +2,9 @@
 
 use @vesper/vsys::{WireDeclarations, read_wire_declarations};
 use @vesper/vsys::lexer::VsysError;
-use @vesper/vsys::wire::{WireField as DeclarationField, endian_native, wt_int, wt_pad, wt_struct};
+use @vesper/vsys::wire::{
+    WireField as DeclarationField, endian_le, endian_native, wt_int, wt_pad, wt_struct
+};
 use super::metadata::WireField;
 
 const BITS_PER_BYTE: u64 = 8;
@@ -18,6 +20,7 @@ const DXIL_U64: u64 = 7;
 
 pub struct ShaderWireLayout {
     pub size: u64,
+    /// Minimum alignment for GPU access to each record.
     pub alignment: u64,
     pub names: ChunkSeq[u8],
     pub fields: ChunkSeq[WireField],
@@ -27,6 +30,8 @@ pub copy enum ShaderWireError {
     WireDeclaration(VsysError),
     WireStructMissing,
     WireFieldUnsupported(u64),
+    WireFieldAlignment(u64),
+    WireStrideAlignment,
 }
 
 enum ParsedShaderWire {
@@ -58,7 +63,11 @@ fn integer_component(bits: u8, signed: bool) -> Option[u64] {
     }
 }
 
-/// Reads native integer fields and explicit padding from a checked VSYS
+fn shader_integer(field: DeclarationField) -> bool {
+    field.kind == wt_int() && (field.endian == endian_native() || field.endian == endian_le())
+}
+
+/// Reads native and little-endian integer fields and explicit padding from a checked VSYS
 /// declaration. The current shader contract targets little-endian Windows.
 pub fn read_shader_wire_layout(
     in source: Slice[u8],
@@ -68,7 +77,7 @@ pub fn read_shader_wire_layout(
     read_shader_wire_layout_with_vectors(in source, in struct_name, in vectors.as_slice())
 }
 
-// A vector field uses a nested wire struct containing one native integer per
+// A vector field uses a nested wire struct containing one integer per
 // lane. The compiler's checked layout proves that the lanes have no gaps.
 fn vector_lanes(
     in wires: WireDeclarations,
@@ -82,16 +91,12 @@ fn vector_lanes(
                 continue;
             }
             let lane = wires.fields.try_get(def.field_start)?;
-            if lane.kind != wt_int() || lane.endian != endian_native() {
+            if !shader_integer(lane) {
                 return Option::None;
             }
             for index in 1..def.field_count {
                 let next = wires.fields.try_get(wrapping_add(def.field_start, index))?;
-                if next.kind != lane.kind
-                    || next.endian != lane.endian
-                    || next.bits != lane.bits
-                    || next.signed != lane.signed
-                {
+                if !shader_integer(next) || next.bits != lane.bits || next.signed != lane.signed {
                     return Option::None;
                 }
             }
@@ -129,6 +134,7 @@ pub fn read_shader_wire_layout_with_vectors(
             continue;
         }
         let mut byte_offset = 0;
+        let mut record_alignment = def.alignment;
         let mut next_vector = 0;
         let mut names = ChunkSeq::new[u8]();
         let mut fields = ChunkSeq::new[WireField]();
@@ -150,7 +156,7 @@ pub fn read_shader_wire_layout_with_vectors(
                     Option::None =>
                         return Result::Err(ShaderWireError::WireFieldUnsupported(field_index)),
                 }
-            } else if !is_vector && field.kind == wt_int() && field.endian == endian_native() {
+            } else if !is_vector && shader_integer(field) {
                 (field, 1)
             } else {
                 return Result::Err(ShaderWireError::WireFieldUnsupported(field_index));
@@ -162,6 +168,12 @@ pub fn read_shader_wire_layout_with_vectors(
             };
             let bits = widen_u64(scalar.bits);
             let alignment = bits / BITS_PER_BYTE;
+            if (byte_offset & wrapping_sub(alignment, 1)) != 0 {
+                return Result::Err(ShaderWireError::WireFieldAlignment(field_index));
+            }
+            if alignment > record_alignment {
+                record_alignment = alignment;
+            }
             let name_start = names.len();
             names.extend(in arena[field.name_start..field.name_end]);
             fields.push(WireField {
@@ -178,9 +190,12 @@ pub fn read_shader_wire_layout_with_vectors(
         if let Option::Some(index) = vector_fields.try_get(next_vector) {
             return Result::Err(ShaderWireError::WireFieldUnsupported(index));
         }
+        if (def.size & wrapping_sub(record_alignment, 1)) != 0 {
+            return Result::Err(ShaderWireError::WireStrideAlignment);
+        }
         return Result::Ok(ShaderWireLayout {
             size: def.size,
-            alignment: def.alignment,
+            alignment: record_alignment,
             names: names,
             fields: fields
         });
@@ -205,4 +220,28 @@ fn test_checked_wire_projection() -> bool {
         && hi.byte_offset == 4
         && hi.alignment == 4
         && hi.component_type == DXIL_I32
+}
+
+@test
+fn test_packed_wire_requires_gpu_alignment() -> bool {
+    let source = "sys library Fields(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Aligned { lo: u16le, gap: ZeroPad[2], full: i32le } wire struct Offset { lo: u16le, full: i32le } wire struct Stride { full: i32le, lo: u16le } wire struct Swapped { full: i32be } }";
+    let layout = match read_shader_wire_layout(in source.as_bytes(), in "Aligned".as_bytes()) {
+        Result::Ok(value) => value,
+        Result::Err(_) => return false,
+    };
+    layout.size == 8
+        && layout.alignment == 4
+        && match read_shader_wire_layout(in source.as_bytes(), in "Offset".as_bytes())
+    {
+        Result::Err(ShaderWireError::WireFieldAlignment(1)) => true,
+        _ => false,
+    }
+    && match read_shader_wire_layout(in source.as_bytes(), in "Stride".as_bytes()) {
+        Result::Err(ShaderWireError::WireStrideAlignment) => true,
+        _ => false,
+    }
+    && match read_shader_wire_layout(in source.as_bytes(), in "Swapped".as_bytes()) {
+        Result::Err(ShaderWireError::WireFieldUnsupported(0)) => true,
+        _ => false,
+    }
 }
