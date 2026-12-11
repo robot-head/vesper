@@ -103,16 +103,17 @@ use self::unknown_types::{
     invalid_isa_entries, invalid_vector_types, type_at
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, seq_elem};
+use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_string, seq_elem};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
+use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_VIEW_SOURCE, FailUnwind, ex_type, op_index, push_span, span_count, span_end, span_start,
-    wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index, push_span, span_count,
+    span_end, span_start, wrapping_intrinsic
 };
-use self::ownership::{MOVE_CAUSE_WIDTH, maybe_ownership_error, sorted_by_start};
+use self::ownership::{MOVE_CAUSE_WIDTH, maybe_ownership_error, sorted_by_start, view_sources_only};
 use @vesper/ast::lower::{lower_source};
 use self::pact_ast::{
     INSTANCE_INFIX, InstancePlan, Instantiated, NO_BUILTINS, declined_text, instantiate_ast,
@@ -207,6 +208,11 @@ const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructur
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
 const FROZEN_CODE: Str = "E0313";
+// `strings::StrOp::mutates`: the `String` methods that update their receiver.
+const STRING_PUSH_STR: Str = "push_str";
+const STRING_PUSH_CHAR: Str = "push_char";
+const STRING_CLEAR: Str = "clear";
+const STRING_RESERVE: Str = "reserve";
 const FROZEN_MESSAGE_START: Str = "cannot mutate '";
 const FROZEN_MESSAGE_END: Str = "': it is bound by 'let' without 'mut'";
 const FROZEN_BINDING: Str = "binding introduced here";
@@ -244,6 +250,7 @@ const MATCH_BORROW_HELP: Str = "The bindings of a match on a borrowed place borr
 const LOOP_PLACE_HELP: Str = "A 'for' loop over a sequence reads its length once; its body may read the sequence but not write, lend `inout` or move it. Iterate the indices instead.";
 const VIEW_SOURCE_CODE: Str = "E1531";
 const VIEW_SOURCE_START: Str = "cannot write or lend 'inout' '";
+const VIEW_SOURCE_MOVE_START: Str = "cannot move '";
 const VIEW_SOURCE_MIDDLE: Str = "' while the view '";
 const VIEW_SOURCE_END: Str = "' of it is in scope";
 const VIEW_SOURCE_ORIGIN: Str = "the view is bound here";
@@ -562,6 +569,22 @@ fn deduplicated(in d: Diags) -> ChunkSeq[Diag] {
         }
     }
     kept
+}
+
+// Whether every finding is a use of a moved place or a move through a
+// borrowed parameter (E0303, E0305).
+fn all_moved_uses(in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(u) => {
+                if u.kind != FINDING_MOVED && u.kind != FINDING_BORROWED_MOVE {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
 }
 
 // Whether the typing rows are exactly one E0308 pass-mode mismatch and the
@@ -1680,6 +1703,18 @@ fn seq_method_may_lend(in ck: Ck, callee: Ex) -> bool {
     )
 }
 
+// Whether the method `callee` of a `String` receiver updates it in place.
+fn string_method_mutates(in ck: Ck, callee: Ex) -> bool {
+    let receiver = ex_type(in ck, callee.x);
+    if receiver == NONE32 || !is_string(in ck, receiver) {
+        return false;
+    }
+    is_method(in ck, callee.y, STRING_PUSH_STR)
+        || is_method(in ck, callee.y, STRING_PUSH_CHAR)
+        || is_method(in ck, callee.y, STRING_CLEAR)
+        || is_method(in ck, callee.y, STRING_RESERVE)
+}
+
 // Whether a call may lend a frozen binding `inout`: as an argument whose
 // parameter is (or may be) `inout`, or as a method's receiver.
 fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
@@ -1712,7 +1747,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if callee.kind == E_NAME && f == NONE32 {
         // An effect operation's parameters.
         f = op_index(in ck, callee.x);
-        if f == NONE32 && wrapping_intrinsic(inout ck, callee.x) {
+        if f == NONE32
+            && (wrapping_intrinsic(inout ck, callee.x) || is_float_intrinsic(in ck, callee.x))
+        {
             // Its operands are values.
             return false;
         }
@@ -1741,7 +1778,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in frozen: ChunkSeq[u32]) -> bool {
     if method
         && !capability
         && possibly_frozen(in ck, in frozen, callee.x)
-        && (method_param_inout(inout ck, callee.y, 0) || seq_method_may_lend(in ck, callee))
+        && (method_param_inout(inout ck, callee.y, 0)
+            || seq_method_may_lend(in ck, callee)
+            || string_method_mutates(in ck, callee))
     {
         return true;
     }
@@ -1799,6 +1838,21 @@ fn borrows_frozen(
             let mut f = NONE32;
             if callee.kind == E_NAME {
                 f = fn_index(in ck, callee.x);
+            }
+            // A `String` method that updates its receiver lends it `inout`;
+            // its other operands are reads.
+            if callee.kind == E_FIELD
+                && string_method_mutates(in ck, callee)
+                && possibly_frozen(in ck, in frozen, callee.x)
+            {
+                let receiver = ck.ex(callee.x);
+                match frozen_finding(in ck, in binders, callee.x, receiver.start, receiver.end) {
+                    Option::Some(finding) => {
+                        found.push(finding);
+                        continue;
+                    },
+                    Option::None => {},
+                }
             }
             let mut direct: ChunkSeq[FailUnwind] = ChunkSeq::new[FailUnwind]();
             let mut other = f == NONE32 || possibly_frozen(in ck, in frozen, ex.x);
@@ -2006,10 +2060,12 @@ fn report_flow(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     row.rel_n = 1;
     let mut help = SHADOW_HELP;
     if unwind.kind == FINDING_LOOP_MOVE {
+        help = LOOP_MOVE_HELP;
+    }
+    if unwind.kind == FINDING_LOOP_MOVE && unwind.use_end != 0 {
         let (cause_a, cause_b) = add_text(inout d, in LOOP_MOVE_CAUSE.as_bytes());
         d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: cause_a, b: cause_b });
         row.rel_n = 2;
-        help = LOOP_MOVE_HELP;
     }
     let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
@@ -2091,7 +2147,11 @@ fn report_loop_place(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
 // scope.
 fn report_view_source(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut text = ChunkSeq::new[u8]();
-    text.extend(in VIEW_SOURCE_START.as_bytes());
+    if unwind.use_start == VIEW_SOURCE_MOVED {
+        text.extend(in VIEW_SOURCE_MOVE_START.as_bytes());
+    } else {
+        text.extend(in VIEW_SOURCE_START.as_bytes());
+    }
     write_place(in ck, unwind.name, inout text);
     text.extend(in VIEW_SOURCE_MIDDLE.as_bytes());
     ck.ctx.names.write(unwind.effect, inout text);
@@ -2528,6 +2588,21 @@ fn ordered_by_end(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
         r#out = spliced;
     }
     r#out
+}
+
+// Whether a finding is a write or move of a bound view's source.
+fn has_view_source(in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    for i in 0..unwinds.len() {
+        match unwinds.try_get(i) {
+            Option::Some(u) => {
+                if u.kind == FINDING_VIEW_SOURCE {
+                    return true;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    false
 }
 
 fn copy_unwinds(in unwinds: ChunkSeq[FailUnwind]) -> ChunkSeq[FailUnwind] {
@@ -4101,12 +4176,15 @@ fn checked_typed(
     }
     if frozen_found.len() != 0 {
         // The linear proof's findings come per function; one order for
-        // both kinds is not modelled.
-        if unwinds.len() != 0 {
+        // both kinds is not modelled. A bound view's source finding closes
+        // with its block, after the frozen rows inside it.
+        if unwinds.len() != 0 && !view_sources_only(in unwinds) {
             return reason_text(in REASON_FROZEN);
         }
-        let ordered = sorted_by_start(in frozen_found);
-        unwinds.extend(in ordered.as_slice());
+        // The frozen rows come first: a bound view's finding closes later.
+        let mut ordered = sorted_by_start(in frozen_found);
+        ordered.extend(in unwinds.as_slice());
+        unwinds = ordered;
     }
     let mut found = ChunkSeq::new[DeclRow]();
     if type_rows || maybe_declaration_error(in a) {
@@ -4136,9 +4214,18 @@ fn checked_typed(
     // go where `check::check` writes them among core typing's.
     let mut placed_unwinds = false;
     let mut telemetry_module = false;
+    // Moved uses are reported as their operand is read: they go among the
+    // typing rows where `assemble_rows` places them.
+    let place_moved_uses = !clean
+        && found.len() == 0
+        && unwinds.len() != 0
+        && all_moved_uses(in unwinds)
+        && !mismatch_precedes(in d, in unwinds)
+        && !witness_precedes(in d, in unwinds);
     if !clean
         && found.len() == 0
         && unwinds.len() != 0
+        && !place_moved_uses
         && !mismatch_precedes(in d, in unwinds)
         && !store_pass_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds)
@@ -4147,7 +4234,7 @@ fn checked_typed(
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);
     }
-    if found.len() != 0 {
+    if found.len() != 0 || place_moved_uses {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {
@@ -4248,11 +4335,18 @@ fn finish_rows(
     in a: Ast,
     placed_unwinds: bool
 ) {
-    for i in 0..unwinds.len() {
+    // A bound view's source finding closes with its block: Rust writes it
+    // after the rows of everything inside.
+    let ordered = if has_view_source(in unwinds) {
+        ordered_by_end(in unwinds)
+    } else {
+        copy_unwinds(in unwinds)
+    };
+    for i in 0..ordered.len() {
         if placed_unwinds {
             break;
         }
-        match unwinds.try_get(i) {
+        match ordered.try_get(i) {
             Option::Some(unwind) => report_unwind(inout d, in ck, unwind),
             Option::None => {},
         }
