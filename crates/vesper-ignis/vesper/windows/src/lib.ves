@@ -837,6 +837,13 @@ copy struct BufferGraphPipeline {
     pipeline: u64,
     heap: u64,
     output_stride: u64,
+    input: Option[SharedGraphInput],
+}
+
+/// A structured view of an immutable upload buffer in the graph resources.
+pub copy struct SharedGraphInput {
+    pub resource: u32,
+    pub stride: u64,
 }
 
 fn copy_graph_passes(in copies: Slice[BufferGraphCopyPass]) -> ChunkSeq[BufferGraphPass] {
@@ -1223,6 +1230,21 @@ fn run_bound_buffer_copy_graph(
             if let BufferGraphAllocation::BufferGraphUpload(word) = resource.allocation {
                 let _ = transfer_cpu_word(buffer, true, word)?;
             }
+        }
+    }
+    if let Option::Some(pipeline) = objects.compute {
+        if let Option::Some(input) = pipeline.input {
+            let index = widen_u64(input.resource);
+            let bytes = match resources.try_get(index) {
+                Option::Some(BufferGraphResource {
+                    allocation: BufferGraphAllocation::BufferGraphUpload(_),
+                    bytes
+                }) =>
+                    bytes,
+                _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
+            };
+            let resource = objects.resources.try_get(index).unwrap_or(0);
+            create_graph_buffer_srv(device, pipeline.heap, resource, bytes, input.stride)?;
         }
     }
     let mut output_written = false;
@@ -1908,7 +1930,8 @@ fn create_buffer_graph_compute_pipeline(
                 root: root,
                 pipeline: pipeline,
                 heap: 0,
-                output_stride: 0
+                output_stride: 0,
+                input: Option::None
             }),
         Result::Err(_) => {
             if !release_interface(root) {
@@ -1983,7 +2006,7 @@ fn record_buffer_graph_compute(
     } else {
         // Each recorded pass owns a descriptor until all graph queues retire.
         let slot = wrapping_sub(objects.lists.len(), 1);
-        if slot >= widen_u64(STORAGE_DIRECT_INPUT_SLOT)
+        if slot >= widen_u64(SHARED_GRAPH_INPUT_SLOT)
             || pass.output_root != SAMPLE_ROOT_HEAP_INDICES
         {
             return Result::Err(FenceProbeError::UnsupportedCopyPlan);
@@ -1998,6 +2021,7 @@ fn record_buffer_graph_compute(
                 heap: pipeline.heap,
                 binding: StorageSampleBinding::StorageSampleDirectHeap
             },
+            SHARED_GRAPH_INPUT_SLOT,
             wrapping_u32(slot),
             (pass.groups_x, pass.groups_y, pass.groups_z)
         )?;
@@ -7329,12 +7353,19 @@ fn record_storage_sample(
     list: u64,
     sample: StorageSamplePipeline
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    record_heap_compute_dispatch(list, sample, storage_output_slot(sample.binding), (1, 1, 1))
+    record_heap_compute_dispatch(
+        list,
+        sample,
+        storage_texture_slot(Option::Some(sample)),
+        storage_output_slot(sample.binding),
+        (1, 1, 1)
+    )
 }
 
 fn record_heap_compute_dispatch(
     list: u64,
     sample: StorageSamplePipeline,
+    input_slot: u32,
     output_slot: u32,
     groups: (u32, u32, u32)
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
@@ -7383,7 +7414,7 @@ fn record_heap_compute_dispatch(
                 StorageSampleBinding::StorageSampleDirectHeap =>
                     set_storage_heap_indices(
                         list,
-                        SrvIdx { index: storage_texture_slot(Option::Some(sample)) },
+                        SrvIdx { index: input_slot },
                         UavIdx { index: output_slot }
                     )?,
             };
@@ -7690,6 +7721,8 @@ const RESOURCE_DESCRIPTOR_HEAP_CAPACITY: u32 = 1_000_000;
 const STORAGE_DIRECT_INPUT_SLOT: u32 = RESOURCE_DESCRIPTOR_HEAP_CAPACITY
     - STORAGE_SHADER_DESCRIPTOR_COUNT;
 const STORAGE_DIRECT_OUTPUT_SLOT: u32 = STORAGE_DIRECT_INPUT_SLOT + STORAGE_TABLE_OUTPUT_SLOT;
+const SHARED_GRAPH_INPUT_SLOT: u32 = STORAGE_DIRECT_INPUT_SLOT - 1;
+const SRV_BUFFER_DIMENSION: u32 = 1;
 
 fn storage_texture_slot(sample: Option[StorageSamplePipeline]) -> u32 {
     match sample {
@@ -7856,6 +7889,14 @@ fn graph_structured_uav_desc(
     bytes: u64,
     stride: u64
 ) -> Result[ShaderBufferUavDesc, FenceProbeError] {
+    let count = graph_structured_view_count(bytes, stride)?;
+    let mut desc = storage_output_uav_desc();
+    desc.count = count;
+    desc.stride = wrapping_u32(stride);
+    Result::Ok(desc)
+}
+
+fn graph_structured_view_count(bytes: u64, stride: u64) -> Result[u32, FenceProbeError] {
     if stride == 0 {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     }
@@ -7869,10 +7910,63 @@ fn graph_structured_uav_desc(
     {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     }
-    let mut desc = storage_output_uav_desc();
-    desc.count = wrapping_u32(count);
-    desc.stride = wrapping_u32(stride);
-    Result::Ok(desc)
+    Result::Ok(wrapping_u32(count))
+}
+
+fn create_graph_buffer_srv(
+    device: u64,
+    heap: u64,
+    resource: u64,
+    bytes: u64,
+    stride: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let desc = ShaderBufferSrvDesc {
+        format: DXGI_FORMAT_UNKNOWN,
+        dimension: SRV_BUFFER_DIMENSION,
+        component_mapping: DEFAULT_COMPONENT_MAPPING,
+        pad: 0,
+        first_element: 0,
+        count: graph_structured_view_count(bytes, stride)?,
+        stride: wrapping_u32(stride),
+        flags: 0,
+        tail_pad: 0
+    };
+    let handle = shader_descriptor_cpu_handle(device, heap, SHARED_GRAPH_INPUT_SLOT)?;
+    if let Option::Some(modern) = optional_device15(device)? {
+        let result = match encoded_method(modern, DEVICE_TRY_CREATE_SHADER_RESOURCE_VIEW_SLOT) {
+            Option::Some(method) => match IgnisWin32::decode_try_create_buffer_srv(method) {
+                Option::Some(create) => {
+                    let status = IgnisWin32::TryCreateBufferSrv(
+                        create,
+                        modern,
+                        resource,
+                        in desc,
+                        handle
+                    );
+                    if status < 0 {
+                        Result::Err(FenceProbeError::DescriptorCreationFailed(status))
+                    } else {
+                        Result::Ok(())
+                    }
+                },
+                Option::None => Result::Err(FenceProbeError::InvalidInterface),
+            },
+            Option::None => Result::Err(FenceProbeError::InvalidInterface),
+        };
+        if !release_interface(modern) {
+            return Result::Err(FenceProbeError::ReleaseFailed);
+        }
+        return result;
+    }
+    match IgnisWin32::decode_create_buffer_srv(
+        compute_method(device, DEVICE_CREATE_SHADER_RESOURCE_VIEW_SLOT)?
+    ) {
+        Option::Some(create) => {
+            IgnisWin32::CreateBufferSrv(create, device, resource, in desc, handle);
+            Result::Ok(())
+        },
+        Option::None => Result::Err(FenceProbeError::InvalidInterface),
+    }
 }
 
 fn try_create_storage_output_uav(
@@ -9494,12 +9588,13 @@ pub fn dispatch_shared_heap_word(
     }
 }
 
-/// Executes output-only compute passes in a normal graph submission, using
-/// the same descriptor heap as DirectStorage texture sampling on this session.
+/// Executes compute passes using this session's descriptor heap. Each pass
+/// receives its own UAV index and the optional immutable upload SRV index.
 pub fn execute_shared_heap_compute_graph(
     inout session: StorageTextureSession,
     in shader: Slice[u8],
     output_stride: u64,
+    input: Option[SharedGraphInput],
     in queues: Slice[BufferGraphQueue],
     in resources: Slice[BufferGraphResource],
     in passes: Slice[BufferGraphPass],
@@ -9526,7 +9621,8 @@ pub fn execute_shared_heap_compute_graph(
             root: sample.root,
             pipeline: sample.pipeline,
             heap: sample.heap,
-            output_stride: output_stride
+            output_stride: output_stride,
+            input: input
         }),
         Option::None,
         Option::None,
@@ -10449,7 +10545,8 @@ pub fn execute_cached_buffer_graph(
         root: session.root,
         pipeline: session.objects.pipeline,
         heap: 0,
-        output_stride: 0
+        output_stride: 0,
+        input: Option::None
     };
     let shader = ChunkSeq::new[u8]();
     let result = execute_buffer_graph_on_device(
@@ -11352,7 +11449,13 @@ fn materialize_graphics_pipeline(
     match (root, result) {
         (Result::Ok(root), Result::Ok(pipeline)) if stream_freed && pixel_freed && vertex_freed =>
             return Result::Ok(
-                BufferGraphPipeline { root: root, pipeline: pipeline, heap: 0, output_stride: 0 }
+                BufferGraphPipeline {
+                    root: root,
+                    pipeline: pipeline,
+                    heap: 0,
+                    output_stride: 0,
+                    input: Option::None
+                }
             ),
         _ => (),
     }
