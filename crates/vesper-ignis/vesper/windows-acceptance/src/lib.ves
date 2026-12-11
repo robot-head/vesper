@@ -33,8 +33,8 @@ use @vesper/ignis-windows::{
     BufferGraphTextureDirection, execute_agility_transfer_graph,
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
     open_storage_texture_session, sample_storage_texture, close_storage_texture_session,
-    dispatch_shared_heap_word, execute_shared_heap_compute_graph,
-    execute_storage_heap_compute_graph, StorageTextureSession, SharedGraphInput,
+    dispatch_shared_heap_word, execute_shared_heap_compute_graph_with_inputs,
+    execute_storage_heap_compute_graph_with_inputs, StorageTextureSession, SharedGraphInput,
     BufferGraphComputePass
 };
 use @vesper/pulse::{
@@ -105,13 +105,14 @@ const TABLE_READBACK_TAG: u64 = 1;
 const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = pixels.Load(int3(0, 0, 0)); }";
 const SHARED_COMPUTE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint2(137, 0); }";
 const SHARED_COMPUTE_OUTPUT: u64 = 137;
-const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { StructuredBuffer<uint2> input = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(input[0].x + 12, 0, 0, 0); }";
-const RAW_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { ByteAddressBuffer input = ResourceDescriptorHeap[inputIndex]; RWByteAddressBuffer values = ResourceDescriptorHeap[outputIndex]; values.Store2(0, uint2(7, 0)); values.Store2(16, uint2(input.Load(4) + 12, 0)); }";
+const SHARED_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { StructuredBuffer<uint2> input = ResourceDescriptorHeap[inputIndex]; StructuredBuffer<uint2> bias = ResourceDescriptorHeap[inputIndex + 1]; RWStructuredBuffer<uint4> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint4(7, 0, 0, 0); values[1] = uint4(input[0].x + bias[0].x + 12, 0, 0, 0); }";
+const RAW_GRAPH_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { ByteAddressBuffer input = ResourceDescriptorHeap[inputIndex]; ByteAddressBuffer bias = ResourceDescriptorHeap[inputIndex + 1]; RWByteAddressBuffer values = ResourceDescriptorHeap[outputIndex]; values.Store2(0, uint2(7, 0)); values.Store2(16, uint2(input.Load(4) + bias.Load(0) + 12, 0)); }";
 const SHARED_GRAPH_INPUT: u64 = 407;
-const SHARED_GRAPH_OUTPUT: u64 = 419;
-const SHARED_STORAGE_GRAPH_OUTPUT: u64 = 0x89abcdfb;
-const RAW_GRAPH_OUTPUT: u64 = 12;
-const RAW_STORAGE_GRAPH_OUTPUT: u64 = 0x01234573;
+const SHARED_GRAPH_BIAS: u64 = 23;
+const SHARED_GRAPH_OUTPUT: u64 = 419 + SHARED_GRAPH_BIAS;
+const SHARED_STORAGE_GRAPH_OUTPUT: u64 = 0x89abcdfb + SHARED_GRAPH_BIAS;
+const RAW_GRAPH_OUTPUT: u64 = 12 + SHARED_GRAPH_BIAS;
+const RAW_STORAGE_GRAPH_OUTPUT: u64 = 0x01234573 + SHARED_GRAPH_BIAS;
 const SHARED_GRAPH_STRIDE: u64 = 16;
 const SHARED_GRAPH_BYTES: u64 = 32;
 const REVERSED_SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(UAV(u0), SRV(t0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
@@ -1104,6 +1105,7 @@ fn shared_heap_compute_roundtrip(
     let second_output = 1;
     let readback = 2;
     let input = 3;
+    let bias = 4;
     let terminal = 1;
     let mut queues = ChunkSeq::new[BufferGraphQueue]();
     queues.push(BufferGraphQueue {
@@ -1127,6 +1129,10 @@ fn shared_heap_compute_roundtrip(
             Option::Some(_) => BufferGraphAllocation::BufferGraphDevice,
             Option::None => BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_INPUT),
         },
+        bytes: TEXEL_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_BIAS),
         bytes: TEXEL_BYTES
     });
     let mut passes = ChunkSeq::new[BufferGraphPass]();
@@ -1169,15 +1175,19 @@ fn shared_heap_compute_roundtrip(
         SHARED_GRAPH_STRIDE
     };
     let binding = SharedGraphInput { resource: input, stride: input_stride };
+    let bias_binding = SharedGraphInput { resource: bias, stride: input_stride };
     let result = match stream {
-        Option::Some(range) =>
-            execute_storage_heap_compute_graph(
+        Option::Some(range) => {
+            let mut additional = ChunkSeq::new[SharedGraphInput]();
+            additional.push(bias_binding);
+            execute_storage_heap_compute_graph_with_inputs(
                 inout session,
                 in path,
                 range,
                 in shader,
                 output_stride,
                 binding,
+                in additional.as_slice(),
                 in queues.as_slice(),
                 in resources.as_slice(),
                 in passes.as_slice(),
@@ -1186,13 +1196,17 @@ fn shared_heap_compute_roundtrip(
                 in barriers.as_slice(),
                 readback,
                 inout signals
-            ),
-        Option::None =>
-            execute_shared_heap_compute_graph(
+            )
+        },
+        Option::None => {
+            let mut inputs = ChunkSeq::new[SharedGraphInput]();
+            inputs.push(binding);
+            inputs.push(bias_binding);
+            execute_shared_heap_compute_graph_with_inputs(
                 inout session,
                 in shader,
                 output_stride,
-                Option::Some(binding),
+                in inputs.as_slice(),
                 in queues.as_slice(),
                 in resources.as_slice(),
                 in passes.as_slice(),
@@ -1201,7 +1215,8 @@ fn shared_heap_compute_roundtrip(
                 in barriers.as_slice(),
                 readback,
                 inout signals
-            ),
+            )
+        },
     };
     if let Result::Err(StorageNativeError::RequestFailed(_)) = result {
         if signals.len() != 0 {
