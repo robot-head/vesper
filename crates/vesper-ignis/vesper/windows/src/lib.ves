@@ -11510,7 +11510,15 @@ const WORK_GRAPH_TIER_NOT_SUPPORTED: u32 = 0;
 const DEVICE_CREATE_STATE_OBJECT_SLOT: u64 = 62;
 const PROPERTIES_GRAPH_INDEX_SLOT: u64 = 5;
 const PROPERTIES_ENTRYPOINT_COUNT_SLOT: u64 = 10;
+const PROPERTIES_ENTRYPOINT_RECORD_BYTES_SLOT: u64 = 13;
 const PROPERTIES_MEMORY_REQUIREMENTS_SLOT: u64 = 14;
+const STATE_PROPERTIES_PROGRAM_ID_SLOT: u64 = 7;
+const STATE_PROPERTIES_GLOBAL_ROOT_SLOT: u64 = 8;
+const LIST_SET_WORK_GRAPH_PROGRAM_SLOT: u64 = 84;
+const LIST_DISPATCH_WORK_GRAPH_SLOT: u64 = 85;
+const NATIVE_WORK_GRAPH_PROGRAM_KIND: u32 = 5;
+const NATIVE_WORK_GRAPH_INITIALIZE: u32 = 1;
+const NATIVE_WORK_GRAPH_CPU_INPUT: u32 = 0;
 const INVALID_GRAPH_INDEX: u32 = 0xffffffff;
 const LIBRARY_SHADER_KIND: u64 = 6;
 const TARGET_SHADER_MODEL: u64 = 0x69;
@@ -11531,6 +11539,7 @@ const GRAPH_FLAGS_FIELD: u64 = 8;
 pub copy struct NativeWorkGraphInfo {
     pub tier: u32,
     pub entrypoints: u32,
+    pub first_entry_record_bytes: u32,
     pub minimum_backing_bytes: u64,
     pub maximum_backing_bytes: u64,
     pub backing_granularity: u64,
@@ -11542,6 +11551,10 @@ pub linear struct NativeWorkGraph {
     device: u64,
     state: u64,
     info: NativeWorkGraphInfo,
+    name: u64,
+    backing: u64,
+    initialized: bool,
+    quarantined: bool,
 }
 
 fn work_graph_method(
@@ -11673,18 +11686,32 @@ fn inspect_graph_in_state(
     let memory = IgnisWin32::decode_get_work_graph_memory(
         work_graph_method(properties, PROPERTIES_MEMORY_REQUIREMENTS_SLOT)?
     );
-    match (index, entries, memory) {
-        (Option::Some(index), Option::Some(entries), Option::Some(memory)) => {
+    let record_size = IgnisWin32::decode_work_graph_entry_record_bytes(
+        work_graph_method(properties, PROPERTIES_ENTRYPOINT_RECORD_BYTES_SLOT)?
+    );
+    match (index, entries, memory, record_size) {
+        (
+            Option::Some(index),
+            Option::Some(entries),
+            Option::Some(memory),
+            Option::Some(record_size)
+        ) => {
             let graph = IgnisWin32::GetWorkGraphIndex(index, properties, name);
             if graph == INVALID_GRAPH_INDEX {
                 return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
             }
             let count = IgnisWin32::GetWorkGraphEntrypoints(entries, properties, graph);
+            let first_entry_record_bytes = if count == 0 {
+                0
+            } else {
+                IgnisWin32::WorkGraphEntryRecordBytes(record_size, properties, graph, 0)
+            };
             let mut sizes = WorkGraphMemory { minimum: 0, maximum: 0, granularity: 0 };
             IgnisWin32::GetWorkGraphMemory(memory, properties, graph, inout sizes);
             Result::Ok(NativeWorkGraphInfo {
                 tier: tier,
                 entrypoints: count,
+                first_entry_record_bytes: first_entry_record_bytes,
                 minimum_backing_bytes: sizes.minimum,
                 maximum_backing_bytes: sizes.maximum,
                 backing_granularity: sizes.granularity
@@ -11776,28 +11803,33 @@ pub fn open_native_work_graph(
         Result::Ok(objects) => objects,
         Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     };
-    let mut state = 0;
-    let built = match shader_delivery_utf16(in program) {
-        Result::Ok(name) => {
-            let result = initialize_state_arguments(device, in dxil, name, inout state);
-            if !free_local_if_present(name) {
-                Result::Err(ShaderDeliveryError::DeliveryRelease)
-            } else {
-                result
-            }
+    let name = match shader_delivery_utf16(in program) {
+        Result::Ok(name) => name,
+        Result::Err(error) => {
+            release_graph_runtime(module, device, 0)?;
+            return Result::Err(error);
         },
-        Result::Err(error) => Result::Err(error),
     };
+    let mut state = 0;
+    let built = initialize_state_arguments(device, in dxil, name, inout state);
     match built {
         Result::Ok(info) =>
             Result::Ok(NativeWorkGraph {
                 module: module,
                 device: device,
                 state: state,
-                info: info
+                info: info,
+                name: name,
+                backing: 0,
+                initialized: false,
+                quarantined: false,
             }),
         Result::Err(error) => {
+            let name_released = free_local_if_present(name);
             release_graph_runtime(module, device, state)?;
+            if !name_released {
+                return Result::Err(ShaderDeliveryError::DeliveryRelease);
+            }
             Result::Err(error)
         },
     }
@@ -11807,11 +11839,317 @@ pub fn native_work_graph_info(in graph: NativeWorkGraph) -> NativeWorkGraphInfo 
     graph.info
 }
 
+fn work_graph_interface(
+    object: u64,
+    in iid: Guid
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let query = match IgnisWin32::decode_query_shader_statistics(
+        work_graph_method(object, IUNKNOWN_QUERY_INTERFACE_SLOT)?
+    ) {
+        Option::Some(query) => query,
+        Option::None => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    let mut native = 0;
+    let status = IgnisWin32::QueryShaderStatistics(query, object, in iid, inout native);
+    delivery_object(status, native)
+}
+
+fn work_graph_program_and_root(
+    state: u64,
+    name: u64,
+    inout root: u64
+) -> Result[NativeProgramId, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let iid = Guid {
+        data1: 0xd5e82917,
+        data2: 0xf0f1,
+        data3: 0x44cf,
+        byte0: 0xae,
+        byte1: 0x5e,
+        byte2: 0xce,
+        byte3: 0x22,
+        byte4: 0x2d,
+        byte5: 0xd0,
+        byte6: 0xb8,
+        byte7: 0x84
+    };
+    let properties = work_graph_interface(state, in iid)?;
+    let id = match encoded_method(properties, STATE_PROPERTIES_PROGRAM_ID_SLOT) {
+        Option::Some(method) => IgnisWin32::decode_get_work_graph_program_id(method),
+        Option::None => Option::None,
+    };
+    let get_root = match encoded_method(properties, STATE_PROPERTIES_GLOBAL_ROOT_SLOT) {
+        Option::Some(method) => IgnisWin32::decode_get_work_graph_root(method),
+        Option::None => Option::None,
+    };
+    let result = match (id, get_root) {
+        (Option::Some(id), Option::Some(get_root)) => {
+            let mut identifier = NativeProgramId { a: 0, b: 0, c: 0, d: 0 };
+            let _ = IgnisWin32::GetWorkGraphProgramId(id, properties, inout identifier, name);
+            if (identifier.a | identifier.b | identifier.c | identifier.d) == 0 {
+                Result::Err(ShaderDeliveryError::DeliveryInvalidInput)
+            } else {
+                let iid = Guid {
+                    data1: 0xc54a6b66,
+                    data2: 0x72df,
+                    data3: 0x4ee8,
+                    byte0: 0x8b,
+                    byte1: 0xe5,
+                    byte2: 0xa9,
+                    byte3: 0x46,
+                    byte4: 0xa1,
+                    byte5: 0x42,
+                    byte6: 0x92,
+                    byte7: 0x14
+                };
+                let status = IgnisWin32::GetWorkGraphRoot(
+                    get_root,
+                    properties,
+                    name,
+                    in iid,
+                    inout root
+                );
+                match delivery_object(status, root) {
+                    Result::Ok(_) => Result::Ok(identifier),
+                    Result::Err(error) => Result::Err(error),
+                }
+            }
+        },
+        _ => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+    };
+    if !release_interface(properties) {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
+}
+
+fn native_buffer_address(buffer: u64) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let get = match IgnisWin32::decode_compute_resource_address(
+        compute_method(buffer, RESOURCE_GPU_ADDRESS_SLOT)?
+    ) {
+        Option::Some(get) => get,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let address = IgnisWin32::ComputeResourceAddress(get, buffer);
+    if address == 0 {
+        return Result::Err(FenceProbeError::InvalidResourceAllocation);
+    }
+    Result::Ok(address)
+}
+
+fn record_native_work_graph(
+    list: u64,
+    root: u64,
+    output: u64,
+    in program: WorkGraphSetProgram,
+    in input: WorkGraphDispatchCpu
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let root_call = IgnisWin32::decode_set_compute_object(
+        compute_method(list, LIST_SET_COMPUTE_ROOT_SIGNATURE_SLOT)?
+    );
+    let output_call = IgnisWin32::decode_set_compute_address(
+        compute_method(list, LIST_SET_COMPUTE_ROOT_UAV_SLOT)?
+    );
+    let program_call = IgnisWin32::decode_set_work_graph_program(
+        compute_method(list, LIST_SET_WORK_GRAPH_PROGRAM_SLOT)?
+    );
+    let dispatch = IgnisWin32::decode_dispatch_work_graph_cpu(
+        compute_method(list, LIST_DISPATCH_WORK_GRAPH_SLOT)?
+    );
+    match (root_call, output_call, program_call, dispatch) {
+        (
+            Option::Some(root_call),
+            Option::Some(output_call),
+            Option::Some(program_call),
+            Option::Some(dispatch)
+        ) => {
+            IgnisWin32::SetComputeObject(root_call, list, root);
+            IgnisWin32::SetComputeAddress(output_call, list, 0, native_buffer_address(output)?);
+            IgnisWin32::SetWorkGraphProgram(program_call, list, in program);
+            IgnisWin32::DispatchWorkGraphCpu(dispatch, list, in input);
+            Result::Ok(())
+        },
+        _ => Result::Err(FenceProbeError::InvalidInterface),
+    }
+}
+
+fn prepare_work_graph_dispatch(
+    device: u64,
+    inout objects: CopyObjects
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    objects.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
+    objects.fence = create_fence(device, 0)?;
+    objects.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+    objects.list = create_list(device, objects.allocator, COMMAND_LIST_DIRECT, false, true)?;
+    let mut output = buffer_desc(BUFFER_BYTES);
+    output.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    objects
+        .intermediate = create_committed_resource(
+            device,
+            HEAP_DEFAULT,
+            RESOURCE_STATE_UNORDERED_ACCESS,
+            in output
+        )?;
+    objects
+        .readback = create_buffer(device, HEAP_READBACK, RESOURCE_STATE_COPY_DEST, BUFFER_BYTES)?;
+    Result::Ok(())
+}
+
+fn dispatch_work_graph_word(
+    inout graph: NativeWorkGraph,
+    root: u64,
+    identifier: NativeProgramId,
+    record: u64,
+    inout copy: CopyObjects
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    prepare_work_graph_dispatch(graph.device, inout copy)?;
+    let backing_address = if graph.backing == 0 {
+        0
+    } else {
+        native_buffer_address(graph.backing)?
+    };
+    let program = WorkGraphSetProgram {
+        kind: NATIVE_WORK_GRAPH_PROGRAM_KIND,
+        header_pad: 0,
+        identifier: identifier,
+        flags: if graph.initialized {
+            0
+        } else {
+            NATIVE_WORK_GRAPH_INITIALIZE
+        },
+        flags_pad: 0,
+        backing_address: backing_address,
+        backing_bytes: graph.info.maximum_backing_bytes,
+        locals: 0,
+        local_bytes: 0,
+        local_stride: 0
+    };
+    let input = WorkGraphDispatchCpu {
+        mode: NATIVE_WORK_GRAPH_CPU_INPUT,
+        pad: 0,
+        entry: 0,
+        record_count: 1,
+        records: record,
+        stride: widen_u64(graph.info.first_entry_record_bytes),
+        tail: 0
+    };
+    record_native_work_graph(copy.list, root, copy.intermediate, in program, in input)?;
+    record_legacy_transition(
+        copy.list,
+        copy.intermediate,
+        RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        RESOURCE_STATE_UNORDERED_ACCESS,
+        RESOURCE_STATE_COPY_SOURCE
+    )?;
+    write_buffer_copy_region(
+        copy.list,
+        BufferCopyRegion {
+            source: copy.intermediate,
+            source_offset: 0,
+            destination: copy.readback,
+            destination_offset: 0,
+            bytes: BUFFER_BYTES
+        }
+    )?;
+    let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
+    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    graph.initialized = true;
+    transfer_cpu_word(copy.readback, false, 0)
+}
+
+/// Runs entry zero with one CPU record and reads the word written to the
+/// first global root UAV. A dispatch keeps exclusive ownership of backing
+/// memory until the queue fence retires.
+pub fn execute_native_work_graph_word(
+    inout graph: NativeWorkGraph,
+    in record: Slice[u8]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if graph.quarantined
+        || graph.info.entrypoints == 0
+        || record.len() != widen_u64(graph.info.first_entry_record_bytes)
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let bytes = graph.info.maximum_backing_bytes;
+    if graph.backing == 0 && bytes != 0 {
+        let mut desc = buffer_desc(bytes);
+        desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        graph
+            .backing = match create_committed_resource(
+                graph.device,
+                HEAP_DEFAULT,
+                RESOURCE_STATE_UNORDERED_ACCESS,
+                in desc
+            )
+        {
+            Result::Ok(backing) => backing,
+            Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+        };
+    }
+    let mut native_record = 0;
+    if record.len() != 0 {
+        delivery_upload(in record, inout native_record)?;
+    }
+    let mut copy = CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
+    };
+    let mut root = 0;
+    let result = match work_graph_program_and_root(graph.state, graph.name, inout root) {
+        Result::Ok(id) => {
+            let result = dispatch_work_graph_word(inout graph, root, id, native_record, inout copy);
+            if buffer_graph_completion_uncertain(in result) {
+                graph.quarantined = true;
+                return match result {
+                    Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+                    Result::Ok(_) => Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
+                };
+            }
+            match result {
+                Result::Ok(word) => Result::Ok(word),
+                Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+            }
+        },
+        Result::Err(error) => Result::Err(error),
+    };
+    let copy_released = release_copy_objects(copy);
+    let root_released = root == 0 || release_interface(root);
+    let record_released = free_local_if_present(native_record);
+    if !copy_released || !root_released || !record_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    result
+}
+
 pub fn close_native_work_graph(
     sink graph: NativeWorkGraph
 ) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
-    let NativeWorkGraph { module, device, state, info: _ } = graph;
-    release_graph_runtime(module, device, state)
+    let NativeWorkGraph {
+        module,
+        device,
+        state,
+        info: _,
+        name,
+        backing,
+        initialized: _,
+        quarantined
+    } = graph;
+    if quarantined {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    let backing_released = backing == 0 || release_interface(backing);
+    let name_released = free_local_if_present(name);
+    release_graph_runtime(module, device, state)?;
+    if !backing_released || !name_released {
+        return Result::Err(ShaderDeliveryError::DeliveryRelease);
+    }
+    Result::Ok(())
 }
 
 fn release_graph_runtime(
