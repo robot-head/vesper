@@ -12,7 +12,62 @@
 /// Whether `text` holds a generator item or a value enum.
 #[allow(dead_code)]
 pub fn frozen_rust_gap(text: &str) -> bool {
-    has_generator_item(text) || has_value_enum(text)
+    let code = code_only(text);
+    has_generator_item(&code) || has_value_enum(&code)
+}
+
+/// `text` with every comment and string literal blanked out, so a word in
+/// either never reads as a declaration. Newlines stay, and a block comment
+/// nests as Vesper's does.
+fn code_only(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek().copied()) {
+            ('/', Some('/')) => {
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match (chars.next(), chars.peek().copied()) {
+                        (Some('/'), Some('*')) => {
+                            chars.next();
+                            depth += 1;
+                        }
+                        (Some('*'), Some('/')) => {
+                            chars.next();
+                            depth -= 1;
+                        }
+                        (None, _) => break,
+                        _ => {}
+                    }
+                }
+                out.push(' ');
+            }
+            ('"', _) => {
+                while let Some(next) = chars.next() {
+                    match next {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => break,
+                        _ => {}
+                    }
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn is_word_byte(b: u8) -> bool {
@@ -86,6 +141,11 @@ mod tests {
         assert!(frozen_rust_gap("linear  gen\nfn f() {}"));
         assert!(frozen_rust_gap("enum E { A = 1, B = 2 }"));
         assert!(!frozen_rust_gap("fn gen_two() {}"));
+        // A comment or a string is not a declaration.
+        assert!(!frozen_rust_gap("// enum\nfn k() { let e = 1; }"));
+        assert!(!frozen_rust_gap("/* gen fn */ fn k() {}"));
+        assert!(!frozen_rust_gap("fn k() -> Str { \"enum E { A = 1 }\" }"));
+        assert!(frozen_rust_gap("// enum\nenum E { A = 1 }"));
         assert!(!frozen_rust_gap("fn f(gen: u64) -> u64 { gen }"));
         assert!(!frozen_rust_gap(
             "enum E { A(u64), B }\nfn f(a: u64) -> bool { a == 1 }"
