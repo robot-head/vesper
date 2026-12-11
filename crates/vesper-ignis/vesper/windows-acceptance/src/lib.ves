@@ -167,6 +167,12 @@ fn directstorage_roundtrip(
                 Result::Ok(port) => {
                     let mut sampled_mip = mip;
                     sampled_mip.target.slice = 0;
+                    let require_direct_heap = match var_bytes(in REQUIRE_DIRECT_HEAP_ENV) {
+                        Option::Some(value) =>
+                            value.len() == 1
+                                && value.try_get(0) == Option::Some(REQUIRE_DIRECT_HEAP_ENABLED),
+                        Option::None => false,
+                    };
                     let passed = resident_texture_roundtrip(
                         port,
                         in path,
@@ -188,9 +194,18 @@ fn directstorage_roundtrip(
                             in path,
                             0,
                             bytes,
-                            ResidentTextureTarget::ShaderMip(sampled_mip),
+                            ResidentTextureTarget::ShaderMip(sampled_mip, false),
                             Option::Some(shader_texel + TABLE_READBACK_TAG)
-                        );
+                        )
+                        && (!require_direct_heap
+                            || resident_texture_roundtrip(
+                                port,
+                                in path,
+                                0,
+                                bytes,
+                                ResidentTextureTarget::ShaderMip(sampled_mip, true),
+                                Option::Some(shader_texel)
+                            ));
                     iocp_close(in port);
                     if passed { 0 } else { READBACK_ERROR }
                 },
@@ -205,7 +220,7 @@ fn directstorage_roundtrip(
 copy enum ResidentTextureTarget {
     Mip(StorageTextureMip),
     Chain(StorageTextureChain),
-    ShaderMip(StorageTextureMip),
+    ShaderMip(StorageTextureMip, bool),
 }
 
 fn resident_texture_roundtrip(
@@ -255,8 +270,8 @@ fn resident_texture_roundtrip(
                 in "",
                 policy
             ),
-        ResidentTextureTarget::ShaderMip(mip) => {
-            let shader = match compile_native_dxc(
+        ResidentTextureTarget::ShaderMip(mip, direct_heap) => {
+            let table = match compile_native_dxc(
                 DxcStage::DxcComputeCompatible,
                 in TAGGED_TABLE_SOURCE,
                 in "main"
@@ -264,7 +279,23 @@ fn resident_texture_roundtrip(
                 Result::Ok(value) if value.status >= 0 => value,
                 _ => return false,
             };
-            let empty = ChunkSeq::new[u8]();
+            let (sdk_version, sdk_path, primary) = if direct_heap {
+                let path = match arg(SDK_PATH_ARGUMENT) {
+                    Option::Some(path) if path.len() != 0 => path,
+                    _ => return false,
+                };
+                let shader = match compile_native_dxc(
+                    DxcStage::DxcCompute,
+                    in DIRECT_HEAP_SAMPLE_SOURCE,
+                    in "main"
+                ) {
+                    Result::Ok(value) if value.status >= 0 => value,
+                    _ => return false,
+                };
+                (AGILITY_SDK_VERSION, path, shader.dxil)
+            } else {
+                (0, String::new(), ChunkSeq::new[u8]())
+            };
             begin_agility_sampled_storage_texture_load(
                 inout dispatcher,
                 inout scheduler,
@@ -274,11 +305,11 @@ fn resident_texture_roundtrip(
                 offset,
                 bytes,
                 mip,
-                0,
-                in "",
+                sdk_version,
+                in sdk_path.as_str(),
                 policy,
-                in empty.as_slice(),
-                in shader.dxil.as_slice()
+                in primary.as_slice(),
+                in table.dxil.as_slice()
             )
         },
     };
