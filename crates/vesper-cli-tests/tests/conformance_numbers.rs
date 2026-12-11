@@ -304,8 +304,10 @@ fn function_section<'a>(clif: &'a str, name: &str) -> &'a str {
     &rest[..rest.find("\n; ").unwrap_or(rest.len())]
 }
 
-/// The bit builtins lower to one instruction each, with and without the
-/// optimizer, and call nothing.
+/// The bit builtins lower to one instruction each and call nothing. The
+/// unoptimized variant (`--no-opt` CLIF) stays in the Rust test
+/// `tests/bit_builtins.rs` until the Rust-free vesper emits it (its
+/// `emit_native_checked` refuses `--no-opt` for CLIF).
 #[test]
 fn native_code_uses_single_instructions_for_bit_builtins() {
     let source = "fn f(x: u64, y: i32, n: u32) -> u64 {
@@ -317,12 +319,10 @@ fn native_code_uses_single_instructions_for_bit_builtins() {
     a ^ b ^ c ^ d ^ e
 }
 fn main() -> u64 { f(12345, -77, 70) }";
-    for flags in [&[][..], &["--no-opt"][..]] {
-        let clif = emit_with("bits", source, "clif", flags);
-        let f = function_section(&clif, "f");
-        for instruction in [" clz ", " ctz ", " popcnt ", " ishl ", " sshr "] {
-            assert!(f.contains(instruction), "{flags:?}: no{instruction}in\n{f}");
-        }
-        assert!(!f.contains("call "), "{flags:?}: a call remains\n{f}");
+    let clif = emit_with("bits", source, "clif", &[]);
+    let f = function_section(&clif, "f");
+    for instruction in [" clz ", " ctz ", " popcnt ", " ishl ", " sshr "] {
+        assert!(f.contains(instruction), "no{instruction}in\n{f}");
     }
+    assert!(!f.contains("call "), "a call remains\n{f}");
 }
