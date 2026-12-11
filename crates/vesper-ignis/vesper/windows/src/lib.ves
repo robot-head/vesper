@@ -7021,8 +7021,9 @@ fn submit_leased_storage_readback(
     let point = FencePoint { runtime: device, timeline: copy.fence, value: COPY_TERMINAL_VALUE };
     let mut resident = resident;
     let tracked = match sample {
-        Option::Some(_) => match descriptor_for_submission(inout resident, point) {
-            Result::Ok(slot) if slot == STORAGE_TEXTURE_VIEW_SLOT => Result::Ok(()),
+        Option::Some(pipeline) => match descriptor_for_submission(inout resident, point) {
+            Result::Ok(slot) if slot == storage_texture_slot(Option::Some(pipeline)) =>
+                Result::Ok(()),
             _ => Result::Err(ResidencyError::DescriptorUnavailable),
         },
         Option::None => record_consumer(inout resident, point),
@@ -7211,8 +7212,8 @@ fn record_storage_sample(
                 StorageSampleBinding::StorageSampleDirectHeap =>
                     set_storage_heap_indices(
                         list,
-                        SrvIdx { index: STORAGE_TEXTURE_VIEW_SLOT },
-                        UavIdx { index: wrapping_u32(STORAGE_OUTPUT_UAV_INDEX) }
+                        SrvIdx { index: storage_texture_slot(Option::Some(sample)) },
+                        UavIdx { index: storage_output_slot(sample.binding) }
                     )?,
             };
             IgnisWin32::DispatchCompute(dispatch, list, 1, 1, 1);
@@ -7242,7 +7243,12 @@ fn prepare_storage_sample_readback(
         )?;
     objects
         .readback = create_buffer(device, HEAP_READBACK, RESOURCE_STATE_COPY_DEST, BUFFER_BYTES)?;
-    create_storage_output_uav(device, sample.heap, objects.intermediate)?;
+    create_storage_output_uav(
+        device,
+        sample.heap,
+        objects.intermediate,
+        storage_output_slot(sample.binding)
+    )?;
     record_storage_sample(objects.list, sample)?;
     record_legacy_transition(
         objects.list,
@@ -7505,7 +7511,27 @@ const RTV_TEXTURE_2D_ARRAY: u32 = 5;
 const SINGLE_RENDER_TARGET_VIEW: u32 = 1;
 const SINGLE_BOUND_DESCRIPTOR_HEAP: u32 = 1;
 const STORAGE_SHADER_DESCRIPTOR_COUNT: u32 = 2;
-const STORAGE_OUTPUT_UAV_INDEX: u64 = 1;
+const STORAGE_TABLE_OUTPUT_SLOT: u32 = 1;
+const RESOURCE_DESCRIPTOR_HEAP_CAPACITY: u32 = 1_000_000;
+const STORAGE_DIRECT_INPUT_SLOT: u32 = RESOURCE_DESCRIPTOR_HEAP_CAPACITY
+    - STORAGE_SHADER_DESCRIPTOR_COUNT;
+const STORAGE_DIRECT_OUTPUT_SLOT: u32 = STORAGE_DIRECT_INPUT_SLOT + STORAGE_TABLE_OUTPUT_SLOT;
+
+fn storage_texture_slot(sample: Option[StorageSamplePipeline]) -> u32 {
+    match sample {
+        Option::Some(pipeline) if pipeline.binding
+            == StorageSampleBinding::StorageSampleDirectHeap =>
+            STORAGE_DIRECT_INPUT_SLOT,
+        _ => STORAGE_TEXTURE_VIEW_SLOT,
+    }
+}
+
+fn storage_output_slot(binding: StorageSampleBinding) -> u32 {
+    match binding {
+        StorageSampleBinding::StorageSampleDirectHeap => STORAGE_DIRECT_OUTPUT_SLOT,
+        StorageSampleBinding::StorageSampleDescriptorTable => STORAGE_TABLE_OUTPUT_SLOT,
+    }
+}
 const UAV_BUFFER_DIMENSION: u32 = 1;
 const DXGI_FORMAT_UNKNOWN: u32 = 0;
 const STORAGE_TEXTURE_VIEW_SLOT: u32 = 0;
@@ -7577,11 +7603,11 @@ fn storage_texture_view(binding: StorageTextureBinding) -> ShaderTextureViewDesc
     }
 }
 
-fn create_storage_output_uav(
+fn shader_descriptor_cpu_handle(
     device: u64,
     heap: u64,
-    resource: u64
-) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    index: u32
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let start = IgnisWin32::decode_shader_view_heap_cpu_start(
         compute_method(heap, DESCRIPTOR_HEAP_CPU_START_SLOT)?
     );
@@ -7600,16 +7626,23 @@ fn create_storage_output_uav(
             if base == 0 || increment == 0 {
                 return Result::Err(FenceProbeError::InvalidInterface);
             }
-            match checked_add_u64(
-                base,
-                wrapping_mul(widen_u64(increment), STORAGE_OUTPUT_UAV_INDEX)
-            ) {
+            match checked_add_u64(base, wrapping_mul(widen_u64(increment), widen_u64(index))) {
                 Option::Some(handle) => handle,
                 Option::None => return Result::Err(FenceProbeError::InvalidInterface),
             }
         },
         _ => return Result::Err(FenceProbeError::InvalidInterface),
     };
+    Result::Ok(handle)
+}
+
+fn create_storage_output_uav(
+    device: u64,
+    heap: u64,
+    resource: u64,
+    index: u32
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let handle = shader_descriptor_cpu_handle(device, heap, index)?;
     let desc = storage_output_uav_desc();
     if let Option::Some(modern) = optional_device15(device)? {
         let result = try_create_storage_output_uav(modern, resource, in desc, handle);
@@ -7675,21 +7708,13 @@ fn create_storage_texture_view(
     device: u64,
     heap: u64,
     resource: u64,
-    binding: StorageTextureBinding
+    binding: StorageTextureBinding,
+    index: u32
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    let start = match encoded_method(heap, DESCRIPTOR_HEAP_CPU_START_SLOT) {
-        Option::Some(method) => IgnisWin32::decode_shader_view_heap_cpu_start(method),
-        Option::None => Option::None,
+    let cpu_handle = match shader_descriptor_cpu_handle(device, heap, index) {
+        Result::Ok(handle) => handle,
+        Result::Err(error) => return Result::Err(StorageNativeError::Device(error)),
     };
-    let start = match start {
-        Option::Some(method) => method,
-        Option::None => return Result::Err(StorageNativeError::ShaderViewUnavailable),
-    };
-    let mut cpu_handle = 0;
-    let _ = IgnisWin32::ShaderViewHeapCpuStart(start, heap, inout cpu_handle);
-    if cpu_handle == 0 {
-        return Result::Err(StorageNativeError::ShaderViewUnavailable);
-    }
     let desc = storage_texture_view(binding);
     let modern = match optional_device15(device) {
         Result::Ok(modern) => modern,
@@ -7775,7 +7800,11 @@ fn open_storage_word_objects(
             .shader_view_heap = create_descriptor_heap(
                 device,
                 SHADER_VIEW_HEAP_KIND,
-                STORAGE_SHADER_DESCRIPTOR_COUNT,
+                if storage_texture_slot(objects.sample) == STORAGE_DIRECT_INPUT_SLOT {
+                    RESOURCE_DESCRIPTOR_HEAP_CAPACITY
+                } else {
+                    STORAGE_SHADER_DESCRIPTOR_COUNT
+                },
                 SHADER_VISIBLE_HEAP
             )?;
     }
@@ -7869,13 +7898,16 @@ fn read_storage_range(
             device,
             objects.shader_view_heap,
             objects.resource,
-            binding
+            binding,
+            storage_texture_slot(objects.sample)
         );
         if let Result::Err(error) = written {
             retire_storage_asset(sink resident, objects.resource)?;
             return Result::Err(error);
         }
-        if bind_resident_descriptor(inout resident, STORAGE_TEXTURE_VIEW_SLOT) != Result::Ok(()) {
+        if bind_resident_descriptor(inout resident, storage_texture_slot(objects.sample))
+            != Result::Ok(())
+        {
             retire_storage_asset(sink resident, objects.resource)?;
             return Result::Err(StorageNativeError::ShaderViewUnavailable);
         }
