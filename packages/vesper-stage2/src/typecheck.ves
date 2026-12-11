@@ -190,7 +190,9 @@ enum ProjectionError: _ {
     InvalidPath = 5,
     DuplicatePath = 6,
     LinearTemporary = 7,
-    SequenceCopy = 8
+    SequenceCopy = 8,
+    BorrowedGeneratorCapture = 9,
+    AffineGeneratorOwner = 10
 }
 
 copy struct ProjectionFault {
@@ -4446,6 +4448,57 @@ fn total_named_builtin(in tc: Tc, name: u32, conv: u32, argc: u64) -> bool {
         || is_op(in tc, name, in "bit_shr")
 }
 
+fn check_generator_frame_field(
+    inout tc: Tc,
+    in a: Ast,
+    frame_expr: u64,
+    field: u64,
+    ty: u32,
+    affine: bool
+) {
+    if tc.projection_fault.is_some() {
+        return;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    if affine
+        && ty != NONE32
+        && tc.types.kind(ty) != TyKind::Infer
+        && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Linear
+    {
+        projection_fault(inout tc, a.ex(field), ProjectionError::AffineGeneratorOwner);
+        return;
+    }
+    let index = a.fn_index(tc.cur_fn);
+    if index == NONE64 {
+        return;
+    }
+    let function = a.function(index);
+    if function.body != frame_expr {
+        return;
+    }
+    let mut value = a.ex(field);
+    if value.kind == X_CALL && value.n == 1 {
+        let callee = a.ex(value.a);
+        if callee.kind == X_NAME && is_op(in tc, n32(callee.a), in "Option::Some") {
+            value = a.ex(call_arg_expr(in a, value, 0));
+        }
+    }
+    if value.kind != X_NAME {
+        return;
+    }
+    for i in 0..function.param_count {
+        let param = a.param(wrapping_add(function.param_start, i));
+        if param.name == n32(value.a)
+            && param.pass == TyPass::In
+            && mode_of(inout tc.types, in tc.names, in tc.world, param.ty, in bounds)
+                != TyMode::Copy
+        {
+            projection_fault(inout tc, value, ProjectionError::BorrowedGeneratorCapture);
+            return;
+        }
+    }
+}
+
 // Where the syntax consumes a value, a captured Copy value is a read
 // and a non-Copy value is a sink. The call/sequence paths separately
 // choose their resolved borrow modes and must not use this wrapper.
@@ -4790,6 +4843,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let nm = n32(e.a);
         let dt = default_type(inout tc.types, expected);
         let (adt, vi, initial) = ctor_info(inout tc, nm, dt);
+        let generator = adt != NONE32 && generator_cursor(in tc.names, in tc.world, nm);
+        let affine_generator = generator && tc.world.adt(adt).mode == TyMode::Affine;
         let mut vars = initial;
         let mut generics = ChunkSeq::new[u32]();
         if adt != NONE32 {
@@ -4822,6 +4877,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
             }
             let actual = check_owned_expr(inout tc, in a, sub, fty);
+            if generator {
+                check_generator_frame_field(inout tc, in a, eid, sub, fty, affine_generator);
+            }
             if declared != NONE32 && generics.len() != 0 {
                 infer(inout tc.types, tc.world.k, declared, actual, in generics, inout vars);
             }
@@ -7610,6 +7668,10 @@ pub fn typecheck_ast_traits(
             "E0306 destructure a temporary linear aggregate before projecting its fields at "
         } else if fault.kind == ProjectionError::SequenceCopy {
             "E1522 cannot copy a non-copy element out of a sequence at "
+        } else if fault.kind == ProjectionError::BorrowedGeneratorCapture {
+            "E0320 a generator cannot capture a shared borrow of a non-copy parameter at "
+        } else if fault.kind == ProjectionError::AffineGeneratorOwner {
+            "E0321 an affine generator cannot own a linear value across suspension at "
         } else {
             "E0304 place is outside the declared parameter projections at "
         };
