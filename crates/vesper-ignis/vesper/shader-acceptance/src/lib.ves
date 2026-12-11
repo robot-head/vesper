@@ -23,9 +23,10 @@ use @vesper/ignis-windows::{
     BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphCopyPass, BufferGraphPass,
     BufferGraphQueue, BufferGraphQueueKind, BufferGraphRaygenPass, BufferGraphResource,
     CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
-    ShaderDeliveryError, close_native_raytracing_pipeline, execute_native_raygen_word,
-    execute_native_raygen_plan, open_verified_raytracing_pipeline_with_miss,
-    store_verified_compute_shader_database, verify_compute_shader_delivery
+    ShaderDeliveryError, build_native_raytracing_scene, close_native_raytracing_pipeline,
+    execute_native_raygen_word, execute_native_raygen_plan,
+    open_verified_raytracing_pipeline_with_miss, store_verified_compute_shader_database,
+    verify_compute_shader_delivery
 };
 use @vesper-std/env::arg;
 use @vesper-std/fs::{IoError, read};
@@ -67,14 +68,17 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss) : write(caller, miss); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3(0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; dx::HitObject hit = dx::HitObject::MakeMiss(RAY_FLAG_NONE, 0, ray); dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, count); }";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss) : write(caller, miss); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; RayQuery<RAY_FLAG_NONE> query; query.TraceRayInline(Scene, RAY_FLAG_NONE, 0xff, ray); while (query.Proceed()) {} if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) { output[DispatchRaysIndex().x] = uint2(data.value, asuint(query.CommittedRayT())); return; } dx::HitObject hit = dx::HitObject::MakeMiss(RAY_FLAG_NONE, 0, ray); dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, count); }";
 // The pinned DXC reflects MissPayload ahead of Params in this library.
 const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 2)";
 const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 2)";
 const RAYGEN_EXPORT: Str = "RayGen";
 const MISS_EXPORT: Str = "Miss";
 const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
-const RAYGEN_PLAN_EXPECTED: u64 = 0x0000000200000014;
+const RAYGEN_PLAN_EXPECTED: u64 = 0x3f00000000000012;
+const TRIANGLE_NEGATIVE_HALF: u32 = 0xbf000000;
+const TRIANGLE_POSITIVE_HALF: u32 = 0x3f000000;
+const TRIANGLE_COORDINATE_BYTES: u64 = 4;
 const RAYGEN_QUEUE: u32 = 0;
 const RAYGEN_COPY_QUEUE: u32 = 1;
 const RAYGEN_UAV: u32 = 0;
@@ -163,6 +167,28 @@ fn verify_raygen_plan(inout pipeline: NativeRaytracingPipeline) -> bool eff [Ffi
             )
 }
 
+fn raygen_triangle() -> ChunkSeq[u8] {
+    let mut positions = ChunkSeq::new[u32]();
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_NEGATIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(0);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    positions.push(TRIANGLE_POSITIVE_HALF);
+    let mut vertices = ChunkSeq::new[u8]();
+    vertices.resize(wrapping_mul(positions.len(), TRIANGLE_COORDINATE_BYTES), 0);
+    for i in 0..positions.len() {
+        vertices.try_write_u32_le(
+            wrapping_mul(i, TRIANGLE_COORDINATE_BYTES),
+            positions.try_get(i).unwrap_or(0)
+        );
+    }
+    vertices
+}
+
 fn verify_raytracing_library(
     in store: ShaderStore,
     in component: Slice[u8],
@@ -239,10 +265,14 @@ fn verify_raytracing_library(
     constants.push(2);
     constants.push(3);
     constants.push(4);
-    let readback = execute_native_raygen_word(inout pipeline, in constants.as_slice());
-    let planned = verify_raygen_plan(inout pipeline);
+    let triangle = raygen_triangle();
+    let built = build_native_raytracing_scene(inout pipeline, in triangle.as_slice());
+    let verified = built == Result::Ok(())
+        && execute_native_raygen_word(inout pipeline, in constants.as_slice())
+            == Result::Ok(RAYGEN_EXPECTED)
+        && verify_raygen_plan(inout pipeline);
     let closed = close_native_raytracing_pipeline(sink pipeline);
-    readback == Result::Ok(RAYGEN_EXPECTED) && planned && closed == Result::Ok(())
+    verified && closed == Result::Ok(())
 }
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {

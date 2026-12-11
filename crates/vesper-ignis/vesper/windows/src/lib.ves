@@ -14059,6 +14059,37 @@ const LIST_DISPATCH_RAYS_SLOT: u64 = 76;
 const RAY_CONSTANTS_ROOT: u32 = 0;
 const RAY_OUTPUT_ROOT: u32 = 1;
 const RAY_CONSTANT_COUNT: u32 = 4;
+const RAY_SCENE_ROOT: u32 = 2;
+const LIST_SET_COMPUTE_ROOT_SRV: u64 = 39;
+const DEVICE_RAY_BUILD_PREFLIGHT: u64 = 63;
+const LIST_BUILD_RAY_STRUCTURE: u64 = 72;
+const RAY_BOTTOM_LEVEL: u32 = 1;
+const RAY_TOP_LEVEL: u32 = 0;
+const RAY_GEOMETRY_TRIANGLES: u32 = 0;
+const RAY_GEOMETRY_OPAQUE: u32 = 1;
+const RAY_NO_INDICES: u32 = 0;
+const RAY_ELEMENTS_ARRAY: u32 = 0;
+const RAY_BUILD_DEFAULT: u32 = 0;
+const RAY_VERTICES_PER_TRIANGLE: u64 = 3;
+const RAY_VERTEX_F32X3_BYTES: u64 = 12;
+const RAY_VERTEX_F32X3_FORMAT: u32 = 6;
+const RAY_GEOMETRY_BYTES: u64 = 56;
+const RAY_INSTANCE_BYTES: u64 = 64;
+const RAY_INSTANCE_ID_MASK_OFFSET: u64 = 48;
+const RAY_INSTANCE_BLAS_OFFSET: u64 = 56;
+const RAY_INSTANCE_MASK_SHIFT: u32 = 24;
+const RAY_INSTANCE_MASK_ALL: u32 = 0xff;
+const RAY_FLOAT_ONE: u32 = 0x3f800000;
+const RAY_TRANSFORM_ROW_BYTES: u64 = 16;
+const RAY_TRANSFORM_SCALAR_BYTES: u64 = 4;
+const RAY_TRANSFORM_ROWS: u64 = 3;
+const RESOURCE_STATE_RAY_STRUCTURE: u32 = 0x400000;
+const RESOURCE_BARRIER_TYPE_UAV: u32 = 2;
+
+copy struct NativeRayScene {
+    bottom: u64,
+    top: u64,
+}
 
 pub linear struct NativeRaytracingPipeline {
     module: u64,
@@ -14066,6 +14097,7 @@ pub linear struct NativeRaytracingPipeline {
     state: u64,
     root: u64,
     records: ChunkSeq[u8],
+    scene: NativeRayScene,
     quarantined: bool,
 }
 
@@ -14273,6 +14305,7 @@ pub fn open_verified_raytracing_pipeline_with_miss(
                 state: state,
                 root: root,
                 records: records,
+                scene: NativeRayScene { bottom: 0, top: 0 },
                 quarantined: false
             }),
         Result::Err(error) => {
@@ -14291,6 +14324,7 @@ copy struct RaygenBinding {
     root: u64,
     table: u64,
     has_miss: bool,
+    scene: u64,
 }
 
 fn raygen_binding(in pipeline: NativeRaytracingPipeline, table: u64) -> RaygenBinding {
@@ -14298,7 +14332,8 @@ fn raygen_binding(in pipeline: NativeRaytracingPipeline, table: u64) -> RaygenBi
         state: pipeline.state,
         root: pipeline.root,
         table: table,
-        has_miss: pipeline.records.len() > RAY_SHADER_IDENTIFIER_BYTES
+        has_miss: pipeline.records.len() > RAY_SHADER_IDENTIFIER_BYTES,
+        scene: pipeline.scene.top
     }
 }
 
@@ -14365,11 +14400,24 @@ fn record_raygen(
     IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, third, 2);
     IgnisWin32::SetComputeRootConstant(set_constant, list, RAY_CONSTANTS_ROOT, fourth, 3);
     IgnisWin32::SetComputeAddress(set_uav, list, RAY_OUTPUT_ROOT, output_address);
+    if binding.scene != 0 {
+        let Option::Some(set_scene) = IgnisWin32::decode_set_compute_address(
+            compute_method(list, LIST_SET_COMPUTE_ROOT_SRV)?
+        ) else {
+            return Result::Err(FenceProbeError::InvalidInterface);
+        };
+        IgnisWin32::SetComputeAddress(
+            set_scene,
+            list,
+            RAY_SCENE_ROOT,
+            native_buffer_address(binding.scene)?
+        );
+    }
     IgnisWin32::DispatchRays(dispatch, list, in desc);
     Result::Ok(())
 }
 
-fn upload_raygen_records(
+fn upload_aligned_words(
     in bytes: ChunkSeq[u8],
     upload: u64
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
@@ -14381,6 +14429,289 @@ fn upload_raygen_records(
         let _ = transfer_cpu_word_at(upload, true, word, offset)?;
     }
     Result::Ok(())
+}
+
+copy struct RaySceneUploads {
+    vertices: u64,
+    instances: u64,
+    bottom_scratch: u64,
+    top_scratch: u64,
+    geometry: u64,
+}
+
+fn release_ray_scene(scene: NativeRayScene) -> bool eff [Ffi[IgnisWin32]] {
+    let top_released = release_if_present(scene.top);
+    let bottom_released = release_if_present(scene.bottom);
+    top_released && bottom_released
+}
+
+fn release_ray_scene_uploads(uploads: RaySceneUploads) -> bool eff [Ffi[IgnisWin32]] {
+    let vertices = release_if_present(uploads.vertices);
+    let instances = release_if_present(uploads.instances);
+    let bottom_scratch = release_if_present(uploads.bottom_scratch);
+    let top_scratch = release_if_present(uploads.top_scratch);
+    let geometry = free_local_if_present(uploads.geometry);
+    vertices && instances && bottom_scratch && top_scratch && geometry
+}
+
+fn record_ray_structure_barrier(
+    list: u64,
+    resource: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let Option::Some(barrier) = IgnisWin32::decode_legacy_barriers(
+        compute_method(list, LIST_RESOURCE_BARRIER_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let desc = LegacyTransition {
+        kind: RESOURCE_BARRIER_TYPE_UAV,
+        flags: RESOURCE_BARRIER_FLAG_NONE,
+        resource: resource,
+        subresource: 0,
+        before: 0,
+        after: 0,
+        padding: 0
+    };
+    IgnisWin32::LegacyBarriers(barrier, list, SINGLE_BARRIER, in desc);
+    Result::Ok(())
+}
+
+fn record_ray_structure(
+    device: u64,
+    list: u64,
+    in inputs: RayBuildInputs,
+    inout result: u64,
+    inout scratch: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let preflight = IgnisWin32::decode_ray_build_preflight(
+        compute_method(device, DEVICE_RAY_BUILD_PREFLIGHT)?
+    );
+    let build = IgnisWin32::decode_build_ray_structure(
+        compute_method(list, LIST_BUILD_RAY_STRUCTURE)?
+    );
+    let (Option::Some(preflight), Option::Some(build)) = (preflight, build) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let mut sizes = RayBuildSizes { result_bytes: 0, scratch_bytes: 0, update_bytes: 0 };
+    IgnisWin32::RayBuildPreflight(preflight, device, in inputs, inout sizes);
+    if sizes.result_bytes == 0 || sizes.scratch_bytes == 0 {
+        return Result::Err(FenceProbeError::InvalidResourceAllocation);
+    }
+    let mut desc = buffer_desc(sizes.result_bytes);
+    desc.flags = RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    result = create_committed_resource(
+        device,
+        HEAP_DEFAULT,
+        RESOURCE_STATE_RAY_STRUCTURE,
+        in desc
+    )?;
+    desc.width = sizes.scratch_bytes;
+    scratch = create_committed_resource(
+        device,
+        HEAP_DEFAULT,
+        RESOURCE_STATE_UNORDERED_ACCESS,
+        in desc
+    )?;
+    let build_desc = RayBuildDesc {
+        destination: native_buffer_address(result)?,
+        inputs: inputs,
+        source: 0,
+        scratch: native_buffer_address(scratch)?
+    };
+    IgnisWin32::BuildRayStructure(build, list, in build_desc, 0, 0);
+    record_ray_structure_barrier(list, result)
+}
+
+fn write_triangle_geometry(
+    address: u64,
+    vertex_address: u64,
+    vertex_count: u32
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let geometry = RayTriangleGeometry {
+        kind: RAY_GEOMETRY_TRIANGLES,
+        flags: RAY_GEOMETRY_OPAQUE,
+        transform: 0,
+        index_format: RAY_NO_INDICES,
+        vertex_format: RAY_VERTEX_F32X3_FORMAT,
+        index_count: 0,
+        vertex_count: vertex_count,
+        indices: 0,
+        vertices: vertex_address,
+        stride: RAY_VERTEX_F32X3_BYTES
+    };
+    let mut written = 0;
+    let status = IgnisWin32::write_ray_geometry(
+        IgnisWin32::GetCurrentProcess(),
+        address,
+        in geometry,
+        RAY_GEOMETRY_BYTES,
+        inout written
+    );
+    if status == 0 || written != RAY_GEOMETRY_BYTES {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    Result::Ok(())
+}
+
+fn ray_scene_instance(bottom_address: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(RAY_INSTANCE_BYTES, 0);
+    for row in 0..RAY_TRANSFORM_ROWS {
+        let offset = wrapping_mul(row, RAY_TRANSFORM_ROW_BYTES + RAY_TRANSFORM_SCALAR_BYTES);
+        bytes.try_write_u32_le(offset, RAY_FLOAT_ONE);
+    }
+    bytes.try_write_u32_le(
+        RAY_INSTANCE_ID_MASK_OFFSET,
+        wrapping_shl_u32(RAY_INSTANCE_MASK_ALL, RAY_INSTANCE_MASK_SHIFT)
+    );
+    bytes.try_write_u64_le(RAY_INSTANCE_BLAS_OFFSET, bottom_address);
+    bytes
+}
+
+fn build_ray_scene(
+    device: u64,
+    in vertices: Slice[u8],
+    vertex_count: u32,
+    inout scene: NativeRayScene,
+    inout uploads: RaySceneUploads,
+    inout copy: CopyObjects
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let iid = command_list4_iid();
+    copy.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
+    copy.fence = create_fence(device, 0)?;
+    copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+    copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
+    let mut padded = ChunkSeq::new[u8]();
+    padded.extend(in vertices);
+    let alignment_mask = wrapping_sub(BUFFER_BYTES, 1);
+    padded.resize(wrapping_add(vertices.len(), alignment_mask) & ~alignment_mask, 0);
+    uploads
+        .vertices = create_buffer(device, HEAP_UPLOAD, RESOURCE_STATE_GENERIC_READ, padded.len())?;
+    upload_aligned_words(in padded, uploads.vertices)?;
+    uploads.geometry = IgnisWin32::LocalAlloc(LOCAL_ALLOC_FIXED, RAY_GEOMETRY_BYTES);
+    if uploads.geometry == 0 {
+        return Result::Err(FenceProbeError::InvalidResourceAllocation);
+    }
+    write_triangle_geometry(
+        uploads.geometry,
+        native_buffer_address(uploads.vertices)?,
+        vertex_count
+    )?;
+    let bottom = RayBuildInputs {
+        kind: RAY_BOTTOM_LEVEL,
+        flags: RAY_BUILD_DEFAULT,
+        count: 1,
+        layout: RAY_ELEMENTS_ARRAY,
+        inputs: uploads.geometry
+    };
+    record_ray_structure(
+        device,
+        copy.list,
+        in bottom,
+        inout scene.bottom,
+        inout uploads.bottom_scratch
+    )?;
+    let instance = ray_scene_instance(native_buffer_address(scene.bottom)?);
+    uploads
+        .instances = create_buffer(
+            device,
+            HEAP_UPLOAD,
+            RESOURCE_STATE_GENERIC_READ,
+            RAY_INSTANCE_BYTES
+        )?;
+    upload_aligned_words(in instance, uploads.instances)?;
+    let top = RayBuildInputs {
+        kind: RAY_TOP_LEVEL,
+        flags: RAY_BUILD_DEFAULT,
+        count: 1,
+        layout: RAY_ELEMENTS_ARRAY,
+        inputs: native_buffer_address(uploads.instances)?
+    };
+    record_ray_structure(device, copy.list, in top, inout scene.top, inout uploads.top_scratch)?;
+    let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
+    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    Result::Ok(())
+}
+
+/// Builds a scene with one identity instance of opaque, non-indexed triangles.
+/// Vertices use tightly packed little-endian float32 positions. The pipeline
+/// binds the resulting scene as a root SRV at parameter two.
+pub fn build_native_raytracing_scene(
+    inout pipeline: NativeRaytracingPipeline,
+    in vertices: Slice[u8]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let count = vertices.len() / RAY_VERTEX_F32X3_BYTES;
+    if pipeline.quarantined
+        || pipeline.scene.top != 0
+        || count == 0
+        || count != widen_u64(wrapping_u32(count))
+        || count % RAY_VERTICES_PER_TRIANGLE != 0
+        || vertices.len() % RAY_VERTEX_F32X3_BYTES != 0
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let mut scene = NativeRayScene { bottom: 0, top: 0 };
+    let mut uploads = RaySceneUploads {
+        vertices: 0,
+        instances: 0,
+        bottom_scratch: 0,
+        top_scratch: 0,
+        geometry: 0
+    };
+    let mut copy = CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
+    };
+    let result = build_ray_scene(
+        pipeline.device,
+        in vertices,
+        wrapping_u32(count),
+        inout scene,
+        inout uploads,
+        inout copy
+    );
+    if buffer_graph_completion_uncertain(in result) {
+        pipeline.quarantined = true;
+        pipeline.scene = scene;
+    } else {
+        let uploads_released = release_ray_scene_uploads(uploads);
+        let copy_released = release_copy_objects(copy);
+        let mut scene_released = true;
+        match result {
+            Result::Ok(_) => pipeline.scene = scene,
+            Result::Err(_) => scene_released = release_ray_scene(scene),
+        };
+        if !uploads_released || !copy_released || !scene_released {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+    }
+    match result {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    }
+}
+
+fn command_list4_iid() -> Guid {
+    Guid {
+        data1: 0x8754318e,
+        data2: 0xd3a9,
+        data3: 0x4541,
+        byte0: 0x98,
+        byte1: 0xcf,
+        byte2: 0x64,
+        byte3: 0x5b,
+        byte4: 0x50,
+        byte5: 0xdc,
+        byte6: 0x48,
+        byte7: 0x74
+    }
 }
 
 fn record_buffer_graph_raygen(
@@ -14406,19 +14737,7 @@ fn record_buffer_graph_raygen(
     let Option::Some(binding) = objects.raygen else {
         return Result::Err(FenceProbeError::UnsupportedCopyPlan);
     };
-    let iid = Guid {
-        data1: 0x8754318e,
-        data2: 0xd3a9,
-        data3: 0x4541,
-        byte0: 0x98,
-        byte1: 0xcf,
-        byte2: 0x64,
-        byte3: 0x5b,
-        byte4: 0x50,
-        byte5: 0xdc,
-        byte6: 0x48,
-        byte7: 0x74
-    };
+    let iid = command_list4_iid();
     let allocator = create_allocator(device, queue.kind)?;
     objects.allocators.push(allocator);
     let list = create_list_with_iid(device, allocator, queue.kind, in iid)?;
@@ -14455,7 +14774,7 @@ pub fn execute_native_raygen_plan(
         Result::Ok(table) => table,
         Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     };
-    let result = match upload_raygen_records(in pipeline.records, table) {
+    let result = match upload_aligned_words(in pipeline.records, table) {
         Result::Err(error) => Result::Err(error),
         Result::Ok(_) => {
             let shader = ChunkSeq::new[u8]();
@@ -14508,7 +14827,7 @@ fn dispatch_raygen_word(
         RESOURCE_STATE_GENERIC_READ,
         pipeline.records.len()
     )?;
-    upload_raygen_records(in pipeline.records, copy.upload)?;
+    upload_aligned_words(in pipeline.records, copy.upload)?;
     let values = (
         constants.try_get(0).unwrap_or(0),
         constants.try_get(1).unwrap_or(0),
@@ -14586,6 +14905,7 @@ pub fn close_native_raytracing_pipeline(
         state,
         root,
         records: _,
+        scene,
         quarantined
     } = pipeline;
     if quarantined {
@@ -14594,8 +14914,9 @@ pub fn close_native_raytracing_pipeline(
         ));
     }
     let root_released = release_interface(root);
+    let scene_released = release_ray_scene(scene);
     release_graph_runtime(module, device, state)?;
-    if !root_released {
+    if !root_released || !scene_released {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     Result::Ok(())
