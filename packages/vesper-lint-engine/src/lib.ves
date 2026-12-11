@@ -10,13 +10,15 @@ use @vesper/check-data::world::{field_step};
 use @vesper/check-diagnostics::{CheckedFields, checked_fields, is_clean_decline};
 use @vesper/ast::{Ast, ConfNode, ItemNode, expr_at, list_at, list_len, none};
 use @vesper/check-lower-input::{
-    LintFacts, LintWorld, lint_body_start, lint_effect_count, lint_effect_json, lint_facts,
-    lint_facts_in_graph, lint_fn_node, lint_name_bytes, lint_opaque_text, lint_param_name,
-    lint_shorthand_candidates, lint_sorted_functions, lint_world_with_target,
-    post_checks_from_source
+    DECLINED_LINT_TYPE_COMPLEXITY, LintFacts, LintWorld, lint_body_start, lint_effect_count,
+    lint_effect_json, lint_facts, lint_facts_in_graph, lint_fn_node, lint_name_bytes,
+    lint_opaque_text, lint_param_name, lint_shorthand_candidates, lint_sorted_functions,
+    lint_world_with_target, post_checks_from_source
 };
 use @vesper/check-lower-input::lint_surface::{lint_param_node};
-use @vesper/check-lower-input::lint_input::{lint_checked_parameter_type};
+use @vesper/check-lower-input::lint_input::{
+    LINT_DECLINED_TYPE_COMPLEXITY, lint_checked_parameter_type
+};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/front::{Tokens};
 use @vesper/front::diag::{diags_new};
@@ -35,8 +37,8 @@ use @vesper/lint::policy::{
 use @vesper/sugar::driver::{Imports, PackageSugarCandidate, expand_module, imports_none};
 use @vesper/sugar::reverse::{DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_matches};
 use self::idioms::{
-    BOOLEAN_IF, IdiomFinding, idiom_boolean_replacement, idiom_findings, idiom_message,
-    syntax_idiom_findings
+    BOOLEAN_IF, LENGTH_ZERO, IdiomFinding, idiom_boolean_replacement, idiom_findings, idiom_message,
+    length_zero_replacement, syntax_idiom_findings
 };
 use self::authority::{UNUSED_AUTHORITY, capability_name};
 pub use self::authority::{collect_authority};
@@ -48,11 +50,11 @@ use self::substructural_lints::{
     substructural_replacement, substructural_rule
 };
 pub use self::sugar_import::{checked_sugar_equivalent, lint_sugar_world};
-use self::preflight::{preflight_admits};
+use self::preflight::{CANDIDATE_LIMIT, TYPE_NESTING_LIMIT, preflight_admits};
 use self::scoped::{Scopes, effective_level, read_scopes};
 use self::sugar_import::{lexical_standard, plan_sugar_import};
 use self::generated::{overlaps_generated};
-pub use self::errors::{Refusal, invalid_report, lint_refusal};
+pub use self::errors::{Refusal, invalid_report, lint_preflight_refusal, lint_refusal};
 pub use self::generated::{GeneratedRange, read_generated_ranges};
 
 // `Limits::default()` of crates/vesper-lint/src/lib.rs.
@@ -67,7 +69,7 @@ const SUGAR_IMPORT_EDIT_COUNT: u64 = 2;
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_CONFORMANCE: u8 = 6;
 // `MAX_BYTES` of src/lint_commands.rs: the largest source linted.
-pub const MAX_SOURCE_BYTES: u64 = 262144;
+pub use self::preflight::{MAX_SOURCE_BYTES, SOURCE_LIMIT};
 
 // The reasons of `Skipped` below `OPAQUE` (port.rs `SKIP_REASONS`), and the
 // first code that names an `Opaque` action.
@@ -127,6 +129,10 @@ fn declined_run() -> LintRun {
         candidate: ChunkSeq::new[u8](),
         error: String::new()
     }
+}
+
+pub fn lint_source_limit_run() -> LintRun {
+    failed_run(in SOURCE_LIMIT)
 }
 
 fn failed_run(in message: Str) -> LintRun {
@@ -1300,6 +1306,7 @@ pub fn lint_prepare_package_sugar(
         in generated,
         fix,
         semver_safe,
+        in Option::None,
         inout expected_expansion
     )
 }
@@ -1330,8 +1337,16 @@ pub fn lint_prepare_package(
         in generated,
         fix,
         semver_safe,
+        in Option::None,
         inout expected_expansion
     )
+}
+
+pub struct PackageLintModule {
+    pub text: String,
+    pub ast: Ast,
+    pub base: u64,
+    pub native_regions: bool,
 }
 
 pub fn lint_prepare_package_with_authority(
@@ -1345,6 +1360,7 @@ pub fn lint_prepare_package_with_authority(
     in generated: Slice[GeneratedRange],
     fix: bool,
     semver_safe: bool,
+    in checked: Option[PackageLintModule],
     inout expected_expansion: ChunkSeq[u8]
 ) -> LintRun {
     let ok: u64 = 0;
@@ -1356,11 +1372,26 @@ pub fn lint_prepare_package_with_authority(
     if levels.len() < lint_count() {
         return failed_run(in policy_error_message(error));
     }
-    // This pass nominates sugar against graph imports. Lowering the authored
-    // module in isolation would resolve helpers differently and repeat the
-    // checked work done by overlay replay.
-    let mut pass = syntax_pass(in bytes, in levels.as_slice());
-    if pass.declined || pass.error.as_bytes().len() != 0 {
+    let mut pass = match checked {
+        Option::Some(module) =>
+            analyze_package_pass(
+                in bytes,
+                in levels.as_slice(),
+                semver_safe,
+                in module.text.as_str(),
+                in module.ast,
+                module.base,
+                module.native_regions
+            ),
+        Option::None => syntax_pass(in bytes, in levels.as_slice()),
+    };
+    if pass.declined {
+        pass = syntax_pass(in bytes, in levels.as_slice());
+    }
+    if pass.error.as_bytes().len() != 0 {
+        return failed_run(in pass.error.as_str());
+    }
+    if pass.declined {
         return lint_prepare_with_provenance(in bytes, json, in config, false, false, in generated);
     }
     apply_generated_ranges(inout pass, in bytes, in generated);
@@ -1391,7 +1422,9 @@ pub fn lint_prepare_package_with_authority(
                 }
                 let standard = lexical_standard(in m.name.as_slice(), in candidates);
                 let rule = rule_for_number(
-                    if standard {
+                    if m.comprehension_or_tag {
+                        COMPREHENSION
+                    } else if standard {
                         CODE_NUMBER_STD_SUGAR
                     } else {
                         CODE_NUMBER_SUGAR
@@ -1480,6 +1513,7 @@ pub fn lint_prepare_package_with_authority(
     let mut excluded = ChunkSeq::new[GeneratedRange]();
     excluded.extend(in generated);
     excluded.extend(in pass.excluded_bodies.as_slice());
+    let mut over_limit = false;
     if let Option::Some(plan) = plan_sugar_import(
         in source,
         in imports,
@@ -1489,21 +1523,17 @@ pub fn lint_prepare_package_with_authority(
         in levels.as_slice(),
         in excluded.as_slice(),
         rule_for_number(CODE_NUMBER_STD_SUGAR),
-        rule_for_number(CODE_NUMBER_SUGAR)
+        rule_for_number(CODE_NUMBER_SUGAR),
+        rule_for_number(COMPREHENSION),
+        inout over_limit
     ) {
-        let rule = rule_for_number(
-            if plan.standard {
-                CODE_NUMBER_STD_SUGAR
-            } else {
-                CODE_NUMBER_SUGAR
-            }
-        );
+        let rule = plan.rule;
         let mut finding = no_found();
         finding.code = wrapping_add(CODE_CATALOG_BASE, rule);
         finding.start = plan.start;
         finding.end = plan.end;
         let needs_import = plan.path.len() != 0;
-        if !needs_import {
+        if !needs_import || rule == rule_for_number(COMPREHENSION) {
             let mut other_items = ChunkSeq::with_capacity[Found](pass.items.len());
             for item in pass.items.as_slice() {
                 if item.code == finding.code
@@ -1583,6 +1613,8 @@ pub fn lint_prepare_package_with_authority(
             pass.denied = wrapping_add(pass.denied, 1);
         }
         pass.items.push(finding);
+    } else if fix && over_limit {
+        return failed_run(in CANDIDATE_LIMIT);
     }
     let stdout = render_report(
         in pass,
@@ -1871,6 +1903,8 @@ fn analyze_checked_pass(
         inout code
     ) {
         Option::Some(w) => w,
+        Option::None if code == DECLINED_LINT_TYPE_COMPLEXITY =>
+            return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT)),
         Option::None => return empty_pass(true, String::new()),
     };
     let facts = if package_graph {
@@ -1878,6 +1912,9 @@ fn analyze_checked_pass(
     } else {
         lint_facts(in ast, inout world)
     };
+    if facts.declined == LINT_DECLINED_TYPE_COMPLEXITY {
+        return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT));
+    }
     if facts.declined != 0 {
         return empty_pass(true, String::new());
     }
@@ -2429,6 +2466,8 @@ fn analyze_checked_pass(
                 }
                 let replacement = if item.code == BOOLEAN_IF {
                     idiom_boolean_replacement(in ast, in tokens, in checked_bytes, item)
+                } else if item.code == LENGTH_ZERO {
+                    length_zero_replacement(in world, in tokens, in checked_bytes, item)
                 } else if perf_rule(item.code) {
                     perf_replacement(in tokens, in checked_bytes, item, in perf_repairs)
                 } else {
@@ -3505,7 +3544,7 @@ fn prepare_lint_pass(
     if removed > bytes.len()
         || inserted > wrapping_sub(MAX_SOURCE_BYTES, wrapping_sub(bytes.len(), removed))
     {
-        return failed_run(in "autofix candidate exceeds 256 KiB limit");
+        return failed_run(in CANDIDATE_LIMIT);
     }
 
     // Encode scheduled edits and apply via @vesper/lint::apply_edits.
@@ -3558,7 +3597,7 @@ fn prepare_lint_pass(
     };
     if apply_err != 0 {
         if apply_err == EDIT_APPLY_FAILURE_CANDIDATE {
-            return failed_run(in "autofix candidate exceeds 256 KiB limit");
+            return failed_run(in CANDIDATE_LIMIT);
         } else if apply_err == EDIT_APPLY_FAILURE_STALE {
             return failed_run(in "autofix rejected overlapping or stale source edit");
         }
@@ -3862,6 +3901,40 @@ test {
         contains(in found.stdout.as_slice(), in "\"code\": \"L0503\"")
             && contains(in count.stdout.as_slice(), in "use count{...}")
             && !contains(in ignored.stdout.as_slice(), in "\"code\": \"L0503\"")
+    }
+
+    fn test_l0503_constant_parser_fold_respects_its_policy() -> bool {
+        let source = "sugar decimal: tag { rule (decimal $text:expr) => { parse_decimal($text) } }\nfn parse_decimal(text: Str) -> u64 { if text == \"42\" { 42 } else { 0 } }\nfn f() -> u64 { parse_decimal(\"42\") }";
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let mut expansion = ChunkSeq::new[u8]();
+        let fixed = lint_prepare_package_sugar(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nuse_compile_graph_sugar = \"allow\"",
+            in imports_none(),
+            in candidates,
+            in generated.as_slice(),
+            true,
+            true,
+            inout expansion
+        );
+        let suppressed = lint_prepare_package_sugar(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nuse_comprehension_or_tag = \"allow\"",
+            in imports_none(),
+            in candidates,
+            in generated.as_slice(),
+            true,
+            true,
+            inout expansion
+        );
+        contains(in fixed.stdout.as_slice(), in "\"code\": \"L0503\"")
+            && !contains(in fixed.stdout.as_slice(), in "\"code\": \"L0502\"")
+            && contains(in fixed.candidate.as_slice(), in "decimal\"42\"")
+            && suppressed.candidate.len() == 0
+            && !contains(in suppressed.stdout.as_slice(), in "\"code\": \"L0503\"")
     }
 
     fn test_sugar_fold_l0502_and_transactional_fix() -> bool {

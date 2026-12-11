@@ -8,13 +8,14 @@ use @vesper/driver-front::host::{
 };
 use @vesper/driver-front::lint_sugar::{LintSugarGraph};
 use @vesper/driver-front::load::{
-    GraphRead, SourceOverlay, has_standard_catalog, read_graph_overlays, read_graph_with,
-    read_lint_graph, read_lint_graph_with
+    GraphRead, SourceOverlay, has_standard_catalog, read_lint_graph, read_lint_graph_with,
+    read_lint_package_graph
 };
 use @vesper/lint-engine::{
-    LintRun, MAX_SOURCE_BYTES, collect_authority, lint_prepare_checked_graph,
-    lint_prepare_package_sugar, lint_prepare_package_with_authority, lint_prepare_with_provenance,
-    lint_prepare_package_body, lint_sugar_world, checked_sugar_equivalent, read_generated_ranges
+    LintRun, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT, collect_authority,
+    lint_prepare_checked_graph, lint_prepare_package_sugar, lint_prepare_package_with_authority,
+    lint_prepare_with_provenance, lint_prepare_package_body, lint_source_limit_run,
+    lint_sugar_world, checked_sugar_equivalent, read_generated_ranges
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path};
 use self::lint_transaction::{PackageEdit};
@@ -62,6 +63,7 @@ pub fn lint_checked_package(
         windows,
         in file.as_slice(),
         in source,
+        MAX_SOURCE_BYTES,
         inout lint
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
@@ -101,7 +103,9 @@ pub fn lint_checked_package(
                     Option::None
                 }
             };
-            stage2_heap_reset(check_scratch);
+            if fix {
+                stage2_heap_reset(check_scratch);
+            }
             let authority_complete = match checked {
                 Option::Some(complete) => complete,
                 Option::None => {
@@ -147,6 +151,12 @@ pub fn lint_checked_package(
                     error: String::new()
                 });
             }
+            let checked_module = lint_checked_module(
+                in session,
+                in file.as_slice(),
+                in source,
+                native_regions_for_target(in target)
+            );
             let report = lint_prepare_package_with_authority(
                 in source,
                 json,
@@ -158,9 +168,14 @@ pub fn lint_checked_package(
                 in generated.as_slice(),
                 false,
                 false,
+                in checked_module,
                 inout expected_expansion
             );
             Option::Some(report)
+        },
+        GraphRead::GraphSourceLimit => {
+            stage2_heap_reset(scratch);
+            Option::Some(lint_source_limit_run())
         },
         _ => {
             stage2_heap_reset(scratch);
@@ -169,48 +184,87 @@ pub fn lint_checked_package(
     }
 }
 
+fn lint_checked_module(
+    in session: HostSession,
+    in file: Slice[u8],
+    in source: Slice[u8],
+    native_regions: bool
+) -> Option[PackageLintModule] eff [Ffi[StdFs]] {
+    let base = dh_lint_module_base(in session, in file, in source)?;
+    let text = dh_session_text(in session)?;
+    let ast = dh_session_ast(in session, in text.as_str())?;
+    Option::Some(PackageLintModule { text, ast, base, native_regions })
+}
+
+pub const LINT_WORD_BYTES: u64 = 8;
+
+fn read_lint_overlay(
+    inout session: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in source: Slice[u8]
+) -> GraphRead eff [Ffi[StdFs]] {
+    if source.len() > MAX_SOURCE_BYTES {
+        return GraphRead::GraphSourceLimit;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in file);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in source);
+    let mut overlays = ChunkSeq::new[SourceOverlay]();
+    overlays.push(SourceOverlay { path, text });
+    read_lint_package_graph(
+        inout session,
+        in root,
+        in target,
+        windows,
+        sink overlays,
+        MAX_SOURCE_BYTES
+    )
+}
+
 pub fn lint_package_paths(
     in root: Slice[u8],
     in target: Slice[u8],
     windows: bool,
     inout paths: ChunkSeq[u8],
-    capacity: u64,
-    inout has_sugar: bool
-) -> bool eff [Ffi[StdFs]] {
+    capacity: u64
+) -> Result[bool, Str] eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
-    let ok = match read_graph_overlays(
+    let graph_required = "package lint requires a checked package graph";
+    let result = match read_lint_package_graph(
         inout session,
         in root,
-        target.len() != 0,
         in target,
         windows,
-        false,
-        sink ChunkSeq::new[SourceOverlay]()
+        sink ChunkSeq::new[SourceOverlay](),
+        MAX_SOURCE_BYTES
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let found = dh_lint_root_paths(in bytes.as_slice());
+            if found.len() > capacity {
+                stage2_heap_reset(scratch);
+                return Result::Err(graph_required);
+            }
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
             if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
                 && dh_lint_package_clean(in session)
             {
-                let found = dh_lint_root_paths(in session);
-                if found.len() <= capacity {
-                    paths.extend(in found.as_slice());
-                    has_sugar = dh_lint_has_sugar(in session)
-                        || has_standard_catalog(in root, windows);
-                    true
-                } else {
-                    false
-                }
+                paths.extend(in found.as_slice());
+                Result::Ok(dh_lint_has_sugar(in session) || has_standard_catalog(in root, windows))
             } else {
-                false
+                Result::Err(graph_required)
             }
         },
-        _ => false,
+        GraphRead::GraphSourceLimit => Result::Err(SOURCE_LIMIT),
+        _ => Result::Err(graph_required),
     };
     stage2_heap_reset(scratch);
-    ok
+    result
 }
 
 const BATCH_REPORT_BYTES: u64 = 4194304;
@@ -283,8 +337,6 @@ pub fn lint_buffered_plan(
     let mut current = ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES);
     current.extend(in source);
     let mut next = batch_buffers();
-    let mut verified_report = ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES);
-    let mut verified_expansion = ChunkSeq::with_capacity[u8](BATCH_EXPANSION_BYTES);
     for _round in 1..MAX_FIX_ROUNDS {
         if !check_overlay(
             in root,
@@ -298,50 +350,12 @@ pub fn lint_buffered_plan(
         ) {
             return false;
         }
-        if buffers.expansion.len() == 0 {
-            current.clear();
-            current.extend(in buffers.candidate.as_slice());
-            if !lint_plan_round(
-                has_sugar,
-                in root,
-                in target,
-                windows,
-                in path,
-                in current.as_slice(),
-                json,
-                in config,
-                true,
-                semver_safe,
-                true,
-                inout next
-            ) {
-                buffers.error.extend(in next.error.as_slice());
-                return false;
-            }
-            if next.candidate.len() == 0 || next.candidate.as_slice().eq(in current.as_slice()) {
-                buffers.denied = next.denied;
-                return true;
-            }
-            buffers.report.clear();
-            buffers.report.extend(in next.report.as_slice());
-            buffers.candidate.clear();
-            buffers.candidate.extend(in next.candidate.as_slice());
-            buffers.expansion.clear();
-            buffers.expansion.extend(in next.expansion.as_slice());
-            buffers.denied = next.denied;
-            continue;
-        }
-        if buffers.fold_base.len() == 0 {
+        if buffers.expansion.len() != 0 && buffers.fold_base.len() == 0 {
             buffers.fold_base.extend(in current.as_slice());
         }
-        // Keep the proved edit separately while discovering the next fold.
-        // The next plan reuses the graph scratch heap.
+        // Preserve the proved candidate while the next plan reuses scratch.
         current.clear();
         current.extend(in buffers.candidate.as_slice());
-        verified_report.clear();
-        verified_report.extend(in buffers.report.as_slice());
-        verified_expansion.clear();
-        verified_expansion.extend(in buffers.expansion.as_slice());
         if !lint_plan_round(
             has_sugar,
             in root,
@@ -354,19 +368,22 @@ pub fn lint_buffered_plan(
             true,
             semver_safe,
             true,
-            inout buffers
+            inout next
         ) {
+            buffers.error.extend(in next.error.as_slice());
             return false;
         }
-        if buffers.candidate.len() == 0 || buffers.candidate.as_slice().eq(in current.as_slice()) {
-            buffers.report.clear();
-            buffers.report.extend(in verified_report.as_slice());
-            buffers.candidate.clear();
-            buffers.candidate.extend(in current.as_slice());
-            buffers.expansion.clear();
-            buffers.expansion.extend(in verified_expansion.as_slice());
+        if next.candidate.len() == 0 || next.candidate.as_slice().eq(in current.as_slice()) {
+            buffers.denied = next.denied;
             return true;
         }
+        buffers.report.clear();
+        buffers.report.extend(in next.report.as_slice());
+        buffers.candidate.clear();
+        buffers.candidate.extend(in next.candidate.as_slice());
+        buffers.expansion.clear();
+        buffers.expansion.extend(in next.expansion.as_slice());
+        buffers.denied = next.denied;
     }
     buffers
         .error
@@ -490,7 +507,7 @@ fn lint_buffered_graph_body(
         semver_safe
     ) {
         run.declined
-            || (only_edit && run.candidate.len() == 0)
+            || (only_edit && run.error.as_bytes().len() == 0 && run.candidate.len() == 0)
             || retain_batch_plan(in run, in "".as_bytes(), inout buffers)
     } else {
         true
@@ -516,13 +533,11 @@ fn lint_graph_body_plan(
     };
     let file = canonical?;
     let mut session = host_session_new();
-    let graph = read_graph_with(
+    let graph = read_lint_overlay(
         inout session,
         in root,
-        target.len() != 0,
         in target,
         windows,
-        false,
         in file.as_slice(),
         in source
     );
@@ -550,6 +565,7 @@ fn lint_graph_body_plan(
                 native_regions_for_target(in target)
             ))
         },
+        GraphRead::GraphSourceLimit => Option::Some(lint_source_limit_run()),
         _ => Option::None,
     }
 }
@@ -621,6 +637,20 @@ fn lint_batch_file(
         }
         return Option::Some(run);
     }
+    if !fix {
+        return lint_checked_package(
+            in root,
+            in target,
+            windows,
+            in path,
+            in source,
+            json,
+            in config,
+            false,
+            false,
+            inout expanded
+        );
+    }
     let file = handle Fail[IoError] in {
         canonicalize_path(in path)
     } with {
@@ -637,9 +667,11 @@ fn lint_batch_file(
         in file.as_slice(),
         in source,
         overlay,
+        MAX_SOURCE_BYTES,
         inout lint
     ) {
         GraphRead::GraphReadDone(_, _, _, _) => {},
+        GraphRead::GraphSourceLimit => return Option::Some(lint_source_limit_run()),
         _ => return Option::None,
     };
     if let Option::Some(info) = lint {
@@ -676,14 +708,13 @@ pub fn lint_recheck_batch(
         }
     }
     let mut session = host_session_new();
-    let checked = match read_graph_overlays(
+    let checked = match read_lint_package_graph(
         inout session,
         in root,
-        target.len() != 0,
         in target,
         windows,
-        false,
-        sink overlays
+        sink overlays,
+        MAX_SOURCE_BYTES
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
@@ -745,14 +776,13 @@ fn prove_batch_sugar(
         return true;
     }
     let mut baseline = host_session_new();
-    match read_graph_overlays(
+    match read_lint_package_graph(
         inout baseline,
         in root,
-        target.len() != 0,
         in target,
         windows,
-        false,
-        sink overlays
+        sink overlays,
+        MAX_SOURCE_BYTES
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
@@ -782,13 +812,11 @@ fn check_overlay(
 ) -> bool eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
-    let graph = read_graph_with(
+    let graph = read_lint_overlay(
         inout session,
         in root,
-        target.len() != 0,
         in target,
         windows,
-        false,
         in file,
         in candidate
     );
@@ -817,6 +845,7 @@ fn check_overlay(
                 ""
             }
         },
+        GraphRead::GraphSourceLimit => SOURCE_LIMIT,
         _ => "autofix candidate failed to load its package graph",
     };
     stage2_heap_reset(scratch);
@@ -848,16 +877,7 @@ fn prove_sugar_overlay_checked(
     in candidate: HostSession
 ) -> Option[bool] eff [Ffi[StdFs]] {
     let mut baseline = host_session_new();
-    match read_graph_with(
-        inout baseline,
-        in root,
-        target.len() != 0,
-        in target,
-        windows,
-        false,
-        in file,
-        in original
-    ) {
+    match read_lint_overlay(inout baseline, in root, in target, windows, in file, in original) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout baseline);

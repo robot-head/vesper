@@ -2,8 +2,8 @@
 // Prove a proposed binding leaves the old expansion intact before trying a fold.
 use @vesper/front::{Tokens};
 use @vesper/ast::{Ast};
-use @vesper/check-data::names::{Names};
-use @vesper/check-data::types::{TyKind, literal_hi};
+use @vesper/check-data::names::{Names, region_identity_lookup};
+use @vesper/check-data::types::{TyKind, TyPass, literal_hi};
 use @vesper/check-lower-input::{LintWorld, lint_replay_world_with_target};
 use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/front::diag::{diags_new};
@@ -23,9 +23,11 @@ use @vesper/sugar::reverse::{
 };
 use self::scoped::{Scopes, effective_level};
 use self::generated::{GeneratedRange, overlaps_generated};
+use self::preflight::{MAX_SOURCE_BYTES};
+use self::comprehension::{range_sugar_matches};
 
-const MAX_SOURCE_BYTES: u64 = 262144;
 const MAX_IMPORT_PROBES: u64 = 16;
+const MAX_RANGE_IMPORT_PROBES: u64 = 96;
 const NO_OFFSET: u64 = 18446744073709551615;
 const ALLOW: u64 = 1;
 const LF: u8 = 10;
@@ -37,10 +39,12 @@ pub fn lexical_sugar_matches(
     in candidates: ChunkSeq[PackageSugarCandidate]
 ) -> ChunkSeq[ReverseSugarMatch] {
     let mut aliases = ChunkSeq::new[HelperAlias]();
+    let mut has_range_sugar = false;
     for candidate in candidates {
         if candidate.tier != PackageSugarTier::Lex {
             continue;
         }
+        has_range_sugar = has_range_sugar || standard_range_sugar(in candidate);
         for pair in candidate.helper_aliases {
             if aliases.len() == MAX_VISIBLE_HELPER_ALIASES {
                 return ChunkSeq::new[ReverseSugarMatch]();
@@ -54,18 +58,54 @@ pub fn lexical_sugar_matches(
             aliases.push(HelperAlias { visible_name, template, caller });
         }
     }
-    reverse_matches_with_imports_checked_candidates(
+    let mut matches = reverse_matches_with_imports_checked_candidates(
         in source,
         in imports,
         in aliases,
         DEFAULT_REVERSE_WORK
-    )
+    );
+    if has_range_sugar {
+        let mut range = range_sugar_matches(in source);
+        while let Option::Some(found) = range.pop() {
+            for candidate in candidates {
+                if candidate.tier == PackageSugarTier::Lex
+                    && standard_range_sugar(in candidate)
+                    && candidate.name.as_slice().eq(in found.name.as_slice())
+                {
+                    matches.push(sink found);
+                    break;
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn standard_range_sugar(in candidate: PackageSugarCandidate) -> bool {
+    if !candidate.standard {
+        return false;
+    }
+    let name = candidate.name.as_slice();
+    let path = candidate.import_path.as_slice();
+    if path.len() == 0 {
+        return name.eq(in "sum".as_bytes())
+            || name.eq(in "count".as_bytes())
+            || name.eq(in "collect".as_bytes());
+    }
+    path.eq(in "@vesper-std/core::iter::sum".as_bytes())
+        || path.eq(in "@vesper-std/core::iter::count".as_bytes())
+        || path.eq(in "@vesper-std/core::iter::collect".as_bytes())
+}
+
+copy struct SugarSpan {
+    start: u64,
+    end: u64,
 }
 
 pub struct SugarImportFix {
     pub start: u64,
     pub end: u64,
-    pub standard: bool,
+    pub rule: u64,
     pub ambiguous: bool,
     pub name: ChunkSeq[u8],
     pub path: ChunkSeq[u8],
@@ -261,7 +301,9 @@ pub fn plan_sugar_import(
     in levels: Slice[u64],
     in excluded: Slice[GeneratedRange],
     standard_rule: u64,
-    graph_rule: u64
+    graph_rule: u64,
+    literal_rule: u64,
+    inout over_limit: bool
 ) -> Option[SugarImportFix] {
     if source.len() > MAX_SOURCE_BYTES || (candidates.len() == 0 && lexical.len() == 0) {
         return Option::None;
@@ -285,6 +327,7 @@ pub fn plan_sugar_import(
     let mut probes: u64 = 0;
     let mut alternatives = ChunkSeq::new[u8]();
     let mut best_lexical_name = ChunkSeq::new[u8]();
+    let mut enabled_lexical_spans = ChunkSeq::new[SugarSpan]();
     for m in lexical {
         if m.start >= m.end
             || m.end > source.len()
@@ -293,10 +336,17 @@ pub fn plan_sugar_import(
             continue;
         }
         let standard = lexical_standard(in m.name.as_slice(), in candidates);
-        let rule = if standard { standard_rule } else { graph_rule };
+        let rule = if m.comprehension_or_tag {
+            literal_rule
+        } else if standard {
+            standard_rule
+        } else {
+            graph_rule
+        };
         if effective_level(in scopes, in levels, rule, m.start, m.end) <= ALLOW {
             continue;
         }
+        enabled_lexical_spans.push(SugarSpan { start: m.start, end: m.end });
         let savings = wrapping_sub(m.original_cost, m.replacement_cost);
         let same_span = m.end == best_end && m.start == best_start;
         if m.end > best_end
@@ -319,6 +369,7 @@ pub fn plan_sugar_import(
             m.replacement.len()
         );
         if size > MAX_SOURCE_BYTES {
+            over_limit = true;
             continue;
         }
         let mut updated = ChunkSeq::with_capacity[u8](size);
@@ -341,7 +392,7 @@ pub fn plan_sugar_import(
         best = Option::Some(SugarImportFix {
             start: m.start,
             end: m.end,
-            standard,
+            rule,
             ambiguous: false,
             name,
             path: ChunkSeq::new[u8](),
@@ -354,18 +405,36 @@ pub fn plan_sugar_import(
         Option::Some(value) => value,
         Option::None => return finish_plan(sink best, sink alternatives),
     };
+    let range_matches = range_sugar_matches(in source);
+    // The standard comprehensions follow the control sugars in the catalog.
+    // Scan more imports only when the authored source has a range fold.
+    let probe_limit = if range_matches.len() == 0 {
+        MAX_IMPORT_PROBES
+    } else {
+        MAX_RANGE_IMPORT_PROBES
+    };
     for i in 0..candidates.len() {
         if let Option::Some(c) = candidates.try_get(i) {
+            let range_sugar = standard_range_sugar(in c);
             if c.import_path.len() <= c.name.len()
                 || c.name.len() == 0
-                || !reverse_declaration_checked_candidate_supported(in c.declaration)
+                || (!range_sugar
+                    && !reverse_declaration_checked_candidate_supported(in c.declaration))
             {
                 continue;
             }
-            if probes == MAX_IMPORT_PROBES {
-                // Unexamined imports cannot tie an existing lexical binding.
-                // The checked overlay still verifies the selected fold.
-                if best_rank == rank(PackageSugarTier::Lex) {
+            if probes == probe_limit {
+                // Keep a known fold when none of the unexamined imports
+                // can win or tie its visibility tier. Checked replay still
+                // verifies the selected fold and its synthesized import.
+                let mut competitive = false;
+                for pending in candidates.as_slice()[i..candidates.len()] {
+                    if rank(pending.tier) <= best_rank {
+                        competitive = true;
+                        break;
+                    }
+                }
+                if best_rank == rank(PackageSugarTier::Lex) || !competitive {
                     return finish_plan(sink best, sink alternatives);
                 }
                 return Option::None;
@@ -393,12 +462,21 @@ pub fn plan_sugar_import(
                 },
                 Option::None => continue,
             }
-            let matches = reverse_matches_with_imports_checked_candidates(
-                in source,
-                in prospective,
-                in c.helper_aliases,
-                DEFAULT_REVERSE_WORK / MAX_IMPORT_PROBES
-            );
+            let regular_matches = if range_sugar {
+                ChunkSeq::new[ReverseSugarMatch]()
+            } else {
+                reverse_matches_with_imports_checked_candidates(
+                    in source,
+                    in prospective,
+                    in c.helper_aliases,
+                    DEFAULT_REVERSE_WORK / MAX_IMPORT_PROBES
+                )
+            };
+            let matches = if range_sugar {
+                range_matches.as_slice()
+            } else {
+                regular_matches.as_slice()
+            };
             for j in 0..matches.len() {
                 if let Option::Some(m) = matches.try_get(j) {
                     if !m.name.as_slice().eq(in c.name.as_slice())
@@ -406,7 +484,9 @@ pub fn plan_sugar_import(
                     {
                         continue;
                     }
-                    let rule = if c.standard {
+                    let rule = if m.comprehension_or_tag {
+                        literal_rule
+                    } else if c.standard {
                         standard_rule
                     } else {
                         graph_rule
@@ -415,12 +495,10 @@ pub fn plan_sugar_import(
                         continue;
                     }
                     let mut overlaps = false;
-                    for k in 0..lexical.len() {
-                        if let Option::Some(existing) = lexical.try_get(k) {
-                            if existing.start < m.end && m.start < existing.end {
-                                overlaps = true;
-                                break;
-                            }
+                    for span in enabled_lexical_spans {
+                        if span.start < m.end && m.start < span.end {
+                            overlaps = true;
+                            break;
                         }
                     }
                     if overlaps {
@@ -455,7 +533,11 @@ pub fn plan_sugar_import(
                         wrapping_sub(source.len(), wrapping_sub(m.end, m.start)),
                         wrapping_add(header.text.len(), m.replacement.len())
                     );
-                    if size > MAX_SOURCE_BYTES || header.offset > m.start {
+                    if header.offset > m.start {
+                        continue;
+                    }
+                    if size > MAX_SOURCE_BYTES {
+                        over_limit = true;
                         continue;
                     }
                     let mut updated = ChunkSeq::with_capacity[u8](size);
@@ -480,7 +562,7 @@ pub fn plan_sugar_import(
                     best = Option::Some(SugarImportFix {
                         start: m.start,
                         end: m.end,
-                        standard: c.standard,
+                        rule,
                         ambiguous: false,
                         name,
                         path: path,
@@ -610,16 +692,46 @@ const SUGAR_NESTED_SEPARATOR: u8 = 95;
 const SUGAR_CLOSURE_PREFIX: Str = "$closure_";
 const SUGAR_HANDLER_BODY_PREFIX: Str = "$handler_body_";
 const SUGAR_HANDLER_CLAUSE_PREFIX: Str = "$handler_clause_";
+const SUGAR_HANDLER_CAP_PREFIX: Str = "$cap";
+const SUGAR_RELAY_EFFECT_PREFIX: Str = "VesperScope";
+const SUGAR_RELAY_MARK_PREFIX: Str = "__vesper_sugar_";
+const SUGAR_RELAY_OPERATION: Str = "leave";
+const SUGAR_RELAY_SUFFIX: Str = "::leave";
+const SUGAR_MANGLED_SEPARATOR: Str = "__";
+const SUGAR_MANGLED_UNDERSCORE: Str = "_1";
+const SUGAR_ASCII_ZERO: u8 = 48;
+const SUGAR_ASCII_NINE: u8 = 57;
 const SUGAR_PARAMETER_SPANS: u64 = 2;
 const SUGAR_PATTERN_SPANS: u64 = 2;
 const SUGAR_HANDLER_POOL: u64 = 2;
 const SUGAR_CLOSURE_POOL: u64 = 0;
+const SUGAR_EXIT_OWNER_WORD: u64 = 1;
 const SUGAR_CALL_HEADER: u64 = 2;
 const SUGAR_ARGUMENT_WORDS: u64 = 4;
 
 copy struct SugarSymbolPair {
     before: u32,
     after: u32,
+}
+
+struct SugarProof {
+    budget: u64,
+    capabilities: ChunkSeq[SugarSymbolPair],
+    relays: ChunkSeq[SugarRelay],
+}
+
+copy struct SugarRelayEndpoint {
+    effect: u32,
+    operation: u32,
+    label: u32,
+    implicit: u32,
+    payload: u32,
+    arity: u64,
+}
+
+copy struct SugarRelay {
+    before: SugarRelayEndpoint,
+    after: SugarRelayEndpoint,
 }
 
 copy struct SugarClosureUse {
@@ -664,12 +776,60 @@ fn sugar_optional_name(in a: LintWorld, x: u64, in b: LintWorld, y: u64) -> bool
     )
 }
 
-fn sugar_debit(inout budget: u64) -> bool {
-    if budget == 0 {
+fn sugar_capability(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    in proof: SugarProof
+) -> bool {
+    if x == 0 || y == 0 {
+        return x == y;
+    }
+    let left = wrapping_u32(wrapping_sub(x, 1));
+    let right = wrapping_u32(wrapping_sub(y, 1));
+    for pair in proof.capabilities.as_slice() {
+        if pair.before == left || pair.after == right {
+            return pair.before == left && pair.after == right;
+        }
+    }
+    // An implicit capability must name the same enclosing handler on both
+    // sides. Its source offset alone carries no binding identity.
+    ! sugar_nested_prefix(in a.l.ctx.names, left, SUGAR_HANDLER_CAP_PREFIX)
+        && !sugar_nested_prefix(in b.l.ctx.names, right, SUGAR_HANDLER_CAP_PREFIX)
+        && sugar_static_name(in a, left, in b, right)
+}
+
+fn sugar_debit(inout proof: SugarProof) -> bool {
+    if proof.budget == 0 {
         return false;
     }
-    budget = wrapping_sub(budget, 1);
+    proof.budget = wrapping_sub(proof.budget, 1);
     true
+}
+
+fn sugar_relay_label(endpoint: SugarRelayEndpoint, label: u64) -> bool {
+    label != 0
+        && (label == wrapping_add(widen_u64(endpoint.label), 1)
+            || (endpoint.implicit != SUGAR_NO_TYPE
+                && label == wrapping_add(widen_u64(endpoint.implicit), 1)))
+}
+
+fn sugar_relay_row(
+    in a: LintWorld,
+    effect: u32,
+    label: u64,
+    start: u32,
+    count: u32,
+    endpoint: SugarRelayEndpoint
+) -> bool {
+    if effect != endpoint.effect
+        || !sugar_relay_label(endpoint, label)
+        || widen_u64(count) != endpoint.arity
+    {
+        return false;
+    }
+    count == 0 || a.l.ctx.types.items.try_get(widen_u64(start)) == Option::Some(endpoint.payload)
 }
 
 fn sugar_rows(
@@ -678,7 +838,7 @@ fn sugar_rows(
     in b: LintWorld,
     y: u32,
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     let left = a.l.ctx.types.row(x);
     let right = b.l.ctx.types.row(y);
@@ -694,15 +854,43 @@ fn sugar_rows(
         let eff = a.l.ctx.types.effect_at(wrapping_add(widen_u64(left.a), i));
         let mut found = false;
         for j in 0..widen_u64(right.n) {
-            if !sugar_debit(inout budget) {
+            if !sugar_debit(inout proof) {
                 return false;
             }
             let trial = b.l.ctx.types.effect_at(wrapping_add(widen_u64(right.a), j));
             if used.try_get(j).unwrap_or(true)
-                || eff.n != trial.n
-                || !sugar_static_name(in a, eff.name, in b, trial.name)
-                || !sugar_optional_name(in a, widen_u64(eff.label), in b, widen_u64(trial.label))
+                || !sugar_capability(
+                    in a,
+                    widen_u64(eff.label),
+                    in b,
+                    widen_u64(trial.label),
+                    in proof
+                )
             {
+                continue;
+            }
+            let mut relayed = false;
+            for pair in proof.relays.as_slice() {
+                if sugar_relay_row(in a, eff.name, widen_u64(eff.label), eff.a, eff.n, pair.before)
+                    && sugar_relay_row(
+                        in b,
+                        trial.name,
+                        widen_u64(trial.label),
+                        trial.a,
+                        trial.n,
+                        pair.after
+                    )
+                {
+                    relayed = true;
+                    break;
+                }
+            }
+            if relayed {
+                let _ = used.try_set(j, true);
+                found = true;
+                break;
+            }
+            if eff.n != trial.n || !sugar_static_name(in a, eff.name, in b, trial.name) {
                 continue;
             }
             let mut matches = true;
@@ -717,7 +905,7 @@ fn sugar_rows(
                     .items
                     .try_get(wrapping_add(widen_u64(trial.a), k))
                     .unwrap_or(SUGAR_NO_TYPE);
-                if !sugar_type(in a, x, in b, y, depth, inout budget) {
+                if !sugar_type(in a, x, in b, y, depth, inout proof) {
                     matches = false;
                     break;
                 }
@@ -741,12 +929,12 @@ fn sugar_type(
     in b: LintWorld,
     y: u32,
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     if x == SUGAR_NO_TYPE || y == SUGAR_NO_TYPE {
         return x == y;
     }
-    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout budget) {
+    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout proof) {
         return false;
     }
     let left = a.l.ctx.types.node(x);
@@ -762,7 +950,7 @@ fn sugar_type(
     }
     let next = wrapping_add(depth, 1);
     if left.kind == TyKind::Row {
-        return sugar_rows(in a, left.r2, in b, right.r2, next, inout budget);
+        return sugar_rows(in a, left.r2, in b, right.r2, next, inout proof);
     }
     if left.kind == TyKind::Named {
         if !sugar_static_name(in a, left.name, in b, right.name)
@@ -771,8 +959,8 @@ fn sugar_type(
             return false;
         }
     } else if left.kind == TyKind::Fn {
-        if !sugar_type(in a, left.r, in b, right.r, next, inout budget)
-            || !sugar_rows(in a, left.r2, in b, right.r2, next, inout budget)
+        if !sugar_type(in a, left.r, in b, right.r, next, inout proof)
+            || !sugar_rows(in a, left.r2, in b, right.r2, next, inout proof)
         {
             return false;
         }
@@ -791,7 +979,7 @@ fn sugar_type(
             in b,
             b.l.ctx.types.arg(y, i),
             next,
-            inout budget
+            inout proof
         ) {
             return false;
         }
@@ -844,8 +1032,14 @@ fn sugar_local_name(
     sugar_static_name(in a, x, in b, y)
 }
 
-fn sugar_static_word(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout budget: u64) -> bool {
-    if !sugar_debit(inout budget) {
+fn sugar_static_word(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    inout proof: SugarProof
+) -> bool {
+    if !sugar_debit(inout proof) {
         return false;
     }
     let tag = a.l.program.tag(x);
@@ -861,7 +1055,7 @@ fn sugar_static_word(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout bud
         return sugar_optional_name(in a, left, in b, right);
     }
     if tag == Tag::Type {
-        return sugar_type(in a, wrapping_u32(left), in b, wrapping_u32(right), 0, inout budget);
+        return sugar_type(in a, wrapping_u32(left), in b, wrapping_u32(right), 0, inout proof);
     }
     if tag == Tag::Path {
         return sugar_path(in a, left, in b, right);
@@ -886,10 +1080,10 @@ fn sugar_words(
     in b: LintWorld,
     y: u64,
     n: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     for i in 0..n {
-        if !sugar_static_word(in a, wrapping_add(x, i), in b, wrapping_add(y, i), inout budget) {
+        if !sugar_static_word(in a, wrapping_add(x, i), in b, wrapping_add(y, i), inout proof) {
             return false;
         }
     }
@@ -932,9 +1126,9 @@ fn sugar_pattern(
     inout y: u64,
     inout bindings: ChunkSeq[SugarSymbolPair],
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    if depth > SUGAR_PROOF_DEPTH || !sugar_static_word(in a, x, in b, y, inout budget) {
+    if depth > SUGAR_PROOF_DEPTH || !sugar_static_word(in a, x, in b, y, inout proof) {
         return false;
     }
     let kind = a.l.program.op(x);
@@ -952,7 +1146,7 @@ fn sugar_pattern(
         return paired;
     }
     if kind == Pat::Literal {
-        let paired = sugar_words(in a, x, in b, y, 3, inout budget);
+        let paired = sugar_words(in a, x, in b, y, 3, inout proof);
         x = wrapping_add(x, 3);
         y = wrapping_add(y, 3);
         return paired;
@@ -965,7 +1159,7 @@ fn sugar_pattern(
             inout y,
             inout bindings,
             wrapping_add(depth, 1),
-            inout budget
+            inout proof
         )
             && sugar_pattern(
                 in a,
@@ -974,18 +1168,18 @@ fn sugar_pattern(
                 inout y,
                 inout bindings,
                 wrapping_add(depth, 1),
-                inout budget
+                inout proof
             );
     }
     if kind == Pat::Tuple || kind == Pat::Constructor {
         if kind == Pat::Constructor {
-            if !sugar_words(in a, x, in b, y, 2, inout budget) {
+            if !sugar_words(in a, x, in b, y, 2, inout proof) {
                 return false;
             }
             x = wrapping_add(x, 2);
             y = wrapping_add(y, 2);
         }
-        if !sugar_static_word(in a, x, in b, y, inout budget) {
+        if !sugar_static_word(in a, x, in b, y, inout proof) {
             return false;
         }
         let count = a.l.program.op(x);
@@ -993,7 +1187,7 @@ fn sugar_pattern(
         y = wrapping_add(y, 1);
         for i in 0..count {
             if kind == Pat::Constructor {
-                if !sugar_static_word(in a, x, in b, y, inout budget) {
+                if !sugar_static_word(in a, x, in b, y, inout proof) {
                     return false;
                 }
                 x = wrapping_add(x, 1);
@@ -1006,7 +1200,7 @@ fn sugar_pattern(
                 inout y,
                 inout bindings,
                 wrapping_add(depth, 1),
-                inout budget
+                inout proof
             ) {
                 return false;
             }
@@ -1028,7 +1222,7 @@ fn sugar_nested_prefix(in names: Names, symbol: u32, prefix: Str) -> bool {
     true
 }
 
-fn sugar_nested_index(in world: LintWorld, body: u64, prefix: Str, inout budget: u64) -> u64 {
+fn sugar_nested_index(in world: LintWorld, body: u64, prefix: Str, inout proof: SugarProof) -> u64 {
     let expr = world.l.ast.ex(body);
     let mut name = ChunkSeq::new[u8]();
     name.extend(in prefix.as_bytes());
@@ -1040,7 +1234,7 @@ fn sugar_nested_index(in world: LintWorld, body: u64, prefix: Str, inout budget:
         return SUGAR_NO_INDEX;
     }
     for i in 0..world.l.program.fn_count() {
-        if !sugar_debit(inout budget) {
+        if !sugar_debit(inout proof) {
             return SUGAR_NO_INDEX;
         }
         if world.l.program.function(i).name == symbol {
@@ -1056,26 +1250,40 @@ fn sugar_nested_body(
     in b: LintWorld,
     y: u64,
     prefix: Str,
+    owner: SugarSymbolPair,
+    in patterns: ChunkSeq[SugarSymbolPair],
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    let li = sugar_nested_index(in a, x, prefix, inout budget);
-    let ri = sugar_nested_index(in b, y, prefix, inout budget);
-    li != SUGAR_NO_INDEX
-        && ri != SUGAR_NO_INDEX
-        && sugar_function(
-            in a,
-            a.l.program.function(li),
-            in b,
-            b.l.program.function(ri),
-            wrapping_add(depth, 1),
-            inout budget
-        )
+    let li = sugar_nested_index(in a, x, prefix, inout proof);
+    let ri = sugar_nested_index(in b, y, prefix, inout proof);
+    if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
+        return false;
+    }
+    let left = a.l.program.function(li);
+    let right = b.l.program.function(ri);
+    // An explicit return in a handled body leaves its enclosing function.
+    // A closure or handler clause instead has its own lifted owner.
+    let exit_owner = if prefix.as_bytes().eq(in SUGAR_HANDLER_BODY_PREFIX.as_bytes()) {
+        owner
+    } else {
+        SugarSymbolPair { before: left.name, after: right.name }
+    };
+    sugar_function(
+        in a,
+        left,
+        in b,
+        right,
+        exit_owner,
+        in patterns,
+        wrapping_add(depth, 1),
+        inout proof
+    )
 }
 
-fn sugar_closure_index(in world: LintWorld, pool: u64, inout budget: u64) -> u64 {
+fn sugar_closure_index(in world: LintWorld, pool: u64, inout proof: SugarProof) -> u64 {
     for i in 0..world.l.ast.exs.len() {
-        if !sugar_debit(inout budget) {
+        if !sugar_debit(inout proof) {
             return SUGAR_NO_INDEX;
         }
         let expr = world.l.ast.ex(i);
@@ -1091,11 +1299,11 @@ fn sugar_closure_index(in world: LintWorld, pool: u64, inout budget: u64) -> u64
 fn sugar_closure_use(
     in world: LintWorld,
     closure: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> Option[SugarClosureUse] {
     let mut use_site = SugarClosureUse { argument: SUGAR_NO_INDEX, callee: SUGAR_NO_TYPE };
     for i in 0..world.l.ast.exs.len() {
-        if !sugar_debit(inout budget) {
+        if !sugar_debit(inout proof) {
             return Option::None;
         }
         let call = world.l.ast.ex(i);
@@ -1103,7 +1311,7 @@ fn sugar_closure_use(
             continue;
         }
         for j in 0..call.n {
-            if !sugar_debit(inout budget) {
+            if !sugar_debit(inout proof) {
                 return Option::None;
             }
             let at = wrapping_add(
@@ -1127,18 +1335,18 @@ fn sugar_closure_lending(
     x: u64,
     in b: LintWorld,
     y: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> Option[bool] {
-    let left = sugar_closure_use(in a, x, inout budget)?;
-    let right = sugar_closure_use(in b, y, inout budget)?;
+    let left = sugar_closure_use(in a, x, inout proof)?;
+    let right = sugar_closure_use(in b, y, inout proof)?;
     Option::Some(
         left.argument == right.argument && sugar_static_name(in a, left.callee, in b, right.callee)
     )
 }
 
-fn sugar_handler_index(in world: LintWorld, pool: u64, inout budget: u64) -> u64 {
+fn sugar_handler_index(in world: LintWorld, pool: u64, inout proof: SugarProof) -> u64 {
     for i in 0..world.l.ast.hds.len() {
-        if !sugar_debit(inout budget) {
+        if !sugar_debit(inout proof) {
             return SUGAR_NO_INDEX;
         }
         if world.l.ast.handler(i).pool == pool {
@@ -1155,10 +1363,12 @@ fn sugar_handler_pattern(
     x: u64,
     in b: LintWorld,
     y: u64,
+    rename: bool,
+    inout bindings: ChunkSeq[SugarSymbolPair],
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout budget) {
+    if depth >= SUGAR_PROOF_DEPTH || !sugar_debit(inout proof) {
         return false;
     }
     if x == SUGAR_NO_INDEX || y == SUGAR_NO_INDEX {
@@ -1173,8 +1383,13 @@ fn sugar_handler_pattern(
         return true;
     }
     if left.kind == Pat::Bind {
-        return left.b == right.b
-            && sugar_static_name(in a, wrapping_u32(left.a), in b, wrapping_u32(right.a));
+        let lx = wrapping_u32(left.a);
+        let rx = wrapping_u32(right.a);
+        return left.b == right.b && if rename {
+            sugar_bind(inout bindings, lx, rx)
+        } else {
+            sugar_static_name(in a, lx, in b, rx)
+        };
     }
     if left.kind == Pat::Literal {
         if left.a != right.a || left.c != right.c {
@@ -1187,8 +1402,26 @@ fn sugar_handler_pattern(
     }
     let next = wrapping_add(depth, 1);
     if left.kind == Pat::Range {
-        return sugar_handler_pattern(in a, left.a, in b, right.a, next, inout budget)
-            && sugar_handler_pattern(in a, left.b, in b, right.b, next, inout budget);
+        return sugar_handler_pattern(
+            in a,
+            left.a,
+            in b,
+            right.a,
+            rename,
+            inout bindings,
+            next,
+            inout proof
+        )
+            && sugar_handler_pattern(
+                in a,
+                left.b,
+                in b,
+                right.b,
+                rename,
+                inout bindings,
+                next,
+                inout proof
+            );
     }
     if left.n != right.n || (left.kind != Pat::Constructor && left.kind != Pat::Tuple) {
         return false;
@@ -1214,7 +1447,16 @@ fn sugar_handler_pattern(
             at = wrapping_add(at, 1);
             bt = wrapping_add(bt, 1);
         }
-        if !sugar_handler_pattern(in a, a.l.ast.px(at), in b, b.l.ast.px(bt), next, inout budget) {
+        if !sugar_handler_pattern(
+            in a,
+            a.l.ast.px(at),
+            in b,
+            b.l.ast.px(bt),
+            rename,
+            inout bindings,
+            next,
+            inout proof
+        ) {
             return false;
         }
         at = wrapping_add(at, 1);
@@ -1223,74 +1465,288 @@ fn sugar_handler_pattern(
     true
 }
 
+fn sugar_generated_relay(in names: Names, effect: u32, label: u32) -> bool {
+    if !sugar_nested_prefix(in names, label, SUGAR_RELAY_MARK_PREFIX) {
+        return false;
+    }
+    let mut at = SUGAR_RELAY_MARK_PREFIX.as_bytes().len();
+    let label_size = names.size(label);
+    // The fresh namespace and the invocation number are decimal, each
+    // followed by an underscore.
+    for component in 0..2 {
+        let first = at;
+        while at < label_size
+            && names.byte(label, at) >= SUGAR_ASCII_ZERO
+            && names.byte(label, at) <= SUGAR_ASCII_NINE
+        {
+            at = wrapping_add(at, 1);
+        }
+        if at == first || at >= label_size || names.byte(label, at) != SUGAR_NESTED_SEPARATOR {
+            return false;
+        }
+        at = wrapping_add(at, 1);
+    }
+    let operation = SUGAR_RELAY_OPERATION.as_bytes();
+    if wrapping_add(at, operation.len()) != label_size {
+        return false;
+    }
+    for i in 0..operation.len() {
+        if names.byte(label, wrapping_add(at, i)) != operation.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    let mut leaf = ChunkSeq::new[u8]();
+    leaf.extend(in SUGAR_RELAY_EFFECT_PREFIX.as_bytes());
+    for i in 0..at {
+        leaf.push(names.byte(label, i));
+    }
+    if names.spells(effect, in leaf.as_slice()) {
+        return true;
+    }
+    // Package assembly escapes underscores within a component and joins
+    // components with a double underscore. Match the whole final component.
+    let mut suffix = ChunkSeq::new[u8]();
+    suffix.extend(in SUGAR_MANGLED_SEPARATOR.as_bytes());
+    for byte in leaf.as_slice() {
+        if byte == SUGAR_NESTED_SEPARATOR {
+            suffix.extend(in SUGAR_MANGLED_UNDERSCORE.as_bytes());
+        } else {
+            suffix.push(byte);
+        }
+    }
+    let effect_size = names.size(effect);
+    if effect_size <= suffix.len() {
+        return false;
+    }
+    let start = wrapping_sub(effect_size, suffix.len());
+    for i in 0..suffix.len() {
+        if names.byte(effect, wrapping_add(start, i)) != suffix.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sugar_private_effect(in a: LintWorld, effect: u32) -> bool {
+    for private in a.private_effects.as_slice() {
+        if private == effect {
+            return true;
+        }
+    }
+    false
+}
+
+fn sugar_relay_endpoint(
+    in a: LintWorld,
+    effect: u32,
+    label: u32,
+    start: u64,
+    count: u64,
+    implicit: u32
+) -> Option[SugarRelayEndpoint] {
+    let index = a.l.ast.effect_index(effect);
+    if label == 0 || index == SUGAR_NO_INDEX || !sugar_private_effect(in a, effect) {
+        return Option::None;
+    }
+    let decl = a.l.ast.effect_decl(index);
+    if decl.linear || decl.op_count != 1 || decl.generic_count != count || count > 1 {
+        return Option::None;
+    }
+    let op = a.l.ast.eop(decl.op_start);
+    if !a.l.ctx.names.spells(op.name, in SUGAR_RELAY_OPERATION.as_bytes())
+        || op.param_count != 1
+        || a.l.ctx.types.name(op.result) != a.l.ctx.world.k.never
+        || a.l.ctx.types.arity(op.result) != 0
+    {
+        return Option::None;
+    }
+    let param = a.l.ast.param(op.param_start);
+    if param.pass != TyPass::Sink || param.proj_count != 0 {
+        return Option::None;
+    }
+    let mut payload = param.ty;
+    if count == 1 {
+        if a.l.ctx.types.name(param.ty) != a.l.ast.egen(decl.generic_start)
+            || a.l.ctx.types.arity(param.ty) != 0
+        {
+            return Option::None;
+        }
+        payload = wrapping_u32(a.l.ast.x(start));
+    }
+    if payload == SUGAR_NO_TYPE || a.l.ctx.types.node(payload).kind == TyKind::Infer {
+        return Option::None;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    a.l.ctx.names.write(effect, inout path);
+    path.extend(in SUGAR_RELAY_SUFFIX.as_bytes());
+    let operation = a.l.ctx.names.lookup(in path.as_slice());
+    if operation == SUGAR_NO_TYPE || a.l.ast.fn_index(operation) != SUGAR_NO_INDEX {
+        return Option::None;
+    }
+    Option::Some(SugarRelayEndpoint {
+        effect,
+        operation,
+        label: wrapping_sub(label, 1),
+        implicit,
+        payload,
+        arity: count
+    })
+}
+
 fn sugar_handler(
     in a: LintWorld,
     x: u64,
     in b: LintWorld,
     y: u64,
+    left_start: u64,
+    right_start: u64,
+    owner: SugarSymbolPair,
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    let li = sugar_handler_index(in a, x, inout budget);
-    let ri = sugar_handler_index(in b, y, inout budget);
+    let li = sugar_handler_index(in a, x, inout proof);
+    let ri = sugar_handler_index(in b, y, inout proof);
     if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
         return false;
     }
     let l = a.l.ast.handler(li);
     let r = b.l.ast.handler(ri);
+    let mut patterns = ChunkSeq::new[SugarSymbolPair]();
     if l.has_state != r.has_state
         || l.op_count != r.op_count
-        || l.arg_ty_count != r.arg_ty_count
-        || !sugar_static_name(in a, l.eff_name, in b, r.eff_name)
-        || !sugar_optional_name(in a, widen_u64(l.label), in b, widen_u64(r.label))
-        || !sugar_type(in a, l.outgoing, in b, r.outgoing, 0, inout budget)
-        || !sugar_nested_body(
-            in a,
-            l.body,
-            in b,
-            r.body,
-            SUGAR_HANDLER_BODY_PREFIX,
-            depth,
-            inout budget
-        )
+        || !sugar_type(in a, l.outgoing, in b, r.outgoing, 0, inout proof)
     {
         return false;
     }
     if l.has_state
-        && !sugar_handler_pattern(in a, l.state_pattern, in b, r.state_pattern, 0, inout budget)
+        && !sugar_handler_pattern(
+            in a,
+            l.state_pattern,
+            in b,
+            r.state_pattern,
+            false,
+            inout patterns,
+            0,
+            inout proof
+        )
     {
         return false;
     }
-    for i in 0..l.arg_ty_count {
-        let lt = wrapping_u32(a.l.ast.x(wrapping_add(l.arg_ty_start, i)));
-        let rt = wrapping_u32(b.l.ast.x(wrapping_add(r.arg_ty_start, i)));
-        if !sugar_type(in a, lt, in b, rt, 0, inout budget) {
+    let scope = proof.capabilities.len();
+    let relay_scope = proof.relays.len();
+    let left_cap = region_identity_lookup(in a.l.ctx.names, left_start);
+    let right_cap = region_identity_lookup(in b.l.ctx.names, right_start);
+    let same_effect = sugar_static_name(in a, l.eff_name, in b, r.eff_name)
+        && sugar_optional_name(in a, widen_u64(l.label), in b, widen_u64(r.label));
+    if same_effect {
+        if l.arg_ty_count != r.arg_ty_count {
             return false;
         }
+        for i in 0..l.arg_ty_count {
+            let lt = wrapping_u32(a.l.ast.x(wrapping_add(l.arg_ty_start, i)));
+            let rt = wrapping_u32(b.l.ast.x(wrapping_add(r.arg_ty_start, i)));
+            if !sugar_type(in a, lt, in b, rt, 0, inout proof) {
+                return false;
+            }
+        }
+    } else {
+        if l.has_state || l.op_count != 1 {
+            return false;
+        }
+        let left = sugar_relay_endpoint(
+            in a,
+            l.eff_name,
+            l.label,
+            l.arg_ty_start,
+            l.arg_ty_count,
+            left_cap
+        );
+        let right = sugar_relay_endpoint(
+            in b,
+            r.eff_name,
+            r.label,
+            r.arg_ty_start,
+            r.arg_ty_count,
+            right_cap
+        );
+        let before = match left {
+            Option::Some(endpoint) => endpoint,
+            Option::None => return false,
+        };
+        let after = match right {
+            Option::Some(endpoint) => endpoint,
+            Option::None => return false,
+        };
+        let generated = (before.arity == 1
+            && sugar_generated_relay(in a.l.ctx.names, before.effect, before.label))
+            || (after.arity == 1
+                && sugar_generated_relay(in b.l.ctx.names, after.effect, after.label));
+        if !generated
+            || !sugar_type(in a, before.payload, in b, after.payload, 0, inout proof)
+            || !sugar_bind(inout proof.capabilities, before.label, after.label)
+        {
+            return false;
+        }
+        proof.relays.push(SugarRelay { before, after });
     }
+    if left_cap != SUGAR_NO_TYPE
+        && right_cap != SUGAR_NO_TYPE
+        && !sugar_bind(inout proof.capabilities, left_cap, right_cap)
+    {
+        return false;
+    }
+    if !sugar_nested_body(
+        in a,
+        l.body,
+        in b,
+        r.body,
+        SUGAR_HANDLER_BODY_PREFIX,
+        owner,
+        in patterns,
+        depth,
+        inout proof
+    ) {
+        return false;
+    }
+    proof.capabilities.truncate(scope);
+    proof.relays.truncate(relay_scope);
     for i in 0..wrapping_add(l.op_count, 1) {
         let lc = a.l.ast.clause(wrapping_add(l.return_clause, i));
         let rc = b.l.ast.clause(wrapping_add(r.return_clause, i));
         if lc.pattern_count != rc.pattern_count
             || !sugar_static_name(in a, lc.name, in b, rc.name)
-            || !sugar_nested_body(
-                in a,
-                lc.body,
-                in b,
-                rc.body,
-                SUGAR_HANDLER_CLAUSE_PREFIX,
-                depth,
-                inout budget
-            )
         {
             return false;
         }
+        patterns.clear();
         for j in 0..lc.pattern_count {
             let lp = a.l.ast.x(wrapping_add(lc.pattern_start, j));
             let rp = b.l.ast.x(wrapping_add(rc.pattern_start, j));
-            if !sugar_handler_pattern(in a, lp, in b, rp, 0, inout budget) {
+            if !sugar_handler_pattern(
+                in a,
+                lp,
+                in b,
+                rp,
+                !l.has_state,
+                inout patterns,
+                0,
+                inout proof
+            ) {
                 return false;
             }
+        }
+        if !sugar_nested_body(
+            in a,
+            lc.body,
+            in b,
+            rc.body,
+            SUGAR_HANDLER_CLAUSE_PREFIX,
+            owner,
+            in patterns,
+            depth,
+            inout proof
+        ) {
+            return false;
         }
     }
     true
@@ -1298,16 +1754,23 @@ fn sugar_handler(
 
 fn sugar_link(
     in a: LintWorld,
-    x: u64,
     in b: LintWorld,
-    y: u64,
-    op: u8,
+    l: InstRow,
+    r: InstRow,
+    owner: SugarSymbolPair,
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
+    let slot = if l.op == Op::Handle {
+        SUGAR_HANDLER_POOL
+    } else {
+        SUGAR_CLOSURE_POOL
+    };
+    let x = wrapping_add(l.a, slot);
+    let y = wrapping_add(r.a, slot);
     let li = a.l.program.op(x);
     let ri = b.l.program.op(y);
-    if !sugar_debit(inout budget)
+    if !sugar_debit(inout proof)
         || a.l.program.tag(x) != Tag::Pool
         || b.l.program.tag(y) != Tag::Pool
         || li >= a.l.program.pool_count()
@@ -1317,27 +1780,30 @@ fn sugar_link(
     {
         return false;
     }
-    if op == Op::Handle {
-        return sugar_handler(in a, li, in b, ri, depth, inout budget);
+    if l.op == Op::Handle {
+        return sugar_handler(in a, li, in b, ri, l.s0, r.s0, owner, depth, inout proof);
     }
-    let lc = sugar_closure_index(in a, li, inout budget);
-    let rc = sugar_closure_index(in b, ri, inout budget);
+    let lc = sugar_closure_index(in a, li, inout proof);
+    let rc = sugar_closure_index(in b, ri, inout proof);
     if lc == SUGAR_NO_INDEX || rc == SUGAR_NO_INDEX {
         return false;
     }
     if a.l.ctx.world.box_active
-        && !sugar_closure_lending(in a, lc, in b, rc, inout budget).unwrap_or(false)
+        && !sugar_closure_lending(in a, lc, in b, rc, inout proof).unwrap_or(false)
     {
         return false;
     }
+    let patterns = ChunkSeq::new[SugarSymbolPair]();
     sugar_nested_body(
         in a,
         a.l.ast.ex(lc).c,
         in b,
         b.l.ast.ex(rc).c,
         SUGAR_CLOSURE_PREFIX,
+        owner,
+        in patterns,
         depth,
-        inout budget
+        inout proof
     )
 }
 
@@ -1396,7 +1862,13 @@ fn sugar_write_place(
     sugar_static_name(in a, left, in b, right)
 }
 
-fn sugar_callable(in a: LintWorld, x: u32, in b: LintWorld, y: u32, inout budget: u64) -> bool {
+fn sugar_callable(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    inout proof: SugarProof
+) -> bool {
     if !sugar_static_name(in a, x, in b, y)
         || a.l.ctx.world.is_worker_function(x) != b.l.ctx.world.is_worker_function(y)
     {
@@ -1415,8 +1887,8 @@ fn sugar_callable(in a: LintWorld, x: u32, in b: LintWorld, y: u32, inout budget
         && left.param_count == right.param_count
         && left.generic_count == right.generic_count
         && left.cap_count == right.cap_count
-        && sugar_type(in a, left.result, in b, right.result, 0, inout budget)
-        && sugar_type(in a, left.effects, in b, right.effects, 0, inout budget)
+        && sugar_type(in a, left.result, in b, right.result, 0, inout proof)
+        && sugar_type(in a, left.effects, in b, right.effects, 0, inout proof)
 }
 
 fn sugar_read_reference(
@@ -1425,14 +1897,47 @@ fn sugar_read_reference(
     in b: LintWorld,
     y: u32,
     in bindings: ChunkSeq[SugarSymbolPair],
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     for pair in bindings.as_slice() {
         if pair.before == x || pair.after == y {
             return pair.before == x && pair.after == y;
         }
     }
-    sugar_callable(in a, x, in b, y, inout budget)
+    sugar_callable(in a, x, in b, y, inout proof)
+}
+
+fn sugar_relay_call(
+    in a: LintWorld,
+    l: InstRow,
+    in b: LintWorld,
+    r: InstRow,
+    in proof: SugarProof
+) -> bool {
+    if proof.relays.len() == 0 || l.n <= SUGAR_CALL_HEADER || r.n <= SUGAR_CALL_HEADER {
+        return false;
+    }
+    let lx = wrapping_add(l.a, wrapping_sub(l.n, 1));
+    let rx = wrapping_add(r.a, wrapping_sub(r.n, 1));
+    if a.l.program.tag(lx) != Tag::OptName
+        || b.l.program.tag(rx) != Tag::OptName
+        || a.l.program.op(wrapping_add(l.a, 1)) != 1
+        || b.l.program.op(wrapping_add(r.a, 1)) != 1
+        || a.l.program.op(wrapping_add(l.a, SUGAR_CALL_HEADER)) != TyPass::Sink
+        || b.l.program.op(wrapping_add(r.a, SUGAR_CALL_HEADER)) != TyPass::Sink
+    {
+        return false;
+    }
+    for relay in proof.relays.as_slice() {
+        if a.l.program.op(l.a) == widen_u64(relay.before.operation)
+            && b.l.program.op(r.a) == widen_u64(relay.after.operation)
+            && sugar_relay_label(relay.before, a.l.program.op(lx))
+            && sugar_relay_label(relay.after, b.l.program.op(rx))
+        {
+            return sugar_capability(in a, a.l.program.op(lx), in b, b.l.program.op(rx), in proof);
+        }
+    }
+    false
 }
 
 fn sugar_instruction(
@@ -1441,10 +1946,11 @@ fn sugar_instruction(
     in b: LintWorld,
     r: InstRow,
     inout bindings: ChunkSeq[SugarSymbolPair],
+    owner: SugarSymbolPair,
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    if !sugar_debit(inout budget)
+    if !sugar_debit(inout proof)
         || l.op != r.op
         || l.dest != r.dest
         || l.n != r.n
@@ -1452,17 +1958,18 @@ fn sugar_instruction(
         || l.tin != r.tin
         || l.tout != r.tout
         || l.fallible != r.fallible
-        || !sugar_type(in a, l.ty, in b, r.ty, 0, inout budget)
+        || !sugar_type(in a, l.ty, in b, r.ty, 0, inout proof)
     {
         return false;
     }
-    if l.op == Op::Call {
+    let relay = l.op == Op::Call && sugar_relay_call(in a, l, in b, r, in proof);
+    if l.op == Op::Call && !relay {
         let raw_left = wrapping_u32(a.l.program.op(l.a));
         let raw_right = wrapping_u32(b.l.program.op(r.a));
         let name_left = a.l.ctx.world.borrowed_text_target(raw_left);
         let name_right = b.l.ctx.world.borrowed_text_target(raw_right);
         let utf8 = raw_left == a.l.ctx.world.native_utf8_constructor;
-        if !sugar_callable(in a, name_left, in b, name_right, inout budget)
+        if !sugar_callable(in a, name_left, in b, name_right, inout proof)
             || a.l.ctx.world.atomic_builtin(raw_left) != b.l.ctx.world.atomic_builtin(raw_right)
             || a.l.ctx.world.is_worker_function(raw_left)
                 != b.l.ctx.world.is_worker_function(raw_right)
@@ -1473,7 +1980,7 @@ fn sugar_instruction(
                     a.l.ctx.world.native_utf8_validator,
                     in b,
                     b.l.ctx.world.native_utf8_validator,
-                    inout budget
+                    inout proof
                 ))
         {
             return false;
@@ -1487,18 +1994,18 @@ fn sugar_instruction(
             in b,
             wrapping_u32(b.l.program.op(r.a)),
             in bindings,
-            inout budget
+            inout proof
         )
     {
         return false;
     }
     if l.op == Op::Bind {
-        if !sugar_static_word(in a, l.a, in b, r.a, inout budget) {
+        if !sugar_static_word(in a, l.a, in b, r.a, inout proof) {
             return false;
         }
         let mut x = wrapping_add(l.a, 1);
         let mut y = wrapping_add(r.a, 1);
-        return sugar_pattern(in a, inout x, in b, inout y, inout bindings, 0, inout budget)
+        return sugar_pattern(in a, inout x, in b, inout y, inout bindings, 0, inout proof)
             && x == wrapping_add(l.a, l.n)
             && y == wrapping_add(r.a, r.n);
     }
@@ -1521,19 +2028,39 @@ fn sugar_instruction(
             || (i < args_end && a.l.program.tag(x) == Tag::OptName);
         let nested_pool = (l.op == Op::Closure && i == SUGAR_CLOSURE_POOL)
             || (l.op == Op::Handle && i == SUGAR_HANDLER_POOL);
-        if nested_pool {
-            if !sugar_link(in a, x, in b, y, l.op, depth, inout budget) {
+        if relay && i == 0 {
+            if a.l.program.tag(x) != Tag::Name || b.l.program.tag(y) != Tag::Name {
+                return false;
+            }
+        } else if nested_pool {
+            if !sugar_link(in a, in b, l, r, owner, depth, inout proof) {
+                return false;
+            }
+        } else if l.op == Op::Exit && i == SUGAR_EXIT_OWNER_WORD {
+            if a.l.program.tag(x) != Tag::Name
+                || b.l.program.tag(y) != Tag::Name
+                || a.l.program.op(x) != widen_u64(owner.before)
+                || b.l.program.op(y) != widen_u64(owner.after)
+            {
                 return false;
             }
         } else if i == 0 && l.op == Op::Write {
-            if !sugar_debit(inout budget) || !sugar_write_place(in a, x, in b, y, in bindings) {
+            if !sugar_debit(inout proof) || !sugar_write_place(in a, x, in b, y, in bindings) {
                 return false;
             }
         } else if root {
-            if !sugar_debit(inout budget) || !sugar_root_word(in a, x, in b, y, in bindings) {
+            if !sugar_debit(inout proof) || !sugar_root_word(in a, x, in b, y, in bindings) {
                 return false;
             }
-        } else if !sugar_static_word(in a, x, in b, y, inout budget) {
+        } else if (l.op == Op::Call || l.op == Op::Tiled) && wrapping_add(i, 1) == l.n {
+            if !sugar_debit(inout proof)
+                || a.l.program.tag(x) != Tag::OptName
+                || b.l.program.tag(y) != Tag::OptName
+                || !sugar_capability(in a, a.l.program.op(x), in b, b.l.program.op(y), in proof)
+            {
+                return false;
+            }
+        } else if !sugar_static_word(in a, x, in b, y, inout proof) {
             return false;
         }
     }
@@ -1547,20 +2074,21 @@ fn sugar_term(
     y0: u64,
     kind: u8,
     n: u64,
-    inout bindings: ChunkSeq[SugarSymbolPair],
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     if kind != Term::Match {
-        return sugar_words(in a, x0, in b, y0, n, inout budget);
+        return sugar_words(in a, x0, in b, y0, n, inout proof);
     }
-    if !sugar_words(in a, x0, in b, y0, 2, inout budget) {
+    if !sugar_words(in a, x0, in b, y0, 2, inout proof) {
         return false;
     }
     let mut x = wrapping_add(x0, 2);
     let mut y = wrapping_add(y0, 2);
     for i in 0..a.l.program.op(wrapping_add(x0, 1)) {
-        if !sugar_pattern(in a, inout x, in b, inout y, inout bindings, 0, inout budget)
-            || !sugar_static_word(in a, x, in b, y, inout budget)
+        // Dispatch uses only the pattern shape. The arm's Op::Bind pairs its actual slots.
+        let mut arm_bindings = ChunkSeq::new[SugarSymbolPair]();
+        if !sugar_pattern(in a, inout x, in b, inout y, inout arm_bindings, 0, inout proof)
+            || !sugar_static_word(in a, x, in b, y, inout proof)
         {
             return false;
         }
@@ -1575,22 +2103,45 @@ fn sugar_header(
     inout x: u64,
     in b: LintWorld,
     inout y: u64,
+    in patterns: ChunkSeq[SugarSymbolPair],
     inout bindings: ChunkSeq[SugarSymbolPair],
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    if !sugar_static_word(in a, x, in b, y, inout budget) {
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
         return false;
     }
     let params = a.l.program.op(x);
+    // Lifted clause headers list free captures before their pattern parameters.
+    // Compare captures by name and only rename binders proven by the clause.
+    let captures = if patterns.len() <= params {
+        wrapping_sub(params, patterns.len())
+    } else {
+        params
+    };
     x = wrapping_add(x, 1);
     y = wrapping_add(y, 1);
     for i in 0..params {
-        if !sugar_words(in a, x, in b, y, 3, inout budget)
-            || !sugar_bind(
-                inout bindings,
-                wrapping_u32(a.l.program.op(x)),
-                wrapping_u32(b.l.program.op(y))
-            )
+        let left = wrapping_u32(a.l.program.op(x));
+        let right = wrapping_u32(b.l.program.op(y));
+        if !sugar_static_word(in a, x, in b, y, inout proof) {
+            if i < captures {
+                return false;
+            }
+            match patterns.try_get(wrapping_sub(i, captures)) {
+                Option::Some(pattern) => {
+                    if a.l.program.tag(x) != Tag::Name
+                        || b.l.program.tag(y) != Tag::Name
+                        || left != pattern.before
+                        || right != pattern.after
+                    {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        }
+        if !sugar_words(in a, wrapping_add(x, 1), in b, wrapping_add(y, 1), 2, inout proof)
+            || !sugar_bind(inout bindings, left, right)
         {
             return false;
         }
@@ -1601,7 +2152,7 @@ fn sugar_header(
             in b,
             wrapping_add(y, 3),
             wrapping_sub(signature, 3),
-            inout budget
+            inout proof
         ) {
             return false;
         }
@@ -1610,13 +2161,13 @@ fn sugar_header(
         y = wrapping_add(y, wrapping_add(signature, SUGAR_PARAMETER_SPANS));
     }
     // Return type, effect row, and region bounds.
-    if !sugar_words(in a, x, in b, y, 3, inout budget) {
+    if !sugar_words(in a, x, in b, y, 3, inout proof) {
         return false;
     }
     let bounds = wrapping_mul(2, a.l.program.op(wrapping_add(x, 2)));
     x = wrapping_add(x, 3);
     y = wrapping_add(y, 3);
-    if !sugar_words(in a, x, in b, y, wrapping_add(bounds, 1), inout budget) {
+    if !sugar_words(in a, x, in b, y, wrapping_add(bounds, 1), inout proof) {
         return false;
     }
     x = wrapping_add(x, bounds);
@@ -1625,17 +2176,17 @@ fn sugar_header(
     x = wrapping_add(x, 1);
     y = wrapping_add(y, 1);
     for i in 0..external {
-        if !sugar_debit(inout budget) || !sugar_root_word(in a, x, in b, y, in bindings) {
+        if !sugar_debit(inout proof) || !sugar_root_word(in a, x, in b, y, in bindings) {
             return false;
         }
         x = wrapping_add(x, 1);
         y = wrapping_add(y, 1);
     }
-    if !sugar_static_word(in a, x, in b, y, inout budget) {
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
         return false;
     }
     let values = wrapping_add(1, wrapping_mul(2, a.l.program.op(x)));
-    if !sugar_words(in a, x, in b, y, values, inout budget) {
+    if !sugar_words(in a, x, in b, y, values, inout proof) {
         return false;
     }
     x = wrapping_add(x, values);
@@ -1649,9 +2200,9 @@ fn sugar_locals(
     in b: LintWorld,
     y: u64,
     in bindings: ChunkSeq[SugarSymbolPair],
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
-    if !sugar_static_word(in a, x, in b, y, inout budget) {
+    if !sugar_static_word(in a, x, in b, y, inout proof) {
         return false;
     }
     let count = a.l.program.op(x);
@@ -1660,7 +2211,7 @@ fn sugar_locals(
         let mut found = false;
         for j in 0..count {
             let right = wrapping_add(y, wrapping_add(1, wrapping_mul(j, 2)));
-            if !sugar_debit(inout budget) {
+            if !sugar_debit(inout proof) {
                 return false;
             }
             if sugar_root_word(in a, left, in b, right, in bindings) {
@@ -1670,7 +2221,7 @@ fn sugar_locals(
                         wrapping_add(left, 1),
                         in b,
                         wrapping_add(right, 1),
-                        inout budget
+                        inout proof
                     )
                 {
                     return false;
@@ -1702,11 +2253,13 @@ fn sugar_function(
     l: FnRow,
     in b: LintWorld,
     r: FnRow,
+    owner: SugarSymbolPair,
+    in patterns: ChunkSeq[SugarSymbolPair],
     depth: u64,
-    inout budget: u64
+    inout proof: SugarProof
 ) -> bool {
     if depth >= SUGAR_PROOF_DEPTH
-        || !sugar_debit(inout budget)
+        || !sugar_debit(inout proof)
         || l.hn != r.hn
         || l.bc != r.bc
         || l.tn != r.tn
@@ -1717,42 +2270,33 @@ fn sugar_function(
     let mut bindings: ChunkSeq[SugarSymbolPair] = ChunkSeq::new();
     let mut x = l.ha;
     let mut y = r.ha;
-    if !sugar_header(in a, inout x, in b, inout y, inout bindings, inout budget) {
+    if !sugar_header(in a, inout x, in b, inout y, in patterns, inout bindings, inout proof) {
         return false;
     }
     for bi in 0..l.bc {
         let left = a.l.program.block(wrapping_add(l.b0, bi));
         let right = b.l.program.block(wrapping_add(r.b0, bi));
-        if !sugar_debit(inout budget)
+        if !sugar_debit(inout proof)
             || left.hn != right.hn
             || left.ic != right.ic
             || left.term != right.term
             || left.tn != right.tn
-            || !sugar_words(in a, left.ha, in b, right.ha, left.hn, inout budget)
+            || !sugar_words(in a, left.ha, in b, right.ha, left.hn, inout proof)
         {
             return false;
         }
         for ii in 0..left.ic {
             let li = a.l.program.inst(wrapping_add(left.i0, ii));
             let ri = b.l.program.inst(wrapping_add(right.i0, ii));
-            if !sugar_instruction(in a, li, in b, ri, inout bindings, depth, inout budget) {
+            if !sugar_instruction(in a, li, in b, ri, inout bindings, owner, depth, inout proof) {
                 return false;
             }
         }
-        if !sugar_term(
-            in a,
-            left.ta,
-            in b,
-            right.ta,
-            left.term,
-            left.tn,
-            inout bindings,
-            inout budget
-        ) {
+        if !sugar_term(in a, left.ta, in b, right.ta, left.term, left.tn, inout proof) {
             return false;
         }
     }
-    if !sugar_locals(in a, x, in b, y, in bindings, inout budget) {
+    if !sugar_locals(in a, x, in b, y, in bindings, inout proof) {
         return false;
     }
     // Drop tables are keyed by block and instruction and preserve the order
@@ -1761,10 +2305,10 @@ fn sugar_function(
         let at = wrapping_add(l.ta, i);
         let bt = wrapping_add(r.ta, i);
         if a.l.program.tag(at) == Tag::Name {
-            if !sugar_debit(inout budget) || !sugar_root_word(in a, at, in b, bt, in bindings) {
+            if !sugar_debit(inout proof) || !sugar_root_word(in a, at, in b, bt, in bindings) {
                 return false;
             }
-        } else if !sugar_static_word(in a, at, in b, bt, inout budget) {
+        } else if !sugar_static_word(in a, at, in b, bt, inout proof) {
             return false;
         }
     }
@@ -1781,7 +2325,12 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
     {
         return false;
     }
-    let mut budget = SUGAR_PROOF_WORDS;
+    let mut proof = SugarProof {
+        budget: SUGAR_PROOF_WORDS,
+        capabilities: ChunkSeq::new[SugarSymbolPair](),
+        relays: ChunkSeq::new[SugarRelay]()
+    };
+    let patterns = ChunkSeq::new[SugarSymbolPair]();
     for i in 0..count {
         let left = before.l.program.function(i);
         // A closure or handler body is checked through the instruction that
@@ -1794,7 +2343,7 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
         }
         let mut match_index = SUGAR_NO_INDEX;
         for j in 0..after.l.program.fn_count() {
-            if !sugar_debit(inout budget) {
+            if !sugar_debit(inout proof) {
                 return false;
             }
             if sugar_static_name(in before, left.name, in after, after.l.program.function(j).name) {
@@ -1808,7 +2357,8 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
             return false;
         }
         let right = after.l.program.function(match_index);
-        if !sugar_function(in before, left, in after, right, 0, inout budget) {
+        let owner = SugarSymbolPair { before: left.name, after: right.name };
+        if !sugar_function(in before, left, in after, right, owner, in patterns, 0, inout proof) {
             return false;
         }
     }
@@ -1817,6 +2367,7 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
 
 test {
     use @vesper/ast::lower::{lower_source};
+    use @vesper/check-data::names::{names_new};
 
     fn compare(in before: Str, in after: Str) -> Option[bool] {
         let left = lower_source(in before);
@@ -1824,6 +2375,36 @@ test {
         let right = lower_source(in after);
         let new = lint_sugar_world(in after, in right.ast, false)?;
         Option::Some(checked_sugar_equivalent(in old, in new))
+    }
+
+    fn expand_parser_tag(in body: Str) -> Option[String] {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "sugar decimal: tag { rule (decimal $text:expr) => { parse_decimal($text) } } fn parse_decimal(input: Str) -> u64 { if input == \"42\" { 42 } else { 0 } } fn other_parser(input: Str) -> u64 { if input == \"42\" { 42 } else { 0 } } fn run() -> u64 "
+                .as_bytes()
+        );
+        source.extend(in body.as_bytes());
+        let expanded = expand_bounded(in source, in imports_none(), false, SUGAR_PROOF_WORDS);
+        if expanded.diag.failed {
+            return Option::None;
+        }
+        String::from_utf8(in expanded.state.src.as_slice())
+    }
+
+    fn checked_parser_tag_cases() -> Option[bool] {
+        let authored = expand_parser_tag(in "{ parse_decimal(\"42\") }")?;
+        let equivalent = expand_parser_tag(in "{ decimal\"42\" }")?;
+        let different = expand_parser_tag(in "{ decimal\"41\" }")?;
+        let other = expand_parser_tag(in "{ other_parser(\"42\") }")?;
+        Option::Some(
+            compare(in authored.as_str(), in equivalent.as_str())?
+                && !compare(in authored.as_str(), in different.as_str())?
+                && !compare(in other.as_str(), in equivalent.as_str())?
+        )
+    }
+
+    fn test_checked_sugar_equivalence_preserves_parser_and_literal_bytes() -> bool {
+        checked_parser_tag_cases().unwrap_or(false)
     }
 
     fn test_checked_sugar_equivalence_preserves_evaluation_order() -> bool {
@@ -1848,6 +2429,19 @@ test {
             && !compare(in before, in after).unwrap_or(true)
     }
 
+    fn test_checked_sugar_equivalence_preserves_nested_handler_routing() -> bool {
+        let before = "copy enum First { Broken } copy enum Second { Rejected } fn run(flag: bool) -> u64 { handle Fail[First] in { handle Fail[Second] in { let first: Result[u64, First] = if flag { Result::Err(First::Broken) } else { Result::Ok(7u64) }; let value = first?; let second: Result[u64, Second] = Result::Ok(value); second? } with { return value => value, raise(_, _) => 1 } } with { return value => value, raise(_, _) => 2 } }";
+        let mut shifted = String::new();
+        shifted.push_str(in "// Shift the generated capability labels.\n");
+        shifted.push_str(in before);
+        let outer = "fn run() -> u64 { handle outer: Fail[u64] in { handle inner: Fail[u64] in { let result: u64 = outer.raise(7u64); result } with { return value => value, raise(err, _) => err +% 20 } } with { return value => value, raise(err, _) => err +% 10 } }";
+        let inner = "fn run() -> u64 { handle outer: Fail[u64] in { handle inner: Fail[u64] in { let result: u64 = inner.raise(7u64); result } with { return value => value, raise(err, _) => err +% 20 } } with { return value => value, raise(err, _) => err +% 10 } }";
+        compare(in before, in shifted.as_str()).unwrap_or(false)
+            && compare(in outer, in outer).unwrap_or(false)
+            && compare(in inner, in inner).unwrap_or(false)
+            && !compare(in outer, in inner).unwrap_or(true)
+    }
+
     fn test_checked_sugar_equivalence_replays_checked_conformances() -> bool {
         let before = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 1 }";
         let after = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 2 }";
@@ -1855,13 +2449,96 @@ test {
             && !compare(in before, in after).unwrap_or(true)
     }
 
+    fn test_checked_sugar_equivalence_matches_lifted_return_owners() -> bool {
+        let before = "fn run(flag: bool) -> u64 { let apply = || { if flag { return 7u64; } 9u64 }; apply() }";
+        let shifted = "// Shift the closure's lifted symbol.\nfn run(flag: bool) -> u64 { let apply = || { if flag { return 7u64; } 9u64 }; apply() }";
+        let changed = "fn run(flag: bool) -> u64 { let apply = || { if flag { return 8u64; } 9u64 }; apply() }";
+        compare(in before, in shifted).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
+    }
+
     fn test_checked_sugar_equivalence_links_handler_clauses() -> bool {
         let before = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
-        let shifted = "// A different source position for every lifted function.\ncopy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
+        let shifted = "// Different binder names and source positions.\ncopy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return result => result, raise(fault, _) => match fault { Marker::Earlier => 2, Marker::Later => 3 } } }";
         let different = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 3, Marker::Later => 2 } } }";
         has_handler_payload(in before).unwrap_or(false)
             && compare(in before, in shifted).unwrap_or(false)
             && !compare(in before, in different).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_scopes_match_dispatch_names() -> bool {
+        let before = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(value) => first +% value, Result::Err(value) => return value } }";
+        let renamed = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(normal) => first +% normal, Result::Err(error) => return error } }";
+        let changed = "fn run(left: Result[u64, u64], right: Result[u64, u64]) -> u64 { let first = match left { Result::Ok(value) => value, Result::Err(value) => return value }; match right { Result::Ok(normal) => first +% normal, Result::Err(error) => return first } }";
+        compare(in before, in renamed).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_scope_exit_dispatch() -> bool {
+        let before = "fn run(early: bool) -> u64 { let saved = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match saved { Result::Ok(value) => value, Result::Err(value) => return value }; answer +% 10u64 }";
+        let renamed = "fn run(early: bool) -> u64 { let pending = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match pending { Result::Ok(normal) => normal, Result::Err(result) => return result }; answer +% 10u64 }";
+        let falls_through = "fn run(early: bool) -> u64 { let saved = loop { if early { break Result::Err(7u64); } break Result::Ok(8u64); }; let answer = match saved { Result::Ok(value) => value, Result::Err(value) => value }; answer +% 10u64 }";
+        compare(in before, in renamed).unwrap_or(false)
+            && !compare(in before, in falls_through).unwrap_or(true)
+    }
+
+    fn expand_scope_relay(in body: Str, public: bool) -> Option[String] {
+        let mut source = ChunkSeq::new[u8]();
+        if public {
+            source.extend(in "pub ".as_bytes());
+        }
+        source.extend(
+            in "effect ExitRelay { fn leave(sink value: u64) -> Never; } sugar audited: call { rule (audited!($trace:ident, $..body:scope)) => { { let exit = $..body; record(inout $trace, 3); exit.resume() } } } fn record(inout trace: u64, n: u64) { trace = trace *% 10 +% n; } fn run(inout trace: u64, early: bool) -> u64 "
+                .as_bytes()
+        );
+        source.extend(in body.as_bytes());
+        let expanded = expand_bounded(in source, in imports_none(), false, SUGAR_PROOF_WORDS);
+        if expanded.diag.failed {
+            return Option::None;
+        }
+        String::from_utf8(in expanded.state.src.as_slice())
+    }
+
+    fn compare_scope_relays(in before: Str, in after: Str, public: bool) -> Option[bool] {
+        let old = expand_scope_relay(in before, public)?;
+        let new = expand_scope_relay(in after, false)?;
+        compare(in old.as_str(), in new.as_str())
+    }
+
+    fn test_checked_sugar_equivalence_pairs_only_private_scope_relays() -> bool {
+        let authored = "{ let value: u64 = { let saved = handle escape: ExitRelay in { { record(inout trace, 1); loop { if early { escape.leave(7u64); } break; }; record(inout trace, 2); 8u64 } } with { return value => Result::Ok(value), leave(error, _) => Result::Err(error), }; record(inout trace, 3); { let resumed = saved; match resumed { Result::Ok(resumed) => resumed, Result::Err(error) => return error, } } }; record(inout trace, 4); value }";
+        let folded = "{ let value: u64 = audited!(trace, { record(inout trace, 1); loop { if early { return 7u64; } break; }; record(inout trace, 2); 8u64 }); record(inout trace, 4); value }";
+        let changed = "{ let value: u64 = audited!(trace, { record(inout trace, 1); loop { if early { return 6u64; } break; }; record(inout trace, 2); 8u64 }); record(inout trace, 4); value }";
+        compare_scope_relays(in authored, in folded, false).unwrap_or(false)
+            && !compare_scope_relays(in authored, in folded, true).unwrap_or(true)
+            && !compare_scope_relays(in authored, in changed, false).unwrap_or(true)
+    }
+
+    fn test_scope_relay_matches_the_exact_qualified_effect_component() -> bool {
+        let mut names = names_new();
+        let label = names.intern(in "__vesper_sugar_0_1_leave".as_bytes());
+        let local = names.intern(in "VesperScope__vesper_sugar_0_1_".as_bytes());
+        let qualified = names.intern(
+            in "fixture__defer_2relay_2package__relayed__VesperScope_1_1vesper_1sugar_10_11_1"
+                .as_bytes()
+        );
+        let different = names.intern(
+            in "fixture__defer_2relay_2package__relayed__VesperScope_1_1vesper_1sugar_10_12_1"
+                .as_bytes()
+        );
+        let partial = names
+            .intern(in "fixture__PrefixVesperScope_1_1vesper_1sugar_10_11_1".as_bytes());
+        sugar_generated_relay(in names, local, label)
+            && sugar_generated_relay(in names, qualified, label)
+            && !sugar_generated_relay(in names, different, label)
+            && !sugar_generated_relay(in names, partial, label)
+    }
+
+    fn test_checked_sugar_equivalence_preserves_handler_capture_identity() -> bool {
+        let before = "fn run(x: u64, y: u64, flag: bool) -> (u64, u64) { let read = handle Fail[u64] in { if flag { Fail::raise(2); } x } with { return value => value, raise(err, _) => err }; (read, x +% y) }";
+        let changed = "fn run(x: u64, y: u64, flag: bool) -> (u64, u64) { let read = handle Fail[u64] in { if flag { Fail::raise(2); } y } with { return result => result, raise(fault, _) => fault }; (read, x +% y) }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in changed).unwrap_or(true)
     }
 
     fn has_handler_payload(in source: Str) -> Option[bool] {
