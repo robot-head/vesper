@@ -26,7 +26,7 @@ use super::{Gen};
 use super::views::{graph_views};
 use super::body::{
     CALL_ARGS, CALL_ARG_WORDS, FIELDS_SLOT, Header, LANE_I64, LANE_PRODUCT, NO_LOCAL, PASS_IN,
-    PASS_SINK, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
+    PASS_SINK, READ_PASS, OWNED_SLOT_SIZE, STRING_HEADER_BYTES, STRING_SLOT_TREE_WORDS, grow_set,
     closure_captured_in, inline_callee_in, inline_site_in
 };
 use super::fields::{NODE_STR};
@@ -1404,6 +1404,55 @@ impl Gen {
         true
     }
 
+    // A helper that moves every argument straight into an operation and
+    // returns its result can perform at the caller's handler. Require the
+    // entire graph to consist of the ordered reads, call and return.
+    fn forwarded_operation(in self, callee: u32) -> u32 {
+        let fi = inline_callee_in(in self.fn_by_name, callee);
+        if fi == NONE64 {
+            return callee;
+        }
+        let f = self.program.function(fi);
+        if f.bc != 1 || !graph_generic_free(in self.program, f) {
+            return callee;
+        }
+        let row = self.program.block(f.b0);
+        let count = self.program.op(f.ha);
+        if row.term != Term::Return || row.ic != inc(count) {
+            return callee;
+        }
+        let call = self.program.inst(add(row.i0, count));
+        if call.op != Op::Call
+            || self.program.op(inc(call.a)) != count
+            || self.program.op(row.ta) != widen_u64(call.dest)
+        {
+            return callee;
+        }
+        let after = add(add(call.a, CALL_ARGS), wrapping_mul(count, CALL_ARG_WORDS));
+        if self.program.op(after) != 0 || self.program.op(inc(after)) != 0 {
+            return callee;
+        }
+        let mut param = inc(f.ha);
+        for k in 0..count {
+            let read = self.program.inst(add(row.i0, k));
+            let arg = add(add(call.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
+            if read.op != Op::Read
+                || self.program.op(inc(param)) != PASS_SINK
+                || self.program.op(add(param, HDR_PARAM_PROJECTIONS)) != 0
+                || self.program.op(read.a) != self.program.op(param)
+                || self.program.path(self.program.op(inc(read.a))).n != 0
+                || self.program.op(add(read.a, READ_PROJECTIONS)) != 0
+                || self.program.op(add(read.a, READ_PASS)) != PASS_SINK
+                || self.program.op(arg) != PASS_SINK
+                || call_arg_value(in self.program, call.a, k) != widen_u64(read.dest)
+            {
+                return callee;
+            }
+            param = add(param, HDR_PARAM_FIXED);
+        }
+        n32(self.program.op(call.a))
+    }
+
     // The handler of an effect other than `Fail` that takes a call of
     // `callee` (`perform_values`: the innermost handler of the call's
     // effect, which must hold a clause for the operation): its depth on the
@@ -1411,6 +1460,10 @@ impl Gen {
     // both when no handler of the effect is in scope.
     pub fn effect_site(inout self, callee: u32) -> (u64, u64) {
         let mut k = self.hstack.len();
+        if k == 0 {
+            return (NONE64, NONE64);
+        }
+        let operation = self.forwarded_operation(callee);
         loop {
             if k == 0 {
                 break;
@@ -1422,7 +1475,7 @@ impl Gen {
             }
             let r = self.handler((entry >> EFFECT_ROW_SHIFT) & EFFECT_ROW_MASK);
             for j in 0..r.op_n {
-                if self.callee_is_op(callee, r.effect, self.handler_op(add(r.op_a, j)).name) {
+                if self.callee_is_op(operation, r.effect, self.handler_op(add(r.op_a, j)).name) {
                     return (k, j);
                 }
             }
