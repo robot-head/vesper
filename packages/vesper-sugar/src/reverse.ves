@@ -5,9 +5,9 @@ use @vesper/ast::dump::{dump_ast};
 use @vesper/ast::lower::{lower_source};
 use @vesper/front::kinds::{
     k_and, k_bang, k_block_comment, k_colon, k_colon_colon, k_comma, k_comment, k_dollar, k_else,
-    k_false, k_dot, k_eq, k_fat_arrow, k_handle, k_if, k_in, k_inout, k_int, k_l_brace, k_l_bracket,
-    k_l_paren, k_let, k_lower, k_match, k_or, k_out, k_question, k_r_brace, k_r_bracket, k_r_paren,
-    k_return, k_semi, k_sink, k_true, k_upper, k_with
+    k_false, k_dot, k_dot_dot, k_eq, k_fat_arrow, k_fn, k_handle, k_if, k_in, k_inout, k_int,
+    k_l_brace, k_l_bracket, k_l_paren, k_let, k_lower, k_match, k_or, k_out, k_question, k_r_brace,
+    k_r_bracket, k_r_paren, k_return, k_semi, k_sink, k_true, k_upper, k_with
 };
 use @vesper/front::parse::{precedence};
 use @vesper/front::tree::{NodeKind};
@@ -31,6 +31,7 @@ const MAX_MATCHES: u64 = 32;
 const MAX_RULES: u64 = 128;
 const MAX_RULE_BYTES: u64 = 4096;
 const MAX_FOLD_BYTES: u64 = 16384;
+const MAX_FOLD_ITEMS: u64 = 4;
 const MIN_PROBE_WORK: u64 = 4096;
 const MAX_PROBE_WORK: u64 = 524288;
 const PROBE_PASSES: u64 = 32;
@@ -72,7 +73,8 @@ copy struct ReverseSite {
     author_start: u64,
     author_end: u64,
     raw_node: u64,
-    operator_only: bool
+    operator_only: bool,
+    item: bool
 }
 
 fn record_match(inout matches: ChunkSeq[ReverseSugarMatch], sink found: ReverseSugarMatch) {
@@ -105,6 +107,7 @@ struct Rule {
     tt: Toks,
     holes: ChunkSeq[Hole],
     expression: bool,
+    item: bool,
     call: bool,
     operator: u8,
     rule_start: u64,
@@ -245,6 +248,31 @@ fn handler_literal(kind: u8) -> bool {
         || kind == k_question()
 }
 
+// A single nonempty items capture remains one contiguous syntax range.
+fn one_item_sequence(in pattern: ChunkSeq[u8], arity: Option[(u64, u64)]) -> bool {
+    let (first, second) = match arity {
+        Option::Some(values) => values,
+        Option::None => return false,
+    };
+    if first != 1 || second != 0 {
+        return false;
+    }
+    let tokens = match reverse_tokens(in pattern) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let mut found = false;
+    for i in 0..len(in tokens) {
+        if kind(in tokens, i) == k_dollar() && kind(in tokens, inc(i)) == k_dot_dot() {
+            if found || !text_is(in pattern, in tokens, add(i, 4), in "items".as_bytes()) {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
+}
+
 fn compile_rule(
     in source: ChunkSeq[u8],
     in cst: Cst,
@@ -274,11 +302,12 @@ fn compile_rule(
     } else {
         NodeKind::DottedExpr
     };
+    let item = checked_candidate && leaf_is(in cst, in source, header.sort_leaf, in "item");
     let call = checked_candidate && leaf_is(in cst, in source, header.sort_leaf, in "call");
     let expression = call
         || operator != 0
         || leaf_is(in cst, in source, header.sort_leaf, in "expr");
-    if !expression && !leaf_is(in cst, in source, header.sort_leaf, in "stmt") {
+    if !expression && !item && !leaf_is(in cst, in source, header.sort_leaf, in "stmt") {
         return Option::None;
     }
     let p = children_of(in cst, rule_node, NodeKind::SugarPattern);
@@ -288,6 +317,9 @@ fn compile_rule(
     }
     let pattern = fragment(in source, in cst, w64(in p, 0));
     let template = fragment(in source, in cst, w64(in t, 0));
+    if item && !one_item_sequence(in pattern, arity) {
+        return Option::None;
+    }
     let variadic = match arity {
         Option::Some(_) => true,
         Option::None => false
@@ -457,6 +489,7 @@ fn compile_rule(
         tt: tt,
         holes: holes,
         expression: expression,
+        item: item,
         call: call,
         operator: operator,
         rule_start: n_start(in cst, rule_node),
@@ -1571,6 +1604,13 @@ fn full_roundtrip(
     if reg_idx == NO_NODE {
         return false;
     }
+    if rule.item {
+        let tokens = match reverse_tokens(in after.state.src) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        return tokens_match_exact(in before, in before_tokens, in after.state.src, in tokens);
+    }
     if rule.checked_candidate {
         // Compare the ordered substitution trace. An inserted grouping pair
         // is transparent here. The checked program comparison still verifies
@@ -1898,6 +1938,70 @@ fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) 
     }
 }
 
+// Start and end at complete, ordinary private function declarations. All
+// intervening CST items are examined, including imports and skipped tests.
+fn collect_item_sites(
+    in cst: Cst,
+    in tokens: Toks,
+    in rules: ChunkSeq[Rule],
+    source_len: u64,
+    inout sites: ChunkSeq[ReverseSite],
+    inout work: u64
+) {
+    let mut has_item_rule = false;
+    for i in 0..rules.len() {
+        if let Option::Some(rule) = rules.try_get(i) {
+            if rule.item {
+                has_item_rule = true;
+                break;
+            }
+        }
+    }
+    if !has_item_rule || node_at(in cst, 0).kind != NodeKind::Module {
+        return;
+    }
+    let root = node_at(in cst, 0);
+    let mut first: u64 = 1;
+    while first < widen_u64(root.after) && spend(inout work, 1) {
+        let initial = node_at(in cst, first);
+        let start = sig_start(in cst, first);
+        let mut next = first;
+        let mut first_leaf = widen_u64(initial.lo);
+        for _ in 0..MAX_FOLD_ITEMS {
+            if next >= widen_u64(root.after) || !spend(inout work, 1) {
+                break;
+            }
+            let node = node_at(in cst, next);
+            let end = n_end(in cst, next);
+            let i = lower_bound(in tokens, sig_start(in cst, next));
+            let stop = lower_bound(in tokens, end);
+            if node.kind != NodeKind::Item
+                || node.parent != 0
+                || kind(in tokens, i) != k_fn()
+                || stop <= i
+                || kind(in tokens, sub(stop, 1)) != k_r_brace()
+                || sub(end, start) > MAX_FOLD_BYTES
+                || !spend(inout work, sub(widen_u64(node.hi), first_leaf))
+                || has_comment(in cst, first_leaf, widen_u64(node.hi))
+            {
+                break;
+            }
+            sites.push(ReverseSite {
+                start,
+                end,
+                author_start: 0,
+                author_end: source_len,
+                raw_node: NO_NODE,
+                operator_only: false,
+                item: true
+            });
+            next = widen_u64(node.after);
+            first_leaf = widen_u64(node.hi);
+        }
+        first = widen_u64(initial.after);
+    }
+}
+
 fn collect_operator_operand_sites(
     in tokens: Toks,
     in rules: ChunkSeq[Rule],
@@ -1959,7 +2063,8 @@ fn collect_operator_operand_sites(
                     author_start: site.author_start,
                     author_end: site.author_end,
                     raw_node: site.raw_node,
-                    operator_only: true
+                    operator_only: true,
+                    item: false
                 });
             }
         }
@@ -2051,10 +2156,12 @@ fn scan_with_imports(
             author_start: 0,
             author_end: source.len(),
             raw_node: node_index,
-            operator_only: false
+            operator_only: false,
+            item: false
         });
     }
     collect_operator_operand_sites(in tokens, in rules, inout sites, inout left);
+    collect_item_sites(in cst, in tokens, in rules, source.len(), inout sites, inout left);
     if reverse_region_count(in before.state) != 0 && spend(inout left, before.state.src.len()) {
         if let Option::Some(expanded_cst) = parse_bootstrap(in before.state.src, false) {
             nodes.clear();
@@ -2081,7 +2188,8 @@ fn scan_with_imports(
                             author_start,
                             author_end,
                             raw_node: NO_NODE,
-                            operator_only: false
+                            operator_only: false,
+                            item: false
                         });
                     }
                 }
@@ -2099,7 +2207,8 @@ fn scan_with_imports(
                 author_start: 0,
                 author_end: 0,
                 raw_node: NO_NODE,
-                operator_only: false
+                operator_only: false,
+                item: false
             });
         let start = site.start;
         let expr_end = site.end;
@@ -2127,7 +2236,7 @@ fn scan_with_imports(
             }
             match rules.try_get(r) {
                 Option::Some(in_rule) => {
-                    if site.operator_only && in_rule.operator == 0 {
+                    if site.item != in_rule.item || (site.operator_only && in_rule.operator == 0) {
                         continue;
                     }
                     if in_rule.tail == GUARD_TAIL {
@@ -2495,7 +2604,7 @@ fn reverse_for_decl(
         }
         for rule_index in 0..rules.len() {
             if let Option::Some(in_rule) = rules.try_get(rule_index) {
-                if in_rule.tail != 0 {
+                if in_rule.tail != 0 || in_rule.item {
                     continue;
                 }
                 if !spend(inout left, add(width, 1)) || result.len() >= MAX_MATCHES {
@@ -2901,6 +3010,39 @@ test {
             return matches.len() == 1 && text_eq(in found.replacement, in expected);
         }
         false
+    }
+
+    fn test_checked_candidates_invert_private_module_items() -> bool {
+        checked_sequence_fold(
+            in "sugar bundle: item { rule (bundle $name:ident { $..rest:items }) => { fn $name() -> u64 { 42 } $..rest } } fn answer() -> u64 { 42 } fn use_answer() -> u64 { answer() }",
+            in "bundle answer { fn use_answer() -> u64 { answer() } }"
+        )
+    }
+
+    fn test_checked_candidate_items_exclude_public_functions_and_comments() -> bool {
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let public = source(
+            in "sugar bundle: item { rule (bundle $name:ident { $..rest:items }) => { pub fn $name() -> u64 { 42 } $..rest } } pub fn answer() -> u64 { 42 } fn use_answer() -> u64 { answer() }"
+        );
+        let comments = source(
+            in "sugar bundle: item { rule (bundle $name:ident { $..rest:items }) => { fn $name() -> u64 { 42 } $..rest } } fn answer() -> u64 { 42 } // keep this\nfn use_answer() -> u64 { answer() }"
+        );
+        reverse_matches_with_imports_checked_candidates(
+            in public,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK
+        )
+            .len()
+            == 0
+            && reverse_matches_with_imports_checked_candidates(
+                in comments,
+                in imports_none(),
+                in aliases,
+                DEFAULT_REVERSE_WORK
+            )
+                .len()
+                == 0
     }
 
     fn test_checked_candidates_invert_pattern_and_body_sequences() -> bool {
