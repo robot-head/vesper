@@ -1895,6 +1895,7 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "copy struct Packet { value: u64 } fn packet(value: u64) -> Packet { Packet { value } } gen fn values(first: bool) -> u64 { let item = (if first { yield 2; packet(40) } else { yield 3; packet(39) }).value; yield item; }",
         "gen fn values(index: i32) -> u64 { let pair: [u64; 2] = [3, 9]; yield pair[{ yield 2; index }]; }",
         "gen fn child() -> u64 { yield 1; } gen fn parent() -> u64 { yield from child(); let mut cursor = child(); yield from inout cursor; yield 3; }",
+        "gen fn values() -> u8 { for value in 254u8..=255u8 { if value == 254 { continue; } yield value; } }",
         "linear gen fn once[T: mod copy](sink item: T) -> T { yield item; }",
         "gen fn values(in active: bool) -> u64 { if active { let value: u64 = 1; yield value; } yield 2; }",
         "gen fn values(in active: bool) -> u64 { if active { let first: u64 = 19; let second: u64 = first; yield second; } else { let other: u64 = 22; yield other; } yield 42; }",
