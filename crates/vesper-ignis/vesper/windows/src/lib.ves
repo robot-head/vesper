@@ -2866,7 +2866,7 @@ fn prepare_recorded_submission(
                 )?,
             _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
         };
-        prepared.push(next);
+        prepared.push(sink next);
         if command.tag == IGNIS_COMMAND_SIGNAL {
             signals.push(RecordedSignal {
                 queue: command.queue,
@@ -8031,15 +8031,15 @@ fn verify_submitted_storage_eviction(
     // The copy is queued behind the wait. Observe retirement before signaling
     // from a different queue so a fast GPU cannot race the eviction check.
     let eviction = poll_storage_eviction(sink resident);
-    let opened = IgnisWin32::QueueFenceOperation(
-        gate.signal,
-        gate.queue,
-        gate.fence,
-        COPY_TERMINAL_VALUE
-    );
-    let retired = submitted == Result::Ok(())
-        && opened >= 0
-        && await_probe_fence(copy.fence, COPY_TERMINAL_VALUE) == Result::Ok(COPY_TERMINAL_VALUE);
+    let StorageConsumerGate { queue, fence, signal } = gate;
+    let opened = IgnisWin32::QueueFenceOperation(signal, queue, fence, COPY_TERMINAL_VALUE);
+    let retired = match submitted {
+        Result::Ok(_) if opened >= 0 => match await_probe_fence(copy.fence, COPY_TERMINAL_VALUE) {
+            Result::Ok(value) => value >= COPY_TERMINAL_VALUE,
+            Result::Err(_) => false,
+        },
+        _ => false,
+    };
     if !retired {
         match eviction {
             Result::Err(deferred) => {
@@ -8050,8 +8050,8 @@ fn verify_submitted_storage_eviction(
         }
         return Result::Err(StorageNativeError::Device(FenceProbeError::QueueCompletionUncertain));
     }
-    let fence_released = release_interface(gate.fence);
-    let queue_released = release_interface(gate.queue);
+    let fence_released = release_interface(fence);
+    let queue_released = release_interface(queue);
     match eviction {
         Result::Err(deferred) => {
             let EvictionDeferred { reason, resident } = deferred;
@@ -10703,7 +10703,6 @@ pub copy struct StorageGraphInput {
 linear struct StorageGraphLease {
     resident: ResidentAsset,
     objects: StorageWordObjects,
-    next: Option[Box[StorageGraphLease]],
 }
 
 linear struct PendingStorageGraphLoad {
@@ -10711,7 +10710,6 @@ linear struct PendingStorageGraphLoad {
     objects: StorageWordObjects,
     flight: PendingStorageRequest,
     generation: u64,
-    next: Option[Box[PendingStorageGraphLoad]],
 }
 
 fn enqueue_storage_graph_loads(
@@ -10720,7 +10718,7 @@ fn enqueue_storage_graph_loads(
     in streamed: Slice[StorageGraphInput],
     inout dispatcher: IocpDispatcher,
     inout scheduler: SchedulerState,
-    inout pending: Option[Box[PendingStorageGraphLoad]]
+    inout pending: ChunkSeq[PendingStorageGraphLoad]
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     for i in 0..streamed.len() {
         let Option::Some(input) = streamed.try_get(i) else {
@@ -10758,17 +10756,12 @@ fn enqueue_storage_graph_loads(
         match begun {
             Result::Ok(flight) => {
                 scheduler_apply_step(inout scheduler, StepKind::Io(generation));
-                let next = replace(inout pending, Option::None);
-                let node = PendingStorageGraphLoad {
+                pending.push(sink PendingStorageGraphLoad {
                     input: input,
                     objects: objects,
                     flight: flight,
-                    generation: generation,
-                    next: next
-                };
-                let empty = replace(inout pending, Option::Some(Box::new(sink node)));
-                // The slot was emptied immediately above.
-                abandon_storage_graph_loads(inout dispatcher, sink empty);
+                    generation: generation
+                });
             },
             Result::Err(error) => {
                 if !close_storage_objects(objects) {
@@ -10781,75 +10774,56 @@ fn enqueue_storage_graph_loads(
     Result::Ok(())
 }
 
-fn abandon_storage_graph_loads(
-    inout dispatcher: IocpDispatcher,
-    sink pending: Option[Box[PendingStorageGraphLoad]]
-) eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    match pending {
-        Option::None => (),
-        Option::Some(Box(PendingStorageGraphLoad {
-            input: _,
-            objects: _,
-            flight,
-            generation: _,
-            next
-        })) => {
-            abandon_storage_buffer(inout dispatcher, sink flight);
-            abandon_storage_graph_loads(inout dispatcher, sink next);
-        },
-    }
-}
-
 fn finish_storage_graph_loads(
     inout dispatcher: IocpDispatcher,
     inout scheduler: SchedulerState,
-    sink pending: Option[Box[PendingStorageGraphLoad]],
+    sink pending: ChunkSeq[PendingStorageGraphLoad],
     inout imported: ChunkSeq[BufferGraphImportedBuffer],
-    inout leases: Option[Box[StorageGraphLease]],
+    inout leases: ChunkSeq[StorageGraphLease],
     inout outcome: Result[Unit, StorageNativeError]
 ) eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    match pending {
-        Option::None => (),
-        Option::Some(Box(PendingStorageGraphLoad { input, objects, flight, generation, next })) => {
-            match complete_storage_buffer(
-                inout dispatcher,
-                inout scheduler,
-                sink flight,
-                generation
-            ) {
-                Result::Ok(resident) => {
-                    imported.push(BufferGraphImportedBuffer {
-                        index: widen_u64(input.view.resource),
-                        resource: objects.resource
-                    });
-                    let previous = replace(inout leases, Option::None);
-                    let lease = StorageGraphLease {
-                        resident: resident,
-                        objects: objects,
-                        next: previous
-                    };
-                    let empty = replace(inout leases, Option::Some(Box::new(sink lease)));
-                    let _ = release_storage_graph_leases(sink empty, false);
-                },
-                Result::Err(error) => {
-                    if storage_release_uncertain(error) {
-                        outcome = Result::Err(error);
-                    } else if !close_storage_objects(objects) {
-                        outcome = Result::Err(StorageNativeError::StorageReleaseFailed);
-                    } else if outcome == Result::Ok(()) {
-                        outcome = Result::Err(error);
-                    }
-                },
-            }
-            finish_storage_graph_loads(
-                inout dispatcher,
-                inout scheduler,
-                sink next,
-                inout imported,
-                inout leases,
-                inout outcome
-            );
-        },
+    let mut pending = pending;
+    loop {
+        match pending.pop() {
+            Option::None => break,
+            Option::Some(load) => {
+                let PendingStorageGraphLoad { input, objects, flight, generation } = load;
+                match complete_storage_buffer(
+                    inout dispatcher,
+                    inout scheduler,
+                    sink flight,
+                    generation
+                ) {
+                    Result::Ok(resident) => {
+                        imported.push(BufferGraphImportedBuffer {
+                            index: widen_u64(input.view.resource),
+                            resource: objects.resource
+                        });
+                        leases
+                            .push(sink StorageGraphLease { resident: resident, objects: objects });
+                    },
+                    Result::Err(error) => {
+                        if storage_release_uncertain(error) {
+                            outcome = Result::Err(error);
+                        } else if !close_storage_objects(objects) {
+                            outcome = Result::Err(StorageNativeError::StorageReleaseFailed);
+                        } else if outcome == Result::Ok(()) {
+                            outcome = Result::Err(error);
+                        }
+                    },
+                }
+            },
+        }
+    }
+    let finished = handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink pending);
+        true
+    } with {
+        return result => result,
+        raise(_, _) => false
+    };
+    if !finished {
+        outcome = Result::Err(StorageNativeError::StorageReleaseFailed);
     }
 }
 
@@ -10898,22 +10872,33 @@ fn validate_storage_graph_input(
 }
 
 fn release_storage_graph_leases(
-    sink leases: Option[Box[StorageGraphLease]],
+    sink leases: ChunkSeq[StorageGraphLease],
     quarantine: bool
 ) -> bool eff [Ffi[IgnisWin32]] {
-    match leases {
-        Option::None => true,
-        Option::Some(Box(StorageGraphLease { resident, objects, next })) => {
-            let released = if quarantine {
-                quarantine_resident(sink resident);
-                true
-            } else {
-                retire_storage_asset(sink resident, objects.resource) == Result::Ok(())
-                    && close_storage_objects(objects)
-            };
-            let remaining = release_storage_graph_leases(sink next, quarantine);
-            released && remaining
-        },
+    let mut leases = leases;
+    let mut all_released = true;
+    loop {
+        match leases.pop() {
+            Option::None => break,
+            Option::Some(lease) => {
+                let StorageGraphLease { resident, objects } = lease;
+                let released = if quarantine {
+                    quarantine_resident(sink resident);
+                    true
+                } else {
+                    retire_storage_asset(sink resident, objects.resource) == Result::Ok(())
+                        && close_storage_objects(objects)
+                };
+                all_released = released && all_released;
+            },
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink leases);
+        all_released
+    } with {
+        return result => result,
+        raise(_, _) => false,
     }
 }
 
@@ -10963,7 +10948,7 @@ pub fn execute_storage_heap_compute_graph_batch(
     };
     let mut dispatcher = iocp_dispatcher_new(port, streamed.len());
     let mut scheduler = scheduler_new();
-    let mut pending: Option[Box[PendingStorageGraphLoad]] = Option::None;
+    let mut pending = ChunkSeq::new[PendingStorageGraphLoad]();
     let mut outcome = enqueue_storage_graph_loads(
         in session,
         in path,
@@ -10973,7 +10958,7 @@ pub fn execute_storage_heap_compute_graph_batch(
         inout pending
     );
     let mut imported = ChunkSeq::new[BufferGraphImportedBuffer]();
-    let mut leases: Option[Box[StorageGraphLease]] = Option::None;
+    let mut leases = ChunkSeq::new[StorageGraphLease]();
     finish_storage_graph_loads(
         inout dispatcher,
         inout scheduler,
@@ -11676,6 +11661,7 @@ fn run_dxc(
         },
     };
     let iid = dxc_result_iid();
+    let mut result = 0;
     let status = IgnisWin32::CompileDxc(
         compile,
         objects.compiler,
@@ -11684,8 +11670,9 @@ fn run_dxc(
         count,
         0,
         in iid,
-        inout objects.result
+        inout result
     );
+    objects.result = result;
     if status < 0 {
         return Result::Err(DxcError::DxcCallFailed(status));
     }
@@ -12436,7 +12423,10 @@ fn create_cached_compute(
         Option::Some(create) => create,
         Option::None => return Result::Err(ShaderDeliveryError::DeliveryInvalidInterface),
     };
-    delivery_upload(in dxil, inout objects.dxil)?;
+    let mut uploaded = 0;
+    let upload = delivery_upload(in dxil, inout uploaded);
+    objects.dxil = uploaded;
+    upload?;
     let compute = ComputeShaderStream {
         kind: PIPELINE_SUBOBJECT_COMPUTE_SHADER,
         pad: 0,
@@ -12496,13 +12486,15 @@ fn create_cached_compute(
         byte7: 0x45,
     };
     let desc = PipelineStreamDesc { bytes: bytes, stream: objects.stream };
+    let mut pipeline = 0;
     let status = IgnisWin32::CreateShaderPipeline(
         create,
         objects.device,
         in desc,
         in iid,
-        inout objects.pipeline
+        inout pipeline
     );
+    objects.pipeline = pipeline;
     let _ = delivery_object(status, objects.pipeline)?;
     Result::Ok(())
 }
