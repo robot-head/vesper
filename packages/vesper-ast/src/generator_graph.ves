@@ -17,9 +17,9 @@ use self::generators::{
     collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
     INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
     PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local, generator_payload_type,
-    generator_call_result
+    generator_call_result, generator_struct_field_type, generator_option, generator_take
 };
-use self::generator_types::{COPY_AST_MODE, same_generator_type};
+use self::generator_types::{COPY_AST_MODE, generator_local_mode, same_generator_type};
 use @vesper/check-data::types::{TyPass};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
@@ -173,7 +173,13 @@ pub fn restore_copy_slots(
             let payload = generator_bind_pattern(inout l, frame.start, saved);
             let (some, _) = option_payload_patterns(inout l, payload, frame.start);
             patterns.push(some);
-            values.push(generator_field(inout l, frame, local.field));
+            let value = if scalar_generator_type(in l.ast, local.ty) {
+                generator_field(inout l, frame, local.field)
+            } else {
+                let absent = generator_option(inout l, frame.start, local.ty, none());
+                generator_take(inout l, frame, local.field, absent)
+            };
+            values.push(value);
             let pattern = generator_bind_pattern(inout l, frame.start, local.name);
             let value = generator_name(inout l, frame.start, saved);
             let restore = let_stmt(inout l, pattern, local.ty, value, local.mutable);
@@ -855,6 +861,27 @@ fn plan_branch_initializer(
             inout steps
         );
     }
+    if value.kind == EX_FIELD && branch_control(in l, value.a, Option::None, in controls) {
+        let ty = branch_initializer_type(inout l, value.a, context);
+        if ty == none() {
+            return Option::None;
+        }
+        let (capture, reference) = branch_capture(inout l, value.a, ty);
+        let at = generator_at(in l);
+        // Project from a temporary so the projection cannot partially move a named place.
+        let base = mk(inout l, EX_BLOCK, at, at, 0, reference, none());
+        let result = mk(inout l, EX_FIELD, w(value.start), w(value.end), base, value.b, value.c);
+        let after = append_branch_assignment(inout l, statement, result, next, inout steps);
+        return plan_branch_initializer(
+            inout l,
+            capture,
+            after,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
     if value.kind == EX_TRY && branch_control(in l, value.a, Option::None, in controls) {
         let operand_type = branch_initializer_type(inout l, value.a, context);
         if branch_try_result(in l, operand_type) == none() {
@@ -1283,6 +1310,14 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
         let operand = branch_initializer_type(inout l, value.a, context);
         return branch_try_result(in l, operand);
     }
+    if value.kind == EX_FIELD {
+        let operand = branch_initializer_type(inout l, value.a, context);
+        let ty = type_at(in l.ast, operand);
+        if ty.kind == TYPE_NAMED {
+            return generator_struct_field_type(in l, ty, value.b);
+        }
+        return none();
+    }
     if value.kind == EX_BINARY {
         let op = symbol_from_id(value.a);
         if l.ast.names.symbol_eq(op, in "&&") || l.ast.names.symbol_eq(op, in "||") {
@@ -1551,7 +1586,8 @@ pub fn plan_branch_locals(
                 }
                 let pattern = pat_at(in l.ast, stmt.pat);
                 if pattern.kind == PAT_WILD
-                    || l.ast.names.symbol_eq(symbol_from_id(pattern.a), in GENERATOR_BODY)
+                    || (pattern.kind == PAT_BIND
+                        && l.ast.names.symbol_eq(symbol_from_id(pattern.a), in GENERATOR_BODY))
                 {
                     continue;
                 }
@@ -1725,7 +1761,10 @@ pub fn plan_branch_locals(
                 for j in 0..list_len(in l.ast, targets) {
                     let target = w(list_at(in l.ast, targets, j));
                     if live.try_get(i *% steps.len() +% target).unwrap_or(false) {
-                        if !scalar_generator_type(in l.ast, local.ty) {
+                        if !scalar_generator_type(in l.ast, local.ty)
+                            && !(local.operand
+                                && generator_local_mode(in l.ast, 0, local.ty) == COPY_AST_MODE)
+                        {
                             return Option::None;
                         }
                         live.try_set(at, true);
@@ -1741,6 +1780,7 @@ pub fn plan_branch_locals(
         for pc in 0..steps.len() {
             if live.try_get(i *% steps.len() +% pc).unwrap_or(false)
                 && !scalar_generator_type(in l.ast, local.ty)
+                && !(local.operand && generator_local_mode(in l.ast, 0, local.ty) == COPY_AST_MODE)
             {
                 return Option::None;
             }
