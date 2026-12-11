@@ -1553,6 +1553,29 @@ fn main() -> u64 {
     if has(key.as_slice()) { 1 } else { 0 }
 }
 "#,
+    // Whole views of disjoint fields lent in one call (blake3 `compress_block`).
+    r#"struct Hasher { cv: ChunkSeq[u32], words: ChunkSeq[u32], r#out: ChunkSeq[u32], chunk: u64 }
+fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, 1);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.cv.as_slice(),
+            in self.words.as_slice(),
+            self.chunk,
+            64,
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { cv: ChunkSeq::new[u32](), words: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), chunk: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1656,6 +1679,29 @@ fn has() -> bool {
     false
 }
 fn main() -> u64 { if has() { 1 } else { 0 } }
+"#,
+    // A view of the field the call also lends `inout`: E0301.
+    r#"struct Hasher { cv: ChunkSeq[u32], words: ChunkSeq[u32], r#out: ChunkSeq[u32], chunk: u64 }
+fn compress(in cv: Slice[u32], in m: Slice[u32], counter: u64, block_len: u32, inout r#out: Slice[u32]) {
+    r#out.try_set(0, 1);
+}
+impl Hasher {
+    fn block(inout self) {
+        compress(
+            in self.r#out.as_slice(),
+            in self.words.as_slice(),
+            self.chunk,
+            64,
+            inout self.r#out.as_slice_mut()
+        );
+    }
+}
+fn main() -> u64 {
+    let mut h = Hasher { cv: ChunkSeq::new[u32](), words: ChunkSeq::new[u32](), r#out: ChunkSeq::new[u32](), chunk: 0 };
+    h.r#out.push(0);
+    h.block();
+    0
+}
 "#,
 ];
 
