@@ -634,11 +634,11 @@ fn effect_op(in a: Ast, decl: u32, in text: Slice[u8]) -> u32 {
     none()
 }
 
-// The IR's header: the type of each value and the locals of function `f`
-// (`fn_view` of @vesper/ir-opt).
+// The IR's header: value types and the local and captured names of function
+// `f` (`fn_view` of @vesper/ir-opt).
 struct Header {
     value_types: ChunkSeq[u32],
-    locals: ChunkSeq[u32],
+    bindings: ChunkSeq[u32],
     effects: u32
 }
 
@@ -686,7 +686,8 @@ fn header_of(in p: Program, f: FnRow) -> Header {
     let nb = p.op(at);
     at = wrapping_add(wrapping_add(at, 1), wrapping_mul(nb, 2));
     let nc = p.op(at);
-    at = wrapping_add(wrapping_add(at, 1), nc);
+    let captures = wrapping_add(at, 1);
+    at = wrapping_add(captures, nc);
     let nv = p.op(at);
     at = wrapping_add(at, 1);
     let mut next: u64 = 0;
@@ -707,12 +708,15 @@ fn header_of(in p: Program, f: FnRow) -> Header {
     }
     let nl = p.op(at);
     at = wrapping_add(at, 1);
-    let mut locals: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](nl);
+    let mut bindings = ChunkSeq::with_capacity[u32](wrapping_add(nl, nc));
+    for i in 0..nc {
+        bindings.push(n32(p.op(wrapping_add(captures, i))));
+    }
     for i in 0..nl {
-        locals.push(n32(p.op(at)));
+        bindings.push(n32(p.op(at)));
         at = wrapping_add(at, 2);
     }
-    Header { value_types: vty, locals: locals, effects: effects_type }
+    Header { value_types: vty, bindings: bindings, effects: effects_type }
 }
 
 // ---------------------------------------------------------------- calls
@@ -1490,11 +1494,11 @@ fn put_struct_fields(inout o: Out, in a: Ast, in l: L, id: u32, self_ty: u32) {
 
 // The candidates of the field shorthand lint (`field_shorthand` of
 // src/tooling/lint.rs before its token check): for each `Data`
-// instruction field initialized from a plain sink read of a local, the
+// instruction field initialized from a plain sink read of a local or capture, the
 // function's name, the field's name and the read's span, as a blob range
 // each and the span: `function start, length, field start, length, start,
-// end`. A candidate in a lifted function is not modeled: the first word is
-// then `NONE64` and the result holds that alone.
+// end`. A lifted row leaves the function name empty so the caller can
+// resolve the candidate against an enclosing authored function span.
 pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1530,7 +1534,8 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
         let row = w.l.program.function(fi);
         let header = header_of(in w.l.program, row);
         let fname = ctx_text(in w.l.ctx.names, row.name);
-        // Plain sink reads of locals: value id -> span.
+        let lifted = has_prefix_dollar(in fname.as_slice());
+        // Plain sink reads of local bindings or captures: value id -> span.
         let mut read_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
         let mut read_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut read_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1543,13 +1548,14 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                     let pass = w.l.program.op(wrapping_add(inst.a, READ_PASS));
                     let path = w.l.program.op(wrapping_add(inst.a, READ_PATH));
                     let nproj = w.l.program.op(wrapping_add(inst.a, READ_COUNT));
-                    let mut local = false;
-                    for q in 0..header.locals.len() {
-                        if header.locals.try_get(q).unwrap_or(NONE32) == root {
-                            local = true;
+                    let mut bound = false;
+                    for q in 0..header.bindings.len() {
+                        if header.bindings.try_get(q).unwrap_or(NONE32) == root {
+                            bound = true;
+                            break;
                         }
                     }
-                    if pass == PASS_SINK && nproj == 0 && w.l.program.path(path).n == 0 && local {
+                    if pass == PASS_SINK && nproj == 0 && w.l.program.path(path).n == 0 && bound {
                         read_values.push(inst.dest);
                         read_starts.push(inst.s0);
                         read_ends.push(inst.s1);
@@ -1574,12 +1580,13 @@ pub fn lint_shorthand_candidates(inout w: LintWorld, inout blob: ChunkSeq[u8]) -
                     let value = n32(w.l.program.op(wrapping_add(field_at, PAIR_SECOND)));
                     for r in 0..read_values.len() {
                         if read_values.try_get(r).unwrap_or(NONE32) == value {
-                            if has_prefix_dollar(in fname.as_slice()) {
-                                continue;
-                            }
                             rows.push(blob.len());
-                            rows.push(fname.len());
-                            blob.extend(in fname.as_slice());
+                            if lifted {
+                                rows.push(0);
+                            } else {
+                                rows.push(fname.len());
+                                blob.extend(in fname.as_slice());
+                            }
                             let ftext = ctx_text(in w.l.ctx.names, field);
                             rows.push(blob.len());
                             rows.push(ftext.len());
