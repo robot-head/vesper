@@ -1,0 +1,111 @@
+//! Two-triangle meshlets in D3D clip coordinates. Supply a conservative
+//! 2x2 footprint from the max-depth pyramid for conventional (near=0) Z.
+//! Use depth 1 for uncovered texels or when no depth history is available.
+pub const MESHLET_RECORD_BYTES: u64 = 80;
+const VERTEX_BYTES: u64 = 16;
+const Y_OFFSET: u64 = 4;
+const Z_OFFSET: u64 = 8;
+const W_OFFSET: u64 = 12;
+const DEPTH_OFFSET: u64 = 64;
+
+pub copy struct ClipVertex {
+    pub x_bits: u32,
+    pub y_bits: u32,
+    pub z_bits: u32,
+    pub w_bits: u32,
+}
+
+pub copy struct Meshlet {
+    pub a: ClipVertex,
+    pub b: ClipVertex,
+    pub c: ClipVertex,
+    pub d: ClipVertex,
+    pub depth00: u32,
+    pub depth01: u32,
+    pub depth10: u32,
+    pub depth11: u32,
+}
+
+fn vertex(inout bytes: ChunkSeq[u8], base: u64, v: ClipVertex) {
+    bytes.try_write_u32_le(base, v.x_bits);
+    bytes.try_write_u32_le(wrapping_add(base, Y_OFFSET), v.y_bits);
+    bytes.try_write_u32_le(wrapping_add(base, Z_OFFSET), v.z_bits);
+    bytes.try_write_u32_le(wrapping_add(base, W_OFFSET), v.w_bits);
+}
+
+pub fn append_meshlet(inout bytes: ChunkSeq[u8], in item: Meshlet) -> bool {
+    let base = bytes.len();
+    let end = wrapping_add(base, MESHLET_RECORD_BYTES);
+    if end < base || base % MESHLET_RECORD_BYTES != 0 {
+        return false;
+    }
+    bytes.resize(end, 0);
+    let b = wrapping_add(base, VERTEX_BYTES);
+    let c = wrapping_add(b, VERTEX_BYTES);
+    vertex(inout bytes, base, item.a);
+    vertex(inout bytes, b, item.b);
+    vertex(inout bytes, c, item.c);
+    vertex(inout bytes, wrapping_add(c, VERTEX_BYTES), item.d);
+    vertex(
+        inout bytes,
+        wrapping_add(base, DEPTH_OFFSET),
+        ClipVertex {
+            x_bits: item.depth00,
+            y_bits: item.depth01,
+            z_bits: item.depth10,
+            w_bits: item.depth11
+        }
+    );
+    true
+}
+
+pub const MESHLET_GRAPH: Str = r#"
+GlobalRootSignature GraphRoot = { "RootFlags(0)" };
+struct Cluster { float4 a,b,c,d,depth; };
+struct Triangle { float4 a,b,c; };
+struct Vertex { float4 position : SV_Position; };
+uint outside(float4 p) {
+    const uint left=1,right=2,bottom=4,top=8,front=16,back=32;
+    return (p.x < -p.w ? left : 0) | (p.x > p.w ? right : 0)
+         | (p.y < -p.w ? bottom : 0) | (p.y > p.w ? top : 0)
+         | (p.z < 0 ? front : 0) | (p.z > p.w ? back : 0);
+}
+[Shader("node")] [NodeLaunch("broadcasting")] [NodeIsProgramEntry]
+[NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)]
+void Cull(DispatchNodeInputRecord<Cluster> input,
+          [MaxRecords(1)] [NodeID("Expand")] NodeOutput<Cluster> output) {
+    Cluster p = input.Get();
+    uint planes = outside(p.a) & outside(p.b) & outside(p.c) & outside(p.d);
+    float farthest = max(max(p.depth.x,p.depth.y),max(p.depth.z,p.depth.w));
+    float4 w = float4(p.a.w,p.b.w,p.c.w,p.d.w);
+    float4 z = float4(p.a.z,p.b.z,p.c.z,p.d.z);
+    bool hidden = all(w > 0) && all(z > farthest*w);
+    uint count = (planes == 0 && !hidden) ? 1 : 0;
+    ThreadNodeOutputRecords<Cluster> visible = output.GetThreadNodeOutputRecords(count);
+    if (count) visible.Get() = p;
+    visible.OutputComplete();
+}
+[Shader("node")] [NodeLaunch("broadcasting")]
+[NodeDispatchGrid(1,1,1)] [NumThreads(1,1,1)]
+void Expand(DispatchNodeInputRecord<Cluster> input,
+            [MaxRecords(2)] [NodeID("Mesh")] NodeOutput<Triangle> output) {
+    Cluster p = input.Get();
+    ThreadNodeOutputRecords<Triangle> tris = output.GetThreadNodeOutputRecords(2);
+    tris[0].a=p.a; tris[0].b=p.b; tris[0].c=p.c;
+    tris[1].a=p.c; tris[1].b=p.b; tris[1].c=p.d;
+    tris.OutputComplete();
+}
+[Shader("node")] [NodeLaunch("mesh")] [NodeDispatchGrid(1,1,1)]
+[NumThreads(1,1,1)] [OutputTopology("triangle")]
+void Mesh(DispatchNodeInputRecord<Triangle> input,
+          out vertices Vertex v[3], out indices uint3 indicesOut[1]) {
+    SetMeshOutputCounts(3,1);
+    v[0].position=input.Get().a;
+    v[1].position=input.Get().b;
+    v[2].position=input.Get().c;
+    indicesOut[0]=uint3(0,1,2);
+}
+uint2 Pixel(float4 position : SV_Position) : SV_Target {
+    return uint2(1,1) + (uint2)position.xy;
+}
+"#;

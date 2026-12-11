@@ -15150,6 +15150,70 @@ pub fn open_native_mesh_work_graph_with_limit(
     }
 }
 
+pub copy struct ScratchUninitialized {}
+pub copy struct ScratchReady {}
+
+/// Owns the program, its device and the backing range as one linear lease.
+pub linear struct WorkGraphScratch[S] {
+    graph: NativeWorkGraph,
+}
+
+pub fn open_verified_scratch(
+    version: u32,
+    in sdk_path: Str,
+    sink shader: VerifiedShader,
+    in program: Str
+) -> Result[WorkGraphScratch[ScratchUninitialized], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let graph = open_verified_work_graph(version, in sdk_path, sink shader, in program)?;
+    Result::Ok(WorkGraphScratch { graph: graph })
+}
+
+/// Record INITIALIZE and the first DispatchGraph together. Publish the ready
+/// lease only after the submission retires. A failed submission owns cleanup.
+pub fn initialize_scratch(
+    sink scratch: WorkGraphScratch[ScratchUninitialized],
+    in records: Slice[u8],
+    record_count: u32,
+    output_words: u32,
+    inout first_output: ChunkSeq[u64]
+) -> Result[WorkGraphScratch[ScratchReady], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let WorkGraphScratch { graph } = scratch;
+    let mut owned = graph;
+    if owned.initialized {
+        let _ = close_native_work_graph(sink owned);
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    match execute_native_work_graph_records(inout owned, in records, record_count, output_words) {
+        Result::Ok(words) => {
+            first_output = words;
+            Result::Ok(WorkGraphScratch { graph: owned })
+        },
+        Result::Err(error) => {
+            let _ = close_native_work_graph(sink owned);
+            Result::Err(error)
+        },
+    }
+}
+
+pub fn dispatch_ready_graph(
+    inout scratch: WorkGraphScratch[ScratchReady],
+    in records: Slice[u8],
+    record_count: u32,
+    output_words: u32
+) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if !scratch.graph.initialized {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    execute_native_work_graph_records(inout scratch.graph, in records, record_count, output_words)
+}
+
+pub fn close_scratch[S](
+    sink scratch: WorkGraphScratch[S]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let WorkGraphScratch { graph } = scratch;
+    close_native_work_graph(sink graph)
+}
+
 /// Opens a Work Graph library delivered by the shader verifier and cache.
 pub fn open_verified_work_graph(
     version: u32,
