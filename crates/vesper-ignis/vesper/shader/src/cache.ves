@@ -2,6 +2,7 @@
 
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes};
 use self::{DxilProgram, ShaderArtifactError, check_compiled_shader_result};
+use self::dxc_protocol::MAX_RESPONSE_DIAGNOSTICS;
 use self::metadata::{WireField};
 
 const CACHE_KEY_CONTEXT: Str = "Vesper Ignis DXIL Shader Model 6.9 cache v3";
@@ -9,6 +10,11 @@ const CACHE_HEADER_BYTES: u64 = 64;
 const CACHE_DIGEST_BYTES: u64 = 32;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u32 = 8;
+// Version tag at the start of the integrity-checked payload. Legacy payloads
+// start with the DXBC container signature instead.
+const DIAGNOSTIC_PAYLOAD_TAG: u64 = 0x31445349;
+const DIAGNOSTIC_TAG_BYTES: u64 = WORD_BYTES;
+const DIAGNOSTIC_HEADER_BYTES: u64 = DIAGNOSTIC_TAG_BYTES + WORD_BYTES;
 
 pub copy struct ShaderCacheKey {
     digest: Digest,
@@ -29,6 +35,7 @@ pub copy enum ShaderCacheError {
     CacheTruncated,
     CacheWrongKey,
     CacheWrongObject,
+    CacheInvalidDiagnostics,
     CacheShaderInvalid(ShaderArtifactError),
 }
 
@@ -36,6 +43,7 @@ pub struct VerifiedShader {
     bytes: ChunkSeq[u8],
     key: ShaderCacheKey,
     program: DxilProgram,
+    diagnostics: ChunkSeq[u8],
 }
 
 fn append_word(inout bytes: ChunkSeq[u8], value: u64) {
@@ -141,7 +149,12 @@ pub fn verify_shader_for_cache(
     );
     match checked {
         Result::Ok(program) =>
-            Result::Ok(VerifiedShader { bytes: bytes, key: key, program: program }),
+            Result::Ok(VerifiedShader {
+                bytes: bytes,
+                key: key,
+                program: program,
+                diagnostics: ChunkSeq::new[u8]()
+            }),
         Result::Err(error) => Result::Err(ShaderCacheError::CacheShaderInvalid(error)),
     }
 }
@@ -155,16 +168,42 @@ pub fn verified_shader_key(in shader: VerifiedShader) -> ShaderCacheKey {
 }
 
 pub fn take_verified_dxil(sink shader: VerifiedShader) -> ChunkSeq[u8] {
-    let VerifiedShader { bytes, key: _, program: _ } = shader;
+    let VerifiedShader { bytes, key: _, program: _, diagnostics: _ } = shader;
     bytes
+}
+
+pub fn copy_shader_diagnostics(in shader: VerifiedShader) -> ChunkSeq[u8] {
+    let mut diagnostics = ChunkSeq::new[u8]();
+    diagnostics.extend(in shader.diagnostics.as_slice());
+    diagnostics
+}
+
+pub fn set_shader_diagnostics(
+    inout shader: VerifiedShader,
+    in diagnostics: Slice[u8]
+) -> Result[(), ShaderCacheError] {
+    if diagnostics.len() > MAX_RESPONSE_DIAGNOSTICS {
+        return Result::Err(ShaderCacheError::CacheInvalidDiagnostics);
+    }
+    let mut stored = ChunkSeq::new[u8]();
+    stored.extend(in diagnostics);
+    shader.diagnostics = stored;
+    Result::Ok(())
 }
 
 /// Encodes a blob ready for content-addressed storage.
 pub fn encode_cached_shader(in shader: VerifiedShader) -> ChunkSeq[u8] {
+    let mut payload = ChunkSeq::new[u8]();
+    if shader.diagnostics.len() != 0 {
+        append_word(inout payload, DIAGNOSTIC_PAYLOAD_TAG);
+        append_word(inout payload, shader.diagnostics.len());
+        payload.extend(in shader.diagnostics.as_slice());
+    }
+    payload.extend(in shader.bytes.as_slice());
     let mut output = ChunkSeq::new[u8]();
     digest_bytes(shader.key.digest, inout output);
-    digest_bytes(blake3(in shader.bytes.as_slice()), inout output);
-    output.extend(in shader.bytes.as_slice());
+    digest_bytes(blake3(in payload.as_slice()), inout output);
+    output.extend(in payload.as_slice());
     output
 }
 
@@ -200,13 +239,35 @@ pub fn decode_cached_shader(
     }
     let header = CACHE_HEADER_BYTES;
     let digest = CACHE_DIGEST_BYTES;
-    let dxil = encoded[header..encoded.len()];
-    if !matches_digest(in encoded[digest..header], blake3(in dxil)) {
+    let payload = encoded[header..encoded.len()];
+    if !matches_digest(in encoded[digest..header], blake3(in payload)) {
         return Result::Err(ShaderCacheError::CacheWrongObject);
     }
+    let dxil_start = if payload.try_read_u64_le(0) == Option::Some(DIAGNOSTIC_PAYLOAD_TAG) {
+        let length = payload.try_read_u64_le(DIAGNOSTIC_TAG_BYTES).unwrap_or(0);
+        let start = wrapping_add(DIAGNOSTIC_HEADER_BYTES, length);
+        if length == 0 || length > MAX_RESPONSE_DIAGNOSTICS || start >= payload.len() {
+            return Result::Err(ShaderCacheError::CacheInvalidDiagnostics);
+        }
+        start
+    } else {
+        0
+    };
     let mut bytes = ChunkSeq::new[u8]();
-    bytes.extend(in dxil);
-    verify_shader_for_cache(key, sink bytes, shader_kind, layout, in names, in fields)
+    bytes.extend(in payload[dxil_start..payload.len()]);
+    let mut shader = verify_shader_for_cache(
+        key,
+        sink bytes,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )?;
+    if dxil_start != 0 {
+        let diagnostic_start = DIAGNOSTIC_HEADER_BYTES;
+        set_shader_diagnostics(inout shader, in payload[diagnostic_start..dxil_start])?;
+    }
+    Result::Ok(shader)
 }
 
 test {
