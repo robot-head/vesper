@@ -1,6 +1,4 @@
 // Conservative §19.7 control-flow, handler, combinator, test and wire idioms.
-// Diagnostics only: none of these patterns authorizes an automatic source edit
-// without package import and resolution proof.
 use @vesper/ast::{
     AdtNode, ArgNode, Ast, ClauseNode, EffectNode, ExprNode, FnNode, StmtNode, EX_BINARY, EX_BLOCK,
     EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, LIT_BOOL, LIT_INT,
@@ -48,6 +46,7 @@ const PAIR_VALUE: u64 = 1;
 const TWO_ARMS: u64 = 2;
 const TWO_BYTES: u64 = 2;
 const FOUR_BYTES: u64 = 4;
+const EIGHT_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const MAX_SHAPE_DEPTH: u64 = 32;
 const MIN_HANDLER_CLAUSES: u64 = 2;
@@ -59,6 +58,7 @@ const VARIANT_DEAD_HANDLER: u8 = 1;
 const VARIANT_UNWRAP_OR: u8 = 0;
 const VARIANT_OK_OR: u8 = 1;
 const VARIANT_MAP: u8 = 2;
+const VARIANT_AND_THEN: u8 = 3;
 const VARIANT_DUPLICATE_CASE: u8 = 0;
 const VARIANT_EMPTY_TEST: u8 = 1;
 const VARIANT_BIG_ENDIAN: u8 = 0;
@@ -107,6 +107,8 @@ pub fn flow_message(item: IdiomFinding) -> Str {
             "this match converts Option to Result with a constant error; consider ok_or"
         } else if item.variant == VARIANT_MAP {
             "this match transforms the payload with a pure expression; consider map"
+        } else if item.variant == VARIANT_AND_THEN {
+            "this match evaluates an optional result only on the success arm. Consider and_then"
         } else {
             "this match extracts a value or returns a constant fallback; consider unwrap_or"
         }
@@ -284,7 +286,7 @@ fn same_place(in ast: Ast, left_id: u32, right_id: u32, depth: u64) -> bool {
 }
 
 // Total scalar allowlist: no calls, non-copy reads, loans, user dispatch, or
-// checked failure. Records every place root read so stale-while checks stay
+// checked failure. Records every place read so stale-while checks stay
 // sound under Vesper's non-aliasing modal ownership.
 fn scalar_tree(
     in ast: Ast,
@@ -312,13 +314,13 @@ fn scalar_tree(
         return true;
     }
     if e.kind == EX_NAME {
-        reads.push(e.a);
+        reads.push(id);
         return true;
     }
     if e.kind == EX_FIELD {
         let root = place_root(in ast, id, 0);
         if root != none() {
-            reads.push(root);
+            reads.push(id);
             return true;
         }
         return false;
@@ -548,9 +550,36 @@ fn exits_iteration(
     false
 }
 
-fn reads_contains(in reads: ChunkSeq[u32], sym: u32) -> bool {
+// Count field edges from a checked name-rooted place. Align paths at the
+// shorter depth before testing ancestry because a whole-place write also
+// changes its projections.
+fn place_depth(in ast: Ast, id: u32) -> u64 {
+    let mut cursor = id;
+    let mut depth: u64 = 0;
+    while expr_at(in ast, cursor).kind == EX_FIELD && depth < MAX_SHAPE_DEPTH {
+        cursor = expr_at(in ast, cursor).a;
+        depth = wrapping_add(depth, 1);
+    }
+    depth
+}
+
+fn places_overlap(in ast: Ast, read: u32, write: u32) -> bool {
+    let read_depth = place_depth(in ast, read);
+    let write_depth = place_depth(in ast, write);
+    let mut a = read;
+    let mut b = write;
+    for _i in write_depth..read_depth {
+        a = expr_at(in ast, a).a;
+    }
+    for _i in read_depth..write_depth {
+        b = expr_at(in ast, b).a;
+    }
+    same_place(in ast, a, b, 0)
+}
+
+fn overlaps_reads(in ast: Ast, in reads: ChunkSeq[u32], write: u32) -> bool {
     for i in 0..reads.len() {
-        if reads.try_get(i) == Option::Some(sym) {
+        if places_overlap(in ast, reads.try_get(i).unwrap_or(none()), write) {
             return true;
         }
     }
@@ -558,7 +587,7 @@ fn reads_contains(in reads: ChunkSeq[u32], sym: u32) -> bool {
 }
 
 // Body can execute only total scalar computations and non-overflowing
-// assignments to place roots disjoint from the while condition's reads, with
+// assignments to places disjoint from the while condition's reads, with
 // no calls, effects, break, or return.
 fn stale_expr(
     in ast: Ast,
@@ -581,7 +610,7 @@ fn stale_expr(
         let root = place_root(in ast, e.b, 0);
         return root != none()
             && ast_spells(in ast, e.a, in "=")
-            && !reads_contains(in reads, root)
+            && !overlaps_reads(in ast, in reads, e.b)
             && scalar(in world, expression_type(in world, expr_at(in ast, e.b)))
             && pure_scalar(in ast, in world, e.c);
     }
@@ -937,6 +966,13 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
             {
                 return Option::Some(VARIANT_MAP);
             }
+            if other.kind == EX_NAME
+                && ast_spells(in ast, other.a, in OPTION_NONE)
+                && is_builtin_option(in ast, in world, result_ty)
+                && conditional_option(in ast, in world, body_id)
+            {
+                return Option::Some(VARIANT_AND_THEN);
+            }
         } else {
             let err_pat = pat_at(in ast, single_payload_pattern(in ast, other_pat, in RESULT_ERR));
             if err_pat.kind != PAT_WILD && err_pat.kind != PAT_BIND {
@@ -965,6 +1001,27 @@ fn manual_combinator(in ast: Ast, in world: LintWorld, e: ExprNode) -> Option[u8
         }
     }
     Option::None
+}
+
+// A direct conditional Option produces the callback result itself. Restrict
+// each arm to a pure Some expression or None and require both alternatives.
+fn conditional_option(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    let body = expr_at(in ast, unwrap_trivial_block(in ast, id));
+    if body.kind != EX_IF || body.c == none() || !pure_scalar(in ast, in world, body.a) {
+        return false;
+    }
+    let yes = unwrap_trivial_block(in ast, body.b);
+    let no = unwrap_trivial_block(in ast, body.c);
+    let y = expr_at(in ast, yes);
+    let n = expr_at(in ast, no);
+    let some = if y.kind == EX_NAME && ast_spells(in ast, y.a, in OPTION_NONE) {
+        single_arg_constructor_call(in ast, no, in OPTION_SOME)
+    } else if n.kind == EX_NAME && ast_spells(in ast, n.a, in OPTION_NONE) {
+        single_arg_constructor_call(in ast, yes, in OPTION_SOME)
+    } else {
+        return false;
+    };
+    some != none() && pure_scalar(in ast, in world, some)
 }
 
 // ------------------------------------------------------------------ L0632
@@ -1064,7 +1121,7 @@ fn collect_endian_lanes(
     depth: u64,
     inout lanes: ChunkSeq[ByteLane]
 ) -> bool {
-    if depth == MAX_SHAPE_DEPTH || lanes.len() > FOUR_BYTES {
+    if depth == MAX_SHAPE_DEPTH || lanes.len() >= EIGHT_BYTES {
         return false;
     }
     let e = expr_at(in ast, id);
@@ -1111,7 +1168,19 @@ fn endian_assembly(
         return Option::None;
     }
     let count = lanes.len();
-    if count != TWO_BYTES && count != FOUR_BYTES {
+    if count != TWO_BYTES && count != FOUR_BYTES && count != EIGHT_BYTES {
+        return Option::None;
+    }
+    let result = world.l.ctx.types.node(expression_type(in world, expr_at(in ast, id)));
+    let known = world.l.ctx.world.k;
+    let expected = if count == TWO_BYTES {
+        known.u16_
+    } else if count == FOUR_BYTES {
+        known.u32_
+    } else {
+        known.u64_
+    };
+    if result.kind != TyKind::Named || result.n != 0 || result.name != expected {
         return Option::None;
     }
     let first = match lanes.try_get(0) {
@@ -1560,6 +1629,14 @@ test {
             && count_code(in good, IGNORED_VALUE) == 0
     }
 
+    fn test_l0604_disjoint_siblings_share_a_root() -> bool {
+        let found = run_flow(
+            in "copy struct State { active: bool, count: u64 }\nfn stale(initial: State) -> State { let mut state = initial; while state.active { state.count = state.count +% 1; } state }\nfn advances(initial: State) -> State { let mut state = initial; while state.active { state.active = false; } state }"
+        );
+        count_code(in found, LOOP_PROGRESS) == 1
+            && has_variant(in found, LOOP_PROGRESS, VARIANT_STALE_WHILE)
+    }
+
     fn test_l0622_manual_option_result_combinators() -> bool {
         let bad = run_flow(
             in "fn opt_unwrap(o: Option[u64]) -> u64 { match o { Option::Some(x) => x, Option::None => 0 } }\nfn res_unwrap(r: Result[u64, u64]) -> u64 { match r { Result::Ok(x) => x, Result::Err(_) => 7 } }\nfn opt_ok_or(o: Option[u64]) -> Result[u64, u64] { match o { Option::Some(x) => Result::Ok(x), Option::None => Result::Err(9) } }\nfn opt_map(o: Option[u64]) -> Option[u64] { match o { Option::Some(x) => Option::Some(x +% 1), Option::None => Option::None } }\nfn res_map(r: Result[u64, u64]) -> Result[u64, u64] { match r { Result::Ok(x) => Result::Ok(x +% 2), Result::Err(e) => Result::Err(e) } }"
@@ -1587,6 +1664,14 @@ test {
             && count_code(in good, VACUOUS_TEST) == 0
     }
 
+    fn test_l0622_conditional_option_body() -> bool {
+        let found = run_flow(
+            in "fn pick(o: Option[u64]) -> Option[u64] { match o { Option::Some(x) => if x > 0 { Option::Some(x) } else { Option::None }, Option::None => Option::None } }"
+        );
+        count_code(in found, MANUAL_COMBINATOR) == 1
+            && has_variant(in found, MANUAL_COMBINATOR, VARIANT_AND_THEN)
+    }
+
     fn test_l0632_manual_wire_endian_assembly() -> bool {
         let bad = run_flow(
             in "fn be16(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { (widen_u16(b[0]) <<% 8) | widen_u16(b[1]) }\nfn le16(in b: Slice[u8]) -> u16 eff [Fail[RuntimeError]] { widen_u16(b[0]) | (widen_u16(b[1]) <<% 8) }\nfn be32(in b: Slice[u8]) -> u32 eff [Fail[RuntimeError]] { (widen_u32(b[0]) <<% 24) | (widen_u32(b[1]) <<% 16) | (widen_u32(b[2]) <<% 8) | widen_u32(b[3]) }\nfn le32(in b: Slice[u8]) -> u32 eff [Fail[RuntimeError]] { widen_u32(b[0]) | (widen_u32(b[1]) <<% 8) | (widen_u32(b[2]) <<% 16) | (widen_u32(b[3]) <<% 24) }"
@@ -1598,5 +1683,12 @@ test {
             && has_variant(in bad, MANUAL_ENDIAN, VARIANT_BIG_ENDIAN)
             && has_variant(in bad, MANUAL_ENDIAN, VARIANT_LITTLE_ENDIAN)
             && count_code(in good, MANUAL_ENDIAN) == 0
+    }
+    fn test_l0632_full_width_and_word_size() -> bool {
+        let found = run_flow(
+            in "fn le64(in b: Slice[u8]) -> u64 eff [Fail[RuntimeError]] { widen_u64(b[0]) | (widen_u64(b[1]) <<% 8) | (widen_u64(b[2]) <<% 16) | (widen_u64(b[3]) <<% 24) | (widen_u64(b[4]) <<% 32) | (widen_u64(b[5]) <<% 40) | (widen_u64(b[6]) <<% 48) | (widen_u64(b[7]) <<% 56) }\nfn padded(in b: Slice[u8]) -> u32 eff [Fail[RuntimeError]] { widen_u32(b[0]) | (widen_u32(b[1]) <<% 8) }"
+        );
+        count_code(in found, MANUAL_ENDIAN) == 1
+            && has_variant(in found, MANUAL_ENDIAN, VARIANT_LITTLE_ENDIAN)
     }
 }

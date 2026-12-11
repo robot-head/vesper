@@ -10,8 +10,9 @@ use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 
 use @vesper/front::kinds::{
-    k_bang, k_block_comment, k_comment, k_dot_dot, k_dot_dot_eq, k_else, k_eq, k_false, k_if,
-    k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren, k_true, k_upper, k_whitespace
+    k_amp, k_bang, k_block_comment, k_comment, k_dot_dot, k_dot_dot_eq, k_else, k_eq, k_false, k_if,
+    k_int, k_l_brace, k_l_paren, k_lower, k_minus, k_r_brace, k_r_paren, k_suffixed_int, k_true,
+    k_upper, k_whitespace
 };
 use @vesper/place-ir::{InstRow, Lit, Op};
 use @vesper-std/arena::{idx_from_raw};
@@ -38,6 +39,7 @@ const EX_RETURN: u8 = 21;
 const PAT_BIND: u8 = 2;
 const PAIR_WORDS: u64 = 2;
 const PAIR_VALUE: u64 = 1;
+const MAX_DUPLICATE_ARM_CHECKS: u64 = 4096;
 const SPAN_PAIR_WORDS: u64 = 2;
 const ASSIGN_AFTER_TYPO: u64 = 2;
 const BINARY_LEFT: u64 = 1;
@@ -370,6 +372,128 @@ fn token_kind(in tokens: Tokens, at: u64) -> u8 {
     tokens.kind.try_get(at).unwrap_or(0)
 }
 
+// The caller has proved the integer operation is an identity. Require the
+// entire source occurrence to be a local, an operator and a literal so the
+// rewrite cannot remove comments, grouping or an operand with its own type inference.
+pub fn binary_local_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding,
+    keep_right: bool
+) -> Option[ChunkSeq[u8]] {
+    if finding.end > bytes.len() {
+        return Option::None;
+    }
+    let first = token_at(in tokens, finding.start);
+    let mut at = first;
+    let mut significant = ChunkSeq::new[u64]();
+    let binary_tokens: u64 = 3;
+    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        if k != k_whitespace() {
+            significant.push(at);
+            if significant.len() > binary_tokens {
+                return Option::None;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    let last = significant.try_get(wrapping_sub(binary_tokens, 1))?;
+    if tokens_start(in tokens, first) != finding.start
+        || token_end(in tokens, last) != finding.end
+    {
+        return Option::None;
+    }
+    let (local, literal) = if keep_right {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let literal_kind = token_kind(in tokens, literal);
+    if token_kind(in tokens, local) != k_lower()
+        || (literal_kind != k_int() && literal_kind != k_suffixed_int())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    let start = tokens_start(in tokens, local);
+    let end = token_end(in tokens, local);
+    replacement.extend(in bytes[start..end]);
+    Option::Some(sink replacement)
+}
+
+// The checked nested intersection equals one of its literal masks. Accept
+// only the explicit local and mask tokens, retaining any closing grouping
+// delimiter whose opening delimiter lies outside the checked expression span.
+pub fn nested_mask_replacement(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    finding: IdiomFinding,
+    keep_outer: bool
+) -> Option[ChunkSeq[u8]] {
+    if finding.end > bytes.len() {
+        return Option::None;
+    }
+    let mut at = token_at(in tokens, finding.start);
+    if tokens_start(in tokens, at) != finding.start {
+        return Option::None;
+    }
+    let mut significant = ChunkSeq::new[u64]();
+    let ungrouped_tokens: u64 = 5;
+    let grouped_tokens = wrapping_add(ungrouped_tokens, 1);
+    while at < tokens.start.len() && tokens_start(in tokens, at) < finding.end {
+        let k = token_kind(in tokens, at);
+        if k == k_comment() || k == k_block_comment() {
+            return Option::None;
+        }
+        if k != k_whitespace() {
+            significant.push(at);
+            if significant.len() > grouped_tokens {
+                return Option::None;
+            }
+        }
+        at = wrapping_add(at, 1);
+    }
+    let grouped = significant.len() == grouped_tokens;
+    if !grouped && significant.len() != ungrouped_tokens {
+        return Option::None;
+    }
+    let inner_mask_token: u64 = 2;
+    let inner_amp_token: u64 = 1;
+    let close_token: u64 = 3;
+    let outer_mask_token = wrapping_sub(significant.len(), 1);
+    let outer_amp_token = wrapping_sub(outer_mask_token, 1);
+    let first = significant.try_get(0)?;
+    let inner = significant.try_get(inner_mask_token)?;
+    let outer = significant.try_get(outer_mask_token)?;
+    if token_kind(in tokens, first) != k_lower()
+        || token_kind(in tokens, significant.try_get(inner_amp_token)?) != k_amp()
+        || token_kind(in tokens, significant.try_get(outer_amp_token)?) != k_amp()
+        || (grouped && token_kind(in tokens, significant.try_get(close_token)?) != k_r_paren())
+        || token_end(in tokens, outer) != finding.end
+    {
+        return Option::None;
+    }
+    let inner_kind = token_kind(in tokens, inner);
+    let outer_kind = token_kind(in tokens, outer);
+    if (inner_kind != k_int() && inner_kind != k_suffixed_int())
+        || (outer_kind != k_int() && outer_kind != k_suffixed_int())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.extend(in bytes[finding.start..tokens_start(in tokens, inner)]);
+    let keep = if keep_outer { outer } else { inner };
+    replacement.extend(in bytes[tokens_start(in tokens, keep)..token_end(in tokens, keep)]);
+    if grouped {
+        replacement.extend(in ")".as_bytes());
+    }
+    Option::Some(sink replacement)
+}
+
 // Grouping parentheses are omitted from the child AST span. Require the
 // operator itself to be the only significant token between both children.
 fn bare_boundary(in tokens: Tokens, left: ExprNode, right: ExprNode) -> bool {
@@ -421,6 +545,33 @@ fn same_pure_literal(in ast: Ast, a_id: u32, b_id: u32) -> bool {
     }
     if la.kind == LIT_INT || la.kind == LIT_WIDE_INT {
         return la.neg == lb.neg && la.bits == lb.bits && la.hi == lb.hi;
+    }
+    false
+}
+
+fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
+    let arms = list_len(in ast, arm_list) / PAIR_WORDS;
+    let mut checks: u64 = 0;
+    for i in 1..arms {
+        let current = list_at(
+            in ast,
+            arm_list,
+            wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
+        );
+        for j in 0..i {
+            if checks == MAX_DUPLICATE_ARM_CHECKS {
+                return false;
+            }
+            checks = wrapping_add(checks, 1);
+            let prior = list_at(
+                in ast,
+                arm_list,
+                wrapping_add(wrapping_mul(j, PAIR_WORDS), PAIR_VALUE)
+            );
+            if same_pure_literal(in ast, current, prior) {
+                return true;
+            }
+        }
     }
     false
 }
@@ -657,31 +808,15 @@ fn scan_surface(
             },
         }
     } else if e.kind == EX_MATCH {
-        let arms = list_len(in ast, e.b) / PAIR_WORDS;
-        if arms > 1 {
-            let first = list_at(in ast, e.b, PAIR_VALUE);
-            let mut all_same = true;
-            for i in 1..arms {
-                let arm = list_at(
-                    in ast,
-                    e.b,
-                    wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_VALUE)
-                );
-                if !same_pure_literal(in ast, first, arm) {
-                    all_same = false;
-                    break;
-                }
-            }
-            if all_same {
-                add_finding(
-                    inout r#out,
-                    IDENTICAL,
-                    fi,
-                    widen_u64(e.start),
-                    widen_u64(e.end),
-                    VARIANT_IDENTICAL_BRANCH
-                );
-            }
+        if has_duplicate_literal_arms(in ast, e.b) {
+            add_finding(
+                inout r#out,
+                IDENTICAL,
+                fi,
+                widen_u64(e.start),
+                widen_u64(e.end),
+                VARIANT_IDENTICAL_BRANCH
+            );
         }
     } else if e.kind == EX_FOR {
         let pat = @vesper/ast::pat_at(in ast, e.a);
@@ -1275,6 +1410,14 @@ test {
         count_code(in bad, IDENTICAL) == 7
             && has_variant(in bad, IDENTICAL, VARIANT_IDENTICAL_BRANCH)
             && count_code(in good, IDENTICAL) == 0
+    }
+
+    fn test_l0601_duplicate_payloads_among_distinct_match_arms() -> bool {
+        let found = run_idioms(
+            in "copy enum Flag { A, B, C }\nfn f(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 7, Flag::C => 9 } }"
+        );
+        count_code(in found, IDENTICAL) == 1
+            && has_variant(in found, IDENTICAL, VARIANT_IDENTICAL_BRANCH)
     }
 
     fn test_l0602_float_equality_and_nan() -> bool {
