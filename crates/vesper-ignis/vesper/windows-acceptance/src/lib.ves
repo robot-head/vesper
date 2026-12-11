@@ -48,6 +48,7 @@ use self::compute::{
     graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
 };
 use self::mesh_plan::verify_mesh_plan;
+use @vesper/ignis-windows::{StorageHeapPolicy, open_storage_texture_session_with_heap_policy};
 
 const PATH_ARGUMENT: u64 = 1;
 const MESH_PREVIEW_ENV: Str = "VESPER_IGNIS_MESH_PREVIEW";
@@ -94,6 +95,8 @@ const STREAM_WAIT: u32 = 0;
 const STREAM_EXECUTE: u32 = 2;
 const STREAM_SIGNAL: u32 = 3;
 const SAMPLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(SRV(t0), UAV(u0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)); }";
+const TAGGED_TABLE_SOURCE: Str = "Texture2D<uint2> pixels : register(t0); RWStructuredBuffer<uint2> values : register(u0); [RootSignature(\"DescriptorTable(SRV(t0), UAV(u0))\")] [numthreads(1, 1, 1)] void main() { values[0] = pixels.Load(int3(0, 0, 0)) + uint2(1, 0); }";
+const TABLE_READBACK_TAG: u64 = 1;
 const DIRECT_HEAP_SAMPLE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { Texture2D<uint2> pixels = ResourceDescriptorHeap[inputIndex]; RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = pixels.Load(int3(0, 0, 0)); }";
 const SHARED_COMPUTE_SOURCE: Str = "cbuffer Indices : register(b0) { uint inputIndex; uint outputIndex; }; [RootSignature(\"RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), RootConstants(num32BitConstants=2, b0)\")] [numthreads(1, 1, 1)] void main() { RWStructuredBuffer<uint2> values = ResourceDescriptorHeap[outputIndex]; values[0] = uint2(137, 0); }";
 const SHARED_COMPUTE_OUTPUT: u64 = 137;
@@ -771,12 +774,68 @@ fn storage_reload_roundtrip(
     }
 }
 
+fn verify_storage_table_fallback(
+    in path: Str,
+    in sdk_path: Str,
+    compressed_size: u32,
+    mip: StorageTextureMip,
+    in primary: Slice[u8],
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let tagged = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in TAGGED_TABLE_SOURCE,
+        in "main"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return false,
+    };
+    let mut session = match open_storage_texture_session_with_heap_policy(
+        AGILITY_SDK_VERSION,
+        in sdk_path,
+        StorageHeapPolicy::DescriptorTablesOnly
+    ) {
+        Result::Ok(session) => session,
+        Result::Err(_) => return false,
+    };
+    let no_fallback = ChunkSeq::new[u8]();
+    let rejected = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        compressed_size,
+        mip,
+        in primary,
+        in no_fallback.as_slice()
+    );
+    let readback = sample_storage_texture(
+        inout session,
+        in path,
+        0,
+        compressed_size,
+        mip,
+        in primary,
+        in tagged.dxil.as_slice()
+    );
+    let closed = close_storage_texture_session(sink session);
+    rejected
+        == Result::Err(StorageNativeError::ShaderSamplingFailed(
+            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+        ))
+        && readback == Result::Ok(wrapping_add(expected, TABLE_READBACK_TAG))
+        && closed == Result::Ok(())
+}
+
 fn directstorage_shader_roundtrip(
     in path: Str,
     in sdk_path: Str,
     require_direct_heap: bool
 ) -> i32 eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs], Fail[IoError]] {
-    let compiled = match compile_native_dxc(DxcStage::DxcCompute, in SAMPLE_SOURCE, in "main") {
+    let compiled = match compile_native_dxc(
+        DxcStage::DxcComputeCompatible,
+        in SAMPLE_SOURCE,
+        in "main"
+    ) {
         Result::Ok(value) if value.status >= 0 => value,
         _ => return SHADER_COMPILE_ERROR,
     };
@@ -924,6 +983,14 @@ fn directstorage_shader_roundtrip(
         in reversed.dxil.as_slice(),
         in compiled.dxil.as_slice()
     );
+    let policy_fallback = verify_storage_table_fallback(
+        in path,
+        in sdk_path,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        expected
+    );
     remove_file(in path);
     if result == Result::Ok(expected)
         && (indexed == Result::Ok(expected)
@@ -962,6 +1029,7 @@ fn directstorage_shader_roundtrip(
                         )
                     ))
         && reused == Result::Ok(expected)
+        && policy_fallback
         && closed == Result::Ok(())
         && rejected
             == Result::Err(
