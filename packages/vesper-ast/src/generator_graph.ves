@@ -2,11 +2,12 @@
 use self::{
     Ast, AdtNode, VariantNode, ParamNode, PatNode, ExprNode, StmtNode, ArgNode, list_len, list_at,
     type_at, pat_at, none, TYPE_TUPLE, TYPE_NAMED, EX_BLOCK, EX_UNARY, EX_IF, EX_NAME, EX_LITERAL,
-    EX_BINARY, EX_TUPLE, EX_CALL, EX_FIELD, LIT_BOOL, LIT_INT, lit_at, FnNode, PAT_CONSTRUCTOR
+    EX_BINARY, EX_TUPLE, EX_CALL, EX_FIELD, LIT_BOOL, LIT_INT, LIT_WIDE_INT, lit_at, FnNode,
+    PAT_CONSTRUCTOR
 };
 use self::lower::{
     L, ex, inc, w, n32, u32_at, integer_fold_bounds, mk, mark, push, list_from, expr_stmt, unit,
-    push_decimal, mkp, let_stmt, option_payload_patterns, named, capture_literal_type
+    push_decimal, mkp, let_stmt, option_payload_patterns, named, capture_literal_type, LIT_FLOAT
 };
 use self::generators::{
     GeneratorAction, GeneratorLoop, GeneratorStep, GENERATOR_MATCH_ARM_WORDS, GENERATOR_BODY,
@@ -14,13 +15,15 @@ use self::generators::{
     EX_RETURN, generator_statement, generator_number, generator_at, generator_capture_edges,
     collect_pattern_bindings, generator_binding, GeneratorLocal, generator_mentions_capture,
     INFERRED_TYPE, GeneratorFrame, generator_bind_pattern, generator_field, generator_name,
-    PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local, generator_payload_type
+    PAT_TUPLE, PAT_WILD, EX_ASSIGN, EX_TRY, EX_INDEX, generator_local, generator_payload_type,
+    generator_call_result
 };
 use self::generator_types::{COPY_AST_MODE, same_generator_type};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
+const GENERATOR_OPERAND_PREFIX: Str = "$generator_operand_";
 const GENERATOR_SLOT_PREFIX: Str = "$generator_slot_";
 const GENERATOR_SAVED_PREFIX: Str = "$generator_saved_";
 
@@ -233,7 +236,8 @@ copy struct BranchLocal {
     scope_end: u32,
     ty: u32,
     mutable: bool,
-    outer: bool
+    outer: bool,
+    operand: bool
 }
 
 struct BranchRead {
@@ -338,11 +342,17 @@ pub fn append_branch_step(
     index
 }
 
+pub copy struct BranchContext {
+    yield_symbol: u32,
+    params: u32,
+    body: u32
+}
+
 pub fn plan_generator_branches(
     inout l: L,
     id: u32,
     next: u64,
-    yield_symbol: u32,
+    context: BranchContext,
     targets: Option[GeneratorLoop],
     in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep]
@@ -360,7 +370,7 @@ pub fn plan_generator_branches(
                     inout l,
                     node.b,
                     next,
-                    yield_symbol,
+                    context,
                     targets,
                     in controls,
                     inout steps
@@ -377,20 +387,20 @@ pub fn plan_generator_branches(
             inout l,
             node.a,
             continuation,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout pending,
             inout steps
         )
-    } else if node.kind == EX_UNARY && node.a == yield_symbol {
+    } else if node.kind == EX_UNARY && node.a == context.yield_symbol {
         Option::Some(append_branch_step(inout steps, node.b, GeneratorAction::YieldGenerator(next)))
     } else if node.kind == EX_IF {
         let yes = plan_generator_branches(
             inout l,
             node.b,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -399,7 +409,7 @@ pub fn plan_generator_branches(
             inout l,
             node.c,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -426,7 +436,7 @@ pub fn plan_generator_branches(
                 inout l,
                 value,
                 next,
-                yield_symbol,
+                context,
                 targets,
                 in controls,
                 inout steps
@@ -458,7 +468,7 @@ pub fn plan_generator_branches(
             inout l,
             node.a,
             repeat,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -486,7 +496,7 @@ fn plan_branch_statements(
     inout l: L,
     list: u32,
     next: u64,
-    yield_symbol: u32,
+    context: BranchContext,
     targets: Option[GeneratorLoop],
     in controls: ChunkSeq[u32],
     inout pending: ChunkSeq[u32],
@@ -507,7 +517,7 @@ fn plan_branch_statements(
         let target = flush_branch_statements(inout pending, continuation, inout steps);
         continuation = if statement.kind == STMT_LET {
             if type_at(in l.ast, statement.ty).kind == INFERRED_TYPE {
-                statement.ty = branch_initializer_type(inout l, statement.value, yield_symbol);
+                statement.ty = branch_initializer_type(inout l, statement.value, context);
                 if statement.ty == none() {
                     return Option::None;
                 }
@@ -516,7 +526,7 @@ fn plan_branch_statements(
                 inout l,
                 statement,
                 target,
-                yield_symbol,
+                context,
                 targets,
                 in controls,
                 inout steps
@@ -526,7 +536,7 @@ fn plan_branch_statements(
                 inout l,
                 statement.value,
                 target,
-                yield_symbol,
+                context,
                 targets,
                 in controls,
                 inout steps
@@ -540,7 +550,7 @@ fn plan_branch_initializer(
     inout l: L,
     statement: StmtNode,
     next: u64,
-    yield_symbol: u32,
+    context: BranchContext,
     targets: Option[GeneratorLoop],
     in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep]
@@ -558,7 +568,7 @@ fn plan_branch_initializer(
             inout l,
             tail,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -568,7 +578,7 @@ fn plan_branch_initializer(
             inout l,
             value.a,
             after,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout pending,
@@ -585,7 +595,7 @@ fn plan_branch_initializer(
             inout l,
             arm,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -599,7 +609,7 @@ fn plan_branch_initializer(
             inout l,
             arm,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
@@ -626,7 +636,7 @@ fn plan_branch_initializer(
                 inout l,
                 arm,
                 next,
-                yield_symbol,
+                context,
                 targets,
                 in controls,
                 inout steps
@@ -655,13 +665,65 @@ fn plan_branch_initializer(
             inout l,
             statement.value,
             next,
-            yield_symbol,
+            context,
             targets,
             in controls,
             inout steps
         );
     }
-    let suspends = value.kind == EX_UNARY && value.a == yield_symbol;
+    let suspends = value.kind == EX_UNARY && value.a == context.yield_symbol;
+    if value.kind == EX_TRY && branch_control(in l, value.a, Option::None, in controls) {
+        let operand_type = branch_initializer_type(inout l, value.a, context);
+        if branch_try_result(in l, operand_type) == none() {
+            return Option::None;
+        }
+        return plan_branch_operand(
+            inout l,
+            statement,
+            value.a,
+            operand_type,
+            next,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
+    if value.kind == EX_UNARY
+        && !suspends
+        && branch_control(in l, value.b, Option::None, in controls)
+    {
+        if branch_conversion_type(inout l, value.a) != none() {
+            if let Option::Some((prelude, literal)) = branch_cast_literal(inout l, value.b) {
+                let result = mk(inout l, EX_UNARY, at, w(value.end), value.a, literal, none());
+                let after = append_branch_assignment(inout l, statement, result, next, inout steps);
+                return plan_generator_branches(
+                    inout l,
+                    prelude,
+                    after,
+                    context,
+                    targets,
+                    in controls,
+                    inout steps
+                );
+            }
+        }
+        let operand_type = branch_unary_operand_type(inout l, value, context);
+        if operand_type == none() {
+            return Option::None;
+        }
+        return plan_branch_operand(
+            inout l,
+            statement,
+            value.b,
+            operand_type,
+            next,
+            context,
+            targets,
+            in controls,
+            inout steps
+        );
+    }
     if !suspends && branch_control(in l, statement.value, targets, in controls) {
         return Option::None;
     }
@@ -670,11 +732,7 @@ fn plan_branch_initializer(
     } else {
         statement.value
     };
-    let destination = let_stmt(inout l, statement.pat, statement.ty, tail, statement.mutable);
-    let after = append_branch_step(inout steps, none(), GeneratorAction::JumpGenerator(next));
-    if let Option::Some(step) = steps.try_get_mut(after) {
-        step.statements.push(destination);
-    }
+    let after = append_branch_assignment(inout l, statement, tail, next, inout steps);
     Option::Some(
         if suspends {
             append_branch_step(inout steps, value.b, GeneratorAction::YieldGenerator(after))
@@ -684,9 +742,80 @@ fn plan_branch_initializer(
     )
 }
 
-fn branch_initializer_type(inout l: L, id: u32, yield_symbol: u32) -> u32 {
+fn plan_branch_operand(
+    inout l: L,
+    statement: StmtNode,
+    operand_id: u32,
+    ty: u32,
+    next: u64,
+    context: BranchContext,
+    targets: Option[GeneratorLoop],
+    in controls: ChunkSeq[u32],
+    inout steps: ChunkSeq[GeneratorStep]
+) -> Option[u64] {
+    let operand = ex(in l, operand_id);
+    let value = ex(in l, statement.value);
+    let _ = l.ast.names.intern(in GENERATOR_OPERAND_PREFIX);
+    l.buf.clear();
+    l.buf.push_str(in GENERATOR_OPERAND_PREFIX);
+    push_decimal(inout l.buf, w(operand_id));
+    let symbol = l.ast.names.intern(in l.buf.as_str()).id();
+    let reference = generator_name(inout l, w(operand.end), symbol);
+    let result = if value.kind == EX_TRY {
+        mk(inout l, EX_TRY, w(value.start), w(value.end), reference, none(), none())
+    } else {
+        mk(inout l, EX_UNARY, w(value.start), w(value.end), value.a, reference, none())
+    };
+    let after = append_branch_assignment(inout l, statement, result, next, inout steps);
+    let pattern = mkp(inout l, PAT_BIND, w(operand.start), w(operand.end), symbol, none(), none());
+    let capture = StmtNode { kind: STMT_LET, pat: pattern, ty, value: operand_id, mutable: false };
+    plan_branch_initializer(inout l, capture, after, context, targets, in controls, inout steps)
+}
+
+// Keep a raw numeric literal in the conversion's context after its block finishes.
+fn branch_cast_literal(inout l: L, id: u32) -> Option[(u32, u32)] {
     let value = ex(in l, id);
-    if id == none() || (value.kind == EX_UNARY && value.a == yield_symbol) {
+    if value.kind == EX_BLOCK {
+        let (tail, literal) = branch_cast_literal(inout l, value.b)?;
+        let prelude = mk(inout l, EX_BLOCK, w(value.start), w(value.end), value.a, tail, none());
+        return Option::Some((prelude, literal));
+    }
+    if value.kind == EX_LITERAL {
+        let kind = lit_at(in l.ast, value.a).kind;
+        if kind == LIT_INT || kind == LIT_WIDE_INT || kind == LIT_FLOAT {
+            let empty = mk(
+                inout l,
+                EX_TUPLE,
+                w(value.start),
+                generator_at(in l),
+                0,
+                none(),
+                none()
+            );
+            return Option::Some((empty, id));
+        }
+    }
+    Option::None
+}
+
+fn append_branch_assignment(
+    inout l: L,
+    statement: StmtNode,
+    value: u32,
+    next: u64,
+    inout steps: ChunkSeq[GeneratorStep]
+) -> u64 {
+    let destination = let_stmt(inout l, statement.pat, statement.ty, value, statement.mutable);
+    let after = append_branch_step(inout steps, none(), GeneratorAction::JumpGenerator(next));
+    if let Option::Some(step) = steps.try_get_mut(after) {
+        step.statements.push(destination);
+    }
+    after
+}
+
+fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
+    let value = ex(in l, id);
+    if id == none() || (value.kind == EX_UNARY && value.a == context.yield_symbol) {
         return unit(inout l);
     }
     if value.kind == EX_BLOCK {
@@ -698,18 +827,18 @@ fn branch_initializer_type(inout l: L, id: u32, yield_symbol: u32) -> u32 {
                 let pattern = pat_at(in l.ast, stmt.pat);
                 if stmt.kind == STMT_LET && pattern.kind == PAT_BIND && pattern.a == tail.a {
                     return if type_at(in l.ast, stmt.ty).kind == INFERRED_TYPE {
-                        branch_initializer_type(inout l, stmt.value, yield_symbol)
+                        branch_initializer_type(inout l, stmt.value, context)
                     } else {
                         stmt.ty
                     };
                 }
             }
         }
-        return branch_initializer_type(inout l, value.b, yield_symbol);
+        return branch_initializer_type(inout l, value.b, context);
     }
     if value.kind == EX_IF {
-        let yes = branch_initializer_type(inout l, value.b, yield_symbol);
-        let no = branch_initializer_type(inout l, value.c, yield_symbol);
+        let yes = branch_initializer_type(inout l, value.b, context);
+        let no = branch_initializer_type(inout l, value.c, context);
         return if yes != none() && no != none() && same_generator_type(in l.ast, yes, no) {
             yes
         } else {
@@ -720,7 +849,176 @@ fn branch_initializer_type(inout l: L, id: u32, yield_symbol: u32) -> u32 {
         let ty = l.ast.names.intern(in "i64").id();
         return named(inout l, ty, 0);
     }
+    if value.kind == EX_NAME {
+        return branch_parameter_type(in l, value.a, context);
+    }
+    if value.kind == EX_CALL {
+        let callee = ex(in l, value.a);
+        if callee.kind == EX_NAME
+            && !branch_pattern_binds(in l, callee.a, context)
+            && branch_parameter(in l, callee.a, context).is_none()
+        {
+            return generator_call_result(inout l, value);
+        }
+        return none();
+    }
+    if value.kind == EX_TRY {
+        let operand = branch_initializer_type(inout l, value.a, context);
+        return branch_try_result(in l, operand);
+    }
+    if value.kind == EX_UNARY {
+        if l.ast.names.symbol_eq(symbol_from_id(value.a), in "!") {
+            let boolean = l.ast.names.intern(in "bool").id();
+            return named(inout l, boolean, 0);
+        }
+        let cast = branch_conversion_type(inout l, value.a);
+        if cast != none() {
+            return cast;
+        }
+        if l.ast.names.symbol_eq(symbol_from_id(value.a), in "-")
+            || l.ast.names.symbol_eq(symbol_from_id(value.a), in "~")
+        {
+            return branch_unary_operand_type(inout l, value, context);
+        }
+    }
     capture_literal_type(inout l, id, value)
+}
+
+fn branch_try_result(in l: L, operand: u32) -> u32 {
+    let ty = type_at(in l.ast, operand);
+    if ty.kind == TYPE_NAMED {
+        let symbol = symbol_from_id(ty.a);
+        let args = list_len(in l.ast, ty.b);
+        if (args == 1 && l.ast.names.symbol_eq(symbol, in "Option"))
+            || (args == 2 && l.ast.names.symbol_eq(symbol, in "Result"))
+        {
+            return list_at(in l.ast, ty.b, 0);
+        }
+    }
+    none()
+}
+
+fn branch_pattern_binds(in l: L, name: u32, context: BranchContext) -> bool {
+    let body = ex(in l, context.body);
+    // Only infer from a parameter when none of this body's patterns can hide it.
+    for i in 0..l.ast.pats.len() {
+        if let Option::Some(pat) = l.ast.pats.get(idx_from_raw[PatNode](n32(i))) {
+            if pat.kind == PAT_BIND
+                && pat.a == name
+                && body.start <= pat.start
+                && pat.end <= body.end
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn branch_parameter(in l: L, name: u32, context: BranchContext) -> Option[ParamNode] {
+    for i in 0..list_len(in l.ast, context.params) {
+        if let Option::Some(param) = l.ast
+            .params
+            .get(idx_from_raw[ParamNode](list_at(in l.ast, context.params, i)))
+        {
+            if param.name == name {
+                return Option::Some(param);
+            }
+        }
+    }
+    Option::None
+}
+
+fn branch_parameter_type(in l: L, name: u32, context: BranchContext) -> u32 {
+    if !branch_pattern_binds(in l, name, context) {
+        if let Option::Some(param) = branch_parameter(in l, name, context) {
+            return param.ty;
+        }
+    }
+    none()
+}
+
+fn branch_numeric_name(in text: Str, floats: bool) -> bool {
+    integer_fold_bounds(in text).is_some()
+        || text == "i128"
+        || text == "u128"
+        || (floats && (text == "f32" || text == "f64"))
+}
+
+fn branch_conversion_type(inout l: L, operator: u32) -> u32 {
+    let symbol = symbol_from_id(operator);
+    let len = l.ast.names.symbol_len(symbol);
+    for prefix in ["widen_", "narrow_", "wrapping_", "saturating$", "nearest_"] {
+        let prefix_id = l.ast.names.intern(in prefix);
+        if l.ast.names.lookup_span(symbol, 0, prefix.len()) == Option::Some(prefix_id) {
+            if let Option::Some(target) = l.ast.names.lookup_span(symbol, prefix.len(), len) {
+                let mut name = String::new();
+                l.ast.names.resolve_into(target, inout name);
+                if branch_numeric_name(
+                    in name.as_str(),
+                    prefix == "widen_" || prefix == "nearest_"
+                ) {
+                    return named(inout l, target.id(), 0);
+                }
+            }
+        }
+    }
+    none()
+}
+
+fn branch_has_contextual_operand(in l: L, id: u32) -> bool {
+    let value = ex(in l, id);
+    if value.kind == EX_LITERAL {
+        return lit_at(in l.ast, value.a).kind != LIT_BOOL;
+    }
+    if value.kind == EX_BLOCK {
+        return branch_has_contextual_operand(in l, value.b);
+    }
+    if value.kind == EX_IF {
+        return branch_has_contextual_operand(in l, value.b)
+            || branch_has_contextual_operand(in l, value.c);
+    }
+    value.kind == EX_UNARY
+        && l.ast.names.symbol_eq(symbol_from_id(value.a), in "-")
+        && branch_has_contextual_operand(in l, value.b)
+}
+
+fn branch_unary_operand_type(inout l: L, value: ExprNode, context: BranchContext) -> u32 {
+    let op = symbol_from_id(value.a);
+    if l.ast.names.symbol_eq(op, in "!") {
+        let boolean = l.ast.names.intern(in "bool").id();
+        return named(inout l, boolean, 0);
+    }
+    let bitwise = l.ast.names.symbol_eq(op, in "~");
+    if (!bitwise
+        && !l.ast.names.symbol_eq(op, in "-")
+        && branch_conversion_type(inout l, value.a) == none())
+        || branch_has_contextual_operand(in l, value.b)
+    {
+        return none();
+    }
+    let ty = branch_initializer_type(inout l, value.b, context);
+    let node = type_at(in l.ast, ty);
+    if node.kind != TYPE_NAMED || node.b != 0 {
+        return none();
+    }
+    let mut name = String::new();
+    if l.ast.names.resolve_into(symbol_from_id(node.a), inout name)
+        && branch_numeric_name(in name.as_str(), !bitwise)
+    {
+        return ty;
+    }
+    none()
+}
+
+fn is_branch_operand(in l: L, name: u32) -> bool {
+    if let Option::Some(prefix) = l.ast
+        .names
+        .lookup_span(symbol_from_id(name), 0, GENERATOR_OPERAND_PREFIX.len())
+    {
+        return l.ast.names.symbol_eq(prefix, in GENERATOR_OPERAND_PREFIX);
+    }
+    false
 }
 
 // State-local bindings stay in their lexical block. Bindings declared in
@@ -794,15 +1092,21 @@ pub fn plan_branch_locals(
                 } else {
                     stmt.ty
                 };
+                let operand = is_branch_operand(in l, pattern.a);
                 locals.push(BranchLocal {
                     pat: stmt.pat,
                     step: i,
                     statement_id: declaration,
-                    scope_start: ex(in l, generator_statement(in l, declaration).value).end,
-                    scope_end: 0,
+                    scope_start: if operand {
+                        pattern.end
+                    } else {
+                        ex(in l, generator_statement(in l, declaration).value).end
+                    },
+                    scope_end: if operand { root.end } else { 0 },
                     ty,
                     mutable: stmt.mutable,
-                    outer
+                    outer,
+                    operand
                 });
             }
         } else {
@@ -934,9 +1238,14 @@ pub fn plan_branch_locals(
         let mut ordinal: u64 = 0;
         for j in 0..locals.len() {
             if let Option::Some(other) = locals.try_get(j) {
+                let other_pattern = pat_at(in l.ast, other.pat);
+                let precedes_at_same_end = if local.operand == other.operand {
+                    other_pattern.start < pattern.start
+                } else {
+                    other.operand
+                };
                 if other.scope_start < local.scope_start
-                    || (other.scope_start == local.scope_start
-                        && pat_at(in l.ast, other.pat).start < pattern.start)
+                    || (other.scope_start == local.scope_start && precedes_at_same_end)
                 {
                     ordinal = inc(ordinal);
                 }
@@ -1190,7 +1499,8 @@ fn add_branch_arm_local(
         scope_end: arm.end,
         ty,
         mutable: false,
-        outer: false
+        outer: false,
+        operand: false
     });
     true
 }
@@ -1264,10 +1574,15 @@ fn resolve_branch_shadow_scopes(in l: L, root: u32, inout locals: ChunkSeq[Branc
         if local.scope_end != 0 || (!shadowed && local.outer) {
             continue;
         }
-        // The source block is allocated after the initializer it contains.
+        // Find the source declaration even when the initializer was rebuilt after the root.
         let statement = generator_statement(in l, local.statement_id);
+        let first = if statement.value < root {
+            inc(w(statement.value))
+        } else {
+            0
+        };
         let mut end = 0;
-        for id in inc(w(statement.value))..inc(w(root)) {
+        for id in first..inc(w(root)) {
             let node = ex(in l, n32(id));
             if node.kind != EX_BLOCK {
                 continue;
