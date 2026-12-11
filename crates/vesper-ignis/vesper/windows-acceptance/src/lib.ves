@@ -34,8 +34,8 @@ use @vesper/ignis-windows::{
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings,
     open_storage_texture_session, sample_storage_texture, close_storage_texture_session,
     dispatch_shared_heap_word, execute_shared_heap_compute_graph_with_inputs,
-    execute_storage_heap_compute_graph_with_inputs, StorageTextureSession, SharedGraphInput,
-    BufferGraphComputePass
+    execute_storage_heap_compute_graph_batch, StorageGraphInput, StorageTextureSession,
+    SharedGraphInput, BufferGraphComputePass
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -903,7 +903,15 @@ fn directstorage_shader_roundtrip(
         Result::Ok(value) => value,
         _ => return COMPRESSION_ERROR,
     };
-    create_new(in path, in compressed.as_slice());
+    texel.try_write_u64_le(0, SHARED_GRAPH_BIAS);
+    let compressed_bias = match compress_storage_gdeflate(in texel.as_slice()) {
+        Result::Ok(value) => value,
+        _ => return COMPRESSION_ERROR,
+    };
+    let mut payload = ChunkSeq::new[u8]();
+    payload.extend(in compressed.as_slice());
+    payload.extend(in compressed_bias.as_slice());
+    create_new(in path, in payload.as_slice());
     let result = probe_storage_shader_readback(
         in path,
         0,
@@ -955,6 +963,7 @@ fn directstorage_shader_roundtrip(
         in graph_compute.dxil.as_slice(),
         in path,
         Option::None,
+        Option::None,
         false
     );
     let stream_range = StorageBufferRange {
@@ -965,12 +974,13 @@ fn directstorage_shader_roundtrip(
         gdeflate: true
     };
     let mut past_eof = stream_range;
-    past_eof.file_offset = compressed.len();
+    past_eof.file_offset = payload.len();
     let failed = match shared_heap_compute_roundtrip(
         inout session,
         in graph_compute.dxil.as_slice(),
         in path,
         Option::Some(past_eof),
+        Option::None,
         false
     ) {
         Result::Err(StorageNativeError::RequestFailed(_)) => true,
@@ -981,12 +991,14 @@ fn directstorage_shader_roundtrip(
         in graph_compute.dxil.as_slice(),
         in path,
         Option::Some(stream_range),
+        Option::None,
         false
     );
     let raw_upload = shared_heap_compute_roundtrip(
         inout session,
         in raw_compute.dxil.as_slice(),
         in path,
+        Option::None,
         Option::None,
         true
     );
@@ -995,6 +1007,29 @@ fn directstorage_shader_roundtrip(
         in raw_compute.dxil.as_slice(),
         in path,
         Option::Some(stream_range),
+        Option::None,
+        true
+    );
+    let mut bias_range = stream_range;
+    bias_range.file_offset = compressed.len();
+    bias_range.file_bytes = wrapping_u32(compressed_bias.len());
+    let batch_failed = match shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::Some(past_eof),
+        true
+    ) {
+        Result::Err(StorageNativeError::RequestFailed(_)) => true,
+        _ => false,
+    };
+    let batch_stream = shared_heap_compute_roundtrip(
+        inout session,
+        in raw_compute.dxil.as_slice(),
+        in path,
+        Option::Some(stream_range),
+        Option::Some(bias_range),
         true
     );
     let reused = sample_storage_texture(
@@ -1054,6 +1089,15 @@ fn directstorage_shader_roundtrip(
                         )
                     ))
         && failed
+        && batch_failed
+        && (batch_stream == Result::Ok(RAW_STORAGE_GRAPH_OUTPUT)
+            || !require_direct_heap
+                && batch_stream
+                    == Result::Err(
+                        StorageNativeError::ShaderSamplingFailed(
+                            ShaderDeliveryError::DeliveryDirectHeapUnsupported
+                        )
+                    ))
         && (streamed == Result::Ok(SHARED_STORAGE_GRAPH_OUTPUT)
             || !require_direct_heap
                 && streamed
@@ -1097,6 +1141,7 @@ fn shared_heap_compute_roundtrip(
     in shader: Slice[u8],
     in path: Str,
     stream: Option[StorageBufferRange],
+    second_stream: Option[StorageBufferRange],
     raw: bool
 ) -> Result[u64, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let compute_queue = 0;
@@ -1132,7 +1177,10 @@ fn shared_heap_compute_roundtrip(
         bytes: TEXEL_BYTES
     });
     resources.push(BufferGraphResource {
-        allocation: BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_BIAS),
+        allocation: match second_stream {
+            Option::Some(_) => BufferGraphAllocation::BufferGraphDevice,
+            Option::None => BufferGraphAllocation::BufferGraphUpload(SHARED_GRAPH_BIAS),
+        },
         bytes: TEXEL_BYTES
     });
     let mut passes = ChunkSeq::new[BufferGraphPass]();
@@ -1179,14 +1227,19 @@ fn shared_heap_compute_roundtrip(
     let result = match stream {
         Option::Some(range) => {
             let mut additional = ChunkSeq::new[SharedGraphInput]();
-            additional.push(bias_binding);
-            execute_storage_heap_compute_graph_with_inputs(
+            let mut streamed = ChunkSeq::new[StorageGraphInput]();
+            streamed.push(StorageGraphInput { view: binding, range: range });
+            if let Option::Some(range) = second_stream {
+                streamed.push(StorageGraphInput { view: bias_binding, range: range });
+            } else {
+                additional.push(bias_binding);
+            }
+            execute_storage_heap_compute_graph_batch(
                 inout session,
                 in path,
-                range,
+                in streamed.as_slice(),
                 in shader,
                 output_stride,
-                binding,
                 in additional.as_slice(),
                 in queues.as_slice(),
                 in resources.as_slice(),
