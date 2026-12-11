@@ -6896,6 +6896,7 @@ pub fn begin_agility_storage_file_readback(
     sdk_version: u32,
     in sdk_path: Str
 ) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let empty = ChunkSeq::new[u8]();
     begin_agility_storage_file_resource(
         inout dispatcher,
         inout scheduler,
@@ -6906,7 +6907,9 @@ pub fn begin_agility_storage_file_readback(
         sdk_version,
         in sdk_path,
         Option::None,
-        StorageGDeflatePolicy::RuntimeSelected
+        StorageGDeflatePolicy::RuntimeSelected,
+        in empty.as_slice(),
+        in empty.as_slice()
     )
 }
 
@@ -6924,6 +6927,41 @@ pub fn begin_agility_storage_texture_load(
     in sdk_path: Str,
     policy: StorageGDeflatePolicy
 ) -> Result[PendingStorageTextureLoad, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let empty = ChunkSeq::new[u8]();
+    begin_agility_sampled_storage_texture_load(
+        inout dispatcher,
+        inout scheduler,
+        fiber,
+        generation,
+        in path,
+        file_offset,
+        file_bytes,
+        mip,
+        sdk_version,
+        in sdk_path,
+        policy,
+        in empty.as_slice(),
+        in empty.as_slice()
+    )
+}
+
+/// Enqueues a compressed mip and selects the shader used by its resident lease.
+/// The table shader is used when the device cannot run the direct heap shader.
+pub fn begin_agility_sampled_storage_texture_load(
+    inout dispatcher: IocpDispatcher,
+    inout scheduler: SchedulerState,
+    fiber: u64,
+    generation: u64,
+    in path: Str,
+    file_offset: u64,
+    file_bytes: u32,
+    mip: StorageTextureMip,
+    sdk_version: u32,
+    in sdk_path: Str,
+    policy: StorageGDeflatePolicy,
+    in shader: Slice[u8],
+    in table_fallback: Slice[u8]
+) -> Result[PendingStorageTextureLoad, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let binding = match storage_texture_binding(mip, 1, 0) {
         Option::Some(binding) => binding,
         Option::None => return Result::Err(StorageNativeError::InvalidRequestSize),
@@ -6939,7 +6977,9 @@ pub fn begin_agility_storage_texture_load(
         binding,
         sdk_version,
         in sdk_path,
-        policy
+        policy,
+        in shader,
+        in table_fallback
     )
 }
 
@@ -6957,6 +6997,7 @@ pub fn begin_agility_storage_texture_chain_load(
     in sdk_path: Str,
     policy: StorageGDeflatePolicy
 ) -> Result[PendingStorageTextureLoad, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let empty = ChunkSeq::new[u8]();
     let binding = match storage_texture_chain_binding(chain) {
         Option::Some(binding) => binding,
         Option::None => return Result::Err(StorageNativeError::InvalidRequestSize),
@@ -6972,7 +7013,9 @@ pub fn begin_agility_storage_texture_chain_load(
         binding,
         sdk_version,
         in sdk_path,
-        policy
+        policy,
+        in empty.as_slice(),
+        in empty.as_slice()
     )
 }
 
@@ -6987,7 +7030,9 @@ fn begin_storage_texture_binding(
     binding: StorageTextureBinding,
     sdk_version: u32,
     in sdk_path: Str,
-    policy: StorageGDeflatePolicy
+    policy: StorageGDeflatePolicy,
+    in shader: Slice[u8],
+    in table_fallback: Slice[u8]
 ) -> Result[PendingStorageTextureLoad, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     let range = StorageBufferRange {
         gdeflate: true,
@@ -7006,7 +7051,9 @@ fn begin_storage_texture_binding(
         sdk_version,
         in sdk_path,
         Option::Some(binding),
-        policy
+        policy,
+        in shader,
+        in table_fallback
     )?;
     Result::Ok(PendingStorageTextureLoad { pending: pending, binding: binding })
 }
@@ -7021,7 +7068,9 @@ fn begin_agility_storage_file_resource(
     sdk_version: u32,
     in sdk_path: Str,
     texture: Option[StorageTextureBinding],
-    policy: StorageGDeflatePolicy
+    policy: StorageGDeflatePolicy,
+    in shader: Slice[u8],
+    in table_fallback: Slice[u8]
 ) -> Result[PendingStorageFileReadback, StorageNativeError] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
     if generation == 0
         || generation == D3D12_DEVICE_REMOVED_VALUE
@@ -7040,7 +7089,24 @@ fn begin_agility_storage_file_resource(
             return Result::Err(StorageNativeError::Device(error));
         },
     };
-    let mut objects = empty_storage_word_objects(Option::None);
+    let sample = match open_storage_sampling_pipeline(
+        device,
+        StorageHeapPolicy::PreferDirectHeap,
+        in shader,
+        in table_fallback
+    ) {
+        Result::Ok(sample) => sample,
+        Result::Err(error) => {
+            close_storage_readback_runtime(
+                storage,
+                d3d12,
+                device,
+                empty_storage_word_objects(Option::None)
+            )?;
+            return Result::Err(StorageNativeError::ShaderSamplingFailed(error));
+        },
+    };
+    let mut objects = empty_storage_word_objects(sample);
     let opened = open_storage_word_objects(
         storage,
         device,
@@ -7279,7 +7345,7 @@ pub fn complete_storage_texture_load(
     }
 }
 
-/// Reads a texel through the GPU and returns the lease for later consumers.
+/// Runs the configured shader or copies a texel, then returns the lease.
 pub fn read_resident_storage_texture(
     sink texture: ResidentStorageFileTexture
 ) -> Result[(ResidentStorageFileTexture, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
@@ -7357,12 +7423,22 @@ fn begin_resident_storage_resource_readback(
         range,
         consumers
     } = asset;
+    let sample = match objects.sample {
+        Option::Some(pipeline) =>
+            Option::Some(StorageSamplePipeline {
+                root: pipeline.root,
+                pipeline: pipeline.pipeline,
+                heap: objects.shader_view_heap,
+                binding: pipeline.binding
+            }),
+        Option::None => Option::None,
+    };
     let (resident, copy) = match submit_leased_storage_readback(
         device,
         objects.resource,
         range.read_offset,
         texture,
-        Option::None,
+        sample,
         verify_pending,
         sink resident
     ) {
@@ -7390,9 +7466,9 @@ fn begin_resident_storage_resource_readback(
             consumers: consumers
         },
         copy: copy,
-        mapped_offset: match texture {
-            Option::Some(_) => range.read_offset,
-            Option::None => 0,
+        mapped_offset: match (sample, texture) {
+            (Option::None, Option::Some(_)) => range.read_offset,
+            _ => 0,
         },
     })
 }
