@@ -1,11 +1,135 @@
+use @vesper/ignis-windows::{
+    BufferGraphRaygenPass, close_native_raytracing_pipeline, execute_native_raygen_plan,
+    open_verified_raytracing_pipeline
+};
+use @vesper/ignis-shader::cache::{ShaderLayoutSelection, shader_cache_key, verify_shader_for_cache};
+use @vesper/ignis-shader::wire::{read_shader_wire_layout};
+use @vesper-std/hash::blake3::{blake3};
+
+const LIFECYCLE_TEST_RAYGEN_ERROR: i32 = 8;
+const LIFECYCLE_RAYGEN_LIBRARY_KIND: u64 = 6;
+const LIFECYCLE_RAYGEN_REFLECTION_ROOT: u64 = 0;
+const LIFECYCLE_RAYGEN_REFLECTION_RECORD: u64 = 1;
+const LIFECYCLE_RAYGEN_OUTPUT_BYTES: u64 = 8;
+const LIFECYCLE_RAYGEN_EXPECTED: u64 = 0x0000000400000018;
+const LIFECYCLE_RAYGEN_EXPORT: Str = "RayGen";
+const LIFECYCLE_RAYGEN_WIRE: Str = "sys library RayLayout(target=\"x86_64-pc-windows-msvc\", abi=\"win64\", link=\"dynamic\", name=\"unused\", artifact=\"blake3:0000000000000000000000000000000000000000000000000000000000000000\") { const ANCHOR: u32 = 0; wire struct Params { red: u32le, green: u32le, blue: u32le, count: u32le } }";
+const LIFECYCLE_RAYGEN_SOURCE: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig PipelineConfig = { 1 }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint2> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = uint2((red + green + blue) * count, count); }";
+
+fn execute_lifecycle_raygen(
+    in commands: Slice[CopyPlanCommand],
+    in batches: Slice[BufferGraphBarrierBatch],
+    in barriers: Slice[CopyPlanBarrier],
+    inout observed: ChunkSeq[ObservedQueueSignal]
+) -> Result[bool, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let object = match compile_native_dxc(DxcStage::DxcLibrary, in LIFECYCLE_RAYGEN_SOURCE, in "") {
+        Result::Ok(object) if object.status >= 0 => object,
+        _ => return Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
+    };
+    let Result::Ok(wire) = read_shader_wire_layout(
+        in LIFECYCLE_RAYGEN_WIRE.as_bytes(),
+        in "Params".as_bytes()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let layout = ShaderLayoutSelection {
+        root: LIFECYCLE_RAYGEN_REFLECTION_ROOT,
+        structure: LIFECYCLE_RAYGEN_REFLECTION_RECORD,
+        size: wire.size,
+        alignment: wire.alignment
+    };
+    // This fixture verifies native DXC output without publishing it to the CAS.
+    let identity = blake3(in "Ignis lifecycle native DXC fixture".as_bytes());
+    let Result::Ok(key) = shader_cache_key(
+        identity,
+        in LIFECYCLE_RAYGEN_SOURCE.as_bytes(),
+        in "".as_bytes(),
+        in "".as_bytes(),
+        LIFECYCLE_RAYGEN_LIBRARY_KIND,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let Result::Ok(shader) = verify_shader_for_cache(
+        key,
+        sink object.dxil,
+        LIFECYCLE_RAYGEN_LIBRARY_KIND,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) else {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    };
+    let mut pipeline = open_verified_raytracing_pipeline(
+        LIFECYCLE_TEST_AGILITY_VERSION,
+        in LIFECYCLE_TEST_AGILITY_PATH,
+        sink shader,
+        in LIFECYCLE_RAYGEN_EXPORT
+    )?;
+    let mut queues = ChunkSeq::new[BufferGraphQueue]();
+    queues.push(BufferGraphQueue {
+        kind: BufferGraphQueueKind::BufferGraphDirect,
+        initial_fence: 0
+    });
+    queues.push(BufferGraphQueue { kind: BufferGraphQueueKind::BufferGraphCopy, initial_fence: 0 });
+    let mut resources = ChunkSeq::new[BufferGraphResource]();
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphUnordered,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    });
+    resources.push(BufferGraphResource {
+        allocation: BufferGraphAllocation::BufferGraphReadback,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    });
+    let mut passes = ChunkSeq::new[BufferGraphPass]();
+    passes.push(BufferGraphPass::BoundRaygen(BufferGraphRaygenPass {
+        queue: 0,
+        output: 0,
+        constants: (1, 2, 3, 4)
+    }));
+    passes.push(BufferGraphPass::BoundBufferCopy(BufferGraphCopyPass {
+        queue: 1,
+        source: 0,
+        destination: 1,
+        source_offset: 0,
+        destination_offset: 0,
+        bytes: LIFECYCLE_RAYGEN_OUTPUT_BYTES
+    }));
+    let result = execute_native_raygen_plan(
+        inout pipeline,
+        in queues.as_slice(),
+        in resources.as_slice(),
+        in passes.as_slice(),
+        in commands,
+        in batches,
+        in barriers,
+        1,
+        inout observed
+    );
+    close_native_raytracing_pipeline(sink pipeline)?;
+    Result::Ok(result? == LIFECYCLE_RAYGEN_EXPECTED)
+}
+
 // @case lifecycle_native_compute_readback()
 fn lifecycle_native_compute_readback() -> bool eff [Ffi[IgnisWin32]] {
+    lifecycle_native_shader_readback(false)
+}
+
+fn lifecycle_native_shader_readback(raytracing: bool) -> bool eff [Ffi[IgnisWin32]] {
     let runtime = 1;
     let graph_id = 1;
     let word_bytes = 8;
     let mut graph = graph_new();
     let mut kinds = ChunkSeq::new[QueueKind]();
-    kinds.push(QueueKind::Compute);
+    kinds.push(
+        if raytracing {
+            QueueKind::Direct
+        } else {
+            QueueKind::Compute
+        }
+    );
     kinds.push(QueueKind::Copy);
     for i in 0..kinds.len() {
         match graph_add_queue(inout graph, kinds.try_get(i).unwrap_or(QueueKind::Copy)) {
@@ -26,7 +150,11 @@ fn lifecycle_native_compute_readback() -> bool eff [Ffi[IgnisWin32]] {
         size: word_bytes,
         range: empty_range(),
         access: ACCESS_UNORDERED_ACCESS,
-        sync: SYNC_COMPUTE_SHADING,
+        sync: if raytracing {
+            SYNC_RAYTRACING
+        } else {
+            SYNC_COMPUTE_SHADING
+        },
         has_layout: false,
         layout: Layout::Undefined
     };
@@ -154,16 +282,29 @@ fn lifecycle_native_compute_readback() -> bool eff [Ffi[IgnisWin32]] {
         }
     }
     let mut observed = ChunkSeq::new[ObservedQueueSignal]();
-    match execute_compute_acceptance(
-        LIFECYCLE_TEST_AGILITY_VERSION,
-        in LIFECYCLE_TEST_AGILITY_PATH,
-        in native.as_slice(),
-        in batches.as_slice(),
-        in barriers.as_slice(),
-        inout observed
-    ) {
-        Result::Ok(_) => (),
-        Result::Err(_) => return false,
+    if raytracing {
+        match execute_lifecycle_raygen(
+            in native.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            inout observed
+        ) {
+            Result::Ok(true) => (),
+            Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return true,
+            _ => return false,
+        };
+    } else {
+        match execute_compute_acceptance(
+            LIFECYCLE_TEST_AGILITY_VERSION,
+            in LIFECYCLE_TEST_AGILITY_PATH,
+            in native.as_slice(),
+            in batches.as_slice(),
+            in barriers.as_slice(),
+            inout observed
+        ) {
+            Result::Ok(_) => (),
+            Result::Err(_) => return false,
+        };
     }
     let accepted = 2;
     lifecycle_settle(inout lifecycle, accepted);
