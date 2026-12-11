@@ -1623,6 +1623,60 @@ fn main() -> u64 {
     if same_bytes(x, y) { 1 } else { 0 }
 }
 "#,
+    // A builtin text method is no checkpoint while a linear handle is live.
+    r#"const HPACK_LITERAL_NEW_NAME: u8 = 0;
+const TRAILER_PREFIX_BYTES: u64 = 3;
+const STATUS_NAME: Str = "grpc-status";
+const MAX_GRPC_STATUS: u32 = 16;
+const DECIMAL_RADIX: u32 = 10;
+const ASCII_ZERO: u8 = 48;
+const FRAME_HEADER_BYTES: u64 = 9;
+const HEADERS_FRAME: u8 = 1;
+const END_STREAM: u8 = 1;
+const END_HEADERS: u8 = 4;
+pub linear struct GrpcHttp2Response {
+    stream_id: u32,
+}
+fn frame_header(inout output: ChunkSeq[u8], stream_id: u32, length: u64, kind: u8, flags: u8) {
+    output.push(kind);
+    output.push(flags);
+}
+fn decimal_digit(value: u32) -> u8 {
+    wrapping_add(ASCII_ZERO, wrapping_u8(value))
+}
+pub fn finish_grpc_http2_response(
+    sink response: GrpcHttp2Response,
+    status: u32,
+    max_output_bytes: u64
+) -> Result[ChunkSeq[u8], GrpcHttp2Response] {
+    let length = wrapping_add(wrapping_add(TRAILER_PREFIX_BYTES, STATUS_NAME.len()), 1);
+    if status > MAX_GRPC_STATUS {
+        return Result::Err(response);
+    }
+    let GrpcHttp2Response { stream_id } = response;
+    let mut output = ChunkSeq::new[u8]();
+    Result::Ok(output)
+}
+fn main() -> u64 { 0 }
+"#,
+    // A copy field of a field of a lent element is a borrow (`prior.name.start`).
+    r#"pub copy struct ByteRange { start: u64, end: u64 }
+pub struct Decl { name: ByteRange, values: ChunkSeq[u64] }
+pub struct Enums { names: ChunkSeq[u8], declarations: ChunkSeq[Decl] }
+fn unique(inout result: Enums, inout work: u64, in full: ChunkSeq[u8]) -> bool {
+    for prior in result.declarations {
+        if work == 0 {
+            return false;
+        }
+        work = wrapping_sub(work, 1);
+        if result.names[prior.name.start..prior.name.end].eq(in full.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1767,6 +1821,20 @@ fn main() -> u64 { 0 }
         },
         Option::None => false,
     }
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moving a non-copy field out of a lent element: E0305.
+    r#"pub copy struct ByteRange { start: u64, end: u64 }
+pub struct Decl { name: ByteRange, values: ChunkSeq[u64] }
+pub struct Enums { names: ChunkSeq[u8], declarations: ChunkSeq[Decl] }
+fn eat(sink v: ChunkSeq[u64]) -> u64 { v.len() }
+fn bad(inout result: Enums) -> u64 {
+    let mut total: u64 = 0;
+    for prior in result.declarations {
+        total = wrapping_add(total, eat(sink prior.values));
+    }
+    total
 }
 fn main() -> u64 { 0 }
 "#,
