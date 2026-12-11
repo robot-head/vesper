@@ -1531,6 +1531,28 @@ fn total() -> u64 {
 }
 fn main() -> u64 { total() }
 "#,
+    // The view of a lent element, passed `in`, only borrows it.
+    r#"struct Node { name: ChunkSeq[u8], id: u64 }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { name: ChunkSeq::new[u8](), id: 1 });
+    v
+}
+fn same(in a: Slice[u8], in b: Slice[u8]) -> bool { a.len() == b.len() }
+fn has(in key: Slice[u8]) -> bool {
+    let rows = make();
+    for row in rows.as_slice() {
+        if same(row.name.as_slice(), key) {
+            return true;
+        }
+    }
+    false
+}
+fn main() -> u64 {
+    let key: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if has(key.as_slice()) { 1 } else { 0 }
+}
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1615,6 +1637,25 @@ fn total() -> u64 {
     t
 }
 fn main() -> u64 { total() }
+"#,
+    // Moving a field of a lent element is rejected (Rust E0305).
+    r#"struct Node { name: ChunkSeq[u8], id: u64 }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { name: ChunkSeq::new[u8](), id: 1 });
+    v
+}
+fn eat(sink a: ChunkSeq[u8]) -> bool { a.len() == 0 }
+fn has() -> bool {
+    let rows = make();
+    for row in rows.as_slice() {
+        if eat(sink row.name) {
+            return true;
+        }
+    }
+    false
+}
+fn main() -> u64 { if has() { 1 } else { 0 } }
 "#,
 ];
 
