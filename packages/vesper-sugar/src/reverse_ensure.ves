@@ -1,6 +1,7 @@
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
-    k_bang, k_block_comment, k_comment, k_else, k_if, k_l_brace, k_l_paren, k_r_brace, k_semi
+    k_bang, k_block_comment, k_comment, k_else, k_eq, k_if, k_l_brace, k_l_paren, k_let, k_lower,
+    k_r_brace, k_semi
 };
 use @vesper/front::lex::{lex_raw};
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
@@ -46,13 +47,12 @@ pub fn ensure_effect(in effect: ChunkSeq[u8]) -> bool {
     spellings_equal(in effect, in "eff [Fail]")
 }
 
-fn raise_arguments(
+fn raise_argument_tokens(
     in source: ChunkSeq[u8],
     in tokens: Toks,
-    block: u64,
+    fail: u64,
     end: u64
 ) -> Option[(u64, u64)] {
-    let fail = inc(block);
     let member = inc(fail);
     let raise = inc(member);
     let args = inc(raise);
@@ -71,7 +71,53 @@ fn raise_arguments(
     {
         return Option::None;
     }
-    Option::Some((tok_s(in tokens, inc(args)), tok_e(in tokens, sub(after, 2))))
+    Option::Some((inc(args), sub(after, 1)))
+}
+
+fn bound_error(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    binding: u64,
+    end: u64
+) -> Option[(u64, u64)] {
+    let name = inc(binding);
+    let assign = inc(name);
+    let first = inc(assign);
+    let close = sub(end, 1);
+    if first >= close || kind(in tokens, name) != k_lower() || kind(in tokens, assign) != k_eq() {
+        return Option::None;
+    }
+    let mut separator = first;
+    while separator < close && kind(in tokens, separator) != k_semi() {
+        let next = tree_end(in tokens, separator);
+        if next <= separator {
+            return Option::None;
+        }
+        separator = next;
+    }
+    if separator == first || separator >= close {
+        return Option::None;
+    }
+    let (arg, arg_end) = raise_argument_tokens(in source, in tokens, inc(separator), end)?;
+    if arg_end != inc(arg) || !same_text(in source, in tokens, name, in source, in tokens, arg) {
+        return Option::None;
+    }
+    Option::Some((first, separator))
+}
+
+fn raise_arguments(
+    in source: ChunkSeq[u8],
+    in tokens: Toks,
+    block: u64,
+    end: u64
+) -> Option[(u64, u64)] {
+    let first = inc(block);
+    let (lo, hi) = if kind(in tokens, first) == k_let() {
+        bound_error(in source, in tokens, first, end)?
+    } else {
+        raise_argument_tokens(in source, in tokens, first, end)?
+    };
+    Option::Some((tok_s(in tokens, lo), tok_e(in tokens, sub(hi, 1))))
 }
 
 pub fn ensure_fold(
@@ -223,4 +269,44 @@ fn build(
     canonical.extend(in binder.as_slice());
     canonical.extend(in ") }".as_bytes());
     TailFold { replacement, canonical, binder, call_len, end }
+}
+
+test {
+    fn bound_ensure(in text: Str) -> Option[TailFold] {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in text.as_bytes());
+        let tokens = reverse_tokens(in source)?;
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in "ensure".as_bytes());
+        ensure_fold(in source, in tokens, 1, sub(len(in tokens), 1), in name)
+    }
+
+    fn test_ensure_recognizes_an_existing_failure_binding() -> bool {
+        let folded = bound_ensure(
+            in "{ if allowed { value } else { let failure = failure(inout trace, false); Fail::raise(failure) } }"
+        );
+        match folded {
+            Option::Some(fold) =>
+                fold.replacement
+                    .as_slice()
+                    .eq(in "ensure allowed else failure(inout trace, false); value ".as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_ensure_declines_a_different_or_mutated_failure_binding() -> bool {
+        let different = bound_ensure(
+            in "{ if allowed { value } else { let error = compute(); Fail::raise(other) } }"
+        );
+        let mutated = bound_ensure(
+            in "{ if allowed { value } else { let mut error = compute(); Fail::raise(error) } }"
+        );
+        match different {
+            Option::Some(_) => false,
+            Option::None => match mutated {
+                Option::Some(_) => false,
+                Option::None => true,
+            },
+        }
+    }
 }

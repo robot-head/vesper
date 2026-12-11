@@ -4,7 +4,7 @@ use @vesper/front::{Tokens};
 use @vesper/ast::{Ast};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::types::{TyKind, literal_hi};
-use @vesper/check-lower-input::{LintWorld, lint_world_with_target};
+use @vesper/check-lower-input::{LintWorld, lint_replay_world_with_target};
 use @vesper/place-ir::{FnRow, InstRow, Lit, Op, Pat, PoolKind, Tag, Term};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
@@ -629,7 +629,7 @@ copy struct SugarClosureUse {
 
 pub fn lint_sugar_world(in text: Str, in ast: Ast, native_regions: bool) -> Option[LintWorld] {
     let mut code: u64 = 1;
-    lint_world_with_target(in text, in ast, native_regions, inout code)
+    lint_replay_world_with_target(in text, in ast, native_regions, inout code)
 }
 
 fn sugar_spelling(in a: Names, x: u32, in b: Names, y: u32) -> bool {
@@ -765,7 +765,9 @@ fn sugar_type(
         return sugar_rows(in a, left.r2, in b, right.r2, next, inout budget);
     }
     if left.kind == TyKind::Named {
-        if !sugar_static_name(in a, left.name, in b, right.name) {
+        if !sugar_static_name(in a, left.name, in b, right.name)
+            || a.l.ctx.world.is_atomic_type(left.name) != b.l.ctx.world.is_atomic_type(right.name)
+        {
             return false;
         }
     } else if left.kind == TyKind::Fn {
@@ -1054,11 +1056,21 @@ fn sugar_nested_body(
     in b: LintWorld,
     y: u64,
     prefix: Str,
+    depth: u64,
     inout budget: u64
 ) -> bool {
     let li = sugar_nested_index(in a, x, prefix, inout budget);
     let ri = sugar_nested_index(in b, y, prefix, inout budget);
-    li != SUGAR_NO_INDEX && li == ri
+    li != SUGAR_NO_INDEX
+        && ri != SUGAR_NO_INDEX
+        && sugar_function(
+            in a,
+            a.l.program.function(li),
+            in b,
+            b.l.program.function(ri),
+            wrapping_add(depth, 1),
+            inout budget
+        )
 }
 
 fn sugar_closure_index(in world: LintWorld, pool: u64, inout budget: u64) -> u64 {
@@ -1211,7 +1223,14 @@ fn sugar_handler_pattern(
     true
 }
 
-fn sugar_handler(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout budget: u64) -> bool {
+fn sugar_handler(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    depth: u64,
+    inout budget: u64
+) -> bool {
     let li = sugar_handler_index(in a, x, inout budget);
     let ri = sugar_handler_index(in b, y, inout budget);
     if li == SUGAR_NO_INDEX || ri == SUGAR_NO_INDEX {
@@ -1225,7 +1244,15 @@ fn sugar_handler(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout budget:
         || !sugar_static_name(in a, l.eff_name, in b, r.eff_name)
         || !sugar_optional_name(in a, widen_u64(l.label), in b, widen_u64(r.label))
         || !sugar_type(in a, l.outgoing, in b, r.outgoing, 0, inout budget)
-        || !sugar_nested_body(in a, l.body, in b, r.body, SUGAR_HANDLER_BODY_PREFIX, inout budget)
+        || !sugar_nested_body(
+            in a,
+            l.body,
+            in b,
+            r.body,
+            SUGAR_HANDLER_BODY_PREFIX,
+            depth,
+            inout budget
+        )
     {
         return false;
     }
@@ -1252,6 +1279,7 @@ fn sugar_handler(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout budget:
                 in b,
                 rc.body,
                 SUGAR_HANDLER_CLAUSE_PREFIX,
+                depth,
                 inout budget
             )
         {
@@ -1268,7 +1296,15 @@ fn sugar_handler(in a: LintWorld, x: u64, in b: LintWorld, y: u64, inout budget:
     true
 }
 
-fn sugar_link(in a: LintWorld, x: u64, in b: LintWorld, y: u64, op: u8, inout budget: u64) -> bool {
+fn sugar_link(
+    in a: LintWorld,
+    x: u64,
+    in b: LintWorld,
+    y: u64,
+    op: u8,
+    depth: u64,
+    inout budget: u64
+) -> bool {
     let li = a.l.program.op(x);
     let ri = b.l.program.op(y);
     if !sugar_debit(inout budget)
@@ -1282,7 +1318,7 @@ fn sugar_link(in a: LintWorld, x: u64, in b: LintWorld, y: u64, op: u8, inout bu
         return false;
     }
     if op == Op::Handle {
-        return sugar_handler(in a, li, in b, ri, inout budget);
+        return sugar_handler(in a, li, in b, ri, depth, inout budget);
     }
     let lc = sugar_closure_index(in a, li, inout budget);
     let rc = sugar_closure_index(in b, ri, inout budget);
@@ -1300,6 +1336,7 @@ fn sugar_link(in a: LintWorld, x: u64, in b: LintWorld, y: u64, op: u8, inout bu
         in b,
         b.l.ast.ex(rc).c,
         SUGAR_CLOSURE_PREFIX,
+        depth,
         inout budget
     )
 }
@@ -1359,12 +1396,52 @@ fn sugar_write_place(
     sugar_static_name(in a, left, in b, right)
 }
 
+fn sugar_callable(in a: LintWorld, x: u32, in b: LintWorld, y: u32, inout budget: u64) -> bool {
+    if !sugar_static_name(in a, x, in b, y)
+        || a.l.ctx.world.is_worker_function(x) != b.l.ctx.world.is_worker_function(y)
+    {
+        return false;
+    }
+    let left_index = a.l.ast.fn_index(x);
+    let right_index = b.l.ast.fn_index(y);
+    if left_index == SUGAR_NO_INDEX || right_index == SUGAR_NO_INDEX {
+        return left_index == right_index;
+    }
+    let left = a.l.ast.function(left_index);
+    let right = b.l.ast.function(right_index);
+    sugar_static_name(in a, left.name, in b, right.name)
+        && left.has_body == right.has_body
+        && left.constant == right.constant
+        && left.param_count == right.param_count
+        && left.generic_count == right.generic_count
+        && left.cap_count == right.cap_count
+        && sugar_type(in a, left.result, in b, right.result, 0, inout budget)
+        && sugar_type(in a, left.effects, in b, right.effects, 0, inout budget)
+}
+
+fn sugar_read_reference(
+    in a: LintWorld,
+    x: u32,
+    in b: LintWorld,
+    y: u32,
+    in bindings: ChunkSeq[SugarSymbolPair],
+    inout budget: u64
+) -> bool {
+    for pair in bindings.as_slice() {
+        if pair.before == x || pair.after == y {
+            return pair.before == x && pair.after == y;
+        }
+    }
+    sugar_callable(in a, x, in b, y, inout budget)
+}
+
 fn sugar_instruction(
     in a: LintWorld,
     l: InstRow,
     in b: LintWorld,
     r: InstRow,
     inout bindings: ChunkSeq[SugarSymbolPair],
+    depth: u64,
     inout budget: u64
 ) -> bool {
     if !sugar_debit(inout budget)
@@ -1376,6 +1453,42 @@ fn sugar_instruction(
         || l.tout != r.tout
         || l.fallible != r.fallible
         || !sugar_type(in a, l.ty, in b, r.ty, 0, inout budget)
+    {
+        return false;
+    }
+    if l.op == Op::Call {
+        let raw_left = wrapping_u32(a.l.program.op(l.a));
+        let raw_right = wrapping_u32(b.l.program.op(r.a));
+        let name_left = a.l.ctx.world.borrowed_text_target(raw_left);
+        let name_right = b.l.ctx.world.borrowed_text_target(raw_right);
+        let utf8 = raw_left == a.l.ctx.world.native_utf8_constructor;
+        if !sugar_callable(in a, name_left, in b, name_right, inout budget)
+            || a.l.ctx.world.atomic_builtin(raw_left) != b.l.ctx.world.atomic_builtin(raw_right)
+            || a.l.ctx.world.is_worker_function(raw_left)
+                != b.l.ctx.world.is_worker_function(raw_right)
+            || utf8 != (raw_right == b.l.ctx.world.native_utf8_constructor)
+            || (utf8
+                && !sugar_callable(
+                    in a,
+                    a.l.ctx.world.native_utf8_validator,
+                    in b,
+                    b.l.ctx.world.native_utf8_validator,
+                    inout budget
+                ))
+        {
+            return false;
+        }
+    } else if l.op == Op::Read
+        && l.ty != SUGAR_NO_TYPE
+        && a.l.ctx.types.node(l.ty).kind == TyKind::Fn
+        && !sugar_read_reference(
+            in a,
+            wrapping_u32(a.l.program.op(l.a)),
+            in b,
+            wrapping_u32(b.l.program.op(r.a)),
+            in bindings,
+            inout budget
+        )
     {
         return false;
     }
@@ -1409,7 +1522,7 @@ fn sugar_instruction(
         let nested_pool = (l.op == Op::Closure && i == SUGAR_CLOSURE_POOL)
             || (l.op == Op::Handle && i == SUGAR_HANDLER_POOL);
         if nested_pool {
-            if !sugar_link(in a, x, in b, y, l.op, inout budget) {
+            if !sugar_link(in a, x, in b, y, l.op, depth, inout budget) {
                 return false;
             }
         } else if i == 0 && l.op == Op::Write {
@@ -1584,8 +1697,16 @@ fn sugar_function_name(in a: LintWorld, x: u32, in b: LintWorld, y: u32) -> bool
             && sugar_nested_prefix(in b.l.ctx.names, y, SUGAR_HANDLER_CLAUSE_PREFIX))
 }
 
-fn sugar_function(in a: LintWorld, l: FnRow, in b: LintWorld, r: FnRow, inout budget: u64) -> bool {
-    if !sugar_debit(inout budget)
+fn sugar_function(
+    in a: LintWorld,
+    l: FnRow,
+    in b: LintWorld,
+    r: FnRow,
+    depth: u64,
+    inout budget: u64
+) -> bool {
+    if depth >= SUGAR_PROOF_DEPTH
+        || !sugar_debit(inout budget)
         || l.hn != r.hn
         || l.bc != r.bc
         || l.tn != r.tn
@@ -1614,7 +1735,7 @@ fn sugar_function(in a: LintWorld, l: FnRow, in b: LintWorld, r: FnRow, inout bu
         for ii in 0..left.ic {
             let li = a.l.program.inst(wrapping_add(left.i0, ii));
             let ri = b.l.program.inst(wrapping_add(right.i0, ii));
-            if !sugar_instruction(in a, li, in b, ri, inout bindings, inout budget) {
+            if !sugar_instruction(in a, li, in b, ri, inout bindings, depth, inout budget) {
                 return false;
             }
         }
@@ -1655,7 +1776,7 @@ fn sugar_function(in a: LintWorld, l: FnRow, in b: LintWorld, r: FnRow, inout bu
 // inputs to subsequent drop elaboration.
 pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bool {
     let count = before.l.program.fn_count();
-    if count != after.l.program.fn_count()
+    if count > after.l.program.fn_count()
         || before.l.ctx.world.box_active != after.l.ctx.world.box_active
     {
         return false;
@@ -1663,8 +1784,31 @@ pub fn checked_sugar_equivalent(in before: LintWorld, in after: LintWorld) -> bo
     let mut budget = SUGAR_PROOF_WORDS;
     for i in 0..count {
         let left = before.l.program.function(i);
-        let right = after.l.program.function(i);
-        if !sugar_function(in before, left, in after, right, inout budget) {
+        // A closure or handler body is checked through the instruction that
+        // creates it. Its synthetic name contains source offsets.
+        if sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_CLOSURE_PREFIX)
+            || sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_HANDLER_BODY_PREFIX)
+            || sugar_nested_prefix(in before.l.ctx.names, left.name, SUGAR_HANDLER_CLAUSE_PREFIX)
+        {
+            continue;
+        }
+        let mut match_index = SUGAR_NO_INDEX;
+        for j in 0..after.l.program.fn_count() {
+            if !sugar_debit(inout budget) {
+                return false;
+            }
+            if sugar_static_name(in before, left.name, in after, after.l.program.function(j).name) {
+                if match_index != SUGAR_NO_INDEX {
+                    return false;
+                }
+                match_index = j;
+            }
+        }
+        if match_index == SUGAR_NO_INDEX {
+            return false;
+        }
+        let right = after.l.program.function(match_index);
+        if !sugar_function(in before, left, in after, right, 0, inout budget) {
             return false;
         }
     }
@@ -1704,6 +1848,13 @@ test {
             && !compare(in before, in after).unwrap_or(true)
     }
 
+    fn test_checked_sugar_equivalence_replays_checked_conformances() -> bool {
+        let before = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 1 }";
+        let after = "trait Count { fn count(in self) -> u64; } copy struct Item { value: u64 } impl Count for Item { fn count(in self) -> u64 { self.value } } fn run() -> u64 { 2 }";
+        compare(in before, in before).unwrap_or(false)
+            && !compare(in before, in after).unwrap_or(true)
+    }
+
     fn test_checked_sugar_equivalence_links_handler_clauses() -> bool {
         let before = "copy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
         let shifted = "// A different source position for every lifted function.\ncopy enum Marker { Earlier, Later } fn run(flag: bool) -> u64 { handle Fail[Marker] in { if flag { Fail::raise(Marker::Earlier); } 1 } with { return value => value, raise(err, _) => match err { Marker::Earlier => 2, Marker::Later => 3 } } }";
@@ -1724,6 +1875,14 @@ test {
             pool < world.l.program.pool_count()
                 && world.l.program.pool_row(pool).kind == PoolKind::Expr
         )
+    }
+
+    fn test_checked_sugar_equivalence_when_catalog_adds_definitions() -> bool {
+        let original = "fn helper() -> u64 { 1 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        let added = "fn unrelated() -> u64 { 2 } fn helper() -> u64 { 1 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        let changed = "fn unrelated() -> u64 { 2 } fn helper() -> u64 { 3 } fn run() -> u64 { handle Fail[u64] in { if false { Fail::raise(3); } helper() } with { return value => value, raise(err, _) => err } }";
+        compare(in original, in added).unwrap_or(false)
+            && !compare(in original, in changed).unwrap_or(true)
     }
 
     fn test_checked_sugar_equivalence_preserves_box_overwrite_timing() -> bool {
