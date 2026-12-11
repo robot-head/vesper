@@ -175,6 +175,7 @@ pub copy enum FenceProbeError {
     InvalidInitialValue,
     CopyQueueTimestampsUnsupported,
     DescriptorCreationFailed(i32),
+    WorkGraphExperimentsFailed(i32),
 }
 
 fn fence_iid() -> Guid {
@@ -3863,6 +3864,15 @@ fn open_agility_device_iid(
     in sdk_path: Str,
     in iid: Guid
 ) -> Result[(u64, u64), FenceProbeError] eff [Ffi[IgnisWin32]] {
+    open_agility_device_with_features(version, in sdk_path, in iid, false)
+}
+
+fn open_agility_device_with_features(
+    version: u32,
+    in sdk_path: Str,
+    in iid: Guid,
+    work_graph_experiments: bool
+) -> Result[(u64, u64), FenceProbeError] eff [Ffi[IgnisWin32]] {
     let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
         Result::Ok(module) => module,
         Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
@@ -3876,7 +3886,14 @@ fn open_agility_device_iid(
             return Result::Err(error);
         },
     };
-    let device = open_factory_device_iid(factory, in iid);
+    let device = if work_graph_experiments {
+        match enable_work_graph_experiments(factory) {
+            Result::Ok(_) => open_factory_device_iid(factory, in iid),
+            Result::Err(error) => Result::Err(error),
+        }
+    } else {
+        open_factory_device_iid(factory, in iid)
+    };
     if !release_interface(factory) {
         if let Result::Ok(device) = device {
             let _ = release_interface(device);
@@ -3890,6 +3907,59 @@ fn open_agility_device_iid(
             Result::Err(error)
         },
     }
+}
+
+const FACTORY_ENABLE_EXPERIMENTAL_FEATURES_SLOT: u64 = 8;
+const WORK_GRAPH_EXPERIMENT_COUNT: u32 = 2;
+
+fn enable_work_graph_experiments(
+    factory: u64
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let method = compute_method(factory, FACTORY_ENABLE_EXPERIMENTAL_FEATURES_SLOT)?;
+    let enable = match IgnisWin32::decode_enable_work_graph_experiments(method) {
+        Option::Some(enable) => enable,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let ids = WorkGraphExperimentIds {
+        shader_models: Guid {
+            data1: 0x76f5573e,
+            data2: 0xf13a,
+            data3: 0x40f5,
+            byte0: 0xb2,
+            byte1: 0x97,
+            byte2: 0x81,
+            byte3: 0xce,
+            byte4: 0x9e,
+            byte5: 0x18,
+            byte6: 0x93,
+            byte7: 0x3f
+        },
+        state_objects: Guid {
+            data1: 0x398a7fd6,
+            data2: 0xa15a,
+            data3: 0x42c1,
+            byte0: 0x96,
+            byte1: 0x05,
+            byte2: 0x4b,
+            byte3: 0xd9,
+            byte4: 0x99,
+            byte5: 0x9a,
+            byte6: 0x61,
+            byte7: 0xaf
+        },
+    };
+    let status = IgnisWin32::EnableWorkGraphExperiments(
+        enable,
+        factory,
+        WORK_GRAPH_EXPERIMENT_COUNT,
+        in ids,
+        0,
+        0
+    );
+    if status < 0 {
+        return Result::Err(FenceProbeError::WorkGraphExperimentsFailed(status));
+    }
+    Result::Ok(())
 }
 const SINGLE_NODE_MASK: u32 = 1;
 const BUFFER_BYTES: u64 = 8;
@@ -12293,6 +12363,7 @@ pub fn compile_native_dxc(
 const WORK_GRAPH_OPTIONS_FEATURE: u32 = 53;
 const WORK_GRAPH_OPTIONS_BYTES: u32 = 16;
 const WORK_GRAPH_TIER_NOT_SUPPORTED: u32 = 0;
+const WORK_GRAPH_MESH_NODE_TIER: u32 = 11;
 const DEVICE_CREATE_STATE_OBJECT_SLOT: u64 = 62;
 const PROPERTIES_GRAPH_INDEX_SLOT: u64 = 5;
 const PROPERTIES_ENTRYPOINT_COUNT_SLOT: u64 = 10;
@@ -12395,6 +12466,39 @@ fn discover_tier(device: u64) -> Result[u32, ShaderDeliveryError] eff [Ffi[Ignis
         return Result::Err(ShaderDeliveryError::DeliveryNative(status));
     }
     Result::Ok(options.tier)
+}
+
+pub copy struct NativeWorkGraphCapabilities {
+    pub tier: u32,
+    pub mesh_nodes: bool,
+}
+
+/// Queries the selected SDK and adapter. Preview opt-in is factory-local.
+pub fn discover_native_work_graph_capabilities(
+    version: u32,
+    in sdk_path: Str,
+    experimental: bool
+) -> Result[NativeWorkGraphCapabilities, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let iid = device_iid();
+    let (module, device) = match open_agility_device_with_features(
+        version,
+        in sdk_path,
+        in iid,
+        experimental
+    ) {
+        Result::Ok(device) => device,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    let tier = discover_tier(device);
+    release_graph_runtime(module, device, 0)?;
+    match tier {
+        Result::Ok(tier) =>
+            Result::Ok(NativeWorkGraphCapabilities {
+                tier: tier,
+                mesh_nodes: tier >= WORK_GRAPH_MESH_NODE_TIER
+            }),
+        Result::Err(error) => Result::Err(error),
+    }
 }
 
 fn create_state(
