@@ -7283,8 +7283,26 @@ pub fn complete_storage_texture_load(
 pub fn read_resident_storage_texture(
     sink texture: ResidentStorageFileTexture
 ) -> Result[(ResidentStorageFileTexture, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
+    read_resident_storage_texture_word(sink texture, false)
+}
+
+/// Probes eviction while a submitted texture copy waits on another queue.
+pub fn probe_resident_storage_texture_eviction(
+    sink texture: ResidentStorageFileTexture
+) -> Result[(ResidentStorageFileTexture, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
+    read_resident_storage_texture_word(sink texture, true)
+}
+
+fn read_resident_storage_texture_word(
+    sink texture: ResidentStorageFileTexture,
+    verify_pending: bool
+) -> Result[(ResidentStorageFileTexture, u64), StorageNativeError] eff [Ffi[IgnisWin32]] {
     let ResidentStorageFileTexture { asset, binding } = texture;
-    let pending = begin_resident_storage_resource_readback(sink asset, Option::Some(binding))?;
+    let pending = begin_resident_storage_resource_readback(
+        sink asset,
+        Option::Some(binding),
+        verify_pending
+    )?;
     let (asset, texel) = finish_resident_storage_readback(sink pending)?;
     Result::Ok((ResidentStorageFileTexture { asset: asset, binding: binding }, texel))
 }
@@ -7322,12 +7340,13 @@ pub fn read_resident_storage_buffer(
 pub fn begin_resident_storage_readback(
     sink asset: ResidentStorageFileBuffer
 ) -> Result[PendingStorageGpuReadback, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    begin_resident_storage_resource_readback(sink asset, Option::None)
+    begin_resident_storage_resource_readback(sink asset, Option::None, false)
 }
 
 fn begin_resident_storage_resource_readback(
     sink asset: ResidentStorageFileBuffer,
-    texture: Option[StorageTextureBinding]
+    texture: Option[StorageTextureBinding],
+    verify_pending: bool
 ) -> Result[PendingStorageGpuReadback, StorageNativeError] eff [Ffi[IgnisWin32]] {
     let ResidentStorageFileBuffer {
         storage,
@@ -7344,10 +7363,7 @@ fn begin_resident_storage_resource_readback(
         range.read_offset,
         texture,
         Option::None,
-        match texture {
-            Option::Some(_) => true,
-            Option::None => false,
-        },
+        verify_pending,
         sink resident
     ) {
         Result::Ok(result) => result,
@@ -7872,27 +7888,9 @@ fn submit_leased_storage_readback(
             return Result::Err(StorageNativeError::StorageReleaseFailed);
         },
     }
-    let resident = if verify_pending {
-        match poll_storage_eviction(sink resident) {
-            Result::Err(deferred) => {
-                let EvictionDeferred { reason, resident: retained } = deferred;
-                match reason {
-                    ResidencyError::Incomplete => retained,
-                    _ => {
-                        quarantine_resident(sink retained);
-                        let _ = release_copy_objects(copy);
-                        return Result::Err(StorageNativeError::StorageReleaseFailed);
-                    },
-                }
-            },
-            Result::Ok(_) => {
-                let _ = release_copy_objects(copy);
-                return Result::Err(StorageNativeError::StorageReleaseFailed);
-            },
-        }
-    } else {
-        resident
-    };
+    if verify_pending {
+        return verify_submitted_storage_eviction(device, copy, prepared, sink resident);
+    }
     match submit_copy(copy, prepared, COPY_TERMINAL_VALUE) {
         Result::Ok(_) => Result::Ok((resident, copy)),
         Result::Err(_) => {
@@ -7900,6 +7898,96 @@ fn submit_leased_storage_readback(
             Result::Err(StorageNativeError::Device(FenceProbeError::QueueCompletionUncertain))
         },
     }
+}
+
+copy struct StorageConsumerGate {
+    queue: u64,
+    fence: u64,
+    signal: QueueFenceOperation,
+}
+
+fn enqueue_storage_consumer_gate(
+    device: u64,
+    consumer_queue: u64
+) -> Result[StorageConsumerGate, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let wait = match queue_fence_method(consumer_queue, COMMAND_QUEUE_WAIT_SLOT) {
+        Option::Some(wait) => wait,
+        Option::None => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let queue = create_queue(device, COMMAND_LIST_COPY)?;
+    let signal = match queue_fence_method(queue, COMMAND_QUEUE_SIGNAL_SLOT) {
+        Option::Some(signal) => signal,
+        Option::None => {
+            let _ = release_interface(queue);
+            return Result::Err(FenceProbeError::InvalidInterface);
+        },
+    };
+    let fence = match create_fence(device, 0) {
+        Result::Ok(fence) => fence,
+        Result::Err(error) => {
+            let _ = release_interface(queue);
+            return Result::Err(error);
+        },
+    };
+    if IgnisWin32::QueueFenceOperation(wait, consumer_queue, fence, COPY_TERMINAL_VALUE) < 0 {
+        let _ = release_interface(fence);
+        let _ = release_interface(queue);
+        return Result::Err(FenceProbeError::InvalidInterface);
+    }
+    Result::Ok(StorageConsumerGate { queue: queue, fence: fence, signal: signal })
+}
+
+fn verify_submitted_storage_eviction(
+    device: u64,
+    copy: CopyObjects,
+    prepared: PreparedCopy,
+    sink resident: ResidentAsset
+) -> Result[(ResidentAsset, CopyObjects), StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let gate = match enqueue_storage_consumer_gate(device, copy.queue) {
+        Result::Ok(gate) => gate,
+        Result::Err(error) => {
+            quarantine_resident(sink resident);
+            let _ = release_copy_objects(copy);
+            return Result::Err(StorageNativeError::Device(error));
+        },
+    };
+    let submitted = submit_copy(copy, prepared, COPY_TERMINAL_VALUE);
+    // The copy is queued behind the wait. Observe retirement before signaling
+    // from a different queue so a fast GPU cannot race the eviction check.
+    let eviction = poll_storage_eviction(sink resident);
+    let opened = IgnisWin32::QueueFenceOperation(
+        gate.signal,
+        gate.queue,
+        gate.fence,
+        COPY_TERMINAL_VALUE
+    );
+    let retired = submitted == Result::Ok(())
+        && opened >= 0
+        && await_probe_fence(copy.fence, COPY_TERMINAL_VALUE) == Result::Ok(COPY_TERMINAL_VALUE);
+    if !retired {
+        match eviction {
+            Result::Err(deferred) => {
+                let EvictionDeferred { reason: _, resident } = deferred;
+                quarantine_resident(sink resident);
+            },
+            Result::Ok(_) => (),
+        }
+        return Result::Err(StorageNativeError::Device(FenceProbeError::QueueCompletionUncertain));
+    }
+    let fence_released = release_interface(gate.fence);
+    let queue_released = release_interface(gate.queue);
+    match eviction {
+        Result::Err(deferred) => {
+            let EvictionDeferred { reason, resident } = deferred;
+            if reason == ResidencyError::Incomplete && fence_released && queue_released {
+                return Result::Ok((resident, copy));
+            }
+            quarantine_resident(sink resident);
+        },
+        Result::Ok(_) => (),
+    }
+    let _ = release_copy_objects(copy);
+    Result::Err(StorageNativeError::StorageReleaseFailed)
 }
 
 fn verify_storage_buffer_consumers(
