@@ -561,10 +561,11 @@ fn ordinary_check_and_lsp_never_implicitly_expand_unchecked_original_source() {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     assert!(bytes.len() <= 4 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     let mut cursor = std::io::Cursor::new(bytes);
     let mut replies = Vec::<Value>::new();

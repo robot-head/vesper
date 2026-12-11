@@ -101,11 +101,12 @@ fn run(mut messages: Vec<Value>) -> Vec<Value> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
     assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     let mut rest = bytes.as_slice();
     let mut replies = Vec::new();
     while !rest.is_empty() {
