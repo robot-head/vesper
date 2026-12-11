@@ -1567,6 +1567,19 @@ fn first(in a: u64, inout b: u64) {}
 fn bad(inout w: Outer) { first(in w.n, inout w.n); }
 fn main() -> i64 { 0 }
 "#,
+    // A `break` before the `return` lets the later use see the moved value.
+    r#"fn bad(sink o: ChunkSeq[u8], flag: bool) -> u64 {
+    loop {
+        let a = o;
+        if flag {
+            break;
+        }
+        return a.len();
+    }
+    o.len()
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 #[test]
