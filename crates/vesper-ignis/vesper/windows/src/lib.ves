@@ -9561,11 +9561,31 @@ pub linear struct StorageTextureSession {
     device: u64,
     heap: u64,
     quarantined: bool,
+    heap_policy: StorageHeapPolicy,
+}
+
+pub copy enum StorageHeapPolicy {
+    PreferDirectHeap,
+    DescriptorTablesOnly,
 }
 
 pub fn open_storage_texture_session(
     sdk: u32,
     in sdk_path: Str
+) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    open_storage_texture_session_with_heap_policy(
+        sdk,
+        in sdk_path,
+        StorageHeapPolicy::PreferDirectHeap
+    )
+}
+
+/// Allows an application to retain descriptor-table compatibility even when
+/// the device reports direct heap support.
+pub fn open_storage_texture_session_with_heap_policy(
+    sdk: u32,
+    in sdk_path: Str,
+    heap_policy: StorageHeapPolicy
 ) -> Result[StorageTextureSession, StorageNativeError] eff [Ffi[IgnisWin32]] {
     let storage = match load(in DIRECT_STORAGE_DLL, SEARCH_APPLICATION_DIR | SEARCH_SYSTEM32) {
         Result::Ok(storage) => storage,
@@ -9599,7 +9619,8 @@ pub fn open_storage_texture_session(
         module: module,
         device: device,
         heap: heap,
-        quarantined: false
+        quarantined: false,
+        heap_policy: heap_policy
     })
 }
 
@@ -9631,6 +9652,7 @@ pub fn sample_storage_texture(
     }
     let sample = match open_storage_sampling_pipeline(
         session.device,
+        session.heap_policy,
         in shader,
         in table_fallback
     ) {
@@ -9687,6 +9709,7 @@ fn open_shared_heap_compute(
     let no_fallback = ChunkSeq::new[u8]();
     let mut sample = match open_storage_sampling_pipeline(
         session.device,
+        session.heap_policy,
         in shader,
         in no_fallback.as_slice()
     ) {
@@ -9973,7 +9996,14 @@ pub fn execute_storage_heap_compute_graph(
 pub fn close_storage_texture_session(
     sink session: StorageTextureSession
 ) -> Result[Unit, StorageNativeError] eff [Ffi[IgnisWin32]] {
-    let StorageTextureSession { storage, module, device, heap, quarantined } = session;
+    let StorageTextureSession {
+        storage,
+        module,
+        device,
+        heap,
+        quarantined,
+        heap_policy: _
+    } = session;
     if quarantined {
         return Result::Err(StorageNativeError::StorageReleaseFailed);
     }
@@ -10010,6 +10040,7 @@ fn storage_device(
 
 fn storage_sample_pipeline(
     device: u64,
+    policy: StorageHeapPolicy,
     in shader: Slice[u8]
 ) -> Result[Option[StorageSamplePipeline], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     if shader.len() == 0 {
@@ -10024,7 +10055,9 @@ fn storage_sample_pipeline(
             Result::Ok(program) => program,
             Result::Err(_) => return Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
         };
-        if !direct_heap_supported(device, wrapping_u32(program.shader_model))? {
+        if policy == StorageHeapPolicy::DescriptorTablesOnly
+            || !direct_heap_supported(device, wrapping_u32(program.shader_model))?
+        {
             return Result::Err(ShaderDeliveryError::DeliveryDirectHeapUnsupported);
         }
     }
@@ -10046,11 +10079,12 @@ fn storage_sample_pipeline(
 
 fn open_storage_sampling_pipeline(
     device: u64,
+    policy: StorageHeapPolicy,
     in shader: Slice[u8],
     in table_fallback: Slice[u8]
 ) -> Result[Option[StorageSamplePipeline], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     if shader.len() != 0 || table_fallback.len() == 0 {
-        match storage_sample_pipeline(device, in shader) {
+        match storage_sample_pipeline(device, policy, in shader) {
             Result::Err(ShaderDeliveryError::DeliveryDirectHeapUnsupported) if table_fallback.len()
                 != 0 =>
                 (),
@@ -10059,7 +10093,7 @@ fn open_storage_sampling_pipeline(
     }
     match storage_sample_binding(in table_fallback) {
         Option::Some(StorageSampleBinding::StorageSampleDescriptorTable) =>
-            storage_sample_pipeline(device, in table_fallback),
+            storage_sample_pipeline(device, policy, in table_fallback),
         _ => Result::Err(ShaderDeliveryError::DeliveryInvalidInput),
     }
 }
@@ -10182,7 +10216,12 @@ fn probe_storage_words_with_shader(
             return Result::Err(StorageNativeError::Device(error));
         },
     };
-    let sample = match open_storage_sampling_pipeline(device, in shader, in table_fallback) {
+    let sample = match open_storage_sampling_pipeline(
+        device,
+        StorageHeapPolicy::PreferDirectHeap,
+        in shader,
+        in table_fallback
+    ) {
         Result::Ok(value) => value,
         Result::Err(error) => {
             let _ = release_interface(device);
@@ -10276,6 +10315,7 @@ const DXC_MAX_DIAGNOSTIC_BYTES: u64 = 65536;
 
 pub copy enum DxcStage {
     DxcCompute,
+    DxcComputeCompatible,
     DxcVertex,
     DxcPixel,
     DxcMesh,
@@ -10384,6 +10424,7 @@ fn dxc_utf16(in value: Str) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
 fn dxc_target(stage: DxcStage) -> Result[u64, DxcError] eff [Ffi[IgnisWin32]] {
     match stage {
         DxcStage::DxcCompute => dxc_utf16(in "cs_6_9"),
+        DxcStage::DxcComputeCompatible => dxc_utf16(in "cs_6_0"),
         DxcStage::DxcVertex => dxc_utf16(in "vs_6_9"),
         DxcStage::DxcPixel => dxc_utf16(in "ps_6_9"),
         DxcStage::DxcMesh => dxc_utf16(in "ms_6_9"),
