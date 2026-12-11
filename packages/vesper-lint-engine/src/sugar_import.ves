@@ -18,7 +18,7 @@ use @vesper/sugar::driver::{
     HelperAlias, Imports, PackageSugarCandidate, PackageSugarTier, expand_bounded, imports_none
 };
 use @vesper/sugar::reverse::{
-    DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_declaration_checked_candidate_supported,
+    DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_declaration_import_work,
     reverse_matches_with_imports_checked_candidates
 };
 use self::scoped::{Scopes, effective_level};
@@ -26,8 +26,10 @@ use self::generated::{GeneratedRange, overlaps_generated};
 use self::preflight::{MAX_SOURCE_BYTES};
 use self::comprehension::{range_sugar_matches};
 
-const MAX_IMPORT_PROBES: u64 = 16;
+// Leave room for the standard catalog even when no range fold remains.
+const MAX_IMPORT_PROBES: u64 = 32;
 const MAX_RANGE_IMPORT_PROBES: u64 = 96;
+const STRUCTURAL_IMPORT_WORK: u64 = 262144;
 const NO_OFFSET: u64 = 18446744073709551615;
 const ALLOW: u64 = 1;
 const LF: u8 = 10;
@@ -95,6 +97,34 @@ fn standard_range_sugar(in candidate: PackageSugarCandidate) -> bool {
     path.eq(in "@vesper-std/core::iter::sum".as_bytes())
         || path.eq(in "@vesper-std/core::iter::count".as_bytes())
         || path.eq(in "@vesper-std/core::iter::collect".as_bytes())
+}
+
+fn candidate_reverse_work(
+    in candidate: PackageSugarCandidate,
+    source_bytes: u64,
+    in range_matches: Slice[ReverseSugarMatch]
+) -> Option[u64] {
+    if candidate.import_path.len() <= candidate.name.len() || candidate.name.len() == 0 {
+        return Option::None;
+    }
+    if standard_range_sugar(in candidate) {
+        for range in range_matches {
+            if range.name.as_slice().eq(in candidate.name.as_slice()) {
+                return Option::Some(0);
+            }
+        }
+        return Option::None;
+    }
+    let budget = reverse_declaration_import_work(
+        in candidate.declaration,
+        source_bytes,
+        STRUCTURAL_IMPORT_WORK
+    );
+    if budget == 0 {
+        Option::None
+    } else {
+        Option::Some(budget)
+    }
 }
 
 copy struct SugarSpan {
@@ -415,31 +445,13 @@ pub fn plan_sugar_import(
     };
     for i in 0..candidates.len() {
         if let Option::Some(c) = candidates.try_get(i) {
-            let range_sugar = standard_range_sugar(in c);
-            if c.import_path.len() <= c.name.len()
-                || c.name.len() == 0
-                || (!range_sugar
-                    && !reverse_declaration_checked_candidate_supported(in c.declaration))
-            {
+            let Option::Some(reverse_work) = candidate_reverse_work(
+                in c,
+                source.len(),
+                in range_matches.as_slice()
+            ) else {
                 continue;
-            }
-            if probes == probe_limit {
-                // Keep a known fold when none of the unexamined imports
-                // can win or tie its visibility tier. Checked replay still
-                // verifies the selected fold and its synthesized import.
-                let mut competitive = false;
-                for pending in candidates.as_slice()[i..candidates.len()] {
-                    if rank(pending.tier) <= best_rank {
-                        competitive = true;
-                        break;
-                    }
-                }
-                if best_rank == rank(PackageSugarTier::Lex) || !competitive {
-                    return finish_plan(sink best, sink alternatives);
-                }
-                return Option::None;
-            }
-            probes = wrapping_add(probes, 1);
+            };
             let mut collision = false;
             for t in 0..tokens.kind.len() {
                 if source[start(in tokens, t)..token_end(in tokens, t)].eq(in c.name.as_slice()) {
@@ -450,6 +462,30 @@ pub fn plan_sugar_import(
             if collision {
                 continue;
             }
+            if probes == probe_limit {
+                // Keep a known fold when none of the unexamined imports
+                // can win or tie its visibility tier. Checked replay still
+                // verifies the selected fold and its synthesized import.
+                let mut competitive = false;
+                for pending in candidates.as_slice()[i..candidates.len()] {
+                    if rank(pending.tier) <= best_rank
+                        && candidate_reverse_work(
+                            in pending,
+                            source.len(),
+                            in range_matches.as_slice()
+                        )
+                            .is_some()
+                    {
+                        competitive = true;
+                        break;
+                    }
+                }
+                if best_rank == rank(PackageSugarTier::Lex) || !competitive {
+                    return finish_plan(sink best, sink alternatives);
+                }
+                return Option::None;
+            }
+            probes = wrapping_add(probes, 1);
             let prospective = match prospective_import(in imports, in c.name, in c.declaration) {
                 Option::Some(value) => value,
                 Option::None => continue,
@@ -462,17 +498,17 @@ pub fn plan_sugar_import(
                 },
                 Option::None => continue,
             }
-            let regular_matches = if range_sugar {
+            let regular_matches = if reverse_work == 0 {
                 ChunkSeq::new[ReverseSugarMatch]()
             } else {
                 reverse_matches_with_imports_checked_candidates(
                     in source,
                     in prospective,
                     in c.helper_aliases,
-                    DEFAULT_REVERSE_WORK / MAX_IMPORT_PROBES
+                    reverse_work
                 )
             };
-            let matches = if range_sugar {
+            let matches = if reverse_work == 0 {
                 range_matches.as_slice()
             } else {
                 regular_matches.as_slice()

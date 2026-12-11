@@ -11,6 +11,8 @@ use self::template::{add, inc, sub};
 
 const GUARD_PATTERN: Str = "guard let $pat:pat = $rhs:expr else $diverge:block; $..rest:stmts";
 const GUARD_TEMPLATE: Str = "match $rhs { $pat => { $..rest }, _ => { let rejected: Never = $diverge; rejected }, }";
+const OPTION_PATTERN: Str = "guard let Option::Some($name:ident) = $rhs:expr else { return $error:expr; }; $..rest:stmts";
+const OPTION_TEMPLATE: Str = "let $name = match $rhs { Option::Some(payload) => payload, Option::None => { return $error; }, }; $..rest";
 const BINDER: Str = "__vesper_reverse_binder";
 const OPTION_SOME: Str = "Some";
 const OPTION_NONE: Str = "None";
@@ -44,6 +46,10 @@ fn token_equal(in actual: ChunkSeq[u8], in expected: Str) -> bool {
 
 pub fn guard_template(in pattern: ChunkSeq[u8], in template: ChunkSeq[u8]) -> bool {
     token_equal(in pattern, in GUARD_PATTERN) && token_equal(in template, in GUARD_TEMPLATE)
+}
+
+pub fn guard_option_template(in pattern: ChunkSeq[u8], in template: ChunkSeq[u8]) -> bool {
+    token_equal(in pattern, in OPTION_PATTERN) && token_equal(in template, in OPTION_TEMPLATE)
 }
 
 // Find a top-level token, ignoring complete nested groups.
@@ -188,12 +194,16 @@ pub fn guard_fold(
     in tokens: Toks,
     first: u64,
     end: u64,
-    in name: ChunkSeq[u8]
+    in name: ChunkSeq[u8],
+    option_rule: bool
 ) -> Option[TailFold] {
     if end >= len(in tokens) || kind(in tokens, end) != k_r_brace() {
         return Option::None;
     }
     if kind(in tokens, first) == k_match() {
+        if option_rule {
+            return Option::None;
+        }
         return tail_match(in source, in tokens, first, end, in name);
     }
     if add(first, 4) >= end
@@ -249,21 +259,73 @@ pub fn guard_fold(
     pat.extend(in s[tok_s(in tokens, outer_name)..tok_e(in tokens, outer_name)]);
     pat.extend(in ")".as_bytes());
     let tail_end = tok_s(in tokens, end);
-    Option::Some(build(
+    let rhs_text = s[tok_s(in tokens, rhs)..tok_e(in tokens, sub(arms, 1))];
+    let rest = s[statement_end..tail_end];
+    let reject_close = sub(tree_end(in tokens, reject), 1);
+    let mut fold = build(
         in name,
         in pat.as_slice(),
-        in s[tok_s(in tokens, rhs)..tok_e(in tokens, sub(arms, 1))],
-        in s[tok_s(in tokens, reject)..tok_e(in tokens, sub(tree_end(in tokens, reject), 1))],
-        in s[statement_end..tail_end],
+        in rhs_text,
+        in s[tok_s(in tokens, reject)..tok_e(in tokens, reject_close)],
+        in rest,
         tail_end
-    ))
+    );
+    if option_rule {
+        let error = add(reject, 2);
+        let semi = sub(reject_close, 1);
+        if error >= semi || kind(in tokens, semi) != k_semi() {
+            return Option::None;
+        }
+        let mut canonical = bytes(in "let ");
+        canonical.extend(in s[tok_s(in tokens, outer_name)..tok_e(in tokens, outer_name)]);
+        canonical.extend(in " = match (".as_bytes());
+        canonical.extend(in rhs_text);
+        canonical.extend(in ") { Option::Some(".as_bytes());
+        canonical.extend(in BINDER.as_bytes());
+        canonical.extend(in ") => ".as_bytes());
+        canonical.extend(in BINDER.as_bytes());
+        canonical.extend(in ", Option::None => { return (".as_bytes());
+        canonical.extend(in s[tok_s(in tokens, error)..tok_e(in tokens, sub(semi, 1))]);
+        canonical.extend(in "); }, };".as_bytes());
+        canonical.extend(in rest);
+        fold.canonical = canonical;
+    }
+    Option::Some(fold)
 }
 
 test {
+    fn test_option_guard_replays_the_original_binding_and_return() -> bool {
+        let source = bytes(
+            in "{ let value = match items.try_get(0) { Option::Some(p) => p, Option::None => { return missing(); }, }; use_value(value) }"
+        );
+        let Option::Some(tokens) = reverse_tokens(in source) else {
+            return false;
+        };
+        let fold = guard_fold(
+            in source,
+            in tokens,
+            1,
+            sub(len(in tokens), 1),
+            in bytes(in "guard"),
+            true
+        );
+        match fold {
+            Option::Some(result) =>
+                result
+                    .canonical
+                    .as_slice()
+                    .eq(
+                        in "let value = match (items.try_get(0)) { Option::Some(__vesper_reverse_binder) => __vesper_reverse_binder, Option::None => { return (missing()); }, }; use_value(value) "
+                            .as_bytes()
+                    ),
+            Option::None => false,
+        }
+    }
+
     fn fold_body(in example: Str) -> Option[TailFold] {
         let source = bytes(in example);
         let tokens = reverse_tokens(in source)?;
-        guard_fold(in source, in tokens, 1, sub(len(in tokens), 1), in bytes(in "guard"))
+        guard_fold(in source, in tokens, 1, sub(len(in tokens), 1), in bytes(in "guard"), false)
     }
 
     fn test_reverse_guard_preserves_payload_name_and_authored_tail() -> bool {

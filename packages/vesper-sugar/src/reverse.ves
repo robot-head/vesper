@@ -19,8 +19,10 @@ use self::driver::{
     visible_import, visible_import_count
 };
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
-use self::reverse_ensure::{ensure_effect, ensure_fold, ensure_statement_fold, ensure_template};
-use self::reverse_guard::{guard_fold, guard_template};
+use self::reverse_ensure::{
+    ensure_direct_template, ensure_effect, ensure_fold, ensure_statement_fold, ensure_template
+};
+use self::reverse_guard::{guard_fold, guard_option_template, guard_template};
 use self::reverse_repeat::{
     MAX_REVERSE_ARITY, NESTED_EXTENT, NESTED_VARIANTS, nested_source_extents, nested_variant,
     specialize_arity, terminal_scope, variable_extents
@@ -53,6 +55,8 @@ const TAG_STRING_HOLE: u8 = 10;
 const SCOPE_RESUME: Str = "__vesper_rev_scope_resume";
 const ENSURE_TAIL: u8 = 1;
 const GUARD_TAIL: u8 = 2;
+const GUARD_OPTION_TAIL: u8 = 3;
+const ENSURE_DIRECT_TAIL: u8 = 4;
 
 const BYTE_NEWLINE: u8 = 10;
 const BYTE_SPACE: u8 = 32;
@@ -393,10 +397,21 @@ fn compile_rule(
     {
         ENSURE_TAIL
     } else if !expression
+        && header.effect_start != NO_NODE
+        && ensure_direct_template(in pattern, in template)
+        && ensure_effect(in range_of(in source, header.effect_start, header.effect_end))
+    {
+        ENSURE_DIRECT_TAIL
+    } else if !expression
         && header.effect_start == NO_NODE
         && guard_template(in pattern, in template)
     {
         GUARD_TAIL
+    } else if !expression
+        && header.effect_start == NO_NODE
+        && guard_option_template(in pattern, in template)
+    {
+        GUARD_OPTION_TAIL
     } else {
         0
     };
@@ -1692,7 +1707,7 @@ fn tail_roundtrip(
             in fold.binder.as_slice(),
             in reference.state.mark.as_slice(),
             in after.state.mark.as_slice(),
-            2
+            if fold.binder.len() == 0 { 0 } else { 2 }
         )
 }
 
@@ -2992,7 +3007,7 @@ fn scan_with_imports(
                     if site.item != in_rule.item || (site.operator_only && in_rule.operator == 0) {
                         continue;
                     }
-                    if in_rule.tail == GUARD_TAIL {
+                    if in_rule.tail == GUARD_TAIL || in_rule.tail == GUARD_OPTION_TAIL {
                         if kind(in tokens, first) != k_match() {
                             continue;
                         }
@@ -3014,7 +3029,8 @@ fn scan_with_imports(
                                 in tokens,
                                 token,
                                 close,
-                                in in_rule.name
+                                in in_rule.name,
+                                in_rule.tail == GUARD_OPTION_TAIL
                             ) {
                                 if fold.end > site.author_end {
                                     continue;
@@ -3034,7 +3050,7 @@ fn scan_with_imports(
                         }
                         continue;
                     }
-                    if in_rule.tail == ENSURE_TAIL {
+                    if in_rule.tail == ENSURE_TAIL || in_rule.tail == ENSURE_DIRECT_TAIL {
                         if kind(in tokens, first) != k_if() || !starts_statement(in tokens, first) {
                             continue;
                         }
@@ -3043,11 +3059,12 @@ fn scan_with_imports(
                             in tokens,
                             first,
                             stop,
-                            in in_rule.name
+                            in in_rule.name,
+                            in_rule.tail == ENSURE_DIRECT_TAIL
                         );
                         let folded = match direct {
                             Option::Some(value) => Option::Some(value),
-                            Option::None => {
+                            Option::None if in_rule.tail == ENSURE_TAIL => {
                                 let close = enclosing_close(in tokens, first, inout left);
                                 if close == NO_NODE {
                                     Option::None
@@ -3061,6 +3078,7 @@ fn scan_with_imports(
                                     )
                                 }
                             },
+                            Option::None => Option::None,
                         };
                         if let Option::Some(fold) = folded {
                             if fold.end > site.author_end {
@@ -3236,20 +3254,46 @@ pub fn reverse_matches_with_imports_checked_candidates(
 // Filter catalog rules outside the supported inverse subset before
 // allocating work for a prospective import and whole-module replay.
 pub fn reverse_declaration_supported(in declaration: ChunkSeq[u8]) -> bool {
-    declaration_supported(in declaration, false)
+    declaration_inverse(in declaration, false) != DeclarationInverse::InverseUnavailable
 }
 
 pub fn reverse_declaration_checked_candidate_supported(in declaration: ChunkSeq[u8]) -> bool {
-    declaration_supported(in declaration, true)
+    declaration_inverse(in declaration, true) != DeclarationInverse::InverseUnavailable
 }
 
-fn declaration_supported(in declaration: ChunkSeq[u8], checked_candidate: bool) -> bool {
+copy enum DeclarationInverse {
+    InverseUnavailable,
+    InverseStructural,
+    InverseTail
+}
+
+// A tail candidate expands both the proposed surface and its canonical
+// expansion. Reserve that work in addition to the ordinary structural scan.
+pub fn reverse_declaration_import_work(
+    in declaration: ChunkSeq[u8],
+    source_bytes: u64,
+    structural_work: u64
+) -> u64 {
+    match declaration_inverse(in declaration, true) {
+        DeclarationInverse::InverseUnavailable => 0,
+        DeclarationInverse::InverseStructural => structural_work,
+        DeclarationInverse::InverseTail => {
+            let replay = probe_budget(source_bytes);
+            add(structural_work, add(replay, replay))
+        },
+    }
+}
+
+fn declaration_inverse(
+    in declaration: ChunkSeq[u8],
+    checked_candidate: bool
+) -> DeclarationInverse {
     if declaration.len() > MAX_RULE_BYTES {
-        return false;
+        return DeclarationInverse::InverseUnavailable;
     }
     let cst = match parse_bootstrap(in declaration, true) {
         Option::Some(value) => value,
-        Option::None => return false,
+        Option::None => return DeclarationInverse::InverseUnavailable,
     };
     let alias = ChunkSeq::new[u8]();
     let mut work = wrapping_mul(MAX_RULE_BYTES, MAX_RULE_BYTES);
@@ -3268,10 +3312,20 @@ fn declaration_supported(in declaration: ChunkSeq[u8], checked_candidate: bool) 
                 inout rules,
                 inout work
             );
-            return rules.len() != 0;
+            if rules.len() == 0 {
+                return DeclarationInverse::InverseUnavailable;
+            }
+            for index in 0..rules.len() {
+                if let Option::Some(rule) = rules.try_get(index) {
+                    if rule.tail != 0 {
+                        return DeclarationInverse::InverseTail;
+                    }
+                }
+            }
+            return DeclarationInverse::InverseStructural;
         }
     }
-    false
+    DeclarationInverse::InverseUnavailable
 }
 
 /// Tentative structural reverse matches for an explicit candidate sugar
@@ -3471,6 +3525,19 @@ test {
         let input = source(in text);
         let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
         matches.len() == 0
+    }
+
+    fn test_ensure_keeps_the_whole_condition_and_failure_expression() -> bool {
+        let input = source(
+            in "sugar ensure: stmt emits eff [Fail] { rule (ensure $condition:expr else $error:expr; $..rest:stmts) => { if !($condition) { Fail::raise({ $error }) } else { $..rest } } } fn f(n: u64, ok: bool) -> u64 eff [Fail[u64]] { if !(n <= 10 && ok) { Fail::raise(error()) } else { n } }"
+        );
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                matches.len() == 1
+                    && text_eq(in found.replacement, in "ensure n <= 10 && ok else error(); n "),
+            Option::None => false,
+        }
     }
 
     fn test_if_fold_uses_generic_single_rule() -> bool {

@@ -23,6 +23,7 @@ const MISSING_SOURCE_OFFSET: u64 = 18446744073709551615;
 const SEQUENCE_VIEW: u8 = 1;
 const TEXT_VIEW_ADVICE: u8 = 2;
 const SEQUENCE_VIEW_ADVICE: u8 = 3;
+const SEQUENCE_VIEW_WITH_CALLERS: u8 = 4;
 const STMT_LET: u8 = 1;
 const STMT_EXPR: u8 = 2;
 const PAT_BIND: u8 = 2;
@@ -71,11 +72,30 @@ copy struct PerfRepairSpan {
 
 pub struct PerfRepairs {
     spans: ChunkSeq[PerfRepairSpan],
-    bytes: ChunkSeq[u8]
+    bytes: ChunkSeq[u8],
+    view_arguments: ChunkSeq[ViewArgument]
+}
+
+pub copy struct ViewArgument {
+    parameter: u64,
+    start: u64,
+    end: u64
 }
 
 pub fn perf_repairs_new() -> PerfRepairs {
-    PerfRepairs { spans: ChunkSeq::new[PerfRepairSpan](), bytes: ChunkSeq::new[u8]() }
+    PerfRepairs {
+        spans: ChunkSeq::new[PerfRepairSpan](),
+        bytes: ChunkSeq::new[u8](),
+        view_arguments: ChunkSeq::new[ViewArgument]()
+    }
+}
+
+pub fn view_argument_count(in repairs: PerfRepairs) -> u64 {
+    repairs.view_arguments.len()
+}
+
+pub fn view_argument(in repairs: PerfRepairs, index: u64) -> Option[ViewArgument] {
+    repairs.view_arguments.try_get(index)
 }
 
 fn push_repair(inout repairs: PerfRepairs, in repair: PerfRepair) {
@@ -105,7 +125,10 @@ pub fn perf_message(item: IdiomFinding) -> Str {
             "temporary sequence is used only for its length; consider counting without collecting"
         }
     } else if item.code == OVEROWNED_VIEW {
-        if item.variant == SEQUENCE_VIEW || item.variant == SEQUENCE_VIEW_ADVICE {
+        if item.variant == SEQUENCE_VIEW
+            || item.variant == SEQUENCE_VIEW_ADVICE
+            || item.variant == SEQUENCE_VIEW_WITH_CALLERS
+        {
             "parameter only uses shared slice operations; consider accepting Slice instead of ChunkSeq"
         } else {
             "parameter only uses shared text operations; consider accepting Str instead of String"
@@ -544,6 +567,77 @@ fn unreferenced(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> b
     seen
 }
 
+// Restrict the signature change to private free functions with ordinary
+// same-module calls. The name token inventory rejects additional references,
+// including shadowing bindings, imports, and uses as a function value.
+fn sequence_view_arguments(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    parameter: u64,
+    start: u64
+) -> Option[ChunkSeq[ViewArgument]] {
+    let name = lint_name_bytes(in ast, f.name);
+    let mut calls = ChunkSeq::new[ViewArgument]();
+    for i in 0..ast.exprs.len() {
+        let call = expr_at(in ast, wrapping_u32(i));
+        if call.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, call.a);
+        if callee.kind != EX_NAME || callee.a != f.name {
+            continue;
+        }
+        let lo = widen_u64(callee.start);
+        let hi = widen_u64(callee.end);
+        if lo >= hi || hi > bytes.len() || !bytes[lo..hi].eq(in name.as_slice()) {
+            return Option::None;
+        }
+        let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, call.c, parameter)))?;
+        let value = expr_at(in ast, arg.expr);
+        let lo = widen_u64(value.start);
+        let hi = widen_u64(value.end);
+        if arg.pass != TyPass::In
+            || list_len(in ast, arg.projections) != 0
+            || value.kind != EX_NAME
+            || lo >= hi
+            || hi > bytes.len()
+        {
+            return Option::None;
+        }
+        let value_name = lint_name_bytes(in ast, value.a);
+        if !bytes[lo..hi].eq(in value_name.as_slice()) {
+            return Option::None;
+        }
+        calls.push(ViewArgument { parameter: start, start: lo, end: hi });
+    }
+    let mut references: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let kind = tokens.kind.try_get(i).unwrap_or(0);
+        if kind != k_lower() && kind != k_upper() {
+            continue;
+        }
+        let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        let hi = token_end(in tokens, i);
+        let raw = wrapping_add(lo, 2);
+        if raw < hi
+            && hi <= bytes.len()
+            && bytes[lo..raw].eq(in "r#".as_bytes())
+            && bytes[raw..hi].eq(in name.as_slice())
+        {
+            return Option::None;
+        }
+        if lo < hi && hi <= bytes.len() && bytes[lo..hi].eq(in name.as_slice()) {
+            references = wrapping_add(references, 1);
+        }
+    }
+    if calls.len() == 0 || references != wrapping_add(calls.len(), 1) {
+        return Option::None;
+    }
+    Option::Some(calls)
+}
+
 pub fn perf_replacement(
     in tokens: Tokens,
     in bytes: Slice[u8],
@@ -563,19 +657,16 @@ pub fn perf_replacement(
         }
         return Option::None;
     }
-    if item.code != OVEROWNED_VIEW || item.variant >= TEXT_VIEW_ADVICE || item.end > bytes.len() {
+    if item.code != OVEROWNED_VIEW
+        || item.variant == TEXT_VIEW_ADVICE
+        || item.variant == SEQUENCE_VIEW_ADVICE
+        || item.end > bytes.len()
+    {
         return Option::None;
     }
-    let old = if item.variant == SEQUENCE_VIEW {
-        "ChunkSeq"
-    } else {
-        "String"
-    };
-    let new = if item.variant == SEQUENCE_VIEW {
-        "Slice"
-    } else {
-        "Str"
-    };
+    let sequence = item.variant == SEQUENCE_VIEW || item.variant == SEQUENCE_VIEW_WITH_CALLERS;
+    let old = if sequence { "ChunkSeq" } else { "String" };
+    let new = if sequence { "Slice" } else { "Str" };
     let mut colon = false;
     for i in 0..tokens.kind.len() {
         let lo = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
@@ -668,11 +759,11 @@ fn local_named(e: ExprNode, name: u32) -> bool {
     e.kind == EX_NAME && e.a == name
 }
 
-fn loop_element_read(in ast: Ast, e: ExprNode, name: u32) -> bool {
+pub fn loop_element_read(in ast: Ast, e: ExprNode, name: u32) -> bool {
     local_named(e, name) || e.kind == EX_FIELD && local_named(expr_at(in ast, e.a), name)
 }
 
-fn pure_projection(in ast: Ast, e: ExprNode, name: u32) -> bool {
+pub fn pure_projection(in ast: Ast, e: ExprNode, name: u32) -> bool {
     if loop_element_read(in ast, e, name) {
         return true;
     }
@@ -694,7 +785,7 @@ fn pure_projection(in ast: Ast, e: ExprNode, name: u32) -> bool {
     }
 }
 
-fn wrapping_operands(in ast: Ast, add: ExprNode) -> Option[(ExprNode, ExprNode)] {
+pub fn wrapping_operands(in ast: Ast, add: ExprNode) -> Option[(ExprNode, ExprNode)] {
     if add.kind == EX_BINARY && spelled(in ast, add.a, in "wrapping_add") {
         return Option::Some((expr_at(in ast, add.b), expr_at(in ast, add.c)));
     }
@@ -804,9 +895,10 @@ fn fuse_wrapping_fold(
         return Option::None;
     }
     let direct = only_expression(in ast, expr_at(in ast, producer.c));
+    let predicate = expr_at(in ast, direct.a);
     let push = if direct.kind == EX_IF
         && direct.c == none()
-        && loop_element_read(in ast, expr_at(in ast, direct.a), element.a)
+        && loop_element_read(in ast, predicate, element.a)
     {
         only_expression(in ast, expr_at(in ast, direct.b))
     } else {
@@ -917,12 +1009,45 @@ fn fuse_wrapping_fold(
         return Option::None;
     }
     let mut replacement = ChunkSeq::new[u8]();
+    let filtered = direct.kind == EX_IF;
+    let acc_name = bytes[widen_u64(acc.start)..widen_u64(acc.end)];
+    if filtered {
+        // Leave a self-contained fold after removing the intermediate sequence.
+        // Its guarded projection can then replay against the modular sum tag.
+        replacement.extend(in "let mut ".as_bytes());
+        replacement.extend(in acc_name);
+        replacement.extend(in " = { ".as_bytes());
+    }
     replacement.extend(in bytes[accumulator..widen_u64(consumer.start)]);
-    replacement.extend(in bytes[widen_u64(producer.start)..widen_u64(push.start)]);
+    if filtered {
+        let lo = widen_u64(predicate.start);
+        let hi = widen_u64(predicate.end);
+        if lo < widen_u64(producer.start) || lo >= hi || hi > widen_u64(push.start) {
+            return Option::None;
+        }
+        replacement.extend(in bytes[widen_u64(producer.start)..lo]);
+        replacement.extend(in "{ ".as_bytes());
+        replacement.extend(in bytes[lo..hi]);
+        replacement.extend(in " }".as_bytes());
+        replacement.extend(in bytes[hi..widen_u64(push.start)]);
+    } else {
+        replacement.extend(in bytes[widen_u64(producer.start)..widen_u64(push.start)]);
+    }
     replacement.extend(in bytes[widen_u64(assign.start)..widen_u64(saved_read.start)]);
+    if filtered {
+        replacement.extend(in "{ ".as_bytes());
+    }
     replacement.extend(in bytes[widen_u64(projection.start)..widen_u64(projection.end)]);
+    if filtered {
+        replacement.extend(in " }".as_bytes());
+    }
     replacement.extend(in bytes[widen_u64(saved_read.end)..widen_u64(assign.end)]);
     replacement.extend(in bytes[widen_u64(push.end)..widen_u64(producer.end)]);
+    if filtered {
+        replacement.extend(in " ".as_bytes());
+        replacement.extend(in acc_name);
+        replacement.extend(in " };".as_bytes());
+    }
     Option::Some(PerfRepair { start: start, end: end, bytes: replacement })
 }
 
@@ -1137,6 +1262,7 @@ pub fn perf_findings(
     in bytes: Slice[u8],
     in sorted: ChunkSeq[u32],
     in facts: LintFacts,
+    package_graph: bool,
     inout repairs: PerfRepairs
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
@@ -1222,19 +1348,22 @@ pub fn perf_findings(
                         }
                         let source_name = lint_name_bytes(in ast, f.name);
                         let safe = unreferenced(in tokens, in bytes, in source_name.as_slice());
-                        found.push(finding(
-                            OVEROWNED_VIEW,
-                            fi,
-                            p.s0,
-                            p.s1,
-                            if safe {
-                                if chunk { SEQUENCE_VIEW } else { 0 }
-                            } else if chunk {
-                                SEQUENCE_VIEW_ADVICE
-                            } else {
-                                TEXT_VIEW_ADVICE
+                        let variant = if safe {
+                            if chunk { SEQUENCE_VIEW } else { 0 }
+                        } else if !chunk {
+                            TEXT_VIEW_ADVICE
+                        } else if package_graph {
+                            match sequence_view_arguments(in ast, in tokens, in bytes, f, j, p.s0) {
+                                Option::Some(arguments) => {
+                                    repairs.view_arguments.extend(in arguments.as_slice());
+                                    SEQUENCE_VIEW_WITH_CALLERS
+                                },
+                                Option::None => SEQUENCE_VIEW_ADVICE,
                             }
-                        ));
+                        } else {
+                            SEQUENCE_VIEW_ADVICE
+                        };
+                        found.push(finding(OVEROWNED_VIEW, fi, p.s0, p.s1, variant));
                     }
                 }
             }
@@ -1272,6 +1401,7 @@ test {
             in source.as_bytes(),
             in sorted,
             in facts,
+            false,
             inout repairs
         );
         if findings.len() != expected {
@@ -1344,6 +1474,7 @@ test {
             in source.as_bytes(),
             in sorted,
             in facts,
+            false,
             inout repairs
         );
         for i in 0..findings.len() {
@@ -1357,7 +1488,7 @@ test {
                     ) {
                         return rep.as_slice()
                             .eq(
-                                in "let mut acc: u64 = 0; for x in xs { if x.ok { acc = wrapping_add(acc, widen_u64(x.len)); } }"
+                                in "let mut acc = { let mut acc: u64 = 0; for x in xs { if { x.ok } { acc = wrapping_add(acc, { widen_u64(x.len) }); } } acc };"
                                     .as_bytes()
                             );
                     }

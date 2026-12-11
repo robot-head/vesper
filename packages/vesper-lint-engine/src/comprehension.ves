@@ -1,4 +1,4 @@
-// Recognize local range accumulators for the standard comprehension rules.
+// Recognize local accumulators for the standard comprehension rules.
 // Package candidates must still pass checked replay with their imports.
 use @vesper/ast::{
     ArgNode, Ast, ExprNode, PatNode, StmtNode, expr_at, list_at, list_len, lit_at, none, pat_at,
@@ -14,12 +14,14 @@ use @vesper/front::lex::{lex_sugar_raw_with_limits, max_diagnostics, max_tokens,
 use @vesper/sugar::reverse::{ReverseSugarMatch};
 use @vesper-std/arena::{idx_from_raw};
 use self::idioms::{IdiomFinding, push_children};
+use self::perf_lints::{loop_element_read, pure_projection, wrapping_operands};
 use self::preflight::{MAX_SOURCE_BYTES};
 
 pub const COMPREHENSION: u64 = 503;
 const VARIANT_SUM: u8 = 0;
 const VARIANT_COUNT: u8 = 1;
 const VARIANT_COLLECT: u8 = 2;
+const VARIANT_WRAPPING_SUM: u8 = 3;
 const LET_STATEMENT: u8 = 1;
 const EXPRESSION_STATEMENT: u8 = 2;
 const BIND_PATTERN: u8 = 2;
@@ -28,12 +30,12 @@ const RANGE_EXPR: u8 = 19;
 const ASSIGN_EXPR: u8 = 12;
 const ACCUMULATOR_STATEMENTS: u64 = 2;
 
-copy struct RangeAccumulator {
+copy struct Accumulator {
     variant: u8,
     function_index: u64,
     block: ExprNode,
     tail: ExprNode,
-    range: ExprNode,
+    source: ExprNode,
     item: PatNode,
     projection: ExprNode,
     guard: ExprNode,
@@ -181,7 +183,28 @@ fn collect_projection(
     Option::None
 }
 
-fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[RangeAccumulator] {
+fn wrapping_projection(in a: Ast, body: ExprNode, acc: u32, item: u32) -> Option[ExprNode] {
+    let assign = only_expression(in a, expr_at(in a, body.b));
+    let place = expr_at(in a, assign.b);
+    if assign.kind != ASSIGN_EXPR || place.kind != EX_NAME || place.a != acc {
+        return Option::None;
+    }
+    let op = lint_name_bytes(in a, assign.a);
+    if !op.as_slice().eq(in "=".as_bytes()) {
+        return Option::None;
+    }
+    let (prior, projection) = wrapping_operands(in a, expr_at(in a, assign.c))?;
+    if prior.kind != EX_NAME
+        || prior.a != acc
+        || projection.kind != EX_BLOCK
+        || !pure_projection(in a, plain_value(in a, projection), item)
+    {
+        return Option::None;
+    }
+    Option::Some(projection)
+}
+
+fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[Accumulator] {
     if block.kind != EX_BLOCK || list_len(in a, block.a) != ACCUMULATOR_STATEMENTS {
         return Option::None;
     }
@@ -201,17 +224,42 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[RangeAccumulator] 
     let loop_expr = expr_at(in a, loop_stmt.value);
     let bounds = expr_at(in a, loop_expr.b);
     let element = pat_at(in a, loop_expr.a);
-    if loop_expr.kind != FOR_EXPR
-        || element.kind != BIND_PATTERN
-        || element.a == acc.a
-        || bounds.kind != RANGE_EXPR
+    if loop_expr.kind != FOR_EXPR || element.kind != BIND_PATTERN || element.a == acc.a {
+        return Option::None;
+    }
+    let body = only_expression(in a, expr_at(in a, loop_expr.c));
+    let init = expr_at(in a, initial.value);
+    let guard = expr_at(in a, body.a);
+    let ty = type_at(in a, initial.ty);
+    if bounds.kind == EX_NAME
+        && body.kind == EX_IF
+        && body.c == none()
+        && guard.kind == EX_BLOCK
+        && loop_element_read(in a, plain_value(in a, guard), element.a)
+        && literal_is(in a, init, 0)
+        && ty.kind == TYPE_NAMED
+        && list_len(in a, ty.b) == 0
+        && lint_name_bytes(in a, ty.a).as_slice().eq(in "u64".as_bytes())
+    {
+        let projection = wrapping_projection(in a, body, acc.a, element.a)?;
+        return Option::Some(Accumulator {
+            variant: VARIANT_WRAPPING_SUM,
+            function_index: fi,
+            block,
+            tail,
+            source: bounds,
+            item: element,
+            projection,
+            guard,
+            element_type: none()
+        });
+    }
+    if bounds.kind != RANGE_EXPR
         || !integer_bound(in a, bounds.a)
         || !integer_bound(in a, bounds.b)
     {
         return Option::None;
     }
-    let body = only_expression(in a, expr_at(in a, loop_expr.c));
-    let init = expr_at(in a, initial.value);
     if !literal_is(in a, init, 0) {
         let element_type = collect_element_type(in a, initial.ty, init)?;
         let guard = plain_value(in a, expr_at(in a, body.a));
@@ -220,12 +268,12 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[RangeAccumulator] 
         }
         let push = only_expression(in a, expr_at(in a, body.b));
         let projection = collect_projection(in a, push, acc.a, element.a)?;
-        return Option::Some(RangeAccumulator {
+        return Option::Some(Accumulator {
             variant: VARIANT_COLLECT,
             function_index: fi,
             block,
             tail,
-            range: bounds,
+            source: bounds,
             item: element,
             projection,
             guard,
@@ -248,12 +296,12 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[RangeAccumulator] 
     } else {
         return Option::None;
     };
-    Option::Some(RangeAccumulator {
+    Option::Some(Accumulator {
         variant,
         function_index: fi,
         block,
         tail,
-        range: bounds,
+        source: bounds,
         item: element,
         projection,
         guard: expr_at(in a, none()),
@@ -261,8 +309,8 @@ fn accumulator(in a: Ast, block: ExprNode, fi: u64) -> Option[RangeAccumulator] 
     })
 }
 
-fn range_accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[RangeAccumulator] {
-    let mut findings = ChunkSeq::new[RangeAccumulator]();
+fn accumulators(in a: Ast, in sorted: ChunkSeq[u32]) -> ChunkSeq[Accumulator] {
+    let mut findings = ChunkSeq::new[Accumulator]();
     let mut visited = ChunkSeq::new[bool]();
     visited.resize(a.exprs.len(), false);
     let mut stack = ChunkSeq::new[u32]();
@@ -300,9 +348,9 @@ pub fn comprehension_findings(
     in sorted: ChunkSeq[u32]
 ) -> ChunkSeq[IdiomFinding] {
     let mut findings = ChunkSeq::new[IdiomFinding]();
-    for item in range_accumulators(in a, in sorted) {
-        // Collect findings require package replay to prove constructor and method identity.
-        if item.variant == VARIANT_COLLECT {
+    for item in accumulators(in a, in sorted) {
+        // The iterable forms require package replay to prove resolved operations.
+        if item.variant == VARIANT_COLLECT || item.variant == VARIANT_WRAPPING_SUM {
             continue;
         }
         let ty = world.l.ctx.world.expr_type(widen_u64(item.tail.start), widen_u64(item.tail.end));
@@ -364,6 +412,7 @@ fn has_marker(in bytes: Slice[u8], in marker: Slice[u8]) -> bool {
 pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatch] {
     let mut matches = ChunkSeq::new[ReverseSugarMatch]();
     if !has_marker(in source.as_slice(), in "+=".as_bytes())
+        && !has_marker(in source.as_slice(), in "wrapping_add".as_bytes())
         && !(has_marker(in source.as_slice(), in "ChunkSeq".as_bytes())
             && has_marker(in source.as_slice(), in "push".as_bytes()))
     {
@@ -381,9 +430,9 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
             return matches;
         }
         let sorted = lint_sorted_functions(in lowered.ast);
-        for item in range_accumulators(in lowered.ast, in sorted) {
+        for item in accumulators(in lowered.ast, in sorted) {
             let name = match item.variant {
-                VARIANT_SUM => "sum",
+                VARIANT_SUM | VARIANT_WRAPPING_SUM => "sum",
                 VARIANT_COUNT => "count",
                 _ => "collect",
             };
@@ -398,11 +447,17 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
             let mut replacement = ChunkSeq::new[u8]();
             replacement.extend(in "{ ".as_bytes());
             replacement.extend(in name);
-            replacement.extend(in "{ { ".as_bytes());
+            if item.variant == VARIANT_WRAPPING_SUM {
+                replacement.extend(in "{ wrapping ".as_bytes());
+            } else {
+                replacement.extend(in "{ { ".as_bytes());
+            }
             replacement.extend(
                 in bytes[widen_u64(item.projection.start)..widen_u64(item.projection.end)]
             );
-            replacement.extend(in " }".as_bytes());
+            if item.variant != VARIANT_WRAPPING_SUM {
+                replacement.extend(in " }".as_bytes());
+            }
             if item.variant == VARIANT_COLLECT {
                 let ty = lint_name_bytes(in lowered.ast, item.element_type);
                 replacement.extend(in ": ".as_bytes());
@@ -411,12 +466,16 @@ pub fn range_sugar_matches(in source: ChunkSeq[u8]) -> ChunkSeq[ReverseSugarMatc
             replacement.extend(in " | ".as_bytes());
             replacement.extend(in bytes[widen_u64(item.item.start)..widen_u64(item.item.end)]);
             replacement.extend(in " in ".as_bytes());
-            replacement.extend(in bytes[widen_u64(item.range.start)..widen_u64(item.range.end)]);
+            replacement.extend(in bytes[widen_u64(item.source.start)..widen_u64(item.source.end)]);
             if item.variant == VARIANT_COLLECT {
                 replacement.extend(in " if { ".as_bytes());
                 replacement
                     .extend(in bytes[widen_u64(item.guard.start)..widen_u64(item.guard.end)]);
                 replacement.extend(in " }".as_bytes());
+            } else if item.variant == VARIANT_WRAPPING_SUM {
+                replacement.extend(in " if ".as_bytes());
+                replacement
+                    .extend(in bytes[widen_u64(item.guard.start)..widen_u64(item.guard.end)]);
             }
             replacement.extend(in " } }".as_bytes());
             let replacement_cost = fold_cost(in replacement.as_slice());
