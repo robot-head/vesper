@@ -8208,14 +8208,34 @@ pub fn complete_storage_file_load(
 }
 
 pub linear effect AssetStream {
-    fn wait_tile_ready(sink load: PendingStorageTextureLoad) -> StorageTextureLoadOutcome;
+    fn wait_tile_ready(sink load: PendingStorageTextureLoad) -> ScheduledTextureWait;
 }
 
-/// Transfer a pending lease to the enclosing asset scheduler.
+pub linear struct ScheduledTextureWait {
+    pub pending: PendingStorageTextureLoad,
+    pub timeout_ms: u32,
+}
+
+/// The operation transfers the lease to the scheduler. Resume with the
+/// scheduled wait before entering fallible native code, so an IOCP error
+/// cannot abandon the linear continuation.
 pub fn await_gpu_gdeflate(
     sink load: PendingStorageTextureLoad
-) -> StorageTextureLoadOutcome eff [AssetStream] {
+) -> ScheduledTextureWait eff [AssetStream] {
     AssetStream::wait_tile_ready(sink load)
+}
+
+fn schedule_texture_wait(
+    sink load: PendingStorageTextureLoad,
+    budget: u32
+) -> ScheduledTextureWait {
+    handle AssetStream in {
+        AssetStream::wait_tile_ready(sink load)
+    } with {
+        return ticket => ticket,
+        wait_tile_ready(request, resume) =>
+            resume(ScheduledTextureWait { pending: request, timeout_ms: budget }),
+    }
 }
 
 /// Wait on the caller's Pulse scheduler. A timeout returns the same lease
@@ -8226,7 +8246,9 @@ pub fn stream_texture(
     inout scheduler: SchedulerState,
     timeout_ms: u32
 ) -> StorageTextureLoadOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    let mut pending = load;
+    let ticket = schedule_texture_wait(sink load, timeout_ms);
+    let ScheduledTextureWait { pending, timeout_ms } = ticket;
+    let mut pending = pending;
     match poll_storage_texture_load(inout pending, inout dispatcher, inout scheduler, timeout_ms) {
         Result::Ok(true) => complete_storage_texture_load(sink pending),
         Result::Ok(false) => StorageTextureLoadOutcome::StorageTextureLoadPending(pending),
