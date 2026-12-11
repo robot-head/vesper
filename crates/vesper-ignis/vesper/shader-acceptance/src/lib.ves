@@ -10,8 +10,8 @@ use @vesper/ignis-shader::metadata::{MetadataError, WireField};
 use @vesper/ignis-shader::wire::{read_shader_wire_layout};
 use @vesper/ignis-shader::{ShaderArtifactError};
 use @vesper/ignis-shader-store::{
-    CachedShader, CachedShaderError, ShaderStore, compile_shader_declaration, compile_hlsl_cached,
-    open_shader_store
+    CachedShader, CachedShaderError, ShaderModuleError, ShaderStore, compile_shader_module,
+    compile_hlsl_cached, open_shader_store
 };
 use @vesper/ignis-shader-wasi::{
     DxcProfile, ShaderCompileError, ShaderGuestError, build_dxc_shader_component,
@@ -50,7 +50,6 @@ const FUEL_PER_COMPILE: u64 = 2000000000;
 const ARTIFACT_SHADER_MODEL: u64 = 0x69;
 const ENTRY: Str = "main";
 const PARAMS_STRUCT: Str = "Params";
-const WRONG_PARAMS_STRUCT: Str = "WrongParams";
 const PARAMS_ANNOTATION_ROOT: u64 = 0;
 const PARAMS_ANNOTATION_STRUCTURE: u64 = 1;
 const COUNT_FIELD_INDEX: u64 = 3;
@@ -60,9 +59,15 @@ const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifie
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
+    named_shader_declaration(in header, in "FixtureShader", in hlsl)
+}
+
+fn named_shader_declaration(in header: Str, in name: Str, in hlsl: Str) -> ChunkSeq[u8] {
     let mut source = ChunkSeq::new[u8]();
     source.extend(in header.as_bytes());
-    source.extend(in " const FixtureShader: Str = r#\"".as_bytes());
+    source.extend(in " const ".as_bytes());
+    source.extend(in name.as_bytes());
+    source.extend(in ": Str = r#\"".as_bytes());
     source.extend(in hlsl.as_bytes());
     source.extend(in "\"#;".as_bytes());
     source
@@ -146,17 +151,54 @@ fn run_acceptance(
     };
 
     let vectors = ChunkSeq::new[u64]();
-    let declaration = shader_declaration(in "@hlsl_sm69(cs_6_9, main, Params, 0, 1)", in SHADER);
-    let compiled = compile_shader_declaration(
+    let header = "@hlsl_sm69(cs_6_9, main, Params, 0, 1)";
+    let first = shader_declaration(in header, in SHADER);
+    let second = named_shader_declaration(in header, in "CachedFixtureShader", in SHADER);
+    let mut module = String::new();
+    module.push_str(in "const UNRELATED: u64 = 0;\n");
+    let first_start = module.len();
+    let Option::Some(first_text) = String::from_utf8(in first.as_slice()) else {
+        return COMPILE_ERROR;
+    };
+    module.push_str(in first_text.as_str());
+    module.push_str(in "\n// Shader declarations are expanded in source order.\n");
+    let second_start = module.len();
+    let Option::Some(second_text) = String::from_utf8(in second.as_slice()) else {
+        return COMPILE_ERROR;
+    };
+    module.push_str(in second_text.as_str());
+    let Result::Ok(compiled) = compile_shader_module(
         in store,
         in component,
-        in declaration.as_slice(),
+        in module.as_str(),
         in PARAMS_SCHEMA.as_bytes(),
         in vectors.as_slice(),
         FUEL_PER_COMPILE
-    );
-    match compiled {
-        Result::Ok(CachedShader::Compiled(value)) => {
+    ) else {
+        return COMPILE_ERROR;
+    };
+    let mut compiled = compiled;
+    if compiled.len() != 2 {
+        return COMPILE_ERROR;
+    }
+    let Option::Some(second_result) = compiled.pop() else {
+        return COMPILE_ERROR;
+    };
+    if second_result.name != "CachedFixtureShader" || second_result.span.start != second_start {
+        return COMPILE_ERROR;
+    }
+    match second_result.artifact {
+        CachedShader::CacheHit(_) => (),
+        _ => return CACHE_HIT_ERROR,
+    }
+    let Option::Some(first_result) = compiled.pop() else {
+        return COMPILE_ERROR;
+    };
+    if first_result.name != "FixtureShader" || first_result.span.start != first_start {
+        return COMPILE_ERROR;
+    }
+    match first_result.artifact {
+        CachedShader::Compiled(value) => {
             if shader_program(in value.shader).shader_model != ARTIFACT_SHADER_MODEL {
                 return COMPILE_ERROR;
             }
@@ -201,30 +243,32 @@ fn run_acceptance(
         _ => return CACHE_HIT_ERROR,
     };
 
-    let wrong = match read_shader_wire_layout(
-        in PARAMS_SCHEMA.as_bytes(),
-        in WRONG_PARAMS_STRUCT.as_bytes()
-    ) {
-        Result::Ok(wire) => wire,
-        Result::Err(_) => return LAYOUT_ERROR,
+    let wrong = shader_declaration(in "@hlsl_sm69(cs_6_9, main, WrongParams, 0, 1)", in SHADER);
+    let Option::Some(wrong_text) = String::from_utf8(in wrong.as_slice()) else {
+        return LAYOUT_ERROR;
     };
-    let mismatch = compile_hlsl_cached(
+    module.push_str(in "\n");
+    let wrong_start = module.len();
+    module.push_str(in wrong_text.as_str());
+    let mismatch = compile_shader_module(
         in store,
         in component,
-        DxcProfile::ProfileCompute,
-        in ENTRY,
-        in SHADER,
-        FUEL_PER_COMPILE,
-        layout,
-        in wrong.names.as_slice(),
-        in wrong.fields.as_slice()
+        in module.as_str(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
     );
     match mismatch {
-        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
-            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
-                MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+        Result::Err(ShaderModuleError::ShaderExpansionFailed(
+            span,
+            CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+                ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                    MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+                ))
             ))
-        ))) =>
+        )) if span.start
+            == wrong_start
+            && span.end == module.len() =>
             (),
         _ => return LAYOUT_ERROR,
     };

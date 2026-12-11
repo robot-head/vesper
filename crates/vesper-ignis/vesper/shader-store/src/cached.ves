@@ -1,5 +1,6 @@
 //! Cache lookup and publication for the Windows WASI compiler path.
 
+use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan, shader_source_spans};
 use @vesper/ignis-shader::cache::{ShaderLayoutSelection, VerifiedShader};
 use @vesper/ignis-shader::annotation::{
     ParsedShaderAnnotation, ShaderAnnotationKind, ShaderAnnotationParseError,
@@ -25,6 +26,74 @@ pub enum CachedShaderError {
     AnnotationFailure(ShaderAnnotationError),
     AnnotationParseFailure(ShaderAnnotationParseError),
     WireFailure(ShaderWireError),
+}
+
+pub struct CompiledModuleShader {
+    pub name: String,
+    pub span: ShaderSourceSpan,
+    pub artifact: CachedShader,
+}
+
+pub enum ShaderModuleError {
+    ShaderDiscoveryFailed(ShaderSourceError),
+    ShaderExpansionFailed(ShaderSourceSpan, CachedShaderError),
+}
+
+/// Expands the top-level shader annotations in source order. Each guest
+/// invocation receives its own fuel allowance. Verified cache entries may
+/// be reused even if a later declaration in the module fails to expand.
+pub fn compile_shader_module(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel_per_shader: u64
+) -> Result[ChunkSeq[CompiledModuleShader], ShaderModuleError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let spans = match shader_source_spans(in source) {
+        Result::Ok(spans) => spans,
+        Result::Err(error) => return Result::Err(ShaderModuleError::ShaderDiscoveryFailed(error)),
+    };
+    let bytes = source.as_bytes();
+    let mut shaders = ChunkSeq::new[CompiledModuleShader]();
+    for i in 0..spans.len() {
+        let Option::Some(span) = spans.try_get(i) else {
+            break;
+        };
+        let declaration = match parse_shader_declaration(in bytes[span.start..span.end]) {
+            Result::Ok(declaration) => declaration,
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(
+                    span,
+                    CachedShaderError::AnnotationParseFailure(error)
+                )),
+        };
+        match compile_parsed_annotation(
+            in store,
+            in component,
+            in declaration.annotation,
+            in declaration.hlsl.as_str(),
+            in wire_declarations,
+            in vector_fields,
+            fuel_per_shader
+        ) {
+            Result::Ok(artifact) =>
+                shaders.push(CompiledModuleShader {
+                    name: declaration.name,
+                    span: span,
+                    artifact: artifact
+                }),
+            Result::Err(error) =>
+                return Result::Err(ShaderModuleError::ShaderExpansionFailed(span, error)),
+        }
+    }
+    Result::Ok(shaders)
 }
 
 pub copy enum ShaderAnnotationError {
