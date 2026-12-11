@@ -1,6 +1,9 @@
 //! Cache lookup and publication for the Windows WASI compiler path.
 
 use @vesper/ignis-shader::cache::{ShaderLayoutSelection, VerifiedShader};
+use @vesper/ignis-shader::annotation::{
+    ShaderAnnotationKind, ShaderAnnotationParseError, parse_shader_annotation
+};
 use @vesper/ignis-shader::metadata::WireField;
 use @vesper/ignis-shader::wire::{ShaderWireError, read_shader_wire_layout_with_vectors};
 use @vesper/ignis-shader-wasi::{
@@ -19,6 +22,7 @@ pub enum CachedShaderError {
     CompileFailure(ShaderCompileError),
     RequestFailure(DxcRequestError),
     AnnotationFailure(ShaderAnnotationError),
+    AnnotationParseFailure(ShaderAnnotationParseError),
     WireFailure(ShaderWireError),
 }
 
@@ -35,6 +39,49 @@ pub copy struct ShaderAnnotation {
 
 const HLSL_ANNOTATION: Str = "@hlsl_sm69";
 const WORK_GRAPH_ANNOTATION: Str = "@work_graph_pso";
+
+/// Resolves a source annotation header before cache lookup or guest execution.
+pub fn compile_shader_annotation_source(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in annotation_source: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let parsed = match parse_shader_annotation(in annotation_source) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(error) => return Result::Err(CachedShaderError::AnnotationParseFailure(error)),
+    };
+    let name = match parsed.kind {
+        ShaderAnnotationKind::HlslShader => HLSL_ANNOTATION,
+        ShaderAnnotationKind::WorkGraphPso => WORK_GRAPH_ANNOTATION,
+    };
+    let annotation = ShaderAnnotation {
+        profile: parsed.profile,
+        root_annotation: parsed.root,
+        structure_annotation: parsed.structure
+    };
+    compile_annotated_shader(
+        in store,
+        in component,
+        in name,
+        annotation,
+        in parsed.entry.as_str(),
+        in source,
+        in wire_declarations,
+        in parsed.wire_name.as_slice(),
+        in vector_fields,
+        fuel
+    )
+}
 
 fn same_annotation(in actual: Slice[u8], in expected: Slice[u8]) -> bool {
     if actual.len() != expected.len() {
