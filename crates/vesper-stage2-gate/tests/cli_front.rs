@@ -3308,6 +3308,30 @@ const TOP_LINEAR_FIXTURES: &[(&str, &str)] = &[
         "linear struct Ticket {}\nfn eat(sink t: Ticket) -> i64 {\n    match t {\n        Ticket {} => 3,\n    }\n}\nfn main() -> i64 {\n    eat(Ticket {})\n}\n",
     ),
     (
+        "top-lin-namespace.ves",
+        "linear struct Ticket {}\ncopy enum Other {\n    Ticket\n}\nfn main() -> Other {\n    Other::Ticket\n}\n",
+    ),
+    (
+        "top-lin-guard.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    let t = Ticket {};\n    match t {\n        Ticket {} if false => Ticket {},\n        other => other,\n    }\n}\n",
+    ),
+    (
+        "top-lin-result-seq.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[u64] {\n    ChunkSeq::new[u64]()\n}\n",
+    ),
+    (
+        "top-lin-result-i32.ves",
+        "linear struct Ticket {}\nfn main() -> i32 {\n    let Ticket {} = Ticket {};\n    let x: i32 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-i128.ves",
+        "linear struct Ticket {}\nfn main() -> i128 {\n    let Ticket {} = Ticket {};\n    let x: i128 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-u8.ves",
+        "linear struct Ticket {}\nfn main() -> (u8, bool) {\n    let Ticket {} = Ticket {};\n    (7, true)\n}\n",
+    ),
+    (
         "top-lin-many.ves",
         "linear struct Ticket {}\nfn b10() -> i64 {\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    0\n}\nfn b100() -> i64 {\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    0\n}\nfn b1000() -> i64 {\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    0\n}\nfn main() -> Ticket {\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b100();\n    Ticket {}\n}\n",
     ),
