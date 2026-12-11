@@ -190,12 +190,36 @@ fn names_vtable_method(inout ck: Ck, name: u32, method: u32) -> bool {
 
 // The pass of parameter `i` of every method named `method`: Sink when one
 // takes it by value or none is known, Inout when one lends it `inout`.
-fn method_pass(inout ck: Ck, method: u32, i: u64) -> u8 {
+//
+// Over the methods whose receiver type is `receiver`, when some method of
+// that name has it (a same-named method of another type, such as
+// `Enc::op(inout self)` beside `Program::op(in self)`, is not the callee);
+// otherwise over every method of that name.
+fn method_pass_on(inout ck: Ck, method: u32, i: u64, receiver: u32) -> u8 {
+    let mut typed = false;
+    if receiver != NONE32 {
+        for f in 0..ck.fns.len() {
+            let sig = ck.fsig(wrapping_u32(f));
+            if names_method(inout ck, sig.name, method)
+                && sig.param_count != 0
+                && ck.param(widen_u64(sig.param_start)).ty == receiver
+            {
+                typed = true;
+            }
+        }
+    }
     let mut found = false;
     let mut pass = P_IN;
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if !names_method(inout ck, sig.name, method)
+        if typed {
+            if !names_method(inout ck, sig.name, method)
+                || sig.param_count == 0
+                || ck.param(widen_u64(sig.param_start)).ty != receiver
+            {
+                continue;
+            }
+        } else if !names_method(inout ck, sig.name, method)
             && !names_vtable_method(inout ck, sig.name, method)
         {
             continue;
@@ -249,7 +273,7 @@ fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
         return P_IN;
     }
     if callee.kind == E_FIELD {
-        return method_pass(inout ck, callee.y, wrapping_add(i, 1));
+        return method_pass_on(inout ck, callee.y, wrapping_add(i, 1), ex_type(in ck, callee.x));
     }
     if callee.kind == E_NAME {
         let mut f = fn_index(in ck, callee.x);
@@ -365,7 +389,7 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
                 if c != NONE32 {
                     let ty = ex_type(in ck, at);
                     return shared_builtin_read(inout ck, ty, p.y, ck.ex(c))
-                        || method_pass(inout ck, p.y, 0) == P_IN;
+                        || method_pass_on(inout ck, p.y, 0, ty) == P_IN;
                 }
                 let field_ty = ex_type(in ck, parent);
                 if field_ty == NONE32 {
@@ -1047,7 +1071,7 @@ fn receiver_pass(inout ck: Ck, e: u32, ex: Ex, callee: Ex) -> u8 {
     } else if answered_diagnostic(in ck, ex.start, ex.end) {
         P_IN
     } else {
-        method_pass(inout ck, callee.y, 0)
+        method_pass_on(inout ck, callee.y, 0, ex_type(in ck, callee.x))
     };
     let ty = ex_type(in ck, callee.x);
     if ck.shared_view_args.try_get(widen_u64(e)).unwrap_or(false)
@@ -1286,6 +1310,8 @@ fn call_conflicts(
                             && !sibling_field_query(inout ck, callee.x, a)
                             && !disjoint_field_arg(inout ck, callee.x, a, arg.expr)
                             && !disjoint_method_arg(inout ck, callee.x, a, arg.expr)
+                            && !(arg_pass(inout ck, ex, i, arg) != P_INOUT
+                                && reads_only(inout ck, root, arg.expr))
                             && !(place_root(in ck, arg.expr) == NONE32
                                 && !borrows_view(in ck, arg.expr)
                                 && span_reads_only(inout ck, root, a.start, a.end))
