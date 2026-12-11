@@ -16,6 +16,13 @@ pub fn frozen_rust_gap(text: &str) -> bool {
     has_generator_item(&code) || has_value_enum(&code)
 }
 
+/// The `"""` that opens and closes a multiline string.
+const MULTILINE_QUOTE: [char; 3] = ['"', '"', '"'];
+/// A backslash and the character it escapes.
+const ESCAPE_WIDTH: usize = 2;
+/// The `//`, `/*` and `*/` marks of a comment.
+const COMMENT_MARK_WIDTH: usize = 2;
+
 /// `text` with every comment and literal blanked out, so a word in one never
 /// reads as a declaration. The literal forms are `packages/vesper-front/src/
 /// lex.ves`'s: strings, `"""` multiline strings, `r#"..."#` raw strings,
@@ -39,7 +46,7 @@ fn code_only(text: &str) -> String {
             }
             ('/', Some('*')) => {
                 out.push(' ');
-                block_comment_end(&chars, at + 2)
+                block_comment_end(&chars, at + COMMENT_MARK_WIDTH)
             }
             ('"', _) => {
                 out.push(' ');
@@ -75,11 +82,11 @@ fn block_comment_end(chars: &[char], mut at: usize) -> usize {
         match (chars[at], chars.get(at + 1).copied()) {
             ('/', Some('*')) => {
                 depth += 1;
-                at += 2;
+                at += COMMENT_MARK_WIDTH;
             }
             ('*', Some('/')) => {
                 depth -= 1;
-                at += 2;
+                at += COMMENT_MARK_WIDTH;
             }
             _ => at += 1,
         }
@@ -89,14 +96,14 @@ fn block_comment_end(chars: &[char], mut at: usize) -> usize {
 
 /// The index after the string (or `"""` multiline string) opened at `at`.
 fn string_end(chars: &[char], at: usize) -> usize {
-    let multiline = chars.get(at + 1) == Some(&'"') && chars.get(at + 2) == Some(&'"');
-    let mut i = at + if multiline { 3 } else { 1 };
+    let multiline = chars[at..].starts_with(&MULTILINE_QUOTE);
+    let mut i = at + if multiline { MULTILINE_QUOTE.len() } else { 1 };
     while i < chars.len() {
         match chars[i] {
-            '\\' => i += 2,
+            '\\' => i += ESCAPE_WIDTH,
             '"' if !multiline => return i + 1,
-            '"' if chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') => {
-                return i + 3;
+            '"' if chars[i..].starts_with(&MULTILINE_QUOTE) => {
+                return i + MULTILINE_QUOTE.len();
             }
             _ => i += 1,
         }
@@ -110,7 +117,7 @@ fn character_end(chars: &[char], at: usize) -> usize {
     let mut i = at + 1;
     while i < chars.len() {
         match chars[i] {
-            '\\' => i += 2,
+            '\\' => i += ESCAPE_WIDTH,
             '\'' => return i + 1,
             '\n' => return i,
             _ => i += 1,
