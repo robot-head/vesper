@@ -274,6 +274,9 @@ impl Parser<'_> {
         let start = self.start();
         let mode = self.mode().unwrap_or(Mode::Affine);
         self.generator_keyword();
+        if self.core_cst && mode == Mode::Copy {
+            self.reject_copy_generator(mode_span.clone());
+        }
         let result = if self.eat(K::Arrow) {
             self.ty()
         } else {
@@ -282,7 +285,7 @@ impl Parser<'_> {
         let effects = self.effects();
         let mut generator = self.generator_body(mode, effects, mode_span);
         let span = start..self.end();
-        if self.surface {
+        if self.surface || self.core_cst {
             return expr(
                 ExprKind::Closure {
                     params: vec![],
@@ -457,6 +460,9 @@ impl Parser<'_> {
         let mode_span = self.span();
         let mode = self.mode().unwrap_or(Mode::Affine);
         self.generator_keyword();
+        if self.core_cst && mode == Mode::Copy {
+            self.reject_copy_generator(mode_span.clone());
+        }
         let old_rows = self.row_names.clone();
         let old_values = self.bound_values.mark();
         let bound_start = self.trait_bounds.len();
@@ -486,6 +492,7 @@ impl Parser<'_> {
             span: span.clone(),
         };
         if !self.surface
+            && !self.core_cst
             && self.diagnostics.iter().any(|diagnostic| {
                 diagnostic.code == YIELD_CONTEXT_DIAGNOSTIC
                     && span.start <= diagnostic.span.start
@@ -495,6 +502,14 @@ impl Parser<'_> {
             return constructor;
         }
         self.lower_generator(constructor, generator, owner, &bounds)
+    }
+
+    fn reject_copy_generator(&mut self, span: Span) {
+        self.diagnostic(Diagnostic::new(
+            "E0002",
+            "a generator must be affine or linear",
+            span,
+        ));
     }
 
     fn lower_generator(
@@ -513,14 +528,30 @@ impl Parser<'_> {
         } = generator;
         let span = constructor.span.clone();
         if mode == Mode::Copy {
-            self.diagnostic(Diagnostic::new(
-                "E0002",
-                "a generator must be affine or linear",
-                mode_span,
-            ));
+            if !self.core_cst {
+                self.reject_copy_generator(mode_span);
+            }
             return constructor;
         }
         if self.surface {
+            constructor.body = Some(body);
+            return constructor;
+        }
+        if self.core_cst {
+            for param in &constructor.params {
+                if param.pass == Pass::Inout || is_view(&param.ty) || !param.projections.is_empty()
+                {
+                    break;
+                }
+                if param.ty == Type::Infer {
+                    self.diagnostic(Diagnostic::new(
+                        "E0002",
+                        "this generator parameter requires a known type and supported capture mode",
+                        param.span.clone(),
+                    ));
+                    break;
+                }
+            }
             constructor.body = Some(body);
             return constructor;
         }

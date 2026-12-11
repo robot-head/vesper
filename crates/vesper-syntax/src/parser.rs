@@ -463,6 +463,30 @@ pub fn parse_with_limits(source: &str, limits: ParseLimits) -> Result<Parse, lex
     parse_module_with_limits(source, limits, false, None)
 }
 
+/// Core syntax tables before generator lowering, matching `@vesper/front`.
+/// Use the full parser for the lowered AST and its diagnostics.
+#[doc(hidden)]
+pub fn parse_core_cst(source: &str) -> Parse {
+    parse_module(source, false, SyntaxMode::CoreCst)
+}
+
+/// The core CST profile with explicit resource limits.
+#[doc(hidden)]
+pub fn parse_core_cst_with_limits(
+    source: &str,
+    limits: ParseLimits,
+) -> Result<Parse, lexer::LexLimit> {
+    parse_module_profile(
+        source,
+        limits,
+        false,
+        false,
+        None,
+        false,
+        SyntaxMode::CoreCst,
+    )
+}
+
 fn parse_module_with_limits(
     source: &str,
     limits: ParseLimits,
@@ -571,9 +595,11 @@ fn parse_module_profile(
         Vec::new()
     };
     let defer_constants = matches!(syntax, SyntaxMode::Package | SyntaxMode::ExpandedPackage);
-    let capture_types = !surface && generators::has_inline_generators(source, &tokens);
+    let core_cst = syntax == SyntaxMode::CoreCst;
+    let capture_types = !surface && !core_cst && generators::has_inline_generators(source, &tokens);
     let mut p = Parser {
         surface,
+        core_cst,
         defer_constants,
         template_scopes,
         group_ends,
@@ -691,6 +717,7 @@ enum BracketType {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SyntaxMode {
     Lossless,
+    CoreCst,
     Compilation,
     Package,
     ExpandedPackage,
@@ -701,8 +728,11 @@ struct SyntaxBuilder(Option<GreenNodeBuilder<'static>>);
 impl SyntaxBuilder {
     fn new(mode: SyntaxMode) -> Self {
         Self(
-            matches!(mode, SyntaxMode::Lossless | SyntaxMode::ExpandedPackage)
-                .then(GreenNodeBuilder::new),
+            matches!(
+                mode,
+                SyntaxMode::Lossless | SyntaxMode::CoreCst | SyntaxMode::ExpandedPackage
+            )
+            .then(GreenNodeBuilder::new),
         )
     }
 
@@ -751,6 +781,7 @@ type RecordFields = std::collections::BTreeMap<String, RecordSignature>;
 
 struct Parser<'a> {
     surface: bool,
+    core_cst: bool,
     defer_constants: bool,
     template_scopes: bool,
     group_ends: Vec<usize>,
