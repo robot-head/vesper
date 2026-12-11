@@ -27,6 +27,8 @@ use @vesper-std/intern::{symbol_from_id};
 
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_OPERAND_PREFIX: Str = "$generator_operand_";
+const GENERATOR_RANGE_CURSOR_PREFIX: Str = "$generator_range_cursor_";
+const GENERATOR_RANGE_BOUND_PREFIX: Str = "$generator_range_bound_";
 const GENERATOR_SLOT_PREFIX: Str = "$generator_slot_";
 const GENERATOR_SAVED_PREFIX: Str = "$generator_saved_";
 
@@ -237,6 +239,13 @@ pub fn lower_generator_returns(inout l: L, in controls: ChunkSeq[u32]) {
     }
 }
 
+enum BranchBindingOrder: _ {
+    Operand = 0,
+    RangeCursor = 1,
+    RangeBound = 2,
+    Source = 3
+}
+
 copy struct BranchLocal {
     pat: u32,
     step: u64,
@@ -246,7 +255,7 @@ copy struct BranchLocal {
     ty: u32,
     mutable: bool,
     outer: bool,
-    operand: bool
+    order: u8
 }
 
 struct BranchRead {
@@ -525,7 +534,7 @@ pub fn plan_generator_branches(
         plan_branch_match(inout l, node, arms, context, targets, in controls, inout steps)
     } else if node.kind == EX_FOR
         && ex(in l, node.b).kind == EX_RANGE
-        && branch_control(in l, node.c, Option::None, in controls)
+        && branch_control(in l, id, Option::None, in controls)
     {
         plan_branch_range(inout l, node, next, context, in controls, inout steps)
     } else if node.kind == EX_LOOP {
@@ -582,9 +591,8 @@ fn plan_branch_range(
     inout steps: ChunkSeq[GeneratorStep]
 ) -> Option[u64] {
     let range = ex(in l, node.b);
-    if branch_control(in l, node.b, Option::None, in controls) {
-        return Option::None;
-    }
+    let first_yields = branch_control(in l, range.a, Option::None, in controls);
+    let last_yields = branch_control(in l, range.b, Option::None, in controls);
     let lower = ex(in l, range.a);
     let typed_bound = if lower.kind == EX_LITERAL && lit_at(in l.ast, lower.a).kind == LIT_INT {
         range.b
@@ -596,10 +604,29 @@ fn plan_branch_range(
     if kind.kind != TYPE_NAMED || kind.b != 0 || !branch_numeric_name_for_kind(in l, kind.a) {
         return Option::None;
     }
-    let (start, cursor) = branch_capture(inout l, range.a, ty);
-    let (end, bound) = branch_capture(inout l, range.b, ty);
-    let cursor = ex(in l, cursor).a;
-    let bound = ex(in l, bound).a;
+    let mut lower_id = range.a;
+    let mut upper_id = range.b;
+    let mut captures = ChunkSeq::new[StmtNode]();
+    if (first_yields || last_yields) && lower.kind != EX_LITERAL {
+        let lower_type = branch_initializer_type(inout l, lower_id, context);
+        if lower_type == none() {
+            return Option::None;
+        }
+        let (capture, reference) = branch_capture(inout l, lower_id, lower_type);
+        captures.push(capture);
+        lower_id = reference;
+    }
+    if last_yields {
+        let upper_type = branch_initializer_type(inout l, upper_id, context);
+        if upper_type == none() {
+            return Option::None;
+        }
+        let (capture, reference) = branch_capture(inout l, upper_id, upper_type);
+        captures.push(capture);
+        upper_id = reference;
+    }
+    let cursor = branch_synthetic_name(inout l, in GENERATOR_RANGE_CURSOR_PREFIX, node.b);
+    let bound = branch_synthetic_name(inout l, in GENERATOR_RANGE_BOUND_PREFIX, node.b);
     let at = w(range.end);
 
     let header = append_branch_step(inout steps, none(), GeneratorAction::EndGenerator);
@@ -645,8 +672,10 @@ fn plan_branch_range(
     if let Option::Some(step) = steps.try_get_mut(header) {
         step.action = action;
     }
-    let from = let_stmt(inout l, start.pat, ty, range.a, true);
-    let to = let_stmt(inout l, end.pat, ty, range.b, false);
+    let from = mkp(inout l, PAT_BIND, w(range.start), at, cursor, none(), none());
+    let to = mkp(inout l, PAT_BIND, w(range.start), at, bound, none(), none());
+    let from = let_stmt(inout l, from, ty, lower_id, true);
+    let to = let_stmt(inout l, to, ty, upper_id, false);
     let initialize = append_branch_step(
         inout steps,
         none(),
@@ -656,7 +685,20 @@ fn plan_branch_range(
         step.statements.push(from);
         step.statements.push(to);
     }
-    Option::Some(initialize)
+    let mut entry = initialize;
+    for i in 0..captures.len() {
+        let capture = captures.try_get(captures.len() -% inc(i))?;
+        entry = plan_branch_initializer(
+            inout l,
+            capture,
+            entry,
+            context,
+            Option::None,
+            in controls,
+            inout steps
+        )?;
+    }
+    Option::Some(entry)
 }
 
 fn branch_numeric_name_for_kind(in l: L, kind: u32) -> bool {
@@ -1117,15 +1159,19 @@ fn plan_branch_operand(
 
 fn branch_capture(inout l: L, operand_id: u32, ty: u32) -> (StmtNode, u32) {
     let operand = ex(in l, operand_id);
-    let _ = l.ast.names.intern(in GENERATOR_OPERAND_PREFIX);
-    l.buf.clear();
-    l.buf.push_str(in GENERATOR_OPERAND_PREFIX);
-    push_decimal(inout l.buf, w(operand_id));
-    let symbol = l.ast.names.intern(in l.buf.as_str()).id();
+    let symbol = branch_synthetic_name(inout l, in GENERATOR_OPERAND_PREFIX, operand_id);
     let reference = generator_name(inout l, w(operand.end), symbol);
     let pattern = mkp(inout l, PAT_BIND, w(operand.start), w(operand.end), symbol, none(), none());
     let capture = StmtNode { kind: STMT_LET, pat: pattern, ty, value: operand_id, mutable: false };
     (capture, reference)
+}
+
+fn branch_synthetic_name(inout l: L, in prefix: Str, id: u32) -> u32 {
+    let _ = l.ast.names.intern(in prefix);
+    l.buf.clear();
+    l.buf.push_str(in prefix);
+    push_decimal(inout l.buf, w(id));
+    l.ast.names.intern(in l.buf.as_str()).id()
 }
 
 copy struct BranchNumericOperator {
@@ -1844,14 +1890,26 @@ fn branch_unary_operand_type(inout l: L, value: ExprNode, context: BranchContext
     none()
 }
 
-fn is_branch_operand(in l: L, name: u32) -> bool {
-    if let Option::Some(prefix) = l.ast
+fn branch_name_has_prefix(in l: L, name: u32, in prefix: Str) -> bool {
+    if let Option::Some(candidate) = l.ast
         .names
-        .lookup_span(symbol_from_id(name), 0, GENERATOR_OPERAND_PREFIX.len())
+        .lookup_span(symbol_from_id(name), 0, prefix.len())
     {
-        return l.ast.names.symbol_eq(prefix, in GENERATOR_OPERAND_PREFIX);
+        return l.ast.names.symbol_eq(candidate, in prefix);
     }
     false
+}
+
+fn branch_binding_order(in l: L, name: u32) -> u8 {
+    if branch_name_has_prefix(in l, name, in GENERATOR_OPERAND_PREFIX) {
+        BranchBindingOrder::Operand
+    } else if branch_name_has_prefix(in l, name, in GENERATOR_RANGE_CURSOR_PREFIX) {
+        BranchBindingOrder::RangeCursor
+    } else if branch_name_has_prefix(in l, name, in GENERATOR_RANGE_BOUND_PREFIX) {
+        BranchBindingOrder::RangeBound
+    } else {
+        BranchBindingOrder::Source
+    }
 }
 
 // State-local bindings stay in their lexical block. Bindings declared in
@@ -1939,22 +1997,23 @@ pub fn plan_branch_locals(
                             return Option::None;
                         }
                     }
-                    let operand = is_branch_operand(in l, binding.a);
+                    let order = branch_binding_order(in l, binding.a);
+                    let synthetic = order != BranchBindingOrder::Source;
                     let binding_type = branch_pattern_type(in l, stmt.pat, ty, binding.a);
                     locals.push(BranchLocal {
                         pat: binding_id,
                         step: i,
                         statement_id: declaration,
-                        scope_start: if operand {
+                        scope_start: if synthetic {
                             binding.end
                         } else {
                             ex(in l, generator_statement(in l, declaration).value).end
                         },
-                        scope_end: if operand { root.end } else { 0 },
+                        scope_end: if synthetic { root.end } else { 0 },
                         ty: binding_type,
                         mutable: stmt.mutable,
                         outer,
-                        operand
+                        order
                     });
                 }
             }
@@ -2088,12 +2147,12 @@ pub fn plan_branch_locals(
         for j in 0..locals.len() {
             if let Option::Some(other) = locals.try_get(j) {
                 let other_pattern = pat_at(in l.ast, other.pat);
-                let precedes_at_same_end = if local.operand && other.operand {
+                let precedes_at_same_end = if local.order != other.order {
+                    other.order < local.order
+                } else if local.order == BranchBindingOrder::Operand {
                     other_pattern.start > pattern.start
-                } else if local.operand == other.operand {
-                    other_pattern.start < pattern.start
                 } else {
-                    other.operand
+                    other_pattern.start < pattern.start
                 };
                 if other.scope_start < local.scope_start
                     || (other.scope_start == local.scope_start && precedes_at_same_end)
@@ -2185,7 +2244,7 @@ fn branch_slot_supported(in ast: Ast, local: BranchLocal) -> bool {
         return true;
     }
     let mode = generator_local_mode(in ast, 0, local.ty);
-    mode == AFFINE_AST_MODE || (local.operand && mode == COPY_AST_MODE)
+    mode == AFFINE_AST_MODE || (local.order != BranchBindingOrder::Source && mode == COPY_AST_MODE)
 }
 
 fn branch_local_declared(in locals: ChunkSeq[BranchLocal], pattern: u32) -> bool {
@@ -2374,7 +2433,7 @@ fn add_branch_arm_local(
         ty,
         mutable: false,
         outer: false,
-        operand: false
+        order: BranchBindingOrder::Source
     });
     true
 }
