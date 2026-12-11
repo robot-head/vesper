@@ -3,7 +3,7 @@ use self::merge::{copy_function_into};
 use self::generator_loans::{check_generator_sequence_loans};
 use self::generator_graph::{
     scalar_generator_parameters, append_branch_step, plan_generator_branches, merge_branch_jumps,
-    plan_branch_locals, lower_generator_returns, plan_copy_slots, restore_copy_slots
+    plan_branch_locals, lower_generator_returns, plan_copy_slots, restore_copy_slots, BranchContext
 };
 use self::{
     Ast, ast_new, expr_at, ExprNode, PatNode, ClauseNode, StmtNode, ArgNode, ParamNode, GenericNode,
@@ -764,7 +764,7 @@ fn lower_generator(
             inout l,
             constructor.body,
             done,
-            yield_symbol,
+            BranchContext { yield_symbol, params: constructor.params, body: constructor.body },
             Option::None,
             in control_nodes,
             inout planned
@@ -848,7 +848,8 @@ fn lower_generator(
                 constructor.params,
                 in steps,
                 in locals,
-                structured
+                structured,
+                entry.is_some()
             );
             if inferred != none() {
                 constructor.result = inferred;
@@ -878,7 +879,8 @@ fn lower_generator(
                 constructor.params,
                 in steps,
                 in locals,
-                structured
+                structured,
+                entry.is_some()
             );
         if constructor.result == none() && deferrable {
             defer_generator(inout l, id, constructor, body_range, written_mode);
@@ -1256,7 +1258,8 @@ fn standalone_item_type(
     params: u32,
     in steps: ChunkSeq[GeneratorStep],
     in locals: ChunkSeq[GeneratorLocal],
-    structured: bool
+    structured: bool,
+    branch_dispatch: bool
 ) -> u32 {
     let mut item = none();
     let mut has_integer = false;
@@ -1287,6 +1290,9 @@ fn standalone_item_type(
             }
         }
         let mut value = standalone_yield_type(inout l, params, node, live, in locals, structured);
+        if value == none() && branch_dispatch && node.kind == EX_NAME {
+            value = branch_yield_name_type(in l, node.a, in steps, in locals);
+        }
         if value == none() && node.kind == EX_CALL {
             value = generator_scoped_call_result(
                 inout l,
@@ -1314,6 +1320,37 @@ fn standalone_item_type(
         return named(inout l, symbol, 0);
     }
     unit(inout l)
+}
+
+fn branch_yield_name_type(
+    in l: L,
+    name: u32,
+    in steps: ChunkSeq[GeneratorStep],
+    in locals: ChunkSeq[GeneratorLocal]
+) -> u32 {
+    // The branch planner gives each binding a unique name. Definitions in
+    // different arms share the same type, even if they need no frame slot.
+    for i in 0..locals.len() {
+        if let Option::Some(local) = locals.try_get(i) {
+            if local.name == name {
+                return local.ty;
+            }
+        }
+    }
+    for i in 0..steps.len() {
+        if let Option::Some(step) = steps.try_get(i) {
+            for j in 0..step.statements.len() {
+                let stmt = generator_statement(in l, u32_at(in step.statements, j));
+                if stmt.kind == STMT_LET
+                    && pat_at(in l.ast, stmt.pat).a == name
+                    && type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE
+                {
+                    return stmt.ty;
+                }
+            }
+        }
+    }
+    none()
 }
 
 fn standalone_yield_type(
