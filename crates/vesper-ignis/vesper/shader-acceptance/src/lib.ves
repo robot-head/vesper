@@ -13,7 +13,7 @@ use @vesper/ignis-shader::wire::{read_shader_wire_layout};
 use @vesper/ignis-shader::{ShaderArtifactError};
 use @vesper/ignis-shader-store::{
     CachedShader, CachedShaderError, ShaderModuleError, ShaderStore, compile_shader_module,
-    compile_hlsl_cached, open_shader_store
+    compile_hlsl_cached, compile_shader_declaration, open_shader_store
 };
 use @vesper/ignis-shader-wasi::{
     DxcProfile, ShaderCompileError, ShaderGuestError, build_dxc_shader_component,
@@ -45,6 +45,7 @@ const COMPONENT_BUILD_ERROR: i32 = 10;
 const SANDBOX_ERROR: i32 = 11;
 const GPU_ROUNDTRIP_ERROR: i32 = 12;
 const WORK_GRAPH_ROUNDTRIP_ERROR: i32 = 13;
+const RAYTRACING_LIBRARY_ERROR: i32 = 14;
 const EXHAUSTED_FUEL: u64 = 1;
 const WASM_VERSION_OFFSET: u64 = 4;
 const WASM_CORE_VERSION: u32 = 1;
@@ -59,6 +60,60 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"CBV(b0), UAV(u0)\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [shader(\"raygeneration\")] void RayGen() { dx::HitObject hit = dx::HitObject::MakeNop(); dx::MaybeReorderThread(hit, count, 2); output[DispatchRaysIndex().x] = (red + green + blue) * count; }";
+const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 1)";
+const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 1)";
+
+fn verify_raytracing_library(
+    in store: ShaderStore,
+    in component: Slice[u8]
+) -> bool eff [Ffi[StdFs], Ffi[CasSys], Ffi[Blake3], Ffi[IgnisWasmtime], Ffi[IgnisWasiWin32]] {
+    let declaration = shader_declaration(in RAYTRACING_ANNOTATION, in RAYTRACING_SHADER);
+    let wrong = shader_declaration(in RAYTRACING_WRONG_ANNOTATION, in RAYTRACING_SHADER);
+    let vectors = ChunkSeq::new[u64]();
+    let shader = match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) {
+        Result::Ok(CachedShader::CacheHit(shader)) => shader,
+        Result::Ok(CachedShader::Compiled(result)) => result.shader,
+        Result::Err(_) => return false,
+    };
+    if shader_program(in shader).shader_model != ARTIFACT_SHADER_MODEL {
+        return false;
+    }
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in declaration.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        0
+    ) {
+        Result::Ok(CachedShader::CacheHit(_)) => (),
+        _ => return false,
+    };
+    match compile_shader_declaration(
+        in store,
+        in component,
+        in wrong.as_slice(),
+        in PARAMS_SCHEMA.as_bytes(),
+        in vectors.as_slice(),
+        FUEL_PER_COMPILE
+    ) {
+        Result::Err(CachedShaderError::CompileFailure(ShaderCompileError::VerificationFailed(
+            ShaderCacheError::CacheShaderInvalid(ShaderArtifactError::ArtifactLayout(
+                MetadataError::LayoutComponent(COUNT_FIELD_INDEX)
+            ))
+        ))) =>
+            true,
+        _ => false,
+    }
+}
 
 pub fn shader_declaration(in header: Str, in hlsl: Str) -> ChunkSeq[u8] {
     named_shader_declaration(in header, in "FixtureShader", in hlsl)
@@ -322,6 +377,9 @@ fn run_acceptance(
         )
     {
         return WORK_GRAPH_ROUNDTRIP_ERROR;
+    }
+    if verify_sandbox && !verify_raytracing_library(in store, in component) {
+        return RAYTRACING_LIBRARY_ERROR;
     }
     if verify_sandbox && database_path.len() != 0 {
         let path = match String::from_utf8(in database_path.as_bytes()) {
