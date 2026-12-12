@@ -242,6 +242,10 @@ token_kinds! {
     SpecHash,
     #[token("~>")]
     StrongUpdate,
+    #[token("escrow")]
+    Escrow,
+    #[token("reap")]
+    Reap,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
