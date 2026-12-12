@@ -33,6 +33,7 @@ use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
+use @vesper/check-data::names::{OUT_INITIALIZE};
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -1876,8 +1877,11 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let reported = answered_diagnostic(in ck, ex.start, ex.end);
     st.args = wrapping_add(st.args, 1);
     if callee.kind == E_FIELD && frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
-        // A method of a place whose type has no such field: core typing read
-        // the callee as an unknown field (E0202) and checked no argument.
+        // An unknown field (E0202) checks no arguments. A temporary
+        // receiver still runs, including any moves in its own arguments.
+        if ck.ex(callee.x).kind == E_CALL {
+            walk(inout ck, inout st, callee.x, true);
+        }
         effectful = false;
     } else if callee.kind == E_FIELD {
         let receiver_ty = ex_type(in ck, callee.x);
@@ -2573,17 +2577,17 @@ fn back_edge(inout ck: Ck, inout st: Proof, start: u64, end: u64) {
     }
 }
 
-// A closure or handler: followed only when nothing linear is inside it
-// or reaches into it from the bindings in scope.
-fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
-    // A closure takes the bindings it names (`closure_moves`): not followed here.
+// A closure: followed when it names a linear binding or holds a linear
+// value, else only noted (a closure takes the bindings it names, so the
+// handlers around it cannot name its moves, `closure_moves`).
+fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
     note_part_move(inout st, NONE64);
+    let mut linear = false;
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
         // A linear binding the body does not name is not captured.
         if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
-            st.ok = false;
-            return;
+            linear = true;
         }
     }
     for i in 0..ck.exs.len() {
@@ -2593,22 +2597,106 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         let ty = ex_type(in ck, wrapping_u32(i));
         if ty != NONE32 && lin_of(inout ck, st.scope, ty) != LIN_NO {
-            st.ok = false;
-            return;
+            linear = true;
         }
     }
     // A borrowed parameter owes no consumption (`Checker::closure` binds it
     // `in`), and a body that names it types an expression at its linear type
     // (above).
+    // The walk binds no closure parameter, so a followed body cannot be held to
+    // the mode of a linear one (E0305 for moving a borrowed parameter).
     for i in 0..ck.params.len() {
         let p = ck.param(i);
         if p.start >= ex.start
             && p.end <= ex.end
-            && p.pass != P_IN
+            && (p.pass != P_IN || linear)
             && lin_of(inout ck, st.scope, p.ty) != LIN_NO
         {
             st.ok = false;
             return;
+        }
+    }
+    if linear {
+        closure_body(inout ck, inout st, e, ex);
+    }
+}
+
+// Whether the closure at `ex` has a jump or handler of its own, or a
+// parameter that shadows a binding of the function.
+fn closure_unfollowed(inout ck: Ck, in st: Proof, ex: Ex) -> bool {
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if inner.start < ex.start || inner.end > ex.end || inner.start == ex.start {
+            continue;
+        }
+        let k = inner.kind;
+        if k == E_RETURN || k == E_BREAK || k == E_CONTINUE || k == E_TRY || k == E_HANDLE {
+            return true;
+        }
+    }
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start >= ex.start && p.end <= ex.end && find(in st, p.name) != NONE64 {
+            return true;
+        }
+    }
+    false
+}
+
+// The body of a closure that captures or holds a linear value, walked in
+// place: it consumes what it captures (`Checker::closure` exhausts the
+// captured bindings), so the captures are moved at the closure. A body the
+// walk reports on, or that leaves a capture owed, is not followed (the
+// rows of Rust name the closure's own span).
+fn closure_body(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
+    if st.loop_floor != NONE64 || closure_unfollowed(inout ck, in st, ex) {
+        st.ok = false;
+        return;
+    }
+    // A closure that takes a linear capture is itself linear. A lent closure
+    // (an `in` function argument) borrows its captures and is not: those
+    // are not followed.
+    let mut captures = false;
+    for i in 0..st.binds.len() {
+        let b = bound_at(in st, i);
+        if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
+            captures = true;
+        }
+    }
+    if captures && lin_of(inout ck, st.scope, ex_type(in ck, e)) != LIN_YES {
+        st.ok = false;
+        return;
+    }
+    let before = st.unwinds.len();
+    let mut consumed_before = ChunkSeq::new[bool]();
+    for i in 0..st.binds.len() {
+        consumed_before.push(bound_at(in st, i).consumed);
+    }
+    let args = st.args;
+    st.args = wrapping_add(args, 1);
+    walk(inout ck, inout st, ex.x, true);
+    st.args = args;
+    if st.unwinds.len() != before {
+        st.ok = false;
+        return;
+    }
+    for i in 0..st.binds.len() {
+        let b = bound_at(in st, i);
+        if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
+            if !b.consumed {
+                st.ok = false;
+                return;
+            }
+            // The closure takes the capture (`Checker::closure` moves it at the
+            // closure's span); a binding consumed before the closure, which
+            // only a local of the same name in the body mentions, keeps its
+            // own cause.
+            if !consumed_before.try_get(i).unwrap_or(true) {
+                let mut taken = b;
+                taken.moved_start = ex.start;
+                taken.moved_end = ex.end;
+                set_bound(inout st, i, taken);
+            }
         }
     }
 }
@@ -3021,10 +3109,15 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         // Replacing a linear field also discards the old value. Core
         // typing reports E0302 and the containing place stays borrowed.
         let replaces_field = k == E_ASSIGN
+            && ex.b != OUT_INITIALIZE
             && target.kind == E_FIELD
             && place_root(in ck, ex.x) != NONE32
             && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) == LIN_YES;
-        if replaces_field
+        if k == E_ASSIGN && ex.b == OUT_INITIALIZE {
+            // Initializing fresh storage transfers ownership of the
+            // right-hand side without reading or dropping a prior value.
+            walk(inout ck, inout st, ex.z, true);
+        } else if replaces_field
             || (held != NONE64
                 && bound_at(in st, held).lin == LIN_YES
                 && bound_at(in st, held).owned)
@@ -3087,7 +3180,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     } else if k == E_HANDLE {
         handle(inout ck, inout st, ex);
     } else if k == E_CLOSURE {
-        opaque(inout ck, inout st, ex);
+        opaque(inout ck, inout st, e, ex);
     } else {
         st.ok = false;
     }

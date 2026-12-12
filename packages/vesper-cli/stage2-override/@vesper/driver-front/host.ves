@@ -15,6 +15,7 @@ use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-diagnostics::out_dest::{Destinations, destinations};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
@@ -46,7 +47,10 @@ use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, packag
 use @vesper/ast::merge::{ast_merge};
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
-use self::front::{expanded_source, expansion_map, report_of_colored, report_of_mapped};
+use self::front::{
+    expanded_source, expansion_map, expansion_regions, report_of_colored, report_of_mapped
+};
+use @vesper/forge-engine::policy::{checked_regions};
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
@@ -58,7 +62,7 @@ const DECLINE_NAME_SEPARATOR: Str = ", ";
 // Why a pass declined, for `VESPER_DECLINE_WHY=1` (see `declined`).
 const WHY_STEP_NOT_RUN: Str = "step not run in the Rust-free vesper: ";
 const WHY_CHECK_TESTS_INCLUDED: Str = "check: tests are included";
-const WHY_CHECK_EXPANSION_CLEAN: Str = "check: a sugar expansion with no diagnostics";
+
 const WHY_CHECK_SOURCE_NOT_UTF8: Str = "check: the source is not UTF-8";
 const WHY_CHECK_STANDALONE_DECLINED: Str = "check: the checker declined the source";
 const WHY_REPORT_SOURCE_NOT_UTF8: Str = "check report: the source is not UTF-8";
@@ -226,7 +230,7 @@ pub fn dh_set_diagnostic_dawn(inout s: HostSession, dawn: Option[bool]) {
     s.diagnostic_dawn = dawn;
 }
 
-// Make the session's package load report no diagnostics.
+// Leave reporting of the package's load and check diagnostics to the caller.
 pub fn dh_set_quiet(inout s: HostSession) {
     s.quiet = true;
 }
@@ -388,8 +392,8 @@ fn decline_why_requested() -> bool eff [Ffi[StdEnv]] {
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
 // @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
-// the source or test blocks. For a sugar expansion we can report checked
-// errors in the original text before the remaining build passes decline it.
+// the source or test blocks. Check policy before committing an expansion
+// as the source for subsequent passes.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
         return check_package(inout s);
@@ -407,10 +411,20 @@ fn check_frontend(inout s: HostSession) -> i64 {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_CHECK_SOURCE_NOT_UTF8),
     };
-    match checked_all(in text.as_str()) {
+    let mut original = false;
+    let result = if s.expansion.len() != 0 {
+        let ast = lower_source(in text.as_str()).ast;
+        let regions = expansion_regions(in s.expansion);
+        checked_regions(in text.as_str(), in ast, in regions, inout original)
+    } else {
+        checked_all(in text.as_str())
+    };
+    match result {
         CheckedFields::Fields(count, fields) => {
-            if s.expansion.len() != 0 && count == 0 {
-                return declined(inout s, WHY_CHECK_EXPANSION_CLEAN);
+            if original {
+                s.expansion.clear();
+            } else if count == 0 && s.expansion.len() != 0 {
+                s.source = expanded;
             }
             s.count = count;
             s.fields = fields;
@@ -662,7 +676,14 @@ fn session_ast(in s: HostSession, in text: Str) -> Option[Ast] {
             Option::None => Option::None,
         };
     }
-    Option::Some(lower_source(in text).ast)
+    // The optimizer and interpreter must see the same write-only
+    // destination lowering that the checker accepted.
+    let ast = lower_source(in text).ast;
+    match destinations(in ast) {
+        Destinations::OutAbsent => Option::Some(ast),
+        Destinations::OutChecked(lowered) => Option::Some(lowered),
+        _ => Option::None,
+    }
 }
 
 // What `lowering_module` makes of the session.
@@ -715,7 +736,7 @@ fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.include_tests {
         return Lowering::LowerDeclined;
     }
     let text = match session_text(in s) {
@@ -1413,6 +1434,21 @@ pub fn dh_graph_files(in s: HostSession) -> ChunkSeq[u8] {
     graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles)
 }
 
+// The semantic check's primary diagnostics and labels, before rendering.
+// The script launcher includes their raw spans in its error summary.
+pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
+    let mut fields = ChunkSeq::new[u8]();
+    fields.extend(in s.fields.as_slice());
+    fields
+}
+
+// Localize the diagnostics of a check over the session's merged module.
+// The caller supplies the fields when it checked the Bridge-lowered AST.
+pub fn dh_localize_fields(in s: HostSession, in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let files = dh_graph_files(in s);
+    localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in fields)
+}
+
 // The displays of the files whose local sugar the loader expanded: their
 // joined text differs from the text on disk.
 pub fn dh_expanded_files(in s: HostSession) -> ChunkSeq[u8] {
@@ -2046,6 +2082,9 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
     }
+    if s.quiet {
+        return wrapping_i64(s.count);
+    }
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
     let localized = localize_diagnostics_stream(
         in files.as_slice(),
@@ -2087,7 +2126,7 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
             let help_len = read_word(in stream, inout at);
             at = wrapping_add(at, help_len);
         }
-        if display == UNLOCATED_FILE.as_bytes() {
+        if display.eq(in UNLOCATED_FILE.as_bytes()) {
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
@@ -2123,11 +2162,37 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
         let text_len = read_word(in files, inout at);
         let text = files[at..wrapping_add(at, text_len)];
         at = wrapping_add(at, text_len);
-        if shown == display {
+        // The localizer copied the display into its own stream. Compare the
+        // path bytes, since the two slices have different backing storage.
+        if shown.eq(in display) {
             return String::from_utf8(in text);
         }
     }
     Option::None
+}
+
+test {
+    fn test_package_report_looks_up_a_copied_display() -> bool {
+        let mut files = ChunkSeq::new[u8]();
+        put_u64(inout files, 2);
+        put_u64(inout files, 0);
+        put_len_bytes(inout files, in "src/a.ves".as_bytes());
+        put_len_bytes(inout files, in "first".as_bytes());
+        put_u64(inout files, 6);
+        put_len_bytes(inout files, in "src/b.ves".as_bytes());
+        put_len_bytes(inout files, in "second".as_bytes());
+        let mut localized = ChunkSeq::new[u8]();
+        localized.extend(in "src/b.ves".as_bytes());
+        let found = match graph_text_of(in files.as_slice(), in localized.as_slice()) {
+            Option::Some(text) => text.as_bytes().eq(in "second".as_bytes()),
+            Option::None => false,
+        };
+        localized.push(0);
+        found && match graph_text_of(in files.as_slice(), in localized.as_slice()) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
 }
 
 // The assembled stream of the package graph the driver read: the
