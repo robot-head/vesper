@@ -125,6 +125,7 @@ unsafe extern "C" {
     fn vesper_migrate_migrate_borrow_mode_id(is_mutable: i64) -> i64;
     fn vesper_migrate_migrate_bump_exceeds_budget(count: *mut u64, limit: i64) -> i64;
     fn vesper_migrate_migrate_c_apply_spec_null(is_ptr: i64, spec_null: i64, ptr_null: i64) -> i64;
+    fn vesper_migrate_migrate_c_array_bound(result: *mut u64, src: *mut u64, start: i64) -> i64;
     fn vesper_migrate_migrate_c_array_size_kind(size_variant: i64, eval_ok: i64) -> i64;
     fn vesper_migrate_migrate_c_attr_tag(name: *mut u64) -> i64;
     fn vesper_migrate_migrate_c_builtin_tag(name: *mut u64) -> i64;
@@ -312,6 +313,16 @@ pub fn migrate_c_apply_spec_null(is_ptr: bool, spec_null: u8, ptr_null: u8) -> u
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_migrate_migrate_c_apply_spec_null(is_ptr as i64, spec_null as i64, ptr_null as i64) };
     raw as u8
+}
+
+/// Calls `migrate_c_array_bound` of the Vesper library `migrate` (`vesper_migrate_migrate_c_array_bound`).
+pub fn migrate_c_array_bound(src: &[u8], start: u64) -> Declarations {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_migrate_migrate_c_array_bound` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(src, |view_src| unsafe { vesper_migrate_migrate_c_array_bound(result.as_mut_ptr(), view_src, start as i64) });
+    unsafe { Declarations::from_words(&result[0..]) }
 }
 
 /// Calls `migrate_c_array_size_kind` of the Vesper library `migrate` (`vesper_migrate_migrate_c_array_size_kind`).

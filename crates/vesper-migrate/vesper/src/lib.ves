@@ -4762,6 +4762,47 @@ fn decl_integer(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNo
     d.end_ty = p.pos;
 }
 
+const RAW_STRING_PREFIX: u8 = 114;
+
+// At the byte after r (also the r of br and cr), recognize a quote
+// followed by exactly the required number of hashes as the terminator.
+// A raw identifier such as r#type does not start a string.
+fn decl_raw_string(in src: Slice[u8], inout p: Declarations) -> bool {
+    let mut at = p.pos;
+    loop {
+        if decl_byte(in src, at) != BYTE_HASH {
+            break;
+        }
+        at = wrapping_add(at, 1);
+    }
+    if decl_byte(in src, at) != BYTE_QUOTE {
+        return false;
+    }
+    let hashes = wrapping_sub(at, p.pos);
+    p.pos = wrapping_add(at, 1);
+    loop {
+        if p.pos >= src.len() {
+            p.error = DeclError::Syntax;
+            return true;
+        }
+        let b = decl_byte(in src, p.pos);
+        p.pos = wrapping_add(p.pos, 1);
+        if b == BYTE_QUOTE {
+            let mut matched: u64 = 0;
+            loop {
+                if matched == hashes {
+                    return true;
+                }
+                if decl_byte(in src, p.pos) != BYTE_HASH {
+                    break;
+                }
+                matched = wrapping_add(matched, 1);
+                p.pos = wrapping_add(p.pos, 1);
+            }
+        }
+    }
+}
+
 // Skip a body or callback signature while checking delimiter balance.
 // Quoted data and comments cannot introduce new declarations.
 fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
@@ -4778,6 +4819,9 @@ fn decl_group(in src: Slice[u8], inout p: Declarations, close: u8) {
         }
         let b = decl_byte(in src, p.pos);
         p.pos = wrapping_add(p.pos, 1);
+        if b == RAW_STRING_PREFIX && decl_raw_string(in src, inout p) {
+            continue;
+        }
         if b == BYTE_LPAREN {
             stack.push(BYTE_RPAREN);
         } else if b == BYTE_LBRACE {
@@ -4913,11 +4957,11 @@ fn c_member_declarator(
     if decl_take(in src, inout p, BYTE_LBRACKET) {
         d.array = true;
         if !decl_take(in src, inout p, BYTE_RBRACKET) {
-            let mut n = blank_decl(DeclKind::Variant);
-            decl_integer(in src, inout p, inout n);
-            d.size = n.ty;
-            d.end_size = n.end_ty;
-            decl_expect(in src, inout p, BYTE_RBRACKET);
+            // Keep the expression separate from the list of fields. Its
+            // enumerators are resolved when the reader lifts this member.
+            d.size = p.pos;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            d.end_size = wrapping_sub(p.pos, 1);
         }
     }
     if decl_take(in src, inout p, BYTE_LBRACKET) {
@@ -5243,7 +5287,7 @@ fn c_expression(in src: Slice[u8], inout p: Declarations, inout v: DeclarationNo
         } else if decl_take(in src, inout p, DECL_LT) {
             decl_expect(in src, inout p, DECL_LT);
             op = DeclKind::Shift;
-        } else if b != BYTE_RPAREN && b != BYTE_COMMA && b != BYTE_RBRACE {
+        } else if b != BYTE_RPAREN && b != BYTE_COMMA && b != BYTE_RBRACE && b != BYTE_RBRACKET {
             p.error = DeclError::Unsupported;
             return;
         }
@@ -5278,6 +5322,21 @@ fn c_expression(in src: Slice[u8], inout p: Declarations, inout v: DeclarationNo
             return;
         }
     }
+}
+
+pub fn migrate_c_array_bound(in src: Slice[u8], start: u64) -> Declarations {
+    let mut p = Declarations {
+        nodes: ChunkSeq::new[DeclarationNode](),
+        collect_docs: false,
+        pos: start,
+        error: DeclError::None
+    };
+    let mut bound = blank_decl(DeclKind::Variant);
+    c_expression(in src, inout p, inout bound);
+    if bound.shape == DeclShape::Unsupported || decl_byte(in src, p.pos) != BYTE_RBRACKET {
+        p.error = DeclError::Unsupported;
+    }
+    p
 }
 
 fn decl_record(in src: Slice[u8], inout p: Declarations, kind: u64, rust: bool) {

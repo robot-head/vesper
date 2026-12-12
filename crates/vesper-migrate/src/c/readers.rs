@@ -185,6 +185,17 @@ impl Reader<'_> {
         }
         const INTEGER_SPECS: &[&str] = &["signed", "unsigned", "char", "short", "int", "long"];
         let s = ty(self.text, d)?;
+        let (d, s) = if self.rust {
+            let Some(resolved) = self.unalias(d, s) else {
+                return Ok(CType::Refused(
+                    RefusalReason::UnsupportedType,
+                    format!("ambiguous field type '{s}'"),
+                ));
+            };
+            resolved
+        } else {
+            (d, s)
+        };
         let shared = d.shared || self.const_aliases.contains(s);
         let mut base = if self.rust {
             if let Some(v) = scalar(s) {
@@ -255,13 +266,19 @@ impl Reader<'_> {
             let len = if d.size == d.end_size {
                 None
             } else if !self.rust {
-                let Some(n) = c_literal(span(self.text, d.size, d.end_size)?) else {
+                let tree = binding::migrate_c_array_bound(self.text.as_bytes(), d.size);
+                let view = tree.as_ref();
+                let n = (view.error() == 0 && view.pos() == d.end_size)
+                    .then(|| self.expression(&view.nodes().iter().collect::<Vec<_>>()))
+                    .flatten()
+                    .and_then(|n| u64::try_from(n).ok());
+                let Some(n) = n else {
                     return Ok(CType::Refused(
                         RefusalReason::UnsupportedType,
                         "unsupported array bound".into(),
                     ));
                 };
-                Some(n as u64)
+                Some(n)
             } else {
                 Some(
                     u64::try_from(integer(span(self.text, d.size, d.end_size)?)?)
@@ -421,11 +438,18 @@ impl Reader<'_> {
         }
         let carrier = if self.rust {
             match scalar(ty(self.text, d)?).filter(|v| !v.signed() && *v != Scalar::Usize) {
-                None => Err(Refusal::new(
-                    format!("enum {key}"),
-                    RefusalReason::ImplementationDefinedCarrier,
-                    "Rust enum requires unsigned fixed-width repr",
-                )),
+                None => {
+                    let detail = if scalar(ty(self.text, d)?).is_some_and(|s| s.signed()) {
+                        "signed #[repr] carriers are not .vsys enum carriers (they must be unsigned)"
+                    } else {
+                        "a Rust enum without #[repr(u8|u16|u32|u64)] has no stable ABI carrier"
+                    };
+                    Err(Refusal::new(
+                        format!("enum {key}"),
+                        RefusalReason::ImplementationDefinedCarrier,
+                        detail,
+                    ))
+                }
                 Some(repr)
                     if d.shape == REPR_MODIFIER
                         || variants
@@ -435,7 +459,7 @@ impl Reader<'_> {
                     Err(Refusal::new(
                         format!("enum {key}"),
                         RefusalReason::UnsupportedType,
-                        "variant outside enum carrier",
+                        "discriminant outside the carrier range",
                     ))
                 }
                 Some(repr) => Ok(repr),
@@ -822,6 +846,26 @@ impl Reader<'_> {
         for &f in fields {
             let field = name(self.text, f)?;
             let t = ty(self.text, f)?;
+            // The wire type environment contains public crate items. A
+            // private alias must not make an otherwise opaque field public.
+            if self
+                .rust_aliases
+                .get(t)
+                .is_some_and(|alias| alias.is_some_and(|d| d.private_symbol))
+            {
+                return Ok(Some((
+                    RefusalReason::UnsupportedType,
+                    format!(
+                        "field `{field}`: unknown type `{t}` (not a public crate item or supported std type)"
+                    ),
+                )));
+            }
+            let Some((f, t)) = self.unalias(f, t) else {
+                return Ok(Some((
+                    RefusalReason::UnsupportedType,
+                    format!("field `{field}`: ambiguous type `{t}`"),
+                )));
+            };
             let base = t.split('<').next().unwrap_or(t).trim();
             let last = base.rsplit("::").next().unwrap_or(base);
             if f.pointer || matches!(f.shape, BORROWING | LIFETIME_ARGUMENT) {
@@ -1026,13 +1070,39 @@ impl Reader<'_> {
         }
     }
 
-    fn rust_value(&self, t: &str) -> Result<SysValue, MigrateError> {
+    fn rust_value(&self, t: &str) -> Result<SysValue, (RefusalReason, String)> {
         Ok(match t {
             "bool" => SysValue::Bool,
-            n if self.output.enumeration(n).is_some() => SysValue::Enum(n.into()),
-            n => SysValue::Scalar(
-                scalar(n).ok_or_else(|| syntax(format!("unsupported Rust value type '{n}'")))?,
-            ),
+            n if let Some(e) = self.output.enumeration(n) => {
+                if let Err(why) = &e.carrier {
+                    return Err((why.reason, format!("enum `{n}`: {}", why.detail)));
+                }
+                SysValue::Enum(n.into())
+            }
+            n if self.output.structure(n).is_some() => {
+                return Err((
+                    RefusalReason::Aggregate,
+                    format!("struct `{n}` by value is not modelled by .vsys"),
+                ));
+            }
+            SIGNED_SIZE => {
+                return Err((
+                    RefusalReason::PlatformDependentWidth,
+                    format!("`{t}` has no .vsys carrier"),
+                ));
+            }
+            n if FLOAT_TYPES.contains(&n) => {
+                return Err((
+                    RefusalReason::Floating,
+                    format!("`{n}` has no .vsys carrier"),
+                ));
+            }
+            n => SysValue::Scalar(scalar(n).ok_or_else(|| {
+                (
+                    RefusalReason::UnsupportedType,
+                    format!("unsupported Rust value type '{n}'"),
+                )
+            })?),
         })
     }
 
@@ -1327,7 +1397,12 @@ impl Reader<'_> {
             } else {
                 match self.rust_value(t) {
                     Ok(v) => Some(SysParam::Value(v)),
-                    Err(e) => return refuse(RefusalReason::UnsupportedType, e.message),
+                    Err((reason, detail)) if self.output.enumeration(t).is_some() => {
+                        mode = Mode::Sink;
+                        unsupported.get_or_insert((reason, format!("`{id}`: {detail}")));
+                        None
+                    }
+                    Err((reason, detail)) => return refuse(reason, detail),
                 }
             };
             if let Some(p) = param {
@@ -1358,6 +1433,12 @@ impl Reader<'_> {
                 "returns a borrowed alias".into(),
             );
         }
+        if let Some(err) = self.rejected.get(t) {
+            return refuse(
+                err.reason,
+                format!("return type: uses `{t}`, which was refused: {}", err.detail),
+            );
+        }
         let aggregate = self.aggregate_label(result_node, t)?;
         let result = if t.is_empty() && d.ty == d.end_ty {
             SysValue::Unit
@@ -1372,7 +1453,15 @@ impl Reader<'_> {
         } else {
             match self.rust_value(t) {
                 Ok(v) => v,
-                Err(e) => return refuse(RefusalReason::UnsupportedType, e.message),
+                Err((RefusalReason::UnsupportedType, detail))
+                    if self.output.enumeration(t).is_none() =>
+                {
+                    return refuse(RefusalReason::UnsupportedType, detail);
+                }
+                Err((reason, detail)) => {
+                    unsupported.get_or_insert((reason, format!("return: {detail}")));
+                    SysValue::Unit
+                }
             }
         };
         let sys = match (abi_error, unsupported, crate::synth::aliasing_pair(&raw)) {
