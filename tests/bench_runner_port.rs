@@ -5,7 +5,6 @@
 mod std_io_support;
 
 use std_io_support::{MODES, Temp, agree};
-use vesper::{ffi_lowering, packages};
 use vesper_bench::{Arm, BenchCase, Invocation, PairedSample, RunConfig, run_abba};
 
 #[derive(Default)]
@@ -146,15 +145,7 @@ pub fn probe{index}() -> u64 {{
     }
     add_step_probes(&mut source);
     std::fs::write(dir.path().join("src/lib.ves"), source).unwrap();
-    let package = packages::load(dir.path()).unwrap();
-    assert!(
-        package.ok(),
-        "{:?} {:?}",
-        package.diagnostics,
-        package.manifest_errors
-    );
-    let checked = ffi_lowering::check_module(&package.module, &ffi_lowering::Imports::new())
-        .unwrap_or_else(|e| panic!("{e}: {:?}", e.diagnostics));
+    let checked = std_io_support::check(dir.path());
     assert_eq!(agree(&checked, "deterministic", &MODES), 1);
     for i in 0..cases.len() {
         assert_eq!(agree(&checked, &format!("probe{i}"), &MODES), 1);
