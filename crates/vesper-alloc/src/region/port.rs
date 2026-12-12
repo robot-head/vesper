@@ -317,14 +317,31 @@ impl<B: ChunkBacking> Region<B> {
         self.zeroed_bytes(len, align, true)
     }
 
+    fn tracked(
+        &mut self,
+        len: usize,
+        align: usize,
+        kind: u64,
+        fin: u64,
+        linear: bool,
+    ) -> Result<(u32, u64, *mut u8), AllocError> {
+        if fin == 0 && !linear {
+            let bump = self.book.try_alloc(word(len), word(align), kind);
+            let ptr = ptr_at(bump.addr);
+            if !ptr.is_null() {
+                return Ok((bump.slot as u32, bump.serial, ptr));
+            }
+        }
+        self.placed(|b, (fb, fc)| b.alloc(word(len), word(align), kind, fin, linear, fb, fc))
+    }
+
     fn zeroed_bytes(
         &mut self,
         len: usize,
         align: usize,
         linear: bool,
     ) -> Result<RegionBytes, AllocError> {
-        let (slot, serial, ptr) = self
-            .placed(|b, (fb, fc)| b.alloc(word(len), word(align), KIND_BYTES, 0, linear, fb, fc))?;
+        let (slot, serial, ptr) = self.tracked(len, align, KIND_BYTES, 0, linear)?;
         // SAFETY: the book reserved `len` bytes at `ptr` inside a chunk that
         // no other live allocation overlaps.
         unsafe { ptr.write_bytes(0, len) };
@@ -337,9 +354,7 @@ impl<B: ChunkBacking> Region<B> {
         data: &[u8],
         align: usize,
     ) -> Result<RegionBytes, AllocError> {
-        let (slot, serial, ptr) = self.placed(|b, (fb, fc)| {
-            b.alloc(word(data.len()), word(align), KIND_BYTES, 0, false, fb, fc)
-        })?;
+        let (slot, serial, ptr) = self.tracked(data.len(), align, KIND_BYTES, 0, false)?;
         // SAFETY: fresh, exclusively reserved destination of `data.len()` bytes.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
         Ok(self.bytes_handle(slot, serial))
@@ -513,17 +528,13 @@ impl<B: ChunkBacking> Region<B> {
         } else {
             0
         };
-        let placed = self.placed(|b, (fb, fc)| {
-            b.alloc(
-                word(mem::size_of::<T>()),
-                word(mem::align_of::<T>()),
-                KIND_VALUE,
-                fin,
-                linear,
-                fb,
-                fc,
-            )
-        });
+        let placed = self.tracked(
+            mem::size_of::<T>(),
+            mem::align_of::<T>(),
+            KIND_VALUE,
+            fin,
+            linear,
+        );
         let (slot, serial, ptr) = match placed {
             Ok(p) => p,
             Err(error) => return Err(ValueAllocError { value, error }),
