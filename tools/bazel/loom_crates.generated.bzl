@@ -102,6 +102,10 @@ LOOM_CRATES = {
                 "perf-windows.vsys",
             ],
         ),
+        struct(
+            name = "alloc_package",
+            directory = "vesper/alloc",
+        ),
     ],
     "crates/vesper-bench": [
         struct(
@@ -567,6 +571,13 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/process:package",
             ],
+        ),
+    ],
+    "crates/vesper-tempest": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+            deps = ["//packages/vesper-tempest:package"],
         ),
     ],
     "crates/vesper-tensor": [
