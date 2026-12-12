@@ -53,7 +53,7 @@ use self::flow_lints::{
 };
 use self::perf_lints::{
     OVEROWNED_VIEW, PerfRepairs, perf_findings, perf_message, perf_repairs_new, perf_replacement,
-    perf_rule, view_argument, view_argument_count
+    perf_rule, view_argument, view_argument_count, PREFER_OPERATORS
 };
 use self::substructural_lints::{
     allocation_region_replacement, mode_repairable, mode_tokens, substructural_findings,
@@ -1230,6 +1230,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
 fn incomplete_rule(rule: u64) -> bool {
     let code = lint_code_number(rule);
     code != CODE_NUMBER_OVERBROAD
+        && code != PREFER_OPERATORS
         && code != CODE_NUMBER_UNUSED_EFFECT
         && code != CODE_NUMBER_SHORTHAND
 }
@@ -4510,9 +4511,31 @@ fn apply_scheduled(
     }
 }
 
-fn mode_edits(in pass: PassResult) -> ChunkSeq[PlannedEdit] {
+// Recompute nested arithmetic after each inner repair. Use only the
+// rechecked spans and keep mode changes in their own nonoverlapping batch.
+fn followup_edits(in pass: PassResult, modes: bool) -> ChunkSeq[PlannedEdit] {
     let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
+    let operators = wrapping_add(CODE_CATALOG_BASE, rule_for_number(PREFER_OPERATORS));
     let mut edits = ChunkSeq::new[PlannedEdit]();
+    for idx in 0..pass.items.len() {
+        let item = pass.items.try_get(idx).unwrap_or(no_found());
+        if item.code == operators
+            && item.fixable
+            && item.has_edit
+            && !overlaps_any(in edits.as_slice(), item.edit_start, item.edit_end)
+        {
+            edits.push(PlannedEdit {
+                finding: idx,
+                start: item.edit_start,
+                end: item.edit_end,
+                rep_at: item.rep_at,
+                rep_len: item.rep_len
+            });
+        }
+    }
+    if !modes || edits.len() != 0 {
+        return edits;
+    }
     for idx in 0..pass.items.len() {
         let item = pass.items.try_get(idx).unwrap_or(no_found());
         if item.code == mode && item.edit_kind == EDIT_VIEW && item.fixable && item.has_edit {
@@ -4649,6 +4672,8 @@ fn prepare_lint_pass(
     // newly introduced calls are checked against the original signature.
     let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
     let defer_modes = !graph_recheck && generated.len() == 0;
+    let operators = wrapping_add(CODE_CATALOG_BASE, rule_for_number(PREFER_OPERATORS));
+    let mut arithmetic = false;
     let mut calls_changed = false;
     let mut deferred = false;
     // Sort body edits shortest-span first so nested idioms/sugars resolve cleanly.
@@ -4659,6 +4684,7 @@ fn prepare_lint_pass(
             && item.has_edit
             && item.edit_start < item.edit_end
         {
+            arithmetic = arithmetic || item.code == operators;
             body_order.push(idx);
         }
     }
@@ -4676,8 +4702,14 @@ fn prepare_lint_pass(
             let alen = wrapping_sub(a.edit_end, a.edit_start);
             let blen = wrapping_sub(b.edit_end, b.edit_start);
             let order_modes = defer_modes && (a.code == mode) != (b.code == mode);
+            // A spelling preference must not displace a reduction or a
+            // comprehension that consumes the entire call.
+            let order_ops = !order_modes && (a.code == operators) != (b.code == operators);
             if (order_modes && b.code == mode)
-                || (!order_modes && (alen < blen || (alen == blen && a.edit_start < b.edit_start)))
+                || (order_ops && b.code == operators)
+                || (!order_modes
+                    && !order_ops
+                    && (alen < blen || (alen == blen && a.edit_start < b.edit_start)))
             {
                 let hv = body_order.try_get(y).unwrap_or(0);
                 let _ = body_order.try_set(y, body_order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
@@ -4827,14 +4859,22 @@ fn prepare_lint_pass(
     let mut edit_count = scheduled.len();
     let mut forwarded = deferred;
     for edit in scheduled.as_slice() {
-        if before.items.try_get(edit.finding).unwrap_or(no_found()).code == mode {
+        let code = before.items.try_get(edit.finding).unwrap_or(no_found()).code;
+        if code == mode {
             forwarded = true;
-            break;
         }
     }
-    if forwarded && generated.len() == 0 {
+    if (forwarded || arithmetic) && generated.len() == 0 {
+        // The outer calls were deferred when a shorter inner edit won.
+        // Require every fixable operator finding to disappear on replay.
+        for i in 0..before.items.len() {
+            let item = before.items.try_get(i).unwrap_or(no_found());
+            if item.code == operators && item.has_edit && item.fixable {
+                let _ = scheduled_finding.try_set(i, true);
+            }
+        }
         for _ in 0..MAX_CALL_DEPTH {
-            let extra = mode_edits(in after);
+            let extra = followup_edits(in after, forwarded);
             if extra.len() == 0 {
                 break;
             }
@@ -4843,7 +4883,7 @@ fn prepare_lint_pass(
                 return next;
             }
             if next.candidate.len() >= candidate.len() {
-                return failed_run(in "mode autofix made no progress");
+                return failed_run(in "follow-up autofix made no progress");
             }
             candidate = next.candidate;
             edit_count = wrapping_add(edit_count, extra.len());
@@ -5076,6 +5116,56 @@ test {
                 in enforce.stdout.as_slice(),
                 in "\"unavailable_denied_rules\": [\"unused_effect_capability\"]"
             )
+    }
+
+    fn test_operator_preference_nested_and_policy() -> bool {
+        let source = "fn mix(a:u64,b:u64,c:u64)->u64 { wrapping_mul(wrapping_add(a,b),wrapping_sub(c,b)) }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let again = lint_prepare(in fix.candidate.as_slice(), true, in "", true);
+        let quiet = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'allow'",
+            false
+        );
+        contains(in report.stdout.as_slice(), in "L0623")
+            && !report.denied
+            && !fix.declined
+            && fix.error.as_bytes().len() == 0
+            && contains(in fix.candidate.as_slice(), in "a +% b")
+            && contains(in fix.candidate.as_slice(), in " *% ")
+            && contains(in fix.candidate.as_slice(), in "c -% b")
+            && !contains(in fix.candidate.as_slice(), in "wrapping_")
+            && !contains(in again.stdout.as_slice(), in "L0623")
+            && !contains(in quiet.stdout.as_slice(), in "L0623")
+    }
+
+    fn test_operator_preference_groups_operands_once() -> bool {
+        let source = "fn f(x:u64,y:u64)->u64 { wrapping_mul(x ^ (x >> 3), y) }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let bits = lint_prepare(
+            in "fn mask(x:u64,y:u64)->u64 { bit_and(x, y) }".as_bytes(),
+            true,
+            in "",
+            true
+        );
+        contains(in fix.candidate.as_slice(), in "(x ^ (x >> 3)) *% y")
+            && contains(in bits.candidate.as_slice(), in "x & y")
+    }
+
+    fn test_operator_preference_preserves_comments_and_existing_operators() -> bool {
+        let source = "fn mix(a:u64,b:u64)->u64 { wrapping_add(a, /* keep */ b) }";
+        let fix = lint_prepare(in source.as_bytes(), true, in "", true);
+        let plain = lint_prepare(
+            in "fn mix(a:u64,b:u64)->u64 { a +% b }".as_bytes(),
+            true,
+            in "",
+            false
+        );
+        contains(in fix.stdout.as_slice(), in "L0623")
+            && fix.candidate.len() == 0
+            && !contains(in plain.stdout.as_slice(), in "L0623")
     }
 
     fn test_policy_groups_overrides_and_unavailable_deny() -> bool {
