@@ -21,10 +21,13 @@
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset};
 use @vesper/native-backend::{elf_object_with_unwind, macho_object, x86_64_coff_object};
 use @vesper/native-backend::elf::{
+    ABS32, R_AARCH64_ABS32, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADD_ABS_LO12_NC, R_RISCV_32,
     R_RISCV_64, R_RISCV_CALL_PLT, R_RISCV_GOT_HI20, R_RISCV_PCREL_LO12_I, RV_INSTRUCTION_BYTES,
     write_riscv64_elf, write_riscv64gc_linux_elf
 };
 use self::bare::{BareTarget, Failure, bare_code};
+use self::codes::{RelocKind as K, RelocTarget as T, RelocLibcall as L};
+use self::reloc::{Reloc, EXTERNAL_COUNT, REL32_ADDEND, external_name, record};
 use self::builder::{Builder, new_builder};
 use self::symbols::{Index, copy_index, empty_index};
 use self::encode::{encode_hosted, encode_with_unwind};
@@ -104,13 +107,16 @@ const PACKET_ARM64_FUNCTION_GOT_LOAD: u64 = 9;
 const PACKET_X86_FUNCTION_GOT: u64 = 10;
 const PACKET_WIN64_CALL: u64 = 11;
 const PACKET_WIN64_FUNCTION_ADDRESS: u64 = 12;
+// Escape to a caller-supplied five-word relocation. Compiler-generated
+// packets keep the original compact three-word layout.
+const PACKET_EXPLICIT: u64 = 13;
+const PACKET_KIND: u64 = 1;
+const PACKET_TARGET: u64 = 2;
 // The libcalls a packet names by number.
 pub const LIBCALL_MEMMOVE: u64 = 0;
 pub const LIBCALL_MEMCPY: u64 = 1;
 pub const LIBCALL_MEMSET: u64 = 2;
 pub const LIBCALL_COUNT: u64 = 3;
-// A rel32 field is patched relative to the end of its four bytes.
-const REL32_ADDEND: u64 = 18446744073709551612;
 const WORD_BYTES: u64 = 8;
 pub const RECORD_WORDS: u64 = 3;
 const RELOCATION_WORDS: u64 = 5;
@@ -150,8 +156,10 @@ const COFF_DATA_TYPE: u64 = 0;
 const COFF_STORAGE_EXTERNAL: u64 = 2;
 const COFF_STORAGE_STATIC: u64 = 3;
 const COFF_ADDR64: u64 = 1;
+const COFF_ADDR32: u64 = 2;
 const COFF_ADDR32NB: u64 = 3;
 const COFF_REL32: u64 = 4;
+const COFF_SECREL: u64 = 11;
 const COFF_PDATA_ROW_WORDS: u64 = 3;
 const U32_BYTES: u64 = 4;
 const COFF_SYMBOL_WORDS: u64 = 8;
@@ -176,6 +184,8 @@ const MACHO_RELOC_TYPE_SHIFT: u32 = 4;
 const MACHO_LENGTH_WORD: u64 = 2;
 const MACHO_LENGTH_POINTER: u64 = 3;
 const MACHO_ARM64_BRANCH26: u64 = 2;
+const MACHO_ARM64_PAGE21: u64 = 3;
+const MACHO_ARM64_PAGEOFF12: u64 = 4;
 const MACHO_ARM64_GOT_PAGE21: u64 = 5;
 const MACHO_ARM64_GOT_PAGEOFF12: u64 = 6;
 const MACHO_X86_SIGNED: u64 = 1;
@@ -224,6 +234,18 @@ copy struct FuncDecl {
     dwarf: bool,
     unwind: u64,
     unwind_len: u64,
+}
+
+copy struct Anchor {
+    function: u64,
+    value: u64,
+}
+
+fn anchor_name(index: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in ".Lcode".as_bytes());
+    push_decimal(inout name, index);
+    name
 }
 
 copy struct DataDecl {
@@ -296,6 +318,7 @@ impl Data {
 pub struct Module {
     format: u64,
     bare: u32,
+    last_function: u32,
     last_traps: ChunkSeq[u64],
     split: bool,
     emit_dwarf: bool,
@@ -314,6 +337,7 @@ pub struct Module {
     unwinds: ChunkSeq[u8],
     // (offset in its function, packet kind, target) per record.
     func_relocs: ChunkSeq[u64],
+    supplied_relocs: ChunkSeq[u64],
     data_bytes: ChunkSeq[u8],
     data_relocs: ChunkSeq[DataReloc],
     error: ChunkSeq[u8],
@@ -409,6 +433,7 @@ pub fn copy_module(in m: Module) -> Module {
     Module {
         format: m.format,
         bare: m.bare,
+        last_function: m.last_function,
         last_traps: copy_seq(in m.last_traps),
         split: m.split,
         emit_dwarf: m.emit_dwarf,
@@ -440,6 +465,7 @@ pub fn copy_module(in m: Module) -> Module {
         code: copy_seq(in m.code),
         unwinds: copy_seq(in m.unwinds),
         func_relocs: copy_seq(in m.func_relocs),
+        supplied_relocs: copy_seq(in m.supplied_relocs),
         data_bytes: copy_seq(in m.data_bytes),
         data_relocs: data_relocs,
         error: copy_seq(in m.error)
@@ -483,6 +509,7 @@ pub fn module_new_target(
     Option::Some(Module {
         format: format,
         bare: bare,
+        last_function: NONE,
         last_traps: ChunkSeq::new[u64](),
         split: false,
         emit_dwarf: true,
@@ -500,6 +527,7 @@ pub fn module_new_target(
         code: ChunkSeq::new[u8](),
         unwinds: ChunkSeq::new[u8](),
         func_relocs: ChunkSeq::new[u64](),
+        supplied_relocs: ChunkSeq::new[u64](),
         data_bytes: ChunkSeq::new[u8](),
         data_relocs: ChunkSeq::new[DataReloc](),
         error: ChunkSeq::new[u8]()
@@ -527,6 +555,93 @@ fn push_decimal(inout text: ChunkSeq[u8], n: u64) {
 
 fn is_power_of_two(x: u64) -> bool {
     x != 0 && (x & wrapping_sub(x, 1)) == 0
+}
+
+fn packet_libcall(index: u64) -> u64 {
+    match index {
+        LIBCALL_MEMMOVE => w(L::Memmove),
+        LIBCALL_MEMCPY => w(L::Memcpy),
+        LIBCALL_MEMSET => w(L::Memset),
+        _ => NO_SECTION,
+    }
+}
+
+fn elf_kind(kind: u32, arm: bool, rv: bool) -> u64 {
+    if kind == K::Abs8 {
+        return if arm {
+            R_AARCH64_ABS64
+        } else if rv {
+            R_RISCV_64
+        } else {
+            REL_ABS64
+        };
+    }
+    if kind == K::Abs4 {
+        return if arm {
+            R_AARCH64_ABS32
+        } else if rv {
+            R_RISCV_32
+        } else {
+            ABS32
+        };
+    }
+    if arm {
+        match kind {
+            K::Arm64Call => R_AARCH64_CALL26,
+            K::Arm64AdrGotPage21 => R_AARCH64_ADR_GOT_PAGE,
+            K::Arm64Ld64GotLo12 => R_AARCH64_LD64_GOT_LO12_NC,
+            K::Arm64AdrPrelPgHi21 => R_AARCH64_ADR_PREL_PG_HI21,
+            K::Arm64AddAbsLo12 => R_AARCH64_ADD_ABS_LO12_NC,
+            _ => NO_SECTION,
+        }
+    } else if rv {
+        match kind {
+            K::RiscvCallPlt => R_RISCV_CALL_PLT,
+            K::RiscvGotHi20 => R_RISCV_GOT_HI20,
+            K::RiscvPcRelLo12I => R_RISCV_PCREL_LO12_I,
+            _ => NO_SECTION,
+        }
+    } else {
+        match kind {
+            K::X86CallPltRel4 => REL_PLT32,
+            K::X86PcRel4 | K::X86CallPcRel4 => REL_PC32,
+            K::X86GotPcRel4 => REL_GOTPCREL,
+            _ => NO_SECTION,
+        }
+    }
+}
+
+fn coff_kind(kind: u32) -> u64 {
+    match kind {
+        K::Abs4 => COFF_ADDR32,
+        K::Abs8 => COFF_ADDR64,
+        K::X86CallPltRel4 | K::X86CallPcRel4 | K::X86PcRel4 => COFF_REL32,
+        K::X86SecRel => COFF_SECREL,
+        _ => NO_SECTION,
+    }
+}
+
+fn macho_kind(kind: u32, arm: bool) -> u64 {
+    if kind == K::Abs4 || kind == K::Abs8 {
+        return MACHO_UNSIGNED;
+    }
+    if arm {
+        match kind {
+            K::Arm64Call => MACHO_ARM64_BRANCH26,
+            K::Arm64AdrPrelPgHi21 => MACHO_ARM64_PAGE21,
+            K::Arm64AddAbsLo12 => MACHO_ARM64_PAGEOFF12,
+            K::Arm64AdrGotPage21 => MACHO_ARM64_GOT_PAGE21,
+            K::Arm64Ld64GotLo12 => MACHO_ARM64_GOT_PAGEOFF12,
+            _ => NO_SECTION,
+        }
+    } else {
+        match kind {
+            K::X86CallPltRel4 | K::X86CallPcRel4 => MACHO_X86_BRANCH,
+            K::X86PcRel4 => MACHO_X86_SIGNED,
+            K::X86GotPcRel4 => MACHO_X86_GOT_LOAD,
+            _ => NO_SECTION,
+        }
+    }
 }
 
 // What `finish` knows about the sections while it lays objects out: the
@@ -578,15 +693,21 @@ impl Layout {
         self.aligns.try_get(section).unwrap_or(1)
     }
 
-    // Writes `value` little-endian over the 8 bytes at `at` in `section`.
+    // Writes the section's implicit little-endian relocation addend.
     fn set_word(inout self, section: u64, at: u64, value: u64) {
-        for byte in 0..WORD_BYTES {
+        self.set_field(section, at, value, WORD_BYTES);
+    }
+
+    fn set_field(inout self, section: u64, at: u64, value: u64, width: u64) {
+        for byte in 0..width {
             let part = wrapping_u8(wrapping_shr_u64(
                 value,
                 wrapping_u32(wrapping_mul(byte, BITS_PER_BYTE))
             ));
             let to = wrapping_add(at, byte);
-            if section == SECTION_RODATA {
+            if section == SECTION_TEXT {
+                self.text[? to] = part;
+            } else if section == SECTION_RODATA {
                 self.rodata[? to] = part;
             } else if section == SECTION_RELRO {
                 self.relro[? to] = part;
@@ -1283,6 +1404,7 @@ impl Module {
             self.code.extend(in body.bytes.as_slice());
             self.func_relocs.extend(in body.relocations.as_slice());
             self.last_traps = body.traps;
+            self.last_function = func;
             self.funcs[? w(func)] = d;
             return true;
         }
@@ -1352,13 +1474,152 @@ impl Module {
         d.unwind_len = unwind_len;
         d.reloc = reloc_at / RECORD_WORDS;
         d.relocs = wrapping_sub(self.func_relocs.len(), reloc_at) / RECORD_WORDS;
+        self.last_function = func;
         self.funcs[? w(func)] = d;
         true
     }
 
-    // The CPU and memory-protection intrinsics are relocation-free leaf
-    // functions. Their callers supply both code bytes and code alignment.
-    pub fn define_leaf(inout self, func: u32, alignment: u64, in bytes: Slice[u8]) -> bool {
+    fn rv(in self) -> bool {
+        self.bare == BareTarget::Rv64 || self.bare == BareTarget::Rv64Linux
+    }
+
+    // Normalize generated packet records and explicit records to one
+    // representation for readback and all three object writers.
+    fn relocation(in self, at: u64) -> Reloc {
+        let pos = self.func_relocs.try_get(at).unwrap_or(NO_SECTION);
+        let kind = self.func_relocs.try_get(wrapping_add(at, PACKET_KIND)).unwrap_or(NO_SECTION);
+        let id = self.func_relocs.try_get(wrapping_add(at, PACKET_TARGET)).unwrap_or(NO_SECTION);
+        if kind == PACKET_EXPLICIT {
+            return self::reloc::read(in self.supplied_relocs.as_slice(), id);
+        }
+        if self.bare != BareTarget::Hosted {
+            if kind == self::bare::CALL {
+                let op = if self.aarch64 {
+                    K::Arm64Call
+                } else {
+                    K::RiscvCallPlt
+                };
+                return record(pos, op, T::Function, id, 0);
+            }
+            if self.bare == BareTarget::Rv64Linux {
+                if kind == PACKET_PLT_LIBCALL {
+                    return record(pos, K::RiscvCallPlt, T::Libcall, packet_libcall(id), 0);
+                }
+                if kind == self::bare::FUNCTION_GOT {
+                    return record(pos, K::RiscvGotHi20, T::Function, id, 0);
+                }
+                if kind == self::bare::ADDRESS {
+                    return record(pos, K::RiscvGotHi20, T::Data, id, 0);
+                }
+            } else if kind == self::bare::ADDRESS {
+                return record(pos, K::Abs8, T::Data, id, 0);
+            }
+            return record(pos, NONE, NONE, id, 0);
+        }
+        match kind {
+            PACKET_PLT_CALL => record(pos, K::X86CallPltRel4, T::Function, id, REL32_ADDEND),
+            PACKET_WIN64_CALL => record(pos, K::X86CallPcRel4, T::Function, id, REL32_ADDEND),
+            PACKET_WIN64_FUNCTION_ADDRESS =>
+                record(pos, K::X86PcRel4, T::Function, id, REL32_ADDEND),
+            PACKET_PLT_LIBCALL =>
+                record(pos, K::X86CallPltRel4, T::Libcall, packet_libcall(id), REL32_ADDEND),
+            PACKET_RELATIVE_DATA => record(pos, K::X86PcRel4, T::Data, id, REL32_ADDEND),
+            PACKET_GOT_DATA => record(pos, K::X86GotPcRel4, T::Data, id, REL32_ADDEND),
+            PACKET_X86_FUNCTION_GOT => record(pos, K::X86GotPcRel4, T::Function, id, REL32_ADDEND),
+            PACKET_ARM64_CALL => record(pos, K::Arm64Call, T::Function, id, 0),
+            PACKET_ARM64_LIBCALL => record(pos, K::Arm64Call, T::Libcall, packet_libcall(id), 0),
+            PACKET_ARM64_GOT_PAGE => record(pos, K::Arm64AdrGotPage21, T::Data, id, 0),
+            PACKET_ARM64_GOT_LOAD => record(pos, K::Arm64Ld64GotLo12, T::Data, id, 0),
+            PACKET_ARM64_FUNCTION_GOT_PAGE => record(pos, K::Arm64AdrGotPage21, T::Function, id, 0),
+            PACKET_ARM64_FUNCTION_GOT_LOAD => record(pos, K::Arm64Ld64GotLo12, T::Function, id, 0),
+            _ => record(pos, NONE, NONE, id, 0),
+        }
+    }
+
+    fn generated_pair(in self, at: u64) -> bool {
+        if self.bare != BareTarget::Rv64Linux {
+            return false;
+        }
+        let kind = self.func_relocs.try_get(wrapping_add(at, PACKET_KIND)).unwrap_or(NO_SECTION);
+        kind == self::bare::ADDRESS || kind == self::bare::FUNCTION_GOT
+    }
+
+    pub fn last_code(in self) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        match self.funcs.try_get(w(self.last_function)) {
+            Option::Some(f) => bytes.extend(in self.code[f.code..wrapping_add(f.code, f.code_len)]),
+            Option::None => {},
+        }
+        bytes
+    }
+
+    pub fn last_relocs(in self) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        let f = match self.funcs.try_get(w(self.last_function)) {
+            Option::Some(d) => d,
+            Option::None => return words,
+        };
+        for r in 0..f.relocs {
+            let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+            let rel = self.relocation(at);
+            rel.append(inout words);
+            if self.generated_pair(at) {
+                let low = record(
+                    wrapping_add(rel.offset, RV_INSTRUCTION_BYTES),
+                    K::RiscvPcRelLo12I,
+                    T::FunctionOffset,
+                    rel.offset,
+                    0
+                );
+                low.append(inout words);
+            }
+        }
+        words
+    }
+
+    fn supports(in self, rel: Reloc, len: u64) -> bool {
+        if !rel.fits(len)
+            || !rel.absolute() && (self.aarch64 || self.rv()) && rel.offset % U32_BYTES != 0
+        {
+            return false;
+        }
+        let target = match rel.space {
+            T::Function => rel.target < self.funcs.len(),
+            T::Data => rel.target < self.datas.len(),
+            T::Libcall => rel.external() != NO_SECTION,
+            T::KnownSymbol =>
+                (self.format == FORMAT_ELF && rel.target == self::reloc::ELF_GOT)
+                    || (self.format == FORMAT_COFF && rel.target == self::reloc::COFF_TLS_INDEX),
+            T::FunctionOffset => rel.target <= len && rel.target <= w(NONE),
+            _ => false,
+        };
+        if !target {
+            return false;
+        }
+        if self.format == FORMAT_ELF {
+            return elf_kind(rel.kind, self.aarch64, self.rv()) != NO_SECTION;
+        }
+        if self.format == FORMAT_COFF {
+            return coff_kind(rel.kind) != NO_SECTION && rel.implicit_fits();
+        }
+        if macho_kind(rel.kind, self.aarch64) == NO_SECTION {
+            return false;
+        }
+        // Arm64 Mach-O relocates an instruction, not a plain integer
+        // field. A separate ARM64_RELOC_ADDEND would be required here.
+        if self.aarch64 && !rel.absolute() {
+            return rel.addend == 0;
+        }
+        rel.implicit_fits()
+    }
+
+    pub fn define_bytes(
+        inout self,
+        func: u32,
+        alignment: u64,
+        in bytes: Slice[u8],
+        in relocs: Slice[u64]
+    ) -> bool {
         let mut decl = match self.funcs.try_get(w(func)) {
             Option::Some(d) => d,
             Option::None => {
@@ -1375,11 +1636,57 @@ impl Module {
             self.fail("define_function_bytes: invalid definition, alignment or body");
             return false;
         }
+        if relocs.len() % self::reloc::WORDS != 0 {
+            self.fail("define_function_bytes: relocation word count must be a multiple of 5");
+            return false;
+        }
+        let count = relocs.len() / self::reloc::WORDS;
+        // Validate before changing any module table, including readback.
+        for i in 0..count {
+            let at = wrapping_mul(i, self::reloc::WORDS);
+            let rel = self::reloc::read(in relocs, at);
+            if !self.supports(rel, bytes.len()) {
+                self.fail(
+                    "define_function_bytes: unsupported relocation kind, offset, addend or target"
+                );
+                return false;
+            }
+            if rel.kind == K::RiscvGotHi20 || rel.kind == K::RiscvPcRelLo12I {
+                let high = if rel.kind == K::RiscvGotHi20 {
+                    at
+                } else {
+                    wrapping_sub(at, self::reloc::WORDS)
+                };
+                let first = self::reloc::read(in relocs, high);
+                let second = self::reloc::read(in relocs, wrapping_add(high, self::reloc::WORDS));
+                if self.bare != BareTarget::Rv64Linux
+                    || first.kind != K::RiscvGotHi20
+                    || second.kind != K::RiscvPcRelLo12I
+                    || second.offset != wrapping_add(first.offset, RV_INSTRUCTION_BYTES)
+                    || second.space != T::FunctionOffset
+                    || second.target != first.offset
+                    || second.addend != 0
+                {
+                    self.fail("define_function_bytes: invalid RISC-V GOT relocation pair");
+                    return false;
+                }
+            }
+        }
+        decl.reloc = self.func_relocs.len() / RECORD_WORDS;
+        decl.relocs = count;
+        for i in 0..count {
+            let at = wrapping_mul(i, self::reloc::WORDS);
+            self.func_relocs.push(relocs.try_get(at).unwrap_or(NO_SECTION));
+            self.func_relocs.push(PACKET_EXPLICIT);
+            self.func_relocs.push(wrapping_add(self.supplied_relocs.len(), at));
+        }
+        self.supplied_relocs.extend(in relocs);
         decl.defined = true;
         decl.code = self.code.len();
         decl.code_len = bytes.len();
         decl.alignment = align;
         decl.dwarf = self.emit_dwarf && self.format == FORMAT_ELF;
+        self.last_function = func;
         self.last_traps.truncate(0);
         self.code.extend(in bytes);
         self.funcs[? w(func)] = decl;
@@ -1431,7 +1738,7 @@ impl Module {
         let data_base = wrapping_add(1, nfuncs);
         let libcall_base = wrapping_add(data_base, self.datas.len());
 
-        for k in 0..LIBCALL_COUNT {
+        for k in 0..EXTERNAL_COUNT {
             libcall_index.push(NO_SECTION);
         }
         let mut libcalls_used = 0;
@@ -1441,16 +1748,23 @@ impl Module {
             }
             for r in 0..f.relocs {
                 let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
-                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
-                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
-                let named = kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL;
-                if named && target < LIBCALL_COUNT {
-                    libcall_index[? target] = 0;
+                let kind = self.func_relocs
+                    .try_get(wrapping_add(at, PACKET_KIND))
+                    .unwrap_or(NO_SECTION);
+                if kind == PACKET_PLT_LIBCALL
+                    || kind == PACKET_ARM64_LIBCALL
+                    || kind == PACKET_EXPLICIT
+                {
+                    let rel = self.relocation(at);
+                    let slot = rel.external();
+                    if slot != NO_SECTION {
+                        libcall_index[? slot] = 0;
+                    }
                 }
             }
         }
         // Their symbols follow in libcall order.
-        for k in 0..LIBCALL_COUNT {
+        for k in 0..EXTERNAL_COUNT {
             if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
                 libcall_index[? k] = wrapping_add(libcall_base, libcalls_used);
                 libcalls_used = wrapping_add(libcalls_used, 1);
@@ -1491,6 +1805,36 @@ impl Module {
         libcalls_used
     }
 
+    // Local function-offset labels are bound to their containing section,
+    // even when the function itself can be interposed. RISC-V's low half
+    // names the high instruction in the same way.
+    fn anchors(in self, in func_at: Slice[u64]) -> ChunkSeq[Anchor] {
+        let mut labels = ChunkSeq::new[Anchor]();
+        if self.bare != BareTarget::Rv64Linux && self.supplied_relocs.len() == 0 {
+            return labels;
+        }
+        let mut index = 0;
+        for f in self.funcs.as_slice() {
+            for r in 0..f.relocs {
+                let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
+                let rel = self.relocation(at);
+                if rel.space == T::FunctionOffset || self.generated_pair(at) {
+                    let pos = if rel.space == T::FunctionOffset {
+                        rel.target
+                    } else {
+                        rel.offset
+                    };
+                    labels.push(Anchor {
+                        function: index,
+                        value: wrapping_add(func_at.try_get(index).unwrap_or(0), pos)
+                    });
+                }
+            }
+            index = wrapping_add(index, 1);
+        }
+        labels
+    }
+
     // The Mach-O object for the layout `place_all` made: sections (empty
     // ones left out), `_`-prefixed symbols with the externals and the
     // undefined ones each in name order, and the relocations by section.
@@ -1504,8 +1848,6 @@ impl Module {
     ) -> ChunkSeq[u8] {
         let nfuncs = self.funcs.len();
         let data_base = nfuncs;
-        let libcall_base = wrapping_add(data_base, self.datas.len());
-        let symbol_end = wrapping_add(libcall_base, LIBCALL_COUNT);
 
         // Which of the layout's sections the object keeps.
         let mut used = ChunkSeq::new[bool]();
@@ -1625,15 +1967,9 @@ impl Module {
             });
             j = wrapping_add(j, 1);
         }
-        for k in 0..LIBCALL_COUNT {
+        for k in 0..EXTERNAL_COUNT {
             if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
-                let name = if k == LIBCALL_MEMMOVE {
-                    "memmove"
-                } else if k == LIBCALL_MEMCPY {
-                    "memcpy"
-                } else {
-                    "memset"
-                };
+                let name = external_name(k);
                 let at = texts.len();
                 texts.extend(in MACHO_SYMBOL_PREFIX.as_bytes());
                 texts.extend(in name.as_bytes());
@@ -1645,6 +1981,19 @@ impl Module {
                     value: 0,
                 });
             }
+        }
+        let mut anchor = syms.len();
+        let local_labels = self.anchors(in func_at);
+        for label in local_labels.as_slice() {
+            let name = anchor_name(syms.len());
+            syms.push(MachSymbol {
+                name: texts.len(),
+                name_len: name.len(),
+                kind: MACHO_LOCAL,
+                section: macho_of.try_get(SECTION_TEXT).unwrap_or(NO_SECTION),
+                value: label.value
+            });
+            texts.extend(in name.as_slice());
         }
         // The request's order: locals as declared, then the externals and
         // the undefined symbols, each by name.
@@ -1694,57 +2043,43 @@ impl Module {
         for f in self.funcs.as_slice() {
             for r in 0..f.relocs {
                 let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
-                let offset = self.func_relocs.try_get(at).unwrap_or(0);
-                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
-                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
-                let libcall = libcall_index.try_get(target).unwrap_or(NO_SECTION);
-                let mut symbol = target;
-                let mut wire_type = NO_SECTION;
-                let mut relative = MACHO_RELOC_PCREL;
-                if kind == PACKET_PLT_LIBCALL || kind == PACKET_ARM64_LIBCALL {
-                    symbol = wrapping_sub(libcall, 1);
-                } else if kind == PACKET_RELATIVE_DATA
-                    || kind == PACKET_GOT_DATA
-                    || kind == PACKET_ARM64_GOT_PAGE
-                    || kind == PACKET_ARM64_GOT_LOAD
-                {
-                    symbol = wrapping_add(data_base, target);
+                let rel = self.relocation(at);
+                let wire_type = macho_kind(rel.kind, self.aarch64);
+                let mut symbol = rel.symbol(nfuncs, self.datas.len(), in libcall_index);
+                if rel.space == T::FunctionOffset {
+                    symbol = anchor;
+                    anchor = wrapping_add(anchor, 1);
                 }
-                if self.aarch64 {
-                    if kind == PACKET_ARM64_CALL || kind == PACKET_ARM64_LIBCALL {
-                        wire_type = MACHO_ARM64_BRANCH26;
-                    } else if kind == PACKET_ARM64_GOT_PAGE
-                        || kind == PACKET_ARM64_FUNCTION_GOT_PAGE
-                    {
-                        wire_type = MACHO_ARM64_GOT_PAGE21;
-                    } else if kind == PACKET_ARM64_GOT_LOAD
-                        || kind == PACKET_ARM64_FUNCTION_GOT_LOAD
-                    {
-                        wire_type = MACHO_ARM64_GOT_PAGEOFF12;
-                        relative = 0;
-                    }
-                } else {
-                    if kind == PACKET_PLT_CALL || kind == PACKET_PLT_LIBCALL {
-                        wire_type = MACHO_X86_BRANCH;
-                    } else if kind == PACKET_RELATIVE_DATA {
-                        wire_type = MACHO_X86_SIGNED;
-                    } else if kind == PACKET_GOT_DATA || kind == PACKET_X86_FUNCTION_GOT {
-                        wire_type = MACHO_X86_GOT_LOAD;
-                    }
-                }
-                if wire_type == NO_SECTION || symbol >= symbol_end {
+                if wire_type == NO_SECTION || symbol >= syms.len() {
                     return ChunkSeq::new[u8]();
                 }
                 let request = request_of.try_get(symbol).unwrap_or(NO_SECTION);
                 if request == NO_SECTION {
                     return ChunkSeq::new[u8]();
                 }
+                let place = wrapping_add(func_at.try_get(at_function).unwrap_or(0), rel.offset);
+                if !self.aarch64 || rel.absolute() {
+                    layout.set_field(SECTION_TEXT, place, rel.implicit(), rel.width());
+                }
+                let relative = if rel.absolute()
+                    || rel.kind == K::Arm64Ld64GotLo12
+                    || rel.kind == K::Arm64AddAbsLo12
+                {
+                    0
+                } else {
+                    MACHO_RELOC_PCREL
+                };
+                let length = if rel.kind == K::Abs8 {
+                    MACHO_LENGTH_POINTER
+                } else {
+                    MACHO_LENGTH_WORD
+                };
                 reloc_words.push(macho_of.try_get(SECTION_TEXT).unwrap_or(NO_SECTION));
-                reloc_words.push(wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset));
+                reloc_words.push(place);
                 reloc_words.push(request);
                 reloc_words.push(
                     wrapping_shl_u64(wire_type, MACHO_RELOC_TYPE_SHIFT)
-                        | wrapping_shl_u64(MACHO_LENGTH_WORD, MACHO_RELOC_LENGTH_SHIFT)
+                        | wrapping_shl_u64(length, MACHO_RELOC_LENGTH_SHIFT)
                         | MACHO_RELOC_EXTERN
                         | relative
                 );
@@ -2022,27 +2357,41 @@ impl Module {
             symbols = wrapping_add(symbols, 1);
             j = wrapping_add(j, 1);
         }
-        for k in 0..LIBCALL_COUNT {
+        for k in 0..EXTERNAL_COUNT {
             if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
-                let name = if k == LIBCALL_MEMMOVE {
-                    "memmove"
-                } else if k == LIBCALL_MEMCPY {
-                    "memcpy"
-                } else {
-                    "memset"
-                };
+                let name = external_name(k);
                 coff_symbol(
                     inout symbol_words,
                     wrapping_add(symbol_names_at, texts.len()),
                     name.as_bytes().len(),
                     0,
                     0,
-                    COFF_FUNCTION_TYPE,
+                    if k == self::reloc::TLS_SLOT {
+                        COFF_DATA_TYPE
+                    } else {
+                        COFF_FUNCTION_TYPE
+                    },
                     COFF_STORAGE_EXTERNAL
                 );
                 texts.extend(in name.as_bytes());
                 symbols = wrapping_add(symbols, 1);
             }
+        }
+        let mut anchor = symbols;
+        let local_labels = self.anchors(in func_at);
+        for label in local_labels.as_slice() {
+            let name = anchor_name(symbols);
+            coff_symbol(
+                inout symbol_words,
+                wrapping_add(symbol_names_at, texts.len()),
+                name.len(),
+                label.value,
+                coff_of.try_get(SECTION_TEXT).unwrap_or(0),
+                COFF_DATA_TYPE,
+                COFF_STORAGE_STATIC
+            );
+            texts.extend(in name.as_slice());
+            symbols = wrapping_add(symbols, 1);
         }
         let xdata_symbol = symbols;
         if has_unwind {
@@ -2065,26 +2414,22 @@ impl Module {
         for f in self.funcs.as_slice() {
             for r in 0..f.relocs {
                 let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
-                let offset = self.func_relocs.try_get(at).unwrap_or(0);
-                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
-                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
-                let mut symbol = NO_SECTION;
-                if (kind == PACKET_WIN64_CALL
-                    || kind == PACKET_WIN64_FUNCTION_ADDRESS
-                    || kind == PACKET_PLT_CALL)
-                    && target < nfuncs
-                {
-                    symbol = target;
-                } else if kind == PACKET_RELATIVE_DATA && target < ndatas {
-                    symbol = wrapping_add(data_base, target);
+                let rel = self.relocation(at);
+                let wire = coff_kind(rel.kind);
+                let mut symbol = rel.symbol(nfuncs, ndatas, in libcall_index);
+                if rel.space == T::FunctionOffset {
+                    symbol = anchor;
+                    anchor = wrapping_add(anchor, 1);
                 }
-                if symbol == NO_SECTION {
+                if symbol >= symbols || wire == NO_SECTION {
                     return ChunkSeq::new[u8]();
                 }
+                let place = wrapping_add(func_at.try_get(at_function).unwrap_or(0), rel.offset);
+                layout.set_field(SECTION_TEXT, place, rel.implicit(), rel.width());
                 reloc_words.push(wrapping_sub(coff_of.try_get(SECTION_TEXT).unwrap_or(0), 1));
-                reloc_words.push(wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset));
+                reloc_words.push(place);
                 reloc_words.push(symbol);
-                reloc_words.push(COFF_REL32);
+                reloc_words.push(wire);
             }
             at_function = wrapping_add(at_function, 1);
         }
@@ -2214,7 +2559,6 @@ impl Module {
         // Symbols: the file, the functions, the data objects, then the
         // libcalls the code names (first use first).
         let data_base = wrapping_add(1, nfuncs);
-        let libcall_base = wrapping_add(data_base, ndatas);
         let mut libcall_index = ChunkSeq::new[u64]();
         let mut layout = new_layout();
         let mut func_at = ChunkSeq::new[u64]();
@@ -2363,15 +2707,9 @@ impl Module {
             count = wrapping_add(count, 1);
             j = wrapping_add(j, 1);
         }
-        for k in 0..LIBCALL_COUNT {
+        for k in 0..EXTERNAL_COUNT {
             if libcall_index.try_get(k).unwrap_or(NO_SECTION) != NO_SECTION {
-                let name = if k == LIBCALL_MEMMOVE {
-                    "memmove"
-                } else if k == LIBCALL_MEMCPY {
-                    "memcpy"
-                } else {
-                    "memset"
-                };
+                let name = external_name(k);
                 push_symbol(
                     inout words,
                     inout names,
@@ -2387,38 +2725,23 @@ impl Module {
                 count = wrapping_add(count, 1);
             }
         }
-        // The low relocation names the AUIPC instruction, not the data.
-        // Give every pair its own local symbol, including in split text.
         let mut anchor = count;
-        if self.bare == BareTarget::Rv64Linux {
-            let mut index = 0;
-            for f in self.funcs.as_slice() {
-                for r in 0..f.relocs {
-                    let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
-                    let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
-                    if kind == self::bare::ADDRESS || kind == self::bare::FUNCTION_GOT {
-                        let offset = self.func_relocs.try_get(at).unwrap_or(0);
-                        let value = wrapping_add(func_at.try_get(index).unwrap_or(0), offset);
-                        let mut name = ChunkSeq::new[u8]();
-                        name.extend(in ".Lgot".as_bytes());
-                        push_decimal(inout name, count);
-                        push_symbol(
-                            inout words,
-                            inout names,
-                            payload_size,
-                            in name.as_slice(),
-                            0,
-                            name.len(),
-                            value,
-                            0,
-                            SYMBOL_LOCAL,
-                            function_sections.try_get(index).unwrap_or(NO_SECTION)
-                        );
-                        count = wrapping_add(count, 1);
-                    }
-                }
-                index = wrapping_add(index, 1);
-            }
+        let local_labels = self.anchors(in func_at.as_slice());
+        for label in local_labels.as_slice() {
+            let name = anchor_name(count);
+            push_symbol(
+                inout words,
+                inout names,
+                payload_size,
+                in name.as_slice(),
+                0,
+                name.len(),
+                label.value,
+                0,
+                SYMBOL_LOCAL,
+                function_sections.try_get(label.function).unwrap_or(NO_SECTION)
+            );
+            count = wrapping_add(count, 1);
         }
         words[? 0] = if extra == 0 {
             count
@@ -2436,91 +2759,35 @@ impl Module {
         {
             return ChunkSeq::new[u8]();
         }
-        let symbol_end = wrapping_add(libcall_base, LIBCALL_COUNT);
         let mut at_function = 0;
         for f in self.funcs.as_slice() {
             for r in 0..f.relocs {
                 let at = wrapping_mul(wrapping_add(f.reloc, r), RECORD_WORDS);
-                let offset = self.func_relocs.try_get(at).unwrap_or(0);
-                let kind = self.func_relocs.try_get(wrapping_add(at, 1)).unwrap_or(0);
-                let target = self.func_relocs.try_get(wrapping_add(at, 2)).unwrap_or(0);
-                let function_symbol = wrapping_add(1, target);
-                let data_symbol = wrapping_add(data_base, target);
-                let libcall_symbol = libcall_index.try_get(target).unwrap_or(NO_SECTION);
-                let mut symbol = function_symbol;
-                let mut wire = 0;
-                let mut addend = 0;
-                if self.bare != BareTarget::Hosted {
-                    if kind == self::bare::CALL && target < nfuncs {
-                        wire = if self.aarch64 {
-                            R_AARCH64_CALL26
-                        } else {
-                            R_RISCV_CALL_PLT
-                        };
-                    } else if self.bare == BareTarget::Rv64Linux && kind == PACKET_PLT_LIBCALL {
-                        wire = R_RISCV_CALL_PLT;
-                        symbol = libcall_symbol;
-                    } else if self.bare == BareTarget::Rv64Linux
-                        && kind == self::bare::FUNCTION_GOT
-                        && target < nfuncs
-                    {
-                        wire = R_RISCV_GOT_HI20;
-                    } else if kind == self::bare::ADDRESS && target < ndatas {
-                        wire = if self.aarch64 {
-                            R_AARCH64_ABS64
-                        } else if self.bare == BareTarget::Rv64Linux {
-                            R_RISCV_GOT_HI20
-                        } else {
-                            R_RISCV_64
-                        };
-                        symbol = data_symbol;
-                    }
-                } else if self.aarch64 {
-                    if kind == PACKET_ARM64_CALL {
-                        wire = R_AARCH64_CALL26;
-                    } else if kind == PACKET_ARM64_LIBCALL {
-                        wire = R_AARCH64_CALL26;
-                        symbol = libcall_symbol;
-                    } else if kind == PACKET_ARM64_GOT_PAGE {
-                        wire = R_AARCH64_ADR_GOT_PAGE;
-                        symbol = data_symbol;
-                    } else if kind == PACKET_ARM64_GOT_LOAD {
-                        wire = R_AARCH64_LD64_GOT_LO12_NC;
-                        symbol = data_symbol;
-                    } else if kind == PACKET_ARM64_FUNCTION_GOT_PAGE {
-                        wire = R_AARCH64_ADR_GOT_PAGE;
-                    } else if kind == PACKET_ARM64_FUNCTION_GOT_LOAD {
-                        wire = R_AARCH64_LD64_GOT_LO12_NC;
-                    }
+                let rel = self.relocation(at);
+                let wire = elf_kind(rel.kind, self.aarch64, self.rv());
+                let mut symbol = anchor;
+                if rel.space == T::FunctionOffset {
+                    anchor = wrapping_add(anchor, 1);
                 } else {
-                    addend = REL32_ADDEND;
-                    if kind == PACKET_PLT_CALL {
-                        wire = REL_PLT32;
-                    } else if kind == PACKET_PLT_LIBCALL {
-                        wire = REL_PLT32;
-                        symbol = libcall_symbol;
-                    } else if kind == PACKET_RELATIVE_DATA {
-                        wire = REL_PC32;
-                        symbol = data_symbol;
-                    } else if kind == PACKET_GOT_DATA {
-                        wire = REL_GOTPCREL;
-                        symbol = data_symbol;
-                    } else if kind == PACKET_X86_FUNCTION_GOT {
-                        wire = REL_GOTPCREL;
+                    let id = rel.symbol(nfuncs, ndatas, in libcall_index.as_slice());
+                    if id == NO_SECTION {
+                        return ChunkSeq::new[u8]();
                     }
+                    symbol = wrapping_add(1, id);
                 }
-                if wire == 0 || symbol >= symbol_end {
+                if wire == NO_SECTION || symbol >= count {
                     return ChunkSeq::new[u8]();
                 }
-                words.push(function_sections.try_get(at_function).unwrap_or(NO_SECTION));
-                words.push(wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset));
+                let section = function_sections.try_get(at_function).unwrap_or(NO_SECTION);
+                let place = wrapping_add(func_at.try_get(at_function).unwrap_or(0), rel.offset);
+                words.push(section);
+                words.push(place);
                 words.push(symbol);
                 words.push(wire);
-                words.push(addend);
-                if self.bare == BareTarget::Rv64Linux && wire == R_RISCV_GOT_HI20 {
-                    let high = wrapping_add(func_at.try_get(at_function).unwrap_or(0), offset);
-                    words.push(function_sections.try_get(at_function).unwrap_or(NO_SECTION));
-                    words.push(wrapping_add(high, RV_INSTRUCTION_BYTES));
+                words.push(rel.addend);
+                if self.generated_pair(at) {
+                    words.push(section);
+                    words.push(wrapping_add(place, RV_INSTRUCTION_BYTES));
                     words.push(anchor);
                     words.push(R_RISCV_PCREL_LO12_I);
                     words.push(0);

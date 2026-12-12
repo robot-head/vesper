@@ -467,6 +467,30 @@ pub fn module_last_traps(in m: Module) -> ChunkSeq[u64] {
     records.extend(in m.raw.last_traps.as_slice());
     records
 }
+pub fn module_last_code(in m: Module) -> ChunkSeq[u8] {
+    m.raw.last_code()
+}
+pub fn module_last_relocs(in m: Module) -> ChunkSeq[u64] {
+    m.raw.last_relocs()
+}
+pub fn reloc_target_function() -> u64 {
+    w(self::codes::RelocTarget::Function)
+}
+pub fn reloc_target_data() -> u64 {
+    w(self::codes::RelocTarget::Data)
+}
+pub fn reloc_target_libcall() -> u64 {
+    w(self::codes::RelocTarget::Libcall)
+}
+pub fn reloc_target_known_symbol() -> u64 {
+    w(self::codes::RelocTarget::KnownSymbol)
+}
+pub fn reloc_target_function_offset() -> u64 {
+    w(self::codes::RelocTarget::FunctionOffset)
+}
+pub fn reloc_target_user_name() -> u64 {
+    w(self::codes::RelocTarget::UserName)
+}
 pub fn module_object() -> u32 {
     0
 }
@@ -1460,11 +1484,7 @@ pub fn define_function_bytes(
     in bytes: Slice[u8],
     in relocs: Slice[u64]
 ) -> bool {
-    if relocs.len() != 0 {
-        m.raw.fail("define_function_bytes: relocations on caller-provided leaves are unsupported");
-        return false;
-    }
-    m.raw.define_leaf(func.id, align, in bytes)
+    m.raw.define_bytes(func.id, align, in bytes, in relocs)
 }
 
 fn convert_word(inout b: Builder, value: Value, ty: Ty, signed: bool) -> Value {
@@ -1534,11 +1554,122 @@ pub fn define_trampoline(inout m: Module, target: FuncId, key: u64, sig: SigId) 
 }
 
 test {
+    use self::codes::{RelocKind, RelocLibcall};
+    use self::reloc::{REL32_ADDEND};
     const TEST_TARGET: Str = "x86_64-unknown-linux-gnu";
     const TEST_FLAGS: Str = "enable_llvm_abi_extensions=true;is_pic=true;opt_level=speed;vesper_definition_readback=false";
 
     fn sample_module() -> Option[Module] {
         module_new(in TEST_TARGET.as_bytes(), in TEST_FLAGS.as_bytes(), in "demo".as_bytes())
+    }
+
+    // A real tail jump followed by an address table. The target namespaces
+    // intentionally overlap, using both function #0 and data #0.
+    fn relocated_object(in target: Str) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "placed".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return(inout m, sig, ty_i32());
+        let answer = declare_function(inout m, in "answer".as_bytes(), linkage_export(), sig);
+        let main_id = declare_function(inout m, in "main".as_bytes(), linkage_export(), sig);
+        let data = intern_readonly_data(inout m, in "abcdef".as_bytes(), 1);
+        let mut bytes = ChunkSeq::new[u8]();
+        let mut words = ChunkSeq::new[u64]();
+        // mov eax,42 ; ret
+        bytes.push(0xb8);
+        bytes.push(42);
+        bytes.resize(5, 0);
+        bytes.push(0xc3);
+        if !define_function_bytes(inout m, answer, 16, in bytes.as_slice(), in words.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        bytes.truncate(0);
+        bytes.push(0xe9);
+        bytes.resize(32, 0);
+        words.push(1);
+        words.push(w(RelocKind::X86CallPltRel4));
+        words.push(reloc_target_function());
+        words.push(func_word(answer));
+        words.push(REL32_ADDEND);
+        words.push(8);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_data());
+        words.push(data_word(data));
+        words.push(3);
+        words.push(16);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function_offset());
+        words.push(1);
+        words.push(2);
+        words.push(24);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_libcall());
+        words.push(w(RelocLibcall::Memcpy));
+        words.push(0);
+        if !define_function_bytes(inout m, main_id, 16, in bytes.as_slice(), in words.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        let actual = module_last_relocs(in m);
+        let code = module_last_code(in m);
+        if actual.len() != words.len() || code.len() != bytes.len() {
+            return ChunkSeq::new[u8]();
+        }
+        for i in 0..actual.len() {
+            if actual.try_get(i) != words.try_get(i) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        for i in 0..code.len() {
+            if code.try_get(i) != bytes.try_get(i) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        let fresh = snapshot(in m);
+        match module_finish(sink fresh) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn test_native_api_relocates_machine_code() -> bool {
+        let elf = relocated_object(in TEST_TARGET);
+        let macho = relocated_object(in "x86_64-apple-darwin");
+        let coff = relocated_object(in "x86_64-pc-windows-msvc");
+        elf.len() != 0 && macho.len() != 0 && coff.len() != 0
+    }
+
+    fn test_native_api_refuses_bad_relocations_before_definition() -> bool {
+        let mut m = match sample_module() {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let f = declare_function(inout m, in "bad".as_bytes(), linkage_local(), sig);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(8, 0);
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function());
+        words.push(func_word(f));
+        words.push(0);
+        words.push(1);
+        words.push(w(RelocKind::Abs8));
+        words.push(reloc_target_function());
+        words.push(func_word(f));
+        if define_function_bytes(inout m, f, 8, in bytes.as_slice(), in words.as_slice()) {
+            return false;
+        }
+        words.push(0);
+        !define_function_bytes(inout m, f, 8, in bytes.as_slice(), in words.as_slice())
+            && module_code_bytes(in m) == 0
+            && module_error_len(in m) != 0
     }
 
     fn test_native_api_emits_a_batched_function_and_c_callback() -> bool {
