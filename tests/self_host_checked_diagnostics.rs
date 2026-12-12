@@ -5594,6 +5594,16 @@ const GENERATOR_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
+fn residual_generator_effects_match_rust() {
+    let source = include_str!(
+        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
+    );
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0403"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn generator_try_and_labeled_row_certify() {
     for wanted in GENERATOR_PROGRAMS {
         let source = std::fs::read_to_string(repo().join(wanted))
@@ -5667,16 +5677,6 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
 /// The valid sources (the first two and the pass-through of a `sink`
 /// parameter after an earlier `yield`) certify.
 const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
-
-#[test]
-fn residual_generator_effects_match_rust() {
-    let source = include_str!(
-        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
-    );
-    let rows = rust(source).expect(source);
-    assert!(rows.iter().any(|d| d.code == "E0403"));
-    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
-}
 
 #[test]
 fn linear_generator_sources_match_rust_or_decline() {
