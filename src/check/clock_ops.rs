@@ -65,6 +65,7 @@ fn private(name: &str) -> String {
 }
 
 struct Scope<'a> {
+    locals: Vec<String>,
     clocks: &'a BTreeSet<&'a str>,
     used: &'a mut BTreeSet<String>,
     dependencies: &'a mut BTreeSet<String>,
@@ -74,9 +75,77 @@ struct Scope<'a> {
 
 impl Scope<'_> {
     fn walk(&mut self, e: &mut Expr, ghost: bool, step: Option<&Span>) -> Result<(), Diagnostic> {
+        let mark = self.locals.len();
+        let result = self.walk_inner(e, ghost, step);
+        self.locals.truncate(mark);
+        result
+    }
+
+    fn walk_inner(
+        &mut self,
+        e: &mut Expr,
+        ghost: bool,
+        step: Option<&Span>,
+    ) -> Result<(), Diagnostic> {
         let ghost = ghost
             || matches!(&e.kind, ExprKind::Unary(op, _) if
             matches!(op.as_str(), GHOST_LET_OPERATOR | GHOST_EXPR_OPERATOR | GHOST_ARG_OPERATOR));
+        match &mut e.kind {
+            ExprKind::Block { statements, tail } => {
+                for s in statements {
+                    match s {
+                        Statement::Let { pat, value, .. } => {
+                            self.walk(value, ghost, step)?;
+                            self.locals.extend(pattern_names(pat));
+                        }
+                        Statement::Expr(value) => self.walk(value, ghost, step)?,
+                    }
+                }
+                if let Some(value) = tail {
+                    self.walk(value, ghost, step)?;
+                }
+                return Ok(());
+            }
+            ExprKind::Closure { params, .. } => {
+                self.locals.extend(params.iter().map(|p| p.name.clone()))
+            }
+            ExprKind::For { pat, iter, body } => {
+                self.walk(iter, ghost, step)?;
+                self.locals.extend(pattern_names(pat));
+                return self.walk(body, ghost, step);
+            }
+            ExprKind::Match { value, arms } => {
+                self.walk(value, ghost, step)?;
+                for (pat, arm) in arms {
+                    let mark = self.locals.len();
+                    self.locals.extend(pattern_names(pat));
+                    self.walk(arm, ghost, step)?;
+                    self.locals.truncate(mark);
+                }
+                return Ok(());
+            }
+            ExprKind::Handle {
+                state,
+                body,
+                ret,
+                ops,
+                ..
+            } => {
+                if let Some((_, init)) = state {
+                    self.walk(init, ghost, step)?;
+                }
+                self.walk(body, ghost, step)?;
+                for clause in std::iter::once(ret.as_mut()).chain(ops) {
+                    let mark = self.locals.len();
+                    self.locals
+                        .extend(clause.pats.iter().flat_map(pattern_names));
+                    self.walk(&mut clause.body, ghost, step)?;
+                    self.locals.truncate(mark);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         if let ExprKind::Call {
             callee,
             types,
@@ -111,7 +180,9 @@ impl Scope<'_> {
                 }
                 return Ok(());
             }
-            if let ExprKind::Name(n) = &callee.kind {
+            if let ExprKind::Name(n) = &callee.kind
+                && !self.locals.contains(n)
+            {
                 self.dependencies.insert(n.clone());
                 if let Some(span) = step {
                     self.steps.entry(n.clone()).or_insert_with(|| span.clone());
@@ -180,6 +251,7 @@ pub(super) fn elaborate(module: &mut Module) -> Result<(), Diagnostic> {
                 .iter()
                 .any(|b| b.owner == f.name && b.trait_ref.name == GHOST_DECL);
             let mut scope = Scope {
+                locals: f.params.iter().map(|p| p.name.clone()).collect(),
                 clocks: &clocks,
                 used: &mut used,
                 dependencies: dependencies.entry(f.name.clone()).or_default(),

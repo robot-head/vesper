@@ -2,11 +2,14 @@
 // iteration's payload. Its signature requires a closed, copy function.
 use self::{
     Ast, ExprNode, FnNode, ItemNode, ParamNode, PatNode, expr_at, list_len, list_at, none, type_at,
-    type_name, EX_CALL, EX_UNARY, EX_NAME, EX_FIELD, LATER_TYPE_NAME, GHOST_ARG_OPERATOR,
-    GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, GHOST_DECL_NAME
+    pat_at, EX_BLOCK, type_name, EX_CALL, EX_UNARY, EX_NAME, EX_FIELD, LATER_TYPE_NAME,
+    GHOST_ARG_OPERATOR, GHOST_EXPR_OPERATOR, GHOST_LET_OPERATOR, GHOST_DECL_NAME
 };
 use self::contracts::{spells, clock_bound, named, singleton, Problem, Reason, failure};
-use self::generators::{EX_INDEX, EX_CLOSURE, EX_STRUCT, FN_ITEM, NO_AST_MODE};
+use self::generators::{
+    EX_INDEX, EX_CLOSURE, EX_STRUCT, FN_ITEM, NO_AST_MODE, EX_MATCH, EX_FOR, EX_HANDLE, STMT_LET,
+    collect_pattern_bindings
+};
 use self::generator_types::{COPY_AST_MODE, generator_local_mode};
 use self::lower::{lower_source};
 use self::merge::{copy_function_into};
@@ -76,6 +79,95 @@ fn ghost(in a: Ast, f: FnNode, call: ExprNode) -> bool {
     false
 }
 
+fn parameter_named(in a: Ast, params: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, params) {
+        if let Option::Some(p) = a.params.at(w(list_at(in a, params, i))) {
+            if p.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn binds_name(in a: Ast, pat: u32, name: u32) -> bool {
+    let mut bindings = ChunkSeq::new[u32]();
+    collect_pattern_bindings(in a, pat, inout bindings);
+    for i in 0..bindings.len() {
+        if pat_at(in a, bindings.try_get(i).unwrap_or(none())).a == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn encloses(outer: ExprNode, inner: ExprNode) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+const ARM_WORDS: u64 = 2;
+
+// An indirect call cannot borrow a proof from a same-named declaration.
+// Only bindings visible at the callee count, including enclosing captures.
+fn local_callee(in a: Ast, op: ExprNode) -> bool {
+    let Option::Some(f) = scope(in a, op) else {
+        return true;
+    };
+    if parameter_named(in a, f.params, op.a) {
+        return true;
+    }
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, n32(i));
+        if !encloses(e, op) {
+            continue;
+        }
+        if e.kind == EX_CLOSURE && parameter_named(in a, e.a, op.a) {
+            return true;
+        }
+        if e.kind == EX_BLOCK {
+            for j in 0..list_len(in a, e.a) {
+                let Option::Some(s) = a.stmts.at(w(list_at(in a, e.a, j))) else {
+                    return true;
+                };
+                if s.kind == STMT_LET
+                    && expr_at(in a, s.value).end <= op.start
+                    && binds_name(in a, s.pat, op.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if e.kind == EX_FOR && encloses(expr_at(in a, e.c), op) && binds_name(in a, e.a, op.a) {
+            return true;
+        }
+        if e.kind == EX_MATCH {
+            for j in 0..(list_len(in a, e.b) / ARM_WORDS) {
+                let at = j *% ARM_WORDS;
+                if encloses(expr_at(in a, list_at(in a, e.b, at +% 1)), op)
+                    && binds_name(in a, list_at(in a, e.b, at), op.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if e.kind == EX_HANDLE {
+            for j in 0..list_len(in a, e.e) {
+                let Option::Some(c) = a.clauses.at(w(list_at(in a, e.e, j))) else {
+                    return true;
+                };
+                if encloses(expr_at(in a, c.body), op) {
+                    for k in 0..list_len(in a, c.pats) {
+                        if binds_name(in a, list_at(in a, c.pats, k), op.a) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 // Check the instantaneous part of the step graph. A call to a visiting
 // definition closes a cycle without traversing the driver's delay.
 fn dependencies(in a: Ast, body: ExprNode, inout state: ChunkSeq[u8]) -> bool {
@@ -88,7 +180,7 @@ fn dependencies(in a: Ast, body: ExprNode, inout state: ChunkSeq[u8]) -> bool {
         if op.kind == EX_INDEX && internal(in a, expr_at(in a, op.a).a) != "" {
             continue;
         }
-        if op.kind != EX_NAME {
+        if op.kind != EX_NAME || local_callee(in a, op) {
             return false;
         }
         if spells(in a, op.a, in OPEN) || spells(in a, op.a, in MAKE) {

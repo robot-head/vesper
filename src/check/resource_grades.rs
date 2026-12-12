@@ -7,6 +7,7 @@ use vesper_core::resource_grade::{GradeKind, MAX_TERM_DEPTH, MAX_TERM_NODES};
 const CODE: &str = "E1594";
 const STACK: &str = "Stack";
 const FUEL: &str = "Fuel";
+const PLAIN_ASSIGN: &str = "=";
 const REGION: &str = "Region";
 const TIME: &str = crate::capability_effects::CONST_TIME;
 const BAD_BOUND: &str = "resource grade needs a finite nonnegative bound";
@@ -647,19 +648,23 @@ impl Inference<'_> {
                 self.bindings.truncate(mark);
                 Some(total)
             }
-            ExprKind::Binary(op, a, b) => {
+            ExprKind::Binary(op, a, b) | ExprKind::Assign(op, a, b) => {
                 let mut right = self.expr(scope, b, next)?;
                 if op == "&&" || op == "||" {
                     right = meter.branch(Cost::default(), right)?;
                 }
-                meter.seq(primitive, meter.seq(self.expr(scope, a, next)?, right)?)
+                let operands = meter.seq(self.expr(scope, a, next)?, right)?;
+                if op == PLAIN_ASSIGN {
+                    Some(operands)
+                } else {
+                    meter.seq(primitive, operands)
+                }
             }
             ExprKind::Unary(_, a) => meter.seq(primitive, self.expr(scope, a, next)?),
             ExprKind::Field(a, _) => self.expr(scope, a, next),
             ExprKind::Range {
                 start: a, end: b, ..
             }
-            | ExprKind::Assign(_, a, b)
             | ExprKind::Index(a, b) => {
                 meter.seq(self.expr(scope, a, next)?, self.expr(scope, b, next)?)
             }
