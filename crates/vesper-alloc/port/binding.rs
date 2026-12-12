@@ -366,15 +366,15 @@ impl Abi for View {
 /// Owned handle of a Vesper `Book` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_alloc_Book_drop`.
 pub struct Book {
-    words: [u64; 18],
+    words: [u64; 19],
 }
 
 impl Book {
     /// # Safety
     /// `words` must hold a `Book` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 18];
-        owned.copy_from_slice(&words[..18]);
+        let mut owned = [0u64; 19];
+        owned.copy_from_slice(&words[..19]);
         Self { words: owned }
     }
 
@@ -438,25 +438,29 @@ impl<'a> BookRef<'a> {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[12..])
     }
-    pub fn next_serial(&self) -> u64 {
+    pub fn finalize_end(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[13..])
     }
+    pub fn next_serial(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[14..])
+    }
     pub fn marks(&self) -> vesper_port_abi::SeqRef<'a, Mark> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[14]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[15]) }
     }
     pub fn live_linear(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[15..])
+        <u64 as Abi>::get(&w[16..])
     }
     pub fn epoch(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[16..])
+        <u64 as Abi>::get(&w[17..])
     }
     pub fn pending(&self) -> vesper_port_abi::SeqRef<'a, Action> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[17]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[18]) }
     }
 }
 
@@ -501,6 +505,7 @@ unsafe extern "C" {
     fn vesper_alloc_book_take(result: *mut u64, b: *mut u64, slot: i64, serial: i64) -> i64;
     fn vesper_alloc_book_take_pending(b: *mut u64) -> i64;
     fn vesper_alloc_book_truncate(result: *mut u64, b: *mut u64, slot: i64, serial: i64, new_len: i64) -> i64;
+    fn vesper_alloc_book_try_push(b: *mut u64, slot: i64, serial: i64) -> i64;
     fn vesper_alloc_book_view(result: *mut u64, b: *mut u64, slot: i64, serial: i64, kind: i64) -> i64;
     fn vesper_alloc_config_check(result: *mut u64, c: *mut u64) -> i64;
 }
@@ -618,7 +623,7 @@ pub fn book_grow(b: &mut Book, slot: u64, serial: u64, additional: u64, exact: b
 
 /// Calls `book_new` of the Vesper library `alloc` (`vesper_alloc_book_new`).
 pub fn book_new(c: Cfg) -> Book {
-    let mut result = [0u64; 18];
+    let mut result = [0u64; 19];
     let mut arg_c = [0u64; <Cfg as Abi>::WORDS];
     Abi::put(&c, &mut arg_c);
     // SAFETY: `vesper_alloc_book_new` has exactly this signature in the export ABI; every
@@ -716,6 +721,15 @@ pub fn book_truncate(b: &mut Book, slot: u64, serial: u64, new_len: u64) -> Resu
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_alloc_book_truncate(result.as_mut_ptr(), b.words.as_mut_ptr(), slot as i64, serial as i64, new_len as i64) };
     <Result<Span, Fault> as Abi>::get(&result[0..])
+}
+
+/// Calls `book_try_push` of the Vesper library `alloc` (`vesper_alloc_book_try_push`).
+pub fn book_try_push(b: &mut Book, slot: u64, serial: u64) -> u64 {
+    // SAFETY: `vesper_alloc_book_try_push` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_alloc_book_try_push(b.words.as_mut_ptr(), slot as i64, serial as i64) };
+    raw as u64
 }
 
 /// Calls `book_view` of the Vesper library `alloc` (`vesper_alloc_book_view`).
@@ -840,6 +854,11 @@ impl Book {
     /// `book_truncate` (`vesper_alloc_book_truncate`).
     pub fn truncate(&mut self, slot: u64, serial: u64, new_len: u64) -> Result<Span, Fault> {
         book_truncate(self, slot, serial, new_len)
+    }
+
+    /// `book_try_push` (`vesper_alloc_book_try_push`).
+    pub fn try_push(&mut self, slot: u64, serial: u64) -> u64 {
+        book_try_push(self, slot, serial)
     }
 
     /// `book_view` (`vesper_alloc_book_view`).
