@@ -4041,6 +4041,49 @@ fn region_argument_diagnostics_match_rust() {
     }
 }
 
+// Require both the rendered rows and the exact byte encoding used by
+// the driver. In particular, a bad read precedes the unconsumed-binding
+// diagnostic, and multiple live handles are reported in name order.
+#[test]
+fn region_ownership_diagnostics_match_rust() {
+    let sources = [
+        include_str!("regions/reject_live.ves"),
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let z = r.ref(T { v: 9 }); let a = r.box(T { v: 33 });
+             let mark = r.checkpoint(); r.rewind(sink mark);
+             let T { v: x } = r.take(sink z); let T { v: y } = r.take(sink a); x +% y
+         } }",
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(T { v: 1 }); let T { v } = r.get(b); v
+         } }",
+        "linear struct T { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(T { v: 1 }); let T { v } = *b;
+             let T { v: _ } = r.take(sink b); v
+         } }",
+        "affine struct A { v: i64 }
+         fn main() -> i64 { region r {
+             let b = r.box(A { v: 1 }); let c = b; let A { v } = r.take(sink b); v
+         } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); m }; 0 }",
+        "fn main() -> i64 { let x = region r { 1 }; region q { r.box(1); 0 } }",
+        "fn leak() -> RegionBox[r, i64] { 0 } fn main() -> i64 { 0 }",
+        "fn main() -> (i64, Watermark[r]) { region r { (1, r.checkpoint()) } }",
+        "fn main() -> i64 { handle r: Region in { 1 } with { return x => x, } }",
+        "fn main() -> i64 { region r { r.frob(1); 0 } }",
+        "fn main() -> i64 { region r { r.box(1, 2); 0 } }",
+    ];
+    let mut tally = Tally::default();
+    for (i, source) in sources.iter().enumerate() {
+        tally.compare(&format!("region diagnostic {i}"), source);
+    }
+    tally.report("region ownership");
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+    assert_eq!(tally.matched, sources.len(), "{:?}", tally.declined);
+}
+
 /// Corpus programs with `inout` projections, linear region handles or linear
 /// sequence elements that Rust accepts certify.
 const OWNERSHIP_PROGRAMS: &[&str] = &[

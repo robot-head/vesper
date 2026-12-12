@@ -126,8 +126,8 @@ use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_VIEW_SOURCE, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index, push_span, span_count,
-    span_end, span_start, wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index,
+    push_span, span_count, span_end, span_start, wrapping_intrinsic
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
@@ -223,6 +223,8 @@ const MOVED_BINDING: Str = "binding introduced here";
 const MOVED_CAUSE: Str = "earlier ownership-taking use of this place";
 const MOVED_HELP: Str = "A moved non-copy place cannot be used again, including through an overlapping projection.";
 const UNCONSUMED_CODE: Str = "E0302";
+const REGION_COPY_CODE: Str = "E0793";
+const LIVE_REGION_CODE: Str = "E0795";
 const UNKNOWN_FIELD_CODE: Str = "E0202";
 const NOT_CALLABLE_CODE: Str = "E0206";
 const FIELD_AND_CALL_ROWS: u64 = 2;
@@ -755,6 +757,17 @@ fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
     };
     if unwind.kind != FINDING_UNCONSUMED {
         return false;
+    }
+    if d.rows.len() == 1 {
+        // A failed read borrows the handle. Its unconsumed binding
+        // is reported only when the surrounding scope closes.
+        let read = diag_at(in d.rows, 0);
+        if code_is(in d, read, in REGION_COPY_CODE)
+            && unwind.start <= read.start
+            && read.end <= unwind.end
+        {
+            return true;
+        }
     }
     if d.rows.len() == FIELD_AND_CALL_ROWS {
         let field = diag_at(in d.rows, 0);
@@ -2904,6 +2917,31 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         report_param(inout d, in ck, unwind);
         return;
     }
+    if unwind.kind == FINDING_LIVE_REGION {
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "cannot rewind while the linear region payload '".as_bytes());
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in "' is live".as_bytes());
+        let mut row = new_diag(
+            inout d,
+            in LIVE_REGION_CODE.as_bytes(),
+            in message.as_slice(),
+            unwind.start,
+            unwind.end
+        );
+        let (a, b) = add_text(inout d, in "linear box bound here".as_bytes());
+        d.rels.push(Rel { start: unwind.binding_start, end: unwind.binding_end, a: a, b: b });
+        row.rel_n = 1;
+        let (help_a, help_b) = add_text(
+            inout d,
+            in "take and consume the linear payload before rewinding".as_bytes()
+        );
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+        d.rows.push(row);
+        return;
+    }
     let kind = unwind.kind;
     let code = if kind == FINDING_FROZEN {
         FROZEN_CODE
@@ -3815,6 +3853,7 @@ fn typed_run(
     let ctx = read_ctx(inout reader, in bytes.as_slice());
     let input_types = ctx.types.nodes.len();
     let mut ck = ck_new(sink ctx);
+    ck.check_rewind_moves = true;
     ck.answers.extend(in answers.as_slice());
     ck.answer_text.extend(in texts.as_slice());
     check_exprs(inout reader, in bytes.as_slice(), inout ck);

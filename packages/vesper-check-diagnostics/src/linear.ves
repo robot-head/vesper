@@ -18,8 +18,10 @@
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, FROZEN_CAPABILITY_CALLEE, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function,
     checked_mode_at, effect_decl, ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect,
-    place_of, region_call_at
+    place_of, region_call_at, region_block, checked_bounds_at
 };
+use @vesper/check-core-typing::regions::{watermark_label, region_declared};
+use @vesper/check-data::names::{REGION_DEREF_WORD};
 use @vesper/check-core-typing::methods::{
     conversion_of,
     is_conversion,
@@ -31,7 +33,7 @@ use @vesper/check-core-typing::methods::{
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
-use @vesper/check-data::world::{constructor};
+use @vesper/check-data::world::{constructor, has_linear_region_payload};
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -127,6 +129,7 @@ const WRAPPING_MUL: Str = "wrapping_mul";
 // evaluates it as a shared borrow); every other operand is moved.
 const REGION_GET: Str = "get";
 const REGION_SET: Str = "set";
+const REGION_REWIND: Str = "rewind";
 // Builtin sequence methods that lend their receiver and take the operand by
 // value.
 const SEQ_PUSH: Str = "push";
@@ -145,6 +148,7 @@ const PLACE_SWAP: Str = "swap";
 // and whether its value was moved out whole.
 copy struct Bound {
     name: u32,
+    ty: u32,
     lin: u8,
     // A known scalar local or a scalar parameter passed by value or shared borrow.
     capture_copy: bool,
@@ -195,6 +199,7 @@ pub const FINDING_LOAN: u8 = 6;
 pub const FINDING_OVERLAP: u8 = 15;
 // A write, `inout` loan or move of the place a bound view is taken of (E1531).
 pub const FINDING_VIEW_SOURCE: u8 = 16;
+pub const FINDING_LIVE_REGION: u8 = 17;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -801,6 +806,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
         Option::None =>
             Bound {
                 name: NONE32,
+                ty: NONE32,
                 lin: LIN_UNKNOWN,
                 capture_copy: false,
                 owned: true,
@@ -1225,6 +1231,7 @@ fn join(
         }
         r#out.push(Bound {
             name: a.name,
+            ty: a.ty,
             lin: lin,
             capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
@@ -1679,10 +1686,53 @@ fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
 }
 
-// A call (`Checker::call` and `apply`): the callee, the arguments by their
-// passes in order, then the callee's effects.
-// Whether the call `ex` is a region operation: its operands are values the
-// region takes, and the region effect is not abortable.
+// The watermark has already been moved. Check the remaining visible
+// bindings in name order, including borrowed parameters.
+fn rewind_payloads(inout ck: Ck, inout st: Proof, ex: Ex, cap: u32) {
+    let bounds = checked_bounds_at(in ck, st.scope);
+    let mut previous = NONE32;
+    loop {
+        let mut found = NONE64;
+        for i in 0..st.binds.len() {
+            let b = bound_at(in st, i);
+            if b.consumed
+                || find(in st, b.name) != i
+                || (previous != NONE32 && !name_before(in ck, previous, b.name))
+                || !has_linear_region_payload(
+                    inout ck.ctx.types,
+                    in ck.ctx.names,
+                    in ck.ctx.world,
+                    b.ty,
+                    cap,
+                    in bounds
+                )
+            {
+                continue;
+            }
+            if found == NONE64 || name_before(in ck, b.name, bound_at(in st, found).name) {
+                found = i;
+            }
+        }
+        if found == NONE64 {
+            break;
+        }
+        let b = bound_at(in st, found);
+        st.unwinds.push(FailUnwind {
+            kind: FINDING_LIVE_REGION,
+            effect: NONE32,
+            start: ex.start,
+            end: ex.end,
+            name: b.name,
+            binding_start: b.start,
+            binding_end: b.end,
+            use_start: 0,
+            use_end: 0
+        });
+        previous = b.name;
+    }
+}
+
+// A region operation borrows read operands and consumes the others.
 fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
     st.args = wrapping_add(st.args, 1);
     walk(inout ck, inout st, callee.x, false);
@@ -1698,6 +1748,17 @@ fn region_call(inout ck: Ck, inout st: Proof, ex: Ex, callee: Ex) {
             },
         };
         walk(inout ck, inout st, arg.expr, i != 0 || !reads_first);
+        if i == 0 && name_is(inout ck, callee.y, REGION_REWIND) {
+            let ty = ex_type(in ck, arg.expr);
+            if ty == NONE32 {
+                st.ok = false;
+                return;
+            }
+            let cap = watermark_label(in ck, ty);
+            if cap != 0 {
+                rewind_payloads(inout ck, inout st, ex, cap);
+            }
+        }
     }
     st.args = wrapping_sub(st.args, 1);
 }
@@ -2063,6 +2124,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
         }
         st.binds.push(Bound {
             name: x.name,
+            ty: ty,
             lin: bound_lin,
             capture_copy: false,
             owned: owned,
@@ -2157,8 +2219,10 @@ fn block(inout ck: Ck, inout st: Proof, ex: Ex) {
         } else {
             walk(inout ck, inout st, s.value, true);
             let ty = ex_type(in ck, s.value);
-            // An unused linear result must be consumed (E0302).
-            if lin_of(inout ck, st.scope, ty) != LIN_NO {
+            // Core typing already emitted E0302 for a discarded watermark.
+            if lin_of(inout ck, st.scope, ty) != LIN_NO
+                && (ty == NONE32 || watermark_label(in ck, ty) == 0)
+            {
                 st.ok = false;
             }
             if never_of(in ck, s.value) {
@@ -2815,6 +2879,9 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         block(inout ck, inout st, ex);
     } else if k == E_CALL {
         call(inout ck, inout st, ex);
+    } else if k == E_UNARY && ex.y == REGION_DEREF_WORD {
+        // The operand is borrowed even when the payload fails the copy check.
+        walk(inout ck, inout st, ex.x, false);
     } else if k == E_UNARY {
         walk(inout ck, inout st, ex.x, true);
         if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
@@ -2956,7 +3023,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         walk(inout ck, inout st, ex.x, true);
         try_checkpoint(inout ck, inout st, ex);
     } else if k == E_HANDLE {
-        handle(inout ck, inout st, ex);
+        // Core typing rejects manual handlers of the built-in effect
+        // before checking either the body or the clauses.
+        if ex.y != ck.ctx.world.k.region || !region_declared(in ck) || region_block(inout ck, ex) {
+            handle(inout ck, inout st, ex);
+        }
     } else if k == E_CLOSURE {
         opaque(inout ck, inout st, ex);
     } else {
@@ -3251,6 +3322,7 @@ fn proof_run(
         let lin = lin_of(inout ck, lo, p.ty);
         st.binds.push(Bound {
             name: p.name,
+            ty: p.ty,
             lin: lin,
             capture_copy: (p.pass == TyPass::Sink || p.pass == TyPass::In)
                 && known_scalar(in ck, p.ty),

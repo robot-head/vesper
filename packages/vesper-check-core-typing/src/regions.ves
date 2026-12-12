@@ -7,7 +7,9 @@
 // typing.
 
 use @vesper/check-data::names::{REGION_OPERATIONS};
-use @vesper/check-data::world::{normalize_regions};
+use @vesper/check-data::world::{
+    normalize_regions, has_linear_region_payload, region_label, REGION_STORAGE_ARITY
+};
 use @vesper/check-data::types::{vars_new};
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::types::{EffNode, Types, default_type, TyKind, TyMode};
@@ -16,7 +18,8 @@ use self::exprs::{
     expr, expr_expected, lookup_alias, mode, named, note_place_marker, require_effect, total_caps
 };
 use self::report::{
-    box_owner_error, error, region_operand_error, region_payload_error, watermark_owner_error
+    box_owner_error, error, region_arity_error, region_operand_error, region_payload_error,
+    watermark_owner_error
 };
 use self::relations::{item, refine_annotation, unresolved};
 
@@ -109,19 +112,7 @@ pub fn region_row(inout ck: Ck, label: u32) -> u32 {
 // `regions::row_label`: the label (symbol + 1) of a normalized region
 // argument, or 0.
 pub fn row_label(in ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Row {
-        return 0;
-    }
-    let row = ck.ctx.types.row(node.r2);
-    if row.tail != 0 || row.n != 1 {
-        return 0;
-    }
-    let eff = ck.ctx.types.effect_at(w(row.a));
-    if eff.n != 0 || ck.ctx.names.lookup(in REGION_EFFECT.as_bytes()) != eff.name {
-        return 0;
-    }
-    eff.label
+    region_label(in ck.ctx.types, ck.ctx.world.k, ty)
 }
 
 fn storage_type(inout ck: Ck, sym: u32, label: u32, payload: u32) -> u32 {
@@ -147,7 +138,10 @@ fn watermark_type(inout ck: Ck, label: u32) -> u32 {
 // `regions::box_parts`: the region label of a normalized `RegionBox`, or 0.
 fn box_label(in ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
-    if node.kind != TyKind::Named || !ck.ctx.world.k.region_storage(node.name) || node.n != 2 {
+    if node.kind != TyKind::Named
+        || !ck.ctx.world.k.region_storage(node.name)
+        || node.n != REGION_STORAGE_ARITY
+    {
         return 0;
     }
     row_label(in ck, item(in ck.ctx.types, w(node.a)))
@@ -159,7 +153,7 @@ fn box_payload(in ck: Ck, ty: u32) -> u32 {
 }
 
 // `regions::watermark_label`, or 0.
-fn watermark_label(in ck: Ck, ty: u32) -> u32 {
+pub fn watermark_label(in ck: Ck, ty: u32) -> u32 {
     let node = ck.ctx.types.node(ty);
     if node.kind != TyKind::Named
         || node.n != 1
@@ -311,6 +305,10 @@ fn region_arity(in ck: Ck, op: u32, count: u64) -> u64 {
     }
 }
 
+pub fn known_region_op(in ck: Ck, op: u32) -> bool {
+    region_arity(in ck, op, 0) != UNKNOWN_ARITY
+}
+
 fn region_request(inout ck: Ck, cap: u32) -> Inst {
     let start = ck.inst_args.len();
     Inst { name: region_sym(inout ck), label: cap, arg_start: n32(start), arg_count: 0 }
@@ -354,17 +352,22 @@ fn rest_exprs(inout ck: Ck, ex: Ex, from: u64) {
 }
 
 // Whether a live binding holds a box of the region `cap` whose payload is
-// linear (`rewind`'s E0795). This checker does not track moves, so such a
-// binding skips the function.
+// linear (E0795). Only the ownership walk knows which bindings have
+// already moved, so require its verdict before lowering.
 fn live_linear_box(inout ck: Ck, cap: u32) -> bool {
     for i in 0..ck.env.len() {
         let b = match ck.env.try_get(i) {
             Option::Some(b) => b,
             Option::None => continue,
         };
-        if box_label(in ck, b.ty) == cap
-            && mode(inout ck, box_payload(in ck, b.ty)) == TyMode::Linear
-        {
+        if has_linear_region_payload(
+            inout ck.ctx.types,
+            in ck.ctx.names,
+            in ck.ctx.world,
+            b.ty,
+            cap,
+            in ck.bounds
+        ) {
             return true;
         }
     }
@@ -377,7 +380,7 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
     let known = ck.ctx.world.k;
     let arity = region_arity(in ck, op, w(ex.n));
     if w(ex.n) != arity {
-        error(inout ck, "E0790", ex.start, ex.end);
+        region_arity_error(inout ck, op, arity == UNKNOWN_ARITY, arity, w(ex.n), ex.start, ex.end);
         rest_exprs(inout ck, ex, 0);
         return hole;
     }
@@ -597,8 +600,11 @@ pub fn region_op(inout ck: Ck, cap: u32, op: u32, ex: Ex, expected: u32) -> u32 
             region_operand_error(inout ck, true, op, mark, arg_ex.start, arg_ex.end);
         }
         if is_op(in ck, op, OP_REWIND) && live_linear_box(inout ck, cap) {
-            ck.skip = true;
-            return hole;
+            if !ck.check_rewind_moves {
+                ck.skip = true;
+                return hole;
+            }
+            ck.pending_rewinds.push(ex.start);
         }
         result = ck.ctx.types.unit;
     } else {
