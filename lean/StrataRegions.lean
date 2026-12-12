@@ -685,9 +685,16 @@ abbrev Bindings := List (Nat × Origin)
 def install {α : Type} (env : Nat → α) (name : Nat) (value : α) : Nat → α :=
   fun n => if n = name then value else env n
 
-def bindCut (y : Young) : Bindings → Young
-  | [] => y
-  | (n, e) :: rest => install (bindCut y rest) n (e.may y)
+-- Remove all shadowed names, then union every possible young component.
+-- This also covers repeated names regardless of the order of destructuring.
+def bindCut (y : Young) (bs : Bindings) : Young := fun k =>
+  (y k && !(bs.any fun b => b.1 == k)) ||
+    bs.any fun b => b.1 == k && b.2.may y
+
+theorem bindCut_perm {bs cs : Bindings} (p : bs.Perm cs) (y : Young) :
+    bindCut y bs = bindCut y cs := by
+  funext k
+  simp only [bindCut, List.any_eq, p.mem_iff]
 
 inductive BindRun (env : Values) : Bindings → Values → Prop where
   | nil : BindRun env [] env
@@ -697,12 +704,100 @@ inductive BindRun (env : Values) : Bindings → Values → Prop where
 theorem bindCut_sound {m : Watermark} {env out : Values} {y : Young} {bs : Bindings}
     (tracks : Tracks m env y) (run : BindRun env bs out) : Tracks m out (bindCut y bs) := by
   induction run with
-  | nil => exact tracks
+  | nil => simpa [bindCut, Tracks] using tracks
   | @cons e xs rest out n ev _ ih =>
     intro k
-    by_cases h : k = n
-    · simpa [bindCut, install, h] using origin_sound (m := m) tracks ev
-    · simpa [bindCut, install, h] using ih k
+    by_cases h : n = k
+    · subst k
+      intro clear
+      have cold : e.may y = false := by
+        cases h : e.may y with
+        | false => rfl
+        | true => simp [bindCut, h] at clear
+      simpa [install] using origin_sound (m := m) tracks ev cold
+    · simpa [bindCut, install, h, Ne.symm h] using ih k
+
+-- The Stage 2 table stores all marks together and shadows rows in place.
+-- A single name may be young at an outer mark and old at an inner one.
+structure AllocationRow where
+  mark : Nat
+  name : Nat
+  live : Bool
+
+abbrev Table := List AllocationRow
+
+def isYoung (rows : Table) (mark : Nat) : Young := fun name =>
+  rows.any fun r => r.live && r.mark == mark && r.name == name
+
+-- Each right hand side is classified relative to the brand of its mark.
+abbrev PatternRows := List (Nat × (Nat → Origin))
+
+def projectRows (bs : PatternRows) (mark : Nat) : Bindings :=
+  bs.map fun (n, e) => (n, e mark)
+
+def shadowRows (rows : Table) (bs : PatternRows) : Table :=
+  rows.map fun r => { r with live := r.live && !(bs.any fun b => b.1 == r.name) }
+
+def pendingRows (rows : Table) (bs : PatternRows) (mark : Nat) : Table :=
+  bs.filterMap fun (n, e) =>
+    if (e mark).may (isYoung rows mark) then some ⟨mark, n, true⟩ else none
+
+def bindRows (rows : Table) (marks : List Nat) (bs : PatternRows) : Table :=
+  shadowRows rows bs ++ marks.flatMap (pendingRows rows bs)
+
+theorem shadow_rows_eq (rows : Table) (bs : PatternRows) (m k : Nat) :
+    isYoung (shadowRows rows bs) m k =
+      (isYoung rows m k && !(bs.any fun b => b.1 == k)) := by
+  induction rows with
+  | nil => simp [shadowRows, isYoung]
+  | cons r rows ih =>
+    simp only [shadowRows, isYoung, List.map_cons, List.any_cons] at ih ⊢
+    rw [ih]
+    by_cases e : r.name = k
+    · cases h : (bs.any fun b => b.1 == k) <;> simp [e, h]
+    · have no : (r.name == k) = false := by simp [e]
+      simp [no]
+
+theorem pending_rows_eq (rows : Table) (bs : PatternRows) (i m k : Nat) :
+    isYoung (pendingRows rows bs i) m k =
+      (i == m && (projectRows bs m).any fun b => b.1 == k && b.2.may (isYoung rows m)) := by
+  induction bs with
+  | nil => simp [pendingRows, isYoung, projectRows]
+  | cons b bs ih =>
+    obtain ⟨n, e⟩ := b
+    by_cases id : i = m
+    · subst i
+      cases h : (e m).may (isYoung rows m) <;>
+        simp [pendingRows, projectRows, h, isYoung] at ih ⊢ <;> simp_all
+    · have no : (i == m) = false := by simp [id]
+      cases h : (e i).may (isYoung rows i) <;>
+        simp [pendingRows, h, no, isYoung] at ih ⊢ <;> simp_all
+
+theorem bind_rows_eq (rows : Table) (marks : List Nat) (bs : PatternRows)
+    {m : Nat} (active : m ∈ marks) :
+    isYoung (bindRows rows marks bs) m = bindCut (isYoung rows m) (projectRows bs m) := by
+  funext k
+  have app (xs ys : Table) :
+      isYoung (xs ++ ys) m k = (isYoung xs m k || isYoung ys m k) := by
+    simp only [isYoung, List.any_append]
+  have pending : isYoung (marks.flatMap (pendingRows rows bs)) m k =
+      ((projectRows bs m).any fun b => b.1 == k && b.2.may (isYoung rows m)) := by
+    change (marks.flatMap _).any _ = _
+    rw [List.any_flatMap]
+    change (marks.any fun i => isYoung (pendingRows rows bs i) m k) = _
+    simp only [pending_rows_eq]
+    apply Bool.eq_iff_iff.mpr
+    simp only [List.any_eq_true, Bool.and_eq_true, beq_iff_eq]
+    exact ⟨fun ⟨_, _, _, h⟩ => h, fun h => ⟨m, active, rfl, h⟩⟩
+  rw [bindRows, app, shadow_rows_eq, pending]
+  simp [bindCut, projectRows, Function.comp_def]
+
+theorem bind_rows_sound {m : Watermark} {env out : Values} {rows : Table}
+    {marks : List Nat} {bs : PatternRows} {i : Nat} (active : i ∈ marks)
+    (tracks : Tracks m env (isYoung rows i)) (run : BindRun env (projectRows bs i) out) :
+    Tracks m out (isYoung (bindRows rows marks bs) i) := by
+  rw [bind_rows_eq rows marks bs active]
+  exact bindCut_sound tracks run
 
 def scanCut (y : Young) : List Bindings → Young
   | [] => y
@@ -1288,5 +1383,51 @@ theorem flow_rewind_safe {m : Watermark} {flow : Flow} {env : Values}
   have safe := checkCut_sound (flow_covers start run) ok
   exact ⟨fun _ live => rewind_safety safe live,
          fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
+
+-- Replay a whole checkpoint interval against the shared table. Its other
+-- live marks can change at every statement. The source checker requires
+-- the selected mark to remain directly bound until this rewind.
+inductive Interval where
+  | rewind (result locals outputs handlers : Uses)
+  | stmt (marks : List Nat) (writes : Nat → Mutation) (bs : PatternRows) (tail : Interval)
+
+def Interval.project (i : Nat) : Interval → Flow
+  | .rewind r l o h => .rewind r l o h
+  | .stmt _ w bs tail => .stmt (w i) (projectRows bs i) (tail.project i)
+
+def Interval.active (i : Nat) : Interval → Prop
+  | .rewind .. => True
+  | .stmt marks _ _ tail => i ∈ marks ∧ tail.active i
+
+def classifyRows (bs : PatternRows) : PatternRows :=
+  bs.map fun (n, expr) => (n, fun i => (expr i).classify)
+
+def Interval.scan (i : Nat) (rows : Table) : Interval → Bool
+  | .rewind r l o h =>
+    let dead := isYoung rows i
+    !(r.report dead || l.report dead || o.report dead || h.report dead)
+  | .stmt marks w bs tail =>
+    !(w i).mayWrite && tail.scan i (bindRows rows marks (classifyRows bs))
+
+theorem interval_scan_eq {i : Nat} {p : Interval} (live : p.active i) (rows : Table) :
+    p.scan i rows = (p.project i).scan (isYoung rows i) := by
+  induction p generalizing rows with
+  | rewind => rfl
+  | stmt marks w bs tail ih =>
+    obtain ⟨here, later⟩ := live
+    rw [Interval.scan, ih later, bind_rows_eq _ _ _ here, Interval.project, Flow.scan]
+    simp only [classifyRows, projectRows, classifyBindings, List.map_map, Function.comp_def]
+
+theorem interval_rewind_safe {i : Nat} {p : Interval} {rows : Table}
+    {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    (live : p.active i) (fresh : isYoung rows i = fun _ => false)
+    (start : AtCheckpoint m env h) (run : RunFlow m (p.project i) env h ctx after)
+    (ok : p.scan i rows = true) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  rw [interval_scan_eq live, fresh] at ok
+  exact flow_rewind_safe start run ok
 
 end Vesper.StrataRegions
