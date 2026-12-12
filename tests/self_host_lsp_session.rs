@@ -1150,6 +1150,43 @@ fn checked_signature_matches_equal_rust() {
     }
 }
 
+#[test]
+fn signature_snapshot_precedence_matches_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const PUBLICATION_BOUND: usize = 4096;
+    const ABOVE_MEMBER_LIMIT: usize = 129;
+    let params = json!({"query":{"parameters": [], "result": {"Named":["u64",[]]},
+        "result_max_mode":"Copy", "effect_ceiling":{"instances":[],"tail":null}}});
+    let padded = format!("{}fn large() -> u64 {{ 4 }}", " ".repeat(PUBLICATION_BOUND));
+    let large = [Open {
+        uri: "file:///large.ves",
+        version: 1,
+        text: &padded,
+    }];
+    let expected = rust_request(json!({}), &large, METHOD, params.clone());
+    assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+    assert_eq!(vesper_request(0, &large, METHOD, params.clone()), expected);
+    let types: String = (0..ABOVE_MEMBER_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    let docs = [
+        Open {
+            uri: "file:///a.ves",
+            version: 1,
+            text: &types,
+        },
+        Open {
+            uri: "file:///b.ves",
+            version: 2,
+            text: "fn bad() -> bool { 1 }",
+        },
+    ];
+    let error = rust_request(json!({}), &docs, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &docs, METHOD, params), error);
+}
+
 /// What a sweep of one request kind saw.
 #[derive(Default)]
 struct Sweep {
