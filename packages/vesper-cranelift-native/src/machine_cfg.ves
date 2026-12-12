@@ -346,6 +346,56 @@ fn returned(inout m: Machine, in f: Func, terminator: u32, in values: Values) ->
     (false, 0, 0)
 }
 
+// Count the branches path_exit would expand, including repeated suffixes.
+// On compiler-sized functions, saving full SSA tables on each fork before
+// discovering a loop or the branch limit can exhaust the Stage 2 heap.
+// A jump-only chain longer than the block table necessarily contains a loop.
+fn needs_labels(in f: Func, entry: u32) -> bool {
+    let mut pending = ChunkSeq::new[u32]();
+    let mut block = entry;
+    let mut branches: u64 = 0;
+    let mut jumps: u64 = 0;
+    loop {
+        if !f.is_inserted(block) {
+            return false;
+        }
+        let end = f.last_inst(block);
+        if end == NONE {
+            return false;
+        }
+        let cat = f.inst(end).cat;
+        if cat == Cat::BrTable {
+            return true;
+        }
+        if cat == Cat::Jump {
+            jumps = wrapping_add(jumps, 1);
+            if jumps >= f.nblocks() {
+                return true;
+            }
+            block = f.dest(f.dest_id(end, 0)).block;
+            continue;
+        }
+        jumps = 0;
+        if cat == Cat::Brif {
+            if branches == MAX_LINEARIZED_BRANCHES {
+                return true;
+            }
+            branches = wrapping_add(branches, 1);
+            pending.push(f.dest(f.dest_id(end, 1)).block);
+            block = f.dest(f.dest_id(end, 0)).block;
+            continue;
+        }
+        if cat != Cat::Return && cat != Cat::Trap {
+            return false;
+        }
+        block = match pending.pop() {
+            Option::Some(next) => next,
+            Option::None => return false,
+        };
+    }
+    false
+}
+
 // `path_exit`: (EXIT_*, low, high or ABSENT). Each arm follows its path to
 // a return or trap; a rejoined suffix is emitted again for each arm.
 fn path_exit(
@@ -1215,8 +1265,13 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         set_u64(inout m.words, RETURN_VALUE, NO_VALUE);
         return one_program(in m.words, true);
     }
-    let mut visited = filled_u8(f.nblocks());
-    let (kind, low, high) = path_exit(inout m, in f, block, inout values, inout visited);
+    let (kind, low, high) = if needs_labels(in f, block) {
+        m.needs_cfg = true;
+        (EXIT_NONE, 0, 0)
+    } else {
+        let mut visited = filled_u8(f.nblocks());
+        path_exit(inout m, in f, block, inout values, inout visited)
+    };
     if kind == EXIT_RETURN {
         set_u64(inout m.words, RETURN_VALUE, low);
         if high != ABSENT {
@@ -1443,6 +1498,39 @@ test {
             && edited_vector(TARGET_X86 | TARGET_SSE41, UN_SWIDEN_HIGH)
             && edited_vector(TARGET_AARCH64, UN_SWIDEN_LOW)
             && edited_vector(TARGET_AARCH64, UN_SWIDEN_HIGH)
+    }
+
+    // Every false arm rejoins the exit. The true arms form a chain whose
+    // length is exactly the number of forks in the linear walk.
+    fn fork_chain(count: u64) -> bool {
+        let params = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut builder = new_builder(sig, in params.as_slice());
+        let entry = builder.create_block();
+        let exit = builder.create_block();
+        let empty = ChunkSeq::new[u32]();
+        builder.switch_to_block(entry);
+        for _ in 0..count {
+            let next = builder.create_block();
+            let condition = builder.iconst(TY_I8, 1);
+            builder.brif(condition, next, in empty.as_slice(), exit, in empty.as_slice());
+            builder.switch_to_block(next);
+        }
+        builder.return_(in empty.as_slice());
+        builder.switch_to_block(exit);
+        builder.return_(in empty.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let program = hosted_program(in f, target_flags(TARGET_X86), in decls);
+        program.ok && needs_labels(in f, entry) == (count > MAX_LINEARIZED_BRANCHES)
+    }
+
+    fn test_linear_branch_budget_includes_both_arms() -> bool {
+        fork_chain(MAX_LINEARIZED_BRANCHES) && fork_chain(wrapping_add(MAX_LINEARIZED_BRANCHES, 1))
     }
 
     // Keep one word more than a page live across a back edge. The landing
