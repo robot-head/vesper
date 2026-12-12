@@ -495,6 +495,18 @@ fn part_one_feature_rejection_matches_rust() {
         ),
         ("fn f() eff [Fuel @ <= 1] { f(); }", "E1594"),
         (
+            "fn f() eff [Fuel @ <= 0] { let mut n: u64 = 0; n += 1; }",
+            "E1594",
+        ),
+        (
+            "fn id(n: u64) -> u64 { n } fn bad[k: clock](id: copy fn(u64) -> u64) -> u64 { guarded_fix[k](1, 2, |p: Later[k, u64]| id(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
+        (
+            "fn id(n: u64) -> u64 { n } fn bad[k: clock](f: copy fn(u64) -> u64) -> u64 { let id = f; guarded_fix[k](1, 2, |p: Later[k, u64]| id(force_tick[k](p))) } pub fn main() -> u64 { 42 }",
+            "E1598",
+        ),
+        (
             "linear effect Ask { fn ask() -> u64; } fn unused() -> u64 eff [outer: Ask @ <= 1] { outer.ask() +% outer.ask() } pub fn main() -> u64 { 42 }",
             "E1594",
         ),
