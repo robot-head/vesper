@@ -305,8 +305,26 @@ impl<B: ChunkBacking> Region<B> {
 
     /// Allocates `len` zero-initialized bytes aligned to `align`.
     pub fn alloc_bytes(&mut self, len: usize, align: usize) -> Result<RegionBytes, AllocError> {
+        self.zeroed_bytes(len, align, false)
+    }
+
+    /// Native storage whose owner must discharge it with `release_bytes`.
+    pub fn alloc_linear_bytes(
+        &mut self,
+        len: usize,
+        align: usize,
+    ) -> Result<RegionBytes, AllocError> {
+        self.zeroed_bytes(len, align, true)
+    }
+
+    fn zeroed_bytes(
+        &mut self,
+        len: usize,
+        align: usize,
+        linear: bool,
+    ) -> Result<RegionBytes, AllocError> {
         let (slot, serial, ptr) = self
-            .placed(|b, (fb, fc)| b.alloc(word(len), word(align), KIND_BYTES, 0, false, fb, fc))?;
+            .placed(|b, (fb, fc)| b.alloc(word(len), word(align), KIND_BYTES, 0, linear, fb, fc))?;
         // SAFETY: the book reserved `len` bytes at `ptr` inside a chunk that
         // no other live allocation overlaps.
         unsafe { ptr.write_bytes(0, len) };
