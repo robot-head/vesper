@@ -280,7 +280,12 @@ impl Tally {
         let r = std::panic::catch_unwind(|| rust(source));
         let Ok(Some(r)) = r else {
             if std::env::var(HARNESS_VERBOSE).is_ok() {
-                eprintln!("{name}: left out");
+                let reason = if r.is_err() {
+                    "Rust panic"
+                } else {
+                    "parse diagnostics"
+                };
+                eprintln!("{name}: left out ({reason})");
             }
             self.unparsed += 1;
             return;
@@ -513,6 +518,10 @@ fn part_one_feature_rejection_matches_rust() {
 }
 
 const MODAL_ACCEPT: &[&str] = &[
+    "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn f(@0 sink t:Ticket) {ghost {release(sink t);};}",
+    "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn main()->bool {ghost {let t=Ticket {};release(sink t);};true}",
+    "@proof fn identity(in proof: bool) -> bool { proof } fn f(){let @0 witness = identity(in true);}",
+    "fn proof() -> bool { true } fn main()->bool { proof() }",
     "fn f(in x:u64 @ pinned)->u64 @ pinned { let a = if true { |in y:u64 @ pinned|{y} } else { |in y:u64 @ pinned|{y} }; a(in x)}",
     "fn give()->u64 {1} fn call(sink f:fn()->u64 @ pinned) -> u64 @ pinned {f()} fn main()->u64 @ pinned{call(sink give)}",
     "struct C { items: ChunkSeq[u64] } fn f(inout c: C){c.items.push(1);}",
@@ -568,6 +577,24 @@ const MODAL_ACCEPT: &[&str] = &[
 ];
 
 const MODAL_REJECT: &[(&str, &str)] = &[
+    (
+        "ghost linear struct Ticket {} @proof fn release(sink t:Ticket){let Ticket {}=t;} fn main(b:bool)->bool {ghost {if b {let t=Ticket {};release(sink t);}};true}",
+        "E1597",
+    ),
+    (
+        "@proof fn p() -> bool { true } fn main() -> bool { p() }",
+        "E1597",
+    ),
+    ("@proof fn p() { p(); }", "E1597"),
+    ("@proof fn p() eff [Fail[RuntimeError]] {}", "E1597"),
+    (
+        "ghost linear struct Ticket {} @proof fn leak(sink t: Ticket) {}",
+        "E0302",
+    ),
+    (
+        "ghost linear struct Ticket {} @proof fn release(sink t: Ticket) { let Ticket {} = t; } fn f(){ ghost { let t = Ticket {}; release(sink t); release(sink t); }; }",
+        "E0303",
+    ),
     (
         "fn give()->u64 @ pinned {1} fn call(sink f:fn()->u64) -> u64{f()} fn main()->u64{call(sink give)}",
         "E1596",

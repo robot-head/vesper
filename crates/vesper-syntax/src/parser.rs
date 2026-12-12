@@ -48,6 +48,7 @@ pub const GHOST_MEASURE: SyntaxKind = SyntaxKind(250);
 pub const GHOST_INDEX_BINDER: SyntaxKind = SyntaxKind(251);
 pub const GHOST_INDEX_ARGUMENT: SyntaxKind = SyntaxKind(252);
 pub const QUOTIENT_METHOD_ATTRIBUTE: SyntaxKind = SyntaxKind(253);
+const PROOF_ATTRIBUTE: &str = "proof";
 const LATER_TYPE_SPELLING: &str = "Later";
 mod effect_aliases;
 mod generators;
@@ -1703,6 +1704,7 @@ impl<'a> Parser<'a> {
             && !self.at_quotient(0)
             && !self.at_ghost_decl(0)
             && !self.at_ghost_measure()
+            && !self.at_proof_fn()
             && !self.at_decl_mode_spec(0)
             && !matches!(
                 self.text(0),
@@ -1849,7 +1851,7 @@ impl<'a> Parser<'a> {
                 public,
             ));
         }
-        if self.at_ghost_measure() {
+        if self.at_ghost_measure() || self.at_proof_fn() {
             return Some((Item::Function(Box::new(self.function(false, false))), false));
         }
         if self.at_word(0, "type") {
@@ -2228,6 +2230,10 @@ impl<'a> Parser<'a> {
                     )))
     }
 
+    fn at_proof_fn(&self) -> bool {
+        self.at(K::At) && self.at_word(1, PROOF_ATTRIBUTE) && self.nth(2) == K::Fn
+    }
+
     fn at_ghost_measure(&self) -> bool {
         self.at_word(0, "ghost") && self.at_word(1, "measure") && self.nth(2) == K::Lower
     }
@@ -2360,6 +2366,13 @@ impl<'a> Parser<'a> {
     ) -> crate::macro_source::FunctionHeader {
         let start = self.start();
         let measure = self.at_ghost_measure();
+        let proof = self.at_proof_fn();
+        if proof {
+            self.trivia();
+            self.builder.start_node(GHOST_DECL_MODIFIER);
+            self.bump_ghost();
+            self.builder.finish_node();
+        }
         if measure {
             self.trivia();
             self.builder.start_node(GHOST_MEASURE);
@@ -2397,6 +2410,9 @@ impl<'a> Parser<'a> {
         } else {
             default_result
         };
+        // A legacy proof helper is a ghost function, even with implicit
+        // unit result. Keep its body for ownership, purity and Lean.
+        let result = Self::ghost_type(result, proof);
         let mut effects = self.effects();
         region_parameters_into_row(&mut effects, regions);
         if self.at_word(0, "where") {

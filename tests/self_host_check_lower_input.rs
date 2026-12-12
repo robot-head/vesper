@@ -43,6 +43,8 @@ use std::sync::OnceLock;
 /// `PRODUCED`; any other value is a decline reason. The IR check's status
 /// after the program is `PRODUCED` or a decline reason too.
 const PRODUCED: u64 = 1;
+/// Print per-file decisions just like the diagnostics differential.
+const HARNESS_VERBOSE: &str = "CHECK_HARNESS_VERBOSE";
 
 /// The decline reasons of lib.ves, by code.
 const REASONS: [&str; 18] = [
@@ -188,6 +190,7 @@ fn lowering_and_ir_check_from_source_match_rust() {
 
 fn lowering_differential() {
     let _quiet = quiet_panics();
+    let verbose = std::env::var_os(HARNESS_VERBOSE).is_some();
     let entry = input_package().entry("lower_check_words", true);
     let (mut matched, mut functions, mut checked) = (0usize, 0usize, 0usize);
     let mut declined: BTreeMap<u64, usize> = BTreeMap::new();
@@ -198,6 +201,9 @@ fn lowering_differential() {
             continue;
         };
         let Ok(rust) = std::panic::catch_unwind(|| vesper::ir::lower_world(&world)) else {
+            if verbose {
+                eprintln!("{name}: Rust lowering panicked");
+            }
             *declined.entry(u64::MAX).or_default() += 1;
             continue;
         };
@@ -205,7 +211,11 @@ fn lowering_differential() {
         match words.first() {
             Some(&PRODUCED) => {}
             code => {
-                *declined.entry(code.copied().unwrap_or(0)).or_default() += 1;
+                let code = code.copied().unwrap_or(0);
+                if verbose {
+                    eprintln!("{name}: lowering declined {code} ({})", reason(code));
+                }
+                *declined.entry(code).or_default() += 1;
                 continue;
             }
         }
@@ -229,6 +239,13 @@ fn lowering_differential() {
         }) {
             Some(format!("function {name} differs at {d}"))
         } else if answer[0] != PRODUCED {
+            if verbose {
+                eprintln!(
+                    "{name}: IR check declined {} ({})",
+                    answer[0],
+                    reason(answer[0])
+                );
+            }
             *check_declined.entry(answer[0]).or_default() += 1;
             None
         } else {
@@ -346,6 +363,24 @@ const INDEXED_SOURCE: &str = "ghost measure size(in n: u32) -> u32 { n }
     fn main() -> u64 { keep[@7](42) }";
 const PLAIN_SOURCE: &str = "fn keep(x: u64) -> u64 { x }
     fn main() -> u64 { keep(42) }";
+const LEGACY_PROOF_SOURCE: &str = "ghost linear struct Ticket {}
+    @proof fn release(sink t: Ticket) { let Ticket {} = t; }
+    fn main() -> bool { ghost { let t = Ticket {}; release(sink t); }; true }";
+
+#[test]
+fn source_modal_legacy_proof_erases_after_checking() {
+    let parsed = vesper::parser::parse(LEGACY_PROOF_SOURCE);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let proof = checked.world.proof_world.as_ref().unwrap();
+    assert!(proof.functions.contains_key("release"));
+    assert!(proof.adts.contains_key("Ticket"));
+    assert!(!checked.world.functions.contains_key("release"));
+    assert!(!checked.world.adts.contains_key("Ticket"));
+    let plain = vesper::check::check(&vesper::parser::parse("fn main() -> bool { true }").module);
+    assert_eq!(executable_ir(&checked.world), executable_ir(&plain.world));
+}
 const ARENA_SOURCE: &str = "pinned struct Arena { edges: ChunkSeq[u64] }
     fn main() -> u64 {
         let mut items = ChunkSeq::new[u64]();

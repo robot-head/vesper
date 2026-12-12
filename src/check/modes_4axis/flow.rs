@@ -29,6 +29,7 @@ struct Flow<'a> {
     loop_entry: Option<LifoState>,
     loop_floor: usize,
     capture_from: usize,
+    closed_ghost: bool,
     breaks: ModeVec,
     source_types: BTreeMap<(usize, usize), Type>,
 }
@@ -112,6 +113,7 @@ pub(super) fn validate(
         loop_entry: None,
         loop_floor: 0,
         capture_from: 0,
+        closed_ghost: false,
         breaks: ModeVec::BOTTOM,
         source_types: BTreeMap::new(),
     };
@@ -498,7 +500,8 @@ impl Flow<'_> {
                     }
                     if ghost
                         && !l.ghost
-                        && (pass == Pass::Inout
+                        && (self.closed_ghost
+                            || pass == Pass::Inout
                             || pass == Pass::Sink
                                 && (mode.usage() != Usage::Copy || mode.is_lifo()))
                     {
@@ -561,11 +564,12 @@ impl Flow<'_> {
                             self.pattern(pat, &binding_ty, m, proof)?;
                         }
                         Statement::Expr(x) => {
-                            let m = self.expr(
-                                x,
-                                ghost || ghost::marked(x, GHOST_EXPR_OPERATOR),
-                                Pass::Sink,
-                            )?;
+                            // A standalone ghost block has its own ownership
+                            // scope. Only witnesses can cross into it.
+                            let outer = self.closed_ghost;
+                            self.closed_ghost |= ghost::marked(x, GHOST_EXPR_OPERATOR);
+                            let m = self.expr(x, ghost || self.closed_ghost, Pass::Sink)?;
+                            self.closed_ghost = outer;
                             if m.is_lifo() {
                                 return Err(order(&x.span));
                             }
