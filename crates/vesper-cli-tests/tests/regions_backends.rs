@@ -36,7 +36,20 @@ impl Drop for Temp {
 
 const NAMESPACE: &str = "Vesper.StrataRegions";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-const KEY_THEOREMS: [&str; 124] = [
+const KEY_THEOREMS: [&str; 137] = [
+    "cell_has_owner",
+    "held_visible",
+    "linear_shape",
+    "spent_clear",
+    "shadow_clear",
+    "exchange_held",
+    "transfer_pending",
+    "transfer_keeps",
+    "transfer_tracked",
+    "alloc_tracked",
+    "take_tracked",
+    "at_boundary",
+    "performs_tracked",
     "owner_detected",
     "stage_live_iff",
     "owners_agree",
@@ -223,12 +236,68 @@ fn lean_model_has_no_escape_hatches() {
     }
 }
 
+fn check_fixture(path: &std::path::Path, source: &str, rejection: &str) -> bool {
+    std::fs::write(path, source).unwrap();
+    let out = support::vesper()
+        .arg("check")
+        .arg(path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("{source}: {e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let accepted = out.status.success();
+    assert_eq!(accepted, rows.is_empty(), "{source}: {rows:?}");
+    assert!(
+        rows.iter().all(|row| row["code"] == rejection),
+        "{source}: {rows:?}"
+    );
+    accepted
+}
+
+// A whole move frees the name for rebinding and discharges the local
+// at scope exit. The owner itself is linear even when its payload is a
+// product. Test both decisions against the same erased ownership row.
+fn check_owner_guards(temp: &Temp, proof: &mut String) {
+    const EXHAUSTION: &str = "E0302";
+    const PRODUCT_PATTERN: &str = "(T { v: a }, T { v: b })";
+    const PRODUCT: &str = "(.pair .empty (.pair .empty .empty))";
+    let mut case = 0;
+    for (allocation, pattern, payload) in [
+        ("r.ref(T { v: 1 })", "T { v: a }", ".empty"),
+        ("r.slice(T { v: 1 }, T { v: 2 })", PRODUCT_PATTERN, PRODUCT),
+        ("r.slots(T { v: 1 }, T { v: 2 })", PRODUCT_PATTERN, PRODUCT),
+    ] {
+        let consume = format!("let {pattern} = r.take(sink owner);");
+        for (take, paths) in [("", "[]"), (consume.as_str(), "[[]]")] {
+            for (shadow, guard) in [
+                ("", "row.spent"),
+                ("let owner = 5;", "canBind row.name [row]"),
+            ] {
+                let source = format!(
+                    "linear struct T {{ v: i64 }}\nfn main() -> i64 {{ region r {{ \
+                     let owner = {allocation}; {take} {shadow} 42 }} }}"
+                );
+                let path = temp.0.join(format!("owner{case}.ves"));
+                let accepted = check_fixture(&path, &source, EXHAUSTION);
+                assert_eq!(accepted, !take.is_empty(), "{source}");
+                proof.push_str(&format!(
+                    "example : (let row : OwnerRow := ⟨0, .storage 0 true {payload}, {paths}⟩; \
+                     {guard}) = {accepted} := rfl\n"
+                ));
+                case += 1;
+            }
+        }
+    }
+}
+
 /// Check the compiler's answer against the kernel-reduced scan, including
 /// both possible ages of the same alias. The fixture identifiers in Lean
 /// are keep = 0, x = 1, y = 2 and i = 3. Only reads of those names can
 /// carry handles across the rewind.
 #[test]
 fn continuation_scan_matches_checker() {
+    const REWIND_ESCAPE: &str = "E0796";
     let Some(lean) = std::env::var_os("VESPER_LEAN") else {
         eprintln!("set VESPER_LEAN to compare continuation verdicts");
         return;
@@ -278,23 +347,7 @@ fn continuation_scan_matches_checker() {
                  let x = r.ref(42); let y = {binding}; r.rewind(sink m); {tail} }} }}"
             );
             let path = temp.0.join(format!("continuation{case}.ves"));
-            std::fs::write(&path, &program).unwrap();
-            let out = support::vesper()
-                .arg("check")
-                .arg(&path)
-                .arg("--json")
-                .output()
-                .unwrap();
-            let rows: Vec<serde_json::Value> =
-                serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
-                    panic!("{program}: {e}: {}", String::from_utf8_lossy(&out.stderr))
-                });
-            let accepted = out.status.success();
-            assert_eq!(accepted, rows.is_empty(), "{program}: {rows:?}");
-            assert!(
-                rows.iter().all(|row| row["code"] == "E0796"),
-                "{program}: {rows:?}"
-            );
+            let accepted = check_fixture(&path, &program, REWIND_ESCAPE);
             proof.push_str(&format!(
                 "-- {program}\nexample : Flow.scan (fun _ => false) \
                  (.stmt .allocate [(1, .branded)] (.stmt .skip [(2, .alias {id})] \
@@ -303,6 +356,7 @@ fn continuation_scan_matches_checker() {
             case += 1;
         }
     }
+    check_owner_guards(&temp, &mut proof);
     let audit = temp.0.join("ContinuationAudit.lean");
     std::fs::write(&audit, proof).unwrap();
     let out = Command::new(lean).arg(audit).output().unwrap();
