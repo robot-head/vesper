@@ -1,0 +1,142 @@
+"""Exercise the checked Stage 2 doc engine and its offline bundles."""
+
+load("./lib/process.axl", "command", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_object")
+
+_FIXTURES = "tests/fixtures/doc_stage2/"
+_PACKAGE = _FIXTURES + "linked"
+_AUDIT = _FIXTURES + "audit.json"
+_ARTIFACT = "abc"  # Synthetic bytes. This suite never invokes Lean.
+_OBJECT = "7a85f269d1b65b8db51fd07602b7a78aed0ab5087f3d426bbaefeed2a69d3774"
+_WASI_WORK = "/out"
+
+def _require(condition, message):
+    if not condition:
+        fail(message)
+
+def _doc(ctx, h, args, invalid = False):
+    child = command(ctx, h.binary, h.prefix + ["doc"] + args, h.root)
+    result = child.stdout("piped").stderr("piped").spawn().wait_with_output()
+    if invalid:
+        _require(decode_object(result.stdout)["status"] == "invalid", "Expected invalid documentation")
+    else:
+        _require(result.status.success and not result.stderr, "doc %r failed %s" % (args, result.stderr))
+    return result.stdout
+
+def _check(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "doc-stage2")
+    options = ctx.args.tool_args
+    if len(options) == 2 and options[0] == "--binary":
+        binary = root_path(root, options[1])
+        prefix = []
+        directory = work
+    elif len(options) == 2 and options[0] == "--wasm":
+        binary = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
+        prefix = ["run", "--dir", ".", "--dir", work + "::" + _WASI_WORK, "--argv0", "vesper", root_path(root, options[1])]
+        directory = _WASI_WORK
+    else:
+        fail("Pass -- --binary <Stage 2 vesper> or -- --wasm <WASI doc entry point>")
+
+    h = struct(binary = binary, prefix = prefix, root = root)
+    fs = ctx.std.fs
+    plain = [_PACKAGE, "--json"]
+    raw = _doc(ctx, h, plain)
+    _require(raw == _doc(ctx, h, plain), "Package output changed between invocations")
+    report = decode_object(raw)
+    ledger, fees = report["files"]
+    _require([ledger["file"], fees["file"]] == ["src/ledger.ves", "src/sub/fees.ves"], "Source order")
+    uses = {f["function"]: f["parameters"][0]["uses"] for f in ledger["may_use"]["functions"]}
+    _require(uses["inspect"] == [{"path": "totals", "access": "read"}, {"path": "totals.balance", "access": "read"}], "Lost alias or callee prefix")
+    _require(uses["forward"] == [{"path": "balance", "access": "read"}], "Interprocedural projection")
+    row = ledger["heatmaps"]["heatmaps"][0]["rows"][0]
+    _require(row["may_use"] == ["read", "read", "free"] and row["cells"] == ["read"] * 3, "Declared and inferred reads")
+    _require(fees["badges"][0]["level"] == "unverified", "Lean source must never grant a proof badge")
+    _require(report["lean_sources"]["Specs.lean"] == fs.read_to_string(root + "/" + _PACKAGE + "/Specs.lean"), "Lean expansion")
+
+    paths = decode_object(_doc(ctx, h, [_FIXTURES + "paths.ves", "--json"]))
+    accesses = {
+        item["function"]: {param["parameter"]: {use["path"]: use["access"] for use in param["uses"]} for param in item["parameters"]}
+        for item in paths["may_use"]["functions"]
+    }
+    _require(accesses["forward_debit"]["book"] == {"totals.balance": "write"}, "Forwarded write")
+    _require(accesses["change_copy"]["book"] == {"totals": "read", "totals.balance": "read"}, "Local copy mutated its source")
+    _require(accesses["recursive"]["t"] == {"count": "read"}, "Recursive call fixed point")
+    _require(accesses["shadow"]["book"] == {"totals": "read", "totals.balance": "read"}, "Outer alias")
+    _require(accesses["shadow"]["other"] == {"totals": "read", "totals.count": "read"}, "Shadow binding")
+
+    for fixture in ["unknown", "ambiguous", "unsupported_package", "unsupported_generic", "unsupported_self"]:
+        error = decode_object(_doc(ctx, h, ["tests/fixtures/doc_links/" + fixture + ".ves", "--json"], invalid = True))
+        _require(fixture.split("_")[0] in error["error"] and "at bytes" in error["error"], "Bad link diagnostic " + fixture)
+    exclusions = decode_object(_doc(ctx, h, ["tests/fixtures/doc_links/exclusions.ves", "--json"]))
+    refs = exclusions["document"]["intra_doc_links"]["references"]
+    _require([ref["display"] for ref in refs] == ["present"], "Markdown exclusions")
+    fs.create_dir_all(work + "/ambiguous")
+    fs.write(work + "/ambiguous/one.ves", "fn shared() -> u64 { 1 }\n")
+    fs.write(work + "/ambiguous/two.ves", "fn shared() -> u64 { 2 }\n")
+    fs.write(work + "/ambiguous/use.ves", "/// [shared]\nfn third() -> u64 { 3 }\n")
+    ambiguous = decode_object(_doc(ctx, h, [directory + "/ambiguous", "--json"], invalid = True))
+    _require("ambiguous" in ambiguous["error"], "Ambiguous package destination")
+    fs.write(work + "/ambiguous/use.ves", "/// [two::shared]\nfn third() -> u64 { 3 }\n")
+    unique = decode_object(_doc(ctx, h, [directory + "/ambiguous", "--json"]))
+    _require("two.ves.html#" in unique["files"][2]["document"]["intra_doc_links"]["references"][0]["href"], "Module qualification")
+
+    audit = ["--proof-audit", _AUDIT]
+    methods = decode_object(_doc(ctx, h, [_FIXTURES + "methods.ves", "--json", "--search", "score"] + audit))
+    _require([(hit["path"], hit["badge"]) for hit in methods["text_search"]["hits"]] == [
+        ("Entry as Score::score", "proved"),
+        ("model ByCount::score", "unverified"),
+    ], "Proof evidence must stay with its own method")
+    search = decode_object(_doc(ctx, h, plain + ["--search", "CHARGE"]))
+    _require(search["text_search"]["hits"][0]["path"] == "src/sub/fees.ves::charge", "Package search path")
+    store = directory + "/store"
+    fs.write(work + "/Specs.olean", _ARTIFACT)
+    stored = decode_object(_doc(ctx, h, ["store-olean"] + audit + ["--root", directory, "--store", store, "--json"]))
+    _require(stored["certificates"][0]["object_id"] == "b3v1:artifact:blob:" + _OBJECT, "Unexpected Loom object id")
+    lookup = ["--olean-store", store]
+    checked = decode_object(_doc(ctx, h, plain + audit + lookup))
+    _require(checked["files"][1]["badges"][0]["level"] == "proved", "Accepted proof evidence")
+    _require(checked["certificates"][0]["status"] == "linked", "CAS lookup")
+    fs.write(work + "/different.json", fs.read_to_string(root + "/" + _AUDIT) + " ")
+    changed = decode_object(_doc(ctx, h, plain + ["--proof-audit", directory + "/different.json"] + lookup))
+    _require(changed["certificates"][0]["status"] == "missing", "CAS must bind exact audit bytes")
+    fs.write(work + "/invalid.json", "{}")
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/invalid.json"], invalid = True)
+
+    report_text = fs.read_to_string(root + "/" + _AUDIT)
+    fs.write(work + "/unreplayed.json", report_text.replace('"kernel_replayed": true', '"kernel_replayed": false'))
+    unreplayed = decode_object(_doc(ctx, h, plain + ["--proof-audit", directory + "/unreplayed.json"]))
+    _require(unreplayed["files"][1]["badges"][0]["level"] == "unverified", "Unreplayed evidence granted a badge")
+    fs.write(work + "/forged.json", report_text.replace('"axioms": []', '"axioms": ["sorryAx"]'))
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/forged.json"], invalid = True)
+    fs.write(work + "/Specs.olean", "bad")
+    _doc(ctx, h, ["store-olean"] + audit + ["--root", directory, "--store", store, "--json"], invalid = True)
+
+    for target in ["first", "second"]:
+        _doc(ctx, h, [_PACKAGE, "--bundle", directory + "/" + target] + audit + lookup)
+    for rel in ["index.html", "search.html", "search-index.json", ledger["href"], fees["href"]]:
+        _require(fs.read_to_string(work + "/first/" + rel) == fs.read_to_string(work + "/second/" + rel), "Nondeterministic bundle " + rel)
+    overview = fs.read_to_string(work + "/first/index.html")
+    _require("def charge" in overview and "&lt;tags&gt; &amp;" in overview, "Lean sources missing from package overview")
+    for src, dest in [(ledger, fees), (fees, ledger)]:
+        html = fs.read_to_string(work + "/first/" + src["href"])
+        refs = src["document"]["intra_doc_links"]["references"]
+        ref = refs[0]
+        _require('href="' + ref["href"] + '"' in html, "Missing cross-file link")
+        _require('id="' + ref["anchor"] + '"' in fs.read_to_string(work + "/first/" + dest["href"]), "Missing target")
+        _require("&lt;tags&gt; &amp;" in html and "<tags>" not in html and "def charge" in html, "Unescaped Lean source")
+    certificate = "certificates/" + checked["certificates"][0]["blake3"] + ".olean"
+    _require(fs.read_to_string(work + "/first/" + certificate) == _ARTIFACT, "Downloaded bytes")
+    _require('../../../' + certificate in html, "Relative certificate link")
+    fs.write(work + "/store/objects/v1/artifact/blob/" + _OBJECT[:2] + "/" + _OBJECT, "bad")
+    _doc(ctx, h, plain + audit + lookup, invalid = True)
+    ctx.std.io.stdout.write("Stage 2 documentation checks passed\n")
+    return 0
+
+check_doc_stage2 = task(
+    kind = "check-doc-stage2",
+    group = ["acceptance"],
+    summary = "Check Stage 2 alias footprints, linked packages, audit evidence and offline HTML",
+    implementation = _check,
+    args = {"tool_args": args.trailing_var_args(description = "Pass -- --binary <vesper> or -- --wasm <WASI entry point>.")},
+)
