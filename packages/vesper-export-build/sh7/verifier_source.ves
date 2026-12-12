@@ -1,9 +1,9 @@
 // Retain source-level capability policy before the native request drops
 // the typed AST. Names and types in Prog are indices in the live Ctx.
-use @vesper/backend-checks-input::source_wire::{from_typed};
+use @vesper/backend-checks-input::source_wire::{from_typed_at};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{TyKind};
-use @vesper/check-data::util::{add, n32};
+use @vesper/check-data::util::{add, n32, w};
 use @vesper/check-data::world::{set_by_symbol};
 use @vesper/check-effects::check::{check_world, cmp_names};
 use @vesper/check-effects::kinds::{
@@ -14,6 +14,8 @@ use @vesper/check-effects::kinds::{
 };
 use @vesper/check-effects::prog::{CallRow, EffDecl, ExprNode, Fun, NONE32, ParamRow, PatNode, Prog};
 use @vesper/check-effects::walker::{syms_new, walk_new};
+use @vesper/check-names-packages::load::{decode_bytes};
+use @vesper/check-names-packages::state::{put_sym, st_new};
 use @vesper/place-ir::codes::{Lit, Pat};
 use @vesper/place-ir-lower::ast::{
     Ast, BLOCK_STATEMENT_PATTERN_OFFSET, BLOCK_STATEMENT_VALUE_OFFSET, BLOCK_STATEMENT_WORDS,
@@ -30,6 +32,7 @@ const LITERAL_FLOAT: u32 = 2;
 const LITERAL_BOOL: u32 = 3;
 const LITERAL_STRING: u32 = 4;
 const LITERAL_BYTES: u32 = 5;
+const SOURCE_SEPARATOR: u8 = 10;
 
 fn literal(kind: u64) -> u32 {
     if kind == Lit::Float {
@@ -239,7 +242,57 @@ fn functions(in a: Ast, inout c: Ctx, inout p: Prog, count: u64) -> bool {
     true
 }
 
-pub fn verifier_source(inout lw: Lowered, det_float: bool) -> ChunkSeq[u8] {
+// Match packages::Sources::combined. Module order need not be file order:
+// the loader assigns every file a base in the combined source and leaves a
+// newline after its text. A generated module may have no caller path.
+fn source_snapshot(
+    in graph: Slice[u8],
+    in path: Slice[u8],
+    inout file: ChunkSeq[u8],
+    inout text: ChunkSeq[u8]
+) -> bool {
+    if graph.len() == 0 {
+        return false;
+    }
+    let mut loader = st_new();
+    decode_bytes(inout loader, in graph);
+    file.extend(in path);
+    for i in 0..loader.mod_file.len() {
+        let index = match loader.mod_file.try_get(i) {
+            Option::Some(value) => w(value),
+            Option::None => return false,
+        };
+        let base = match loader.file_base.try_get(index) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let first = loader.mod_text_start.try_get(i).unwrap_or(graph.len());
+        let last = loader.mod_text_end.try_get(i).unwrap_or(0);
+        if first > last || last > graph.len() {
+            return false;
+        }
+        let limit = add(base, add(wrapping_sub(last, first), 1));
+        if limit <= base || limit > graph.len() {
+            return false;
+        }
+        if text.len() < limit {
+            text.resize(limit, SOURCE_SEPARATOR);
+        }
+        if !text.try_copy_from(base, in graph[first..last]) {
+            return false;
+        }
+        if file.len() == 0 && i == w(loader.root_mod) {
+            let display = match loader.file_display.try_get(index) {
+                Option::Some(value) => value,
+                Option::None => return false,
+            };
+            put_sym(inout file, in loader.interner, display);
+        }
+    }
+    file.len() != 0 && text.len() != 0
+}
+
+pub fn verifier_source(inout lw: Lowered, det_float: bool, in path: Slice[u8]) -> ChunkSeq[u8] {
     let mut p = Prog {
         exprs: ChunkSeq::new[ExprNode](),
         pats: ChunkSeq::new[PatNode](),
@@ -301,7 +354,12 @@ pub fn verifier_source(inout lw: Lowered, det_float: bool) -> ChunkSeq[u8] {
     if diagnostics.len() != 0 {
         return ChunkSeq::new[u8]();
     }
-    match from_typed(inout lw.low.ctx, in p, true) {
+    let mut file = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
+    if !source_snapshot(in lw.verifier_graph.as_slice(), in path, inout file, inout text) {
+        return ChunkSeq::new[u8]();
+    }
+    match from_typed_at(inout lw.low.ctx, in p, true, in file.as_slice(), in text.as_slice()) {
         Option::Some(section) => {
             if section.canonical_nan == det_float {
                 section.bytes
