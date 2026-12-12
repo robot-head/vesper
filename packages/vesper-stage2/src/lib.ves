@@ -22,7 +22,7 @@ use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
     assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
-    assembly_parse_errors
+    assembly_module_count, assembly_parse_errors
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -55,18 +55,20 @@ use self::handler_rows::{infer_handler_rows};
 use self::tables::{lower_table_reads, restore_seq_eq};
 pub use self::ffi::{
     ForeignSource, called_libraries, foreign_gate_plan, foreign_source, foreign_target_refusal,
-    put_foreign_facts
+    put_foreign_facts, same_foreign_sources
 };
 pub use self::handler_facts::{put_handler_facts};
 use self::ffi::{
     Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_is_empty,
-    foreign_none, foreign_read, rename_foreign_calls
+    foreign_none, foreign_read, foreign_replay_supported, rename_foreign_calls
 };
 use self::loader::{
     PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
     encode_discovered_graph_profile, encode_library_export_graph, load_package_graph_bytes_profile
 };
-pub use self::loader::{GeneratedModule};
+pub use self::loader::{
+    GeneratedModule, ModuleOverlay, lint_override_dir, lint_override_fragment, load_lint_overlay
+};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy, PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
@@ -166,7 +168,7 @@ pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[Std
         },
     };
     let mut a = assembly_begin_bytes(in encoded.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -445,6 +447,15 @@ pub fn load_graph_compact(
 // No source appended to the root module.
 const NO_ROOT_EXTRA: Str = "";
 
+// Share discovery with the build's target-specific foreign input reader.
+pub fn load_lint_graph_compact(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    load_graph_compact_with(in root, in os, in NO_ROOT_EXTRA.as_bytes(), true, false, in discovered)
+}
+
 fn graph_bytes(
     in root_dir: Slice[u8],
     in os: Slice[u8],
@@ -504,6 +515,27 @@ pub fn load_library_export_graph(
     let scratch = stage2_heap_mark();
     let encoded = encode_library_export_graph(in graph, in native_os, inout share)?;
     keep_encoded_graph(sink encoded, scratch)
+}
+
+// Once the compiler index is retained outside the lowering arena, only
+// the exact replay bytes need to survive. Reuse the dead prefix if the
+// entire destination fits before the first byte of the witness. Never
+// truncate, or reclaim an arena that could still own part of the result.
+pub fn keep_lint_witness(sink witness: ChunkSeq[u8], scratch: u64, start: u64) -> ChunkSeq[u8] {
+    if scratch == 0 || start <= scratch {
+        return witness;
+    }
+    let room = start -% scratch;
+    if room < LOAD_KEEP_SLACK || witness.len() > room -% LOAD_KEEP_SLACK {
+        return witness;
+    }
+    let saved = stage2_heap_swap(scratch);
+    let mut copy = ChunkSeq::with_capacity[u8](witness.len());
+    copy.extend(in witness.as_slice());
+    let end = stage2_heap_mark();
+    let _ = stage2_heap_swap(saved);
+    stage2_heap_reset(end);
+    copy
 }
 
 fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkSeq[u8]] {
@@ -989,6 +1021,37 @@ pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFro
     assemble_native_front(in encoded, retain, sink foreign_none(), in NO_TENSOR_SOURCE.as_bytes())
 }
 
+// Both lint passes use the same descriptor source, either native build
+// inputs (including the handler tier), or the direct Bridge session.
+pub fn assemble_foreign_library_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool
+) -> Option[LibraryFront] {
+    if texts.len() == 0 && sources.len() == 0 {
+        return Option::Some(assemble_library_front(in encoded, false));
+    }
+    let foreign = if sources.len() != 0 {
+        foreign_read(in sources)?
+    } else {
+        let mut direct = ChunkSeq::new[ForeignSource]();
+        for text in texts.as_slice() {
+            direct.push(foreign_source(@vesper/ffi-lowering::H_DIRECT, in text));
+        }
+        foreign_read(in direct)?
+    };
+    if replay && !foreign_replay_supported(in foreign, in sources) {
+        return Option::None;
+    }
+    Option::Some(assemble_native_front(
+        in encoded,
+        false,
+        sink foreign,
+        in NO_TENSOR_SOURCE.as_bytes()
+    ))
+}
+
 // The front of a library whose root module `tensor_source` writes tensor types.
 pub fn assemble_tensor_library_front(
     in encoded: Slice[u8],
@@ -1050,7 +1113,7 @@ fn assemble_native_front(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded, in tensor_source);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded) {
             Option::Some(m) => {
@@ -1175,7 +1238,7 @@ fn optimize_library_front_with(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -1990,7 +2053,7 @@ fn stage2_lower_entry_impl(
     let m_front = front_perm_end;
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut prelude: Option[u32] = Option::None;
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {

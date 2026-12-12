@@ -38,8 +38,10 @@ use @vesper/check-data::types::{
     MAX_MONO_INSTANCES, MAX_MONO_TYPE_SIZE, bind_type_parameters, substitute, substitute_row,
     vars_new
 };
-use @vesper/check-data::util::{copy_seq, n32, u32_at, u64_at, w};
-use @vesper/check-data::world::{Bounds, Generic, World, bounds_new, mode_of, set_by_symbol};
+use @vesper/check-data::util::{copy_seq, n32, push_sort_word, stable_name_order, u32_at, u64_at, w};
+use @vesper/check-data::world::{
+    Bounds, Generic, MonoIndex, World, bounds_new, mode_of, mono_index_new, set_by_symbol
+};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Ex, FnR, X_CALL};
 use @vesper/place-ir-lower::ops::{
     BOX_OBJECT_TYPE, OBJECT_TYPE, is_stream_trait, INTO_STREAM, STREAM_NEXT, StreamTarget,
@@ -1629,6 +1631,7 @@ pub fn mentions_generic(in a: IrAst, in types: Types, in f: FnR, ty: u32) -> boo
 
 struct Planner {
     plan: MonoPlan,
+    index: MonoIndex,
     // Worklist of instance contexts still to visit (1-based instance ids).
     work: ChunkSeq[u32],
     depths: ChunkSeq[u64],
@@ -1687,9 +1690,12 @@ fn instance(
             Option::None => {},
         }
     }
-    for ii in 0..p.plan.insts.len() {
+    let mut link = u32_at(in p.index.heads, w(origin));
+    while link != 0 {
+        let ii = w(link) -% 1;
+        link = u32_at(in p.index.next, ii);
         let inst = inst_at(in p.plan, ii);
-        if inst.origin != origin || inst.vn != args.len() || inst.en != evs.len() {
+        if inst.vn != args.len() || inst.en != evs.len() {
             continue;
         }
         let mut same = true;
@@ -1718,7 +1724,7 @@ fn instance(
         }
     }
     let depth = wrapping_add(p.depth, 1);
-    if depth > MAX_MONO_DEPTH || p.plan.insts.len() >= MAX_MONO_INSTANCES {
+    if depth > MAX_MONO_DEPTH || p.index.full(origin) {
         p.limit_hit = true;
         return origin;
     }
@@ -1752,14 +1758,12 @@ fn instance(
         }
     }
     let mut name = names.intern(in buf.as_slice());
-    for ii in 0..p.plan.insts.len() {
-        if inst_at(in p.plan, ii).name == name {
-            buf.push(DOLLAR);
-            push_dec(inout buf, p.plan.insts.len());
-            name = names.intern(in buf.as_slice());
-            break;
-        }
+    while u32_at(in p.index.by_name, w(name)) != 0 {
+        buf.push(DOLLAR);
+        push_dec(inout buf, p.plan.insts.len());
+        name = names.intern(in buf.as_slice());
     }
+    p.index.record(origin, name);
     let v0 = p.plan.pairs.len();
     for k in 0..args.len() {
         match args.try_get(k) {
@@ -2708,31 +2712,34 @@ fn dyn_vtable(
     Result::Ok(())
 }
 
+// Big-endian unsigned keys have the same ordering as rename_lt. Caller
+// chains visit sites in reverse, making insertion sort quadratic. Preserve
+// the first matching row on ties for find_site_rename.
 fn sort_renames(inout rs: ChunkSeq[Rename]) {
-    // Insertion sort: the renames of a package number in the hundreds.
     let n = rs.len();
-    for i in 1..n {
-        let x = match rs.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => continue,
-        };
-        let mut j = i;
-        loop {
-            if j == 0 {
-                break;
-            }
-            let y = match rs.try_get(wrapping_sub(j, 1)) {
-                Option::Some(v) => v,
-                Option::None => break,
-            };
-            if !rename_lt(in x, y.ctx, y.s0, y.s1, y.site) {
-                break;
-            }
-            let _ = rs.try_set(j, y);
-            j = wrapping_sub(j, 1);
-        }
-        let _ = rs.try_set(j, x);
+    if n < 2 {
+        return;
     }
+    let mut keys = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::with_capacity[u64](n +% 1);
+    for i in 0..n {
+        if let Option::Some(row) = rs.try_get(i) {
+            offsets.push(keys.len());
+            push_sort_word(inout keys, w(row.ctx));
+            push_sort_word(inout keys, row.s0);
+            push_sort_word(inout keys, row.s1);
+            keys.push(row.site);
+        }
+    }
+    offsets.push(keys.len());
+    let order = stable_name_order(in keys.as_slice(), in offsets.as_slice(), n);
+    let mut sorted = ChunkSeq::with_capacity[Rename](n);
+    for index in order.as_slice() {
+        if let Option::Some(row) = rs.try_get(index) {
+            sorted.push(row);
+        }
+    }
+    rs = sorted;
 }
 
 pub copy enum MonoFailure {
@@ -2754,6 +2761,7 @@ pub fn mono_plan(
     plan.active = true;
     let mut p = Planner {
         plan: plan,
+        index: mono_index_new(),
         work: ChunkSeq::new[u32](),
         depths: ChunkSeq::new[u64](),
         depth: 0,
@@ -2872,4 +2880,139 @@ pub fn mono_plan(
     let mut result = done;
     sort_renames(inout result.renames);
     Result::Ok(sink result)
+}
+
+test {
+    use @vesper/check-data::names::{names_new};
+    use @vesper/check-data::types::{types_new};
+    use @vesper/check-data::util::{push_decimal};
+    use @vesper/check-data::world::{known_new, world_new};
+    use @vesper/place-ir-lower::ast::{Gn, ast_empty};
+
+    fn define(inout a: IrAst, name: u32, count: u64) {
+        a.fns.push(FnR {
+            key: name,
+            name: name,
+            has_body: true,
+            constant: false,
+            body: 0,
+            param_start: 0,
+            param_count: 0,
+            result: 0,
+            effects: 0,
+            generic_start: 0,
+            generic_count: count,
+            cap_start: 0,
+            cap_count: 0,
+            owner: name,
+            ext_start: 0,
+            ext_count: 0
+        });
+        set_by_symbol(inout a.fn_by_key, name, n32(a.fns.len()));
+    }
+
+    fn plan_probe(width: u64, same_origin: bool, nested: bool) -> bool {
+        let mut names = names_new();
+        let mut types = types_new(inout names);
+        let world = world_new(known_new(inout names));
+        let mut a = ast_empty();
+        let mut tr = trait_info_new(true);
+        let mut calls = trait_calls_new();
+        let mut caller = names.intern(in "caller".as_bytes());
+        let variable = names.intern(in "T".as_bytes());
+        let fixed = names.intern(in "One".as_bytes());
+        define(inout a, caller, 0);
+        a.gens.push(Gn { name: variable, bound: 0, is_row: false });
+        for i in 0..width {
+            let mut digits = ChunkSeq::new[u8]();
+            digits.extend(in "generic_".as_bytes());
+            push_decimal(inout digits, i);
+            let sym = names.intern(in digits.as_slice());
+            let callee = if same_origin { fixed } else { sym };
+            let ty = types.named0(if same_origin { sym } else { fixed });
+            if !same_origin || i == 0 {
+                define(inout a, callee, 1);
+                mark_for_instantiation(inout tr, callee);
+            }
+            calls.pairs.push(Pair { name: variable, ty: ty });
+            for j in 0..2 {
+                let s = i *% 2 +% j;
+                calls.gcalls.push(GenCall { caller, callee, s0: s, s1: s +% 1, v0: i, vn: 1 });
+            }
+            if nested {
+                caller = callee;
+            }
+        }
+        let expected_limit = (same_origin && width > MAX_MONO_INSTANCES)
+            || (nested && width > MAX_MONO_DEPTH);
+        match mono_plan(in a, in tr, in calls, inout names, inout types, in world) {
+            Result::Ok(plan) => {
+                if expected_limit || plan.insts.len() != width || plan.renames.len() != width *% 2 {
+                    return false;
+                }
+                for i in 0..width {
+                    let s = i *% 2;
+                    let Option::Some(one) = find_rename(
+                        in plan,
+                        if nested { n32(i) } else { 0 },
+                        s,
+                        s +% 1
+                    ) else {
+                        return false;
+                    };
+                    let Option::Some(two) = find_rename(
+                        in plan,
+                        if nested { n32(i) } else { 0 },
+                        s +% 1,
+                        s +% 2
+                    ) else {
+                        return false;
+                    };
+                    if one.target != two.target || !one.inst || !two.inst {
+                        return false;
+                    }
+                }
+                true
+            },
+            Result::Err(MonoFailure::InstanceLimit) => expected_limit,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_independent_generics_do_not_share_the_instance_limit() -> bool {
+        plan_probe(MAX_MONO_INSTANCES +% 1, false, false)
+    }
+
+    fn test_distinct_specializations_are_still_bounded() -> bool {
+        plan_probe(MAX_MONO_INSTANCES, true, false)
+            && plan_probe(MAX_MONO_INSTANCES +% 1, true, false)
+    }
+
+    fn test_nested_generic_calls_still_have_a_depth_limit() -> bool {
+        plan_probe(MAX_MONO_DEPTH, false, true) && plan_probe(MAX_MONO_DEPTH +% 1, false, true)
+    }
+
+    fn test_equal_rename_sites_keep_the_first_evidence() -> bool {
+        let mut plan = mono_plan_new();
+        for i in 0..4 {
+            let start = if i == 2 { 0u64 } else { 1u64 };
+            plan.renames.push(Rename {
+                ctx: 0,
+                s0: start,
+                s1: start +% 1,
+                site: TraitCallSite::Explicit,
+                target: n32(i),
+                pass0: 0,
+                inst: true
+            });
+        }
+        sort_renames(inout plan.renames);
+        let Option::Some(first) = find_rename(in plan, 0, 1, 2) else {
+            return false;
+        };
+        let Option::Some(earlier) = find_rename(in plan, 0, 0, 1) else {
+            return false;
+        };
+        first.target == 0 && earlier.target == 2
+    }
 }

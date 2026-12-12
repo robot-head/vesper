@@ -13,7 +13,9 @@
 // loans (part 3), effects (lane 8) and literal typing (part 4) are not
 // here; the clean corpus needs none of them for its expression types.
 
-use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, inc, n32, push_sort_word, stable_name_order, u32_at, u64_at, u8_at, w
+};
 use @vesper/check-data::names::{
     GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
 };
@@ -568,8 +570,10 @@ pub copy struct LoopF {
     values_mark: u64,
 }
 
-// The words of one `checked_spans` entry: start, end, signature.
-const CHECKED_SPAN_WIDTH: u64 = 3;
+// Sorted by start. The last word is the largest end up to and including
+// this entry, to preserve enclosing functions and coincident spans.
+const CHECKED_SPAN_WIDTH: u64 = 4;
+const CHECKED_SPAN_PREFIX_END: u64 = 3;
 const CHECKED_SPAN_END: u64 = 1;
 const CHECKED_SPAN_SIGNATURE: u64 = 2;
 
@@ -603,8 +607,7 @@ pub struct Ck {
     // The function being checked (its `fns` index).
     current: u32,
     checked_functions: ChunkSeq[CheckedFunction],
-    // `checked_functions` as (start, end, signature) words, which `checked_mode_at`
-    // scans without a record copy per entry (a package checks thousands).
+    // Interval index over the final round of checked functions.
     checked_spans: ChunkSeq[u64],
     effect_decls: ChunkSeq[EffDecl],
     clauses: ChunkSeq[ClauseX],
@@ -2010,23 +2013,71 @@ fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
     bounds
 }
 
-// The ownership walk runs after typing, when the live bounds belong to
-// the last function. Reuse only the checked signature covering this span.
-pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+// Build the span index after convergence. Function tables can be ordered
+// by name, and different generated bodies can have identical source ranges.
+fn index_checked_spans(inout ck: Ck) {
+    ck.checked_spans.clear();
+    let mut keys = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
+    for f in ck.checked_functions.as_slice() {
+        offsets.push(keys.len());
+        push_sort_word(inout keys, f.start);
+    }
+    offsets.push(keys.len());
+    let order = stable_name_order(
+        in keys.as_slice(),
+        in offsets.as_slice(),
+        ck.checked_functions.len()
+    );
+    let mut largest: u64 = 0;
+    for i in order.as_slice() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if f.end > largest {
+                largest = f.end;
+            }
+            ck.checked_spans.push(f.start);
+            ck.checked_spans.push(f.end);
+            ck.checked_spans.push(w(f.signature));
+            ck.checked_spans.push(largest);
+        }
+    }
+}
+
+// A signature applies only if all checked functions covering the byte
+// agree. Core typing never adds a skipped function to checked_functions.
+pub fn checked_signature_at(in ck: Ck, at: u64) -> u32 {
+    let mut lo: u64 = 0;
+    let mut hi = ck.checked_spans.len() / CHECKED_SPAN_WIDTH;
+    while lo < hi {
+        let mid = lo +% ((hi -% lo) / 2);
+        if u64_at(in ck.checked_spans, mid *% CHECKED_SPAN_WIDTH) <= at {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
     let mut sig = NONE32;
-    for i in 0..ck.checked_spans.len() / CHECKED_SPAN_WIDTH {
-        let base = wrapping_mul(i, CHECKED_SPAN_WIDTH);
-        if at >= u64_at(in ck.checked_spans, base)
-            && at < u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_END))
-        {
-            let signature = n32(u64_at(in ck.checked_spans, add(base, CHECKED_SPAN_SIGNATURE)));
+    while lo != 0 {
+        lo = lo -% 1;
+        let base = lo *% CHECKED_SPAN_WIDTH;
+        if u64_at(in ck.checked_spans, base +% CHECKED_SPAN_PREFIX_END) <= at {
+            break;
+        }
+        if at < u64_at(in ck.checked_spans, base +% CHECKED_SPAN_END) {
+            let signature = n32(u64_at(in ck.checked_spans, base +% CHECKED_SPAN_SIGNATURE));
             if sig != NONE32 && sig != signature {
-                sig = NONE32;
-                break;
+                return NONE32;
             }
             sig = signature;
         }
     }
+    sig
+}
+
+// The ownership walk runs after typing, when the live bounds belong to
+// the last function. Reuse only the checked signature covering this span.
+pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+    let sig = checked_signature_at(in ck, at);
     let bounds = if sig == NONE32 {
         bounds_new()
     } else {
@@ -4723,12 +4774,21 @@ fn match_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
             arm_bodies.push(arm.body);
         }
     }
+    // A guard can fail after its pattern matches. Only unguarded rows
+    // contribute to coverage. Keep every row for typing and checking that
+    // the alternatives of one arm bind the same names.
+    let mut coverage = ChunkSeq::new[u32]();
+    for i in 0..arm_pats.len() {
+        if match_guard(in ck, u32_at(in arm_bodies, i)) == NONE32 {
+            coverage.push(u32_at(in arm_pats, i));
+        }
+    }
     if !arms_cover(
         inout ck.ctx.types,
         inout ck.ctx.names,
         in ck.ctx.world,
         inout ck.pats,
-        in arm_pats,
+        in coverage,
         scrutinee_ty
     ) {
         error(
@@ -6220,7 +6280,7 @@ fn changeable_source(in ck: Ck, b: Bind) -> bool {
     }
 }
 
-// The E0213 of a `for` over a view of non-copy elements that is not bound
+// The E0213 of a `for` that cannot lend its non-copy elements
 // (`Checker::for_sequence`): the checker gives up on the loop, so its body is
 // not checked at all. The body is typed with an open loop variable for the
 // later passes, and the rows that typing it adds are dropped.
@@ -6392,6 +6452,21 @@ fn for_static_text(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, str_ty)
 }
 
+fn non_iterable_loop(inout ck: Ck, ex: Ex, actual: u32) -> u32 {
+    let iter = ck.ex(ex.x);
+    let hole = ck.ctx.types.infer;
+    fail(
+        inout ck,
+        "E0213 'for' iterates a range, array, sequence, slice or stream, found $t",
+        w(actual),
+        0,
+        0,
+        iter.start,
+        iter.end
+    );
+    for_body(inout ck, ex, hole)
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -6399,6 +6474,14 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         iter
     };
+    if iter.kind == E_INT {
+        let actual = expr(inout ck, ex.x);
+        if !ck.skip && ck.ctx.types.kind(actual) == TyKind::Lit && not_iterable(inout ck, actual) {
+            return non_iterable_loop(inout ck, ex, actual);
+        }
+        ck.skip = true;
+        return hole;
+    }
     // An array literal is evaluated once into a hidden binding the loop
     // owns (`Plan::Array { place: false }`); its elements must be copy and
     // of one resolved type.
@@ -6415,12 +6498,12 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         } else {
             array_element(in ck, actual)
         };
-        if element == NONE32
-            || unresolved(in ck.ctx.types, element)
-            || mode(inout ck, element) != TyMode::Copy
-        {
+        if element == NONE32 || unresolved(in ck.ctx.types, element) {
             ck.skip = true;
             return hole;
+        }
+        if mode(inout ck, element) != TyMode::Copy {
+            return non_copy_view(inout ck, ex, element);
         }
         return for_body(inout ck, ex, element);
     }
@@ -6451,16 +6534,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         && !unresolved(in ck.ctx.types, b.ty)
         && (int_kind(in ck, b.ty) != NONE32 || not_iterable(inout ck, b.ty))
     {
-        fail(
-            inout ck,
-            "E0213 'for' iterates a range, array, sequence, slice or stream, found $t",
-            w(b.ty),
-            0,
-            0,
-            iter.start,
-            iter.end
-        );
-        return for_body(inout ck, ex, hole);
+        return non_iterable_loop(inout ck, ex, b.ty);
     }
     // A sequence or array binding is iterated in place, by index, whatever
     // its pass (`Plan::Seq`/`Plan::Array { place: true }`); a slice must be
@@ -6492,10 +6566,13 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         mode(inout ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
     };
     if !element_ok {
-        // An interval view of a sequence place the function may change.
-        if interval
-            && seq_place
-            && changeable_source(in ck, b)
+        // Only a bare binding or wildcard can receive a lent element.
+        // A changing interval view cannot lend an element at all.
+        let pattern = ck.pats.pat(ex.y).kind;
+        let destructures = lent_whole_seq && pattern != P_BIND && pattern != P_WILD;
+        let changing = interval && seq_place && changeable_source(in ck, b);
+        if (destructures || changing)
+            && element != NONE32
             && !unresolved(in ck.ctx.types, element)
             && mode(inout ck, element) != TyMode::Copy
         {
@@ -9145,6 +9222,15 @@ fn run_body(
     ck.rerunnable = prior;
 }
 
+fn clear_expression_facts(inout ck: Ck, first: u32, limit: u64) {
+    for e in w(first)..limit {
+        let ok = ck.ex_types.try_set(e, NONE32);
+        let cleared = ck.field_base_types.try_set(e, NONE32);
+        let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
+        let cleared_view = ck.shared_view_args.try_set(e, false);
+    }
+}
+
 fn run_body_once(
     inout ck: Ck,
     sig_index: u32,
@@ -9163,12 +9249,9 @@ fn run_body_once(
     begin_run(inout ck.facts, body);
     ck.env.truncate(0);
     ck.r#out.truncate(body_mark);
-    for e in w(first)..ck.ex_types.len() {
-        let ok = ck.ex_types.try_set(e, NONE32);
-        let cleared = ck.field_base_types.try_set(e, NONE32);
-        let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
-        let cleared_view = ck.shared_view_args.try_set(e, false);
-    }
+    // read_expr appends each parent after its children, so body is the
+    // last expression owned by this function, even for probe retries.
+    clear_expression_facts(inout ck, first, inc(w(body)));
     let sig = ck.fsig(sig_index);
     for i in 0..w(sig.param_count) {
         let param = ck.param(add(w(sig.param_start), i));
@@ -9346,15 +9429,12 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     }
     ck.checked_functions
         .push(CheckedFunction { start: start, end: end, signature: sig_index, body: body });
-    ck.checked_spans.push(start);
-    ck.checked_spans.push(end);
-    ck.checked_spans.push(widen_u64(sig_index));
     if ck.fn_actual != NONE32 {
         put(inout ck.r#out, "R ");
         debug_type(in ck.ctx.types, in ck.ctx.names, ck.fn_actual, inout ck.r#out);
         ck.r#out.push(10);
     }
-    for e in w(first)..ck.exs.len() {
+    for e in w(first)..inc(w(body)) {
         let ty = u32_at(in ck.ex_types, e);
         if ty != NONE32 {
             let ex = ck.ex(n32(e));
@@ -9413,6 +9493,13 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
     let out_mark = ck.r#out.len();
     let mut round: u64 = 0;
     loop {
+        // A previous round may have typed later functions. Earlier callers
+        // must still see a fresh expression table during inference, even
+        // when operation facts look up another body before we check it.
+        if round != 0 && fn_count != 0 {
+            let limit = ck.ex_types.len();
+            clear_expression_facts(inout ck, u32_at(in firsts, 0), limit);
+        }
         round = inc(round);
         ck.r#out.truncate(out_mark);
         ck.next_spans.truncate(0);
@@ -9466,5 +9553,51 @@ pub fn check_exprs(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) {
             ck.row_types.push(u32_at(in ck.next_types, i));
         }
     }
+    index_checked_spans(inout ck);
     write_rows(inout ck);
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+
+    fn test_checked_signature_keeps_enclosing_and_duplicate_ranges() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        ck.checked_functions.push(CheckedFunction { start: 28, end: 34, signature: 2, body: 3 });
+        ck.checked_functions.push(CheckedFunction { start: 4, end: 48, signature: 0, body: 0 });
+        ck.checked_functions.push(CheckedFunction { start: 4, end: 48, signature: 0, body: 1 });
+        ck.checked_functions.push(CheckedFunction { start: 14, end: 18, signature: 1, body: 2 });
+        index_checked_spans(inout ck);
+        checked_signature_at(in ck, 3) == NONE32
+            && checked_signature_at(in ck, 4) == 0
+            && checked_signature_at(in ck, 14) == NONE32
+            && checked_signature_at(in ck, 18) == 0
+            && checked_signature_at(in ck, 28) == NONE32
+            && checked_signature_at(in ck, 47) == 0
+            && checked_signature_at(in ck, 48) == NONE32
+    }
+
+    fn test_expression_retries_reset_only_their_body() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        for i in 0..4 {
+            let id = push_ex(inout ck, blank(E_NAME, i, i +% 1));
+            let _ = ck.ex_types.try_set(w(id), id);
+            let _ = ck.field_base_types.try_set(w(id), id);
+            let _ = ck.frozen_facts.try_set(w(id), FROZEN_MUTABLE_PLACE);
+            let _ = ck.shared_view_args.try_set(w(id), true);
+        }
+        clear_expression_facts(inout ck, 1, 3);
+        for i in 0..4 {
+            let cleared = i == 1 || i == 2;
+            let ty = if cleared { NONE32 } else { n32(i) };
+            if u32_at(in ck.ex_types, i) != ty
+                || u32_at(in ck.field_base_types, i) != ty
+                || (u8_at(in ck.frozen_facts, i) == FROZEN_UNKNOWN) != cleared
+                || ck.shared_view_args.try_get(i).unwrap_or(false) == cleared
+            {
+                return false;
+            }
+        }
+        clear_expression_facts(inout ck, 0, 4);
+        u32_at(in ck.ex_types, 0) == NONE32 && u32_at(in ck.ex_types, 3) == NONE32
+    }
 }

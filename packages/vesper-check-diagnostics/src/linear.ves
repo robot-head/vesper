@@ -17,9 +17,9 @@
 
 use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD};
 use @vesper/check-core-typing::exprs::{
-    Ck, Ex, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function, checked_mode_at,
-    effect_decl, ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect, place_of,
-    region_call_at
+    Ck, Ex, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function,
+    checked_mode_at, ctor_of, effect_decl, ex_site, fn_index, frozen_fact, is_box_new,
+    is_capability_effect, match_guard, place_of, region_call_at
 };
 use @vesper/check-core-typing::methods::{
     conversion_of,
@@ -33,7 +33,7 @@ use @vesper/check-core-typing::methods::{
 use @vesper/check-data::names::{SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
 use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
-use @vesper/check-data::util::{u32_at, u64_at, u8_at};
+use @vesper/check-data::util::{push_sort_word, stable_name_order, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
 
 // `world::constructor` packs the variant index in its low 32 bits.
@@ -198,6 +198,8 @@ pub const FINDING_LOAN: u8 = 6;
 pub const FINDING_OVERLAP: u8 = 15;
 // A write, `inout` loan or move of the place a bound view is taken of (E1531).
 pub const FINDING_VIEW_SOURCE: u8 = 16;
+// A guard writes or moves an arm or outer binding.
+pub const FINDING_GUARD: u8 = 17;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -2338,6 +2340,56 @@ fn if_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     join(inout ck, inout st, in left, in right, true, ex.start, ex.end);
 }
 
+// A failed match guard continues to the next pattern with the original
+// environment. Require a tree of copy operands, including field reads
+// and constructor applications with resolved, by-value operands. Keep
+// ordinary calls and function values out of this proof. The walk still
+// visits checkpoints inside the guard.
+fn copy_guard(inout ck: Ck, in st: Proof, e: u32) -> bool {
+    let ty = ex_type(in ck, e);
+    if ty == NONE32 || is_infer(in ck, ty) || mode_at(inout ck, ty, st.scope) != TyMode::Copy {
+        return false;
+    }
+    let node = ck.ex(e);
+    if node.kind == E_FIELD {
+        // A checked field place has a type for the whole projection
+        // and a resolved root site. Its intermediate names are not
+        // separately typed expressions. Never accept a computed base.
+        let mut place = node.x;
+        while ck.ex(place).kind == E_FIELD {
+            place = ck.ex(place).x;
+        }
+        return ck.ex(place).kind == E_NAME && ex_site(in ck, place) != NONE64;
+    }
+    if node.kind == E_UNARY {
+        return copy_guard(inout ck, in st, node.x);
+    }
+    if node.kind == E_BINARY {
+        return copy_guard(inout ck, in st, node.x) && copy_guard(inout ck, in st, node.z);
+    }
+    if node.kind == E_CALL {
+        let callee = ck.ex(node.x);
+        if callee.kind != E_NAME
+            || frozen_fact(in ck, node.x) != FROZEN_OWNED_CALLEE
+            || (callee.y == 0 && find(in st, callee.x) != NONE64)
+            || ctor_of(in ck, callee.y, callee.z) == NONE64
+        {
+            return false;
+        }
+        for i in 0..widen_u64(node.n) {
+            let arg = match ck.args.try_get(widen_u64(node.a) +% i) {
+                Option::Some(arg) => arg,
+                Option::None => return false,
+            };
+            if !copy_guard(inout ck, in st, arg.expr) {
+                return false;
+            }
+        }
+        return true;
+    }
+    node.kind == E_NAME || node.kind == E_BOOL || node.kind == E_INT || node.kind == E_FLOAT
+}
+
 fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
     let scrutinee = ck.ex(ex.x);
     if scrutinee.kind == E_INDEX {
@@ -2374,20 +2426,36 @@ fn match_expr(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.branch_floor = floor;
         bind_pattern(inout ck, inout st, arm.pat, scrutinee_ty, true, !borrowed);
         st.branches = wrapping_add(st.branches, 1);
-        walk(inout ck, inout st, arm.body, true);
+        // Core typing checks only the guard and the successful branch of
+        // this synthetic if. The unit fallback has no expression type.
+        let guarded = match_guard(in ck, arm.body);
+        let body = if guarded == NONE32 {
+            arm.body
+        } else {
+            let condition = ck.ex(arm.body).x;
+            if !copy_guard(inout ck, in st, condition)
+                || ck.ctx.types.name(ex_type(in ck, condition)) != ck.ctx.world.k.bool_
+            {
+                st.ok = false;
+                return;
+            }
+            walk(inout ck, inout st, condition, true);
+            guarded
+        };
+        walk(inout ck, inout st, body, true);
         st.branches = wrapping_sub(st.branches, 1);
         st.branch_floor = saved_branch_floor;
         let arm_body = ck.ex(arm.body);
         exhaust_report(inout ck, inout st, floor, arm_body.start, arm_body.end);
         st.binds.truncate(floor);
-        let body_ty = ex_type(in ck, arm.body);
+        let body_ty = ex_type(in ck, body);
         if body_ty == NONE32 {
             st.ok = false;
         }
         if !st.ok {
             return;
         }
-        if never_of(in ck, arm.body) {
+        if never_of(in ck, body) {
             continue;
         }
         if have {
@@ -3250,34 +3318,76 @@ fn other_function_param(in ck: Ck, i: u64, signature: u32) -> bool {
     false
 }
 
+// The diagnostic stream is shared by all functions of the same check.
+pub fn operation_spans(in ck: Ck) -> ChunkSeq[u64] {
+    let mut ops = row_spans(in ck, ROW_PARTIAL);
+    let overflow = row_spans(in ck, ROW_OVERFLOW);
+    for i in 0..overflow.len() {
+        ops.push(u64_at(in overflow, i));
+    }
+    ops
+}
+
 // Check the function's moves, joins and checkpoints. Publish its known
 // Fail unwinds only after the entire function's ownership walk succeeds.
 pub fn linear_proof(
     inout ck: Ck,
+    inout operations: ChunkSeq[u64],
     in user: ChunkSeq[u8],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind]
 ) -> bool {
     let mut moves = handler_moves_new();
-    proof_run(inout ck, in user, lo, hi, inout unwinds, inout moves)
+    let order = ChunkSeq::new[u64]();
+    proof_run(inout ck, inout operations, in order, in user, lo, hi, inout unwinds, inout moves)
 }
 
 // Appends to `moves` what each handler in the function at `lo..hi` moves out
 // of the bindings outside it. A function the walk cannot follow (or has no
 // body) records nothing, so its handlers have no exact moves. Writes no rows.
 pub fn handler_moves_of(inout ck: Ck, lo: u64, hi: u64, inout moves: HandlerMoves) {
+    let mut spans = ChunkSeq::new[u64]();
+    push_span(inout spans, lo, hi);
+    handler_moves_for_functions(inout ck, in spans, inout moves);
+}
+
+// Every function sees the same checked module and the same operation
+// rows. Reuse the parameter mask and checkpoint spans, preserving function
+// order and rolling back proof-local diagnostics after each body.
+pub fn handler_moves_for_functions(
+    inout ck: Ck,
+    in spans: ChunkSeq[u64],
+    inout moves: HandlerMoves
+) {
     let mut user = ChunkSeq::new[u8]();
     for _i in 0..ck.params.len() {
         user.push(1);
     }
-    let mut unwinds = ChunkSeq::new[FailUnwind]();
-    let mut found = handler_moves_new();
     let rows = ck.r#out.len();
-    if proof_run(inout ck, in user, lo, hi, inout unwinds, inout found) {
-        append_moves(inout moves, in found);
+    let mut operations = operation_spans(in ck);
+    let order = if span_count(in spans) > 1 {
+        expression_order(in ck)
+    } else {
+        ChunkSeq::new[u64]()
+    };
+    for k in 0..span_count(in spans) {
+        let lo = span_start(in spans, k);
+        let hi = span_end(in spans, k);
+        let mut unwinds = ChunkSeq::new[FailUnwind]();
+        // proof_run appends only after a successful walk.
+        let _exact = proof_run(
+            inout ck,
+            inout operations,
+            in order,
+            in user,
+            lo,
+            hi,
+            inout unwinds,
+            inout moves
+        );
+        ck.r#out.truncate(rows);
     }
-    ck.r#out.truncate(rows);
 }
 
 fn append_moves(inout into: HandlerMoves, in from: HandlerMoves) {
@@ -3309,11 +3419,47 @@ fn last_expr_inside(in ck: Ck, lo: u64, hi: u64) -> u32 {
     last
 }
 
-// Whether an expression inside `lo..hi` starts before `start`.
-fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
+// Expression arena order is postorder, and generated expressions can
+// have identical starts. Keep every row, ordered by the full byte offset.
+fn expression_order(in ck: Ck) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u8]();
+    let mut offsets = ChunkSeq::new[u64]();
     for i in 0..ck.exs.len() {
-        let at = ck.ex_start(wrapping_u32(i));
-        if at >= lo && ck.ex_end(wrapping_u32(i)) <= hi && at < start {
+        offsets.push(keys.len());
+        push_sort_word(inout keys, ck.ex_start(wrapping_u32(i)));
+    }
+    offsets.push(keys.len());
+    stable_name_order(in keys.as_slice(), in offsets.as_slice(), ck.exs.len())
+}
+
+// An expression wholly inside `lo..hi` that starts before the body.
+// A single proof needs no index. Repeated proofs share the module order.
+fn expr_before_inside(in ck: Ck, in order: ChunkSeq[u64], lo: u64, hi: u64, start: u64) -> bool {
+    if order.len() == 0 {
+        for i in 0..ck.exs.len() {
+            let at = ck.ex_start(wrapping_u32(i));
+            if at >= lo && ck.ex_end(wrapping_u32(i)) <= hi && at < start {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut first: u64 = 0;
+    let mut last = order.len();
+    while first < last {
+        let mid = first +% ((last -% first) / 2);
+        if ck.ex_start(wrapping_u32(u64_at(in order, mid))) < lo {
+            first = mid +% 1;
+        } else {
+            last = mid;
+        }
+    }
+    for i in first..order.len() {
+        let id = wrapping_u32(u64_at(in order, i));
+        if ck.ex_start(id) >= start {
+            break;
+        }
+        if ck.ex_end(id) <= hi {
             return true;
         }
     }
@@ -3322,6 +3468,8 @@ fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
 
 fn proof_run(
     inout ck: Ck,
+    inout operations: ChunkSeq[u64],
+    in order: ChunkSeq[u64],
     in user: ChunkSeq[u8],
     lo: u64,
     hi: u64,
@@ -3347,11 +3495,6 @@ fn proof_run(
         return true;
     }
     let root = ck.ex(body);
-    let mut ops = row_spans(in ck, ROW_PARTIAL);
-    let overflow = row_spans(in ck, ROW_OVERFLOW);
-    for i in 0..overflow.len() {
-        ops.push(u64_at(in overflow, i));
-    }
     let mut st = Proof {
         scope: lo,
         scope_end: hi,
@@ -3369,7 +3512,7 @@ fn proof_run(
         loop_exit: ChunkSeq::new[Bound](),
         loop_exited: false,
         branch_floor: 0,
-        ops: ops,
+        ops: ChunkSeq::new[u64](),
         args: 0,
         branches: 0,
         frame_ids: ChunkSeq::new[u64](),
@@ -3404,14 +3547,64 @@ fn proof_run(
         });
     }
     // An expression of the function outside its body.
-    if expr_before_inside(in ck, lo, hi, root.start) {
+    if expr_before_inside(in ck, in order, lo, hi, root.start) {
         return false;
     }
+    // Loan the shared list to this proof without copying every operation
+    // per function. No early exits between the two swaps.
+    swap(inout st.ops, inout operations);
     walk(inout ck, inout st, body, true);
     exhaust_report(inout ck, inout st, 0, root.start, root.end);
+    swap(inout st.ops, inout operations);
     if st.ok {
         unwinds.extend(in st.unwinds.as_slice());
         append_moves(inout moves, in st.done);
     }
     st.ok
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+    use @vesper/check-core-typing::exprs::{ck_new};
+
+    fn test_expression_order_preserves_bounds_and_duplicate_starts() -> bool {
+        let mut ck = ck_new(sink ctx_new());
+        let mut ex = Ex {
+            kind: E_INT,
+            start: 40,
+            end: 41,
+            x: 0,
+            y: 0,
+            z: NONE32,
+            a: 0,
+            b: 0,
+            m: 0,
+            n: 0,
+            neg: false,
+            mag: 0,
+            hi: 0
+        };
+        ck.exs.push(ex);
+        ex.start = 12;
+        ex.end = 90;
+        ck.exs.push(ex);
+        ex.end = 15;
+        ck.exs.push(ex);
+        let order = expression_order(in ck);
+        let empty = ChunkSeq::new[u64]();
+        for lo in 10..17 {
+            for hi in 13..19 {
+                for start in 11..17 {
+                    if expr_before_inside(in ck, in order, lo, hi, start)
+                        != expr_before_inside(in ck, in empty, lo, hi, start)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        expr_before_inside(in ck, in order, 12, 15, 13)
+            && !expr_before_inside(in ck, in order, 12, 14, 13)
+            && !expr_before_inside(in ck, in order, 12, 15, 12)
+    }
 }

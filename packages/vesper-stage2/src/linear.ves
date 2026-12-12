@@ -240,6 +240,7 @@ struct StreamMoves {
 struct Lc {
     env: ChunkSeq[Lb],
     resume: u64,
+    verified_callbacks: ChunkSeq[u32],
     // After a `return`, `break`, `continue` or a call that never returns.
     dead: bool,
     loops: ChunkSeq[Lp],
@@ -2692,7 +2693,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
         }
     }
     if live_continuation(in lc) != NONE64
-        && !resumptive_call(inout c, in a, e, callee, name, value_type, constructs)
+        && !resumptive_call(inout c, inout lc, in a, e, callee, name, value_type, constructs)
     {
         check_resume_abort(inout lc, e);
     }
@@ -3005,8 +3006,132 @@ fn direct_generator_resumption(inout c: Ctx, in a: Ast, name: u32, row: u32) -> 
     }
 }
 
+// An opaque local or a row alone cannot establish nonabandonment. For
+// parameter calls we can use the closed, pure contract only when the
+// parameter stays unshadowed and every use of the enclosing function in
+// this assembly supplies a proven callback. A library with no local calls
+// is checked again with its callers when their graph is assembled.
+fn resumptive_callback(
+    inout c: Ctx,
+    in a: Ast,
+    owner_name: u32,
+    symbol: u32,
+    ty: u32,
+    arity: u64
+) -> bool {
+    let node = c.types.node(ty);
+    if node.kind != TyKind::Fn
+        || node.mode != TyMode::Copy
+        || node.r2 != c.types.empty_row
+        || w(node.n) != arity
+    {
+        return false;
+    }
+    let fi = a.fn_index(owner_name);
+    if fi == NONE64 || a.fn_index(symbol) != NONE64 {
+        return false;
+    }
+    let owner = a.function(fi);
+    if !owner.has_body || owner.name != owner_name || owner.key != owner_name {
+        return false;
+    }
+    let mut parameter = NONE64;
+    for i in 0..owner.param_count {
+        let p = a.param(add(owner.param_start, i));
+        if p.name == symbol {
+            if p.ty != ty || p.pass != TyPass::Sink || parameter != NONE64 {
+                return false;
+            }
+            parameter = i;
+        }
+    }
+    if parameter == NONE64 || names_local_value(in a, owner_name) {
+        return false;
+    }
+    for i in 0..a.fns.len() {
+        let f = a.function(i);
+        if f.has_body {
+            let root = a.ex(f.body);
+            if root.kind == X_NAME && n32(root.a) == owner_name {
+                return false;
+            }
+        }
+    }
+    let (_, method) = split_path(in c.names, owner_name);
+    let body = a.ex(owner.body);
+    for i in 0..a.pts.len() {
+        let p = a.pt(i);
+        if p.kind == Pat::Bind && n32(p.a) == symbol && p.s0 >= body.s0 && p.s1 <= body.s1 {
+            return false;
+        }
+    }
+    // Verify edges instead of merely counting calls. A name may also
+    // occur as an argument, assignment target, returned value or alias.
+    let mut kids = ChunkSeq::new[u64]();
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        let inside = e.s0 >= body.s0 && e.s1 <= body.s1;
+        if inside && e.kind == X_CLOSURE {
+            for j in 0..e.n {
+                if a.param(add(e.b, j)).name == symbol {
+                    return false;
+                }
+            }
+        }
+        if e.kind == X_CALL
+            && a.ex(e.a).kind == X_FIELD
+            && (method == NONE32 || n32(a.ex(e.a).b) == method)
+            && inherent_function_name(in c, in a, a.ex(e.a)) == owner_name
+        {
+            return false;
+        }
+        kids.truncate(0);
+        children(in a, e, inout kids);
+        let mut invokes = false;
+        for j in 0..kids.len() {
+            if let Option::Some(child) = kids.try_get(j) {
+                let name = a.ex(child);
+                if name.kind == X_NAME
+                    && (n32(name.a) == owner_name || (inside && n32(name.a) == symbol))
+                {
+                    if e.kind != X_CALL || j != 0 {
+                        return false;
+                    }
+                    invokes = n32(name.a) == owner_name;
+                }
+            }
+        }
+        if !invokes {
+            continue;
+        }
+        if e.n != owner.param_count {
+            return false;
+        }
+        let argument = a.ex(a.x(inc(add(e.b, wrapping_mul(parameter, PAIR_WORDS)))));
+        if argument.kind == X_CLOSURE {
+            let mut checked = ChunkSeq::new[u32]();
+            if !resumptive_expression(inout c, in a, argument.c, inout checked, 0, NONE32, NONE32) {
+                return false;
+            }
+            continue;
+        }
+        if argument.kind != X_NAME || names_local_value(in a, n32(argument.a)) {
+            return false;
+        }
+        let target = a.fn_index(n32(argument.a));
+        if target == NONE64
+            || a.function(target).effects != c.types.empty_row
+            || !verified_resumptive_function(inout c, in a, a.function(target))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn resumptive_call(
     inout c: Ctx,
+    inout lc: Lc,
     in a: Ast,
     e: Ex,
     callee: Ex,
@@ -3014,6 +3139,30 @@ fn resumptive_call(
     value_type: u32,
     constructs: bool
 ) -> bool {
+    // Clauses start with their own bindings. An outer parameter can
+    // shadow a top-level declaration of the same name.
+    if callee.kind == X_NAME && name != NONE32 {
+        let owner = a.function(a.fn_index(lc.func));
+        for i in 0..owner.param_count {
+            let pm = a.param(add(owner.param_start, i));
+            if pm.name == name {
+                if pm.ty != value_type || c.types.arity(value_type) != e.n {
+                    return false;
+                }
+                if find(in lc, name) != NONE64 || a.fn_index(name) != NONE64 {
+                    return false;
+                }
+                if has_name(in lc.verified_callbacks, name) {
+                    return true;
+                }
+                if !resumptive_callback(inout c, in a, lc.func, name, value_type, e.n) {
+                    return false;
+                }
+                lc.verified_callbacks.push(name);
+                return true;
+            }
+        }
+    }
     if constructs {
         return true;
     }
@@ -3027,8 +3176,6 @@ fn resumptive_call(
         }
     }
     if c.types.kind(value_type) == TyKind::Fn {
-        // A function value's signature cannot certify its implementation.
-        // Keep the continuation live only across a verified direct call.
         return false;
     }
     e.x != 0 || resolve_seq_call(inout c, in a, e, callee, false).matched
@@ -3344,6 +3491,7 @@ fn ownership_context(
     let mut lc = Lc {
         env: ChunkSeq::new[Lb](),
         resume: NONE64,
+        verified_callbacks: ChunkSeq::new[u32](),
         dead: false,
         loops: ChunkSeq::new[Lp](),
         exhaustive_loops: 0,
@@ -3954,4 +4102,49 @@ fn copy_u32s(in syms: ChunkSeq[u32]) -> ChunkSeq[u32] {
         }
     }
     r#out
+}
+
+test {
+    use @vesper/check-data::input::{ctx_new};
+    use @vesper/check-data::types::{EffNode};
+    use @vesper/place-ir-lower::ast::{ast_empty};
+
+    fn callback_contract(effectful: bool, open: bool, unknown: bool) -> bool {
+        let mut c = ctx_new();
+        let mut a = ast_empty();
+        let mut effects = ChunkSeq::new[EffNode]();
+        if effectful {
+            effects.push(EffNode { label: 0, name: 3, a: 0, n: 0 });
+        }
+        let args = ChunkSeq::new[u32]();
+        let row = c.types.mk_row(in effects, in args, if open { 1 } else { 0 });
+        let result = c.types.unit;
+        let ty = c.types
+            .mk_with(TyKind::Fn, TyMode::Copy, 0, in args, in ChunkSeq::new[u8](), result, row, 0);
+        let mut owner = a.function(NONE64);
+        owner.key = 1;
+        owner.name = 1;
+        owner.has_body = true;
+        owner.body = 0;
+        owner.param_count = 1;
+        a.add_function(owner);
+        a.fn_by_key.push(0);
+        a.fn_by_key.push(1);
+        let mut parameter = a.param(NONE64);
+        parameter.name = 2;
+        parameter.pass = TyPass::Sink;
+        parameter.ty = ty;
+        let _index = a.add_param(parameter);
+        let mut body = a.ex(NONE64);
+        body.kind = X_LITERAL;
+        a.exs.push(body);
+        resumptive_callback(inout c, in a, 1, if unknown { 4 } else { 2 }, ty, 0)
+    }
+
+    fn test_linear_callback_requires_closed_pure_parameter() -> bool {
+        callback_contract(false, false, false)
+            && !callback_contract(true, false, false)
+            && !callback_contract(false, true, false)
+            && !callback_contract(false, false, true)
+    }
 }
