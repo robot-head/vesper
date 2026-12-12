@@ -2570,6 +2570,261 @@ theorem balanced_reachable_covered {m : Watermark} {name : Nat} {later : SuffixR
     (compileCut (sourcePlan name m.region later body)).contains (age m a) :=
   summary_reaches (balanced_covers start bindings trace) live
 
+-- The audit exports one tree, with types on uses and operation operands.
+-- A call keeps argument order, its receiver and the distinction between
+-- a named function and a local function value. Compute the write sites
+-- here, before either visitor examines the checkpoint interval.
+inductive Target where
+  | globalFn
+  | localFn (signature : CapShape)
+  | method (object : CapShape) (storesLast : Bool)
+  | indirect (signature : CapShape)
+
+def Target.receiver : Target → Receiver
+  | .globalFn | .localFn _ => .named
+  | .method obj _ => .method obj
+  | .indirect _ => .indirect
+
+def Target.stores : Target → Bool
+  | .method _ last => last
+  | _ => false
+
+abbrev Actual := CapShape × Bool
+
+def Target.arguments (target : Target) : List Actual → List WriteSite
+  | [] => []
+  | (t, mutArg) :: rest =>
+    .argument target.receiver t mutArg (target.stores && rest.isEmpty) :: target.arguments rest
+
+inductive SourceOp where
+  | assign (rhs : CapShape)
+  | handler (initial : CapShape)
+  | closure (signature : CapShape)
+  | call (target : Target) (args : List Actual)
+
+def SourceOp.sites (children : TypedUses) : SourceOp → List WriteSite
+  | .assign rhs => [.assign rhs]
+  | .handler init => [.handler init]
+  | .closure sig => [closureSite sig children]
+  | .call target args =>
+    let sites := target.arguments args
+    match target with
+    | .localFn t | .indirect t => .invoke t :: sites
+    | _ => sites
+
+abbrev Location := Nat × Nat
+
+inductive ScopedExpr where
+  | empty
+  | name (n : Nat) (ty : CapShape)
+  | both (p q : ScopedExpr)
+  | scope (names : List Nat) (body : ScopedExpr)
+  | choice (p q : ScopedExpr)
+  | loop (body : ScopedExpr)
+  | node (loc : Location) (op : SourceOp) (children : ScopedExpr)
+
+def ScopedExpr.reads : ScopedExpr → TypedUses
+  | .empty => .empty
+  | .name n t => .name n t
+  | .both p q => .both p.reads q.reads
+  | .scope ns p => .scope ns p.reads
+  | .choice p q => .choice p.reads q.reads
+  | .loop p => .loop p.reads
+  | .node _ _ children => children.reads
+
+def writesAt : List WriteSite → EffectsTree
+  | [] => .pure
+  | s :: rest => .seq (.write s) (writesAt rest)
+
+def ScopedExpr.effects : ScopedExpr → EffectsTree
+  | .empty | .name .. => .pure
+  | .both p q => .seq p.effects q.effects
+  | .scope _ p => p.effects
+  | .choice p q => .branch p.effects q.effects
+  | .loop p => .loop p.effects
+  | .node _ op children => .seq (writesAt (op.sites children.reads)) children.effects
+
+-- The diagnostic visitor records one location per operation, even
+-- when several arguments can publish the same handle.
+def ScopedExpr.locations (cap : Nat) : ScopedExpr → List Location
+  | .empty | .name .. => []
+  | .both p q | .choice p q => p.locations cap ++ q.locations cap
+  | .scope _ p | .loop p => p.locations cap
+  | .node loc op children =>
+    let below := children.locations cap
+    if (op.sites children.reads).any (WriteSite.observe cap) then loc :: below else below
+
+theorem writesAt_sites (sites : List WriteSite) : (writesAt sites).sites = sites := by
+  induction sites <;> simp_all [writesAt, EffectsTree.sites]
+
+theorem locations_agree (expr : ScopedExpr) (cap : Nat) :
+    (expr.locations cap).isEmpty = !expr.effects.observe cap := by
+  have emptyAppend (p q : List Location) : (p ++ q).isEmpty = (p.isEmpty && q.isEmpty) := by
+    cases p <;> rfl
+  induction expr with
+  | node loc op children ih =>
+    simp only [ScopedExpr.locations, ScopedExpr.effects, EffectsTree.observe]
+    rw [← sites_observe_eq (writesAt _) cap, writesAt_sites]
+    cases (op.sites children.reads).any (WriteSite.observe cap) <;> simp [ih]
+  | _ => simp_all [ScopedExpr.locations, ScopedExpr.effects, EffectsTree.observe]
+
+-- Select an actual by its position at runtime. Only a final argument
+-- can be stored by set or insert. An earlier argument can still be
+-- published through an inout, a branded receiver or a mutable payload.
+theorem argument_at (target : Target) (before after : List Actual) (ty : CapShape) (mode : Bool) :
+    WriteSite.argument target.receiver ty mode (target.stores && after.isEmpty) ∈
+      target.arguments (before ++ (ty, mode) :: after) := by
+  induction before with
+  | nil => exact List.mem_cons_self
+  | cons a _ ih =>
+    obtain ⟨_, _⟩ := a
+    exact List.mem_cons_of_mem _ ih
+
+theorem argument_in_call {target : Target} {site : WriteSite} {args : List Actual}
+    (read : TypedUses) (mem : site ∈ target.arguments args) :
+    site ∈ SourceOp.sites read (.call target args) := by
+  cases target with
+  | globalFn | method => exact mem
+  | localFn | indirect => exact List.mem_cons_of_mem _ mem
+
+-- The runtime rules do not inspect the visitor's list of writes.
+inductive Publication (cap : Nat) (u : TypedUses) : SourceOp → List Address → Prop where
+  | assign : Holds t xs → Publication cap u (.assign t) xs
+  | handler : Holds t xs → Publication cap u (.handler t) xs
+  | capture : cap ∉ sig.labels → Holds (captureShape (u.walk []) u.nodes) xs →
+      Publication cap u (.closure sig) xs
+  | localFn : Channel t xs → Publication cap u (.call (.localFn t) args) xs
+  | indirect : Channel t xs → Publication cap u (.call (.indirect t) args) xs
+  | output : Holds t xs →
+      Publication cap u (.call target (prior ++ (t, true) :: rest)) xs
+  | store : Holds t xs →
+      Publication cap u (.call (.method obj true) (prior ++ [(t, mode)])) xs
+  | receiver : Holds obj xs → Holds t xs →
+      Publication cap u (.call (.method obj b) (prior ++ (t, mode) :: rest)) xs
+  | direct : Channel t xs →
+      Publication cap u (.call .globalFn (prior ++ (t, mode) :: rest)) xs
+  | localArg : Channel t xs →
+      Publication cap u (.call (.localFn sig) (prior ++ (t, mode) :: rest)) xs
+
+theorem publication_site {cap : Nat} {u : TypedUses} {op : SourceOp} {xs : List Address}
+    (pub : Publication cap u op xs) :
+    ∃ site ∈ op.sites u, Stores cap site xs := by
+  cases pub with
+  | assign h => exact ⟨_, List.mem_cons_self, .assign h⟩
+  | handler h => exact ⟨_, List.mem_cons_self, .handler h⟩
+  | capture hidden h => exact ⟨_, List.mem_cons_self, .capture hidden h⟩
+  | localFn ch | indirect ch => exact ⟨_, List.mem_cons_self, .invoke ch⟩
+  | output h => exact ⟨_, argument_in_call u (argument_at _ _ _ _ _), .inoutArg h⟩
+  | store h => exact ⟨_, argument_in_call u (argument_at _ _ [] _ _), .stored h⟩
+  | receiver obj h => exact ⟨_, argument_in_call u (argument_at _ _ _ _ _), .receiver obj h⟩
+  | direct ch | localArg ch => exact ⟨_, argument_in_call u (argument_at _ _ _ _ _), .direct ch⟩
+
+-- A publication is local to an operation. The enclosing statement need
+-- not provide a list of possible writes, or a proof that its own visitor
+-- saw every executed operation. Branches may choose either arm, loops
+-- may execute arbitrarily often, and the pending addresses thread
+-- through expressions and into subsequent statements.
+inductive Performs (m : Watermark) :
+    ScopedExpr → Heap → List Address → Heap → List Address → Prop where
+  | skip : Performs m e h p h p
+  | seq : Performs m l h p mid q → Performs m r mid q last t →
+      Performs m (.both l r) h p last t
+  | left : Performs m l h p last t → Performs m (.choice l r) h p last t
+  | right : Performs m r h p last t → Performs m (.choice l r) h p last t
+  | scope : Performs m body h p last t → Performs m (.scope ns body) h p last t
+  | repeatBody : Performs m body h p mid q → Performs m (.loop body) mid q last t →
+      Performs m (.loop body) h p last t
+  | children : Performs m body h p last t → Performs m (.node loc op body) h p last t
+  | store {op : SourceOp} {body : ScopedExpr} :
+      Performs m (.node loc op body) h p mid q →
+      readCell mid a = some c → Publication m.region body.reads op xs →
+      Performs m (.node loc op body) h p (publish mid a c grow xs) q
+  | alloc : Performs m e h p mid q → m.floor ≤ (mid m.region).length →
+      Performs m e h p (appendCell mid m.region ⟨xs, false⟩) q
+  | linear : Performs m e h p mid q → m.floor ≤ (mid m.region).length →
+      Performs m e h p (appendCell mid m.region ⟨xs, true⟩) (tip mid m :: q)
+  | take : Performs m e h p mid q → readCell mid a = some c →
+      Performs m e h p (writeCell mid a none) (q.filter (· != a))
+  | inner : Performs m e h p mid q → (∀ a ∈ q, Retained inner a) →
+      Performs m e h p (rewind mid inner) q
+
+theorem performs_prepend {m : Watermark} {e : ScopedExpr} {sites : List WriteSite}
+    {h mid last : Heap} {p q : List Address}
+    (run : Performs m e h p mid q) (sub : e.effects.sites ⊆ sites)
+    (rest : Balanced m sites mid q last) : Balanced m sites h p last := by
+  induction run with
+  | skip => exact rest
+  | seq _ _ ih₁ ih₂ =>
+    exact ih₁ (fun _ mem => sub (List.mem_append_left _ mem))
+      (ih₂ (fun _ mem => sub (List.mem_append_right _ mem)) rest)
+  | left _ ih => exact ih (fun _ mem => sub (List.mem_append_left _ mem)) rest
+  | right _ ih | children _ ih =>
+    exact ih (fun _ mem => sub (List.mem_append_right _ mem)) rest
+  | scope _ ih => exact ih sub rest
+  | repeatBody _ _ ih₁ ih₂ => exact ih₁ sub (ih₂ sub rest)
+  | store _ read pub ih =>
+    obtain ⟨site, mem, st⟩ := publication_site pub
+    apply ih sub
+    apply Balanced.store _ read st rest
+    apply sub
+    simp only [ScopedExpr.effects, EffectsTree.sites, writesAt_sites]
+    exact List.mem_append_left _ mem
+  | alloc _ floor ih => exact ih sub (.alloc floor rest)
+  | linear _ floor ih => exact ih sub (.linear floor rest)
+  | take _ read ih => exact ih sub (.take read rest)
+  | inner _ keep ih => exact ih sub (.inner keep rest)
+
+inductive ScopedRun (m : Watermark) (later : SuffixReads) :
+    List SourceStep → Values → Heap → List Address → Context → Heap → Prop where
+  | done {env : Values} {ctx : Context} :
+      Reads env (scopedReads later) ctx.result → Reads env (scopedReads later) ctx.locals →
+      Reads env (scopedReads later) ctx.outputs → Reads env (scopedReads later) ctx.handlers →
+      ScopedRun m later [] env h [] ctx h
+  | next {s : SourceStep} {e : ScopedExpr} :
+      s.tree = e.effects → Performs m e h p mid q → Matched env s.pattern s.rhs fields →
+      ScopedRun m later rest (putFields fields env) mid q ctx last →
+      ScopedRun m later (s :: rest) env h p ctx last
+
+theorem scoped_trace {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+    {env : Values} {h after : Heap} {pending : List Address} {ctx : Context}
+    (run : ScopedRun m later body env h pending ctx after) (name : Nat) :
+    SourceMatches later body env ctx ∧ ∀ sites, (sourceBlock name later body).writes ⊆ sites →
+      Balanced m sites h pending after := by
+  induction run with
+  | done r l o s => exact ⟨.done r l o s, fun _ _ => .done⟩
+  | next eq act matched _ ih =>
+    refine ⟨.next matched ih.1, fun sites sub => ?_⟩
+    simp only [sourceBlock, Lexical.writes, eq] at sub
+    exact performs_prepend act (fun _ mem => sub (List.mem_append_left _ mem))
+      (ih.2 sites (fun _ mem => sub (List.mem_append_right _ mem)))
+
+theorem scoped_covers {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+    {env : Values} {h after : Heap} {ctx : Context}
+    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after) (name : Nat) :
+    Covers (compileCut (sourcePlan name m.region later body)) m ctx after := by
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run name
+  exact balanced_covers start matchesBody (trace _ (fun _ mem => mem))
+
+theorem scoped_reachable_covered {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+    {env : Values} {h after : Heap} {ctx : Context} {a : Address}
+    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after)
+    (live : Reachable ctx after a) (name : Nat) :
+    (compileCut (sourcePlan name m.region later body)).contains (age m a) :=
+  summary_reaches (scoped_covers start run name) live
+
+theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
+    {later : SuffixReads} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {rust stage : Bool} (resolved : resolveMark name prior = some (m.region, body))
+    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after)
+    (result : sourceVerdicts name prior later = some (rust, stage)) (ok : rust || stage) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  obtain ⟨_, _, rfl, opened, kept⟩ := resolve_origin resolved
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run name
+  exact balanced_rewind_safe opened kept start matchesBody (trace _ (fun _ mem => mem)) result ok
+
 -- Two cells, taken in allocation order. The first take is not at the tip.
 theorem crossing_takes :
     Balanced ⟨0, 0⟩ [] (fun _ => []) []
