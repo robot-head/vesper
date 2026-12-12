@@ -180,8 +180,29 @@ pub fn check_package_with(
     identity: &PackageIdentity,
     options: &FrontendOptions,
 ) -> FrontendChecked {
+    let specialized = match crate::regions::generics::specialize(module) {
+        Ok(s) => s,
+        Err(diagnostics) => {
+            return FrontendChecked {
+                checked: Checked {
+                    world: World::default(),
+                    diagnostics,
+                    expression_types: TypeMap::new(),
+                },
+                bindings: BindingsDto::empty(identity.clone()),
+                session: None,
+                revision: None,
+                evidence: vec![],
+            };
+        }
+    };
+    let module = specialized.as_ref().map_or(module, |s| &s.module);
     let prepared = crate::stream_effects::with_prelude(module);
-    check_prepared_package(&prepared, identity, options)
+    let mut result = check_prepared_package(&prepared, identity, options);
+    if let Some(s) = specialized {
+        s.relocate(&mut result.checked.diagnostics);
+    }
+    result
 }
 
 fn check_prepared_package(

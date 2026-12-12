@@ -1,7 +1,9 @@
 use @vesper/ast::{
     Ast, ArgNode, ParamNode, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER, OUT_STORAGE, EX_UNARY,
-    TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at, type_name
+    TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at, type_name,
+    ast_clone_in_heap, ExprNode
 };
+use @vesper/check-data::names::{OUTPUT_PROBE};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
 use @vesper-std/arena::{idx_from_raw};
@@ -55,6 +57,45 @@ pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
         }
     }
     false
+}
+
+// Rust's contract preparation views each destination as a mutable
+// argument. Preserve the annotation on uninitialized storage for this
+// diagnostic pass. The probe cannot certify initialization or be run.
+pub fn output_probe(in a: Ast) -> Option[Ast] {
+    let storage = a.names.lookup(in OUT_STORAGE)?.id();
+    let mut scratch = String::new();
+    let mut probe = ast_clone_in_heap(in a, inout scratch);
+    let marker = probe.names.intern(in OUTPUT_PROBE).id();
+    for i in 0..a.exprs.len() {
+        let mut e = expr_at(in a, n32(i));
+        if e.kind == EX_UNARY && e.a == storage {
+            e.a = marker;
+            probe.exprs.set(idx_from_raw[ExprNode](n32(i)), e);
+        }
+    }
+    for i in 0..a.params.len() {
+        let index = idx_from_raw[ParamNode](n32(i));
+        let mut p = a.params.get(index)?;
+        if p.pass == TyPass::Out {
+            p.pass = TyPass::Inout;
+            probe.params.set(index, p);
+        }
+    }
+    let mut output = false;
+    for i in 0..a.args.len() {
+        let index = idx_from_raw[ArgNode](n32(i));
+        let mut arg = a.args.get(index)?;
+        if arg.pass == TyPass::Out {
+            output = true;
+            arg.pass = TyPass::Inout;
+            probe.args.set(index, arg);
+        }
+    }
+    if !output {
+        return Option::None;
+    }
+    Option::Some(probe)
 }
 
 fn reject_out_dest(inout result: Option[GateDiagnostic], start: u32, end: u32) {

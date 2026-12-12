@@ -15,7 +15,8 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{
-    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
+    GENERATOR_EXHAUST_METHOD, GENERATOR_SUSPEND_WORD, Names, OR_PATTERN, PATTERN_REST,
+    REGION_DEREF_WORD, OUTPUT_PROBE_WORD, STRUCT_BASE
 };
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
@@ -59,7 +60,7 @@ use self::opfacts::{
 };
 use self::regions::{
     contains_capability, region_active, region_annotation, region_capability, region_deref,
-    region_op, row_label
+    known_region_op, region_op, row_label
 };
 
 const NONE32: u32 = 4294967295;
@@ -357,8 +358,6 @@ const U_NOT: u32 = 1;
 const U_NEG: u32 = 2;
 const U_COMPLEMENT: u32 = 3;
 const U_CONVERT: u32 = 4;
-// A generator suspension of a deferred shell (the generator probe).
-const U_SUSPEND: u32 = 5;
 
 // Binary operator codes.
 const B_ADD: u32 = 1;
@@ -708,11 +707,17 @@ pub struct Ck {
     field_base_types: ChunkSeq[u32],
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
+    // Resolved operation signature of a labelled capability callee. Its
+    // receiver is a label, so argument zero is operation parameter zero.
+    labeled_ops: ChunkSeq[u32],
     // expression id -> the binder start of the binding a name or place root
     // resolves to (`NONE64`: unresolved)
     ex_sites: ChunkSeq[u64],
     // The `start, end` pairs of the well-formed region operation calls.
     region_ops: ChunkSeq[u64],
+    // The diagnostics pass checks linear payloads at rewinds using its move state.
+    check_rewind_moves: bool,
+    pending_rewinds: ChunkSeq[u64],
     // A resolved shared operand or the initializer of a bounded shared
     // byte view.
     shared_view_args: ChunkSeq[bool],
@@ -934,8 +939,11 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
         frozen_facts: ChunkSeq::new[u8](),
+        labeled_ops: ChunkSeq::new[u32](),
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
+        check_rewind_moves: false,
+        pending_rewinds: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
         bound_view_loops: ChunkSeq::new[u64](),
         synthetic_from: NONE64,
@@ -1163,6 +1171,7 @@ fn push_ex(inout ck: Ck, ex: Ex) -> u32 {
     ck.ex_types.push(NONE32);
     ck.field_base_types.push(NONE32);
     ck.frozen_facts.push(FROZEN_UNKNOWN);
+    ck.labeled_ops.push(NONE32);
     ck.ex_sites.push(NONE64);
     ck.shared_view_args.push(false);
     id
@@ -2012,7 +2021,7 @@ fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
 
 // The ownership walk runs after typing, when the live bounds belong to
 // the last function. Reuse only the checked signature covering this span.
-pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+pub fn checked_bounds_at(in ck: Ck, at: u64) -> Bounds {
     let mut sig = NONE32;
     for i in 0..ck.checked_spans.len() / CHECKED_SPAN_WIDTH {
         let base = wrapping_mul(i, CHECKED_SPAN_WIDTH);
@@ -2027,11 +2036,15 @@ pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
             sig = signature;
         }
     }
-    let bounds = if sig == NONE32 {
+    if sig == NONE32 {
         bounds_new()
     } else {
         bounds_of(in ck, ck.fsig(sig))
-    };
+    }
+}
+
+pub fn checked_mode_at(inout ck: Ck, ty: u32, at: u64) -> u8 {
+    let bounds = checked_bounds_at(in ck, at);
     mode_of(inout ck.ctx.types, in ck.ctx.names, in ck.ctx.world, ty, in bounds)
 }
 
@@ -4159,7 +4172,12 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
 }
 
 fn unary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
-    if ex.y == U_SUSPEND {
+    if ex.y == OUTPUT_PROBE_WORD {
+        let unit = ck.ctx.types.unit;
+        let _storage = expr_expected(inout ck, ex.x, unit);
+        return expected;
+    }
+    if ex.y == GENERATOR_SUSPEND_WORD {
         // The operand is typed with no expectation, so its span records the
         // item type; the suspension resumes with `()`.
         let hole = ck.ctx.types.infer;
@@ -4884,7 +4902,9 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..w(sig.param_count) {
         let param = ck.param(add(w(sig.param_start), i));
-        let mut ty = param.ty;
+        // Resolve source labels in the enclosing lexical scope before
+        // binding the closure's arguments. Expected types are already resolved.
+        let mut ty = region_annotation(inout ck, param.ty);
         if expects_fn && i < w(expected_node.n) {
             if param.pass != ck.ctx.types.param_pass(expected, i) {
                 error(
@@ -4912,7 +4932,7 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let result = if sig.result == hole && expects_fn {
         expected_node.r
     } else {
-        sig.result
+        region_annotation(inout ck, sig.result)
     };
     // The captured values' modes (a lent closure's captures are borrows).
     let lent = ck.lent_closure == ex.start;
@@ -7566,6 +7586,11 @@ fn untyped_call(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     if ck.skip {
         return hole;
     }
+    not_callable(inout ck, e, ex)
+}
+
+fn not_callable(inout ck: Ck, e: u32, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
     drop_unchecked_arguments(inout ck, ex);
     let mut unchecked = ex;
     unchecked.n = 0;
@@ -7658,10 +7683,7 @@ fn call_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
         if owns_operands {
             let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
         }
-        let mut targs: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..w(ex.m) {
-            targs.push(u32_at(in ck.targs, add(w(ex.b), i)));
-        }
+        let targs = explicit_types(inout ck, ex);
         let goal = if ex.m == 0 {
             expected
         } else {
@@ -7870,7 +7892,7 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         let set = ck.frozen_facts.try_set(w(ex.x), FROZEN_OWNED_CALLEE);
     }
     let inner_expected = if ex.m != 0 {
-        u32_at(in ck.targs, w(ex.b))
+        call_type_argument(inout ck, ex, 0)
     } else if is_named(in ck, expected, box_sym) && ck.ctx.types.node(expected).n == 1 {
         item(in ck.ctx.types, w(ck.ctx.types.node(expected).a))
     } else {
@@ -7967,6 +7989,20 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
                 return untyped_call(inout ck, e, ex);
             }
             return labeled_op(inout ck, labeled, callee.y, e, ex);
+        }
+        // A bare out-of-scope receiver of a region operation is an
+        // unknown binding. No call arguments are checked on this path.
+        if base.kind == E_NAME
+            && base.y == 0
+            && path.len() == 0
+            && region_active(inout ck)
+            && unknown_callee(inout ck, root)
+            && fn_index(in ck, root) == NONE32
+            && !trait_method(in ck, callee.y)
+            && known_region_op(in ck, callee.y)
+        {
+            fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, callee.start, callee.end);
+            return not_callable(inout ck, e, ex);
         }
         // An unknown capability label, or a qualified name.
         ck.skip = true;
@@ -8385,7 +8421,7 @@ fn apply_specialized(
             vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
         }
     }
-    let types = explicit_types(in ck, ex);
+    let types = explicit_types(inout ck, ex);
     let result_ty = apply_args(inout ck, sig, ex, receiver, in types, inout vars);
     unknown_result(inout ck, sig);
     if ck.skip {
@@ -8463,11 +8499,21 @@ fn has_row_type(in ck: Ck, ty: u32) -> bool {
     false
 }
 
-// The call's written type arguments.
-fn explicit_types(in ck: Ck, ex: Ex) -> ChunkSeq[u32] {
+// Keep the written type intact. Its region labels refer to the lexical
+// capabilities in scope at this call, including through nested types.
+pub fn call_type_argument(inout ck: Ck, ex: Ex, index: u64) -> u32 {
+    let written = u32_at(in ck.targs, add(w(ex.b), index));
+    if ck.alias_from.len() != 0 && region_active(inout ck) {
+        region_annotation(inout ck, written)
+    } else {
+        written
+    }
+}
+
+fn explicit_types(inout ck: Ck, ex: Ex) -> ChunkSeq[u32] {
     let mut types: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for i in 0..w(ex.m) {
-        types.push(u32_at(in ck.targs, add(w(ex.b), i)));
+        types.push(call_type_argument(inout ck, ex, i));
     }
     types
 }
@@ -8479,7 +8525,7 @@ fn explicit_types(in ck: Ck, ex: Ex) -> ChunkSeq[u32] {
 fn op_call(inout ck: Ck, ex: Ex, sig: FnSig) -> u32 {
     let hole = ck.ctx.types.infer;
     let types = if ex.m != 0 {
-        explicit_types(in ck, ex)
+        explicit_types(inout ck, ex)
     } else {
         context_args(in ck, sig.effect)
     };
@@ -8547,6 +8593,7 @@ fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, e: u32, ex: Ex) -> u32 
     }
     let sig = ck.fsig(op);
     let marked = ck.frozen_facts.try_set(w(ex.x), FROZEN_CAPABILITY_CALLEE);
+    let resolved = ck.labeled_ops.try_set(w(ex.x), op);
     let mut types: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for j in 0..w(cap.arg_count) {
         types.push(u32_at(in ck.inst_args, add(w(cap.arg_start), j)));
@@ -9177,6 +9224,7 @@ fn run_body_once(
         let ok = ck.ex_types.try_set(e, NONE32);
         let cleared = ck.field_base_types.try_set(e, NONE32);
         let cleared_frozen = ck.frozen_facts.try_set(e, FROZEN_UNKNOWN);
+        let cleared_op = ck.labeled_ops.try_set(e, NONE32);
         let cleared_view = ck.shared_view_args.try_set(e, false);
     }
     let sig = ck.fsig(sig_index);

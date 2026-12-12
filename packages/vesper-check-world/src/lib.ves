@@ -35,7 +35,8 @@ use @vesper/check-collect::{
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
 use @vesper/check-data::util::{put_text_words};
 use @vesper/check-data::names::{
-    GENERATOR_FRAME_PREFIX, GENERATOR_STEP_SUFFIX, RECEIVER_MARKER_PREFIX, REGION_DEREF_WORD
+    GENERATOR_FRAME_PREFIX, GENERATOR_STEP_SUFFIX, GENERATOR_SUSPEND_WORD, RECEIVER_MARKER_PREFIX,
+    REGION_DEREF_WORD, OUTPUT_PROBE_WORD, OUTPUT_PROBE, region_handle_name
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
@@ -182,9 +183,6 @@ const OP_NOT: u64 = 1;
 const OP_NEGATE: u64 = 2;
 const OP_COMPLEMENT: u64 = 3;
 const OP_CONVERT: u64 = 4;
-// A generator suspension (`$generator_yield`, `yield from`): core typing
-// types its operand and resumes with `()`.
-const OP_SUSPEND: u64 = 5;
 const OP_ADD: u64 = 1;
 const OP_SUB: u64 = 2;
 const OP_MUL: u64 = 3;
@@ -233,7 +231,7 @@ copy struct TypeRow {
 struct Enc {
     verification: bool,
     // Whether the deferred generator shells are being typed in place (the
-    // generator probe): their suspension markers encode as `OP_SUSPEND`.
+    // generator probe): their suspension markers encode as `GENERATOR_SUSPEND_WORD`.
     probe: bool,
     // Whether the module's generators were lowered for the diagnostics:
     // receiver marks are read through and the lowered `next` bodies are
@@ -396,7 +394,7 @@ fn ty(inout e: Enc, in a: Ast, t: u32, in nm: Norm) -> u64 {
         let count = list_len(in a, n.b);
         let at = if !nm.active {
             count
-        } else if name_is(in a, n.a, "RegionBox") || name_is(in a, n.a, "Watermark") {
+        } else if region_handle_name(in name_text(in a, n.a).as_str()) {
             0
         } else if name_is(in a, n.a, "TiledSeq") && count == 2 {
             1
@@ -1092,17 +1090,19 @@ fn suspension_operator(in a: Ast, op: u32) -> bool {
 // The operator the parser writes for a suffixed float literal (`1.5f32`).
 const NEAREST_PREFIX: Str = "nearest_";
 
-fn unary_code(in a: Ast, op: u32, verification: bool, probe: bool) -> u64 {
+fn unary_code(in a: Ast, op: u32, probe: bool) -> u64 {
     if probe && suspension_operator(in a, op) {
-        OP_SUSPEND
+        widen_u64(GENERATOR_SUSPEND_WORD)
     } else if name_is(in a, op, "!") {
         OP_NOT
     } else if name_is(in a, op, "-") {
         OP_NEGATE
     } else if name_is(in a, op, "~") {
         OP_COMPLEMENT
-    } else if verification && name_is(in a, op, "*") {
+    } else if name_is(in a, op, "*") {
         widen_u64(REGION_DEREF_WORD)
+    } else if name_is(in a, op, OUTPUT_PROBE) {
+        widen_u64(OUTPUT_PROBE_WORD)
     } else {
         let name = name_text(in a, op);
         let bytes = name.as_bytes();
@@ -1347,9 +1347,9 @@ fn expr(inout e: Enc, in a: Ast, x: u32, shift: u32, fip: bool, inout r#out: Chu
             n.a
         };
         expr(inout e, in a, receiver, shift, fip, inout r#out);
-    } else if n.kind == X_UNARY && unary_code(in a, n.a, e.verification, e.probe) != OP_NONE {
+    } else if n.kind == X_UNARY && unary_code(in a, n.a, e.probe) != OP_NONE {
         head(E_UNARY, s, t, inout r#out);
-        let op = unary_code(in a, n.a, e.verification, e.probe);
+        let op = unary_code(in a, n.a, e.probe);
         r#out.push(op);
         if op == OP_CONVERT {
             r#out.push(ast_name(inout e, in a, n.a));
