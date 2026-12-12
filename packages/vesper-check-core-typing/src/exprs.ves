@@ -746,6 +746,11 @@ pub struct Ck {
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
     pub lent_element: u64,
+    // The start of the field path being borrowed (a receiver, an `in` or
+    // `inout` argument, the base of a longer path), or NONE64: a non-copy
+    // field read through an element anywhere else would move it out of the
+    // element, which Rust's element view rejects (E0305).
+    pub lent_field: u64,
     // The closures being checked, innermost last, and the effects their
     // bodies use from outside (each frame's from its `obs_start`).
     frames: ChunkSeq[Frame],
@@ -951,6 +956,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         skip: false,
         element_scout: false,
         lent_element: NONE64,
+        lent_field: NONE64,
         frames: ChunkSeq::new[Frame](),
         observed: ChunkSeq::new[Inst](),
         handler_obs: ChunkSeq::new[HandlerObs](),
@@ -3484,13 +3490,19 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     }
     // A field of an element `xs[i].f` borrows the element in place (an element
     // view, which `element_paths` makes explicit), as a lent argument does.
+    let borrowed = ck.lent_field == ex.start;
+    ck.lent_field = NONE64;
     let saved_lent = ck.lent_element;
     let element = ck.ex(ex.x);
     if element.kind == E_INDEX && element.y == 0 {
         ck.lent_element = element.start;
     }
+    if element.kind == E_FIELD {
+        ck.lent_field = element.start;
+    }
     let base_ty = expr(inout ck, ex.x);
     ck.lent_element = saved_lent;
+    ck.lent_field = NONE64;
     if ck.skip {
         return hole;
     }
@@ -3509,7 +3521,24 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         error(inout ck, "E0202 unknown field", ex.start, ex.end);
         return hole;
     }
+    if !borrowed && element_chain(in ck, e) && mode(inout ck, field_ty) != TyMode::Copy {
+        // A non-copy field read out of an element that stays in its sequence.
+        ck.skip = true;
+        return hole;
+    }
     field_ty
+}
+
+// `expr` of a path the caller only borrows (a receiver, an `in` or `inout`
+// argument, the base of an index).
+pub fn expr_lent(inout ck: Ck, e: u32) -> u32 {
+    let at = ck.ex(e);
+    if at.kind == E_FIELD {
+        ck.lent_field = at.start;
+    }
+    let ty = expr(inout ck, e);
+    ck.lent_field = NONE64;
+    ty
 }
 
 // The expression stream is postorder. Uses of a byte view in this block
@@ -6982,7 +7011,7 @@ pub fn element_chain(in ck: Ck, e: u32) -> bool {
 // rewritten module's element view checks the write.
 fn element_assign(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
-    let target = expr(inout ck, ex.x);
+    let target = expr_lent(inout ck, ex.x);
     if ck.skip {
         return hole;
     }
@@ -8026,6 +8055,11 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         return hole;
     }
     mark_mutable_place(inout ck, callee.x, bind);
+    // The receiver of a method is borrowed, not read out.
+    let receiver_at = ck.ex(callee.x);
+    if receiver_at.kind == E_FIELD {
+        ck.lent_field = receiver_at.start;
+    }
     let text = string_method(inout ck, ex, callee);
     if ck.skip {
         return hole;
@@ -8937,6 +8971,9 @@ fn apply_args_loaned(
         if (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_INDEX {
             ck.lent_element = arg_ex.start;
         }
+        if (param.pass == P_IN || param.pass == P_INOUT) && arg_ex.kind == E_FIELD {
+            ck.lent_field = arg_ex.start;
+        }
         let checked_arg = if projected && place != NONE32 {
             peek_type(inout ck, arg.expr)
         } else if projected {
@@ -8950,6 +8987,7 @@ fn apply_args_loaned(
             expr_expected(inout ck, arg.expr, target)
         };
         ck.lent_element = NONE64;
+        ck.lent_field = NONE64;
         if ck.skip {
             return hole;
         }
