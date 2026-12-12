@@ -1860,7 +1860,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             let error = build(&compiler, &dir, "rewind-escape", &program).unwrap_err();
             assert!(error.contains("E0796:"), "{program}: {error}");
         }
-        for name in ["stale_key", "stale_capture"] {
+        for name in ["stale_key", "stale_capture", "stale_growth"] {
             let stale = build(&compiler, &dir, name, &source(name)).unwrap();
             let fault = support::run(&stale, &support::Ctx::default()).unwrap_err();
             assert!(fault.contains("unreachable"), "{name}: {fault}");

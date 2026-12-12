@@ -2234,8 +2234,11 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("nested.ves", 42),
         ("captured.ves", 42),
         ("generic_copy.ves", 42),
+        ("explicit.ves", 42),
+        ("growth.ves", 42),
         ("stale_key.ves", REGION_FAULT_STATUS),
         ("stale_capture.ves", REGION_FAULT_STATUS),
+        ("stale_growth.ves", REGION_FAULT_STATUS),
     ];
     for (path, expected, edit) in fixtures
         .into_iter()

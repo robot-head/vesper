@@ -1,15 +1,16 @@
 //! Static replay for regions whose allocation timeline is fixed at entry.
-use @vesper/check-data::types::{TyKind, TyMode};
-use @vesper/check-data::util::{add, inc, w};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/native-backend::scalar::{NO_VALUE};
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, Tag};
 use @vesper/place-ir-lower::lower::{L};
 use self::abi::{ScalarKind, abi_width, instantiated_field_type, is_wide, product_adt, scalar_kind};
 use self::call_graph::{
-    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument
+    ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity
 };
 use self::patterns::{PATTERN_HEADER_WORDS};
 use self::region::{RegionOp, RegionScope, allocation_bytes, box_payload, region_call};
+use self::region_collections::{indexed_operation};
 
 const MAX_CHECKPOINTS: u64 = 256;
 const MAX_MODE_DEPTH: u64 = 32;
@@ -188,6 +189,29 @@ fn copy_payload(in low: L, ty: u32, depth: u64, inout nodes: u64) -> bool {
     true
 }
 
+// Pure selectors such as Option::unwrap_or can return a copy handle without
+// touching this region's cursor. Inout parameters could replace a known
+// binding. Do not propagate an allocation identity through the call result.
+fn preserves_timeline(in low: L, inst: InstRow) -> bool {
+    if call_arity(in low, inst) == NO_VALUE {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(low.program.op(inst.a)));
+    if index >= low.ast.fns.len() {
+        return false;
+    }
+    let f = low.ast.function(index);
+    if !f.has_body || f.effects != low.ctx.types.empty_row {
+        return false;
+    }
+    for i in 0..f.param_count {
+        if low.ast.param(add(f.param_start, i)).pass == TyPass::Inout {
+            return false;
+        }
+    }
+    true
+}
+
 fn timeline_instruction(
     in low: L,
     inst: InstRow,
@@ -201,7 +225,7 @@ fn timeline_instruction(
         return false;
     }
     if op == RegionOp::Other {
-        if inst.op == Op::Call
+        if (inst.op == Op::Call && !preserves_timeline(in low, inst))
             || inst.op == Op::Indirect
             || inst.op == Op::Handle
             || inst.op == Op::Exit
@@ -238,11 +262,13 @@ fn timeline_instruction(
         }
         return true;
     }
-    if op == RegionOp::Used || op == RegionOp::Len {
+    // A copy read or update can use a reference loaded from a collection.
+    // Its generation is checked at the access. Only operations that change
+    // the allocation cursor need the identity of a particular entry here.
+    if op == RegionOp::Used || op == RegionOp::Get || op == RegionOp::Set || indexed_operation(op) {
         return true;
     }
-    let changes_timeline = op != RegionOp::Get && op != RegionOp::Set;
-    if block != 0 && changes_timeline {
+    if block != 0 {
         return false;
     }
     if op == RegionOp::Box || op == RegionOp::Checkpoint {
@@ -271,9 +297,6 @@ fn timeline_instruction(
         Option::Some(entry) => entry,
         Option::None => return false,
     };
-    if op == RegionOp::Get || op == RegionOp::Set {
-        return entry.state == State::Box && entry.copy_payload;
-    }
     let applied = match op {
         RegionOp::Take => entry.state == State::Box && timeline.release(id, entry),
         RegionOp::Commit => {
