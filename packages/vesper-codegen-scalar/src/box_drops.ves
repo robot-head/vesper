@@ -5,6 +5,7 @@
 use @vesper/check-data::util::{add, inc, n32, u64_at};
 use @vesper/check-data::types::{default_type};
 use @vesper/codegen-aggregates::{contains_box};
+use @vesper/library-ir::drops::{AbortDrop, fail_exit_drops};
 use @vesper/place-ir::{FnRow, Program};
 use super::{Gen};
 use super::body::{Header};
@@ -19,11 +20,15 @@ const ABSENT: u64 = 18446744073709551615;
 
 pub const INST_FREE_BOX_LOCAL: u64 = 150;
 pub const INST_FREE_BOX_VALUE: u64 = 151;
+const INST_ARM_BOX_LOCAL: u64 = 152;
+const INST_ARM_BOX_VALUE: u64 = 153;
+const INST_DISARM_BOXES: u64 = 154;
 
 pub enum Point: _ {
     Before = 0,
     After = 1,
     Term = 2,
+    Abort = 3,
 }
 
 enum Source: _ {
@@ -119,12 +124,55 @@ fn releases(in p: Program, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool 
 }
 
 impl Gen {
-    fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
-        if f.tn == 0 || self.program.trailer_plain(f) {
-            return true;
+    fn has_leaf_box(inout self, in types: ChunkSeq[u64]) -> bool {
+        for ty in types.as_slice() {
+            let t = n32(ty);
+            if self.is_box(t) && !self.body_is_object(self.ctx.types.arg(t, 0)) {
+                return true;
+            }
         }
-        if !releases(in self.program, f, inout schedule) {
+        false
+    }
+
+    fn box_schedule(inout self, in h: Header, f: FnRow, inout schedule: ChunkSeq[Release]) -> bool {
+        if f.tn != 0
+            && !self.program.trailer_plain(f)
+            && !releases(in self.program, f, inout schedule)
+        {
             return false;
+        }
+        if self.ctx.world.box_active
+            && (h.fails.len() != 0 || self.nested_depth != 0)
+            && (schedule.len() != 0
+                || self.has_leaf_box(in h.vty)
+                || self.has_leaf_box(in h.lty)
+                || self.has_leaf_box(in h.pty))
+        {
+            let mut drops = ChunkSeq::new[AbortDrop]();
+            if !fail_exit_drops(
+                in self.program,
+                self.fi,
+                inout self.ctx.names,
+                inout self.ctx.types,
+                in self.ctx.world,
+                inout drops
+            ) {
+                return false;
+            }
+            for d in drops.as_slice() {
+                schedule.push(Release {
+                    block: d.block,
+                    point: Point::Abort,
+                    instruction: d.instruction,
+                    kind: if d.place {
+                        Source::Place
+                    } else {
+                        Source::Value
+                    },
+                    id: d.id,
+                    ty: widen_u64(d.ty),
+                });
+            }
         }
         for i in 0..schedule.len() {
             let mut release = match schedule.try_get(i) {
@@ -141,7 +189,7 @@ impl Gen {
                 return false;
             }
             let ty = if place {
-                u64_at(in h.lty, id)
+                widen_u64(self.body_local_type(in h, id))
             } else {
                 u64_at(in h.vty, id)
             };
@@ -155,7 +203,13 @@ impl Gen {
                 return false;
             }
             release.id = id;
-            release.kind = if place {
+            release.kind = if release.point == Point::Abort {
+                if place {
+                    INST_ARM_BOX_LOCAL
+                } else {
+                    INST_ARM_BOX_VALUE
+                }
+            } else if place {
                 INST_FREE_BOX_LOCAL
             } else {
                 INST_FREE_BOX_VALUE
@@ -164,6 +218,16 @@ impl Gen {
         }
         true
     }
+}
+
+// Pop after the complete instruction, including any receiver replay or
+// nested handler body. Failure branches use the captured values instead.
+pub fn disarm_boxes(count: u64, inout words: ChunkSeq[u64]) {
+    words.push(INST_DISARM_BOXES);
+    words.push(count);
+    words.push(0);
+    words.push(ABSENT);
+    words.push(0);
 }
 
 pub fn append_releases(
