@@ -42,9 +42,11 @@ use self::wide_integer::{
     WidePair, constant as wide_constant, literal_words, widen as wide_widen,
     wrapping_arithmetic as wide_wrapping, mismatch as wide_mismatch
 };
-use self::region::{RegionPlan, RegionScope, scoped_call_arity, region_plan, lower_region_handle};
+use self::region::{
+    RegionPlan, RegionScope, scoped_call_arity, region_plan, lower_region_handle, borrows_pair
+};
 use self::ambient_region::{
-    RegionBrandPair, formal_region_brand, region_call_layout, requested_region
+    RegionBrandPair, formal_region_brand, region_call_layout, requested_regions
 };
 use self::sequence::{SequenceFrame, plan_sequence_uses};
 use self::sequence_builder::{lower_builder_call};
@@ -1318,7 +1320,7 @@ fn lower_call(
         }
     }
     if m.is_region_call(in low, inst) {
-        return m.lower_region_call(in low, inst, block);
+        return m.lower_region_call(in low, row, inst, block, inout graph);
     }
     if let Option::Some(value) = deferred_perform(in low, inst, inout m) {
         return value;
@@ -1479,19 +1481,22 @@ fn lower_call(
         return lower_float_unary(in low, symbol, inst.ty, source_kind, value, inout m, inout graph);
     }
     let callee = low.ast.function(index);
-    let ambient = if indirect {
-        0
+    let (ambient, other) = if indirect {
+        (0, 0)
     } else {
-        requested_region(in low, callee, m.region.scope.fail_ty)
+        requested_regions(in low, callee, m.region.scope.fail_ty)
     };
-    let brands = if ambient == 0 {
-        RegionBrandPair { actual: 0, formal: 0, source_label: 0 }
-    } else {
-        RegionBrandPair {
-            actual: m.region_brand(ambient),
-            formal: formal_region_brand(in low, callee.name),
-            source_label: ambient
-        }
+    let brands = RegionBrandPair {
+        actual: if ambient == 0 {
+            0
+        } else {
+            m.region_brand(ambient)
+        },
+        formal: formal_region_brand(in low, callee, ambient),
+        source_label: ambient,
+        other_actual: if other == 0 { 0 } else { m.region_brand(other) },
+        other_formal: formal_region_brand(in low, callee, other),
+        other_label: other
     };
     let result = scalar_kind(in low, inst.ty);
     let aggregate = is_aggregate(result);
@@ -1557,6 +1562,13 @@ fn lower_call(
             return NO_VALUE;
         }
         arguments.push(region, 0, inout m);
+        if other != 0 {
+            let second = m.region_context(other);
+            if second == NO_VALUE {
+                return NO_VALUE;
+            }
+            arguments.push(second, 0, inout m);
+        }
     }
     let forwards_operation = scoped
         || (!indirect
@@ -1741,10 +1753,10 @@ fn lower_call(
         graph.with_region_route(
             index,
             RegionScope {
-                capability: 0,
+                capability: other,
                 capacity: 0,
                 borrowed: ambient,
-                brand: 0,
+                brand: brands.other_formal,
                 borrowed_brand: brands.formal,
                 fail_ty: m.region.scope.fail_ty
             },
@@ -6408,6 +6420,10 @@ fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
     if m.region.scope.borrowed != 0 {
         m.store_cell(gp, add(m.region_home, m.region.bytes), ScalarKind::U64);
         gp = inc(gp);
+        if borrows_pair(m.region.scope) {
+            m.store_cell(gp, add(m.region_home, HOME_BYTES), ScalarKind::U64);
+            gp = inc(gp);
+        }
     }
     if m.operation_environment {
         let offset = m.environment_home();
@@ -6690,6 +6706,9 @@ fn lower_function(
             return ChunkSeq::new[u8]();
         }
         m.gp_arguments = inc(m.gp_arguments);
+        if borrows_pair(m.region.scope) {
+            m.gp_arguments = inc(m.gp_arguments);
+        }
     }
     if operation_environment {
         m.gp_arguments = inc(m.gp_arguments);
@@ -6792,6 +6811,9 @@ fn lower_function(
     m.sequence_home = add(frame_bytes, m.region.bytes);
     if m.region.scope.borrowed != 0 {
         m.sequence_home = add(m.sequence_home, HOME_BYTES);
+        if borrows_pair(m.region.scope) {
+            m.sequence_home = add(m.sequence_home, HOME_BYTES);
+        }
     }
     frame_bytes = add(m.sequence_home, m.sequence.bytes);
     if m.string_scope.is_some() {

@@ -11,8 +11,9 @@ use self::call_graph::{
     lifted_function
 };
 use self::failure::{exact_fail, fail_only};
+use self::region_collections::{indexed_operation};
 use self::region::{
-    RegionOp, RegionScope, MAX_REGION_CHARGE, REGION_BOX_TYPE_ARGUMENTS, acyclic, box_bytes,
+    RegionOp, RegionScope, MAX_REGION_CHARGE, REGION_BOX_TYPE_ARGUMENTS, acyclic, allocation_bytes,
     box_payload, region_call, region_receiver, region_scope, region_scope_binding
 };
 
@@ -26,6 +27,8 @@ pub copy struct Usage {
     bytes: u64,
     accessed: bool,
     shared: bool,
+    takes: bool,
+    measures: bool,
 }
 
 pub fn region_only(in low: L, effects: u32) -> bool {
@@ -37,39 +40,54 @@ pub fn region_only(in low: L, effects: u32) -> bool {
     effect.label != 0 && effect.name == low.ctx.world.k.region && effect.n == 0
 }
 
-pub fn requested_region(in low: L, f: FnR, error_ty: u32) -> u32 {
-    if f.generic_count != 0 || !f.has_body || f.ext_count != 0 {
-        return 0;
-    }
-    let row = low.ctx.types.row(f.effects);
-    if row.tail != 0 || (row.n != 1 && (error_ty == 0 || row.n != 2)) {
-        return 0;
-    }
-    let mut label: u32 = 0;
-    for i in 0..w(row.n) {
-        let effect = low.ctx.types.effect_at(add(w(row.a), i));
-        if label == 0
-            && effect.label != 0
-            && effect.name == low.ctx.world.k.region
-            && effect.n == 0
-        {
-            label = effect.label;
-        } else if effect.label != 0 || !exact_fail(in low, effect, error_ty) {
-            return 0;
-        }
-    }
-    if label == 0 {
-        return 0;
-    }
+const PAIR_COUNT: u32 = 2;
+
+fn declares_label(in low: L, f: FnR, label: u32) -> bool {
     for i in 0..f.cap_count {
         let cap = add(f.cap_start, wrapping_mul(i, CAPABILITY_WORDS));
         if low.ast.cap(cap) == wrapping_sub(label, 1)
             && low.ast.cap(add(cap, CAPABILITY_EFFECT)) == low.ctx.world.k.region
         {
-            return label;
+            return true;
         }
     }
-    0
+    false
+}
+
+// A nested region can lend both lexical contexts to the same helper.
+// Keep the argument order of the row, independently of the caller's order.
+pub fn requested_regions(in low: L, f: FnR, error_ty: u32) -> (u32, u32) {
+    let row = low.ctx.types.row(f.effects);
+    if f.generic_count != 0
+        || !f.has_body
+        || f.ext_count != 0
+        || row.tail != 0
+        || row.n == 0
+        || row.n > PAIR_COUNT
+    {
+        return (0, 0);
+    }
+    let mut first: u32 = 0;
+    let mut second: u32 = 0;
+    for i in 0..w(row.n) {
+        let effect = low.ctx.types.effect_at(add(w(row.a), i));
+        if effect.label != 0
+            && effect.name == low.ctx.world.k.region
+            && effect.n == 0
+            && declares_label(in low, f, effect.label)
+        {
+            if first == 0 {
+                first = effect.label;
+            } else if first != effect.label {
+                second = effect.label;
+            } else {
+                return (0, 0);
+            }
+        } else if error_ty == 0 || effect.label != 0 || !exact_fail(in low, effect, error_ty) {
+            return (0, 0);
+        }
+    }
+    (first, second)
 }
 
 const MISSING_SYMBOL: u32 = 4294967295;
@@ -85,8 +103,15 @@ pub fn lexical_region_brand(in low: L, span: u64) -> u32 {
     brand_symbol(region_identity_lookup(in low.ctx.names, span))
 }
 
-pub fn formal_region_brand(in low: L, function: u32) -> u32 {
-    brand_symbol(function_region_lookup(in low.ctx.names, function, 0))
+pub fn formal_region_brand(in low: L, f: FnR, label: u32) -> u32 {
+    let row = low.ctx.types.row(f.effects);
+    for i in 0..w(row.n) {
+        let e = low.ctx.types.effect_at(add(w(row.a), i));
+        if label != 0 && e.label == label && e.name == low.ctx.world.k.region {
+            return brand_symbol(function_region_lookup(in low.ctx.names, f.name, i));
+        }
+    }
+    0
 }
 
 fn box_brand(in low: L, ty: u32) -> u32 {
@@ -102,22 +127,25 @@ pub copy struct RegionBrandPair {
     actual: u32,
     formal: u32,
     source_label: u32,
+    other_actual: u32,
+    other_formal: u32,
+    other_label: u32,
 }
 
 // A declared signature can still carry a source region name, whereas the
 // corresponding function body uses its unique formal brand.
-fn formal_box_brand(in low: L, ty: u32, brands: RegionBrandPair) -> bool {
+fn formal_box_brand(in low: L, ty: u32, formal: u32, label: u32) -> bool {
     let identity = box_brand(in low, ty);
     if identity != 0 {
-        return identity == brands.formal;
+        return identity == formal;
     }
     let source = low.ctx.types.node(low.ctx.types.arg(ty, 0));
     if source.kind == TyKind::Named && source.n == 0 {
-        return n32(inc(w(source.name))) == brands.source_label;
+        return n32(inc(w(source.name))) == label;
     }
     if source.kind == TyKind::Row {
         let row = low.ctx.types.row(source.r2);
-        return row.n == 0 && row.tail == brands.source_label;
+        return row.n == 0 && row.tail == label;
     }
     false
 }
@@ -145,11 +173,26 @@ fn branded_layout(
         return actual == formal;
     }
     let next = wrapping_sub(depth, 1);
-    if left.kind == TyKind::Named && left.name == low.ctx.world.k.region_box {
+    if left.kind == TyKind::Named && low.ctx.world.k.region_handle(left.name) {
+        let owner = box_brand(in low, actual);
+        if !opaque
+            && !(owner != 0
+                && ((owner == brands.actual
+                    && formal_box_brand(in low, formal, brands.formal, brands.source_label))
+                    || (owner == brands.other_actual
+                        && formal_box_brand(
+                            in low,
+                            formal,
+                            brands.other_formal,
+                            brands.other_label
+                        ))))
+        {
+            return false;
+        }
+        if !low.ctx.world.k.region_storage(left.name) {
+            return left.n == 1;
+        }
         return left.n == REGION_BOX_TYPE_ARGUMENTS
-            && (opaque
-                || (box_brand(in low, actual) == brands.actual
-                    && formal_box_brand(in low, formal, brands)))
             && branded_layout(
                 in low,
                 box_payload(in low, actual),
@@ -197,7 +240,7 @@ pub fn region_call_layout(
 }
 
 fn empty_usage() -> Usage {
-    Usage { bytes: 0, accessed: false, shared: false }
+    Usage { bytes: 0, accessed: false, shared: false, takes: false, measures: false }
 }
 
 fn nested_region(
@@ -234,7 +277,7 @@ fn nested_region(
             capacity: scope.capacity,
             borrowed: nested.capability,
             brand: scope.brand,
-            borrowed_brand: 0,
+            borrowed_brand: lexical_region_brand(in low, inst.s0),
             fail_ty: scope.fail_ty
         };
         let number = u32_at(in rows, w(body.name));
@@ -249,7 +292,9 @@ fn nested_region(
         return Option::Some(Usage {
             bytes: use.bytes,
             accessed: use.accessed,
-            shared: use.accessed
+            shared: use.accessed,
+            takes: use.takes,
+            measures: use.measures
         });
     }
     Option::None
@@ -274,7 +319,16 @@ fn call_usage(
         return Option::None;
     }
     let f = low.ast.function(index);
-    let label = requested_region(in low, f, scope.fail_ty);
+    let (first, second) = requested_regions(in low, f, scope.fail_ty);
+    let label = if second != 0 && second == scope.capability {
+        second
+    } else {
+        first
+    };
+    let other = if label == first { second } else { first };
+    if other != 0 && other != scope.borrowed {
+        return Option::None;
+    }
     if label == 0 {
         return if f.effects == low.ctx.types.empty_row
             || fail_only(in low, f.effects, scope.fail_ty, true)
@@ -297,13 +351,22 @@ fn call_usage(
     }
     let body = low.program.function(wrapping_sub(w(number), 1));
     let mut callee = region_scope_binding(label, scope.capacity);
+    callee.borrowed = other;
+    callee.brand = formal_region_brand(in low, f, label);
+    callee.borrowed_brand = formal_region_brand(in low, f, other);
     callee.fail_ty = scope.fail_ty;
     let usage = match summarize(in low, body, callee, in rows, depth, inout remaining) {
         Option::Some(usage) => usage,
         Option::None => return Option::None,
     };
     // The callee receives the capability even if this implementation does not use it.
-    Option::Some(Usage { bytes: usage.bytes, accessed: true, shared: true })
+    Option::Some(Usage {
+        bytes: usage.bytes,
+        accessed: true,
+        shared: true,
+        takes: usage.takes,
+        measures: usage.measures
+    })
 }
 
 fn summarize(
@@ -342,28 +405,43 @@ fn summarize(
                     Option::None => return Option::None,
                 }
             } else if op == RegionOp::Box
+                || indexed_operation(op)
+                || op == RegionOp::Take
                 || op == RegionOp::Get
                 || op == RegionOp::Set
                 || op == RegionOp::Used
             {
-                if region_receiver(in low, inst) != scope.capability {
+                if region_receiver(in low, inst, scope) != scope.capability {
                     continue;
                 }
                 let bytes = if op == RegionOp::Box {
-                    box_bytes(in low, inst.ty)
+                    allocation_bytes(in low, inst)
                 } else {
                     0
                 };
                 if op == RegionOp::Box && bytes == 0 {
                     return Option::None;
                 }
-                Usage { bytes: bytes, accessed: true, shared: false }
+                Usage {
+                    bytes: bytes,
+                    accessed: true,
+                    shared: false,
+                    takes: op == RegionOp::Take,
+                    measures: op == RegionOp::Used
+                }
             } else {
                 return Option::None;
             };
             total.bytes = add(total.bytes, usage.bytes);
             total.accessed = total.accessed || usage.accessed;
             total.shared = total.shared || usage.shared;
+            total.takes = total.takes || usage.takes;
+            total.measures = total.measures || usage.measures;
+            // A shared frame reserves every allocation, including retired
+            // products. Only the static timeline can expose reclamation.
+            if total.takes && total.measures {
+                return Option::None;
+            }
             if total.bytes > MAX_REGION_CHARGE {
                 return Option::None;
             }
