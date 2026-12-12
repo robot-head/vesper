@@ -39,6 +39,8 @@ use support::*;
 
 /// The Rust-free `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
+const STAGE_LOG_SUFFIX: &str = ".stage";
+const FRONT_RESET_SUCCESS: &str = "front_reset=ok";
 /// The unimplemented pass and backend messages of the CLI front end.
 const PASS_NOT_YET: &str = "not yet in the Rust-free vesper (#2922)";
 const BACKEND_NOT_YET: &str = "this command's backend is not yet in the Rust-free vesper (#2922)";
@@ -4080,6 +4082,11 @@ fn cli_front_answers_as_recorded() {
         let bytes = b
             .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        // The CLI outgrew the original front-end reservation. Catch a
+        // fallback that retains the entire assembly heap even on a host
+        // with enough RAM to finish compiling it.
+        let stages = std::fs::read_to_string(sidecar_path(&out, STAGE_LOG_SUFFIX)).unwrap();
+        assert!(stages.contains(FRONT_RESET_SUCCESS), "{stages}");
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         let mut families = Families(BTreeMap::new());
         {

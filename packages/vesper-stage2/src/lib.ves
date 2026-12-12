@@ -14,8 +14,8 @@ use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, Names, names_new};
 use @vesper/check-data::types::{TyKind, TyPass, Types, types_new};
 use @vesper/check-data::util::{
-    add, inc, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap, u32_at,
-    u64_at, w
+    add, inc, n32, push_decimal, stage2_heap_limit, stage2_heap_mark, stage2_heap_reset,
+    stage2_heap_swap, u32_at, u64_at, w
 };
 use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/check-lower-input::{OptimizerTypes, TensorModule, optimizer_rows, tensor_module_of};
@@ -562,45 +562,17 @@ pub fn discover_graph_compact(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
     Option::Some(copied)
 }
 
-fn move_front_to_perm(
-    sink ir_ast0: IrAst,
-    sink names0: Names,
-    sink types0: Types,
-    sink world0: World,
-    sink sugar0: PolicyInputs,
-    sink objects: DynOut,
-    front_perm: u64,
-    m_front: u64
-) -> (IrAst, Names, Types, World, PolicyInputs, DynOut, u64, bool) {
-    if m_front == 0 || front_perm >= m_front {
-        return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
-    }
-    let s_front = stage2_heap_swap(front_perm);
-    let ir_c = ir_ast0.deep_clone_in_heap();
-    let names_c = names0.deep_clone_in_heap();
-    let types_c = types0.deep_clone_in_heap();
-    let world_c = world0.deep_clone_in_heap();
-    let sugar_c = copy_inputs(in sugar0);
-    let objects_c = copy_dyn_out(in objects);
-    let front_after = stage2_heap_mark();
-    let _ = stage2_heap_swap(s_front);
-    let used = wrapping_sub(front_after, front_perm);
-    if front_after < m_front {
-        (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
-    } else {
-        (ir_ast0, names0, types0, world0, sugar0, objects, used, false)
-    }
-}
-
-// The front end's permanent region (`stage2_lower_entry`,
-// `stage2_lower_dir_with`).
+// The CLI with region and output checking has more than 256 MiB of
+// live front-end tables. Allow one extra slab on wide memories only.
+// Keep the original budget on the smaller bootstrap heaps.
 const FRONT_PERM_BYTES: u64 = 268435456;
+const WASM32_MEMORY_BYTES: u64 = 4294967296;
 
-// `move_front_to_perm` for `stage2_lower_dir_with`, with the `dyn` tables
-// too: the tables are copied into the region `front_perm..m_front`, and
-// the heap after `m_front` is freed. When they do not fit, or without
-// Stage 2's heap, nothing moves.
-fn move_lowered_front(
+// Both entry and library builds must measure the tables above the live
+// heap before writing into the reserved range. A speculative copy that
+// crosses m_front would overwrite its own inputs. Only a successful move
+// lets the caller reset the heap to m_front.
+fn move_front_to_perm(
     sink ir_ast0: IrAst,
     sink names0: Names,
     sink types0: Types,
@@ -609,12 +581,10 @@ fn move_lowered_front(
     sink dyn0: DynOut,
     front_perm: u64,
     m_front: u64
-) -> (IrAst, Names, Types, World, PolicyInputs, DynOut) {
-    if m_front == 0 {
-        return (ir_ast0, names0, types0, world0, sugar0, dyn0);
+) -> (IrAst, Names, Types, World, PolicyInputs, DynOut, u64, bool) {
+    if m_front == 0 || front_perm >= m_front {
+        return (ir_ast0, names0, types0, world0, sugar0, dyn0, 0, false);
     }
-    // Copied to the top of the heap first, which measures them, so that
-    // a copy that would not fit the region never writes past it.
     let top = stage2_heap_mark();
     let ir_t = ir_ast0.deep_clone_in_heap();
     let names_t = names0.deep_clone_in_heap();
@@ -623,8 +593,8 @@ fn move_lowered_front(
     let sugar_t = copy_inputs(in sugar0);
     let dyn_t = copy_dyn_out(in dyn0);
     let need = wrapping_sub(stage2_heap_mark(), top);
-    if need >= FRONT_PERM_BYTES {
-        return (ir_t, names_t, types_t, world_t, sugar_t, dyn_t);
+    if need >= wrapping_sub(m_front, front_perm) {
+        return (ir_t, names_t, types_t, world_t, sugar_t, dyn_t, need, false);
     }
     let s_front = stage2_heap_swap(front_perm);
     let ir_c = ir_t.deep_clone_in_heap();
@@ -634,8 +604,7 @@ fn move_lowered_front(
     let sugar_c = copy_inputs(in sugar_t);
     let dyn_c = copy_dyn_out(in dyn_t);
     let _ = stage2_heap_swap(s_front);
-    stage2_heap_reset(m_front);
-    (ir_c, names_c, types_c, world_c, sugar_c, dyn_c)
+    (ir_c, names_c, types_c, world_c, sugar_c, dyn_c, need, true)
 }
 
 // A package lowered to @vesper/place-ir by Stage 2's front end, for the
@@ -1291,7 +1260,7 @@ fn lower_assembled_dir(
     check_only: bool,
     scalar_handlers: bool
 ) -> (Option[Lowered], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    // The error text is answered by value: `move_lowered_front` resets the
+    // The error text is answered by value: moving the tables resets the
     // heap to the front's mark, which frees the cell of an `inout` argument
     // a caller made above it. Errors before the reset go to `err`; those
     // after it to a fresh `err` made once the heap is reset.
@@ -1394,7 +1363,7 @@ fn lower_assembled_dir(
     // heap, which frees a table made above the front's mark, and an empty
     // one holds nothing to lose.
     let foreign_empty = foreign_is_empty(in foreign);
-    let (ir_ast, names0, types0, world0, sugar, dyn_out) = move_lowered_front(
+    let (ir_ast, names0, types0, world0, sugar, dyn_out, _, moved) = move_front_to_perm(
         sink ir_ast,
         sink names0,
         sink types0,
@@ -1404,6 +1373,9 @@ fn lower_assembled_dir(
         front_perm,
         m_front
     );
+    if moved {
+        stage2_heap_reset(m_front);
+    }
     if foreign_empty {
         foreign = foreign_none();
     }
@@ -1997,14 +1969,19 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "assembly_begin", inout stage_log);
     let has_front_perm = stage2_heap_mark() != 0;
+    let front_bytes = if stage2_heap_limit() > WASM32_MEMORY_BYTES {
+        add(FRONT_PERM_BYTES, FRONT_PERM_BYTES)
+    } else {
+        FRONT_PERM_BYTES
+    };
     let front_perm_end = if has_front_perm {
-        front_perm_buf.reserve(FRONT_PERM_BYTES);
+        front_perm_buf.reserve(front_bytes);
         stage2_heap_mark()
     } else {
         0
     };
     let front_perm = if has_front_perm {
-        wrapping_sub(front_perm_end, FRONT_PERM_BYTES)
+        wrapping_sub(front_perm_end, front_bytes)
     } else {
         0
     };
