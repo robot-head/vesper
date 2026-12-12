@@ -623,4 +623,357 @@ theorem rename_preserves_cut (ρ : Nat → Nat) (inj : ∀ x y, ρ x = ρ y → 
     Retained { m with region := ρ m.region } { a with region := ρ a.region } ↔ Retained m a :=
   ⟨fun h e => h (congrArg ρ e), fun h e => h (inj _ _ e)⟩
 
+/-! Producing the cut summary.
+
+    The compiler's cut pass only needs the names read after the cut.
+    A source variable aliases its pre-binding origin. A branded expression
+    with no known origin can yield any address. Tuples, closures and control
+    joins combine origins. This is a may analysis, so an untaken branch can
+    cause rejection. Name indices here are binding identities.
+-/
+
+abbrev Values := Nat → List Address
+abbrev Young := Nat → Bool
+
+inductive Origin where
+  | plain
+  | alias (name : Nat)
+  | branded
+  | pair (left right : Origin)
+  | branch (left right : Origin)
+  | capture (values : Origin)
+
+def Origin.may (y : Young) : Origin → Bool
+  | .plain => false
+  | .alias n => y n
+  | .branded => true
+  | .pair l r | .branch l r => l.may y || r.may y
+  | .capture c => c.may y
+
+inductive Produces (env : Values) : Origin → List Address → Prop where
+  | plain : Produces env .plain []
+  | alias (n) : Produces env (.alias n) (env n)
+  | branded (xs) : Produces env .branded xs
+  | pair : Produces env l xs → Produces env r ys →
+      Produces env (.pair l r) (xs ++ ys)
+  | left : Produces env l xs → Produces env (.branch l r) xs
+  | right : Produces env r xs → Produces env (.branch l r) xs
+  | capture : Produces env e xs → Produces env (.capture e) xs
+
+def Tracks (m : Watermark) (env : Values) (y : Young) : Prop :=
+  ∀ n, y n = false → ∀ a ∈ env n, Retained m a
+
+theorem origin_sound {m : Watermark} {env : Values} {y : Young}
+    {e : Origin} {xs : List Address} (tracks : Tracks m env y) (run : Produces env e xs)
+    (clear : e.may y = false) : ∀ a ∈ xs, Retained m a := by
+  induction run with
+  | plain => simp
+  | alias n => exact tracks n clear
+  | branded => simp [Origin.may] at clear
+  | pair _ _ ih₁ ih₂ =>
+    simp [Origin.may] at clear
+    intro a ha
+    exact (List.mem_append.mp ha).elim (ih₁ clear.1 a) (ih₂ clear.2 a)
+  | left _ ih => simp [Origin.may] at clear; exact ih clear.1
+  | right _ ih => simp [Origin.may] at clear; exact ih clear.2
+  | capture _ ih => exact ih clear
+
+-- A simultaneous batch reads only the preceding environment. Thus a name
+-- shadowed by one tuple component still denotes its old value in another.
+abbrev Bindings := List (Nat × Origin)
+
+def install {α : Type} (env : Nat → α) (name : Nat) (value : α) : Nat → α :=
+  fun n => if n = name then value else env n
+
+def bindCut (y : Young) : Bindings → Young
+  | [] => y
+  | (n, e) :: rest => install (bindCut y rest) n (e.may y)
+
+inductive BindRun (env : Values) : Bindings → Values → Prop where
+  | nil : BindRun env [] env
+  | cons : Produces env e xs → BindRun env rest out →
+      BindRun env ((n, e) :: rest) (install out n xs)
+
+theorem bindCut_sound {m : Watermark} {env out : Values} {y : Young} {bs : Bindings}
+    (tracks : Tracks m env y) (run : BindRun env bs out) : Tracks m out (bindCut y bs) := by
+  induction run with
+  | nil => exact tracks
+  | @cons e xs rest out n ev _ ih =>
+    intro k
+    by_cases h : k = n
+    · simpa [bindCut, install, h] using origin_sound (m := m) tracks ev
+    · simpa [bindCut, install, h] using ih k
+
+def scanCut (y : Young) : List Bindings → Young
+  | [] => y
+  | bs :: rest => scanCut (bindCut y bs) rest
+
+inductive ScanRun : Values → List Bindings → Values → Prop where
+  | nil : ScanRun env [] env
+  | cons : BindRun env bs mid → ScanRun mid rest out → ScanRun env (bs :: rest) out
+
+theorem scanCut_sound {m : Watermark} {env out : Values} {y : Young} {bs : List Bindings}
+    (tracks : Tracks m env y) (run : ScanRun env bs out) : Tracks m out (scanCut y bs) := by
+  induction run generalizing y with
+  | nil => exact tracks
+  | cons h _ ih => exact ih (bindCut_sound tracks h)
+
+/-! Heap effects traversed by the write check. A replacement and a
+collection extension both add the payload's edges. A nested rewind can
+only remove cells. A linear allocation scopes the matching consuming take
+around its body, including all iterations of an inner loop. -/
+
+inductive Mutation where
+  | skip
+  | publish (value : Origin)
+  | allocate
+  | consume
+  | owning (body : Mutation)
+  | nestedRewind
+  | seq (first second : Mutation)
+  | branch (left right : Mutation)
+  | loop (body : Mutation)
+
+def Mutation.mayWrite : Mutation → Bool
+  | .skip | .allocate | .consume | .nestedRewind => false
+  | .publish value => value.may (fun _ => true)
+  | .owning body | .loop body => body.mayWrite
+  | .seq p q | .branch p q => p.mayWrite || q.mayWrite
+
+def appendCell (h : Heap) (r : Nat) (c : Cell) : Heap :=
+  fun n => if n = r then h n ++ [some c] else h n
+
+def tip (h : Heap) (m : Watermark) : Address := ⟨m.region, (h m.region).length⟩
+
+def publish (h : Heap) (a : Address) (c : Cell) (grow : Bool) (xs : List Address) : Heap :=
+  writeCell h a (some { c with edges := (if grow then c.edges else []) ++ xs })
+
+inductive Executes (m : Watermark) : Mutation → Heap → Heap → Prop where
+  | skip : Executes m .skip h h
+  | publish : readCell h a = some c → Produces env e xs →
+      Executes m (.publish e) h (publish h a c grow xs)
+  | allocate : m.floor ≤ (h m.region).length →
+      Executes m .allocate h (appendCell h m.region ⟨xs, false⟩)
+  | consume : Executes m .consume h (writeCell h a none)
+  | owning : m.floor ≤ (h m.region).length →
+      Executes m p (appendCell h m.region ⟨xs, true⟩) out →
+      Executes m (.owning p) h (writeCell out (tip h m) none)
+  | nestedRewind : Executes m .nestedRewind h (rewind h inner)
+  | seq : Executes m p h mid → Executes m q mid out → Executes m (.seq p q) h out
+  | left : Executes m p h out → Executes m (.branch p q) h out
+  | right : Executes m q h out → Executes m (.branch p q) h out
+  | stop : Executes m (.loop p) h h
+  | iterate : Executes m p h mid → Executes m (.loop p) mid out → Executes m (.loop p) h out
+
+def OldEdges (m : Watermark) (h : Heap) : Prop :=
+  ∀ a c, Retained m a → readCell h a = some c → ∀ b ∈ c.edges, Retained m b
+
+def Owes (h : Heap) (a : Address) : Prop :=
+  ∃ c, readCell h a = some c ∧ c.linear = true
+
+theorem read_write_other {a b : Address} (h : Heap) (v : Option Cell) (ne : a ≠ b) :
+    readCell (writeCell h a v) b = readCell h b := by
+  by_cases r : b.region = a.region
+  · have s : a.slot ≠ b.slot := fun e => ne (by cases a; cases b; simp_all)
+    simp [readCell, writeCell, r, s]
+  · simp [readCell, writeCell, r]
+
+theorem read_append_other {a : Address} {h : Heap} {m : Watermark} (c : Cell)
+    (ne : a ≠ tip h m) : readCell (appendCell h m.region c) a = readCell h a := by
+  by_cases r : a.region = m.region
+  · have s : a.slot ≠ (h m.region).length := fun e => ne (by cases a; simp_all [tip])
+    by_cases lt : a.slot < (h m.region).length
+    · simp [readCell, appendCell, r, List.getElem?_append_left lt]
+    · have gt : (h m.region).length + 1 ≤ a.slot := by omega
+      simp [readCell, appendCell, r, List.getElem?_eq_none (by simpa using gt :
+        (h m.region ++ [some c]).length ≤ a.slot), List.getElem?_eq_none (by omega :
+        (h m.region).length ≤ a.slot)]
+  · simp [readCell, appendCell, r]
+
+theorem read_rewind_inv {a : Address} {h : Heap} {m : Watermark} {c : Cell}
+    (read : readCell (rewind h m) a = some c) : readCell h a = some c := by
+  by_cases keep : Retained m a
+  · rwa [retained_read keep] at read
+  · simp [Retained] at keep
+    obtain ⟨eq, le⟩ := keep
+    simp [readCell, rewind, eq, List.getElem?_take, Nat.not_lt.mpr le] at read
+
+theorem read_publish {h : Heap} {a : Address} {c : Cell} {grow : Bool} {xs : List Address}
+    (read : readCell h a = some c) :
+    readCell (publish h a c grow xs) a =
+      some { c with edges := (if grow then c.edges else []) ++ xs } := by
+  by_cases v : a.slot < (h a.region).length
+  · simp [publish, readCell, writeCell, v]
+  · simp [readCell, List.getElem?_eq_none (Nat.le_of_not_lt v)] at read
+
+theorem no_new_obligations {m : Watermark} {p : Mutation} {h out : Heap}
+    (run : Executes m p h out) (a : Address) : Owes out a → Owes h a := by
+  induction run with
+  | skip | stop => exact id
+  | left _ ih | right _ ih => exact ih
+  | seq _ _ ih₁ ih₂ | iterate _ _ ih₁ ih₂ => exact fun o => ih₁ (ih₂ o)
+  | nestedRewind =>
+    rintro ⟨c, read, lin⟩
+    exact ⟨c, read_rewind_inv read, lin⟩
+  | @consume h b =>
+    by_cases e : b = a
+    · simp [e, Owes, take_consumes]
+    · simp [Owes, read_write_other _ _ e]
+  | @publish h b c env e xs grow read _ =>
+    by_cases eq : b = a
+    · subst b
+      rintro ⟨d, r, lin⟩
+      rw [read_publish read] at r
+      cases r
+      exact ⟨c, read, lin⟩
+    · simp [Owes, publish, read_write_other _ _ eq]
+  | @allocate h xs _ =>
+    by_cases eq : a = tip h m
+    · simp [eq, Owes, tip, readCell, appendCell]
+    · simp [Owes, read_append_other _ eq]
+  | @owning h p xs out _ _ ih =>
+    by_cases eq : a = tip h m
+    · simp [eq, Owes, take_consumes]
+    · intro o
+      rw [show Owes (writeCell out (tip h m) none) a = Owes out a by
+        simp [Owes, read_write_other _ _ (Ne.symm eq)]] at o
+      simpa [Owes, read_append_other _ eq] using ih o
+
+theorem consume_preserves_edges {h : Heap} {m : Watermark} (a : Address) (old : OldEdges m h) :
+    OldEdges m (writeCell h a none) := by
+  intro b c keep read
+  by_cases e : a = b
+  · simp [e, take_consumes] at read
+  · rw [read_write_other _ _ e] at read
+    exact old b c keep read
+
+theorem append_preserves_edges {h : Heap} {m : Watermark} (c : Cell) (old : OldEdges m h)
+    (floor : m.floor ≤ (h m.region).length) : OldEdges m (appendCell h m.region c) := by
+  intro a d keep read
+  have ne : a ≠ tip h m := by
+    rintro rfl
+    exact Nat.not_lt.mpr floor (keep rfl)
+  rw [read_append_other _ ne] at read
+  exact old a d keep read
+
+theorem write_scan_sound {m : Watermark} {p : Mutation} {h out : Heap}
+    (run : Executes m p h out) (ok : p.mayWrite = false) (old : OldEdges m h) :
+    OldEdges m out := by
+  induction run with
+  | skip | stop => exact old
+  | left _ ih => simp [Mutation.mayWrite] at ok; exact ih ok.1 old
+  | right _ ih => simp [Mutation.mayWrite] at ok; exact ih ok.2 old
+  | seq _ _ ih₁ ih₂ =>
+    simp [Mutation.mayWrite] at ok
+    exact ih₂ ok.2 (ih₁ ok.1 old)
+  | iterate _ _ ih₁ ih₂ => exact ih₂ ok (ih₁ ok old)
+  | nestedRewind => exact fun a c keep read => old a c keep (read_rewind_inv read)
+  | consume => exact consume_preserves_edges _ old
+  | allocate floor => exact append_preserves_edges _ old floor
+  | owning floor _ ih => exact consume_preserves_edges _ (ih ok (append_preserves_edges _ old floor))
+  | @publish h b c env e xs grow read ev =>
+    intro a d keep atCell
+    by_cases eq : b = a
+    · subst b
+      rw [read_publish read] at atCell
+      cases atCell
+      intro v member
+      rcases List.mem_append.mp member with prev | new
+      · cases grow with
+        | false => simp at prev
+        | true => exact old a c keep read v prev
+      · exact origin_sound (m := m) (y := fun _ => true) (by simp [Tracks]) ev ok v new
+    · unfold publish at atCell
+      rw [read_write_other _ _ eq] at atCell
+      exact old a d keep atCell
+
+-- At acquisition the watermark is the current length. Every reference
+-- already in a root or a cell is within its region's current bounds.
+structure AtCheckpoint (m : Watermark) (env : Values) (h : Heap) : Prop where
+  floor : m.floor = (h m.region).length
+  locals : ∀ n a, a ∈ env n → a.slot < (h a.region).length
+  edges : ∀ a c, readCell h a = some c → ∀ b ∈ c.edges, b.slot < (h b.region).length
+
+theorem before_floor {m : Watermark} {env : Values} {h : Heap}
+    (start : AtCheckpoint m env h) {a : Address} (bound : a.slot < (h a.region).length) :
+    Retained m a := by
+  intro eq
+  rwa [eq, ← start.floor] at bound
+
+structure CutPlan where
+  lets : List Bindings
+  result : Origin
+  locals : Origin
+  outputs : Origin
+  handlers : Origin
+  effects : Mutation
+
+def CutPlan.roots (plan : CutPlan) : Origin :=
+  .pair (.pair (.pair plan.result plan.locals) plan.outputs) plan.handlers
+
+-- A possible old-to-young publication is sufficient to reject. All other
+-- edge directions are included even when unreachable.
+def compileCut (plan : CutPlan) : Summary :=
+  let y := scanCut (fun _ => false) plan.lets
+  let roots := if plan.roots.may y then [Age.retained, .young] else [.retained]
+  let edges : List (Age × Age) := [(.retained, .retained), (.young, .retained), (.young, .young)]
+  ⟨roots, if plan.effects.mayWrite then (.retained, .young) :: edges else edges, [.retained]⟩
+
+structure CutRun (m : Watermark) (plan : CutPlan) (env : Values) (before : Heap)
+    (out : Values) (ctx : Context) (after : Heap) : Prop where
+  bindings : ScanRun env plan.lets out
+  result : Produces out plan.result ctx.result
+  locals : Produces out plan.locals ctx.locals
+  outputs : Produces out plan.outputs ctx.outputs
+  handlers : Produces out plan.handlers ctx.handlers
+  effects : Executes m plan.effects before after
+
+/-- Coverage is derived from the pre-checkpoint bounds and execution,
+including the unobserved arm of a join and a loop of arbitrary length.
+There is no hypothesis about the final graph's coverage. -/
+theorem compileCut_covers {m : Watermark} {plan : CutPlan} {env out : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : CutRun m plan env h out ctx after) :
+    Covers (compileCut plan) m ctx after := by
+  constructor
+  · intro a member
+    have tracks : Tracks m env (fun _ => false) :=
+      fun n _ b hb => before_floor start (start.locals n b hb)
+    have roots : Produces out plan.roots ctx.roots :=
+      .pair (.pair (.pair run.result run.locals) run.outputs) run.handlers
+    cases ok : plan.roots.may (scanCut (fun _ => false) plan.lets) with
+    | true => cases age m a <;> simp [compileCut, ok]
+    | false =>
+      have keep := origin_sound (scanCut_sound tracks run.bindings) roots ok a member
+      simp [compileCut, ok, (age_retained m a).mpr keep]
+  · intro a c read b member
+    have old : OldEdges m h :=
+      fun v d _ r w e => before_floor start (start.edges v d r w e)
+    by_cases write : plan.effects.mayWrite = true
+    · cases age m a <;> cases age m b <;> simp [compileCut, write]
+    · have clear := Bool.eq_false_iff.mpr write
+      cases ea : age m a with
+      | young => cases age m b <;> simp [compileCut, clear]
+      | retained =>
+        have keep := write_scan_sound run.effects clear old a c
+          ((age_retained m a).mp ea) read b member
+        simp [compileCut, clear, (age_retained m b).mpr keep]
+  · intro a c read linear
+    obtain ⟨d, prev, _⟩ := no_new_obligations run.effects a ⟨c, read, linear⟩
+    have bound : a.slot < (h a.region).length := by
+      by_cases lt : a.slot < (h a.region).length
+      · exact lt
+      · simp [readCell, List.getElem?_eq_none (Nat.le_of_not_lt lt)] at prev
+    simp [compileCut, (age_retained m a).mpr (before_floor start bound)]
+
+/-- Every path through the graph after a successful scan, with no depth
+limit even if it revisits the same handle, reads exactly the old contents. -/
+theorem checked_rewind {m : Watermark} {plan : CutPlan} {env out : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : CutRun m plan env h out ctx after) (ok : checkCut (compileCut plan) = true)
+    (live : Reachable ctx after a) :
+    Retained m a ∧ Reachable ctx (rewind after m) a ∧
+      readCell (rewind after m) a = readCell after a :=
+  rewind_safety (checkCut_sound (compileCut_covers start run) ok) live
+
 end Vesper.StrataRegions
