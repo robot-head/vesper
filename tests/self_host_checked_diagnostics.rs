@@ -3985,6 +3985,25 @@ fn ownership_rules_certify_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+/// Specialization errors preserve the original source span and help text.
+#[test]
+fn region_argument_diagnostics_match_rust() {
+    for source in [
+        include_str!("regions/reject_capture.ves"),
+        include_str!("regions/reject_repeated.ves"),
+    ] {
+        let expected = rust(source).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].code, "E0799");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&expected)), "{source}");
+        assert_eq!(
+            vesper_fields(source).unwrap(),
+            hybrid_fields(&expected),
+            "{source}"
+        );
+    }
+}
+
 /// Corpus programs with `inout` projections, linear region handles or linear
 /// sequence elements that Rust accepts certify.
 const OWNERSHIP_PROGRAMS: &[&str] = &[

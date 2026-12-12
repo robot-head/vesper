@@ -17,7 +17,7 @@ const REGION_FAULT_STATUS: i32 = 70;
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 13] = [
+const PROGRAMS: [(&str, &str, &str); 14] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -134,12 +134,14 @@ fn main() -> i64 {
     ),
     ("slot_reuse", include_str!("regions/slots.ves"), "42"),
     ("cycle", include_str!("regions/cycle.ves"), "42"),
+    ("partial", include_str!("regions/partial.ves"), "42"),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
 const STALE: &str = "region handle is stale";
-const FAULTS: [(&str, &str, &str); 7] = [
+const FAULTS: [(&str, &str, &str); 8] = [
+    ("stale_key", include_str!("regions/stale_key.ves"), STALE),
     (
         "retired_alias",
         "fn main() -> i64 { region r { let s = r.slots(1, 2); let old = r.at(s, 0u64);
@@ -181,7 +183,9 @@ const FAULTS: [(&str, &str, &str); 7] = [
 ];
 
 /// Escape and branding attempts and the diagnostic each one gets.
-const REJECTED: [(&str, &str); 7] = [
+const REJECTED: [(&str, &str); 9] = [
+    (include_str!("regions/reject_capture.ves"), "E0799"),
+    (include_str!("regions/reject_repeated.ves"), "E0799"),
     (include_str!("fixtures/regions/fault_stale.ves"), "E0796"),
     (
         // The same rejection inside a clone specialized by a region argument.
