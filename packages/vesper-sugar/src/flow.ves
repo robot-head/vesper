@@ -29,7 +29,8 @@ use @vesper/front::kinds::{
 };
 use self::template::{
     Caps, Sk, add, b8, cap_at, inc, push_decimal, push_range, sort_in, sub, text_is, value_at, w32,
-    w64
+    w64, hole_count, hole_cap, hole_field, hole_value, HOLE_OPERAND_START, HOLE_OPERAND_END,
+    value_end_at, value_from_tail, value_text
 };
 use self::matcher::{TAG_ARRAY, TAG_EXPR, TAG_VALUE_SORT, captured_tag_group};
 
@@ -325,12 +326,10 @@ fn slot_hole(in skeleton: Sk, slot: u64) -> u64 {
     w64(in skeleton.slots, wrapping_mul(slot, 3))
 }
 
-fn hole_cap(in skeleton: Sk, hole: u64) -> u64 {
-    w64(in skeleton.holes, hole << 2)
-}
+const CAPTURE_PASS: u64 = 2;
 
 fn cap_pass(in caps: Caps, cap: u64) -> u64 {
-    cap_at(in caps, cap, 2)
+    cap_at(in caps, cap, CAPTURE_PASS)
 }
 
 fn value_expr(in caps: Caps, cap: u64) -> bool {
@@ -1288,7 +1287,7 @@ fn function(
     if flow.failed {
         return;
     }
-    let nholes = skeleton.holes.len() >> 2;
+    let nholes = hole_count(in skeleton);
     let mut uses = ChunkSeq::new[u64]();
     swap(inout uses, inout flow.usages);
     for id in 0..nholes {
@@ -1625,11 +1624,11 @@ fn rd_hole(
     max: u64
 ) -> bool {
     let cap = hole_cap(in skeleton, hole);
-    let value_index = w64(in skeleton.holes, inc(hole << 2));
+    let value_index = hole_value(in skeleton, hole);
     let at = value_at(in caps, cap, value_index);
     let value_start = w64(in caps.words, at);
-    let value_end = w64(in caps.words, inc(at));
-    let from_tail = w64(in caps.words, add(at, 2)) == 1;
+    let value_end = value_end_at(in caps, at);
+    let from_tail = value_from_tail(in caps, at);
     let expr = value_expr(in caps, cap) || sort_in(in caps, cap, in "expr_syntax".as_bytes());
     let scope = sort_in(in caps, cap, in "scope".as_bytes()) && from_tail;
     let outer_start = rendered.text.len();
@@ -1680,8 +1679,8 @@ fn rd_hole(
             rendered.places.push(place_start);
             rendered.places.push(rendered.text.len());
         } else {
-            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 2))));
-            rendered.places.push(add(start, w64(in skeleton.holes, add(hole << 2, 3))));
+            rendered.places.push(add(start, hole_field(in skeleton, hole, HOLE_OPERAND_START)));
+            rendered.places.push(add(start, hole_field(in skeleton, hole, HOLE_OPERAND_END)));
         }
         rendered.places.push(pass);
     }
@@ -1747,10 +1746,10 @@ fn emit(
         if sort_in(in caps, cap, in "args".as_bytes())
             || sort_in(in caps, cap, in "pats".as_bytes())
         {
-            let at = value_at(in caps, cap, w64(in skeleton.holes, inc(hole << 2)));
+            let at = value_at(in caps, cap, hole_value(in skeleton, hole));
             let value_start = w64(in caps.words, at);
-            let value_end = w64(in caps.words, inc(at));
-            let from_tail = w64(in caps.words, add(at, 2)) == 1;
+            let value_end = value_end_at(in caps, at);
+            let from_tail = value_from_tail(in caps, at);
             let mut blank = true;
             for j in value_start..value_end {
                 let byte = if from_tail {
@@ -2024,7 +2023,7 @@ fn out_keys(
     in invocation: ChunkSeq[u8],
     in tail: ChunkSeq[u8]
 ) {
-    let holes = skeleton.holes.len() >> 2;
+    let holes = hole_count(in skeleton);
     let mut has_out = false;
     for i in 0..holes {
         if cap_pass(in caps, hole_cap(in skeleton, i)) == S_OUT {
@@ -2046,15 +2045,8 @@ fn out_keys(
         if !dest && !sort_in(in caps, cap, in "ident".as_bytes()) {
             continue;
         }
-        let at = value_at(in caps, cap, w64(in skeleton.holes, inc(i << 2)));
-        let start = w64(in caps.words, at);
-        let end = w64(in caps.words, inc(at));
-        let mut value = ChunkSeq::new[u8]();
-        if w64(in caps.words, add(at, 2)) == 1 {
-            push_range(inout value, in tail, start, end);
-        } else {
-            push_range(inout value, in invocation, start, end);
-        }
+        let at = value_at(in caps, cap, hole_value(in skeleton, i));
+        let value = value_text(in caps, at, in invocation, in tail);
         if dest {
             let mut stable = true;
             for byte in value {
