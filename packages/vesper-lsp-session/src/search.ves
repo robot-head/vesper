@@ -198,6 +198,123 @@ fn read_effects(
     }
 }
 
+const MODE_VARIANTS: Str = "one of `Copy`, `Affine`, `Linear`";
+const PASS_VARIANTS: Str = "one of `In`, `Inout`, `Sink`, `Out`";
+const SELECTOR_VARIANTS: Str = "`All` or `Paths`";
+const NULL_SEQUENCE: Str = "invalid type: null, expected a sequence";
+
+fn unknown_variant(inout answer: ChunkSeq[u8], in name: Slice[u8], in variants: Str) -> u64 {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, in "unknown variant `");
+    message.extend(in name);
+    put(inout message, in "`, expected ");
+    put(inout message, in variants);
+    invalid_params(inout answer, in message.as_slice())
+}
+
+fn selector_status(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
+    if kind_is(in doc, at, Kind::Null) {
+        return invalid_params(
+            inout answer,
+            in "invalid type: null, expected adjacently tagged enum Selector".as_bytes()
+        );
+    }
+    if !kind_is(in doc, at, Kind::Object) {
+        return Answer::AnsDeclined;
+    }
+    let kind = get(in doc, in body, at, in "kind");
+    let paths = get(in doc, in body, at, in "paths");
+    if wrapping_add(at, 1) == token(in doc, at).next {
+        return invalid_params(inout answer, in "missing field `kind`".as_bytes());
+    }
+    if !kind_is(in doc, kind, Kind::String) {
+        return Answer::AnsDeclined;
+    }
+    let tag = string_at(in doc, in body, kind);
+    if paths == NO_TOKEN {
+        if token(in doc, at).next != wrapping_add(kind, 1)
+            || kind != wrapping_add(at, FIRST_MEMBER_OFFSET)
+        {
+            return Answer::AnsDeclined;
+        }
+        if method_is(in tag.as_slice(), in "All") {
+            return Answer::AnsResult;
+        }
+        if method_is(in tag.as_slice(), in "Paths") {
+            return invalid_params(inout answer, in "missing field `paths`".as_bytes());
+        }
+        return unknown_variant(inout answer, in tag.as_slice(), in SELECTOR_VARIANTS);
+    }
+    if exceeds_object_pair(in doc, at) {
+        return Answer::AnsDeclined;
+    }
+    if method_is(in tag.as_slice(), in "Paths") {
+        if kind_is(in doc, paths, Kind::Null) {
+            return invalid_params(inout answer, in NULL_SEQUENCE.as_bytes());
+        }
+        let mut invalid = false;
+        if read_paths(in doc, paths, inout invalid) {
+            return Answer::AnsResult;
+        }
+    } else if method_is(in tag.as_slice(), in "All") && kind_is(in doc, paths, Kind::Array) {
+        return invalid_params(
+            inout answer,
+            in "invalid type: sequence, expected unit variant Selector::All".as_bytes()
+        );
+    }
+    Answer::AnsDeclined
+}
+
+// The JSON object handed to Serde has sorted keys. Visit supplied fields
+// in that order before reporting missing fields in declaration order.
+fn parameter_status(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
+    let mode = get(in doc, in body, at, in "mode");
+    let pass = get(in doc, in body, at, in "pass");
+    let selector = get(in doc, in body, at, in "selector");
+    let ty = get(in doc, in body, at, in "ty");
+    if mode != NO_TOKEN {
+        if !kind_is(in doc, mode, Kind::String) {
+            return Answer::AnsDeclined;
+        }
+        let name = string_at(in doc, in body, mode);
+        if !valid_search_mode(search_mode(in name.as_slice())) {
+            return unknown_variant(inout answer, in name.as_slice(), in MODE_VARIANTS);
+        }
+    }
+    if pass != NO_TOKEN {
+        if !kind_is(in doc, pass, Kind::String) {
+            return Answer::AnsDeclined;
+        }
+        let name = string_at(in doc, in body, pass);
+        if !valid_search_pass(in name.as_slice()) {
+            return unknown_variant(inout answer, in name.as_slice(), in PASS_VARIANTS);
+        }
+    }
+    if selector != NO_TOKEN {
+        let status = selector_status(in doc, in body, selector, inout answer);
+        if status != Answer::AnsResult {
+            return status;
+        }
+    }
+    let mut shape = ChunkSeq::new[u8]();
+    if ty != NO_TOKEN && !type_shape(in doc, in body, ty, inout shape) {
+        return Answer::AnsDeclined;
+    }
+    if pass == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `pass`".as_bytes());
+    }
+    if mode == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `mode`".as_bytes());
+    }
+    if ty == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `ty`".as_bytes());
+    }
+    if selector == NO_TOKEN {
+        return invalid_params(inout answer, in "missing field `selector`".as_bytes());
+    }
+    Answer::AnsResult
+}
+
 // Serde decodes supplied fields first, then checks missing fields in
 // declaration order. Defer a verdict if a supplied contract is unsupported.
 fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkSeq[u8]) -> u64 {
@@ -213,10 +330,7 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
     if kind_is(in doc, instances, Kind::Null)
         || (row == NO_TOKEN && kind_is(in doc, params, Kind::Null))
     {
-        return invalid_params(
-            inout answer,
-            in "invalid type: null, expected a sequence".as_bytes()
-        );
+        return invalid_params(inout answer, in NULL_SEQUENCE.as_bytes());
     }
     if row != NO_TOKEN
         && (!kind_is(in doc, instances, Kind::Array)
@@ -226,16 +340,20 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
         return Answer::AnsDeclined;
     }
     if kind_is(in doc, params, Kind::Null) {
-        return invalid_params(
-            inout answer,
-            in "invalid type: null, expected a sequence".as_bytes()
-        );
+        return invalid_params(inout answer, in NULL_SEQUENCE.as_bytes());
     }
-    if params != NO_TOKEN
-        && (!kind_is(in doc, params, Kind::Array)
-            || token(in doc, params).next != wrapping_add(params, 1))
-    {
-        return Answer::AnsDeclined;
+    if params != NO_TOKEN {
+        if !kind_is(in doc, params, Kind::Array) {
+            return Answer::AnsDeclined;
+        }
+        let mut i = wrapping_add(params, 1);
+        while i < token(in doc, params).next {
+            let status = parameter_status(in doc, in body, i, inout answer);
+            if status != Answer::AnsResult {
+                return status;
+            }
+            i = token(in doc, i).next;
+        }
     }
     let mut shape = ChunkSeq::new[u8]();
     let name = string_at(in doc, in body, result);
@@ -249,11 +367,7 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
         }
         let value = string_at(in doc, in body, mode);
         if !valid_search_mode(search_mode(in value.as_slice())) {
-            let mut message = ChunkSeq::new[u8]();
-            put(inout message, in "unknown variant `");
-            message.extend(in value.as_slice());
-            put(inout message, in "`, expected one of `Copy`, `Affine`, `Linear`");
-            return invalid_params(inout answer, in message.as_slice());
+            return unknown_variant(inout answer, in value.as_slice(), in MODE_VARIANTS);
         }
     }
     if params == NO_TOKEN {
