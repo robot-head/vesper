@@ -1,0 +1,94 @@
+// SH7 owns each builder's function tables in the guest heap. Move the
+// builders in definition order without passing host addresses to workers.
+// Bound the number of simultaneously live SSA function tables before
+// moving the module out of this batch's Stage 2 scratch space.
+const OWNED_GROUP: u64 = 16;
+
+// Count each successful parent definition once, after its cold helpers.
+// Batch assembly, non-interactive builds and Wasm never call into the UI.
+fn record_definition(inout stats: BuildStats) eff [Ffi[CodegenProgress]] {
+    stats.emitted_functions = wrapping_add(stats.emitted_functions, 1);
+    if stats.reporting {
+        report_codegen(stats.emitted_functions);
+    }
+}
+
+fn flush_batch(
+    inout m: Module,
+    inout log: ClifLog,
+    inout batch: ChunkSeq[Builder],
+    inout batch_at: ChunkSeq[u64],
+    inout batch_big: u64,
+    arch: u32,
+    in d: Declared,
+    inout errors: ChunkSeq[u8],
+    inout origin: ChunkSeq[u8],
+    inout stats: BuildStats
+) -> u64 eff [Ffi[CodegenProgress]] {
+    let mut pending = ChunkSeq::new[Builder]();
+    let mut pending_at = ChunkSeq::new[u64]();
+    batch_big = 0;
+    let mut order = ChunkSeq::new[Builder]();
+    loop {
+        match batch.pop() {
+            Option::Some(b) => order.push(sink b),
+            Option::None => break,
+        }
+    }
+    let loops = Atomic::new(0);
+    let mut refused: u64 = 0;
+    let mut pos: u64 = 0;
+    loop {
+        match order.pop() {
+            Option::Some(builder) => {
+                let mut b = builder;
+                let index = at64(in batch_at, pos);
+                pos = wrapping_add(pos, 1);
+                let code = optimize_function(inout b, arch, in loops);
+                if code == OPTIMIZED {
+                    pending.push(sink b);
+                    pending_at.push(index);
+                    stats.optimized_functions = wrapping_add(stats.optimized_functions, 1);
+                } else {
+                    builder_free(sink b);
+                    if refused == 0 {
+                        append_origin(inout origin, in d, index);
+                    } else {
+                        errors.push(NEWLINE);
+                    }
+                    if code == OPTIMIZE_STEP_NOT_PORTED {
+                        errors.extend(in STEP_NOT_PORTED.as_bytes());
+                    } else {
+                        errors.extend(in PASS_FAILED.as_bytes());
+                    }
+                    push_dec(inout errors, index);
+                    push_instance_name(inout errors, in d, index);
+                    refused = wrapping_add(refused, 1);
+                }
+            },
+            Option::None => break,
+        }
+    }
+    drained(sink order);
+    batch_at.resize(0, 0);
+    stats.vectorized_loops = wrapping_add(stats.vectorized_loops, loops.load(MemoryOrder::SeqCst));
+    if refused != 0 {
+        free_pending(inout pending);
+        drained(sink pending);
+        return refused;
+    }
+    let (message, location) = define_pending(
+        inout m,
+        sink pending,
+        in pending_at,
+        in d,
+        inout log,
+        inout stats
+    );
+    if message.len() == 0 {
+        return 0;
+    }
+    errors.extend(in message.as_slice());
+    origin.extend(in location.as_slice());
+    1
+}

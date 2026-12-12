@@ -56,6 +56,7 @@ use super::{
 };
 use @vesper/check-data::input::{Ctx};
 use super::blocks::{Layout, layout};
+use super::box_drops::{Point, Release, append_releases, has_box_schedule};
 use super::fields::{NODE_STR};
 use super::refusals::{
     WHY_CAPTURES, WHY_DROP_SLOTS, WHY_FIELD_HOME, WHY_INST_ARM, WHY_INST_DEST, WHY_INST_LANE,
@@ -1105,6 +1106,19 @@ const BIT_OP_WRAPPING_SHL: u32 = 4;
 const BIT_OP_WRAPPING_SHR: u32 = 5;
 const BIT_OP_WRAPPING_NEG: u32 = 6;
 const MAX_SRCLOC: u64 = 4294967294;
+
+// Reserve the all-ones u32 for the builder's unset location. An absent
+// span has end zero, while a declaration may legitimately start at zero.
+pub fn source_location(start: u64, end: u64) -> u64 {
+    if end == 0 {
+        NONE64
+    } else if start > MAX_SRCLOC {
+        MAX_SRCLOC
+    } else {
+        start
+    }
+}
+
 const PLAN_RECORD_WORDS: u64 = 6;
 const PLAN_REQUEST_START: u64 = 3;
 const PLAN_REQUEST_END: u64 = 6;
@@ -1439,10 +1453,8 @@ impl Gen {
         let node = self.layouts.node(l);
         for k in 0..widen_u64(node.n) {
             let field = self.layouts.lfield(add(widen_u64(node.a), k));
-            if self.layouts.aggregate(field.layout) {
-                if !self.body_product_layout_ok(field.layout) {
-                    return false;
-                }
+            if self.layouts.aggregate(field.layout) && !self.body_product_layout_ok(field.layout) {
+                return false;
             }
         }
         true
@@ -5961,13 +5973,7 @@ impl Gen {
         if i.op == Op::Call && self.body_never(i.ty) {
             kind_word = kind | NEVER_CALL;
         }
-        let location = if i.s1 == 0 {
-            NONE64
-        } else if i.s0 > MAX_SRCLOC {
-            MAX_SRCLOC
-        } else {
-            i.s0
-        };
+        let location = source_location(i.s0, i.s1);
         // An indirect call's dispatch reads the operands, then the call
         // (flagged to read none) is made in the block it jumps to.
         if indirect {
@@ -7926,10 +7932,9 @@ impl Gen {
                 if !self.body_seq_type(t)
                     && !self.body_string_type(t)
                     && type_needs_drop(inout self.ctx, t)
+                    && (!self.body_adt_type(t) || self.body_register(t))
                 {
-                    if !self.body_adt_type(t) || self.body_register(t) {
-                        return self.drop_refused(DROP_SINK_PARAM);
-                    }
+                    return self.drop_refused(DROP_SINK_PARAM);
                 }
             }
         }
@@ -9383,10 +9388,15 @@ impl Gen {
         self.body_value(in h, self.program.op(add(inc(pa), k)))
     }
 
-    // Whether `f`'s fip side tables (its trailer) list no slot and no drop
-    // (`Program::trailer_plain`; a drop entry may be empty).
+    // Nested handlers still need an empty trailer.
     fn body_no_trailer(in self, f: FnRow) -> bool {
         f.tn == 0 || self.program.trailer_plain(f)
+    }
+
+    // FIP slot recycling stays outside the scalar plan. Whole-box drops
+    // are type checked and scheduled when the blocks are planned.
+    fn body_trailer_supported(in self, f: FnRow) -> bool {
+        self.body_no_trailer(f) || has_box_schedule(in self.program, self.fi)
     }
 
     // Each block's parameters, then the lowering order and the blocks
@@ -9583,6 +9593,11 @@ impl Gen {
         inout block_words: ChunkSeq[u64]
     ) -> bool {
         let fi = self.fi;
+        let mut releases = ChunkSeq::new[Release]();
+        if !self.box_schedule(in h, f, inout releases) {
+            self.why = why_of(WHY_TRAILER, 0);
+            return false;
+        }
         self.body_fused_reads(in h, fi);
         self.wide_divisions = 0;
         let first = self.program.block(f.b0).i0;
@@ -9618,6 +9633,12 @@ impl Gen {
             block_words.push(add(add(row.ic, self.body_temps_in(bi, NONE64)), released));
             let mut replayed: u64 = 0;
             for ii in 0..row.ic {
+                if releases.len() != 0 {
+                    replayed = add(
+                        replayed,
+                        append_releases(in releases, bi, Point::Before, ii, inout block_words)
+                    );
+                }
                 let x = add(row.i0, ii);
                 let inst_op = self.program.inst(x).op;
                 if inst_op == Op::Call {
@@ -9731,6 +9752,12 @@ impl Gen {
                         block_words.extend(in released_tree.as_slice());
                     }
                 }
+                if releases.len() != 0 {
+                    replayed = add(
+                        replayed,
+                        append_releases(in releases, bi, Point::After, ii, inout block_words)
+                    );
+                }
                 // The temporaries the walk drops after it.
                 for k in 0..self.temps.len() / TEMP_WORDS {
                     let at = wrapping_mul(k, TEMP_WORDS);
@@ -9750,6 +9777,12 @@ impl Gen {
                         block_words.extend(in tree.as_slice());
                     }
                 }
+            }
+            if releases.len() != 0 {
+                replayed = add(
+                    replayed,
+                    append_releases(in releases, bi, Point::Term, 0, inout block_words)
+                );
             }
             if replayed != 0 {
                 let counted = at(in block_words, count_at);
@@ -9922,7 +9955,7 @@ impl Gen {
         self.exit_owner = f.name;
         self.exit_result = h.result;
         self.exit_returned = self.enums.returns(fi);
-        if !h.plain || h.captures != 0 || f.bc == 0 || !self.body_no_trailer(f) {
+        if !h.plain || h.captures != 0 || f.bc == 0 || !self.body_trailer_supported(f) {
             let stage = if !h.plain {
                 WHY_NOT_PLAIN
             } else if h.captures != 0 {
