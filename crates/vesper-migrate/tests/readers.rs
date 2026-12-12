@@ -1,0 +1,443 @@
+//! End-to-end declaration reader differential, including the lifted ABI.
+use vesper_migrate::{ErrorKind, Limits, readers};
+
+#[test]
+fn malformed_items_and_budget_exhaustion_cannot_export_a_prefix() {
+    let limits = Limits::default();
+    for source in [
+        "pub fn a(){} pub fn b(x:u32) {",
+        "pub fn a(){} /*",
+        "pub mod inner {",
+    ] {
+        assert_eq!(
+            readers::analyze_source("r", source, limits)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Syntax
+        );
+    }
+    for header in [
+        "void a(void); uint32_t b(",
+        "struct S { int x; ",
+        "enum e { A = (1 + 2 };",
+    ] {
+        assert_eq!(
+            readers::analyze_header("c.h", header, limits)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Syntax
+        );
+    }
+    let small = Limits {
+        parameters: 1,
+        ..limits
+    };
+    assert_eq!(
+        readers::analyze_source("r", "fn a(x:u32,y:u32){}", small)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Limit
+    );
+    assert_eq!(
+        readers::analyze_header("c.h", "int a(int x,int y);", small)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Limit
+    );
+}
+
+#[test]
+fn aliases_preserve_qualifiers_and_aggregate_types_cannot_leak_into_the_abi() {
+    use vesper_migrate::{PointerAccess, SysParam};
+    let limits = Limits::default();
+    let migration = readers::analyze_header(
+        "c.h",
+        "typedef const uint32_t ReadOnly; typedef ReadOnly Word; void f(Word *p);",
+        limits,
+    )
+    .unwrap();
+    let sys = migration.function("f").unwrap().sys.as_ref().unwrap();
+    assert!(matches!(
+        sys.params[0].1,
+        SysParam::Pointer {
+            access: PointerAccess::In,
+            ..
+        }
+    ));
+    let rust = r#"
+        type Bytes = [u8; 4];
+        #[no_mangle] pub extern "C" fn array(a: &Bytes) {}
+        #[no_mangle] pub extern "C" fn generic(a: Option<[u8; 4]>) {}
+        #[no_mangle] pub extern "C" fn by_value(a: Bytes) {}
+        #[no_mangle] pub extern "C" fn supported(a: u32) -> u32 { a }"#;
+    let migration = readers::analyze_source("r", rust, limits).unwrap();
+    for name in ["array", "generic", "by_value"] {
+        assert!(migration.function(name).unwrap().sys.is_err());
+    }
+    assert!(migration.function("supported").unwrap().sys.is_ok());
+}
+
+#[test]
+fn callbacks_and_zero_sized_arguments_never_become_unit_abi_values() {
+    let rust = r#"
+        type Callback = fn();
+        type Nothing = ();
+        #[no_mangle] pub extern "C" fn direct() -> fn() { || {} }
+        #[no_mangle] pub extern "C" fn indirect() -> Callback { || {} }
+        #[no_mangle] pub extern "C" fn apply(f: Callback) { f(); }
+        #[no_mangle] pub extern "C" fn hidden(a: Nothing) {}
+        #[no_mangle] pub extern "C" fn explicit(a: ()) {}
+        #[no_mangle] pub extern "C" fn noop() -> () {}
+        #[no_mangle] pub extern "C" fn grouped(x: (u32)) -> (u32) { x }
+        #[no_mangle] pub extern "C" fn tuple(x: (u32,)) -> (u32,) { x }"#;
+    let migration = readers::analyze_source("r", rust, Limits::default()).unwrap();
+    for name in ["direct", "indirect", "apply"] {
+        assert!(migration.function(name).is_none(), "{name}");
+    }
+    for name in ["hidden", "explicit", "tuple"] {
+        assert!(migration.function(name).unwrap().sys.is_err(), "{name}");
+    }
+    assert_eq!(migration.function("tuple").unwrap().result, "(u32)");
+    for name in ["noop", "grouped"] {
+        assert!(migration.function(name).unwrap().sys.is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn grouping_preserves_projected_writes_and_reads() {
+    use vesper_migrate::Mode;
+    let migration = readers::analyze_source(
+        "r",
+        "pub struct State { pub x: u32 }
+         pub fn write(s: &mut State) { (s.x) = 1; }
+         pub fn add(s: &mut State) { ((s.x) /* group */) += 1; }
+         pub fn read(s: &mut State) -> bool { (s.x) == 1 }",
+        Limits::default(),
+    )
+    .unwrap();
+    for (name, mode) in [
+        ("write", Mode::Inout),
+        ("add", Mode::Inout),
+        ("read", Mode::In),
+    ] {
+        let arg = &migration.function(name).unwrap().params[0];
+        assert_eq!(arg.mode, mode, "{name}");
+        assert_eq!(arg.footprint.as_ref().unwrap(), &["x"]);
+    }
+}
+
+#[test]
+fn excluded_modules_skip_nested_items_but_check_delimiters() {
+    let source = "#[cfg(test)] mod tests { #[test] fn smoke() {} }
+        mod private { #[allow(dead_code)] pub fn hidden() {} }
+        #[cfg(feature = \"optional\")] pub mod optional { #[inline] pub fn conditional() {} }
+        pub fn visible() {}";
+    let m = readers::analyze_source("r", source, Limits::default()).unwrap();
+    assert!(m.function("visible").is_some());
+    assert!(m.function("hidden").is_none());
+    assert!(m.function("conditional").is_none());
+    assert!(m.refusals.iter().any(|r| r.item == "mod optional"));
+    for invalid in [
+        "mod hidden { fn f() { ] }",
+        "pub mod visible { #[bogus] pub fn f() {} }",
+    ] {
+        assert!(readers::analyze_source("r", invalid, Limits::default()).is_err());
+    }
+}
+
+#[test]
+fn lifetimes_and_labels_do_not_open_character_literals() {
+    let source = r#"pub fn run() {
+        let _: &'static str = "";
+        let _ = ('x', '}', '\'', '\\');
+        'outer: loop { break 'outer; }
+    }
+    pub fn following() {}"#;
+    let m = readers::analyze_source("r", source, Limits::default()).unwrap();
+    assert!(m.function("following").is_some());
+}
+
+#[test]
+fn nested_paths_respect_parent_access_and_mutable_dereferences() {
+    use vesper_migrate::Mode;
+    let migration = readers::analyze_source(
+        "r",
+        "
+        pub struct Item { pub x: u32 }
+        pub struct State { pub item: Item, pub y: u32 }
+        pub fn write(s: &mut State) { let r = &mut (*s).item.x; *r = 1; }
+        pub fn read(s: &mut State) { let _ = s.item.x + s.y; let _ = &s.item; }
+        ",
+        Limits::default(),
+    )
+    .unwrap();
+    let write = &migration.function("write").unwrap().params[0];
+    assert_eq!(write.mode, Mode::Inout);
+    assert_eq!(write.footprint.as_ref().unwrap(), &["item.x"]);
+    let read = &migration.function("read").unwrap().params[0];
+    assert_eq!(read.mode, Mode::In);
+    assert_eq!(read.footprint.as_ref().unwrap(), &["item", "y"]);
+}
+
+#[test]
+fn unsupported_declarators_never_become_callable_symbols() {
+    let limits = Limits::default();
+    for bad in [
+        "int (*bad)(int);",
+        "void bad(int (*cb)(int));",
+        "void bad(uint32_t **ptr);",
+        "void bad(uint32_t * _Nonnull _Nullable ptr);",
+        "void bad(uint8_t p[4][3]);",
+        "int ok(void), bad(int a, );",
+    ] {
+        if let Ok(migration) = readers::analyze_header("c.h", bad, limits) {
+            assert!(migration.function("bad").is_none(), "{bad}");
+        }
+    }
+    let tiny = Limits { items: 1, ..limits };
+    assert_eq!(
+        readers::analyze_header("c.h", "int a(void), b(void);", tiny)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Limit
+    );
+}
+
+mod differential {
+    use super::*;
+    use std::{hint::black_box, path::Path, time::Instant};
+    use vesper_migrate::Migration;
+    const HEADER: &str = "legacy_codec.h";
+    const RUST_CRATE: &str = "legacy_codec";
+    const ROUNDS: usize = 30;
+    const PER_WINDOW: usize = 8;
+    const TYPES: &[(&str, &str)] = &[
+        ("int8_t", "i8"),
+        ("uint8_t", "u8"),
+        ("int16_t", "i16"),
+        ("uint16_t", "u16"),
+        ("int32_t", "i32"),
+        ("uint32_t", "u32"),
+        ("int64_t", "i64"),
+        ("uint64_t", "u64"),
+        ("size_t", "usize"),
+    ];
+
+    #[test]
+    fn declarations_match_the_reference_readers() {
+        let limits = Limits::default();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        // Full Migration values captured from the retired reference readers
+        // after the live gate. Keep the independent oracle across the flip.
+        let mut reference = include_str!("fixtures/declarations.golden").lines();
+        let compare = |reference: &mut std::str::Lines<'_>, migration: Migration, source: &str| {
+            assert_eq!(
+                format!("{migration:?}"),
+                reference.next().expect("missing reference"),
+                "{source}"
+            );
+        };
+        let source = std::fs::read_to_string(fixtures.join(HEADER)).unwrap();
+        compare(
+            &mut reference,
+            readers::analyze_header(HEADER, &source, limits).unwrap(),
+            &source,
+        );
+        let dir = fixtures.join(RUST_CRATE);
+        compare(
+            &mut reference,
+            readers::analyze_crate_dir(&dir, limits).unwrap(),
+            RUST_CRATE,
+        );
+        let mut cases = 2;
+        for header in [
+            "int f(int a), g(int b);",
+            "typedef uint32_t Word, *WordPtr; Word f(Word x); void g(WordPtr p);",
+            "typedef struct { uint8_t a, b; uint16_t c, d; } P; void visit(const P *p);",
+            "typedef struct P { uint32_t x, y; } Pair, *PairPtr; void f(PairPtr ptr);",
+            "typedef unsigned int U, V; V f(U a), g(V v);",
+            "struct S { uint8_t left[2], right[3]; };",
+            "typedef enum E { X = 1, Y = 2 } E, Other; E map(Other x);",
+            "extern int a, b; void z(void);",
+            "void f(void), g(int x), h(int x, int y);",
+        ] {
+            compare(
+                &mut reference,
+                readers::analyze_header(HEADER, header, limits).unwrap(),
+                header,
+            );
+            cases += 1;
+        }
+        for source in [
+            "pub fn f(x: Vec<u8>) -> Option<u8> { None }",
+            "pub fn f(x: Option<Vec<u32>>) -> Result<Vec<u8>, u32> { todo!() }",
+            "pub fn f(x: Box<u64>, y: String) -> (u32, u8) { todo!() }",
+            "pub fn f(x: &mut [u32; 4], y: &[u8; 8]) {}",
+            "pub fn f(x: [u8; 4]) -> [u8; 4] { x }",
+            "pub fn f(x: &[u8], y: &mut [u32]) {}",
+            "pub fn f(x: (u32, u32)) -> () {}",
+            "pub fn f<T>(x: T) -> T { x }",
+            "pub fn f(x: &Vec<u8>) -> usize { x.len() }",
+            "pub fn f(x: std::vec::Vec<u32>) -> std::option::Option<u32> { None }",
+            r#"#[no_mangle] pub extern "C" fn f(x: &[u32; 4]) {}"#,
+            r#"#[no_mangle] pub extern "C" fn f(x: Vec<u8>) -> Option<u32> { None }"#,
+            r#"#[no_mangle] pub extern "C" fn f() -> [u32; 2] { [0,0] }"#,
+        ] {
+            compare(
+                &mut reference,
+                readers::analyze_source(RUST_CRATE, source, limits).unwrap(),
+                source,
+            );
+            cases += 1;
+        }
+        for body in [
+            "s.x = s.y;",
+            "s.x += s.y;",
+            "let _ = s.x + s.y;",
+            "let _ = (*s).x;",
+            "let _ = s.items[s.cursor];",
+            "s.items[s.cursor] ^= s.y;",
+            "s.items[0] = s.x;",
+            "let _ = &mut s.x;",
+            "let _ = s.x == s.y;",
+            "let _ = s.x.count_ones();",
+            "let _ = s;",
+        ] {
+            let source = format!(
+                "#[repr(C)] pub struct S {{ pub x: u8, pub y: u8, pub items: [u8; 4], pub cursor: u8 }} pub fn f(s: &mut S) {{ {body} }}"
+            );
+            compare(
+                &mut reference,
+                readers::analyze_source(RUST_CRATE, &source, limits).unwrap(),
+                &source,
+            );
+            cases += 1;
+        }
+        for body in [
+            "s.inner.x += s.inner.y;",
+            "let _ = s.inner.x + s.inner.y;",
+            "let _ = &mut s.inner.x;",
+            "s.inner.x = s.inner.y;",
+        ] {
+            let source = format!(
+                "#[repr(C)] pub struct Inner {{ pub x: u32, pub y: u32 }} #[repr(C)] pub struct State {{ pub inner: Inner }} pub fn f(s: &mut State) {{ {body} }}"
+            );
+            compare(
+                &mut reference,
+                readers::analyze_source(RUST_CRATE, &source, limits).unwrap(),
+                &source,
+            );
+            cases += 1;
+        }
+        for &(ct, rt) in TYPES {
+            for header in [
+                format!("typedef {ct} T, *TP; T id(T a), next(T b);"),
+                format!("struct S {{ {ct} x,y; }}; void f(const struct S *ptr);"),
+                format!("void f(const {ct} * _Nonnull p);"),
+                format!("void f({ct} *p) __attribute__((nonnull(1)));"),
+                format!("void f({ct} **p);"),
+                format!("void f({ct} a[4]);"),
+                format!("{ct} f(void), g({ct} x, ...);"),
+            ] {
+                compare(
+                    &mut reference,
+                    readers::analyze_header(HEADER, &header, limits).unwrap(),
+                    &header,
+                );
+                cases += 1;
+            }
+            for wrapper in [
+                format!("&[{rt}; 8]"),
+                format!("&mut [{rt}; 2]"),
+                format!("Vec<Option<{rt}>>"),
+                format!("Result<{rt}, u8>"),
+                format!("&mut [{rt}]"),
+                format!("&{rt}"),
+                format!("*mut {rt}"),
+                format!("({rt}, Option<{rt}>)"),
+            ] {
+                let source = format!("pub fn transform(value: {wrapper}) {{}}");
+                compare(
+                    &mut reference,
+                    readers::analyze_source(RUST_CRATE, &source, limits).unwrap(),
+                    &source,
+                );
+                cases += 1;
+            }
+        }
+        // Parser-specific prose differs. The stable diagnostic is its
+        // category and one-based source line. No partial export is allowed.
+        for (rust_input, malformed) in [
+            (false, "void ok(void);\nint bad(int x,);"),
+            (false, "int a(void);\nint b( ;"),
+            (false, "int a(void);\nstruct S { uint32_t ;"),
+            (false, "int a(void);\nint b, ;"),
+            (false, "int a(void);\ntypedef unsigned int ,;"),
+            (true, "pub fn ok() {}\npub fn bad(x: ) {}"),
+            (true, "pub fn ok() {}\npub struct S { x: }"),
+            (true, "pub fn ok() {}\npub fn bad( {}"),
+            (true, "pub fn ok() {}\npub fn bad(x: [u8; ]) {}"),
+            (true, "pub fn ok() {}\npub fn bad(x: *u8) {}"),
+        ] {
+            let diagnostic = if rust_input {
+                readers::analyze_source(RUST_CRATE, malformed, limits)
+            } else {
+                readers::analyze_header(HEADER, malformed, limits)
+            }
+            .unwrap_err();
+            let key = (diagnostic.kind, diagnostic.line);
+            assert_eq!(format!("{key:?}"), reference.next().unwrap(), "{malformed}");
+            cases += 1;
+        }
+        for &(ct, rt) in TYPES {
+            for &(out_c, out_r) in TYPES {
+                let header = format!("{out_c} f({ct} value); void g(const {ct} *data, size_t n);");
+                compare(
+                    &mut reference,
+                    readers::analyze_header(HEADER, &header, limits).unwrap(),
+                    &header,
+                );
+                let source = format!(
+                    r#"#[unsafe(no_mangle)] pub extern "C" fn f(value: {rt}) -> {out_r} {{ value as {out_r} }}
+/// vesper-migrate: data in len n
+#[no_mangle] pub unsafe extern "C" fn g(data: *const {rt}, n: usize) {{}}"#
+                );
+                compare(
+                    &mut reference,
+                    readers::analyze_source(RUST_CRATE, &source, limits).unwrap(),
+                    &source,
+                );
+                cases += 2;
+            }
+        }
+        assert!(reference.next().is_none(), "unconsumed reference rows");
+        println!("flip-gate differential differences=0 cases={cases}");
+    }
+
+    #[test]
+    #[ignore = "release throughput benchmark"]
+    fn declaration_throughput() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let header = std::fs::read_to_string(fixtures.join(HEADER)).unwrap();
+        let dir = fixtures.join(RUST_CRATE);
+        let limits = Limits::default();
+        let run = || {
+            black_box(readers::analyze_header(HEADER, &header, limits).unwrap());
+            black_box(readers::analyze_crate_dir(&dir, limits).unwrap());
+        };
+        run();
+        let mut timings = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let start = Instant::now();
+            for _ in 0..PER_WINDOW {
+                run();
+            }
+            timings.push(start.elapsed().as_nanos() / PER_WINDOW as u128);
+        }
+        timings.sort_unstable();
+        println!(
+            "median {} ns per header + crate ({ROUNDS} windows)",
+            timings[ROUNDS / 2]
+        );
+    }
+}
