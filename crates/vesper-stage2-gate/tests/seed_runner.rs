@@ -1809,7 +1809,9 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             std::fs::read_to_string(repo().join("tests/regions").join(format!("{name}.ves")))
                 .unwrap()
         };
-        for name in ["slots", "cycle", "storage", "unique", "partial"] {
+        for name in [
+            "slots", "cycle", "storage", "unique", "partial", "first", "nested", "captured",
+        ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
                 support::run(&component, &support::Ctx::default()).unwrap(),
@@ -1831,25 +1833,30 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             assert!(error.contains(&format!("E0799: {reason}")), "{error}");
         }
         // Also exercised by rewind_proof_includes_aggregates_aliases_and_side_effects.
-        for body in [
-            "let pair = (r.box(1), 2); r.rewind(sink m); let (x, _) = pair; r.get(x)",
-            "let x = if true { r.box(1) } else { keep }; r.rewind(sink m); r.get(x)",
-            "let x = r.box(1); let y = x; r.rewind(sink m); r.get(y)",
-            "let x = r.box(1); let (x, y) = (keep, x); r.rewind(sink m); r.get(y)",
-            "let n = r.checkpoint(); let x = r.ref(2); r.commit(sink n); r.rewind(sink m); r.get(x)",
-            "let x = r.box(1); { r.rewind(sink m); }; r.get(x)",
-            "r.set(outer, r.box(2)); r.rewind(sink m); r.get(r.get(outer))",
-            "let x = r.box(1); let moved = m; r.rewind(sink moved); r.get(x)",
-        ] {
+        let cases = std::fs::read_to_string(repo().join("tests/regions/rewind_cases.txt")).unwrap();
+        for body in cases.lines() {
             let program = format!(
                 "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
             );
             let error = build(&compiler, &dir, "rewind-escape", &program).unwrap_err();
             assert!(error.contains("E0796:"), "{program}: {error}");
         }
-        let stale = build(&compiler, &dir, "stale-key", &source("stale_key")).unwrap();
-        let fault = support::run(&stale, &support::Ctx::default()).unwrap_err();
-        assert!(fault.contains("unreachable"), "{fault}");
+        for name in ["stale_key", "stale_capture"] {
+            let stale = build(&compiler, &dir, name, &source(name)).unwrap();
+            let fault = support::run(&stale, &support::Ctx::default()).unwrap_err();
+            assert!(fault.contains("unreachable"), "{name}: {fault}");
+        }
+        let malformed = build(
+            &compiler,
+            &dir,
+            "bad-key",
+            "fn read[r: Region](key: NodeId[r, u64]) -> u64 { 1u64 } fn main() -> u64 { 2u64 }",
+        )
+        .unwrap_err();
+        assert!(
+            malformed.contains("E0797: NodeId expects 1 type arguments, found 2"),
+            "{malformed}"
+        );
         for (name, source) in [
             (
                 "region-tail-reclamation",

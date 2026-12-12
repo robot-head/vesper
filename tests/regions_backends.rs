@@ -17,7 +17,7 @@ const REGION_FAULT_STATUS: i32 = 70;
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 14] = [
+const PROGRAMS: [(&str, &str, &str); 17] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -135,12 +135,20 @@ fn main() -> i64 {
     ("slot_reuse", include_str!("regions/slots.ves"), "42"),
     ("cycle", include_str!("regions/cycle.ves"), "42"),
     ("partial", include_str!("regions/partial.ves"), "42"),
+    ("first", include_str!("regions/first.ves"), "42"),
+    ("nested", include_str!("regions/nested.ves"), "42"),
+    ("captured", include_str!("regions/captured.ves"), "42"),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
 const STALE: &str = "region handle is stale";
-const FAULTS: [(&str, &str, &str); 8] = [
+const FAULTS: [(&str, &str, &str); 9] = [
+    (
+        "stale_capture",
+        include_str!("regions/stale_capture.ves"),
+        STALE,
+    ),
     ("stale_key", include_str!("regions/stale_key.ves"), STALE),
     (
         "retired_alias",
