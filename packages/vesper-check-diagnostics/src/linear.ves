@@ -9,7 +9,7 @@
 // Result `?` and checks that all other obligations hold. It
 // answers false, and the caller declines, for every construct it does not
 // follow exactly: a linear value bound or consumed in a loop, a closure
-// near a linear value, non-scalar handler state, a move out of part of a linear
+// near a linear value, unproved handler state, a move out of part of a linear
 // value, a pass it cannot resolve, a linear temporary that is borrowed or
 // dropped. Every call to a function with an open row or a non-linear
 // effect, every `?` and every failing operation (core typing's `P` and
@@ -2661,8 +2661,22 @@ fn leave_handler(inout st: Proof, frame: u64) {
     st.done.counts.push(count);
 }
 
-// A `handle` evaluates its state before installation. Scalar state is copy
-// and needs no linear state guard. Other state still requires its own proof.
+// Copy region handles need no linear state guard. Their lifetime is checked
+// separately by the rewind visitor, which must see the state initializer.
+fn copy_state(inout ck: Ck, ty: u32, scope: u64) -> bool {
+    if known_scalar(in ck, ty) {
+        return true;
+    }
+    if ty == NONE32 {
+        return false;
+    }
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && (ck.ctx.world.k.region_storage(node.name) || node.name == ck.ctx.world.k.node_id)
+        && mode_at(inout ck, ty, scope) == TyMode::Copy
+}
+
+// A `handle` evaluates its state before installation.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     let frame = st.frame_counter;
     st.frame_counter = wrapping_add(st.frame_counter, 1);
@@ -2672,7 +2686,8 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_floors.push(st.binds.len());
     st.frame_exact.push(true);
     if ex.z != NONE32 {
-        if !known_scalar(in ck, ex_type(in ck, ex.z)) {
+        let state_ty = ex_type(in ck, ex.z);
+        if !copy_state(inout ck, state_ty, st.scope) {
             st.ok = false;
             return;
         }

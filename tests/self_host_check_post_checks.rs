@@ -376,6 +376,16 @@ const REWIND_FIXTURES: [&str; 3] = [
 #[test]
 fn region_rewinds_match_rust() {
     let _quiet = quiet_panics();
+    for source in [
+        include_str!("regions/reject_state.ves"),
+        include_str!("regions/reject_growth.ves"),
+        include_str!("regions/reject_publication.ves"),
+    ] {
+        let expected = rust(source).unwrap();
+        assert!(!expected.is_empty() && expected.iter().all(|d| d.code == "E0796"));
+        assert_eq!(front(source), Err(REASON_CLEAN.into()), "{source}");
+        assert_eq!(post(source), Ok(hybrid_fields(&expected)), "{source}");
+    }
     let mut tally = Tally::default();
     for path in REWIND_FIXTURES {
         let source = std::fs::read_to_string(repo().join(path)).unwrap();
