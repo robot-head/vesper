@@ -2729,6 +2729,10 @@ impl L {
     }
 
     fn reclaim_iteration(inout self, mark: u32, in roots: ChunkSeq[LoopRoot]) eff [Fail[WErr]] {
+        // Recompute the protected prefix from the original loop entry on
+        // every back edge. A replaced buffer may no longer pin its storage,
+        // but a surviving slice still contributes its own boundary.
+        let mut protected = mark;
         let mut types = ChunkSeq::new[u32]();
         let mut values = ChunkSeq::new[u32]();
         let mut cells = ChunkSeq::new[u32]();
@@ -2758,13 +2762,49 @@ impl L {
                 }
             }
             if root.buffer {
-                self.pin_buffer(mark, value, root.ty);
+                if protected == mark {
+                    protected = self.local();
+                    self.cur_fn.code.get(mark);
+                    self.cur_fn.code.set(protected);
+                }
+                self.pin_buffer(protected, value, root.ty);
+                // A sole local scalar buffer allocated inside this loop has
+                // no surviving view or cell to update. Slide its header and
+                // capacity together, including the header of an empty buffer.
+                // memory.copy permits the source and destination to overlap.
+                if roots.len() == 1
+                    && self.region_free == NONE32
+                    && !root.cell
+                    && !root.state && self.seq_kind(root.ty) != SK_VIEW
+                {
+                    self.cur_fn.code.get(value);
+                    self.cur_fn.code.get(mark);
+                    self.cur_fn.code.op(OP_I64_GT_U);
+                    self.cur_fn.code.open(OP_IF);
+                    let size = self.local();
+                    self.cur_fn.code.get(mark);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.get(value);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.get(protected);
+                    self.cur_fn.code.get(value);
+                    self.cur_fn.code.op(OP_I64_SUB);
+                    self.cur_fn.code.tee(size);
+                    self.cur_fn.code.addr();
+                    self.cur_fn.code.memory_copy();
+                    self.cur_fn.code.get(mark);
+                    self.cur_fn.code.tee(value);
+                    self.cur_fn.code.get(size);
+                    self.cur_fn.code.op(OP_I64_ADD);
+                    self.cur_fn.code.set(protected);
+                    self.cur_fn.code.op(OP_END);
+                }
             } else {
                 types.push(root.ty);
                 values.push(value);
             }
         }
-        self.reclaim_roots(mark, in types, in values, true);
+        self.reclaim_roots(protected, in types, in values, true);
         // Update the original aliases only after every root has been
         // read and all the new payloads are in their final locations.
         for i in 0..cells.len() {

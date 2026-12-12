@@ -4134,9 +4134,10 @@ pub fn main(in bytes: Slice[u8]) -> i64 eff [Stdin] {
         let mixed = Command::new(&runtime)
             .arg("run")
             .args(RUN_P3)
+            .args(["-W", &format!("max-memory-size={WIDE_LIMIT}")])
             .args(["--invoke", "main([0,255])"])
             .arg(&wide)
-            .stdin(std::fs::File::open(input).unwrap())
+            .stdin(std::fs::File::open(&input).unwrap())
             .output()
             .unwrap();
         assert!(
@@ -4145,6 +4146,27 @@ pub fn main(in bytes: Slice[u8]) -> i64 eff [Stdin] {
             String::from_utf8_lossy(&mixed.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&mixed.stdout).trim(), "42");
+        std::fs::write(
+            package.join("src/main.ves"),
+            "linear effect Stdin { fn read_byte() -> i64; } pub fn main() -> i64 eff [Stdin] { Stdin::read_byte() }",
+        )
+        .unwrap();
+        stage
+            .build_wide(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        let read = Command::new(&runtime)
+            .args(["run", "-W", &format!("max-memory-size={WIDE_LIMIT}")])
+            .args(["--invoke", "main()"])
+            .arg(&wide)
+            .stdin(std::fs::File::open(input).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            read.status.success(),
+            "{}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "1");
         for (source, call, expected) in [
             (
                 "pub fn main(a: u8, b: i16, c: i32, d: u64, e: f32, f: f64, g: bool, h: i16, i: i16, j: i16, k: i16, l: i16, m: i16, n: i16, o: i16, sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
@@ -4427,6 +4449,21 @@ fn main() -> i64 {
         run(&limited, "main()", b"", "1000001");
     }
     for source in [
+        r#"fn main() -> i64 {
+    let mut bytes = ChunkSeq::new[i64]();
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i % 2 == 0 {
+            bytes.push(i);
+        } else {
+            if bytes.try_get(0).unwrap_or(-1) != wrapping_sub(i, 1) { return -1; }
+            bytes = ChunkSeq::new[i64]();
+        }
+        i = wrapping_add(i, 1);
+    }
+    i
+}"#,
         r#"fn main() -> i64 {
     let mut text = String::with_capacity(8);
     text.push_str("ABCDEFGH");
