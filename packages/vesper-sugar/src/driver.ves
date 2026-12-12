@@ -750,10 +750,24 @@ pub fn inspect_module_sugars(
         if call {
             surface.has_calls = true;
         }
-        if node.kind != NodeKind::Item
-            || node_at(in cst, widen_u64(node.parent)).kind != NodeKind::Module
-        {
+        if node.kind != NodeKind::Item {
             continue;
+        }
+        let owner = node_at(in cst, widen_u64(node.parent));
+        if owner.kind != NodeKind::Module {
+            // The test parser represents the unit scope as a module-level
+            // Item containing the imports and definitions of the tests.
+            // No nested block may contribute names in a production parse.
+            if !include_tests
+                || owner.kind != NodeKind::Item
+                || node_at(in cst, widen_u64(owner.parent)).kind != NodeKind::Module
+            {
+                continue;
+            }
+            let first = next_surface_leaf(in cst, widen_u64(owner.lo), widen_u64(owner.hi));
+            if first >= widen_u64(owner.hi) || !leaf_is(in cst, in source, first, in "test") {
+                continue;
+            }
         }
         let declaration = child_of(in cst, node_index, NodeKind::SugarDecl);
         if declaration != NONE {
@@ -2177,6 +2191,16 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
             }
         }
         let new_place_count = sub(places.len() / 3, new_place_first);
+        // The first projection was charged above. Bound the additional
+        // scans before iterating over any duplicated policy children.
+        if spans.len() > 2 {
+            let children = add(new_hole_count, new_place_count);
+            let extra = wrapping_mul(sub(spans.len() >> 1, 1), children);
+            let spent_copies = charge(inout work, extra, origin_start, origin_end);
+            if spent_copies.failed {
+                return spent_copies;
+            }
+        }
         for span in 0..(spans.len() >> 1) {
             regs.push(w64(in spans, span << 1));
             regs.push(w64(in spans, inc(span << 1)));
@@ -5368,11 +5392,15 @@ pub fn expand_module(
         scope_regions.push(rg(in expanded.state, region, 11));
         let first = rg(in expanded.state, region, 2);
         let holes = rg(in expanded.state, region, 3);
-        scope_regions.push(holes);
-        for hole in first..add(first, holes) {
-            scope_regions.push(w64(in expanded.state.holes, hole << 1));
-            scope_regions.push(w64(in expanded.state.holes, inc(hole << 1)));
-        }
+        write_policy_children(
+            inout scope_regions,
+            in expanded.state.holes,
+            first,
+            holes,
+            2,
+            rg(in expanded.state, region, 0),
+            rg(in expanded.state, region, 1)
+        );
     }
     Result::Ok(ModuleSugarOutput {
         source: expanded.state.src,
@@ -5385,6 +5413,84 @@ pub fn expand_module(
 }
 
 test {
+    fn test_nested_defer_keeps_policy_children_in_their_copies() -> bool {
+        let mut source = ChunkSeq::new[u8]();
+        cat(
+            inout source,
+            in "sugar defer: stmt { rule (defer $cleanup:block $..rest:scope) => { { let exit = $..rest; $cleanup; exit.resume() } } }"
+        );
+        cat(
+            inout source,
+            in " fn run(early: bool) -> u64 { let value: u64 = { defer { outer(); }\n defer { inner(); }\n step(); if early { return 7u64; } step(); 8u64 }; value }"
+        );
+        let Result::Ok(expanded) = expand_module(in source, in imports_none()) else {
+            return false;
+        };
+        let regions = w64(in expanded.policy_words, 0);
+        if regions < 2 {
+            return false;
+        }
+        let mut total: u64 = 0;
+        let mut at: u64 = 1;
+        for _ in 0..regions {
+            let lo = w64(in expanded.policy_words, at);
+            let hi = w64(in expanded.policy_words, inc(at));
+            let count = w64(in expanded.policy_words, add(at, 2));
+            at = add(at, 3);
+            if lo > hi || hi > expanded.source.len() {
+                return false;
+            }
+            for _ in 0..count {
+                let a = w64(in expanded.policy_words, at);
+                let b = w64(in expanded.policy_words, inc(at));
+                at = add(at, 2);
+                if a < lo || a > b || b > hi {
+                    return false;
+                }
+                total = inc(total);
+            }
+            // No place arguments or emits header in this declaration.
+            if w64(in expanded.policy_words, at) != 0
+                || w64(in expanded.policy_words, inc(at)) != 0
+            {
+                return false;
+            }
+            at = add(at, 7);
+        }
+        total >= 2 && at == expanded.policy_words.len()
+    }
+
+    fn test_projected_place_keeps_its_floor_and_excludes_sibling() -> bool {
+        let mut places = ChunkSeq::new[u64]();
+        places.push(3);
+        places.push(7);
+        places.push(1);
+        places.push(13);
+        places.push(17);
+        places.push(2);
+        let mut selected = ChunkSeq::new[u64]();
+        write_policy_children(inout selected, in places, 0, 2, 3, 10, 20);
+        selected.len() == 4
+            && w64(in selected, 0) == 1
+            && w64(in selected, 1) == 13
+            && w64(in selected, 2) == 17
+            && w64(in selected, 3) == 2
+    }
+
+    fn test_unit_import_visibility() -> bool {
+        let mut module = ChunkSeq::new[u8]();
+        module.extend(in "fn run() {} test { use @demo/dev::unless; fn check() {} }".as_bytes());
+        let prod = match inspect_module_sugars(in module, false) {
+            Option::Some(surface) => surface,
+            Option::None => return false,
+        };
+        let active = match inspect_module_sugars(in module, true) {
+            Option::Some(surface) => surface,
+            Option::None => return false,
+        };
+        prod.imports.len() == 0 && active.imports.len() == 1
+    }
+
     fn test_resume_projection_requires_an_enclosing_capture() -> bool {
         let head = "sugar defer: stmt { rule (defer $cleanup:block $..rest:scope) => { { let exit = $..rest; $cleanup; exit.resume() } } } fn f() -> u64 { defer { cleanup(); } ";
         let resume = "{ return 7u64; }";
@@ -5492,6 +5598,37 @@ fn push_text(inout r#out: ChunkSeq[u64], in bytes: ChunkSeq[u8]) {
     }
 }
 
+// Nested scope rewriting may split a region into multiple copies.
+// Reverse matching needs the complete ordered substitution trace across
+// copies, but each serialized policy owns only the children in its span.
+fn write_policy_children(
+    inout dst: ChunkSeq[u64],
+    in rows: ChunkSeq[u64],
+    first: u64,
+    count: u64,
+    width: u64,
+    start: u64,
+    end: u64
+) {
+    let header = dst.len();
+    dst.push(0);
+    let mut kept: u64 = 0;
+    for i in first..add(first, count) {
+        let row = wrapping_mul(i, width);
+        let lo = w64(in rows, row);
+        let hi = w64(in rows, inc(row));
+        if (start <= lo && hi <= end) || (lo < end && start < hi) {
+            dst.push(if lo < start { start } else { lo });
+            dst.push(if hi > end { end } else { hi });
+            if width == 3 {
+                dst.push(w64(in rows, add(row, 2)));
+            }
+            kept = inc(kept);
+        }
+    }
+    let _ = dst.try_set(header, kept);
+}
+
 fn write_policy_regions(inout r#out: ChunkSeq[u64], in state: St, in registry: Reg) {
     let n = nregs(in state);
     r#out.push(n);
@@ -5500,19 +5637,12 @@ fn write_policy_regions(inout r#out: ChunkSeq[u64], in state: St, in registry: R
         r#out.push(rg(in state, region, 1));
         let hole_first = rg(in state, region, 2);
         let hole_count = rg(in state, region, 3);
-        r#out.push(hole_count);
-        for hole in hole_first..add(hole_first, hole_count) {
-            r#out.push(w64(in state.holes, hole << 1));
-            r#out.push(w64(in state.holes, inc(hole << 1)));
-        }
+        let lo = rg(in state, region, 0);
+        let hi = rg(in state, region, 1);
+        write_policy_children(inout r#out, in state.holes, hole_first, hole_count, 2, lo, hi);
         let place_first = rg(in state, region, 4);
         let place_count = rg(in state, region, 5);
-        r#out.push(place_count);
-        for place in place_first..add(place_first, place_count) {
-            for k in 0..3 {
-                r#out.push(w64(in state.places, add(wrapping_mul(place, 3), k)));
-            }
-        }
+        write_policy_children(inout r#out, in state.places, place_first, place_count, 3, lo, hi);
         let def = rg(in state, region, 6);
         let emits_first = df(in registry, def, 7);
         if emits_first == NONE {

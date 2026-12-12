@@ -43,6 +43,7 @@ const EX_FOR: u8 = 18;
 const EX_RANGE: u8 = 19;
 const EX_BREAK: u8 = 20;
 const EX_RETURN: u8 = 21;
+const EX_CONTINUE: u8 = 22;
 const PAT_BIND: u8 = 2;
 const PAIR_WORDS: u64 = 2;
 const PAIR_VALUE: u64 = 1;
@@ -412,9 +413,7 @@ fn scan_binary(
     {
         add_finding(inout r#out, LENGTH_ZERO, fi, inst.s0, inst.s1, 0);
     }
-    if symbol_is(in world, op, in "wrapping_add")
-        || symbol_is(in world, op, in "wrapping_sub")
-        || symbol_is(in world, op, in "wrapping_mul")
+    if symbol_starts_with(in world, op, in WRAPPING_PREFIX)
         || symbol_is(in world, op, in "<<%")
         || symbol_is(in world, op, in ">>%")
     {
@@ -817,6 +816,74 @@ fn only_expression(in ast: Ast, id: u32) -> u32 {
 
 const EXPRESSION_STATEMENT: u8 = 2;
 
+// A composite untyped expression must be valid even in the narrowest
+// signed context. Do not assume overflow wraps or evaluate user calls.
+const SMALLEST_SIGNED_MAX: u64 = 127;
+
+pub fn natural_bound(in ast: Ast, id: u32, depth: u64) -> Option[u64] {
+    if depth >= MAX_EQUALITY_DEPTH || id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind == EX_LITERAL {
+        let n = lit_at(in ast, e.a);
+        if n.kind == LIT_INT && !n.neg && n.hi == 0 {
+            return Option::Some(n.bits);
+        }
+        return Option::None;
+    }
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    let child = wrapping_add(depth, 1);
+    let a = natural_bound(in ast, e.b, child)?;
+    let b = natural_bound(in ast, e.c, child)?;
+    if a > SMALLEST_SIGNED_MAX || b > SMALLEST_SIGNED_MAX {
+        return Option::None;
+    }
+    let total = if ast_symbol_is(in ast, e.a, in "+") || ast_symbol_is(in ast, e.a, in "+%") {
+        wrapping_add(a, b)
+    } else if a >= b
+        && (ast_symbol_is(in ast, e.a, in "-") || ast_symbol_is(in ast, e.a, in "-%"))
+    {
+        wrapping_sub(a, b)
+    } else if ast_symbol_is(in ast, e.a, in "*") || ast_symbol_is(in ast, e.a, in "*%") {
+        wrapping_mul(a, b)
+    } else {
+        return Option::None;
+    };
+    if total <= SMALLEST_SIGNED_MAX {
+        Option::Some(total)
+    } else {
+        Option::None
+    }
+}
+
+fn diverges(in ast: Ast, id: u32, depth: u64) -> bool {
+    if id == none() || depth >= MAX_EQUALITY_DEPTH {
+        return false;
+    }
+    let e = expr_at(in ast, id);
+    let child = wrapping_add(depth, 1);
+    if e.kind == EX_BLOCK {
+        if e.b != none() {
+            return diverges(in ast, e.b, child);
+        }
+        let n = list_len(in ast, e.a);
+        if n != 0 {
+            let last = list_at(in ast, e.a, wrapping_sub(n, 1));
+            if let Option::Some(stmt) = ast.stmts.get(idx_from_raw[StmtNode](last)) {
+                return stmt.kind == EXPRESSION_STATEMENT && diverges(in ast, stmt.value, child);
+            }
+        }
+        return false;
+    }
+    if e.kind == EX_IF {
+        return diverges(in ast, e.b, child) && diverges(in ast, e.c, child);
+    }
+    e.kind == EX_BREAK || e.kind == EX_RETURN || e.kind == EX_CONTINUE
+}
+
 fn scan_surface(
     in ast: Ast,
     same_scalar_place: bool,
@@ -873,9 +940,7 @@ fn scan_surface(
                     }
                 } else {
                     let t1 = unwrap_trivial_block(in ast, e.b);
-                    if expr_at(in ast, only_expression(in ast, e.b)).kind == EX_RETURN
-                        && expr_at(in ast, e.c).kind == EX_BLOCK
-                    {
+                    if diverges(in ast, e.b, 0) && expr_at(in ast, e.c).kind == EX_BLOCK {
                         add_finding(
                             inout r#out,
                             BOOLEAN_IF,
@@ -952,6 +1017,15 @@ fn scan_surface(
         let lo = expr_at(in ast, e.a);
         let hi = expr_at(in ast, e.b);
         if lo.kind != EX_LITERAL || hi.kind != EX_LITERAL {
+            let mut empty = same_scalar_place && e.c == 0;
+            if let Option::Some(a) = natural_bound(in ast, e.a, 0) {
+                if let Option::Some(b) = natural_bound(in ast, e.b, 0) {
+                    empty = a > b || (a == b && e.c == 0);
+                }
+            }
+            if empty {
+                add_finding(inout r#out, EMPTY_BOUNDS, fi, widen_u64(e.start), widen_u64(e.end), 0);
+            }
             return;
         }
         let a = lit_at(in ast, lo.a);
@@ -1019,6 +1093,9 @@ fn scan_surface(
         }
         let a = expr_at(in ast, e.b);
         let b = expr_at(in ast, e.c);
+        if same_scalar_place {
+            add_finding(inout r#out, IDENTICAL, fi, widen_u64(e.start), widen_u64(e.end), 0);
+        }
         if !bare_boundary(in tokens, a, b) {
             return;
         }
@@ -1208,8 +1285,8 @@ fn binary_op(in ast: Ast, e: ExprNode, in op: Str) -> bool {
     e.kind == EX_BINARY && ast_symbol_is(in ast, e.a, in op)
 }
 
-fn minus_one(in ast: Ast, e: ExprNode) -> bool {
-    if !binary_op(in ast, e, in "-") {
+fn minus_one(in ast: Ast, e: ExprNode, guarded: bool) -> bool {
+    if !binary_op(in ast, e, in "-") && !(guarded && binary_op(in ast, e, in "-%")) {
         return false;
     }
     let rhs = expr_at(in ast, e.c);
@@ -1231,8 +1308,10 @@ pub fn math_idiom(in ast: Ast, in world: LintWorld, e: ExprNode) -> u8 {
         }
         let a = expr_at(in ast, unwrap_trivial_block(in ast, if gt { e.b } else { e.c }));
         let b = expr_at(in ast, unwrap_trivial_block(in ast, if gt { e.c } else { e.b }));
-        if binary_op(in ast, a, in "-")
-            && binary_op(in ast, b, in "-")
+        // The unsigned ordering guards both branches against underflow.
+        // Thus a total modular helper and a checked subtraction agree.
+        if (binary_op(in ast, a, in "-") || binary_op(in ast, a, in "-%"))
+            && (binary_op(in ast, b, in "-") || binary_op(in ast, b, in "-%"))
             && same_place_ast(in ast, a.b, cmp.b)
             && same_place_ast(in ast, a.c, cmp.c)
             && same_place_ast(in ast, b.b, cmp.c)
@@ -1253,7 +1332,7 @@ pub fn math_idiom(in ast: Ast, in world: LintWorld, e: ExprNode) -> u8 {
             let mask = expr_at(in ast, test.b);
             if binary_op(in ast, mask, in "&") && same_place_ast(in ast, mask.b, guard.b) {
                 let pred = expr_at(in ast, mask.c);
-                if minus_one(in ast, pred)
+                if minus_one(in ast, pred, true)
                     && same_place_ast(in ast, pred.b, guard.b)
                     && unsigned_place(in ast, in world, guard.b)
                 {
@@ -1263,7 +1342,7 @@ pub fn math_idiom(in ast: Ast, in world: LintWorld, e: ExprNode) -> u8 {
         }
     } else if binary_op(in ast, e, in "/") {
         let numerator = expr_at(in ast, e.b);
-        if minus_one(in ast, numerator) && unsigned_place(in ast, in world, e.c) {
+        if minus_one(in ast, numerator, false) && unsigned_place(in ast, in world, e.c) {
             let sum = expr_at(in ast, numerator.b);
             if binary_op(in ast, sum, in "+")
                 && same_place_ast(in ast, sum.c, e.c)
@@ -1278,8 +1357,22 @@ pub fn math_idiom(in ast: Ast, in world: LintWorld, e: ExprNode) -> u8 {
 
 fn checked_same_place(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
     if e.kind == EX_BINARY {
-        (ast_symbol_is(in ast, e.a, in "&&") || ast_symbol_is(in ast, e.a, in "||"))
-            && same_scalar_tree(in ast, in world, e.b, e.c, 0)
+        let x = expr_at(in ast, e.b);
+        let composite = x.kind == EX_BINARY || x.kind == EX_UNARY;
+        let logical = ast_symbol_is(in ast, e.a, in "&&") || ast_symbol_is(in ast, e.a, in "||");
+        let reflexive = composite
+            && (ast_symbol_is(in ast, e.a, in "==")
+                || ast_symbol_is(in ast, e.a, in "!=")
+                || ast_symbol_is(in ast, e.a, in "<")
+                || ast_symbol_is(in ast, e.a, in "<=")
+                || ast_symbol_is(in ast, e.a, in ">")
+                || ast_symbol_is(in ast, e.a, in ">=")
+                || ast_symbol_is(in ast, e.a, in "-")
+                || ast_symbol_is(in ast, e.a, in "-%")
+                || ast_symbol_is(in ast, e.a, in "^"));
+        (logical || reflexive) && same_scalar_tree(in ast, in world, e.b, e.c, 0)
+    } else if e.kind == EX_RANGE {
+        same_scalar_tree(in ast, in world, e.a, e.b, 0)
     } else if e.kind == EX_IF && e.c != none() {
         let yes = unwrap_trivial_block(in ast, e.b);
         let no = unwrap_trivial_block(in ast, e.c);
@@ -1391,6 +1484,29 @@ fn full_copy(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
         == TyMode::Copy
 }
 
+// A lifted closure or handler has a fresh symbol, but its body retains
+// its authored source span. Index once per source body rather than
+// rescanning every lifted instruction in each enclosing function.
+pub fn lifted_bodies(in world: LintWorld, body: ExprNode) -> ChunkSeq[bool] {
+    let mut lifted = ChunkSeq::new[bool]();
+    for i in 0..world.l.ast.fns.len() {
+        let f = world.l.ast.function(i);
+        if f.has_body && world.l.ctx.names.has_prefix(f.name, in "$".as_bytes()) {
+            let source = world.l.ast.ex(f.body);
+            if source.s0 >= widen_u64(body.start)
+                && source.s1 <= widen_u64(body.end)
+                && source.s0 < source.s1
+            {
+                if lifted.len() == 0 {
+                    lifted.resize(world.l.ctx.names.len(), false);
+                }
+                let _ = lifted.try_set(widen_u64(f.name), true);
+            }
+        }
+    }
+    lifted
+}
+
 pub fn idiom_findings(
     in ast: Ast,
     in world: LintWorld,
@@ -1421,9 +1537,10 @@ pub fn idiom_findings(
             );
         }
         let mut len_spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let lifted = lifted_bodies(in world, body);
         for iri in 0..world.l.program.fn_count() {
             let row = world.l.program.function(iri);
-            if row.name != sym {
+            if row.name != sym && !lifted.try_get(widen_u64(row.name)).unwrap_or(false) {
                 continue;
             }
             let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1463,7 +1580,9 @@ pub fn idiom_findings(
                     }
                 }
             }
-            break;
+            if lifted.len() == 0 {
+                break;
+            }
         }
         let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
         stack.push(f.body);
@@ -1865,6 +1984,20 @@ test {
         false
     }
 
+    fn test_composite_identity_and_bounds() -> bool {
+        let bad = run_idioms(
+            in "fn same(x:u64)->bool { (x & 7) == (x & 7) }\nfn empty(n:u64){for _i in n..n {}}\nfn computed(){for _i in (3 *% 4)..11 {}}\nfn exit(b:bool)->u64 {if b {let x=2;return x;} else {3}}"
+        );
+        let good = run_idioms(
+            in "fn diff(x:u64)->bool { (x & 7) == (x & 6) }\nfn once(n:u64){for _i in n..=n {}}\nfn some(){for _i in (3 *% 4)..13 {}}"
+        );
+        count_code(in bad, IDENTICAL) == 1
+            && count_code(in bad, EMPTY_BOUNDS) == 2
+            && has_variant(in bad, BOOLEAN_IF, VARIANT_REDUNDANT_ELSE)
+            && count_code(in good, IDENTICAL) == 0
+            && count_code(in good, EMPTY_BOUNDS) == 0
+    }
+
     fn test_l0601_identical_ops_and_branches() -> bool {
         let bad = run_idioms(
             in "copy enum Flag { A, B }\nfn cmp_eq(x: i64) -> bool { x == x }\nfn sub_self(x: i64) -> i64 eff [Fail[ArithOverflow]] { x - x }\nfn xor_self(x: u64) -> u64 { x ^ x }\nfn and_self(a: bool) -> bool { a && a }\nfn or_self(a: bool) -> bool { a || a }\nfn branch_same(c: bool) -> i64 { if c { 7 } else { 7 } }\nfn match_same(k: Flag) -> i64 { match k { Flag::A => 9, Flag::B => 9 } }"
@@ -1985,6 +2118,13 @@ test {
                 in "fn f(c: bool) -> u64 { if c { return 1; } else { 2 } }",
                 in "{ if c { return 1; } { 2 } }"
             )
+    }
+
+    fn test_l0633_lifted_body_and_unrelated_function() -> bool {
+        let found = run_idioms(
+            in "fn wrap(n:u64)->u64 { let f = || wrapping_add(n, 1); f() }\nfn other(n:u64)->u64 {n}"
+        );
+        count_code(in found, RESTRICTED) == 1 && has_variant(in found, RESTRICTED, VARIANT_WRAP)
     }
 
     fn test_l0633_restricted_arithmetic_float_alloc() -> bool {

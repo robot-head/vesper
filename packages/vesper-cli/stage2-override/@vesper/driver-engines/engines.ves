@@ -17,13 +17,14 @@ use @vesper/driver-front::host::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/forge-engine::{forge_source};
 use @vesper/lint-engine::{
     MAX_SOURCE_BYTES, SOURCE_LIMIT, lint_preflight_refusal, lint_prepare_with_provenance,
-    lint_prepare_with_target, lint_verified_contracts, lint_refusal, read_generated_ranges
+    lint_prepare_with_target, lint_report_limit, lint_verified_contracts, lint_refusal,
+    read_generated_ranges
 };
-use @vesper/lsp-session::{publish_diagnostics, session_request};
+use @vesper/lsp-session::{Answer, package_action_request, publish_diagnostics, session_request};
 use @vesper/test-engine::{run_unit_tests};
 use self::lint_package::{
     LINT_WORD_BYTES, batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths,
-    lint_recheck_batch, native_regions_for_target
+    lint_recheck_batch, native_regions_for_target, package_lens, PackagePaths
 };
 use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::{
@@ -160,8 +161,11 @@ pub fn lint_run(
         || cwd.as_slice().try_get(1) == Option::Some(COLON);
     let batch = !has_path || is_dir_path(in path);
     let lookup = if batch {
-        let directory = if has_path { path } else { ".".as_bytes() };
-        join(in directory, in MANIFEST_NAME.as_bytes(), windows)
+        if has_path {
+            join(in path, in MANIFEST_NAME.as_bytes(), windows)
+        } else {
+            join(in ".".as_bytes(), in MANIFEST_NAME.as_bytes(), windows)
+        }
     } else {
         let mut source_path = ChunkSeq::new[u8]();
         source_path.extend(in path);
@@ -230,7 +234,8 @@ pub fn lint_run(
             semver_safe
         );
     }
-    let source = match read_lint_file(in path, false) {
+    let report_only = in_package && !fix;
+    let source = match read_lint_bounded(in path, false, report_only) {
         Result::Ok(v) => v,
         Result::Err(message) =>
             return lint_invalid_bytes(
@@ -287,7 +292,17 @@ pub fn lint_run(
         }
     }
     let mut expected_expansion = ChunkSeq::new[u8]();
-    let run = if in_package {
+    let run = if report_only && source.bytes.len() > MAX_SOURCE_BYTES {
+        let generated = read_generated_ranges(in path, source.bytes.len());
+        lint_prepare_with_provenance(
+            in source.bytes.as_slice(),
+            json,
+            in config_text.as_str(),
+            false,
+            false,
+            in generated.as_slice()
+        )
+    } else if in_package {
         let mut no_parent = false;
         let directory = parent(in manifest_path.as_slice(), windows, inout no_parent);
         let root = if directory.len() == 0 {
@@ -426,8 +441,17 @@ fn lint_batch(
         in manifest_file.bytes.as_slice(),
         inout buffers
     ) {
-        Result::Ok(value) => value,
-        Result::Err(message) => return lint_invalid(json, in message, true, in config_path),
+        PackagePaths::LintPathsOrdinary => false,
+        PackagePaths::LintPathsSugar => true,
+        PackagePaths::LintPathsInvalidGraph =>
+            return lint_invalid(
+                json,
+                in "package lint requires a checked package graph",
+                true,
+                in config_path
+            ),
+        PackagePaths::LintPathsSourceLimit =>
+            return lint_invalid(json, in SOURCE_LIMIT, true, in config_path),
     };
     let mut at = LINT_WORD_BYTES;
     let count = paths.as_slice().try_read_u64_le(0).unwrap_or(0);
@@ -645,6 +669,14 @@ fn read_lint_file(
     in path: Slice[u8],
     config: bool
 ) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    read_lint_bounded(in path, config, false)
+}
+
+fn read_lint_bounded(
+    in path: Slice[u8],
+    config: bool,
+    report_only: bool
+) -> Result[Opened, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if config && path.len() > MAX_LINT_CONFIG_PATH_BYTES {
         return Result::Err(lint_message(in "lint config path exceeds 4096 bytes"));
     }
@@ -681,6 +713,8 @@ fn read_lint_file(
     }
     let limit = if config {
         MAX_LINT_CONFIG_BYTES
+    } else if report_only {
+        lint_report_limit()
     } else {
         MAX_SOURCE_BYTES
     };
@@ -699,6 +733,9 @@ fn read_lint_file(
             return Result::Err(lint_message(
                 in "lint config must be a bounded regular file (64 KiB)"
             ));
+        }
+        if report_only {
+            return Result::Err(lint_message(in "lint input exceeds frontend source byte limit"));
         }
         return Result::Err(lint_message(in SOURCE_LIMIT));
     }
@@ -912,6 +949,109 @@ pub fn lsp_publish_diagnostics(
     inout params: ChunkSeq[u8]
 ) -> bool {
     publish_diagnostics(in uri, version, in text, flags, inout params)
+}
+
+const LOCAL_URI: Str = "file:///";
+const PERCENT: u8 = 37;
+const QUERY: u8 = 63;
+const FRAGMENT: u8 = 35;
+const HEX_RADIX: u8 = 16;
+
+fn uri_hex(c: u8) -> Option[u8] {
+    let digits = "0123456789abcdef".as_bytes();
+    let upper = "0123456789ABCDEF".as_bytes();
+    for i in 0..digits.len() {
+        if digits.try_get(i) == Option::Some(c) || upper.try_get(i) == Option::Some(c) {
+            return Option::Some(wrapping_u8(i));
+        }
+    }
+    Option::None
+}
+
+fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let prefix = LOCAL_URI.as_bytes();
+    if uri.len() <= prefix.len()
+        || uri.len() > MAX_LINT_PATH_BYTES
+        || !uri[0..prefix.len()].eq(in prefix)
+    {
+        return Option::None;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    let mut i = wrapping_sub(prefix.len(), 1);
+    if uri.try_get(wrapping_add(prefix.len(), 1)) == Option::Some(COLON) {
+        i = prefix.len();
+    }
+    while i < uri.len() {
+        let mut c = uri.try_get(i)?;
+        i = wrapping_add(i, 1);
+        if c == QUERY || c == FRAGMENT || c == BACKSLASH {
+            return Option::None;
+        }
+        if c == PERCENT {
+            let hi = uri_hex(uri.try_get(i)?)?;
+            i = wrapping_add(i, 1);
+            let lo = uri_hex(uri.try_get(i)?)?;
+            i = wrapping_add(i, 1);
+            c = wrapping_add(wrapping_mul(hi, HEX_RADIX), lo);
+            if c == SLASH || c == BACKSLASH {
+                return Option::None;
+            }
+        }
+        if c == 0 || (c == SLASH && path.len() == 1 && path.try_get(0) == Option::Some(SLASH)) {
+            return Option::None;
+        }
+        path.push(c);
+    }
+    Option::Some(path)
+}
+
+// Keep filesystem access out of the pure session replay. A package lookup
+// that fails verification must never fall back to an isolated lexical fix.
+pub fn lsp_live_request(
+    in body: Slice[u8],
+    in docs: Slice[u8],
+    flags: u64,
+    inout result: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs]] {
+    if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
+        let prefix = LOCAL_URI.as_bytes();
+        if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
+            let windows = path.try_get(1) == Option::Some(COLON);
+            if let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) {
+                if manifest.len() != 0 {
+                    let mut no_parent = false;
+                    let root = parent(in manifest.as_slice(), windows, inout no_parent);
+                    result.clear();
+                    let Result::Ok(config) = read_lint_file(in manifest.as_slice(), true) else {
+                        result.extend(in "[]".as_bytes());
+                        return Answer::AnsResult;
+                    };
+                    if !package_lens(
+                        in root.as_slice(),
+                        in path.as_slice(),
+                        windows,
+                        in selection,
+                        in config.bytes.as_slice(),
+                        inout result
+                    ) {
+                        result.extend(in "[]".as_bytes());
+                    }
+                    return Answer::AnsResult;
+                }
+            } else {
+                result.clear();
+                result.extend(in "[]".as_bytes());
+                return Answer::AnsResult;
+            }
+        } else if selection.uri.len() >= prefix.len()
+            && selection.uri[0..prefix.len()].eq(in prefix)
+        {
+            result.clear();
+            result.extend(in "[]".as_bytes());
+            return Answer::AnsResult;
+        }
+    }
+    session_request(in body, in docs, flags, inout result)
 }
 
 // The Vesper session's request seam (#6625, slices 4 to 8): the answer to the

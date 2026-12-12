@@ -6,7 +6,7 @@ use @vesper/ast::{
     type_at
 };
 use @vesper/ast::lower::{lower_source_tests};
-use @vesper/ast::{EffectsNode, GenericNode, ItemNode, ParamNode};
+use @vesper/ast::{EffectsNode, GenericNode, ItemNode, ParamNode, TYPE_FUNCTION};
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::{Tokens};
@@ -16,14 +16,14 @@ use @vesper/front::kinds::{
     k_lower, k_match, k_minus, k_r_paren, k_semi, k_string, k_true
 };
 use @vesper/front::lex::{token_end, trivia_kind};
-use @vesper/front::parse::{integer_word, precedence};
+use @vesper/front::parse::{MUST_INSPECT, integer_word, precedence};
 use @vesper/front::util::{integer_suffix_start};
 use @vesper/front::kinds::{
     k_amp, k_and, k_bang, k_caret, k_ge, k_gt, k_lt, k_ne, k_or, k_pipe, k_plus, k_r_brace, k_star
 };
 use @vesper/place-ir::{Op};
 use @vesper-std/arena::{idx_from_raw};
-use self::idioms::{IdiomFinding, push_children};
+use self::idioms::{IdiomFinding, lifted_bodies, push_children};
 use self::perf_lints::{LARGE_COPY, STACK_ARRAY};
 
 pub const LOOP_PROGRESS: u64 = 604;
@@ -65,6 +65,7 @@ const VARIANT_NEVER_LOOP: u8 = 0;
 const VARIANT_STALE_WHILE: u8 = 1;
 const VARIANT_IGNORED_VALUE: u8 = 0;
 const VARIANT_DEAD_HANDLER: u8 = 1;
+const VARIANT_MUST_INSPECT: u8 = 2;
 const VARIANT_UNWRAP_OR: u8 = 0;
 const VARIANT_OK_OR: u8 = 1;
 const VARIANT_MAP: u8 = 2;
@@ -111,6 +112,8 @@ pub fn flow_message(item: IdiomFinding) -> Str {
     } else if item.code == IGNORED_VALUE {
         if item.variant == VARIANT_DEAD_HANDLER {
             "this handle expression intercepts an effect that cannot be raised by its body"
+        } else if item.variant == VARIANT_MUST_INSPECT {
+            "this expression discards a result marked @must_inspect"
         } else {
             "this expression statement discards a pure value"
         }
@@ -135,9 +138,9 @@ pub fn flow_message(item: IdiomFinding) -> Str {
             "this @case repeats the literal inputs of an earlier case"
         }
     } else if item.variant == VARIANT_LITTLE_ENDIAN {
-        "manual little-endian byte assembly; consider an endian-typed wire field"
+        "manual little-endian byte assembly; consider a u16le, u32le or u64le wire field or bits{...}"
     } else {
-        "manual big-endian byte assembly; consider an endian-typed wire field"
+        "manual big-endian byte assembly; consider a u16be, u32be or u64be wire field or bits{...}"
     }
 }
 
@@ -899,6 +902,117 @@ fn dead_handler(in ast: Ast, in world: LintWorld, in tokens: Tokens, e: ExprNode
     true
 }
 
+// Only inspect the declaration prefix. In particular, nested attributes,
+// a method body string and a similarly named function never mark a caller.
+fn inspect_annotation(in tokens: Tokens, in bytes: Slice[u8], start: u32) -> bool {
+    let mut at = token_at(in tokens, widen_u64(start));
+    while at < tokens.kind.len() {
+        if token_spells(in tokens, in bytes, at, in PUB_WORD) {
+            at = next(in tokens, at);
+        } else if token_kind(in tokens, at) == k_at() {
+            let name = next(in tokens, at);
+            if token_spells(in tokens, in bytes, name, in MUST_INSPECT) {
+                return true;
+            }
+            at = next(in tokens, name);
+            if token_kind(in tokens, at) == k_l_paren() {
+                at = after_group(in tokens, at, tokens.kind.len());
+            }
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+struct Inspections {
+    types: ChunkSeq[bool],
+    calls: ChunkSeq[u64]
+}
+
+fn required_inspections(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts
+) -> Inspections {
+    let mut types = ChunkSeq::new[bool]();
+    let mut targets = ChunkSeq::new[bool]();
+    let mut calls = ChunkSeq::new[u64]();
+    for i in 0..ast.adts.len() {
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](wrapping_u32(i))) {
+            if inspect_annotation(in tokens, in bytes, adt.start) {
+                if types.len() == 0 {
+                    types.resize(world.l.ctx.names.len(), false);
+                }
+                let name = lint_name_bytes(in ast, adt.name);
+                let sym = world.l.ctx.names.lookup(in name.as_slice());
+                let _ = types.try_set(widen_u64(sym), true);
+            }
+        }
+    }
+    for i in 0..sorted.len() {
+        let f = lint_fn_node(in ast, sorted.try_get(i).unwrap_or(none()));
+        if inspect_annotation(in tokens, in bytes, f.start) {
+            if targets.len() == 0 {
+                targets.resize(world.l.ctx.names.len(), false);
+            }
+            let start = facts.name_starts.try_get(i).unwrap_or(0);
+            let end = wrapping_add(start, facts.name_lens.try_get(i).unwrap_or(0));
+            let sym = world.l.ctx.names.lookup(in facts.blob[start..end]);
+            let _ = targets.try_set(widen_u64(sym), true);
+        }
+    }
+    // Use the checked call destination, including qualified method names.
+    // An indirect call that happens to spell the same name is not evidence.
+    if targets.len() != 0 {
+        for i in 0..world.l.program.fn_count() {
+            let f = world.l.program.function(i);
+            for j in 0..f.bc {
+                let block = world.l.program.block(wrapping_add(f.b0, j));
+                for k in 0..block.ic {
+                    let inst = world.l.program.inst(wrapping_add(block.i0, k));
+                    if inst.op == Op::Call
+                        && targets.try_get(world.l.program.op(inst.a)).unwrap_or(false)
+                    {
+                        calls.push(inst.s0);
+                        calls.push(inst.s1);
+                    }
+                }
+            }
+        }
+    }
+    Inspections { types, calls }
+}
+
+fn must_inspect(in world: LintWorld, in required: Inspections, value: ExprNode) -> bool {
+    if required.types.len() != 0 {
+        let ty = expression_type(in world, value);
+        if ty != none() {
+            let t = world.l.ctx.types.node(ty);
+            if t.kind == TyKind::Named
+                && required.types.try_get(widen_u64(t.name)).unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    if value.kind == EX_CALL {
+        for i in 0..required.calls.len() / PAIR_WORDS {
+            let at = wrapping_mul(i, PAIR_WORDS);
+            if required.calls.try_get(at) == Option::Some(widen_u64(value.start))
+                && required.calls.try_get(wrapping_add(at, PAIR_VALUE))
+                    == Option::Some(widen_u64(value.end))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn followed_by_semicolon(in tokens: Tokens, end: u64) -> bool {
     let mut i = significant(in tokens, token_at(in tokens, end));
     while token_kind(in tokens, i) == k_r_paren() {
@@ -1190,8 +1304,15 @@ fn checked_fallback(
     in world: LintWorld,
     in helper: Str,
     result_ty: u32,
-    convert: bool
+    convert: bool,
+    inout explicit_types: bool
 ) -> bool {
+    for k in 0..BINARY_ARITY {
+        let ty = world.l.ctx.types.arg(result_ty, k);
+        if !scalar(in world, ty) || world.l.ctx.types.node(ty).kind != TyKind::Named {
+            return false;
+        }
+    }
     let mut name = none();
     for i in 0..ast.m_items.len() {
         let item = ast.items.get_or(
@@ -1254,11 +1375,16 @@ fn checked_fallback(
         {
             return false;
         }
+        explicit_types = convert && list_len(in ast, f.generics) != 0;
         name = f.name;
     }
     if name == none() {
         return false;
     }
+    unshadowed_helper(in ast, name)
+}
+
+fn unshadowed_helper(in ast: Ast, name: u32) -> bool {
     for i in 0..ast.params.len() {
         if let Option::Some(p) = ast.params.get(idx_from_raw[ParamNode](wrapping_u32(i))) {
             if p.name == name {
@@ -1275,10 +1401,236 @@ fn checked_fallback(
     true
 }
 
+// The callback must be invoked exactly once, directly on the success
+// payload, and the other arm must forward the original None or Err.
+fn callback_behavior(in ast: Ast, f: FnNode, option: bool, bind: bool) -> bool {
+    let first = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, 0))) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let second = match ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, 1))) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let input = type_at(in ast, first.ty);
+    let output = type_at(in ast, f.result);
+    let callback = type_at(in ast, second.ty);
+    let name = if option { OPTION_NAME } else { RESULT_NAME };
+    let arity = if option { 1u64 } else { BINARY_ARITY };
+    if first.pass != TyPass::In
+        || second.pass != TyPass::Sink
+        || list_len(in ast, first.projections) != 0
+        || list_len(in ast, second.projections) != 0
+        || input.kind != TYPE_NAMED
+        || output.kind != TYPE_NAMED
+        || !ast_spells(in ast, input.a, in name)
+        || !ast_spells(in ast, output.a, in name)
+        || list_len(in ast, input.b) != arity
+        || list_len(in ast, output.b) != arity
+        || callback.kind != TYPE_FUNCTION
+        || list_len(in ast, callback.a) != PAIR_WORDS
+    {
+        return false;
+    }
+    let m = expr_at(in ast, unwrap_trivial_block(in ast, f.body));
+    if m.kind != EX_MATCH
+        || !names_value(in ast, m.a, first.name)
+        || list_len(in ast, m.b) != wrapping_mul(TWO_ARMS, PAIR_WORDS)
+    {
+        return false;
+    }
+    let constructor = if option { OPTION_SOME } else { RESULT_OK };
+    for arm in 0..TWO_ARMS {
+        let (p, v) = match_arm(in ast, m.b, arm);
+        let x = pat_at(in ast, single_payload_pattern(in ast, p, in constructor));
+        if x.kind != PAT_BIND {
+            continue;
+        }
+        let (other, fallback) = match_arm(in ast, m.b, wrapping_sub(1, arm));
+        let call = expr_at(
+            in ast,
+            if bind {
+                v
+            } else {
+                single_arg_constructor_call(in ast, v, in constructor)
+            }
+        );
+        if call.kind != EX_CALL
+            || x.a == second.name
+            || !names_value(in ast, call.a, second.name)
+            || list_len(in ast, call.c) != 1
+            || !names_value(in ast, arg(in ast, call.c, 0).expr, x.a)
+        {
+            return false;
+        }
+        if option {
+            let no = expr_at(in ast, fallback);
+            return is_option_none_pat(in ast, other)
+                && no.kind == EX_NAME
+                && ast_spells(in ast, no.a, in OPTION_NONE);
+        }
+        let err = pat_at(in ast, single_payload_pattern(in ast, other, in RESULT_ERR));
+        return err.kind == PAT_BIND
+            && names_value(
+                in ast,
+                single_arg_constructor_call(in ast, fallback, in RESULT_ERR),
+                err.a
+            );
+    }
+    false
+}
+
+fn callback_replacement(
+    in ast: Ast,
+    in world: LintWorld,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    option: bool,
+    bind: bool
+) -> Option[ChunkSeq[u8]] {
+    let helper = if bind { "and_then" } else { "map" };
+    let mut chosen = none();
+    for i in 0..ast.m_items.len() {
+        let item = ast.items.get(idx_from_raw[ItemNode](ast.m_items.try_get(i)?))?;
+        if item.kind != FREE_FUNCTION_ITEM {
+            continue;
+        }
+        let f = lint_fn_node(in ast, item.node);
+        if !ast_spells(in ast, f.name, in helper) {
+            continue;
+        }
+        if chosen != none() {
+            return Option::None;
+        }
+        chosen = item.node;
+    }
+    if chosen == none() {
+        return Option::None;
+    }
+    let f = lint_fn_node(in ast, chosen);
+    let row = ast.effects.get(idx_from_raw[EffectsNode](f.effects))?;
+    if row.tail != none()
+        || list_len(in ast, row.instances) != 0
+        || f.body == none()
+        || list_len(in ast, f.params) != BINARY_ARITY
+        || !callback_behavior(in ast, f, option, bind)
+        || !unshadowed_helper(in ast, f.name)
+    {
+        return Option::None;
+    }
+    let source = expr_at(in ast, e.a);
+    let input = expression_type(in world, source);
+    let output = expression_type(in world, e);
+    let from = world.l.ctx.types.arg(input, 0);
+    let to = world.l.ctx.types.arg(output, 0);
+    if !scalar(in world, from)
+        || !scalar(in world, to)
+        || world.l.ctx.types.node(from).kind != TyKind::Named
+        || world.l.ctx.types.node(to).kind != TyKind::Named
+        || (!option && !scalar(in world, world.l.ctx.types.arg(input, 1)))
+        || source.start <= e.start
+        || source.start >= source.end
+        || source.end >= e.end
+    {
+        return Option::None;
+    }
+    let constructor = if option { OPTION_SOME } else { RESULT_OK };
+    for arm in 0..TWO_ARMS {
+        let (p, value) = match_arm(in ast, e.b, arm);
+        let x = pat_at(in ast, single_payload_pattern(in ast, p, in constructor));
+        if x.kind != PAT_BIND {
+            continue;
+        }
+        let body = if bind {
+            value
+        } else {
+            single_arg_constructor_call(in ast, value, in constructor)
+        };
+        let expr = expr_at(in ast, body);
+        if expr.start <= source.end || expr.start >= expr.end || expr.end >= e.end {
+            return Option::None;
+        }
+        // Moving a borrow, alias, or implicit capture into the callback
+        // can change the live range even on its untaken branch.
+        let mut stack = ChunkSeq::new[u32]();
+        stack.push(body);
+        let fail = if option { OPTION_NONE } else { RESULT_ERR };
+        while stack.len() > 0 {
+            let child = expr_at(in ast, stack.pop()?);
+            if child.kind == EX_NAME
+                && child.a != x.a
+                && !ast_spells(in ast, child.a, in constructor)
+                && !ast_spells(in ast, child.a, in fail)
+            {
+                return Option::None;
+            }
+            push_children(in ast, child, inout stack);
+        }
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in helper.as_bytes());
+        let n = list_len(in ast, f.generics);
+        if n != 0 {
+            if n
+                != (
+                    if option {
+                        BINARY_ARITY
+                    } else {
+                        wrapping_add(BINARY_ARITY, 1)
+                    }
+                )
+            {
+                return Option::None;
+            }
+            text.extend(in "[".as_bytes());
+            world.l.ctx.names.write(world.l.ctx.types.node(from).name, inout text);
+            text.extend(in ", ".as_bytes());
+            world.l.ctx.names.write(world.l.ctx.types.node(to).name, inout text);
+            if !option {
+                text.extend(in ", ".as_bytes());
+                world.l.ctx.names.write(
+                    world.l.ctx.types.node(world.l.ctx.types.arg(input, 1)).name,
+                    inout text
+                );
+            }
+            text.extend(in "]".as_bytes());
+        }
+        text.extend(in "(".as_bytes());
+        text.extend(in bytes[widen_u64(source.start)..widen_u64(source.end)]);
+        text.extend(in ", sink |".as_bytes());
+        let local = lint_name_bytes(in ast, x.a);
+        text.extend(in local.as_slice());
+        text.extend(in ": ".as_bytes());
+        world.l.ctx.names.write(world.l.ctx.types.node(from).name, inout text);
+        text.extend(in "| -> ".as_bytes());
+        if bind {
+            if option {
+                text.extend(in "Option[".as_bytes());
+            } else {
+                text.extend(in "Result[".as_bytes());
+            }
+        }
+        world.l.ctx.names.write(world.l.ctx.types.node(to).name, inout text);
+        if bind {
+            if !option {
+                text.extend(in ", ".as_bytes());
+                world.l.ctx.names.write(
+                    world.l.ctx.types.node(world.l.ctx.types.arg(input, 1)).name,
+                    inout text
+                );
+            }
+            text.extend(in "]".as_bytes());
+        }
+        text.extend(in " { ".as_bytes());
+        text.extend(in bytes[widen_u64(expr.start)..widen_u64(expr.end)]);
+        text.extend(in " })".as_bytes());
+        return Option::Some(sink text);
+    }
+    Option::None
+}
+
 // Option.unwrap_or is supplied by the prelude unless an authored method
 // overrides it. For Result.unwrap_or and Option.ok_or require a checked,
-// unshadowed free function. Callback forms remain diagnostic-only where
-// the native backend cannot pass closures with an aggregate argument.
+// unshadowed free function. Apply the same proof to map and and_then.
 pub fn flow_replacement(
     in ast: Ast,
     in world: LintWorld,
@@ -1286,10 +1638,7 @@ pub fn flow_replacement(
     in bytes: Slice[u8],
     item: IdiomFinding
 ) -> Option[ChunkSeq[u8]] {
-    if item.code != MANUAL_COMBINATOR
-        || (item.variant != VARIANT_UNWRAP_OR && item.variant != VARIANT_OK_OR)
-        || item.end > bytes.len()
-    {
+    if item.code != MANUAL_COMBINATOR || item.variant > VARIANT_AND_THEN || item.end > bytes.len() {
         return Option::None;
     }
     let convert = item.variant == VARIANT_OK_OR;
@@ -1310,7 +1659,18 @@ pub fn flow_replacement(
         let source = expr_at(in ast, e.a);
         let source_ty = expression_type(in world, source);
         let option = is_builtin_option(in ast, in world, source_ty);
+        if item.variant == VARIANT_MAP || item.variant == VARIANT_AND_THEN {
+            return callback_replacement(
+                in ast,
+                in world,
+                in bytes,
+                e,
+                option,
+                item.variant == VARIANT_AND_THEN
+            );
+        }
         let method = option && !convert;
+        let mut explicit_types = false;
         if method {
             for j in 0..ast.fns.len() {
                 if ast_spells(in ast, lint_fn_node(in ast, wrapping_u32(j)).name, in helper) {
@@ -1324,7 +1684,14 @@ pub fn flow_replacement(
                 source_ty
             };
             if !is_builtin_result(in ast, in world, result_ty)
-                || !checked_fallback(in ast, in world, in helper, result_ty, convert)
+                || !checked_fallback(
+                    in ast,
+                    in world,
+                    in helper,
+                    result_ty,
+                    convert,
+                    inout explicit_types
+                )
             {
                 return Option::None;
             }
@@ -1355,6 +1722,18 @@ pub fn flow_replacement(
             let mut result = ChunkSeq::new[u8]();
             if !method {
                 result.extend(in helper.as_bytes());
+                if explicit_types {
+                    let ty = expression_type(in world, e);
+                    result.extend(in "[".as_bytes());
+                    for j in 0..BINARY_ARITY {
+                        if j != 0 {
+                            result.extend(in ", ".as_bytes());
+                        }
+                        let payload = world.l.ctx.types.arg(ty, j);
+                        world.l.ctx.names.write(world.l.ctx.types.node(payload).name, inout result);
+                    }
+                    result.extend(in "]".as_bytes());
+                }
             }
             if !method || source.kind != EX_NAME {
                 result.extend(in "(".as_bytes());
@@ -1403,9 +1782,10 @@ fn conditional_option(in ast: Ast, in world: LintWorld, id: u32) -> bool {
 // calls to equally named user helpers.
 fn widen_spans(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u32] {
     let mut spans = ChunkSeq::new[u32]();
+    let lifted = lifted_bodies(in world, body);
     for i in 0..world.l.program.fn_count() {
         let f = world.l.program.function(i);
-        if f.name != name {
+        if f.name != name && !lifted.try_get(widen_u64(f.name)).unwrap_or(false) {
             continue;
         }
         for j in 0..f.bc {
@@ -1428,7 +1808,9 @@ fn widen_spans(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u32] 
                 }
             }
         }
-        break;
+        if lifted.len() == 0 {
+            break;
+        }
     }
     spans
 }
@@ -1460,6 +1842,7 @@ fn is_byte_sequence_type(in world: LintWorld, ty: u32) -> bool {
 
 copy struct ByteLane {
     source: u32,
+    base: u32,
     index: u64,
     shift: u64
 }
@@ -1482,8 +1865,21 @@ fn widened_byte_lane(
     if !is_byte_sequence_type(in world, expression_type(in world, expr_at(in ast, index.a))) {
         return Option::None;
     }
-    let at = literal_word(in ast, index.b)?;
-    Option::Some(ByteLane { source: index.a, index: at, shift: shift })
+    if let Option::Some(at) = literal_word(in ast, index.b) {
+        return Option::Some(ByteLane { source: index.a, base: none(), index: at, shift });
+    }
+    let at = expr_at(in ast, index.b);
+    let (base, delta) = if at.kind == EX_BINARY
+        && (ast_spells(in ast, at.a, in "+") || ast_spells(in ast, at.a, in "+%"))
+    {
+        (at.b, literal_word(in ast, at.c)?)
+    } else {
+        (index.b, 0)
+    };
+    if place_root(in ast, base, 0) == none() {
+        return Option::None;
+    }
+    Option::Some(ByteLane { source: index.a, base, index: delta, shift })
 }
 
 fn collect_endian_lanes(
@@ -1563,7 +1959,10 @@ fn endian_assembly(
     let mut min_index = first.index;
     for i in 1..count {
         if let Option::Some(lane) = lanes.try_get(i) {
-            if !same_place(in ast, first.source, lane.source, 0) {
+            if !same_place(in ast, first.source, lane.source, 0)
+                || ((first.base != none() || lane.base != none())
+                    && !same_place(in ast, first.base, lane.base, 0))
+            {
                 return Option::None;
             }
             if lane.index < min_index {
@@ -1616,13 +2015,98 @@ fn mark_or_subtrees(in ast: Ast, id: u32, inout skip: ChunkSeq[bool]) {
 
 // ------------------------------------------------------------------ L0631
 
-// Restrict erased assertions to closed expressions whose value is independent
-// of parameters, heap reads, helper semantics and overflow behavior. Follow
-// the parser's precedence and consume the full assertion before reporting.
+// Symbolic values denote one unchanged integer or Boolean leaf. For a
+// Boolean leaf, bits records negation. Never infer reflexivity for floats,
+// calls, reads through projections, or unchecked arithmetic.
+const NO_SYMBOL: u64 = 18446744073709551615;
+const PROOF_SCAN_FACTOR: u64 = 8;
+
 copy struct ProofValue {
     bits: u64,
     boolean: bool,
-    last: u64
+    last: u64,
+    symbol: u64
+}
+
+copy struct ProofScope {
+    first: u64,
+    body: u64,
+    remaining: u64
+}
+
+fn proof_leaf(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    at: u64,
+    inout scope: ProofScope
+) -> Option[ProofValue] {
+    let mut symbol = NO_SYMBOL;
+    let mut boolean = false;
+    let mut i = scope.first;
+    while i < at {
+        if scope.remaining == 0 {
+            return Option::None;
+        }
+        scope.remaining = wrapping_sub(scope.remaining, 1);
+        let k = token_kind(in tokens, i);
+        let after = next(in tokens, i);
+        // A pattern, closure or loop can introduce shadowing bindings.
+        if i >= scope.body
+            && (k == k_match()
+                || k == k_pipe()
+                || token_spells(in tokens, in bytes, i, in FOR_WORD))
+        {
+            return Option::None;
+        }
+        let mut name = i;
+        if k == k_let() {
+            name = if token_spells(in tokens, in bytes, after, in "mut") {
+                next(in tokens, after)
+            } else {
+                after
+            };
+            if token_kind(in tokens, name) != k_lower() {
+                return Option::None;
+            }
+        } else if i >= scope.body || k != k_lower() {
+            i = after;
+            continue;
+        }
+        if equal_token(in tokens, in bytes, name, at) {
+            let colon = next(in tokens, name);
+            if token_kind(in tokens, colon) != k_colon() {
+                if k == k_let() {
+                    return Option::None;
+                }
+            } else {
+                if symbol != NO_SYMBOL {
+                    return Option::None;
+                }
+                let ty = next(in tokens, colon);
+                boolean = token_spells(in tokens, in bytes, ty, in "bool");
+                if !boolean
+                    && !token_spells(in tokens, in bytes, ty, in "u8")
+                    && !token_spells(in tokens, in bytes, ty, in "u16")
+                    && !token_spells(in tokens, in bytes, ty, in "u32")
+                    && !token_spells(in tokens, in bytes, ty, in "u64")
+                    && !token_spells(in tokens, in bytes, ty, in "u128")
+                    && !token_spells(in tokens, in bytes, ty, in "i8")
+                    && !token_spells(in tokens, in bytes, ty, in "i16")
+                    && !token_spells(in tokens, in bytes, ty, in "i32")
+                    && !token_spells(in tokens, in bytes, ty, in "i64")
+                    && !token_spells(in tokens, in bytes, ty, in "i128")
+                {
+                    return Option::None;
+                }
+                symbol = name;
+            }
+        }
+        i = after;
+    }
+    if symbol == NO_SYMBOL {
+        return Option::None;
+    }
+    Option::Some(ProofValue { bits: 0, boolean, last: at, symbol })
 }
 
 const PROOF_UNARY_PRECEDENCE: u64 = 12;
@@ -1631,7 +2115,7 @@ const PROOF_CONTEXT_BOUND: u64 = 127;
 const PROOF_TOKEN_BUDGET: u64 = 256;
 
 fn truth(value: bool, last: u64) -> ProofValue {
-    ProofValue { bits: if value { 1 } else { 0 }, boolean: true, last }
+    ProofValue { bits: if value { 1 } else { 0 }, boolean: true, last, symbol: NO_SYMBOL }
 }
 
 fn proof_step(left: ProofValue, op: u8, right: ProofValue) -> Option[ProofValue] {
@@ -1641,6 +2125,64 @@ fn proof_step(left: ProofValue, op: u8, right: ProofValue) -> Option[ProofValue]
     let a = left.bits;
     let b = right.bits;
     let last = right.last;
+    if left.symbol != NO_SYMBOL || right.symbol != NO_SYMBOL {
+        if left.symbol == right.symbol {
+            if op == k_eq_eq() || op == k_ne() {
+                return Option::Some(truth((a == b) == (op == k_eq_eq()), last));
+            }
+            if left.boolean {
+                if a != b && (op == k_or() || op == k_and()) {
+                    return Option::Some(truth(op == k_or(), last));
+                }
+            } else if op == k_minus() || op == k_caret() {
+                return Option::Some(ProofValue {
+                    bits: 0,
+                    boolean: false,
+                    last,
+                    symbol: NO_SYMBOL
+                });
+            } else if op == k_lt() || op == k_le() || op == k_gt() || op == k_ge() {
+                return Option::Some(truth(op == k_le() || op == k_ge(), last));
+            }
+            return Option::None;
+        }
+        if left.symbol != NO_SYMBOL && right.symbol != NO_SYMBOL {
+            return Option::None;
+        }
+        let mut variable = if left.symbol != NO_SYMBOL {
+            left
+        } else {
+            right
+        };
+        let literal = if left.symbol != NO_SYMBOL { b } else { a };
+        variable.last = last;
+        if variable.boolean && (op == k_or() || op == k_and()) {
+            if (op == k_or()) == (literal != 0) {
+                return Option::Some(truth(literal != 0, last));
+            }
+            return Option::Some(variable);
+        }
+        if !variable.boolean {
+            if literal == 0 && (op == k_amp() || op == k_star()) {
+                return Option::Some(ProofValue {
+                    bits: 0,
+                    boolean: false,
+                    last,
+                    symbol: NO_SYMBOL
+                });
+            }
+            if (literal == 0
+                && (op == k_plus()
+                    || op == k_pipe()
+                    || op == k_caret()
+                    || (op == k_minus() && left.symbol != NO_SYMBOL)))
+                || (literal == 1 && op == k_star())
+            {
+                return Option::Some(variable);
+            }
+        }
+        return Option::None;
+    }
     if op == k_eq_eq() || op == k_ne() {
         return Option::Some(truth((a == b) == (op == k_eq_eq()), last));
     }
@@ -1680,7 +2222,7 @@ fn proof_step(left: ProofValue, op: u8, right: ProofValue) -> Option[ProofValue]
     if bits > PROOF_CONTEXT_BOUND {
         return Option::None;
     }
-    Option::Some(ProofValue { bits, boolean: false, last })
+    Option::Some(ProofValue { bits, boolean: false, last, symbol: NO_SYMBOL })
 }
 
 fn constant_proof(
@@ -1689,7 +2231,8 @@ fn constant_proof(
     first: u64,
     end: u64,
     minimum: u64,
-    depth: u64
+    depth: u64,
+    inout scope: ProofScope
 ) -> Option[ProofValue] {
     if first >= end || depth >= MAX_SHAPE_DEPTH {
         return Option::None;
@@ -1708,7 +2251,8 @@ fn constant_proof(
             } else {
                 1
             },
-            deeper
+            deeper,
+            inout scope
         )?;
         if kind == k_l_paren() {
             let close = next(in tokens, nested.last);
@@ -1719,6 +2263,7 @@ fn constant_proof(
             value.last = close;
         } else if nested.boolean {
             value = truth(nested.bits == 0, nested.last);
+            value.symbol = nested.symbol;
         } else {
             return Option::None;
         }
@@ -1734,7 +2279,9 @@ fn constant_proof(
         if !valid {
             return Option::None;
         }
-        value = ProofValue { bits, boolean: false, last: first };
+        value = ProofValue { bits, boolean: false, last: first, symbol: NO_SYMBOL };
+    } else if kind == k_lower() {
+        value = proof_leaf(in tokens, in bytes, first, inout scope)?;
     } else if kind != k_true() && kind != k_false() {
         return Option::None;
     }
@@ -1750,7 +2297,8 @@ fn constant_proof(
             next(in tokens, op),
             end,
             wrapping_add(precedence(k), 1),
-            deeper
+            deeper,
+            inout scope
         )?;
         value = proof_step(value, k, right)?;
     }
@@ -1758,6 +2306,17 @@ fn constant_proof(
 }
 
 fn always_true(in tokens: Tokens, in bytes: Slice[u8], first: u64, end: u64) -> Option[u64] {
+    let mut scope = ProofScope { first, body: first, remaining: 0 };
+    proven_true(in tokens, in bytes, first, end, inout scope)
+}
+
+fn proven_true(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    first: u64,
+    end: u64,
+    inout scope: ProofScope
+) -> Option[u64] {
     let bound = wrapping_add(first, PROOF_TOKEN_BUDGET);
     let value = constant_proof(
         in tokens,
@@ -1765,9 +2324,10 @@ fn always_true(in tokens: Tokens, in bytes: Slice[u8], first: u64, end: u64) -> 
         first,
         if end < bound { end } else { bound },
         1,
-        0
+        0,
+        inout scope
     )?;
-    if value.boolean && value.bits != 0 {
+    if value.symbol == NO_SYMBOL && value.boolean && value.bits != 0 {
         Option::Some(value.last)
     } else {
         Option::None
@@ -2190,6 +2750,109 @@ fn stack_array(
     }
 }
 
+pub copy struct ProofName {
+    start: u64,
+    end: u64
+}
+
+// Proof items disappear entirely from the executable AST. Their parameters
+// are ghost bindings. Count uses in both pre/postconditions and the proof
+// body, never in another item. Ambiguous bindings count as uses.
+fn erased_proofs(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in executable: Slice[u8],
+    ordinary: u64,
+    inout names: ChunkSeq[ProofName],
+    inout found: ChunkSeq[IdiomFinding]
+) {
+    let limit = tokens.kind.len();
+    let mut remaining = wrapping_mul(limit, PROOF_SCAN_FACTOR);
+    let mut cursor = significant(in tokens, 0);
+    while cursor < limit {
+        let marker = cursor;
+        cursor = next(in tokens, marker);
+        if token_kind(in tokens, marker) != k_at()
+            || executable.try_get(token_start(in tokens, marker)) != Option::Some(32)
+            || !token_spells(in tokens, in bytes, cursor, in "proof")
+        {
+            continue;
+        }
+        let head = next(in tokens, cursor);
+        let name = next(in tokens, head);
+        let open = next(in tokens, name);
+        if token_kind(in tokens, head) != k_fn() || token_kind(in tokens, open) != k_l_paren() {
+            continue;
+        }
+        let after = after_group(in tokens, open, limit);
+        let mut end = after;
+        while end < limit
+            && token_kind(in tokens, end) != k_at()
+            && executable.try_get(token_start(in tokens, end)) == Option::Some(32)
+        {
+            end = next(in tokens, end);
+        }
+        cursor = end;
+        let index = wrapping_add(ordinary, names.len());
+        names.push(ProofName {
+            start: token_start(in tokens, name),
+            end: token_end(in tokens, name)
+        });
+        let mut i = next(in tokens, open);
+        while i < after {
+            let parameter = i;
+            i = next(in tokens, parameter);
+            if token_kind(in tokens, parameter) != k_lower()
+                || token_kind(in tokens, i) != k_colon()
+                || token_spells(in tokens, in bytes, parameter, in "_")
+            {
+                continue;
+            }
+            let mut at = after;
+            while at < end && !equal_token(in tokens, in bytes, parameter, at) {
+                if remaining == 0 {
+                    return;
+                }
+                remaining = wrapping_sub(remaining, 1);
+                at = next(in tokens, at);
+            }
+            if at == end {
+                emit(
+                    inout found,
+                    VACUOUS_TEST,
+                    index,
+                    token_start(in tokens, parameter),
+                    token_end(in tokens, parameter),
+                    UNUSED_GHOST
+                );
+            }
+        }
+        let mut scope = ProofScope { first: head, body: after, remaining };
+        while i < end {
+            let start = i;
+            i = next(in tokens, start);
+            if token_spells(in tokens, in bytes, start, in "assert") {
+                if let Option::Some(last) = proven_true(in tokens, in bytes, i, end, inout scope) {
+                    let stop = next(in tokens, last);
+                    if token_kind(in tokens, stop) == k_semi()
+                        || token_spells(in tokens, in bytes, stop, in "by")
+                    {
+                        emit(
+                            inout found,
+                            VACUOUS_TEST,
+                            index,
+                            token_start(in tokens, start),
+                            token_end(in tokens, last),
+                            TRIVIAL_PROOF
+                        );
+                    }
+                }
+            }
+        }
+        remaining = scope.remaining;
+    }
+}
+
 // The verifier blanks proof spans without moving executable bytes. Restrict
 // checks to erased tokens so ordinary functions named assert are unaffected.
 pub fn verified_findings(
@@ -2197,8 +2860,10 @@ pub fn verified_findings(
     in tokens: Tokens,
     in bytes: Slice[u8],
     in executable: Slice[u8],
+    inout names: ChunkSeq[ProofName],
     inout found: ChunkSeq[IdiomFinding]
 ) {
+    erased_proofs(in tokens, in bytes, in executable, ast.fns.len(), inout names, inout found);
     let mut remaining = wrapping_mul(tokens.kind.len(), 8);
     for fi in 0..ast.fns.len() {
         let f = lint_fn_node(in ast, wrapping_u32(fi));
@@ -2209,6 +2874,11 @@ pub fn verified_findings(
         let end = token_at(in tokens, widen_u64(body.end));
         let mut ceiling: Option[u64] = Option::None;
         let mut cursor = significant(in tokens, token_at(in tokens, widen_u64(f.start)));
+        let mut scope = ProofScope {
+            first: cursor,
+            body: token_at(in tokens, widen_u64(body.start)),
+            remaining: wrapping_mul(wrapping_sub(end, cursor), PROOF_SCAN_FACTOR)
+        };
         while cursor < end {
             let i = cursor;
             cursor = next(in tokens, i);
@@ -2267,7 +2937,7 @@ pub fn verified_findings(
             if !assertion && !token_spells(in tokens, in bytes, i, in "invariant") {
                 continue;
             }
-            let last = match always_true(in tokens, in bytes, cursor, end) {
+            let last = match proven_true(in tokens, in bytes, cursor, end, inout scope) {
                 Option::Some(token) => token,
                 Option::None => continue,
             };
@@ -2303,6 +2973,7 @@ pub fn flow_findings(
     let mut found = ChunkSeq::new[IdiomFinding]();
     let mut visited = ChunkSeq::new[bool]();
     visited.resize(ast.exprs.len(), false);
+    let required = required_inspections(in ast, in world, in tokens, in bytes, in sorted, in facts);
     scan_test_blocks(in world, in tokens, in bytes, inout found);
     let mut skip_endian = ChunkSeq::new[bool]();
     skip_endian.resize(ast.exprs.len(), false);
@@ -2356,9 +3027,12 @@ pub fn flow_findings(
                     if value.start < value.end
                         && widen_u64(value.end) <= bytes.len()
                         && followed_by_semicolon(in tokens, widen_u64(value.end))
-                        && pure_value(in ast, in world, s.value, 0)
                     {
-                        emit_expr(inout found, IGNORED_VALUE, fi, value, VARIANT_IGNORED_VALUE);
+                        if must_inspect(in world, in required, value) {
+                            emit_expr(inout found, IGNORED_VALUE, fi, value, VARIANT_MUST_INSPECT);
+                        } else if pure_value(in ast, in world, s.value, 0) {
+                            emit_expr(inout found, IGNORED_VALUE, fi, value, VARIANT_IGNORED_VALUE);
+                        }
                     }
                 }
             } else if e.kind == EX_MATCH
@@ -2459,6 +3133,18 @@ test {
             && count_code(in good, LOOP_PROGRESS) == 0
     }
 
+    fn test_l0606_must_inspect_on_effectful_calls_and_return_types() -> bool {
+        let bad = run_flow(
+            in "effect Ping { fn ping()->u64; } @must_inspect pub fn probe()->u64 eff [Ping] { Ping::ping() } @must_inspect copy struct Ticket { value:u64 } fn ticket()->Ticket { Ticket { value:3 } } fn caller() eff [Ping] { probe(); ticket(); }"
+        );
+        let good = run_flow(
+            in "effect Ping { fn ping()->u64; } @must_inspect fn probe()->u64 eff [Ping] { Ping::ping() } fn other()->u64 eff [Ping] { Ping::ping() } fn caller()->u64 eff [Ping] { other(); let x=probe(); x }"
+        );
+        count_code(in bad, IGNORED_VALUE) == 2
+            && has_variant(in bad, IGNORED_VALUE, VARIANT_MUST_INSPECT)
+            && count_code(in good, IGNORED_VALUE) == 0
+    }
+
     fn test_l0606_ignored_pure_value_and_dead_handler() -> bool {
         let bad = run_flow(
             in "effect Ping { fn ping() -> i64; }\nfn drop_pure(x: u64) -> u64 { x +% 1; x == 1; x }\nfn pure_handle(x: i64) -> i64 { handle Ping in { x } with { return v => v, ping(resume) => resume(1) } }\nfn shadowed_handle() -> i64 { handle Ping in { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(1) } } with { return v => v, ping(resume) => resume(2) } }"
@@ -2518,6 +3204,39 @@ test {
         false
     }
 
+    fn test_l0622_generic_result_bounds() -> bool {
+        matches_repair(
+            in "fn ok_or[T:mod copy,E:mod copy](o:Option[T],fallback:E)->Result[T,E] { match o { Option::Some(x)=>Result::Ok(x), Option::None=>Result::Err(fallback) } } fn read(o:Option[u64])->Result[u64,u64] { match o { Option::Some(x)=>Result::Ok[u64,u64](x), Option::None=>Result::Err[u64,u64](4) } }",
+            in "ok_or[u64, u64](o, 4)"
+        )
+    }
+
+    fn test_l0622_generic_result_callback() -> bool {
+        matches_repair(
+            in "fn and_then[T: mod copy,U: mod copy,E: mod copy](r: Result[T,E], sink f: fn(T) -> Result[U,E]) -> Result[U,E] { match r { Result::Ok(x) => f(x), Result::Err(e) => Result::Err(e) } } fn read(r: Result[u64,u64]) -> Result[u64,u64] { match r { Result::Ok(n) => if n == 0 { Result::Err[u64,u64](7) } else { Result::Ok[u64,u64](n) }, Result::Err(e) => Result::Err[u64,u64](e) } }",
+            in "and_then[u64, u64, u64](r, sink |n: u64| -> Result[u64, u64] { if n == 0 { Result::Err[u64,u64](7) } else { Result::Ok[u64,u64](n) } })"
+        )
+    }
+
+    fn test_l0622_callback_proof() -> bool {
+        matches_repair(
+            in "fn map[T: mod copy, U: mod copy](o: Option[T], sink f: fn(T) -> U) -> Option[U] { match o { Option::Some(x) => Option::Some(f(x)), Option::None => Option::None } } fn read(o: Option[u64]) -> Option[u64] { match o { Option::Some(n) => Option::Some(n ^ 1), Option::None => Option::None } }",
+            in "map[u64, u64](o, sink |n: u64| -> u64 { n ^ 1 })"
+        )
+            && matches_repair(
+                in "fn and_then(r: Result[u64,u64], sink f: fn(u64) -> Result[u64,u64]) -> Result[u64,u64] { match r { Result::Ok(x) => f(x), Result::Err(e) => Result::Err[u64,u64](e) } } fn read(r: Result[u64,u64]) -> Result[u64,u64] { match r { Result::Ok(n) => if n == 0 { Result::Err[u64,u64](7) } else { Result::Ok[u64,u64](n) }, Result::Err(e) => Result::Err[u64,u64](e) } }",
+                in "and_then(r, sink |n: u64| -> Result[u64, u64] { if n == 0 { Result::Err[u64,u64](7) } else { Result::Ok[u64,u64](n) } })"
+            )
+            && matches_repair(
+                in "fn map[T: mod copy, U: mod copy](o: Option[T], sink f: fn(T) -> U) -> Option[U] { match o { Option::Some(x) => Option::None, Option::None => Option::None } } fn read(o: Option[u64]) -> Option[u64] { match o { Option::Some(n) => Option::Some(n ^ 1), Option::None => Option::None } }",
+                in ""
+            )
+            && matches_repair(
+                in "fn map[T: mod copy, U: mod copy](o: Option[T], sink f: fn(T) -> U) -> Option[U] { match o { Option::Some(x) => Option::Some(f(x)), Option::None => Option::None } } fn read(o: Option[u64], k: u64) -> Option[u64] { match o { Option::Some(n) => Option::Some(n ^ k), Option::None => Option::None } }",
+                in ""
+            )
+    }
+
     fn test_l0622_canonical_helpers_only() -> bool {
         let result = "fn unwrap_or[T:mod copy,E:mod copy](r:Result[T,E], fallback:T)->T { match r { Result::Ok(x)=>x, Result::Err(_)=>fallback } } fn read(r:Result[u64,u64])->u64 { match r { Result::Err(_)=>7, Result::Ok(x)=>x } }";
         let option = "fn ok_or(o:Option[u64],fallback:u64)->Result[u64,u64] { match o { Option::Some(x)=>Result::Ok[u64,u64](x), Option::None=>Result::Err[u64,u64](fallback) } } fn read(o:Option[u64])->Result[u64,u64] { match o { Option::Some(x)=>Result::Ok[u64,u64](x), Option::None=>Result::Err[u64,u64](4) } }";
@@ -2545,6 +3264,40 @@ test {
             && !closed_truth(in "(x ^ x) == 0")
             && !closed_truth(in "255u8 + 1u8 == 0u8")
             && !closed_truth(in "(2 + 3) * 4 == 14")
+    }
+
+    fn symbolic_truth(in source: Str) -> bool {
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        for at in 0..tokens.kind.len() {
+            if token_spells(in tokens, in source.as_bytes(), at, in "assert") {
+                let mut scope = ProofScope {
+                    first: 0,
+                    body: at,
+                    remaining: wrapping_mul(tokens.kind.len(), PROOF_SCAN_FACTOR)
+                };
+                return match proven_true(
+                    in tokens,
+                    in source.as_bytes(),
+                    next(in tokens, at),
+                    tokens.kind.len(),
+                    inout scope
+                ) {
+                    Option::Some(last) => token_kind(in tokens, next(in tokens, last)) == k_semi(),
+                    Option::None => false,
+                };
+            }
+        }
+        false
+    }
+
+    fn test_l0631_symbolic_identities_require_a_proven_discrete_type() -> bool {
+        symbolic_truth(in "fn f(x:u8) { assert((x ^ x)==0); }")
+            && symbolic_truth(in "fn f(x:u64) { assert((x + 0) <= x); }")
+            && symbolic_truth(in "fn f(p:bool) { assert(p || !p); }")
+            && !symbolic_truth(in "fn f(x:f64) { assert(x==x); }")
+            && !symbolic_truth(in "fn f(x:u64,y:u64) { assert(x==y); }")
+            && !symbolic_truth(in "fn f(x:u8) { assert((x+1)==(x+1)); }")
     }
 
     fn test_l0631_dormant_test_block() -> bool {
@@ -2596,6 +3349,14 @@ test {
         );
         count_code(in found, MANUAL_COMBINATOR) == 1
             && has_variant(in found, MANUAL_COMBINATOR, VARIANT_AND_THEN)
+    }
+
+    fn test_l0632_relative_offsets_match_only_one_base() -> bool {
+        let found = run_flow(
+            in "fn be(in b:Slice[u8],i:u64)->u16 eff [Fail[RuntimeError]] {(widen_u16(b[i]) <<% 8) | widen_u16(b[i +% 1])}\nfn gap(in b:Slice[u8],i:u64)->u16 eff [Fail[RuntimeError]] {(widen_u16(b[i]) <<% 8) | widen_u16(b[i +% 2])}\nfn mixed(in b:Slice[u8],i:u64,j:u64)->u16 eff [Fail[RuntimeError]] {(widen_u16(b[i]) <<% 8) | widen_u16(b[j +% 1])}"
+        );
+        count_code(in found, MANUAL_ENDIAN) == 1
+            && has_variant(in found, MANUAL_ENDIAN, VARIANT_BIG_ENDIAN)
     }
 
     fn test_l0632_manual_wire_endian_assembly() -> bool {

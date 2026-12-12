@@ -3,9 +3,10 @@ use @vesper/ast::{
     Ast, AdtNode, ArgNode, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
     pat_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_UNARY, LIT_INT,
     LIT_BOOL, ItemNode, ImplNode, ParamNode, EffectsNode, type_at, TYPE_NAMED, TYPE_FUNCTION,
-    PAT_CONSTRUCTOR
+    PAT_CONSTRUCTOR, GenericNode
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
+use self::substructural_lints::{copy_product_bytes};
 use @vesper/check-data::util::{push_decimal, same_bytes};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
 use @vesper/front::{Tokens};
@@ -17,7 +18,7 @@ use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
 use @vesper-std/arena::{idx_from_raw};
 use self::idioms::{
     IdiomFinding, push_children, LENGTH_ZERO, VECTOR_REDUCE, INVARIANT_SCAN, FIND_ANY, ABS_DIFF,
-    POWER_OF_TWO, DIV_CEIL, math_idiom
+    POWER_OF_TWO, DIV_CEIL, math_idiom, natural_bound
 };
 
 pub const UNRESERVED_PUSH: u64 = 611;
@@ -60,8 +61,7 @@ const RECEIVER_PATH: u64 = 5;
 const NO_INST: u64 = 18446744073709551615;
 const NATIVE_WORD_BYTES: u64 = 8;
 const LARGE_COPY_BYTES: u64 = 16;
-const MAX_TYPE_DEPTH: u64 = 16;
-const MAX_TYPE_VISITS: u64 = 256;
+
 const DOT_BYTE: u8 = 46;
 const BUILTIN_NEW: Str = "New";
 const BUILTIN_PUSH: Str = "Push";
@@ -420,60 +420,6 @@ fn scalar_copy_bytes(in world: LintWorld, ty: u32) -> u64 {
     }
 }
 
-// A finite, monomorphic copy product in the native word layout. Do not
-// infer sizes for enums, special representations, generic ADTs, or views.
-fn copy_product_bytes(in world: LintWorld, ty: u32, depth: u64, inout fuel: u64) -> u64 {
-    if depth >= MAX_TYPE_DEPTH || fuel == 0 {
-        return 0;
-    }
-    fuel = wrapping_sub(fuel, 1);
-    let t = world.l.ctx.types.node(ty);
-    let mut bytes: u64 = 0;
-    if t.kind == TyKind::Tuple {
-        for i in 0..widen_u64(t.n) {
-            let part = copy_product_bytes(
-                in world,
-                world.l.ctx.types.arg(ty, i),
-                wrapping_add(depth, 1),
-                inout fuel
-            );
-            if part == 0 {
-                return 0;
-            }
-            bytes = wrapping_add(bytes, part);
-        }
-    } else {
-        let scalar = scalar_copy_bytes(in world, ty);
-        if scalar != 0 {
-            return scalar;
-        }
-        if t.kind != TyKind::Named || t.n != 0 {
-            return 0;
-        }
-        let index = world.l.ctx.world.lookup(t.name);
-        if index == none() {
-            return 0;
-        }
-        let adt = world.l.ctx.world.adt(index);
-        if adt.mode != TyMode::Copy || adt.is_enum || adt.tile != 0 || adt.gn != 0 || adt.vn != 1 {
-            return 0;
-        }
-        let variant = world.l.ctx.world.variant(widen_u64(adt.va));
-        for i in 0..widen_u64(variant.fc) {
-            let field = world.l.ctx.world.field(wrapping_add(widen_u64(variant.fa), i));
-            if field.modality != 0 && field.modality != wrapping_add(TyMode::Copy, 1) {
-                return 0;
-            }
-            let part = copy_product_bytes(in world, field.ty, wrapping_add(depth, 1), inout fuel);
-            if part == 0 {
-                return 0;
-            }
-            bytes = wrapping_add(bytes, part);
-        }
-    }
-    if bytes == 0 { NATIVE_WORD_BYTES } else { bytes }
-}
-
 fn view_operation(in world: LintWorld, row: InstRow, chunk: bool) -> bool {
     if chunk {
         builtin(in world, row, in BUILTIN_LEN)
@@ -585,6 +531,24 @@ fn unreferenced(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> b
 // Restrict the signature change to private free functions with ordinary
 // same-module calls. The name token inventory rejects additional references,
 // including shadowing bindings, imports, and uses as a function value.
+// Lending a projected place keeps the same root and evaluation order.
+// Never project through a temporary, index expression, or function call.
+fn stable_view_argument(in ast: Ast, in bytes: Slice[u8], value: ExprNode) -> bool {
+    let mut place = value;
+    while place.kind == EX_FIELD {
+        let parent = expr_at(in ast, place.a);
+        if place.start != parent.start || place.end <= parent.end {
+            return false;
+        }
+        place = parent;
+    }
+    if place.kind != EX_NAME || place.start >= place.end {
+        return false;
+    }
+    let name = lint_name_bytes(in ast, place.a);
+    bytes[widen_u64(place.start)..widen_u64(place.end)].eq(in name.as_slice())
+}
+
 fn direct_view_arguments(
     in ast: Ast,
     in tokens: Tokens,
@@ -616,17 +580,14 @@ fn direct_view_arguments(
         let hi = widen_u64(value.end);
         if arg.pass != TyPass::In
             || list_len(in ast, arg.projections) != 0
-            || value.kind != EX_NAME
             || lo >= hi
             || hi > bytes.len()
+            || has_comments(in tokens, lo, hi)
+            || !stable_view_argument(in ast, in bytes, value)
         {
             return Option::None;
         }
-        let value_name = lint_name_bytes(in ast, value.a);
-        if !bytes[lo..hi].eq(in value_name.as_slice()) {
-            return Option::None;
-        }
-        // Recursive calls forward the already narrowed parameter directly.
+        // Recursive forwarding needs a joint signature and caller proof.
         if lo >= widen_u64(f.start) && hi <= widen_u64(f.end) {
             return Option::None;
         }
@@ -720,12 +681,66 @@ pub fn perf_replacement(
     Option::None
 }
 
-fn capacity_repair(
+fn static_count(in ast: Ast, iter: ExprNode) -> Option[u64] {
+    if iter.kind != EX_RANGE {
+        return Option::None;
+    }
+    let low = natural_bound(in ast, iter.a, 0)?;
+    let high = natural_bound(in ast, iter.b, 0)?;
+    if high < low || (iter.c == 0 && high == low) {
+        return Option::None;
+    }
+    checked_add_u64(wrapping_sub(high, low), if iter.c == 0 { 0 } else { 1 })
+}
+
+// Require a block consisting entirely of unconditional pushes to the same
+// checked slot. Walk the ordered IR once to establish each receiver.
+fn repeated_capacity(
     in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    rep: ExprNode,
+    root: u64,
+    ty: u32
+) -> Option[u64] {
+    let iterations = static_count(in ast, expr_at(in ast, rep.b))?;
+    let block = expr_at(in ast, rep.c);
+    if block.kind != EX_BLOCK || block.b != none() || list_len(in ast, block.a) < 2 {
+        return Option::None;
+    }
+    let pushes = list_len(in ast, block.a);
+    let mut cursor: u64 = 0;
+    for j in 0..pushes {
+        let stmt = statement(in ast, block, j);
+        let push = expr_at(in ast, stmt.value);
+        if stmt.kind != STMT_EXPR || push.kind != EX_CALL || list_len(in ast, push.c) != 1 {
+            return Option::None;
+        }
+        let arg = call_arg(in ast, push, 0)?;
+        if arg.kind != EX_LITERAL && arg.kind != EX_NAME {
+            return Option::None;
+        }
+        let mut checked = false;
+        while cursor < body.insts.len() {
+            let inst = body.insts.try_get(cursor)?;
+            cursor = wrapping_add(cursor, 1);
+            if same_span(inst, push) && builtin(in world, inst, in BUILTIN_PUSH) {
+                checked = checked_receiver(in world, in body, inst, root, TyPass::Inout, ty);
+                break;
+            }
+        }
+        if !checked {
+            return Option::None;
+        }
+    }
+    checked_mul_u64(iterations, pushes)
+}
+
+fn capacity_repair(
     in tokens: Tokens,
     in bytes: Slice[u8],
     init: ExprNode,
-    iter: ExprNode
+    capacity: u64
 ) -> Option[PerfRepair] {
     let start = widen_u64(init.start);
     let end = widen_u64(init.end);
@@ -754,7 +769,7 @@ fn capacity_repair(
     rep.extend(in bytes[start..new_at]);
     rep.extend(in "with_capacity".as_bytes());
     rep.extend(in bytes[name_end..argument_at]);
-    push_decimal(inout rep, range_count(in ast, iter));
+    push_decimal(inout rep, capacity);
     rep.extend(in ")".as_bytes());
     Option::Some(PerfRepair { start: start, end: end, bytes: rep })
 }
@@ -825,13 +840,25 @@ pub fn wrapping_operands(in ast: Ast, add: ExprNode) -> Option[(ExprNode, ExprNo
 
 fn read_count(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8], lo: u64, hi: u64) -> u64 {
     let mut count: u64 = 0;
+    let raw = "r#".as_bytes();
     for i in 0..tokens.kind.len() {
         let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
         if at >= hi {
             break;
         }
         let end = token_end(in tokens, i);
-        if at >= lo && at < end && end <= hi && bytes[at..end].eq(in name) {
+        if at < lo || at >= end || end > hi {
+            continue;
+        }
+        // The lexer interns r#i and i as one symbol. A moved consumer
+        // must not bind a raw reference to the producer's loop variable.
+        let suffix = wrapping_add(at, raw.len());
+        if bytes[at..end].eq(in name)
+            || (tokens.kind.try_get(i) == Option::Some(k_lower())
+                && suffix < end
+                && bytes[at..suffix].eq(in raw)
+                && bytes[suffix..end].eq(in name))
+        {
             count = wrapping_add(count, 1);
         }
     }
@@ -1074,10 +1101,47 @@ fn fuse_wrapping_fold(
     Option::Some(PerfRepair { start: start, end: end, bytes: replacement })
 }
 
-// Interleave two loops only when the producer is a total, immutable projection.
-// The builder is private and its element is a scalar, so there is no user drop
-// to reschedule. Keep the consumer's block and an explicitly typed binding to
-// preserve its local scope, literal inference, and per-iteration evaluation.
+// A scalar or copy-bounded type variable has no user drop to reschedule.
+fn copy_element(in world: LintWorld, sig_index: u64, ty: u32) -> bool {
+    if scalar_copy_bytes(in world, ty) != 0 {
+        return true;
+    }
+    let t = world.l.ctx.types.node(ty);
+    if t.kind != TyKind::Named || t.n != 0 {
+        return false;
+    }
+    let sig = world.l.ast.function(sig_index);
+    for i in 0..sig.generic_count {
+        let g = world.l.ast.generic(wrapping_add(sig.generic_start, i));
+        if !g.is_row && g.name == t.name && g.bound == TyMode::Copy {
+            return true;
+        }
+    }
+    false
+}
+
+fn checked_projection(in world: LintWorld, in body: BodyFacts, projection: ExprNode) -> bool {
+    if projection.kind == EX_NAME || projection.kind == EX_FIELD {
+        return true;
+    }
+    for inst in body.insts.as_slice() {
+        if same_span(inst, projection)
+            && inst.op == Op::Unary
+            && inst.fallible == 0
+            && world
+                .l
+                .ctx
+                .names
+                .spells(wrapping_u32(operand(in world, inst, 0)), in "widen_u64".as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Interleave only total immutable projections. Preserve the consumer
+// block and explicitly type the binding for scope and literal inference.
 fn fuse_single_use(
     in ast: Ast,
     in world: LintWorld,
@@ -1104,7 +1168,7 @@ fn fuse_single_use(
     let element_ty = world.l.ctx.types.arg(ty, 0);
     if index.kind != PAT_BIND
         || index.a == builder.a
-        || scalar_copy_bytes(in world, element_ty) == 0
+        || !copy_element(in world, sig_index, element_ty)
         || list_len(in ast, push.c) != 1
         || !pure_projection(in ast, projection, index.a)
         || (direct.kind == EX_IF && !loop_element_read(in ast, expr_at(in ast, direct.a), index.a))
@@ -1206,27 +1270,17 @@ fn fuse_single_use(
     } else if !range_is_bounded(in ast, source) {
         return Option::None;
     }
-    let mut checked_projection = projection.kind == EX_NAME || projection.kind == EX_FIELD;
-    let mut viewed = false;
+    // Direct iteration has no explicit AsSlice operation. Its source is
+    // already the checked ChunkSeq binding, used only by push and for.
+    let mut viewed = local_named(view, builder.a);
     for inst in body.insts.as_slice() {
         if builtin(in world, inst, in "AsSlice")
             && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
         {
             viewed = true;
         }
-        if same_span(inst, projection)
-            && inst.op == Op::Unary
-            && inst.fallible == 0
-            && world
-                .l
-                .ctx
-                .names
-                .spells(wrapping_u32(operand(in world, inst, 0)), in "widen_u64".as_bytes())
-        {
-            checked_projection = true;
-        }
     }
-    if !checked_projection || !viewed {
+    if !checked_projection(in world, in body, projection) || !viewed {
         return Option::None;
     }
     let scalar = world.l.ctx.types.node(element_ty).name;
@@ -1343,14 +1397,26 @@ fn scan_block(
         } else {
             direct
         };
-        if push.kind != EX_CALL {
-            continue;
-        }
         let (root, ty) = match constructor(in world, in body, init) {
             Option::Some(pair) => pair,
             Option::None => continue,
         };
         if has_write_to(in world, in body, root) {
+            continue;
+        }
+        if push.kind != EX_CALL {
+            if let Option::Some(n) = repeated_capacity(in ast, in world, in body, rep, root, ty) {
+                found.push(finding(
+                    UNRESERVED_PUSH,
+                    fi,
+                    widen_u64(init.start),
+                    widen_u64(init.end),
+                    0
+                ));
+                if let Option::Some(repair) = capacity_repair(in tokens, in bytes, init, n) {
+                    push_repair(inout repairs, in repair);
+                }
+            }
             continue;
         }
         let tail = if wrapping_add(k, 1) == count && block.b != none() {
@@ -1431,19 +1497,35 @@ fn scan_block(
         // A literal range and a pure projection avoid recommending that
         // the user elide arbitrary computation or side effects in the projection.
         let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, push.c, 0)));
-        let copy_element = scalar_copy_bytes(in world, world.l.ctx.types.arg(ty, 0)) != 0;
+        let copy_payload = copy_element(in world, sig_index, world.l.ctx.types.arg(ty, 0));
+        // Iterating an immutable slice is total and bounded by its u64
+        // length. A filtered count cannot wrap even when all elements pass.
+        let slice_source = iter.kind == EX_NAME
+            && scan_input(
+                in ast,
+                in world,
+                in body,
+                in tokens,
+                in bytes,
+                sig_index,
+                widen_u64(init.start),
+                iter,
+                true
+            );
         if !body.lifted
             && lengths == 1
             && reads == wrapping_add(pushes, lengths)
-            && range_is_bounded(in ast, iter)
-            && copy_element
+            && (range_is_bounded(in ast, iter) || slice_source)
+            && copy_payload
         {
             if let Option::Some(value) = arg {
                 let projection = expr_at(in ast, value.expr);
                 let index = pat_at(in ast, rep.a);
                 if list_len(in ast, push.c) == 1
                     && (projection.kind == EX_LITERAL
-                        || (index.kind == PAT_BIND && pure_projection(in ast, projection, index.a)))
+                        || (index.kind == PAT_BIND
+                            && pure_projection(in ast, projection, index.a)
+                            && checked_projection(in world, in body, projection)))
                 {
                     let builder = pat_at(in ast, initial.pat);
                     let end = widen_u64(tail.end);
@@ -1457,8 +1539,21 @@ fn scan_block(
                                 && !has_comments(in tokens, start, end)
                             {
                                 let mut rep = ChunkSeq::new[u8]();
-                                let n = range_count(in ast, iter);
-                                if emptiness {
+                                let n = if slice_source {
+                                    0
+                                } else {
+                                    range_count(in ast, iter)
+                                };
+                                if slice_source {
+                                    rep.extend(
+                                        in bytes[widen_u64(iter.start)..widen_u64(iter.end)]
+                                    );
+                                    if emptiness {
+                                        rep.extend(in ".is_empty()".as_bytes());
+                                    } else {
+                                        rep.extend(in ".len()".as_bytes());
+                                    }
+                                } else if emptiness {
                                     if n == 0 {
                                         rep.extend(in "true".as_bytes());
                                     } else {
@@ -1513,9 +1608,12 @@ fn scan_block(
             }
         }
         // Only the unconditional, direct push shape gives one push per iteration.
-        if direct.kind == EX_CALL && range_is_bounded(in ast, iter) {
+        if direct.kind != EX_CALL || world.l.ast.function(sig_index).generic_count != 0 {
+            continue;
+        }
+        if let Option::Some(n) = static_count(in ast, iter) {
             found.push(finding(UNRESERVED_PUSH, fi, widen_u64(init.start), widen_u64(init.end), 0));
-            if let Option::Some(repair) = capacity_repair(in ast, in tokens, in bytes, init, iter) {
+            if let Option::Some(repair) = capacity_repair(in tokens, in bytes, init, n) {
                 push_repair(inout repairs, in repair);
             }
         }
@@ -1586,6 +1684,156 @@ fn extracted_lane(in world: LintWorld, inst: InstRow) -> Option[u64] {
         }
     }
     Option::None
+}
+
+fn same_fragment(in bytes: Slice[u8], x: ExprNode, y: ExprNode) -> bool {
+    x.start < x.end
+        && y.start < y.end
+        && widen_u64(x.end) <= bytes.len()
+        && widen_u64(y.end) <= bytes.len()
+        && bytes[widen_u64(x.start)..widen_u64(x.end)]
+            .eq(in bytes[widen_u64(y.start)..widen_u64(y.end)])
+}
+
+// In an integer min/max tree the selected arm must repeat exactly one
+// comparator operand. Collapse the duplicate only after proving that
+// every leaf is a total extract of the same unprojected vector place.
+fn extremum_repair(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: ExprNode
+) -> Option[PerfRepair] {
+    let start = widen_u64(root.start);
+    let end = widen_u64(root.end);
+    if start >= end || end > bytes.len() || root.c == none() {
+        return Option::None;
+    }
+    let mut work = ChunkSeq::new[ExprNode]();
+    work.push(root);
+    let mut minimum = false;
+    let mut receiver = NO_INST;
+    let mut count: u64 = 0;
+    let mut seen: u64 = 0;
+    let mut lanes: u64 = 0;
+    let mut budget = MAX_HELPER_LOOKUP;
+    for step in 0..MAX_REDUCTION_NODES {
+        let e = match work.pop() {
+            Option::Some(node) => node,
+            Option::None => break
+        };
+        if e.kind == EX_IF {
+            let cmp = expr_at(in ast, e.a);
+            if cmp.kind != EX_BINARY || e.c == none() {
+                return Option::None;
+            }
+            let less = spelled(in ast, cmp.a, in "<") || spelled(in ast, cmp.a, in "<=");
+            if !less && !spelled(in ast, cmp.a, in ">") && !spelled(in ast, cmp.a, in ">=") {
+                return Option::None;
+            }
+            let a = expr_at(in ast, cmp.b);
+            let b = expr_at(in ast, cmp.c);
+            let first = only_expression(in ast, expr_at(in ast, e.b));
+            let last = only_expression(in ast, expr_at(in ast, e.c));
+            let direct = same_fragment(in bytes, first, a) && same_fragment(in bytes, last, b);
+            if !direct && !(same_fragment(in bytes, first, b) && same_fragment(in bytes, last, a)) {
+                return Option::None;
+            }
+            if step == 0 {
+                minimum = direct == less;
+            }
+            if minimum != (direct == less) {
+                return Option::None;
+            }
+            work.push(a);
+            work.push(b);
+            continue;
+        }
+        if e.kind != EX_CALL {
+            return Option::None;
+        }
+        let mut found = false;
+        for inst in body.insts.as_slice() {
+            if budget == 0 {
+                return Option::None;
+            }
+            budget = wrapping_sub(budget, 1);
+            if inst.op != Op::Vector || !same_span(inst, e) {
+                continue;
+            }
+            if inst.fallible != 0
+                || !world.l.ctx.world.k.is_integer(world.l.ctx.types.node(inst.ty).name)
+            {
+                return Option::None;
+            }
+            let lane = extracted_lane(in world, inst)?;
+            let index = body.defs.try_get(operand(in world, inst, VECTOR_VALUE))?;
+            let read = body.insts.try_get(index)?;
+            if read.op != Op::Read
+                || read.fallible != 0
+                || read.s0 >= read.s1
+                || read.s0 < inst.s0
+                || read.s1 > inst.s1
+                || operand(in world, read, READ_PROJECTIONS) != 0
+                || world.l.program.path(operand(in world, read, READ_PATH)).n != 0
+            {
+                return Option::None;
+            }
+            if receiver == NO_INST {
+                receiver = index;
+                let ty = world.l.ctx.types.node(read.ty);
+                if ty.kind != TyKind::Named || ty.name != world.l.ctx.world.k.vec || ty.n != 2 {
+                    return Option::None;
+                }
+                let size = world.l.ctx.types.node(world.l.ctx.types.arg(read.ty, 1));
+                if size.kind != TyKind::Named {
+                    return Option::None;
+                }
+                lanes = decimal_lane(
+                    in world
+                        .l
+                        .ctx
+                        .names
+                        .text[world.l.ctx.names.start(size.name)..world.l.ctx.names.end(size.name)]
+                )?;
+            }
+            let original = body.insts.try_get(receiver)?;
+            let bit = wrapping_shl_u64(1, wrapping_u32(lane));
+            if lane >= lanes
+                || read.ty != original.ty
+                || operand(in world, read, 0) != operand(in world, original, 0)
+                || (seen & bit) != 0
+            {
+                return Option::None;
+            }
+            seen = seen | bit;
+            count = wrapping_add(count, 1);
+            found = true;
+            break;
+        }
+        if !found {
+            return Option::None;
+        }
+    }
+    if work.len() != 0 || count != lanes || count < 2 || has_comments(in tokens, start, end) {
+        return Option::None;
+    }
+    let read = body.insts.try_get(receiver)?;
+    if read.s0 < start || read.s1 > end {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    let intrinsic = if minimum {
+        "Vec::reduce_min("
+    } else {
+        "Vec::reduce_max("
+    };
+    rep.extend(in intrinsic.as_bytes());
+    rep.extend(in bytes[read.s0..read.s1]);
+    rep.extend(in ")".as_bytes());
+    Option::Some(PerfRepair { start, end, bytes: rep })
 }
 
 // The reduction is associative only for modular addition and bitwise
@@ -1714,6 +1962,8 @@ fn lane_repair(
 
 const HOISTED_SCAN: Str = "lint_scan_result_";
 const MAX_SCAN_NODES: u64 = 1024;
+const MAX_HOISTED_SCANS: u64 = 16;
+const EX_LOOP: u8 = 17;
 
 fn scan_input(
     in ast: Ast,
@@ -1751,10 +2001,26 @@ fn scan_input(
         }
         // No binder can shadow this formal before its use. The function's
         // borrow discipline prevents mutation through another shared view.
-        return read_count(in tokens, in bytes, in name.as_slice(), p.s1, widen_u64(e.start)) == 0
-            && !has_write_to(in world, in body, widen_u64(sym));
+        if read_count(in tokens, in bytes, in name.as_slice(), p.s1, widen_u64(e.start)) != 0 {
+            for j in 0..ast.pats.len() {
+                let pat = pat_at(in ast, wrapping_u32(j));
+                if pat.kind == PAT_BIND
+                    && pat.a == e.a
+                    && widen_u64(pat.start) >= p.s1
+                    && pat.start < e.start
+                {
+                    return false;
+                }
+            }
+        }
+        return !has_write_to(in world, in body, widen_u64(sym));
     }
     false
+}
+
+copy struct ScanSite {
+    expr: u32,
+    ty: u32
 }
 
 // Hoist only known, total sequence primitives on immutable formal parameters.
@@ -1772,18 +2038,28 @@ fn invariant_scan(
 ) -> Option[PerfRepair] {
     let start = widen_u64(loop_expr.start);
     let end = widen_u64(loop_expr.end);
-    if start >= end || end > bytes.len() || body.lifted {
+    if start >= end || end > bytes.len() || body.lifted || has_comments(in tokens, start, end) {
         return Option::None;
     }
     let mut pending = ChunkSeq::new[u32]();
-    pending.push(loop_expr.c);
+    let mut scans = ChunkSeq::new[ScanSite]();
+    pending.push(
+        if loop_expr.kind == EX_FOR {
+            loop_expr.c
+        } else {
+            loop_expr.a
+        }
+    );
     for _ in 0..MAX_SCAN_NODES {
-        let id = pending.pop()?;
+        let id = match pending.pop() {
+            Option::Some(value) => value,
+            Option::None => break
+        };
         if id == none() {
             continue;
         }
         let e = expr_at(in ast, id);
-        if e.kind == EX_FOR || e.kind == EX_CLOSURE || e.kind == EX_HANDLE {
+        if e.kind == EX_FOR || e.kind == EX_LOOP || e.kind == EX_CLOSURE || e.kind == EX_HANDLE {
             continue;
         }
         push_children(in ast, e, inout pending);
@@ -1805,7 +2081,7 @@ fn invariant_scan(
         {
             continue;
         }
-        let mut valid = false;
+        let mut result_ty = none();
         for inst in body.insts.as_slice() {
             if same_span(inst, e)
                 && inst.fallible == 0
@@ -1816,11 +2092,11 @@ fn invariant_scan(
                     || builtin(in world, inst, in "BytesCmp")
                     || builtin(in world, inst, in "SumBe16"))
             {
-                valid = true;
+                result_ty = inst.ty;
                 break;
             }
         }
-        if !valid
+        if result_ty == none()
             || !scan_input(
                 in ast,
                 in world,
@@ -1835,6 +2111,7 @@ fn invariant_scan(
         {
             continue;
         }
+        let mut valid = true;
         for i in 0..list_len(in ast, e.c) {
             let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, i)))?;
             if !scan_input(
@@ -1852,29 +2129,89 @@ fn invariant_scan(
                 break;
             }
         }
+        if !valid {
+            continue;
+        }
+        if scans.len() >= MAX_HOISTED_SCANS {
+            return Option::None;
+        }
+        // Traversal order is unrelated to source order. Keep this small
+        // list sorted so that edits are stable and non-overlapping.
+        let mut slot = scans.len();
+        let site = ScanSite { expr: id, ty: result_ty };
+        scans.push(site);
+        while slot > 0 {
+            let previous = scans.try_get(wrapping_sub(slot, 1))?;
+            if expr_at(in ast, previous.expr).start <= e.start {
+                break;
+            }
+            let _ = scans.try_set(slot, previous);
+            slot = wrapping_sub(slot, 1);
+        }
+        let _ = scans.try_set(slot, site);
+    }
+    if scans.len() == 0 || pending.len() != 0 {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    let mut body_text = ChunkSeq::new[u8]();
+    let mut cursor = start;
+    for site in scans.as_slice() {
+        let e = expr_at(in ast, site.expr);
         let lo = widen_u64(e.start);
         let hi = widen_u64(e.end);
-        if !valid || has_comments(in tokens, start, end) {
-            continue;
+        if lo < cursor || hi > end {
+            return Option::None;
+        }
+        let mut owner = lo;
+        for old in scans.as_slice() {
+            let earlier = expr_at(in ast, old.expr);
+            if earlier.start >= e.start {
+                break;
+            }
+            if bytes[lo..hi].eq(in bytes[widen_u64(earlier.start)..widen_u64(earlier.end)]) {
+                owner = widen_u64(earlier.start);
+                break;
+            }
         }
         let mut binding = ChunkSeq::new[u8]();
         binding.extend(in HOISTED_SCAN.as_bytes());
-        push_decimal(inout binding, lo);
+        push_decimal(inout binding, owner);
         if read_count(in tokens, in bytes, in binding.as_slice(), 0, bytes.len()) != 0 {
+            return Option::None;
+        }
+        body_text.extend(in bytes[cursor..lo]);
+        body_text.extend(in binding.as_slice());
+        cursor = hi;
+        if owner != lo {
             continue;
         }
-        let mut rep = ChunkSeq::new[u8]();
         rep.extend(in "let ".as_bytes());
         rep.extend(in binding.as_slice());
+        // Keep the checked result type when the original use no longer
+        // provides an expected type to native lowering.
+        let result = world.l.ctx.types.node(site.ty);
+        if result.kind != TyKind::Named || result.n > 1 {
+            return Option::None;
+        }
+        rep.extend(in ": ".as_bytes());
+        world.l.ctx.names.write(result.name, inout rep);
+        if result.n == 1 {
+            let payload = world.l.ctx.types.node(world.l.ctx.types.arg(site.ty, 0));
+            if payload.kind != TyKind::Named || payload.n != 0 {
+                return Option::None;
+            }
+            rep.extend(in "[".as_bytes());
+            world.l.ctx.names.write(payload.name, inout rep);
+            rep.extend(in "]".as_bytes());
+        }
         rep.extend(in " = ".as_bytes());
         rep.extend(in bytes[lo..hi]);
         rep.extend(in "; ".as_bytes());
-        rep.extend(in bytes[start..lo]);
-        rep.extend(in binding.as_slice());
-        rep.extend(in bytes[hi..end]);
-        return Option::Some(PerfRepair { start, end, bytes: rep });
     }
-    Option::None
+    rep.extend(in body_text.as_slice());
+    rep.extend(in bytes[cursor..end]);
+    Option::Some(PerfRepair { start, end, bytes: rep })
 }
 
 const FREE_ITEM: u8 = 2;
@@ -1945,6 +2282,67 @@ fn math_operands(in ast: Ast, e: ExprNode, kind: u8) -> (u32, u32) {
     }
 }
 
+// For unsigned words x != 0 && (x & (x - 1)) == 0 is precisely a
+// population count of one. The short-circuit guard proves subtraction
+// cannot fail. Use the compiler's width-specific pure intrinsic only
+// when no authored binding can shadow the generated name.
+fn power_intrinsic(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode
+) -> Option[PerfRepair] {
+    let (value, _) = math_operands(in ast, e, POWER_OF_TWO);
+    let x = expr_at(in ast, value);
+    let lo = widen_u64(x.start);
+    let hi = widen_u64(x.end);
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if start != lo
+        || lo >= hi
+        || hi >= end
+        || end > bytes.len()
+        || has_comments(in tokens, start, end)
+    {
+        return Option::None;
+    }
+    let ty = world.l.ctx.world.expr_type(lo, hi);
+    if ty == none() {
+        return Option::None;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in "count_ones_".as_bytes());
+    world.l.ctx.names.write(world.l.ctx.types.node(ty).name, inout name);
+    for i in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(i));
+        let text = lint_name_bytes(in ast, f.name);
+        if text.as_slice().eq(in name.as_slice()) {
+            return Option::None;
+        }
+    }
+    for i in 0..ast.params.len() {
+        let p = ast.params.get(idx_from_raw[ParamNode](wrapping_u32(i)))?;
+        let text = lint_name_bytes(in ast, p.name);
+        if text.as_slice().eq(in name.as_slice()) {
+            return Option::None;
+        }
+    }
+    for i in 0..ast.pats.len() {
+        let p = pat_at(in ast, wrapping_u32(i));
+        if p.kind == PAT_BIND {
+            let text = lint_name_bytes(in ast, p.a);
+            if text.as_slice().eq(in name.as_slice()) {
+                return Option::None;
+            }
+        }
+    }
+    name.extend(in "(".as_bytes());
+    name.extend(in bytes[lo..hi]);
+    name.extend(in ") == 1".as_bytes());
+    Option::Some(PerfRepair { start, end, bytes: name })
+}
+
 // No substitution by name alone. A helper must implement the checked
 // expression, on exactly the same unsigned width. In particular a total
 // div_ceil is not equivalent to (x+y-1)/y when x+y can overflow.
@@ -1963,7 +2361,15 @@ fn arithmetic_helper(
     } else {
         "div_ceil"
     };
-    let helper = singleton_helper(in ast, in name)?;
+    let helper = match singleton_helper(in ast, in name) {
+        Option::Some(f) => f,
+        Option::None => {
+            if kind == POWER_OF_TWO {
+                return power_intrinsic(in ast, in world, in tokens, in bytes, e);
+            }
+            return Option::None;
+        },
+    };
     let start = widen_u64(e.start);
     let end = widen_u64(e.end);
     let arity = if kind == POWER_OF_TWO { 1 } else { HELPER_ARGS };
@@ -2123,7 +2529,34 @@ fn search_body(in ast: Ast, wrapper: FnNode) -> Option[ExprNode] {
     }
 }
 
-fn same_pass_type(in ast: Ast, a: ParamNode, b: ParamNode) -> bool {
+// A generic wrapper may rename parameters. Match their declaration
+// positions, including their copy bounds, rather than raw spellings.
+fn search_type_name(in ast: Ast, find: FnNode, any: FnNode, left: u32, right: u32) -> bool {
+    let mut matched = left == right;
+    for i in 0..list_len(in ast, find.generics) {
+        let a = match ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, find.generics, i)))
+        {
+            Option::Some(node) => node,
+            Option::None => return false,
+        };
+        let b = match ast.generics
+            .get(idx_from_raw[GenericNode](list_at(in ast, any.generics, i)))
+        {
+            Option::Some(node) => node,
+            Option::None => return false,
+        };
+        if a.bound != b.bound || a.row || b.row || (a.name == left) != (b.name == right) {
+            return false;
+        }
+        if a.name == left {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn same_pass_type(in ast: Ast, find: FnNode, any: FnNode, a: ParamNode, b: ParamNode) -> bool {
     if a.pass != b.pass
         || list_len(in ast, a.projections) != 0
         || list_len(in ast, b.projections) != 0
@@ -2137,7 +2570,7 @@ fn same_pass_type(in ast: Ast, a: ParamNode, b: ParamNode) -> bool {
     }
     if x.kind == TYPE_NAMED
         && y.kind == TYPE_NAMED
-        && x.a == y.a
+        && search_type_name(in ast, find, any, x.a, y.a)
         && list_len(in ast, x.b) == 0
         && list_len(in ast, y.b) == 0
     {
@@ -2158,7 +2591,7 @@ fn same_pass_type(in ast: Ast, a: ParamNode, b: ParamNode) -> bool {
     let other = type_at(in ast, list_at(in ast, y.a, 1));
     return arg.kind == TYPE_NAMED
         && other.kind == TYPE_NAMED
-        && arg.a == other.a
+        && search_type_name(in ast, find, any, arg.a, other.a)
         && list_len(in ast, arg.b) == 0
         && list_len(in ast, other.b) == 0
         && type_at(in ast, x.b).kind == TYPE_NAMED
@@ -2174,6 +2607,7 @@ fn boolean_search(
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
+    sig_index: u64,
     e: ExprNode
 ) -> Option[PerfRepair] {
     let call = search_test(in ast, e)?;
@@ -2211,7 +2645,7 @@ fn boolean_search(
         || world.l.ctx.types.node(result).kind != TyKind::Named
         || !world.l.ctx.names.spells(world.l.ctx.types.node(result).name, in "Option".as_bytes())
         || world.l.ctx.types.node(result).n != 1
-        || scalar_copy_bytes(in world, world.l.ctx.types.arg(result, 0)) == 0
+        || !copy_element(in world, sig_index, world.l.ctx.types.arg(result, 0))
     {
         return Option::None;
     }
@@ -2262,11 +2696,27 @@ fn boolean_search(
         return Option::None;
     }
     let forwarded = search_body(in ast, any)?;
+    if list_len(in ast, forwarded.b) != 0 {
+        if list_len(in ast, forwarded.b) != list_len(in ast, any.generics) {
+            return Option::None;
+        }
+        for i in 0..list_len(in ast, forwarded.b) {
+            let actual = type_at(in ast, list_at(in ast, forwarded.b, i));
+            let declared = ast.generics
+                .get(idx_from_raw[GenericNode](list_at(in ast, any.generics, i)))?;
+            if actual.kind != TYPE_NAMED
+                || actual.a != declared.name
+                || list_len(in ast, actual.b) != 0
+            {
+                return Option::None;
+            }
+        }
+    }
     let callee = expr_at(in ast, forwarded.a);
     let source = formal(in ast, any, 0)?;
     let needle = formal(in ast, any, 1)?;
-    if !same_pass_type(in ast, formal(in ast, find, 0)?, source)
-        || !same_pass_type(in ast, formal(in ast, find, 1)?, needle)
+    if !same_pass_type(in ast, find, any, formal(in ast, find, 0)?, source)
+        || !same_pass_type(in ast, find, any, formal(in ast, find, 1)?, needle)
         || !local_named(call_arg(in ast, forwarded, if member { 0 } else { 1 })?, needle.name)
     {
         return Option::None;
@@ -2328,11 +2778,31 @@ fn scan_blocks(
         let _ = visited.try_set(at, true);
         let e = expr_at(in ast, id);
         if e.kind == EX_CALL {
-            if let Option::Some(repair) = boolean_search(in ast, in world, in tokens, in bytes, e) {
+            if let Option::Some(repair) = boolean_search(
+                in ast,
+                in world,
+                in tokens,
+                in bytes,
+                sig_index,
+                e
+            ) {
                 found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, FIND_ANY));
                 push_repair(inout repairs, in repair);
             }
         } else if e.kind == EX_BINARY || e.kind == EX_IF {
+            if e.kind == EX_IF {
+                if let Option::Some(repair) = extremum_repair(
+                    in ast,
+                    in world,
+                    in body,
+                    in tokens,
+                    in bytes,
+                    e
+                ) {
+                    found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
+                    push_repair(inout repairs, in repair);
+                }
+            }
             let math = math_idiom(in ast, in world, e);
             if math != 0 {
                 if let Option::Some(repair) = arithmetic_helper(
@@ -2360,7 +2830,7 @@ fn scan_blocks(
                     stmt.value
                 };
                 let loop_expr = expr_at(in ast, child);
-                if loop_expr.kind != EX_FOR {
+                if loop_expr.kind != EX_FOR && loop_expr.kind != EX_LOOP {
                     continue;
                 }
                 if let Option::Some(repair) = invariant_scan(
@@ -2424,15 +2894,29 @@ pub fn perf_findings(
             continue;
         }
         let sig = world.l.ast.function(ai);
-        if sig.generic_count != 0 {
-            continue;
-        }
         for i in 0..world.l.program.fn_count() {
             let row = world.l.program.function(i);
             if row.name != sym {
                 continue;
             }
             let body = body_facts(in world, row);
+            // A copy bound is sufficient for stream fusion, but is not
+            // a layout or call-site proof for signature/stack rewrites.
+            if sig.generic_count != 0 {
+                scan_blocks(
+                    in ast,
+                    in world,
+                    in body,
+                    in tokens,
+                    in bytes,
+                    f.body,
+                    ai,
+                    fi,
+                    inout found,
+                    inout repairs
+                );
+                break;
+            }
             for inst in body.insts.as_slice() {
                 if let Option::Some(repair) = lane_repair(
                     in world,
@@ -2468,8 +2952,7 @@ pub fn perf_findings(
                     continue;
                 }
                 if p.pass == TyPass::Sink && !has_wire {
-                    let mut fuel = MAX_TYPE_VISITS;
-                    let size = copy_product_bytes(in world, p.ty, 0, inout fuel);
+                    let size = copy_product_bytes(in world, p.ty);
                     if size > LARGE_COPY_BYTES {
                         found.push(finding(LARGE_COPY, fi, p.s0, p.s1, 0));
                     }
@@ -2642,6 +3125,38 @@ test {
         prefix.len() == 0
     }
 
+    fn test_perf_generic_consumer() -> bool {
+        has_perf_edit(
+            in "fn consume[T: mod copy](in src: Slice[T]) -> u64 { let mut xs = ChunkSeq::new[T](); for i in src { xs.push(i); } let mut n: u64 = 0; for item in xs { n = n +% 1; } n }",
+            INTERMEDIATE_COLLECT,
+            in " let mut n: u64 = 0; for i in src"
+        )
+    }
+
+    fn test_perf_direct_consumer() -> bool {
+        has_perf_edit(
+            in "fn consume(in src: Slice[u64]) -> u64 { let mut xs = ChunkSeq::new[u64](); for i in src { xs.push(i); } let mut n: u64 = 0; for item in xs { n = n ^ item; } n }",
+            INTERMEDIATE_COLLECT,
+            in " let mut n: u64 = 0; for i in src"
+        )
+    }
+
+    fn test_perf_alpha_forwarding() -> bool {
+        has_perf_edit(
+            in "fn find[T:mod copy](inout n:T, predicate:fn(in T)->bool)->Option[T] { if predicate(in n) { Option::Some(n) } else { Option::None } } fn any_stream[A:mod copy](inout n:A,predicate:fn(in A)->bool)->bool { match find[A](inout n,predicate) {Option::Some(_)=>true,Option::None=>false} } fn positive(in x:u64)->bool{x!=0} fn has(inout input:u64)->bool{find[u64](inout input,positive).is_some()}",
+            LENGTH_ZERO,
+            in "any_stream[u64](inout input,positive)"
+        )
+    }
+
+    fn test_perf_generic_find() -> bool {
+        has_perf_edit(
+            in "fn find[T:mod copy](inout n:T, predicate:fn(in T)->bool)->Option[T] { if predicate(in n) { Option::Some(n) } else { Option::None } } fn any_stream[T:mod copy](inout n:T,predicate:fn(in T)->bool)->bool { match find[T](inout n,predicate) {Option::Some(_)=>true,Option::None=>false} } fn positive(in x:u64)->bool{x!=0} fn has(inout input:u64)->bool{find[u64](inout input,positive).is_some()}",
+            LENGTH_ZERO,
+            in "any_stream[u64](inout input,positive)"
+        )
+    }
+
     fn test_perf_any_requires_a_forwarding_declaration() -> bool {
         has_perf_edit(
             in "copy struct Hay { n: u64 }\nimpl Hay {\n    fn find(in self, x: u64) -> Option[u64] { if self.n == x { Option::Some(x) } else { Option::None } }\n    fn any(in self, x: u64) -> bool { self.find(x).is_some() }\n}\nfn has(in h: Hay, k: u64) -> bool { h.find(k).is_some() }",
@@ -2665,6 +3180,28 @@ test {
             )
     }
 
+    fn test_perf_total_population_count() -> bool {
+        has_perf_edit(
+            in "fn p(x: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
+            LENGTH_ZERO,
+            in "count_ones_u64(x) == 1"
+        )
+            && finds_only(in "fn p(x: u64) -> bool { count_ones_u64(x) == 1 }", LENGTH_ZERO, 0)
+            && has_perf_edit(
+                in "fn p(x: u64, count_ones_u64: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_total_abs_diff() -> bool {
+        has_perf_edit(
+            in "fn abs_diff(a:u64,b:u64)->u64 { if a >= b { a -% b } else { b -% a } } fn distance(x:u64,y:u64)->u64 eff [Fail[ArithOverflow]] { if x < y { y - x } else { x - y } }",
+            LENGTH_ZERO,
+            in "abs_diff(x, y)"
+        )
+    }
+
     fn test_perf_math_requires_equal_failure_semantics() -> bool {
         has_perf_edit(
             in "fn is_power_of_two(n: u64) -> bool eff [Fail[ArithOverflow]] { n != 0 && (n & (n - 1)) == 0 }\nfn power(x: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
@@ -2683,6 +3220,24 @@ test {
             )
             && has_perf_edit(
                 in "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {a/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_integer_extrema() -> bool {
+        has_perf_edit(
+            in "fn low(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 0) } else { Vec::extract(v, 1) } }",
+            LENGTH_ZERO,
+            in "Vec::reduce_min(v)"
+        )
+            && has_perf_edit(
+                in "fn high(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 1) } else { Vec::extract(v, 0) } }",
+                LENGTH_ZERO,
+                in "Vec::reduce_max(v)"
+            )
+            && has_perf_edit(
+                in "fn partial(v: Vec[u32, 4]) -> u32 eff [Isa[Baseline128]] { if Vec::extract(v, 0) < Vec::extract(v, 1) { Vec::extract(v, 0) } else { Vec::extract(v, 1) } }",
                 LENGTH_ZERO,
                 in ""
             )
@@ -2739,6 +3294,37 @@ test {
             )
     }
 
+    fn test_perf_native_scan_binding_types() -> bool {
+        has_perf_edit(
+            in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.eq(in more) { count = wrapping_add(count, i); } } count }",
+            LENGTH_ZERO,
+            in "let lint_scan_result_100: bool = text.eq(in more);"
+        )
+            && has_perf_edit(
+                in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.cmp(in more) == 0 { count = wrapping_add(count, i); } } count }",
+                LENGTH_ZERO,
+                in "let lint_scan_result_100: i32 = text.cmp(in more);"
+            )
+            && has_perf_edit(
+                in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.sum_be16() != 0 { count = wrapping_add(count, i); } } count }",
+                LENGTH_ZERO,
+                in "let lint_scan_result_100: u64 = text.sum_be16();"
+            )
+    }
+
+    fn test_perf_scan_loop_and_slice_count() -> bool {
+        has_perf_edit(
+            in "fn look(in text: Slice[u8], in more: Slice[u8]) -> bool { loop { if text.eq(in more) { return true; } if more.eq(in text) { return false; } } }",
+            LENGTH_ZERO,
+            in "let lint_scan_result_"
+        )
+            && has_perf_edit(
+                in "fn size(in src: Slice[u64]) -> u64 { let mut xs = ChunkSeq::new[u64](); for x in src { xs.push(x); } xs.len() }",
+                INTERMEDIATE_COLLECT,
+                in "src.len()"
+            )
+    }
+
     fn test_perf_single_consumer_and_filtered_count() -> bool {
         has_perf_edit(
             in "fn project(in input: Slice[u64], inout outp: ChunkSeq[u64]) { let mut xs = ChunkSeq::new[u64](); for i in input { xs.push(i); } for item in xs.as_slice() { outp.push(item); } }",
@@ -2764,6 +3350,27 @@ test {
                 in "fn single() -> u64 { let i: u64 = 2; let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = i ^ item; } n }",
                 INTERMEDIATE_COLLECT,
                 in ""
+            )
+    }
+
+    fn test_perf_fusion_preserves_raw_outer_binding() -> bool {
+        has_perf_edit(
+            in "fn single() -> u64 { let i: u64 = 2; let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = r#i ^ item; } n }",
+            INTERMEDIATE_COLLECT,
+            in ""
+        )
+    }
+
+    fn test_perf_computed_and_repeated_capacity() -> bool {
+        has_perf_edit(
+            in "fn build()->ChunkSeq[i64]{let mut xs=ChunkSeq::new[i64]();for i in 2..(3 *% 4) {xs.push(i);xs.push(0);}xs}",
+            UNRESERVED_PUSH,
+            in "ChunkSeq::with_capacity[i64](20)"
+        )
+            && finds_only(
+                in "fn build()->ChunkSeq[i64]{let mut xs=ChunkSeq::new[i64]();for i in 2..12 {xs.push(i);if i!=3 {xs.push(0);}}xs}",
+                UNRESERVED_PUSH,
+                0
             )
     }
 
@@ -2849,6 +3456,14 @@ test {
             }
         }
         false
+    }
+
+    fn test_perf_specialized_copy_layout() -> bool {
+        finds_only(
+            in "copy struct Triple[T: mod copy] { a:T, b:T, c:T }\ncopy enum Packet { Empty, Pair(u64,u64) }\nfn first(sink v:Triple[u64])->u64 { v.a }\nfn id(sink p:Packet)->Packet { p }\nfn lent(in v:Triple[u64])->u64 { v.b }",
+            LARGE_COPY,
+            2
+        )
     }
 
     fn test_perf_owned_copy_size() -> bool {

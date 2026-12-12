@@ -51,7 +51,7 @@ use @vesper/driver::triple::{driver_target_os, is_freestanding, is_wasi_target, 
 use @vesper/vsys::{parse_library};
 use @vesper/vsys::lexer::{VsysError};
 // `include_str` calls, expanded as the loader reads a module.
-use self::host::{HostSession, dh_step, dh_text};
+use self::host::HostSession;
 use self::includes::{IncludeText, IoEnd, NOT_UTF8, expand_includes, push_decimal};
 use self::lossy::lossy;
 use self::winpath::{
@@ -511,11 +511,6 @@ fn rd_str(in x: Slice[u8], inout at: u64) -> (u64, u64) {
     (s, wrapping_add(s, len))
 }
 
-// The session's text, as `text` of lib.ves reads it.
-fn host_text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
-    dh_text(in s)
-}
-
 // ---------------------------------------------------------- the file system
 
 // Ends the read with the loader's error `message`, unless it already
@@ -543,7 +538,8 @@ fn fail_io(inout l: Ld, in path: Slice[u8], e: IoError) eff [Ffi[StdFs]] {
 }
 
 fn read_text(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
-    read_text_with_budget(inout l, in path, 0)
+    let budget = l.lint_source_budget;
+    read_text_with_budget(inout l, in path, budget)
 }
 
 fn read_text_with_budget(
@@ -551,6 +547,11 @@ fn read_text_with_budget(
     in path: Slice[u8],
     budget: u64
 ) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    if budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
+        l.failed = true;
+        l.lint_source_too_large = true;
+        return ChunkSeq::new[u8]();
+    }
     if l.overlays.len() != 0 {
         let identity = handle Fail[IoError] in {
             canonicalize_path(in path)
@@ -1158,7 +1159,8 @@ fn target_source_directory(in l: Ld, in dir: Slice[u8]) -> ChunkSeq[u8] eff [Ffi
             return target_src;
         }
     }
-    copy(in "src".as_bytes(), 0, "src".as_bytes().len())
+    let fallback = "src".as_bytes();
+    copy(in fallback, 0, fallback.len())
 }
 
 const STANDARD_PACKAGE_PREFIX: Str = "@vesper-std/";
@@ -1212,7 +1214,78 @@ fn standard_root(in anchor: Slice[u8], windows: bool) -> ChunkSeq[u8] eff [Ffi[S
 }
 
 pub fn has_standard_catalog(in root: Slice[u8], windows: bool) -> bool eff [Ffi[StdFs]] {
-    standard_root(in root, windows).len() != 0
+    let catalog = standard_root(in root, windows);
+    catalog.len() != 0
+}
+
+pub fn has_dev_catalog(
+    in root: Slice[u8],
+    windows: bool,
+    in manifest: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let overlay = test_overlay_path(in root, windows);
+    contains(in manifest, in "dev-dependencies".as_bytes()) || is_file_path(in overlay.as_slice())
+}
+
+fn test_overlay_path(in root: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let tests = join(in root, in "tests".as_bytes(), windows);
+    join(in tests.as_slice(), in "Anvil.toml".as_bytes(), windows)
+}
+
+// Only direct, ordinary tests/*.ves files are loose Anvil consumers.
+// Nested packages own their own manifest and dependencies.
+pub fn is_lint_suite(
+    in root: Slice[u8],
+    in file: Slice[u8],
+    windows: bool
+) -> bool eff [Ffi[StdFs]] {
+    if !ends_with(in file, in ".ves".as_bytes()) {
+        return false;
+    }
+    let mut missing = false;
+    let dir = parent(in file, windows, inout missing);
+    if missing || !ends_with(in dir.as_slice(), in "tests".as_bytes()) {
+        return false;
+    }
+    let canon = handle Fail[IoError] in {
+        canonicalize_path(in root)
+    } with {
+        return path => path,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if canon.len() == 0 {
+        return false;
+    }
+    let tests = join(in canon.as_slice(), in "tests".as_bytes(), windows);
+    dir.as_slice().eq(in tests.as_slice())
+}
+
+pub fn lint_suite_paths(
+    in root: Slice[u8],
+    windows: bool
+) -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
+    let dir = join(in root, in "tests".as_bytes(), windows);
+    let nested = join(in dir.as_slice(), in MANIFEST_FILE_NAME.as_bytes(), windows);
+    if !is_dir_path(in dir.as_slice()) || is_file_path(in nested.as_slice()) {
+        return paths;
+    }
+    let entries = handle Fail[IoError] in {
+        list_dir_path(in dir.as_slice())
+    } with {
+        return entries => entries,
+        raise(_e, _) => no_entries(),
+    };
+    for i in 0..entry_count(in entries) {
+        let start = entry_start(in entries, i);
+        let end = entry_end(in entries, i);
+        if entry_kind(in entries, i) == kind_file()
+            && ends_with(in entries.bytes[start..end], in ".ves".as_bytes())
+        {
+            paths.push(join(in dir.as_slice(), in entries.bytes[start..end], windows));
+        }
+    }
+    paths
 }
 
 fn load_standard_root(inout l: Ld) eff [Ffi[StdFs]] {
@@ -1233,7 +1306,7 @@ fn standard_dep_declared(
         let row = wrapping_mul(k, DEP_WORDS);
         let s = w(in manifest.deps.as_slice(), wrapping_add(row, DEP_NAME_START));
         let e = w(in manifest.deps.as_slice(), wrapping_add(row, DEP_NAME_END));
-        if eq(in manifest.pool.as_slice()[s..e], in name) {
+        if eq(in manifest.pool[s..e], in name) {
             return true;
         }
     }
@@ -1329,7 +1402,7 @@ fn standard_manifest_matches(
     }
     let manifest = parse_manifest(in bytes.as_slice());
     if !manifest.ok
-        || !eq(in manifest.pool.as_slice()[manifest.name_start..manifest.name_end], in name)
+        || !eq(in manifest.pool[manifest.name_start..manifest.name_end], in name)
         || !standard_manifest_admitted(in l, in manifest)
     {
         return false;
@@ -1337,6 +1410,17 @@ fn standard_manifest_matches(
     let selected = target_source_directory(in l, in dir);
     let source = join(in dir, in selected.as_slice(), l.windows);
     is_dir_path(in source.as_slice())
+}
+
+fn hosted_capability(in name: Slice[u8]) -> bool {
+    let ffi_prefix = "Ffi[".as_bytes();
+    eq(in name, in "Fs".as_bytes())
+        || eq(in name, in "Net".as_bytes())
+        || eq(in name, in "Env".as_bytes())
+        || eq(in name, in "Process".as_bytes())
+        || eq(in name, in "Clock".as_bytes())
+        || eq(in name, in "Ffi".as_bytes())
+        || (name.len() > ffi_prefix.len() && eq(in name[0..ffi_prefix.len()], in ffi_prefix))
 }
 
 fn standard_manifest_admitted(in l: Ld, in manifest: LoadedManifest) -> bool {
@@ -1347,20 +1431,11 @@ fn standard_manifest_admitted(in l: Ld, in manifest: LoadedManifest) -> bool {
         return false;
     }
     let capabilities = manifest.capabilities.as_slice();
-    let ffi_prefix = "Ffi[".as_bytes();
     for i in 0..capabilities.len() / RANGE {
         let range = wrapping_mul(i, RANGE);
         let start = w(in capabilities, range);
         let end = w(in capabilities, inc(range));
-        let name = manifest.pool.as_slice()[start..end];
-        if eq(in name, in "Fs".as_bytes())
-            || eq(in name, in "Net".as_bytes())
-            || eq(in name, in "Env".as_bytes())
-            || eq(in name, in "Process".as_bytes())
-            || eq(in name, in "Clock".as_bytes())
-            || eq(in name, in "Ffi".as_bytes())
-            || (name.len() > ffi_prefix.len() && eq(in name[0..ffi_prefix.len()], in ffi_prefix))
-        {
+        if hosted_capability(in manifest.pool[start..end]) {
             return false;
         }
     }
@@ -1374,7 +1449,7 @@ fn load_standard_imports(
     owner: u64,
     first_module: u64,
     end_module: u64
-) eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) eff [Ffi[StdFs]] {
     for m in first_module..end_module {
         let f = file_of(in l, m);
         let source = tx(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END));
@@ -1394,18 +1469,18 @@ fn load_standard_imports(
                 Option::Some(value) => value,
                 Option::None => continue,
             };
-            let name = source.as_slice()[span.target_start..end];
-            if standard_dep_declared(in l, in manifest, owner, in name) {
+            let start = span.target_start;
+            if standard_dep_declared(in l, in manifest, owner, in source[start..end]) {
                 continue;
             }
             load_standard_root(inout l);
             if l.standard_root.len() == 0 {
                 return;
             }
-            let prefix_end = STANDARD_PACKAGE_PREFIX.as_bytes().len();
-            let folder = name[prefix_end..name.len()];
-            let dir = join(in l.standard_root.as_slice(), in folder, l.windows);
-            if !standard_manifest_matches(in l, in dir.as_slice(), in name) {
+            let prefix = STANDARD_PACKAGE_PREFIX.as_bytes();
+            let folder = wrapping_add(start, prefix.len());
+            let dir = join(in l.standard_root.as_slice(), in source[folder..end], l.windows);
+            if !standard_manifest_matches(in l, in dir.as_slice(), in source[start..end]) {
                 continue;
             }
             let shown = if l.windows {
@@ -1420,7 +1495,7 @@ fn load_standard_imports(
             if l.failed || dep == NO_PACKAGE {
                 return;
             }
-            let (start, end) = keep(inout l, in name);
+            let (start, end) = keep(inout l, in source[start..end]);
             l.implicit_standard.push(l.deps.len() / DEP);
             l.deps.push(owner);
             l.deps.push(start);
@@ -1438,8 +1513,10 @@ fn package(
     inout l: Ld,
     in dir: Slice[u8],
     in shown: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    if l.lint_path.len() != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
+) -> u64 eff [Ffi[StdFs]] {
+    if l.lint_source_budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
+        l.failed = true;
+        l.lint_source_too_large = true;
         return NO_PACKAGE;
     }
     let canon = canonical(inout l, in dir);
@@ -1582,23 +1659,11 @@ fn package(
     }
     let first_module = l.mods.len() / MODULE;
     // Sources first, as the loader adds them.
-    let wasip2 = join(in dir, in "src-wasip2".as_bytes(), l.windows);
     let source_dir = target_source_directory(in l, in dir);
     let src = join(in dir, in source_dir.as_slice(), l.windows);
-    let tests_dir = join(in dir, in "tests".as_bytes(), l.windows);
-    let linux_dir = join(in dir, in "src-linux".as_bytes(), l.windows);
-    let macos_dir = join(in dir, in "src-macos".as_bytes(), l.windows);
-    let windows_dir = join(in dir, in "src-windows".as_bytes(), l.windows);
-    let freestanding_dir = join(in dir, in "src-none".as_bytes(), l.windows);
-    if index == ROOT_PACKAGE
-        && l.lint_path.len() != 0
-        && !is_dir_path(in wasip2.as_slice())
-        && !is_dir_path(in tests_dir.as_slice())
-        && !is_dir_path(in linux_dir.as_slice())
-        && !is_dir_path(in macos_dir.as_slice())
-        && !is_dir_path(in windows_dir.as_slice())
-        && !is_dir_path(in freestanding_dir.as_slice())
-    {
+    // Audit the same selected production source profile as check and replay.
+    // Sibling targets and integration tests are not edges of that graph.
+    if index == ROOT_PACKAGE && l.lint_path.len() != 0 && !l.tests {
         l.lint_manifest.extend(in manifest_text.as_slice());
     }
     let mut paths: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2770,7 +2835,7 @@ fn resolve_sugar_uses(inout l: Ld, inout g: Sg) {
             let f = file_of(in l, m);
             let start = file_field(in l, f, FILE_TEXT);
             let end = file_field(in l, f, FILE_TEXT_END);
-            if possible_reexport(in l.t.as_slice()[start..end]) {
+            if possible_reexport(in l.t[start..end]) {
                 texts.push(start);
                 texts.push(end);
             } else {
@@ -3553,7 +3618,7 @@ fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff
     for i in 0..path_ends.len() {
         let end = w(in path_ends.as_slice(), i);
         let source = handle Fail[IoError] in {
-            read_path_limit(in paths.as_slice()[start..end], inc(catalog.max_src))
+            read_path_limit(in paths[start..end], inc(catalog.max_src))
         } with {
             return text => text,
             raise(_e, _) => ChunkSeq::new[u8](),
@@ -3571,9 +3636,10 @@ fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff
         }
         if let Option::Some(surface) = inspect_module_sugars(in source, false) {
             for edge in surface.imports.as_slice() {
-                let prefix = source.as_slice()[edge.start..edge.target_start];
-                if prefix.len() >= "pub".as_bytes().len()
-                    && eq(in prefix[0.. "pub".as_bytes().len()], in "pub".as_bytes())
+                let keyword = "pub".as_bytes();
+                let keyword_end = wrapping_add(edge.start, keyword.len());
+                if keyword_end <= edge.target_start
+                    && eq(in source[edge.start..keyword_end], in keyword)
                     && b(in source.as_slice(), edge.target_start) == PACKAGE_SCOPE_MARKER
                 {
                     return true;
@@ -3610,7 +3676,7 @@ fn append_lint_catalog(
     in dev_version: Slice[u8],
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result: LintSugarGraph
-) eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) eff [Ffi[StdFs]] {
     let os = copy(in l.os.as_slice(), 0, l.os.len());
     let mut catalog = new_ld(l.wasi, false, sink os, l.windows);
     catalog.freestanding = l.freestanding;
@@ -3628,6 +3694,7 @@ fn append_lint_catalog(
     };
     let _ = package(inout s, inout catalog, in dir, in shown.as_slice());
     if catalog.failed
+        || catalog.t.len() > MAX_LINT_GRAPH_BYTES
         || catalog.manifest_errors != 0
         || (l.freestanding && catalog.vsys.len() != 0)
     {
@@ -3638,7 +3705,7 @@ fn append_lint_catalog(
         let start = w(in catalog.pkgs.as_slice(), PKG_VERSION);
         let end = w(in catalog.pkgs.as_slice(), PKG_VERSION_END);
         if !eq(in actual.as_slice(), in name)
-            || !version_matches(in dev_version, in catalog.t.as_slice()[start..end])
+            || !version_matches(in dev_version, in catalog.t[start..end])
         {
             return;
         }
@@ -3648,7 +3715,7 @@ fn append_lint_catalog(
         let f = file_of(in catalog, m);
         let start = file_field(in catalog, f, FILE_TEXT);
         let end = file_field(in catalog, f, FILE_TEXT_END);
-        if contains(in catalog.t.as_slice()[start..end], in "sugar".as_bytes()) {
+        if contains(in catalog.t[start..end], in "sugar".as_bytes()) {
             has_sugar = true;
             break;
         }
@@ -3717,7 +3784,7 @@ fn discover_standard_catalog(
     in l: Ld,
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result: LintSugarGraph
-) eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) eff [Ffi[StdFs]] {
     let root = l.standard_root.as_slice();
     if root.len() == 0 {
         return;
@@ -3732,17 +3799,18 @@ fn discover_standard_catalog(
         if entry_kind(in entries, i) != kind_dir() {
             continue;
         }
-        let folder = entries.bytes.as_slice()[entry_start(in entries, i)..entry_end(in entries, i)];
-        if !standard_folder(in folder) {
+        let start = entry_start(in entries, i);
+        let end = entry_end(in entries, i);
+        if !standard_folder(in entries.bytes[start..end]) {
             continue;
         }
         let mut package_name = ChunkSeq::new[u8]();
         package_name.extend(in STANDARD_PACKAGE_PREFIX.as_bytes());
-        package_name.extend(in folder);
+        package_name.extend(in entries.bytes[start..end]);
         if catalog_package_present(in l, in package_name.as_slice()) {
             continue;
         }
-        let dir = join(in root, in folder, l.windows);
+        let dir = join(in root, in entries.bytes[start..end], l.windows);
         if standard_manifest_matches(in l, in dir.as_slice(), in package_name.as_slice()) {
             append_lint_catalog(
                 inout s,
@@ -3757,86 +3825,227 @@ fn discover_standard_catalog(
     }
 }
 
+struct DevDependency {
+    name: ChunkSeq[u8],
+    dir: ChunkSeq[u8],
+    version: ChunkSeq[u8],
+}
+
+fn development_dependencies(
+    in l: Ld,
+    in root_dir: Slice[u8]
+) -> Option[ChunkSeq[DevDependency]] eff [Ffi[StdFs]] {
+    let path = join(in root_dir, in MANIFEST_FILE_NAME.as_bytes(), l.windows);
+    read_development_config(in l, in root_dir, in path.as_slice(), true)
+}
+
+fn read_development_config(
+    in l: Ld,
+    in root_dir: Slice[u8],
+    in path: Slice[u8],
+    inline_config: bool
+) -> Option[ChunkSeq[DevDependency]] eff [Ffi[StdFs]] {
+    let mut deps = ChunkSeq::new[DevDependency]();
+    // Anvil resolves overlay paths relative to the package, even for
+    // tests/Anvil.toml. An inline development table takes precedence.
+    let data = handle Fail[IoError] in {
+        let opened = read_nofollow_limit(in path, inc(MAX_LINT_GRAPH_BYTES));
+        if opened.id.regular && opened.id.size == opened.bytes.len() {
+            opened.bytes
+        } else {
+            ChunkSeq::new[u8]()
+        }
+    } with {
+        return bytes => bytes,
+        raise(_e, _) => ChunkSeq::new[u8](),
+    };
+    if data.len() == 0 || data.len() > MAX_LINT_GRAPH_BYTES {
+        return Option::None;
+    }
+    let doc = parse(in data.as_slice());
+    let root = match doc.root_id() {
+        Option::Some(id) => id,
+        Option::None => return Option::None,
+    };
+    // Anvil chooses one configuration as a whole. Inline test
+    // settings must never acquire a second overlay's dependencies.
+    let mut configured = false;
+    let fields = doc.table_fields(root)?;
+    for field in fields {
+        let key = field.name.as_slice();
+        if key.eq(in "dev-dependencies".as_bytes())
+            || key.eq(in "test-sandbox".as_bytes())
+            || key.eq(in "test-artifacts".as_bytes())
+            || key.eq(in "test-containers".as_bytes())
+        {
+            if !doc.is_table(field.value) {
+                return Option::None;
+            }
+            configured = true;
+        } else if !inline_config {
+            return Option::None;
+        }
+    }
+    if !configured && inline_config {
+        let overlay = test_overlay_path(in root_dir, l.windows);
+        if is_file_path(in overlay.as_slice()) {
+            return read_development_config(in l, in root_dir, in overlay.as_slice(), false);
+        }
+    }
+    let table = match doc.field(root, in "dev-dependencies") {
+        Option::Some(id) => id,
+        Option::None => return Option::Some(deps),
+    };
+    let entries = doc.table_fields(table)?;
+    for entry in entries {
+        let name = entry.name.as_slice();
+        if name.eq(in "@vesper-test/anvil-consumer".as_bytes()) {
+            return Option::None;
+        }
+        if catalog_package_present(in l, in name) {
+            continue;
+        }
+        let attrs = doc.table_fields(entry.value)?;
+        for attr in attrs {
+            let key = attr.name.as_slice();
+            if key.eq(in "effects".as_bytes()) {
+                let effects = doc.array_values(attr.value)?;
+                for id in effects {
+                    let _ = doc.string_bytes(id)?;
+                }
+            } else if !key.eq(in "path".as_bytes()) && !key.eq(in "version".as_bytes()) {
+                return Option::None;
+            }
+        }
+        let p = doc.field(entry.value, in "path")?;
+        let v = doc.field(entry.value, in "version")?;
+        let relative = doc.string_bytes(p)?;
+        let version = doc.string_bytes(v)?;
+        if version.len() == 0
+            || relative.len() == 0
+            || relative.try_get(0) == Option::Some(BACKSLASH)
+            || relative.as_slice().find_byte(COLON) != Option::None
+            || rooted_or_prefixed(in relative.as_slice(), l.windows)
+        {
+            return Option::None;
+        }
+        let dir = dependency_dir(in root_dir, in relative.as_slice(), l.windows);
+        deps.push(DevDependency { name: copy(in name, 0, name.len()), dir, version });
+    }
+    Option::Some(deps)
+}
+
 fn discover_dev_catalog(
     inout s: HostSession,
     in l: Ld,
     in root_dir: Slice[u8],
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result: LintSugarGraph
-) eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    // Anvil resolves overlay paths relative to the package, even for
-    // tests/Anvil.toml. An inline development table takes precedence.
-    for i in 0..2 {
-        let file = if i == 0 {
-            MANIFEST_FILE_NAME
-        } else {
-            "tests/Anvil.toml"
-        };
-        let path = join(in root_dir, in file.as_bytes(), l.windows);
-        let data = handle Fail[IoError] in {
-            read_path_limit(in path.as_slice(), inc(l.max_src))
-        } with {
-            return bytes => bytes,
-            raise(_e, _) => ChunkSeq::new[u8](),
-        };
-        if data.len() > l.max_src
-            || !contains(in data.as_slice(), in "dev-dependencies".as_bytes())
-        {
-            continue;
-        }
-        let doc = parse(in data.as_slice());
-        let root = match doc.root_id() {
-            Option::Some(id) => id,
-            Option::None => return,
-        };
-        let table = match doc.field(root, in "dev-dependencies") {
-            Option::Some(id) => id,
-            Option::None => continue,
-        };
-        let entries = match doc.table_fields(table) {
-            Option::Some(values) => values,
-            Option::None => return,
-        };
-        for entry in entries {
-            let name = entry.name.as_slice();
-            if catalog_package_present(in l, in name) {
-                continue;
-            }
-            let p = match doc.field(entry.value, in "path") {
-                Option::Some(id) => id,
-                Option::None => continue,
-            };
-            let v = match doc.field(entry.value, in "version") {
-                Option::Some(id) => id,
-                Option::None => continue,
-            };
-            let relative = match doc.string_bytes(p) {
-                Option::Some(bytes) => bytes,
-                Option::None => continue,
-            };
-            let version = match doc.string_bytes(v) {
-                Option::Some(bytes) => bytes,
-                Option::None => continue,
-            };
-            if version.len() == 0
-                || relative.len() == 0
-                || rooted_or_prefixed(in relative.as_slice(), l.windows)
-            {
-                continue;
-            }
-            let dir = dependency_dir(in root_dir, in relative.as_slice(), l.windows);
-            append_lint_catalog(
-                inout s,
-                in l,
-                in dir.as_slice(),
-                in name,
-                in version.as_slice(),
-                in caller_helpers,
-                inout result
-            );
-        }
+) eff [Ffi[StdFs]] {
+    let Option::Some(deps) = development_dependencies(in l, in root_dir) else {
         return;
+    };
+    for dep in deps.as_slice() {
+        append_lint_catalog(
+            inout s,
+            in l,
+            in dep.dir.as_slice(),
+            in dep.name.as_slice(),
+            in dep.version.as_slice(),
+            in caller_helpers,
+            inout result
+        );
     }
+}
+
+// Add only explicit direct development edges, only to an active test
+// load. The production loader never sees these packages or their imports.
+fn load_dev_edges(
+    inout s: HostSession,
+    inout l: Ld,
+    in root_dir: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(deps) = development_dependencies(in l, in root_dir) else {
+        return false;
+    };
+    for dep in deps.as_slice() {
+        let dir = dep.dir.as_slice();
+        let shown = if l.windows {
+            win_to_zero(in dir)
+        } else {
+            unix_zero(in dir)
+        };
+        let id = package(inout s, inout l, in dir, in shown.as_slice());
+        if l.failed || id == NO_PACKAGE || id == ROOT_PACKAGE {
+            return false;
+        }
+        let row = wrapping_mul(id, PKG);
+        let ns = w(in l.pkgs.as_slice(), row);
+        let ne = w(in l.pkgs.as_slice(), wrapping_add(row, PKG_NAME_END));
+        let vs = w(in l.pkgs.as_slice(), wrapping_add(row, PKG_VERSION));
+        let ve = w(in l.pkgs.as_slice(), wrapping_add(row, PKG_VERSION_END));
+        if !same_text(in l, ns, ne, in dep.name.as_slice())
+            || !version_matches(in dep.version.as_slice(), in l.t[vs..ve])
+        {
+            return false;
+        }
+        l.deps.push(ROOT_PACKAGE);
+        l.deps.push(ns);
+        l.deps.push(ne);
+        l.deps.push(id);
+    }
+    true
+}
+
+// Build the same visibility boundary as a loose Anvil consumer. The
+// host is a dependency, never the owner of the suite's declarations.
+fn load_suite(
+    inout s: HostSession,
+    inout l: Ld,
+    in root: Slice[u8],
+    in shown: Slice[u8],
+    in file: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let budget = l.lint_source_budget;
+    let source = read_text_with_budget(inout l, in file, budget);
+    if l.failed {
+        return false;
+    }
+    l.standard_anchor.extend(in root);
+    let (ns, ne) = keep(inout l, in "@vesper-test/anvil-consumer".as_bytes());
+    let (ds, de) = keep(inout l, in file);
+    let (vs, ve) = keep(inout l, in "0.0.0".as_bytes());
+    let (ts, te) = keep(inout l, in source.as_slice());
+    l.pkgs.push(ns);
+    l.pkgs.push(ne);
+    l.pkgs.push(ds);
+    l.pkgs.push(de);
+    l.pkgs.push(vs);
+    l.pkgs.push(ve);
+    l.pkgs.push(ds);
+    l.pkgs.push(de);
+    l.files.push(ds);
+    l.files.push(de);
+    l.files.push(ts);
+    l.files.push(te);
+    l.files.push(0);
+    l.mods.push(ROOT_PACKAGE);
+    l.mods.push(0);
+    l.mods.push(0);
+    l.mods.push(0);
+    l.lint_module = 0;
+    let host = package(inout s, inout l, in root, in shown);
+    if l.failed || host == NO_PACKAGE || host == ROOT_PACKAGE {
+        return false;
+    }
+    let at = wrapping_mul(host, PKG);
+    let start = w(in l.pkgs.as_slice(), at);
+    let end = w(in l.pkgs.as_slice(), wrapping_add(at, PKG_NAME_END));
+    l.deps.push(ROOT_PACKAGE);
+    l.deps.push(start);
+    l.deps.push(end);
+    l.deps.push(host);
+    load_dev_edges(inout s, inout l, in root)
 }
 
 fn lint_graph(
@@ -3847,11 +4056,10 @@ fn lint_graph(
 ) -> Option[LintSugarGraph] {
     let caller = l.lint_module;
     let mut result = empty_lint_sugar_graph();
-    // The assembled module covers every production dependency, including
-    // recursive and shared helper paths. Foreign objects are opaque.
-    if l.vsys.len() == 0 && l.objs.len() == 0 {
-        result.manifest.extend(in l.lint_manifest.as_slice());
-    }
+    // The checker supplies the nominal Ffi[Library] rows for Bridge calls,
+    // including per-target .vsys imports and statically linked objects.
+    // Their presence alone neither uses nor invalidates a host capability.
+    result.manifest.extend(in l.lint_manifest.as_slice());
     if g.decls.len() == 0 {
         return Option::Some(result);
     }
@@ -4135,7 +4343,7 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
 pub fn closure_inputs(
     inout s: HostSession,
     in input: Slice[u8]
-) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let os_bytes = match source_os(false, in "".as_bytes()) {
         Option::Some(v) => v,
         Option::None => return Option::None,
@@ -4237,7 +4445,7 @@ pub fn read_graph(
     in target: Slice[u8],
     windows: bool,
     include_tests: bool
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     read_graph_with(
         inout s,
@@ -4261,7 +4469,7 @@ pub fn read_graph_with(
     include_tests: bool,
     in overlay_path: Slice[u8],
     in overlay_text: Slice[u8]
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     if overlay_path.len() != 0 {
         overlays.push(SourceOverlay {
@@ -4293,7 +4501,7 @@ pub fn read_graph_overlays(
     windows: bool,
     include_tests: bool,
     sink overlays: ChunkSeq[SourceOverlay]
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut lint: Option[LintSugarGraph] = Option::None;
     read_graph_internal(
@@ -4311,6 +4519,33 @@ pub fn read_graph_overlays(
     )
 }
 
+// Replay test-local edits with the active test grammar and dependency
+// graph. Production replay must have already accepted the same overlays.
+pub fn read_lint_test_graph(
+    inout s: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in suite: Slice[u8],
+    sink overlays: ChunkSeq[SourceOverlay],
+    source_budget: u64
+) -> GraphRead eff [Ffi[StdFs]] {
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    read_graph_internal(
+        inout s,
+        in root,
+        target.len() != 0,
+        in target,
+        windows,
+        suite.len() == 0,
+        sink overlays,
+        in suite,
+        in "".as_bytes(),
+        source_budget,
+        inout lint
+    )
+}
+
 // Load only the selected target modules, with a bounded read for each source.
 pub fn read_lint_package_graph(
     inout s: HostSession,
@@ -4319,7 +4554,7 @@ pub fn read_lint_package_graph(
     windows: bool,
     sink overlays: ChunkSeq[SourceOverlay],
     source_budget: u64
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     let mut lint: Option[LintSugarGraph] = Option::None;
     read_graph_internal(
         inout s,
@@ -4347,7 +4582,7 @@ pub fn read_lint_graph(
     in source: Slice[u8],
     source_budget: u64,
     inout lint: Option[LintSugarGraph]
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     read_lint_graph_with(
         inout s,
         in root,
@@ -4371,7 +4606,7 @@ pub fn read_lint_graph_with(
     overlay: bool,
     source_budget: u64,
     inout lint: Option[LintSugarGraph]
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     if source_budget != 0 && source.len() > source_budget {
         return GraphRead::GraphSourceLimit;
     }
@@ -4409,7 +4644,7 @@ fn read_graph_internal(
     in lint_source: Slice[u8],
     source_budget: u64,
     inout lint: Option[LintSugarGraph]
-) -> GraphRead eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> GraphRead eff [Ffi[StdFs]] {
     lint = Option::None;
     let os_bytes = match source_os(has_target, in target) {
         Option::Some(v) => v,
@@ -4427,14 +4662,29 @@ fn read_graph_internal(
     } else {
         unix_zero(in input)
     };
-    let _ = package(inout s, inout l, in input, in shown.as_slice());
+    let suite = source_budget != 0 && is_lint_suite(in input, in lint_path, windows);
+    if suite {
+        if !load_suite(inout s, inout l, in input, in shown.as_slice(), in lint_path) {
+            return GraphRead::GraphHandedBack;
+        }
+    } else {
+        let _ = package(inout s, inout l, in input, in shown.as_slice());
+    }
+    if include_tests
+        && source_budget != 0
+        && !l.failed
+        && l.manifest_errors == 0
+        && !load_dev_edges(inout s, inout l, in input)
+    {
+        return GraphRead::GraphHandedBack;
+    }
     if l.lint_source_too_large {
         return GraphRead::GraphSourceLimit;
     }
     if l.failed {
         return GraphRead::GraphLoadFailed(l.error);
     }
-    if lint_path.len() != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
+    if source_budget != 0 && l.t.len() > MAX_LINT_GRAPH_BYTES {
         return GraphRead::GraphHandedBack;
     }
     let tests_package = if l.tests {
@@ -4455,8 +4705,7 @@ fn read_graph_internal(
         return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
     }
     let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
-    let package_dir = input;
-    let mut input = graph;
+    let mut graph_bytes = graph;
     let mut origins = no_sugar_origins();
     let mut sugars = sugar_graph(l.mods.len() / MODULE);
     if assembly_parse_errors(in assembly) != 0 {
@@ -4465,7 +4714,7 @@ fn read_graph_internal(
             Option::Some((expanded, regions, sugared)) => {
                 if sugared.len() != 0 {
                     assembly = assembly_begin_tests_bytes(in expanded.as_slice(), tests_package);
-                    input = expanded;
+                    graph_bytes = expanded;
                     origins = regions;
                 }
                 // The parse errors left are the loader's own, unless a
@@ -4484,7 +4733,7 @@ fn read_graph_internal(
             Option::None => return GraphRead::GraphHandedBack,
         }
     }
-    keep_legacy_macro_errors(in l, inout assembly, in input.as_slice(), in tests_package);
+    keep_legacy_macro_errors(in l, inout assembly, in graph_bytes.as_slice(), in tests_package);
     if lint_path.len() != 0
         && assembly_parse_errors(in assembly) == 0
         && lint_source_matches(in l, in sugars, in lint_source)
@@ -4504,19 +4753,13 @@ fn read_graph_internal(
             let mut result = result;
             load_standard_root(inout l);
             discover_standard_catalog(inout s, in l, in caller_helpers, inout result);
-            if contains(in lint_source, in "test".as_bytes()) {
-                discover_dev_catalog(
-                    inout s,
-                    in l,
-                    in package_dir,
-                    in caller_helpers,
-                    inout result
-                );
+            if !suite && contains(in lint_source, in "test".as_bytes()) {
+                discover_dev_catalog(inout s, in l, in input, in caller_helpers, inout result);
             }
             lint = Option::Some(result);
         }
     }
     // The graph's own bytes go to the host with the assembly (`dh_assembled`).
-    let arg = graph_arg(in l, in input.as_slice());
-    GraphRead::GraphReadDone(input, assembly, origins, arg)
+    let arg = graph_arg(in l, in graph_bytes.as_slice());
+    GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
 }

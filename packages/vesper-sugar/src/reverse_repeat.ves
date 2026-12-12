@@ -2,7 +2,7 @@
 // The original declaration still performs forward expansion for the replay.
 use @vesper/front::kinds::{
     k_colon, k_comma, k_dollar, k_dot, k_dot_dot, k_eq, k_l_brace, k_l_bracket, k_l_paren, k_let,
-    k_lower, k_plus, k_r_brace, k_r_paren, k_semi, k_star
+    k_int, k_lower, k_plus, k_r_brace, k_r_paren, k_semi, k_star, k_string
 };
 use self::matcher::{Toks, kind, len, reverse_tokens, same_text, text_is, tok_e, tok_s, tree_end};
 use self::template::{add, inc, sub};
@@ -14,7 +14,10 @@ pub const FOREST_EXTENT: u64 = 18446744073709551614;
 // three inner rows per outer row. Order smaller shapes first.
 pub const NESTED_VARIANTS: u64 = 85;
 const NESTED_RADIX: u64 = 4;
-const MAX_REVERSE_REPEAT_DEPTH: u64 = 6;
+// Legacy packed probes only. The structural matcher uses the forward
+// template parser's nesting budget and never packs a full path into a word.
+const PACKED_DEPTH: u64 = 6;
+const MAX_REVERSE_REPEAT_DEPTH: u64 = 63;
 const MAX_SPECIALIZED_BYTES: u64 = 16384;
 pub const MAX_ADAPTIVE_SHAPES: u64 = 24;
 const NESTED_SHAPE_WORK: u64 = 8192;
@@ -281,7 +284,7 @@ fn call_token(in toks: Toks, at: u64) -> bool {
 fn call_anchors(in template: ChunkSeq[u8], in tt: Toks, outer: Repeat) -> Option[ChunkSeq[u64]] {
     let mut anchors = ChunkSeq::new[u64]();
     let mut group = outer;
-    while anchors.len() < MAX_REVERSE_REPEAT_DEPTH {
+    while anchors.len() < PACKED_DEPTH {
         if !call_token(in tt, group.first) {
             return Option::None;
         }
@@ -411,7 +414,7 @@ fn tree_width(in tree: ChunkSeq[u64], parent: u64) -> Option[u64] {
 fn row_prefixes(in tt: Toks, outer: Repeat) -> Option[ChunkSeq[u64]] {
     let mut prefixes = ChunkSeq::new[u64]();
     let mut group = outer;
-    while prefixes.len() < MAX_REVERSE_REPEAT_DEPTH {
+    while prefixes.len() < PACKED_DEPTH {
         prefixes.push(0);
         if !list_open(kind(in tt, group.first)) || tree_end(in tt, group.first) != group.close {
             break;
@@ -572,10 +575,15 @@ pub fn tree_source_extents(
     trees
 }
 
-fn ancestor_coordinate(coordinate: u64, levels: u64) -> u64 {
+fn ancestor_coordinate(in tree: ChunkSeq[u64], coordinate: u64, levels: u64) -> u64 {
     let mut prefix = coordinate;
     for _ in 0..levels {
-        prefix = prefix >> NESTED_SLOT_WIDTH;
+        if forest_tree(in tree) {
+            let key = tree.try_get(sub(prefix, 1)).unwrap_or(0);
+            prefix = (key & FOREST_PAYLOAD) >> FOREST_HALF;
+        } else {
+            prefix = prefix >> NESTED_SLOT_WIDTH;
+        }
     }
     prefix
 }
@@ -583,15 +591,42 @@ fn ancestor_coordinate(coordinate: u64, levels: u64) -> u64 {
 // Single-tree widths use the parent coordinate alone. Forests prefix that
 // coordinate by the one-based pattern slot, so independent siblings never
 // alias, even if the template visits them in a different order.
+const FOREST_HALF: u64 = 32;
+const FOREST_EDGE: u64 = 9223372036854775808;
+const FOREST_PAYLOAD: u64 = 9223372036854775807;
+
 fn branch_key(slot: u64, parent: u64) -> u64 {
-    (inc(slot) << wrapping_mul(NESTED_SLOT_WIDTH, MAX_REVERSE_REPEAT_DEPTH)) | parent
+    (inc(slot) << FOREST_HALF) | parent
+}
+
+// Intern one edge at a time. Its one-based word index acts as an opaque
+// coordinate shared across sibling drivers, regardless of traversal order.
+fn edge_key(parent: u64, row: u64) -> u64 {
+    FOREST_EDGE | (parent << FOREST_HALF) | row
+}
+
+fn intern_edge(inout tree: ChunkSeq[u64], parent: u64, row: u64, inout budget: u64) -> Option[u64] {
+    let cost = inc(tree.len() / EXTENT_WORDS);
+    if cost > budget {
+        budget = 0;
+        return Option::None;
+    }
+    budget = sub(budget, cost);
+    let key = edge_key(parent, row);
+    if let Option::Some(id) = tree_width(in tree, key) {
+        return Option::Some(id);
+    }
+    let id = inc(tree.len());
+    tree.push(key);
+    tree.push(id);
+    Option::Some(id)
 }
 
 fn forest_tree(in tree: ChunkSeq[u64]) -> bool {
     tree.try_get(0).unwrap_or(0) != 0
 }
 
-const MAX_SHAPE_FRAMES: u64 = 32;
+const MAX_SHAPE_FRAMES: u64 = 128;
 copy struct ShapeFrame {
     first: u64,
     stop: u64,
@@ -624,20 +659,44 @@ fn record_width(
             continue;
         }
         let key = branch_key(sub(driver, 1), frame.coordinate);
+        let cost = tree.len() / EXTENT_WORDS;
+        if cost > budget {
+            budget = 0;
+            return false;
+        }
+        budget = sub(budget, cost);
         if let Option::Some(existing) = tree_width(in tree, key) {
             if existing != width {
                 return false;
             }
         } else {
-            if tree.len() / EXTENT_WORDS >= MAX_TREE_PARENTS {
-                return false;
-            }
             tree.push(key);
             tree.push(width);
         }
         recorded = true;
     }
     recorded
+}
+
+// Where a separator may also introduce a fixed suffix, retain a choice
+// point. Replay the balanced parent with one fewer repetition on failure.
+// All alternative paths pay from the same budget.
+struct WidthSearch {
+    limits: ChunkSeq[u64],
+    taken: ChunkSeq[u64],
+}
+
+fn retry_width(inout search: WidthSearch) -> bool {
+    while search.taken.len() != 0 {
+        let width = search.taken.pop().unwrap_or(0);
+        if width > 0 {
+            search.limits.truncate(search.taken.len());
+            search.limits.push(sub(width, 1));
+            search.taken.clear();
+            return true;
+        }
+    }
+    false
 }
 
 // Shape inference only nominates possible extents. The specialized rule
@@ -651,6 +710,7 @@ fn align_shape(
     in depths: ChunkSeq[u64],
     frame: ShapeFrame,
     start: u64,
+    inout search: WidthSearch,
     inout tree: ChunkSeq[u64],
     inout budget: u64
 ) -> Option[u64] {
@@ -670,8 +730,19 @@ fn align_shape(
                 return Option::None;
             }
             let separator = kind(in tt, group.separator);
+            let ambiguous = group.after < frame.stop && kind(in tt, group.after) == separator;
+            let choice = search.taken.len();
+            let limit = if ambiguous {
+                search.taken.push(0);
+                if search.limits.len() <= choice {
+                    search.limits.push(frame.limit);
+                }
+                search.limits.try_get(choice).unwrap_or(frame.limit)
+            } else {
+                frame.limit
+            };
             let mut width: u64 = 0;
-            while at < frame.limit && width < MAX_REVERSE_ARITY {
+            while at < frame.limit && width < limit {
                 let mut row = at;
                 // Adjacent statement groups can have the same argument
                 // skeleton. Stop at the next helper rather than swallowing
@@ -688,16 +759,17 @@ fn align_shape(
                     }
                     row = inc(row);
                 }
+                let checkpoint = tree.len();
+                let coordinate = intern_edge(inout tree, frame.coordinate, width, inout budget)?;
                 let inner = ShapeFrame {
                     first: group.first,
                     stop: group.close,
                     limit: frame.limit,
                     depth: inc(frame.depth),
-                    coordinate: child_coordinate(frame.coordinate, width),
+                    coordinate,
                     frames: inc(frame.frames),
                     boundary: separator
                 };
-                let checkpoint = tree.len();
                 let end = align_shape(
                     in template,
                     in source,
@@ -707,6 +779,7 @@ fn align_shape(
                     in depths,
                     inner,
                     row,
+                    inout search,
                     inout tree,
                     inout budget
                 )
@@ -717,6 +790,9 @@ fn align_shape(
                 }
                 at = end;
                 width = inc(width);
+            }
+            if ambiguous {
+                let _ = search.taken.try_set(choice, width);
             }
             if (group.nonempty && width == 0)
                 || !record_width(in slots, in depths, group, frame, width, inout tree, inout budget)
@@ -750,7 +826,10 @@ fn align_shape(
             }
             continue;
         }
-        if k != kind(in toks, at) {
+        if k != kind(in toks, at)
+            || ((k == k_int() || k == k_string())
+                && !same_text(in template, in tt, i, in source, in toks, at))
+        {
             return Option::None;
         }
         if list_open(k) {
@@ -773,6 +852,7 @@ fn align_shape(
                 in depths,
                 inner,
                 inc(at),
+                inout search,
                 inout tree,
                 inout budget
             )?
@@ -789,13 +869,25 @@ fn align_shape(
 
 // Repeated sites of identical shape share one compiled rule. Do not let a
 // long homogeneous prefix consume all the candidate slots for later sites.
-fn seen_shape(in trees: ChunkSeq[ChunkSeq[u64]], in shape: ChunkSeq[u64]) -> bool {
+fn seen_shape(
+    in trees: ChunkSeq[ChunkSeq[u64]],
+    in shape: ChunkSeq[u64],
+    inout budget: u64
+) -> bool {
     for tree in trees {
+        if budget == 0 {
+            return true;
+        }
+        budget = sub(budget, 1);
         if tree.len() != shape.len() {
             continue;
         }
         let mut same = true;
         for i in 0..shape.len() {
+            if budget == 0 {
+                return true;
+            }
+            budget = sub(budget, 1);
             if tree.try_get(i) != shape.try_get(i) {
                 same = false;
                 break;
@@ -811,7 +903,9 @@ fn seen_shape(in trees: ChunkSeq[ChunkSeq[u64]], in shape: ChunkSeq[u64]) -> boo
 pub fn forest_source_extents(
     in source: ChunkSeq[u8],
     in pattern: ChunkSeq[u8],
-    in template: ChunkSeq[u8]
+    in template: ChunkSeq[u8],
+    remaining: u64,
+    inout work: u64
 ) -> ChunkSeq[ChunkSeq[u64]] {
     let mut trees = ChunkSeq::new[ChunkSeq[u64]]();
     let pt = match reverse_tokens(in pattern) {
@@ -889,33 +983,44 @@ pub fn forest_source_extents(
         frames: 0,
         boundary: kind(in tt, len(in tt))
     };
-    let mut budget = NESTED_SHAPE_WORK;
+    // Charge every speculative split, including failed prefix matches.
+    let allowance = add(source.len(), MAX_SPECIALIZED_BYTES);
+    let initial = if allowance < work { allowance } else { work };
+    let mut budget = initial;
     for pos in 0..len(in toks) {
-        if budget == 0 || trees.len() >= MAX_ADAPTIVE_SHAPES {
+        if budget == 0 || trees.len() >= remaining {
             break;
         }
         budget = sub(budget, 1);
         if kind(in tt, anchor) != kind(in toks, pos) && kind(in tt, anchor) != k_dollar() {
             continue;
         }
-        let mut shape = ChunkSeq::new[u64]();
-        if let Option::Some(end) = align_shape(
-            in template,
-            in source,
-            in tt,
-            in toks,
-            in slots,
-            in depths,
-            frame,
-            pos,
-            inout shape,
-            inout budget
-        ) {
-            if end > pos && shape.len() != 0 && !seen_shape(in trees, in shape) {
-                trees.push(sink shape);
+        let mut search = WidthSearch { limits: ChunkSeq::new[u64](), taken: ChunkSeq::new[u64]() };
+        while budget != 0 && trees.len() < remaining {
+            let mut shape = ChunkSeq::new[u64]();
+            if let Option::Some(end) = align_shape(
+                in template,
+                in source,
+                in tt,
+                in toks,
+                in slots,
+                in depths,
+                frame,
+                pos,
+                inout search,
+                inout shape,
+                inout budget
+            ) {
+                if end > pos && shape.len() != 0 && !seen_shape(in trees, in shape, inout budget) {
+                    trees.push(sink shape);
+                }
+            }
+            if !retry_width(inout search) {
+                break;
             }
         }
     }
+    work = sub(work, sub(initial, budget));
     trees
 }
 
@@ -997,7 +1102,14 @@ fn render_repeat(
                 in fragment[tok_s(in toks, repeat.separator)..tok_e(in toks, repeat.separator)]
             );
         }
-        let next_coordinate = child_coordinate(coordinate, row);
+        let next_coordinate = if forest {
+            match tree_width(in tree, edge_key(coordinate, row)) {
+                Option::Some(id) => id,
+                Option::None => return false,
+            }
+        } else {
+            child_coordinate(coordinate, row)
+        };
         let active_outer = if depth == 1 { row } else { outer };
         let mut cursor = tok_e(in toks, open);
         let mut at = repeat.first;
@@ -1052,7 +1164,7 @@ fn render_repeat(
                     result.push(95);
                     append_number(
                         inout result,
-                        ancestor_coordinate(next_coordinate, sub(depth, binding_depth))
+                        ancestor_coordinate(in tree, next_coordinate, sub(depth, binding_depth))
                     );
                     cursor = tok_e(in toks, token);
                 }
@@ -1212,6 +1324,7 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
     let mut group_end: u64 = 0;
     let mut nested = false;
     let mut sequences: u64 = 0;
+    let mut standalone_lists = true;
     for i in 0..len(in toks) {
         if repeat_start(in toks, i) {
             groups = inc(groups);
@@ -1232,10 +1345,16 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
                 return 0;
             }
             sequences = inc(sequences);
+            if (sort != SEQUENCE_ARGS && sort != SEQUENCE_PATS)
+                || (i != 0 && kind(in toks, sub(i, 1)) == k_comma())
+                || kind(in toks, add(i, 5)) == k_comma()
+            {
+                standalone_lists = false;
+            }
         }
     }
-    if groups != 0 && sequences != 0 {
-        return 0;
+    if (sequences != 0 && (groups != 0 || standalone_lists)) || sequences > 2 {
+        return FOREST_EXTENT;
     }
     if roots > 2 || (nested && roots > 1) {
         return FOREST_EXTENT;
@@ -1244,6 +1363,42 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
         return NESTED_EXTENT;
     }
     add(groups, sequences)
+}
+
+// A direct splice need not be enumerated one element at a time. Preserve its
+// entire token interval as a single opaque capture while inferring the widths
+// of any surrounding repetitions. The original matcher still validates the
+// sequence sort, separators, modes and exact expansion of this interval.
+pub fn opaque_splices(in fragment: ChunkSeq[u8], pattern: bool) -> Option[ChunkSeq[u8]] {
+    let tokens = reverse_tokens(in fragment)?;
+    let mut converted = ChunkSeq::new[u8]();
+    let mut cursor: u64 = 0;
+    for at in 0..len(in tokens) {
+        if !sequence_start(in tokens, at) {
+            continue;
+        }
+        let name = add(at, 2);
+        if kind(in tokens, name) != k_lower() {
+            return Option::None;
+        }
+        converted.extend(in fragment[cursor..tok_e(in tokens, at)]);
+        converted.extend(in fragment[tok_s(in tokens, name)..tok_e(in tokens, name)]);
+        cursor = tok_e(in tokens, name);
+        if pattern {
+            let sort = add(name, 2);
+            let code = sequence_sort(in fragment, in tokens, sort);
+            if kind(in tokens, inc(name)) != k_colon() || code == 0 || code == SEQUENCE_SCOPE {
+                return Option::None;
+            }
+            converted.extend(in ":sequence_syntax".as_bytes());
+            cursor = tok_e(in tokens, sort);
+        }
+    }
+    converted.extend(in fragment[cursor..fragment.len()]);
+    if converted.len() > MAX_SPECIALIZED_BYTES {
+        return Option::None;
+    }
+    Option::Some(converted)
 }
 
 fn scope_resume_at(in fragment: ChunkSeq[u8], in toks: Toks, binder: u64, at: u64) -> bool {
