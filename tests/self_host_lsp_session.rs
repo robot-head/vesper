@@ -1024,6 +1024,103 @@ fn structural_query_errors_match_rust() {
 }
 
 #[test]
+fn nested_signature_contracts_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const TOO_LONG: usize = 257;
+    const TOO_MANY: usize = 65;
+    let empty = json!({"instances":[]});
+    let unit = json!({"Tuple":[]});
+    let row = json!({"Row":empty});
+    let effect = json!({"name":"Log","args":[{"Tuple":["Infer"]}]});
+    let arrow = json!({"Function":{"params":[["In",row]],"result":"Infer",
+        "effects":{"instances":[effect]},"mode":"Affine"}});
+    let base =
+        json!({"parameters":[],"result":unit,"result_max_mode":"Linear","effect_ceiling":empty});
+    let mut cases = Vec::new();
+    for result in [
+        json!({"Named":[]}),
+        json!({"Named":null}),
+        json!({"Named":["T"]}),
+        json!({"Named":[false, []]}),
+        json!({"Named":["N",null]}),
+        json!({"Named":["N",[],0]}),
+        json!({"Tuple":{}}),
+        json!({"IntLiteral":false}),
+        json!({"Tuple":["Infer",row,{"IntLiteral":123}]}),
+        json!({"Named":["N",[{"Named":["a".repeat(TOO_LONG),[]]}]]}),
+        json!({"Named":["Box",[{"Tuple":["Infer"]}]]}),
+        json!({"Row":{"instances":[effect]}}),
+        json!({"Row":{"instances":[],"tail":""}}),
+        json!({"Function":{}}),
+        json!({"Function":{"params":[]}}),
+        json!({"Function":{"params":[],"result":unit}}),
+        json!({"Function":{"params":[],"result":unit,"effects":empty}}),
+        json!({"Function":{"mode":"Unknown","effects":{"instances":[{}]}}}),
+        json!({"Function":{"mode":"Other","params":false}}),
+        json!({"Function":{"params":[false]}}),
+        json!({"Function":{"params":[[]]}}),
+        json!({"Function":{"params":[["In"]]}}),
+        json!({"Function":{"params":[["Other",unit]]}}),
+        json!({"Function":{"params":[["In",unit,3]]}}),
+        json!({"Function":{"params":vec![json!(["In",unit]); TOO_MANY],"result":unit,"effects":empty,"mode":"Copy"}}),
+        arrow.clone(),
+    ] {
+        let mut query = base.clone();
+        query["result"] = result;
+        cases.push(query);
+    }
+    for ceiling in [
+        json!({"tail":true}),
+        json!({"tail":"e"}),
+        json!({"instances":[{}]}),
+        json!({"instances":[{"name":"Log"}]}),
+        json!({"instances":[{"name":false,"label":0,"args":null}]}),
+        json!({"instances":[{"name":false,"label":0,"args":[]}]}),
+        json!({"instances":[{"name":false,"args":[]}]}),
+        json!({"instances":[{"name":"","args":[]}]}),
+        json!({"instances":[{"name":"Log","label":"","args":[]}]}),
+        json!({"instances":[{"name":"Log","args":vec![unit.clone(); TOO_MANY]}]}),
+        json!({"instances":[effect]}),
+        json!({"instances":[effect],"tail":"e"}),
+    ] {
+        let mut query = base.clone();
+        query["effect_ceiling"] = ceiling;
+        cases.push(query);
+    }
+    for selector in [
+        json!(false),
+        json!({"kind":42}),
+        json!({"paths":3}),
+        json!({"kind":"Other","paths":[]}),
+        json!({"kind":"All","paths":true}),
+        json!({"kind":"Paths","paths":[false]}),
+        json!({"kind":"Paths","paths":[["a",42]]}),
+        json!({"kind":"Paths","paths":[[null]]}),
+        json!({"kind":"Paths","paths":[[]]}),
+        json!({"kind":"All"}),
+        json!({"kind":"Paths","paths":[["x"]]}),
+    ] {
+        cases.push(
+            json!({"parameters":[{"pass":"In","ty":arrow,"selector":selector,"mode":"Copy"}],
+            "result":row,"result_max_mode":"Linear","effect_ceiling":{"instances":[effect]}}),
+        );
+    }
+    cases.push(json!({"parameters":[{"ty":"Infer","pass":"Sink","mode":"Linear","selector":{"kind":"All"}}],"result":row,"result_max_mode":"Bad","effect_ceiling":empty}));
+    cases.push(json!({"parameters":[{"ty":"Infer"}],"effect_ceiling":{"instances":[effect]}}));
+    for query in cases {
+        let params = json!({"uri":false,"query":query});
+        let expected = rust_request(json!({}), &[], METHOD, params.clone());
+        assert!(matches!(expected, Reply::Error(_)));
+        assert_eq!(
+            vesper_request(0, &[], METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+}
+
+#[test]
 fn checked_signature_matches_equal_rust() {
     use serde_json::json;
     const METHOD: &str = "vesper/signatureSearch";
@@ -1193,6 +1290,79 @@ fn signature_snapshot_precedence_matches_rust() {
     let error = rust_request(json!({}), &docs, METHOD, params.clone());
     assert!(matches!(error, Reply::Error(_)), "{error:?}");
     assert_eq!(vesper_request(0, &docs, METHOD, params), error);
+}
+
+#[test]
+fn signature_projection_coverage_matches_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    let docs = [Open {
+        uri: "file:///projections.ves",
+        version: 1,
+        text: "copy struct Pair { left: u64, right: u64 }
+              fn left(in p.{left}: Pair) -> u64 { p.left }
+              fn right(in p.{right}: Pair) -> u64 { p.right }
+              fn both(in p.{right, left}: Pair) -> u64 { wrapping_add(p.left,p.right) }
+              fn either(in p: Pair) -> u64 { p.left }
+              fn keep[T](sink x: T) -> T { x }
+              fn succeed[T: mod copy](in x: T) -> Option[T] { Some(x) }
+              fn two(in p.{left}: Pair, in q.{right}: Pair) -> u64 { wrapping_add(p.left, q.right) }",
+    }];
+    let arrow = "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) }";
+    let combined = format!("{}\n{arrow}", docs[0].text);
+    // A generic callback is individually searchable. Putting it in the
+    // constructor-inference buffer trips the editor tuple-growth guard.
+    for (text, checked) in [(arrow, true), (combined.as_str(), false)] {
+        let snapshot = [Open {
+            uri: docs[0].uri,
+            version: 1,
+            text,
+        }];
+        let params = json!({"query":{"parameters":[],"result":{"Tuple":[]},
+            "result_max_mode":"Copy","effect_ceiling":{"instances":[]}}});
+        let expected = rust_request(json!({}), &snapshot, METHOD, params.clone());
+        if checked {
+            assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        } else {
+            assert!(
+                matches!(&expected, Reply::Error(e) if e.contains("uncertain tuple inference")),
+                "{expected:?}"
+            );
+        }
+        assert_eq!(
+            vesper_request(0, &snapshot, METHOD, params),
+            expected,
+            "{text}"
+        );
+    }
+    let all = json!({"kind":"All"});
+    let left = json!({"kind":"Paths","paths":[["left"]]});
+    let right = json!({"kind":"Paths","paths":[["right"]]});
+    let both = json!({"kind":"Paths","paths":[["left"],["right"]]});
+    for selectors in [
+        vec![all.clone()],
+        vec![left.clone()],
+        vec![right.clone()],
+        vec![both.clone()],
+        vec![json!({"kind":"Paths","paths":[["left","child"]]})],
+        vec![json!({"kind":"Paths","paths":[["lef"]]})],
+        vec![json!({"kind":"Paths","paths":[["left"],["left"]]})],
+        vec![left.clone(), right.clone()],
+        vec![right, left],
+        vec![all, both],
+    ] {
+        let parameters: Vec<_> = selectors.into_iter().map(|selector|
+            json!({"ty":{"Named":["Pair",[]]},"mode":"Copy","pass":"In","selector":selector})).collect();
+        let params = json!({"query":{"parameters":parameters,"result":{"Named":["u64",[]]},
+            "result_max_mode":"Copy","effect_ceiling":{"instances":[]}}});
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
 }
 
 #[test]
