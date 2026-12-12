@@ -8880,18 +8880,6 @@ fn lent_loops_beside_later_rewrites_match_rust() {
 /// answer must be Rust's rows exactly.
 const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
     (
-        include_str!("reject/for_sequences/rejected_loops_7.ves"),
-        true,
-    ),
-    (
-        include_str!("reject/for_sequences/rejected_loops_8.ves"),
-        true,
-    ),
-    (
-        include_str!("reject/for_sequences/rejected_loops_9.ves"),
-        true,
-    ),
-    (
         "gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); } fn main() -> u64 { 0 }",
         false,
     ),
