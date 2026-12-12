@@ -26,6 +26,9 @@ _SHIPPED_COMPILER = "//:vesper_shipped_compiler"
 _PURE_PROVIDER = "//packages/vesper-cranelift-native:"
 _VCL_PREFIX = "vcl_"
 _PURE_PROVIDER_SYMBOL = "vesper_cranelift_native"
+_VESPER_FUNCTION = "vesper_function_"
+_PROVIDER_MODULE = "vesper__cranelift_2native__"
+_VCL_LOWERING = ["__vcl_1host__", "__vcl_1decls__", "__vcl__"]
 _CRANELIFT_SYMBOL = "cranelift"
 _ELF_ENTRY = "_start"
 
@@ -266,18 +269,29 @@ def _check_hosts(ctx: TaskContext) -> int:
     print("Bazel: %d targets still consume Cranelift in the shipped build" % len(hosts))
     return 0
 
-def _symbol_errors(output):
+def _has_backend_symbol(symbol):
+    # A native Vesper name starts with a function ordinal. The provider's
+    # package can also occur in a type argument of a generic function.
+    if symbol.startswith(_VESPER_FUNCTION):
+        ordinal, sep, name = symbol[len(_VESPER_FUNCTION):].partition("_")
+        if sep and ordinal and ordinal.isdigit():
+            symbol = name.replace(_PROVIDER_MODULE, "")
+    return symbol.startswith(_VCL_PREFIX) or "wasmtime" in symbol.lower() or (
+        symbol != _PURE_PROVIDER_SYMBOL and _CRANELIFT_SYMBOL in symbol.lower()
+    )
+
+def _symbol_errors(output, retirement = False):
     symbols = output.splitlines()
     if _ELF_ENTRY not in symbols:
         return ["cannot verify a stripped or missing Linux entry point"]
     return [symbol for symbol in symbols if (
-        symbol.startswith(_VCL_PREFIX) or _CRANELIFT_SYMBOL in symbol.replace(_PURE_PROVIDER_SYMBOL, "")
+        _has_backend_symbol(symbol) or (retirement and any([part in symbol for part in _VCL_LOWERING]))
     )]
 
-def _audit_compiler(ctx: TaskContext, compiler: str) -> int:
+def _audit_compiler(ctx: TaskContext, compiler: str, retirement = False) -> int:
     root = ctx.std.env.aspect_root_dir()
     symbols = capture(ctx, "nm", ["--format=just-symbols", compiler], root)
-    errors = _symbol_errors(symbols)
+    errors = _symbol_errors(symbols, retirement)
     if errors:
         ctx.std.process.exit(1, "Compiler symbol audit failed: " + errors[0])
     dynamic = capture(ctx, "readelf", ["--dynamic", compiler], root)
@@ -305,7 +319,7 @@ def _retired(ctx: TaskContext) -> int:
     paths = _bazel_paths(_cquery(ctx, "deps(%s)" % VESPER))
     if paths:
         ctx.std.process.exit(1, "Bazel dependency audit failed:\n" + "\n".join(paths))
-    return _audit_compiler(ctx, executable(ctx, root, _SHIPPED_COMPILER))
+    return _audit_compiler(ctx, executable(ctx, root, _SHIPPED_COMPILER), retirement = True)
 
 def _check(ctx: TaskContext) -> int:
     if not _REMAINING:
@@ -422,6 +436,15 @@ def _test(ctx: TaskContext) -> int:
             fail("Accepted unqualified compiler symbols: " + output)
     if _symbol_errors("_start\nmain\nvesper_cranelift_native"):
         fail("Unexpected compiler symbol rejection")
+    provider = "vesper_function_42_vesper__cranelift_2native__machine_1ops__complement"
+    generic = "vesper_function_9_vesper_2std__core__unwrap_1or___Named__vesper__cranelift_2native__func__AbiParam"
+    if _symbol_errors("_start\n" + provider + "\n" + generic, retirement = True):
+        fail("Rejected machine code generated from the Vesper provider")
+    for symbol in [provider + "__cranelift_codegen", "vesper_function_x_vesper__cranelift_2native__f", "wasmtime_runtime", "vesper_cranelift_native_sys"]:
+        if not _symbol_errors("_start\n" + symbol):
+            fail("Accepted backend symbol " + symbol)
+    if not _symbol_errors("_start\nvesper_function_1_vesper__wit_2component__vcl__vcl_1lowers", retirement = True):
+        fail("Accepted retired component lowering in the shipped compiler")
     return 0
 
 test_cranelift_dependencies = task(
