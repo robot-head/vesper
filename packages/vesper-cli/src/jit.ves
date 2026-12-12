@@ -1,0 +1,67 @@
+// Package counterpart of the source-file JIT. Keep the package loader's
+// module resolution and independent optimizer flags, then execute the
+// selected entry in-process on the checked IR. No object or linker is used.
+use @vesper/driver-front::ir::{IrStatus, optimize_for_evaluation};
+use @vesper/export-build::{target_os};
+use @vesper/export-build::calls_input::{element_view_spans, stage2_lower_jit_entry};
+use @vesper/run::{RUN_OK};
+use @vesper/run-input::{ENTRY_MISSING, lowered_jit_entry_error, run_checked_ir};
+use @vesper/run-input::bindings::{ObjectTable, empty_bindings};
+
+// The native JIT ignores the evaluator's --fuel setting. Use its largest
+// budget so selecting a package entry retains that behavior.
+const JIT_FUEL: u64 = 18446744073709551615;
+const LOWERING_FAILED: Str = "Stage 2 could not lower this package for JIT compilation";
+
+pub fn jit_package(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    ast_optimize: bool,
+    optimize: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs]] {
+    let os = target_os(in triple);
+    let mut err = ChunkSeq::new[u8]();
+    let mut lw = match stage2_lower_jit_entry(in root, in os.as_slice(), ast_optimize, inout err) {
+        Option::Some(lw) => lw,
+        Option::None => {
+            if err.len() == 0 {
+                err.extend(in LOWERING_FAILED.as_bytes());
+            }
+            return (false, err);
+        },
+    };
+    let name = match String::from_utf8(in entry) {
+        Option::Some(name) => name,
+        Option::None => {
+            err.extend(in ENTRY_MISSING.as_bytes());
+            return (false, err);
+        },
+    };
+    let reason = lowered_jit_entry_error(in lw.low, in name.as_str());
+    if reason.len() != 0 {
+        err.extend(in reason.as_bytes());
+        return (false, err);
+    }
+    if lw.low.skipped != 0 || (optimize && optimize_for_evaluation(inout lw.low) != IrStatus::Ok) {
+        err.extend(in LOWERING_FAILED.as_bytes());
+        return (false, err);
+    }
+    let mut bindings = empty_bindings();
+    bindings.views = element_view_spans(inout lw);
+    bindings.stubs.extend(in lw.dyn_out.stubs.as_slice());
+    bindings.stub_slots.extend(in lw.dyn_out.stub_slots.as_slice());
+    bindings.methods.extend(in lw.dyn_out.slots.as_slice());
+    for i in 0..lw.dyn_out.vtabs.len() {
+        if let Option::Some(v) = lw.dyn_out.vtabs.try_get(i) {
+            bindings.tables.push(ObjectTable {
+                object: v.object,
+                concrete: v.self_ty,
+                start: v.t0,
+                count: v.tn
+            });
+        }
+    }
+    let answer = run_checked_ir(inout lw.low, in name.as_str(), JIT_FUEL, in bindings);
+    (answer.status == RUN_OK, answer.message)
+}
