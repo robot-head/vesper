@@ -481,6 +481,104 @@ fn small_sources_match_rust() {
 }
 
 #[test]
+fn source_contracts_match_rust() {
+    let reason = "post-checks";
+    let mut mismatches = vec![];
+    for (source, code) in [
+        ("fn update(inout value: u64 ~> u8) {}", Some("E1599")),
+        ("fn refine(value: { n: u8 | n > 0 }) {}", None),
+        ("fn init(out result: u64) {}", Some("E1595")),
+        ("fn init(out result: u64) { result = 1; }", None),
+        (
+            "fn init(out result[1..3]: [u8; 3]) { result[1] = 2; result[2] = 3; }",
+            None,
+        ),
+        (
+            "fn init(out x: u64) { x = 4; } fn main() -> u64 { let mut x: u64; init(out x); x }",
+            None,
+        ),
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(
+            diagnostics.first().map(|d| d.code.as_str()),
+            code,
+            "{source}"
+        );
+        let expected = if code.is_some() {
+            (
+                Answer::Rows(rows_of(&diagnostics)),
+                Ok(hybrid_fields(&diagnostics)),
+            )
+        } else {
+            (Answer::Declined(reason.into()), Err(reason.into()))
+        };
+        let actual = (vesper(source), vesper_fields(source));
+        if actual != expected {
+            mismatches.push(format!("{source}: {actual:?}, expected {expected:?}"));
+        }
+    }
+    let valid = "fn bump(inout x: u8 ~> { n: u8 | n == x +% 1 }) { x = wrapping_add(x, 1); }";
+    let answer = vesper_fields(valid);
+    if answer != Err(reason.into()) {
+        mismatches.push(format!("{valid}: {answer:?}"));
+    }
+    let invalid = valid.replace("wrapping_add(x, 1)", "0");
+    let bad_argument = "fn read(x: { n: u8 | n < 5 }) -> u8 { x }
+                        fn main() -> u8 { read(7) }";
+    for source in [invalid.as_str(), bad_argument] {
+        let err = vesper(source);
+        if !matches!(&err, Answer::Rows(rows) if rows.first().is_some_and(|d| d.code == "E1599")) {
+            mismatches.push(format!("{source}: {err:?}"));
+        }
+    }
+    // The portable checker must not evaluate a word operation at byte
+    // width, or apply a byte result type to an unrelated narrow local.
+    let mixed = "fn f() -> { n: u8 | n == 1 } {
+        let x: u16 = 65535;
+        if wrapping_add(x, 1) == 0 { 0 } else { 1 }
+    }";
+    if vesper_fields(mixed) != Err("source-contracts".into()) {
+        mismatches.push(format!("expected an unsupported width in {mixed}"));
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+#[test]
+fn part_one_feature_rejection_matches_rust() {
+    for (source, code) in [
+        ("fn refine(x: u8) -> u8 ensures x > 0 { x }", "E1599"),
+        ("fn refine(x: u8) where x > 0 {}", "E1599"),
+        ("fn refine(value: Option[u8] is Some(_)) {}", "E1599"),
+        ("fn budget() eff [Stack @ <= base + 8] {}", "E1594"),
+        ("fn delayed(value: Later[k, u64]) {}", "E1598"),
+        ("fn delayed[k: clock]() {}", "E1598"),
+        ("quotient Key = repr u8 modulo same {}", "E1598"),
+        ("fn init(out result[0..4]: [u8; 4]) {}", "E1595"),
+        ("linear + portable struct Handle {}", "E1596"),
+        ("fn isolate[T: portable](value: T) {}", "E1596"),
+        ("fn proof() { ghost true }", "E1597"),
+        ("ghost struct Proof {}", "E1597"),
+        ("ghost measure size(in value: u8) -> u64 { 0 }", "E1597"),
+        ("struct Proof[@slot: u32] {}", "E1597"),
+        ("fn proof() { let ghost value = true; }", "E1597"),
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, code, "{source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&diagnostics)),
+            "{source}"
+        );
+        assert_eq!(
+            vesper_fields(source),
+            Ok(hybrid_fields(&diagnostics)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn break_and_continue_outside_loop_match_rust() {
     for source in [
         "fn f() -> i64 { break; 0 }",
@@ -493,6 +591,39 @@ fn break_and_continue_outside_loop_match_rust() {
             "{source}"
         );
         assert_eq!(vesper_fields(source), Ok(hybrid_fields(&ds)), "{source}");
+    }
+}
+
+#[test]
+fn sequence_loop_sink_arguments_match_rust() {
+    for (source, codes) in [
+        (
+            "fn consume(sink seq: ChunkSeq[u64]) -> u64 { seq.len() }
+             fn check() -> u64 {
+                 let xs: ChunkSeq[u64] = ChunkSeq::new();
+                 let mut n = 0;
+                 for item in xs { n = consume(xs); }
+                 n
+             }",
+            &["E0301", "E0312"][..],
+        ),
+        (
+            "fn consume(sink text: String) -> u64 { text.len() }
+             fn check() -> u64 {
+                 let xs: ChunkSeq[String] = ChunkSeq::new();
+                 let mut n = 0;
+                 for item in xs { n = consume(item); }
+                 n
+             }",
+            &["E0305"][..],
+        ),
+    ] {
+        let rows = rust(source).unwrap();
+        assert_eq!(
+            rows.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+            codes
+        );
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)), "{source}");
     }
 }
 
@@ -1572,8 +1703,9 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
     let overlap = format!(
         "{fields} fn append_end(inout args: Args) {{ args.ends.extend(in args.ends.as_slice()); }}"
     );
-    assert!(rust(&overlap).unwrap().iter().any(|d| d.code == "E0301"));
-    assert_eq!(vesper_fields(&overlap), Err("ownership-call".into()));
+    let rows = rust(&overlap).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"));
+    assert_eq!(vesper_fields(&overlap), Ok(hybrid_fields(&rows)));
 }
 
 #[test]
@@ -1665,21 +1797,26 @@ fn ownership_recognizes_shared_view_operands_of_sequence_builtins() {
         assert_eq!(vesper_fields(&good), Err("post-checks".into()), "{good}");
     }
 
-    for (bad, code, reason) in [
-        (
-            "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }",
-            "E0301",
-            "ownership-call",
-        ),
-        (
-            "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }",
-            "E0307",
-            "ownership-shared",
-        ),
-    ] {
-        assert!(rust(bad).unwrap().iter().any(|d| d.code == code), "{bad}");
-        assert_eq!(vesper_fields(bad), Err(reason.into()), "{bad}");
-    }
+    // `s.extend(s)`: core typing's E0301 row is Rust's whole answer.
+    let extend_self = "fn bad(inout text: ChunkSeq[u8]) { text.extend(in text.as_slice()); }";
+    let rows = rust(extend_self).unwrap();
+    assert!(rows.iter().any(|d| d.code == "E0301"), "{extend_self}");
+    assert_eq!(
+        vesper_fields(extend_self),
+        Ok(hybrid_fields(&rows)),
+        "{extend_self}"
+    );
+
+    let shared = "fn bad(in text: ChunkSeq[u8], in arch: Str) { text.extend(in arch.as_bytes()); }";
+    assert!(
+        rust(shared).unwrap().iter().any(|d| d.code == "E0307"),
+        "{shared}"
+    );
+    assert_eq!(
+        vesper_fields(shared),
+        Err("ownership-shared".into()),
+        "{shared}"
+    );
 }
 
 #[test]
@@ -1944,7 +2081,7 @@ const LINEAR_ACCEPTED: &[&str] = &[
 ];
 
 /// How many of `LINEAR_REJECTED` match Rust's rows exactly.
-const LINEAR_REJECTED_MATCHED: usize = 3;
+const LINEAR_REJECTED_MATCHED: usize = 5;
 
 /// How many of `LINEAR_ACCEPTED` the linear proof follows to a match.
 const LINEAR_MIN_MATCHED: usize = 11;
@@ -1959,8 +2096,8 @@ fn linear_sources_match_or_decline() {
     rejected.report("linear rule broken");
     assert_eq!(rejected.unparsed, 0);
     assert!(rejected.differ.is_empty(), "{:#?}", rejected.differ);
-    // Only sources whose every row is core typing's own (the lent linear
-    // temporary) answer; the rest decline.
+    // Sources whose rows are core typing's own (the lent linear temporary)
+    // or moved uses placed among them answer; the rest decline.
     assert_eq!(rejected.matched, LINEAR_REJECTED_MATCHED);
     let mut accepted = Tally::default();
     for (i, source) in LINEAR_ACCEPTED.iter().enumerate() {
@@ -4351,7 +4488,7 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
                  take(sink token);
              }
          }",
-        false,
+        true,
     ),
     // The same binding as two arguments of one call (E0301 first).
     (
@@ -4382,6 +4519,20 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
         true,
     ),
 ];
+
+#[test]
+fn suspended_linear_local_matches_rust() {
+    let source = "linear struct Token {}
+        fn finish(sink token: Token) { let Token {} = token; }
+        gen fn items() -> u64 {
+            let token: Token = Token {};
+            yield 1;
+            finish(sink token);
+        }";
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0321"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
 
 #[test]
 fn affine_findings_match_rust_or_decline() {
@@ -4603,7 +4754,8 @@ impl Rig {
 /// Loans on field places, each with whether Rust accepts it (the accepted ones
 /// must certify): an `inout` receiver reserves its place while the arguments
 /// evaluate, so an argument that only reads, or views a disjoint field, is
-/// fine; a match borrows a non-copy scrutinee place, not a copy one.
+/// fine; a match borrows a non-copy scrutinee place of a borrowed parameter (its
+/// arms may still read the rest of the record), not a copy one.
 const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
     ("fn run(inout r: Rig) { r.dst.push(r.peek(0)); }", true),
     (
@@ -4621,6 +4773,43 @@ const FIELD_LOAN_SOURCES: &[(&str, bool)] = &[
     (
         "fn run(inout r: Rig) { match r.dst.try_get(0) { Option::Some(x) => { r.dst.push(x); }, Option::None => {} } }",
         true,
+    ),
+    (
+        "fn run(inout r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { r.dst.push(2); } } }",
+        true,
+    ),
+    (
+        "fn run(in r: Rig) -> u64 { match r.kind { Kind::Plain => r.count, Kind::Fancy => r.total() } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
+        false,
+    ),
+    // A local shadowing a borrowed parameter is not that parameter.
+    (
+        "fn run(in r: Kind) { let r = Kind::Plain; match r { Kind::Plain => {}, Kind::Fancy => {} }; match r { Kind::Plain => {}, Kind::Fancy => {} }; }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { r.dst.push(2); } } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { match r.kind { Kind::Plain => { r.src.push(1); }, Kind::Fancy => { let _ = r.total(); } } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; r.dst.push(1); match k { Kind::Plain => {}, Kind::Fancy => {} } }",
+        true,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; match r.kind { Kind::Plain => {}, Kind::Fancy => {} } }",
+        false,
+    ),
+    (
+        "fn run(sink r: Rig) { let k = r.kind; let g = |x: u64| r.count; }",
+        false,
     ),
     (
         "fn run(inout r: Rig) { r.dst.push(wrapping_u8(r.bump())); }",
@@ -5026,6 +5215,20 @@ const ABORT_FINDING_SOURCES: &[(&str, bool)] = &[
         false,
     ),
 ];
+
+#[test]
+fn generator_abort_matches_rust() {
+    let source = "linear struct Ticket {}
+        fn finish(sink ticket: Ticket) { let Ticket {} = ticket; }
+        linear gen fn items(sink ticket: Ticket, abort: bool) -> u64 eff [Fail[RuntimeError]] {
+            yield 1;
+            if abort { Fail::raise(RuntimeError::DivisionByZero); }
+            finish(sink ticket);
+        }";
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0402"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
 
 #[test]
 fn abort_findings_match_rust_or_decline() {
@@ -5512,6 +5715,16 @@ const GENERATOR_PROGRAMS: &[&str] = &[
 ];
 
 #[test]
+fn residual_generator_effects_match_rust() {
+    let source = include_str!(
+        "reject/for_sequences/generator_polls_the_residual_effect_via_callback_and_bounded_helper.ves"
+    );
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0403"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn generator_try_and_labeled_row_certify() {
     for wanted in GENERATOR_PROGRAMS {
         let source = std::fs::read_to_string(repo().join(wanted))
@@ -5585,6 +5798,25 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
 /// The valid sources (the first two and the pass-through of a `sink`
 /// parameter after an earlier `yield`) certify.
 const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
+
+#[test]
+fn suspended_integer_widths_match_rust() {
+    for ordinary in [
+        "fn add(left: u32, right: u64) -> u64 { left +% right }",
+        "fn mul(left: u64, right: u32) -> u64 { left *% right }",
+    ] {
+        let rows = rust(ordinary).expect(ordinary);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(vesper(ordinary), Answer::Rows(rows_of(&rows)));
+    }
+    let source = "gen fn items(left: u32, right: u64) -> u64 {
+        yield { yield 0; left } +% { yield 0; right };
+    }";
+    let rows = rust(source).expect(source);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].code, "E0200");
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
 
 #[test]
 fn linear_generator_sources_match_rust_or_decline() {
@@ -6116,6 +6348,19 @@ fn missing_effect_rows_match_rust() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
+#[test]
+fn unresolved_method_preserves_the_linear_receiver() {
+    for source in [
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; }
+         fn main() { let cursor = tickets(); (sink cursor).drain(); }",
+        "linear struct Ticket {} fn main() { let t = Ticket {}; (sink t).missing(); }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(rows.iter().any(|d| d.code == "E0302"));
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
 /// A call on a boxed object resolves to the trait's vtable stub: the stub's
 /// receiver pass lends or moves the box, as the method's own does.
 #[test]
@@ -6234,6 +6479,20 @@ const LINEAR_FIELD_SOURCES: &[&str] = &[
 
 /// The fewest of [`LINEAR_FIELD_SOURCES`] answered with Rust's rows.
 const MIN_LINEAR_FIELD_ANSWERED: usize = 5;
+
+#[test]
+fn projection_from_linear_temporaries_matches_rust() {
+    for source in [
+        "linear struct Ticket { value: u64 } fn read() -> u64 { Ticket { value: 42 }.value }",
+        "linear struct Ticket { value: u64 } gen fn items() -> u64 {
+            yield ({ yield 0; Ticket { value: 42 } }).value;
+        }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(rows.iter().any(|d| d.code == "E0306"), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
 
 #[test]
 fn linear_fields_and_extra_arguments_match_rust_or_decline() {
@@ -6384,6 +6643,22 @@ const STREAM_FOR_SOURCES: &[(&str, bool)] = &[
         false,
     ),
 ];
+
+#[test]
+fn owned_generator_loop_diagnostics_match_rust() {
+    for source in [
+        "linear struct Ticket {} gen fn tickets() -> Ticket { yield Ticket {}; } fn main() { for _ in tickets() {} }",
+        "linear struct Ticket {} linear gen fn tickets() -> Ticket { yield Ticket {}; } fn main() { for _ in tickets() {} }",
+        "linear gen fn items() -> u64 { yield 1; } fn main() { for _ in items() { break; } }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+    let nested = "linear gen fn items() -> u64 { yield 1; } fn main() { for _ in items() { for _ in 0..1 { break; } } }";
+    assert!(rust(nested).expect(nested).is_empty());
+    assert_eq!(vesper(nested), Answer::Declined(CERTIFIED.into()));
+}
 
 #[test]
 fn stream_for_loops_match_rust_or_decline() {
@@ -6851,6 +7126,7 @@ fn rust_markers(source: &str) -> Option<String> {
         let pass = match m.pass {
             Pass::Inout => PASS_INOUT,
             Pass::Sink => PASS_SINK,
+            Pass::Out => Pass::OUT_WIRE_TAG as _,
             Pass::In => unreachable!(),
         };
         text.push_str(&format!(
@@ -8334,13 +8610,114 @@ fn wrong(n: u64) -> Result[u64, u64] {
 "##,
         false,
     ),
+    (
+        r##"// `break`, `continue` and `return` inside the arguments of a call that holds
+// an `inout` loan: E0402 each, as in Rust.
+fn put(inout acc: ChunkSeq[u64], x: u64) {
+    acc.push(x);
+}
+
+fn jumps(in v: Slice[u64]) -> u64 {
+    let mut acc = ChunkSeq::new[u64]();
+    for i in 0..v.len() {
+        put(inout acc, if i == 0 { break } else { i });
+        put(inout acc, if i == 1 { continue } else { i });
+    }
+    put(inout acc, if v.len() == 0 { return 0 } else { 1 });
+    acc.len()
+}
+"##,
+        false,
+    ),
+    (
+        r##"// `?` inside a bounded generic function and its instances (Pact pass 2).
+copy struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Ord for Point {}
+
+fn first(in v: Slice[i64]) -> Option[i64] {
+    v.try_get(0)
+}
+
+fn parse(in v: Slice[i64], at: u64) -> Result[i64, u64] {
+    match v.try_get(at) {
+        Option::Some(x) => Result::Ok(x),
+        Option::None => Result::Err(at),
+    }
+}
+
+fn larger[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Option[T] where T: Ord {
+    let x = first(in v)?;
+    match a.cmp(b) {
+        Less => Option::Some(b),
+        _ => Option::Some(a)
+    }
+}
+
+fn parsed[T: mod copy](in a: T, in b: T, in v: Slice[i64]) -> Result[T, u64] where T: Ord {
+    let x = parse(in v, 0)?;
+    match a.cmp(b) {
+        Less => Result::Ok(b),
+        _ => Result::Ok(a)
+    }
+}
+
+fn use_it(in v: Slice[i64]) -> Option[Point] {
+    larger(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+
+fn use_parsed(in v: Slice[i64]) -> Result[Point, u64] {
+    parsed(Point { x: 1, y: 2 }, Point { x: 3, y: 4 }, in v)
+}
+"##,
+        true,
+    ),
+    (
+        include_str!("fixtures/option_try/question_mark_errors.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans_rejected.ves"),
+        false,
+    ),
+    (
+        include_str!("fixtures/option_try/question_marks_over_loans.ves"),
+        true,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn wrong(in v: Slice[u64]) -> u64 {
+    first(in v)?
+}
+"##,
+        false,
+    ),
+    (
+        r##"fn first(in v: Slice[u64]) -> Option[u64] {
+    v.try_get(0)
+}
+
+fn mismatch(in v: Slice[u64]) -> Option[u64] {
+    let a = first(in v)?;
+    let b: bool = a;
+    Option::Some(a)
+}
+"##,
+        false,
+    ),
 ];
 
 /// How many of `TRY_SOURCES` the chain must certify.
-const MIN_TRY_CERTIFIED: usize = 7;
+const MIN_TRY_CERTIFIED: usize = 9;
 
 /// How many of `TRY_SOURCES` answer with Rust's exact rows.
-const MIN_TRY_MATCHED: usize = 5;
+const MIN_TRY_MATCHED: usize = 10;
 
 #[test]
 fn early_returning_question_marks_match_rust_or_decline() {
@@ -8651,4 +9028,126 @@ fn returns_refused_in_clauses_match_rust_or_decline() {
     tally.report("clause return sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+/// Lent `for` loops whose body writes the iterated sequence, in modules that
+/// also hold a rewrite Rust applies after the loops (`?`, a boxed object):
+/// the second E0301 row's span is the loops' own, from the module as it was
+/// before the rewrite.
+const LENT_REWRITE_SOURCES: &[&str] = &[
+    "pub affine struct V { pub name: String, pub number: u64 } fn g(in o: Option[u64]) -> Option[u64] { let v = o?; Option::Some(v) } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } t }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; for v in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { let x = o?; let mut t: u64 = 0; for v in s { t = wrapping_add(t, v.number); s.clear(); } Option::Some(wrapping_add(x, t)) }",
+    "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V], o: Option[u64]) -> Option[u64] { for v in s { s.clear(); } let x = o?; for w in s { s.clear(); } Option::Some(x) }",
+    "pub affine struct V { pub name: String, pub number: u64 } pub trait Shape { fn area(in self) -> u64; } pub struct Sq { pub side: u64 } impl Shape for Sq { fn area(in self) -> u64 { self.side } } fn f(inout s: ChunkSeq[V]) -> u64 { let b: Box[dyn Shape] = Box::new[dyn Shape](Sq { side: 2 }); for v in s { s.clear(); } b.area() }",
+];
+
+#[test]
+fn lent_loops_beside_later_rewrites_match_rust() {
+    let _quiet = quiet_panics();
+    let mut tally = Tally {
+        clean_means_clean: true,
+        ..Tally::default()
+    };
+    for (i, source) in LENT_REWRITE_SOURCES.iter().enumerate() {
+        let name = format!("lent rewrite {i}");
+        tally.compare(&name, source);
+        let Some(rows) = rust(source) else { continue };
+        assert!(!rows.is_empty(), "{name}: Rust accepts {source}");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rows)),
+            "{name}: {source}"
+        );
+    }
+    tally.report("lent rewrite sources");
+    assert_eq!(tally.unparsed, 0);
+    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
+}
+
+#[test]
+fn noncopy_sequence_reads_match_rust() {
+    for binding in ["", "let xs = values();"] {
+        let iterable = if binding.is_empty() { "values()" } else { "xs" };
+        let source = format!(
+            "affine struct Item {{ value: u64 }}
+            fn values() -> ChunkSeq[Item] {{
+                let mut items = ChunkSeq::new[Item]();
+                items.push(sink Item {{ value: 42 }});
+                items
+            }}
+            gen fn items() -> u64 {{
+                {binding}
+                for item in {iterable} {{ yield item.value; }}
+            }}"
+        );
+        let rows = rust(&source).expect(&source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(&source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
+/// Wrong answers of the Rust-free `check` on tests/reject fixtures (#7212):
+/// the text of E0210 for a `for` over a sequence, an array or a slice (the
+/// rewritten `let`'s, but the range form keeps the `for`'s), and a generator
+/// that takes a borrowed non-copy parameter (E0320, E0305), which Stage 2
+/// would inline at its calls but must not accept. The bool is whether the
+/// answer must be Rust's rows exactly.
+const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
+    (
+        "gen fn lengths(in items: ChunkSeq[u64]) -> u64 { yield items.len(); } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let mut q: ChunkSeq[Option[u64]] = ChunkSeq::new(); q.push(Option::None); for Option::Some(x) in q {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { let a: [Option[u64]; 2] = [Option::None, Option::None]; for Option::Some(x) in a {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f(in s: Slice[Option[u64]]) -> u64 { for Option::Some(x) in s {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+    (
+        "fn f() -> u64 { for Option::Some(x) in 0..3 {} 0 } fn main() -> u64 { 0 }",
+        true,
+    ),
+];
+
+#[test]
+fn invalid_widening_matches_rust() {
+    for source in [
+        "gen fn items(value: u64) -> u64 { let _bad = { yield 0; value } :> u8; }",
+        "fn too_small(x: i64) -> i16 { widen_i16(x) }",
+        "fn wrong_sign(x: i32) -> u64 { widen_u64(x) }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
+
+#[test]
+fn loop_rejections_match_rust_or_decline() {
+    let _quiet = quiet_panics();
+    for (i, (source, exact)) in LOOP_REJECT_SOURCES.iter().enumerate() {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "loop reject {i}: Rust accepts {source}");
+        let answer = vesper(source);
+        if *exact {
+            assert_eq!(
+                answer,
+                Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {source}"
+            );
+        } else {
+            assert!(
+                matches!(&answer, Answer::Declined(reason) if reason != CERTIFIED)
+                    || answer == Answer::Rows(rows_of(&rows)),
+                "loop reject {i}: {answer:?} for {source}"
+            );
+        }
+    }
 }

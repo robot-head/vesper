@@ -29,12 +29,13 @@ fn pmu_imports() -> ffi_lowering::Imports {
 fn check_pmu_driver(source: &str) -> ffi_lowering::ForeignChecked {
     let dir = Temp::new("bench-pmu-port");
     let pmu_pkg = std::fs::canonicalize("crates/vesper-bench-pmu/vesper").unwrap();
+    let alloc_pkg = pmu_pkg.join("alloc");
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     std::fs::write(
         dir.path().join("Loom.toml"),
         format!(
-            "[package]\nname = \"@test/bench-pmu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/bench-pmu\" = {{ version = \"^0.1\", path = {:?} }}\n",
-            pmu_pkg
+            "[package]\nname = \"@test/bench-pmu-driver\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@vesper/bench-pmu\" = {{ version = \"^0.1\", path = {:?} }}\n\"@vesper/bench-alloc\" = {{ version = \"^0.1\", path = {:?} }}\n",
+            pmu_pkg, alloc_pkg
         ),
     )
     .unwrap();
@@ -101,7 +102,29 @@ pub fn check_scatter() -> u64 {
 #[test]
 fn sign_extend_checked_delta_and_group_read_match() {
     let src = r#"
-use @vesper/bench-pmu::{sign_extend_pmc, checked_delta, decode_group_read2};
+use @vesper/bench-pmu::{sign_extend_pmc, checked_delta, decode_group_read2, group_window, GroupRead};
+
+fn sample(c: u64, i: u64, e: u64, r: u64) -> GroupRead {
+    GroupRead { ok: true, count0: c, count1: i, time_enabled: e, time_running: r }
+}
+
+pub fn check_window() -> u64 {
+    let first = sample(50, 70, 100, 90);
+    let delta = group_window(first, sample(90, 95, 120, 110));
+    if !delta.ok || delta.count0 != 40 || delta.count1 != 25
+        || delta.time_enabled != 20 || delta.time_running != 20 {
+        return 0;
+    }
+    if group_window(first, sample(90, 95, 120, 109)).ok
+        || group_window(first, sample(50, 95, 120, 110)).ok
+        || group_window(first, sample(90, 70, 120, 110)).ok
+        || group_window(first, sample(49, 95, 120, 110)).ok
+        || group_window(first, sample(90, 69, 120, 110)).ok
+        || group_window(first, sample(90, 95, 100, 90)).ok {
+        return 0;
+    }
+    1
+}
 
 fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
     for i in 0..8 {
@@ -144,12 +167,30 @@ pub fn check_group_decode() -> u64 {
     if !r.ok || r.count0 != 777 || r.count1 != 999 || r.time_enabled != 500 || r.time_running != 500 {
         return 0;
     }
+    if accepts_pair(11, 11, 500, 500) || accepts_pair(0, 11, 500, 500)
+        || accepts_pair(11, 0, 500, 500) || accepts_pair(11, 22, 499, 500)
+        || !accepts_pair(11, 22, 0, 0) {
+        return 0;
+    }
     1
+}
+
+fn accepts_pair(a: u64, b: u64, enabled: u64, running: u64) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    push_u64_le(inout bytes, 2);
+    push_u64_le(inout bytes, enabled);
+    push_u64_le(inout bytes, running);
+    push_u64_le(inout bytes, 0);
+    push_u64_le(inout bytes, a);
+    push_u64_le(inout bytes, 0);
+    push_u64_le(inout bytes, b);
+    decode_group_read2(in bytes.as_slice(), a, b).ok
 }
 "#;
     let checked = check_pmu_driver(src);
     assert_eq!(agree(&checked, "check_sign_and_delta", &MODES), 1);
     assert_eq!(agree(&checked, "check_group_decode", &MODES), 1);
+    assert_eq!(agree(&checked, "check_window", &MODES), 1);
 }
 
 #[test]
@@ -278,20 +319,24 @@ fn linux_perf_group_probe_or_unavailable() {
     };
     let src = format!(
         r#"
-use @vesper/bench-pmu::{{perf_group_open, perf_group_enable, perf_group_disable_and_read, perf_group_close}};
+use @vesper/bench-pmu::{{perf_group_open, perf_begin_window, perf_end_window, perf_group_close}};
 
 pub fn probe_group() -> u64 eff [Ffi[PerfSys]] {{
     match perf_group_open({sys_nr}) {{
         Option::None => 1,
         Option::Some(g) => {{
-            let ok = perf_group_enable(in g);
+            let before = perf_begin_window(in g);
+            if !before.ok {{
+                perf_group_close(g);
+                return 1;
+            }}
             let mut sum: u64 = 0;
             for i in 0..1000 {{
                 sum = wrapping_add(sum, i);
             }}
-            let r = perf_group_disable_and_read(in g);
+            let r = perf_end_window(in g, before);
             perf_group_close(g);
-            if ok && r.ok && sum > 0 {{ 2 }} else {{ 1 }}
+            if r.ok && sum > 0 {{ 2 }} else {{ 1 }}
         }}
     }}
 }}
@@ -299,5 +344,55 @@ pub fn probe_group() -> u64 eff [Ffi[PerfSys]] {{
     );
     let checked = check_pmu_driver(&src);
     let got = std_io_support::word(&checked.jit("probe_group", &syms).unwrap());
-    assert!(got == 1 || got == 2, "unexpected probe result {got}");
+    const UNAVAILABLE: u64 = 1;
+    const MEASURED: u64 = 2;
+    match got {
+        UNAVAILABLE => eprintln!("Linux hardware counters unavailable"),
+        MEASURED => eprintln!("Linux hardware counters measured a fully scheduled window"),
+        _ => panic!("unexpected probe result {got}"),
+    }
+}
+
+/// Differential over monotone samples, including nonzero starting values.
+/// Timing and the OS allocator vary, so compare the counts directly.
+#[test]
+fn measuring_thread_deltas_match_checked_rust_arithmetic() {
+    use std::fmt::Write;
+    let mut driver = String::from(
+        r#"
+use @vesper/bench-alloc::{AllocationCounts, allocation_delta, zero_allocation};
+
+fn counts(a: u64, r: u64, d: u64, b: u64) -> AllocationCounts {
+    AllocationCounts { allocations: a, reallocations: r, deallocations: d, bytes: b }
+}
+
+fn verify(start: AllocationCounts, end: AllocationCounts, expected: AllocationCounts, zero: bool) -> bool {
+    match allocation_delta(start, end) {
+        Result::Err(_) => false,
+        Result::Ok(c) => c.allocations == expected.allocations && c.reallocations == expected.reallocations
+            && c.deallocations == expected.deallocations && c.bytes == expected.bytes
+            && zero_allocation(c) == zero,
+    }
+}
+
+pub fn compare_counts() -> u64 {
+"#,
+    );
+    for base in [0u64, 1, 1 << 40, u64::MAX - 512] {
+        for [a, r, d, b] in [
+            [0, 0, 0, 0],
+            [0, 0, 1, 0],
+            [0, 1, 0, 128],
+            [1, 0, 1, 64],
+            [16, 8, 16, 512],
+        ] {
+            let [alloc, realloc, dealloc, bytes] =
+                [a, r, d, b].map(|n| base.checked_add(n).unwrap());
+            let zero = alloc == base && realloc == base;
+            writeln!(driver, "    if !verify(counts({base},{base},{base},{base}), counts({alloc},{realloc},{dealloc},{bytes}), counts({a},{r},{d},{b}), {zero}) {{ return 0; }}").unwrap();
+        }
+    }
+    driver.push_str("    1\n}\n");
+    let checked = check_pmu_driver(&driver);
+    assert_eq!(agree(&checked, "compare_counts", &MODES), 1);
 }

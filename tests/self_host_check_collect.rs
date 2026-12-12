@@ -108,6 +108,7 @@ fn ty(o: &mut String, t: &Type) {
         }
         Type::Infer => o.push('_'),
         Type::IntLiteral(_) => o.push_str("lit"),
+        Type::PartITerm(_) => panic!("gated Part I term in collected types"),
     }
 }
 
@@ -196,7 +197,11 @@ fn effect(o: &mut String, e: &EffectDecl) {
 
 /// The Rust side: `World::collect` of `module`, dumped.
 fn rust_text(module: &Module) -> String {
-    let (w, diagnostics): (World, _) = World::collect(module);
+    // Untyped value enum members are literals at every use and leave the
+    // module before it is collected, as `check::check` does (§2.2); the
+    // package folds them the same way since #6998.
+    let folded = vesper::arrays::untyped_members(module).map(|(folded, _)| folded);
+    let (w, diagnostics): (World, _) = World::collect(folded.as_ref().unwrap_or(module));
     let mut o = String::new();
     for a in w.adts.values() {
         adt(&mut o, a);
@@ -504,6 +509,7 @@ mod world_words {
                 }
                 ast::Type::Row(_) => self.n(3),
                 ast::Type::Infer | ast::Type::IntLiteral(_) => self.n(4),
+                ast::Type::PartITerm(_) => panic!("gated Part I term in collected types"),
             }
         }
         fn function(&mut self, f: &ast::Function) {
@@ -649,7 +655,11 @@ fn folded_value_enum_members_leave_the_checked_world() {
     ] {
         let checked = vesper::check::check(&vesper::parser::parse(source).module);
         assert!(checked.diagnostics.iter().any(|d| d.code == code));
-        assert_eq!(vesper_decls(source), [0]);
+        // The rows are answered by core typing (`untyped_member_findings`,
+        // #6998; tests/self_host_check_post_checks.rs), so the collector no
+        // longer declines these sources: it still folds the members out of
+        // the world it encodes.
+        assert_eq!(vesper_decls(source).first(), Some(&1), "{source}");
     }
 }
 

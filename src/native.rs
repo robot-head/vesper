@@ -50,6 +50,8 @@ mod aggregates;
 /// Fixed-size array writes and constant tables (§5, #1091).
 #[path = "native_arrays.rs"]
 mod native_arrays;
+#[path = "native_tmc.rs"]
+mod tmc;
 
 #[path = "dyn_trait/native.rs"]
 mod dyn_native;
@@ -82,7 +84,7 @@ mod native_vector;
 #[path = "native_parallel.rs"]
 mod parallel;
 pub(crate) use native_vector::registers as vector_registers;
-pub use parallel::compile_packages;
+pub use parallel::{WorkerProgress, compile_packages, with_worker_progress};
 /// Source Strata region blocks lowered to `vesper_region_*` runtime calls.
 #[path = "regions/native.rs"]
 mod regions;
@@ -1376,7 +1378,7 @@ fn inline_fail_row(world: &World, f: &Function) -> bool {
 fn inline_function_param(world: &World, f: &Function) -> bool {
     let returns_function = matches!(f.result, Type::Function { .. });
     f.effects.instances.is_empty()
-        && f.effects.tail.is_none()
+        && (f.effects.tail.is_none() || crate::atomics::is_worker_loop(world, &f.name))
         && (returns_function
             || f.params
                 .iter()
@@ -1955,6 +1957,7 @@ fn compile_entry_with_templates<M: Module>(
     // One encode-once swap input per compilation (SH4 lane 2, #1276).
     let _inputs = crate::swap_input::open(world);
     let entry_fn = world.functions.get(entry).ok_or("unknown entry")?;
+    world.contracts.check_entry(entry)?;
     // Foreign capabilities are granted by the package's `.vsys` import.
     let trace_ok = entry_effects == EntryEffects::TraceHost
         && crate::trace_effects::active(world)
@@ -2594,6 +2597,11 @@ fn define_instances_observed_with_trace<M: Module>(
             for ((p, (_, load)), v) in f.params.iter().zip(&frame.params).zip(values) {
                 let pointer = v;
                 let value = match load {
+                    Some(ty) if world.contracts.out_param(name, &p.name) => match *ty {
+                        types::F32 => b.ins().f32const(0.0),
+                        types::F64 => b.ins().f64const(0.0),
+                        _ => b.ins().iconst(*ty, 0),
+                    },
                     Some(ty) => b.ins().load(*ty, ir::MemFlags::new(), pointer, 0),
                     None => v,
                 };
@@ -5155,12 +5163,25 @@ impl<M: Module> Codegen<'_, '_, M> {
                 && matches!(p.ty, Type::Function { .. })
                 && bound.get(k).is_some_and(Option::is_some)
         };
+        // The data a worker loop hands on (#7144): a struct or enum taken `in`,
+        // which stays in the caller's storage and is passed by address.
+        let worker_data = crate::atomics::is_worker_loop(self.world, callee)
+            && !contains_function(self.world, &f.result);
+        let in_aggregate = |p: &Param| {
+            worker_data
+                && !crate::seq::is_seq_type(&p.ty)
+                && !crate::seq::is_slice_type(&p.ty)
+                && !contains_function(self.world, &p.ty)
+                && !crate::strings::is_text(&p.ty)
+                && Layout::of(self.world, &p.ty).is_ok_and(|l| l.aggregate())
+        };
         // A function that returns a closure (#6716): its result is the tag.
         (specialized_function(self.world, &f)
             && (scalar_type(&f.result) || matches!(f.result, Type::Function { .. }))
             && args.len() == f.params.len()
             && f.params.iter().zip(args).enumerate().all(|(k, (p, a))| {
                 (p.pass == Pass::In && a.pass == Pass::In && scalar_type(&p.ty))
+                    || (p.pass == Pass::In && a.pass == Pass::In && in_aggregate(p))
                     || (p.pass == Pass::Sink && a.pass == Pass::Sink && scalar_type(&p.ty))
                     || lent_slice(a, p)
                     || viewed_slice(a, p)
@@ -5195,13 +5216,18 @@ impl<M: Module> Codegen<'_, '_, M> {
             return self.dyn_call_word(callee, *slot, args, capability, span);
         }
         let fails = fail_only(self.world, source);
-        let inline_row = inline_expanded(self.world, source);
+        // In an object the prelude's `parallel_for` is its sequential loop,
+        // expanded in the caller like any function of a row variable that
+        // takes a function value (#7144); the JIT hands it to the pool.
+        let worker_loop =
+            crate::atomics::is_worker_loop(self.world, callee) && !is_host_module::<M>();
+        let inline_row = inline_expanded(self.world, source) || worker_loop;
         if capability.is_some()
             || (!capability_only(source) && !fails && !inline_row)
-            || source.effects.tail.is_some()
+            || (source.effects.tail.is_some() && !worker_loop)
             || callee == crate::ffi_lowering::types::PINNED_ADDRESS
             || callee == crate::integer_widths::MUL_WIDE
-            || callee == crate::atomics::PARALLEL_FOR
+            || (callee == crate::atomics::PARALLEL_FOR && !worker_loop)
             || crate::atomics::intercepted(self.world, callee).is_some()
             || crate::integer_widths::bit_builtin(callee).is_some()
             || crate::arrays::table_function(callee).is_some()
@@ -6132,16 +6158,45 @@ impl<M: Module> Codegen<'_, '_, M> {
         return_to: Option<ir::Block>,
     ) -> Result<(), String> {
         use crate::ir::{Op, Terminator};
+        // Recognize boxed constructor suffixes before scalar enum splitting
+        // replaces their Op::Data with separate tag and payload words.
+        let tail = if return_to.is_none()
+            && self.operands_only
+            && !self.in_fip_fn
+            && let Some(steps) = tmc::plan(self.world, f)
+        {
+            // Small enums normally return directly in registers. Keep the
+            // first node in one local buffer while the cursor advances.
+            let root = if let Some(pointer) = sret {
+                pointer
+            } else {
+                let buffer = self.alloc_uninit(Layout::of(self.world, &f.result)?.size);
+                self.result_buffer = Some(buffer);
+                buffer
+            };
+            Some((root, steps))
+        } else {
+            None
+        };
         // Small enum values kept as words (#1330): the graph is rewritten
         // so that their tags and fields are scalar values and locals.
-        let scalar_join = self.scalar_enums.join.take().or_else(|| {
-            if return_to.is_none() {
-                self.own_scalar_join(f)
-            } else {
-                None
-            }
-        });
-        let scalar_graph = self.scalar_graph(f, scalar_join.as_ref());
+        let scalar_join = self
+            .scalar_enums
+            .join
+            .take()
+            .or_else(|| {
+                if return_to.is_none() {
+                    self.own_scalar_join(f)
+                } else {
+                    None
+                }
+            })
+            .filter(|_| tail.is_none());
+        let scalar_graph = if tail.is_none() {
+            self.scalar_graph(f, scalar_join.as_ref())
+        } else {
+            None
+        };
         let no_words = BTreeMap::new();
         let (f, scalar_calls, scalar_returns) = match &scalar_graph {
             Some(s) => (&s.f, &s.calls, &s.returns),
@@ -6158,6 +6213,12 @@ impl<M: Module> Codegen<'_, '_, M> {
             graph_entry
         } else {
             entry
+        };
+        let (entry, sret) = if let Some((root, _)) = &tail {
+            let (header, cursor) = self.tmc_header(f, *root);
+            (header, Some(cursor))
+        } else {
+            (entry, sret)
         };
         let mut blocks = vec![entry];
         for _ in 1..f.blocks.len() {
@@ -6476,7 +6537,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         // to `blocks`, so an acyclic block whose predecessors are all done
         // can take no new edge. The entry and blocks on cycles are left to
         // `seal_all_blocks`.
-        for i in order {
+        'blocks: for i in order {
             let block = &f.blocks[i];
             self.cycle_depth = base_cycle_depth + usize::from(cyclic.contains(&i));
             if self.b.current_block() != Some(blocks[i]) {
@@ -6520,6 +6581,22 @@ impl<M: Module> Codegen<'_, '_, M> {
             let before_inst_drops = f.box_drops_before_inst.get(&i);
             let after_inst_drops = f.box_drops_after_inst.get(&i);
             for (inst_idx, inst) in block.instructions.iter().enumerate() {
+                if let Some((_, steps)) = &tail
+                    && let Some(step) = steps.get(&i)
+                    && step.replaced.contains(&inst.dest)
+                {
+                    if inst.dest != step.finish {
+                        continue;
+                    }
+                    self.tmc_step(
+                        f,
+                        step,
+                        entry,
+                        sret.expect("TMC requires a destination"),
+                        &registers,
+                    )?;
+                    continue 'blocks;
+                }
                 if refresh_all {
                     for (id, register) in &registers {
                         values.insert(*id, self.use_var(*register));
@@ -6632,6 +6709,17 @@ impl<M: Module> Codegen<'_, '_, M> {
                     }
                     Op::Constant(l) => self.expr(&make(ExprKind::Literal(l.clone())))?,
                     Op::Unit => self.zero(),
+                    // Only the place is consumed by the call. Never load an
+                    // uninitialized field to manufacture the unused SSA value.
+                    Op::Read {
+                        pass: Pass::Inout, ..
+                    } if self.world.contracts.out_argument(&inst.span) => {
+                        if Layout::of(self.world, &ty)?.aggregate() {
+                            self.zero()
+                        } else {
+                            self.default_value(&ty)?
+                        }
+                    }
                     Op::Read { .. } if hoisted_reads.contains_key(&inst.dest) => {
                         hoisted_reads[&inst.dest]
                     }
@@ -6815,6 +6903,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                                 Box::new(left),
                                 Box::new(right),
                             )))?
+                        }
+                    }
+                    Op::Unary(op, _) if op == OUT_STORAGE => {
+                        let layout = Layout::of(self.world, &ty)?;
+                        if layout.aggregate() {
+                            self.alloc_uninit(layout.size)
+                        } else {
+                            self.default_value(&ty)?
                         }
                     }
                     Op::Unary(op, v) => {
@@ -7786,6 +7882,25 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             ExprKind::Field(base, field) => {
                 let layout = Layout::of(self.world, &self.ty(base))?;
+                if let Some(name) = crate::check::out_index(field) {
+                    let LayoutKind::Product(fields) = &layout.kind else {
+                        return Err("indexed out argument requires an array".into());
+                    };
+                    let stride = fields.first().ok_or("empty destination array")?.layout.size;
+                    let variable = self.vars.get(name).copied().ok_or("unknown out index")?;
+                    let index = self.use_var(variable);
+                    let ptr = self.address(base)?;
+                    self.index_check(&e.span, index, fields.len() as u64)?;
+                    let offset = self.b.ins().imul_imm(index, i64::from(stride));
+                    return Ok(self.b.ins().iadd(ptr, offset));
+                }
+                if let Some(view) = crate::check::out_slice(field) {
+                    let first = layout
+                        .field(&view.start.to_string())
+                        .ok_or("invalid out slice")?;
+                    let ptr = self.address(base)?;
+                    return Ok(self.offset(ptr, first.offset));
+                }
                 let f = layout.field(field).ok_or_else(|| {
                     format!("unknown native field '{field}' in {}", self.ty(base))
                 })?;
@@ -8162,6 +8277,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                     Pass::In => 0,
                     Pass::Inout => 1,
                     Pass::Sink => 2,
+                    Pass::Out => unreachable!("out destinations cannot reach native lowering"),
                 };
                 facts.flags = type_flags(ty, flags::RESULT_AGGREGATE, flags::RESULT_FUNCTION)?
                     | place_flags(root, path)?;
@@ -10956,8 +11072,10 @@ impl<M: Module> Codegen<'_, '_, M> {
                     && let ExprKind::Name(n) = &arg.expr.kind
                 {
                     let var = *self.vars.get(n).ok_or("unknown mutable scalar")?;
-                    let value = self.use_var(var);
-                    self.b.ins().store(ir::MemFlags::new(), value, ptr, 0);
+                    if !self.world.contracts.out_param(name, &param.name) {
+                        let value = self.use_var(var);
+                        self.b.ins().store(ir::MemFlags::new(), value, ptr, 0);
+                    }
                     restores.push((var, ptr, param.ty.clone()));
                 }
                 values.push(ptr);
@@ -11109,7 +11227,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             for (p, v) in f.params.iter().zip(&values) {
                 let value = if p.pass == Pass::Inout && !Layout::of(self.world, &p.ty)?.aggregate()
                 {
-                    self.load(*v, &p.ty)?
+                    if self.world.contracts.out_param(name, &p.name) {
+                        self.default_value(&p.ty)?
+                    } else {
+                        self.load(*v, &p.ty)?
+                    }
                 } else {
                     *v
                 };

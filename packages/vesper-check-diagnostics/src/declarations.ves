@@ -10,8 +10,9 @@ use @vesper/ast::{
 use @vesper/check-collect::{name_text};
 use @vesper/check-core-typing::exprs::{Ck};
 use self::unknown_types::{
-    FINDING_REGION_ARITY, FINDING_REGION_LABEL, FINDING_UNKNOWN_EFFECT, FINDING_UNREAD, TypeFinding,
-    annotated_closures, annotated_lets, effect_decl_node, type_written, fn_node, is_effect_op,
+    FINDING_REGION_ARITY, FINDING_REGION_LABEL, FINDING_UNKNOWN_EFFECT, FINDING_UNREAD,
+    FINDING_ISA_ENTRY, FINDING_VECTOR, TypeFinding, is_isa_entry, annotated_closures,
+    annotated_lets, EX_HANDLE, effect_at, effect_decl_node, type_written, fn_node, is_effect_op,
     row_names, stmt_node, type_names
 };
 use @vesper/check-data::names::{GENERATOR_STATE_FIELD};
@@ -165,6 +166,13 @@ pub const DECL_REGION_LABEL: u8 = 6;
 // `valid_effects`'s E0400 for an effect (`name`) of a function's row that no
 // declaration holds.
 pub const DECL_UNKNOWN_EFFECT: u8 = 7;
+// `valid_type`'s E1401 for a vector spelling (`name` is its AST type node,
+// `count` the `VECTOR_BAD_*` reason).
+pub const DECL_VECTOR_SHAPE: u8 = 8;
+// `capability_effects::row_entry`'s E1404 for an `Isa` entry (`name` is its
+// AST effect node).
+pub const DECL_ISA_ENTRY: u8 = 9;
+pub const DECL_LINEAR_SUSPENSION: u8 = 10;
 // The `owner` of a row that belongs to no function.
 pub const NO_OWNER: u64 = 18446744073709551615;
 
@@ -214,6 +222,9 @@ fn adt_may_break(in a: Ast, adt: AdtNode) -> bool {
     let mut variant_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     for v in 0..list_len(in a, adt.variants) {
         let variant = variant_at(in a, list_at(in a, adt.variants, v));
+        if adt.mode == TyMode::Affine && has_generator_state(in a, variant) {
+            return true;
+        }
         variant_names.push(variant.name);
         let mut field_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
         for f in 0..list_len(in a, variant.fields) {
@@ -250,6 +261,10 @@ fn push_unknown(
             DECL_REGION_LABEL
         } else if finding.kind == FINDING_UNKNOWN_EFFECT {
             DECL_UNKNOWN_EFFECT
+        } else if finding.kind == FINDING_VECTOR {
+            DECL_VECTOR_SHAPE
+        } else if finding.kind == FINDING_ISA_ENTRY {
+            DECL_ISA_ENTRY
         } else {
             DECL_UNKNOWN_TYPE
         };
@@ -329,8 +344,7 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
 // `check_function` write for `a`, in Rust's order (ADTs by name, then
 // effects, then functions by name), or none for a module whose rows this
 // does not follow: an ADT or function of the module the world does not
-// carry the same way, several functions with a repeated parameter, or an
-// affine generator state with a repeated or relaxed field (E0321).
+// carry the same way, or several functions with a repeated parameter.
 // With `types`, the unknown type names of the declared types
 // (unknown_types.ves) add their E0101 rows in place: the caller checked that
 // the module's declared sites are all walkable.
@@ -385,6 +399,7 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_at(in a, list_at(in a, adt.variants, v));
             let world_variant = ck.ctx.world.variant(wrapping_add(widen_u64(world_adt.va), v));
+            let affine_generator = adt.mode == TyMode::Affine && has_generator_state(in a, variant);
             if widen_u64(world_variant.fc) != list_len(in a, variant.fields) {
                 return Option::None;
             }
@@ -406,7 +421,7 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     }
                     push_unknown(in names, widen_u64(adt.start), widen_u64(adt.end), inout rows);
                 }
-                if field.modality == NO_MODALITY {
+                if !affine_generator && field.modality == NO_MODALITY {
                     continue;
                 }
                 let world_field = ck.ctx.world.field(wrapping_add(widen_u64(world_variant.fa), f));
@@ -417,17 +432,20 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     world_field.ty,
                     in bounds
                 );
-                if mode > field.modality {
+                if affine_generator && mode == TyMode::Linear {
+                    rows.push(row(
+                        DECL_LINEAR_SUSPENSION,
+                        widen_u64(adt.start),
+                        widen_u64(adt.end)
+                    ));
+                }
+                if field.modality != NO_MODALITY && mode > field.modality {
                     let mut relaxed = row(DECL_RELAX, widen_u64(adt.start), widen_u64(adt.end));
                     relaxed.name = field.name;
                     relaxed.from = mode;
                     relaxed.to = field.modality;
                     rows.push(relaxed);
                 }
-            }
-            // `affine_generator`'s E0321 is not written here.
-            if adt.mode == TyMode::Affine && has_generator_state(in a, variant) {
-                return Option::None;
             }
         }
     }
@@ -519,6 +537,24 @@ pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq
                     let _ = found.try_set(r, site);
                 }
             }
+            // The effect type arguments of each handler of the body come where
+            // core typing checks the handler, as a closure's annotations do.
+            for h in 0..a.exprs.len() {
+                let handler = expr_at(in a, wrapping_u32(h));
+                if handler.kind != EX_HANDLE || handler.start < f.start || handler.end > f.end {
+                    continue;
+                }
+                let effect = effect_at(in a, handler.a);
+                if is_isa_entry(in a, effect) {
+                    continue;
+                }
+                for t in 0..list_len(in a, effect.args) {
+                    let arg = list_at(in a, effect.args, t);
+                    if !closure_site(in a, in ck, f, arg, handler.start, handler.end, inout found) {
+                        return Option::None;
+                    }
+                }
+            }
             let closures = annotated_closures(in a, f);
             for c in 0..closures.len() {
                 let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
@@ -585,6 +621,21 @@ fn closure_site(
         let _ = found.try_set(r, site);
     }
     true
+}
+
+// Generated slots need a mode check even without an explicit modality.
+pub fn has_affine_frame(in a: Ast) -> bool {
+    for i in 0..a.adts.len() {
+        let adt = adt_at(in a, i);
+        if adt.mode == TyMode::Affine {
+            for v in 0..list_len(in a, adt.variants) {
+                if has_generator_state(in a, variant_at(in a, list_at(in a, adt.variants, v))) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn has_generator_state(in a: Ast, variant: VariantNode) -> bool {

@@ -858,15 +858,9 @@ fn replace_lint_file(
     name.push(DASH);
     push_decimal(inout name, 0);
     let staged = join(in dir.as_slice(), in name.as_slice(), windows);
-    let staging_error = handle Fail[IoError] in {
-        create_staged(in staged.as_slice(), in candidate, original.id.perm);
-        IoError { kind: 0, os: 0 }
-    } with {
-        return v => v,
-        raise(error, _) => error,
-    };
-    if staging_error.kind != 0 {
-        return Option::Some(error_text(staging_error));
+    let staging = stage_lint_file(in staged.as_slice(), in candidate, original.id.perm);
+    if staging.len() != 0 {
+        return Option::Some(staging);
     }
     match publish_lint_file(in path, in staged.as_slice(), in original) {
         Result::Ok(_) => Option::None,
@@ -874,6 +868,22 @@ fn replace_lint_file(
             remove_staged(in staged.as_slice());
             Option::Some(message)
         },
+    }
+}
+
+// Creates the staged copy `staged` of the candidate with the source's
+// permissions: the error text, empty when it was created.
+fn stage_lint_file(
+    in staged: Slice[u8],
+    in candidate: Slice[u8],
+    perm: u32
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_staged(in staged, in candidate, perm);
+        ChunkSeq::new[u8]()
+    } with {
+        return v => v,
+        raise(error, _) => error_text(error),
     }
 }
 
@@ -891,13 +901,22 @@ fn publish_lint_file(
             in "source changed while lint was validating; original path left untouched"
         ));
     }
+    let renaming = rename_lint_file(in staged, in path);
+    if renaming.len() != 0 {
+        return Result::Err(renaming);
+    }
+    Result::Ok(())
+}
+
+// Renames the staged file over `path`: the error text, empty when it was
+// renamed.
+fn rename_lint_file(in staged: Slice[u8], in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
     handle Fail[IoError] in {
         rename_path(in staged, in path);
-        let success: Result[Unit, ChunkSeq[u8]] = Result::Ok(());
-        success
+        ChunkSeq::new[u8]()
     } with {
         return v => v,
-        raise(error, _) => Result::Err(error_text(error)),
+        raise(error, _) => error_text(error),
     }
 }
 
@@ -1085,20 +1104,27 @@ pub fn lsp_live_request(
             return Answer::AnsResult;
         }
     }
-    session_request(in body, in docs, flags, inout result)
+    // The live seam handles only document notifications and code actions.
+    // Proof requests use lsp_session_request with the session's ledger.
+    let mut record = ChunkSeq::new[u8]();
+    session_request(in body, in docs, flags, in "".as_bytes(), inout result, inout record)
 }
 
 // The Vesper session's request seam (#6625, slices 4 to 8): the answer to the
 // request `body` over the open documents `docs`, written to `result`: 1 for
 // a result, 2 for an error object, 0 for a request the Vesper session leaves
-// to the Rust server, which ends the session with its decline.
+// to the Rust server, which ends the session with its decline. `ledger` is the
+// proof ledger's records so far; a record the request adds is written to
+// `record`.
 pub fn lsp_session_request(
     in body: Slice[u8],
     in docs: Slice[u8],
     flags: u64,
-    inout result: ChunkSeq[u8]
+    in ledger: Slice[u8],
+    inout result: ChunkSeq[u8],
+    inout record: ChunkSeq[u8]
 ) -> u64 {
-    session_request(in body, in docs, flags, inout result)
+    session_request(in body, in docs, flags, in ledger, inout result, inout record)
 }
 
 // `vesper <command>` is not in this build yet: its engine is still Rust.

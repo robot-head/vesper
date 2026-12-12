@@ -836,9 +836,412 @@ fn main() -> i64 {
         r#"effect Log{fn event();} macro event()->expr{quote{Log::event()}} fn main() eff[Log]{event!()}
 "#,
     ),
+    (
+        "macro_he01",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nothing) }
+"#,
+    ),
+    (
+        "macro_he02",
+        r#"macro k($x: expr, $y: expr) -> expr { quote { add2($x, $y) } }
+fn add2(a: i64, b: i64) -> i64 { a }
+fn main() -> i64 { k!(one, two) }
+"#,
+    ),
+    (
+        "macro_he03",
+        r#"macro k() -> expr { quote { missing() } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he04",
+        r#"macro k() -> expr { quote { { let a = 1; a } } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he05",
+        r#"macro k() -> expr { quote { zz } }
+macro j() -> expr { quote { yy } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_he06",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn a() -> i64 { k!(first) }
+fn b() -> i64 { k!(second) }
+"#,
+    ),
+    (
+        "macro_he07",
+        r#"macro k($x: expr) -> expr { quote { { let q = $x; q } } }
+fn main(a: i64) -> i64 { k!(a::b) }
+"#,
+    ),
+    (
+        "macro_he08",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main(a: i64) -> i64 { let b = k!(a); k!(c) }
+"#,
+    ),
+    (
+        "macro_he09",
+        r#"macro k($x: expr) -> expr { quote { $x } }
+fn main() -> i64 { k!(nope(1)) }
+"#,
+    ),
+    (
+        "macro_he10",
+        r#"macro k() -> expr { quote { let } }
+fn main() -> i64 { k!() }
+"#,
+    ),
+    (
+        "macro_hf01",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn __forge_local_0(a: i64) -> i64 { a }
+fn main(x: i64) -> i64 { let y = k!(x); y }
+"#,
+    ),
+    (
+        "macro_hf02",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(x: i64) -> i64 { let __forge_local_0 = 1; let z = k!(__forge_local_0); z }
+"#,
+    ),
+    (
+        "macro_hf03",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(__forge_local_1: i64, b: i64) -> i64 { let __forge_local_0 = k!(b); __forge_local_1 }
+"#,
+    ),
+    (
+        "macro_hf04",
+        r#"macro k($x: expr) -> expr { quote { { let t = $x; t } } }
+fn main(a: i64, b: i64) -> i64 { let __forge_local_2 = k!(a); let __forge_local_0 = k!(b); __forge_local_2 }
+"#,
+    ),
+    (
+        "macro_iag01",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro bump() -> expr { quote { inc(41) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { bump!() }
+"#,
+    ),
+    (
+        "macro_iag02",
+        r#"fn f(x: i64) -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x / 2 + 1 }
+macro k() -> expr { quote { f(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag04",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k() -> expr { quote { { let a = inc(1); inc(a) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag05",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr) -> expr { quote { inc($x) } }
+fn a() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn b() -> u64 eff [Fail[ArithOverflow]] { let q = k!(2); k!(q) }
+"#,
+    ),
+    (
+        "macro_iag06",
+        r#"fn neg(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x }
+macro k() -> expr { quote { neg(3) } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag07",
+        r#"fn inc(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn two(x: u64) -> u64 eff [Fail[ArithOverflow]] { inc(inc(x)) }
+macro k() -> expr { quote { two(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iag09",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x * 2 - 1 % 3 }
+macro k() -> expr { quote { m(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah01",
+        r#"fn d(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+macro k() -> expr { quote { d(4, 2) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah02",
+        r#"fn m(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn l(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn r(x: u64) -> u64 eff [Fail[ArithOverflow]] { m(x) }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { l(x); r(x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { a(x) / x }
+macro k() -> expr { quote { b(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah04",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($v: expr) -> expr { quote { a($v) } }
+macro j() -> expr { quote { a(7) } }
+fn one() -> u64 eff [Fail[ArithOverflow]] { k!(1) }
+fn two() -> u64 eff [Fail[ArithOverflow]] { j!() }
+"#,
+    ),
+    (
+        "macro_iah05",
+        r#"fn z(x: u64) -> u64 eff [Fail[RuntimeError]] { x / 0 }
+macro k() -> expr { quote { z(3) } }
+fn main() -> u64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah06",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x - 1 }
+macro k() -> expr { quote { { let a = s(2); let b = s(a); b } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah07",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 1 }
+macro k($x: expr) -> expr { quote { s($x) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(s(2)) }
+"#,
+    ),
+    (
+        "macro_iah09",
+        r#"fn f(x: u64) -> u64 { x }
+fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { f(x) + 1 }
+macro k() -> expr { quote { g(0) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iah10",
+        r#"fn s(x: u64) -> u64 eff [Fail[RuntimeError]] { x % 7 / 2 }
+macro k() -> expr { quote { s(2) } }
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_iai01",
+        r#"fn g(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn f(x: u64, y: u64) -> u64 eff [Fail[RuntimeError]] { x / y }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { f(g(x), x) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai02",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+fn b(x: u64) -> u64 eff [Fail[ArithOverflow]] { x * 2 }
+fn top(x: u64) -> u64 eff [Fail[ArithOverflow]] { b(a(x)) }
+macro k() -> expr { quote { top(3) } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_iai03",
+        r#"fn a(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 }
+macro k($x: expr, $y: expr) -> expr { quote { { let p = a($x); a($y) } } }
+fn main() -> u64 eff [Fail[ArithOverflow]] { k!(1, 2) }
+fn other() -> u64 eff [Fail[ArithOverflow]] { k!(3, 4) }
+"#,
+    ),
+    (
+        "macro_iai04",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { 0 - x }
+fn t(x: i64) -> i64 { x }
+macro k() -> expr { quote { { let a = t(1); n(a) } } }
+fn main() -> i64 eff [Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibo01",
+        r#"// leading comment
+fn helper(a: u64) -> u64 { a }
+
+macro twice(
+    $x: expr,
+    $y: expr
+) -> expr {
+    quote {
+        helper($x)
+    }
+}
+
+// between
+fn main() -> u64 {
+    twice!(
+        1,
+        2
+    )
+}
+"#,
+    ),
+    (
+        "macro_ibo02",
+        r#"macro  k ( $x : expr )  ->  expr  {  quote  {  wrapping_add( $x , 1 )  }  }
+fn main() -> u64 { k!( 5 ) }"#,
+    ),
+    (
+        "macro_ibo03",
+        r#"macro k($x: expr) -> expr { quote { $x } } // trailing
+/* block */ macro j() -> expr { quote { 1 } }
+fn main() -> u64 { k!(j!()) }
+"#,
+    ),
+    (
+        "macro_ibo04",
+        r#"macro a($x: expr, $y: expr, $z: expr) -> expr { quote { wrapping_add($x, wrapping_mul($y, $z)) } }
+macro unused() -> expr { quote { 7 } }
+fn f() -> u64 { a!(1, 2, 3) }
+fn g() -> u64 { a!(4, 5, 6) }
+"#,
+    ),
+    (
+        "macro_ibo05",
+        "macro k($x: expr) -> expr { quote { $x } }\r\nfn main() -> u64 { k!(1) }\r\n",
+    ),
+    (
+        "macro_ibo06",
+        r#"macro k() -> expr {
+    quote {
+        // inside comment
+        1
+    }
+}
+fn main() -> u64 { k!() }
+"#,
+    ),
+    (
+        "macro_ibm01",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { { let a = f(1); f(a) } } }
+fn main() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm02",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+fn b() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm03",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { x }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError], Fail[ArithOverflow]] { k!() }
+"#,
+    ),
+    (
+        "macro_ibm04",
+        r#"fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+macro k($y: expr) -> expr { quote { f($y) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!(f(2)) }
+"#,
+    ),
+    (
+        "macro_ibm05",
+        r#"fn g(x: i64) -> i64 eff [Fail[RuntimeError]] { x }
+fn f(x: i64) -> i64 eff [Fail[RuntimeError]] { g(x) }
+macro k() -> expr { quote { f(1) } }
+fn a() -> i64 eff [Fail[RuntimeError]] { k!() }
+"#,
+    ),
+    (
+        "macro_icp01",
+        r#"fn safe() -> u64 { 1+1 } macro make() -> expr { quote { safe() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp02",
+        r#"fn s() -> u64 { 2 * 3 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp03",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { 1 + 2 + x } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp04",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { x + 1 + 1 } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp05",
+        r#"fn s(x: u64) -> u64 eff [Fail[ArithOverflow]] { 1 + 2 * x } macro make() -> expr { quote { s(1) } } fn main() -> u64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_icp06",
+        r#"fn s() -> u64 { let a = 1 + 1; a } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_icp09",
+        r#"fn s() -> u64 { 8 / 2 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq01",
+        r#"fn n() -> i64 { -1 } macro make() -> expr { quote { n() } } fn main() -> i64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq02",
+        r#"fn s() -> u8 eff [Fail[ArithOverflow]] { 200 + 200 } macro make() -> expr { quote { s() } } fn main() -> u8 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq03",
+        r#"fn n(x: i64) -> i64 eff [Fail[ArithOverflow]] { -5 + x } macro make() -> expr { quote { n(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq04",
+        r#"fn s() -> u64 { 1 + 254 } macro make() -> expr { quote { s() } } fn main() -> u64 { make!() }
+"#,
+    ),
+    (
+        "macro_idq06",
+        r#"fn s(x: i64) -> i64 eff [Fail[ArithOverflow]] { -x } macro make() -> expr { quote { s(2) } } fn main() -> i64 eff [Fail[ArithOverflow]] { make!() }
+"#,
+    ),
+    (
+        "macro_idq07",
+        r#"fn s() -> i64 { let a = -7; a } macro make() -> expr { quote { s() } } fn main() -> i64 { make!() }
+"#,
+    ),
 ];
 /// Input cases the Rust-free `vesper forge` must answer (not decline).
-const MIN_FORGE_INPUT_ANSWERS: usize = 415;
+const MIN_FORGE_INPUT_ANSWERS: usize = 682;
 /// Differing answers printed in full before the rest are only counted.
 const MAX_SHOWN: usize = 8;
 /// The suite of the recorded answers (crates/vesper-stage2-gate/goldens/
@@ -871,11 +1274,16 @@ const FAMILY_CALL_MODES: &str = "helper-call-modes";
 const FAMILY_TOOL_FACTS: &str = "helper-tool-facts";
 /// The `chroma` cases whose facts hold a budget fallback (rows with no
 /// answer: only the keys matter).
+/// The answers of `tool-facts top` (#7073).
+const FAMILY_TOOL_FACTS_TOP: &str = "helper-tool-facts-top";
 const FAMILY_TOOL_FACTS_REFUSALS: &str = "helper-tool-facts-refusals";
 /// A `build --target T` family is this prefix and T.
 const FAMILY_BUILD_PREFIX: &str = "helper-build-";
 /// Where the tool-facts syntax-error copies go under the scratch directory.
 const TOOL_FACTS_BROKEN_DIR: &str = "tool-facts-broken";
+/// Where the source lists of the `tool-facts lint` cases go under the
+/// fixtures directory.
+const TOOL_FACTS_LISTS_DIR: &str = "lint-lists";
 
 /// The arguments of each case over one source path.
 fn commands(path: &str) -> Vec<Vec<String>> {
@@ -1424,8 +1832,9 @@ fn check_forge_programs(judge: &mut Judge) {
 /// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
 /// functions over scalars, tuples, slices and type parameters, rows of
 /// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// `with_struct` and the nested, linear and generic types are outside it and
-/// are declined, so are the doc comments with a link or a non-ASCII text.
+/// Structs and enums of scalar fields are in it (slice 4); nested, linear and
+/// generic types are outside it and declined, so are the doc comments with a
+/// link or a non-ASCII text.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1501,12 +1910,53 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "types_generic",
         "struct G[T] { a: T }\nfn f() -> i64 { 0 }\n",
     ),
+    (
+        "effects_plain",
+        "effect Plain {\n    fn a() -> bool;\n}\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_sorted_docs",
+        "effect Zed { fn z(x: u8, y: i64) -> u8; fn a() -> bool; }\nlinear effect Tok { fn take() -> i64; }\n/// docs\neffect Plain {\n    /// op docs\n    fn a() -> bool;\n}\nfn work(x: u64) -> u64 eff [Plain, Fail[ArithOverflow]] { Plain::a(); x + 1 }\nfn idle(x: u64) -> u64 eff [Plain] { x }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_linear_handled",
+        "linear effect Counter {\n    fn next() -> i64;\n}\n\nfn tick() -> i64 eff [Counter] { Counter::next() }\n\nfn main() -> i64 {\n    handle Fail[ArithOverflow] in {\n        handle Counter state counter = 0 in {\n            tick() + Counter::next()\n        } with {\n            return (value, counter) => value + counter,\n            next(counter, resume) => resume(counter, wrapping_add(counter, 1)),\n        }\n    } with {\n        return value => value,\n        raise(overflow, resume) => -1,\n    }\n}\n",
+    ),
+    (
+        "effects_handled_row",
+        "effect Log { fn put(x: u32) -> bool; }\nfn emit(x: u32) -> bool eff [Log] { Log::put(x) }\nfn twice(x: u32) -> bool eff [Log] { emit(x); emit(x) }\nfn quiet(x: u32) -> bool { handle Log in { twice(x) } with { return v => v, put(x, resume) => resume(true) } }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_row_order",
+        "effect A { fn a() -> bool; }\neffect B { fn b(x: u8) -> u8; }\nfn both() -> u8 eff [B, A] { A::a(); B::b(1) }\nfn only_b() -> u8 eff [B, A] { B::b(2) }\n",
+    ),
+    (
+        "effects_name_clash",
+        "effect A { fn a() -> bool; }\nfn a() -> i64 { 1 }\nstruct A { x: u8 }\n",
+    ),
+    (
+        "effects_generic",
+        "effect G[T] { fn g(x: T) -> bool; }\nfn main() -> i64 { 1 }\n",
+    ),
+    ("effects_only", "effect Only { fn go(x: u8) -> u8; }\n"),
+    (
+        "effects_alloc_row",
+        "effect Alloc { fn alloc() -> i64; }\nfn f() -> i64 eff [Alloc] { Alloc::alloc() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_cancel_row",
+        "effect Cancel { fn check() -> bool; }\nfn f() -> bool eff [Cancel] { Cancel::check() }\nfn main() -> i64 { 1 }\n",
+    ),
+    (
+        "effects_local_handle",
+        "effect E { fn op(x: u64) -> u64; }\nstruct S { a: u8 }\nfn f(v: u64) -> u64 eff [E] { let x = E::op(v); handle E in { E::op(2) } with { return r => r, op(x, resume) => resume(x) } }\n",
+    ),
 ];
 /// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 17;
+const MIN_DOC_JSON_ANSWERS: usize = 50;
 
-/// `doc --json` of [`DOC_JSON_SOURCES`] answers as recorded from the shipped
-/// compiler, byte for byte, or declines.
+/// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
+/// from the shipped compiler, byte for byte, or decline.
 fn check_doc_json(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("doc-json");
@@ -1514,12 +1964,14 @@ fn check_doc_json(judge: &mut Judge) {
     for (name, text) in DOC_JSON_SOURCES {
         let path = work.join(format!("{name}.ves"));
         std::fs::write(&path, text).unwrap();
-        let args = vec![
-            String::from("doc"),
-            String::from("--json"),
-            path.to_string_lossy().into_owned(),
-        ];
-        judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        for json in [true, false] {
+            let mut args = vec![String::from("doc")];
+            if json {
+                args.push(String::from("--json"));
+            }
+            args.push(path.to_string_lossy().into_owned());
+            judge.run(FAMILY_DOC_JSON_INPUTS, &args, repo, &Settle::default());
+        }
     }
     eprintln!(
         "doc json: {} answered, {} declined",
@@ -2171,6 +2623,10 @@ fn check_verified_words(judge: &mut Judge) {
             .answer_with_env(&args, dir, &env)
             .unwrap_or_else(|e| panic!("vesper {args:?} trapped: {e}"));
         assert_eq!(built.code, 0, "words build: {}", show(&built));
+        // The executable is for LIB_TARGET; only that host can run it.
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            continue;
+        }
         // `chmod` is unsupported under WASI, so the build leaves it unmarked.
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
             .expect("mark the executable");
@@ -2595,6 +3051,28 @@ fn check_tool_facts(judge: &mut Judge) {
             .collect(),
         );
     }
+    // `lint`: the facts of each source (and of its syntax-error twin) from a
+    // list of one path. A source the Rust-free `vesper` does not answer hands
+    // the whole command back, which the judge counts as a decline.
+    let lists = fixtures.join(TOOL_FACTS_LISTS_DIR);
+    std::fs::create_dir_all(&lists).unwrap();
+    for (label, path) in &inputs {
+        let list = lists.join(format!("{}.txt", label.replace('/', "__")));
+        std::fs::write(&list, format!("{}\n", path.display())).unwrap();
+        cases.push(
+            [
+                "tool-facts",
+                "lint",
+                "--source",
+                &list.to_string_lossy(),
+                "--out",
+                "{out}",
+            ]
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        );
+    }
     // The growth fixtures run through `chroma` and `shot` only: `publish` has
     // no guard, and checking a doubled type is the checker's own budget.
     let growth_dir = fixtures.join("growth");
@@ -2751,6 +3229,480 @@ fn check_tool_facts(judge: &mut Judge) {
     judge.assert_family("tool-facts", FAMILY_TOOL_FACTS, MIN_TOOL_FACTS_ANSWERS);
 }
 
+/// The sources `tool-facts top` runs: each name and text.
+const TOP_FIXTURES: &[(&str, &str)] = &[
+    ("top-ok.ves", "fn main() -> u64 {\n    7\n}\n"),
+    (
+        "top-two.ves",
+        "fn go() -> u64 {\n    1\n}\nfn main() -> u64 {\n    2\n}\n",
+    ),
+    ("top-args.ves", "fn main(x: u64) -> u64 {\n    x\n}\n"),
+    (
+        "top-effect.ves",
+        "effect Tick { fn tick() -> u64; }\nfn main() -> u64 eff [Tick] {\n    Tick::tick()\n}\n",
+    ),
+    (
+        "top-handled.ves",
+        "effect Tick { fn tick() -> u64; }\nfn main() -> u64 {\n    handle Tick in {\n        Tick::tick()\n    } with {\n        return v => v,\n        tick(resume) => resume(4),\n    }\n}\n",
+    ),
+    (
+        "top-linear.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+    ),
+    ("top-loop.ves", "fn main() -> u64 {\n    main()\n}\n"),
+    (
+        "top-sum.ves",
+        "fn main() -> u64 {\n    let mut i: u64 = 0;\n    let mut total: u64 = 0;\n    while i < 50 {\n        total = wrapping_add(total, i);\n        i = wrapping_add(i, 1);\n    }\n    total\n}\n",
+    ),
+];
+
+/// Linear sources `tool-facts top` runs with the resource observer: each runs
+/// `main` under `TOP_LINEAR_FUEL`.
+const TOP_LINEAR_FIXTURES: &[(&str, &str)] = &[
+    (
+        "top-lin-one.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-consumed.ves",
+        "linear struct Ticket {}\nfn main() -> i64 {\n    let Ticket {} = Ticket {};\n    0\n}\n",
+    ),
+    (
+        "top-lin-mixed.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    let a = Ticket {};\n    let Ticket {} = a;\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-tuple.ves",
+        "linear struct Ticket {}\nfn main() -> (Ticket, Ticket) {\n    (Ticket {}, Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-sink.ves",
+        "linear struct Ticket {}\nfn eat(sink t: Ticket) -> i64 {\n    let Ticket {} = t;\n    1\n}\nfn main() -> Ticket {\n    let _ = eat(Ticket {});\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-match.ves",
+        "linear struct Ticket {}\nfn main() -> i64 {\n    let t = Ticket {};\n    match t {\n        Ticket {} => 5,\n    }\n}\n",
+    ),
+    (
+        "top-lin-peek.ves",
+        "linear struct Ticket {}\nfn peek(in t: Ticket) -> i64 {\n    match t {\n        Ticket {} => 1,\n    }\n}\nfn main() -> Ticket {\n    let t = Ticket {};\n    let _ = peek(t);\n    t\n}\n",
+    ),
+    (
+        "top-lin-two.ves",
+        "linear struct Ticket {}\nlinear struct Lease {}\nfn main() -> (Lease, Ticket) {\n    let Lease {} = Lease {};\n    (Lease {}, Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-pair.ves",
+        "linear struct Ticket {}\nlinear struct Pair {\n    a: Ticket,\n    b: Ticket\n}\nfn main() -> Ticket {\n    let p = Pair { a: Ticket {}, b: Ticket {} };\n    let Pair { a, b } = p;\n    let Ticket {} = a;\n    b\n}\n",
+    ),
+    (
+        "top-lin-fields.ves",
+        "linear struct Ticket {\n    id: u64\n}\nfn main() -> Ticket {\n    Ticket { id: 1 }\n}\n",
+    ),
+    (
+        "top-lin-peek-pair.ves",
+        "linear struct Ticket {}\nlinear struct Pair {\n    a: Ticket,\n    b: Ticket\n}\nfn look(in p: Pair) -> i64 {\n    match p {\n        Pair { a, b } => match a {\n            Ticket {} => 1,\n        },\n    }\n}\nfn main() -> Pair {\n    let p = Pair { a: Ticket {}, b: Ticket {} };\n    let _ = look(p);\n    p\n}\n",
+    ),
+    (
+        "top-lin-owned-param.ves",
+        "linear struct Ticket {}\nfn eat(sink t: Ticket) -> i64 {\n    match t {\n        Ticket {} => 3,\n    }\n}\nfn main() -> i64 {\n    eat(Ticket {})\n}\n",
+    ),
+    (
+        "top-lin-namespace.ves",
+        "linear struct Ticket {}\ncopy enum Other {\n    Ticket\n}\nfn main() -> Other {\n    Other::Ticket\n}\n",
+    ),
+    (
+        "top-lin-view.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[Ticket] {\n    let mut s: ChunkSeq[Ticket] = ChunkSeq::new[Ticket]();\n    s.push(Ticket {});\n    match s.try_get(0) {\n        Option::Some(t) => match t {\n            Ticket {} => (),\n        },\n        Option::None => (),\n    }\n    s\n}\n",
+    ),
+    (
+        "top-lin-wrapper.ves",
+        "linear struct Ticket {}\nlinear enum Wrap {\n    Held { inner: Ticket },\n    Empty\n}\nfn main() -> i64 {\n    let o = Wrap::Held { inner: Ticket {} };\n    match o {\n        Wrap::Held { inner } => {\n            let Ticket {} = inner;\n            1\n        },\n        Wrap::Empty => 0,\n    }\n}\n",
+    ),
+    (
+        "top-lin-guard.ves",
+        "linear struct Ticket {}\nfn main() -> Ticket {\n    let t = Ticket {};\n    match t {\n        Ticket {} if false => Ticket {},\n        other => other,\n    }\n}\n",
+    ),
+    (
+        "top-lin-result-seq.ves",
+        "linear struct Ticket {}\nfn main() -> ChunkSeq[u64] {\n    ChunkSeq::new[u64]()\n}\n",
+    ),
+    (
+        "top-lin-result-i32.ves",
+        "linear struct Ticket {}\nfn main() -> i32 {\n    let Ticket {} = Ticket {};\n    let x: i32 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-i128.ves",
+        "linear struct Ticket {}\nfn main() -> i128 {\n    let Ticket {} = Ticket {};\n    let x: i128 = 5;\n    x\n}\n",
+    ),
+    (
+        "top-lin-result-u8.ves",
+        "linear struct Ticket {}\nfn main() -> (u8, bool) {\n    let Ticket {} = Ticket {};\n    (7, true)\n}\n",
+    ),
+    (
+        "top-lin-many.ves",
+        "linear struct Ticket {}\nfn b10() -> i64 {\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    0\n}\nfn b100() -> i64 {\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    0\n}\nfn b1000() -> i64 {\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    0\n}\nfn main() -> Ticket {\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b100();\n    Ticket {}\n}\n",
+    ),
+    (
+        "top-lin-exact.ves",
+        "linear struct Ticket {}\nfn b10() -> i64 {\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    let Ticket {} = Ticket {};\n    0\n}\nfn b100() -> i64 {\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    let _ = b10();\n    0\n}\nfn b1000() -> i64 {\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    let _ = b100();\n    0\n}\nfn main() -> Ticket {\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    let _ = b1000();\n    Ticket {}\n}\n",
+    ),
+];
+
+/// The fuel of a linear `tool-facts top` case.
+const TOP_LINEAR_FUEL: &str = "5000000";
+
+/// The `tool-facts top` cases: the arguments after `tool-facts`.
+const TOP_CASES: &[&[&str]] = &[
+    &["top"],
+    &["top", "--out", "{out}", "--source", "{dir}/top-ok.ves"],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "abc",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "18446744073709551616",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "+100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "0",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "nope",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "--fuel",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-two.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-two.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-args.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-args.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-effect.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-handled.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-loop.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-sum.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100000",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-sum.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "40",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/broken.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/unchecked.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/not-utf8.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/missing.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{dir}/no-such-dir/facts.json",
+        "--source",
+        "{dir}/top-ok.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-linear.ves",
+        "--entry",
+        "main",
+        "--fuel",
+        "100",
+    ],
+    &[
+        "top",
+        "--out",
+        "{out}",
+        "--source",
+        "{dir}/top-linear.ves",
+        "--entry",
+        "go",
+        "--fuel",
+        "100",
+    ],
+];
+/// At least this many `tool-facts top` cases must answer (not decline).
+const MIN_TOOL_FACTS_TOP_ANSWERS: usize = 35;
+
+/// `vesper tool-facts top` answers as recorded: the status, both streams and
+/// the facts file with its measured time masked.
+fn check_tool_facts_top(judge: &mut Judge) {
+    let dir = judge.dir;
+    let fixtures = dir.join("tool-facts-top");
+    std::fs::create_dir_all(&fixtures).unwrap();
+    tool_facts_fixtures(&fixtures);
+    for (name, source) in TOP_FIXTURES.iter().chain(TOP_LINEAR_FIXTURES) {
+        std::fs::write(fixtures.join(name), source).unwrap();
+    }
+    let fixtures_text = fixtures.to_string_lossy().into_owned();
+    let out = dir.join("top-facts.json");
+    let linear_cases: Vec<Vec<String>> = TOP_LINEAR_FIXTURES
+        .iter()
+        .map(|(name, _)| {
+            ["top", "--out", "{out}", "--source"]
+                .iter()
+                .map(|a| a.to_string())
+                .chain([
+                    format!("{{dir}}/{name}"),
+                    "--entry".to_string(),
+                    "main".to_string(),
+                    "--fuel".to_string(),
+                    TOP_LINEAR_FUEL.to_string(),
+                ])
+                .collect()
+        })
+        .collect();
+    let cases: Vec<Vec<String>> = TOP_CASES
+        .iter()
+        .map(|case| case.iter().map(|a| a.to_string()).collect())
+        .chain(linear_cases)
+        .collect();
+    for case in &cases {
+        let _ = std::fs::remove_file(&out);
+        let template: Vec<String> = std::iter::once("tool-facts".to_string())
+            .chain(case.iter().cloned())
+            .collect();
+        let args: Vec<String> = template
+            .iter()
+            .map(|a| {
+                a.replace("{out}", &out.to_string_lossy())
+                    .replace("{dir}", &fixtures_text)
+            })
+            .collect();
+        let settle = Settle {
+            outputs: vec![out.clone()],
+            key: Some(template.join(" ")),
+            tokens: vec![
+                (out.to_string_lossy().into_owned(), "{out}"),
+                (fixtures_text.clone(), "{dir}"),
+            ],
+            ..Settle::default()
+        };
+        judge.run(FAMILY_TOOL_FACTS_TOP, &args, dir, &settle);
+    }
+    eprintln!(
+        "tool-facts top: {} answered, {} declined",
+        judge.answered(FAMILY_TOOL_FACTS_TOP),
+        judge
+            .declined
+            .get(FAMILY_TOOL_FACTS_TOP)
+            .copied()
+            .unwrap_or(0)
+    );
+    judge.assert_family(
+        "tool-facts top",
+        FAMILY_TOOL_FACTS_TOP,
+        MIN_TOOL_FACTS_TOP_ANSWERS,
+    );
+}
+
 /// What a helper check settles each command against: the Rust-free `vesper`
 /// and the recorded answers (check), or the reference compiler that the
 /// answers are recorded from (record), or a second run of the reference that
@@ -2796,6 +3748,30 @@ const ROOT_DIR: &str = "$DIR";
 /// Separates stdout from the bytes of an output file in a row.
 const OUTPUT_MARK: &[u8] = b"\n--- output file\n";
 const OUTPUT_MISSING: &[u8] = b"<not written>";
+
+/// The key of a run's measured time in a `top` facts document.
+const ELAPSED_KEY: &[u8] = b"\"elapsed_ns\":";
+
+/// `bytes` with each measured time (`"elapsed_ns":<digits>`) written as 0: it
+/// differs on every run.
+fn mask_elapsed(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(ELAPSED_KEY) {
+            out.extend_from_slice(ELAPSED_KEY);
+            out.push(b'0');
+            at += ELAPSED_KEY.len();
+            while at < bytes.len() && bytes[at].is_ascii_digit() {
+                at += 1;
+            }
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    out
+}
 
 fn replace_bytes(hay: &[u8], needle: &[u8], with: &[u8]) -> Vec<u8> {
     if needle.is_empty() {
@@ -2850,7 +3826,7 @@ impl<'a> Judge<'a> {
         for (root, token) in [(self.dir, ROOT_DIR), (self.repo, ROOT_REPO)] {
             out = replace_bytes(&out, root.to_string_lossy().as_bytes(), token.as_bytes());
         }
-        out
+        mask_elapsed(&out)
     }
 
     /// Runs `args` in `cwd` on this judge's side and settles the answer with
@@ -3075,6 +4051,7 @@ fn run_helpers(judge: &mut Judge) {
     check_forge_programs(judge);
     check_doc_json(judge);
     check_tool_facts(judge);
+    check_tool_facts_top(judge);
 }
 
 /// The key of a plain `check` of a corpus source: the one command whose
@@ -3098,7 +4075,7 @@ fn cli_front_answers_as_recorded() {
         let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         let mut families = Families(BTreeMap::new());
@@ -3310,7 +4287,7 @@ fn cli_emit_lean_answers_generator_fixtures() {
         let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         let emit_path = |path: &str| {

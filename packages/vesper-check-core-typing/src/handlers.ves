@@ -7,15 +7,16 @@ use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{EffNode, debug_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
     BARRIER_CLAUSE, BARRIER_REGION, Bind, Ck, EffDecl, FLOOR_BODY, FLOOR_CLAUSE, Ex,
-    HANDLER_CONTINUATION, HANDLER_ROW_CARRIER, HandlerObs, Inst, bind_mode, cap_label, clause_at,
-    constrain_literals, effect_decl, expect_type, expr, expr_expected, handler_label,
-    handler_observing, holds_wide, inc32w, is_capability_effect, is_named, join, note,
-    observe_handled, put, put_u64, region_block, same_inst_args
+    HANDLER_CONTINUATION, HANDLER_ROW_CARRIER, HandlerObs, Inst, bind_mode, cap_label,
+    check_clause_borrows, clause_at, constrain_literals, effect_decl, expect_type, expr,
+    expr_expected, handler_label, handler_observing, holds_wide, inc32w, is_capability_effect,
+    is_named, join, note, observe_handled, put, put_u64, region_block, same_inst_args
 };
-use self::report::{error, escape_error, fail, help};
+use self::report::{ANNOTATION_CLOSURE, annotation_site, error, escape_error, fail, help};
 use self::relations::{item, unresolved};
 use self::patterns::{irrefutable};
 use self::methods::{is_qualified};
+use self::vectors::{is_isa_profile_handler};
 use self::regions::{contains_capability, region_active};
 use self::moves::{handler_outer};
 
@@ -43,11 +44,19 @@ fn handler_effects(ex: Ex) -> u32 {
 // body and clauses, and the enclosing handler observes its outgoing
 // effects (`world.handler_effects` at the fixed point).
 pub fn handle_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    // `Checker::valid_type` of the handler's effect type arguments comes first,
+    // an annotation site like a closure's.
+    if ex.m != 0 {
+        annotation_site(inout ck, ex.start, ex.end, ANNOTATION_CLOSURE);
+    }
     let obs_mark = ck.handler_observed.len();
     let handlers_mark = ck.handler_obs.len();
     handler_outer(inout ck, ex);
     let r#out = handle_checked(inout ck, ex, expected);
     let observed = ck.handler_obs.len() != handlers_mark;
+    if observed && !ck.skip {
+        check_clause_borrows(inout ck, ex);
+    }
     let outgoing = if !ck.skip && observed {
         outgoing_row(inout ck)
     } else {
@@ -359,9 +368,10 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         region = true;
     }
     // `Checker::handle`: a capability effect has no handler to discharge it
-    // (E0701). `Isa[P]` carries a profile argument, which has rules of its own.
+    // (E0701). `Isa[P]` carries a profile argument: a valid profile is
+    // rejected like any capability, any other argument has rules of its own.
     if is_capability_effect(in ck, ex.y) {
-        if ex.m != 0 {
+        if ex.m != 0 && !is_isa_profile_handler(in ck, ex.y, u32_at(in ck.targs, w(ex.b)), ex.m) {
             ck.skip = true;
             return hole;
         }
@@ -687,7 +697,7 @@ fn bind_continuation(inout ck: Ck, pat: u32, ty: u32) {
 // The operation's own name in an `Eff::op` symbol: the text after its last
 // path separator, or all of it when the symbol is already the bare name (as
 // the editor session's table may hold it).
-fn op_short_name(inout ck: Ck, full: u32) -> u32 {
+pub fn op_short_name(inout ck: Ck, full: u32) -> u32 {
     let mut text = ChunkSeq::new[u8]();
     ck.ctx.names.write(full, inout text);
     let mut skip: u64 = 0;

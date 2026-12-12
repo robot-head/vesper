@@ -3578,6 +3578,8 @@ const HEADERLESS_TAPE: &[u8] = b"ff\nff\n";
 const WRONG_HEADER_TAPE: &[u8] = b"vesper-crucible-tape/9\nff\n";
 const BAD_VALUE_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nxyz\n";
 const FUZZ_FILES: &[(&str, &[u8])] = &[("fuzz.ves", FUZZ_MODULE), ("magic.ves", MAGIC_MODULE)];
+const FUZZ_SCRIPT: &[u8] = b"\xef\xbb\xbf#!/usr/bin/env vesper\r\n//! Counterexamples.\r\nfn midpoint(a:u8,b:u8)->u8 eff [Fail[ArithOverflow]]{(a+b)/2}\n";
+const REFUTE_MANIFEST: &[u8] = b"//! ```loom\r\n//! [package]\r\n//! name = \"sample\"\r\n//! ```\r\nfn positive(x:i64)->bool{x>0}\n";
 const FUZZ_BROKEN_FILES: &[(&str, &[u8])] =
     &[("fuzz.ves", FUZZ_MODULE), ("broken.ves", BROKEN_MODULE)];
 const FUZZ_CORPUS_FILES: &[(&str, &[u8])] = &[
@@ -4077,6 +4079,17 @@ const FUZZ_CASES: &[Case] = &[
         FUZZ_FILES,
         &[],
     ),
+    with_files(
+        &[
+            "script.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("script.ves", FUZZ_SCRIPT)],
+        &["out.ves"],
+    ),
 ];
 
 const REFUTE_CASES: &[Case] = &[
@@ -4276,6 +4289,17 @@ const REFUTE_CASES: &[Case] = &[
         FUZZ_BROKEN_FILES,
         &["broken.ves"],
     ),
+    with_files(
+        &[
+            "manifest.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("manifest.ves", REFUTE_MANIFEST)],
+        &["out.ves"],
+    ),
 ];
 
 /// The source file and the card of a `vesper-shot` case.
@@ -4396,6 +4420,29 @@ fn shot_limit_sources() -> Vec<&'static [u8]> {
 }
 
 /// Each way of drawing a card that works from any source.
+/// Cards whose text HarfBuzz normalizes, reorders or hides: combining marks
+/// and the letters they compose, default-ignorable characters, the fixed-width
+/// spaces and the fraction slash.
+const SHOT_SHAPING: &[&[u8]] = &[
+    "fn main() {\n    // e\u{301} a\u{300}\u{323} o\u{308} \u{1d5} \u{1e69} x\u{34f}\u{301} \u{0301}\n}\n"
+        .as_bytes(),
+    "fn \u{c5}\u{c7}\u{f1}() {\n    let s = \"A\u{30a} C\u{327} n\u{303} \u{1d6} \u{1ea5} \u{1ea1}\u{302}\u{301}\";\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // a\u{200b}b c\u{200c}d e\u{200d}f g\u{ad}h i\u{2060}j k\u{fe0f}l\n    let x = 1; //^! n\u{200b}ote\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // a\u{2000}b\u{2001}c\u{2002}d\u{2003}e\u{2004}f\u{2005}g\u{2006}h\u{2007}i\u{2008}j\u{2009}k\u{200a}l\u{a0}m\u{202f}n\u{205f}o\u{3000}p\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // 1\u{2044}2 12\u{2044}34 a\u{2044}b 5\u{2044} \u{2044}6 7\u{2044}8\u{2044}9\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // -\u{ad}> =\u{200b}= <\u{34f}= !\u{301}= -> => == != <= >= :: ..\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{1f468}\u{200d}\u{1f469} \u{1f44d}\u{1f3fb} \u{1f1e6}\u{1f1e7} 2\u{fe0f}\u{20e3} \u{2764}\u{fe0f} \u{e0020}\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{3b1}\u{301} \u{3b9}\u{308}\u{301} \u{43a}\u{306} \u{438}\u{306} \u{4e2d}\n}\n"
+        .as_bytes(),
+    "fn main() {\n    // \u{ac00}\u{d55c} \u{3131} \u{d55c}\u{ae00} a\u{c548}\u{b155}\n}\n".as_bytes(),
+];
+
 const SHOT_FORMATS: &[&[&str]] = &[
     &["--no-cache"],
     &["--no-cache", "--json"],
@@ -4409,6 +4456,70 @@ const SHOT_FORMATS: &[&[&str]] = &[
         "--json",
     ],
 ];
+
+const SHOT_PNG_OUTPUT: &str = "out.png";
+/// The cache store of the cache cases, in the case's directory.
+const SHOT_STORE: &str = "cache";
+/// The layout marker of a store, and the record of a card of
+/// `SHOT_VERIFY_OK` drawn as SVG with the default theme (in the shard its key
+/// gives), whose output object a store of these two files lacks.
+const SHOT_STORE_MARKER: &[u8] = b"vesper-loom-cas layout 1\n";
+const SHOT_RECORD_PATH: &str =
+    "cache/derivations/v1/c5/c58a99917b5de6408913f5f0c666ff71069452ace92798324907eabdde80cfba";
+const SHOT_RECORD: &[u8] = b"VLDR\x01\x00\x00\x00\x03\x01\x85\x9c\x09\xe2&\xb8\xb4\xb5\xef\xae\x1f\xf7Z\x9eu\x1d\xb3\xff\xd5h1f\x91\xf5\xa5\xfc$\xe1A=\xe9\xadVLDI\x01\x00\x00\x00\x03\x0b\x00\x00\x00vesper-shot\x13\x00\x00\x00vesper-shot-cache/1\x00\x02\x00\x00\x00\x06\x00\x00\x00format\x03\x00\x00\x00svg\x03\x00\x00\x00key@\x00\x00\x009b3909aa5a98748294e35fd317b5739d55cf2de05e2f42b7783e13b485c4a0ce\x01\x00\x00\x00\x06\x00\x00\x00source\x01\x01\xc1\x5c\xd9y\x09\x98\xc5{\xbc\x86\x1bg\x0d\xa4\xfdu\x0a:jIz\xc2\x92\x16\x12eEr\xae\xbaKZ";
+/// The flags of a run that draws into the store, and what changes between
+/// the run that fills it and the run that reads it: (first flags, second
+/// flags, output).
+const SHOT_CACHE_RUNS: &[(&[&str], &[&str], &str)] = &[
+    (&[], &[], SHOT_OUTPUT),
+    (&[], &["--json"], SHOT_OUTPUT),
+    (&["--json"], &["--json"], SHOT_OUTPUT),
+    (&[], &["--theme", "dawn"], SHOT_OUTPUT),
+    (&[], &["--embed-font", "--json"], SHOT_OUTPUT),
+    (&[], &["--title", "another"], SHOT_OUTPUT),
+    (&["--verify"], &["--verify", "--json"], SHOT_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "2", "--json"], SHOT_PNG_OUTPUT),
+    (&["--dpi", "2"], &["--dpi", "3", "--json"], SHOT_PNG_OUTPUT),
+];
+/// A string of this many characters makes a card of about 2,600 pixels.
+const SHOT_WIDE_CHARS: usize = 300;
+/// Scaled by 4 it is wider than a pixmap fills at once; by 2 it is not.
+const SHOT_WIDE_DPIS: [&str; 2] = ["2", "4"];
+
+/// The PNG formats: both themes, every scale, text and JSON.
+const SHOT_PNG_FORMATS: &[&[&str]] = &[
+    &["--no-cache"],
+    &["--no-cache", "--json", "--theme", "dawn"],
+    &["--no-cache", "--dpi", "2"],
+    &["--no-cache", "--dpi", "3", "--json"],
+    &[
+        "--no-cache",
+        "--dpi",
+        "4",
+        "--theme",
+        "dawn",
+        "--title",
+        "A <b> & \"c\"",
+    ],
+];
+
+/// The cards drawn as PNG: queries and notes (callouts and pins), a linear
+/// token (the wavy underline), ligatures, other scripts, tabs and a long line.
+const SHOT_PNG_SOURCES: &[&[u8]] = &[
+    SHOT_QUERY,
+    SHOT_NOTES,
+    SHOT_COUNTER,
+    SHOT_LIGATURES,
+    SHOT_UNICODE,
+    SHOT_TABS,
+    SHOT_BLANKS,
+];
+
+/// The shaping cards drawn as PNG files too.
+/// How many of the PNG formats the shaping cards use.
+const SHOT_SHAPING_PNG_FORMATS: usize = 3;
+const SHOT_SHAPING_PNG: &[usize] = &[0, 1, 2, 3, 4, 7, 8];
 
 /// The cases that vary in the source: each format over the sources that
 /// render, and the sources that do not.
@@ -4441,6 +4552,109 @@ fn shot_generated() -> Vec<Case> {
             cases.push(with_files(args, files, &[SHOT_OUTPUT]));
         }
     }
+    // The same cards as PNG files: compared by decoded pixels.
+    for &source in SHOT_PNG_SOURCES {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_PNG_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+        }
+    }
+    // Cards that need HarfBuzz's normalization, mark placement and spaces.
+    for (n, &source) in SHOT_SHAPING.iter().enumerate() {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for format in SHOT_FORMATS {
+            let mut args: Vec<&'static str> = format.to_vec();
+            args.extend([SHOT_FILE, "-o", SHOT_OUTPUT]);
+            let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+            cases.push(with_files(args, files, &[SHOT_OUTPUT]));
+        }
+        if SHOT_SHAPING_PNG.contains(&n) {
+            for format in SHOT_PNG_FORMATS.iter().take(SHOT_SHAPING_PNG_FORMATS) {
+                let mut args: Vec<&'static str> = format.to_vec();
+                args.extend([SHOT_FILE, "-o", SHOT_PNG_OUTPUT]);
+                let args: &'static [&'static str] = Box::leak(args.into_boxed_slice());
+                cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+            }
+        }
+    }
+    // A card wider than the 8191 device pixels a pixmap is filled in one go.
+    let wide: &'static [u8] = Box::leak(
+        format!(
+            "fn main() {{ let s = \"{}\"; }}\n",
+            "w".repeat(SHOT_WIDE_CHARS)
+        )
+        .into_bytes()
+        .into_boxed_slice(),
+    );
+    let files: &'static [(&'static str, &'static [u8])] = Box::leak(Box::new([(SHOT_FILE, wide)]));
+    for dpi in SHOT_WIDE_DPIS {
+        let args: &'static [&'static str] = Box::leak(Box::new([
+            "--no-cache",
+            "--dpi",
+            dpi,
+            SHOT_FILE,
+            "-o",
+            SHOT_PNG_OUTPUT,
+        ]));
+        cases.push(with_files(args, files, &[SHOT_PNG_OUTPUT]));
+    }
+    // The cache: a first run draws the card into the store, a second finds it
+    // there or, when the key differs, draws again.
+    let leaked = |parts: &[&'static str], tail: &[&'static str]| -> &'static [&'static str] {
+        let mut all: Vec<&'static str> = vec!["--store", SHOT_STORE];
+        all.extend(parts);
+        all.extend(tail);
+        Box::leak(all.into_boxed_slice())
+    };
+    for source in [SHOT_VERIFY_OK, SHOT_NOTES] {
+        let files: &'static [(&'static str, &'static [u8])] =
+            Box::leak(Box::new([(SHOT_FILE, source)]));
+        for &(first, second, output) in SHOT_CACHE_RUNS {
+            let tail = [SHOT_FILE, "-o", output];
+            let setup: &'static [&'static [&'static str]] =
+                Box::leak(Box::new([leaked(first, &tail)]));
+            let outputs: &'static [&'static str] = Box::leak(Box::new([output]));
+            cases.push(after(setup, leaked(second, &tail), files, outputs));
+        }
+    }
+    // Stores that cannot be used, and records that do not hold up.
+    let bad_stores: [&'static [(&'static str, &'static [u8])]; 4] = [
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            (SHOT_STORE, b"not a directory"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", b"other layout\n"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, b"not a record"),
+        ],
+        &[
+            (SHOT_FILE, SHOT_VERIFY_OK),
+            ("cache/LAYOUT", SHOT_STORE_MARKER),
+            (SHOT_RECORD_PATH, SHOT_RECORD),
+        ],
+    ];
+    for files in bad_stores {
+        cases.push(with_files(
+            leaked(&[], &[SHOT_FILE, "-o", SHOT_OUTPUT]),
+            files,
+            &[SHOT_OUTPUT],
+        ));
+    }
+    cases.push(with_files(
+        &["--store", "missing/store", SHOT_FILE, "-o", SHOT_OUTPUT],
+        Box::leak(Box::new([(SHOT_FILE, SHOT_VERIFY_OK)])),
+        &[SHOT_OUTPUT],
+    ));
     // The doctest verdict: passing, failing the run, failing the check, and
     // a fence in the example.
     for source in [
@@ -4606,7 +4820,3918 @@ const SHOT_CASES: &[Case] = &[
     ),
 ];
 
+// The cases of `vesper publish` that end before the solution, audit, proof, attestation and CAS gates (#7073); manifests, sources and baseline interfaces (fixtures/publish, written by the shipped compiler) are constants.
+const M_V101: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V110: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.1.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V200: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"2.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_V100: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.0\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_RC: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.1.0-rc.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_CEIL_FAIL: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Fail[ArithOverflow]\"]\nforbid_unsafe_ffi = true\n";
+const M_CEIL_FFI: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Ffi[LibA]\"]\nforbid_unsafe_ffi = true\n";
+const M_OPEN_FFI: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Ffi[LibA]\"]\nforbid_unsafe_ffi = false\n";
+const M_BAD_NAME: &[u8] = b"[package]\nname = \"plain\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const M_BAD_CEIL: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = [\"Warp\"]\nforbid_unsafe_ffi = true\n";
+const M_SYNTAX: &[u8] = b"[package\nname = 1\n";
+const M_EMPTY: &[u8] = b"";
+const M_MISSING_FIELD: &[u8] = b"[package]\nname = \"@test/package\"\n";
+const M_BADUTF8: &[u8] = b"[package]\nname = \"@test/package\"\n# \xff\xfe\n";
+const S_BASE: &[u8] = b"fn answer() -> i64 { 42 }\n";
+const S_MINOR: &[u8] = b"fn answer() -> i64 { 42 }\nfn extra() -> i64 { 1 }\n";
+const S_MAJOR: &[u8] = b"fn answer() -> i32 { 42 }\n";
+const S_SYNTAX: &[u8] = b"fn answer( -> i64 { 42 }\n";
+const S_TYPE: &[u8] = b"fn answer() -> i64 { true }\n";
+const S_FAIL: &[u8] = b"fn oops(x: i64) -> i64 eff [Fail[ArithOverflow]] {\n    x\n}\n";
+const S_FFI: &[u8] = b"effect Ffi[L] { fn call() -> i64; }\nstruct LibA {}\nfn foreign() -> i64 eff [Ffi[LibA]] { 1 }\n";
+const S_UNSAFE: &[u8] =
+    b"effect UnsafeFfi { fn call() -> i64; }\nfn unsafe_foreign() -> i64 eff [UnsafeFfi] { 1 }\n";
+const S_BADUTF8: &[u8] = b"fn answer() -> i64 { 42 } // \xff\xfe\n";
+const BASE_VHIR: &[u8] = include_bytes!("fixtures/publish/base.vhir");
+const MINOR_VHIR: &[u8] = include_bytes!("fixtures/publish/minor.vhir");
+const MAJOR_VHIR: &[u8] = include_bytes!("fixtures/publish/major.vhir");
+const B_EMPTY: &[u8] = b"";
+const B_BRACE: &[u8] = b"{";
+const B_LIST: &[u8] = b"[]";
+const B_NO_EXPORTS: &[u8] = b"{\"schema_version\": 1, \"semantics_version\": 2}";
+const B_BAD_SCHEMA: &[u8] =
+    b"{\"schema_version\": \"one\", \"semantics_version\": 2, \"exports\": {}}";
+const B_TRAILING: &[u8] = b"{\"schema_version\": 1, \"semantics_version\": 2, \"exports\": {}} x";
+
+// The solution, SBOM and audit gates (#7073).
+const L_OK: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_DEP: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{\"@test/dep\":{\"version\":\"^1.0\"}}}},{\"manifest\":{\"package\":{\"name\":\"@test/dep\",\"version\":\"1.2.0\",\"edition\":\"2026\",\"license\":\"MIT\",\"capability_ceiling\":[]},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_DEP_NOLICENSE: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{\"@test/dep\":{\"version\":\"^1.0\"}}}},{\"manifest\":{\"package\":{\"name\":\"@test/dep\",\"version\":\"1.2.0\",\"edition\":\"2026\",\"license\":null,\"capability_ceiling\":[]},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_STALE: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.0\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_STALE_MANIFEST: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"MIT\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_OTHER_ROOT: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/other\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/other\",\"version\":\"1.0.0\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}},{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_MISSING_DEP: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{\"@test/dep\":{\"version\":\"^1.0\"}}}}],\"system_packages\":[]}";
+const L_NO_ROOTS: &[u8] = b"{\"schema_version\":1,\"roots\":[],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_UNUSED: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}},{\"manifest\":{\"package\":{\"name\":\"@test/spare\",\"version\":\"2.0.0\",\"edition\":\"2026\",\"license\":\"MIT\",\"capability_ceiling\":[]},\"dependencies\":{}}}],\"system_packages\":[]}";
+const L_SYNTAX: &[u8] = b"{";
+const L_EMPTY: &[u8] = b"";
+const L_FIELD: &[u8] = b"{\"schema_version\":\"one\"}";
+const L_TRAILING: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]} x";
+const L_SPACED: &[u8] = b"{ \"schema_version\" : 1 , \"roots\" : [ {\"name\":\"@test/package\",\"version\":\"^1\"} ] , \"packages\" : [ {\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.0.1\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}} ] , \"system_packages\" : [ ] }\n";
+const M_DEP: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.0.1\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n\n[dependencies.\"@test/dep\"]\nversion = \"^1.0\"\n";
+const ADV_CLEAN: &[u8] =
+    b"{\"schema_version\":1,\"catalog_id\":\"empty\",\"advisories\":[],\"native_licenses\":[]}";
+const ADV_VULN: &[u8] = b"{\"schema_version\":1,\"catalog_id\":\"vuln\",\"advisories\":[{\"id\":\"LOCAL-1\",\"package\":{\"ecosystem\":\"vesper\",\"name\":\"@test/dep\"},\"affected\":[{\"introduced\":\"1.0.0\",\"fixed\":\"1.5.0\",\"include_prerelease\":true}],\"severity\":\"high\",\"summary\":\"a \\\"local\\\" advisory\"}],\"native_licenses\":[]}";
+const ADV_FIXED: &[u8] = b"{\"schema_version\":1,\"catalog_id\":\"fixed\",\"advisories\":[{\"id\":\"LOCAL-2\",\"package\":{\"ecosystem\":\"vesper\",\"name\":\"@test/dep\"},\"affected\":[{\"introduced\":\"1.0.0\",\"fixed\":\"1.2.0\",\"include_prerelease\":false}],\"severity\":\"critical\",\"summary\":\"fixed\"}],\"native_licenses\":[]}";
+const ADV_BAD: &[u8] = b"{";
+const ADV_FIELD: &[u8] = b"{\"schema_version\":1,\"catalog_id\":2}";
+const POL_OK: &[u8] = b"{\"schema_version\":1,\"minimum_severity\":\"low\",\"allowed_licenses\":[\"Apache-2.0\",\"MIT\"]}";
+const POL_DENY: &[u8] =
+    b"{\"schema_version\":1,\"minimum_severity\":\"low\",\"allowed_licenses\":[\"Apache-2.0\"]}";
+const POL_HIGH: &[u8] = b"{\"schema_version\":1,\"minimum_severity\":\"critical\",\"allowed_licenses\":[\"Apache-2.0\",\"MIT\"]}";
+const POL_BAD: &[u8] = b"{";
+const POL_FIELD: &[u8] = b"{\"schema_version\":1,\"minimum_severity\":\"low\"}";
+
+// The proof and attestation gates (#7073).
+const M_ATT: &[u8] = b"[package]\nname = \"@test/package\"\nversion = \"1.2.3+source\"\nedition = \"2026\"\nlicense = \"Apache-2.0\"\ncapability_ceiling = []\nforbid_unsafe_ffi = true\n";
+const L_ATT: &[u8] = b"{\"schema_version\":1,\"roots\":[{\"name\":\"@test/package\",\"version\":\"^1\"}],\"packages\":[{\"manifest\":{\"package\":{\"name\":\"@test/package\",\"version\":\"1.2.3+source\",\"edition\":\"2026\",\"license\":\"Apache-2.0\",\"capability_ceiling\":[],\"forbid_unsafe_ffi\":true},\"dependencies\":{}}}],\"system_packages\":[]}";
+const S_OTHER: &[u8] = b"fn answer() -> i64 { 43 }\n";
+const J_BRACE: &[u8] = b"{";
+const J_FIELD: &[u8] = b"{\"schema_version\":1}";
+const A_IDENTITY: &[u8] = include_bytes!("fixtures/attest/identity.json");
+const A_IDENTITY_OTHER: &[u8] = include_bytes!("fixtures/attest/identity-other.json");
+const A_IDENTITY_TREE: &[u8] = include_bytes!("fixtures/attest/identity-tree.json");
+const A_POLICY: &[u8] = include_bytes!("fixtures/attest/policy.json");
+const A_POLICY_REVOKED: &[u8] = include_bytes!("fixtures/attest/policy-revoked.json");
+const A_POLICY_THREE: &[u8] = include_bytes!("fixtures/attest/policy-three.json");
+const A_BUNDLE: &[u8] = include_bytes!("fixtures/attest/bundle.json");
+const A_BUNDLE_TAMPERED: &[u8] = include_bytes!("fixtures/attest/bundle-tampered.json");
+const A_ARTIFACT: &[u8] = include_bytes!("fixtures/attest/artifact.bin");
+
+const PUBLISH_CASES: &[Case] = &[
+    args(&["--help"]),
+    args(&["-h"]),
+    args(&["main.ves", "--help"]),
+    args(&[]),
+    args(&["--nope"]),
+    args(&["a.ves", "b.ves", "--initial"]),
+    args(&["main.ves"]),
+    args(&["main.ves", "--initial", "--baseline", "x.vhir"]),
+    args(&["main.ves", "--initial", "--old-version", "1.0.0"]),
+    args(&["main.ves", "--baseline", "x.vhir"]),
+    args(&["main.ves", "--old-version", "1.0.0"]),
+    args(&["main.ves", "--initial", "--advisories", "a.json"]),
+    args(&["main.ves", "--initial", "--audit-policy", "p.json"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--advisories",
+        "a.json",
+        "--audit-policy",
+        "p.json",
+    ]),
+    args(&["main.ves", "--initial", "--olean-root", "x"]),
+    args(&["main.ves", "--initial", "--olean-module", "M"]),
+    args(&["main.ves", "--initial", "--theorem", "M.t"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--olean-root",
+        "x",
+        "--olean-module",
+        "M",
+    ]),
+    args(&["main.ves", "--initial", "--expected", "e.json"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--expected",
+        "e.json",
+        "--policy",
+        "p.json",
+    ]),
+    args(&["main.ves", "--initial", "--artifact", "a.bin"]),
+    args(&["main.ves", "--initial", "--at", "5"]),
+    args(&["main.ves", "--initial", "--manifest"]),
+    args(&["main.ves", "--initial", "--baseline"]),
+    args(&["main.ves", "--initial", "--old-version"]),
+    args(&["main.ves", "--initial", "--solution"]),
+    args(&["main.ves", "--initial", "--advisories"]),
+    args(&["main.ves", "--initial", "--audit-policy"]),
+    args(&["main.ves", "--initial", "--olean-root"]),
+    args(&["main.ves", "--initial", "--olean-module"]),
+    args(&["main.ves", "--initial", "--theorem"]),
+    args(&["main.ves", "--initial", "--allow-axiom"]),
+    args(&["main.ves", "--initial", "--lean"]),
+    args(&["main.ves", "--initial", "--timeout"]),
+    args(&["main.ves", "--initial", "--expected"]),
+    args(&["main.ves", "--initial", "--policy"]),
+    args(&["main.ves", "--initial", "--bundle"]),
+    args(&["main.ves", "--initial", "--artifact"]),
+    args(&["main.ves", "--initial", "--at"]),
+    args(&["main.ves", "--initial", "--store"]),
+    args(&["main.ves", "--initial", "-o"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--manifest",
+        "a",
+        "--manifest",
+        "b",
+    ]),
+    args(&["main.ves", "--initial", "--manifest", "a", "--manifest"]),
+    args(&["main.ves", "--baseline", "a", "--baseline", "b"]),
+    args(&["main.ves", "--old-version", "1", "--old-version", "2"]),
+    args(&["main.ves", "--solution", "a", "--solution", "b"]),
+    args(&["main.ves", "--advisories", "a", "--advisories", "b"]),
+    args(&["main.ves", "--audit-policy", "a", "--audit-policy", "b"]),
+    args(&["main.ves", "--olean-root", "a", "--olean-root", "b"]),
+    args(&["main.ves", "--olean-root", "a", "--olean-root"]),
+    args(&["main.ves", "--olean-module", "a", "--olean-module", "b"]),
+    args(&["main.ves", "--lean", "a", "--lean", "b"]),
+    args(&["main.ves", "--timeout", "5", "--timeout", "6"]),
+    args(&["main.ves", "--timeout", "5", "--timeout"]),
+    args(&["main.ves", "--expected", "a", "--expected", "b"]),
+    args(&["main.ves", "--policy", "a", "--policy", "b"]),
+    args(&["main.ves", "--bundle", "a", "--bundle", "b"]),
+    args(&["main.ves", "--artifact", "a", "--artifact", "b"]),
+    args(&["main.ves", "--at", "1", "--at", "2"]),
+    args(&["main.ves", "--at", "1", "--at"]),
+    args(&["main.ves", "--store", "a", "--store", "b"]),
+    args(&["main.ves", "--store", "a", "--store"]),
+    args(&["main.ves", "-o", "a", "-o", "b"]),
+    args(&["main.ves", "-o", "a", "-o"]),
+    args(&["main.ves", "--initial", "--timeout", "abc"]),
+    args(&["main.ves", "--initial", "--timeout", "0"]),
+    args(&["main.ves", "--initial", "--timeout", "301"]),
+    args(&["main.ves", "--initial", "--timeout", "-1"]),
+    args(&["main.ves", "--initial", "--timeout", "+5"]),
+    args(&["main.ves", "--initial", "--timeout", "300"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--timeout",
+        "99999999999999999999999",
+    ]),
+    args(&["main.ves", "--initial", "--at", "abc"]),
+    args(&["main.ves", "--initial", "--at", "-3"]),
+    args(&["main.ves", "--initial", "--at", "99999999999999999999999"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "sorryAx"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--allow-axiom",
+        "Lean.ofReduceBool",
+    ]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--allow-axiom",
+        "Lean.trustCompiler",
+    ]),
+    args(&["main.ves", "--initial", "--allow-axiom", "Foo._native.bar"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "_native"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "A._native"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "A._nativeX.b"]),
+    args(&["main.ves", "--initial", "--allow-axiom", "propext"]),
+    args(&["main.ves", "-x"]),
+    args(&["main.ves", "-"]),
+    args(&["main.ves", "--initial", "--json", "--bogus"]),
+    args(&[
+        "main.ves",
+        "--initial",
+        "--json",
+        "--manifest",
+        "absent.toml",
+    ]),
+    args(&["--initial", "--help"]),
+    args(&["--initial", "--bogus", "--help"]),
+    args(&["main.ves", "--initial"]),
+    args(&["main.ves", "--initial", "--manifest", "absent.toml"]),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_V101)], &[]),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101)],
+        &[],
+    ),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_SYNTAX)], &[]),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_EMPTY)], &[]),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_MISSING_FIELD)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_BAD_NAME)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_BAD_CEIL)],
+        &[],
+    ),
+    with_files(&["main.ves", "--initial"], &[("Loom.toml", M_BADUTF8)], &[]),
+    with_files(
+        &["main.ves", "--initial", "--manifest", "dir"],
+        &[("dir/x", M_EMPTY)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BADUTF8)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--manifest", "alt/Pkg.toml"],
+        &[("alt/Pkg.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_SYNTAX)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_SYNTAX)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_TYPE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_TYPE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_UNSAFE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_CEIL_FFI), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_OPEN_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_OPEN_FFI), ("main.ves", S_FFI)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_MINOR)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_V200), ("main.ves", S_MAJOR)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json"],
+        &[("Loom.toml", M_CEIL_FAIL), ("main.ves", S_FAIL)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "-o", "receipt.json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--json", "-o", "receipt.json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    with_files(
+        &["--initial", "--manifest", "Loom.toml", "main.ves", "--json"],
+        &[("Loom.toml", M_RC), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.1.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.1.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_RC),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_RC),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0-rc.1",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0-rc.1",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V100),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_MAJOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MINOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V200),
+            ("main.ves", S_BASE),
+            ("old.vhir", MAJOR_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "not.a.version",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "not.a.version",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "-o",
+            "receipt.json",
+        ],
+        &[
+            ("Loom.toml", M_V110),
+            ("main.ves", S_MINOR),
+            ("old.vhir", BASE_VHIR),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "absent.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_EMPTY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_BRACE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_LIST),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_NO_EXPORTS),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_BAD_SCHEMA),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", B_TRAILING),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--baseline", "dir", "--old-version", "1.0.0"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("dir/x", B_EMPTY),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_SPACED),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_UNUSED),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE_MANIFEST),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OTHER_ROOT),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_MISSING_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_MISSING_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_NO_ROOTS),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_SYNTAX),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_EMPTY),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_FIELD),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_TRAILING),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_SPACED),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_UNUSED),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE_MANIFEST),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OTHER_ROOT),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_MISSING_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_MISSING_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_NO_ROOTS),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_SYNTAX),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_EMPTY),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_FIELD),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_TRAILING),
+        ],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--solution", "Loom.lock", "--json"],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "missing.lock",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "-o",
+            "receipt.json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OK),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "-o",
+            "receipt.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--solution",
+            "Loom.lock",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+            ("Loom.lock", L_STALE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--baseline",
+            "old.vhir",
+            "--old-version",
+            "1.0.0",
+            "--solution",
+            "Loom.lock",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("old.vhir", BASE_VHIR),
+            ("Loom.lock", L_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_VULN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_FIXED),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_VULN),
+            ("policy.json", POL_HIGH),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_DENY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP_NOLICENSE),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OK),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_BAD),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_FIELD),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_BAD),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_FIELD),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_VULN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_FIXED),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_VULN),
+            ("policy.json", POL_HIGH),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_DENY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP_NOLICENSE),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_OK),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_BAD),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_FIELD),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_BAD),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_FIELD),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("advisories.json", ADV_CLEAN),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "advisories.json",
+            "--audit-policy",
+            "policy.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE),
+            ("advisories.json", ADV_CLEAN),
+            ("policy.json", POL_OK),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "a.json",
+            "--audit-policy",
+            "p.json",
+            "-o",
+            "receipt.json",
+        ],
+        &[
+            ("Loom.toml", M_DEP),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_DEP),
+            ("a.json", ADV_CLEAN),
+            ("p.json", POL_OK),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "bad module",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lean",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lean.Foo",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Init.Core",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Std",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lake.Build",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "1x",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "a..b",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            ".a",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "a.",
+            "--theorem",
+            "T",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "bad name",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--theorem",
+            "x.",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--allow-axiom",
+            "bad axiom",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--allow-axiom",
+            "Classical.choice",
+            "--allow-axiom",
+            "1x",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "bad module",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lean",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lean.Foo",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Init.Core",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Std",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lake.Build",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "1x",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "a..b",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            ".a",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "a.",
+            "--theorem",
+            "T",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "bad name",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--theorem",
+            "x.",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--allow-axiom",
+            "bad axiom",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--theorem",
+            "T",
+            "--allow-axiom",
+            "Classical.choice",
+            "--allow-axiom",
+            "1x",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Lean.Foo",
+            "--theorem",
+            "T",
+            "--solution",
+            "Loom.lock",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_STALE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--artifact",
+            "artifact.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+            ("artifact.bin", A_ARTIFACT),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--artifact",
+            "main.ves",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--artifact",
+            "missing.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--artifact",
+            "artifact.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_TREE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+            ("artifact.bin", A_ARTIFACT),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_OTHER),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_TREE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY_REVOKED),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY_THREE),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE_TAMPERED),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_OTHER),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", J_BRACE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", J_BRACE),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", J_BRACE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", J_FIELD),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "sub/main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("sub/main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "we:ird.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("we:ird.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "5",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "5000",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "a.json",
+            "--audit-policy",
+            "p.json",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_ATT),
+            ("a.json", ADV_CLEAN),
+            ("p.json", POL_OK),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+            "--artifact",
+            "artifact.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+            ("artifact.bin", A_ARTIFACT),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+            "--artifact",
+            "main.ves",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+            "--artifact",
+            "missing.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+            "--artifact",
+            "artifact.bin",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_TREE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+            ("artifact.bin", A_ARTIFACT),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_OTHER),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY_TREE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY_REVOKED),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY_THREE),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE_TAMPERED),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_OTHER),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_V101),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", J_BRACE),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", J_BRACE),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", J_BRACE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", J_FIELD),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "sub/main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("sub/main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "we:ird.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("we:ird.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "5",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "5000",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--solution",
+            "Loom.lock",
+            "--advisories",
+            "a.json",
+            "--audit-policy",
+            "p.json",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("Loom.lock", L_ATT),
+            ("a.json", ADV_CLEAN),
+            ("p.json", POL_OK),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "-o",
+            "receipt.json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "-o",
+            "receipt.json",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &["receipt.json"],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "cas"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "deep/er/cas"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "-o",
+            "receipt.json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    after(
+        &[&["main.ves", "--initial", "--store", "cas"]],
+        &["main.ves", "--initial", "--store", "cas"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "main.ves"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "Loom.toml/cas"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "--theorem",
+            "bad name",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "cas", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "deep/er/cas", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "-o",
+            "receipt.json",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &["receipt.json"],
+    ),
+    after(
+        &[&["main.ves", "--initial", "--store", "cas"]],
+        &["main.ves", "--initial", "--store", "cas", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store", "main.ves", "--json"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "Loom.toml/cas",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "--expected",
+            "identity.json",
+            "--policy",
+            "policy.json",
+            "--bundle",
+            "bundle.json",
+            "--at",
+            "150",
+            "--json",
+        ],
+        &[
+            ("Loom.toml", M_ATT),
+            ("main.ves", S_BASE),
+            ("identity.json", A_IDENTITY),
+            ("policy.json", A_POLICY),
+            ("bundle.json", A_BUNDLE),
+        ],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "--theorem",
+            "bad name",
+            "--olean-root",
+            "lean",
+            "--olean-module",
+            "Release.Proof",
+            "--json",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &[
+            "main.ves",
+            "--initial",
+            "--store",
+            "cas",
+            "--store",
+            "other",
+        ],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--initial", "--store"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+    with_files(
+        &["main.ves", "--store", "cas"],
+        &[("Loom.toml", M_V101), ("main.ves", S_BASE)],
+        &[],
+    ),
+];
+
 const TOOLS: &[Tool] = &[
+    Tool {
+        name: "publish",
+        rust: None,
+        package: "vesper-tool-publish",
+        cases: PUBLISH_CASES,
+        generated: no_generated,
+    },
     Tool {
         name: "fuzz",
         rust: None,
@@ -4731,7 +8856,7 @@ fn packages() -> PathBuf {
 
 /// The tools that link `@vesper/crypto`, whose C library the build must be
 /// told where to find (see [`crypto_link_dir`]).
-const NEEDS_CRYPTO: &[&str] = &["attest"];
+const NEEDS_CRYPTO: &[&str] = &["attest", "publish"];
 
 /// The static library of `@vesper/crypto` (`libvesper_crypto_sys.a`), which
 /// a Vesper executable that verifies signatures links: the directory named by
@@ -4832,6 +8957,55 @@ fn without_render_time(bytes: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(rest);
     out
+}
+
+/// A card written as a PNG: the encoder decides the byte count, so the
+/// tools are compared by what the image shows (its size and decoded pixels).
+const PNG_SUFFIX: &str = ".png";
+/// Where the byte count of a PNG card stands in what the tool prints.
+const PNG_BYTES_KEYS: &[&[u8]] = &[b"\"bytes\":", b".png ("];
+
+/// `bytes` with the digits after each of [`PNG_BYTES_KEYS`] replaced by 0.
+fn without_png_size(bytes: &[u8]) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    for key in PNG_BYTES_KEYS {
+        let mut next = vec![];
+        let mut rest = &out[..];
+        while let Some(at) = rest.windows(key.len()).position(|window| window == *key) {
+            let end = at + key.len();
+            next.extend_from_slice(&rest[..end]);
+            next.extend_from_slice(RENDER_TIME_ZERO);
+            let digits = rest[end..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            rest = &rest[end + digits..];
+        }
+        next.extend_from_slice(rest);
+        out = next;
+    }
+    out
+}
+
+/// The text standing for a PNG file: its size, sample layout and the digest
+/// of the decoded pixels; the bytes themselves when they do not decode.
+fn png_pixels(bytes: &[u8]) -> Vec<u8> {
+    decoded_png(bytes).map_or_else(|| bytes.to_vec(), String::into_bytes)
+}
+
+fn decoded_png(bytes: &[u8]) -> Option<String> {
+    let mut reader = png::Decoder::new(bytes).read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(info.buffer_size());
+    Some(format!(
+        "png {}x{} {:?} {:?} pixels blake3:{}",
+        info.width,
+        info.height,
+        info.color_type,
+        info.bit_depth,
+        blake3::hash(&pixels).to_hex()
+    ))
 }
 
 /// What stands for the run directory in a message that names it (its name has
@@ -5095,14 +9269,27 @@ fn run(exe: &Path, case: &Case, dir: &Path) -> Outcome {
         .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
     child.stdin.take().unwrap().write_all(case.stdin).unwrap();
     let output = child.wait_with_output().unwrap();
+    let writes_png = case.outputs.iter().any(|name| name.ends_with(PNG_SUFFIX));
+    let stdout = without_render_time(&without_run_dir(&output.stdout, dir));
     Outcome {
         status: output.status.code(),
-        stdout: without_render_time(&without_run_dir(&output.stdout, dir)),
+        stdout: if writes_png {
+            without_png_size(&stdout)
+        } else {
+            stdout
+        },
         stderr: without_run_dir(&without_staging_names(&output.stderr), dir),
         outputs: case
             .outputs
             .iter()
-            .map(|name| fs::read(dir.join(name)).ok())
+            .map(|name| {
+                let file = fs::read(dir.join(name)).ok();
+                if name.ends_with(PNG_SUFFIX) {
+                    file.map(|bytes| png_pixels(&bytes))
+                } else {
+                    file
+                }
+            })
             .collect(),
     }
 }

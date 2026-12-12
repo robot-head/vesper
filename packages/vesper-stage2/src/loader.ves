@@ -3,6 +3,7 @@
 // `@vesper/check-names-packages::assembly_begin`.
 
 use @vesper/ast::lower::{lower_source};
+use @vesper/check-collect::floats::{float_defined_mask, float_source_masks, float_uses_mask};
 use @vesper/check-collect::prelude::{PARALLEL_FOR, declares_workers, needs_workers, uses_of};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE, GENERATOR_TRAIT_SOURCE_PREFIX};
@@ -183,28 +184,79 @@ fn parse_quoted(in s: Slice[u8], from: u64, end0: u64) -> (u64, u64, bool) {
     (a, q2, true)
 }
 
+const PATH_SLASH: u8 = 47;
+const PATH_BACKSLASH: u8 = 92;
+const PATH_COLON: u8 = 58;
+const PATH_DOT: u8 = 46;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_Z: u8 = 90;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+
+// `path` with each `\` as `/`: a Windows path names its directories the
+// way a Loom.toml path does.
+fn slashed(in path: Slice[u8]) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..path.len() {
+        let c = byte_at(in path, i);
+        r#out.push(if c == PATH_BACKSLASH { PATH_SLASH } else { c });
+    }
+    r#out
+}
+
+fn is_drive_letter(c: u8) -> bool {
+    (c >= ASCII_UPPER_A && c <= ASCII_UPPER_Z) || (c >= ASCII_LOWER_A && c <= ASCII_LOWER_Z)
+}
+
+// The length of the prefix of a `/`-separated path that no `..` can pass:
+// the root `/`, a UNC or verbatim root `//`, or a drive (`C:` and its `/`).
+fn path_prefix_len(in s: Slice[u8]) -> u64 {
+    if byte_at(in s, 0) == PATH_SLASH {
+        return if byte_at(in s, 1) == PATH_SLASH { 2 } else { 1 };
+    }
+    if s.len() >= 2 && is_drive_letter(byte_at(in s, 0)) && byte_at(in s, 1) == PATH_COLON {
+        return if byte_at(in s, 2) == PATH_SLASH { 3 } else { 2 };
+    }
+    0
+}
+
+// `rel` joined onto the directory `base` (an absolute `rel` replaces it),
+// with `.` dropped and `..` folded over the component before it. Both may
+// use `\`. A `..` that has no component to fold over is kept in a relative
+// path (`.` joined with `../x` is `../x`) and dropped at a root.
 fn normalize_dir(in base: Slice[u8], in rel: Slice[u8]) -> ChunkSeq[u8] {
-    let joined = if rel.len() > 0 && byte_at(in rel, 0) == 47 {
+    let rel_slashed = slashed(in rel);
+    let rel_text = rel_slashed.as_slice();
+    let joined = if path_prefix_len(in rel_text) > 0 {
         let mut c = ChunkSeq::new[u8]();
-        c.extend(in rel);
+        c.extend(in rel_text);
         c
     } else {
-        join_path(in base, in rel)
+        let base_slashed = slashed(in base);
+        join_path(in base_slashed.as_slice(), in rel_text)
     };
     let s = joined.as_slice();
-    let abs = s.len() > 0 && byte_at(in s, 0) == 47;
+    let prefix_len = path_prefix_len(in s);
     let mut segs = ChunkSeq::new[ChunkSeq[u8]]();
-    let mut i: u64 = 0;
+    let mut i: u64 = prefix_len;
     loop {
         if i >= s.len() {
             break;
         }
-        let next = find_byte(in s, i, s.len(), 47);
+        let next = find_byte(in s, i, s.len(), PATH_SLASH);
         let seg = s[i..next];
         if seg.len() > 0 && !eq_bytes(in seg, in ".".as_bytes()) {
             if eq_bytes(in seg, in "..".as_bytes()) {
-                if segs.len() > 0 {
+                let top_is_parent = match segs.try_get(wrapping_sub(segs.len(), 1)) {
+                    Option::Some(top) => eq_bytes(in top.as_slice(), in "..".as_bytes()),
+                    Option::None => false,
+                };
+                if segs.len() > 0 && !top_is_parent {
                     segs.truncate(wrapping_sub(segs.len(), 1));
+                } else if prefix_len == 0 {
+                    let mut cp = ChunkSeq::new[u8]();
+                    cp.extend(in seg);
+                    segs.push(sink cp);
                 }
             } else {
                 let mut cp = ChunkSeq::new[u8]();
@@ -215,12 +267,10 @@ fn normalize_dir(in base: Slice[u8], in rel: Slice[u8]) -> ChunkSeq[u8] {
         i = wrapping_add(next, 1);
     }
     let mut r#out = ChunkSeq::new[u8]();
-    if abs {
-        r#out.push(47);
-    }
+    r#out.extend(in s[0..prefix_len]);
     for k in 0..segs.len() {
         if k > 0 {
-            r#out.push(47);
+            r#out.push(PATH_SLASH);
         }
         match segs.try_get(k) {
             Option::Some(seg) => r#out.extend(in seg.as_slice()),
@@ -228,7 +278,7 @@ fn normalize_dir(in base: Slice[u8], in rel: Slice[u8]) -> ChunkSeq[u8] {
         }
     }
     if r#out.len() == 0 {
-        r#out.push(46);
+        r#out.push(PATH_DOT);
     }
     r#out
 }
@@ -241,6 +291,18 @@ struct DepSpec {
 const OBJECT_LIST_END: u8 = 93;
 const OBJECT_COMMENT: u8 = 35;
 const QUOTE_BYTE: u8 = 34;
+// The bytes and the length of the `_f32` / `_f64` suffix of a transcendental
+// function's name.
+const UNDERSCORE_BYTE: u8 = 95;
+const LOWER_F_BYTE: u8 = 102;
+const DIGIT_TWO_BYTE: u8 = 50;
+const DIGIT_THREE_BYTE: u8 = 51;
+const DIGIT_FOUR_BYTE: u8 = 52;
+const DIGIT_SIX_BYTE: u8 = 54;
+// Byte offsets within a `_f32` / `_f64` suffix: the `f`, then the two digits.
+const FLOAT_SUFFIX_F: u64 = 1;
+const FLOAT_SUFFIX_TENS: u64 = 2;
+const FLOAT_SUFFIX_ONES: u64 = 3;
 // A TOML literal string's quote (`'`), which has no escapes.
 const LITERAL_QUOTE_BYTE: u8 = 39;
 
@@ -2716,6 +2778,64 @@ fn needs_string_prelude(in src: Slice[u8]) -> bool {
     false
 }
 
+// Whether `source` spells `_f32` or `_f64`, as every transcendental function
+// does (`exp_f64`, `cos_f32`).
+fn spells_float_kind(in source: Slice[u8]) -> bool {
+    let n = source.len();
+    for at in 0..n {
+        if wrapping_add(at, FLOAT_SUFFIX_ONES) >= n
+            || byte_at(in source, at) != UNDERSCORE_BYTE
+            || byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_F)) != LOWER_F_BYTE
+        {
+            continue;
+        }
+        let tens = byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_TENS));
+        let ones = byte_at(in source, wrapping_add(at, FLOAT_SUFFIX_ONES));
+        if (tens == DIGIT_THREE_BYTE && ones == DIGIT_TWO_BYTE)
+            || (tens == DIGIT_SIX_BYTE && ones == DIGIT_FOUR_BYTE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The transcendental functions `source` names, and those it defines (bit `k`
+// for function `k` of @vesper/check-collect `float_source_masks`).
+fn scan_floats(in source: Slice[u8]) -> (u64, u64) {
+    if !spells_float_kind(in source) {
+        return (0, 0);
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(text) => text,
+        Option::None => return (0, 0),
+    };
+    let ast = lower_source(in text.as_str()).ast;
+    let uses = uses_of(in ast);
+    (float_uses_mask(in uses), float_defined_mask(in ast))
+}
+
+// The float prelude (`vesper.float.ieee754/1`, the Rust checker's
+// src/float_math.rs `prelude`): the transcendental functions the modules
+// name and none defines, with their helpers.
+fn append_float_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
+    let mut used: u64 = 0;
+    let mut defined: u64 = 0;
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get(i) {
+            let mark = stage2_heap_mark();
+            let (names, defines) = scan_floats(in module.text.as_slice());
+            stage2_heap_reset(mark);
+            used = used | names;
+            defined = defined | defines;
+        }
+    }
+    if used != 0 {
+        let source = float_source_masks(used, defined);
+        r#out.extend(in source.as_bytes());
+    }
+}
+
 // The string prelude (@vesper/preludes `strings_source`, the Rust
 // checker's src/strings.rs `PRELUDE`), when a module needs it.
 fn append_string_prelude(in mods: ChunkSeq[ModEntry], inout r#out: ChunkSeq[u8]) {
@@ -3643,9 +3763,11 @@ pub fn encode_library_export_graph(
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let mut indices = ChunkSeq::new[u64]();
+    // A library's front reads each package's sources for the target's OS, as
+    // `vesper build --lib` does (`src-<os>` over `src`).
     encode_graph(
         in graph,
-        in "".as_bytes(),
+        in native_os,
         in "".as_bytes(),
         false,
         in generated,
@@ -3830,9 +3952,10 @@ fn encode_graph(
         add_derived_conformances(inout files, inout mods, inout base_off);
     }
     // The Rust checker's order (src/check.rs `World::collect`): the width
-    // intrinsics, the string prelude, the atomic prelude, then the option
+    // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
     // methods.
     append_extra_intrinsics(in mods, inout sp_src);
+    append_float_prelude(in mods, inout sp_src);
     append_string_prelude(in mods, inout sp_src);
     append_atomics_prelude(in mods, inout sp_src);
     if workers {
@@ -4907,6 +5030,28 @@ test {
         source.extend(in "pub fn bad(x:bool)->bool ensures result!=x {x}".as_bytes());
         !prepare_contracts(inout source)
     }
+    fn normalizes_to(in base: Str, in rel: Str, in want: Str) -> bool {
+        let got = normalize_dir(in base.as_bytes(), in rel.as_bytes());
+        eq_bytes(in got.as_slice(), in want.as_bytes())
+    }
+
+    fn test_normalize_dir_folds_dots_and_keeps_leading_parents() -> bool {
+        normalizes_to("packages/vesper-vesperw", "../vesper-std/env", "packages/vesper-std/env")
+            && normalizes_to(".", "../vesper-std/env", "../vesper-std/env")
+            && normalizes_to("../a", "../../b", "../../b")
+            && normalizes_to("/", "../a", "/a")
+            && normalizes_to("/x/y", "/z/./w/..", "/z")
+            && normalizes_to(".", ".", ".")
+    }
+
+    fn test_normalize_dir_reads_windows_paths() -> bool {
+        normalizes_to("packages\\vesper-vesperw", "..\\vesper-std\\env", "packages/vesper-std/env")
+            && normalizes_to("D:\\abs\\packages\\p", "..\\q", "D:/abs/packages/q")
+            && normalizes_to("D:/abs", "..\\..\\x", "D:/x")
+            && normalizes_to("a", "C:\\elsewhere\\..\\b", "C:/b")
+            && normalizes_to("C:\\", "..", "C:/")
+    }
+
     use @vesper/check-names-packages::{
         assembly_begin_bytes, assemble_next_bytes, assembly_metadata, assembly_parse_errors,
         resolve_sugar_effect_row

@@ -650,7 +650,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-tool-shot",
-        "@vesper/tool-shot, `vesper-shot` in Vesper (#7072, part of #6647): SVG code cards (no PNG yet) over @vesper/shot-core, with the Tier 1 facts and callout answers asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; it is not in _VESPER_TOOLS until it writes PNG",
+        "@vesper/tool-shot, `vesper-shot` in Vesper (#7072, part of #6647): SVG and PNG code cards over @vesper/shot-core, cached in the loom CAS store, with the Tier 1 facts and callout answers asked of the shipped compiler as the Rust tool does, built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; its shaper is HarfBuzz's default shaper for this font (normalization, GSUB, GPOS marks, default-ignorables, space fallback), checked against rustybuzz; it still refuses right-to-left and complex scripts (data/ucd-unshaped-scripts.txt)",
     ),
     (
         "vesper-tool-highlight",
@@ -689,8 +689,16 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "@vesper/tool-replay, `vesper-replay` in Vesper (#6804, #6647): the bundle reader, timeline and lineage of @vesper/chrono with the Rust tool's output texts, built by the shipped compiler and compared with the Rust tool on generated bundles by crates/vesper-tools/tests/vesper_tools.rs; its Stage 2 build is the next slice",
     ),
     (
+        "vesper-manifest-core",
+        "@vesper/manifest-core, a Loom.toml read as `parse_manifest` reads it (canonical JSON or diagnostics JSON) and the compact JSON scanner and renderer of `vesper-resolve` and `vesper publish` (#7073, #6647): built into vesper-tool-resolve and checked through it by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
         "vesper-semver-core",
         "@vesper/semver-core, the interface reader (serde_json's texts and positions over the Interface schema, the word-stream encoder) and the text and JSON reports of `vesper semver` and the release gate of `vesper publish` (#7073, #6647): built into vesper-tool-semver and checked through it by crates/vesper-tools/tests/vesper_tools.rs",
+    ),
+    (
+        "vesper-tool-publish",
+        "@vesper/tool-publish, `vesper-publish` in Vesper (#7073, part of #6647): the manifest, source and capability gates, the SemVer release gate and the publication receipt over @vesper/manifest-core, @vesper/tool-facts and @vesper/semver-core; built by the shipped compiler and compared with the recorded answers of the Rust tool by crates/vesper-tools/tests/vesper_tools.rs; the solution, audit, proof, attestation and CAS gates; shipped by //:shipped_tool_publish, which links the crypto library",
     ),
     (
         "vesper-tool-semver",
@@ -887,6 +895,18 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-verify-inventory",
         "@vesper/verify-inventory, built by //:stage2_compiler and run by `aspect ci inventory-native-contracts` (.aspect/native-verifier-inventory.axl)",
+    ),
+    (
+        "vesper-aura-swiftui",
+        "@vesper/aura-swiftui, Aura's macOS SwiftUI backend over the `AuraSwiftHost` vsys (manuscript 40.3): needs the Swift host, so its checks are the native probe in packages/vesper-aura-swiftui/probe on the macOS runners",
+    ),
+    (
+        "vesper-build-viz",
+        "@vesper/build-viz, the ANSI build visualizer of `vesper build` (#7221), built under Stage 2 as a dependency of @vesper/cli",
+    ),
+    (
+        "vesper-cli-progress",
+        "@vesper/cli-progress, the terminal progress hooks of `vesper build` over the `CodegenProgress` vsys and a C object (#7221), built under Stage 2 as a dependency of @vesper/cli",
     ),
 ];
 
