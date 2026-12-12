@@ -339,6 +339,175 @@ fn ir_check_from_source_of_a_clean_source() {
     assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
 }
 
+const PROOF_SOURCE: &str = "fn keep(@0 witness: bool, x: u64) -> u64 { x }
+    fn main() -> u64 { let ghost proof_flag = false; keep(ghost proof_flag, 42) }";
+const INDEXED_SOURCE: &str = "ghost measure size(in n: u32) -> u32 { n }
+    fn keep[@slot: u32](x: u64) -> u64 { let @0 witness = size(in slot); x }
+    fn main() -> u64 { keep[@7](42) }";
+const PLAIN_SOURCE: &str = "fn keep(x: u64) -> u64 { x }
+    fn main() -> u64 { keep(42) }";
+const ARENA_SOURCE: &str = "pinned struct Arena { edges: ChunkSeq[u64] }
+    fn main() -> u64 {
+        let mut items = ChunkSeq::new[u64]();
+        items.push(1);
+        items.push(0);
+        let a = Arena { edges: items };
+        let c = Capsule::seal(sink a);
+        let b = Capsule::open(sink c);
+        b.edges.len()
+    }";
+
+fn executable_ir(world: &vesper::check::World) -> serde_json::Value {
+    // Source locations necessarily change when annotations are inserted.
+    fn without_spans(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(o) => {
+                o.remove("span");
+                o.values_mut().for_each(without_spans);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(without_spans),
+            _ => {}
+        }
+    }
+    let mut ir = serde_json::to_value(vesper::ir::lower_world(world)).unwrap();
+    without_spans(&mut ir);
+    ir
+}
+
+#[test]
+fn source_modal_zero_copy_arena() {
+    let raw = ARENA_SOURCE
+        .replace("Capsule::seal(sink a)", "a")
+        .replace("Capsule::open(sink c)", "c");
+    let plain = vesper::check::check(&vesper::parser::parse(&raw).module);
+    let checked = vesper::check::check(&vesper::parser::parse(ARENA_SOURCE).module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    assert_eq!(executable_ir(&checked.world), executable_ir(&plain.world));
+    assert_eq!(
+        vesper::native::jit(&checked.world, "main")
+            .unwrap()
+            .to_string(),
+        "2"
+    );
+}
+
+#[test]
+fn source_modal_erased_executable() {
+    let plain = vesper::check::check(&vesper::parser::parse(PLAIN_SOURCE).module);
+    let expected = executable_ir(&plain.world);
+    let object = vesper::native::object(&plain.world, "main").unwrap().0;
+    for source in [PROOF_SOURCE, INDEXED_SOURCE] {
+        let parsed = vesper::parser::parse(source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let world = &checked.world;
+        assert_eq!(expected, executable_ir(world));
+        assert_eq!(
+            vesper::native::jit(world, "main").unwrap().to_string(),
+            "42"
+        );
+        assert!(object == vesper::native::object(world, "main").unwrap().0);
+        let lean = vesper::lean::extract(world).unwrap();
+        assert!(lean.contains("witness"), "{lean}");
+        if source == INDEXED_SOURCE {
+            assert!(lean.contains("slot") && lean.contains("size"), "{lean}");
+            assert!(lean.contains("(7 : _root_.«UInt32»)"), "{lean}");
+            assert!(!world.functions.contains_key("size"));
+        }
+    }
+}
+
+#[test]
+fn source_modal_capsule_round_trip() {
+    let source = "linear + lifo struct Guard {}
+        fn release(sink g: Guard) { let Guard {} = g; }
+        @0 linear struct Proof {}
+        fn keep(@0 sink p: Proof, x: u64) -> u64 { let @0 Proof {} = p; x }
+        pinned struct Graph { n: u64 }
+        fn pack(sink x: Graph) -> Capsule[Graph] { Capsule::seal(sink x) }
+        fn main() -> u64 {
+            let a = Guard {};
+            let b = Guard {};
+            release(sink b);
+            release(sink a);
+            let @0 p = Proof {};
+            let c = pack(sink Graph { n: 42 });
+            let g = Capsule::open(sink c);
+            keep(@0 sink p, g.n)
+        }";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    assert!(!world.adts.contains_key("Proof"));
+    let graph = vesper::ast::Type::named("Graph");
+    let sealed = vesper::ast::Type::Named("Capsule".into(), vec![graph.clone()]);
+    let payload = vesper::layout::rust_layout_of(world, &graph).unwrap();
+    let wrapper =
+        vesper::layout::rust_layout_of(world.proof_world.as_ref().unwrap(), &sealed).unwrap();
+    assert_eq!(payload.size, wrapper.size);
+    let vesper::layout::LayoutKind::Product(fields) = wrapper.kind else {
+        panic!("capsule layout")
+    };
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].offset, 0);
+    let ir = vesper::ir::lower_world(world);
+    assert!(!world.adts.contains_key("Capsule"));
+    assert!(!format!("{ir:?}").contains("Capsule"));
+    assert!(
+        world
+            .proof_world
+            .as_ref()
+            .unwrap()
+            .adts
+            .contains_key("Proof")
+    );
+    assert_eq!(
+        vesper::native::jit(world, "main").unwrap().to_string(),
+        "42"
+    );
+}
+
+#[test]
+fn source_modal_ghost_erasure() {
+    let parsed = vesper::parser::parse(PROOF_SOURCE);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    assert_eq!(world.functions["keep"].params.len(), 1);
+    assert_eq!(
+        world.proof_world.as_ref().unwrap().functions["keep"]
+            .params
+            .len(),
+        2
+    );
+    let runtime_ir = vesper::ir::lower_world(world);
+    assert!(vesper::ir_check::validate(world, &runtime_ir).is_empty());
+    assert_eq!(
+        vesper::runtime::Runtime::new(world)
+            .run("main", vec![])
+            .unwrap()
+            .to_string(),
+        "42"
+    );
+    assert!(!format!("{runtime_ir:?}").contains("proof_flag"));
+    assert!(vesper::lean::extract(world).unwrap().contains("witness"));
+    let entry = input_package().entry("lower_check_words", true);
+    for source in [PROOF_SOURCE, INDEXED_SOURCE, PLAIN_SOURCE, ARENA_SOURCE] {
+        let checked = vesper::check::check(&vesper::parser::parse(source).module);
+        let world = &checked.world;
+        let runtime_ir = vesper::ir::lower_world(world);
+        let words = entry.words(source.as_bytes());
+        assert_eq!(words[0], PRODUCED, "{}: {source}", reason(words[0]));
+        let size = words[1] as usize;
+        let lowered = ir_words::decode_program(&words[2..2 + size], &rust_pool(world));
+        assert_eq!(format!("{lowered:?}"), format!("{runtime_ir:?}"));
+    }
+}
+
 /// Element view matches (`world.element_views`, #1173) reach the IR check as
 /// instruction flags from core typing's view table: `ir_check_from_source`
 /// answers a clean program with one, over linear and over copy elements
