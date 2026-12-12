@@ -47,6 +47,7 @@ const P_SINK: u8 = 2;
 const NO_ELEMENT_VIEW: u8 = 255;
 const AS_SLICE: Str = "as_slice";
 const AS_SLICE_MUT: Str = "as_slice_mut";
+const TRY_GET_MUT: Str = "try_get_mut";
 const AS_BYTES: Str = "as_bytes";
 const AS_STR: Str = "as_str";
 // Pattern kinds (keep equal to patterns.ves).
@@ -870,6 +871,44 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
     op
 }
 
+// `builtin_receiver_pass` for a receiver that is no sequence, slice or text,
+// or a method that is none of that type's operations.
+pub const NO_RECEIVER_PASS: u8 = 255;
+
+// How the method `method` of `operands` arguments borrows a receiver of type
+// `ty` when it is a sequence, slice or `String`/`Str` operation
+// (`SeqOp::receiver_pass`, which `element_paths` asks), else NO_RECEIVER_PASS.
+pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> u8 {
+    if is_seq_or_slice(in ck, ty) {
+        let seq = is_seq(in ck, ty);
+        let op = seq_resolve(in ck, method, seq, operands);
+        if op.code == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        // A mutable element view or view of the whole place takes an `inout`
+        // pass Rust records beside the operation's (`element_view`): not
+        // modelled here.
+        if is_method(in ck, method, TRY_GET_MUT) || is_method(in ck, method, AS_SLICE_MUT) {
+            return NO_RECEIVER_PASS;
+        }
+        if seq_mutates(op) || (op.code == SEQ_SET && !seq) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    if is_string(in ck, ty) || is_str(in ck, ty) {
+        let op = resolve(in ck, method, ty);
+        if op == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        if mutates(op) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    NO_RECEIVER_PASS
+}
+
 // The receiver's own loan for a whole sequence view. Its enclosing
 // argument can impose a mutable loan even on the shared method.
 pub fn sequence_view_pass(in ck: Ck, ex: Ex, callee: Ex, receiver: u32) -> Option[u8] {
@@ -1122,6 +1161,25 @@ fn simple_view_arm(in ck: Ck, pat_id: u32) -> bool {
     kind == P_BIND || kind == P_WILD
 }
 
+// Whether `e` is a whole shared view (`a.as_slice()`) of a parameter passed
+// `in`, which nothing can write.
+fn in_param_view(in ck: Ck, e: u32) -> bool {
+    let base = shared_view_base(in ck, e);
+    if base == NONE32 {
+        return false;
+    }
+    let receiver = ck.ex(base);
+    if receiver.kind != E_NAME || receiver.y != 0 {
+        return false;
+    }
+    let resolved = lookup(in ck, receiver.x);
+    if resolved == NONE32 {
+        return false;
+    }
+    let source = binding(in ck, resolved);
+    source.pat == NONE32 && source.pass == P_IN
+}
+
 // `Checker::seq_method_call`: a method on a `ChunkSeq[T]` or `Slice[T]`
 // receiver, a place or a view. Atomic operations and the diagnostics of
 // misuse (E1521-E1525) skip the function.
@@ -1231,9 +1289,13 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if ex.n != arity {
         error(inout ck, "E0207", ex.start, ex.end);
     }
-    // A read of a named place (`b.len()`, `b.try_get(0)`) is a shared loan of
-    // it, as a bound view's uses must be.
-    if !seq_mutates(op) && element_view != P_INOUT && ck.ex(base).kind == E_NAME {
+    // A read of a named place (`b.len()`, `b.try_get(0)`) or of a whole view of
+    // an `in` parameter (`a.as_slice().eq(in b)`) is a shared loan of it, as a
+    // bound view's uses must be.
+    if !seq_mutates(op)
+        && element_view != P_INOUT
+        && (ck.ex(base).kind == E_NAME || in_param_view(in ck, base))
+    {
         let set = ck.shared_view_args.try_set(w(base), true);
     }
     if view != NONE32 {
