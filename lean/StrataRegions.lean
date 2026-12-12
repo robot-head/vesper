@@ -2230,4 +2230,182 @@ theorem lexical_rewind_safe {p : Lexical} {i : Nat} {region : Nat → Nat} {rows
   rw [two_pass_eq live, brand, fresh, visit_eq] at ok
   exact checked_block_preserves start run (by simpa using ok)
 
+-- Select a mark in the containing block, starting with no live names.
+-- The right-hand sides and patterns are still separate at this point.
+-- A checkpoint is present only for a direct, typed call with a plain
+-- binder. A close is a direct consume (commit or rewind) of a name.
+structure SourceStep where
+  pattern : Binder
+  rhs : Initializer
+  tree : EffectsTree
+  checkpoint : Option (Nat × Nat)
+  close : Option Nat
+
+def SourceStep.opens (s : SourceStep) (name : Nat) : Option Nat :=
+  match s.checkpoint with
+  | some (n, cap) => if n = name then some cap else none
+  | none => none
+
+def SourceStep.hides (s : SourceStep) (name : Nat) : Bool :=
+  s.close == some name || s.pattern.names.contains name
+
+def SourceStep.keeps (s : SourceStep) (name : Nat) : Prop :=
+  s.opens name = none ∧ s.hides name = false
+
+abbrev Window := Nat × List SourceStep
+
+-- A forward scan for one name. Opening a new mark resets its history,
+-- including when the same statement shadows an older mark.
+def advanceMark (name : Nat) (prior : Option Window) (s : SourceStep) : Option Window :=
+  match s.opens name with
+  | some cap => some (cap, [])
+  | none => if s.hides name then none else prior.map fun w => (w.1, w.2 ++ [s])
+
+def resolveMark (name : Nat) (prior : List SourceStep) : Option Window :=
+  prior.foldl (advanceMark name) none
+
+theorem resolve_last (name : Nat) (prior : List SourceStep) (s : SourceStep) :
+    resolveMark name (prior ++ [s]) = advanceMark name (resolveMark name prior) s := by
+  simp [resolveMark]
+
+theorem resolve_direct {name cap : Nat} {first : SourceStep} {body : List SourceStep}
+    (prior : List SourceStep) (opened : first.opens name = some cap)
+    (kept : ∀ s ∈ body, s.keeps name) :
+    resolveMark name (prior ++ first :: body) = some (cap, body) := by
+  have step (w : Window) (xs : List SourceStep) (ok : ∀ s ∈ xs, s.keeps name) :
+      xs.foldl (advanceMark name) (some w) = some (w.1, w.2 ++ xs) := by
+    induction xs generalizing w with
+    | nil => simp
+    | cons s rest ih =>
+      obtain ⟨fresh, live⟩ := ok s (by simp)
+      rw [List.foldl_cons]
+      have next := ih (w.1, w.2 ++ [s]) (fun x mem => ok x (by simp [mem]))
+      simpa [advanceMark, fresh, live] using next
+  unfold resolveMark
+  rw [List.foldl_append, List.foldl_cons]
+  simp only [advanceMark, opened]
+  simpa using step (cap, []) body kept
+
+-- No acceptance based on a name that came from an alias, an outer
+-- block, a consumed mark or a shadowed binding.
+theorem resolve_origin {name cap : Nat} {prior body : List SourceStep}
+    (found : resolveMark name prior = some (cap, body)) :
+    ∃ earlier first, prior = earlier ++ first :: body ∧ first.opens name = some cap ∧
+      ∀ s ∈ body, s.keeps name := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs generalizing body with
+  | nil => simp [resolveMark] at found
+  | cons s xs ih =>
+    rw [List.reverse_cons, resolve_last] at found
+    unfold advanceMark at found
+    cases opened : s.opens name with
+    | some c =>
+      simp [opened] at found
+      obtain ⟨rfl, rfl⟩ := found
+      exact ⟨xs.reverse, s, by simp, opened, by simp⟩
+    | none =>
+      cases hidden : s.hides name with
+      | true => simp [opened, hidden] at found
+      | false =>
+        cases prev : resolveMark name xs.reverse with
+        | none => simp [opened, hidden, prev] at found
+        | some w =>
+          obtain ⟨c, rest⟩ := w
+          simp [opened, hidden, prev] at found
+          obtain ⟨rfl, rfl⟩ := found
+          obtain ⟨earlier, first, eq, start, kept⟩ := ih prev
+          refine ⟨earlier, first, by simp [eq], start, ?_⟩
+          intro x mem
+          simp at mem
+          rcases mem with h | rfl
+          · exact kept x h
+          · exact ⟨opened, hidden⟩
+
+theorem resolve_iff (name cap : Nat) (prior body : List SourceStep) :
+    resolveMark name prior = some (cap, body) ↔
+      ∃ earlier first, prior = earlier ++ first :: body ∧ first.opens name = some cap ∧
+        ∀ s ∈ body, s.keeps name := by
+  refine ⟨resolve_origin, ?_⟩
+  rintro ⟨earlier, first, rfl, start, kept⟩
+  exact resolve_direct earlier start kept
+
+-- Project the selected mark out of the table. The same suffix is visible
+-- to each kind of root. A use may contribute to more than one of them.
+def sourceBlock (name : Nat) (later : SuffixReads) : List SourceStep → Lexical
+  | [] => .rewind later later later later
+  | s :: rest =>
+    .stmt [name] s.tree (components s.pattern s.rhs) (sourceBlock name later rest)
+
+theorem source_live (name : Nat) (later : SuffixReads) (body : List SourceStep) :
+    (sourceBlock name later body).live name := by
+  induction body <;> simp_all [sourceBlock, Lexical.live]
+
+-- Run the two verdict procedures from the start of the enclosing block.
+-- Absence records a rewind that cannot be certified locally.
+def sourceVerdicts (name : Nat) (prior : List SourceStep) (later : SuffixReads) :
+    Option (Bool × Bool) :=
+  (resolveMark name prior).map fun (cap, body) =>
+    let p := sourceBlock name later body
+    (p.visit cap (fun _ => false) false, p.twoPass (fun _ => cap) name [])
+
+theorem source_agreement (name : Nat) (prior : List SourceStep) (later : SuffixReads)
+    {rust stage : Bool} (result : sourceVerdicts name prior later = some (rust, stage)) :
+    rust = stage := by
+  unfold sourceVerdicts at result
+  cases h : resolveMark name prior with
+  | none => simp [h] at result
+  | some w =>
+    obtain ⟨cap, body⟩ := w
+    simp only [h, Option.map_some, Option.some.injEq, Prod.mk.injEq] at result
+    obtain ⟨rfl, rfl⟩ := result
+    exact (visitors_agree (source_live name later body) (fun _ => cap) []).symm
+
+-- Runtime pattern matching is independent of the analysis' flattening
+-- of tuple components. The execution need not supply origins or ages.
+inductive SourceRun (m : Watermark) (later : SuffixReads) :
+    List SourceStep → Values → Heap → Context → Heap → Prop where
+  | done {env : Values} {ctx : Context} {heap : Heap} :
+      Reads env (scopedReads later) ctx.result → Reads env (scopedReads later) ctx.locals →
+      Reads env (scopedReads later) ctx.outputs → Reads env (scopedReads later) ctx.handlers →
+      SourceRun m later [] env heap ctx heap
+  | next {s : SourceStep} :
+      Happens m s.tree heap mid → Matched env s.pattern s.rhs fields →
+      SourceRun m later rest (putFields fields env) mid ctx after →
+      SourceRun m later (s :: rest) env heap ctx after
+
+theorem source_projects {m : Watermark} {body : List SourceStep} {later : SuffixReads}
+    {env : Values} {h after : Heap} {ctx : Context}
+    (run : SourceRun m later body env h ctx after) (name : Nat) :
+    CheckedRun m (sourceBlock name later body).block env h ctx after := by
+  induction run with
+  | done r l o h => exact .rewind r l o h
+  | next tree matched _ ih => exact .stmt tree (matched_batch matched) ih
+
+theorem source_reachable_covered {m : Watermark} {body : List SourceStep} {later : SuffixReads}
+    {env : Values} {h after : Heap} {ctx : Context} {a : Address}
+    (start : AtCheckpoint m env h) (run : SourceRun m later body env h ctx after)
+    (live : Reachable ctx after a) (name : Nat) :
+    (compileCut (((sourceBlock name later body).block.lower m.region).block.plan)).contains
+      (age m a) :=
+  checked_reachable_covered start (source_projects run name) live
+
+theorem source_rewind_safe {name : Nat} {prior body : List SourceStep} {first : SourceStep}
+    {later : SuffixReads} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {rust stage : Bool} (opened : first.opens name = some m.region)
+    (kept : ∀ s ∈ body, s.keeps name)
+    (start : AtCheckpoint m env h) (run : SourceRun m later body env h ctx after)
+    (result : sourceVerdicts name (prior ++ first :: body) later = some (rust, stage))
+    (ok : rust || stage) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  simp only [sourceVerdicts, resolve_direct prior opened kept, Option.map_some, Option.some.injEq,
+    Prod.mk.injEq] at result
+  obtain ⟨rfl, rfl⟩ := result
+  apply lexical_rewind_safe (region := fun _ => m.region) (rows := [])
+    (source_live name later body) rfl rfl start (source_projects run name)
+  exact Or.symm (Bool.or_eq_true_iff.mp ok)
+
 end Vesper.StrataRegions
