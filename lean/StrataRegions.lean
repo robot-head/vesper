@@ -1897,4 +1897,128 @@ theorem checked_block_preserves {m : Watermark} {p : CheckedBlock} {env : Values
   exact ⟨fun _ live => rewind_safety safe live,
          fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
 
+/-! A lexical interval starts just after the checkpoint initializer and
+ends just before its direct rewind. Each continuation entry lists the
+reads of one initializer followed by the names it shadows. Reads through
+a new binding are local to the continuation, even when the same name was
+dead at the start. Results, live locals, outputs and handler state may
+each select a different set of reads from the same continuation. -/
+abbrev SuffixReads := List (Uses × List Nat)
+
+def scopedReads : SuffixReads → Uses
+  | [] => .empty
+  | (u, shadow) :: rest => .both u (.scope shadow (scopedReads rest))
+
+def reportDead (dead : Young) : SuffixReads → Bool
+  | [] => false
+  | (u, shadow) :: rest =>
+    u.free.any dead || reportDead (fun n => if n ∈ shadow then false else dead n) rest
+
+theorem free_hit_eq (u : Uses) (dead : Young) : u.free.any dead = u.report dead := by
+  apply Bool.eq_iff_iff.mpr
+  rw [← Bool.not_eq_false, ← Bool.not_eq_false, report_iff_free]
+  simp
+
+theorem report_dead_eq (suffix : SuffixReads) (dead : Young) :
+    reportDead dead suffix = (scopedReads suffix).report dead := by
+  induction suffix generalizing dead with
+  | nil => rfl
+  | cons entry rest ih =>
+    obtain ⟨u, names⟩ := entry
+    simp only [reportDead, scopedReads, Uses.report, ih, free_hit_eq]
+
+-- Flatten the nodes inspected by check_writes. A loop contributes a
+-- single body even when its execution visits that body multiple times.
+def EffectsTree.sites : EffectsTree → List WriteSite
+  | .pure | .allocate | .consume | .nested => []
+  | .write site => [site]
+  | .owning body | .loop body => body.sites
+  | .seq l r | .branch l r => l.sites ++ r.sites
+
+theorem sites_observe_eq (t : EffectsTree) (cap : Nat) :
+    t.sites.any (WriteSite.observe cap) = t.observe cap := by
+  induction t <;> simp_all [EffectsTree.sites, EffectsTree.observe]
+
+-- Keep the syntax for every mark, rather than precomputing a mutation
+-- summary or assuming that the two implementations agree on each step.
+inductive Lexical where
+  | rewind (result locals outputs handlers : SuffixReads)
+  | stmt (active : List Nat) (expr : EffectsTree) (binds : SourceBindings) (rest : Lexical)
+
+def Lexical.block : Lexical → CheckedBlock
+  | .rewind r l o h => .rewind (scopedReads r) (scopedReads l) (scopedReads o) (scopedReads h)
+  | .stmt _ tree bs rest => .stmt tree bs rest.block
+
+def Lexical.live (i : Nat) : Lexical → Prop
+  | .rewind .. => True
+  | .stmt marks _ _ rest => i ∈ marks ∧ rest.live i
+
+def Lexical.writes : Lexical → List WriteSite
+  | .rewind .. => []
+  | .stmt _ tree _ rest => tree.sites ++ rest.writes
+
+-- The Rust visitor accumulates observed writes and per-mark young
+-- names while inspecting each statement, then reports dead reads.
+def Lexical.visit (cap : Nat) (young : Young) (wrote : Bool) : Lexical → Bool
+  | .rewind r l o h =>
+    !wrote && !(reportDead young r || reportDead young l || reportDead young o || reportDead young h)
+  | .stmt _ tree bs rest =>
+    rest.visit cap (bindCut young (bindingOrigins cap bs)) (wrote || tree.observe cap)
+
+theorem visit_eq (p : Lexical) (cap : Nat) (young : Young) (wrote : Bool) :
+    p.visit cap young wrote = (!wrote && p.block.scan cap young) := by
+  induction p generalizing young wrote with
+  | rewind => simp only [Lexical.visit, Lexical.block, CheckedBlock.scan, report_dead_eq]
+  | stmt _ _ _ _ ih =>
+    simp only [Lexical.visit, Lexical.block, CheckedBlock.scan, ih, Bool.not_or, Bool.and_assoc]
+
+def rowsFor (region : Nat → Nat) (bs : SourceBindings) : PatternRows :=
+  bs.map fun (n, rhs) => (n, fun i => rhs.origin (region i))
+
+-- Stage 2 builds live rows while visiting the block. At rewind it
+-- revisits the expressions in the interval to inspect their write sites.
+def Lexical.readRows (region : Nat → Nat) (i : Nat) (rows : Table) : Lexical → Bool
+  | .rewind r l o h =>
+    let dead := isYoung rows i
+    !(reportDead dead r || reportDead dead l || reportDead dead o || reportDead dead h)
+  | .stmt marks _ bs rest => rest.readRows region i (bindRows rows marks (rowsFor region bs))
+
+def Lexical.twoPass (p : Lexical) (region : Nat → Nat) (i : Nat) (rows : Table) : Bool :=
+  !(p.writes.any (WriteSite.observe (region i))) && p.readRows region i rows
+
+theorem two_pass_eq {p : Lexical} {i : Nat} (live : p.live i) (region : Nat → Nat)
+    (rows : Table) : p.twoPass region i rows = p.block.scan (region i) (isYoung rows i) := by
+  induction p generalizing rows with
+  | rewind =>
+    simp [Lexical.twoPass, Lexical.writes, Lexical.readRows, Lexical.block, CheckedBlock.scan,
+          report_dead_eq]
+  | stmt marks tree bs rest ih =>
+    obtain ⟨here, later⟩ := live
+    have step := ih later (bindRows rows marks (rowsFor region bs))
+    rw [bind_rows_eq _ _ _ here] at step
+    have batch : projectRows (rowsFor region bs) i = bindingOrigins (region i) bs := by
+      simp [projectRows, rowsFor, bindingOrigins, Function.comp_def]
+    rw [batch] at step
+    simp only [Lexical.twoPass, Lexical.writes, Lexical.readRows, List.any_append, sites_observe_eq,
+      Bool.not_or, Bool.and_assoc, Lexical.block, CheckedBlock.scan] at step ⊢
+    rw [step]
+
+theorem visitors_agree {p : Lexical} {i : Nat} (live : p.live i) (region : Nat → Nat)
+    (rows : Table) :
+    p.twoPass region i rows = p.visit (region i) (isYoung rows i) false := by
+  rw [two_pass_eq live, visit_eq]
+  simp
+
+theorem lexical_rewind_safe {p : Lexical} {i : Nat} {region : Nat → Nat} {rows : Table}
+    {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    (live : p.live i) (brand : region i = m.region) (fresh : isYoung rows i = fun _ => false)
+    (start : AtCheckpoint m env h) (run : CheckedRun m p.block env h ctx after)
+    (ok : p.twoPass region i rows = true ∨ p.visit m.region (fun _ => false) false = true) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  rw [two_pass_eq live, brand, fresh, visit_eq] at ok
+  exact checked_block_preserves start run (by simpa using ok)
+
 end Vesper.StrataRegions
