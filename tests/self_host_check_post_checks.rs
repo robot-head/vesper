@@ -310,6 +310,19 @@ impl Tally {
 }
 
 #[test]
+fn initialized_out_destinations_match_rust() {
+    for source in [
+        "fn init(out x:u64) {x=2;} fn main() -> u64 {let mut x:u64=1; init(out x); x}",
+        "copy struct T {x:u64} fn init(out x:u64) {x=2;} fn main() -> u64 {let mut t=T{x:1}; init(out t.x); t.x}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E1595");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn complete_out_destinations_match_rust() {
     for source in [
         "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t:T=uninit; init(out t); t.x}",

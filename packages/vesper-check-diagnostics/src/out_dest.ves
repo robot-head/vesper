@@ -76,6 +76,7 @@ fn reject_out_dest(inout result: Option[GateDiagnostic], start: u32, end: u32) {
 // parameter has the same exclusive address ABI as an inout parameter.
 // Retain the original AST for syntax, spans, and source-mode diagnostics.
 pub enum Destinations {
+    OutOccupied(u32),
     OutAbsent,
     OutUnsupported,
     OutAccess(u32, bool),
@@ -979,11 +980,47 @@ fn local_callable(in a: Ast, name: ExprNode) -> bool {
     false
 }
 
+pub const STORAGE_REQUIRED: Str = "out requires fresh storage or an out parameter";
+
+// Unresolved roots and unsupported kinds of places still require the
+// ordinary name and place checks. Only diagnose a known binding here.
+fn bound_destination(in a: Ast, id: u32) -> bool {
+    let mut root = expr_at(in a, id);
+    while root.kind == EX_FIELD {
+        root = expr_at(in a, root.a);
+    }
+    if root.kind != EX_NAME {
+        return false;
+    }
+    if local_callable(in a, root) {
+        return true;
+    }
+    for bi in 0..a.exprs.len() {
+        let block = expr_at(in a, n32(bi));
+        if block.kind != EX_BLOCK || root.start < block.start || root.end > block.end {
+            continue;
+        }
+        for si in 0..list_len(in a, block.a) {
+            let key = idx_from_raw[StmtNode](list_at(in a, block.a, si));
+            if let Option::Some(stmt) = a.stmts.get(key) {
+                if stmt.kind == LET && expr_at(in a, stmt.value).end <= root.start {
+                    let pat = pat_at(in a, stmt.pat);
+                    if pat.kind == BIND && pat.a == root.a {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn calls_match(
     in a: Ast,
     in formals: DestinationFormals,
     actuals: u64,
-    in proven: ChunkSeq[u32]
+    in proven: ChunkSeq[u32],
+    inout occupied: u32
 ) -> bool {
     let mut names = ChunkSeq::new[u32]();
     let mut referenced = false;
@@ -1030,10 +1067,15 @@ fn calls_match(
             let id = idx_from_raw[ArgNode](list_at(in a, call.c, slot));
             match a.args.get(id) {
                 Option::Some(arg) => {
-                    if arg.pass != TyPass::Out
-                        || (formals.needs_storage.try_get(k).unwrap_or(true)
-                            && !proven_destination(in a, arg.expr, in proven))
+                    if arg.pass != TyPass::Out {
+                        return false;
+                    }
+                    if formals.needs_storage.try_get(k).unwrap_or(true)
+                        && !proven_destination(in a, arg.expr, in proven)
                     {
+                        if bound_destination(in a, arg.expr) {
+                            occupied = n32(i);
+                        }
                         return false;
                     }
                 },
@@ -1154,8 +1196,9 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             return problem;
         }
     }
+    let mut occupied = none();
     if count == 0 && actuals == 0 && storage.len() == 0 {
-        if !calls_match(in a, in formals, actuals, in proven) {
+        if !calls_match(in a, in formals, actuals, in proven, inout occupied) {
             return Destinations::OutUnsupported;
         }
         return Destinations::OutAbsent;
@@ -1211,7 +1254,10 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
             }
         }
     }
-    if count != 0 || !calls_match(in a, in formals, actuals, in proven) {
+    if count != 0 || !calls_match(in a, in formals, actuals, in proven, inout occupied) {
+        if occupied != none() {
+            return Destinations::OutOccupied(occupied);
+        }
         return Destinations::OutUnsupported;
     }
     let mut scratch = String::new();

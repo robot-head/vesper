@@ -2124,7 +2124,7 @@ fn driver_matches_on_manuscript_catalog() {
         (
             "core/src/pulse",
             "within 5.ms() { work() } on_timeout { recover() }",
-            "Pulse::timeout",
+            "Pulse::timed",
         ),
         (
             "verify/src/lib",
@@ -2158,6 +2158,15 @@ fn driver_matches_on_manuscript_catalog() {
         let reference = rust_expand_program(&p, false);
         if let Expansion::Expanded { source, .. } = &reference {
             let parsed = parser::rust_parse(source);
+            if expected == "Pulse::timed" {
+                // One poll on completion and one forwarded to the enclosing
+                // capability from the lexical check clause.
+                const COMPLETION_AND_FORWARD: usize = 2;
+                assert_eq!(
+                    source.matches("Cancel::check()").count(),
+                    COMPLETION_AND_FORWARD
+                );
+            }
             if !parsed.diagnostics.is_empty() || !source.contains(expected) {
                 issues.push(format!("{body}: {source} {:?}", parsed.diagnostics));
             }
