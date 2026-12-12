@@ -539,18 +539,31 @@ pub fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     if !wide {
         return;
     }
-    // Pure entries never mirror this range into the heap.
-    if host.ret_area == 0 && workers == 0 {
+    // Preview 3 stdio transfers bytes directly between the two memories.
+    // Only synchronous pointer-bearing imports need identical offsets.
+    let stdio_only = !host.fs && !host.env && !host.vcl && host.i_receipt == NONE32;
+    if (host.ret_area == 0 || (host.p3.enabled && stdio_only)) && workers == 0 {
         host.abi_base = builder.reserve_gap(0);
         host.abi_end = ABI_ADDRESS_SPACE;
         host.abi_top = builder.global(wrapping_i64(host.abi_base));
         return;
     }
-    host.abi_base = builder.reserve_gap(wrapping_add(
-        ABI_WINDOW_BYTES,
-        wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)
-    ));
-    host.abi_end = wrapping_add(host.abi_base, ABI_WINDOW_BYTES);
+    // Preview 2 resets the cursor between poll, read and write. The two
+    // poll indices fit in one aligned word. Only one transfer is live.
+    let bytes = if stdio_only && workers == 0 {
+        wrapping_u64(
+            if READ_LIMIT > STDOUT_CHUNK_BYTES {
+                READ_LIMIT
+            } else {
+                STDOUT_CHUNK_BYTES
+            }
+        )
+    } else {
+        ABI_WINDOW_BYTES
+    };
+    host.abi_base = builder
+        .reserve_gap(wrapping_add(bytes, wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)));
+    host.abi_end = wrapping_add(host.abi_base, bytes);
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
     if workers != 0 {
         host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
@@ -1278,9 +1291,7 @@ pub fn ensure_window(inout code: Code, in host: Host) {
     code.open(OP_IF);
     code.op(OP_UNREACHABLE);
     code.op(OP_END);
-    if host.abi_end == ABI_ADDRESS_SPACE
-        || (host.abi_end_global != NONE32 && !abi_per_thread(in host))
-    {
+    if !abi_per_thread(in host) {
         required_pages(inout code, in host);
         code.memory_size_at(ABI_MEMORY);
         code.op(OP_I64_EXTEND_I32_U);
@@ -1877,7 +1888,18 @@ impl A {
         self.op(OP_I32_OR);
     }
 
+    // Stream buffers live only in memory 1. Grow before handing a pointer to
+    // the host, and reuse the same range after each completed transfer.
+    fn stream_buffer(inout self, in h: Host, n: u32) {
+        if self.code.is_wide() && !abi_per_thread(in h) {
+            self.abi_reset(in h);
+            let base = self.loc();
+            abi_alloc(inout self.code, in h, n, base);
+        }
+    }
+
     fn read_bytes(inout self, in h: Host, stream: u32, addr: u32, n: u32, timeout: u32) -> u32 {
+        self.stream_buffer(in h, n);
         self.w32(stream);
         if self.code.is_wide() {
             self.i32k(h.abi_base);
@@ -1938,6 +1960,7 @@ fn write3(inout a: A, in h: Host, func: u32, addr: u32, len: u32, desc: u32, off
     a.op(OP_I64_ADD);
     a.set(src);
     if a.code.is_wide() {
+        a.stream_buffer(in h, n);
         a.i32k(h.abi_base);
         a.get(src);
         a.w32(n);

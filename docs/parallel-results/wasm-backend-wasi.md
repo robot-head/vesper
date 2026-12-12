@@ -58,9 +58,16 @@ resets the allocation cursor so subsequent calls reuse the pages.
 WebAssembly has no instruction for shrinking a linear memory.
 
 For an entry that also uses host I/O, input lifting and output lowering
-can use the same 4 GiB address space. During execution the synchronous
-host shims still mirror a reserved 1 GiB range at identical offsets in
-the heap. Letting a host write past the reservation would overwrite live
+can use the same 4 GiB address space. Single-threaded components now
+grow the canonical memory on demand even when the guest uses host I/O.
+Preview 3 stdio alone reserves no mirror in the heap. It copies stream
+chunks directly between memories and reuses the buffer after completion.
+Preview 2 stdio alone reserves 64 KiB, the larger of the read and write
+limits. Poll results fit in that space and expire before the read.
+
+Filesystem, environment, receipt and Cranelift imports still reserve a
+1 GiB range at identical offsets in the heap during execution.
+Letting a host write past the reservation would overwrite live
 guest data. A follow-up should translate each returned pointer when
 copying host records into independently allocated heap space. Threaded
 core modules retain separate fixed windows until the worker ABI can
@@ -123,10 +130,16 @@ the header, including names in tuple and constructor patterns, are
 initialized afresh. Assignments to outer places remain roots. For a
 copyable `inout` record or a tail handler's aggregate state, the adapter
 updates the original cell after moving every live payload. Scalar-element
-buffers and slices keep their addresses. When a buffer grows across
-the mark, its full capacity stays live and the mark advances to the
-aligned end of the buffer. Later scratch is reclaimed immediately.
-Earlier allocations can remain pinned until the next enclosing rewind.
+buffers and slices keep their addresses except for a sole non-cell
+buffer root allocated inside the loop with no region free list. In
+that case an overlapping copy moves the header and capacity together
+to the original mark and updates the local. When a buffer grows across
+the mark, its full capacity stays live. Each back edge starts from the
+original loop mark and raises the rewind boundary to the furthest
+aligned end among surviving buffers and views. Replacing a buffer with
+an empty one releases its old storage on the next back edge unless
+another live root still pins that range. Scratch below a surviving
+buffer remains pinned because moving it would invalidate interior views.
 A scratch word prevents an
 older string from growing in place across the mark.
 
@@ -260,7 +273,9 @@ The Stage 2 package driver accepts `VESPER_STAGE2_WASIP3=1` alongside
 clause, reads stdin and checks a borrowed byte slice after window reuse.
 `wasm-tools print` showed a memory64 heap, a memory32 export and
 `cont.new`, `suspend` and `resume`. The component imported only CLI
-types and stdin at 0.3.0.
+types and stdin at 0.3.0. Under an 8 MiB per-memory limit, the combined
+case returned 42 and a separate scalar-only Preview 2 stdin entry returned
+1 for the byte 0x01. Both previously required a 1 GiB reservation.
 
 The wide echo test repeats 256 calls containing a 256 KiB string under
 an 8 MiB per-memory limit. Its bare core also exposes `cabi_realloc`.
@@ -268,7 +283,10 @@ Reserving 1,073,807,360 bytes returned address 16. A request for
 4,294,967,295 bytes trapped before narrowing. The buffer-growth fixture
 uses 40,000 bytes of temporary storage after each push. It trapped under
 the 66-page limit before the aligned-end change and returned 512 after
-it. The loop after a non-tail resume returned 1,000,001 under both
+it. The additional replacement fixture alternates a push and a fresh
+empty sequence. Keeping the empty header pinned trapped under the same
+66-page limit. With the move, both memory32 and memory64 returned
+1,000,000. The loop after a non-tail resume returned 1,000,001 under both
 effect lowerings at the same limit.
 
 The expanded Stage 2 gate passed in 488.95 seconds. Its seed-built CLI
@@ -430,6 +448,18 @@ On `ae16813fa`, Stage A came from the checked-in bootstrap seed.
 Stages B and C matched at 18,941,039 bytes with SHA-256
 `52db098fd102438aa987e98a096b3a4035424e3f26e85bc72342f3132b479db1`.
 The seed file was left unchanged.
+
+After the stdio and loop changes on top of `27a836435`, a fresh run
+with the same commands produced identical B and C files of 19,026,571
+bytes with SHA-256
+`06002d67c58d5ae6313296f5b2d278e235180eb5eef35cdca1f406fcb869e345`.
+An earlier run spanned an edit to the loop lowering and produced
+different binaries. The clean run used unchanged sources throughout.
+
+The focused `wasm_component_targets` command above passed in 483.52 s
+with 554 of 554 Wasm builds answered. This rerun included the two
+limited stdio cases and the buffer replacement loop. The WIT and
+backend corpus figures are from the earlier full runs.
 
 The following checks passed.
 
