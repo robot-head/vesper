@@ -1824,6 +1824,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "consumed",
             "nested_take",
             "reuse",
+            "identity",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
