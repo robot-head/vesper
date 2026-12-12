@@ -2297,7 +2297,7 @@ fn put_linear_capability(
 // Keep the flow index of every top-level function while merging in
 // impl and model methods by their fully qualified paths. Methods have
 // their own checked rows and no entry in the top-level call graph.
-fn capability_order(
+fn qualified_order(
     in a: Ast,
     in order: ChunkSeq[u32],
     in methods: ChunkSeq[u64],
@@ -2330,15 +2330,17 @@ fn capability_order(
 
 fn put_capabilities(
     in target: Slice[u8],
+    in original: Ast,
+    in source: Slice[u8],
     in world: Collected,
     inout o: ChunkSeq[u8],
     in a: Ast,
     in order: ChunkSeq[u32],
     in methods: ChunkSeq[u64],
-    in flow: Flow
+    in flow: Flow,
+    in indices: ChunkSeq[u64],
+    in paths: Strs
 ) eff [Ffi[Cranelift]] {
-    let mut paths = strs_new();
-    let indices = capability_order(in a, in order, in methods, inout paths);
     for pos in 0..indices.len() {
         if pos != 0 {
             o.push(JSON_COMMA);
@@ -2429,7 +2431,23 @@ fn put_capabilities(
         if set_has(in names.as_slice(), in EFFECT_REALTIME.as_bytes()) {
             separate_badge(inout o, start);
             put(inout o, in "{\"capability\":\"hard_realtime\",\"evidence\":");
-            self::wcsd::measure(inout o, inout stack, in a, in order, i, in target);
+            let mut entry = ChunkSeq::new[u8]();
+            if i < order.len() {
+                let name = fn_name(in a, id);
+                entry.extend(in name.as_bytes());
+            } else {
+                let method = methods.try_get(wrapping_sub(i, order.len())).unwrap_or(0);
+                entry = indexed_name(in a, method);
+            }
+            self::wcsd::measure(
+                inout o,
+                inout stack,
+                in original,
+                in source,
+                in entry.as_slice(),
+                list_len(in a, f.generics) != 0,
+                in target
+            );
             put(inout o, in "}");
         }
         if set_has(in names.as_slice(), in EFFECT_DET_FLOAT.as_bytes()) {
@@ -2458,12 +2476,11 @@ pub fn put_joined_set(inout o: ChunkSeq[u8], in set: Slice[u8]) {
 }
 
 // The signature text of an index entry (`entry` of hoogle.rs).
-fn signature(in a: Ast, id: u32, receiver: u32) -> ChunkSeq[u8] {
+fn signature(in a: Ast, id: u32, receiver: u32, in display: Slice[u8]) -> ChunkSeq[u8] {
     let f = fn_node(in a, id);
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout text, in "fn ");
-    let name = name_text(in a, f.name);
-    text.extend(in name.as_bytes());
+    text.extend(in display);
     if list_len(in a, f.generics) != 0 {
         text.push(JSON_OPEN_BRACKET);
         for i in 0..list_len(in a, f.generics) {
@@ -2540,6 +2557,29 @@ fn method_name(in a: Ast, target: u64) -> ChunkSeq[u8] {
     let name = fn_name(in a, target_id(target));
     path.extend(in name.as_bytes());
     path
+}
+
+// A compiler identity distinguishes same-named methods. The display
+// signature and path still use the source-level conformance name.
+fn indexed_name(in a: Ast, target: u64) -> ChunkSeq[u8] {
+    let mut key = ChunkSeq::new[u8]();
+    if target_kind_of(target) != TARGET_FUNCTION {
+        let c = conf_node(in a, target_owner(target));
+        if c.model == none() {
+            put(inout key, in "impl$");
+            self::traits::trait_text(inout key, in a, c.trait_ref);
+            put(inout key, in ".");
+            put_type_text(inout key, in a, c.self_ty);
+        } else {
+            put(inout key, in "model$");
+            let model = name_text(in a, c.model);
+            key.extend(in model.as_bytes());
+        }
+        put(inout key, in "$");
+    }
+    let name = fn_name(in a, target_id(target));
+    key.extend(in name.as_bytes());
+    key
 }
 
 fn put_origin(inout o: ChunkSeq[u8], in a: Ast, target: u64) {
@@ -2639,12 +2679,15 @@ fn put_search_index(
     in order: ChunkSeq[u32],
     in methods: ChunkSeq[u64],
     in levels: Strs,
+    in indices: ChunkSeq[u64],
+    in paths: Strs,
     inout job: Job
 ) {
     put(inout o, in INDEX_HEAD);
     let first = o.len();
     let mut unsupported = ChunkSeq::new[u8]();
-    for i in 0..wrapping_add(order.len(), methods.len()) {
+    for pos in 0..indices.len() {
+        let i = indices.try_get(pos).unwrap_or(0);
         let mut target = make_target(TARGET_FUNCTION, 0, order.try_get(i).unwrap_or(0));
         let mut receiver = none();
         if i >= order.len() {
@@ -2670,7 +2713,8 @@ fn put_search_index(
             o.push(JSON_COMMA);
         }
         put(inout o, in "{\"name\":");
-        put_json_string(inout o, in name.as_bytes());
+        let key = indexed_name(in a, target);
+        put_json_string(inout o, in key.as_slice());
         put(inout o, in ",\"path\":");
         let file = get(in job.files, job.file);
         let mut path = ChunkSeq::new[u8]();
@@ -2678,12 +2722,9 @@ fn put_search_index(
             path.extend(in file.as_slice());
             put(inout path, in PATH_SEPARATOR);
         }
-        if receiver == none() {
-            path.extend(in name.as_bytes());
-        } else {
-            let method = method_name(in a, target);
-            path.extend(in method.as_slice());
-        }
+        let display_start = path.len();
+        let display = get(in paths, i);
+        path.extend(in display.as_slice());
         put_json_string(inout o, in path.as_slice());
         put(inout o, in ",\"kind\":");
         put_json_string(inout o, in target_kind(target).as_bytes());
@@ -2721,7 +2762,7 @@ fn put_search_index(
         put(inout o, in "],");
         put_origin(inout o, in a, target);
         put(inout o, in ",\"signature\":");
-        let sig = signature(in a, id, receiver);
+        let sig = signature(in a, id, receiver, in path[display_start..path.len()]);
         put_json_string(inout o, in sig.as_slice());
         put(inout o, in ",\"params\":[");
         for k in 0..list_len(in a, f.params) {
@@ -2763,7 +2804,7 @@ fn put_search_index(
             receiver,
             job.package,
             in path.as_slice(),
-            in name.as_bytes(),
+            in key.as_slice(),
             in target_kind(target),
             in href.as_slice(),
             in sig.as_slice(),
@@ -2949,18 +2990,34 @@ pub fn report_json(
 
     let mut caps: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put(inout caps, in "{\"items\":[");
+    let mut paths = strs_new();
+    let indices = qualified_order(in a, in order, in methods, inout paths);
     put_capabilities(
         in job.target.as_slice(),
+        in original,
+        in source,
         in world,
         inout caps,
         in a,
         in order,
         in methods,
-        in flow
+        in flow,
+        in indices,
+        in paths
     );
     put(inout caps, in "]}");
     let mut index: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    put_search_index(in world, inout index, in a, in order, in methods, in levels, inout job);
+    put_search_index(
+        in world,
+        inout index,
+        in a,
+        in order,
+        in methods,
+        in levels,
+        in indices,
+        in paths,
+        inout job
+    );
     if job.package {
         let file = get(in job.files, job.file);
         if !self::package_caps::record(inout job.caps, in file.as_slice(), in caps.as_slice())

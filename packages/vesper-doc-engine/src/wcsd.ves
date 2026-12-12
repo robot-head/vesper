@@ -1,38 +1,28 @@
-// Standalone WCSD over checked scalar bodies. Compile only reachable
-// functions. Read back the actual machine code and relocations, and fail
-// closed if the emitted calls or frame disagree with the lowering.
-use @vesper/ast::{
-    Ast, EX_BLOCK, EX_CALL, EX_LITERAL, EX_NAME, EX_TUPLE, LIT_INT, TYPE_NAMED, expr_at, list_at,
-    list_len, lit_at, none, pat_at, type_at
-};
-use @vesper/check-collect::name_text;
+// Compile a standalone entry with the native backend. Only its emitted
+// code, frames and call graph contribute to the reported WCSD.
+use @vesper/ast::Ast;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/export-build::native_request::object_flags;
+use @vesper/check-lower-input::lowered_entry_with_calls;
 use @vesper/cranelift::{
-    Module, Builder, Value, FuncId, SigId, ty_i64, call_conv_default, linkage_local, sig_new,
-    sig_param, sig_return, declare_function, module_new, module_free, builder_new, builder_free,
-    create_block, switch_to_block, append_block_params_for_function_params, block_param,
-    seal_all_blocks, ins_iconst, ins_iadd, ins_imul, ins_isub, ins_call1, ins_call, ins_return,
-    ins_return1, import_function, invalid, is_invalid, is_invalid_func, value_word, compile,
-    module_last_code, module_last_frame_size, module_last_relocs, module_last_call_sites,
-    isa_triple_arch, arch_x86_64, arch_aarch64, arch_riscv64, func_word
+    module_new, module_free, isa_triple_arch, arch_x86_64, arch_aarch64, arch_riscv64
 };
+use @vesper/export-build::target_os;
+use @vesper/export-build::calls_input::{
+    CALLS_OK, calls_wire_bytes, mark_emit_entry, stage2_entry_calls_input_lowered
+};
+use @vesper/native-lib::{compile_entry, EmittedEntry};
+use @vesper/stage2::{Lowered, normalize_effect_rows};
+use @vesper/stage2::ffi::foreign_none;
+use @vesper/stage2::traits::dyn_out_new;
+use @vesper/wasm-backend::ir::{CallRow, Pair};
 use @vesper/prologue::{measure_x86_64, measure_aarch64, pack};
 use @vesper-std/bytes::ascii::HYPHEN;
-use self::walk::{arg_node, effects_node, fn_node, named_text, param_node, stmt_node};
-use self::emit::{JSON_COMMA, put, put_json_string, put_number};
-use self::report::{unit_type, PASS_INOUT};
+use self::emit::{JSON_COMMA, bytes_equal, put, put_json_string, put_number};
 
 const MODULE: Str = "vesper-doc";
-const FLAGS: Str = "enable_llvm_abi_extensions=true\nis_pic=true";
-const U64: Str = "u64";
-const I64: Str = "i64";
-const ADD: Str = "wrapping_add";
-const SUB: Str = "wrapping_sub";
-const MUL: Str = "wrapping_mul";
-const PAT_BIND: u8 = 2;
-const STMT_LET: u8 = 1;
-const BINARY_ARGS: u64 = 2;
+const OPTIMIZE: bool = true;
 const MAX_FRAME: u64 = 4294967295;
-const MAX_DEPTH: u64 = 128;
 // Cranelift's vcl_module_last_relocs and vcl_module_last_call_sites.
 const RELOCATION_WORDS: u64 = 5;
 const TARGET_KIND: u64 = 2;
@@ -41,13 +31,12 @@ const FUNCTION: u64 = 0;
 const CALL_WORDS: u64 = 2;
 const PREFIX: Str = "the checker's Realtime discipline holds for the body; ";
 const GENERIC: Str = "generic function requires concrete type arguments";
-const METHOD: Str = "standalone stack measurement needs a concrete receiver entry point";
-const NOT_SCALAR: Str = "standalone stack measurement needs closed, direct scalar calls";
 const CODEGEN: Str = "cannot compile standalone function for stack measurement";
 const UNBOUNDED: Str = "worst-case stack depth is unbounded";
 
 pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[Cranelift]] {
-    let m = match module_new(in target, in FLAGS.as_bytes(), in MODULE.as_bytes()) {
+    let flags = object_flags(in target, OPTIMIZE, false);
+    let m = match module_new(in target, in flags.as_slice(), in MODULE.as_bytes()) {
         Option::Some(v) => v,
         Option::None => return false,
     };
@@ -56,242 +45,12 @@ pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[Cranelift]] {
     arch == arch_x86_64() || arch == arch_aarch64() || arch == arch_riscv64()
 }
 
-struct Declarations {
-    ids: ChunkSeq[u32],
-    functions: ChunkSeq[FuncId],
-    signatures: ChunkSeq[SigId]
-}
-
-fn scalar(in a: Ast, t: u32) -> bool {
-    let node = type_at(in a, t);
-    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
-        return false;
-    }
-    let n = named_text(in a, t);
-    self::emit::bytes_equal(in n.as_bytes(), in U64.as_bytes())
-        || self::emit::bytes_equal(in n.as_bytes(), in I64.as_bytes())
-}
-
-fn accepts(in a: Ast, id: u32) -> bool {
-    let f = fn_node(in a, id);
-    if list_len(in a, f.generics) != 0
-        || effects_node(in a, f.effects).tail != none()
-        || (!scalar(in a, f.result) && !unit_type(in a, f.result))
-    {
-        return false;
-    }
-    for j in 0..list_len(in a, f.params) {
-        let p = param_node(in a, list_at(in a, f.params, j));
-        if p.pass == PASS_INOUT || !scalar(in a, p.ty) {
-            return false;
-        }
-    }
-    true
-}
-
-fn declare(
-    inout m: Module,
-    in a: Ast,
-    in order: ChunkSeq[u32]
-) -> Declarations eff [Ffi[Cranelift]] {
-    let mut d = Declarations {
-        ids: ChunkSeq::new[u32](),
-        functions: ChunkSeq::new[FuncId](),
-        signatures: ChunkSeq::new[SigId]()
-    };
-    for i in 0..order.len() {
-        let id = order.try_get(i).unwrap_or(none());
-        if !accepts(in a, id) {
-            continue;
-        }
-        let f = fn_node(in a, id);
-        let sig = sig_new(inout m, call_conv_default());
-        for _ in 0..list_len(in a, f.params) {
-            sig_param(inout m, sig, ty_i64());
-        }
-        if !unit_type(in a, f.result) {
-            sig_return(inout m, sig, ty_i64());
-        }
-        let func = declare_function(
-            inout m,
-            in name_text(in a, f.name).as_bytes(),
-            linkage_local(),
-            sig
-        );
-        if is_invalid_func(func) {
-            continue;
-        }
-        d.ids.push(id);
-        d.functions.push(func);
-        d.signatures.push(sig);
-    }
-    d
-}
-
-copy struct Binding {
-    sym: u32,
-    value: Value
-}
-
-struct Body {
-    locals: ChunkSeq[Binding],
-    calls: ChunkSeq[u64]
-}
-
-fn unit() -> Value {
-    Value { id: invalid() }
-}
-
-fn lower(
-    inout m: Module,
-    inout b: Builder,
-    inout body: Body,
-    in d: Declarations,
-    in a: Ast,
-    id: u32,
-    depth: u64
-) -> Option[Value] eff [Ffi[Cranelift]] {
-    if id == none() || depth > MAX_DEPTH {
-        return Option::None;
-    }
-    let x = expr_at(in a, id);
-    let next = wrapping_add(depth, 1);
-    if x.kind == EX_LITERAL {
-        let lit = lit_at(in a, x.a);
-        if lit.kind != LIT_INT || lit.hi != 0 {
-            return Option::None;
-        }
-        return Option::Some(ins_iconst(inout b, ty_i64(), wrapping_i64(lit.bits)));
-    }
-    if x.kind == EX_NAME {
-        let mut i = body.locals.len();
-        while i > 0 {
-            i = wrapping_sub(i, 1);
-            let local = body.locals.try_get(i).unwrap_or(Binding { sym: none(), value: unit() });
-            if local.sym == x.a {
-                return Option::Some(local.value);
-            }
-        }
-        return Option::None;
-    }
-    if x.kind == EX_TUPLE && list_len(in a, x.a) == 0 {
-        return Option::Some(unit());
-    }
-    if x.kind == EX_BLOCK {
-        let mark = body.locals.len();
-        for i in 0..list_len(in a, x.a) {
-            let stmt = stmt_node(in a, list_at(in a, x.a, i));
-            let value = match lower(inout m, inout b, inout body, in d, in a, stmt.value, next) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            if stmt.kind == STMT_LET {
-                let p = pat_at(in a, stmt.pat);
-                if p.kind != PAT_BIND {
-                    return Option::None;
-                }
-                body.locals.push(Binding { sym: p.a, value: value });
-            }
-        }
-        let result = if x.b == none() {
-            Option::Some(unit())
-        } else {
-            lower(inout m, inout b, inout body, in d, in a, x.b, next)
-        };
-        body.locals.truncate(mark);
-        return result;
-    }
-    if x.kind != EX_CALL {
-        return Option::None;
-    }
-    let callee = expr_at(in a, x.a);
-    if callee.kind != EX_NAME {
-        return Option::None;
-    }
-    let mut args = ChunkSeq::new[u32]();
-    for i in 0..list_len(in a, x.c) {
-        let arg = arg_node(in a, list_at(in a, x.c, i));
-        let value = match lower(inout m, inout b, inout body, in d, in a, arg.expr, next) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        if is_invalid(value) {
-            return Option::None;
-        }
-        args.push(wrapping_u32(value_word(value)));
-    }
-    for i in 0..d.ids.len() {
-        let f = fn_node(in a, d.ids.try_get(i).unwrap_or(none()));
-        if f.name != callee.a {
-            continue;
-        }
-        if args.len() != list_len(in a, f.params) {
-            return Option::None;
-        }
-        let func = d.functions.try_get(i).unwrap_or(FuncId { id: invalid() });
-        let called = import_function(inout b, inout m, func);
-        body.calls.push(i);
-        if unit_type(in a, f.result) {
-            ins_call(inout b, called, in args.as_slice());
-            return Option::Some(unit());
-        }
-        return Option::Some(ins_call1(inout b, called, in args.as_slice()));
-    }
-    if args.len() != BINARY_ARGS {
-        return Option::None;
-    }
-    let op = name_text(in a, callee.a);
-    let lhs = Value { id: args.try_get(0).unwrap_or(invalid()) };
-    let rhs = Value { id: args.try_get(1).unwrap_or(invalid()) };
-    if self::emit::bytes_equal(in op.as_bytes(), in ADD.as_bytes()) {
-        return Option::Some(ins_iadd(inout b, lhs, rhs));
-    }
-    if self::emit::bytes_equal(in op.as_bytes(), in SUB.as_bytes()) {
-        return Option::Some(ins_isub(inout b, lhs, rhs));
-    }
-    if self::emit::bytes_equal(in op.as_bytes(), in MUL.as_bytes()) {
-        return Option::Some(ins_imul(inout b, lhs, rhs));
-    }
-    Option::None
-}
-
-// Each direct callee must be accounted for by an emitted function relocation.
-// Reject libcalls, indirect calls and optimizations that change this graph.
-fn verified_calls(
-    in m: Module,
-    in d: Declarations,
-    in calls: ChunkSeq[u64]
-) -> bool eff [Ffi[Cranelift]] {
-    let relocs = module_last_relocs(in m);
-    let sites = module_last_call_sites(in m);
-    if sites.len() != wrapping_mul(calls.len(), CALL_WORDS)
-        || relocs.len() != wrapping_mul(calls.len(), RELOCATION_WORDS)
-    {
-        return false;
-    }
-    for i in 0..calls.len() {
-        let start = wrapping_mul(i, RELOCATION_WORDS);
-        let target = calls.try_get(i).unwrap_or(d.ids.len());
-        let f = d.functions.try_get(target).unwrap_or(FuncId { id: invalid() });
-        if relocs.try_get(wrapping_add(start, TARGET_KIND)).unwrap_or(MAX_FRAME) != FUNCTION
-            || relocs.try_get(wrapping_add(start, TARGET_ID)).unwrap_or(MAX_FRAME) != func_word(f)
-        {
-            return false;
-        }
-    }
-    true
-}
-
 copy struct Edge {
     caller: u64,
     callee: u64
 }
-copy struct Frame {
-    bytes: u64,
-    name: u32
-}
 struct StackGraph {
-    frames: ChunkSeq[Frame],
+    frames: ChunkSeq[u64],
     calls: ChunkSeq[Edge]
 }
 const END: u64 = 18446744073709551615;
@@ -307,7 +66,7 @@ fn pending() -> Path {
 // Bottom up over the reachable call graph. An unresolved root after
 // |functions| rounds implies a reachable cycle. Keep a successor even
 // when its frame takes zero bytes (e.g. a leaf on AArch64).
-fn longest(in g: StackGraph) -> ChunkSeq[Path] {
+fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
     let mut paths = ChunkSeq::new[Path]();
     for _ in 0..g.frames.len() {
         paths.push(pending());
@@ -334,112 +93,135 @@ fn longest(in g: StackGraph) -> ChunkSeq[Path] {
                 }
             }
             if path.complete {
-                let frame = g.frames.try_get(i).unwrap_or(Frame { bytes: 0, name: none() });
-                path.bytes = wrapping_add(frame.bytes, path.bytes);
+                let frame = g.frames.try_get(i).unwrap_or(0);
+                path.bytes = wrapping_add(frame, path.bytes);
                 let _ = paths.try_set(i, path);
             }
         }
-        if paths.try_get(0).unwrap_or(pending()).complete {
+        if paths.try_get(root).unwrap_or(pending()).complete {
             break;
         }
     }
     paths
 }
 
-fn link(inout g: StackGraph, inout todo: ChunkSeq[u64], caller: u64, callee: u64) {
-    for j in 0..todo.len() {
-        if todo.try_get(j).unwrap_or(MAX_FRAME) == callee {
-            g.calls.push(Edge { caller: caller, callee: j });
-            return;
-        }
-    }
-    g.calls.push(Edge { caller: caller, callee: todo.len() });
-    todo.push(callee);
+// Decode the checker's sorted (start, end, binding count, bindings...) rows
+// into the exact input used by the executable backend.
+fn take(in words: ChunkSeq[u64], inout pos: u64) -> Option[u64] {
+    let v = words.try_get(pos)?;
+    pos = wrapping_add(pos, 1);
+    Option::Some(v)
 }
 
-fn build_graph(
-    inout m: Module,
+fn entry_wire(
+    in source: Slice[u8],
     in a: Ast,
-    in d: Declarations,
-    root: u32,
+    in entry: Slice[u8],
+    in target: Slice[u8],
+    inout det_float: bool
+) -> Option[ChunkSeq[u8]] {
+    let text = String::from_utf8(in source)?;
+    let mut code = 0u64;
+    let mut words = ChunkSeq::new[u64]();
+    let mut low = lowered_entry_with_calls(in text.as_str(), in a, inout code, inout words)?;
+    // Preserve capability rows so the optimizer keeps the verifier's
+    // function boundaries when deciding which calls can be inlined.
+    normalize_effect_rows(inout low, 0);
+    let mut program = Lowered {
+        low: low,
+        call_rows: ChunkSeq::new[CallRow](),
+        call_pairs: ChunkSeq::new[Pair](),
+        foreign: foreign_none(),
+        dyn_out: dyn_out_new()
+    };
+    let mut pos = 0u64;
+    let count = take(in words, inout pos)?;
+    for _ in 0..count {
+        let s0 = take(in words, inout pos)?;
+        let s1 = take(in words, inout pos)?;
+        let vn = take(in words, inout pos)?;
+        program.call_rows.push(CallRow { s0: s0, s1: s1, v0: program.call_pairs.len(), vn: vn });
+        for _ in 0..vn {
+            let name = take(in words, inout pos)?;
+            let ty = take(in words, inout pos)?;
+            program.call_pairs.push(Pair { name: wrapping_u32(name), ty: wrapping_u32(ty) });
+        }
+    }
+    if pos != words.len() {
+        return Option::None;
+    }
+    let os = target_os(in target);
+    let mut calls = stage2_entry_calls_input_lowered(
+        inout program,
+        in os.as_slice(),
+        in entry,
+        OPTIMIZE
+    );
+    if calls.declined != CALLS_OK || calls.foreign {
+        return Option::None;
+    }
+    det_float = calls.det_float;
+    mark_emit_entry(inout calls);
+    Option::Some(calls_wire_bytes(in calls))
+}
+
+fn callee_index(in emitted: EmittedEntry, id: u64) -> Option[u64] {
+    for i in 0..emitted.bodies.len() {
+        if emitted.bodies.try_get(i)?.function == id {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// Account for every emitted call site. An unresolved relocation, indirect
+// call or prologue smaller than the compiler's frame invalidates the bound.
+fn build_graph(
+    in emitted: EmittedEntry,
+    in entry: Slice[u8],
+    x86: bool,
     inout g: StackGraph
-) -> Str eff [Ffi[Cranelift]] {
-    let mut todo = ChunkSeq::new[u64]();
-    for i in 0..d.ids.len() {
-        if d.ids.try_get(i).unwrap_or(none()) == root {
-            todo.push(i);
+) -> Option[u64] {
+    let mut root = END;
+    for i in 0..emitted.bodies.len() {
+        let body = emitted.bodies.try_get(i)?;
+        let name = emitted.names[body.name_start..body.name_end];
+        if bytes_equal(in name, in entry) {
+            root = i;
         }
-    }
-    if todo.len() == 0 {
-        return NOT_SCALAR;
-    }
-    let mut i = 0u64;
-    while i < todo.len() {
-        let at = todo.try_get(i).unwrap_or(d.ids.len());
-        let f = fn_node(in a, d.ids.try_get(at).unwrap_or(none()));
-        let sig = d.signatures.try_get(at).unwrap_or(SigId { id: invalid() });
-        let mut b = match builder_new(in m, sig) {
-            Option::Some(v) => v,
-            Option::None => return CODEGEN,
-        };
-        let entry = create_block(inout b);
-        append_block_params_for_function_params(inout b, entry);
-        switch_to_block(inout b, entry);
-        let mut body = Body { locals: ChunkSeq::new[Binding](), calls: ChunkSeq::new[u64]() };
-        for j in 0..list_len(in a, f.params) {
-            let p = param_node(in a, list_at(in a, f.params, j));
-            body.locals.push(Binding {
-                sym: p.name,
-                value: block_param(inout b, entry, wrapping_u32(j))
-            });
-        }
-        let value = match lower(inout m, inout b, inout body, in d, in a, f.body, 0) {
-            Option::Some(v) => v,
-            Option::None => {
-                builder_free(sink b);
-                return NOT_SCALAR;
-            },
-        };
-        if is_invalid(value) != unit_type(in a, f.result) {
-            builder_free(sink b);
-            return NOT_SCALAR;
-        }
-        if is_invalid(value) {
-            let args = ChunkSeq::new[u32]();
-            ins_return(inout b, in args.as_slice());
-        } else {
-            ins_return1(inout b, value);
-        }
-        seal_all_blocks(inout b);
-        let size = match compile(inout m, sink b) {
-            Option::Some(n) => n,
-            Option::None => return CODEGEN,
-        };
-        let code = module_last_code(in m);
-        if size == 0 || size != code.len() {
-            return CODEGEN;
-        }
-        if !verified_calls(in m, in d, in body.calls) {
-            return "cannot verify emitted call graph";
-        }
-        let words = pack(in code.as_slice());
-        let prologue = if isa_triple_arch(in m) == arch_x86_64() {
+        let code = emitted.code[body.start..body.end];
+        let words = pack(in code);
+        let prologue = if x86 {
             measure_x86_64(in words.as_slice(), 0, code.len())
         } else {
             measure_aarch64(in words.as_slice(), 0, code.len())
         };
         let bytes = wrapping_add(prologue.clobber, prologue.sp_sub);
         let total = wrapping_add(bytes, wrapping_add(prologue.call_push, prologue.frame_record));
-        if total > MAX_FRAME || bytes < module_last_frame_size(in m) {
-            return "measured prologue does not cover the compiled frame";
+        if code.len() == 0 || total > MAX_FRAME || bytes < body.frame {
+            return Option::None;
         }
-        g.frames.push(Frame { bytes: total, name: f.name });
-        for j in 0..body.calls.len() {
-            link(inout g, inout todo, i, body.calls.try_get(j).unwrap_or(MAX_FRAME));
+        g.frames.push(total);
+        let mut site_words = 0u64;
+        let mut r = body.first;
+        while r < body.last {
+            if emitted.relocations.try_get(wrapping_add(r, TARGET_KIND))? != FUNCTION {
+                return Option::None;
+            }
+            let id = emitted.relocations.try_get(wrapping_add(r, TARGET_ID))?;
+            let callee = callee_index(in emitted, id)?;
+            g.calls.push(Edge { caller: i, callee: callee });
+            r = wrapping_add(r, RELOCATION_WORDS);
+            site_words = wrapping_add(site_words, CALL_WORDS);
         }
-        i = wrapping_add(i, 1);
+        if r != body.last || body.call_words != site_words {
+            return Option::None;
+        }
     }
-    ""
+    if root == END {
+        return Option::None;
+    }
+    Option::Some(root)
 }
 
 fn unavailable(
@@ -460,15 +242,25 @@ fn bound(
     inout evidence: ChunkSeq[u8],
     inout stack: ChunkSeq[u8],
     in a: Ast,
-    in order: ChunkSeq[u32],
-    root: u32,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
     in target: Slice[u8]
 ) eff [Ffi[Cranelift]] {
-    if list_len(in a, fn_node(in a, root).generics) != 0 {
+    if generic {
         unavailable(inout evidence, inout stack, in target, in GENERIC.as_bytes());
         return;
     }
-    let mut m = match module_new(in target, in FLAGS.as_bytes(), in MODULE.as_bytes()) {
+    let mut det_float = false;
+    let wire = match entry_wire(in source, in a, in entry, in target, inout det_float) {
+        Option::Some(w) => w,
+        Option::None => {
+            unavailable(inout evidence, inout stack, in target, in CODEGEN.as_bytes());
+            return;
+        },
+    };
+    let flags = object_flags(in target, OPTIMIZE, det_float);
+    let mut m = match module_new(in target, in flags.as_slice(), in MODULE.as_bytes()) {
         Option::Some(v) => v,
         Option::None => {
             unavailable(inout evidence, inout stack, in target, in CODEGEN.as_bytes());
@@ -489,16 +281,35 @@ fn bound(
         unavailable(inout evidence, inout stack, in target, in why.as_slice());
         return;
     }
-    let d = declare(inout m, in a, in order);
-    let mut g = StackGraph { frames: ChunkSeq::new[Frame](), calls: ChunkSeq::new[Edge]() };
-    let error = build_graph(inout m, in a, in d, root, inout g);
+    let x86 = isa_triple_arch(in m) == arch_x86_64();
+    let mut failure = ChunkSeq::new[u8]();
+    let result = compile_entry(inout m, in wire.as_slice(), in target, in entry, inout failure);
     module_free(sink m);
-    if error.len() != 0 {
-        unavailable(inout evidence, inout stack, in target, in error.as_bytes());
-        return;
-    }
-    let paths = longest(in g);
-    let worst = paths.try_get(0).unwrap_or(pending());
+    let emitted = match result {
+        Option::Some(v) => v,
+        Option::None => {
+            if failure.len() == 0 {
+                put(inout failure, in CODEGEN);
+            }
+            unavailable(inout evidence, inout stack, in target, in failure.as_slice());
+            return;
+        },
+    };
+    let mut g = StackGraph { frames: ChunkSeq::new[u64](), calls: ChunkSeq::new[Edge]() };
+    let root = match build_graph(in emitted, in entry, x86, inout g) {
+        Option::Some(id) => id,
+        Option::None => {
+            unavailable(
+                inout evidence,
+                inout stack,
+                in target,
+                in "cannot verify emitted call graph".as_bytes()
+            );
+            return;
+        },
+    };
+    let paths = longest(in g, root);
+    let worst = paths.try_get(root).unwrap_or(pending());
     if !worst.complete {
         unavailable(inout evidence, inout stack, in target, in UNBOUNDED.as_bytes());
         return;
@@ -511,29 +322,67 @@ fn bound(
     put(inout stack, in ",\"worst_case_bytes\":");
     put_number(inout stack, bytes);
     put(inout stack, in ",\"worst_path\":[");
-    let mut i = 0u64;
+    let mut i = root;
     while i != END {
-        let frame = g.frames.try_get(i).unwrap_or(Frame { bytes: 0, name: none() });
-        let name = name_text(in a, frame.name);
-        if i != 0 {
+        let body = match emitted.bodies.try_get(i) {
+            Option::Some(b) => b,
+            Option::None => break,
+        };
+        let name = emitted.names[body.name_start..body.name_end];
+        if i != root {
             stack.push(JSON_COMMA);
             put(inout evidence, in " -> ");
         } else {
             put(inout evidence, in " via ");
         }
-        evidence.extend(in name.as_bytes());
-        put_json_string(inout stack, in name.as_bytes());
+        evidence.extend(in name);
+        put_json_string(inout stack, in name);
         i = paths.try_get(i).unwrap_or(pending()).next;
     }
     put(inout stack, in "]");
+}
+
+// A standalone compilation leaves the checker and all body plans in
+// the Stage 2 arena. Retain only the two strings between entries, using
+// the same disjoint copy and rewind as native-lib's keep_declared.
+fn bound_text(
+    in a: Ast,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
+    in target: Slice[u8]
+) -> (ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let start = stage2_heap_mark();
+    let mut text = ChunkSeq::new[u8]();
+    let mut stack = ChunkSeq::new[u8]();
+    bound(inout text, inout stack, in a, in source, in entry, generic, in target);
+    if start == 0 {
+        return (text, stack);
+    }
+    let top = stage2_heap_mark();
+    let mut saved_text = ChunkSeq::new[u8]();
+    let mut saved_stack = ChunkSeq::new[u8]();
+    saved_text.extend(in text.as_slice());
+    saved_stack.extend(in stack.as_slice());
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < start || need > wrapping_sub(top, start) {
+        return (saved_text, saved_stack);
+    }
+    stage2_heap_reset(start);
+    let mut kept_text = ChunkSeq::new[u8]();
+    let mut kept_stack = ChunkSeq::new[u8]();
+    kept_text.extend(in saved_text.as_slice());
+    kept_stack.extend(in saved_stack.as_slice());
+    (kept_text, kept_stack)
 }
 
 pub fn measure(
     inout o: ChunkSeq[u8],
     inout stack: ChunkSeq[u8],
     in a: Ast,
-    in order: ChunkSeq[u32],
-    index: u64,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    generic: bool,
     in target: Slice[u8]
 ) eff [Ffi[Cranelift]] {
     let mut evidence = ChunkSeq::new[u8]();
@@ -543,12 +392,9 @@ pub fn measure(
     } else {
         put(inout stack, in ",\"wcsd_stack\":{\"target\":");
         put_json_string(inout stack, in target);
-        match order.try_get(index) {
-            Option::Some(root) =>
-                bound(inout evidence, inout stack, in a, in order, root, in target),
-            Option::None =>
-                unavailable(inout evidence, inout stack, in target, in METHOD.as_bytes()),
-        }
+        let (text, fields) = bound_text(in a, in source, in entry, generic, in target);
+        evidence.extend(in text.as_slice());
+        stack.extend(in fields.as_slice());
         put(inout stack, in "}");
     }
     put_json_string(inout o, in evidence.as_slice());

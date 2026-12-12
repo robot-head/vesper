@@ -1,7 +1,6 @@
-// `vesper doc`: CLI option parsing, validation, and `--help` in Vesper,
-// delegating doc generation and `store-olean` (`src/doc_commands.rs`) to
-// `@vesper/driver-engines::doc_run`.
-use @vesper/driver-engines::{doc_run};
+// Both command drivers use the same checked engine and publication path.
+use @vesper/doc-engine::{doc_packed, error_envelope};
+use self::emit_host_triple;
 use @vesper/cli-commands::doc_store::store_path;
 
 const TARGET: Str = "--target";
@@ -49,7 +48,7 @@ fn any_json_flag(in args: Args, n: u64) -> bool {
 fn fail_doc(
     has_json: bool,
     in message: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFailed]] {
     if !has_json {
         return fail(in message);
     }
@@ -114,7 +113,7 @@ fn run_packed(
     in args: Args,
     n: u64,
     in target: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[PrintFailed]] {
     let mut packed = match pack_args(in args, n) {
         Option::Some(v) => v,
         Option::None =>
@@ -129,18 +128,32 @@ fn run_packed(
         packed.extend(in target);
         packed.push(0);
     }
-    let err = doc_run(in packed.as_slice());
-    if err.len() == 0 {
+    let run = doc_packed(in packed.as_slice());
+    if run.declined {
+        return fail_doc(
+            any_json_flag(in args, n),
+            in "declined documentation: the checker or renderer cannot fully analyze this source"
+                .as_bytes()
+        );
+    }
+    if run.stdout.len() != 0 {
+        print(stdout_stream(), in run.stdout.as_slice());
+    }
+    if run.error.len() == 0 {
         return 0;
     }
-    fail(in err.as_slice())
+    if run.json {
+        let envelope = error_envelope(in run.error.as_slice());
+        print(stdout_stream(), in envelope.as_slice());
+    }
+    fail(in run.error.as_slice())
 }
 
 fn run_store_olean(
     in args: Args,
     n: u64,
     has_json: bool
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[PrintFailed]] {
     let mut has_audit = false;
     let mut has_root = false;
     let mut has_store = false;
@@ -240,22 +253,7 @@ fn dup_err(in flag: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn run_doc(
     in args: Args
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
-    dispatch(in args, false, in "".as_bytes())
-}
-
-pub fn run_stage2_doc(
-    in args: Args,
-    in host: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
-    dispatch(in args, true, in host)
-}
-
-fn dispatch(
-    in args: Args,
-    stage2: bool,
-    in host: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Fail[PrintFailed]] {
     let n = args_count(in args);
     let has_json = any_json_flag(in args, n);
     if n > 1 {
@@ -286,7 +284,7 @@ fn dispatch(
         let arg_text = arg_buf.as_slice();
         if eq(in arg_text, in "--help") || eq(in arg_text, in "-h") {
             print_doc_help();
-            if stage2 && i > 1 && has_baseline {
+            if i > 1 && has_baseline {
                 print(
                     stdout_stream(),
                     in "Use --baseline PREVIOUS_PACKAGE_DIR with a package to compare public APIs and check the version bump.\n"
@@ -356,7 +354,7 @@ fn dispatch(
                 }
             }
             has_text_query = true;
-        } else if stage2 && eq(in arg_text, in BASELINE) {
+        } else if eq(in arg_text, in BASELINE) {
             if has_baseline {
                 let err = dup_err(in arg_text);
                 return fail_doc(has_json, in err.as_slice());
@@ -473,7 +471,8 @@ fn dispatch(
         );
     }
     if wcsd_stack && !has_target {
-        return run_packed(in args, n, in host);
+        let host = emit_host_triple();
+        return run_packed(in args, n, in host.as_slice());
     }
     run_packed(in args, n, in "".as_bytes())
 }
