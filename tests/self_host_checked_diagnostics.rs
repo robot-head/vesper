@@ -5858,8 +5858,8 @@ fn tensor_shape_errors_match_rust() {
     );
 }
 
-/// Region operations the region rules reject (E0792, E0793, E0794, E0798):
-/// each must match Rust's rows (message, related labels and help) or decline.
+/// Rejected region operations must preserve the complete diagnostic sequence,
+/// including discarded linear results and unconsumed owners at block exit.
 const REGION_OPERATION_SOURCES: &[&str] = &[
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
@@ -5872,23 +5872,18 @@ const REGION_OPERATION_SOURCES: &[&str] = &[
     "linear struct L {} fn f() -> u64 { region r(64) { let b = r.box(L {}); r.get(b); 0 } }",
 ];
 
-/// How many of `REGION_OPERATION_SOURCES` answer with Rust's exact rows.
-const REGION_OPERATION_MIN_MATCHED: usize = 8;
-
 #[test]
-fn region_operation_errors_match_rust_or_decline() {
-    let mut tally = Tally::default();
-    for (i, source) in REGION_OPERATION_SOURCES.iter().enumerate() {
-        tally.compare(&format!("region operation {i}"), source);
+fn region_operation_errors_match_rust() {
+    for source in REGION_OPERATION_SOURCES {
+        let expected = rust(source).unwrap();
+        assert!(!expected.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&expected)), "{source}");
+        assert_eq!(
+            vesper_fields(source).unwrap(),
+            hybrid_fields(&expected),
+            "{source}"
+        );
     }
-    tally.report("region operations");
-    assert_eq!(tally.unparsed, 0);
-    assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
-    assert!(
-        tally.matched >= REGION_OPERATION_MIN_MATCHED,
-        "{} match",
-        tally.matched
-    );
 }
 
 /// A call with more arguments than parameters: Rust reports the arity and
