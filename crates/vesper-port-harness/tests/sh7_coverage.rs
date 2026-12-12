@@ -24,6 +24,8 @@ const DEFAULT_FUEL: u64 = 1_000_000;
 const GENERATED_DRAWS: usize = 128;
 const ZIGZAG_SITE: u64 = 0x8000_0000;
 const EDGE_HIT_CAP: u64 = 128;
+const EDGE_WORDS: usize = 2;
+const RAW_COMPARISON_WORDS: usize = 3;
 
 struct Target {
     name: &'static str,
@@ -264,12 +266,12 @@ fn compare(
             .unwrap_or_else(|| panic!("{context}"));
         let raw = raw_feed(&feed, signed, sites);
         assert!(
-            !raw.is_empty() && raw[0].as_array().unwrap().len() == 2,
+            !raw.is_empty() && raw[0].as_array().unwrap().len() == EDGE_WORDS,
             "{context}"
         );
         comparisons += raw
             .iter()
-            .filter(|r| r.as_array().unwrap().len() == 3)
+            .filter(|r| r.as_array().unwrap().len() == RAW_COMPARISON_WORDS)
             .count();
         assert_eq!(sh7["feed"], Value::Array(raw), "{context}");
         let observed = if sh7["exhausted"] == 1 {
