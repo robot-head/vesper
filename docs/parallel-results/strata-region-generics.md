@@ -66,8 +66,13 @@ reachable with its contents unchanged, including through cycles. Roots
 include results, remaining locals, mutable outputs and handler state.
 `rewind_preserves_linear` covers even unreferenced linear obligations.
 The model also checks consuming a cell, storing a young handle and renaming
-labels injectively. The correspondence between compiler analysis and the
-model's coverage condition remains unproved.
+labels injectively. `compileCut_covers` derives the coverage condition
+from a well-formed checkpoint and the execution rules for the modeled
+analysis. It covers aliases, simultaneous bindings, captures, both arms
+of a branch, arbitrary loop iterations, publication and collection growth,
+nested rewinds and scoped linear consumption. `checked_rewind` applies
+this result to the reachable graph. The proof still needs a correspondence
+between the executable compiler's AST traversal and the modeled analysis.
 
 The evaluator and JIT register linear byte allocations and detect outstanding
 obligations on rewind, close and abandoned execution. Native lowering
@@ -130,7 +135,7 @@ require that runner.
   passed 56 tests, including evaluator, JIT and executable comparisons.
 - `cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_regions --test converted_regions_backends --test regions_backends`
   passed 46 tests with `VESPER_LEAN` set to Lean 4.35.0. The audit checks
-  17 theorem dependencies against the permitted standard axioms.
+  24 theorem dependencies against the permitted standard axioms.
 - `cargo +1.100.0 test --locked -p vesper-alloc --no-default-features --test implementation --test region --test arenas --test sharded --test zero_alloc`
   passed with the Vesper implementation selected.
 - `cargo +nightly miri test --locked -p vesper-alloc-seed --test sharded concurrent_senders_race_with_detach_and_recycle`
