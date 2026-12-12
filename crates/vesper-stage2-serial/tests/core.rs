@@ -91,6 +91,60 @@ fn enforces_the_bootstrap_linear_memory_limit() {
 }
 
 #[test]
+fn allows_large_stage2_frames_while_bounding_the_value_stack() {
+    // Keep the call depth below Wasmi's recursion limit. Generated Stage 2
+    // functions reserve a large frame even for a shallow recursive walk.
+    const LOCALS: u32 = 4096;
+    const ENTRY: u32 = 0;
+    const WALK: u32 = 1;
+    const DEPTH_ARG: u32 = 0;
+    fn walk(depth: i32) -> Vec<u8> {
+        let mut types = TypeSection::new();
+        types.ty().function([], [ValType::I32]);
+        types.ty().function([ValType::I32], [ValType::I32]);
+        let mut functions = FunctionSection::new();
+        functions.function(ENTRY).function(WALK);
+        let mut exports = ExportSection::new();
+        exports.export(RUN_EXPORT, ExportKind::Func, ENTRY);
+        let mut code = CodeSection::new();
+        let mut entry = Function::new([]);
+        entry.instruction(&Instruction::I32Const(depth));
+        entry.instruction(&Instruction::Call(WALK));
+        entry.instruction(&Instruction::End);
+        code.function(&entry);
+        let mut step = Function::new([(LOCALS, ValType::I64)]);
+        step.instruction(&Instruction::LocalGet(DEPTH_ARG));
+        step.instruction(&Instruction::If(wasm_encoder::BlockType::Result(
+            ValType::I32,
+        )));
+        step.instruction(&Instruction::LocalGet(DEPTH_ARG));
+        step.instruction(&Instruction::I32Const(1));
+        step.instruction(&Instruction::I32Sub);
+        step.instruction(&Instruction::Call(WALK));
+        step.instruction(&Instruction::I32Const(1));
+        step.instruction(&Instruction::I32Add);
+        step.instruction(&Instruction::Else);
+        step.instruction(&Instruction::LocalGet(LOCALS));
+        step.instruction(&Instruction::I32WrapI64);
+        step.instruction(&Instruction::End);
+        step.instruction(&Instruction::End);
+        code.function(&step);
+        let mut module = Module::new();
+        module
+            .section(&types)
+            .section(&functions)
+            .section(&exports)
+            .section(&code);
+        module.finish()
+    }
+    const SHALLOW: i32 = 64;
+    const DEEP: i32 = 768;
+    assert_eq!(run(&walk(SHALLOW), host()).unwrap(), SHALLOW);
+    let error = run(&walk(DEEP), host()).unwrap_err();
+    assert!(error.contains("call stack exhausted"), "{error}");
+}
+
+#[test]
 fn rejects_even_an_unused_vcl_import() {
     let error = run(&program(true, false), host()).unwrap_err();
     assert!(

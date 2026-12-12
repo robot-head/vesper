@@ -11,7 +11,8 @@ implement the general Wasm component model or the Loom sandbox policy.
 
 Build with `cargo build --locked --release -p vesper-stage2-serial`.
 Set `VESPER_STAGE2_SERIAL` to the resulting executable to select it in
-`aspect bootstrap stage2` and `aspect bootstrap sh7`. The command
+`aspect bootstrap stage2`, `aspect bootstrap sh7` and the `--native-component`
+mode of `aspect acceptance test-simd-x86-64` and `test-simd-aarch64`. The command
 `aspect bootstrap stage2 -- which-host` verifies and prints the selected host.
 An invalid path, mismatched executable or request for precompiled Wasmtime
 artifacts fails. With the variable unset the reference engine is Wasmtime.
@@ -24,7 +25,8 @@ target/release/vesper-stage2-serial run --dir .::. --argv0 stage2 bootstrap/stag
 
 Repeat `--dir HOST::GUEST` and `--env KEY=VALUE` for additional preopens and
 guest environment variables. Use `-W max-memory-size=BYTES` for a limit
-on each linear memory. With no `--argv0`, the guest sees the module
+on each linear memory. The interpreter has a separate 16 MiB value stack
+limit for compiling Stage 2 packages. With no `--argv0`, the guest sees the module
 path as its first argument. Stage 2 can report compilation errors in an
 `.err.txt` file next to the requested output even when it exits successfully.
 

@@ -7,9 +7,14 @@ mod engine;
 mod wasi;
 
 pub use wasi::WasiHost;
-use wasmi::{Engine, Linker, Module, Store, StoreLimitsBuilder};
+use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 
 pub const RUN_EXPORT: &str = "wasi:cli/run@0.2.0#run";
+
+// Large generated Stage 2 functions can exhaust Wasmi's default value
+// stack when compiling the native backend. Match the Stage 2 gate's stack
+// budget, independently of guest linear memory limits.
+const STAGE2_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// The Stage 2 seed wraps its main module in a WASI 0.2 component.
 /// The lowered imports of that module also work with bare serial builders.
@@ -24,7 +29,9 @@ pub fn run_with_limit(
     max_memory: Option<usize>,
 ) -> Result<i32, String> {
     let core = component::command_module(bytes)?;
-    let engine = Engine::default();
+    let mut config = Config::default();
+    config.set_max_stack_height(STAGE2_STACK_BYTES);
+    let engine = Engine::new(&config);
     let module = Module::new(&engine, core).map_err(|e| format!("module: {e}"))?;
     for import in module.imports() {
         if !component::is_wasi(import.module()) {
