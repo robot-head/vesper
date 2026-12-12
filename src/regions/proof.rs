@@ -6,12 +6,43 @@ use super::{
 };
 use crate::ast::{Effect, Effects, Expr, ExprKind, Pass, Pattern, PatternKind, Statement, Type};
 use crate::check::{World, free_names};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 type Entry<'a> = (Option<&'a Pattern>, &'a Expr);
+
+thread_local! {
+    // Capture the environment after moving the mark. A rejected rewind
+    // need not leave a typed body in the final world.
+    static OWNER_SCANS: RefCell<Option<Vec<(String, bool)>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn record_owners<'a>(
+    cap: &str,
+    bindings: impl Iterator<Item = (&'a str, &'a Type, &'a [Vec<String>])>,
+    linear: impl Fn(&Type) -> bool,
+    rejected: bool,
+) {
+    OWNER_SCANS.with_borrow_mut(|scans| {
+        let Some(scans) = scans else { return };
+        let mut shapes = Shapes::default();
+        let id = shapes.label(cap);
+        let mut rows = Vec::new();
+        for (name, ty, moved) in bindings {
+            let name = shapes.label(name);
+            let ty = shapes.owner(ty, &linear);
+            let paths: Vec<Vec<_>> = moved
+                .iter()
+                .map(|path| path.iter().map(|field| shapes.label(field)).collect())
+                .collect();
+            rows.push(format!("⟨{name}, {ty}, {paths:?}⟩"));
+        }
+        scans.push((format!("stageLive {id} [] [{}]", rows.join(", ")), rejected));
+    });
+}
 
 struct Scan {
     code: String,
@@ -81,6 +112,23 @@ impl Shapes {
 
     fn expression(&mut self, world: &World, e: &Expr) -> String {
         self.ty(ty_of(world, e).unwrap_or(&Type::Infer))
+    }
+
+    fn owner(&mut self, ty: &Type, linear: &impl Fn(&Type) -> bool) -> String {
+        if let Some((label, payload)) = payload_parts(ty) {
+            return format!(
+                "(.storage {} {} {})",
+                self.label(label),
+                linear(payload),
+                self.owner(payload, linear)
+            );
+        }
+        match ty {
+            Type::Named(_, args) | Type::Tuple(args) => {
+                Self::product(args.iter().map(|t| self.owner(t, linear)))
+            }
+            _ => ".empty".to_owned(),
+        }
     }
 
     fn names<'a>(&mut self, pats: impl IntoIterator<Item = &'a Pattern>) -> Vec<usize> {
@@ -403,6 +451,7 @@ fn checked_type_trees_agree_with_lean() {
     let mut locations = BTreeSet::new();
     let mut scans = Vec::new();
     let mut count = 0;
+    OWNER_SCANS.set(Some(Vec::new()));
     for entry in std::fs::read_dir("tests/regions").unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "ves") {
@@ -461,6 +510,16 @@ fn checked_type_trees_agree_with_lean() {
     );
     let mut audit = std::fs::read_to_string("lean/StrataRegions.lean").unwrap();
     audit.push_str("\nopen Vesper.StrataRegions\n");
+    let owners = OWNER_SCANS.take().unwrap();
+    let rejected = owners.iter().filter(|(_, rejected)| *rejected).count();
+    assert!(rejected > 0 && rejected < owners.len());
+    eprintln!(
+        "auditing {} owner tables ({rejected} with E0795)",
+        owners.len()
+    );
+    for (scan, rejected) in owners {
+        writeln!(audit, "example : {scan} = {rejected} := rfl").unwrap();
+    }
     for (tree, id, branded, mutable) in cases {
         writeln!(audit, "example : (let t : CapShape := {tree}; (t.branded {id}, t.mutableAt {id})) = ({branded}, {mutable}) := rfl").unwrap();
     }

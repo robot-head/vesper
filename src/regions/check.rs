@@ -369,6 +369,15 @@ impl Checker<'_> {
                         .filter(|(_, b)| self.has_linear_region_payload(&b.ty, &cap))
                         .map(|(n, b)| (n.clone(), b.span.clone()))
                         .collect::<Vec<_>>();
+                    #[cfg(test)]
+                    regions::proof::record_owners(
+                        &cap,
+                        env.bindings
+                            .iter()
+                            .map(|(n, b)| (n.as_str(), &b.ty, b.moved.as_slice())),
+                        |ty| self.world.mode_reference(ty, &self.bounds) == Mode::Linear,
+                        !live.is_empty(),
+                    );
                     for (name, at) in live {
                         self.diagnostics.push(
                             Diagnostic::new(
