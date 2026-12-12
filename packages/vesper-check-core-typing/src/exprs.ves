@@ -737,6 +737,11 @@ pub struct Ck {
     // The next `for` binds its loop variable as an `in` element view.
     lent_loop: bool,
     skip: bool,
+    // The first typing run of a module whose field paths through sequence
+    // elements (`xs[i].f = v`, `xs[i].f.m()`) are rewritten as element views
+    // next (`element_paths`): those forms are typed in place, to record the
+    // types the rewrite needs, instead of skipping the function.
+    pub element_scout: bool,
     // The start of the `s[i]` argument lent to an `in` parameter being
     // checked (`Usage::Borrow(In)`), or NONE64.
     pub lent_element: u64,
@@ -943,6 +948,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         self_sources: ChunkSeq::new[u64](),
         lent_loop: false,
         skip: false,
+        element_scout: false,
         lent_element: NONE64,
         frames: ChunkSeq::new[Frame](),
         observed: ChunkSeq::new[Inst](),
@@ -3467,7 +3473,15 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
         }
         return path_ty;
     }
+    // A field of an element `xs[i].f` borrows the element in place (an element
+    // view, which `element_paths` makes explicit), as a lent argument does.
+    let saved_lent = ck.lent_element;
+    let element = ck.ex(ex.x);
+    if element.kind == E_INDEX && element.y == 0 {
+        ck.lent_element = element.start;
+    }
     let base_ty = expr(inout ck, ex.x);
+    ck.lent_element = saved_lent;
     if ck.skip {
         return hole;
     }
@@ -6853,6 +6867,42 @@ fn check_compound_operands(inout ck: Ck, op: u32, ty: u32, start: u64, end: u64)
     }
 }
 
+// Whether `e` is a field and index chain through an element `xs[i]` of a
+// sequence (`element_paths::Rewriter::bottom`): an index below the top.
+pub fn element_chain(in ck: Ck, e: u32) -> bool {
+    let mut cur = e;
+    for _ in 0..ck.exs.len() {
+        let x = ck.ex(cur);
+        if x.kind == E_FIELD {
+            cur = x.x;
+        } else if x.kind == E_INDEX && x.y == 0 {
+            if cur != e {
+                return true;
+            }
+            cur = x.x;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+// The scout run's assignment through an element (`xs[i].f = v`): the target
+// and the value are typed in place and nothing else is checked; the
+// rewritten module's element view checks the write.
+fn element_assign(inout ck: Ck, ex: Ex) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let target = expr(inout ck, ex.x);
+    if ck.skip {
+        return hole;
+    }
+    let value = expr_expected(inout ck, ex.z, target);
+    if ck.skip {
+        return hole;
+    }
+    ck.ctx.types.unit
+}
+
 // `Checker::expr_expected`'s assignment arm for a binding or field place:
 // the place's type is recorded for the target, and the value is checked
 // against it. Array and sequence element writes, other places and
@@ -6861,6 +6911,9 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let mut path: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let root = place_of(in ck, ex.x, inout path);
+    if root == NONE32 && ck.element_scout && element_chain(in ck, ex.x) {
+        return element_assign(inout ck, ex);
+    }
     if root == NONE32 {
         ck.skip = true;
         return hole;
@@ -8739,6 +8792,11 @@ fn apply_args_loaned(
                     mark_mutable_place(inout ck, arg.expr, lookup(in ck, base));
                 }
             }
+        }
+        if place == NONE32 && ck.element_scout && element_chain(in ck, arg.expr) {
+            // A path through an element is the place of the element view the
+            // rewrite makes of it.
+            place = 0;
         }
         if param.pass == P_INOUT && place == NONE32 && arg_ex.kind == E_INDEX {
             if !boxed_element_place(inout ck, arg.expr, param) {
