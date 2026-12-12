@@ -2,7 +2,7 @@
 mod bindings;
 mod clock_quotient;
 mod ghost;
-mod modes_4axis;
+pub(crate) mod modes_4axis;
 mod out_dest;
 mod refinements;
 mod resource_grades;
@@ -75,6 +75,9 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
+    /// The already checked proof-bearing projection for Lean extraction.
+    /// Executable backends only traverse the outer world's definitions.
+    pub proof_world: Option<Box<World>>,
     pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     /// Checked constant aggregates laid out as immutable native data.
@@ -958,8 +961,6 @@ fn check_module(module: &Module, retained: Option<&mut Option<crate::ir::Program
     if let Some(diagnostic) = clock_quotient::check_quotient(module).or_else(|| {
         module.trait_bounds.iter().find_map(|bound| {
             clock_quotient::check_clock_bound(bound)
-                .or_else(|| ghost::check_ghost_bound(bound))
-                .or_else(|| modes_4axis::check_mode_bound(bound))
                 .or_else(|| refinements::check_where_predicate(bound))
         })
     }) {
@@ -2260,6 +2261,12 @@ impl Checker<'_> {
                     // are not witnesses of a preceding ownership transfer.
                     if transfer_allowed {
                         remember_move(&mut b.move_causes, &p.path, span.clone());
+                        // Seal admission needs a positive witness *after* the
+                        // projection, loan, live view and ownership checks.
+                        // Recovery also marks failed transfers as moved.
+                        if self.world.functions.contains_key(modes_4axis::SEAL) {
+                            self.moves.insert((span.start, span.end), vec![p.clone()]);
+                        }
                     }
                 }
             }
