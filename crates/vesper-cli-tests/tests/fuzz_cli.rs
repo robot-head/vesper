@@ -50,6 +50,10 @@ fn generic[T](x: T) -> bool { true }
 fn tuple(pair: (i64, i64)) -> i64 { 0 }
 fn increment(x: u32) -> u32 { x }
 fn truth(b: bool) -> bool { b }
+struct Math {}
+impl Math {
+    fn positive(x: i64) -> bool { x >= 0 }
+}
 "#;
     const REQUESTS: &str = r#"{"op":"target","name":"midpoint","role":"target"}
 {"op":"tail","name":"midpoint"}
@@ -60,6 +64,11 @@ fn truth(b: bool) -> bool { b }
 {"op":"eval","name":"truth","args":[{"carrier":"bool","value":1}]}
 {"op":"eval","name":"word","args":[{"carrier":"u64","value":18446744073709551615}]}
 {"op":"eval","name":"increment","args":[{"carrier":"u32","value":4294967295}]}
+{"op":"target","name":"Math::positive","role":"predicate"}
+{"op":"tail","name":"Math::positive"}
+{"op":"eval","name":"Math::positive","args":[{"carrier":"i64","value":0}]}
+{"op":"eval","name":"positive","args":[{"carrier":"i64","value":0}]}
+{"op":"eval","name":"x","args":[]}
 {"op":"target","name":"generic","role":"contract"}
 {"op":"target","name":"tuple","role":"target"}
 {"op":"target","name":"unknown","role":"contract"}
@@ -77,6 +86,11 @@ fn truth(b: bool) -> bool { b }
 {"ok":"true","machine":1,"bool":true}
 {"ok":"18446744073709551615","machine":18446744073709551615}
 {"ok":"4294967295","machine":4294967295}
+{"carriers":["i64"],"effectful":false,"result":"bool"}
+{"tail":"-> bool"}
+{"ok":"true","machine":1,"bool":true}
+{"ok":"false","machine":0,"bool":false}
+{"err":"unknown function 'x'"}
 {"error":"contract 'generic' is generic; fuzz a concrete instance"}
 {"error":"target 'tuple' parameter 'pair' has type ; supported: i64, u64, u32, u8, bool"}
 {"error":"contract 'unknown' is not a function of the module"}
