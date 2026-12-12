@@ -17,7 +17,7 @@ const REGION_FAULT_STATUS: i32 = 70;
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 20] = [
+const PROGRAMS: [(&str, &str, &str); 21] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -140,6 +140,7 @@ fn main() -> i64 {
     ("captured", include_str!("regions/captured.ves"), "42"),
     ("explicit", include_str!("regions/explicit.ves"), "42"),
     ("growth", include_str!("regions/growth.ves"), "42"),
+    ("consumed", include_str!("regions/consumed.ves"), "42"),
     (
         "generic_copy",
         include_str!("regions/generic_copy.ves"),
@@ -203,7 +204,8 @@ const FAULTS: [(&str, &str, &str); 10] = [
 ];
 
 /// Escape and branding attempts and the diagnostic each one gets.
-const REJECTED: [(&str, &str); 9] = [
+const REJECTED: [(&str, &str); 10] = [
+    (include_str!("regions/reject_live.ves"), "E0795"),
     (include_str!("regions/reject_capture.ves"), "E0799"),
     (include_str!("regions/reject_repeated.ves"), "E0799"),
     (include_str!("fixtures/regions/fault_stale.ves"), "E0796"),
