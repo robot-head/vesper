@@ -76,6 +76,11 @@ struct Scan {
     live: bool,
 }
 
+struct BlockScan {
+    code: String,
+    accepted: bool,
+}
+
 #[derive(Default)]
 struct Shapes {
     labels: BTreeMap<String, usize>,
@@ -478,6 +483,7 @@ impl Shapes {
         block: &Expr,
         tables: &[OwnerTable],
         scans: &mut Vec<Scan>,
+        blocks: &mut Vec<BlockScan>,
     ) {
         let ExprKind::Block { statements, tail } = &block.kind else {
             return;
@@ -493,11 +499,16 @@ impl Shapes {
         let mut proven = BTreeSet::new();
         let mut rows = vec![];
         super::rewind_flow(world, statements, tail.as_deref(), &mut proven, &mut rows);
+        let mut accepted = rows.is_empty();
+        let mut block_owners = BTreeMap::new();
+        let mut has_rewind = false;
         for (i, &(pat, e)) in entries.iter().enumerate() {
             let Some((super::REWIND_OPERATION, arg)) = super::mark_operation(world, e) else {
                 continue;
             };
+            has_rewind = true;
             let ExprKind::Name(mark) = &arg.kind else {
+                accepted = false;
                 continue;
             };
             // Only the compiler's verdict comes from rewind_flow. Pass the
@@ -537,6 +548,8 @@ impl Shapes {
                 .rev()
                 .find(|t| t.span == e.span && t.cap == cap)
                 .expect("typed rewind missing its owner table for this region");
+            block_owners.insert(i, owner.rows.as_str());
+            accepted &= result.is_some() && !owner.rejected;
             scans.push(Scan {
                 code,
                 indexed_code,
@@ -546,6 +559,25 @@ impl Shapes {
             });
         }
         assert!(proven.is_empty());
+        if has_rewind {
+            let statements = entries
+                .into_iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let step = self.step(world, entry);
+                    let owners = block_owners.get(&i).copied().unwrap_or("[]");
+                    format!("⟨{step}, {owners}⟩")
+                })
+                .collect::<Vec<_>>();
+            blocks.push(BlockScan {
+                code: format!(
+                    "flowScan {} [] noDead [{}]",
+                    self.symbols(),
+                    statements.join(", ")
+                ),
+                accepted,
+            });
+        }
     }
 }
 
@@ -563,6 +595,7 @@ fn checked_type_trees_agree_with_lean() {
     let mut decisions = BTreeSet::new();
     let mut locations = BTreeSet::new();
     let mut scans = Vec::new();
+    let mut blocks = Vec::new();
     let mut count = 0;
     let mut owners = Vec::new();
     for entry in std::fs::read_dir("tests/regions").unwrap() {
@@ -572,7 +605,7 @@ fn checked_type_trees_agree_with_lean() {
         }
         let parsed = crate::parser::parse(&std::fs::read_to_string(&path).unwrap());
         assert!(parsed.diagnostics.is_empty(), "{path:?}");
-        let world = audit_intervals(&parsed.module, &mut scans, &mut owners);
+        let world = audit_intervals(&parsed.module, &mut scans, &mut owners, &mut blocks);
         for ty in world.types.values() {
             let label = super::watermark_label(ty).map(|n| mark_shapes.label(n));
             heads.insert((mark_shapes.head_type(Some(ty)), label));
@@ -678,7 +711,7 @@ fn checked_type_trees_agree_with_lean() {
             "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
         ));
         assert!(parsed.diagnostics.is_empty(), "{body}");
-        audit_intervals(&parsed.module, &mut scans, &mut owners);
+        audit_intervals(&parsed.module, &mut scans, &mut owners, &mut blocks);
     }
     // Keep both brands live at once. A reference allocated under the
     // outer mark is old for the inner one, even through a tuple binding.
@@ -692,11 +725,41 @@ fn checked_type_trees_agree_with_lean() {
         ));
         assert!(parsed.diagnostics.is_empty(), "{result}");
         let start = scans.len();
-        audit_intervals(&parsed.module, &mut scans, &mut owners);
+        audit_intervals(&parsed.module, &mut scans, &mut owners, &mut blocks);
         let pair = &scans[start..];
         assert_eq!(pair.len(), 2);
         assert_eq!(pair[0].result, Some(true));
         assert_eq!(pair[1].result, Some(accepted));
+    }
+    // Both marks discard x. One read yields a single diagnostic related
+    // to the later rewind. No per-site verdict can be inferred for the
+    // first rewind from the absence of a diagnostic pointing to it.
+    for (tail, accepted) in [
+        ("r.get(x)", false),
+        ("let x = keep; r.get(x)", true),
+        ("let x = r.get(x); x", false),
+    ] {
+        let parsed = crate::parser::parse(&format!(
+            "fn main() -> i64 {{ region r {{
+                let keep = r.ref(42); let m = r.checkpoint(); let n = r.checkpoint();
+                let x = r.ref(1); r.rewind(sink n); r.rewind(sink m); {tail}
+            }} }}"
+        ));
+        assert!(parsed.diagnostics.is_empty(), "{tail}");
+        let mut sites = Vec::new();
+        let start = blocks.len();
+        audit_intervals(&parsed.module, &mut sites, &mut owners, &mut blocks);
+        assert_eq!(sites.len(), 2);
+        assert_eq!(sites[0].result, Some(true));
+        assert_eq!(sites[1].result, Some(accepted));
+        assert_eq!(blocks.len(), start + 1);
+        assert_eq!(blocks[start].accepted, accepted);
+    }
+    let passed = blocks.iter().filter(|b| b.accepted).count();
+    assert!(passed > 0 && passed < blocks.len());
+    eprintln!("auditing {} full blocks ({passed} accepted)", blocks.len());
+    for BlockScan { code, accepted } in blocks {
+        writeln!(audit, "example : {code} = {accepted} := rfl").unwrap();
     }
     let rejected = owners.iter().filter(|table| table.rejected).count();
     assert!(rejected > 0 && rejected < owners.len());
@@ -768,13 +831,18 @@ fn checked_type_trees_agree_with_lean() {
     assert!(child.wait().unwrap().success());
 }
 
-fn audit_intervals(module: &Module, scans: &mut Vec<Scan>, owners: &mut Vec<OwnerTable>) -> World {
+fn audit_intervals(
+    module: &Module,
+    scans: &mut Vec<Scan>,
+    owners: &mut Vec<OwnerTable>,
+    blocks: &mut Vec<BlockScan>,
+) -> World {
     OWNER_SCANS.set(Some(OwnerLog::default()));
     let world = crate::check::check(module).world;
     let OwnerLog { mut shapes, tables } = OWNER_SCANS.take().unwrap();
     for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
         visit_expr(body, &mut |node| {
-            shapes.audit_block(&world, node, &tables, scans)
+            shapes.audit_block(&world, node, &tables, scans, blocks)
         });
     }
     owners.extend(tables);
