@@ -380,6 +380,7 @@ fn region_rewinds_match_rust() {
         include_str!("regions/reject_state.ves"),
         include_str!("regions/reject_growth.ves"),
         include_str!("regions/reject_publication.ves"),
+        include_str!("regions/reject_tuple_generic.ves"),
     ] {
         let expected = rust(source).unwrap();
         assert!(!expected.is_empty() && expected.iter().all(|d| d.code == "E0796"));
