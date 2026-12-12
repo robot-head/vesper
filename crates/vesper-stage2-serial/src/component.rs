@@ -15,6 +15,7 @@ const MAIN_EXPORT: &str = "vesper:program/entry@0.1.0#main";
 const IO_ERROR: &str = "wasi:io/error@0.2.0";
 const WALL_CLOCK: &str = "wasi:clocks/wall-clock@0.2.0";
 const TABLE: &str = "$imports";
+const TRAMPOLINE_TABLE_INDEX: u32 = 0;
 const ACTUAL: &str = "actual";
 const SHIM: &str = "shim";
 const UNSUPPORTED: &str = "unsupported composition: expected a serial Stage 2 WASI command";
@@ -41,6 +42,7 @@ const PROGRAM: u32 = 0;
 const TRAMPOLINES: u32 = 1;
 const FIXUPS: u32 = 2;
 const FIXUP_ARGS: usize = 2;
+const FIXUP_OFFSET: i32 = 0;
 const DROP_PREFIX: &str = "[resource-drop]";
 
 // A component can bind same-signature imports to different functions. Trace
@@ -270,7 +272,8 @@ fn export_adapter(bytes: &[u8]) -> Result<(&str, &str), String> {
 // corresponding table slot. No direct calls, stores, or start functions.
 fn trampolines(bytes: &[u8]) -> Result<u32, String> {
     let mut slots = 0;
-    let mut table = false;
+    let mut table_exported = false;
+    let mut initial_table_size = 0;
     for item in Parser::new(0).parse_all(bytes) {
         match item.map_err(|e| e.to_string())? {
             Payload::Version { .. }
@@ -279,14 +282,21 @@ fn trampolines(bytes: &[u8]) -> Result<u32, String> {
             | Payload::TypeSection(_)
             | Payload::FunctionSection(_)
             | Payload::CodeSectionStart { .. } => (),
-            Payload::TableSection(tables) => require(tables.count() == 1)?,
+            Payload::TableSection(tables) => {
+                require(tables.count() == 1)?;
+                for table in tables {
+                    initial_table_size = table.map_err(|e| e.to_string())?.ty.initial;
+                }
+            }
             Payload::ExportSection(exports) => {
                 for item in exports {
                     let item = item.map_err(|e| e.to_string())?;
                     match item.kind {
                         ExternalKind::Func => require(item.name.parse() == Ok(item.index))?,
-                        ExternalKind::Table if item.name == TABLE && item.index == 0 => {
-                            table = true
+                        ExternalKind::Table
+                            if item.name == TABLE && item.index == TRAMPOLINE_TABLE_INDEX =>
+                        {
+                            table_exported = true
                         }
                         _ => return Err(UNSUPPORTED.into()),
                     }
@@ -311,7 +321,10 @@ fn trampolines(bytes: &[u8]) -> Result<u32, String> {
                 }
                 require(matches!(
                     ops.next(),
-                    Some(Ok(Operator::CallIndirect { table_index: 0, .. }))
+                    Some(Ok(Operator::CallIndirect {
+                        table_index: TRAMPOLINE_TABLE_INDEX,
+                        ..
+                    }))
                 ))?;
                 require(matches!(ops.next(), Some(Ok(Operator::End))) && ops.next().is_none())?;
                 slots += 1;
@@ -319,7 +332,10 @@ fn trampolines(bytes: &[u8]) -> Result<u32, String> {
             _ => return Err(UNSUPPORTED.into()),
         }
     }
-    require(table && slots > 0)?;
+    // fixups() requires one active segment at offset zero with exactly
+    // `slots` entries. Component validation permits an out-of-bounds segment
+    // that would trap at instantiation, before any table growth is possible.
+    require(table_exported && slots > 0 && u64::from(slots) <= initial_table_size)?;
     Ok(slots)
 }
 
@@ -361,11 +377,17 @@ fn fixups(bytes: &[u8], slots: u32) -> Result<(), String> {
                     else {
                         return Err(UNSUPPORTED.into());
                     };
-                    require(!initialized && table_index.unwrap_or(0) == 0)?;
+                    require(
+                        !initialized && matches!(table_index, None | Some(TRAMPOLINE_TABLE_INDEX)),
+                    )?;
                     let mut offset = offset_expr.get_operators_reader().into_iter();
                     require(
-                        matches!(offset.next(), Some(Ok(Operator::I32Const { value: 0 })))
-                            && matches!(offset.next(), Some(Ok(Operator::End))),
+                        matches!(
+                            offset.next(),
+                            Some(Ok(Operator::I32Const {
+                                value: FIXUP_OFFSET
+                            }))
+                        ) && matches!(offset.next(), Some(Ok(Operator::End))),
                     )?;
                     let wasmparser::ElementItems::Functions(rows) = element.items else {
                         return Err(UNSUPPORTED.into());
@@ -511,3 +533,6 @@ pub(super) fn command_module(bytes: &[u8]) -> Result<&[u8], String> {
     wiring.imports(slots)?;
     Ok(program)
 }
+
+#[cfg(test)]
+mod tests;
