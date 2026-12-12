@@ -269,6 +269,7 @@ pub(crate) fn guest(c: &mut Caller<'_, HostState>) -> wasmtime::Result<Guest> {
 }
 
 impl Guest {
+    #[cfg(feature = "vcl-host")]
     pub(crate) fn base(&self) -> *mut u8 {
         self.ptr
     }
