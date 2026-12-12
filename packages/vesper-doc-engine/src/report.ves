@@ -14,9 +14,12 @@ use @vesper/ast::{
     EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
     FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE
 };
-use @vesper/ast::{ExprNode, GenericNode};
+use @vesper/ast::{ExprNode, GenericNode, ImplNode};
 use @vesper-std/arena::{idx_from_raw};
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{
+    name_text, name_is, checked_collected_of, entry_at, key_text, sorted_keys, Entry, Srcs,
+    SRC_MODULE, SRC_STRINGS, SRC_OPTION, SRC_WIDTH, SRC_ATOMICS, SRC_FLOATS, SRC_SECRET, SRC_REGION
+};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/doc::{pretty_json};
 use @vesper/front::{Tokens};
@@ -111,6 +114,12 @@ const EFFECT_FAIL: Str = "Fail";
 // Effects the capability badges treat specially; rows naming them are declined.
 const EFFECT_ALLOC: Str = "Alloc";
 const EFFECT_CANCEL: Str = "Cancel";
+const TYPE_UNIT: Str = "Unit";
+const TYPE_STRING: Str = "String";
+const TYPE_STR: Str = "Str";
+const TYPE_OPTION: Str = "Option";
+const TYPE_RESULT: Str = "Result";
+const RESULT_ARGUMENTS: u64 = 2;
 const TYPE_SLICE: Str = "Slice";
 const TYPE_CHUNK_SEQ: Str = "ChunkSeq";
 const TYPE_RUNTIME_ERROR: Str = "RuntimeError";
@@ -211,6 +220,9 @@ const NO_MODE: u8 = 255;
 
 const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
+const PASS_OUT: u8 = 3;
+const MAX_SEARCH_EFFECTS: u64 = 64;
+const MAX_EFFECT_ARGS: u64 = 64;
 
 fn generic_node(in a: Ast, i: u32) -> GenericNode {
     a.generics
@@ -254,12 +266,25 @@ fn signature_mode(in a: Ast, gens: u32, t: u32, search: bool) -> u8 {
         }
         return mode;
     }
+    if search && n.kind == TYPE_FUNCTION {
+        return wrapping_u8(n.d);
+    }
     if n.kind != TYPE_NAMED || n.a == none() {
         return NO_MODE;
     }
     let name = name_text(in a, n.a);
     let argc = list_len(in a, n.b);
     if argc == 0 {
+        if search {
+            if bytes_equal(in name.as_bytes(), in TYPE_UNIT.as_bytes()) {
+                return MODE_COPY;
+            }
+            if bytes_equal(in name.as_bytes(), in TYPE_STRING.as_bytes())
+                || bytes_equal(in name.as_bytes(), in TYPE_STR.as_bytes())
+            {
+                return MODE_AFFINE;
+            }
+        }
         if is_scalar(in name.as_bytes()) {
             return MODE_COPY;
         }
@@ -284,6 +309,20 @@ fn signature_mode(in a: Ast, gens: u32, t: u32, search: bool) -> u8 {
             }
         }
         return NO_MODE;
+    }
+    // Option and Result have one field of each type argument, with a
+    // copy lower bound. A non-copy payload raises the whole sum's mode.
+    if search
+        && ((argc == 1 && bytes_equal(in name.as_bytes(), in TYPE_OPTION.as_bytes()))
+            || (argc == RESULT_ARGUMENTS
+                && bytes_equal(in name.as_bytes(), in TYPE_RESULT.as_bytes())))
+    {
+        let mut mode = MODE_COPY;
+        for i in 0..argc {
+            let arg = signature_mode(in a, gens, list_at(in a, n.b, i), true);
+            mode = max_u8(mode, arg);
+        }
+        return mode;
     }
     if argc == 1
         && (bytes_equal(in name.as_bytes(), in TYPE_SLICE.as_bytes())
@@ -311,8 +350,18 @@ fn type_nodes(in a: Ast, t: u32, depth: u64) -> u64 {
     if n.kind == TYPE_FUNCTION {
         let next = wrapping_add(depth, 1);
         let params = list_len(in a, n.a) / FUNCTION_PARAM_WORDS;
-        if params > MAX_PARAMETERS || list_len(in a, effects_node(in a, n.c).instances) != 0 {
+        let row = effects_node(in a, n.c);
+        if params > MAX_PARAMETERS || list_len(in a, row.instances) > MAX_SEARCH_EFFECTS {
             return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+        }
+        for j in 0..list_len(in a, row.instances) {
+            let effect = effect_node(in a, list_at(in a, row.instances, j));
+            for k in 0..list_len(in a, effect.args) {
+                count = wrapping_add(count, type_nodes(in a, list_at(in a, effect.args, k), next));
+                if count > MAX_MODULE_TYPE_NODES {
+                    return count;
+                }
+            }
         }
         for i in 0..params {
             let k = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
@@ -347,9 +396,23 @@ fn signature_nodes(in a: Ast, id: u32) -> u64 {
         let p = param_node(in a, list_at(in a, f.params, i));
         count = wrapping_add(count, type_nodes(in a, p.ty, 0));
     }
+    if row_len(in a, id) > MAX_SEARCH_EFFECTS {
+        return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+    }
     for k in 0..row_len(in a, id) {
-        if is_fail_instance(in a, id, k) {
-            count = wrapping_add(count, type_nodes(in a, row_arg(in a, id, k), 0));
+        let row = effects_node(in a, f.effects);
+        let e = effect_node(in a, list_at(in a, row.instances, k));
+        if list_len(in a, e.args) > MAX_EFFECT_ARGS
+            || name_text(in a, e.name).len() > MAX_NAME_BYTES
+            || (e.label != none() && name_text(in a, e.label).len() > MAX_LOCAL_NAME_BYTES)
+        {
+            return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+        }
+        for j in 0..list_len(in a, e.args) {
+            count = wrapping_add(count, type_nodes(in a, list_at(in a, e.args, j), 0));
+            if count > MAX_MODULE_TYPE_NODES {
+                return count;
+            }
         }
     }
     count
@@ -371,6 +434,9 @@ fn pass_text(pass: u8) -> Str {
     }
     if pass == PASS_INOUT {
         return "Inout";
+    }
+    if pass == PASS_OUT {
+        return "Out";
     }
     "Sink"
 }
@@ -550,6 +616,60 @@ fn row_resumption(in a: Ast, id: u32, k: u64) -> Str {
     "Affine"
 }
 
+// Called after the node/depth guard. An effectful arrow anywhere in
+// the contract excludes just this candidate, even inside a tuple or sum.
+fn unsupported_arrow(in a: Ast, ty: u32) -> bool {
+    let t = type_at(in a, ty);
+    if t.kind == TYPE_FUNCTION {
+        let row = effects_node(in a, t.c);
+        if row.tail != none() || list_len(in a, row.instances) != 0 {
+            return true;
+        }
+        for i in 0..list_len(in a, t.a) / FUNCTION_PARAM_WORDS {
+            let at = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            if unsupported_arrow(in a, list_at(in a, t.a, at)) {
+                return true;
+            }
+        }
+        return unsupported_arrow(in a, t.b);
+    }
+    let args = if t.kind == TYPE_TUPLE { t.a } else { t.b };
+    for i in 0..list_len(in a, args) {
+        if unsupported_arrow(in a, list_at(in a, args, i)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn unsupported_signature(in a: Ast, id: u32) -> bool {
+    let f = fn_node(in a, id);
+    if list_len(in a, f.generics) != 0 || unsupported_arrow(in a, f.result) {
+        return true;
+    }
+    if f.effects != none() {
+        let row = effects_node(in a, f.effects);
+        if row.tail != none() {
+            return true;
+        }
+        for i in 0..list_len(in a, row.instances) {
+            let e = effect_node(in a, list_at(in a, row.instances, i));
+            for j in 0..list_len(in a, e.args) {
+                if unsupported_arrow(in a, list_at(in a, e.args, j)) {
+                    return true;
+                }
+            }
+        }
+    }
+    for i in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        if unsupported_arrow(in a, p.ty) {
+            return true;
+        }
+    }
+    false
+}
+
 fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
     let f = fn_node(in a, id);
     if f.fip || f.name == none() || f.result == none() {
@@ -575,12 +695,14 @@ fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
     }
     // Rust lists generic functions in unsupported_functions without
     // attempting to instantiate or compare their parameter and result types.
-    let generic = search && !op && list_len(in a, f.generics) != 0;
+    let excluded = search && !op && unsupported_signature(in a, id);
     let result = signature_mode(in a, f.generics, f.result, search);
-    if !generic && (result == NO_MODE || result == MODE_LINEAR) {
+    if !excluded && (result == NO_MODE || (!search && result == MODE_LINEAR)) {
         return false;
     }
-    if !effects_ok(in a, f.generics, f.effects) && !(generic && row_len(in a, id) == 0) {
+    // Only the rendered report needs badges for known effects. Checked
+    // search compares every instance structurally, including its label.
+    if !search && !effects_ok(in a, f.generics, f.effects) {
         return false;
     }
     for i in 0..list_len(in a, f.params) {
@@ -593,11 +715,13 @@ fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
         {
             return false;
         }
-        if (!search && list_len(in a, p.projection_passes) != 0) || p.pass > PASS_SINK {
+        if (!search && list_len(in a, p.projection_passes) != 0)
+            || p.pass > (if search { PASS_OUT } else { PASS_SINK })
+        {
             return false;
         }
         let mode = signature_mode(in a, f.generics, p.ty, search);
-        if !generic && (mode == NO_MODE || mode == MODE_LINEAR) {
+        if !excluded && (mode == NO_MODE || (!search && mode == MODE_LINEAR)) {
             return false;
         }
     }
@@ -770,27 +894,66 @@ fn sorted_functions(in a: Ast) -> ChunkSeq[u32] {
 
 // `Type`'s serde form: `{"Named":[name,[args]]}` or `{"Tuple":[items]}`.
 fn put_type_json(inout o: ChunkSeq[u8], in a: Ast, t: u32) {
+    write_type(inout o, in a, t, false)
+}
+
+// Search compares canonical types. A pure arrow's own mode and every
+// parameter pass take part in equality, independent of the outer mode.
+fn write_type(inout o: ChunkSeq[u8], in a: Ast, t: u32, canonical: bool) {
     let n = type_at(in a, t);
+    if canonical && n.kind == TYPE_FUNCTION {
+        put(inout o, in "{\"Function\":{\"params\":[");
+        for i in 0..list_len(in a, n.a) / FUNCTION_PARAM_WORDS {
+            if i != 0 {
+                o.push(JSON_COMMA);
+            }
+            let start = wrapping_mul(i, FUNCTION_PARAM_WORDS);
+            let pass = wrapping_u8(list_at(in a, n.a, start));
+            put(inout o, in "[");
+            put_json_string(inout o, in pass_text(pass).as_bytes());
+            o.push(JSON_COMMA);
+            write_type(
+                inout o,
+                in a,
+                list_at(in a, n.a, wrapping_add(start, FUNCTION_PARAM_TYPE)),
+                true
+            );
+            put(inout o, in "]");
+        }
+        put(inout o, in "],\"result\":");
+        write_type(inout o, in a, n.b, true);
+        put(inout o, in ",\"effects\":{\"instances\":[],\"tail\":null},\"mode\":");
+        put_json_string(inout o, in mode_text(wrapping_u8(n.d)).as_bytes());
+        put(inout o, in "}}");
+        return;
+    }
     if n.kind == TYPE_TUPLE {
         put(inout o, in "{\"Tuple\":[");
         for i in 0..list_len(in a, n.a) {
             if i != 0 {
                 o.push(JSON_COMMA);
             }
-            put_type_json(inout o, in a, list_at(in a, n.a, i));
+            write_type(inout o, in a, list_at(in a, n.a, i), canonical);
         }
         put(inout o, in "]}");
         return;
     }
-    put(inout o, in "{\"Named\":[");
     let name = name_text(in a, n.a);
+    if canonical
+        && list_len(in a, n.b) == 0
+        && bytes_equal(in name.as_bytes(), in TYPE_UNIT.as_bytes())
+    {
+        put(inout o, in "{\"Tuple\":[]}");
+        return;
+    }
+    put(inout o, in "{\"Named\":[");
     put_json_string(inout o, in name.as_bytes());
     put(inout o, in ",[");
     for i in 0..list_len(in a, n.b) {
         if i != 0 {
             o.push(JSON_COMMA);
         }
-        put_type_json(inout o, in a, list_at(in a, n.b, i));
+        write_type(inout o, in a, list_at(in a, n.b, i), canonical);
     }
     put(inout o, in "]]}");
 }
@@ -1376,13 +1539,25 @@ fn put_generics_json(inout o: ChunkSeq[u8], in a: Ast, gens: u32) {
     }
 }
 
-fn put_effect_json(inout o: ChunkSeq[u8], in a: Ast, id: u32, k: u64) {
-    let name = row_name(in a, id, k);
-    put(inout o, in "{\"label\":null,\"name\":");
+fn put_effect_json(inout o: ChunkSeq[u8], in a: Ast, id: u32, k: u64, canonical: bool) {
+    let row = effects_node(in a, fn_node(in a, id).effects);
+    let e = effect_node(in a, list_at(in a, row.instances, k));
+    let name = name_text(in a, e.name);
+    put(inout o, in "{\"label\":");
+    if e.label == none() {
+        put(inout o, in "null");
+    } else {
+        let label = name_text(in a, e.label);
+        put_json_string(inout o, in label.as_bytes());
+    }
+    put(inout o, in ",\"name\":");
     put_json_string(inout o, in name.as_bytes());
     put(inout o, in ",\"args\":[");
-    if is_fail_instance(in a, id, k) {
-        put_type_json(inout o, in a, row_arg(in a, id, k));
+    for i in 0..list_len(in a, e.args) {
+        if i != 0 {
+            o.push(JSON_COMMA);
+        }
+        write_type(inout o, in a, list_at(in a, e.args, i), canonical);
     }
     put(inout o, in "]}");
 }
@@ -1394,7 +1569,7 @@ fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
         if k != 0 {
             o.push(JSON_COMMA);
         }
-        put_effect_json(inout o, in a, id, k);
+        put_effect_json(inout o, in a, id, k, false);
     }
     put(inout o, in "],\"tail\":null}");
 }
@@ -2257,13 +2432,19 @@ pub fn valid_search_pass(in name: Slice[u8]) -> bool {
     bytes_equal(in name, in pass_text(PASS_IN).as_bytes())
         || bytes_equal(in name, in pass_text(PASS_INOUT).as_bytes())
         || bytes_equal(in name, in pass_text(PASS_SINK).as_bytes())
-        || bytes_equal(in name, in "Out".as_bytes())
+        || bytes_equal(in name, in pass_text(PASS_OUT).as_bytes())
 }
 
 const SEARCH_EXACT_SCORE: u64 = 10;
 const SEARCH_COMPATIBLE_SCORE: u64 = 0;
 
-fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: bool) -> bool {
+fn signature_matches(
+    in a: Ast,
+    id: u32,
+    receiver: u32,
+    in query: SignatureQuery,
+    inout exact: bool
+) -> bool {
     let f = fn_node(in a, id);
     let result_mode = signature_mode(in a, f.generics, f.result, true);
     if list_len(in a, f.params) != query.modes.len() || result_mode > query.result_mode {
@@ -2272,7 +2453,7 @@ fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: 
     let mut effects = ChunkSeq::new[u8]();
     for k in 0..row_len(in a, id) {
         let mut item = ChunkSeq::new[u8]();
-        put_effect_json(inout item, in a, id, k);
+        put_effect_json(inout item, in a, id, k, true);
         if !set_has(in query.ceiling.as_slice(), in item.as_slice()) {
             return false;
         }
@@ -2280,10 +2461,15 @@ fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: 
     }
     exact = result_mode == query.result_mode && effects.len() == query.ceiling.len();
     let mut shape = ChunkSeq::new[u8]();
-    put_type_json(inout shape, in a, f.result);
+    write_type(inout shape, in a, f.result, true);
     for i in 0..query.modes.len() {
         let p = param_node(in a, list_at(in a, f.params, i));
-        let required = signature_mode(in a, f.generics, p.ty, true);
+        let ty = if receiver != none() && name_is(in a, p.name, "self") {
+            receiver
+        } else {
+            p.ty
+        };
+        let required = signature_mode(in a, f.generics, ty, true);
         let offered = query.modes.try_get(i).unwrap_or(NO_MODE);
         if offered > required {
             return false;
@@ -2296,7 +2482,7 @@ fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: 
         }
         exact = exact && offered == required;
         put(inout shape, in pass_text(p.pass));
-        put_type_json(inout shape, in a, p.ty);
+        write_type(inout shape, in a, ty, true);
     }
     bytes_equal(in shape.as_slice(), in query.shape.as_slice())
 }
@@ -2333,6 +2519,71 @@ pub fn search_document_items(in a: Ast) -> u64 {
     total
 }
 
+enum Candidate {
+    SearchUnsupported,
+    SearchDifferent,
+    SearchCompatible,
+    SearchExact
+}
+
+// Resolve an implicit method receiver against the impl type. Generic
+// methods inherit the impl's binders even without binders of their own.
+fn compare_entry(in a: Ast, e: Entry, in query: SignatureQuery) -> Candidate {
+    let mut receiver = none();
+    if e.imp != none() {
+        let block = a.impls.get_or(
+            idx_from_raw[ImplNode](e.imp),
+            ImplNode { ty: none(), generics: 0, methods: 0 }
+        );
+        if list_len(in a, block.generics) != 0 {
+            return Candidate::SearchUnsupported;
+        }
+        receiver = block.ty;
+    }
+    if unsupported_signature(in a, e.node) {
+        return Candidate::SearchUnsupported;
+    }
+    let mut exact = false;
+    if !signature_matches(in a, e.node, receiver, in query, inout exact) {
+        return Candidate::SearchDifferent;
+    }
+    if exact {
+        Candidate::SearchExact
+    } else {
+        Candidate::SearchCompatible
+    }
+}
+
+// A checker's function table includes the preludes selected by the source.
+// Each entry's type and symbol indices belong to its own lowered AST.
+fn compare_collected(in s: Srcs, e: Entry, in query: SignatureQuery) -> Candidate {
+    if e.src == SRC_MODULE {
+        return compare_entry(in s.module, e, in query);
+    }
+    if e.src == SRC_STRINGS {
+        return compare_entry(in s.strings, e, in query);
+    }
+    if e.src == SRC_OPTION {
+        return compare_entry(in s.option, e, in query);
+    }
+    if e.src == SRC_WIDTH {
+        return compare_entry(in s.width, e, in query);
+    }
+    if e.src == SRC_ATOMICS {
+        return compare_entry(in s.atomics, e, in query);
+    }
+    if e.src == SRC_FLOATS {
+        return compare_entry(in s.floats, e, in query);
+    }
+    if e.src == SRC_SECRET {
+        return compare_entry(in s.secret, e, in query);
+    }
+    if e.src == SRC_REGION {
+        return compare_entry(in s.region, e, in query);
+    }
+    compare_entry(in s.base, e, in query)
+}
+
 pub fn search_signatures(
     in a: Ast,
     in source: Slice[u8],
@@ -2342,28 +2593,27 @@ pub fn search_signatures(
     if !admits(in a, in source, true) {
         return false;
     }
-    let order = sorted_functions(in a);
+    let world = checked_collected_of(in a);
+    let order = sorted_keys(in world.c.functions);
     let mut exact_hits = ChunkSeq::new[u8]();
     let mut compatible = ChunkSeq::new[u8]();
     let mut unsupported = ChunkSeq::new[u8]();
     for i in 0..order.len() {
         let id = order.try_get(i).unwrap_or(none());
-        let f = fn_node(in a, id);
-        let name = fn_name(in a, id);
-        if list_len(in a, f.generics) != 0 {
-            if unsupported.len() != 0 {
-                unsupported.push(JSON_COMMA);
-            }
-            put_json_string(inout unsupported, in name.as_bytes());
-            continue;
-        }
-        let mut exact = false;
-        if signature_matches(in a, id, in query, inout exact) {
-            if exact {
-                append_hit(inout exact_hits, in name.as_bytes(), SEARCH_EXACT_SCORE);
-            } else {
-                append_hit(inout compatible, in name.as_bytes(), SEARCH_COMPATIBLE_SCORE);
-            }
+        let name = key_text(in world.c.functions, id);
+        let entry = entry_at(in world.c.functions, id);
+        match compare_collected(in world.s, entry, in query) {
+            Candidate::SearchUnsupported => {
+                if unsupported.len() != 0 {
+                    unsupported.push(JSON_COMMA);
+                }
+                put_json_string(inout unsupported, in name.as_bytes());
+            },
+            Candidate::SearchExact =>
+                append_hit(inout exact_hits, in name.as_bytes(), SEARCH_EXACT_SCORE),
+            Candidate::SearchCompatible =>
+                append_hit(inout compatible, in name.as_bytes(), SEARCH_COMPATIBLE_SCORE),
+            Candidate::SearchDifferent => {},
         }
     }
     put(inout result, in "{\"matches\":[");
