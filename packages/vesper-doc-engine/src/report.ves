@@ -38,7 +38,8 @@ use self::emit::{
 use self::docs::{DOC_MODULE, DocScan, docs_before, module_text_start, scan_docs, text_start};
 use self::preflight::{extend_range};
 use self::walk::{
-    arg_node, clause_node, effect_node, effects_node, fn_node, item_node, param_node, stmt_node
+    adt_node, variant_node, arg_node, clause_node, effect_node, effects_node, fn_node, item_node,
+    param_node, stmt_node
 };
 
 // How many functions, and how long a name, the report covers: far below
@@ -585,7 +586,7 @@ fn effect_nodes(in a: Ast, id: u32) -> u64 {
     count
 }
 
-fn admits(in a: Ast, in source: Slice[u8]) -> bool {
+fn admits(in a: Ast, in source: Slice[u8], search: bool) -> bool {
     if a.m_uses.len() != 0 || a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 {
         return false;
     }
@@ -593,7 +594,7 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
         return false;
     }
     let n = a.m_items.len();
-    if n == 0 || has_marker(in source) {
+    if (!search && n == 0) || has_marker(in source) {
         return false;
     }
     let mut nodes: u64 = 0;
@@ -604,7 +605,7 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT {
             types = wrapping_add(types, 1);
-            if types > max_types() || !plain_adt(in a, item.node) {
+            if (!search && types > max_types()) || !plain_adt(in a, item.node) {
                 return false;
             }
             continue;
@@ -624,7 +625,9 @@ fn admits(in a: Ast, in source: Slice[u8]) -> bool {
             return false;
         }
         functions = wrapping_add(functions, 1);
-        if functions > MAX_FUNCTIONS {
+        // Only a rendered report builds the call graph and its links.
+        // Checked signature search is bounded by the document item limit.
+        if !search && functions > MAX_FUNCTIONS {
             return false;
         }
         // The depth and node guards come first: `type_mode` recurses.
@@ -1989,7 +1992,7 @@ fn put_search_index(inout o: ChunkSeq[u8], in a: Ast, in order: ChunkSeq[u32]) {
 // The report of a module the class covers, as `vesper doc --json` prints it
 // (`json`) or as the page `vesper doc` prints, or a decline.
 pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens, json: bool) -> Report {
-    if !admits(in a, in source) {
+    if !admits(in a, in source, false) {
         return declined_report();
     }
     let scan = scan_docs(in source, in t);
@@ -2177,13 +2180,34 @@ fn append_hit(inout hits: ChunkSeq[u8], in name: Slice[u8], score: u64) {
     put(inout hits, in "}");
 }
 
+// The second document item budget counts the members of declarations
+// as well as each top-level item. Check it before indexing signatures.
+pub fn search_document_items(in a: Ast) -> u64 {
+    let mut total = a.m_items.len();
+    for i in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
+        if item.kind == ITEM_ADT {
+            let adt = adt_node(in a, item.node);
+            let variants = list_len(in a, adt.variants);
+            total = wrapping_add(total, variants);
+            for j in 0..variants {
+                let variant = variant_node(in a, list_at(in a, adt.variants, j));
+                total = wrapping_add(total, list_len(in a, variant.fields));
+            }
+        } else if item.kind == ITEM_EFFECT {
+            total = wrapping_add(total, op_count(in a, item.node));
+        }
+    }
+    total
+}
+
 pub fn search_signatures(
     in a: Ast,
     in source: Slice[u8],
     in query: SignatureQuery,
     inout result: ChunkSeq[u8]
 ) -> bool {
-    if !admits(in a, in source) {
+    if !admits(in a, in source, true) {
         return false;
     }
     let order = sorted_functions(in a);

@@ -1038,6 +1038,49 @@ fn checked_signature_matches_equal_rust() {
         json!({"query":query,"uri":docs[0].uri}),
     ];
     const OVER_ITEM_LIMIT: usize = 257;
+    let arrow = json!({"Function":{"params":[["In",{"Named":["u64",[]]}]],
+        "result":{"Named":["Unit",[]]},"effects":{"instances":[],"tail":null},"mode":"Copy"}});
+    let mut returning = query.clone();
+    returning["result"] = arrow.clone();
+    cases.push(json!({"query":returning}));
+    returning["result"]["Function"]["effects"]["tail"] = json!("r");
+    let effectful_arrow = json!({"query":returning});
+    let expected = rust_request(json!({}), &docs, METHOD, effectful_arrow.clone());
+    assert!(matches!(expected, Reply::Error(_)), "{expected:?}");
+    assert_eq!(vesper_request(0, &docs, METHOD, effectful_arrow), expected);
+    let mut accepting = query.clone();
+    accepting["parameters"] =
+        json!([{"ty":arrow,"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
+    cases.push(json!({"query":accepting}));
+    const ABOVE_REPORT_LIMIT: usize = 33;
+    let functions: String = (0..ABOVE_REPORT_LIMIT)
+        .map(|i| format!("fn f{i}() -> u64 {{ {i} }}"))
+        .collect();
+    const EMPTY_STRUCT_LIMIT: usize = 128;
+    let types: String = (0..EMPTY_STRUCT_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    for text in ["", functions.as_str(), types.as_str()] {
+        let checked = [Open {
+            uri: "file:///checked.ves",
+            version: 1,
+            text,
+        }];
+        let params = json!({"query":query});
+        let expected = rust_request(json!({}), &checked, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(vesper_request(0, &checked, METHOD, params), expected);
+    }
+    let excess_members = format!("{types}struct Extra{{}}");
+    let declarations = [Open {
+        uri: "file:///members.ves",
+        version: 1,
+        text: &excess_members,
+    }];
+    let params = json!({"query":query});
+    let error = rust_request(json!({}), &declarations, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &declarations, METHOD, params), error);
     let metadata: String = (0..OVER_ITEM_LIMIT)
         .map(|i| format!("struct D{i}{{}}"))
         .collect();

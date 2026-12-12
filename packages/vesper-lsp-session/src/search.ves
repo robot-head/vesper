@@ -2,7 +2,8 @@
 use @vesper/doc-engine::sets::{set_add};
 use @vesper/ast::lower::{lower_source};
 use @vesper/doc-engine::report::{
-    SignatureQuery, search_mode, search_signatures, valid_search_mode, valid_search_pass
+    search_document_items, SignatureQuery, search_mode, search_signatures, valid_search_mode,
+    valid_search_pass
 };
 use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp::commands::{get, int32, kind_is, method_is, token};
@@ -10,7 +11,7 @@ use @vesper/lsp-features::json::{put, put_string};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, analysis_unavailable, find_document, invalid_params};
 use self::publish::{Standing, analyze, source_digest_hex};
-use self::query::{exceeds, second, validate_query};
+use self::query::{MAX_PARAMETERS, exceeds, second, validate_query};
 use self::unavailable::{semantic_unavailable};
 
 const MAX_NAME_BYTES: u64 = 256;
@@ -33,9 +34,74 @@ fn string_at(in doc: Doc, in body: Slice[u8], at: u64) -> ChunkSeq[u8] {
     text
 }
 
+// A pure arrow has ordered pass/type pairs. Canonicalize nested Unit
+// types in exactly the same way as top-level parameters and results.
+fn arrow_shape(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    let effects = get(in doc, in body, at, in "effects");
+    let instances = get(in doc, in body, effects, in "instances");
+    let tail = get(in doc, in body, effects, in "tail");
+    !effectful_arrow(in doc, instances, tail) && arrow_signature(in doc, in body, at, inout shape)
+}
+
+fn effectful_arrow(in doc: Doc, instances: u64, tail: u64) -> bool {
+    !kind_is(in doc, instances, Kind::Array)
+        || token(in doc, instances).next != wrapping_add(instances, 1)
+        || (tail != NO_TOKEN && !kind_is(in doc, tail, Kind::Null))
+}
+
+fn arrow_signature(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    let params = get(in doc, in body, at, in "params");
+    let mode = string_at(in doc, in body, get(in doc, in body, at, in "mode"));
+    if !valid_search_mode(search_mode(in mode.as_slice()))
+        || !kind_is(in doc, params, Kind::Array)
+        || exceeds(in doc, params, MAX_PARAMETERS)
+    {
+        return false;
+    }
+    put(inout shape, in "{\"Function\":{\"params\":[");
+    let mut i = wrapping_add(params, 1);
+    let end = token(in doc, params).next;
+    while i < end {
+        let ty = second(in doc, i);
+        if !kind_is(in doc, i, Kind::Array)
+            || ty == NO_TOKEN
+            || token(in doc, ty).next != token(in doc, i).next
+        {
+            return false;
+        }
+        let pass = string_at(in doc, in body, wrapping_add(i, 1));
+        if !valid_search_pass(in pass.as_slice()) {
+            return false;
+        }
+        put(inout shape, in "[");
+        put_string(inout shape, in pass.as_slice());
+        shape.push(JSON_COMMA);
+        if !type_shape(in doc, in body, ty, inout shape) {
+            return false;
+        }
+        put(inout shape, in "]");
+        i = token(in doc, i).next;
+        if i < end {
+            shape.push(JSON_COMMA);
+        }
+    }
+    put(inout shape, in "],\"result\":");
+    if !type_shape(in doc, in body, get(in doc, in body, at, in "result"), inout shape) {
+        return false;
+    }
+    put(inout shape, in ",\"effects\":{\"instances\":[],\"tail\":null},\"mode\":");
+    put_string(inout shape, in mode.as_slice());
+    put(inout shape, in "}}");
+    true
+}
+
 fn type_shape(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
     if !kind_is(in doc, at, Kind::Object) {
         return false;
+    }
+    let arrow = get(in doc, in body, at, in "Function");
+    if arrow != NO_TOKEN {
+        return arrow_shape(in doc, in body, arrow, inout shape);
     }
     let named = get(in doc, in body, at, in "Named");
     let mut args = get(in doc, in body, at, in "Tuple");
@@ -366,6 +432,19 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
         Option::None => false,
     };
     let result_row = get(in doc, in body, result, in "Row");
+    let arrow = get(in doc, in body, result, in "Function");
+    let effects = get(in doc, in body, arrow, in "effects");
+    let nested = get(in doc, in body, effects, in "instances");
+    let binder = get(in doc, in body, effects, in "tail");
+    let mut ceiling = ChunkSeq::new[u8]();
+    let unsupported_arrow = arrow != NO_TOKEN
+        && kind_is(in doc, nested, Kind::Array)
+        && (binder == NO_TOKEN
+            || kind_is(in doc, binder, Kind::Null)
+            || kind_is(in doc, binder, Kind::String))
+        && effectful_arrow(in doc, nested, binder)
+        && read_effects(in doc, in body, nested, inout ceiling)
+        && arrow_signature(in doc, in body, arrow, inout shape);
     let result_instances = get(in doc, in body, result_row, in "instances");
     let result_tail = get(in doc, in body, result_row, in "tail");
     let empty_row = kind_is(in doc, result_instances, Kind::Array)
@@ -381,6 +460,7 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
         && token(in doc, args).next == wrapping_add(args, 1)
         && token(in doc, args).next == token(in doc, named).next;
     if result != NO_TOKEN
+        && !unsupported_arrow
         && !inferred
         && !empty_row
         && !long_name
@@ -411,6 +491,12 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
     }
     if long_name {
         return invalid_params(inout answer, in "type name limit exceeded".as_bytes());
+    }
+    if unsupported_arrow {
+        return invalid_params(
+            inout answer,
+            in "unsupported query contract: effectful arrow binder matching unsupported".as_bytes()
+        );
     }
     if empty_row {
         return invalid_params(
@@ -557,6 +643,9 @@ fn append_document(
             in "documentation source/item budget exceeded",
             in uri
         );
+    }
+    if search_document_items(in lowered.ast) > MAX_DOCUMENT_ITEMS {
+        return search_unavailable(inout result, in "documentation item budget exceeded", in uri);
     }
     put(inout result, in "{\"result\":");
     if !search_signatures(in lowered.ast, in source, in query, inout result) {
