@@ -1819,6 +1819,8 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "nested",
             "captured",
             "generic_copy",
+            "explicit",
+            "growth",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
@@ -1841,6 +1843,15 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             assert!(error.contains(&format!("E0799: {reason}")), "{error}");
         }
         // Also exercised by rewind_proof_includes_aggregates_aliases_and_side_effects.
+        for (name, code) in [
+            ("reject_publication", "E0796"),
+            ("reject_growth", "E0796"),
+            ("reject_state", "E0796"),
+            ("reject_brand", "E0792"),
+        ] {
+            let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
+            assert!(error.contains(code), "{name}: {error}");
+        }
         let cases = std::fs::read_to_string(repo().join("tests/regions/rewind_cases.txt")).unwrap();
         for body in cases.lines() {
             let program = format!(

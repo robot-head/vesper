@@ -655,6 +655,17 @@ fn unique_collections_transfer_every_element_once() {
 
 #[test]
 fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
+    for source in [
+        include_str!("regions/reject_publication.ves"),
+        include_str!("regions/reject_growth.ves"),
+        include_str!("regions/reject_state.ves"),
+    ] {
+        let diagnostics = rejects(source, "E0796");
+        assert!(
+            diagnostics.iter().all(|d| d.code == "E0796"),
+            "{source}: {diagnostics:?}"
+        );
+    }
     for body in include_str!("regions/rewind_cases.txt").lines() {
         rejects(
             &format!(
@@ -771,6 +782,7 @@ fn main() -> i64 { region a(4096) { fill[a: Region](3) } }",
 
 #[test]
 fn malformed_region_arguments_are_rejected() {
+    rejects(include_str!("regions/reject_brand.ves"), "E0792");
     const PREFIX: &str = "fn one[r: Region](x: i64) -> i64 { r.get(r.box(x)) }
 fn two[r: Region, s: Region](x: i64) -> i64 { r.get(r.box(x)) +% s.get(s.box(x)) }
 fn opens[r: Region](x: i64) -> i64 { let got = region a(64) { a.get(a.box(x)) }; got +% r.get(r.box(x)) }
