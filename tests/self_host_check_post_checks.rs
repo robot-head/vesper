@@ -376,6 +376,10 @@ const REWIND_FIXTURES: [&str; 3] = [
 #[test]
 fn region_rewinds_match_rust() {
     let _quiet = quiet_panics();
+    let consumed = include_str!("regions/consumed.ves");
+    assert_eq!(rust(consumed).unwrap(), vec![]);
+    assert_eq!(front(consumed), Err(REASON_CLEAN.into()));
+    assert_eq!(post(consumed), Ok(hybrid_fields(&[])));
     for source in [
         include_str!("regions/reject_state.ves"),
         include_str!("regions/reject_growth.ves"),

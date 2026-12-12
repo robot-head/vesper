@@ -1821,6 +1821,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "generic_copy",
             "explicit",
             "growth",
+            "consumed",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(
@@ -1849,6 +1850,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             ("reject_state", "E0796"),
             ("reject_brand", "E0792"),
             ("reject_effect_brand", "E0791"),
+            ("reject_live", "E0795"),
         ] {
             let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
