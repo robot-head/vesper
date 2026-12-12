@@ -79,6 +79,13 @@ An import from the same package starts at `self::`. A dependency import
 starts at the defining package. An existing import, alias or caller
 declaration cannot change which public helper an expansion calls.
 
+For standalone tests, discover the cases after expansion and check the
+shared module with the `expect_error` cases removed. Restore one selected
+negative case at a time with its original sugar effect ceiling. Report
+the case location in the input file even when expansion moves the
+declaration. The `forge_cli` integration test checks this with both
+ordinary type errors and authority violations, including filtered runs.
+
 The recorded corpus covers 6,109 Forge comparisons. The same test
 generates additional cases for resource limits, rejected quotations,
 mixed sugar and macro inputs, handler selection, shadowed identifiers,
@@ -88,25 +95,25 @@ multiple machine words. Set
 cases as well as timings. A decline fails the Forge differential test.
 
 The #7361 bootstrap matched 6,109 recorded and 896 live Forge
-comparisons with zero declines. The sugar flip gate passed all 4,040
+comparisons with zero declines. The sugar flip gate passed all 4,056
 comparisons. The table gives the ratio of Vesper time to Rust time
 over 12 ABBA epochs. The interval for the median uses the binomial
 order statistics from `.aspect/lib/flip-statistics.axl`.
 
 | Workload | Median | Interval |
 | --- | ---: | ---: |
-| 16 Forge commands, fresh Rust process and prepared Stage 2 component | 5.576× | 4.964–5.865× |
-| Sugar expansion, 1,511 programs with and without tests | 1.625× | 1.267–2.147× |
+| 16 Forge commands, fresh Rust process and prepared Stage 2 component | 5.275× | 5.045–5.974× |
+| Sugar expansion, 1,519 programs with and without tests | 1.702× | 1.655–1.747× |
 
 The CLI timings include startup. The Vesper engine shares parsed syntax
 and checked types between passes and constructs empty grants directly
 when no policy was supplied. The sugar driver avoids copying its pending
 queue and repeated syntax kind lookups. A separate phase measurement
-spent 11.4 ms encoding, 329.4 ms in the Vesper call and 11.0 ms decoding.
-The expansion interval includes both earlier medians, 1.720× and
-1.827×, so the apparent improvement is inconclusive. The CLI median
-rose from 4.937×. These timings include changes from main and cannot
-isolate the cost of a single pass. Speed follow-up #6319 remains open.
+spent 1.1 ms encoding, 213.7 ms in the Vesper call and 1.7 ms decoding.
+The expansion interval includes the earlier 1.720× median and is below
+1.827×. The CLI median rose from 4.937×. These runs shared a worker with
+other validation jobs and include changes from main. They cannot isolate
+the cost of a single pass. Speed follow-up #6319 remains open.
 
 The shipped Stage 2 commands do not launch a Rust frontend. A failed
 internal check stops the command. Do not count it as a language
