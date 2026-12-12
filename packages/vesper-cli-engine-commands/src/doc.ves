@@ -4,6 +4,8 @@
 use @vesper/driver-engines::{doc_run};
 use @vesper/cli-commands::doc_store::store_path;
 
+const TARGET: Str = "--target";
+const BASELINE: Str = "--baseline";
 const STORE: Str = "--store";
 const OLEAN_STORE: Str = "--olean-store";
 use @vesper/driver::{Args, args_count, eq};
@@ -110,9 +112,10 @@ fn pack_args(in args: Args, n: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdEnv]] {
 
 fn run_packed(
     in args: Args,
-    n: u64
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
-    let packed = match pack_args(in args, n) {
+    n: u64,
+    in target: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+    let mut packed = match pack_args(in args, n) {
         Option::Some(v) => v,
         Option::None =>
             return fail_doc(
@@ -120,6 +123,12 @@ fn run_packed(
                 in "cannot determine default store".as_bytes()
             ),
     };
+    if target.len() != 0 {
+        packed.extend(in TARGET.as_bytes());
+        packed.push(0);
+        packed.extend(in target);
+        packed.push(0);
+    }
     let err = doc_run(in packed.as_slice());
     if err.len() == 0 {
         return 0;
@@ -131,7 +140,7 @@ fn run_store_olean(
     in args: Args,
     n: u64,
     has_json: bool
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
     let mut has_audit = false;
     let mut has_root = false;
     let mut has_store = false;
@@ -207,7 +216,7 @@ fn run_store_olean(
             in "store-olean needs --proof-audit, --root and --store".as_bytes()
         );
     }
-    run_packed(in args, n)
+    run_packed(in args, n, in "".as_bytes())
 }
 
 fn check_value(in args: Args, i: u64, n: u64) -> bool {
@@ -231,7 +240,22 @@ fn dup_err(in flag: Slice[u8]) -> ChunkSeq[u8] {
 
 pub fn run_doc(
     in args: Args
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+    dispatch(in args, false, in "".as_bytes())
+}
+
+pub fn run_stage2_doc(
+    in args: Args,
+    in host: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
+    dispatch(in args, true, in host)
+}
+
+fn dispatch(
+    in args: Args,
+    stage2: bool,
+    in host: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Ffi[Cranelift], Fail[PrintFailed]] {
     let n = args_count(in args);
     let has_json = any_json_flag(in args, n);
     if n > 1 {
@@ -245,6 +269,7 @@ pub fn run_doc(
     let mut has_bundle = false;
     let mut has_query = false;
     let mut has_text_query = false;
+    let mut has_baseline = false;
     let mut has_wire = false;
     let mut has_store = false;
     let mut has_olean_root = false;
@@ -261,12 +286,19 @@ pub fn run_doc(
         let arg_text = arg_buf.as_slice();
         if eq(in arg_text, in "--help") || eq(in arg_text, in "-h") {
             print_doc_help();
+            if stage2 && i > 1 && has_baseline {
+                print(
+                    stdout_stream(),
+                    in "Use --baseline PREVIOUS_PACKAGE_DIR with a package to compare public APIs and check the version bump.\n"
+                        .as_bytes()
+                );
+            }
             return 0;
         } else if eq(in arg_text, in "--json") {
             json = true;
         } else if eq(in arg_text, in "--wcsd-stack") {
             wcsd_stack = true;
-        } else if eq(in arg_text, in "--target") {
+        } else if eq(in arg_text, in TARGET) {
             if has_target {
                 let err = dup_err(in arg_text);
                 return fail_doc(has_json, in err.as_slice());
@@ -324,6 +356,24 @@ pub fn run_doc(
                 }
             }
             has_text_query = true;
+        } else if stage2 && eq(in arg_text, in BASELINE) {
+            if has_baseline {
+                let err = dup_err(in arg_text);
+                return fail_doc(has_json, in err.as_slice());
+            }
+            i = wrapping_add(i, 1);
+            let mut valid = check_value(in args, i, n);
+            if valid {
+                let directory = arg(in args, i);
+                valid = directory.len() != 0;
+            }
+            if !valid {
+                return fail_doc(
+                    has_json,
+                    in "--baseline requires the previous package directory".as_bytes()
+                );
+            }
+            has_baseline = true;
         } else if eq(in arg_text, in "--wire") {
             if has_wire {
                 let err = dup_err(in arg_text);
@@ -422,5 +472,8 @@ pub fn run_doc(
             in "--olean-root needs --olean-store (where the certificates are published)".as_bytes()
         );
     }
-    run_packed(in args, n)
+    if wcsd_stack && !has_target {
+        return run_packed(in args, n, in host);
+    }
+    run_packed(in args, n, in "".as_bytes())
 }

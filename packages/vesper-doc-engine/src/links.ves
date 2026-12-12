@@ -22,7 +22,16 @@ const UNSUPPORTED: Str = "unsupported";
 const SELF_PATH: Str = "Self::";
 const EXHAUSTED: Str = "intra-doc link budget exceeded";
 
+pub copy struct Alias {
+    file: u64,
+    owner: u64
+}
+
 pub struct Catalog {
+    aliases: ChunkSeq[Alias],
+    local: Strs,
+    target: Strs,
+    paths: Strs,
     pages: Strs,
     modules: Strs,
     names: Strs,
@@ -33,6 +42,10 @@ pub struct Catalog {
 
 pub fn catalog() -> Catalog {
     Catalog {
+        aliases: ChunkSeq::new[Alias](),
+        local: strs_new(),
+        target: strs_new(),
+        paths: strs_new(),
         pages: strs_new(),
         modules: strs_new(),
         names: strs_new(),
@@ -53,7 +66,41 @@ pub fn add_page(inout c: Catalog, in file: Slice[u8], in href: Slice[u8]) {
         }
     }
     push(inout c.modules, in file[from..to]);
+    let mut path = ChunkSeq::new[u8]();
+    let mut first = 0u64;
+    if file.len() >= SOURCE_PREFIX.len()
+        && bytes_equal(in file[0..SOURCE_PREFIX.len()], in SOURCE_PREFIX.as_bytes())
+    {
+        first = SOURCE_PREFIX.len();
+    }
+    for i in first..to {
+        let b = byte(in file, i);
+        if b == SLASH {
+            put(inout path, in PATH_SEP);
+        } else {
+            path.push(b);
+        }
+    }
+    push(inout c.paths, in path.as_slice());
     push(inout c.pages, in href);
+}
+
+const SOURCE_PREFIX: Str = "src/";
+
+pub fn bind_alias(
+    inout c: Catalog,
+    file: u64,
+    in local: Slice[u8],
+    owner: u64,
+    in target: Slice[u8]
+) -> bool {
+    if c.aliases.len() >= MAX_TARGETS {
+        return false;
+    }
+    c.aliases.push(Alias { file: file, owner: owner });
+    push(inout c.local, in local);
+    push(inout c.target, in target);
+    true
 }
 
 pub fn add_symbol(
@@ -80,7 +127,7 @@ pub struct Links {
     error: ChunkSeq[u8]
 }
 
-fn word(in name: Slice[u8]) -> bool {
+pub fn word(in name: Slice[u8]) -> bool {
     let mut first = true;
     let mut i = 0u64;
     while i < name.len() {
@@ -101,10 +148,6 @@ fn word(in name: Slice[u8]) -> bool {
         first = false;
     }
     ! first
-}
-
-fn member(in items: Strs, i: u64) -> Slice[u8] {
-    items.bytes[start(in items, i)..end(in items, i)]
 }
 
 fn qualified(in name: Slice[u8], in module: Slice[u8], in symbol: Slice[u8]) -> bool {
@@ -136,21 +179,69 @@ fn resolve(
     to: u64
 ) -> u64 {
     let n = count(in c.names);
+    // Resolve the first path component using the compiler's own local
+    // bindings. Imported aliases also qualify associated methods.
+    let mut owner_hint = count(in c.pages);
+    let mut resolved = ChunkSeq::new[u8]();
+    let mut split = 0u64;
+    while split < name.len() && byte(in name, split) != COLON {
+        split = wrapping_add(split, 1);
+    }
+    for j in 0..c.aliases.len() {
+        let alias = c.aliases.try_get(j).unwrap_or(Alias { file: file, owner: owner_hint });
+        if alias.file != file
+            || !bytes_equal(
+                in name[0..split],
+                in c.local.bytes[start(in c.local, j)..end(in c.local, j)]
+            )
+        {
+            continue;
+        }
+        owner_hint = alias.owner;
+        let target = c.target.bytes[start(in c.target, j)..end(in c.target, j)];
+        if target.len() == 0 {
+            if split < name.len() {
+                resolved.extend(in name[wrapping_add(split, PATH_SEP.len())..name.len()]);
+            }
+        } else {
+            resolved.extend(in target);
+            resolved.extend(in name[split..name.len()]);
+        }
+        if owner_hint >= count(in c.pages) {
+            bad_link(inout links, in UNSUPPORTED, from, to);
+            return n;
+        }
+        break;
+    }
     let mut best = n;
     let mut rank = 0u64;
     let mut ambiguous = false;
     for i in 0..n {
         let owner = c.owners.try_get(i).unwrap_or(0);
-        let symbol = member(in c.names, i);
+        let symbol = c.names.bytes[start(in c.names, i)..end(in c.names, i)];
         links.work = wrapping_add(links.work, wrapping_add(name.len(), symbol.len()));
         if links.work > MAX_WORK {
             put(inout links.error, in EXHAUSTED);
             return n;
         }
         let mut score = 0u64;
-        if bytes_equal(in name, in symbol) {
+        if owner_hint < count(in c.pages) {
+            if owner == owner_hint && bytes_equal(in resolved.as_slice(), in symbol) {
+                score = LOCAL;
+            }
+        } else if bytes_equal(in name, in symbol) {
             score = if owner == file { LOCAL } else { UNIQUE };
-        } else if qualified(in name, in member(in c.modules, owner), in symbol) {
+        } else if qualified(
+            in name,
+            in c.modules.bytes[start(in c.modules, owner)..end(in c.modules, owner)],
+            in symbol
+        )
+            || qualified(
+                in name,
+                in c.paths.bytes[start(in c.paths, owner)..end(in c.paths, owner)],
+                in symbol
+            )
+        {
             score = QUALIFIED;
         }
         if score > rank {
@@ -186,7 +277,8 @@ fn reference(inout links: Links, in c: Catalog, file: u64, in src: Slice[u8], fr
     let display = src[wrapping_add(from, 1)..wrapping_sub(to, 1)];
     let last = wrapping_sub(display.len(), 1);
     let quoted = last > 0 && byte(in display, 0) == BACKTICK && byte(in display, last) == BACKTICK;
-    let name = if quoted { display[1..last] } else { display };
+    let trim = if quoted { 1u64 } else { 0u64 };
+    let name = display[trim..wrapping_sub(display.len(), trim)];
     if byte(in name, 0) == AT_SIGN
         || (name.len() >= SELF_PATH.len()
             && bytes_equal(in name[0..SELF_PATH.len()], in SELF_PATH.as_bytes()))
@@ -217,12 +309,12 @@ fn reference(inout links: Links, in c: Catalog, file: u64, in src: Slice[u8], fr
     let owner = c.owners.try_get(id).unwrap_or(0);
     let mut href = ChunkSeq::new[u8]();
     if owner != file {
-        let page = member(in c.pages, file);
+        let page = c.pages.bytes[start(in c.pages, file)..end(in c.pages, file)];
         href = to_root(in page);
-        href.extend(in member(in c.pages, owner));
+        href.extend(in c.pages.bytes[start(in c.pages, owner)..end(in c.pages, owner)]);
     }
     href.push(HASH);
-    href.extend(in member(in c.anchors, id));
+    href.extend(in c.anchors.bytes[start(in c.anchors, id)..end(in c.anchors, id)]);
     push_word(inout links.encoded, from);
     push_word(inout links.encoded, to);
     push_bytes(inout links.encoded, in href.as_slice());
@@ -237,11 +329,14 @@ fn reference(inout links: Links, in c: Catalog, file: u64, in src: Slice[u8], fr
     put(inout links.json, in "},\"display\":");
     put_json_string(inout links.json, in display);
     put(inout links.json, in ",\"target\":{\"path\":");
-    put_json_string(inout links.json, in member(in c.names, id));
+    put_json_string(inout links.json, in c.names.bytes[start(in c.names, id)..end(in c.names, id)]);
     put(inout links.json, in ",\"kind\":");
-    put_json_string(inout links.json, in member(in c.kinds, id));
+    put_json_string(inout links.json, in c.kinds.bytes[start(in c.kinds, id)..end(in c.kinds, id)]);
     put(inout links.json, in "},\"anchor\":");
-    put_json_string(inout links.json, in member(in c.anchors, id));
+    put_json_string(
+        inout links.json,
+        in c.anchors.bytes[start(in c.anchors, id)..end(in c.anchors, id)]
+    );
     if owner != file {
         put(inout links.json, in ",\"href\":");
         put_json_string(inout links.json, in href.as_slice());

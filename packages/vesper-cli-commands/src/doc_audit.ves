@@ -1,9 +1,8 @@
 // Read the same bounded schema-1 report for proof-audit publication and doc
 // consumption. Recompute the policy verdict from every theorem. An audit
 // reports on Lean declarations and supplies no provenance for source code.
-use @vesper/serde::{
-    Doc, Kind, Limits, Error, doc_new, doc_parse, doc_field, doc_u64, string_decode
-};
+use @vesper/serde::{Doc, Kind};
+use self::doc_json::{MISSING, parse, field, fields, value, text, number};
 use @vesper/serde::index::tok;
 use @vesper/proof-audit::strs::{Strs, byte, contains, count, push, same_str, strs_new, put_str};
 use @vesper/proof-audit::audit::forbidden_axiom;
@@ -12,10 +11,6 @@ use @vesper-std/bytes::ascii::{DIGIT_ZERO, DIGIT_NINE, LOWER_A, LOWER_F};
 use self::json_string;
 
 pub const MAX_AUDIT: u64 = 8388608;
-const MAX_DEPTH: u64 = 64;
-const MAX_TOKENS: u64 = 262144;
-const MAX_WORK: u64 = 134217728;
-const MAX_INDEX: u64 = 33554432;
 const MAX_THEOREMS: u64 = 128;
 const MAX_AXIOMS: u64 = 1024;
 const MAX_FILES: u64 = 4096;
@@ -23,7 +18,6 @@ const DIGEST_HEX: u64 = 64;
 const SCHEMA: u64 = 1;
 const AUDITED: Str = "audited";
 const OLEAN: Str = ".olean";
-const MISSING: u64 = 18446744073709551615;
 const REPORT_FIELDS: u64 = 16;
 const THEOREM_FIELDS: u64 = 3;
 const FILE_FIELDS: u64 = 3;
@@ -38,67 +32,6 @@ pub struct Audit {
     pub paths: Strs,
     pub sizes: ChunkSeq[u64],
     pub digests: Strs
-}
-
-fn field(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> u64 {
-    if tok(in d.tokens, i).kind != Kind::Object {
-        return MISSING;
-    }
-    handle Fail[Error] in {
-        doc_field(in d, in b, i, in key.as_bytes(), MAX_WORK).unwrap_or(MISSING)
-    } with {
-        return v => v,
-        raise(_, _) => MISSING,
-    }
-}
-
-fn fields(in d: Doc, i: u64) -> u64 {
-    let t = tok(in d.tokens, i);
-    if t.kind != Kind::Object {
-        return 0;
-    }
-    let mut at = wrapping_add(i, 1);
-    let mut n = 0u64;
-    while at < t.next {
-        at = tok(in d.tokens, wrapping_add(at, 1)).next;
-        n = wrapping_add(n, 1);
-    }
-    n
-}
-
-fn text(in d: Doc, in b: Slice[u8], i: u64) -> ChunkSeq[u8] {
-    let t = tok(in d.tokens, i);
-    let mut s = ChunkSeq::new[u8]();
-    if t.kind != Kind::String {
-        return s;
-    }
-    let raw = b[wrapping_add(t.start, 1)..wrapping_sub(t.end, 1)];
-    if t.escaped {
-        for _i in 0..t.decoded_len {
-            s.push(0);
-        }
-        let _ = string_decode(in raw, inout s[0..t.decoded_len]);
-    } else {
-        s.extend(in raw);
-    }
-    s
-}
-
-fn value(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> ChunkSeq[u8] {
-    text(in d, in b, field(in d, in b, i, in key))
-}
-
-fn number(in d: Doc, in b: Slice[u8], i: u64, in key: Str) -> u64 {
-    let at = field(in d, in b, i, in key);
-    if tok(in d.tokens, at).kind != Kind::Number {
-        return MISSING;
-    }
-    handle Fail[Error] in {
-        doc_u64(in d, in b, at)
-    } with {
-        return n => n,
-        raise(_, _) => MISSING,
-    }
 }
 
 fn flag(in d: Doc, in b: Slice[u8], in key: Str, expected: bool) -> bool {
@@ -178,26 +111,10 @@ fn files(in d: Doc, in b: Slice[u8], i: u64, inout a: Audit, keep: bool) -> bool
 }
 
 pub fn parse_audit(in b: Slice[u8]) -> Option[Audit] {
-    let mut d = doc_new();
-    let limits = Limits {
-        max_input_bytes: MAX_AUDIT,
-        max_depth: MAX_DEPTH,
-        max_tokens: MAX_TOKENS,
-        max_string_bytes: MAX_AUDIT,
-        max_total_string_bytes: MAX_AUDIT,
-        max_work: MAX_WORK,
-        max_index_bytes: MAX_INDEX
-    };
-    let ok = handle Fail[Error] in {
-        doc_parse(inout d, in b, limits);
-        true
-    } with {
-        return v => v,
-        raise(_, _) => false,
-    };
-    if !ok
-        || number(in d, in b, 0, in "schema_version") != SCHEMA
-        || !same_str(in value(in d, in b, 0, in "status").as_slice(), in AUDITED)
+    let d = parse(in b, MAX_AUDIT)?;
+    let status = value(in d, in b, 0, in "status");
+    if number(in d, in b, 0, in "schema_version") != SCHEMA
+        || !same_str(in status.as_slice(), in AUDITED)
         || !flag(in d, in b, in "cache_eligible", false)
         || number(in d, in b, 0, in "checked_constants") == MISSING
     {
@@ -211,6 +128,7 @@ pub fn parse_audit(in b: Slice[u8]) -> Option[Audit] {
     };
     let module = value(in d, in b, 0, in "module");
     let version = value(in d, in b, 0, in "lean_version");
+    let binary = value(in d, in b, 0, in "lean_binary_blake3");
     let auditor = value(in d, in b, 0, in "auditor_blake3");
     let inventory = value(in d, in b, 0, in "artifact_inventory_blake3");
     if fields(in d, 0) != expected
@@ -218,7 +136,7 @@ pub fn parse_audit(in b: Slice[u8]) -> Option[Audit] {
         || version.len() == 0
         || !digest(in auditor.as_slice())
         || !digest(in inventory.as_slice())
-        || !digest(in value(in d, in b, 0, in "lean_binary_blake3").as_slice())
+        || !digest(in binary.as_slice())
     {
         return Option::None;
     }
@@ -256,8 +174,10 @@ pub fn parse_audit(in b: Slice[u8]) -> Option[Audit] {
     }
     let mut pos = wrapping_add(imports, 1);
     while pos < entries.next {
-        if value(in d, in b, pos, in "name").len() == 0
-            || value(in d, in b, pos, in "scope").len() == 0
+        let name = value(in d, in b, pos, in "name");
+        let scope = value(in d, in b, pos, in "scope");
+        if name.len() == 0
+            || scope.len() == 0
             || !files(in d, in b, field(in d, in b, pos, in "files"), inout a, false)
         {
             return Option::None;

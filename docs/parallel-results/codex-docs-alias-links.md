@@ -1,4 +1,7 @@
-# Stage 2 documentation for #595
+# Stage 2 documentation for #595, #6617 and #1338
+
+This work continues `61656d489` on `codex/doc-package-595` with upstream
+`6a091156d` merged at `ef64e0ec9`. Tracking issue #7368.
 
 The Vesper implementation lives in `@vesper/doc-engine`, `@vesper/doc` and
 `@vesper/cli-commands`. The native hybrid keeps its existing Rust doc engine.
@@ -9,14 +12,34 @@ No crate has switched defaults.
 - `vesper doc PACKAGE --json` checks the files and produces a package-wide
   search index. `--search NAME` matches a substring of a qualified path,
   ignoring ASCII case. Exact names and evidence determine the ranking.
+- `vesper doc FILE --json --query QUERY.json` reads a structural contract.
+  `--search 'in Point.{x} -> u64'` filters by types, modes, passing
+  conventions, projections and effects. Repeated type parameters must have
+  consistent instantiations. Search checks canonical implementations and
+  their bounds recursively. Explicit models never witness implicit bounds.
+  An effect ceiling can instantiate a row variable with its residual effects.
+- `vesper doc PACKAGE --baseline OLD_PACKAGE --json` compares the two
+  packages' public interfaces with the compiler's semver rules. Both
+  directories need a Loom.toml with the same package name. The release
+  decision and required bump appear under `semver` and on the bundle
+  overview. A rejected bump is a comparison result. An invalid interface
+  or package mismatch fails the command.
 - `vesper doc PACKAGE --bundle NEW_DIR` writes the overview, pages, offline
-  signature list and JSON index. Links prefer a declaration in the current
-  file. Elsewhere a name must be unique or qualified by the source file stem,
-  as in `[fees::charge]`. Unknown and ambiguous links report source byte spans.
+  signature search and JSON index. The search page embeds data as escaped
+  JSON and authorizes its bundled script by SHA-256. It needs no server.
+  Names can refer to local declarations, imported items and module aliases,
+  file stems (`[fees::charge]`) or paths (`[accounts::math::increment]`).
+  Unknown and ambiguous links report source byte spans.
+- `--wire LAYOUTS.json` adds nested Bridge field spans, little-endian record
+  bytes and SVG rulers to file documentation. Linear state diagrams
+  distinguish consuming and inout transitions. Reachability only means
+  that some path reaches discharge. Mode tables enumerate accepted and
+  rejected argument modes. The package summary lists declared effects,
+  open rows, common badges and effects outside the manifest ceiling.
 - Place `Funs.lean` and `Specs.lean` at the package root. Contents appear as
   escaped expandable source on the overview and checked pages. The renderer
   never executes this text.
-- `vesper proof-audit Specs --root BUILD --theorem Ledger.charge_eq --store DIR`
+- `vesper proof-audit Specs --root BUILD --theorem Ledger.charge_eq --store DIR --json`
   prints the JSON report and publishes accepted evidence to Loom CAS.
   Save stdout verbatim. `vesper doc PACKAGE --json --proof-audit REPORT
   --olean-store DIR` uses those bytes to derive the certificate keys.
@@ -38,29 +61,89 @@ the strongest use per path across recursive call edges. Copying an aggregate
 reads its parent path. Changes to the copy do not write back to the source.
 Heatmaps keep declared access separate from the inferred uses.
 
-The package reader snapshots bounded, portable paths, skips nested packages and
-checks each source independently. Cross-file documentation links do not perform
-import resolution. Unsupported language features and query forms still decline.
-Remaining work includes structural and row-polymorphic queries, generic
-conformances, version diffs, linear typestates, package capability ceilings,
-wire layouts and WCSD. The offline signature list uses browser Find.
-The portable CAS writer uses exclusive creation and byte checks. It does not
-repair corrupt objects or provide the native store's concurrent maintenance.
+The reader snapshots bounded, portable paths and skips nested packages.
+Packages with imports or version comparisons use the compiler's package
+assembler, module bindings and merged check. Path dependencies contribute
+to checking. The documented root supplies pages and exports. The command
+does not download registry dependencies. Source sets without imports or
+a comparison retain file-level checking and a shared declaration catalog.
+
+`--wcsd-stack [--target TRIPLE]` uses the Cranelift host and shared backend
+prologue decoders. It lowers closed scalar functions with direct calls,
+checks emitted call sites, relocations and frame sizes, and computes the
+longest reachable path. It reports an unavailable reason for unsupported
+bodies, generic definitions, cycles or unsupported prologues. On the
+three-function Realtime chain the measured x86-64 path was 48 bytes and
+the AArch64 path was 32 bytes. The WASI host can supply a default triple
+through `VESPER_CRANELIFT_HOST`.
 
 ## Verification
 
-Run `aspect acceptance check-doc-stage2 -- --binary PATH_TO_STAGE2_VESPER` to
-check real rendered output, scope and recursion, disambiguation, proof policy,
-report identity, corruption handling and deterministic bundles. The
-`tests/fixtures/doc_stage2` audit is synthetic. Its three-byte certificate
-exercises content binding without requiring or simulating a Lean replay.
+Use `aspect acceptance check-doc-stage2 -- --binary STAGE2` for native
+execution. For a full WASI CLI, compose the Cranelift and receipt-checker
+components with `wac plug` and use `--wasm COMPONENT` or
+`--trusted-precompiled LOCAL_CWASM` with Wasmtime. Optional arguments
+follow the runtime selector in this order.
 
-The full Stage 2 CLI compiled from the bootstrap seed. Local execution used
-a focused WASI entry point for `doc_packed` because standalone Wasmtime
-lacks the full CLI's host imports. The acceptance task passed. Comparing
-the engine's output with the recorded `cli_front` cases produced 56 matches
-and 12 declines for the helper inputs and 467 matches and 86 declines each
-for JSON and HTML on existing source paths. No answered output differed.
-This comparison excludes generated broken-input copies and does not check
-the CLI exit status. No live Lean replay, native CLI differential, flip gate
-or speed measurement was run.
+- `--replay LEAN NATIVE_STAGE2_PROOF_CLI NATIVE_REFERENCE` builds the
+  supplied Lean modules, replays the kernel audit, compares the audit
+  bytes, exchanges CAS objects, compares downloads with the actual
+  .olean files and rejects same-size corruption.
+- `--compare NATIVE_REFERENCE` replays all three documentation families
+  of `cli_front` and its `doc` option cases against a current native
+  build, including generated syntax errors. The task fails on a decline,
+  exit mismatch or any difference in stdout or stderr.
+
+The full `packages/vesper-cli` WASI build ran with both real host components under Wasmtime
+51.0.1. The current-source comparison covered the original 990 matches
+and 184 declines, plus the generated negative inputs and six CLI option cases.
+
+| Family | Matches | Declines | Differences |
+| --- | ---: | ---: | ---: |
+| helper-doc-json | 68 | 0 | 0 |
+| doc-json | 1,106 | 0 | 0 |
+| doc | 1,106 | 0 | 0 |
+| doc options | 6 | 0 | 0 |
+
+The separate pinned comparison matched 2,278 of 2,280 source answers. The two
+remaining records are the JSON and HTML of
+`examples/native-pulse/ticket_tally.ves`. Its struct literal was reformatted
+in `f7a8f9830` after the answers in `13826f086`. Using the source from the
+recording revision reproduces both recorded BLAKE3 hashes. The current
+source gives identical output in both CLIs. No golden was changed.
+
+Lean 4.35.0 replayed `Ledger.charge_eq` with two constants and no axioms.
+The native Stage 2 proof command and the native reference emitted
+byte-identical reports. For the WASI acceptance run a native Stage 2
+entry point invoked `run_proof_audit`, since the WASI guest cannot start
+Lean. Documentation linked both Funs.olean (4,552 bytes) and
+Specs.olean (3,976 bytes) from both stores. The small synthetic fixture
+remains a separate test of audit policy and byte binding. The portable
+writer uses exclusive creation and byte checks. Concurrent maintenance
+and repair remain the native store's responsibility.
+
+`aspect ci flip-gate -- doc` passed against the release build with
+`RUSTFLAGS='-C target-cpu=native'`. All nine non-benchmark tests in
+`self_host_doc` passed. The renderer differential found zero differences.
+The render workload measured a Vesper/Rust ABBA ratio of 0.89×
+[0.85×, 1.18×] over 12 pairs on this shared Linux x86-64 worker.
+This gate covers the renderers. It does not establish a speed ratio or
+complete language coverage for the full CLI. The Rust command remains
+the default and no Rust implementation was removed.
+
+The release compiler accepted `@vesper/doc`, `@vesper/doc-engine`,
+`@vesper/cli-engine-commands` and `@vesper/backend-checks`. All five standard
+`self_host_backend_checks` tests passed. The additional
+`optimized_package_agrees` test reported zero differences in 28 runs.
+
+The offline script passed `node --check`. Its SHA-256 matched the embedded
+content security policy. Running the matcher in V8 against the embedded
+indices for signatures, bounded conformances and imports gave the same
+paths, links, scores, exact matches, badges and substitutions as the CLI
+for 13 queries. All 12 returned links had matching destination anchors.
+This was a script and HTML check without a graphical browser.
+
+`vesper fmt --check` passed for all 49 touched Vesper files. Stage 2
+`vesper lint FILE --json` reported no findings (4 checked, 45 partial).
+Both `aspect maintenance bazel sync-loom-files -- --check` and
+`aspect maintenance bazel sync-build-files -- --check` passed.

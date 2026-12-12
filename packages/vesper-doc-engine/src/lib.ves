@@ -19,8 +19,8 @@ use self::walk::{WALK_OK, WALK_REFUSED, ast_walk};
 
 // `Limits::default()` of crates/vesper-doc/src/lib.rs.
 pub const MAX_SOURCE_BYTES: u64 = 131072;
-const MAX_ITEMS: u64 = 256;
-const MAX_TYPE_NODES: u64 = 8192;
+pub const MAX_ITEMS: u64 = 256;
+pub const MAX_TYPE_NODES: u64 = 8192;
 
 // `MAX_ERROR_MESSAGE_BYTES` of src/doc_commands.rs: how much of an error
 // message is kept before it is cut.
@@ -34,6 +34,7 @@ const UTF8_CONT_TAG: u8 = 128;
 // The command words of the options that take a value or decline a run.
 const FLAG_JSON: Str = "--json";
 const FLAG_WCSD_STACK: Str = "--wcsd-stack";
+const FLAG_BASELINE: Str = "--baseline";
 const FLAG_WIRE: Str = "--wire";
 const FLAG_PROOF_AUDIT: Str = "--proof-audit";
 const FLAG_OLEAN_STORE: Str = "--olean-store";
@@ -124,13 +125,17 @@ pub struct Request {
     store: ChunkSeq[u8],
     root: ChunkSeq[u8],
     search: ChunkSeq[u8],
+    has_search: bool,
+    query: ChunkSeq[u8],
+    baseline: ChunkSeq[u8],
+    wire: ChunkSeq[u8],
     // The input path's range in the packed arguments.
     input_start: u64,
     input_end: u64,
     has_input: bool,
     json: bool,
-    // An option the slice leaves to the next ones.
-    unsupported: bool,
+    wcsd: bool,
+    target: ChunkSeq[u8],
 }
 
 fn arg_is(in packed: Slice[u8], start: u64, end: u64, in word: Str) -> bool {
@@ -152,6 +157,7 @@ fn takes_value(in packed: Slice[u8], start: u64, end: u64) -> bool {
         || arg_is(in packed, start, end, in FLAG_BUNDLE)
         || arg_is(in packed, start, end, in FLAG_QUERY)
         || arg_is(in packed, start, end, in FLAG_SEARCH)
+        || arg_is(in packed, start, end, in FLAG_BASELINE)
         || arg_is(in packed, start, end, in FLAG_WIRE)
         || arg_is(in packed, start, end, in FLAG_OLEAN_STORE)
         || arg_is(in packed, start, end, in FLAG_OLEAN_ROOT)
@@ -168,11 +174,16 @@ fn request_of(in packed: Slice[u8]) -> Request {
         store: ChunkSeq::new[u8](),
         root: ChunkSeq::new[u8](),
         search: ChunkSeq::new[u8](),
+        has_search: false,
+        query: ChunkSeq::new[u8](),
+        baseline: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8](),
         input_start: 0,
         input_end: 0,
         has_input: false,
         json: false,
-        unsupported: false,
+        wcsd: false,
+        target: ChunkSeq::new[u8](),
     };
     let n = packed.len();
     let mut start: u64 = 0;
@@ -201,8 +212,15 @@ fn request_of(in packed: Slice[u8]) -> Request {
                 r.root.extend(in value);
             } else if arg_is(in packed, flag, flag_end, in FLAG_SEARCH) {
                 r.search.extend(in value);
-            } else {
-                r.unsupported = true;
+                r.has_search = true;
+            } else if arg_is(in packed, flag, flag_end, in FLAG_QUERY) {
+                r.query.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_WIRE) {
+                r.wire.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_BASELINE) {
+                r.baseline.extend(in value);
+            } else if arg_is(in packed, flag, flag_end, in FLAG_TARGET) {
+                r.target.extend(in value);
             }
             flag_end = 0;
         } else if arg_is(in packed, start, end, in FLAG_JSON) {
@@ -211,7 +229,7 @@ fn request_of(in packed: Slice[u8]) -> Request {
             flag = start;
             flag_end = end;
         } else if arg_is(in packed, start, end, in FLAG_WCSD_STACK) {
-            r.unsupported = true;
+            r.wcsd = true;
         } else if end > start {
             r.has_input = true;
             r.input_start = start;
@@ -268,7 +286,7 @@ fn word_at(in b: Slice[u8], at: u64) -> u64 {
 }
 
 // The first diagnostic of `push_diag_fields`' bytes as `<code>: <message>`.
-fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
+pub fn first_diagnostic(in fields: Slice[u8]) -> ChunkSeq[u8] {
     let mut buf: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let code_len = word_at(in fields, WORD_BYTES);
     let code_at = wrapping_add(WORD_BYTES, WORD_BYTES);
@@ -296,12 +314,9 @@ fn checked_diagnostics_of(in text: Str) -> Checked {
 }
 
 // `vesper doc FILE` for the packed arguments after `doc`.
-pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
+pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
     let request = request_of(in packed);
     if !request.has_input {
-        return declined_run(request.json);
-    }
-    if request.unsupported {
         return declined_run(request.json);
     }
     let path = packed[request.input_start..request.input_end];
@@ -313,10 +328,56 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
         raise(_e, _) => false,
     };
     let mut job = job_new();
-    if !self::search::name_query(in request.search.as_slice()) {
-        return declined_run(request.json);
+    if request.wcsd {
+        if request.target.len() == 0 {
+            return failed_text(
+                in "WCSD needs --target or a configured Cranelift host target",
+                request.json
+            );
+        }
+        if !self::wcsd::supported(in request.target.as_slice()) {
+            return failed_text(
+                in "native targets must be x86_64, AArch64 or RISC-V 64",
+                request.json
+            );
+        }
+        job.target.extend(in request.target.as_slice());
     }
-    job.search.query.extend(in request.search.as_slice());
+    if !dir && request.baseline.len() != 0 {
+        return failed_text(in "--baseline requires a package directory", request.json);
+    }
+    if dir && (request.wire.len() != 0 || request.query.len() != 0 || request.output.len() != 0) {
+        return failed_text(
+            in "a package directory takes --json or --bundle (not -o, --query or --wire)",
+            request.json
+        );
+    }
+    if request.wire.len() != 0 {
+        self::wire::read(inout job.wire, in request.wire.as_slice());
+        if job.wire.error.len() != 0 {
+            let mut msg = ChunkSeq::new[u8]();
+            msg.extend(in request.wire.as_slice());
+            msg.extend(in ": ".as_bytes());
+            msg.extend(in job.wire.error.as_slice());
+            return failed_run(in msg.as_slice(), request.json);
+        }
+    }
+    if request.query.len() != 0 {
+        self::structural::read(inout job.search.structural, in request.query.as_slice());
+        if job.search.structural.error.len() != 0 {
+            return failed_run(in job.search.structural.error.as_slice(), request.json);
+        }
+    }
+    if request.has_search {
+        self::query::parse(inout job.search.pattern, in request.search.as_slice());
+        if job.search.pattern.error.len() != 0 {
+            let mut msg = ChunkSeq::new[u8]();
+            msg.extend(in "invalid search query: ".as_bytes());
+            msg.extend(in job.search.pattern.error.as_slice());
+            return failed_run(in msg.as_slice(), request.json);
+        }
+        job.search.query.extend(in request.search.as_slice());
+    }
     if arg_is(in request.store.as_slice(), 0, request.store.len(), in "default") {
         return declined_run(request.json);
     }
@@ -357,7 +418,11 @@ pub fn doc_packed(in packed: Slice[u8]) -> DocRun eff [Ffi[StdFs]] {
     write_output(in request, in job, sink run)
 }
 
-pub fn checked_source(in bytes: Slice[u8], json: bool, inout job: Job) -> DocRun {
+pub fn checked_source(
+    in bytes: Slice[u8],
+    json: bool,
+    inout job: Job
+) -> DocRun eff [Ffi[Cranelift]] {
     let text = match String::from_utf8(in bytes) {
         Option::Some(t) => t,
         Option::None => return failed_text(in TEXT_NOT_UTF8, json),
@@ -401,7 +466,7 @@ pub fn checked_source(in bytes: Slice[u8], json: bool, inout job: Job) -> DocRun
     if lowered.ast.m_items.len() > MAX_ITEMS {
         return failed_text(in TEXT_ITEM_BUDGET, json);
     }
-    let walked = ast_walk(in lowered.ast);
+    let walked = ast_walk(in lowered.ast, job.package_checked);
     if walked.status == WALK_REFUSED {
         return failed_run(in walked.error.as_slice(), json);
     }
@@ -412,31 +477,28 @@ pub fn checked_source(in bytes: Slice[u8], json: bool, inout job: Job) -> DocRun
     if surface.status != SURFACE_OK {
         return failed_run(in surface.error.as_slice(), json);
     }
-    match checked_diagnostics_of(in text.as_str()) {
-        Checked::DocDiagnostics(count, fields) => {
-            if count == 0 {
-                let report = report_json(in lowered.ast, in bytes, in tokens, json, inout job);
-                if job.error.len() != 0 {
-                    return failed_run(in job.error.as_slice(), json);
+    if !job.package_checked {
+        match checked_diagnostics_of(in text.as_str()) {
+            Checked::DocDiagnostics(count, fields) => {
+                if count != 0 {
+                    let first = first_diagnostic(in fields.as_slice());
+                    let mut err = ChunkSeq::new[u8]();
+                    err.extend(in TEXT_CHECK_FAILED.as_bytes());
+                    err.extend(in first.as_slice());
+                    return failed_run(in err.as_slice(), json);
                 }
-                if report.declined {
-                    return declined_run(json);
-                }
-                return DocRun {
-                    declined: false,
-                    error: ChunkSeq::new[u8](),
-                    json: json,
-                    stdout: report.bytes
-                };
-            }
-            let first = first_diagnostic(in fields.as_slice());
-            let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            err.extend(in TEXT_CHECK_FAILED.as_bytes());
-            err.extend(in first.as_slice());
-            failed_run(in err.as_slice(), json)
-        },
-        Checked::DocUndecided => declined_run(json),
+            },
+            Checked::DocUndecided => return declined_run(json),
+        }
     }
+    let report = report_json(in lowered.ast, in bytes, in tokens, json, inout job);
+    if job.error.len() != 0 {
+        return failed_run(in job.error.as_slice(), json);
+    }
+    if report.declined {
+        return declined_run(json);
+    }
+    DocRun { declined: false, error: ChunkSeq::new[u8](), json: json, stdout: report.bytes }
 }
 
 // The JSON envelope `run` prints for an error under `--json`:
