@@ -1848,6 +1848,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             ("reject_growth", "E0796"),
             ("reject_state", "E0796"),
             ("reject_brand", "E0792"),
+            ("reject_effect_brand", "E0791"),
         ] {
             let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");

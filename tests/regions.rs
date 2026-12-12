@@ -269,6 +269,7 @@ fn a_box_cannot_escape_its_block() {
 
 #[test]
 fn escape_is_rejected_inside_tuples_watermarks_and_closures() {
+    rejects(include_str!("regions/reject_effect_brand.ves"), "E0791");
     rejects(
         "fn main() -> i64 { let p = region r { (1, r.box(2)) }; 0 }",
         "E0791",
