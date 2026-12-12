@@ -3992,7 +3992,7 @@ const OWNERSHIP_PROGRAMS: &[&str] = &[
     "tests/fixtures/lean_extract/generator_residual_callback.ves",
     "tests/fixtures/vector/json_escape.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
-    "tests/fixtures/regions/fault_stale.ves",
+    "tests/fixtures/regions/accounting.ves",
     "tests/fixtures/regions/linear_take.ves",
     "tests/fixtures/seq/linear_elements.ves",
     "examples/projections.ves",

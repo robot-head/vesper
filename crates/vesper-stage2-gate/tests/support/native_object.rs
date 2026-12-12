@@ -2257,16 +2257,16 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
             "{fixture}"
         );
     }
-    for (fixture, expected) in [
-        (
-            "fault_bound.ves",
-            "vesper: native region fault: region bound exhausted\n",
-        ),
-        (
-            "fault_stale.ves",
-            "vesper: native region fault: region handle is stale (rewound, reset or moved out)\n",
-        ),
-    ] {
+    std::fs::copy(
+        repo().join("tests/fixtures/regions/fault_stale.ves"),
+        package.join("src/lib.ves"),
+    )
+    .unwrap();
+    assert_ne!(compile("main"), 0);
+    assert!(read_stage2_sidecar_notes(&object).contains("E0796"));
+    {
+        let fixture = "fault_bound.ves";
+        let expected = "vesper: native region fault: region bound exhausted\n";
         std::fs::copy(
             repo().join("tests/fixtures/regions").join(fixture),
             package.join("src/lib.ves"),

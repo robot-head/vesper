@@ -37,10 +37,9 @@
     rules reject the programs the checker rejects with E0791 and E0792.
 
   This is a theorem about this model of the rules, not about the Rust
-  checker, the evaluator, the JIT or the generated runtime. Not modelled:
-  label polymorphism of functions (`eff [r: Region]`), copy/affine/linear
-  modes and `take`, `set`, watermarks and rewind (E0795/E0796), and the
-  byte bound of a region.
+  checker, the evaluator, the JIT or the generated runtime. The separate
+  graph model below treats label substitution, take, set and the safety
+  condition at a watermark. Neither model accounts for byte bounds.
 -/
 namespace Vesper.StrataRegions
 
@@ -456,5 +455,172 @@ theorem nested_typed : HasTy 0 [] nestedProgram .nat := by
 
 theorem nested_runs : eval 20 [] [] nestedProgram = some (.ok (.nat 42) []) := by
   decide
+
+/- SYS-02. A watermark cuts one region at an allocation boundary.
+   An edge represents any stored handle, including a collection's backing
+   allocation. Thus growing old storage into the discarded suffix creates
+   an edge subject to exactly the same check as an explicit set. -/
+structure Address where
+  region : Nat
+  slot : Nat
+  deriving DecidableEq
+
+structure Cell where
+  edges : List Address
+  linear : Bool
+
+abbrev Heap := Nat → List (Option Cell)
+
+def readCell (heap : Heap) (a : Address) : Option Cell :=
+  (heap a.region)[a.slot]?.join
+
+structure Watermark where
+  region : Nat
+  floor : Nat
+
+def Retained (m : Watermark) (a : Address) : Prop :=
+  a.region = m.region → a.slot < m.floor
+
+def rewind (heap : Heap) (m : Watermark) : Heap :=
+  fun r => if r = m.region then (heap r).take m.floor else heap r
+
+-- Return values, post-call locals, mutable outputs and handler state all
+-- contribute roots. Cycles need no special traversal bound.
+structure Context where
+  result : List Address
+  locals : List Address
+  outputs : List Address
+  handlers : List Address
+
+def Context.roots (ctx : Context) :=
+  ctx.result ++ ctx.locals ++ ctx.outputs ++ ctx.handlers
+
+inductive Reachable (ctx : Context) (heap : Heap) : Address → Prop where
+  | root {a} : a ∈ ctx.roots → Reachable ctx heap a
+  | edge {a b c} : Reachable ctx heap a → readCell heap a = some c →
+      b ∈ c.edges → Reachable ctx heap b
+
+-- These are local obligations, checked without computing the transitive
+-- closure. The linear check covers even unreachable, abandoned payloads.
+structure CanRewind (ctx : Context) (heap : Heap) (m : Watermark) : Prop where
+  roots : ∀ a ∈ ctx.roots, Retained m a
+  stores : ∀ a c, Retained m a → readCell heap a = some c → ∀ b ∈ c.edges, Retained m b
+  obligations : ∀ a c, readCell heap a = some c → c.linear = true → Retained m a
+
+-- A finite static approximation needs only two ages for each possible
+-- reference. At a branch join, include facts from both predecessors.
+-- A young-to-young edge is harmless if no root or retained cell points in.
+inductive Age where
+  | retained
+  | young
+  deriving DecidableEq
+
+def age (m : Watermark) (a : Address) : Age :=
+  if a.region = m.region ∧ m.floor ≤ a.slot then .young else .retained
+
+structure Summary where
+  roots : List Age
+  edges : List (Age × Age)
+  linear : List Age
+
+structure Covers (s : Summary) (m : Watermark) (ctx : Context) (heap : Heap) : Prop where
+  roots : ∀ a ∈ ctx.roots, age m a ∈ s.roots
+  edges : ∀ a c, readCell heap a = some c → ∀ b ∈ c.edges, (age m a, age m b) ∈ s.edges
+  linear : ∀ a c, readCell heap a = some c → c.linear = true → age m a ∈ s.linear
+
+def checkCut (s : Summary) : Bool :=
+  decide (Age.young ∉ s.roots ∧ (Age.retained, Age.young) ∉ s.edges ∧ Age.young ∉ s.linear)
+
+theorem age_retained (m : Watermark) (a : Address) :
+    age m a = .retained ↔ Retained m a := by
+  unfold age Retained
+  split <;> simp_all <;> omega
+
+/-- A successful finite check suffices for *every* concrete graph the
+analysis covers. Coverage is the obligation of the analysis producer. -/
+theorem checkCut_sound {s : Summary} {m : Watermark} {ctx : Context} {heap : Heap}
+    (covers : Covers s m ctx heap) (accepted : checkCut s = true) : CanRewind ctx heap m := by
+  obtain ⟨roots, edges, linear⟩ := of_decide_eq_true accepted
+  constructor
+  · intro a h
+    apply (age_retained m a).mp
+    have fact := covers.roots a h
+    cases e : age m a with
+    | retained => rfl
+    | young => exact False.elim (roots (e ▸ fact))
+  · intro a c old read b h
+    apply (age_retained m b).mp
+    have fact := covers.edges a c read b h
+    rw [(age_retained m a).mpr old] at fact
+    cases e : age m b with
+    | retained => rfl
+    | young => exact False.elim (edges (e ▸ fact))
+  · intro a c read lin
+    apply (age_retained m a).mp
+    have fact := covers.linear a c read lin
+    cases e : age m a with
+    | retained => rfl
+    | young => exact False.elim (linear (e ▸ fact))
+
+example : checkCut ⟨[.retained], [(.retained, .retained), (.young, .young)], []⟩ = true := by decide
+example : checkCut ⟨[], [(.retained, .young)], []⟩ = false := by decide
+example : checkCut ⟨[.young], [], []⟩ = false := by decide
+example : checkCut ⟨[], [], [.young]⟩ = false := by decide
+
+theorem retained_read {heap : Heap} {m : Watermark} {a : Address}
+    (h : Retained m a) : readCell (rewind heap m) a = readCell heap a := by
+  by_cases r : a.region = m.region
+  · simp [readCell, rewind, r, h r]
+  · simp [readCell, rewind, r]
+
+/-- Every reachable access, including through a cycle or an output
+parameter, still resolves to the identical cell after rewind (E0796). -/
+theorem rewind_safety {ctx : Context} {heap : Heap} {m : Watermark} {a : Address}
+    (ok : CanRewind ctx heap m) (live : Reachable ctx heap a) :
+    Retained m a ∧ Reachable ctx (rewind heap m) a ∧
+      readCell (rewind heap m) a = readCell heap a := by
+  induction live with
+  | root h =>
+    have keep := ok.roots _ h
+    exact ⟨keep, .root h, retained_read keep⟩
+  | edge _ read member ih =>
+    have keep := ok.stores _ _ ih.1 read _ member
+    exact ⟨keep, .edge ih.2.1 (ih.2.2.trans read) member, retained_read keep⟩
+
+/-- A live linear payload cannot be discarded even if it has no root. -/
+theorem rewind_preserves_linear {ctx : Context} {heap : Heap} {m : Watermark}
+    {a : Address} {c : Cell} (ok : CanRewind ctx heap m)
+    (read : readCell heap a = some c) (lin : c.linear = true) :
+    readCell (rewind heap m) a = some c :=
+  (retained_read (ok.obligations a c read lin)).trans read
+
+theorem young_root_rejected {ctx : Context} {heap : Heap} {m : Watermark}
+    {a : Address} (root : a ∈ ctx.roots) (r : a.region = m.region) (young : m.floor ≤ a.slot) :
+    ¬ CanRewind ctx heap m := fun ok => Nat.not_lt_of_ge young (ok.roots a root r)
+
+def writeCell (heap : Heap) (a : Address) (value : Option Cell) : Heap :=
+  fun r => if r = a.region then (heap r).set a.slot value else heap r
+
+theorem take_consumes (heap : Heap) (a : Address) :
+    readCell (writeCell heap a none) a = none := by
+  by_cases h : a.slot < (heap a.region).length
+  · simp [readCell, writeCell, h]
+  · simp [readCell, writeCell, h]
+
+theorem set_cannot_retain_young {ctx : Context} {heap : Heap} {m : Watermark}
+    {a b : Address} {c : Cell} (old : Retained m a) (valid : a.slot < (heap a.region).length)
+    (stored : b ∈ c.edges) (young : ¬ Retained m b) :
+    ¬ CanRewind ctx (writeCell heap a (some c)) m := by
+  intro ok
+  have read : readCell (writeCell heap a (some c)) a = some c := by
+    simp [readCell, writeCell, valid]
+  exact young (ok.stores a c old read b stored)
+
+/-- Instantiating distinct formal labels by distinct actual labels
+preserves and reflects the watermark ordering, including other regions. -/
+theorem rename_preserves_cut (ρ : Nat → Nat) (inj : ∀ x y, ρ x = ρ y → x = y)
+    (m : Watermark) (a : Address) :
+    Retained { m with region := ρ m.region } { a with region := ρ a.region } ↔ Retained m a :=
+  ⟨fun h e => h (congrArg ρ e), fun h e => h (inj _ _ e)⟩
 
 end Vesper.StrataRegions

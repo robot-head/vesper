@@ -6,6 +6,20 @@ use super::*;
 use crate::regions::{self, REGION_EFFECT};
 
 impl Checker<'_> {
+    fn has_linear_region_payload(&self, ty: &Type, cap: &str) -> bool {
+        if let Some((label, payload)) = regions::payload_parts(ty)
+            && label == cap
+            && self.mode(payload) == Mode::Linear
+        {
+            return true;
+        }
+        match ty {
+            Type::Tuple(items) | Type::Named(_, items) => {
+                items.iter().any(|t| self.has_linear_region_payload(t, cap))
+            }
+            _ => false,
+        }
+    }
     pub(super) fn region_deref(&mut self, operand: &Expr, env: &mut Env, span: Span) -> Type {
         let boxed = self.expr(operand, env, Usage::Borrow(Pass::In));
         let Some((label, payload)) = regions::box_parts(&boxed) else {
@@ -74,9 +88,16 @@ impl Checker<'_> {
             return Type::Infer;
         };
         let arity = match op {
-            "checkpoint" | "used" => 0,
-            "box" | "get" | crate::regions::TAKE_OPERATION | "rewind" | "commit" => 1,
-            "set" => 2,
+            regions::CHECKPOINT_OPERATION | regions::USED_OPERATION => 0,
+            regions::SLICE_OPERATION | regions::SLOTS_OPERATION => args.len().max(1),
+            regions::BOX_OPERATION
+            | regions::REF_OPERATION
+            | regions::LEN_OPERATION
+            | regions::GET_OPERATION
+            | crate::regions::TAKE_OPERATION
+            | regions::REWIND_OPERATION
+            | regions::COMMIT_OPERATION => 1,
+            regions::SET_OPERATION | regions::AT_OPERATION => 2,
             _ => usize::MAX,
         };
         if args.len() != arity {
@@ -90,9 +111,12 @@ impl Checker<'_> {
                 )
             };
             self.diagnostics
-                .push(Diagnostic::new("E0790", message, span.clone()).with_help(
-                    "region operations: box, get, set, take, checkpoint, rewind, commit, used",
-                ));
+                .push(
+                    Diagnostic::new("E0790", message, span.clone()).with_help(format!(
+                        "region operations: {}",
+                        regions::OPERATIONS.join(", ")
+                    )),
+                );
             for a in args {
                 self.expr(&a.expr, env, Usage::Own);
             }
@@ -108,8 +132,8 @@ impl Checker<'_> {
             }
         }
         let result = match op {
-            "box" => {
-                let hint = regions::box_parts(expected)
+            op if regions::allocation_type(op).is_some() => {
+                let hint = regions::payload_parts(expected)
                     .map(|(_, p)| p.clone())
                     .unwrap_or(Type::Infer);
                 let actual = self.expr_expected(&args[0].expr, env, Usage::Own, &hint);
@@ -131,9 +155,25 @@ impl Checker<'_> {
                         args[0].expr.span.clone(),
                     );
                 }
-                regions::box_type(&cap, payload)
+                if args.len() > 1 && self.mode(&payload) != Mode::Copy {
+                    self.error(
+                        "E0793",
+                        "unique storage takes one payload so take can consume it exactly once",
+                        span.clone(),
+                    );
+                }
+                for arg in &args[1..] {
+                    let item = self.expr_expected(&arg.expr, env, Usage::Own, &payload);
+                    self.expect_type(&payload, &item, arg.expr.span.clone());
+                }
+                let name = regions::allocation_type(op).expect("allocation operation");
+                Type::Named(name.into(), vec![regions::region_row(&cap), payload])
             }
-            "get" | "set" | crate::regions::TAKE_OPERATION => {
+            regions::GET_OPERATION
+            | regions::SET_OPERATION
+            | regions::AT_OPERATION
+            | regions::LEN_OPERATION
+            | crate::regions::TAKE_OPERATION => {
                 let usage = if op == crate::regions::TAKE_OPERATION {
                     Usage::Own
                 } else {
@@ -143,12 +183,12 @@ impl Checker<'_> {
                 if op == crate::regions::TAKE_OPERATION && !args[0].explicit {
                     self.record_place_marker(&args[0].expr, &span, Pass::Sink, &boxed, env);
                 }
-                let Some((label, payload)) = regions::box_parts(&boxed) else {
+                let Some((label, payload)) = regions::payload_parts(&boxed) else {
                     if boxed != Type::Infer {
                         self.error(
                             "E0798",
                             format!(
-                                "region operation '{op}' expects a RegionBox, found {}",
+                                "region operation '{op}' expects region storage, found {}",
                                 regions::display(&boxed)
                             ),
                             args[0].expr.span.clone(),
@@ -161,6 +201,15 @@ impl Checker<'_> {
                     return Type::Infer;
                 };
                 let payload = payload.clone();
+                if matches!(op, regions::AT_OPERATION | regions::LEN_OPERATION)
+                    && !regions::collection(boxed.name())
+                {
+                    self.error(
+                        "E0798",
+                        "expected a RegionSlice or SlotArena",
+                        args[0].expr.span.clone(),
+                    );
+                }
                 if label != cap {
                     self.diagnostics.push(
                         Diagnostic::new(
@@ -176,7 +225,9 @@ impl Checker<'_> {
                 }
                 let mode = self.mode(&payload);
                 match op {
-                    "get" | "set" if mode != Mode::Copy => {
+                    regions::GET_OPERATION | regions::SET_OPERATION | regions::AT_OPERATION
+                        if mode != Mode::Copy =>
+                    {
                         self.diagnostics.push(
                             Diagnostic::new(
                                 "E0793",
@@ -205,7 +256,17 @@ impl Checker<'_> {
                     _ => {}
                 }
                 match op {
-                    "set" => {
+                    regions::AT_OPERATION => {
+                        let index_ty = Type::named("u64");
+                        let index = self.expr_expected(&args[1].expr, env, Usage::Own, &index_ty);
+                        self.expect_type(&index_ty, &index, args[1].expr.span.clone());
+                        Type::Named(
+                            regions::REF_TYPE.into(),
+                            vec![regions::region_row(&cap), payload],
+                        )
+                    }
+                    regions::LEN_OPERATION => Type::named("u64"),
+                    regions::SET_OPERATION => {
                         let value = self.expr_expected(&args[1].expr, env, Usage::Own, &payload);
                         self.expect_type(&payload, &value, args[1].expr.span.clone());
                         Type::unit()
@@ -213,8 +274,8 @@ impl Checker<'_> {
                     _ => payload,
                 }
             }
-            "checkpoint" => regions::watermark_type(&cap),
-            "rewind" | "commit" => {
+            regions::CHECKPOINT_OPERATION => regions::watermark_type(&cap),
+            regions::REWIND_OPERATION | regions::COMMIT_OPERATION => {
                 let mark = self.expr(&args[0].expr, env, Usage::Own);
                 if !args[0].explicit {
                     self.record_place_marker(&args[0].expr, &span, Pass::Sink, &mark, env);
@@ -239,16 +300,13 @@ impl Checker<'_> {
                     ),
                     None => {}
                 }
-                if op == "rewind" {
+                if op == regions::REWIND_OPERATION {
                     let live = env
                         .bindings
                         .iter()
                         .filter(|(_, b)| !b.moved.iter().any(Vec::is_empty))
-                        .filter_map(|(n, b)| {
-                            let (l, p) = regions::box_parts(&b.ty)?;
-                            (l == cap && self.mode(p) == Mode::Linear)
-                                .then(|| (n.clone(), b.span.clone()))
-                        })
+                        .filter(|(_, b)| self.has_linear_region_payload(&b.ty, &cap))
+                        .map(|(n, b)| (n.clone(), b.span.clone()))
                         .collect::<Vec<_>>();
                     for (name, at) in live {
                         self.diagnostics.push(

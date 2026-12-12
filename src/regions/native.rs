@@ -105,7 +105,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             Some(id) => id,
             None => {
                 let c = self.b.ins().iconst(types::I64, capacity);
-                self.region_call("vesper_region_open", &[c])?
+                self.region_call(crate::regions::OPEN_SYMBOL, &[c])?
             }
         };
         let var = self.b.declare_var(types::I64);
@@ -124,7 +124,7 @@ impl<M: Module> Codegen<'_, '_, M> {
                 .swap_region(crate::codegen_swap::numeric::REGION_CLOSE, &[w])?
                 .is_none()
             {
-                self.region_call("vesper_region_close", &[id])?;
+                self.region_call(crate::regions::CLOSE_SYMBOL, &[id])?;
             }
         }
         Ok(())
@@ -139,7 +139,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             projections: Vec::new(),
             expr: operand.clone(),
         };
-        self.region_perform(Some(label), "get", &[arg])
+        self.region_perform(Some(label), regions::GET_OPERATION, &[arg])
     }
 
     /// `label.op(args)` on a region capability.
@@ -168,31 +168,72 @@ impl<M: Module> Codegen<'_, '_, M> {
             .ok_or("native region operation does not resolve to an enclosing region block")?;
         let payload_of = |this: &Self, e: &Expr| -> Result<Type, String> {
             let t = this.ty(e);
-            regions::box_parts(&t)
+            regions::payload_parts(&t)
                 .map(|(_, p)| p.clone())
                 .ok_or_else(|| format!("native region operation '{op}' expects a RegionBox"))
         };
         let id = self.b.use_var(region);
         use crate::codegen_swap::{numeric as n, word};
         match op {
-            "box" => {
+            op if regions::allocation_type(op).is_some() => {
                 let ty = self.ty(&args[0].expr);
                 let layout = Layout::of(self.world, &ty)?;
-                let value = self.expr(&args[0].expr)?;
-                if let Some(p) = self.region_payload_words(&ty) {
-                    let words = [word(id), word(value), p[0], p[1], p[2]];
+                let values = args
+                    .iter()
+                    .map(|arg| self.expr(&arg.expr))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let linear = self.world.mode(&ty, &BTreeMap::new()) == Mode::Linear;
+                if op == regions::BOX_OPERATION
+                    && !linear
+                    && let Some(p) = self.region_payload_words(&ty)
+                {
+                    let words = [word(id), word(values[0]), p[0], p[1], p[2]];
                     if let Some(handle) = self.swap_region(n::REGION_BOX, &words)? {
                         return Ok(handle);
                     }
                 }
                 let size = self.b.ins().iconst(types::I64, i64::from(layout.size));
-                let handle = self.region_call("vesper_region_alloc", &[id, size])?;
-                self.region_store_payload(id, handle, &layout, value)?;
-                Ok(handle)
+                let symbol = if linear {
+                    crate::regions::ALLOC_LINEAR_SYMBOL
+                } else {
+                    crate::regions::ALLOC_SYMBOL
+                };
+                let mut items = Vec::with_capacity(values.len());
+                for value in values {
+                    let handle = self.region_call(symbol, &[id, size])?;
+                    self.region_store_payload(id, handle, &layout, value)?;
+                    items.push(handle);
+                }
+                if !matches!(op, regions::SLICE_OPERATION | regions::SLOTS_OPERATION) {
+                    return Ok(items[0]);
+                }
+                let bytes = self
+                    .b
+                    .ins()
+                    .iconst(types::I64, regions::table_size(items.len()) as i64);
+                let table = self.region_call(crate::regions::ALLOC_SYMBOL, &[id, bytes])?;
+                let len = self.b.ins().iconst(types::I64, items.len() as i64);
+                for (i, item) in std::iter::once(len).chain(items).enumerate() {
+                    let offset = self.b.ins().iconst(types::I64, i as i64);
+                    self.region_call(crate::regions::STORE_SYMBOL, &[id, table, offset, item])?;
+                }
+                Ok(table)
             }
-            "get" | crate::regions::TAKE_OPERATION => {
+            regions::AT_OPERATION | regions::LEN_OPERATION => {
+                let table = self.expr(&args[0].expr)?;
+                let offset = if op == regions::AT_OPERATION {
+                    let index = self.expr(&args[1].expr)?;
+                    // Saturate so u64::MAX never wraps back to the length.
+                    let word = self.b.ins().iadd_imm(index, regions::FIRST_ELEMENT as i64);
+                    self.b.ins().umax(index, word)
+                } else {
+                    self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64)
+                };
+                self.region_call(crate::regions::LOAD_SYMBOL, &[id, table, offset])
+            }
+            regions::GET_OPERATION | crate::regions::TAKE_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
-                let handle = self.expr(&args[0].expr)?;
+                let handle = self.region_first(id, &args[0].expr, op == regions::TAKE_OPERATION)?;
                 if let Some(p) = self.region_payload_words(&ty) {
                     let kind = if op == crate::regions::TAKE_OPERATION {
                         n::REGION_TAKE
@@ -206,14 +247,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                 }
                 let value = self.region_load_payload(id, handle, &ty)?;
                 if op == crate::regions::TAKE_OPERATION {
-                    self.region_call("vesper_region_release", &[id, handle])?;
+                    self.region_call(crate::regions::RELEASE_SYMBOL, &[id, handle])?;
                 }
                 Ok(value)
             }
-            "set" => {
+            regions::SET_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
                 let layout = Layout::of(self.world, &ty)?;
-                let handle = self.expr(&args[0].expr)?;
+                let handle = self.region_first(id, &args[0].expr, false)?;
                 let value = self.expr(&args[1].expr)?;
                 if let Some(p) = self.region_payload_words(&ty) {
                     let words = [word(id), word(handle), word(value), p[0], p[1], p[2]];
@@ -224,13 +265,15 @@ impl<M: Module> Codegen<'_, '_, M> {
                 self.region_store_payload(id, handle, &layout, value)?;
                 Ok(self.zero())
             }
-            "checkpoint" => match self.swap_region(n::REGION_CHECKPOINT, &[word(id)])? {
-                Some(v) => Ok(v),
-                None => self.region_call("vesper_region_checkpoint", &[id]),
-            },
-            "rewind" | "commit" => {
+            regions::CHECKPOINT_OPERATION => {
+                match self.swap_region(n::REGION_CHECKPOINT, &[word(id)])? {
+                    Some(v) => Ok(v),
+                    None => self.region_call(crate::regions::CHECKPOINT_SYMBOL, &[id]),
+                }
+            }
+            regions::REWIND_OPERATION | regions::COMMIT_OPERATION => {
                 let mark = self.expr(&args[0].expr)?;
-                let kind = if op == "rewind" {
+                let kind = if op == regions::REWIND_OPERATION {
                     n::REGION_REWIND
                 } else {
                     n::REGION_COMMIT
@@ -238,19 +281,40 @@ impl<M: Module> Codegen<'_, '_, M> {
                 if let Some(v) = self.swap_region(kind, &[word(id), word(mark)])? {
                     return Ok(v);
                 }
-                let name = if op == "rewind" {
-                    "vesper_region_rewind"
+                let name = if op == regions::REWIND_OPERATION {
+                    crate::regions::REWIND_SYMBOL
                 } else {
-                    "vesper_region_commit"
+                    crate::regions::COMMIT_SYMBOL
                 };
                 self.region_call(name, &[id, mark])
             }
-            "used" => match self.swap_region(n::REGION_USED, &[word(id)])? {
+            regions::USED_OPERATION => match self.swap_region(n::REGION_USED, &[word(id)])? {
                 Some(v) => Ok(v),
-                None => self.region_call("vesper_region_used", &[id]),
+                None => self.region_call(crate::regions::USED_SYMBOL, &[id]),
             },
             _ => Err(format!("unknown region operation '{op}'")),
         }
+    }
+
+    fn region_first(
+        &mut self,
+        id: ir::Value,
+        expr: &Expr,
+        take: bool,
+    ) -> Result<ir::Value, String> {
+        let raw = self.expr(expr)?;
+        if !regions::collection(self.ty(expr).name()) {
+            return Ok(raw);
+        }
+        let offset = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::FIRST_ELEMENT as i64);
+        let item = self.region_call(crate::regions::LOAD_SYMBOL, &[id, raw, offset])?;
+        if take {
+            self.region_call(crate::regions::RELEASE_SYMBOL, &[id, raw])?;
+        }
+        Ok(item)
     }
 
     /// Writes `value` (a scalar, or the address of an aggregate of
@@ -291,7 +355,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         };
         for (i, word) in words.into_iter().enumerate() {
             let index = self.b.ins().iconst(types::I64, i as i64);
-            self.region_call("vesper_region_store", &[id, handle, index, word])?;
+            self.region_call(crate::regions::STORE_SYMBOL, &[id, handle, index, word])?;
         }
         Ok(())
     }
@@ -309,7 +373,7 @@ impl<M: Module> Codegen<'_, '_, M> {
             let ptr = self.alloc(layout.size);
             for i in 0..layout.size.div_ceil(8) {
                 let index = self.b.ins().iconst(types::I64, i64::from(i));
-                let word = self.region_call("vesper_region_load", &[id, handle, index])?;
+                let word = self.region_call(crate::regions::LOAD_SYMBOL, &[id, handle, index])?;
                 self.b
                     .ins()
                     .store(ir::MemFlags::new(), word, ptr, (i * 8) as i32);
@@ -317,11 +381,11 @@ impl<M: Module> Codegen<'_, '_, M> {
             return Ok(ptr);
         }
         let index = self.zero();
-        let word = self.region_call("vesper_region_load", &[id, handle, index])?;
+        let word = self.region_call(crate::regions::LOAD_SYMBOL, &[id, handle, index])?;
         let scalar_ty = scalar(ty, &[])?;
         if scalar_ty == types::I128 {
             let index = self.b.ins().iconst(types::I64, 1);
-            let high = self.region_call("vesper_region_load", &[id, handle, index])?;
+            let high = self.region_call(crate::regions::LOAD_SYMBOL, &[id, handle, index])?;
             return Ok(self.b.ins().iconcat(word, high));
         }
         Ok(match scalar_ty {

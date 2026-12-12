@@ -383,9 +383,15 @@ fn region_rewinds_match_rust() {
     }
     tally.report("rewind fixtures");
     assert_eq!(tally.matched, REWIND_FIXTURES.len(), "{:?}", tally.differ);
-    let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
-    let diagnostics = rust(&source).unwrap();
-    assert!(diagnostics.iter().any(|d| d.code == "E0796"));
+    for path in REWIND_FIXTURES {
+        let source = std::fs::read_to_string(repo().join(path)).unwrap();
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(
+            diagnostics.iter().any(|d| d.code == "E0796"),
+            !path.ends_with("accounting.ves"),
+            "{path}"
+        );
+    }
 }
 
 #[test]

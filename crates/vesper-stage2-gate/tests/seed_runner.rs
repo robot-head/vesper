@@ -40,7 +40,6 @@ const REGION_FIXTURES: &[&str] = &[
     "aggregates.ves",
     "commit_reclaim.ves",
     "fault_bound.ves",
-    "fault_stale.ves",
     "linear_take.ves",
     "nested_functions.ves",
     "recursion.ves",
@@ -2816,7 +2815,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
                 Some("reject_signature.ves") => Some(
                     "E0797: the first argument of RegionBox must name a region capability in scope, found r",
                 ),
-                Some("reject_use_after_rewind.ves") => {
+                Some("reject_use_after_rewind.ves" | "fault_stale.ves") => {
                     Some("E0796: region box 'b' is used after a rewind discarded its allocation")
                 }
                 _ => None,
@@ -2863,9 +2862,7 @@ fn vwasm_matches_wasmtime_on_the_corpus() {
             {
                 diffs.push(format!("{name}: expected {value}, got {expected:?}"));
             }
-            if matches!(region_fixture, Some("fault_bound.ves" | "fault_stale.ves"))
-                && expected != Outcome::Trap
-            {
+            if matches!(region_fixture, Some("fault_bound.ves")) && expected != Outcome::Trap {
                 diffs.push(format!("{name}: expected a region fault, got {expected:?}"));
             }
             let got = vwasm_run(&runner, &dir, &component, &export, tag);

@@ -15,7 +15,7 @@ use vesper::{check, native, parser, runtime::Runtime};
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 9] = [
+const PROGRAMS: [(&str, &str, &str); 10] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -124,24 +124,29 @@ fn main() -> i64 {
 ",
         "51",
     ),
+    ("region_storage", include_str!("regions/storage.ves"), "42"),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
-const FAULTS: [(&str, &str, &str); 3] = [
+const FAULTS: [(&str, &str, &str); 2] = [
     (
         "fault_bound",
         include_str!("fixtures/regions/fault_bound.ves"),
         "region bound exhausted",
     ),
     (
-        "fault_stale",
-        include_str!("fixtures/regions/fault_stale.ves"),
-        "region handle is stale",
+        "bounds",
+        "fn main() -> i64 { region r { let c = r.slice(1, 2); r.get(r.at(c, 2u64)) } }",
+        "region handle does not belong to this region",
     ),
+];
+
+/// Escape and branding attempts and the diagnostic each one gets.
+const REJECTED: [(&str, &str); 7] = [
+    (include_str!("fixtures/regions/fault_stale.ves"), "E0796"),
     (
-        // The same fault inside a clone specialized by a region argument.
-        "fault_stale_argument",
+        // The same rejection inside a clone specialized by a region argument.
         "fn stale[r: Region]() -> i64 {
     let m = r.checkpoint();
     let (b, _) = (r.box(2), 0);
@@ -155,12 +160,8 @@ fn main() -> i64 {
     }
 }
 ",
-        "region handle is stale",
+        "E0796",
     ),
-];
-
-/// Escape and branding attempts and the diagnostic each one gets.
-const REJECTED: [(&str, &str); 5] = [
     (
         include_str!("fixtures/regions/reject_escape_struct.ves"),
         "E0791",
@@ -373,4 +374,25 @@ fn rewind_drops_the_evaluator_values_it_discards() {
     assert!(regions.get(1, keep).is_ok());
     regions.close(1).unwrap();
     assert_eq!(Rc::strong_count(&payload), 1);
+}
+
+#[test]
+fn failed_linear_rewind_is_atomic_and_close_detects_abandonment() {
+    use vesper::regions::store::{RegionFault, Regions};
+    let mut storage = Regions::default();
+    storage.open(1, 64).unwrap();
+    let m = storage.checkpoint(1).unwrap();
+    let item = storage.alloc_payload(1, 8, Some(42), true).unwrap();
+    assert_eq!(storage.rewind(1, m), Err(RegionFault::LinearLive(1)));
+    assert_eq!(storage.used(1), Ok(8));
+    assert_eq!(storage.take(1, item), Ok(Some(42)));
+    storage.rewind(1, m).unwrap();
+    assert_eq!(storage.used(1), Ok(0));
+    storage.alloc_payload(1, 8, Some(1), true).unwrap();
+    assert_eq!(storage.close(1), Err(RegionFault::LinearLive(1)));
+    use vesper::regions::native_runtime as jit;
+    let id = jit::vesper_region_open(64);
+    jit::vesper_region_alloc_linear(id, 8);
+    assert_eq!(jit::finish(), Err(RegionFault::LinearLive(1)));
+    assert_eq!(jit::finish(), Ok(()));
 }

@@ -7,7 +7,7 @@
 //! the native backends (`vesper.region.accounting/1`, see
 //! [`crate::regions::store`]).
 use super::*;
-use crate::regions::{BOX_TYPE, WATERMARK_TYPE};
+use crate::regions::{self, BOX_TYPE, WATERMARK_TYPE};
 
 fn handle(ty: &str, region: u64, index: u64) -> Value {
     Value::Data {
@@ -40,11 +40,14 @@ impl Runtime<'_> {
         let Value::Data { ty, fields, .. } = &value else {
             return Err("dereference requires a RegionBox".into());
         };
-        let Some(Value::UInt(id, _)) = fields.get("region").filter(|_| ty == BOX_TYPE) else {
+        let Some(Value::UInt(id, _)) = fields
+            .get("region")
+            .filter(|_| matches!(ty.as_str(), BOX_TYPE | regions::REF_TYPE))
+        else {
             return Err("dereference requires a RegionBox".into());
         };
         let id = *id;
-        self.region_perform("get", vec![value], Some(id))
+        self.region_perform(regions::GET_OPERATION, vec![value], Some(id))
     }
 
     pub(super) fn region_capacity_for(&self, id: u64) -> Option<usize> {
@@ -69,54 +72,106 @@ impl Runtime<'_> {
             self.regions.open(id, capacity).map_err(|e| e.to_string())?;
         }
         let fault = |e: crate::regions::store::RegionFault| e.to_string();
+        if let Some(name) = regions::allocation_type(op) {
+            let len = args.len();
+            let mut items = Vec::with_capacity(len);
+            for payload in args {
+                let (size, linear) = self.region_payload_layout(&payload)?;
+                items.push(
+                    self.regions
+                        .alloc_payload(id, size, Some(payload), linear)
+                        .map_err(fault)?,
+                );
+            }
+            let storage = if regions::collection(name) {
+                let table = self
+                    .regions
+                    .alloc(id, regions::table_size(len), None)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, table, regions::LENGTH_WORD, len as u64)
+                    .map_err(fault)?;
+                for (i, item) in items.into_iter().enumerate() {
+                    self.regions
+                        .store(id, table, regions::FIRST_ELEMENT + i as u64, item)
+                        .map_err(fault)?;
+                }
+                table
+            } else {
+                *items.first().ok_or("missing region payload")?
+            };
+            return Ok(Control::Return(handle(name, id, storage)));
+        }
         let mut arg = |i: usize| {
             args.get_mut(i)
                 .map(|v| std::mem::replace(v, Value::Tuple(vec![])))
                 .ok_or_else(|| format!("region operation '{op}' lacks an argument"))
         };
         let value = match op {
-            "box" => {
-                let payload = arg(0)?;
-                let size = self.region_payload_size(&payload)?;
-                handle(
-                    BOX_TYPE,
-                    id,
-                    self.regions.alloc(id, size, Some(payload)).map_err(fault)?,
-                )
+            regions::GET_OPERATION
+            | regions::SET_OPERATION
+            | regions::TAKE_OPERATION
+            | regions::LEN_OPERATION
+            | regions::AT_OPERATION => {
+                let storage = arg(0)?;
+                let Value::Data { ty, .. } = &storage else {
+                    return Err("expected region storage".into());
+                };
+                let raw = handle_index(&storage, ty, id)?;
+                if op == regions::LEN_OPERATION {
+                    let len = self
+                        .regions
+                        .load(id, raw, regions::LENGTH_WORD)
+                        .map_err(fault)?;
+                    return Ok(Control::Return(Value::UInt(len, 64)));
+                }
+                let index = if regions::collection(ty) {
+                    let offset = if op == regions::AT_OPERATION {
+                        let Value::UInt(i, _) = arg(1)? else {
+                            return Err("expected a u64 index".into());
+                        };
+                        i.saturating_add(regions::FIRST_ELEMENT)
+                    } else {
+                        regions::FIRST_ELEMENT
+                    };
+                    self.regions.load(id, raw, offset).map_err(fault)?
+                } else {
+                    raw
+                };
+                match op {
+                    regions::AT_OPERATION => handle(regions::REF_TYPE, id, index),
+                    regions::GET_OPERATION => self.regions.get(id, index).map_err(fault)?.clone(),
+                    regions::SET_OPERATION => {
+                        self.regions.set(id, index, arg(1)?).map_err(fault)?;
+                        Value::Tuple(vec![])
+                    }
+                    _ => {
+                        if regions::collection(ty) {
+                            self.regions.take(id, raw).map_err(fault)?;
+                        }
+                        self.regions
+                            .take(id, index)
+                            .map_err(fault)?
+                            .ok_or("region payload has no value")?
+                    }
+                }
             }
-            "get" => {
-                let index = handle_index(&arg(0)?, BOX_TYPE, id)?;
-                self.regions.get(id, index).map_err(fault)?.clone()
-            }
-            "set" => {
-                let index = handle_index(&arg(0)?, BOX_TYPE, id)?;
-                let payload = arg(1)?;
-                self.regions.set(id, index, payload).map_err(fault)?;
-                Value::Tuple(vec![])
-            }
-            crate::regions::TAKE_OPERATION => {
-                let index = handle_index(&arg(0)?, BOX_TYPE, id)?;
-                self.regions
-                    .take(id, index)
-                    .map_err(fault)?
-                    .ok_or("region payload has no value")?
-            }
-            "checkpoint" => handle(
+            regions::CHECKPOINT_OPERATION => handle(
                 WATERMARK_TYPE,
                 id,
                 self.regions.checkpoint(id).map_err(fault)?,
             ),
-            "rewind" => {
+            regions::REWIND_OPERATION => {
                 let index = handle_index(&arg(0)?, WATERMARK_TYPE, id)?;
                 self.regions.rewind(id, index).map_err(fault)?;
                 Value::Tuple(vec![])
             }
-            "commit" => {
+            regions::COMMIT_OPERATION => {
                 let index = handle_index(&arg(0)?, WATERMARK_TYPE, id)?;
                 self.regions.commit(id, index).map_err(fault)?;
                 Value::Tuple(vec![])
             }
-            "used" => Value::UInt(self.regions.used(id).map_err(fault)?, 64),
+            regions::USED_OPERATION => Value::UInt(self.regions.used(id).map_err(fault)?, 64),
             _ => return Err(format!("unknown region operation '{op}'")),
         };
         Ok(Control::Return(value))
@@ -127,21 +182,29 @@ impl Runtime<'_> {
     /// (inside generic functions, whose instantiation the evaluator does not
     /// track). A generic argument the value does not determine counts as one
     /// word, so such a payload may be charged less than natively.
-    fn region_payload_size(&self, payload: &Value) -> Result<usize, String> {
+    fn region_payload_layout(&self, payload: &Value) -> Result<(usize, bool), String> {
         let from_call = match self.stack.last() {
-            Some(Frame::IrResume { ty, .. }) => crate::regions::box_parts(ty)
-                .and_then(|(_, t)| crate::layout::Layout::of(self.world, t).ok()),
+            Some(Frame::IrResume { ty, .. }) => {
+                crate::regions::payload_parts(ty).and_then(|(_, t)| {
+                    crate::layout::Layout::of(self.world, t)
+                        .ok()
+                        .map(|l| (l, t.clone()))
+                })
+            }
             _ => None,
         };
-        let layout = match from_call {
+        let (layout, ty) = match from_call {
             Some(l) => l,
             None => {
                 let ty = value_type(self.world, payload)
                     .ok_or("the size of this region payload is not known")?;
-                crate::layout::Layout::of(self.world, &ty)?
+                (crate::layout::Layout::of(self.world, &ty)?, ty)
             }
         };
-        Ok(layout.size as usize)
+        Ok((
+            layout.size as usize,
+            self.world.mode(&ty, &BTreeMap::new()) == Mode::Linear,
+        ))
     }
 
     /// Closes the region of a block whose handler frame returned.

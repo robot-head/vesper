@@ -6875,7 +6875,7 @@ fn bound_capabilities(t: &Type) -> BTreeSet<String> {
     collect(t, &mut caps);
     caps
 }
-fn contains_capability(t: &Type, cap: &Effect) -> bool {
+pub(crate) fn contains_capability(t: &Type, cap: &Effect) -> bool {
     match t {
         Type::Row(effects) => effects
             .instances
