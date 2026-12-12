@@ -226,12 +226,12 @@ impl<M: Module> Codegen<'_, '_, M> {
             .map_err(|e| e.to_string())?;
         let fun = self.m.declare_func_in_func(id, self.b.func);
         let mut words = [self.zero(); runtime::ARGUMENTS];
-        words[0] = self.b.ins().iconst(types::I64, op as i64);
+        words[runtime::OPCODE_SLOT] = self.b.ins().iconst(types::I64, op as i64);
         if op.result_bytes() != 0 {
-            words[1] = self.alloc_uninit(op.result_bytes() as u32);
+            words[runtime::RESULT_SLOT] = self.alloc_uninit(op.result_bytes() as u32);
         }
-        let [_, _, args @ ..] = &mut words;
-        args.get_mut(..operands.len())
+        words[runtime::OPERAND_START..]
+            .get_mut(..operands.len())
             .ok_or("too many scalable operands")?
             .copy_from_slice(operands);
         let call = self.b.ins().call(fun, &words);

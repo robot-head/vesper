@@ -2275,7 +2275,9 @@ impl Frontend {
             SourcePackage::new(self.identity.clone(), self.base_world.clone(), &self.module)
                 .map_err(|e| bridge_diagnostics(&e, &self.spans))?
                 .with_fingerprint(declaration_fingerprint(&self.module));
-        let mut builder = SessionBuilder::new(Arc::new(prelude_world()));
+        let mut prelude = prelude_world();
+        crate::vector::profiles::register_trait_types(&self.module, &mut prelude);
+        let mut builder = SessionBuilder::new(Arc::new(prelude));
         for (p, b) in &self.deps {
             builder = builder.package(p.clone(), b.clone());
         }

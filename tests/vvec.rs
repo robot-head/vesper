@@ -106,6 +106,20 @@ fn run() -> u64 eff [Isa[Avx512]] {
 }
 
 #[test]
+fn specialization_substitutes_the_profile_in_nested_trait_arguments() {
+    let source = r#"
+struct X { v: u64 }
+trait Read[U] { fn read(in self) -> u64; }
+impl Read[VVec[Baseline128, u8]] for X { fn read(in self) -> u64 { self.v } }
+fn kernel[P: IsaProfile, T: Read[VVec[P, u8]]](in x: T) -> u64 eff [Isa[P]] { x.read() }
+fn main() -> u64 { if Isa::supported[Baseline128]() { kernel[Baseline128, X](X { v: 42 }) } else { 0 } }
+"#;
+    differential(source, 42);
+    let wrong = source.replace("Read[VVec[Baseline128", "Read[VVec[Avx2");
+    assert!(!checked(&wrong).diagnostics.is_empty());
+}
+
+#[test]
 fn sparse_mask_suppresses_writes_and_preserves_passthrough() {
     differential(
         r#"
@@ -223,6 +237,40 @@ fn replace[P: IsaProfile](in src: Slice[u8], inout dst: Slice[u8], needle: u8, n
                 .is_err()
         );
         assert_eq!(output, [7; 2]);
+    }
+}
+
+#[test]
+fn dispatch_counts_the_tuple_return_slot_against_the_word_limit() {
+    use vesper::vector::SimdKernel;
+
+    let source = r#"
+fn scalar[P: IsaProfile](a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 eff [Isa[P]] {
+    wrapping_add(a, h)
+}
+fn pair[P: IsaProfile](a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> (u64, u64) eff [Isa[P]] {
+    (a, g)
+}
+fn overflow[P: IsaProfile](a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> (u64, u64) eff [Isa[P]] {
+    (a, h)
+}
+"#;
+    let parsed = parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    for optimize in [false, true] {
+        let mut args = [1u64, 2, 3, 4, 5, 6, 7, 8].map(Into::into);
+        let scalar = SimdKernel::compile(&parsed.module, "scalar", optimize).unwrap();
+        assert_eq!(scalar.call(&mut args).unwrap().to_string(), "9");
+        let pair = SimdKernel::compile(&parsed.module, "pair", optimize).unwrap();
+        let inputs = native::MAX_WORD_FUNCTION_ARGS - 1;
+        assert_eq!(
+            pair.call(&mut args[..inputs]).unwrap().to_string(),
+            "(1, 7)"
+        );
+        let err = SimdKernel::compile(&parsed.module, "overflow", optimize)
+            .err()
+            .expect("the return pointer needs its own word");
+        assert!(err.contains("at most"), "{err}");
     }
 }
 

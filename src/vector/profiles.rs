@@ -11,6 +11,54 @@ const BOUND: &str = "IsaProfile";
 const PROFILE_ERROR: &str = "E1404";
 const INSTANCE: &str = "$isa$";
 
+/// Pact resolves nested trait arguments by nominal constructor. Keep these
+/// declarations private to its prelude so ordinary checking still validates
+/// vector shapes and uses the native layout.
+pub(crate) fn register_trait_types(module: &Module, prelude: &mut World) {
+    fn register(ty: &Type, prelude: &mut World) {
+        if let Type::Tuple(args) | Type::Named(_, args) = ty {
+            for arg in args {
+                register(arg, prelude);
+            }
+        }
+        let name = ty.name();
+        let params: &[&str] = match name {
+            super::VVEC | super::VMASK => &["P", "T"],
+            n if Profile::from_name(n).is_some() => &[],
+            _ => return,
+        };
+        prelude.adts.entry(name.into()).or_insert_with(|| Adt {
+            name: name.into(),
+            mode: Mode::Copy,
+            generics: params
+                .iter()
+                .map(|s| Generic {
+                    name: (*s).into(),
+                    bound: Mode::Copy,
+                    row: false,
+                })
+                .collect(),
+            variants: vec![],
+            is_enum: false,
+            tile_width: None,
+            wire: false,
+            span: 0..0,
+        });
+    }
+    for bound in &module.trait_bounds {
+        for arg in &bound.trait_ref.args {
+            register(arg, prelude);
+        }
+    }
+    for item in &module.items {
+        if let Item::Conformance(c) = item {
+            for arg in &c.trait_ref.args {
+                register(arg, prelude);
+            }
+        }
+    }
+}
+
 fn instance_name(name: &str, profile: Profile) -> String {
     format!("{name}{INSTANCE}{}", profile.name())
 }
@@ -248,6 +296,9 @@ fn specialize_entry(
             {
                 let mut bound = bound.clone();
                 bound.owner = f.name.clone();
+                for arg in &mut bound.trait_ref.args {
+                    *arg = substitute(arg, &vars);
+                }
                 out.trait_bounds.push(bound);
             }
             clones.push(Item::Function(Box::new(f)));
