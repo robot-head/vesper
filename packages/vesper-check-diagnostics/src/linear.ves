@@ -231,6 +231,8 @@ copy struct Kept {
 
 struct Proof {
     scope: u64,
+    // The end of the function being walked.
+    scope_end: u64,
     binds: ChunkSeq[Bound],
     unwinds: ChunkSeq[FailUnwind],
     // The handled bodies the walk is inside, outermost first (`handler_frames`
@@ -842,6 +844,30 @@ fn copy_binds(in binds: ChunkSeq[Bound]) -> ChunkSeq[Bound] {
         }
     }
     r#out
+}
+
+// Whether a value-producing expression of the function being walked is
+// linear (a call, constructor, tuple, block, `if` or `match`): a pending
+// argument may hold a linear temporary no binding names.
+fn function_has_linear(inout ck: Ck, in st: Proof) -> bool {
+    for i in 0..ck.exs.len() {
+        let at = ck.ex_start(wrapping_u32(i));
+        if at < st.scope || ck.ex_end(wrapping_u32(i)) > st.scope_end {
+            continue;
+        }
+        let ty = ex_type(in ck, wrapping_u32(i));
+        let kind = ck.ex_kind(wrapping_u32(i));
+        let produces = kind == E_CALL
+            || kind == E_STRUCT
+            || kind == E_TUPLE
+            || kind == E_BLOCK
+            || kind == E_IF
+            || kind == E_MATCH;
+        if produces && !is_never(in ck, ty) && lin_of(inout ck, st.scope, ty) == LIN_YES {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether any binding in scope is linear or of unknown mode.
@@ -2527,7 +2553,7 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
             continue;
         }
         if i == widen_u64(sig.param_count) && ex.z != NONE32 {
-            return (P_SINK, ex_type(in ck, ex.z), false);
+            return (P_SINK, ex_type(in ck, ex.z), true);
         }
         if i >= widen_u64(sig.param_count) {
             return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
@@ -2860,9 +2886,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
                 }
                 return;
             }
-            // With no linear binding in scope the jump drops nothing: only
-            // its operand is read.
-            if !holds_linear(in st) {
+            // With no linear binding in scope and no linear value in the
+            // function (an argument already evaluated may be a temporary) the
+            // jump drops nothing: only its operand is read.
+            if !holds_linear(in st) && !function_has_linear(inout ck, in st) {
                 if ex.y != 0 {
                     walk(inout ck, inout st, ex.x, true);
                 }
@@ -3222,6 +3249,7 @@ fn proof_run(
     }
     let mut st = Proof {
         scope: lo,
+        scope_end: hi,
         binds: ChunkSeq::new[Bound](),
         unwinds: ChunkSeq::new[FailUnwind](),
         frame_start: ChunkSeq::new[u64](),
