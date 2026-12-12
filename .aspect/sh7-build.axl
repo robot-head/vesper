@@ -7,7 +7,11 @@ _OUT = "target/sh7"
 _API = "@vesper/cranelift-native::api"
 _OLD = "@vesper/cranelift"
 _NATIVE = "packages/vesper-native-lib/src/lib.ves"
-_VERIFIER_SOURCES = ["packages/vesper-export-build/sh7/verifier_source.ves", "packages/vesper-native-lib/sh7/verification.ves"]
+_VERIFIER_SOURCES = [
+    "packages/vesper-export-build/sh7/verifier_source.ves",
+    "packages/vesper-native-lib/sh7/verification.ves",
+    "packages/vesper-exe-builder/sh7/jit_check.ves",
+]
 _CLI = "packages/vesper-cli/src/"
 _PROGRESS = "packages/vesper-cli-progress/"
 _PROGRESS_SOURCES = {
@@ -39,6 +43,7 @@ _OWNED = ["Module", "Builder", "Data", "Object"]
 # Wasm pages, matching the Stage 2 builder heaps in BUILD.bazel.
 _PORT_HEAP = "131072"
 _WIDE_HEAP = "262144"
+_WASM_PAGE_BYTES = 65536
 
 def _between(source, start, end, replacement):
     before, left, tail = source.partition(start)
@@ -131,6 +136,9 @@ def _verified_stage2(source):
 
 def _verified_calls(source):
     source = "use self::verifier_source::{verifier_source};\n" + source
+    # Realtime can run only after the full emitted program passes the
+    # verifier. Preserve the other refusals on the evaluator path.
+    source = _required(source, "if jit_needs_verification(in lw) {", "if names_effect(in lw, in CONST_TIME) || names_effect(in lw, in DET_FLOAT) {")
     source = _required(source, "fn sort_calls(", "pub fn sort_calls(")
     source = _required(source, "    verified: bool,", "    verified: bool,\n    verifier_source: ChunkSeq[u8],")
     source = _required(source, "verified: false,", "verified: false, verifier_source: ChunkSeq::new[u8](),", 5)
@@ -364,6 +372,14 @@ def _candidate(path, source, owned_batch):
     buf.extend(in req);
     Option::Some(buf)
 }""")
+    if path == _CLI + "jit.ves":
+        source = "use @vesper/exe-builder::jit_check::{verify_jit_entry};\n" + source
+        source = _required(source, "Ffi[StdFs], Ffi[RunHost]", "Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress]")
+        source = _required(source, "    if libraries.len() != 0 {", """    let (verified, diagnostic) = verify_jit_entry(inout lw, in os.as_slice(), in triple, in entry, optimize);
+    if !verified {
+        return (false, diagnostic);
+    }
+    if libraries.len() != 0 {""")
     if "Ffi[Cranelift]" not in source and _OLD + "::" not in source and "Cranelift::vcl_" not in source:
         return source
     if path == _NATIVE:
@@ -497,8 +513,14 @@ def _compile(ctx, root, out, runtime, compiler, package, name, heap):
         previous = path + suffix
         if ctx.std.fs.exists(previous):
             ctx.std.fs.remove_file(previous)
-    check(ctx, runtime, [
-        "run", "--dir", out + "::.",
+    # As in the shipping harness, reserve the compiler heap's address
+    # space before instantiation. Moving a multi-GiB linear memory can
+    # briefly require both mappings to be resident. Wasmi has no -O flag.
+    options = [] if ctx.std.env.var("VESPER_STAGE2_SERIAL") else [
+        "-O", "memory-reservation=" + str(int(_WIDE_HEAP) * _WASM_PAGE_BYTES),
+    ]
+    check(ctx, runtime, ["run"] + options + [
+        "--dir", out + "::.",
         "--env", "VESPER_STAGE2_SYMS=1",
         "--env", "VESPER_STAGE2_HEAP_PAGES=" + heap,
         "--argv0", "stage2", compiler, "packages/" + package, name, "main",
