@@ -1361,6 +1361,7 @@ fn region_payloads_match_rust() {
         ("growth", include_str!("regions/growth.ves")),
         ("consumed", include_str!("regions/consumed.ves")),
         ("nested_take", include_str!("regions/nested_take.ves")),
+        ("reuse", include_str!("regions/reuse.ves")),
         ("stale_key", include_str!("regions/stale_key.ves")),
         ("stale_growth", include_str!("regions/stale_growth.ves")),
         ("stale_capture", include_str!("regions/stale_capture.ves")),

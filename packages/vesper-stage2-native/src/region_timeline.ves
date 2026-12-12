@@ -9,7 +9,9 @@ use self::call_graph::{
     ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity
 };
 use self::patterns::{PATTERN_HEADER_WORDS, CONSTRUCTOR_PATTERN_COUNT, pattern_payload};
-use self::region::{RegionOp, RegionScope, allocation_bytes, box_payload, region_call};
+use self::region::{
+    REGION_WORD_BYTES, RegionOp, RegionPlan, allocation_bytes, box_payload, region_call
+};
 use self::region_collections::{indexed_operation};
 
 const MAX_CHECKPOINTS: u64 = 256;
@@ -300,11 +302,10 @@ fn timeline_instruction(
     in low: L,
     inst: InstRow,
     block: u64,
-    scope: RegionScope,
     inout timeline: Timeline,
-    inout changes: ChunkSeq[RegionChange]
+    inout plan: RegionPlan
 ) -> bool {
-    let op = region_call(in low, inst, scope);
+    let op = region_call(in low, inst, plan.scope);
     if op == RegionOp::Unsupported || inst.fallible != 0 || inst.op == Op::Write {
         return false;
     }
@@ -363,7 +364,10 @@ fn timeline_instruction(
     if op == RegionOp::Box || op == RegionOp::Checkpoint {
         let id = if op == RegionOp::Box {
             let bytes = allocation_bytes(in low, inst);
-            if bytes == 0 || add(timeline.used, bytes) > scope.capacity {
+            let offset = add(REGION_WORD_BYTES, timeline.used);
+            if add(timeline.used, bytes) > plan.scope.capacity
+                || !plan.reserve(inst, offset, bytes)
+            {
                 return false;
             }
             let ty = box_payload(in low, inst.ty);
@@ -404,17 +408,12 @@ fn timeline_instruction(
         _ => false,
     };
     if applied {
-        changes.push(RegionChange { instruction: inst.a, used: timeline.used });
+        plan.changes.push(RegionChange { instruction: inst.a, used: timeline.used });
     }
     applied
 }
 
-pub fn prove_region_timeline(
-    in low: L,
-    row: FnRow,
-    scope: RegionScope,
-    inout changes: ChunkSeq[RegionChange]
-) -> bool {
+pub fn prove_region_timeline(in low: L, row: FnRow, inout plan: RegionPlan) -> bool {
     let mut timeline = Timeline {
         top: NO_VALUE,
         used: 0,
@@ -430,9 +429,8 @@ pub fn prove_region_timeline(
                 in low,
                 low.program.inst(i),
                 index,
-                scope,
                 inout timeline,
-                inout changes
+                inout plan
             ) {
                 return false;
             }

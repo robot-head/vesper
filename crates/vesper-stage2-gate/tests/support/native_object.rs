@@ -2238,6 +2238,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("growth.ves", 42),
         ("consumed.ves", 42),
         ("nested_take.ves", 42),
+        ("reuse.ves", 42),
         ("stale_key.ves", REGION_FAULT_STATUS),
         ("stale_capture.ves", REGION_FAULT_STATUS),
         ("stale_growth.ves", REGION_FAULT_STATUS),

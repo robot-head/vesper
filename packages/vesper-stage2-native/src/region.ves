@@ -1,6 +1,6 @@
 //! Stack storage for lexically scoped, single-execution region allocations.
 //!
-//! Every box has a distinct slot, including a box containing unit. This
+//! Every live box has a distinct slot, including a box containing unit. This
 //! representation relies on the source checker keeping handles in scope and
 //! the planner proving each allocation site runs at most once per activation.
 //! Destructive operations require a statically replayable allocation timeline.
@@ -136,6 +136,20 @@ impl RegionPlan {
             boxes: ChunkSeq::new[RegionSlot](),
             changes: ChunkSeq::new[RegionChange]()
         }
+    }
+
+    // Monotone plans append after the highest reserved slot. The proven
+    // timeline can reuse a suffix after a consuming take or a checked rewind.
+    pub fn reserve(inout self, inst: InstRow, offset: u64, bytes: u64) -> bool {
+        let end = add(offset, bytes);
+        if bytes == 0 || end > MAX_LEXICAL_STORAGE_BYTES {
+            return false;
+        }
+        self.boxes.push(RegionSlot { instruction: inst.a, offset: offset, bytes: bytes });
+        if end > self.bytes {
+            self.bytes = end;
+        }
+        true
     }
 
     pub fn slot(in self, inst: InstRow) -> Option[RegionSlot] {
@@ -443,7 +457,6 @@ pub fn region_plan(
     } else if scope.borrowed != 0 || scope.fail_ty != 0 {
         return Option::None;
     }
-    let mut timeline = false;
     let mut plan = RegionPlan {
         scope: scope,
         bytes: REGION_WORD_BYTES,
@@ -462,31 +475,32 @@ pub fn region_plan(
             if op != RegionOp::Other && region_receiver(in low, inst, scope) == scope.borrowed {
                 continue;
             }
-            timeline = timeline
-                || op == RegionOp::Checkpoint
+            if op == RegionOp::Checkpoint
                 || op == RegionOp::Rewind
                 || op == RegionOp::Commit
-                || op == RegionOp::Take;
-            if op == RegionOp::Box {
-                let bytes = allocation_bytes(in low, inst);
-                let end = add(plan.bytes, bytes);
-                if bytes == 0 || end > MAX_LEXICAL_STORAGE_BYTES {
+                || op == RegionOp::Take
+            {
+                // Replay the whole activation, including the prefix already
+                // scanned. Only entry-block sites can advance this cursor.
+                plan.bytes = REGION_WORD_BYTES;
+                plan.boxes = ChunkSeq::new[RegionSlot]();
+                if !acyclic(in low, row) || !prove_region_timeline(in low, row, inout plan) {
                     return Option::None;
                 }
-                plan.boxes
-                    .push(RegionSlot { instruction: inst.a, offset: plan.bytes, bytes: bytes });
-                plan.bytes = end;
+                return Option::Some(plan);
+            }
+            if op == RegionOp::Box {
+                let offset = plan.bytes;
+                if !plan.reserve(inst, offset, allocation_bytes(in low, inst)) {
+                    return Option::None;
+                }
             }
         }
     }
-    if (timeline || plan.boxes.len() != 0) && !acyclic(in low, row) {
+    if plan.boxes.len() != 0 && !acyclic(in low, row) {
         return Option::None;
     }
-    if timeline {
-        if !prove_region_timeline(in low, row, scope, inout plan.changes) {
-            return Option::None;
-        }
-    } else if wrapping_sub(plan.bytes, REGION_WORD_BYTES) > scope.capacity {
+    if wrapping_sub(plan.bytes, REGION_WORD_BYTES) > scope.capacity {
         // Summing every site also bounds mutually exclusive paths.
         return Option::None;
     }
