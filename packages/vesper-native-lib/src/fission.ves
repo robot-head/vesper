@@ -1,6 +1,7 @@
-// Native projection adapters for checked word workers. The final worker
+// Native projection adapters for checked workers. The final worker
 // argument points into the calling shard's admitted slab. A null argument
 // selects the lexical cleanup for an ordinary, non-Pulse call.
+use @vesper/codegen-calls::abi::{LayoutFacts};
 use @vesper/cranelift::{
     DataId, FuncId, SigId, Value, append_block_params_for_function_params, block_param, builder_new,
     call_conv_default, create_block, data_align, data_func_addr, data_new, data_define,
@@ -24,7 +25,6 @@ const CELL: i32 = 0;
 const STEP_IP: i32 = 8;
 const MAILBOX: i64 = 16;
 const COUNT: i32 = 0;
-const TICKET_WORDS: u64 = 2;
 const POST_ARITY: u64 = 3;
 const POST_PACKET: u32 = 1;
 const POST_STEP: u32 = 2;
@@ -120,12 +120,13 @@ fn local(
 }
 
 // Packet word zero is the number of distinct terminal CQEs required.
-// Each subsequent pair is an inline one-word ticket and its escrow word.
+// The remaining words are inline captures. Aggregate arguments point
+// into the packet, never into the unwound activation.
 fn step(
     inout m: Module,
     in symbol: Slice[u8],
     body: FuncId,
-    arity: u64
+    in captures: ChunkSeq[LayoutFacts]
 ) -> Option[FuncId] eff [Ffi[Cranelift]] {
     let sig = signature(inout m, 1, false);
     let id = local(inout m, in symbol, in STEP, sig);
@@ -139,14 +140,17 @@ fn step(
     let packet = block_param(inout b, entry, 0);
     let zero = ins_iconst(inout b, ty_i64(), 0);
     let mut args = vals1(zero);
-    for i in 1..arity {
-        let offset = wrapping_mul(i, WORD);
-        let v = if i % TICKET_WORDS == 1 {
-            ins_iadd_imm(inout b, packet, wrapping_i64(offset))
-        } else {
-            ins_load(inout b, ty_i64(), mem_trusted(), packet, wrapping_i32(offset))
-        };
-        args.push(v.id);
+    let mut offset = WORD;
+    for i in 0..captures.len() {
+        if let Option::Some(capture) = captures.try_get(i) {
+            let v = if capture.aggregate {
+                ins_iadd_imm(inout b, packet, wrapping_i64(offset))
+            } else {
+                ins_load(inout b, ty_i64(), mem_trusted(), packet, wrapping_i32(offset))
+            };
+            args.push(v.id);
+            offset = wrapping_add(offset, widen_u64(capture.size));
+        }
     }
     let callee = import_function(inout b, inout m, body);
     ins_call(inout b, callee, in args.as_slice());
@@ -183,10 +187,20 @@ pub fn projection(
     post: bool,
     body: FuncId,
     sig: SigId,
-    arity: u64
+    arity: u64,
+    in captures: ChunkSeq[LayoutFacts],
+    tickets: u64
 ) -> Option[FuncId] eff [Ffi[Cranelift]] {
-    if (post && (arity < POST_ARITY || arity % TICKET_WORDS != 1)) || (!post && arity != 1) {
+    if arity != wrapping_add(captures.len(), 1) || (post && tickets == 0) {
         return Option::None;
+    }
+    for i in 0..captures.len() {
+        if let Option::Some(c) = captures.try_get(i) {
+            let bytes = widen_u64(c.size);
+            if bytes == 0 || bytes % WORD != 0 || (!c.aggregate && bytes != WORD) {
+                return Option::None;
+            }
+        }
     }
     let resume_sig = signature(inout m, 1, true);
     let post_sig = signature(inout m, POST_ARITY, true);
@@ -196,7 +210,7 @@ pub fn projection(
     };
     let mut worker = body;
     if post {
-        worker = match step(inout m, in symbol, body, arity) {
+        worker = match step(inout m, in symbol, body, in captures) {
             Option::Some(id) => id,
             Option::None => return Option::None,
         };
@@ -226,14 +240,28 @@ pub fn projection(
         ins_return1(inout b, result);
         switch_to_block(inout b, detached);
         let packet = ins_iadd_imm(inout b, first, MAILBOX);
-        let count = ins_iconst(inout b, ty_i64(), wrapping_i64(arity / TICKET_WORDS));
+        let count = ins_iconst(inout b, ty_i64(), wrapping_i64(tickets));
         ins_store(inout b, mem_trusted(), count, packet, COUNT);
-        for i in 1..arity {
-            let mut v = Value { id: args.try_get(i).unwrap_or(0) };
-            if i % TICKET_WORDS == 1 {
-                v = ins_load(inout b, ty_i64(), mem_trusted(), v, 0);
+        let mut offset = WORD;
+        for i in 0..captures.len() {
+            let base = Value { id: args.try_get(wrapping_add(i, 1)).unwrap_or(0) };
+            if let Option::Some(c) = captures.try_get(i) {
+                for j in 0..(widen_u64(c.size) / WORD) {
+                    let v = if c.aggregate {
+                        ins_load(
+                            inout b,
+                            ty_i64(),
+                            mem_trusted(),
+                            base,
+                            wrapping_i32(wrapping_mul(j, WORD))
+                        )
+                    } else {
+                        base
+                    };
+                    ins_store(inout b, mem_trusted(), v, packet, wrapping_i32(offset));
+                    offset = wrapping_add(offset, WORD);
+                }
             }
-            ins_store(inout b, mem_trusted(), v, packet, wrapping_i32(wrapping_mul(i, WORD)));
         }
         let callee = import_function(inout b, inout m, worker);
         let pointer = ins_func_addr(inout b, ty_i64(), callee);

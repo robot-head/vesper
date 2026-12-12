@@ -39,6 +39,38 @@ const CELLS: u64 = 2;
 const PAGE_BYTES: u64 = 8;
 
 const BATCH: &str = include_str!("../examples/continuation_fission_batch.ves");
+const RECORD: &str = include_str!("../examples/continuation_fission_record.ves");
+const RECORD_BYTES: u64 = 3 * PAGE_BYTES;
+
+#[test]
+fn aggregate_loans_are_charged_per_word_and_complete_per_ticket() {
+    let checked = accepted(RECORD);
+    rejects(
+        &RECORD.replace("EscrowMem @<= 24", "EscrowMem @<= 23"),
+        "E0406",
+    );
+    if solver_available() {
+        let entry = vesper::native::PulseEntry::compile(&checked.world, "example", 1, RECORD_BYTES)
+            .unwrap();
+        exercise_record(entry);
+    }
+}
+
+fn exercise_record<L>(mut entry: vesper::native::PulseEntry<L>) {
+    use std::task::Poll;
+    assert!(entry.run(&[0, 4096]).is_err());
+    assert!(entry.run(&[0, 4096, 2]).is_err());
+    let (normal, claimed) = entry.run(&[5, 4096, 0]).unwrap().unwrap();
+    assert_eq!(normal, 47);
+    assert!(claimed.is_none());
+    let (aborted, detached) = entry.run(&[5, 4096, 1]).unwrap().unwrap();
+    assert_eq!(aborted, 0);
+    let ticket = detached.unwrap();
+    assert_eq!(ticket.operations(), 1);
+    assert_eq!(entry.poll_one(), Some(Poll::Pending));
+    assert!(ticket.complete(0));
+    assert_eq!(entry.poll_one(), Some(Poll::Ready(())));
+}
 
 #[test]
 fn compiled_worker_selects_the_live_ticket_set_at_each_cut() {
@@ -114,21 +146,24 @@ fn linked_worker_retains_its_image_until_the_last_poll() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn stage2_object_detaches_into_an_admitted_shard() {
-    use std::{env, fs, process::Command};
-    use vesper::{check::fission::admission::Admission, native::PulseEntry};
-    const CLI: &str = "VESPER_STAGE2_CLI";
-    const WASMTIME: &str = "VESPER_PORT_WASMTIME";
-    let Some(cli) = env::var_os(CLI) else {
-        eprintln!("set {CLI} to test the standalone Pulse worker");
-        return;
-    };
-    if !solver_available() {
+    if std::env::var_os("VESPER_STAGE2_CLI").is_none() || !solver_available() {
+        eprintln!("set VESPER_STAGE2_CLI and BITWUZLA to test the standalone Pulse worker");
         return;
     }
-    let checked = accepted(BATCH);
-    let admission = Admission::for_worker(&checked.world, "example", 1, 2 * PAGE_BYTES).unwrap();
+    exercise_cuts(stage2_worker(BATCH, 2 * PAGE_BYTES));
+    exercise_record(stage2_worker(RECORD, RECORD_BYTES));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stage2_worker(source: &str, capacity: u64) -> vesper::native::PulseEntry<Library> {
+    use std::{env, fs, process::Command};
+    use vesper::native::PulseEntry;
+    const CLI: &str = "VESPER_STAGE2_CLI";
+    const WASMTIME: &str = "VESPER_PORT_WASMTIME";
+    let cli = env::var_os(CLI).expect("set VESPER_STAGE2_CLI to bazel-bin/vesper-cli.wasm");
+    let checked = accepted(source);
     let (address, library) = link_worker(c"vesper_pulse_example", |root, _| {
-        fs::write(root.join("batch.ves"), BATCH).unwrap();
+        fs::write(root.join("batch.ves"), source).unwrap();
         let output = Command::new(env::var_os(WASMTIME).unwrap_or_else(|| "wasmtime".into()))
             .args(["run", "--dir"])
             .arg(format!("{}::.", root.display()))
@@ -152,15 +187,119 @@ fn stage2_object_detaches_into_an_admitted_shard() {
             String::from_utf8_lossy(&output.stderr)
         );
     });
-    // SAFETY: this object was compiled from the checked two-boolean
-    // worker above. The owner holds its image through the last poll.
-    let entry =
-        unsafe { PulseEntry::bind_stage2(address, library, admission, 2, vec![0, 1]) }.unwrap();
-    exercise_cuts(entry);
+    // SAFETY: the CLI emitted the checked source, and the library owns the image.
+    unsafe {
+        PulseEntry::bind_checked_stage2(address, library, &checked.world, "example", 1, capacity)
+    }
+    .unwrap()
 }
 
 #[cfg(target_os = "linux")]
 struct Library(*mut libc::c_void);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hardware {
+    use super::*;
+    use std::{
+        fs::OpenOptions,
+        io::{ErrorKind, Write},
+        os::unix::fs::OpenOptionsExt,
+    };
+    use vesper::native::pulse_reads::{PAGE_BYTES as BLOCK, PulseReads};
+
+    const ROUNDS: usize = 4096;
+    const PATTERNS: [u8; 2] = [0x57, 0xab];
+    const BUDGET: u64 = (BLOCK * PATTERNS.len()) as u64;
+
+    #[repr(align(4096))]
+    struct Aligned([u8; BLOCK]);
+
+    // Run explicitly on an io_uring host from a direct-I/O filesystem.
+    #[test]
+    #[ignore = "requires Linux O_DIRECT, io_uring, Bitwuzla and VESPER_STAGE2_CLI"]
+    fn stage2_direct_reads() {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_TMPFILE | libc::O_DIRECT)
+            .mode(0o600)
+            .open(".")
+            .unwrap();
+        for byte in PATTERNS {
+            file.write_all(&Aligned([byte; BLOCK]).0).unwrap();
+        }
+        file.sync_all().unwrap();
+        let entry = stage2_worker(BATCH, 2 * PAGE_BYTES);
+        let mut reads = PulseReads::new(entry, file.into(), PATTERNS.len() as u16, BUDGET).unwrap();
+        let offsets = [0, BLOCK as u64];
+        assert!(reads.start(&[0, 2], &offsets).is_err());
+        assert!(reads.start(&[0, 1], &[]).is_err());
+        assert!(reads.start(&[0, 1], &[0, 0, 0]).is_err());
+        assert!(reads.read_and_claim(&[0, 1], &offsets).is_err());
+        assert_eq!(reads.read_and_claim(&[0, 0], &offsets).unwrap(), 42);
+        assert_eq!(reads.page(1).unwrap(), &[PATTERNS[1]; BLOCK]);
+        assert_eq!(reads.read_and_claim(&[0, 0], &[0, BUDGET]).unwrap(), 42);
+        assert!(reads.page(1).unwrap().is_empty());
+        let before = ALLOCATIONS.get();
+        for _ in 0..ROUNDS {
+            assert_eq!(reads.start(&[0, 1], &offsets).unwrap(), 0);
+            assert_eq!(reads.page(0).unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert!(reads.poll(true).unwrap().is_pending());
+            assert_eq!(
+                reads.start(&[0, 1], &offsets).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            assert!(reads.poll(true).unwrap().is_ready());
+            for (i, byte) in PATTERNS.iter().enumerate() {
+                assert_eq!(reads.page(i).unwrap(), &[*byte; BLOCK]);
+            }
+        }
+        assert_eq!(ALLOCATIONS.get(), before);
+        let mut cancelled = 0;
+        for _ in 0..ROUNDS {
+            reads.start(&[1, 0], &offsets[..1]).unwrap();
+            reads.cancel().unwrap();
+            assert!(reads.poll(true).unwrap().is_pending());
+            assert_eq!(reads.page(0).unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert!(reads.poll(true).unwrap().is_ready());
+            match reads.page(0) {
+                Ok(bytes) => assert_eq!(bytes, &[PATTERNS[0]; BLOCK]),
+                Err(e) => {
+                    assert_eq!(e.raw_os_error(), Some(libc::ECANCELED));
+                    cancelled += 1;
+                }
+            }
+        }
+        assert_eq!(ALLOCATIONS.get(), before);
+        eprintln!("{cancelled} of {ROUNDS} direct reads cancelled");
+        reads.shutdown().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Linux io_uring, Bitwuzla and VESPER_STAGE2_CLI"]
+    fn stage2_cancel_blocked_read() {
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let entry = stage2_worker(RECORD, RECORD_BYTES);
+        let mut reads = PulseReads::new(entry, reader.into(), 1, BLOCK as u64).unwrap();
+        let before = ALLOCATIONS.get();
+        for _ in 0..ROUNDS {
+            reads.start(&[0, BLOCK as u64, 1], &[0]).unwrap();
+            reads.cancel().unwrap();
+            reads.cancel().unwrap();
+            assert!(reads.poll(true).unwrap().is_pending());
+            assert_eq!(reads.page(0).unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert!(reads.poll(true).unwrap().is_ready());
+            assert_eq!(
+                reads.page(0).unwrap_err().raw_os_error(),
+                Some(libc::ECANCELED)
+            );
+        }
+        assert_eq!(ALLOCATIONS.get(), before);
+        reads.start(&[0, BLOCK as u64, 1], &[0]).unwrap();
+        assert!(reads.poll(false).unwrap().is_pending());
+        reads.shutdown().unwrap();
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl Drop for Library {
@@ -179,9 +318,10 @@ fn link_worker(
 ) -> (std::ptr::NonNull<u8>, Library) {
     use std::{ffi::CString, fs, process::Command, ptr::NonNull};
     let root = std::env::temp_dir().join(format!(
-        "vesper-pulse-{}-{}",
+        "vesper-pulse-{}-{}-{:?}",
         symbol.to_str().unwrap(),
-        std::process::id()
+        std::process::id(),
+        std::thread::current().id()
     ));
     fs::create_dir(&root).unwrap();
     let input = root.join("worker.o");
