@@ -412,9 +412,20 @@ fn output_rewinds_report_only_proven_rejections() {
     }
     let fill = "fill(out value);";
     let rewind = "r.rewind(sink mark);";
+    let early = scalar.replace(fill, &format!("let early = value; {fill}"));
     for (source, code) in [
         (scalar.replace("dst = 42u64;", ""), "E1595"),
         (scalar.replace(fill, &format!("{fill} {fill}")), "E1595"),
+        (early.clone(), "E1595"),
+        (early.replace("rewind", "commit"), "E1595"),
+        (
+            early.replace("let mut value", "let earlier = 2u64; let mut value"),
+            "E1595",
+        ),
+        (
+            scalar.replace("dst = 42u64;", "dst = 42u64; let copy = dst;"),
+            "E1595",
+        ),
         (
             scalar.replace(rewind, &format!("{rewind} {rewind}")),
             "E0303",
@@ -426,16 +437,79 @@ fn output_rewinds_report_only_proven_rejections() {
         assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
     }
 
-    // The scalar proof cannot turn a captured output into local storage,
-    // ignore an uninitialized read, or run a byte operation at word width.
+    // The aliases at a lifted handler boundary include the outer slot
+    // even if the body shadows it. Passing it to fill adds a separate
+    // error in the lifted body, which Rust reports first.
+    let nested = scalar.replace(fill, &format!("region s {{ {fill} }};"));
+    let captured = scalar
+        .replace("region r {", "")
+        .replace("let mark =", "region r { let mark =");
+    let unused = scalar.replace(fill, &format!("region s {{ 0u64 }}; {fill}"));
+    let shadowed = scalar.replace(
+        fill,
+        &format!("{fill} region s {{ let mut value: u64; {fill} value }};"),
+    );
+    for (source, errors) in [(nested, 2), (captured, 2), (unused, 1), (shadowed, 1)] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), errors, "{source}");
+        assert!(diagnostics.iter().all(|d| d.code == "E1595"));
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+    // A mark in the outer scope does not capture the inner destination.
+    let inner = scalar.replace("let mut value: u64;", "").replace(
+        fill,
+        &format!("let value = region s {{ let mut value: u64; {fill} value }};"),
+    );
+    assert!(rust(&inner).unwrap().is_empty());
+    assert_eq!(all(&inner), Ok(hybrid_fields(&[])));
+
     for invalid in [
-        scalar.replace(fill, &format!("region s {{ {fill} }};")),
-        scalar.replace(fill, &format!("let early = value; {fill}")),
         scalar.replace("42u64", "42u8"),
         scalar.replace("let mark =", "let r = 3u64; let mark ="),
     ] {
         assert!(!rust(&invalid).unwrap().is_empty());
         assert_eq!(all(&invalid), Err(REASON_CONTRACTS.into()), "{invalid}");
+    }
+}
+
+#[test]
+fn committed_marks_retire_without_discarding_their_handles() {
+    let fresh = r#"fn main() -> u64 {
+    region r {
+        let m = r.checkpoint();
+        let a = r.ref(40u64);
+        r.commit(sink m);
+        let m = r.checkpoint();
+        let b = r.ref(2u64);
+        let x = r.get(b);
+        r.rewind(sink m);
+        r.get(a) +% x
+    }
+}"#;
+    let stale = fresh.replace("r.get(a) +% x", "r.get(b) +% x");
+    let nested = stale
+        .replace("r.commit(sink m);\n        let m", "let n")
+        .replace(
+            "r.rewind(sink m);",
+            "r.commit(sink n);\n        r.rewind(sink m);",
+        );
+    let reuse = fresh.replace(
+        "r.commit(sink m);\n        let m = r.checkpoint();",
+        "r.commit(sink m);",
+    );
+    for (source, code) in [
+        (fresh, None),
+        (&stale, Some("E0796")),
+        (&nested, Some("E0796")),
+        (&reuse, Some("E0303")),
+    ] {
+        let diagnostics = rust(source).unwrap();
+        assert_eq!(
+            diagnostics.first().map(|d| d.code.as_str()),
+            code,
+            "{source}"
+        );
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
     }
 }
 

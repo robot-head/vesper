@@ -52,6 +52,8 @@ pub copy enum Decision {
     ContractUnsupported,
     MissingOutput(ParamNode),
     RepeatedOutput(u32, u32),
+    ReadOutput(u32, u32),
+    CapturedOutput(u32, u32, u32, u32),
     InvalidTransition(ParamNode),
     FailedProof(u32, u32, u32)
 }
@@ -81,6 +83,8 @@ copy struct Local {
 struct Frame {
     locals: ChunkSeq[Local],
     region: u32,
+    // Prefix of locals outside a handler that captures an output slot.
+    captured: u64,
     limit: u64,
     returned: bool,
     predicate: bool,
@@ -252,9 +256,13 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
         }
     }
     if e.kind == EX_NAME {
-        if let Option::Some(v) = frame.locals.try_get(slot(in frame, e.a)) {
+        let index = slot(in frame, e.a);
+        if let Option::Some(v) = frame.locals.try_get(index) {
             if !v.fresh && !v.output && v.value.kind != Kind::Mark {
                 return v.value;
+            }
+            if !frame.predicate && index >= frame.captured && (v.output || v.fresh) {
+                frame.failure = Option::Some(Decision::ReadOutput(e.start, e.end));
             }
         }
         return unknown();
@@ -282,19 +290,32 @@ fn evaluate(in a: Ast, inout frame: Frame, id: u32, depth: u64, inout fuel: u64)
         return unknown();
     }
     if e.kind == EX_HANDLE && region_block(in a, id) {
-        // Output places may not cross a handler boundary, including a
-        // region's lifted body. Do not certify any such capture here.
+        // A lifted body sees the aliases in scope at its boundary. A
+        // captured destination cannot serve as fresh storage there.
+        if frame.captured != 0 {
+            return unknown();
+        }
+        let mut captured = 0u64;
         for i in 0..frame.locals.len() {
             if let Option::Some(local) = frame.locals.try_get(i) {
-                if local.storage || local.output || local.value.kind == Kind::Mark {
+                if local.output {
                     return unknown();
+                }
+                if local.storage && slot(in frame, local.name) == i {
+                    captured = frame.locals.len();
                 }
             }
         }
         let saved = frame.region;
         frame.region = id;
+        frame.captured = captured;
         let result = evaluate(in a, inout frame, e.d, next, inout fuel);
         frame.region = saved;
+        frame.captured = 0;
+        if captured != 0 && result.kind != Kind::Unknown {
+            frame.failure = Option::Some(Decision::CapturedOutput(e.start, e.end, none(), none()));
+            return unknown();
+        }
         return result;
     }
     if e.kind == EX_CALL {
@@ -394,6 +415,7 @@ fn condition(in a: Ast, ty: u32, current: Word, prior: Local, limit: u64, inout 
     let mut state = Frame {
         locals: ChunkSeq::new[Local](),
         region: none(),
+        captured: 0,
         limit: limit,
         returned: false,
         predicate: true,
@@ -549,7 +571,19 @@ fn call(in a: Ast, inout frame: Frame, e: ExprNode, depth: u64, inout fuel: u64)
                 },
             }
             if output && name.kind == EX_NAME {
-                if let Option::Some(local) = frame.locals.try_get(slot(in frame, name.a)) {
+                let index = slot(in frame, name.a);
+                if let Option::Some(local) = frame.locals.try_get(index) {
+                    if local.storage && index < frame.captured {
+                        let handler = expr_at(in a, frame.region);
+                        frame
+                            .failure = Option::Some(Decision::CapturedOutput(
+                                handler.start,
+                                handler.end,
+                                e.start,
+                                e.end
+                            ));
+                        return unknown();
+                    }
                     if (local.storage || local.output) && !local.fresh {
                         frame.failure = Option::Some(Decision::RepeatedOutput(e.start, e.end));
                         return unknown();
@@ -581,6 +615,7 @@ fn run_body(
     let mut state = Frame {
         locals: ChunkSeq::new[Local](),
         region: none(),
+        captured: 0,
         limit: WORD_MAX,
         returned: false,
         predicate: false,
