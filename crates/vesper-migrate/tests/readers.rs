@@ -2,6 +2,104 @@
 use vesper_migrate::{ErrorKind, Limits, readers};
 
 #[test]
+fn aggregate_names_and_aliases_resolve_before_fields_are_lifted() {
+    let m = readers::analyze_source(
+        "r",
+        "pub struct Outer { pub items: Vec<Inner> }
+         pub struct Inner { pub x: u32 }
+         pub struct Missing { pub h: Hidden }
+         struct Hidden;
+         pub type Count = u32;
+         pub type Index = Count;
+         pub fn make() -> Option<Index> { None }",
+        Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(m.structure("Outer").unwrap().fields[0].ty, "Vec[Inner]");
+    assert_eq!(m.function("make").unwrap().result, "Option[u32]");
+    assert!(m.structure("Missing").is_none());
+    assert!(m.refusals.iter().any(|r| r.detail
+        == "field `h`: unknown type `Hidden` (not a public crate item or supported std type)"));
+}
+
+#[test]
+fn nested_unavailable_types_refuse_only_their_dependants() {
+    let m = readers::analyze_source(
+        "r",
+        "pub struct Inner { pub b: Option<Bad> }
+         pub struct Bad { pub h: Missing }
+         struct Private;
+         pub type Alias = u32;
+         pub type Values = [Alias; 2];
+         pub fn foo() -> Vec<Values> { unimplemented!() }
+         pub fn opaque(x: Option<Private>) {}
+         pub fn opaque_result() -> Option<Private> { None }
+         pub fn good() {}",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.structs.is_empty());
+    assert_eq!(m.function("foo").unwrap().result, "Vec[[u32; 2]]");
+    assert!(m.function("good").is_some());
+    assert!(m.function("opaque").is_none());
+    assert!(m.function("opaque_result").is_none());
+    for prefix in [
+        "field `b`: uses `Bad`",
+        "parameter `x`: unknown type `Private`",
+        "return type: unknown type `Private`",
+    ] {
+        assert!(
+            m.refusals.iter().any(|r| r.detail.starts_with(prefix)),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn restricted_items_doc_attributes_and_generic_calls_keep_their_semantics() {
+    use vesper_migrate::Mode;
+    let m = readers::analyze_source(
+        "r",
+        r##"pub(crate) fn helper() {}
+            pub(in crate) mod internal { pub fn hidden() {} }
+            #[doc = "vesper-migrate: p in"]
+            #[no_mangle]
+            pub unsafe extern "C" fn forward(p: *const u32) {}
+            #[no_mangle]
+            #[doc = r#"vesper-migrate: p in"#]
+            pub unsafe extern "C" fn raw(p: *const u32) {}
+            pub struct S { pub(crate) items: [u8; 4] }
+            pub fn fill(s: &mut S) { s.items.fill_with::<_>(|| 0); }"##,
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("helper").is_none());
+    assert!(m.function("hidden").is_none());
+    for name in ["forward", "raw"] {
+        let f = m.function(name).unwrap();
+        assert_eq!(f.params[0].mode, Mode::In);
+        assert!(f.sys.is_ok());
+    }
+    let arg = &m.function("fill").unwrap().params[0];
+    assert_eq!(arg.mode, Mode::Inout);
+    assert_eq!(arg.footprint.as_ref().unwrap(), &["items"]);
+}
+
+#[test]
+fn c_pointer_const_does_not_qualify_the_element() {
+    use vesper_migrate::Mode;
+    let m = readers::analyze_header(
+        "a.h",
+        "void f(uint32_t * const p); void g(const uint32_t * const p); void visible(void);",
+        Limits::default(),
+    )
+    .unwrap();
+    assert_eq!(m.function("f").unwrap().params[0].mode, Mode::Inout);
+    assert_eq!(m.function("g").unwrap().params[0].mode, Mode::In);
+    assert!(m.function("visible").is_some());
+}
+
+#[test]
 fn rust_item_context_and_type_spelling_survive_lifting() {
     let m = readers::analyze_source(
         "r",
