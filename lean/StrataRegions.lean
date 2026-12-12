@@ -2719,61 +2719,6 @@ theorem publication_site {cap : Nat} {u : TypedUses} {op : SourceOp} {xs : List 
   | receiver obj h => exact ⟨_, argument_in_call u (argument_at _ _ _ _ _), .receiver obj h⟩
   | direct ch | localArg ch => exact ⟨_, argument_in_call u (argument_at _ _ _ _ _), .direct ch⟩
 
--- A publication is local to an operation. The enclosing statement need
--- not provide a list of possible writes, or a proof that its own visitor
--- saw every executed operation. Branches may choose either arm, loops
--- may execute arbitrarily often, and the pending addresses thread
--- through expressions and into subsequent statements.
-inductive Performs (m : Watermark) :
-    ScopedExpr → Heap → List Address → Heap → List Address → Prop where
-  | skip : Performs m e h p h p
-  | seq : Performs m l h p mid q → Performs m r mid q last t →
-      Performs m (.both l r) h p last t
-  | left : Performs m l h p last t → Performs m (.choice l r) h p last t
-  | right : Performs m r h p last t → Performs m (.choice l r) h p last t
-  | scope : Performs m body h p last t → Performs m (.scope ns body) h p last t
-  | repeatBody : Performs m body h p mid q → Performs m (.loop body) mid q last t →
-      Performs m (.loop body) h p last t
-  | children : Performs m body h p last t → Performs m (.node loc op body) h p last t
-  | store {op : SourceOp} {body : ScopedExpr} :
-      Performs m (.node loc op body) h p mid q →
-      readCell mid a = some c → Publication m.region body.reads op xs →
-      Performs m (.node loc op body) h p (publish mid a c grow xs) q
-  | alloc : Performs m e h p mid q → m.floor ≤ (mid m.region).length →
-      Performs m e h p (appendCell mid m.region ⟨xs, false⟩) q
-  | linear : Performs m e h p mid q → m.floor ≤ (mid m.region).length →
-      Performs m e h p (appendCell mid m.region ⟨xs, true⟩) (tip mid m :: q)
-  | take : Performs m e h p mid q → readCell mid a = some c →
-      Performs m e h p (writeCell mid a none) (q.filter (· != a))
-  | inner : Performs m e h p mid q → (∀ a ∈ q, Retained inner a) →
-      Performs m e h p (rewind mid inner) q
-
-theorem performs_prepend {m : Watermark} {e : ScopedExpr} {sites : List WriteSite}
-    {h mid last : Heap} {p q : List Address}
-    (run : Performs m e h p mid q) (sub : e.effects.sites ⊆ sites)
-    (rest : Balanced m sites mid q last) : Balanced m sites h p last := by
-  induction run with
-  | skip => exact rest
-  | seq _ _ ih₁ ih₂ =>
-    exact ih₁ (fun _ mem => sub (List.mem_append_left _ mem))
-      (ih₂ (fun _ mem => sub (List.mem_append_right _ mem)) rest)
-  | left _ ih => exact ih (fun _ mem => sub (List.mem_append_left _ mem)) rest
-  | right _ ih | children _ ih =>
-    exact ih (fun _ mem => sub (List.mem_append_right _ mem)) rest
-  | scope _ ih => exact ih sub rest
-  | repeatBody _ _ ih₁ ih₂ => exact ih₁ sub (ih₂ sub rest)
-  | store _ read pub ih =>
-    obtain ⟨site, mem, st⟩ := publication_site pub
-    apply ih sub
-    apply Balanced.store _ read st rest
-    apply sub
-    simp only [ScopedExpr.effects, EffectsTree.sites, writesAt_sites]
-    exact List.mem_append_left _ mem
-  | alloc _ floor ih => exact ih sub (.alloc floor rest)
-  | linear _ floor ih => exact ih sub (.linear floor rest)
-  | take _ read ih => exact ih sub (.take read rest)
-  | inner _ keep ih => exact ih sub (.inner keep rest)
-
 -- At rewind Rust visits the visible environment and tests for a move
 -- at the empty path. Stage 2 walks the binding table, keeping the most
 -- recent binding of each name. A field move cannot clear the entire row.
@@ -2856,43 +2801,320 @@ theorem owners_exhausted {cap : Nat} {pending : List Address} {bs : List OwnerRo
     have found := List.any_eq_true.mpr ⟨b, visible, live⟩
     simp [ownersClear, ← owners_agree, found] at ok
 
-theorem performs_region {m : Watermark} {e : ScopedExpr} {h mid : Heap} {p q : List Address}
-    (run : Performs m e h p mid q) (brand : PendingIn m.region p) : PendingIn m.region q := by
+-- Track the addresses allocated since this mark. A value present at
+-- entry can have any type, but cannot contain one of these allocations.
+-- Taking an outer cell returns its contents, including any inner owners.
+inductive OwnerValue where
+  | prior (ty : OwnerShape)
+  | cell (a : Address) (payload : OwnerValue)
+  | pair (left right : OwnerValue)
+
+def OwnerValue.shape : OwnerValue → OwnerShape
+  | .prior ty => ty
+  | .cell a x => .storage a.region true x.shape
+  | .pair x y => .pair x.shape y.shape
+
+def OwnerValue.cells : OwnerValue → List Address
+  | .prior _ => []
+  | .cell a x => a :: x.cells
+  | .pair x y => x.cells ++ y.cells
+
+theorem cell_has_owner {a : Address} {v : OwnerValue} (mem : a ∈ v.cells) :
+    LinearOwner a v.shape := by
+  induction v with
+  | prior => simp [OwnerValue.cells] at mem
+  | cell b v ih =>
+    rcases List.mem_cons.mp mem with rfl | nested
+    · exact .cell
+    · exact .nested (ih nested)
+  | pair x y left right =>
+    rcases List.mem_append.mp mem with fst | snd
+    · exact .left (left fst)
+    · exact .right (right snd)
+
+structure OwnerLocal where
+  name : Nat
+  value : OwnerValue
+  moved : List (List Nat)
+
+def OwnerLocal.row (b : OwnerLocal) : OwnerRow := ⟨b.name, b.value.shape, b.moved⟩
+
+-- Looking up a moved binding still ends the search. Only a whole
+-- transfer clears a linear owner (projecting out a field is E0306).
+def heldAt (n : Nat) (a : Address) : List OwnerLocal → Prop
+  | [] => False
+  | b :: bs => if n = b.name then [] ∉ b.moved ∧ a ∈ b.value.cells else heldAt n a bs
+
+theorem held_visible {n : Nat} {a : Address} {bs : List OwnerLocal} (h : heldAt n a bs) :
+    ∃ b ∈ visibleOwners (bs.map OwnerLocal.row),
+      n = b.name ∧ [] ∉ b.moved ∧ LinearOwner a b.ty := by
+  induction bs with
+  | nil => contradiction
+  | cons b bs ih =>
+    simp only [heldAt] at h
+    split at h
+    · exact ⟨b.row, List.mem_cons_self, by assumption, h.1, cell_has_owner h.2⟩
+    · obtain ⟨x, mem, eq, live⟩ := ih h
+      exact ⟨x, List.mem_cons_of_mem _ (List.mem_filter.mpr ⟨mem,
+        bne_iff_ne.mpr (eq ▸ by assumption : x.name ≠ b.name)⟩), eq, live⟩
+
+-- Exhaustion and shadow checks depend only on the type and move paths.
+def OwnerShape.hasLinear : OwnerShape → Bool
+  | .empty => false
+  | .storage _ linear v => linear || v.hasLinear
+  | .pair x y => x.hasLinear || y.hasLinear
+
+theorem linear_shape {a : Address} {ty : OwnerShape} (h : LinearOwner a ty) :
+    ty.hasLinear = true := by
+  induction h <;> simp_all [OwnerShape.hasLinear]
+
+def OwnerRow.spent (b : OwnerRow) : Bool := b.moved.any List.isEmpty || !b.ty.hasLinear
+
+def canBind (n : Nat) : List OwnerRow → Bool
+  | [] => true
+  | b :: bs => if n = b.name then b.spent else canBind n bs
+
+theorem spent_clear {b : OwnerLocal} {a : Address} (spent : b.row.spent = true)
+    (live : [] ∉ b.moved) (mem : a ∈ b.value.cells) : False := by
+  have openPath : b.moved.any List.isEmpty = false := by
+    simp [List.any_eq_false]
+    exact fun x h eq => live (eq ▸ h)
+  simp [OwnerRow.spent, OwnerLocal.row, openPath, linear_shape (cell_has_owner mem)] at spent
+
+theorem shadow_clear {bs : List OwnerLocal} {n : Nat} {a : Address}
+    (ok : canBind n (bs.map OwnerLocal.row) = true) (h : heldAt n a bs) : False := by
+  induction bs with
+  | nil => contradiction
+  | cons b bs ih =>
+    simp only [heldAt] at h
+    simp only [List.map, canBind] at ok
+    by_cases eq : n = b.name
+    · rw [ite_eq_left eq] at h
+      rw [ite_eq_left (show n = b.row.name from eq)] at ok
+      exact spent_clear ok h.1 h.2
+    · rw [ite_eq_right eq] at h
+      rw [ite_eq_right (show n ≠ b.row.name from eq)] at ok
+      exact ih ok h
+
+inductive Exchange : List OwnerLocal → List OwnerLocal → Prop where
+  | swap {b c : OwnerLocal} : b.name ≠ c.name → Exchange (b :: c :: bs) (c :: b :: bs)
+  | beneath : Exchange bs cs → Exchange (b :: bs) (b :: cs)
+
+theorem exchange_held {bs cs : List OwnerLocal} {n : Nat} {a : Address}
+    (step : Exchange bs cs) (h : heldAt n a bs) : heldAt n a cs := by
+  induction step with
+  | swap ne => simp only [heldAt] at h ⊢; grind
+  | beneath _ ih => simp only [heldAt] at h ⊢; split <;> grind
+
+structure OwnerState where
+  pending : List Address
+  locals : List OwnerLocal
+  stack : List OwnerValue
+
+def OwnerState.keeps (s : OwnerState) (a : Address) : Prop :=
+  a ∈ s.stack.flatMap OwnerValue.cells ∨ ∃ n, heldAt n a s.locals
+
+def OwnerState.tracked (s : OwnerState) : Prop :=
+  ∀ a ∈ s.pending, s.keeps a
+
+-- The temporary stack models transfer during an expression, including
+-- simultaneous tuple patterns. Exchange brings a visible name to the
+-- front without ever moving it past a more recent namesake.
+inductive Transfer : OwnerState → OwnerState → Prop where
+  | push : Transfer ⟨p, bs, vs⟩ ⟨p, bs, .prior ty :: vs⟩
+  | drop : Transfer ⟨p, bs, .prior ty :: vs⟩ ⟨p, bs, vs⟩
+  | pair : Transfer ⟨p, bs, x :: y :: vs⟩ ⟨p, bs, .pair x y :: vs⟩
+  | split : Transfer ⟨p, bs, .pair x y :: vs⟩ ⟨p, bs, x :: y :: vs⟩
+  | bind : canBind n (bs.map OwnerLocal.row) = true →
+      Transfer ⟨p, bs, v :: vs⟩ ⟨p, ⟨n, v, []⟩ :: bs, vs⟩
+  | move : Transfer ⟨p, ⟨n, v, []⟩ :: bs, vs⟩ ⟨p, ⟨n, v, [[]]⟩ :: bs, v :: vs⟩
+  | leave {b : OwnerLocal} : b.row.spent = true →
+      Transfer ⟨p, b :: bs, vs⟩ ⟨p, bs, vs⟩
+  | exchange : Exchange bs cs → Transfer ⟨p, bs, vs⟩ ⟨p, cs, vs⟩
+
+theorem transfer_pending {s t : OwnerState} (step : Transfer s t) :
+    t.pending = s.pending := by cases step <;> rfl
+
+theorem transfer_keeps {s t : OwnerState} {a : Address}
+    (step : Transfer s t) (h : s.keeps a) : t.keeps a := by
+  cases step with
+  | push | drop | pair | split =>
+    simpa [OwnerState.keeps, OwnerValue.cells, List.append_assoc] using h
+  | @bind n bs p v vs free =>
+    rcases h with mem | ⟨k, held⟩
+    · rcases List.mem_append.mp mem with top | rest
+      · exact .inr ⟨n, by simp [heldAt, top]⟩
+      · exact .inl rest
+    · have ne : k ≠ n := fun eq => shadow_clear (a := a) free (eq ▸ held)
+      exact .inr ⟨k, by simpa [heldAt, ne] using held⟩
+  | @move p n v bs vs =>
+    rcases h with mem | ⟨k, held⟩
+    · exact .inl (List.mem_append_right _ mem)
+    · by_cases eq : k = n
+      · exact .inl (List.mem_append_left _ (by simpa [heldAt, eq] using held))
+      · exact .inr ⟨k, by simpa [heldAt, eq] using held⟩
+  | @leave p bs vs b spent =>
+    rcases h with mem | ⟨k, held⟩
+    · exact .inl mem
+    · by_cases eq : k = b.name
+      · simp only [heldAt, ite_eq_left eq] at held
+        exact (spent_clear spent held.1 held.2).elim
+      · exact .inr ⟨k, by simpa [heldAt, eq] using held⟩
+  | exchange swap =>
+    rcases h with mem | ⟨k, held⟩
+    · exact .inl mem
+    · exact .inr ⟨k, exchange_held swap held⟩
+
+theorem transfer_tracked {s t : OwnerState} (step : Transfer s t)
+    (inv : s.tracked) : t.tracked := by
+  intro a mem
+  rw [transfer_pending step] at mem
+  exact transfer_keeps step (inv a mem)
+
+theorem alloc_tracked {p : List Address} {bs : List OwnerLocal} {v : OwnerValue}
+    {vs : List OwnerValue} (a : Address) (inv : OwnerState.tracked ⟨p, bs, v :: vs⟩) :
+    OwnerState.tracked ⟨a :: p, bs, .cell a v :: vs⟩ := by
+  intro b mem
+  rcases List.mem_cons.mp mem with rfl | other
+  · exact .inl (List.mem_cons_self)
+  · rcases inv b other with stack | localName
+    · exact .inl (List.mem_cons_of_mem _ stack)
+    · exact .inr localName
+
+theorem take_tracked {p : List Address} {bs : List OwnerLocal} {v : OwnerValue}
+    {vs : List OwnerValue} {a : Address}
+    (inv : OwnerState.tracked ⟨p, bs, .cell a v :: vs⟩) :
+    OwnerState.tracked ⟨p.filter (· != a), bs, v :: vs⟩ := by
+  intro b mem
+  obtain ⟨mem, ne⟩ := List.mem_filter.mp mem
+  rcases inv b mem with stack | localName
+  · exact .inl ((List.mem_cons.mp stack).resolve_left (bne_iff_ne.mp ne))
+  · exact .inr localName
+
+theorem at_boundary {p : List Address} {bs : List OwnerLocal}
+    (inv : OwnerState.tracked ⟨p, bs, []⟩) : OwnedBy p (bs.map OwnerLocal.row) := by
+  intro a mem
+  rcases inv a mem with stack | ⟨n, held⟩
+  · contradiction
+  · obtain ⟨b, visible, _, live⟩ := held_visible held
+    exact ⟨b, visible, live⟩
+
+-- A publication is local to an operation. The enclosing statement need
+-- not provide a list of possible writes, or a proof that its own visitor
+-- saw every executed operation. Branches may choose either arm, loops
+-- may execute arbitrarily often, and the pending addresses thread
+-- through expressions and into subsequent statements.
+inductive Performs (m : Watermark) :
+    ScopedExpr → Heap → OwnerState → Heap → OwnerState → Prop where
+  | skip : Performs m e h p h p
+  | seq : Performs m l h p mid q → Performs m r mid q last t →
+      Performs m (.both l r) h p last t
+  | left : Performs m l h p last t → Performs m (.choice l r) h p last t
+  | right : Performs m r h p last t → Performs m (.choice l r) h p last t
+  | scope : Performs m body h p last t → Performs m (.scope ns body) h p last t
+  | repeatBody : Performs m body h p mid q → Performs m (.loop body) mid q last t →
+      Performs m (.loop body) h p last t
+  | children : Performs m body h p last t → Performs m (.node loc op body) h p last t
+  | store {op : SourceOp} {body : ScopedExpr} :
+      Performs m (.node loc op body) h p mid q →
+      readCell mid a = some c → Publication m.region body.reads op xs →
+      Performs m (.node loc op body) h p (publish mid a c grow xs) q
+  | alloc : Performs m e h p mid q → m.floor ≤ (mid m.region).length →
+      Performs m e h p (appendCell mid m.region ⟨xs, false⟩) q
+  | transfer : Performs m e h p mid q → Transfer q t → Performs m e h p mid t
+  | linear : Performs m e h p mid ⟨q, bs, v :: vs⟩ → m.floor ≤ (mid m.region).length →
+      Performs m e h p (appendCell mid m.region ⟨xs, true⟩)
+        ⟨tip mid m :: q, bs, .cell (tip mid m) v :: vs⟩
+  | take : Performs m e h p mid ⟨q, bs, .cell a v :: vs⟩ → readCell mid a = some c →
+      Performs m e h p (writeCell mid a none) ⟨q.filter (· != a), bs, v :: vs⟩
+  | untrackedTake : Performs m e h p mid q → readCell mid a = some c →
+      (c.linear = false ∨ Retained m a) →
+      Performs m e h p (writeCell mid a none) { q with pending := q.pending.filter (· != a) }
+  | inner : Performs m e h p mid q → (∀ a ∈ q.pending, Retained inner a) →
+      Performs m e h p (rewind mid inner) q
+
+theorem performs_prepend {m : Watermark} {e : ScopedExpr} {sites : List WriteSite}
+    {h mid last : Heap} {p q : OwnerState}
+    (run : Performs m e h p mid q) (sub : e.effects.sites ⊆ sites)
+    (rest : Balanced m sites mid q.pending last) : Balanced m sites h p.pending last := by
+  induction run with
+  | skip => exact rest
+  | seq _ _ ih₁ ih₂ =>
+    exact ih₁ (fun _ mem => sub (List.mem_append_left _ mem))
+      (ih₂ (fun _ mem => sub (List.mem_append_right _ mem)) rest)
+  | left _ ih => exact ih (fun _ mem => sub (List.mem_append_left _ mem)) rest
+  | right _ ih | children _ ih =>
+    exact ih (fun _ mem => sub (List.mem_append_right _ mem)) rest
+  | scope _ ih => exact ih sub rest
+  | repeatBody _ _ ih₁ ih₂ => exact ih₁ sub (ih₂ sub rest)
+  | store _ read pub ih =>
+    obtain ⟨site, mem, st⟩ := publication_site pub
+    apply ih sub
+    apply Balanced.store _ read st rest
+    apply sub
+    simp only [ScopedExpr.effects, EffectsTree.sites, writesAt_sites]
+    exact List.mem_append_left _ mem
+  | alloc _ floor ih => exact ih sub (.alloc floor rest)
+  | transfer _ step ih => exact ih sub (by rwa [transfer_pending step] at rest)
+  | linear _ floor ih => exact ih sub (.linear floor rest)
+  | take _ read ih | untrackedTake _ read _ ih => exact ih sub (.take read rest)
+  | inner _ keep ih => exact ih sub (.inner keep rest)
+
+theorem performs_region {m : Watermark} {e : ScopedExpr} {h mid : Heap} {p q : OwnerState}
+    (run : Performs m e h p mid q) (brand : PendingIn m.region p.pending) :
+    PendingIn m.region q.pending := by
   induction run with
   | skip => exact brand
   | seq _ _ ih₁ ih₂ | repeatBody _ _ ih₁ ih₂ => exact ih₂ (ih₁ brand)
   | left _ ih | right _ ih | scope _ ih | children _ ih | store _ _ _ ih
     | alloc _ _ ih | inner _ _ ih => exact ih brand
+  | transfer _ step ih => rw [transfer_pending step]; exact ih brand
   | linear _ _ ih =>
     intro a mem
     rcases List.mem_cons.mp mem with rfl | other
     · rfl
     · exact ih brand a other
-  | take _ _ ih => exact fun a mem => ih brand a (List.mem_filter.mp mem).1
+  | take _ _ ih | untrackedTake _ _ _ ih => exact fun a mem => ih brand a (List.mem_filter.mp mem).1
 
-inductive ScopedRun (m : Watermark) (later : SuffixReads) (owners : List OwnerRow) :
-    List SourceStep → Values → Heap → List Address → Context → Heap → Prop where
+theorem performs_tracked {m : Watermark} {e : ScopedExpr} {h mid : Heap} {p q : OwnerState}
+    (run : Performs m e h p mid q) (inv : p.tracked) : q.tracked := by
+  induction run with
+  | skip => exact inv
+  | seq _ _ ih₁ ih₂ | repeatBody _ _ ih₁ ih₂ => exact ih₂ (ih₁ inv)
+  | left _ ih | right _ ih | scope _ ih | children _ ih | store _ _ _ ih
+    | alloc _ _ ih | inner _ _ ih => exact ih inv
+  | transfer _ step ih => exact transfer_tracked step (ih inv)
+  | linear _ _ ih => exact alloc_tracked _ (ih inv)
+  | take _ _ ih => exact take_tracked (ih inv)
+  | untrackedTake _ _ _ ih => exact fun a mem => ih inv a (List.mem_filter.mp mem).1
+
+-- Statement boundaries have no outstanding temporary. At the cut
+-- erase the final local values to the rows examined by the checker.
+inductive ScopedRun (m : Watermark) (later : SuffixReads) :
+    List OwnerRow → List SourceStep → Values → Heap → OwnerState → Context → Heap → Prop where
   | done {env : Values} {ctx : Context} :
       Reads env (scopedReads later) ctx.result → Reads env (scopedReads later) ctx.locals →
       Reads env (scopedReads later) ctx.outputs → Reads env (scopedReads later) ctx.handlers →
-      OwnedBy pending owners → ScopedRun m later owners [] env h pending ctx h
+      ScopedRun m later (bs.map OwnerLocal.row) [] env h ⟨pending, bs, []⟩ ctx h
   | next {s : SourceStep} {e : ScopedExpr} :
-      s.tree = e.effects → Performs m e h p mid q → Matched env s.pattern s.rhs fields →
-      ScopedRun m later owners rest (putFields fields env) mid q ctx last →
-      ScopedRun m later owners (s :: rest) env h p ctx last
+      s.tree = e.effects → Performs m e h ⟨p, before, []⟩ mid ⟨q, following, []⟩ →
+      Matched env s.pattern s.rhs fields →
+      ScopedRun m later owners rest (putFields fields env) mid ⟨q, following, []⟩ ctx last →
+      ScopedRun m later owners (s :: rest) env h ⟨p, before, []⟩ ctx last
 
 theorem scoped_trace {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
-    {env : Values} {h after : Heap} {pending : List Address} {ctx : Context}
-    (run : ScopedRun m later owners body env h pending ctx after) (brand : PendingIn m.region pending)
+    {env : Values} {h after : Heap} {state : OwnerState} {ctx : Context}
+    (run : ScopedRun m later owners body env h state ctx after)
+    (brand : PendingIn m.region state.pending) (inv : state.tracked)
     (clear : ownersClear m.region owners) (name : Nat) :
     SourceMatches later body env ctx ∧ ∀ sites, (sourceBlock name later body).writes ⊆ sites →
-      Balanced m sites h pending after := by
+      Balanced m sites h state.pending after := by
   induction run with
-  | done r l o s owned =>
-    cases owners_exhausted brand owned clear
+  | done r l o s =>
+    cases owners_exhausted brand (at_boundary inv) clear
     exact ⟨.done r l o s, fun _ _ => .done⟩
   | next eq act matched _ ih =>
-    have ih := ih (performs_region act brand)
+    have ih := ih (performs_region act brand) (performs_tracked act inv) clear
     refine ⟨.next matched ih.1, fun sites sub => ?_⟩
     simp only [sourceBlock, Lexical.writes, eq] at sub
     exact performs_prepend act (fun _ mem => sub (List.mem_append_left _ mem))
@@ -2901,15 +3123,17 @@ theorem scoped_trace {m : Watermark} {later : SuffixReads} {owners : List OwnerR
 theorem scoped_covers {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
     {env : Values} {h after : Heap} {ctx : Context}
     (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
-    (run : ScopedRun m later owners body env h [] ctx after) (name : Nat) :
+    {initial : List OwnerLocal}
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after) (name : Nat) :
     Covers (compileCut (sourcePlan name m.region later body)) m ctx after := by
-  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) clear name
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) (by simp [OwnerState.tracked]) clear name
   exact balanced_covers start matchesBody (trace _ (fun _ mem => mem))
 
 theorem scoped_reachable_covered {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
     {env : Values} {h after : Heap} {ctx : Context} {a : Address}
     (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
-    (run : ScopedRun m later owners body env h [] ctx after)
+    {initial : List OwnerLocal}
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after)
     (live : Reachable ctx after a) (name : Nat) :
     (compileCut (sourcePlan name m.region later body)).contains (age m a) :=
   summary_reaches (scoped_covers clear start run name) live
@@ -2918,14 +3142,15 @@ theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
     {later : SuffixReads} {owners : List OwnerRow} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
     {rust stage : Bool} (resolved : resolveMark name prior = some (m.region, body))
     (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
-    (run : ScopedRun m later owners body env h [] ctx after)
+    {initial : List OwnerLocal}
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after)
     (result : sourceVerdicts name prior later = some (rust, stage)) (ok : rust || stage) :
     (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
         readCell (rewind after m) a = readCell after a) ∧
     (∀ a c, readCell after a = some c → c.linear = true →
         readCell (rewind after m) a = some c) := by
   obtain ⟨_, _, rfl, opened, kept⟩ := resolve_origin resolved
-  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) clear name
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) (by simp [OwnerState.tracked]) clear name
   exact balanced_rewind_safe opened kept start matchesBody (trace _ (fun _ mem => mem)) result ok
 
 -- Two cells, taken in allocation order. The first take is not at the tip.
