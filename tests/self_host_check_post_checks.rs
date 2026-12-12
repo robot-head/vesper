@@ -310,6 +310,48 @@ impl Tally {
 }
 
 #[test]
+fn initialized_out_destinations_match_rust() {
+    for source in [
+        "fn init(out x:u64) {x=2;} fn main() -> u64 {let mut x:u64=1; init(out x); x}",
+        "copy struct T {x:u64} fn init(out x:u64) {x=2;} fn main() -> u64 {let mut t=T{x:1}; init(out t.x); t.x}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+        assert_eq!(diagnostics[0].code, "E1595");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
+fn uninit_resolves_lexical_bindings_before_storage() {
+    for source in [
+        "fn main() -> u64 { let uninit = 42u64; let x = uninit; x }",
+        "fn get(uninit:u64)->u64 {let mut x:u64=uninit;x} fn main()->u64 {get(42)}",
+        "fn main()->u64 {let (uninit,b)=(40u64,2u64);{let x=uninit;wrapping_add(x,b)}}",
+        "fn main()->u64 {match 42u64 {uninit=>{let x=uninit;x}}}",
+        "fn uninit()->u64 {42} fn main()->u64 {let x=uninit; x()}",
+        "fn get(uninit:u64)->u64 {uninit} fn main()->u64 {let mut z:u64=uninit;z=get(42);z}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
+fn complete_out_destinations_match_rust() {
+    for source in [
+        "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t:T=uninit; init(out t); t.x}",
+        "copy struct T {x:u64,y:u64} copy struct U {t:T} fn init(out u:U,b:bool) {if b {u.t.x=1;} else {u.t.x=2;} u.t.y=3;}",
+        "fn init(out x:u64) {x=2;} fn forward(out y:u64) {init(out y);}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn static_string_results_reach_post_checks() {
     let source = r#"
         fn literal() -> Str { "static" }
@@ -386,6 +428,41 @@ fn region_rewinds_match_rust() {
     let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
     let diagnostics = rust(&source).unwrap();
     assert!(diagnostics.iter().any(|d| d.code == "E0796"));
+}
+
+#[test]
+fn boxed_stream_item_is_the_trait_argument() {
+    const SOURCE: &str = r#"affine struct Source { ready: bool }
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+impl Stream[i64] for Source {
+    fn next(inout self) -> Option[i64] {
+        if !self.ready { return Option::None; }
+        self.ready = false;
+        Option::Some(42)
+    }
+}
+fn main() -> i64 {
+    let source: Box[dyn Stream[i64]] = Box::new(Source { ready: true });
+    let mut total = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}"#;
+    for source in [SOURCE.to_owned(), SOURCE.replace("i64", "u64")] {
+        let diagnostics = rust(&source).unwrap();
+        assert!(diagnostics.is_empty());
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
+    for source in [
+        SOURCE.replace("dyn Stream[i64]", "dyn Stream[bool]"),
+        SOURCE
+            .replace("main() -> i64", "main() -> u64")
+            .replace("total = 0;", "total = 0u64;"),
+    ] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "E0200");
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
 }
 
 #[test]
@@ -1153,22 +1230,38 @@ fn untyped_enum_rows_match_rust() {
     );
 }
 
-/// The `tests/reject` fixtures the Rust-free `check` answers, each with
-/// Rust's exact rows: whole-program rejections of function objects, vtable
-/// slots that pass function values (E0630) and unhandled effect operations
-/// (#6946). The others still decline (the ignored `reject_fixtures` test).
-const REJECT_FIXTURES: &[&str] = &[
+/// All #6946 whole-program rejections must match the Rust checker,
+/// including messages, related labels, help and source spans.
+const REJECT_FIXTURES: [&str; 29] = [
+    "dyn_box/boxed_calls_use_the_boxed_trait_arguments_rej1",
+    "dyn_box/elements_are_not_lent_to_replace_their_box_rej1",
+    "dyn_box/rejected_boxed_objects_rej10",
+    "dyn_box/rejected_boxed_objects_rej5",
+    "dyn_box/rejected_boxed_objects_rej7",
+    "dyn_box/rejected_boxed_objects_rej8",
+    "dyn_fn/rejected_function_objects_rej1",
     "dyn_fn/rejected_function_objects_rej2",
     "dyn_fn/rejected_function_objects_rej3",
+    "dyn_fn/rejected_function_objects_rej4",
     "dyn_fn/rejected_function_objects_rej5",
     "dyn_fn/rejected_function_objects_rej6",
+    "dyn_fn/rejected_function_objects_rej7",
     "dyn_fn/rejected_function_objects_rej8",
     "dyn_fn/rejected_function_objects_rej9",
     "dyn_fn/review_fixes_for_function_objects_rej1",
     "dyn_fn/review_fixes_for_function_objects_rej2",
     "dyn_fn/review_fixes_for_function_objects_rej3",
+    "dyn_fn/review_fixes_for_function_objects_rej4",
     "dyn_trait/function_values_in_slots_are_refused_rej1",
     "dyn_trait/function_values_in_slots_are_refused_rej2",
+    "source_models/explicit_model_paths_check_their_brand_rej1",
+    "source_models/explicit_model_paths_check_their_brand_rej3",
+    "source_traits/obligations_report_no_solution_ambiguity_and_overflow_rej3",
+    "source_traits/qualified_projection_arguments_constrain_selection_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej2",
+    "source_traits/unresolved_projections_cannot_escape_rej3",
+    "source_traits/unresolved_projections_cannot_escape_rej4",
 ];
 
 /// Sources a clean front end used to accept: an effect operation called
@@ -1185,9 +1278,25 @@ const WHOLE_PROGRAM_SOURCES: &[&str] = &[
     "struct C { n: i64 }\ntrait Next { fn next(inout self) -> i64; }\nimpl Next for C { fn next(in self) -> i64 { self.n } }\nstruct Shared { x: u64 }\nconst Shared: u64 = 1;\nfn main() -> i64 { 0 }\n",
 ];
 
+/// Use the full CLI chain here. The front-end-only differential hands
+/// Str placement to the world checks before it can report the loop error.
+#[test]
+fn invalid_iterables_match_rust() {
+    let dir = check_harness::repo().join("tests/reject/for_sequences");
+    for fixture in [
+        "rejected_loops_7.ves",
+        "rejected_loops_8.ves",
+        "rejected_loops_9.ves",
+    ] {
+        let source = std::fs::read_to_string(dir.join(fixture)).unwrap();
+        let expected = rust(&source).expect(fixture);
+        assert!(expected.iter().any(|d| d.code == "E0213"), "{fixture}");
+        assert_eq!(all(&source), Ok(hybrid_fields(&expected)), "{fixture}");
+    }
+}
+
 #[test]
 fn whole_program_rejections_match_rust() {
-    let _quiet = quiet_panics();
     let mut sources: Vec<(String, String)> = REJECT_FIXTURES
         .iter()
         .map(|name| {

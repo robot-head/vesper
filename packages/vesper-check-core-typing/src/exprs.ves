@@ -15,7 +15,8 @@
 
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::names::{
-    GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST, REGION_DEREF_WORD, STRUCT_BASE
+    OUT_INITIALIZE, OUT_STORAGE, GENERATOR_EXHAUST_METHOD, Names, OR_PATTERN, PATTERN_REST,
+    REGION_DEREF_WORD, STRUCT_BASE
 };
 use @vesper/check-data::types::{
     EffNode, Types, Vars, debug_type, default_type, substitute, vars_new, TyKind, TyMode
@@ -46,6 +47,7 @@ use self::report::{
     ANNOTATION_CLOSURE, ANNOTATION_LET, RESULT_NAME, annotation_site, bound_error, ctor_word, error,
     escape_error, fail, literal_range, mismatch, reported
 };
+use self::handler_groups::{assign_group};
 use self::handlers::{handle_expr, mark_unknown, rows_differ, write_rows};
 use self::unhandled::{
     callee_rows_unported, cannot_infer_row, declared_effect_rows, closure_observed, failure_here,
@@ -65,6 +67,11 @@ const NONE32: u32 = 4294967295;
 // What a `break` or `continue` cannot leave (`ControlFrame` of
 // src/loops/check.rs): a closure or function body, a handled body or a
 // handler clause.
+// A `region_calls` record: the callee's name, the count of region labels
+// written at the call, then those labels.
+pub const REGION_CALL_CALLEE: u64 = 0;
+pub const REGION_CALL_COUNT: u64 = 1;
+pub const REGION_CALL_HEADER: u64 = 2;
 pub const FLOOR_CLOSURE: u8 = 0;
 pub const FLOOR_BODY: u8 = 1;
 pub const FLOOR_CLAUSE: u8 = 2;
@@ -152,7 +159,7 @@ const E_CONTINUE: u8 = 21;
 // its pattern in mag's low half), x = body, a/n = clauses (the return
 // clause first); mag's high half is the row type of the handler's inferred
 // effects + 1, or 0 before inference.
-const E_HANDLE: u8 = 22;
+pub const E_HANDLE: u8 = 22;
 // `e?`: x = e.
 const E_TRY: u8 = 23;
 // `|params| body`: a = the closure's signature (a `fns` entry: parameters,
@@ -277,12 +284,12 @@ const REGION_PATH: Str = "Region::";
 const REGION_MARKER: Str = "$region";
 
 // Pattern kinds (patterns.ves).
-const P_WILD: u8 = 0;
-const P_BIND: u8 = 1;
+pub const P_WILD: u8 = 0;
+pub const P_BIND: u8 = 1;
 const P_TRUE: u8 = 2;
 const P_FALSE: u8 = 3;
 const P_LIT: u8 = 4;
-const P_TUPLE: u8 = 5;
+pub const P_TUPLE: u8 = 5;
 const P_CTOR: u8 = 6;
 const P_RANGE: u8 = 7;
 
@@ -543,11 +550,24 @@ copy struct BoundBytesView {
     name: u32
 }
 
-// A loop frame (`ControlFrame::Loop`): whether `break` takes a value, the
+pub copy struct StreamIteration {
+    pub start: u64,
+    pub item: u32
+}
+
+enum LoopForm: _ {
+    ValueLoop = 0,
+    RangeLoop = 1,
+    SequenceLoop = 2,
+    StreamLoop = 3,
+    LinearStreamLoop = 4
+}
+
+// A loop frame (`ControlFrame::Loop`): which exits are permitted, the
 // expected type, the join of the break values (NONE32 for `Never`), how
 // many exits it has, and where its break values start in `loop_values`.
 pub copy struct LoopF {
-    value: bool,
+    form: u64,
     expected: u32,
     result: u32,
     exits: u64,
@@ -610,6 +630,15 @@ pub struct Ck {
     // labels they name (both symbol + 1), innermost last.
     alias_from: ChunkSeq[u32],
     alias_to: ChunkSeq[u32],
+    // The renaming of a call's explicit region arguments (`f[a: Region](..)`):
+    // the callee's own region labels and the labels written for them, in
+    // force while the call's capabilities are resolved (`enter_regions`).
+    pub region_from: ChunkSeq[u32],
+    region_to: ChunkSeq[u32],
+    // For each such call: its callee's name symbol, the number of region
+    // arguments and their labels (symbol + 1), which the diagnostics check
+    // against the callee's source (`region_capture`).
+    pub region_calls: ChunkSeq[u32],
     handlers: u64,
     // Clauses and region bodies being checked, which a `return` cannot
     // leave (E0213), and handled bodies with handler state, whose linear
@@ -694,6 +723,9 @@ pub struct Ck {
     field_base_types: ChunkSeq[u32],
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
+    // The checker diagnoses an unknown selector without entering its
+    // body. Later ownership passes must honor that same lexical boundary.
+    rejected_clauses: ChunkSeq[u32],
     // expression id -> the binder start of the binding a name or place root
     // resolves to (`NONE64`: unresolved)
     ex_sites: ChunkSeq[u64],
@@ -762,8 +794,8 @@ pub struct Ck {
     // checked and moves to the round's `markers` once it is checked.
     pub markers: ChunkSeq[u64],
     fn_markers: ChunkSeq[u64],
-    // The start of the iterable of each `for` over an owned stream.
-    pub stream_iters: ChunkSeq[u64],
+    // Preserve item types even for wildcard patterns that bind no name.
+    pub stream_iters: ChunkSeq[StreamIteration],
     // The start of each owned linear stream iterable without an exhaustion
     // witness (E0302): the loop does not consume it.
     pub stream_failed: ChunkSeq[u64],
@@ -889,6 +921,9 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         catches: ChunkSeq::new[u64](),
         alias_from: ChunkSeq::new[u32](),
         alias_to: ChunkSeq::new[u32](),
+        region_from: ChunkSeq::new[u32](),
+        region_to: ChunkSeq::new[u32](),
+        region_calls: ChunkSeq::new[u32](),
         handlers: 0,
         no_return: 0,
         verification_scalar_handlers: false,
@@ -920,6 +955,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
         frozen_facts: ChunkSeq::new[u8](),
+        rejected_clauses: ChunkSeq::new[u32](),
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
@@ -947,7 +983,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         box_coercions: ChunkSeq::new[u64](),
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
-        stream_iters: ChunkSeq::new[u64](),
+        stream_iters: ChunkSeq::new[StreamIteration](),
         stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
@@ -1414,8 +1450,12 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
         ex.x = read_expr(inout reader, in bytes, inout ck);
         ex.z = read_expr(inout reader, in bytes, inout ck);
     } else if kind == E_ASSIGN {
-        // Whether it is compound (`+=` and the rest), the place, the value.
+        // Preserve a proven initializer separately from the operator.
         ex.y = n32(reader.word(in bytes));
+        if ex.y == OUT_INITIALIZE {
+            ex.b = OUT_INITIALIZE;
+            ex.y = 0;
+        }
         ex.x = read_expr(inout reader, in bytes, inout ck);
         ex.z = read_expr(inout reader, in bytes, inout ck);
         let target = ck.ex(ex.x);
@@ -1594,7 +1634,11 @@ fn read_expr(inout reader: Reader, in bytes: Slice[u8], inout ck: Ck) -> u32 {
             }
         }
     }
-    push_ex(inout ck, ex)
+    let id = push_ex(inout ck, ex);
+    if kind == E_HANDLE {
+        assign_group(inout ck, id);
+    }
+    id
 }
 
 // One signature of the function table: generics, parameters and result.
@@ -2134,7 +2178,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_ARRAY_WRITE {
         array_write(inout ck, ex)
     } else if ex.kind == E_LOOP {
-        let ty = loop_body(inout ck, ex.x, expected, true, NONE32, hole);
+        let ty = loop_body(inout ck, ex.x, expected, LoopForm::ValueLoop, NONE32, hole, NONE64);
         ty
     } else if ex.kind == E_HANDLE {
         handle_expr(inout ck, ex, expected)
@@ -2601,7 +2645,13 @@ pub fn request_label(inout ck: Ck, label: u32) -> u32 {
     if u8_at(in text, 0) == DOLLAR {
         return label;
     }
-    let alias = lookup_alias(in ck, label);
+    let mut source = label;
+    for i in 0..ck.region_from.len() {
+        if u32_at(in ck.region_from, i) == label {
+            source = u32_at(in ck.region_to, i);
+        }
+    }
+    let alias = lookup_alias(in ck, source);
     if alias == 0 {
         ck.skip = true;
     }
@@ -2863,6 +2913,9 @@ fn function_value(inout ck: Ck, sig: FnSig) -> u32 {
 }
 
 fn name_expr(inout ck: Ck, e: u32, ex: Ex, expected: u32) -> u32 {
+    if ck.ctx.names.spells(ex.x, in OUT_STORAGE.as_bytes()) {
+        return expected;
+    }
     let hole = ck.ctx.types.infer;
     let bind_index = lookup(in ck, ex.x);
     if bind_index != NONE32 {
@@ -3117,6 +3170,17 @@ fn probe_update(
     found
 }
 
+// `fip::active` for the constructed ADT: the built-in `Box[T]` prelude (no
+// source span, one generic, one variant), not a user struct of that name.
+fn is_prelude_box(inout ck: Ck, adt: Adt) -> bool {
+    if !adt.span_zero || adt.is_enum || adt.gn != 1 || adt.vn != 1 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(adt.name, inout text);
+    text_is(in text, BOX_HEAD)
+}
+
 // `Checker::construct`.
 fn construct(
     inout ck: Ck,
@@ -3144,6 +3208,14 @@ fn construct(
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
+    if is_prelude_box(inout ck, adt) {
+        error(
+            inout ck,
+            "E0800 Box[T] must be constructed with Box::new or Box::new_in_caller",
+            start,
+            end
+        );
+    }
     let generics = generic_names(in ck, adt);
     // A struct update's base is the last field; the others are replacements.
     let base = update_base(in ck, in fields, in values);
@@ -3420,8 +3492,12 @@ fn field_expr(inout ck: Ck, e: u32, ex: Ex) -> u32 {
     if root != NONE32 {
         let bind_index = lookup(in ck, root);
         if bind_index == NONE32 {
-            // `peek_type` of an unknown root, then `place`'s E0201: a
-            // qualified name (`Enum::Variant.x`) or a typo; not ported.
+            // A capability label has no value binding. If dispatch did
+            // not find its operation, Rust checks the field as a place.
+            if labeled_cap(inout ck, root) != NONE64 {
+                fail(inout ck, "E0201 unknown binding '$n'", w(root), 0, 0, ex.start, ex.end);
+                return hole;
+            }
             ck.skip = true;
             return hole;
         }
@@ -3514,6 +3590,10 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mut result = ck.ctx.types.unit;
+    // As in Stage 2's check_expr_value, a divergent initializer leaves
+    // later bindings and the tail to be checked. It supplies the block's
+    // result only when no tail is present.
+    let mut initializer_exit = NONE32;
     let mut byte_views = ChunkSeq::new[BoundBytesView]();
     for i in 0..w(ex.n) {
         if ck.skip {
@@ -3555,6 +3635,9 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 return hole;
             }
             expect_type(inout ck, ann, actual, value_ex.start, value_ex.end);
+            if ck.ctx.types.name(actual) == known.never {
+                initializer_exit = actual;
+            }
             // An array literal bound with an annotation takes its element
             // kind (`let t: [u32; 4] = [1, 2, 3, 4]`), as Stage 2 types it
             // (#2691).
@@ -3676,8 +3759,12 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             }
         }
     }
-    if ck.ctx.types.name(result) != known.never && ex.x != NONE32 {
-        result = expr_expected(inout ck, ex.x, expected);
+    if ck.ctx.types.name(result) != known.never {
+        if ex.x != NONE32 {
+            result = expr_expected(inout ck, ex.x, expected);
+        } else if initializer_exit != NONE32 {
+            result = initializer_exit;
+        }
     }
     for i in 0..byte_views.len() {
         if let Option::Some(view) = byte_views.try_get(i) {
@@ -4020,6 +4107,18 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     // A constructor pattern.
+    if boxed_object(in ck, ty) != NONE32 {
+        fail(
+            inout ck,
+            "E0631 cannot unpack the boxed object $t: its value's type is known only to its vtable; call its methods or lend it to a `dyn` parameter",
+            w(ty),
+            0,
+            0,
+            extra.start,
+            extra.end
+        );
+        return;
+    }
     let ctor = ctor_of(in ck, extra.qualifier, pat.name);
     if ctor == NONE64 {
         fail(
@@ -4270,7 +4369,11 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let left_node = ck.ctx.types.node(left_ty);
     let right_node = ck.ctx.types.node(right_ty);
-    let common = if left_node.kind == TyKind::Lit && right_node.kind == TyKind::Lit {
+    // Total integer operations use a concrete expected width for both
+    // operands and for the result, even when the left operand disagrees.
+    let common = if total_arithmetic && goal != hole {
+        goal
+    } else if left_node.kind == TyKind::Lit && right_node.kind == TyKind::Lit {
         let hi = lit_max(lit_of(left_node), lit_of(right_node));
         named(inout ck, default_kind(in ck, hi))
     } else if left_node.kind == TyKind::Lit {
@@ -4290,8 +4393,11 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     };
-    expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
-    expect_type(inout ck, common, right_ty, right_ex.start, right_ex.end);
+    // expr_expected already checked both operands against a concrete goal.
+    if !total_arithmetic || goal == hole {
+        expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
+        expect_type(inout ck, common, right_ty, right_ex.start, right_ex.end);
+    }
     if left_node.kind == TyKind::Lit {
         record(inout ck, ex.x, common);
     }
@@ -4835,14 +4941,22 @@ fn closure_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 param.end
             );
         }
+        // Source region labels in a written type name the capabilities in
+        // scope (`Checker::closure`'s `region_annotation`).
+        if region_active(inout ck) {
+            ty = region_annotation(inout ck, ty);
+        }
         params.push(ty);
         passes.push(param.pass);
     }
-    let result = if sig.result == hole && expects_fn {
+    let mut result = if sig.result == hole && expects_fn {
         expected_node.r
     } else {
         sig.result
     };
+    if region_active(inout ck) {
+        result = region_annotation(inout ck, result);
+    }
     // The captured values' modes (a lent closure's captures are borrows).
     let lent = ck.lent_closure == ex.start;
     closure_moves(inout ck, ex, lent);
@@ -5150,6 +5264,10 @@ fn record_catch(inout ck: Ck, name: u32, found: u64) {
     ck.catches.push(ck.request_end);
     ck.catches.push(widen_u64(name));
     ck.catches.push(handler);
+}
+
+pub fn is_handler_request(inout ck: Ck, label: u32) -> bool {
+    handler_start(inout ck, label) != NO_HANDLER
 }
 
 // The start of the handler whose capability label is `label` (`$cap<start>`),
@@ -5749,6 +5867,87 @@ pub fn effect_decl(in ck: Ck, name: u32) -> EffDecl {
     EffDecl { name: NONE32, generic_start: 0, generic_count: 0, op_start: 0, op_count: 0 }
 }
 
+// The binder sites recorded during clause typing distinguish captures from
+// clause patterns, local shadows and same-named bindings in other clauses.
+fn captures_outer(in ck: Ck, handler: Ex, bound: Bind) -> bool {
+    for i in 0..ck.exs.len() {
+        let use_site = ck.ex(n32(i));
+        if use_site.kind != E_NAME
+            || use_site.x != bound.name
+            || use_site.y != 0
+            || use_site.start < handler.start
+            || use_site.end > handler.end
+            || ex_site(in ck, n32(i)) != bound.site
+        {
+            continue;
+        }
+        for j in 0..w(handler.n) {
+            let clause = clause_at(in ck, add(w(handler.a), j));
+            let body = ck.ex(clause.body);
+            if body.start <= use_site.start && use_site.end <= body.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn capture_before(in ck: Ck, a: u32, b: u32) -> bool {
+    let an = ck.ctx.names.size(a);
+    let bn = ck.ctx.names.size(b);
+    for i in 0..an {
+        if i >= bn {
+            return false;
+        }
+        let x = ck.ctx.names.byte(a, i);
+        let y = ck.ctx.names.byte(b, i);
+        if x != y {
+            return x < y;
+        }
+    }
+    an < bn
+}
+
+// A mutable borrow cannot become a snapshot, even for a copy type.
+// Check the union of free names once, in the Rust environment's name order.
+pub fn check_clause_borrows(inout ck: Ck, handler: Ex) {
+    let mut captured = ChunkSeq::new[u32]();
+    for i in 0..ck.env.len() {
+        let b = binding(in ck, n32(i));
+        if b.pass == P_SINK
+            || b.pass == P_IN
+            || b.site == NONE64
+            || lookup(in ck, b.name) != n32(i)
+            || !captures_outer(in ck, handler, b)
+        {
+            continue;
+        }
+        let mut pos = captured.len();
+        captured.push(b.name);
+        while pos > 0 {
+            let prev = wrapping_sub(pos, 1);
+            let other = u32_at(in captured, prev);
+            if !capture_before(in ck, b.name, other) {
+                break;
+            }
+            let moved = captured.try_set(pos, other);
+            pos = prev;
+        }
+        let placed = captured.try_set(pos, b.name);
+    }
+    for i in 0..captured.len() {
+        fail(
+            inout ck,
+            "E0404 handler clause capture '$n' must be owned copy; thread unique resources through state",
+            w(u32_at(in captured, i)),
+            0,
+            0,
+            handler.start,
+            handler.end
+        );
+    }
+}
+
 pub fn clause_at(in ck: Ck, i: u64) -> ClauseX {
     match ck.clauses.try_get(i) {
         Option::Some(c) => c,
@@ -5898,12 +6097,21 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
 // `Checker::loop_body`: the body checked in a loop frame, with the `for`
 // pattern (`pat`, or NONE32) bound to `element`. A `loop` is the join of
 // its break values, or `Never` without a `break`; a `for` loop is `()`.
-fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, element: u32) -> u32 {
+fn loop_body(
+    inout ck: Ck,
+    body: u32,
+    expected: u32,
+    form: u64,
+    pat: u32,
+    element: u32,
+    iter_start: u64
+) -> u32 {
+    let value = form == LoopForm::ValueLoop;
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mark = ck.env.len();
     ck.loops.push(LoopF {
-        value: value,
+        form: form,
         expected: expected,
         result: NONE32,
         exits: 0,
@@ -5920,7 +6128,7 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     let frame = match ck.loops.pop() {
         Option::Some(f) => f,
         Option::None =>
-            LoopF { value: value, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
+            LoopF { form: form, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
     };
     if ck.skip {
         return hole;
@@ -5945,6 +6153,11 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
         }
     }
     ck.loop_values.truncate(frame.values_mark);
+    // A rejected break invalidates the consuming iteration plan. The
+    // ownership walk still checks the enclosing binding at scope exit.
+    if form == LoopForm::LinearStreamLoop && frame.exits != 0 {
+        ck.stream_failed.push(iter_start);
+    }
     if !value {
         // A `for` loop also ends when its range is exhausted.
         return ck.ctx.types.unit;
@@ -6223,6 +6436,19 @@ fn for_static_text(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     for_body(inout ck, ex, str_ty)
 }
 
+fn invalid_iterable(inout ck: Ck, ex: Ex, iter: Ex, actual: u32) -> u32 {
+    fail(
+        inout ck,
+        "E0213 'for' iterates a range, array, sequence, slice or stream, found $t",
+        w(actual),
+        0,
+        0,
+        iter.start,
+        iter.end
+    );
+    for_body(inout ck, ex, ck.ctx.types.infer)
+}
+
 fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let base = if iter.kind == E_INDEX && iter.y != 0 {
@@ -6230,6 +6456,14 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
     } else {
         iter
     };
+    if iter.kind == E_INT {
+        let actual = expr(inout ck, ex.x);
+        if !ck.skip && ck.ctx.types.kind(actual) == TyKind::Lit {
+            return invalid_iterable(inout ck, ex, iter, actual);
+        }
+        ck.skip = true;
+        return hole;
+    }
     // An array literal is evaluated once into a hidden binding the loop
     // owns (`Plan::Array { place: false }`); its elements must be copy and
     // of one resolved type.
@@ -6246,12 +6480,12 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         } else {
             array_element(in ck, actual)
         };
-        if element == NONE32
-            || unresolved(in ck.ctx.types, element)
-            || mode(inout ck, element) != TyMode::Copy
-        {
+        if element == NONE32 || unresolved(in ck.ctx.types, element) {
             ck.skip = true;
             return hole;
+        }
+        if mode(inout ck, element) != TyMode::Copy {
+            return non_copy_view(inout ck, ex, element);
         }
         return for_body(inout ck, ex, element);
     }
@@ -6282,16 +6516,7 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         && !unresolved(in ck.ctx.types, b.ty)
         && (int_kind(in ck, b.ty) != NONE32 || not_iterable(inout ck, b.ty))
     {
-        fail(
-            inout ck,
-            "E0213 'for' iterates a range, array, sequence, slice or stream, found $t",
-            w(b.ty),
-            0,
-            0,
-            iter.start,
-            iter.end
-        );
-        return for_body(inout ck, ex, hole);
+        return invalid_iterable(inout ck, ex, iter, b.ty);
     }
     // A sequence or array binding is iterated in place, by index, whatever
     // its pass (`Plan::Seq`/`Plan::Array { place: true }`); a slice must be
@@ -6323,6 +6548,19 @@ fn for_shared_slice(inout ck: Ck, ex: Ex, iter: Ex) -> u32 {
         mode(inout ck, element) == TyMode::Copy && !unresolved(in ck.ctx.types, element)
     };
     if !element_ok {
+        // A lent non-copy element can only bind a name or wildcard.
+        if lent_whole_seq
+            && element != NONE32
+            && !unresolved(in ck.ctx.types, element)
+            && mode(inout ck, element) == TyMode::Affine
+        {
+            let typed = expr(inout ck, ex.x);
+            if ck.skip || typed != b.ty {
+                ck.skip = true;
+                return hole;
+            }
+            return non_copy_view(inout ck, ex, element);
+        }
         // An interval view of a sequence place the function may change.
         if interval
             && seq_place
@@ -6371,6 +6609,15 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     }
     let mut f = inherent_index(inout ck, ty, method);
     let mut inherent = true;
+    let mut application = NONE32;
+    if f == NONE32 && pass == P_INOUT {
+        f = boxed_stub(inout ck, ty, method);
+        if f != NONE32 {
+            let object = boxed_object(in ck, ty);
+            application = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+            inherent = false;
+        }
+    }
     if f == NONE32 {
         // A sequence, slice or array is iterated before any stream is looked for.
         if is_seq(in ck, ty) || is_slice(in ck, ty) || array_element(in ck, ty) != NONE32 {
@@ -6411,6 +6658,17 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     let mut vars = vars_new();
     let known = ck.ctx.world.k;
     infer(inout ck.ctx.types, known, param.ty, ty, in generics, inout vars);
+    if application != NONE32 {
+        // The stub takes Self followed by the object's trait arguments.
+        // Fix them before substituting the item type, as for a direct call.
+        let tr = ck.ctx.types.node(application);
+        if generics.len() != inc(w(tr.n)) {
+            return NONE32;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
+    }
     for i in 0..generics.len() {
         if vars.get(u32_at(in generics, i)) == NONE32 {
             return NONE32;
@@ -6467,19 +6725,18 @@ fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
 }
 
 // A `for` over an owned stream: the loop variable binds each item.
-// An iterable that is a call is typed first: only a call whose result
-// converts with `into_stream` is followed (item NONE32 before typing).
+// Type an iterable call first. Its result may already be a stream, in
+// which case the direct next method takes precedence over into_stream.
 fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
     let mut item = known_item;
     if known_item == NONE32 && !ck.skip {
-        let converted = stream_conversion(inout ck, actual, ex.start);
-        item = if next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32 {
-            next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT)
-        } else {
-            NONE32
-        };
+        item = next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT);
+        if item == NONE32 {
+            let converted = stream_conversion(inout ck, actual, ex.start);
+            item = next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT);
+        }
         if item == NONE32 {
             ck.skip = true;
         }
@@ -6522,8 +6779,13 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     if ck.skip {
         return ck.ctx.types.infer;
     }
-    ck.stream_iters.push(start);
-    for_body(inout ck, ex, item)
+    ck.stream_iters.push(StreamIteration { start: start, item: item });
+    let form = if mode(inout ck, actual) == TyMode::Linear {
+        LoopForm::LinearStreamLoop
+    } else {
+        LoopForm::StreamLoop
+    };
+    for_body_text(inout ck, ex, item, form)
 }
 
 // The bounds of a range join to the loop variable's kind.
@@ -6594,17 +6856,17 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     extra_row(inout ck, iter.start, iter.start, element);
     let bool_ty = named(inout ck, known.bool_);
     extra_row(inout ck, iter.end, iter.end, bool_ty);
-    for_body_text(inout ck, ex, element, true)
+    for_body_text(inout ck, ex, element, LoopForm::RangeLoop)
 }
 
 // A `for` over a sequence, array, view or text binds its pattern through the
 // rewritten `let`, so a refutable pattern is the `let` row (`for_sequences`).
 fn for_body(inout ck: Ck, ex: Ex, element: u32) -> u32 {
-    for_body_text(inout ck, ex, element, false)
+    for_body_text(inout ck, ex, element, LoopForm::SequenceLoop)
 }
 
-// `range` names the range form, whose own check words the E0210 row.
-fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
+// Only sequence iteration is rewritten as a let before pattern checking.
+fn for_body_text(inout ck: Ck, ex: Ex, element: u32, form: u64) -> u32 {
     let pat_extra = ck.patx(ex.y);
     if !irrefutable(
         inout ck.ctx.types,
@@ -6614,7 +6876,7 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         ex.y,
         element
     ) {
-        if range {
+        if form != LoopForm::SequenceLoop {
             error(
                 inout ck,
                 "E0210 'for' pattern must be irrefutable",
@@ -6631,7 +6893,8 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         }
     }
     let unit = ck.ctx.types.unit;
-    loop_body(inout ck, ex.z, unit, false, ex.y, element)
+    let iter_start = ck.ex(ex.x).start;
+    loop_body(inout ck, ex.z, unit, form, ex.y, element, iter_start)
 }
 
 // `Checker::break_expr` in the innermost loop frame.
@@ -6649,7 +6912,7 @@ fn loop_frame(in ck: Ck, index: u64) -> LoopF {
         Option::Some(f) => f,
         Option::None =>
             LoopF {
-                value: false,
+                form: LoopForm::SequenceLoop,
                 expected: ck.ctx.types.infer,
                 result: NONE32,
                 exits: 0,
@@ -6692,8 +6955,16 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let index = wrapping_sub(depth, 1);
     let outer = loop_frame(in ck, index);
+    if outer.form == LoopForm::LinearStreamLoop {
+        error(
+            inout ck,
+            "E0302 'break' would leave an owned linear generator unexhausted. Use 'for ... in inout' to keep ownership.",
+            ex.start,
+            ex.end
+        );
+    }
     let actual = if ex.y != 0 {
-        if !outer.value {
+        if outer.form != LoopForm::ValueLoop {
             let value_ex = ck.ex(ex.x);
             error(
                 inout ck,
@@ -6719,7 +6990,7 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     // The value may itself break out of this loop: read the frame again.
     let mut frame = loop_frame(in ck, index);
     frame.exits = inc(frame.exits);
-    frame.result = if !frame.value {
+    frame.result = if frame.form != LoopForm::ValueLoop {
         ck.ctx.types.unit
     } else if frame.result == NONE32 {
         actual
@@ -6784,7 +7055,7 @@ fn assign_expr(inout ck: Ck, ex: Ex) -> u32 {
         return hole;
     }
     let target_ex = ck.ex(ex.x);
-    if mode(inout ck, expected) == TyMode::Linear {
+    if ex.b != OUT_INITIALIZE && mode(inout ck, expected) == TyMode::Linear {
         error(
             inout ck,
             "E0302 assignment cannot discard an existing linear value",
@@ -7609,7 +7880,7 @@ fn is_path_name(in ck: Ck, name: u32) -> bool {
 
 // Whether the special call `ex` is the fip prelude's `Box::new` or
 // `Box::new_in_caller` (`special_call` marks those only when it is active).
-fn is_box_new(in ck: Ck, ex: Ex) -> bool {
+pub fn is_box_new(in ck: Ck, ex: Ex) -> bool {
     let callee = ck.ex(ex.x);
     ex.y != 0
         && (is_qualified(in ck, callee.x, BOX_NEW)
@@ -7694,9 +7965,25 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if boxing_object {
         let concrete = default_type(inout ck.ctx.types, actual);
         if is_object(in ck, concrete) || is_dyn_generic(inout ck, concrete) {
-            error(inout ck, "E0631", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0631 cannot box a `dyn` value as $t: box the concrete value",
+                w(inner_expected),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else if mode(inout ck, concrete) > TyMode::Affine {
-            error(inout ck, "E0205", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0205 cannot box the linear type $t as $t: a trait object may be dropped, so its type must be at most affine",
+                w(concrete),
+                w(inner_expected),
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else {
             ck.fn_box_coercions.push(ex.start);
             ck.fn_box_coercions.push(ex.end);
@@ -7744,7 +8031,10 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         }
         let labeled = labeled_cap(inout ck, root);
         if labeled != NONE64 {
-            return labeled_op(inout ck, labeled, callee.y, ex);
+            if base.kind != E_NAME || path.len() != 0 {
+                return untyped_call(inout ck, e, ex);
+            }
+            return labeled_op(inout ck, labeled, callee.y, e, ex);
         }
         // An unknown capability label, or a qualified name.
         ck.skip = true;
@@ -7852,6 +8142,12 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    if inherent == NONE32 && method_index != NONE32 {
+        let object = boxed_object(in ck, receiver_ty);
+        let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+        let stub = ck.fsig(method_index);
+        return apply_specialized(inout ck, stub, ex, callee.x, expected, trait_ty);
+    }
     let method_index = if method_index == NONE32 {
         trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true, false)
     } else {
@@ -7861,12 +8157,27 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         return hole;
     }
     if method_index == NONE32 {
+        // A named receiver can still have no such field. Once inherent,
+        // object and trait lookup have all failed, check the callee as a
+        // value, just as for a place whose receiver type is unknown.
+        if !ck.skip && root != NONE32 && unknown_place_method(inout ck, ex) {
+            return untyped_call(inout ck, e, ex);
+        }
         if root == NONE32
             && ck.ex(callee.x).kind == E_CALL
             && !trait_method(in ck, callee.y)
-            && is_seq_or_slice(in ck, receiver_ty)
+            && !ck.skip
         {
-            return value_call(inout ck, ex, expected);
+            if is_seq_or_slice(in ck, receiver_ty) {
+                return value_call(inout ck, ex, expected);
+            }
+            // A function's declared result can have a callable field. Only
+            // discard arguments after proving the field is absent.
+            let mut step = ChunkSeq::new[u32]();
+            step.push(callee.y);
+            if field_path(inout ck, receiver_ty, in step) == NONE32 {
+                return untyped_call(inout ck, e, ex);
+            }
         }
         // An unanswered trait method (`trait_call`): queried, not typed.
         ck.skip = true;
@@ -8078,10 +8389,7 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
         || is_dyn_generic(inout ck, param.ty)
 }
 
-// `trait_call` on a boxed trait object (§7.3) of a trait without
-// arguments: its vtable stub `vtable$<Trait>$<method>` (`dyn_trait::
-// stub_name`), or NONE32. A trait with arguments (whose stub
-// `specialize_boxed_stub` instantiates) is not ported.
+// A boxed trait object's vtable stub. Its trait arguments are bound at the call.
 fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     let object = boxed_object(in ck, receiver_ty);
     if object == NONE32 {
@@ -8089,7 +8397,7 @@ fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     }
     let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
     let trait_node = ck.ctx.types.node(trait_ty);
-    if trait_node.kind != TyKind::Named || trait_node.n != 0 {
+    if trait_node.kind != TyKind::Named {
         return NONE32;
     }
     let mut stub = ChunkSeq::new[u8]();
@@ -8115,6 +8423,17 @@ pub fn fn_generics(in ck: Ck, sig: FnSig) -> ChunkSeq[u32] {
 // `Checker::apply` for an effect-free function; `receiver` is the method
 // receiver's expression, or NONE32.
 fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 {
+    apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
+}
+
+fn apply_specialized(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    receiver: u32,
+    expected: u32,
+    trait_ty: u32
+) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
@@ -8122,13 +8441,36 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     if expected != hole {
         infer(inout ck.ctx.types, known, sig.result, expected, in generics, inout vars);
     }
-    let types = explicit_types(in ck, ex);
+    if trait_ty != NONE32 {
+        // The vtable stub's first generic is Self. The rest are fixed by
+        // the object, even when the surrounding context expects another type.
+        let tr = ck.ctx.types.node(trait_ty);
+        if generics.len() != inc(w(tr.n)) {
+            ck.skip = true;
+            return hole;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
+    }
+    let types = if receiver == NONE32 {
+        generic_types(in ck, ex, sig)
+    } else {
+        explicit_types(in ck, ex)
+    };
+    // The region arguments' renaming is checked once, here.
+    enter_regions(inout ck, sig, ex, true);
+    leave_regions(inout ck);
+    if ck.skip {
+        return hole;
+    }
     let result_ty = apply_args(inout ck, sig, ex, receiver, in types, inout vars);
     unknown_result(inout ck, sig);
     if ck.skip {
         return hole;
     }
     set_request(inout ck, ex);
+    enter_regions(inout ck, sig, ex, false);
     if ck.frames.len() != 0 || handler_observing(in ck) {
         ck.effect_start = ex.start;
         ck.effect_end = ex.end;
@@ -8151,6 +8493,7 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
     }
     let substituted = substitute(inout ck.ctx.types, sig.inferred, in vars);
     if sig.inst_count == 0 || !has_row_type(in ck, substituted) {
+        leave_regions(inout ck);
         return substituted;
     }
     // `rename_capabilities(result, labels)`: the callee's capabilities in a
@@ -8173,11 +8516,13 @@ fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 
         };
         let label = resolve_label(inout ck, request, in args);
         if ck.skip {
+            leave_regions(inout ck);
             return hole;
         }
         from.push(function_capability(inout ck, sig.name, i));
         to.push(label);
     }
+    leave_regions(inout ck);
     relabel(inout ck, substituted, sig, RELABEL_RENAME, in from, in to)
 }
 
@@ -8207,6 +8552,128 @@ fn explicit_types(in ck: Ck, ex: Ex) -> ChunkSeq[u32] {
         types.push(u32_at(in ck.targs, add(w(ex.b), i)));
     }
     types
+}
+
+// The label (symbol + 1) a written type argument passes as a region
+// (`l: Region`: a closed row of the one unlabeled-argument `Region`
+// instance), or 0 (`regions::generics::region_argument`).
+fn region_argument(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Row {
+        return 0;
+    }
+    let row = ck.ctx.types.row(node.r2);
+    if row.n != 1 || row.tail != 0 {
+        return 0;
+    }
+    let eff = ck.ctx.types.effect_at(w(row.a));
+    if eff.n != 0 || !is_qualified(in ck, eff.name, REGION_EFFECT) {
+        return 0;
+    }
+    eff.label
+}
+
+// Whether `sig` takes region arguments: it has a region capability with a
+// label and no effect-row generic (`regions::generics::region_labels`).
+fn regional(in ck: Ck, sig: FnSig) -> bool {
+    if sig.row_tail != 0 {
+        return false;
+    }
+    // Any effect-row generic keeps the function's written arguments for itself.
+    for i in 0..w(sig.generic_count) {
+        if ck.gen(add(w(sig.generic_start), i)).row {
+            return false;
+        }
+    }
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.label != 0 && is_qualified(in ck, inst.name, REGION_EFFECT) {
+            return true;
+        }
+    }
+    false
+}
+
+// The written type arguments that are not region arguments of a call to a
+// function that takes them (`Specializer::calls` takes those out first).
+fn generic_types(in ck: Ck, ex: Ex, sig: FnSig) -> ChunkSeq[u32] {
+    let mut types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let takes = regional(in ck, sig) && ck.ex(ex.x).kind == E_NAME;
+    for i in 0..w(ex.m) {
+        let ty = u32_at(in ck.targs, add(w(ex.b), i));
+        if !takes || region_argument(in ck, ty) == 0 {
+            types.push(ty);
+        }
+    }
+    types
+}
+
+// The renaming a call's region arguments make (`Specializer::callee`): the
+// callee's region labels in row order take the labels written, so that
+// `f[a: Region]` runs `f` with `a` for its region. Set in `ck.region_from`
+// and `ck.region_to` until `leave_regions`. A call `Specializer` rejects
+// (E0799: too many arguments, one region twice, or an argument the callee
+// keeps as one of its own labels) skips; a call with none does nothing.
+fn enter_regions(inout ck: Ck, sig: FnSig, ex: Ex, record: bool) {
+    ck.region_from.truncate(0);
+    ck.region_to.truncate(0);
+    if ex.m == 0 || !regional(in ck, sig) || ck.ex(ex.x).kind != E_NAME {
+        return;
+    }
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(ex.m) {
+        let label = region_argument(in ck, u32_at(in ck.targs, add(w(ex.b), i)));
+        if label != 0 {
+            written.push(label);
+        }
+    }
+    if written.len() == 0 {
+        return;
+    }
+    let mut own: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..w(sig.inst_count) {
+        let inst = ck.inst(add(w(sig.inst_start), i));
+        if inst.label != 0 && is_qualified(in ck, inst.name, REGION_EFFECT) {
+            own.push(inst.label);
+        }
+    }
+    if written.len() > own.len() {
+        ck.skip = true;
+        return;
+    }
+    for i in 0..written.len() {
+        let label = u32_at(in written, i);
+        for k in inc(i)..written.len() {
+            if u32_at(in written, k) == label {
+                ck.skip = true;
+                return;
+            }
+        }
+        // The callee keeps its other region labels: one of them as an
+        // argument would be captured.
+        for k in written.len()..own.len() {
+            if u32_at(in own, k) == label {
+                ck.skip = true;
+                return;
+            }
+        }
+        ck.region_from.push(u32_at(in own, i));
+        ck.region_to.push(label);
+    }
+    if record {
+        // A record: the callee (REGION_CALL_CALLEE), the count of written
+        // labels (REGION_CALL_COUNT), then the labels (REGION_CALL_HEADER on).
+        ck.region_calls.push(sig.name);
+        ck.region_calls.push(n32(written.len()));
+        for i in 0..written.len() {
+            ck.region_calls.push(u32_at(in written, i));
+        }
+    }
+}
+
+fn leave_regions(inout ck: Ck) {
+    ck.region_from.truncate(0);
+    ck.region_to.truncate(0);
 }
 
 // The effect-operation arm of `Checker::call`: `Eff::op(args)` is applied
@@ -8265,7 +8732,7 @@ fn labeled_cap(inout ck: Ck, label: u32) -> u64 {
 
 // `label.op(args)`: the effect operation of the capability at `cap_index`,
 // with the capability's effect arguments, requiring that capability.
-fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, ex: Ex) -> u32 {
+fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, e: u32, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let cap = cap_at(in ck, cap_index);
     let label = cap_label(inout ck, cap_index);
@@ -8280,9 +8747,7 @@ fn labeled_op(inout ck: Ck, cap_index: u64, method: u32, ex: Ex) -> u32 {
         op_index(in ck, full)
     };
     if op == NONE32 {
-        // Not an operation of the effect: E0206 and friends, not ported.
-        ck.skip = true;
-        return hole;
+        return untyped_call(inout ck, e, ex);
     }
     let sig = ck.fsig(op);
     let marked = ck.frozen_facts.try_set(w(ex.x), FROZEN_CAPABILITY_CALLEE);
@@ -8581,22 +9046,29 @@ fn apply_args_loaned(
         }
         if param.pass == P_INOUT && place == NONE32 && arg_ex.kind == E_INDEX {
             if !boxed_element_place(inout ck, arg.expr, param) {
-                // Another element lent in place: not ported.
-                ck.skip = true;
-                return hole;
+                // A boxed element may lend its object but cannot be replaced.
+                let base_ty = peek_type(inout ck, arg_ex.x);
+                if ck.skip
+                    || !is_seq_or_slice(in ck, base_ty)
+                    || boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32
+                {
+                    ck.skip = true;
+                    return hole;
+                }
+            } else {
+                place = 0;
+                let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let root = place_of(in ck, arg_ex.x, inout base_path);
+                mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
             }
-            // `boxed_element_place`: the element of a place is lent in
-            // place (`Place::element`), borrowing the sequence `inout`.
-            place = 0;
-            let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let root = place_of(in ck, arg_ex.x, inout base_path);
-            mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
         }
         if param.pass == P_INOUT && place == NONE32 {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
         }
         let context = with_infer(in ck, in vars, in generics);
+        enter_regions(inout ck, sig, ex, false);
         let target = capability_target(inout ck, sig, param.ty, in context);
+        leave_regions(inout ck);
         note(inout ck, target);
         let projected = param.projections != 0;
         if projected && place == 0 {
@@ -8664,7 +9136,13 @@ fn apply_args_loaned(
         } else {
             checked
         };
-        if param.pass != P_SINK && place == NONE32 && mode(inout ck, actual) == TyMode::Linear {
+        // A lent closure owns nothing. Its linear mode above belongs to
+        // the parameter, so the caller has no temporary to consume.
+        if param.pass != P_SINK
+            && place == NONE32
+            && !lent
+            && mode(inout ck, actual) == TyMode::Linear
+        {
             error(
                 inout ck,
                 "E0302 bind a temporary linear value before borrowing it, then consume it explicitly",
@@ -8686,11 +9164,13 @@ fn apply_args_loaned(
         if param.pass == P_INOUT {
             ck.inout_loans = inc(ck.inout_loans);
         }
+        enter_regions(inout ck, sig, ex, false);
         let want = if has_row_type(in ck, param.ty) {
             capability_target(inout ck, sig, param.ty, in vars)
         } else {
             substitute(inout ck.ctx.types, param.ty, in vars)
         };
+        leave_regions(inout ck);
         if param.pass == P_INOUT && !compatible(in ck.ctx.types, known, actual, want) {
             error(
                 inout ck,
@@ -8721,16 +9201,20 @@ fn apply_args_loaned(
         let substituted = substitute(inout ck.ctx.types, param.ty, in vars);
         // Region arguments of parameter types name the callee's
         // capabilities; they are instantiated like its row.
+        enter_regions(inout ck, sig, ex, false);
         let target = if has_row_type(in ck, substituted) {
             region_target(inout ck, sig, substituted)
         } else {
             substituted
         };
         if ck.skip {
+            leave_regions(inout ck);
             return hole;
         }
         expect_type(inout ck, target, u32_at(in actuals, i), arg_ex.start, arg_ex.end);
-        if erased_capability(inout ck, sig, substituted, u32_at(in actuals, i)) {
+        let erased = erased_capability(inout ck, sig, substituted, u32_at(in actuals, i));
+        leave_regions(inout ck);
+        if erased {
             error(
                 inout ck,
                 "E0403 this parameter would erase a captured lexical capability; preserve it with an effect row or generic value type",
@@ -9003,6 +9487,7 @@ pub fn check_function(inout ck: Ck, fname: u32, start: u64, end: u64, body: u32,
     // capability.
     ck.alias_from.truncate(0);
     ck.alias_to.truncate(0);
+    leave_regions(inout ck);
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
         if inst.label != 0 {
