@@ -97,7 +97,12 @@ impl Checker<'_> {
             | crate::regions::TAKE_OPERATION
             | regions::REWIND_OPERATION
             | regions::COMMIT_OPERATION => 1,
-            regions::SET_OPERATION | regions::AT_OPERATION => 2,
+            regions::SET_OPERATION
+            | regions::AT_OPERATION
+            | regions::KEY_OPERATION
+            | regions::LOOKUP_OPERATION
+            | regions::REMOVE_OPERATION => 2,
+            regions::INSERT_OPERATION => 3,
             _ => usize::MAX,
         };
         if args.len() != arity {
@@ -134,7 +139,16 @@ impl Checker<'_> {
         let result = match op {
             op if regions::allocation_type(op).is_some() => {
                 let hint = regions::payload_parts(expected)
-                    .map(|(_, p)| p.clone())
+                    .map(|(_, p)| match p {
+                        Type::Tuple(items)
+                            if args.len() > 1
+                                && items.len() == args.len()
+                                && self.mode(p) != Mode::Copy =>
+                        {
+                            items[0].clone()
+                        }
+                        _ => p.clone(),
+                    })
                     .unwrap_or(Type::Infer);
                 let actual = self.expr_expected(&args[0].expr, env, Usage::Own, &hint);
                 if !args[0].explicit {
@@ -155,23 +169,31 @@ impl Checker<'_> {
                         args[0].expr.span.clone(),
                     );
                 }
-                if args.len() > 1 && self.mode(&payload) != Mode::Copy {
-                    self.error(
-                        "E0793",
-                        "unique storage takes one payload so take can consume it exactly once",
-                        span.clone(),
-                    );
-                }
                 for arg in &args[1..] {
                     let item = self.expr_expected(&arg.expr, env, Usage::Own, &payload);
                     self.expect_type(&payload, &item, arg.expr.span.clone());
+                    if !arg.explicit {
+                        self.record_place_marker(&arg.expr, &span, Pass::Sink, &item, env);
+                    }
                 }
+                // Keep the arity in the type of the unique handle. A single
+                // take transfers the entire product, and the ordinary tuple
+                // exhaustion rules then account for each element separately.
+                let payload = if args.len() > 1 && self.mode(&payload) != Mode::Copy {
+                    Type::Tuple(vec![payload; args.len()])
+                } else {
+                    payload
+                };
                 let name = regions::allocation_type(op).expect("allocation operation");
                 Type::Named(name.into(), vec![regions::region_row(&cap), payload])
             }
             regions::GET_OPERATION
             | regions::SET_OPERATION
             | regions::AT_OPERATION
+            | regions::KEY_OPERATION
+            | regions::INSERT_OPERATION
+            | regions::LOOKUP_OPERATION
+            | regions::REMOVE_OPERATION
             | regions::LEN_OPERATION
             | crate::regions::TAKE_OPERATION => {
                 let usage = if op == crate::regions::TAKE_OPERATION {
@@ -201,6 +223,16 @@ impl Checker<'_> {
                     return Type::Infer;
                 };
                 let payload = payload.clone();
+                if matches!(
+                    op,
+                    regions::KEY_OPERATION
+                        | regions::INSERT_OPERATION
+                        | regions::LOOKUP_OPERATION
+                        | regions::REMOVE_OPERATION
+                ) && boxed.name() != regions::ARENA_TYPE
+                {
+                    self.error("E0798", "expected a SlotArena", args[0].expr.span.clone());
+                }
                 if matches!(op, regions::AT_OPERATION | regions::LEN_OPERATION)
                     && !regions::collection(boxed.name())
                 {
@@ -225,7 +257,13 @@ impl Checker<'_> {
                 }
                 let mode = self.mode(&payload);
                 match op {
-                    regions::GET_OPERATION | regions::SET_OPERATION | regions::AT_OPERATION
+                    regions::GET_OPERATION
+                    | regions::SET_OPERATION
+                    | regions::AT_OPERATION
+                    | regions::KEY_OPERATION
+                    | regions::LOOKUP_OPERATION
+                    | regions::REMOVE_OPERATION
+                    | regions::INSERT_OPERATION
                         if mode != Mode::Copy =>
                     {
                         self.diagnostics.push(
@@ -256,14 +294,37 @@ impl Checker<'_> {
                     _ => {}
                 }
                 match op {
-                    regions::AT_OPERATION => {
-                        let index_ty = Type::named("u64");
+                    regions::AT_OPERATION
+                    | regions::KEY_OPERATION
+                    | regions::LOOKUP_OPERATION
+                    | regions::INSERT_OPERATION
+                    | regions::REMOVE_OPERATION => {
+                        let key =
+                            Type::Named(regions::NODE_TYPE.into(), vec![regions::region_row(&cap)]);
+                        let index_ty = if matches!(
+                            op,
+                            regions::LOOKUP_OPERATION | regions::REMOVE_OPERATION
+                        ) {
+                            key.clone()
+                        } else {
+                            Type::named("u64")
+                        };
                         let index = self.expr_expected(&args[1].expr, env, Usage::Own, &index_ty);
                         self.expect_type(&index_ty, &index, args[1].expr.span.clone());
-                        Type::Named(
-                            regions::REF_TYPE.into(),
-                            vec![regions::region_row(&cap), payload],
-                        )
+                        match op {
+                            regions::INSERT_OPERATION => {
+                                let item =
+                                    self.expr_expected(&args[2].expr, env, Usage::Own, &payload);
+                                self.expect_type(&payload, &item, args[2].expr.span.clone());
+                                key
+                            }
+                            regions::KEY_OPERATION => key,
+                            regions::REMOVE_OPERATION => payload,
+                            _ => Type::Named(
+                                regions::REF_TYPE.into(),
+                                vec![regions::region_row(&cap), payload],
+                            ),
+                        }
                     }
                     regions::LEN_OPERATION => Type::named("u64"),
                     regions::SET_OPERATION => {

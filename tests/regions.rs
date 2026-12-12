@@ -605,6 +605,55 @@ fn region_storage_preserves_brand_and_linear_mode() {
 }
 
 #[test]
+fn slot_keys_are_branded_and_cannot_access_unique_storage() {
+    rejects(
+        "fn main() -> i64 { region a { region b {
+        let k = a.key(a.slots(1), 0u64); b.remove(b.slots(2), k)
+    } } }",
+        "E0792",
+    );
+    rejects(
+        "fn main() -> i64 { region r { r.key(r.slots(1), 0u64) }; 0 }",
+        "E0791",
+    );
+    rejects(
+        "fn main() -> i64 { region r { let _ = r.key(r.slice(1), 0u64); 0 } }",
+        "E0798",
+    );
+    rejects(
+        "linear struct T { v: i64 } fn main() -> i64 { region r {
+        let xs = r.slots(T { v: 1 }, T { v: 2 }); let _ = r.key(xs, 0u64); 0
+    } }",
+        "E0793",
+    );
+}
+
+#[test]
+fn unique_collections_transfer_every_element_once() {
+    for op in ["slice", "slots"] {
+        let start = format!(
+            "linear struct T {{ v: i64 }} fn main() -> i64 {{ region r {{
+            let xs = r.{op}(T {{ v: 1 }}, T {{ v: 2 }});"
+        );
+        rejects(
+            &format!("{start} let (a, b) = r.take(sink xs); let T {{ v }} = a; v }} }}"),
+            "E0302",
+        );
+        rejects(&format!("{start} let _ = r.at(xs, 0u64); 0 }} }}"), "E0793");
+        rejects(
+            &format!("{start} let t = r.take(sink xs); let u = r.take(sink xs); 0 }} }}"),
+            "E0303",
+        );
+        assert_eq!(
+            both(&format!(
+                "{start} let (a, b) = r.take(sink xs); let T {{ v: x }} = a; let T {{ v: y }} = b; x +% y }} }}"
+            )),
+            "3"
+        );
+    }
+}
+
+#[test]
 fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
     for body in [
         "let pair = (r.box(1), 2); r.rewind(sink m); let (x, _) = pair; r.get(x)",

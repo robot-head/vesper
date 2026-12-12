@@ -67,7 +67,7 @@ const M_SLOTS: i32 = 8;
 const M_CURSOR: i32 = 16;
 const MARK: i64 = 24;
 
-const INDEX_BITS: i64 = 21;
+use crate::regions::{INDEX_BITS, INDEX_MASK};
 const MAX_SERIAL: i64 = 1 << (63 - INDEX_BITS);
 
 #[derive(Clone, Copy)]
@@ -112,6 +112,7 @@ pub const FUNCTIONS: [(&str, usize); crate::regions::RUNTIME_SYMBOLS] = [
     (crate::regions::LOAD_SYMBOL, 3),
     (crate::regions::STORE_SYMBOL, 4),
     (crate::regions::RELEASE_SYMBOL, 2),
+    (crate::regions::REKEY_SYMBOL, 2),
     (crate::regions::CHECKPOINT_SYMBOL, 1),
     (crate::regions::REWIND_SYMBOL, 2),
     (crate::regions::COMMIT_SYMBOL, 2),
@@ -251,6 +252,7 @@ pub fn define<M: Module>(m: &mut M) -> Result<(), String> {
             crate::regions::LOAD_SYMBOL => g.load_word(a[0], a[1], a[2]),
             crate::regions::STORE_SYMBOL => g.store_word(a[0], a[1], a[2], a[3]),
             crate::regions::RELEASE_SYMBOL => g.release(a[0], a[1]),
+            crate::regions::REKEY_SYMBOL => g.rekey(a[0], a[1]),
             crate::regions::CHECKPOINT_SYMBOL => g.checkpoint(a[0]),
             crate::regions::REWIND_SYMBOL => g.rewind(a[0], a[1]),
             crate::regions::COMMIT_SYMBOL => g.commit(a[0], a[1]),
@@ -417,6 +419,12 @@ impl<M: Module> Gen<'_, M> {
         self.b.switch_to_block(done);
     }
     fn close(&mut self, rec: ir::Value) {
+        // A resumed continuation can have already run its ordinary close.
+        // Zero is reserved for that path (open faults on a null result).
+        let close = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(rec, close, &[], done, &[]);
+        self.b.switch_to_block(close);
         let zero = self.k(0);
         self.check_discard(rec, zero);
         for off in [BASE, SLOTS, MARKS] {
@@ -424,6 +432,8 @@ impl<M: Module> Gen<'_, M> {
             self.call(self.imports.free, &[p]);
         }
         self.call(self.imports.free, &[rec]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
         self.ret0();
     }
     fn alloc(&mut self, rec: ir::Value, size: ir::Value, state: i64) {
@@ -488,7 +498,7 @@ impl<M: Module> Gen<'_, M> {
     }
     /// `vesper_region_resolve(rec, handle)`: the live slot entry or a fault.
     fn resolve_body(&mut self, rec: ir::Value, handle: ir::Value) {
-        let index = self.b.ins().band_imm(handle, (1 << INDEX_BITS) - 1);
+        let index = self.b.ins().band_imm(handle, INDEX_MASK as i64);
         let serial = self.b.ins().ushr_imm(handle, INDEX_BITS);
         let n = self.ld(rec, NSLOTS);
         let c = self
@@ -539,6 +549,24 @@ impl<M: Module> Gen<'_, M> {
         let at = self.word(rec, handle, index);
         self.st(value, at, 0);
         self.ret0();
+    }
+    fn rekey(&mut self, rec: ir::Value, handle: ir::Value) {
+        let entry = self
+            .call(self.imports.resolve, &[rec, handle])
+            .expect("resolve result");
+        let serial = self.ld(rec, SERIAL);
+        let exhausted =
+            self.b
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, serial, MAX_SERIAL);
+        self.fault_if(exhausted, Fault::Allocations);
+        self.st(serial, entry, S_SERIAL);
+        let next = self.b.ins().iadd_imm(serial, 1);
+        self.st(next, rec, SERIAL);
+        let index = self.b.ins().band_imm(handle, INDEX_MASK as i64);
+        let high = self.b.ins().ishl_imm(serial, INDEX_BITS);
+        let fresh = self.b.ins().bor(high, index);
+        self.ret(fresh);
     }
     fn release(&mut self, rec: ir::Value, handle: ir::Value) {
         let entry = self

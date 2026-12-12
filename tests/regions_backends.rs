@@ -13,9 +13,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use vesper::{check, native, parser, runtime::Runtime};
 
+const REGION_FAULT_STATUS: i32 = 70;
+
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 10] = [
+const PROGRAMS: [(&str, &str, &str); 13] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -125,11 +127,47 @@ fn main() -> i64 {
         "51",
     ),
     ("region_storage", include_str!("regions/storage.ves"), "42"),
+    (
+        "unique_collections",
+        include_str!("regions/unique.ves"),
+        "42",
+    ),
+    ("slot_reuse", include_str!("regions/slots.ves"), "42"),
+    ("cycle", include_str!("regions/cycle.ves"), "42"),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
-const FAULTS: [(&str, &str, &str); 2] = [
+const STALE: &str = "region handle is stale";
+const FAULTS: [(&str, &str, &str); 7] = [
+    (
+        "retired_alias",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let old = r.at(s, 0u64);
+         let _ = r.remove(s, r.key(s, 0u64)); let _ = r.insert(s, 0u64, 3); r.get(old) } }",
+        STALE,
+    ),
+    (
+        "retired_key",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let old = r.key(s, 0u64);
+         let _ = r.remove(s, old); let _ = r.insert(s, 0u64, 3); r.get(r.lookup(s, old)) } }",
+        STALE,
+    ),
+    (
+        "other_arena",
+        "fn main() -> i64 { region r { let s = r.slots(1, 2); let other = r.slots(3, 4);
+         r.remove(other, r.key(s, 1u64)) } }",
+        STALE,
+    ),
+    (
+        "occupied",
+        "fn main() -> i64 { region r { let s = r.slots(1); let _ = r.insert(s, 0u64, 3); 0 } }",
+        STALE,
+    ),
+    (
+        "vacant",
+        "fn main() -> i64 { region r { let s = r.slots(1); let _ = r.remove(s, r.key(s, 0u64)); let _ = r.at(s, 0u64); 0 } }",
+        STALE,
+    ),
     (
         "fault_bound",
         include_str!("fixtures/regions/fault_bound.ves"),
@@ -291,6 +329,42 @@ fn evaluator_jit_and_executables_agree() {
 }
 
 #[test]
+fn non_resuming_exit_checks_suspended_regions() {
+    // The front end rejects this program. Exercise the independent runtime
+    // backstop by sending the typed world directly to all three backends.
+    let c = checked(include_str!("regions/abandoned.ves"));
+    assert!(c.diagnostics.iter().any(|d| d.code == "E0402"));
+    const LIVE: &str = "linear region payload";
+    let mut runtime = Runtime::new(&c.world);
+    runtime.optimize = false;
+    let eval = runtime.run("main", vec![]).unwrap_err();
+    assert!(eval.contains(LIVE), "{eval}");
+    // Optimized IR independently rejects the live linear place (E0410).
+    assert!(native::jit(&c.world, "main").unwrap_err().contains("E0410"));
+    let jit = native::jit_with_options(&c.world, "main", false).unwrap_err();
+    assert!(jit.contains(LIVE), "{jit}");
+    if links_executables() {
+        let (bytes, _) = native::object_with_options(&c.world, "main", None, false).unwrap();
+        let temp = Temp::new();
+        let obj = temp.0.join("aborted.o");
+        let exe = temp.0.join("aborted");
+        std::fs::write(&obj, bytes).unwrap();
+        assert!(
+            Command::new("cc")
+                .arg(obj)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let run = Command::new(exe).output().unwrap();
+        assert_eq!(run.status.code(), Some(REGION_FAULT_STATUS));
+        assert!(String::from_utf8_lossy(&run.stderr).contains(LIVE));
+    }
+}
+
+#[test]
 fn run_time_faults_agree() {
     let link = links_executables();
     for (name, source, fault) in FAULTS {
@@ -304,7 +378,11 @@ fn run_time_faults_agree() {
         );
         if link {
             let (status, stderr) = executable(name, source);
-            assert_eq!(status, Some(70), "{name}: executable status");
+            assert_eq!(
+                status,
+                Some(REGION_FAULT_STATUS),
+                "{name}: executable status"
+            );
             assert!(
                 stderr.contains(&format!("vesper: native region fault: {fault}")),
                 "{name}: executable stderr: {stderr}"

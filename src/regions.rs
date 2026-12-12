@@ -11,10 +11,15 @@
 //! r.ref(value)      -> RegionRef[r, T]   allocate a reference
 //! r.slice(x, ...)   -> RegionSlice[r, T] fixed homogeneous sequence
 //! r.slots(x, ...)   -> SlotArena[r, T]   fixed arena of initialized slots
-//! r.len(c)          -> u64               number of initialized elements
+//! r.len(c)          -> u64               number of positions
 //! r.at(c, index)    -> RegionRef[r, T]   checked reference to a copy element
-//! Non-copy collections have one element, moved out by take. For copy
-//! collections get/set operate on the first element or an indexed reference.
+//! r.key(c, i)       -> NodeId[r]         current generation of a slot
+//! r.lookup(c, key)  -> RegionRef[r, T]   validate arena and generation
+//! r.remove(c, key)  -> T                 vacate a slot, invalidate aliases
+//! r.insert(c, i, x) -> NodeId[r]         fill a vacant position
+//! A take of a unique collection moves all elements out together, as a
+//! tuple for two or more elements. For copy collections get/set operate on
+//! the first element or an indexed reference.
 //! r.get(b)          -> T                 read a copy payload
 //! r.set(b, value)   -> Unit              overwrite a copy payload in place
 //! r.take(b)         -> T                 move an affine/linear payload out
@@ -99,6 +104,7 @@ pub const BOX_TYPE: &str = "RegionBox";
 pub const REF_TYPE: &str = "RegionRef";
 pub const SLICE_TYPE: &str = "RegionSlice";
 pub const ARENA_TYPE: &str = "SlotArena";
+pub const NODE_TYPE: &str = "NodeId";
 pub(crate) const BOX_OPERATION: &str = "box";
 pub(crate) const GET_OPERATION: &str = "get";
 pub(crate) const SET_OPERATION: &str = "set";
@@ -111,7 +117,11 @@ pub(crate) const SLICE_OPERATION: &str = "slice";
 pub(crate) const SLOTS_OPERATION: &str = "slots";
 pub(crate) const AT_OPERATION: &str = "at";
 pub(crate) const LEN_OPERATION: &str = "len";
-pub(crate) const RUNTIME_SYMBOLS: usize = 11;
+pub(crate) const KEY_OPERATION: &str = "key";
+pub(crate) const LOOKUP_OPERATION: &str = "lookup";
+pub(crate) const REMOVE_OPERATION: &str = "remove";
+pub(crate) const INSERT_OPERATION: &str = "insert";
+pub(crate) const RUNTIME_SYMBOLS: usize = 12;
 pub(crate) const OPEN_SYMBOL: &str = "vesper_region_open";
 pub(crate) const CLOSE_SYMBOL: &str = "vesper_region_close";
 pub(crate) const ALLOC_SYMBOL: &str = "vesper_region_alloc";
@@ -119,6 +129,7 @@ pub(crate) const ALLOC_LINEAR_SYMBOL: &str = "vesper_region_alloc_linear";
 pub(crate) const LOAD_SYMBOL: &str = "vesper_region_load";
 pub(crate) const STORE_SYMBOL: &str = "vesper_region_store";
 pub(crate) const RELEASE_SYMBOL: &str = "vesper_region_release";
+pub(crate) const REKEY_SYMBOL: &str = "vesper_region_rekey";
 pub(crate) const CHECKPOINT_SYMBOL: &str = "vesper_region_checkpoint";
 pub(crate) const REWIND_SYMBOL: &str = "vesper_region_rewind";
 pub(crate) const COMMIT_SYMBOL: &str = "vesper_region_commit";
@@ -126,6 +137,12 @@ pub(crate) const USED_SYMBOL: &str = "vesper_region_used";
 /// Collection handles name a word table: length, then checked child handles.
 pub(crate) const LENGTH_WORD: u64 = 0;
 pub(crate) const FIRST_ELEMENT: u64 = 1;
+/// The sign bit is never set in a live handle. Removing an element rotates
+/// its generation and reserves that handle in the table until insertion.
+pub(crate) const VACANT: u64 = 1 << (u64::BITS - 1);
+pub(crate) const INDEX_BITS: i64 = 21;
+pub(crate) const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
+pub(crate) const INVALID_HANDLE: u64 = u64::MAX;
 pub(crate) fn table_size(len: usize) -> usize {
     (len + FIRST_ELEMENT as usize) * store::SLOT_ALIGN
 }
@@ -150,7 +167,7 @@ pub const DEFAULT_CAPACITY: usize = 1 << 20;
 pub(crate) const TAKE_OPERATION: &str = "take";
 
 /// Region operations, in declaration order.
-pub const OPERATIONS: [&str; 13] = [
+pub const OPERATIONS: [&str; 17] = [
     BOX_OPERATION,
     GET_OPERATION,
     SET_OPERATION,
@@ -164,6 +181,10 @@ pub const OPERATIONS: [&str; 13] = [
     SLOTS_OPERATION,
     AT_OPERATION,
     LEN_OPERATION,
+    KEY_OPERATION,
+    LOOKUP_OPERATION,
+    REMOVE_OPERATION,
+    INSERT_OPERATION,
 ];
 
 /// Declaration of the built-in effect, added to a module's World when the
@@ -446,8 +467,11 @@ pub fn payload_parts(t: &Type) -> Option<(&str, &Type)> {
 }
 /// The region label of a normalized `Watermark`.
 pub fn watermark_label(t: &Type) -> Option<&str> {
+    handle_label(t, WATERMARK_TYPE)
+}
+fn handle_label<'a>(t: &'a Type, name: &str) -> Option<&'a str> {
     match t {
-        Type::Named(n, args) if n == WATERMARK_TYPE => match args.as_slice() {
+        Type::Named(n, args) if n == name => match args.as_slice() {
             [r] => row_label(r),
             _ => None,
         },
@@ -459,7 +483,7 @@ pub fn is_handle_type(t: &Type) -> bool {
     matches!(t, Type::Named(n, _) if is_handle_name(n))
 }
 pub fn is_handle_name(n: &str) -> bool {
-    is_payload_name(n) || n == WATERMARK_TYPE
+    is_payload_name(n) || matches!(n, WATERMARK_TYPE | NODE_TYPE)
 }
 pub fn is_payload_name(n: &str) -> bool {
     matches!(n, BOX_TYPE | REF_TYPE | SLICE_TYPE | ARENA_TYPE)
@@ -567,6 +591,8 @@ pub fn validate_type(t: &Type, span: Span) -> Option<Vec<Diagnostic>> {
             )
             .with_help(if is_payload_name(n) {
                 "supply the region label followed by the payload type"
+            } else if n == NODE_TYPE {
+                "write NodeId[r] for a slot key in region r"
             } else {
                 "write Watermark[r] for a checkpoint of region r"
             }),
@@ -641,6 +667,9 @@ pub fn mismatch(expected: &Type, actual: &Type, span: Span) -> Option<Diagnostic
     let cross = matches!(
         (payload_parts(expected), payload_parts(actual)),
         (Some((a, _)), Some((b, _))) if a != b
+    ) || matches!(
+        (handle_label(expected, NODE_TYPE), handle_label(actual, NODE_TYPE)),
+        (Some(a), Some(b)) if a != b
     ) || matches!(
         (watermark_label(expected), watermark_label(actual)),
         (Some(a), Some(b)) if a != b
@@ -731,8 +760,8 @@ impl Cut {
             let can_escape = match &e.kind {
                 ExprKind::Assign(_, _, rhs) => self.branded(world, rhs),
                 ExprKind::Call { callee, args, .. } => {
-                    let stores =
-                        matches!(&callee.kind, ExprKind::Field(_, op) if op == SET_OPERATION);
+                    let stores = matches!(&callee.kind, ExprKind::Field(_, op)
+                        if matches!(op.as_str(), SET_OPERATION | INSERT_OPERATION));
                     // A closure may already capture an older cell. Method
                     // receivers can carry an implicit mutable borrow.
                     let captured = self.branded(world, callee)
@@ -749,7 +778,7 @@ impl Cut {
                             // mutate that storage through the region capability.
                             a.pass == Pass::Inout
                                 || receiver
-                                || (stores && i == 1)
+                                || (stores && i + 1 == args.len())
                                 || (matches!(callee.kind, ExprKind::Name(_))
                                     && ty_of(world, &a.expr)
                                         .is_some_and(|t| contains_storage_of(t, &self.cap)))
