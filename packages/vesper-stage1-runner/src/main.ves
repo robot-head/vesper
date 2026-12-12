@@ -82,7 +82,11 @@ const PROTOCOL_WORDS: Str = "words";
 const MANIFEST_HEAD: Str = "[package]\nname = \"@stage1/program\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\", \"Ffi[StdFs]\"]\n\n[dependencies]\n\"@vesper-std/fs\" = { version = \"^0.1\", path = \"";
 const MANIFEST_TAIL: Str = "\" }\n";
 const PACKAGE_IMPORTS: Str = "use @vesper-std/fs::{IoError, write_stdout};\n";
-const PRINTING_MAIN: Str = "\npub fn main() -> u64 eff [Ffi[StdFs]] {\n    let stage1_word = wrapping_u64(stage1_entry());\n    let mut stage1_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();\n    for stage1_i in 0..8 {\n        stage1_bytes.push(wrapping_u8(wrapping_shr_u64(stage1_word, wrapping_u32(wrapping_mul(stage1_i, 8))) & 255));\n    }\n    handle Fail[IoError] in {\n        write_stdout(in stage1_bytes.as_slice());\n        0\n    } with {\n        return v => v,\n        raise(e, r) => 1,\n    }\n}\n";
+// The printing main is spliced from these around the runner's own protocol constants.
+const PRINTING_MAIN_HEAD: Str = "\npub fn main() -> u64 eff [Ffi[StdFs]] {\n    let stage1_word = wrapping_u64(stage1_entry());\n    let mut stage1_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();\n    for stage1_i in 0..";
+const PRINTING_MAIN_SHIFT: Str = " {\n        stage1_bytes.push(wrapping_u8(wrapping_shr_u64(stage1_word, wrapping_u32(wrapping_mul(stage1_i, ";
+const PRINTING_MAIN_MASK: Str = "))) & ";
+const PRINTING_MAIN_TAIL: Str = "));\n    }\n    handle Fail[IoError] in {\n        write_stdout(in stage1_bytes.as_slice());\n        0\n    } with {\n        return v => v,\n        raise(e, r) => 1,\n    }\n}\n";
 const PURE_MAIN: Str = "\npub fn main() -> i64 { stage1_entry() }\n";
 
 fn copy_of(in text: Str) -> ChunkSeq[u8] {
@@ -298,12 +302,26 @@ struct Program {
     probe: ChunkSeq[u8],
 }
 
-// The program's text with `before` ahead of it and `main` after it.
+// The main of the printing package: it writes the entry's result as WORD_BYTES
+// little-endian bytes of BYTE_BITS bits, the protocol the runner reads back.
+fn printing_main() -> ChunkSeq[u8] {
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.extend(in PRINTING_MAIN_HEAD.as_bytes());
+    push_decimal(inout r#out, WORD_BYTES);
+    r#out.extend(in PRINTING_MAIN_SHIFT.as_bytes());
+    push_decimal(inout r#out, BYTE_BITS);
+    r#out.extend(in PRINTING_MAIN_MASK.as_bytes());
+    push_decimal(inout r#out, BYTE_MASK);
+    r#out.extend(in PRINTING_MAIN_TAIL.as_bytes());
+    r#out
+}
+
+// The program's text with `before` ahead of it and `main_text` after it.
 fn program_text(
     in setup: Setup,
     in program: Program,
     in before: Str,
-    in main_text: Str
+    in main_text: Slice[u8]
 ) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.extend(in before.as_bytes());
@@ -311,7 +329,7 @@ fn program_text(
     r#out.extend(in source_module(in program.input.as_slice()).as_slice());
     r#out.extend(in program.probe.as_slice());
     r#out.extend(in program.entry.as_bytes());
-    r#out.extend(in main_text.as_bytes());
+    r#out.extend(in main_text);
     r#out
 }
 
@@ -333,7 +351,8 @@ fn write_package(
     if !write_file(in manifest_path.as_slice(), in manifest.as_slice()) {
         return false;
     }
-    let text = program_text(in setup, in program, PACKAGE_IMPORTS, PRINTING_MAIN);
+    let printing = printing_main();
+    let text = program_text(in setup, in program, PACKAGE_IMPORTS, in printing.as_slice());
     let source_path = join(in directory, PACKAGE_SOURCE);
     write_file(in source_path.as_slice(), in text.as_slice())
 }
@@ -400,7 +419,7 @@ fn measure(in setup: Setup, in program: Program) -> bool eff [Ffi[StdProcess], F
     }
     // The evaluator runs the single file whose `main` returns the entry's word; it prints it.
     let pure = named(in work, in name, PURE_SUFFIX);
-    let pure_text = program_text(in setup, in program, "", PURE_MAIN);
+    let pure_text = program_text(in setup, in program, "", PURE_MAIN.as_bytes());
     if !write_file(in pure.as_slice(), in pure_text.as_slice()) {
         return false;
     }
