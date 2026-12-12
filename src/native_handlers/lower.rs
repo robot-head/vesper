@@ -36,6 +36,9 @@ const ALLOC_ARITY: usize = 2;
 const FAULT_ARITY: usize = 2;
 const RUN_ARITY: usize = 3; // entry, product copier, destination
 const COPY_ARITY: usize = 2; // arena value, destination
+const ACCESS_ARITY: usize = 3; // runtime, root slot, copy path for writing
+const BORROW_WORDS: usize = 2; // accessor code and root slot
+const BORROW_ROOT: i32 = WORD_BYTES;
 const COPY_RESULT: &str = "$copy_result";
 pub(super) const ENUM_WORDS: usize = 2;
 const TAG: i32 = 0;
@@ -289,6 +292,11 @@ fn function_type(t: &Type) -> Option<FunctionParts<'_>> {
 
 /// A function body still to be defined.
 enum Pending {
+    Access {
+        name: String,
+        path: Vec<Projection>,
+        parent: bool,
+    },
     Source(String),
     Adapter(String),
     /// A continuation passed to another function as a one-shot closure.
@@ -309,6 +317,7 @@ enum Pending {
     },
     Lambda {
         name: String,
+        result: Type,
         params: Vec<(String, Pass, Type)>,
         row: Vec<Effect>,
         captures: Vec<(String, Kind)>,
@@ -596,6 +605,7 @@ impl<'w, M: Module> Lowering<'w, M> {
                 name, outer, arity, ..
             } => (name.clone(), CLOSURE_PREFIX + outer + arity),
             Pending::Body { name, .. } => (name.clone(), BODY_ARITY),
+            Pending::Access { name, .. } => (name.clone(), ACCESS_ARITY),
             Pending::Clause { name, .. } => (name.clone(), CLAUSE_ARITY),
             Pending::Ret { name, .. } => (name.clone(), RETURN_ARITY),
         };
@@ -646,6 +656,7 @@ struct Local {
     /// Shared slot for a handled body's enclosing local or an inout
     /// parameter. The caller also reads the slot on an abort.
     cell: Option<(Variable, i32)>,
+    borrow: Option<Variable>,
     /// An operation pattern borrows a path into the caller's live slot.
     path: Vec<Projection>,
 }
@@ -705,7 +716,7 @@ struct FnCx<'l, 'w, 'f, M: Module> {
     resume: Option<(String, Variable, bool)>,
     tail_calls: BTreeSet<(usize, usize)>,
     current_loop: Option<LoopTargets>,
-    local_return: bool,
+    local_return: Option<Type>,
     /// Returns 0 at once (unwinding).
     bail: ir::Block,
 }
@@ -723,7 +734,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
             resume: None,
             tail_calls: BTreeSet::new(),
             current_loop: None,
-            local_return: false,
+            local_return: None,
             bail,
         }
     }
@@ -739,6 +750,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
             var,
             kind,
             cell: None,
+            borrow: None,
             path: Vec::new(),
         });
     }
@@ -756,8 +768,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
     /// Assign a local, writing through to its cell if it has one.
     fn assign(&mut self, local: &Local, v: ir::Value) -> Result<()> {
         self.b.def_var(local.var, v);
-        if let Some((cells, offset)) = local.cell {
-            let cells = self.b.use_var(cells);
+        if let Some((cells, offset)) = self.local_slot(local, true) {
             let mut parents = Vec::new();
             if !local.path.is_empty() {
                 let mut base = self.load(cells, offset);
@@ -795,6 +806,23 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
     fn cell_address(&mut self, cell: (Variable, i32)) -> ir::Value {
         let base = self.b.use_var(cell.0);
         self.b.ins().iadd_imm(base, i64::from(cell.1))
+    }
+    fn local_slot(&mut self, local: &Local, write: bool) -> Option<(ir::Value, i32)> {
+        if let Some(borrow) = local.borrow {
+            let descriptor = self.b.use_var(borrow);
+            return Some((self.access(descriptor, write), 0));
+        }
+        local.cell.map(|(v, offset)| (self.b.use_var(v), offset))
+    }
+
+    fn access(&mut self, descriptor: ir::Value, write: bool) -> ir::Value {
+        let code = self.load(descriptor, 0);
+        let root = self.load(descriptor, BORROW_ROOT);
+        let rt = self.b.use_var(self.rt);
+        let mode = self.iconst(i64::from(write));
+        let sig = self.b.import_signature(self.l.signature(ACCESS_ARITY));
+        let call = self.b.ins().call_indirect(sig, code, &[rt, root, mode]);
+        self.b.inst_results(call)[0]
     }
     fn slot(&mut self, value: ir::Value) -> ir::Value {
         let ptr = self.alloc(1);
@@ -906,10 +934,44 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
 
     fn body(&mut self, p: Pending) -> Result<ir::Value> {
         let world = self.l.world;
-        self.local_return = matches!(p, Pending::Source(_) | Pending::Lambda { .. });
         let (value, done) = match p {
+            Pending::Access { path, parent, .. } => {
+                let args = self.entry(ACCESS_ARITY);
+                let mut slot = args[1];
+                if parent {
+                    let code = self.load(slot, 0);
+                    let root = self.load(slot, BORROW_ROOT);
+                    let sig = self.b.import_signature(self.l.signature(ACCESS_ARITY));
+                    let call =
+                        self.b
+                            .ins()
+                            .call_indirect(sig, code, &[args[0], root, args[VALUE_SLOT]]);
+                    slot = self.b.inst_results(call)[0];
+                }
+                // Re-resolve from the current root on every access. When writing,
+                // copy each parent before exposing the mutable leaf slot.
+                for field in path {
+                    let old = self.load(slot, 0);
+                    let copy = self.b.create_block();
+                    let next = self.b.create_block();
+                    self.b.ins().brif(args[VALUE_SLOT], copy, &[], next, &[]);
+                    self.b.switch_to_block(copy);
+                    self.b.seal_block(copy);
+                    let offset = field_offset(field.index)?;
+                    let leaf = self.load(old, offset);
+                    let new = self.replace_field(old, field, leaf)?;
+                    self.store(slot, 0, new);
+                    self.b.ins().jump(next, &[]);
+                    self.b.switch_to_block(next);
+                    self.b.seal_block(next);
+                    let current = self.load(slot, 0);
+                    slot = self.b.ins().iadd_imm(current, i64::from(offset));
+                }
+                (slot, ())
+            }
             Pending::Source(name) => {
                 let f = self.l.source(&name)?;
+                self.local_return = Some(f.result.clone());
                 let row = row(world, &f.effects)?;
                 let params = self.entry(1 + row.len() + f.params.len());
                 self.bind_row(&row, &params[1..1 + row.len()]);
@@ -976,6 +1038,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                 (self.b.inst_results(call)[0], ())
             }
             Pending::Lambda {
+                result,
                 params,
                 row,
                 captures,
@@ -990,7 +1053,8 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                 {
                     self.parameter(name, *pass, ty, *v);
                 }
-                (self.expr(&body, None)?, ())
+                self.local_return = Some(result.clone());
+                (self.expr(&body, Some(&result))?, ())
             }
             Pending::Body {
                 captures,
@@ -1032,7 +1096,8 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                     let value = if *pass == Pass::Sink {
                         word
                     } else {
-                        self.load(word, 0)
+                        let slot = self.access(word, false);
+                        self.load(slot, 0)
                     };
                     let slot = (*pass != Pass::Sink).then(|| self.var(word));
                     self.bind_fields(pat, kind.clone(), value, slot, &mut Vec::new())?;
@@ -1179,7 +1244,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                 self.bind(name, kind, v);
                 if let Some(ptr) = slot {
                     let local = self.locals.last_mut().expect("pattern binding");
-                    local.cell = Some((ptr, 0));
+                    local.borrow = Some(ptr);
                     local.path.clone_from(path);
                 }
             }
@@ -1238,6 +1303,23 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
     }
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<ir::Value> {
+        let v = self.raw_expr(e, expected)?;
+        // Branches and blocks pass the expected type to their individual
+        // result expressions. Adapting again at the join would shift arguments twice.
+        match expected {
+            Some(to)
+                if !matches!(
+                    e.kind,
+                    ExprKind::Block { .. } | ExprKind::If { .. } | ExprKind::Match { .. }
+                ) =>
+            {
+                self.coerce(e, v, to)
+            }
+            _ => Ok(v),
+        }
+    }
+
+    fn raw_expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<ir::Value> {
         match &e.kind {
             ExprKind::Literal(Literal::Int(n)) => {
                 let kind = expected.map(Kind::of).unwrap_or_else(|| self.kind(e));
@@ -1252,7 +1334,11 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
             ExprKind::Tuple(items) => {
                 let ptr = self.alloc(items.len());
                 for (index, item) in items.iter().enumerate() {
-                    let value = self.expr(item, None)?;
+                    let ty = match expected.or_else(|| self.ty(e)) {
+                        Some(Type::Tuple(types)) => types.get(index),
+                        _ => None,
+                    };
+                    let value = self.expr(item, ty)?;
                     self.store(ptr, field_offset(index)?, value);
                 }
                 Ok(ptr)
@@ -1293,7 +1379,10 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
             ExprKind::Binary(op, a, b) => self.binary(e, op, a, b),
             ExprKind::Assign(op, place, value) => {
                 let v = if op == "=" {
-                    self.expr(value, None)?
+                    match self.kind(place) {
+                        Kind::Function(t) => self.expr(value, Some(&t))?,
+                        _ => self.expr(value, None)?,
+                    }
                 } else {
                     let arith = op.trim_end_matches('=');
                     let combined = Expr {
@@ -1368,11 +1457,11 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                 Ok(self.unreachable_tail())
             }
             ExprKind::Return(result) => {
-                if !self.local_return {
+                let Some(ty) = self.local_return.clone() else {
                     return unsupported("return across a handler boundary");
-                }
+                };
                 let v = match result {
-                    Some(e) => self.expr(e, None)?,
+                    Some(e) => self.expr(e, Some(&ty))?,
                     None => self.iconst(0),
                 };
                 self.b.ins().return_(&[v]);
@@ -1479,12 +1568,10 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
     }
 
     fn name(&mut self, n: &str) -> Result<ir::Value> {
-        if let Some(l) = self.lookup(n) {
-            if let Some((slot, offset)) = l.cell {
-                let path = l.path.clone();
-                let base = self.b.use_var(slot);
+        if let Some(l) = self.lookup(n).cloned() {
+            if let Some((base, offset)) = self.local_slot(&l, false) {
                 let mut value = self.load(base, offset);
-                for field in path {
+                for field in l.path {
                     value = self.load(value, field_offset(field.index)?);
                 }
                 return Ok(value);
@@ -1914,7 +2001,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
             } else if *pass == Pass::Out {
                 return unsupported("out parameters");
             } else {
-                out.push(self.coerce(&a.expr, v, ty)?);
+                out.push(v);
             }
         }
         Ok(out)
@@ -2054,7 +2141,6 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
                 let payload = self.alloc(fields.len());
                 for (index, (arg, (_, ty))) in args.iter().zip(fields).enumerate() {
                     let value = self.expr(&arg.expr, Some(&ty))?;
-                    let value = self.coerce(&arg.expr, value, &ty)?;
                     self.store(payload, field_offset(index)?, value);
                 }
                 return Ok(self.enum_value(tag, payload));
@@ -2156,6 +2242,58 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         }))
     }
 
+    // A borrowed operation argument outlives the perform call when the
+    // clause keeps working after resume. Keep its root and field path live.
+    fn operation_borrow(&mut self, e: &Expr, pass: Pass, ty: &Type) -> Result<ir::Value> {
+        let mut base = e;
+        let mut path = Vec::new();
+        while let ExprKind::Field(owner, name) = &base.kind {
+            let fields = self.layout(&self.kind(owner))?;
+            let Some(index) = fields.iter().position(|(n, _)| n == name) else {
+                return unsupported(format!("borrow of field {name}"));
+            };
+            path.push(Projection {
+                fields: fields.len(),
+                index,
+            });
+            base = owner;
+        }
+        let mut parent = false;
+        let root = if let ExprKind::Name(name) = &base.kind
+            && let Some(local) = self.lookup(name).cloned()
+            && (local.cell.is_some() || local.borrow.is_some())
+            && !matches!(ty, Type::Function { .. })
+        {
+            path.extend(local.path.iter().rev().copied());
+            if let Some(descriptor) = local.borrow {
+                if path.is_empty() {
+                    return Ok(self.b.use_var(descriptor));
+                }
+                parent = true;
+                self.b.use_var(descriptor)
+            } else {
+                self.cell_address(local.cell.expect("live cell"))
+            }
+        } else if pass == Pass::In {
+            path.clear();
+            let v = self.expr(e, Some(ty))?;
+            self.slot(v)
+        } else {
+            return unsupported("operation requires a live inout place");
+        };
+        path.reverse();
+        let name = self.l.fresh("access");
+        let id = self.l.declare(&name, ACCESS_ARITY)?;
+        self.l
+            .pending
+            .push_back(Pending::Access { name, path, parent });
+        let descriptor = self.alloc(BORROW_WORDS);
+        let code = self.func_addr(id);
+        self.store(descriptor, 0, code);
+        self.store(descriptor, BORROW_ROOT, root);
+        Ok(descriptor)
+    }
+
     fn perform(
         &mut self,
         decl: &EffectDecl,
@@ -2197,24 +2335,19 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         else {
             return invalid(format!("no handler for {effect} in scope"));
         };
-        let params: Vec<_> = decl.ops[index]
-            .params
-            .iter()
-            .map(|p| (p.pass, p.ty.clone()))
-            .collect();
-        let mut writes = Vec::new();
-        let mut values = self.args(args, &params, &mut writes)?;
-        for ((arg, (pass, _)), word) in args.iter().zip(&params).zip(&mut values) {
-            if *pass == Pass::In {
-                *word = match &arg.expr.kind {
-                    ExprKind::Name(n)
-                        if let Some(cell) = self.lookup(n).and_then(Local::direct_cell) =>
-                    {
-                        self.cell_address(cell)
-                    }
-                    _ => self.slot(*word),
-                };
-            }
+        let params = &decl.ops[index].params;
+        if args.len() != params.len() {
+            return unsupported("operation argument arity");
+        }
+        let mut values = Vec::new();
+        for (arg, param) in args.iter().zip(params) {
+            values.push(match param.pass {
+                Pass::Sink => self.expr(&arg.expr, Some(&param.ty))?,
+                Pass::In | Pass::Inout => {
+                    self.operation_borrow(&arg.expr, param.pass, &param.ty)?
+                }
+                Pass::Out => return unsupported("out operation parameter"),
+            });
         }
         let buffer = self.alloc(values.len());
         for (i, v) in values.iter().enumerate() {
@@ -2225,7 +2358,6 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         let op = self.iconst(index as i64);
         let count = self.iconst(values.len() as i64);
         let v = self.call_runtime(self.l.runtime.perform, &[rt, cap, op, buffer, count]);
-        self.read_back(writes)?;
         self.check_unwind();
         Ok(v)
     }
@@ -2310,7 +2442,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         let Some(t) = self.ty(e).cloned() else {
             return invalid("closure without a type");
         };
-        let Some((types, _, effects)) = function_type(&t) else {
+        let Some((types, result, effects)) = function_type(&t) else {
             return invalid("closure of a non-function type");
         };
         if types.len() != params.len() {
@@ -2334,6 +2466,7 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         }
         self.l.pending.push_back(Pending::Lambda {
             name,
+            result: result.clone(),
             // Unannotated parameters take their type from the closure's.
             params: params
                 .iter()
