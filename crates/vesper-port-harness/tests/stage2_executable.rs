@@ -44,6 +44,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("fib", true),
     ("float_remainders", true),
     ("wide_rotations", true),
+    ("checked_element_write", true),
     ("checked_wide", true),
     ("checked_unsigned_product", true),
     ("mul_wide", true),
