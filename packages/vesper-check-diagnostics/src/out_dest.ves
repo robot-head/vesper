@@ -3,7 +3,7 @@ use @vesper/ast::{
     StmtNode, VariantNode, ast_clone_in_heap, PARAM_INDEX_SELECTOR_NAME, OUT_RECEIVER_MARKER,
     EX_UNARY, TYPE_FUNCTION, FUNCTION_PARAM_WORDS, expr_at, list_at, list_len, none, type_at,
     type_name, pat_at, GenericNode, EX_LITERAL, EX_BINARY, lit_at, LIT_INT, EffectsNode, EffectNode,
-    FnNode
+    FnNode, ClauseNode, PAT_CONSTRUCTOR
 };
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
@@ -90,6 +90,12 @@ const ASSIGN: u8 = 12;
 const CLOSURE: u8 = 15;
 const RETURN: u8 = 21;
 const BIND: u8 = 2;
+const TUPLE_PATTERN: u8 = 4;
+const FIELD_PATTERN_WORDS: u64 = 2;
+const FIELD_PATTERN_INDEX: u64 = 1;
+const ARM_BODY_INDEX: u64 = 1;
+const HANDLE: u8 = 16;
+const FOR_LOOP: u8 = 18;
 const DEPTH_LIMIT: u64 = 32;
 // The compiler's checked field-schema budget (out_tree::Limits).
 const MAX_LAYOUT_NODES: u64 = 4096;
@@ -836,9 +842,12 @@ fn local_destinations(
                 continue;
             }
             let value = expr_at(in a, stmt.value);
-            if !(value.kind == EX_NAME && value.a == id)
-                && !(value.kind == EX_UNARY && value.a == marker)
-            {
+            if value.kind == EX_NAME && value.a == id {
+                // Resolve the initializer before introducing this let binding.
+                if bound_destination(in a, stmt.value) || named_function(in a, id) {
+                    continue;
+                }
+            } else if !(value.kind == EX_UNARY && value.a == marker) {
                 continue;
             }
             let pat = pat_at(in a, stmt.pat);
@@ -954,26 +963,70 @@ pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
     }
 }
 
+fn named_function(in a: Ast, name: u32) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parameter_named(in a: Ast, params: u32, name: u32) -> bool {
+    for i in 0..list_len(in a, params) {
+        let key = idx_from_raw[ParamNode](list_at(in a, params, i));
+        if let Option::Some(p) = a.params.get(key) {
+            if p.name == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn binds_name(in a: Ast, id: u32, name: u32) -> bool {
+    if id == none() {
+        return false;
+    }
+    let pat = pat_at(in a, id);
+    if pat.kind == BIND {
+        return pat.a == name;
+    }
+    if pat.kind == TUPLE_PATTERN {
+        for i in 0..list_len(in a, pat.a) {
+            if binds_name(in a, list_at(in a, pat.a, i), name) {
+                return true;
+            }
+        }
+    } else if pat.kind == PAT_CONSTRUCTOR {
+        for i in 0..(list_len(in a, pat.b) / FIELD_PATTERN_WORDS) {
+            let at = wrapping_add(wrapping_mul(i, FIELD_PATTERN_WORDS), FIELD_PATTERN_INDEX);
+            if binds_name(in a, list_at(in a, pat.b, at), name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn encloses(in a: Ast, body: u32, site: ExprNode) -> bool {
+    if body == none() {
+        return false;
+    }
+    let e = expr_at(in a, body);
+    e.start <= site.start && site.end <= e.end
+}
+
 // Package names have been resolved, but lexical names stay local. A
 // function parameter in another module cannot refer to an out callee
 // merely because it has the same spelling as its short name.
 fn local_callable(in a: Ast, name: ExprNode) -> bool {
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
-            if f.body == none() {
-                continue;
-            }
-            let body = expr_at(in a, f.body);
-            if name.start < body.start || name.end > body.end {
-                continue;
-            }
-            for j in 0..list_len(in a, f.params) {
-                let key = idx_from_raw[ParamNode](list_at(in a, f.params, j));
-                if let Option::Some(p) = a.params.get(key) {
-                    if p.name == name.a {
-                        return true;
-                    }
-                }
+            if encloses(in a, f.body, name) && parameter_named(in a, f.params, name.a) {
+                return true;
             }
         }
     }
@@ -997,15 +1050,54 @@ fn bound_destination(in a: Ast, id: u32) -> bool {
     }
     for bi in 0..a.exprs.len() {
         let block = expr_at(in a, n32(bi));
-        if block.kind != EX_BLOCK || root.start < block.start || root.end > block.end {
+        if root.start < block.start || root.end > block.end {
+            continue;
+        }
+        if block.kind == CLOSURE
+            && encloses(in a, block.e, root)
+            && parameter_named(in a, block.a, root.a)
+        {
+            return true;
+        }
+        if block.kind == FOR_LOOP
+            && encloses(in a, block.c, root)
+            && binds_name(in a, block.a, root.a)
+        {
+            return true;
+        }
+        if block.kind == MATCH {
+            for i in 0..(list_len(in a, block.b) / ARM_WORDS) {
+                let at = wrapping_mul(i, ARM_WORDS);
+                let body = list_at(in a, block.b, wrapping_add(at, ARM_BODY_INDEX));
+                if encloses(in a, body, root)
+                    && binds_name(in a, list_at(in a, block.b, at), root.a)
+                {
+                    return true;
+                }
+            }
+        }
+        if block.kind == HANDLE {
+            for i in 0..list_len(in a, block.e) {
+                let key = idx_from_raw[ClauseNode](list_at(in a, block.e, i));
+                if let Option::Some(clause) = a.clauses.get(key) {
+                    if encloses(in a, clause.body, root) {
+                        for j in 0..list_len(in a, clause.pats) {
+                            if binds_name(in a, list_at(in a, clause.pats, j), root.a) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if block.kind != EX_BLOCK {
             continue;
         }
         for si in 0..list_len(in a, block.a) {
             let key = idx_from_raw[StmtNode](list_at(in a, block.a, si));
             if let Option::Some(stmt) = a.stmts.get(key) {
                 if stmt.kind == LET && expr_at(in a, stmt.value).end <= root.start {
-                    let pat = pat_at(in a, stmt.pat);
-                    if pat.kind == BIND && pat.a == root.a {
+                    if binds_name(in a, stmt.pat, root.a) {
                         return true;
                     }
                 }
