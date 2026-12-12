@@ -226,13 +226,22 @@ impl Runtime<'_> {
         Ok(Control::Return(value))
     }
 
+    /// The allocating function's generic bounds decide how to pack the
+    /// collection even when the payload needs a dynamic layout.
+    fn declared_region_payload(&self) -> Option<(&Type, Mode)> {
+        let Frame::IrResume { ty, state, .. } = self.stack.last()? else {
+            return None;
+        };
+        let (_, payload) = regions::payload_parts(ty)?;
+        let bounds = &self.program.functions.get(&state.function)?.bounds;
+        Some((payload, self.world.mode(payload, bounds)))
+    }
+
     fn unique_region_payload(&self, first: &Value) -> Result<bool, String> {
-        let ty = match self.stack.last() {
-            Some(Frame::IrResume { ty, .. }) => regions::payload_parts(ty).map(|(_, t)| t.clone()),
-            _ => None,
+        if let Some((_, mode)) = self.declared_region_payload() {
+            return Ok(mode != Mode::Copy);
         }
-        .or_else(|| value_type(self.world, first))
-        .ok_or("cannot determine the region payload mode")?;
+        let ty = value_type(self.world, first).ok_or("cannot determine the region payload mode")?;
         Ok(self.world.mode(&ty, &BTreeMap::new()) != Mode::Copy)
     }
 
@@ -242,28 +251,18 @@ impl Runtime<'_> {
     /// track). A generic argument the value does not determine counts as one
     /// word, so such a payload may be charged less than natively.
     fn region_payload_layout(&self, payload: &Value) -> Result<(usize, bool), String> {
-        let from_call = match self.stack.last() {
-            Some(Frame::IrResume { ty, .. }) => {
-                crate::regions::payload_parts(ty).and_then(|(_, t)| {
-                    crate::layout::Layout::of(self.world, t)
-                        .ok()
-                        .map(|l| (l, t.clone()))
-                })
-            }
-            _ => None,
-        };
-        let (layout, ty) = match from_call {
-            Some(l) => l,
-            None => {
-                let ty = value_type(self.world, payload)
-                    .ok_or("the size of this region payload is not known")?;
-                (crate::layout::Layout::of(self.world, &ty)?, ty)
-            }
-        };
-        Ok((
-            layout.size as usize,
-            self.world.mode(&ty, &BTreeMap::new()) == Mode::Linear,
-        ))
+        let declared = self.declared_region_payload();
+        if let Some((ty, mode)) = declared
+            && let Ok(layout) = crate::layout::Layout::of(self.world, ty)
+        {
+            return Ok((layout.size as usize, mode == Mode::Linear));
+        }
+        let ty = value_type(self.world, payload)
+            .ok_or("the size of this region payload is not known")?;
+        let layout = crate::layout::Layout::of(self.world, &ty)?;
+        let mode =
+            declared.map_or_else(|| self.world.mode(&ty, &BTreeMap::new()), |(_, mode)| mode);
+        Ok((layout.size as usize, mode == Mode::Linear))
     }
 
     /// Closes the region of a block whose handler frame returned.
