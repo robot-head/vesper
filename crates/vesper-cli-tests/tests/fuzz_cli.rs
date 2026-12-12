@@ -128,8 +128,6 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_finds_shrinks_and_writes_an_overflow_regression() {
     let temp = Temp::new();
     let regressions = temp.path("regressions.ves");
@@ -187,8 +185,6 @@ fn fuzz_finds_shrinks_and_writes_an_overflow_regression() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_reports_no_failure_within_budget_deterministically() {
     let file = fixture();
     let run = || {
@@ -215,8 +211,6 @@ fn fuzz_reports_no_failure_within_budget_deterministically() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn differential_fuzzing_finds_the_magic_divergence() {
     let file = fixture();
     let o = vesper(&[
@@ -287,8 +281,6 @@ fn native_fuzzing_compares_the_jit_with_the_evaluator() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn corpus_tapes_are_saved_and_replayed_first() {
     let temp = Temp::new();
     let corpus = temp.path("corpus");
@@ -332,8 +324,6 @@ fn corpus_tapes_are_saved_and_replayed_first() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn fuzz_rejects_unsupported_targets_with_typed_messages() {
     let file = fixture();
     for (args, message) in [
@@ -363,8 +353,6 @@ fn fuzz_rejects_unsupported_targets_with_typed_messages() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn refute_finds_a_magic_counterexample_and_materializes_it() {
     let temp = Temp::new();
     let regressions = temp.path("refuted.ves");
@@ -416,8 +404,6 @@ fn refute_finds_a_magic_counterexample_and_materializes_it() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#2831); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2831)")]
 fn refute_reports_survival_preconditions_and_crashes() {
     let file = fixture();
     let o = vesper(&[
