@@ -1893,6 +1893,41 @@ fn both(sink g: Mapped) -> u64 {
 }
 fn main() -> u64 { 0 }
 "#,
+    // Writing a nested copy field of a lent element: E0307.
+    r#"pub copy struct Inner { value: u64 }
+pub struct Row { inner: Inner, name: ChunkSeq[u8] }
+fn make() -> ChunkSeq[Row] {
+    let mut v: ChunkSeq[Row] = ChunkSeq::new[Row]();
+    v.push(Row { inner: Inner { value: 0 }, name: ChunkSeq::new[u8]() });
+    v
+}
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.inner.value = 1;
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
+    // Writing a copy field of a lent element: E0307.
+    r#"pub struct Row { id: u64, name: ChunkSeq[u8] }
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.id = 1;
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
+    // A failing text method is an abortable checkpoint for a live linear handle.
+    r#"pub linear struct Handle { id: u32 }
+fn finish(sink h: Handle, in s: Str, i: u64) -> Result[u64, Handle] {
+    let c = s.char_at(i);
+    let Handle { id } = h;
+    Result::Ok(widen_u64(id))
+}
+fn main() -> u64 { 0 }
+"#,
     // A field moved beside the whole binding in a call: E0301 and E0303.
     r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
 fn eat(sink a: ChunkSeq[u8], sink b: Mapped) -> u64 { a.len() }
