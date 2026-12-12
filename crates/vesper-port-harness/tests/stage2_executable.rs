@@ -490,8 +490,8 @@ fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// The sources of `vesper verify --extract` (#6621): a program with a
-/// contract, a program with structs and its Lean proofs, and a source the
-/// Vesper front end faults (declined, not compared).
+/// contract, a program with structs and its Lean proofs, and sources with
+/// syntax and type errors. SH7 must match the full rejection documents.
 const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
 const EXTRACT_STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
 const EXTRACT_STRUCTS_PROOFS: &str =
@@ -538,6 +538,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     let contract = write("contract.ves", EXTRACT_CONTRACT);
     let structs = write("structs.ves", EXTRACT_STRUCTS);
     let faulty = write("faulty.ves", "fn main( -> u64 { 1 }\n");
+    let typing = write("typing.ves", "fn main() -> u64 { true }\n");
     let structs_proofs = write("structs.proofs.lean", EXTRACT_STRUCTS_PROOFS);
     let contract_proofs = write("contract.proofs.lean", EXTRACT_CONTRACT_PROOFS);
     let strs = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
@@ -546,7 +547,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     for json in [None, Some("--json")] {
         let mut tail: Vec<&str> = missing_lean.to_vec();
         tail.extend(json);
-        for source in [&contract, &structs, &faulty] {
+        for source in [&contract, &structs, &faulty, &typing] {
             let mut case = strs(&["verify", source, "--extract"]);
             case.extend(strs(&tail));
             cases.push(case);
