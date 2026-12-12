@@ -1,7 +1,8 @@
 # Stage 2 documentation for #595, #6617 and #1338
 
 This work continues `61656d489` on `codex/doc-package-595` with upstream
-`6a091156d` merged at `ef64e0ec9`. Tracking issue #7368.
+`6a091156d` merged at `ef64e0ec9`. Implementation commit `e92ffe64c`
+tracks #7368.
 
 The Vesper implementation lives in `@vesper/doc-engine`, `@vesper/doc` and
 `@vesper/cli-commands`. The native hybrid keeps its existing Rust doc engine.
@@ -94,9 +95,16 @@ follow the runtime selector in this order.
   build, including generated syntax errors. The task fails on a decline,
   exit mismatch or any difference in stdout or stderr.
 
-The full `packages/vesper-cli` WASI build ran with both real host components under Wasmtime
-51.0.1. The current-source comparison covered the original 990 matches
-and 184 declines, plus the generated negative inputs and six CLI option cases.
+Both full `packages/vesper-cli` builds passed the acceptance task with
+`--compare` and `--replay`. The WASI build ran with both real host components
+under Wasmtime 51.0.1 (2m 38s). The Linux x86-64 executable built with
+`vesper-port-build --stage2-exe` and linked against `libvesper_cranelift_sys.a`
+passed in 2m 26s. Its default-target WCSD JSON for the Realtime chain
+matched the native reference byte for byte.
+
+Each runtime matched all 2,286 current-source cases. These include the
+original 990 matches and 184 declines, the generated negative inputs and
+six CLI option cases.
 
 | Family | Matches | Declines | Differences |
 | --- | ---: | ---: | ---: |
@@ -112,9 +120,17 @@ in `f7a8f9830` after the answers in `13826f086`. Using the source from the
 recording revision reproduces both recorded BLAKE3 hashes. The current
 source gives identical output in both CLIs. No golden was changed.
 
+One additional negative probe outside the corpus changes the ledger's
+`deposit` to write `tx.id` through `inout tx.{total}`. The Stage 2
+ownership checker declines this invalid projection. Rust diagnoses
+`E0304`. Neither command publishes documentation for the invalid input.
+The accepted field update and the linear leak and double-use errors
+(`E0302` and `E0303`) are covered in the acceptance task.
+
 Lean 4.35.0 replayed `Ledger.charge_eq` with two constants and no axioms.
-The native Stage 2 proof command and the native reference emitted
-byte-identical reports. For the WASI acceptance run a native Stage 2
+The Linux run used the same full Stage 2 executable for `proof-audit`
+and `doc`. Its audit report and the native reference report were
+byte-identical. For the WASI acceptance run a native Stage 2
 entry point invoked `run_proof_audit`, since the WASI guest cannot start
 Lean. Documentation linked both Funs.olean (4,552 bytes) and
 Specs.olean (3,976 bytes) from both stores. The small synthetic fixture
@@ -132,7 +148,8 @@ complete language coverage for the full CLI. The Rust command remains
 the default and no Rust implementation was removed.
 
 The release compiler accepted `@vesper/doc`, `@vesper/doc-engine`,
-`@vesper/cli-engine-commands` and `@vesper/backend-checks`. All five standard
+`@vesper/cli-engine-commands`, `@vesper/driver-commands` and
+`@vesper/backend-checks`. All five standard
 `self_host_backend_checks` tests passed. The additional
 `optimized_package_agrees` test reported zero differences in 28 runs.
 
@@ -147,3 +164,4 @@ This was a script and HTML check without a graphical browser.
 `vesper lint FILE --json` reported no findings (4 checked, 45 partial).
 Both `aspect maintenance bazel sync-loom-files -- --check` and
 `aspect maintenance bazel sync-build-files -- --check` passed.
+`aspect ci check-automation-policy -- --base origin/main` passed.
