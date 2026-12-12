@@ -3570,6 +3570,18 @@ impl Checker<'_> {
         {
             return self.check_out_dest(receiver.span.clone());
         }
+        // A type argument can itself contain a region handle. Resolve its
+        // lexical brand before constructing or inferring the callee's types.
+        let normalized;
+        let types = if !types.is_empty() && !self.cap_aliases.is_empty() {
+            normalized = types
+                .iter()
+                .map(|ty| self.region_annotation(ty))
+                .collect::<Vec<_>>();
+            normalized.as_slice()
+        } else {
+            types
+        };
         let result = self.dispatch_call(callee, types, args, env, span, expected);
         for arg in args.iter().filter(|arg| !arg.projections.is_empty()) {
             let site = &arg.expr.span;
