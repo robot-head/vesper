@@ -1326,6 +1326,69 @@ fn checked_signature_matches_equal_rust() {
 }
 
 #[test]
+fn signature_unavailable_snapshots_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const ABOVE_EDITOR_COUNT: usize = 65;
+    const ABOVE_IDENTIFIER_BYTES: usize = 257;
+    const ABOVE_PREFLIGHT_DEPTH: usize = 96;
+    const ABOVE_PARSE_DEPTH: usize = 24;
+    const NEEDS_RAISED_DEPTH: usize = 14;
+    let params = json!({"query":{"parameters": [], "result": {"Named":["u64",[]]},
+        "result_max_mode":"Copy", "effect_ceiling":{"instances":[],"tail":null}}});
+    let nested = |n| format!("fn f() -> u64 {{ {}0{} }}", "(".repeat(n), ")".repeat(n));
+    for (text, reason) in [
+        ("fn f() -> u64 {".into(), "parse failed"),
+        ("fn f(){ let a = ; let b = ; }".into(), "parse failed"),
+        ("fn f(){ ` }".into(), "parse failed"),
+        ("/* unterminated".into(), "parse failed"),
+        ("fn f( { ` ".into(), "parse failed"),
+        (
+            format!("fn {}() {{}}", "x".repeat(ABOVE_IDENTIFIER_BYTES)),
+            "analysis identifier byte budget exceeded",
+        ),
+        (
+            nested(ABOVE_PREFLIGHT_DEPTH),
+            "source nesting limit exceeded",
+        ),
+        (nested(ABOVE_PARSE_DEPTH), "analysis parser limits exceeded"),
+        (
+            "`".repeat(ABOVE_EDITOR_COUNT),
+            "analysis lexical limits exceeded",
+        ),
+        (
+            "} ".repeat(ABOVE_EDITOR_COUNT),
+            "analysis parser limits exceeded",
+        ),
+        (
+            format!("fn f(){{ {} }}", " x;".repeat(ABOVE_EDITOR_COUNT)),
+            "analysis diagnostic count exceeded",
+        ),
+        (nested(NEEDS_RAISED_DEPTH), ""),
+    ] {
+        let docs = [Open {
+            uri: "file:///snapshot.ves",
+            version: 7,
+            text: &text,
+        }];
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        match &expected {
+            Reply::Result(_) => assert!(reason.is_empty(), "{text}: {expected:?}"),
+            Reply::Error(body) => assert!(
+                !reason.is_empty() && body.contains(reason),
+                "{text}: {expected:?}"
+            ),
+            Reply::Declined => panic!("Rust declined {text}"),
+        }
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn signature_snapshot_precedence_matches_rust() {
     use serde_json::json;
     const METHOD: &str = "vesper/signatureSearch";
