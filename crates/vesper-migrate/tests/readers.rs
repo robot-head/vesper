@@ -56,6 +56,34 @@ fn initialized_globals_are_refused_without_losing_prototypes() {
 }
 
 #[test]
+fn nested_arrays_and_attributed_members_preserve_neighboring_items() {
+    let m = readers::analyze_source(
+        "r",
+        "pub fn inspect(#[allow(unused)] x: &[[u8; 4]; 2]) {}
+         pub struct S { #[allow(dead_code)] pub x: u32, pub m: [[u8; 4]; 2] }
+         #[repr(C)] pub enum Simple { #[allow(dead_code)] A, B }
+         pub enum E { A { x: u32 } }
+         pub fn visible() {}",
+        Limits::default(),
+    )
+    .unwrap();
+    let f = m.function("inspect").unwrap();
+    assert_eq!(f.params[0].ty, "[[u8; 4]; 2]");
+    assert!(f.sys.is_err());
+    let fields = &m.structure("S").unwrap().fields;
+    assert_eq!(fields[0].ty, "u32");
+    assert_eq!(fields[1].ty, "[[u8; 4]; 2]");
+    assert!(m.enumeration("Simple").is_some());
+    assert!(m.enumeration("E").is_none());
+    assert!(
+        m.refusals
+            .iter()
+            .any(|r| r.item == "enum E" && r.detail == "data-carrying enums are not lifted")
+    );
+    assert!(m.function("visible").is_some());
+}
+
+#[test]
 fn aggregate_names_and_aliases_resolve_before_fields_are_lifted() {
     let m = readers::analyze_source(
         "r",
