@@ -19,11 +19,13 @@ pub const UNRESERVED_PUSH: u64 = 611;
 pub const INTERMEDIATE_COLLECT: u64 = 612;
 pub const OVEROWNED_VIEW: u64 = 613;
 pub const LARGE_COPY: u64 = 614;
+pub const STACK_ARRAY: u8 = 1;
 const MISSING_SOURCE_OFFSET: u64 = 18446744073709551615;
 const SEQUENCE_VIEW: u8 = 1;
 const TEXT_VIEW_ADVICE: u8 = 2;
 const SEQUENCE_VIEW_ADVICE: u8 = 3;
 const SEQUENCE_VIEW_WITH_CALLERS: u8 = 4;
+const TEXT_VIEW_WITH_CALLERS: u8 = 5;
 const STMT_LET: u8 = 1;
 const STMT_EXPR: u8 = 2;
 const PAT_BIND: u8 = 2;
@@ -78,6 +80,7 @@ pub struct PerfRepairs {
 
 pub copy struct ViewArgument {
     parameter: u64,
+    text: bool,
     start: u64,
     end: u64
 }
@@ -133,6 +136,8 @@ pub fn perf_message(item: IdiomFinding) -> Str {
         } else {
             "parameter only uses shared text operations; consider accepting Str instead of String"
         }
+    } else if item.variant == STACK_ARRAY {
+        "local array exceeds one quarter of this function's Stack ceiling"
     } else {
         "copy aggregate larger than two native words is passed to a sink parameter; consider lending it instead"
     }
@@ -570,13 +575,14 @@ fn unreferenced(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> b
 // Restrict the signature change to private free functions with ordinary
 // same-module calls. The name token inventory rejects additional references,
 // including shadowing bindings, imports, and uses as a function value.
-fn sequence_view_arguments(
+fn direct_view_arguments(
     in ast: Ast,
     in tokens: Tokens,
     in bytes: Slice[u8],
     f: FnNode,
     parameter: u64,
-    start: u64
+    start: u64,
+    text: bool
 ) -> Option[ChunkSeq[ViewArgument]] {
     let name = lint_name_bytes(in ast, f.name);
     let mut calls = ChunkSeq::new[ViewArgument]();
@@ -610,7 +616,11 @@ fn sequence_view_arguments(
         if !bytes[lo..hi].eq(in value_name.as_slice()) {
             return Option::None;
         }
-        calls.push(ViewArgument { parameter: start, start: lo, end: hi });
+        // Recursive calls forward the already narrowed parameter directly.
+        if lo >= widen_u64(f.start) && hi <= widen_u64(f.end) {
+            return Option::None;
+        }
+        calls.push(ViewArgument { parameter: start, text, start: lo, end: hi });
     }
     let mut references: u64 = 0;
     for i in 0..tokens.kind.len() {
@@ -1107,6 +1117,8 @@ fn scan_block(
         } else {
             expr_at(in ast, none())
         };
+        let method = expr_at(in ast, tail.a);
+        let emptiness = method.kind == EX_FIELD && spelled(in ast, method.b, in "is_empty");
         let mut pushes: u64 = 0;
         let mut lengths: u64 = 0;
         let mut reads: u64 = 0;
@@ -1121,8 +1133,11 @@ fn scan_block(
                 {
                     pushes = wrapping_add(pushes, 1);
                 } else if tail.kind == EX_CALL
-                    && same_span(inst, tail)
+                    && (same_span(inst, tail)
+                        || (emptiness && inst.s0 == widen_u64(tail.start) && inst.s1 == inst.s0))
                     && builtin(in world, inst, in BUILTIN_LEN)
+                    && method.kind == EX_FIELD
+                    && (emptiness || spelled(in ast, method.b, in "len"))
                     && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
                 {
                     lengths = wrapping_add(lengths, 1);
@@ -1149,7 +1164,7 @@ fn scan_block(
         }
         // For a collect-to-length, all actual accesses to the builder must be
         // the single push and length. Copy scalars have no element-drop costs.
-        // A literal range and a literal projection avoid recommending that
+        // A literal range and a pure projection avoid recommending that
         // the user elide arbitrary computation or side effects in the projection.
         let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, push.c, 0)));
         let copy_element = scalar_copy_bytes(in world, world.l.ctx.types.arg(ty, 0)) != 0;
@@ -1160,7 +1175,12 @@ fn scan_block(
             && copy_element
         {
             if let Option::Some(value) = arg {
-                if list_len(in ast, push.c) == 1 && expr_at(in ast, value.expr).kind == EX_LITERAL {
+                let projection = expr_at(in ast, value.expr);
+                let index = pat_at(in ast, rep.a);
+                if list_len(in ast, push.c) == 1
+                    && (projection.kind == EX_LITERAL
+                        || (index.kind == PAT_BIND && pure_projection(in ast, projection, index.a)))
+                {
                     let builder = pat_at(in ast, initial.pat);
                     let end = widen_u64(tail.end);
                     if direct.kind == EX_CALL {
@@ -1173,8 +1193,17 @@ fn scan_block(
                                 && !has_comments(in tokens, start, end)
                             {
                                 let mut rep = ChunkSeq::new[u8]();
-                                push_decimal(inout rep, range_count(in ast, iter));
-                                rep.extend(in "u64".as_bytes());
+                                let n = range_count(in ast, iter);
+                                if emptiness {
+                                    if n == 0 {
+                                        rep.extend(in "true".as_bytes());
+                                    } else {
+                                        rep.extend(in "false".as_bytes());
+                                    }
+                                } else {
+                                    push_decimal(inout rep, n);
+                                    rep.extend(in "u64".as_bytes());
+                                }
                                 let repair = PerfRepair { start: start, end: end, bytes: rep };
                                 push_repair(inout repairs, in repair);
                                 found.push(finding(
@@ -1262,7 +1291,7 @@ pub fn perf_findings(
     in bytes: Slice[u8],
     in sorted: ChunkSeq[u32],
     in facts: LintFacts,
-    package_graph: bool,
+    direct_callers_visible: bool,
     inout repairs: PerfRepairs
 ) -> ChunkSeq[IdiomFinding] {
     let mut found = ChunkSeq::new[IdiomFinding]();
@@ -1350,16 +1379,32 @@ pub fn perf_findings(
                         let safe = unreferenced(in tokens, in bytes, in source_name.as_slice());
                         let variant = if safe {
                             if chunk { SEQUENCE_VIEW } else { 0 }
-                        } else if !chunk {
-                            TEXT_VIEW_ADVICE
-                        } else if package_graph {
-                            match sequence_view_arguments(in ast, in tokens, in bytes, f, j, p.s0) {
+                        } else if direct_callers_visible {
+                            match direct_view_arguments(
+                                in ast,
+                                in tokens,
+                                in bytes,
+                                f,
+                                j,
+                                p.s0,
+                                !chunk
+                            ) {
                                 Option::Some(arguments) => {
                                     repairs.view_arguments.extend(in arguments.as_slice());
-                                    SEQUENCE_VIEW_WITH_CALLERS
+                                    if chunk {
+                                        SEQUENCE_VIEW_WITH_CALLERS
+                                    } else {
+                                        TEXT_VIEW_WITH_CALLERS
+                                    }
                                 },
-                                Option::None => SEQUENCE_VIEW_ADVICE,
+                                Option::None => if chunk {
+                                    SEQUENCE_VIEW_ADVICE
+                                } else {
+                                    TEXT_VIEW_ADVICE
+                                },
                             }
+                        } else if !chunk {
+                            TEXT_VIEW_ADVICE
                         } else {
                             SEQUENCE_VIEW_ADVICE
                         };
@@ -1424,9 +1469,17 @@ test {
 
     fn test_perf_loop_push() -> bool {
         finds_only(
-            in "fn build(ok: bool) -> ChunkSeq[i64] { if ok { let _tag = 1; let mut xs = ChunkSeq::new[i64](); for i in 2..=5 { xs.push(i); } xs } else { ChunkSeq::new[i64]() } }\nfn reserved() -> ChunkSeq[i64] { let mut xs = ChunkSeq::with_capacity[i64](8); for i in 0..8 { xs.push(i); } xs }\nfn variable(n: i64) -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for i in 0..n { xs.push(i); } xs }\nfn shadow() -> ChunkSeq[i64] { let mut xs = ChunkSeq::new[i64](); for mut xs in 0..3 { let _ = xs; } xs }",
+            in "fn build(ok: bool) -> ChunkSeq[u64] { if ok { let _tag = 1; let mut xs = ChunkSeq::new[u64](); for i in 2..=5 { xs.push(i); } xs } else { ChunkSeq::new[u64]() } }\nfn reserved() -> ChunkSeq[u64] { let mut xs = ChunkSeq::with_capacity[u64](8); for i in 0..8 { xs.push(i); } xs }\nfn variable(n: u64) -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); } xs }\nfn shadow() -> ChunkSeq[u64] { let mut xs = ChunkSeq::new[u64](); for xs in 0..3 { let _ = xs; } xs }",
             UNRESERVED_PUSH,
             1
+        )
+    }
+
+    fn test_perf_collect_index_and_empty() -> bool {
+        finds_only(
+            in "fn empty() -> bool { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } xs.is_empty() }\nfn count() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } xs.len() }",
+            INTERMEDIATE_COLLECT,
+            2
         )
     }
 

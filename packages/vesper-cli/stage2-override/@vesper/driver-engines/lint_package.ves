@@ -13,9 +13,9 @@ use @vesper/driver-front::load::{
 };
 use @vesper/lint-engine::{
     LintRun, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT, collect_authority,
-    lint_prepare_checked_graph, lint_prepare_package_sugar, lint_prepare_package_with_authority,
-    lint_prepare_with_provenance, lint_prepare_package_body, lint_source_limit_run,
-    lint_sugar_world, checked_sugar_equivalent, read_generated_ranges
+    lint_prepare_checked_graph, lint_prepare_package_with_authority, lint_prepare_with_provenance,
+    lint_prepare_package_body, lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent,
+    read_generated_ranges
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path};
 use self::lint_transaction::{PackageEdit};
@@ -35,6 +35,8 @@ pub fn lint_checked_package(
     in config: Str,
     fix: bool,
     semver_safe: bool,
+    report_authority: bool,
+    known_permissions: bool,
     inout expected_expansion: ChunkSeq[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let canonical = handle Fail[IoError] in {
@@ -113,9 +115,14 @@ pub fn lint_checked_package(
                     return Option::None;
                 },
             };
+            if !report_authority {
+                unused.clear();
+            }
             if let Option::Some(initial_buffers) = replay_buffers {
-                stage2_heap_reset(scratch);
                 let mut buffers = initial_buffers;
+                buffers.authority_complete = authority_complete;
+                buffers.unused.extend(in unused.as_slice());
+                stage2_heap_reset(scratch);
                 let planned = lint_buffered_plan(
                     true,
                     in root,
@@ -127,6 +134,7 @@ pub fn lint_checked_package(
                     in config,
                     true,
                     semver_safe,
+                    known_permissions,
                     inout buffers
                 );
                 if !planned {
@@ -230,7 +238,9 @@ pub fn lint_package_paths(
     in target: Slice[u8],
     windows: bool,
     inout paths: ChunkSeq[u8],
-    capacity: u64
+    capacity: u64,
+    in manifest: Slice[u8],
+    inout buffers: BatchBuffers
 ) -> Result[bool, Str] eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
@@ -255,6 +265,14 @@ pub fn lint_package_paths(
                 && dh_lint_package_clean(in session)
             {
                 paths.extend(in found.as_slice());
+                if let Option::Some(ast) = dh_session_ast(in session, in "") {
+                    buffers
+                        .authority_complete = collect_authority(
+                            in manifest,
+                            in ast,
+                            inout buffers.unused
+                        );
+                }
                 Result::Ok(dh_lint_has_sugar(in session) || has_standard_catalog(in root, windows))
             } else {
                 Result::Err(graph_required)
@@ -272,6 +290,8 @@ const BATCH_EXPANSION_BYTES: u64 = 1048576;
 const MAX_FIX_ROUNDS: u64 = 8;
 
 pub struct BatchBuffers {
+    pub authority_complete: bool,
+    pub unused: ChunkSeq[u8],
     pub report: ChunkSeq[u8],
     pub candidate: ChunkSeq[u8],
     pub expansion: ChunkSeq[u8],
@@ -282,6 +302,8 @@ pub struct BatchBuffers {
 
 pub fn batch_buffers() -> BatchBuffers {
     BatchBuffers {
+        authority_complete: false,
+        unused: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         report: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
         candidate: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         expansion: ChunkSeq::with_capacity[u8](BATCH_EXPANSION_BYTES),
@@ -304,6 +326,7 @@ pub fn lint_buffered_plan(
     in config: Str,
     fix: bool,
     semver_safe: bool,
+    known_permissions: bool,
     inout buffers: BatchBuffers
 ) -> bool eff [Ffi[StdFs]] {
     buffers.fold_base.clear();
@@ -323,8 +346,17 @@ pub fn lint_buffered_plan(
     ) {
         return false;
     }
+    if json && buffers.report.len() == 0 {
+        return false;
+    }
     if !fix || buffers.candidate.len() == 0 {
         return true;
+    }
+    // Do not build a sequence of overlay graphs for a replacement that
+    // cannot be published. No-op --fix remains available on read-only hosts.
+    if !known_permissions {
+        buffers.error.extend(in "cannot preserve source permissions on this host".as_bytes());
+        return false;
     }
     let file = handle Fail[IoError] in {
         canonicalize_path(in path)
@@ -337,6 +369,8 @@ pub fn lint_buffered_plan(
     let mut current = ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES);
     current.extend(in source);
     let mut next = batch_buffers();
+    next.authority_complete = buffers.authority_complete;
+    next.unused.extend(in buffers.unused.as_slice());
     for _round in 1..MAX_FIX_ROUNDS {
         if !check_overlay(
             in root,
@@ -375,7 +409,7 @@ pub fn lint_buffered_plan(
         }
         if next.candidate.len() == 0 || next.candidate.as_slice().eq(in current.as_slice()) {
             buffers.denied = next.denied;
-            return true;
+            return !json || buffers.report.len() != 0;
         }
         buffers.report.clear();
         buffers.report.extend(in next.report.as_slice());
@@ -424,6 +458,8 @@ fn lint_plan_round(
         fix,
         semver_safe,
         overlay,
+        buffers.authority_complete,
+        in buffers.unused.as_slice(),
         inout expanded
     ) {
         Option::Some(run) => retain_batch_plan(in run, in expanded.as_slice(), inout buffers),
@@ -459,7 +495,9 @@ fn lint_plan_round(
             true,
             semver_safe,
             in generated.as_slice(),
-            native_regions_for_target(in target)
+            native_regions_for_target(in target),
+            buffers.authority_complete,
+            in buffers.unused.as_slice()
         );
         let needs_graph = checked_analysis_required(in run);
         let plain_ok = needs_graph || retain_batch_plan(in run, in "".as_bytes(), inout buffers);
@@ -504,7 +542,9 @@ fn lint_buffered_graph_body(
         in source,
         json,
         in config,
-        semver_safe
+        semver_safe,
+        buffers.authority_complete,
+        in buffers.unused.as_slice()
     ) {
         run.declined
             || (only_edit && run.error.as_bytes().len() == 0 && run.candidate.len() == 0)
@@ -524,7 +564,9 @@ fn lint_graph_body_plan(
     in source: Slice[u8],
     json: bool,
     in config: Str,
-    semver_safe: bool
+    semver_safe: bool,
+    authority_complete: bool,
+    in unused_authority: Slice[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let canonical = handle Fail[IoError] in {
         Option::Some(canonicalize_path(in path))
@@ -562,7 +604,9 @@ fn lint_graph_body_plan(
                 in text.as_str(),
                 in ast,
                 base,
-                native_regions_for_target(in target)
+                native_regions_for_target(in target),
+                authority_complete,
+                in unused_authority
             ))
         },
         GraphRead::GraphSourceLimit => Option::Some(lint_source_limit_run()),
@@ -612,6 +656,8 @@ fn lint_batch_file(
     fix: bool,
     semver_safe: bool,
     overlay: bool,
+    authority_complete: bool,
+    in unused_authority: Slice[u8],
     inout expanded: ChunkSeq[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let generated = read_generated_ranges(in path, source.len());
@@ -623,7 +669,9 @@ fn lint_batch_file(
             fix,
             semver_safe,
             in generated.as_slice(),
-            native_regions_for_target(in target)
+            native_regions_for_target(in target),
+            authority_complete,
+            in unused_authority
         );
         if fix && checked_analysis_required(in run) {
             return Option::Some(lint_prepare_with_provenance(
@@ -647,6 +695,8 @@ fn lint_batch_file(
             json,
             in config,
             false,
+            false,
+            unused_authority.len() != 0,
             false,
             inout expanded
         );
@@ -675,15 +725,18 @@ fn lint_batch_file(
         _ => return Option::None,
     };
     if let Option::Some(info) = lint {
-        return Option::Some(lint_prepare_package_sugar(
+        return Option::Some(lint_prepare_package_with_authority(
             in source,
             json,
             in config,
             in info.imports,
             in info.candidates,
+            authority_complete,
+            in unused_authority,
             in generated.as_slice(),
             fix,
             semver_safe,
+            in Option::None,
             inout expanded
         ));
     }

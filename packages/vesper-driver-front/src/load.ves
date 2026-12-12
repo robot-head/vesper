@@ -31,6 +31,7 @@
 // standard library's own cases.
 
 use self::VERIFICATION_FAILED;
+use @vesper-std/toml::{parse};
 use @vesper/verify-source::boolean_contract::{prepare, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use @vesper-std/fs::{
@@ -1728,14 +1729,9 @@ fn package(
         if l.failed {
             return 0;
         }
-        // Inactive test declarations are not in the checked AST. Refuse
-        // absence claims on any possible test block (including comments).
-        if index == ROOT_PACKAGE
-            && l.lint_manifest.len() != 0
-            && contains(in read.as_slice(), in "test".as_bytes())
-        {
-            l.lint_manifest.truncate(0);
-        }
+        // Authority is evaluated over the checked production graph.
+        // Test-only dependencies are outside that graph. A module path
+        // or comment containing "test" must not disable the audit.
         // The loader expands a module's `include_str` calls as it reads it
         // (`packages::expand_includes`); a call it rejects ends the load
         // with the module's path and the call's error.
@@ -3474,15 +3470,46 @@ fn lint_export_tier(in l: Ld, pkg: u64) -> PackageSugarTier {
     PackageSugarTier::DirectDep
 }
 
+// lint_import_path exposes only root and direct modules. A standard
+// module loaded through another dependency still needs its own prelude
+// pass, including its target check and an import from its canonical path.
 fn catalog_package_present(in l: Ld, in name: Slice[u8]) -> bool {
-    for p in 0..l.pkgs.len() / PKG {
-        let row = wrapping_mul(p, PKG);
-        if same_text(
-            in l,
-            w(in l.pkgs.as_slice(), row),
-            w(in l.pkgs.as_slice(), wrapping_add(row, PKG_NAME_END)),
-            in name
-        ) {
+    let root = package_name(in l, ROOT_PACKAGE);
+    if eq(in root.as_slice(), in name) {
+        return true;
+    }
+    for k in 0..l.deps.len() / DEP {
+        let row = wrapping_mul(k, DEP);
+        if w(in l.deps.as_slice(), row) == ROOT_PACKAGE
+            && same_text(
+                in l,
+                w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME)),
+                w(in l.deps.as_slice(), wrapping_add(row, DEP_NAME_END)),
+                in name
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Avoid parsing ordinary modules while admitting arbitrary public-use trivia.
+fn possible_reexport(in text: Slice[u8]) -> bool {
+    let public = "pub".as_bytes();
+    let keyword = "use".as_bytes();
+    for i in 0..text.len() {
+        let mut j = wrapping_add(i, public.len());
+        if j >= text.len() || !eq(in text[i..j], in public) {
+            continue;
+        }
+        while j < text.len() && b(in text, j) <= 32 {
+            j = inc(j);
+        }
+        let end = wrapping_add(j, keyword.len());
+        if (j < text.len() && b(in text, j) == SLASH)
+            || (end <= text.len() && eq(in text[j..end], in keyword))
+        {
             return true;
         }
     }
@@ -3522,17 +3549,23 @@ fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff
         if source.len() == 0 || source.len() > catalog.max_src {
             continue;
         }
-        // A package can expose a dependency's sugar without declaring
-        // its own. Let the name resolver inspect potential reexports.
-        if contains(in source.as_slice(), in "pub use".as_bytes())
-            && contains(in source.as_slice(), in "@".as_bytes())
+        // A re-export can contain comments or arbitrary trivia between
+        // pub and use. Inspect actual import spans before loading its graph.
+        if !contains(in source.as_slice(), in "sugar".as_bytes())
+            && !possible_reexport(in source.as_slice())
         {
-            return true;
-        }
-        if !contains(in source.as_slice(), in "sugar".as_bytes()) {
             continue;
         }
         if let Option::Some(surface) = inspect_module_sugars(in source, false) {
+            for edge in surface.imports.as_slice() {
+                let prefix = source.as_slice()[edge.start..edge.target_start];
+                if prefix.len() >= "pub".as_bytes().len()
+                    && eq(in prefix[0.. "pub".as_bytes().len()], in "pub".as_bytes())
+                    && b(in source.as_slice(), edge.target_start) == PACKAGE_SCOPE_MARKER
+                {
+                    return true;
+                }
+            }
             for d in 0..surface.declarations.len() {
                 let decl = match surface.declarations.try_get(d) {
                     Option::Some(value) => value,
@@ -3554,13 +3587,14 @@ fn catalog_has_reverse_surface(inout catalog: Ld, in dir: Slice[u8]) -> bool eff
     false
 }
 
-// Catalogs are read in their own graph, so unused standard packages do
+// Catalogs are read in their own graph, so unused standard and test packages do
 // not change the package being checked or its dependency closure.
-fn append_standard_catalog(
+fn append_lint_catalog(
     inout s: HostSession,
     in l: Ld,
     in dir: Slice[u8],
     in name: Slice[u8],
+    in dev_version: Slice[u8],
     in caller_helpers: ChunkSeq[SugarHelperPath],
     inout result: LintSugarGraph
 ) eff [Ffi[StdFs], Ffi[HybridDriver]] {
@@ -3568,7 +3602,7 @@ fn append_standard_catalog(
     let mut catalog = new_ld(l.wasi, false, sink os, l.windows);
     catalog.freestanding = l.freestanding;
     catalog.lint_source_budget = l.lint_source_budget;
-    catalog.standard_profile = true;
+    catalog.standard_profile = dev_version.len() == 0;
     catalog.standard_root_known = true;
     catalog.standard_root.extend(in l.standard_root.as_slice());
     if !catalog_has_reverse_surface(inout catalog, in dir) {
@@ -3585,6 +3619,16 @@ fn append_standard_catalog(
         || (l.freestanding && catalog.vsys.len() != 0)
     {
         return;
+    }
+    if dev_version.len() != 0 {
+        let actual = package_name(in catalog, ROOT_PACKAGE);
+        let start = w(in catalog.pkgs.as_slice(), PKG_VERSION);
+        let end = w(in catalog.pkgs.as_slice(), PKG_VERSION_END);
+        if !eq(in actual.as_slice(), in name)
+            || !version_matches(in dev_version, in catalog.t.as_slice()[start..end])
+        {
+            return;
+        }
     }
     let mut has_sugar = false;
     for m in 0..catalog.mods.len() / MODULE {
@@ -3644,8 +3688,12 @@ fn append_standard_catalog(
             name: copy(in sugar, 0, sugar.len()),
             declaration: declaration,
             import_path: path,
-            tier: PackageSugarTier::StdPrelude,
-            standard: true,
+            tier: if dev_version.len() == 0 {
+                PackageSugarTier::StdPrelude
+            } else {
+                PackageSugarTier::DevDep
+            },
+            standard: dev_version.len() == 0,
             helper_aliases: aliases,
         });
     }
@@ -3683,15 +3731,98 @@ fn discover_standard_catalog(
         }
         let dir = join(in root, in folder, l.windows);
         if standard_manifest_matches(in l, in dir.as_slice(), in package_name.as_slice()) {
-            append_standard_catalog(
+            append_lint_catalog(
                 inout s,
                 in l,
                 in dir.as_slice(),
                 in package_name.as_slice(),
+                in "".as_bytes(),
                 in caller_helpers,
                 inout result
             );
         }
+    }
+}
+
+fn discover_dev_catalog(
+    inout s: HostSession,
+    in l: Ld,
+    in root_dir: Slice[u8],
+    in caller_helpers: ChunkSeq[SugarHelperPath],
+    inout result: LintSugarGraph
+) eff [Ffi[StdFs], Ffi[HybridDriver]] {
+    // Anvil resolves overlay paths relative to the package, even for
+    // tests/Anvil.toml. An inline development table takes precedence.
+    for i in 0..2 {
+        let file = if i == 0 {
+            MANIFEST_FILE_NAME
+        } else {
+            "tests/Anvil.toml"
+        };
+        let path = join(in root_dir, in file.as_bytes(), l.windows);
+        let data = handle Fail[IoError] in {
+            read_path_limit(in path.as_slice(), inc(l.max_src))
+        } with {
+            return bytes => bytes,
+            raise(_e, _) => ChunkSeq::new[u8](),
+        };
+        if data.len() > l.max_src
+            || !contains(in data.as_slice(), in "dev-dependencies".as_bytes())
+        {
+            continue;
+        }
+        let doc = parse(in data.as_slice());
+        let root = match doc.root_id() {
+            Option::Some(id) => id,
+            Option::None => return,
+        };
+        let table = match doc.field(root, in "dev-dependencies") {
+            Option::Some(id) => id,
+            Option::None => continue,
+        };
+        let entries = match doc.table_fields(table) {
+            Option::Some(values) => values,
+            Option::None => return,
+        };
+        for entry in entries {
+            let name = entry.name.as_slice();
+            if catalog_package_present(in l, in name) {
+                continue;
+            }
+            let p = match doc.field(entry.value, in "path") {
+                Option::Some(id) => id,
+                Option::None => continue,
+            };
+            let v = match doc.field(entry.value, in "version") {
+                Option::Some(id) => id,
+                Option::None => continue,
+            };
+            let relative = match doc.string_bytes(p) {
+                Option::Some(bytes) => bytes,
+                Option::None => continue,
+            };
+            let version = match doc.string_bytes(v) {
+                Option::Some(bytes) => bytes,
+                Option::None => continue,
+            };
+            if version.len() == 0
+                || relative.len() == 0
+                || rooted_or_prefixed(in relative.as_slice(), l.windows)
+            {
+                continue;
+            }
+            let dir = dependency_dir(in root_dir, in relative.as_slice(), l.windows);
+            append_lint_catalog(
+                inout s,
+                in l,
+                in dir.as_slice(),
+                in name,
+                in version.as_slice(),
+                in caller_helpers,
+                inout result
+            );
+        }
+        return;
     }
 }
 
@@ -3703,7 +3834,9 @@ fn lint_graph(
 ) -> Option[LintSugarGraph] {
     let caller = l.lint_module;
     let mut result = empty_lint_sugar_graph();
-    if l.pkgs.len() / PKG == 1 && l.vsys.len() == 0 && l.objs.len() == 0 {
+    // The assembled module covers every production dependency, including
+    // recursive and shared helper paths. Foreign objects are opaque.
+    if l.vsys.len() == 0 && l.objs.len() == 0 {
         result.manifest.extend(in l.lint_manifest.as_slice());
     }
     if g.decls.len() == 0 {
@@ -4309,6 +4442,7 @@ fn read_graph_internal(
         return GraphRead::GraphManifestErrors(l.manifest_errors, json, l.manifest_text);
     }
     let mut assembly = assembly_begin_tests_bytes(in graph.as_slice(), tests_package);
+    let package_dir = input;
     let mut input = graph;
     let mut origins = no_sugar_origins();
     let mut sugars = sugar_graph(l.mods.len() / MODULE);
@@ -4357,6 +4491,15 @@ fn read_graph_internal(
             let mut result = result;
             load_standard_root(inout l);
             discover_standard_catalog(inout s, in l, in caller_helpers, inout result);
+            if contains(in lint_source, in "test".as_bytes()) {
+                discover_dev_catalog(
+                    inout s,
+                    in l,
+                    in package_dir,
+                    in caller_helpers,
+                    inout result
+                );
+            }
             lint = Option::Some(result);
         }
     }
