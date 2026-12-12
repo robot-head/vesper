@@ -4354,7 +4354,15 @@ fn check_catalog_routes(cli: &Compiler, dir: &Path) {
     };
     const OUT: &str = "copy struct Pair { a: u64, b: u64 }
         fn init(out dst: Pair) { dst.a = 20; dst.b = 22; }
-        fn main() -> u64 { let mut p = Pair { a: 0, b: 0 }; init(out p); wrapping_add(p.a, p.b) }";
+        fn main() -> u64 { let mut p: Pair = uninit; init(out p); wrapping_add(p.a, p.b) }";
+    let initialized = OUT.replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }");
+    let overwrite = run("check", &initialized, &["--json"]);
+    assert_ne!(overwrite.code, 0, "{}", show(&overwrite));
+    assert!(
+        String::from_utf8_lossy(&overwrite.stdout).contains("E1595"),
+        "{}",
+        show(&overwrite)
+    );
     let filled = run("run", OUT, &[]);
     assert_eq!(filled.code, 0);
     assert_eq!(filled.stdout, b"42\n");

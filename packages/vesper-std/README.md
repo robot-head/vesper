@@ -89,6 +89,15 @@ functions that initialize the entire slice with `fill`. The descriptor
 already exists. Its length is available while its elements are write-only.
 A conditional `try_set` cannot prove complete initialization.
 
+For two shared `u64` parameters `x` and `y`, the true branch of
+`if x <= y` permits parallel `inout` loans of `s[0..x]` and
+`s[y..s.len()]`. The same writes to an `out` slice could leave a gap.
+The true branch of `if x == y` proves that the endpoints meet, as
+does the other branch of `if x != y`. A child that binds a new `y`
+cannot use the outer binding's proof. An `out` call can read a fully
+initialized sibling field, but it cannot read its destination through
+another argument, even if the ABI passes that argument by value.
+
 `Pulse::timeout` uses milliseconds from the caller's monotonic `Clock` handler.
 `within 5.ms() { work() } on_timeout { recover() }` evaluates its
 duration once. Cancellation is cooperative.

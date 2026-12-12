@@ -62,22 +62,28 @@ Set `VESPER_FORGE_BENCH_REFERENCE` to an optimized Rust CLI executable
 to collect paired timings during the test. Measurements include command
 startup and exclude compiler builds.
 
-Run the two integration tests with the repository toolchain.
+Run the integration tests with the repository toolchain.
 
 ```text
 cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front cli_front_answers_as_recorded -- --nocapture
 cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_runs_imported_catalog
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_expands_hygienic_call_sugar_with_lazy_syntax
 ```
 
 The second test builds packages using standard library imports, executes
 the resulting Wasm, and checks invalid channel transitions, register
 capabilities, proof obligations and destination writes. It also verifies
 that importing an initializer under an alias preserves the `out` marker.
+The third test exercises public helper resolution in sibling modules.
+An import from the same package starts at `self::`. A dependency import
+starts at the defining package. An existing import, alias or caller
+declaration cannot change which public helper an expansion calls.
 
 The recorded corpus covers 6,101 Forge comparisons. The same test
 generates additional cases for resource limits, rejected quotations,
-mixed sugar and macro inputs, concrete and generic effect instances,
-and authority graphs spanning multiple machine words. Set
+mixed sugar and macro inputs, handler selection, shadowed identifiers,
+concrete and generic effect instances, and authority graphs spanning
+multiple machine words. Set
 `VESPER_FORGE_BENCH_REFERENCE` to enable live comparisons for these
 cases as well as timings. A decline fails the Forge differential test.
 
