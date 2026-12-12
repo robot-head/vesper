@@ -79,7 +79,7 @@ An import from the same package starts at `self::`. A dependency import
 starts at the defining package. An existing import, alias or caller
 declaration cannot change which public helper an expansion calls.
 
-The recorded corpus covers 6,101 Forge comparisons. The same test
+The recorded corpus covers 6,109 Forge comparisons. The same test
 generates additional cases for resource limits, rejected quotations,
 mixed sugar and macro inputs, handler selection, shadowed identifiers,
 concrete and generic effect instances, and authority graphs spanning
@@ -95,18 +95,18 @@ order statistics from `.aspect/lib/flip-statistics.axl`.
 
 | Workload | Median | Interval |
 | --- | ---: | ---: |
-| 16 Forge commands, fresh Rust process and prepared Stage 2 component | 6.236× | 5.940–6.466× |
-| Sugar expansion, 1,511 programs with and without tests | 1.723× | 1.715–1.775× |
+| 16 Forge commands, fresh Rust process and prepared Stage 2 component | 5.576× | 4.964–5.865× |
+| Sugar expansion, 1,511 programs with and without tests | 1.625× | 1.267–2.147× |
 
 The CLI timings include startup. The Vesper engine shares parsed syntax
 and checked types between passes and constructs empty grants directly
 when no policy was supplied. The sugar driver avoids copying its pending
 queue and repeated syntax kind lookups. A separate phase measurement
 spent 11.4 ms encoding, 329.4 ms in the Vesper call and 11.0 ms decoding.
-Expansion returned close to its earlier 1.720× median after measuring
-1.827× on the draft. The CLI median rose from 4.937×. These timings
-include startup and cannot isolate the cost of a single pass. The Forge
-speed follow-up remains open in #6319.
+The expansion interval includes both earlier medians, 1.720× and
+1.827×, so the apparent improvement is inconclusive. The CLI median
+rose from 4.937×. These timings include changes from main and cannot
+isolate the cost of a single pass. Speed follow-up #6319 remains open.
 
 The shipped Stage 2 commands do not launch a Rust frontend. A failed
 internal check stops the command. Do not count it as a language
