@@ -31,6 +31,9 @@ fn main() {
         vesper_port_harness::Port::new("chrono_perf", format!("vesper-perf/{dir}"))
             .binding("port/perf_binding.rs")
             .build();
+        vesper_port_harness::Port::new("chrono_uffd", "vesper-perf/uffd")
+            .binding("port/uffd_binding.rs")
+            .build();
         println!("cargo:rustc-cfg=vesper_perf");
     }
 }

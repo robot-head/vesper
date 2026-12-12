@@ -1,0 +1,103 @@
+// @export abi 3
+// Linux 6.7+ asynchronous userfaultfd write protection. The kernel removes
+// protection on the first store, including on initially absent pages.
+// Synchronous WP would block a running fiber until another thread served it.
+const UFFD_USER_MODE_ONLY: i64 = 1;
+const O_CLOEXEC: i64 = 524288;
+const UFFD_API: u64 = 0xaa;
+const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1;
+const UFFD_FEATURE_WP_UNPOPULATED: u64 = 8192;
+const UFFD_FEATURE_WP_ASYNC: u64 = 32768;
+const UFFDIO_API: u64 = 0xc018aa3f;
+const UFFDIO_REGISTER: u64 = 0xc020aa00;
+const UFFDIO_REGISTER_MODE_WP: u64 = 2;
+const UFFDIO_WRITEPROTECT: u64 = 0xc018aa06;
+const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1;
+const WRITEPROTECT_SUPPORTED: u64 = 64;
+const PAGEMAP_SCAN: u64 = 0xc0606610;
+const PM_SCAN_ARG_BYTES: u64 = 96;
+const PM_SCAN_CHECK_WPASYNC: u64 = 2;
+const PAGE_IS_WRITTEN: u64 = 2;
+const EOPNOTSUPP: i64 = 95;
+const EIO: i64 = 5;
+
+fn negative(e: u32) -> i64 {
+    wrapping_i64(wrapping_sub(0, widen_u64(e)))
+}
+
+// A fresh descriptor per mapping. The caller passes SYS_userfaultfd for
+// the target architecture and closes the returned descriptor before reuse.
+pub fn uffd_open(nr: i64, start: u64, len: u64) -> i64 eff [Ffi[ChronoUffdSys]] {
+    let (fd, err) = ChronoUffdSys::userfaultfd(nr, O_CLOEXEC | UFFD_USER_MODE_ONLY);
+    if fd < 0 {
+        return negative(err);
+    }
+    let raw = wrapping_i32(fd);
+    let features = UFFD_FEATURE_PAGEFAULT_FLAG_WP
+        | UFFD_FEATURE_WP_UNPOPULATED
+        | UFFD_FEATURE_WP_ASYNC;
+    let mut api = UffdApi { api: UFFD_API, features: features, ioctls: 0 };
+    let (rc, e) = ChronoUffdSys::api(raw, UFFDIO_API, inout api);
+    if rc < 0 || api.api != UFFD_API || (api.features & features) != features {
+        let _ = ChronoUffdSys::close(raw);
+        return if rc < 0 { negative(e) } else { -EOPNOTSUPP };
+    }
+    let mut reg = UffdRegister { start: start, len: len, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
+    let (registered, error) = ChronoUffdSys::register_range(raw, UFFDIO_REGISTER, inout reg);
+    if registered < 0 || (reg.ioctls & WRITEPROTECT_SUPPORTED) == 0 {
+        let _ = ChronoUffdSys::close(raw);
+        return if registered < 0 {
+            negative(error)
+        } else {
+            -EOPNOTSUPP
+        };
+    }
+    fd
+}
+
+pub fn uffd_arm(fd: i64, start: u64, len: u64) -> i64 eff [Ffi[ChronoUffdSys]] {
+    let mut wp = UffdWriteProtect { start: start, len: len, mode: UFFDIO_WRITEPROTECT_MODE_WP };
+    let (rc, e) = ChronoUffdSys::protect(wrapping_i32(fd), UFFDIO_WRITEPROTECT, inout wp);
+    if rc < 0 { negative(e) } else { 0 }
+}
+
+// A read-only scan at a yield point. The caller lends space for count
+// page_region triples. Return the next address to scan and the number
+// of runs written. Re-arm only after the entire scan has succeeded.
+pub fn uffd_scan(
+    pagemap: i64,
+    start: u64,
+    end: u64,
+    regions: u64,
+    count: u64,
+    inout next: Slice[u64]
+) -> i64 eff [Ffi[ChronoUffdSys]] {
+    let mut arg = PmScanArg {
+        size: PM_SCAN_ARG_BYTES,
+        flags: PM_SCAN_CHECK_WPASYNC,
+        start: start,
+        end: end,
+        walk_end: 0,
+        vec: regions,
+        vec_len: count,
+        max_pages: 0,
+        category_inverted: 0,
+        category_mask: PAGE_IS_WRITTEN,
+        category_anyof_mask: 0,
+        return_mask: PAGE_IS_WRITTEN,
+    };
+    let (rc, e) = ChronoUffdSys::scan(wrapping_i32(pagemap), PAGEMAP_SCAN, inout arg);
+    if rc < 0 {
+        return negative(e);
+    }
+    if arg.walk_end <= start || arg.walk_end > end || widen_u64(wrapping_u32(rc)) > count {
+        return -EIO;
+    }
+    next.try_set(0, arg.walk_end);
+    wrapping_i64(widen_u64(wrapping_u32(rc)))
+}
+
+// Closing the last descriptor unregisters and unprotects its whole range.
+pub fn uffd_close(fd: i64) eff [Ffi[ChronoUffdSys]] {
+    let _ = ChronoUffdSys::close(wrapping_i32(fd));
+}
