@@ -4937,6 +4937,23 @@ fn c_member(in src: Slice[u8], inout p: Declarations, field: bool) {
     }
 }
 
+fn c_array(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
+    if decl_take(in src, inout p, BYTE_LBRACKET) {
+        d.array = true;
+        if !decl_take(in src, inout p, BYTE_RBRACKET) {
+            // Keep the expression separate from the list of fields. Its
+            // enumerators are resolved when the reader lifts this member.
+            d.size = p.pos;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            d.end_size = wrapping_sub(p.pos, 1);
+        }
+    }
+    if decl_take(in src, inout p, BYTE_LBRACKET) {
+        decl_group(in src, inout p, BYTE_RBRACKET);
+        d.shape = DeclShape::Unsupported;
+    }
+}
+
 fn c_member_declarator(
     in src: Slice[u8],
     inout p: Declarations,
@@ -4959,20 +4976,7 @@ fn c_member_declarator(
     } else if field || is_ident_start(decl_byte(in src, p.pos)) {
         decl_ident(in src, inout p, inout d, false);
     }
-    if decl_take(in src, inout p, BYTE_LBRACKET) {
-        d.array = true;
-        if !decl_take(in src, inout p, BYTE_RBRACKET) {
-            // Keep the expression separate from the list of fields. Its
-            // enumerators are resolved when the reader lifts this member.
-            d.size = p.pos;
-            decl_group(in src, inout p, BYTE_RBRACKET);
-            d.end_size = wrapping_sub(p.pos, 1);
-        }
-    }
-    if decl_take(in src, inout p, BYTE_LBRACKET) {
-        decl_group(in src, inout p, BYTE_RBRACKET);
-        d.shape = DeclShape::Unsupported;
-    }
+    c_array(in src, inout p, inout d);
     if field && decl_take(in src, inout p, BYTE_COLON) {
         let mut width = blank_decl(DeclKind::Operand);
         decl_integer(in src, inout p, inout width);
@@ -5512,6 +5516,7 @@ fn c_declaration(
         decl_ident(in src, inout p, inout item, false);
         if alias {
             item.kind = DeclKind::Alias;
+            c_array(in src, inout p, inout item);
         } else if decl_take(in src, inout p, BYTE_LPAREN) {
             decl_args(in src, inout p, inout item, false, params);
             c_attrs(in src, inout p, inout item);
@@ -5578,6 +5583,20 @@ fn rust_declaration(
             d.conditional = true;
             decl_expect(in src, inout p, BYTE_LPAREN);
             decl_group(in src, inout p, BYTE_RPAREN);
+        } else if !wrapped
+            && (decl_word(in src, inout p, in "inline")
+                || decl_word(in src, inout p, in "allow")
+                || decl_word(in src, inout p, in "warn")
+                || decl_word(in src, inout p, in "deny")
+                || decl_word(in src, inout p, in "forbid")
+                || decl_word(in src, inout p, in "must_use")
+                || decl_word(in src, inout p, in "deprecated")
+                || decl_word(in src, inout p, in "doc")
+                || decl_word(in src, inout p, in "cold")
+                || decl_word(in src, inout p, in "test"))
+        {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            continue;
         } else if decl_word(in src, inout p, in "derive") {
             decl_expect(in src, inout p, BYTE_LPAREN);
             decl_group(in src, inout p, BYTE_RPAREN);
@@ -5597,6 +5616,16 @@ fn rust_declaration(
     if decl_word(in src, inout p, in "impl") {
         d.kind = DeclKind::Impl;
         decl_ident(in src, inout p, inout d, false);
+        if decl_word(in src, inout p, in "for") {
+            // Trait methods are not inherent public API. Consume the
+            // target and body without opening a method scope.
+            d.kind = DeclKind::Import;
+            let mut owner = blank_decl(DeclKind::Member);
+            rust_type(in src, inout p, inout owner);
+            decl_expect(in src, inout p, BYTE_LBRACE);
+            decl_group(in src, inout p, BYTE_RBRACE);
+            return;
+        }
         decl_expect(in src, inout p, BYTE_LBRACE);
         return;
     }
@@ -5624,7 +5653,14 @@ fn rust_declaration(
     if decl_word(in src, inout p, in "static") {
         d.kind = DeclKind::Static;
     } else if decl_word(in src, inout p, in "const") {
-        d.kind = DeclKind::Constant;
+        let start = p.pos;
+        let qualifier = decl_word(in src, inout p, in "fn")
+            || decl_word(in src, inout p, in "unsafe")
+            || decl_word(in src, inout p, in "extern");
+        p.pos = start;
+        if !qualifier {
+            d.kind = DeclKind::Constant;
+        }
     }
     if d.kind == DeclKind::Static || d.kind == DeclKind::Constant {
         decl_ident(in src, inout p, inout d, false);

@@ -89,14 +89,37 @@ fn ty(text: &str, d: Node) -> Result<&str, MigrateError> {
     span(text, d.ty, d.end_ty)
 }
 
-fn integer(text: &str) -> Result<i128, MigrateError> {
-    const HEX: u32 = 16;
-    let n = if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        i128::from_str_radix(digits, HEX)
+// Rust paths local to the crate are resolved against the same flat
+// public type environment as inherent impl owners. Keep foreign paths.
+fn local_type(path: &str) -> &str {
+    if matches!(path.split_once("::"), Some(("crate" | "self" | "super", _))) {
+        path.rsplit("::").next().unwrap_or(path)
     } else {
-        text.parse()
+        path
+    }
+}
+
+fn integer(text: &str) -> Result<i128, MigrateError> {
+    const BASES: [(&str, u32); 4] = [("0x", 16), ("0X", 16), ("0o", 8), ("0b", 2)];
+    const DECIMAL: u32 = 10;
+    const SUFFIXES: &[&str] = &[
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+    ];
+    let (negative, literal) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
     };
-    n.map_err(|_| syntax("invalid integer constant"))
+    let literal = SUFFIXES
+        .iter()
+        .find_map(|s| literal.strip_suffix(s))
+        .unwrap_or(literal);
+    let (digits, radix) = BASES
+        .into_iter()
+        .find_map(|(prefix, base)| literal.strip_prefix(prefix).map(|v| (v, base)))
+        .unwrap_or((literal, DECIMAL));
+    let n = i128::from_str_radix(&digits.replace('_', ""), radix)
+        .map_err(|_| syntax("invalid integer constant"))?;
+    Ok(if negative { -n } else { n })
 }
 
 const SCALARS: &[Scalar] = &[
@@ -345,7 +368,15 @@ impl Reader<'_> {
             let t = self.resolve(field)?;
             fields.push(LiftedField {
                 name: id.into(),
-                ty: t.vesper(),
+                ty: if self.rust {
+                    let (node, text) = self
+                        .unalias(field, ty(self.text, field)?)
+                        .ok_or_else(|| syntax("unresolved Rust field alias"))?;
+                    self.aggregate_label(node, text)?
+                        .unwrap_or_else(|| t.vesper())
+                } else {
+                    t.vesper()
+                },
             });
             match wire_type(&t) {
                 Ok(w) => layout.push(Field::new(id, w)),
@@ -740,6 +771,12 @@ impl Reader<'_> {
             .retain(|s| !self.rejected.contains_key(&s.name));
         self.output.refusals.extend(self.rejected.values().cloned());
         for (key, d, params, docs) in rust_functions {
+            if let Some((owner, _)) = key.split_once("::")
+                && self.output.structure(owner).is_none()
+                && self.output.enumeration(owner).is_none()
+            {
+                continue;
+            }
             match self.rust_function(&key, d, &params, docs)? {
                 Ok(f) => self.output.functions.push(f),
                 Err(r) => self.output.refusals.push(r),
@@ -852,7 +889,7 @@ impl Reader<'_> {
     ) -> Result<Option<(RefusalReason, String)>, MigrateError> {
         for &f in fields {
             let field = name(self.text, f)?;
-            let t = ty(self.text, f)?;
+            let t = local_type(ty(self.text, f)?);
             // The wire type environment contains public crate items. A
             // private alias must not make an otherwise opaque field public.
             if self
@@ -900,7 +937,7 @@ impl Reader<'_> {
     }
 
     fn unalias<'a>(&'a self, mut node: Node, initial: &'a str) -> Option<(Node, &'a str)> {
-        let mut t = initial;
+        let mut t = local_type(initial);
         let mut seen = BTreeSet::new();
         loop {
             if node.shape == COMPOUND && t.starts_with('(') {
@@ -946,7 +983,7 @@ impl Reader<'_> {
             } else if alias.shape == COMPOUND {
                 node.shape = alias.shape;
             }
-            t = ty(self.text, alias).ok()?;
+            t = local_type(ty(self.text, alias).ok()?);
         }
         Some((node, t))
     }
@@ -1034,7 +1071,7 @@ impl Reader<'_> {
                 _ => Err(syntax("unsupported unsized element")),
             };
         }
-        let t = name(text, head)?;
+        let t = local_type(name(text, head)?);
         match (
             binding::migrate_rust_path_type_tag(t.as_bytes()),
             args.len(),
@@ -1196,7 +1233,7 @@ impl Reader<'_> {
                 continue;
             }
             let safe = if arg.receiver { id.to_owned() } else { safe };
-            let orig = if arg.receiver {
+            let orig = if arg.receiver || ty(self.text, arg)? == "Self" {
                 owner.ok_or_else(|| syntax("receiver outside impl"))?
             } else {
                 ty(self.text, arg)?
@@ -1263,7 +1300,33 @@ impl Reader<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            let param = if let Some(rendered) = aggregate {
+            let param = if arg.pointer
+                && arg.nonnull
+                && aggregate.is_none()
+                && (matches!(t, "str" | "bool" | SIGNED_SIZE)
+                    || FLOAT_TYPES.contains(&t)
+                    || self.output.enumeration(t).is_some())
+            {
+                mode = if arg.shared { Mode::In } else { Mode::Inout };
+                let (reason, why) = if t == "str" {
+                    label = "Str".into();
+                    (RefusalReason::NotCAbi, "Rust slices are fat pointers, not C ABI values; use an annotated pointer and length".into())
+                } else if self.output.enumeration(t).is_some() {
+                    (
+                        RefusalReason::PointerParameter,
+                        format!(
+                            "borrowed `{t}` is not an integer or wire struct; point to its integer carrier"
+                        ),
+                    )
+                } else {
+                    (
+                        RefusalReason::Aggregate,
+                        "borrowed aggregates are not modelled by .vsys".into(),
+                    )
+                };
+                unsupported.get_or_insert((reason, format!("`{id}`: {why}")));
+                None
+            } else if let Some(rendered) = aggregate {
                 label = rendered;
                 if arg.pointer {
                     if !arg.nonnull {
@@ -1428,7 +1491,11 @@ impl Reader<'_> {
                 format!("annotation for `{id}` does not name a raw pointer parameter"),
             );
         }
-        let Some((result_node, t)) = self.unalias(d, ty(self.text, d)?) else {
+        let result_ty = match ty(self.text, d)? {
+            "Self" => owner.ok_or_else(|| syntax("Self outside impl"))?,
+            other => other,
+        };
+        let Some((result_node, t)) = self.unalias(d, result_ty) else {
             return refuse(
                 RefusalReason::UnsupportedType,
                 "ambiguous return type".into(),
