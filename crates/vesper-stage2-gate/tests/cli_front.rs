@@ -1458,6 +1458,10 @@ fn normalize_host_stderr(stderr: Vec<u8>) -> Vec<u8> {
 
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     let out = Command::new(exe)
+        .env(
+            support::cli::BUILD_UI_VARIABLE,
+            support::cli::PLAIN_BUILD_UI,
+        )
         .args(args)
         .current_dir(cwd)
         .output()
