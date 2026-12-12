@@ -47,6 +47,23 @@ impl Pulse {
             },
         }
     }
+
+    pub fn expired() -> Timeout {
+        Timeout {}
+    }
+
+    // The root discharges a forwarded checkpoint. A nested callback
+    // captures its enclosing handler before this boundary is entered.
+    pub fn timed[T: mod affine, e: eff](
+        task: fn() -> T eff [Cancel, Clock, e]
+    ) -> T eff [Clock, e] {
+        handle Cancel in {
+            task()
+        } with {
+            return r => r,
+            check(k) => k(()),
+        }
+    }
 }
 
 pub sugar par: expr emits eff [Scope] {
@@ -55,19 +72,74 @@ pub sugar par: expr emits eff [Scope] {
     }
 }
 
-// Pulse::timeout returns the completed value or the local cancellation.
+// Install the deadline in the lexical scope of the caller's block. A
+// checkpoint first consults its parent, then checks the local deadline.
 // Recovery runs outside the timed closure, only on timeout.
 pub sugar within: expr emits eff [Clock] {
     rule (within $duration:expr.ms() $body:block on_timeout $recover:block) => {
-        match Pulse::timeout($duration, || $body) {
-            Result::Ok(value) => value,
-            Result::Err(_) => $recover,
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let value = $body;
+                            Cancel::check();
+                            value
+                        } with {
+                            return value => Result::Ok(value),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(value) => value,
+                Result::Err(_) => $recover,
+            }
         }
     }
     rule (within $duration:expr $body:block on_timeout $recover:block) => {
-        match Pulse::timeout($duration, || $body) {
-            Result::Ok(value) => value,
-            Result::Err(_) => $recover,
+        {
+            let limit = $duration;
+            let outcome = if limit == 0 {
+                Result::Err(Pulse::expired())
+            } else {
+                Pulse::timed(
+                    || {
+                        let start = Clock::now();
+                        handle Cancel in {
+                            let value = $body;
+                            Cancel::check();
+                            value
+                        } with {
+                            return value => Result::Ok(value),
+                            check(resume) => {
+                                Cancel::check();
+                                if wrapping_sub(Clock::now(), start) >= limit {
+                                    Result::Err(Pulse::expired())
+                                } else {
+                                    resume(())
+                                }
+                            },
+                        }
+                    }
+                )
+            };
+            match outcome {
+                Result::Ok(value) => value,
+                Result::Err(_) => $recover,
+            }
         }
     }
 }

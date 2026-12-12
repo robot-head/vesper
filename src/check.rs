@@ -1,14 +1,21 @@
 //! Bidirectional type/mode inference and path-sensitive place capability checking.
 mod bindings;
+mod bitwuzla;
 mod clock_quotient;
+mod contracts;
+pub use contracts::Contracts;
 mod ghost;
 mod modes_4axis;
 mod out_dest;
+pub(crate) use out_dest::{
+    bounded_slice as bounded_out_slice, index as out_index, indexed as out_indexed,
+    slice as out_slice,
+};
 mod refinements;
 mod resource_grades;
 use self::bindings::Bindings;
-pub(crate) use self::out_dest::OUT_STORAGE;
 use self::out_dest::{OUT_ERROR, UNINIT, out_parameter};
+pub(crate) use crate::ast::OUT_STORAGE;
 pub use crate::ast::free_names;
 pub(crate) use crate::ast::pattern_names;
 use crate::ast::*;
@@ -76,6 +83,8 @@ mod string_rules;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct World {
+    /// Source contracts kept separately from the layout types of the checked ABI.
+    pub contracts: Contracts,
     pub adts: AdtTable,
     pub functions: BTreeMap<String, Function>,
     /// Checked constant aggregates laid out as immutable native data.
@@ -474,6 +483,16 @@ impl World {
                             .collect(),
                     )
                 }
+                Type::Tuple(_) if out_index(name).is_some() => {
+                    crate::arrays::element(&ty)?.0.clone()
+                }
+                Type::Tuple(ts) if let Some(interval) = out_dest::bounded_slice(name, ts.len()) => {
+                    crate::arrays::element(&ty)?;
+                    if interval.is_empty() {
+                        return None;
+                    }
+                    Type::Tuple(ts.get(interval)?.to_vec())
+                }
                 Type::Tuple(ts) => ts.get(name.parse::<usize>().ok()?)?.clone(),
                 _ => return None,
             });
@@ -493,6 +512,11 @@ impl World {
         let mut func_norm = func.clone();
         let mut receiver_modes = BTreeMap::new();
         extract_receiver_modes(&mut func_norm, &mut receiver_modes);
+        let mut errors = Vec::new();
+        world.contracts.prepare([&mut func_norm], &mut errors);
+        if !errors.is_empty() {
+            return errors;
+        }
         if crate::regions::active(&world) {
             let labels = func_norm
                 .effects
@@ -527,6 +551,7 @@ impl World {
                 capability_sources: &capability_sources,
                 receiver_modes: &receiver_modes,
                 sugar: &sugar::Ceilings::default(),
+                timer_scope: None,
                 world: &world,
                 diagnostics: vec![],
                 types: Default::default(),
@@ -669,6 +694,11 @@ impl World {
             return self.check_isolated_item(&rewritten);
         }
 
+        if diagnostics.is_empty() && !world.contracts.is_empty() {
+            world.types.extend(types);
+            let program = crate::ir::lower_functions(&world, [&func_norm]);
+            diagnostics.extend(world.contracts.verify(&world, &program));
+        }
         let mut seen = BTreeSet::new();
         diagnostics
             .retain(|d| seen.insert((d.code.clone(), d.span.start, d.span.end, d.message.clone())));
@@ -706,17 +736,23 @@ impl Place {
         Some(p)
     }
     pub fn overlaps(&self, other: &Self) -> bool {
-        self.root == other.root
-            && self
-                .path
-                .iter()
-                .zip(&other.path)
-                .all(|(a, b)| a == b || !disjoint_segments(a, b))
+        if self.root != other.root {
+            return false;
+        }
+        let (Some(left), Some(right)) = (
+            out_dest::absolute_path(&self.path),
+            out_dest::absolute_path(&other.path),
+        ) else {
+            return true;
+        };
+        left.iter()
+            .zip(right.iter())
+            .all(|(a, b)| a == b || !disjoint_segments(a, b))
     }
     // Slice loans in the same call are compared by seq_call_slices. Two
     // children can lend the same buffer at different call sites, where
     // distinct spellings alone say nothing about disjointness.
-    fn child_overlap(&self, other: &Self) -> bool {
+    fn child_overlap(&self, other: &Self, env: &Env) -> bool {
         if self.root != other.root {
             return false;
         }
@@ -728,8 +764,7 @@ impl Place {
                 let ordered = |upper: &str, lower: &str| {
                     let x = upper.trim_end_matches(']');
                     let y = lower.trim_start_matches('[');
-                    (!x.is_empty() && !x.starts_with('#') && x == y)
-                        || matches!((x.parse::<u64>(),y.parse::<u64>()),(Ok(i),Ok(j)) if i<=j)
+                    (!x.is_empty() && !x.starts_with('#') && x == y) || env.cut_before(x, y)
                 };
                 return !(ordered(hi, start) || ordered(end, lo));
             }
@@ -767,6 +802,19 @@ pub fn is_element_segment(segment: &str) -> bool {
 /// group). An unknown index `[_]` may be any element, and an element may be
 /// inside any interval.
 fn disjoint_segments(a: &str, b: &str) -> bool {
+    if out_index(a).is_some() || out_index(b).is_some() {
+        return false;
+    }
+    if out_slice(a).is_some() || out_slice(b).is_some() {
+        let interval = |name: &str| {
+            out_slice(name).or_else(|| {
+                let index = name.parse::<usize>().ok()?;
+                Some(index..index.checked_add(1)?)
+            })
+        };
+        return matches!((interval(a), interval(b)), (Some(left), Some(right))
+            if left.end <= right.start || right.end <= left.start);
+    }
     match (is_element_segment(a), is_element_segment(b)) {
         (false, false) => a.starts_with('[') == b.starts_with('['),
         (true, true) => {
@@ -814,6 +862,7 @@ struct IntRange {
 }
 #[derive(Debug, Clone)]
 struct Binding {
+    resumption: bool,
     slot: Option<Box<out_dest::Slot>>,
     ty: Type,
     pass: Pass,
@@ -871,6 +920,8 @@ struct HandlerFrame {
 #[derive(Debug, Clone, Default)]
 struct Env {
     bindings: Bindings,
+    // Branch-local <= facts, keyed by immutable binding identities.
+    cuts: Vec<(out_dest::Bound, out_dest::Bound)>,
 }
 enum BranchJoin<'a> {
     If { then: &'a Env, otherwise: &'a Env },
@@ -1198,9 +1249,12 @@ fn check_core_round(
     let with_consts = crate::arrays::lower_consts(module);
     let module = with_consts.as_ref().unwrap_or(module);
     let views = script_ops::prepare_views(module);
-    let ceilings = sugar::Ceilings::new(&module.sugar_origins);
+    let ceilings = sugar::Ceilings::new(&module.sugar_origins, &module.source_layout);
     let (mut world, mut collection_errors) =
         World::collect(views.as_ref().map_or(module, |(view, _)| view));
+    world
+        .contracts
+        .prepare(world.functions.values_mut(), &mut collection_errors);
     if let Some(params) = params {
         world.dyn_objects.params.clone_from(params);
     }
@@ -1224,6 +1278,7 @@ fn check_core_round(
             capability_sources: &capability_sources,
             receiver_modes: &receiver_modes,
             sugar: &ceilings,
+            timer_scope: None,
             world: &world,
             diagnostics: collection_errors.clone(),
             types: layered::Layered::new(module.source_layout.clone()),
@@ -1438,6 +1493,9 @@ fn check_core_round(
             let _inputs = crate::swap_input::open(&world);
             let program = crate::ir::lower_world(&world);
             diagnostics.extend(crate::ir_check::validate(&world, &program));
+            if diagnostics.is_empty() {
+                diagnostics.extend(world.contracts.verify(&world, &program));
+            }
             diagnostics.extend(crate::atomics::check_program(&world, &program));
             if diagnostics.is_empty()
                 && let Some(slot) = retained
@@ -1464,6 +1522,7 @@ struct Checker<'a> {
     capability_sources: &'a std::cell::OnceCell<BTreeMap<String, Option<String>>>,
     receiver_modes: &'a BTreeMap<(usize, usize), Pass>,
     sugar: &'a sugar::Ceilings<'a>,
+    timer_scope: Option<Span>,
     world: &'a World,
     diagnostics: Vec<Diagnostic>,
     struct_updates: bool,
@@ -2062,6 +2121,7 @@ impl Checker<'_> {
                 .insert(
                     p.name.clone(),
                     Rc::new(Binding {
+                        resumption: false,
                         slot: self.out_slot(p),
                         ty: bind_signature_capabilities(&p.ty, f),
                         pass: p.pass,
@@ -2083,6 +2143,13 @@ impl Checker<'_> {
             }
         }
         self.valid_effects(&f.effects, &f.generics, f.span.clone());
+        if let Some(sig) = self.world.contracts.signatures.get(&f.name) {
+            for (name, pre) in &sig.pre {
+                if let Some(binding) = env.binding_mut(name) {
+                    refinements::seed(binding, pre);
+                }
+            }
+        }
         if let Some(body) = &f.body {
             let outer = self.enter_function(&f.result);
             let static_text = std::mem::replace(
@@ -2090,7 +2157,11 @@ impl Checker<'_> {
                 crate::strings::is_str_type(&f.result),
             );
             let actual = self.expr_expected(body, &mut env, Usage::Own, &f.result);
-            if actual.name() != "Never" && f.params.iter().any(out_parameter) {
+            if actual.name() != "Never"
+                && f.params
+                    .iter()
+                    .any(|p| self.world.contracts.out_param(&f.name, &p.name))
+            {
                 self.out_return(&env, &body.span);
             }
             self.static_text = static_text;
@@ -2187,7 +2258,10 @@ impl Checker<'_> {
             self.error("E0201", format!("unknown binding '{}'", p.root), span);
             return Type::Infer;
         };
-        if b.slot.is_some() && !initialize {
+        if let Some(slot) = &b.slot
+            && !initialize
+            && !(matches!(usage, Usage::Borrow(Pass::In)) && self.initialized_field(slot, &b.ty, p))
+        {
             self.error(
                 OUT_ERROR,
                 format!("out destination '{}' is write-only", p.display()),
@@ -2802,6 +2876,11 @@ impl Checker<'_> {
                 types,
                 args,
             } => self.call(callee, types, args, env, e.span.clone(), expected),
+            ExprKind::Unary(op, unit) if op == OUT_STORAGE => {
+                self.expr(unit, env, Usage::Own);
+                self.valid_type(expected, &self.generics.clone(), e.span.clone());
+                expected.clone()
+            }
             ExprKind::Unary(op, _) if Pass::from_receiver_marker(op) == Some(Pass::Out) => {
                 self.check_out_dest(e.span.clone())
             }
@@ -2996,7 +3075,14 @@ impl Checker<'_> {
                     && !self.in_range(op, kind, left_fact, self.integer_fact(r, env))
                     && !Self::quotient_in_range(op, kind, left_bounds, self.integer_bounds(r, env))
                     && !self.total_operation(op, kind, left_operand, r, env)
-                    && !((left_index || Self::loop_index(r, env))
+                    && !((left_index
+                        || Self::loop_index(r, env)
+                        || self
+                            .world
+                            .contracts
+                            .signatures
+                            .get(&self.current)
+                            .is_some_and(contracts::Signature::refined))
                         && Self::bounds_in_range(
                             op,
                             kind,
@@ -3037,6 +3123,19 @@ impl Checker<'_> {
                     );
                     self.expr(r, env, Usage::Own);
                     return Type::unit();
+                }
+                if op != "="
+                    && self.world.contracts.out_param(&self.current, &p.root)
+                    && env
+                        .bindings
+                        .get(&p.root)
+                        .is_some_and(|b| b.pass == Pass::Inout)
+                {
+                    self.error(
+                        out_dest::DESTINATION,
+                        "out initialization cannot read the previous value",
+                        l.span.clone(),
+                    );
                 }
                 let expected = self.check_place(
                     &p,
@@ -3083,7 +3182,13 @@ impl Checker<'_> {
                 if initializing {
                     self.initializers.insert((e.span.start, e.span.end));
                 }
-                if !initializing && self.mode(&expected) == Mode::Linear {
+                if !initializing
+                    && self.mode(&expected) == Mode::Linear
+                    && !env.bindings.get(&p.root).is_some_and(|b| {
+                        self.world.contracts.out_param(&self.current, &p.root)
+                            && b.pass == Pass::Inout
+                    })
+                {
                     self.error(
                         "E0302",
                         "assignment cannot discard an existing linear value",
@@ -4003,8 +4108,16 @@ impl Checker<'_> {
             mode,
         } = t
         {
+            let resuming = matches!(&callee.kind, ExprKind::Name(n)
+                if env.bindings.get(n).is_some_and(|b| b.resumption &&
+                    self.sugar.continuation(&span, &b.span)));
             let f = Function {
-                name: "<closure>".into(),
+                name: if resuming {
+                    sugar::RESUMPTION
+                } else {
+                    "<closure>"
+                }
+                .into(),
                 fip: false,
                 generics: vec![],
                 params: params
@@ -4368,7 +4481,7 @@ impl Checker<'_> {
             let mut e = e.clone();
             e.args = e.args.iter().map(|t| substitute(t, &vars)).collect();
             let bound = self.resolve_effect(&e);
-            self.require_effect(&e, env, span.clone());
+            self.require_call_effect(&e, env, span.clone(), f.name == sugar::RESUMPTION);
             let target = bound.and_then(|e| e.label);
             labels.insert(function_capability(&f.name, i), target.clone());
             if let Some(label) = e.label
@@ -4541,13 +4654,31 @@ impl Checker<'_> {
             &actuals
                 .iter()
                 .zip(&f.params)
-                .map(|((e, _), p)| (*e, p.pass))
+                .map(|((e, _), p)| {
+                    (
+                        *e,
+                        if self.world.contracts.out_param(&f.name, &p.name) {
+                            Pass::Out
+                        } else {
+                            p.pass
+                        },
+                    )
+                })
                 .collect::<Vec<_>>(),
             env,
         );
         for (index, ((expr, explicit), param)) in actuals.into_iter().zip(&f.params).enumerate() {
+            let out = self.world.contracts.out_param(&f.name, &param.name);
+            if out != self.world.contracts.out_argument(&expr.span) {
+                self.error(
+                    out_dest::DESTINATION,
+                    "out marker must match an out parameter",
+                    expr.span.clone(),
+                );
+            }
             let pass = match param.pass {
                 Pass::In => SugarPass::In,
+                Pass::Inout if out => SugarPass::Out,
                 Pass::Inout => SugarPass::Inout,
                 Pass::Sink => SugarPass::Sink,
                 Pass::Out => SugarPass::Out,
@@ -4555,10 +4686,10 @@ impl Checker<'_> {
             if let Some(d) = self.sugar.access(&span, expr, pass) {
                 self.diagnostics.push(d);
             }
-            // Two-phase argument loans (§4.3): every `inout` argument, not
-            // only the receiver, is reserved while the call's other
-            // arguments are evaluated.
-            if param.pass == Pass::Inout {
+            // Two-phase reservations (§4.3) allow a copied scalar to read an
+            // inout place. An out place uses the same ABI but is write-only
+            // and must be exclusive from the start of argument evaluation.
+            if param.pass == Pass::Inout && !out {
                 self.reserved_loans.insert((expr.span.start, expr.span.end));
             }
             if let Some(pass) = explicit
@@ -4608,7 +4739,7 @@ impl Checker<'_> {
                     );
                 }
             }
-            if param.pass == Pass::Out && (place.is_none() || explicit != Some(Pass::Out)) {
+            if out && (place.is_none() || explicit != Some(Pass::Inout)) {
                 self.error(
                     OUT_ERROR,
                     "out argument requires an explicit 'out' place",
@@ -4731,10 +4862,14 @@ impl Checker<'_> {
                 );
             }
             let captures_base = self.lent_captures.len();
+            let timer_scope = self.timer_scope.clone();
+            if self.sugar.timer(f, expr, &span) {
+                self.timer_scope = Some(span.clone());
+            }
             let os_view = self
                 .os_view_params
                 .is_some_and(|sites| sites.contains(&(param.span.start, param.span.end)));
-            let mut actual = if param.pass == Pass::Out && crate::seq::interval(expr).is_some() {
+            let mut actual = if out && crate::seq::interval(expr).is_some() {
                 pending_intervals.push(expr);
                 let view = self.expr_expected(expr, env, Usage::Borrow(Pass::Inout), &target);
                 if !crate::seq::elem(&view).is_some_and(|elem| self.mode(elem) == Mode::Copy) {
@@ -4745,21 +4880,14 @@ impl Checker<'_> {
                     );
                 }
                 view
-            } else if param.pass == Pass::Out
-                && let Some(p) = &place
-            {
+            } else if out && let Some(p) = &place {
                 let actual =
                     self.check_place(p, env, Usage::Borrow(Pass::Inout), expr.span.clone(), true);
                 self.types
                     .insert((expr.span.start, expr.span.end), actual.clone());
                 if env.bindings.get(&p.root).is_some_and(|b| b.slot.is_some()) {
+                    self.initializers.insert(contracts::site(&expr.span));
                     pending_out.push((p.clone(), expr.span.clone()));
-                } else if self.mode(&actual) != Mode::Copy {
-                    self.error(
-                        OUT_ERROR,
-                        "out cannot overwrite an owned non-copy value",
-                        expr.span.clone(),
-                    );
                 }
                 actual
             } else if !param.projections.is_empty() {
@@ -4789,6 +4917,7 @@ impl Checker<'_> {
                     self.expr_expected(expr, env, usage, &target)
                 }
             };
+            self.timer_scope = timer_scope;
             if explicit.is_none() && (receiver.is_none() || index != 0) {
                 let bound = place
                     .as_ref()
@@ -4812,7 +4941,7 @@ impl Checker<'_> {
                         if (reserved && p.overlaps(old))
                             || (joined
                                 && (pass != Pass::In || *mode != Pass::In)
-                                && p.child_overlap(old))
+                                && p.child_overlap(old, env))
                         {
                             self.error(
                                 "E0301",
@@ -4972,6 +5101,17 @@ impl Checker<'_> {
             *ty = crate::numeric::default_type(ty);
         }
         for (expr, param, actual) in constraints {
+            if let Some(post) = self
+                .world
+                .contracts
+                .signatures
+                .get(&f.name)
+                .and_then(|s| s.post.get(&param.name))
+                && let ExprKind::Name(n) = &expr.kind
+                && let Some(binding) = env.binding_mut(n)
+            {
+                refinements::seed(binding, post);
+            }
             let target = substitute(&param.ty, vars);
             let typed_target = bind_signature_capabilities(&target, f);
             let mut allowed_caps = bound_capabilities(&typed_target);
@@ -5177,7 +5317,7 @@ impl Checker<'_> {
     fn require_call_effect(&mut self, effect: &Effect, env: &Env, span: Span, delegated: bool) {
         if self.dead == 0
             && !delegated
-            && let Some(d) = self.sugar.effect(&span, effect)
+            && let Some(d) = self.sugar.effect(&span, effect, self.timer_scope.as_ref())
         {
             self.diagnostics.push(d);
         }
@@ -5275,10 +5415,8 @@ impl Checker<'_> {
         // stays in the caller and holds the last value written before the
         // abort. A sibling argument that aborts before the callee is entered
         // (`f(inout x, g()?)`) has written nothing yet. What stays rejected is
-        // a borrowed place with an open move-out hole: unwinding would hand
-        // the caller a torn value. Every `inout` in this checker is
-        // stationary (no `~>` typestate transitions exist yet), so the hole
-        // is the only condition left to check here.
+        // a borrowed place with an open move-out hole. Non-stationary
+        // parameters also need a normal return to establish the new type.
         let torn = self
             .loans
             .iter()
@@ -5308,6 +5446,18 @@ impl Checker<'_> {
         // bindings declared outside that handler: control continues after
         // the `handle` expression with them still in scope. The handler
         // checks afterwards that the body did not consume them.
+        if catcher.is_none()
+            && let Some(sig) = self.world.contracts.signatures.get(&self.current)
+            && let Some(name) = sig.transitions.first()
+        {
+            self.error(
+                "E0402",
+                format!(
+                    "abortable effect '{effect}' crosses non-stationary inout parameter '{name}'"
+                ),
+                span.clone(),
+            );
+        }
         for (n, b) in env.bindings.iter() {
             if b.slot.is_some() {
                 continue;
@@ -5542,10 +5692,9 @@ impl Checker<'_> {
     }
     /// Bounds which prove `+`, `-` or `*` in range: every corner of the
     /// operands' bounds fits the kind, such as `i + 1` for a `for i in 0..n`
-    /// index with a constant `n` (#1091). The caller applies it only where
-    /// an operand is a loop index: the Lean reference checker of
-    /// tests/lockstep.rs has no loops, so loop-free programs keep its
-    /// exact-fact overflow rule.
+    /// index with a constant `n` (#1091). The caller restricts this rule to
+    /// loop indices and functions with checked refinement contracts, which
+    /// are outside the Lean reference fragment of tests/lockstep.rs.
     fn bounds_in_range(
         op: &str,
         kind: crate::numeric::IntegerKind,
@@ -5813,6 +5962,7 @@ impl Checker<'_> {
                 _ => return,
             }
         };
+        env.refine_cuts(a, op, b);
         let flipped = match op {
             "<" => ">",
             "<=" => ">=",
@@ -5985,6 +6135,7 @@ impl Checker<'_> {
                 env.bindings.insert(
                     n.clone(),
                     Rc::new(Binding {
+                        resumption: false,
                         slot: None,
                         ty: ty.clone(),
                         pass,
@@ -6203,6 +6354,9 @@ impl Checker<'_> {
         let loan = self.lent_closures.remove(&(span.start, span.end));
         let lent = loan.is_some();
         let joined = loan == Some(true);
+        if joined {
+            captured.cuts.clone_from(&env.cuts);
+        }
         if lent {
             self.lent_bodies
                 .entry(crate::ir::nested_name("closure", &body.span))
@@ -6299,6 +6453,7 @@ impl Checker<'_> {
             captured.bindings.insert(
                 p.name.clone(),
                 Rc::new(Binding {
+                    resumption: false,
                     slot: None,
                     ty: ty.clone(),
                     pass: p.pass,
@@ -6667,6 +6822,12 @@ impl Checker<'_> {
                     );
                 }
                 self.bind_mode(p, &t, &mut local, pass);
+                if i + 1 == op.pats.len()
+                    && let PatternKind::Bind(name) = &p.kind
+                    && let Some(b) = local.binding_mut(name)
+                {
+                    b.resumption = true;
+                }
                 if let Some(param) = sig.params.get(i) {
                     if let PatternKind::Bind(name) = &p.kind {
                         if let Some(b) = local.binding_mut(name) {

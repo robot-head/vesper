@@ -58,7 +58,7 @@ fn build(out packet: Packet) {
     packet.value = 20;
 }
 fn main() -> u64 {
-    let mut packet = Packet { header: Pair { a: 0, b: 0 }, value: 0 };
+    let mut packet: Packet = uninit;
     build(out packet);
     wrapping_add(packet.header.a, wrapping_add(packet.header.b, packet.value))
 }
@@ -122,6 +122,11 @@ fn uninitialized_storage_becomes_owned_only_after_exhaustive_writes() {
 
 #[test]
 fn out_paths_require_unique_exhaustive_initialization() {
+    rejects(
+        "copy struct Pair { a:u64 } fn fill(out p:Pair) {p.a=1;} fn main() {let mut p=Pair{a:0}; fill(out p);}",
+        "E1595",
+        "fresh storage",
+    );
     const PREFIX: &str = "copy struct Pair { a: u64, b: u64 } fn fill(out p: Pair, flag: bool) {";
     for (body, message) in [
         ("p.a = 1;", "not fully initialized"),
@@ -163,6 +168,21 @@ fn out_paths_require_unique_exhaustive_initialization() {
         "E0301",
         "overlapping",
     );
+}
+
+#[test]
+fn out_and_shared_siblings_are_checked_before_scalar_copies() {
+    const PAIR: &str = "copy struct Pair { left:u64, right:u64 }";
+    for (params, args) in [
+        ("out dst:u64, in v:u64", "out p.left, in p.left"),
+        ("in v:u64, out dst:u64", "in p.left, out p.left"),
+    ] {
+        let source = format!(
+            "{PAIR} fn put({params}) {{ dst=v; }} fn main()->u64 {{let mut p:Pair=uninit;p.right=42;put({args}); p.left}}"
+        );
+        rejects(&source, "E0301", "overlapping");
+        accepts(&source.replace("in p.left", "in p.right"));
+    }
 }
 
 /// The evaluator and the JIT must both produce `expected`.

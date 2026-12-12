@@ -4730,6 +4730,15 @@ fn main() -> u64 eff [Fail[ArithOverflow]] { keep!(wrap!(bump(41))) }
             probes.push(format!("copy struct A{{}} copy struct B{{}} effect Use[T:mod copy]{{fn touch(in x:T);}} {helper} fn touch_a(in x:A) eff[Use[A]]{{Use::touch(in x);}} sugar apply:expr {row} {{rule(apply $v:expr_syntax $b:block)=>{{{call}}}}} fn f(in x:A) eff[Use[A]]{{apply x {{}}}}"));
         }
     }
+    // Exercise lexical resolution through handler clauses and a sugar
+    // expansion embedded in a legacy macro source. The reference decides
+    // the exact rejection stage, including for unsupported handlers.
+    for name in ["check", "answer", "helper", "resume"] {
+        for body in ["42", "local", "helper()", "Read::answer()"] {
+            probes.push(format!("linear effect Read {{fn answer()->i64;}} fn helper()->i64{{42}} fn f()->i64 {{let local=42;handle Read in {{{body}}} with {{return v=>v,{name}(k)=>k(local),}}}}"));
+            probes.push(format!("fn helper()->i64{{42}} macro get()->expr{{quote{{helper()}}}} sugar wrap:expr {{rule(wrap $b:block)=>{{{{let {name}=1; $b}}}}}} fn f()->i64{{let local=get!();wrap {{{body}}}}}"));
+        }
+    }
     for source in probes {
         std::fs::write(dir.join(INPUT), &source).unwrap();
         for action in FORGE_ACTIONS {

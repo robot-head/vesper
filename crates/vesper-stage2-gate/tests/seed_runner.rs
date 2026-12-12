@@ -1232,7 +1232,7 @@ fn stage2_runs_imported_catalog() {
 copy struct Pair { a: u64, b: u64 }
 fn fill(out dst: Pair) { emplace out dst { a: 19, b: 23 }; }
 pub fn main() -> u64 {
-    let mut p = Pair { a: 0, b: 0 };
+    let mut p: Pair = uninit;
     fill(out p);
     wrapping_add(p.a, p.b)
 }
@@ -1505,6 +1505,62 @@ pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
 split(out s[0..2],1);
 wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
             ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+fn after_checkpoint() -> u64 eff [Fail[u64]] {
+    Fail::raise(99u64);
+    0u64
+}
+fn nested(outer: u64, middle: u64, inner: u64) -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within outer.ms() {
+                within middle.ms() {
+                    within inner.ms() {
+                        Cancel::check();
+                        after_checkpoint()
+                    } on_timeout { 3u64 }
+                } on_timeout { 7u64 }
+            } on_timeout { 42u64 }
+        } with {
+            return (v, tick) => v,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
+    } with { return v => v, raise(e, _) => e, }
+}
+fn two() -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 20.ms() { within 1.ms() {Cancel::check();after_checkpoint()} on_timeout { 7u64 } } on_timeout { 42u64 }
+        } with {return (v, tick) => v, now(tick, resume) => resume(tick, wrapping_add(tick, 1)),}
+    } with { return v => v, raise(e, _) => e, }
+}
+pub fn main() -> u64 {
+    if two() == 7 && nested(20, 2, 20) == 7 && nested(3, 2, 1) == 42 && nested(20, 20, 1) == 3
+        && nested(20, 0, 20) == 7 && nested(0, 20, 20) == 42 && nested(20, 20, 20) == 99
+    { 42 } else { 0 }
+}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;p.right=42;put(out p.left, in p.right); p.left}"#,
+            ),
+            (
+                "core",
+                r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64;f(out s);s}"#,
+            ),
             ("core", CHANNEL),
             ("core", REGISTER),
             ("verify", PROOFS),
@@ -1523,7 +1579,7 @@ wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
             "fn put[T](out x:T,sink value:T){x=value;} pub fn main()->u64 {let mut x:u64=uninit;put(out x,42u64);x}",
             "fn build(b:bool)->u64 {let mut x:u64=uninit; if b {x=42;} else {x=0;} x} pub fn main()->u64 {build(true)}",
             "use @vesper-std/core::mem::emplace; struct Pair{v:u64,w:u64} pub fn main()->u64 {let mut x:Pair=uninit;emplace out x {v:19,w:23};wrapping_add(x.v,x.w)}",
-            "copy struct Pair {a:u64,b:u64} fn fill(out r:Pair,flag:bool){ match flag {true=>{r.a=19; r.b=23;},false=>{r.b=22;r.a=20;},} } pub fn main()->u64 {let mut p=Pair{a:0,b:0};fill(out p,true);wrapping_add(p.a,p.b)}",
+            "copy struct Pair {a:u64,b:u64} fn fill(out r:Pair,flag:bool){ match flag {true=>{r.a=19; r.b=23;},false=>{r.b=22;r.a=20;},} } pub fn main()->u64 {let mut p:Pair=uninit;fill(out p,true);wrapping_add(p.a,p.b)}",
         ] {
             let wasm = compile("core", source).unwrap_or_else(|err| panic!("{source}\n{err}"));
             assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
@@ -1555,6 +1611,38 @@ pub fn main()->u64{let mut a=18u64;let mut b=22u64;
 let (_,_) = par {bump(inout a)} and {bump(inout a)};
 wrapping_add(a,b)}"#,
                 "E0301",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{Clock,Cancel,Pulse};
+sugar hidden:expr emits eff [Clock] {
+    rule(hidden $body:block)=>{Pulse::timed(|| {
+        handle Cancel in { let v=$body; Cancel::check(); v }
+        with {return v=>v, check(resume)=>resume(()),}
+    })}
+}
+pub fn main()->u64{handle Clock state tick=0 in {
+hidden {42u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}}"#,
+                "E0144",
+            ),
+            (
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mut mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+                "E1595",
+            ),
+            (
+                r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;put(out p.left, in p.right);p.right=42; p.left}"#,
+                "E1595",
+            ),
+            (
+                r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64=2;f(out s);s}"#,
+                "E1595",
             ),
             (
                 r#"use @vesper-std/core::pulse::{within,Clock,Cancel};
@@ -1625,6 +1713,7 @@ pub fn main()->u64 {handle Cancel in {go()} with {return x=>x,check(k)=>0u64,}}"
             "pub fn main()->u64 {let mut x:u64=uninit;x}".to_owned(),
             "pub fn main()->u64 {let mut x:u64=uninit; x=wrapping_add(x,1); x}".to_owned(),
             "pub fn main()->u64 {let mut x:u64=uninit; if true {x=42;} x}".to_owned(),
+            PLACEMENT.replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }"),
             "struct P{v:u64} fn fill(out x:P){x.v=42;} pub fn main()->u64 {let mut x=P{v:0};fill(out x);x.v}".to_owned(),
             r#"use @vesper-std/core::pulse::{par};
 fn put(out p:Slice[u64], n:u64){p.fill(n);}
@@ -1756,7 +1845,8 @@ pub fn main()->u64 {let p=Box::new(41u64);let mark=stage2_heap_mark();let q=rebu
         const SIBLINGS: &str = r#"copy struct Pair { left: u64, right: u64 }
 fn put(out dst:u64, in v:u64) { dst=v; }
 pub fn main()->u64 {
-    let mut p = Pair { left:0, right:42 };
+    let mut p:Pair=uninit;
+    p.right=42;
     put(out p.left, in p.right);
     p.left
 }
@@ -1775,7 +1865,7 @@ pub fn main()->u64 {
         let wrap = dir.join("wrap");
         for marker in ["out ", "inout ", ""] {
             let source = format!(
-                "use self::init::{{fill as make}};\npub fn main()->u64 {{ let mut x:u64=0; make({marker}x); x }}"
+                "use self::init::{{fill as make}};\npub fn main()->u64 {{ let mut x:u64=uninit; make({marker}x); x }}"
             );
             write_probe(&wrap, &manifest("catalog-import"), &source);
             std::fs::write(

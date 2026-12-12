@@ -7,12 +7,106 @@ use crate::ir::Op;
 use crate::atomics::{PULSE_CHILDREN, pulse_pair};
 const POINTER_BYTES: i32 = 8;
 
+// A worker can run a stateless linear operation whose only action is
+// tail resumption with a scalar. Project the argument of the resumption
+// into the worker. No caller block, stack address or continuation crosses
+// the thread boundary. The return clause still runs once after the join.
+#[derive(Clone)]
+pub(super) enum Resume {
+    Capture(Variable, Type),
+    Argument(usize),
+    Literal(Box<Expr>),
+}
+
+pub(super) type Operations = BTreeMap<String, BTreeMap<String, Resume>>;
+
+fn scalar_value(ty: &Type) -> bool {
+    matches!(ty, Type::Named(name, args) if args.is_empty() && crate::numeric::is_scalar_name(name))
+        || matches!(ty, Type::Tuple(fields) if fields.is_empty())
+}
+
 fn has_callable(info: &NativeInfo) -> bool {
     !info.targets.is_empty() || info.fields.values().any(has_callable)
 }
 
 impl<M: Module> Codegen<'_, '_, M> {
-    fn pulse_child(&self, value: ir::Value) -> Option<NativeClosure> {
+    fn worker_handler(&self, h: &Handler) -> Option<BTreeMap<String, Resume>> {
+        let decl = self.world.effects.get(&h.effect.name)?;
+        if !decl.linear || h.state.is_some() || h.region.is_some() {
+            return None;
+        }
+        let mut operations = BTreeMap::new();
+        for clause in &h.ops {
+            let sig = decl.ops.iter().find(|op| op.name == clause.name)?;
+            if !scalar_value(&sig.result)
+                || sig
+                    .params
+                    .iter()
+                    .any(|p| !scalar_value(&p.ty) || matches!(p.pass, Pass::Inout | Pass::Out))
+            {
+                return None;
+            }
+            let (last, bindings) = clause.pats.split_last()?;
+            let PatternKind::Bind(k) = &last.kind else {
+                return None;
+            };
+            let ExprKind::Call { callee, args, .. } = &clause.body.kind else {
+                return None;
+            };
+            let [arg] = args.as_slice() else { return None };
+            if !matches!(&callee.kind, ExprKind::Name(n) if n == k)
+                || bindings
+                    .iter()
+                    .any(|p| !matches!(p.kind, PatternKind::Bind(_) | PatternKind::Wild))
+            {
+                return None;
+            }
+            let resume = match &arg.expr.kind {
+                ExprKind::Name(n) => {
+                    if let Some(i) = bindings
+                        .iter()
+                        .position(|p| matches!(&p.kind, PatternKind::Bind(arg) if arg == n))
+                    {
+                        Resume::Argument(i)
+                    } else {
+                        let ty = h.captured_types.get(n)?;
+                        if !scalar_value(ty) {
+                            return None;
+                        }
+                        Resume::Capture(*h.captured.get(n)?, ty.clone())
+                    }
+                }
+                ExprKind::Literal(_) => Resume::Literal(Box::new(arg.expr.clone())),
+                ExprKind::Tuple(fields) if fields.is_empty() => {
+                    Resume::Literal(Box::new(arg.expr.clone()))
+                }
+                _ => return None,
+            };
+            operations.insert(clause.name.clone(), resume);
+        }
+        Some(operations)
+    }
+
+    pub(super) fn worker_operation(
+        &mut self,
+        identity: &str,
+        op: &str,
+        values: &[ir::Value],
+    ) -> Result<Option<ir::Value>, String> {
+        let Some(ops) = self.worker_operations.get(identity) else {
+            return Ok(None);
+        };
+        let resume = ops
+            .get(op)
+            .ok_or("Pulse worker lacks a handler operation")?;
+        Ok(Some(match resume.clone() {
+            Resume::Capture(v, _) => self.b.use_var(v),
+            Resume::Argument(i) => *values.get(i).ok_or("Pulse operation argument is missing")?,
+            Resume::Literal(e) => self.expr(&e)?,
+        }))
+    }
+
+    fn pulse_child(&self, value: ir::Value) -> Option<(NativeClosure, Operations)> {
         let info = self.info(value);
         let tag = info.targets.first()?.checked_sub(1)?;
         let closure = self.closures.get(tag)?;
@@ -27,8 +121,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         let graph = self.program.functions.get(name)?;
         if info.targets.len() != 1
             || !params.is_empty()
-            || !closure.capabilities.is_empty()
-            || !graph.effects.instances.is_empty()
+            || !self.worker_operations.is_empty()
             || graph.effects.tail.is_some()
             || crate::source_analysis::contains_function(self.world, result)
             || crate::atomics::thread_affine(self.world, name, result)
@@ -56,7 +149,24 @@ impl<M: Module> Codegen<'_, '_, M> {
                 _ => {}
             }
         }
-        Some(closure.clone())
+        let mut operations = Operations::new();
+        for identity in closure.capabilities.values() {
+            if operations.contains_key(identity) {
+                continue;
+            }
+            let handler = self.handlers.iter().find(|h| h.identity == *identity)?;
+            operations.insert(identity.clone(), self.worker_handler(handler)?);
+        }
+        for effect in &graph.effects.instances {
+            if !self
+                .handlers
+                .iter()
+                .any(|h| h.effect.name == effect.name && operations.contains_key(&h.identity))
+            {
+                return None;
+            }
+        }
+        Some((closure.clone(), operations))
     }
 
     pub(super) fn pulse_scope(
@@ -66,7 +176,9 @@ impl<M: Module> Codegen<'_, '_, M> {
         layout: &Layout,
         into: Option<ir::Value>,
     ) -> Result<Option<ir::Value>, String> {
-        if !pulse_pair(f) || self.session.is_some() {
+        // Validate the declaration before its open effect row is bound
+        // to this call's lexical capabilities.
+        if !self.world.functions.get(&f.name).is_some_and(pulse_pair) || self.session.is_some() {
             return Ok(None);
         }
         let [left, right] = values else {
@@ -83,7 +195,7 @@ impl<M: Module> Codegen<'_, '_, M> {
         // Each payload word points into the caller's frame. Scalars spill
         // once, including wide integers. Aggregate borrows keep their address.
         let mut pointers = vec![output];
-        for child in &children {
+        for (child, operations) in &children {
             for (_, ty, home, _) in &child.captures {
                 let pointer = match *home {
                     CaptureHome::Slot(slot) => self.control_stack_addr(slot, 0),
@@ -101,6 +213,14 @@ impl<M: Module> Codegen<'_, '_, M> {
                     }
                 };
                 pointers.push(pointer);
+            }
+            for resume in operations.values().flat_map(|ops| ops.values()) {
+                if let Resume::Capture(var, ty) = resume {
+                    let value = self.use_var(*var);
+                    let ptr = self.alloc(Layout::of(self.world, ty)?.size);
+                    self.store(ptr, value, ty)?;
+                    pointers.push(ptr);
+                }
             }
         }
         let bytes = i32::try_from(pointers.len())
@@ -142,7 +262,9 @@ impl<M: Module> Codegen<'_, '_, M> {
             self.abi,
         );
         let mut offset = POINTER_BYTES;
-        for ((block, mut child), field) in blocks.into_iter().zip(children).zip(fields) {
+        for ((block, (mut child, mut operations)), field) in
+            blocks.into_iter().zip(children).zip(fields)
+        {
             worker.b.switch_to_block(block);
             for (_, ty, home, _) in &mut child.captures {
                 let ptr = worker
@@ -161,6 +283,19 @@ impl<M: Module> Codegen<'_, '_, M> {
                 worker.b.def_var(var, value);
                 *home = CaptureHome::Word(var);
             }
+            for resume in operations.values_mut().flat_map(|ops| ops.values_mut()) {
+                if let Resume::Capture(var, ty) = resume {
+                    let ptr = worker
+                        .b
+                        .ins()
+                        .load(types::I64, ir::MemFlags::new(), data, offset);
+                    offset += POINTER_BYTES;
+                    let value = worker.load(ptr, ty)?;
+                    *var = worker.b.declare_var(worker.b.func.dfg.value_type(value));
+                    worker.b.def_var(*var, value);
+                }
+            }
+            worker.worker_operations = operations;
             let ClosureTarget::Body { name, params, .. } = &child.target else {
                 unreachable!()
             };

@@ -494,6 +494,32 @@ struct Lower<'a> {
     /// Owners of the handled bodies nested here.
     owners: BTreeMap<String, String>,
 }
+
+/// A source match row as a dispatch arm: like [`Lower::rename_pattern`],
+/// a checked literal's integer or float kind is dropped so the arm compares
+/// as the plain literal (the IR word format does not carry the kinds).
+fn dispatch_pattern(p: &Pattern) -> Pattern {
+    let mut p = p.clone();
+    clear_literal_kinds(&mut p);
+    p
+}
+
+fn clear_literal_kinds(p: &mut Pattern) {
+    p.integer_kind = None;
+    p.float_kind = None;
+    match &mut p.kind {
+        PatternKind::Tuple(ps) => ps.iter_mut().for_each(clear_literal_kinds),
+        PatternKind::Constructor { fields, .. } => {
+            fields.iter_mut().for_each(|(_, f)| clear_literal_kinds(f));
+        }
+        PatternKind::Range { first, last } => {
+            clear_literal_kinds(first);
+            clear_literal_kinds(last);
+        }
+        PatternKind::Wild | PatternKind::Bind(_) | PatternKind::Literal(_) => {}
+    }
+}
+
 impl Lower<'_> {
     fn capture_params(&self, names: BTreeSet<String>, borrowed: bool, span: &Span) -> Vec<Param> {
         names
@@ -799,6 +825,11 @@ impl Lower<'_> {
     fn place(&self, e: &Expr) -> Option<Place> {
         let mut p = Place::from_expr(e)?;
         p.root = self.names.get(&p.root)?.clone();
+        for field in &mut p.path {
+            if let Some(name) = crate::check::out_index(field) {
+                *field = crate::check::out_indexed(self.names.get(name)?);
+            }
+        }
         Some(p)
     }
     fn rename_pattern(&mut self, p: &Pattern, ty: &Type) -> Pattern {
@@ -951,7 +982,7 @@ impl Lower<'_> {
                     group
                         .iter()
                         .zip(&selected)
-                        .map(|((p, _), &block)| (p.as_ref().clone(), block)),
+                        .map(|((p, _), &block)| (dispatch_pattern(p), block)),
                 );
             }
             let body = if let Some((condition, body)) = arm.match_guard() {
@@ -1034,7 +1065,7 @@ impl Lower<'_> {
         let mut arms = group
             .iter()
             .zip(&selected)
-            .map(|((p, _), &block)| (p.as_ref().clone(), block))
+            .map(|((p, _), &block)| (dispatch_pattern(p), block))
             .collect::<Vec<_>>();
         if let Some(fallback) = fallback {
             arms.push((
@@ -1725,7 +1756,7 @@ impl Lower<'_> {
                 self.blocks[join].params.push(out);
                 let branches = arms
                     .iter()
-                    .map(|(p, _)| (p.clone(), self.new_block()))
+                    .map(|(p, _)| (dispatch_pattern(p), self.new_block()))
                     .collect::<Vec<_>>();
                 self.blocks[self.current].terminator = Terminator::Match {
                     value,

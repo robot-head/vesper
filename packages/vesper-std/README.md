@@ -58,8 +58,9 @@ compiler's field schema budget. The parameter remains write-only through
 return. Completion makes a local an ordinary owned value, including its
 linear consumption obligation. A call only initializes its destination
 on the normal return edge. A later abort cannot discard an initialized
-linear field or record. Overwriting an existing owned non-copy value
-with `out` is rejected.
+linear field or record. An `out` argument needs fresh storage, even for
+a copy record. A shared argument may read a previously initialized
+sibling of a local field. The checker rejects a read before its write.
 
 Channel operations consume the current endpoint and rebind a local
 to its successor. Every returning path must consume the final endpoint.
@@ -76,9 +77,12 @@ Wasm heap movement around successive rewrites, after allocating the input.
 
 `Pulse::scope` lends two closures until both have joined. Their results
 can have different types and appear in source order. The native JIT
-uses the worker pool for independent, thread-safe calls. Calls requiring
-the parent's effect handlers run on the parent. The evaluator and
-single-threaded Wasm use a serial schedule. Siblings may share reads
+uses the worker pool for independent, thread-safe calls. A worker can
+also perform a stateless linear operation whose clause immediately
+resumes with a scalar argument, literal, or captured value. The handler
+return clause runs once after both children join. Stateful and aborting
+handlers stay on the caller's stack. The evaluator and single-threaded
+Wasm use a serial schedule. Siblings may share reads
 and write disjoint fields or slices. For example, with a shared immutable
 `mid`, two arms can pass `out s[0..mid]` and `out s[mid..s.len()]` to
 functions that initialize the entire slice with `fill`. The descriptor
@@ -93,13 +97,12 @@ more on completion and skips the body for a zero duration. Other effects
 retain the caller's handlers. For example, `Fail::raise` exits through
 the caller's `Fail` handler without running the timeout recovery block.
 
-Nested deadlines have a known limitation (#7361). An explicit
-`Cancel::check()` in an inner task can select the outer handler. Normal
-completion still checks the inner deadline. With a clock advancing one
-tick per read, an outer budget of 20 ticks and an inner budget of one,
-a `Fail::raise` immediately after that checkpoint can reach the caller
-instead of running the inner recovery. This affects the evaluator,
-native JIT and Stage 2 Wasm.
+Each `within` installs a checkpoint around its own body. An inner
+checkpoint consults the enclosing deadlines first, so an expired outer
+scope cancels its descendants. If only the inner deadline has expired,
+the inner recovery runs and the outer computation continues. The
+discarded continuation cannot perform a later operation. The elapsed
+time calculation uses wrapping subtraction across a clock rollover.
 
 The source verifier checks `ghost calc` in integer proofs and verifies
 word-loop invariants and decreasing measures before masking the checked
