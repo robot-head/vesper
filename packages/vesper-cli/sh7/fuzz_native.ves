@@ -10,7 +10,9 @@ use @vesper/backend-checks::coverage::{
 use @vesper/check-collect::{Collected, name_text};
 use @vesper/check-data::util::{push_signed};
 use @vesper/driver::{eq};
-use @vesper/exe-builder::coverage_input::{Wrapper, wrap};
+use @vesper/exe-builder::coverage_input::{BatchFormat, Wrapper, wrap_target};
+use @vesper/run::machine::{display_float};
+use self::fuzz_batch::{batch_error};
 use @vesper/json-doc::json::{
     Doc, NUMBER, field, is_true, item, items, kind, put, put_string, put_u64, root, u64_value
 };
@@ -52,6 +54,7 @@ const CALL_ERROR: Str = "err";
 
 copy struct Image {
     key: u32,
+    format: u8,
     coverage: bool,
     functions: u64,
     edges: u64,
@@ -261,6 +264,8 @@ fn descriptor(in world: Collected, in w: Wrapper, in obj: Object) -> Option[Chun
     }
     let result = if w.result == none() {
         NO_RESULT
+    } else if w.format != BatchFormat::Direct {
+        wrapping_add(PARAM_U64, 1)
     } else {
         let name = name_text(in world.s.module, w.result);
         wrapping_add(carrier(in name.as_str())?, 1)
@@ -324,7 +329,7 @@ fn build_image(
             Option::None => (),
         }
     }
-    let w = match wrap(in world, in source, in name) {
+    let w = match wrap_target(in world, in source, in name, !coverage) {
         Result::Ok(w) => w,
         Result::Err(reason) => return Result::Err(reason),
     };
@@ -332,6 +337,12 @@ fn build_image(
         return Result::Err(message(
             in "native batch requires pure ordinary monomorphic function __vesper_fuzz_case"
         ));
+    }
+    if !coverage {
+        let error = batch_error(in source, in name);
+        if error.len() != 0 {
+            return Result::Err(message(in error));
+        }
     }
     if !prepare(inout state) {
         return Result::Err(message(in "could not create the native scratch directory"));
@@ -358,6 +369,7 @@ fn build_image(
     state.descriptors.extend(in data.as_slice());
     state.images.push(Image {
         key: key,
+        format: w.format,
         coverage: coverage,
         functions: obj.functions,
         edges: obj.edges,
@@ -408,7 +420,7 @@ fn draw(inout run: CoverageRun, in exe: Slice[u8], fuel: u64) -> bool eff [Ffi[S
     true
 }
 
-fn batch_reply(in run: CoverageRun) -> ChunkSeq[u8] {
+fn batch_reply(in run: CoverageRun, format: u8) -> ChunkSeq[u8] {
     if run.status != 0 {
         return problem(in CALL_ERROR, in "unhandled effect Fail::raise".as_bytes());
     }
@@ -419,6 +431,18 @@ fn batch_reply(in run: CoverageRun) -> ChunkSeq[u8] {
     let code = wrapping_sub(run.result, 1);
     let mut reply = message(in "{\"ok\":\"");
     let flag = if value == 0 { "false" } else { "true" };
+    if format == BatchFormat::NarrowSigned
+        || format == BatchFormat::Float32
+        || format == BatchFormat::Float64
+    {
+        if format == BatchFormat::NarrowSigned {
+            push_signed(inout reply, wrapping_i64(value));
+        } else {
+            display_float(inout reply, value, format == BatchFormat::Float64);
+        }
+        put(inout reply, in "\"}");
+        return reply;
+    }
     if code == PARAM_BOOL {
         put(inout reply, in flag);
     } else if code == PARAM_I64 {
@@ -528,7 +552,7 @@ pub fn native_request(
         return Option::Some(problem(in key, in DRAW_ERROR.as_bytes()));
     }
     if batch {
-        return Option::Some(batch_reply(in run));
+        return Option::Some(batch_reply(in run, image.format));
     }
     let shadow = is_true(in doc, field(in doc, request, KEY_SHADOW));
     Option::Some(coverage_reply(in run, shadow))
