@@ -955,6 +955,15 @@ fn structural_query_errors_match_rust() {
     const METHOD: &str = "vesper/signatureSearch";
     const OVER_LIMIT: usize = 65;
     for query in [
+        json!({}),
+        json!({"parameters":[]}),
+        json!({"parameters":[],"result":{"Tuple":[]}}),
+        json!({"parameters":[],"result":{"Tuple":[]},"result_max_mode":"Linear"}),
+        json!({"parameters":null}),
+        json!({"effect_ceiling":{}}),
+        json!({"effect_ceiling":{"instances":null}}),
+        json!({"parameters":[],"result":{"Tuple":[]},"result_max_mode":"Other","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":"Infer","result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
         json!({"z":true, "a":false}),
         json!({"parameters":[null]}),
         json!({"parameters":[{"extra":0}]}),
@@ -994,7 +1003,7 @@ fn checked_signature_matches_equal_rust() {
         Open {
             uri: "file:///b.ves",
             version: 2,
-            text: "fn echo(x: u64) -> u64 { x }",
+            text: "fn echo(x: u64) -> u64 { x } fn fallible() -> u64 eff [Fail[bool]] { 3 }",
         },
     ];
     let mut query = json!({"parameters": [], "result": {"Named":["u64",[]]},
@@ -1005,9 +1014,22 @@ fn checked_signature_matches_equal_rust() {
     ];
     query["result_max_mode"] = json!("Linear");
     cases.push(json!({"query":query}));
+    let mut effectful = query.clone();
+    effectful["result_max_mode"] = json!("Copy");
+    let instance = json!({"label":null,"name":"Fail","args":[{"Named":["bool",[]]}]});
+    effectful["effect_ceiling"]["instances"] = json!([instance, instance]);
+    cases.push(json!({"query":effectful}));
+    effectful["effect_ceiling"]["tail"] = json!("e");
+    let open = json!({"query":effectful,"uri":false});
+    let error = rust_request(json!({}), &docs, METHOD, open.clone());
+    assert!(matches!(error, Reply::Error(_)));
+    assert_eq!(vesper_request(0, &docs, METHOD, open), error);
     query["parameters"] =
         json!([{"ty":{"Named":["u64",[]]},"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
     cases.push(json!({"query":query,"uri":docs[1].uri}));
+    let mut projected = query.clone();
+    projected["parameters"][0]["selector"] = json!({"kind":"Paths","paths":[["a","b"],["c"]]});
+    cases.push(json!({"query":projected}));
     query["parameters"][0]["mode"] = json!("Affine");
     cases.push(json!({"query":query}));
     query["result"] = json!({"Tuple":[{"Named":["ChunkSeq",[{"Named":["bool",[]]}]]}]});
