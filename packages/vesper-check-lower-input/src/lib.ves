@@ -113,7 +113,7 @@ pub use self::editor_proof::{EditorProof, FOREIGN_START};
 pub use self::editor_lens::{EditorLens, HoverRows, editor_lens_empty};
 use self::effects::{calls_words, effects_section};
 use self::fip::{fip_as_written, fip_mutant_count, fip_section};
-use self::ircheck::{ir_body, name_ranks, sorted_syms};
+use self::ircheck::{ir_body, mark_element_views, name_ranks, sorted_syms};
 use self::isa::{isa_input};
 pub use self::lint_input::{
     LINT_DECLINED_BODY, LINT_DECLINED_CALLEE, LINT_DECLINED_FUNCTIONS, LINT_DECLINED_SURFACE,
@@ -135,7 +135,7 @@ use self::regions::{
 use self::post::{mentions_any, post_new};
 use self::rewind::{rewind_rows};
 use self::rows::{read_rows, set_world_rows};
-use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known};
+use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known, method_facts};
 
 // The first word of `lower_input_words`: the stream follows `PRODUCED`;
 // any other value names why the module is declined.
@@ -469,6 +469,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
         handler_moves_of(inout ck, span_start(in spans, k), span_end(in spans, k), inout handled);
     }
     let mut facts = facts_new();
+    method_facts(inout facts, in ck);
     for i in 0..moves_len(in ck.moves) {
         let start = moves_start(in ck.moves, i);
         let end = moves_end(in ck.moves, i);
@@ -2178,8 +2179,44 @@ pub fn lowered_with_calls(
     inout code: u64,
     inout calls: ChunkSeq[u64]
 ) -> Option[L] {
-    let mut t = typed_lowering_of(in source, in a, inout code)?;
-    let l = lowered_world(inout t, false, false, inout code)?;
+    lowered_with_facts(in source, in a, false, inout code, inout calls)
+}
+
+// Use the checked pass-two world for trait calls and the generated frame
+// bodies for generators. Both must reach the same IR and call-fact writer.
+fn typed_wasm(in source: Str, in a: Ast, inout code: u64) -> Option[Typed] {
+    if has_generator(in a) {
+        if let Option::Some(t) = typed_of_kind(in source, in a, true, inout code) {
+            return Option::Some(t);
+        }
+    } else if let Option::Some(t) = typed_lowering_of(in source, in a, inout code) {
+        return Option::Some(t);
+    }
+    match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => {
+            code = PRODUCED;
+            typed_injected(in m, inout code)
+        },
+        _ => Option::None,
+    }
+}
+
+pub fn lowered_with_facts(
+    in source: Str,
+    in a: Ast,
+    wasm_views: bool,
+    inout code: u64,
+    inout calls: ChunkSeq[u64]
+) -> Option[L] {
+    let mut t = if wasm_views {
+        typed_wasm(in source, in a, inout code)?
+    } else {
+        typed_lowering_of(in source, in a, inout code)?
+    };
+    let mut l = lowered_world(inout t, false, false, inout code)?;
+    if wasm_views {
+        mark_element_views(inout l, in t.ck.views);
+    }
     let section = calls_words(in t.ck.calls, in t.ck.call_vars);
     calls.extend(in section.as_slice());
     Option::Some(l)
@@ -2528,16 +2565,25 @@ fn first_row_from(in rows: ChunkSeq[SpanRow], start: u64) -> u64 {
 // its expressions keep, so the `let`s of the written module read the lowered
 // types (a tensor value is the plain `Tensor` struct there).
 pub fn optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
-    optimizer_types_kind(in source, sink ast, false)
+    optimizer_types_kind(in source, sink ast, false, false)
 }
 
 // `optimizer_types` of a module whose generators `lower_shells` lowered (the
 // lowered frames and `next` bodies are typed by the diagnostics' stream).
 pub fn optimizer_types_lowered(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
-    optimizer_types_kind(in source, sink ast, true)
+    optimizer_types_kind(in source, sink ast, true, false)
 }
 
-fn optimizer_types_kind(in source: Str, sink ast: Ast, generators: bool) -> Option[OptimizerTypes] {
+pub fn wasm_optimizer_types(in source: Str, sink ast: Ast) -> Option[OptimizerTypes] {
+    optimizer_types_kind(in source, sink ast, false, true)
+}
+
+fn optimizer_types_kind(
+    in source: Str,
+    sink ast: Ast,
+    generators: bool,
+    wasm: bool
+) -> Option[OptimizerTypes] {
     let mut code = PRODUCED;
     match elaborate_module(in ast) {
         TensorStage::TensorLowered(lowered) => {
@@ -2551,9 +2597,12 @@ fn optimizer_types_kind(in source: Str, sink ast: Ast, generators: bool) -> Opti
         TensorStage::TensorRefused => return Option::None,
         TensorStage::TensorDiagnosed(_) => return Option::None,
     }
-    let mut t = match typed_of_kind(in source, in ast, generators, inout code) {
-        Option::Some(t) => t,
-        Option::None => return Option::None,
+    // Use the elaborated world's span table for the original expressions.
+    // Generated conformance declarations are added again after rewriting.
+    let mut t = if wasm {
+        typed_wasm(in source, in ast, inout code)?
+    } else {
+        typed_of_kind(in source, in ast, generators, inout code)?
     };
     optimizer_rows(inout t.ck.ctx, sink ast, 0, NO_SPAN_LIMIT)
 }
