@@ -102,36 +102,40 @@ fn exceeds_object_pair(in doc: Doc, at: u64) -> bool {
     token(in doc, next).next != token(in doc, at).next
 }
 
-fn valid_paths(in doc: Doc, paths: u64) -> bool {
-    if !kind_is(in doc, paths, Kind::Array) || exceeds(in doc, paths, MAX_SELECTOR_PATHS) {
+// Serde checks the complete nested array before the search engine checks
+// selector limits. Keep these errors separate so a later type error wins.
+fn read_paths(in doc: Doc, paths: u64, inout invalid: bool) -> bool {
+    if !kind_is(in doc, paths, Kind::Array) {
         return false;
     }
     let end = token(in doc, paths).next;
     let mut i = wrapping_add(paths, 1);
-    if i == end {
-        return false;
+    if i == end || exceeds(in doc, paths, MAX_SELECTOR_PATHS) {
+        invalid = true;
     }
     loop {
         if i >= end {
             return true;
         }
-        if !kind_is(in doc, i, Kind::Array) || exceeds(in doc, i, MAX_SELECTOR_SEGMENTS) {
+        if !kind_is(in doc, i, Kind::Array) {
             return false;
         }
         let stop = token(in doc, i).next;
-        i = wrapping_add(i, 1);
-        if i == stop {
-            return false;
+        if wrapping_add(i, 1) == stop || exceeds(in doc, i, MAX_SELECTOR_SEGMENTS) {
+            invalid = true;
         }
+        i = wrapping_add(i, 1);
         loop {
             if i >= stop {
                 break;
             }
-            if !kind_is(in doc, i, Kind::String)
-                || token(in doc, i).decoded_len == 0
+            if !kind_is(in doc, i, Kind::String) {
+                return false;
+            }
+            if token(in doc, i).decoded_len == 0
                 || token(in doc, i).decoded_len > MAX_LOCAL_NAME_BYTES
             {
-                return false;
+                invalid = true;
             }
             i = token(in doc, i).next;
         }
@@ -273,7 +277,13 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
     Answer::AnsDeclined
 }
 
-fn read_query(in doc: Doc, in body: Slice[u8], at: u64, inout query: SignatureQuery) -> bool {
+fn read_query(
+    in doc: Doc,
+    in body: Slice[u8],
+    at: u64,
+    inout query: SignatureQuery,
+    inout invalid_selector: bool
+) -> bool {
     let ceiling = get(in doc, in body, at, in "effect_ceiling");
     let instances = get(in doc, in body, ceiling, in "instances");
     let tail = get(in doc, in body, ceiling, in "tail");
@@ -308,7 +318,9 @@ fn read_query(in doc: Doc, in body: Slice[u8], at: u64, inout query: SignatureQu
         let tag = string_at(in doc, in body, kind);
         if method_is(in tag.as_slice(), in "Paths") {
             let paths = get(in doc, in body, selector, in "paths");
-            if !valid_paths(in doc, paths) || exceeds_object_pair(in doc, selector) {
+            if !read_paths(in doc, paths, inout invalid_selector)
+                || exceeds_object_pair(in doc, selector)
+            {
                 return false;
             }
             // The doc engine admits only whole-parameter selectors. All is
@@ -484,7 +496,8 @@ pub fn search_answer(
         ceiling: ChunkSeq::new[u8](),
         restricted: false
     };
-    if !read_query(in doc, in body, at, inout query) {
+    let mut invalid_selector = false;
+    if !read_query(in doc, in body, at, inout query, inout invalid_selector) {
         return contract_error(in doc, in body, at, inout result);
     }
     let row = get(in doc, in body, at, in "effect_ceiling");
@@ -493,6 +506,9 @@ pub fn search_answer(
             inout result,
             in "open query effect ceilings are unsupported".as_bytes()
         );
+    }
+    if invalid_selector {
+        return invalid_params(inout result, in "invalid query field selector".as_bytes());
     }
     let answer = search_open(in doc, in body, params, in docs, in query, inout result);
     if answer == Answer::AnsDeclined {

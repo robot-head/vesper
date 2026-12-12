@@ -1030,6 +1030,27 @@ fn checked_signature_matches_equal_rust() {
     let mut projected = query.clone();
     projected["parameters"][0]["selector"] = json!({"kind":"Paths","paths":[["a","b"],["c"]]});
     cases.push(json!({"query":projected}));
+    const TOO_MANY_SEGMENTS: usize = 33;
+    const TOO_MANY_PATHS: usize = 65;
+    const TOO_MANY_NAME_BYTES: usize = 130;
+    for paths in [
+        json!([]),
+        json!([[]]),
+        json!([["a"], [""]]),
+        json!([vec!["a"; TOO_MANY_SEGMENTS]]),
+        json!(vec![["a"]; TOO_MANY_PATHS]),
+        json!([["a".repeat(TOO_MANY_NAME_BYTES)]]),
+    ] {
+        projected["parameters"][0]["selector"]["paths"] = paths;
+        let params = json!({"query":projected, "uri":false});
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Error(_)));
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
     query["parameters"][0]["mode"] = json!("Affine");
     cases.push(json!({"query":query}));
     query["result"] = json!({"Tuple":[{"Named":["ChunkSeq",[{"Named":["bool",[]]}]]}]});
