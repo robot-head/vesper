@@ -68,11 +68,14 @@ The shims read them there and copy bytes to their guest destinations.
 Receipt inputs and Cranelift slices use the same checked staging cursor.
 Cranelift writes back into the original guest buffers.
 
-Threaded cores retain their existing partitions. Workers share the
-guest heap and use different return areas. The worker entry computes
-their addresses from the main partition and worker index. Removing
-those reservations requires separating shared return areas from the
-per-instance canonical allocation cursors in the worker ABI.
+Threaded cores share memory 0. They reserve only one fixed 112-byte
+host return record per worker when a canonical window is needed.
+The worker entry selects its record by one-based worker index. Each
+instance owns memory 1 and its allocation cursor. Payloads start at
+the same offset after the records in each private memory. Growth in
+one instance therefore cannot consume another worker's capacity.
+This removes the former 1 GiB main and 64 MiB worker payload partitions.
+The 4 GiB canonical address space and runtime memory limits still apply.
 
 ## Host authority
 
@@ -492,6 +495,20 @@ cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p 
 ```
 
 The following checks passed.
+
+The worker allocation follow-up reran the `wide_threaded` command above.
+All four tests passed in 252.21 seconds. The new test instantiates two
+copies of a threaded core against the same shared heap. Both canonical
+memories start at most two pages long. Growing the first past 64 MiB and
+writing its last allocated byte leaves the second at its original size.
+An additional request for 4,294,967,295 bytes traps. The existing pool
+test still checks 25 independent runs against the evaluator.
+
+The worker revision also reproduced identical Stage B and C binaries
+of 19,003,980 bytes, SHA-256
+`56f320dcac5e6f39581d6125186ad5b3c40ad91f9e075189e330f41863913e8f`.
+The backend package type check passed. The three changed Vesper files
+received syntax-only lint with no findings.
 
 - `cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p vesper --test wasm_backend_cli --test wasm_backend --quiet -- --test-threads=1` ran 42 reference tests.
 - `cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p vesper --test wasm_seed_rust_differential --quiet -- --test-threads=1`

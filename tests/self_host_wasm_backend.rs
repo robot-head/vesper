@@ -2788,12 +2788,65 @@ const THREADED_RESERVATION_BYTES: u64 = 8 << 30;
 const WIDE_THREADED_PAGES: u32 = 65_537;
 
 /// Wide (memory64) heap and threads together: the shared heap is 64-bit, each
-/// instance has its own window, and every worker has a window slice of its own.
+/// instance has its own growable canonical memory.
 fn wide_threaded_options() -> WasmOptions {
     WasmOptions {
         max_memory_pages: WIDE_THREADED_PAGES,
         ..WasmOptions::default()
     }
+}
+
+#[test]
+fn wide_threaded_instances_grow_canonical_memory_independently() {
+    use wasmtime::{Config, Engine, ExternType, Linker, Module, SharedMemory, Store};
+    const WORKERS: u64 = 3;
+    const ALIGNMENT: u32 = 8;
+    const OVER_WORKER_LIMIT: u32 = (64 << 20) + ALIGNMENT;
+    const MAX_INITIAL_PAGES: u64 = 2;
+    let core = threaded_core_with(
+        "fn main(in bytes: Slice[u8]) -> u64 { bytes.len() }",
+        WORKERS,
+        &wide_threaded_options(),
+    );
+    let mut config = Config::new();
+    config
+        .wasm_threads(true)
+        .shared_memory(true)
+        .wasm_memory64(true);
+    config.memory_reservation(THREADED_RESERVATION_BYTES);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(&engine, core).unwrap();
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    let heap = module
+        .imports()
+        .find_map(|i| match i.ty() {
+            ExternType::Memory(ty) if ty.is_shared() => Some(ty),
+            _ => None,
+        })
+        .unwrap();
+    let shared = SharedMemory::new(&engine, heap).unwrap();
+    linker
+        .define(&mut store, THREADED_MEMORY.0, THREADED_MEMORY.1, shared)
+        .unwrap();
+    linker.define_unknown_imports_as_traps(&module).unwrap();
+    let first = linker.instantiate(&mut store, &module).unwrap();
+    let second = linker.instantiate(&mut store, &module).unwrap();
+    let a = first.get_memory(&mut store, "memory").unwrap();
+    let b = second.get_memory(&mut store, "memory").unwrap();
+    let initial = b.size(&store);
+    assert!(initial <= MAX_INITIAL_PAGES);
+    let alloc = first
+        .get_typed_func::<(u32, u32, u32, u32), u32>(&mut store, "cabi_realloc")
+        .unwrap();
+    let start = alloc
+        .call(&mut store, (0, 0, ALIGNMENT, OVER_WORKER_LIMIT))
+        .unwrap();
+    let end = start.checked_add(OVER_WORKER_LIMIT - 1).unwrap();
+    a.write(&mut store, end as usize, &[42]).unwrap();
+    assert!(a.size(&store) > initial);
+    assert_eq!(b.size(&store), initial);
+    assert!(alloc.call(&mut store, (0, 0, ALIGNMENT, u32::MAX)).is_err());
 }
 
 #[test]

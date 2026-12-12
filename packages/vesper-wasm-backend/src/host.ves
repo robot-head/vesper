@@ -475,19 +475,13 @@ pub struct Host {
     slots: u64,
     // shim or helper function index + 1, by `ENV_*`/`FS_*`/`H_*`
     fns: ChunkSeq[u32],
-    // A wide heap's canonical ABI window (`abi_window`): the global
-    // holding its top (NONE32 when the heap is 32-bit), its first free
-    // byte and its end.
+    // Every instance owns its canonical memory and allocation cursor.
     abi_top: u32,
     abi_base: u64,
-    abi_end: u64,
-    // A threaded wide heap gives every thread its own window, so these three
-    // per-instance globals hold what is a constant elsewhere: the first mirrored
-    // address, the address `abi_reset_code` returns to and the window's end
-    // (all NONE32 when the module is not threaded).
+    // Only the fixed return records have matching shared heap addresses.
+    worker_returns: u64,
     abi_lo_global: u32,
-    abi_base_global: u32,
-    abi_end_global: u32,
+    mirror_end_global: u32,
     // A threaded heap gives every thread its own return area too (a host call
     // writes its result there, so a shared one would race): the per-instance
     // global holding its address, which starts as `ret_area` (NONE32 when the
@@ -516,16 +510,10 @@ fn io_chunk(inout asm: A, len: u32, done: u32, r#out: u32) {
     asm.set(r#out);
 }
 
-// A wide heap's window for host calls (`abi_window`): 1 GiB, enough for
-// the largest list one call moves, such as a Cranelift object.
-const ABI_WINDOW_BYTES: u64 = 1073741824;
 // `module::DATA_START` (constants do not cross modules here).
 const DATA_START: u64 = 16;
 const ABI_ALIGN_BYTES: i64 = 8;
 const ABI_ALIGN_MASK: i64 = 7;
-// A threaded wide heap's workers each get a window of their own after the main
-// thread's (`abi_window`): staged slices and results only, 64 MiB each.
-pub const WORKER_ABI_WINDOW_BYTES: u64 = 67108864;
 // `module::THREADED_DATA_START`: where a threaded module's static data starts.
 const THREADED_DATA_START: u64 = 4096;
 
@@ -539,24 +527,19 @@ pub fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
     if !wide {
         return;
     }
-    // Only threaded cores need a fixed per-worker address partition.
-    let bytes = if workers == 0 { 0 } else { ABI_WINDOW_BYTES };
-    host.abi_base = builder
-        .reserve_gap(wrapping_add(bytes, wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)));
-    host.abi_end = if workers == 0 {
-        ABI_ADDRESS_SPACE
-    } else {
-        wrapping_add(host.abi_base, bytes)
-    };
+    // Keep worker return records disjoint in the shared heap. The payload
+    // starts after them at the same offset in each private memory 1.
+    let records = wrapping_mul(workers, RET_AREA_BYTES);
+    host.worker_returns = builder.reserve_gap(records);
+    host.abi_base = wrapping_add(host.worker_returns, records);
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
     if workers != 0 {
         host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
-        host.abi_base_global = builder.global(wrapping_i64(host.abi_base));
-        host.abi_end_global = builder.global(wrapping_i64(host.abi_end));
+        host.mirror_end_global = builder.global(wrapping_i64(host.worker_returns));
     }
 }
 
-// Whether the windows are per thread (`abi_lo_global` and its two).
+// Whether this instance has a thread-specific return record.
 pub fn abi_per_thread(in host: Host) -> bool {
     host.abi_lo_global != NONE32
 }
@@ -624,10 +607,9 @@ pub fn host_none() -> Host {
         fns: ChunkSeq::new[u32](),
         abi_top: NONE32,
         abi_base: 0,
-        abi_end: 0,
+        worker_returns: 0,
         abi_lo_global: NONE32,
-        abi_base_global: NONE32,
-        abi_end_global: NONE32,
+        mirror_end_global: NONE32,
         ret_global: NONE32,
     }
 }
@@ -1217,7 +1199,7 @@ fn window_lo32(inout code: Code, in host: Host) {
 // takes it (`i32`).
 fn window_span(inout code: Code, in host: Host) {
     if abi_per_thread(in host) {
-        code.global_get(host.abi_base_global);
+        code.global_get(host.mirror_end_global);
     } else {
         code.u64_const(host.abi_base);
     }
@@ -1227,11 +1209,7 @@ fn window_span(inout code: Code, in host: Host) {
 }
 
 pub fn abi_reset_code(inout code: Code, in host: Host) {
-    if abi_per_thread(in host) {
-        code.global_get(host.abi_base_global);
-    } else {
-        code.u64_const(host.abi_base);
-    }
+    code.u64_const(host.abi_base);
     code.global_set(host.abi_top);
 }
 
@@ -1250,34 +1228,28 @@ fn required_pages(inout code: Code, in host: Host) {
 
 pub fn ensure_window(inout code: Code, in host: Host) {
     code.global_get(host.abi_top);
-    if host.abi_end_global != NONE32 {
-        code.global_get(host.abi_end_global);
-    } else {
-        code.u64_const(host.abi_end);
-    }
+    code.u64_const(ABI_ADDRESS_SPACE);
     code.op(OP_I64_GT_U);
     code.open(OP_IF);
     code.op(OP_UNREACHABLE);
     code.op(OP_END);
-    if !abi_per_thread(in host) {
-        required_pages(inout code, in host);
-        code.memory_size_at(ABI_MEMORY);
-        code.op(OP_I64_EXTEND_I32_U);
-        code.op(OP_I64_GT_U);
-        code.open(OP_IF);
-        required_pages(inout code, in host);
-        code.memory_size_at(ABI_MEMORY);
-        code.op(OP_I64_EXTEND_I32_U);
-        code.op(OP_I64_SUB);
-        code.op(OP_I32_WRAP_I64);
-        code.memory_grow_at(ABI_MEMORY);
-        code.i32_const(-1);
-        code.op(self::enc::OP_I32_EQ);
-        code.open(OP_IF);
-        code.op(OP_UNREACHABLE);
-        code.op(OP_END);
-        code.op(OP_END);
-    }
+    required_pages(inout code, in host);
+    code.memory_size_at(ABI_MEMORY);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_GT_U);
+    code.open(OP_IF);
+    required_pages(inout code, in host);
+    code.memory_size_at(ABI_MEMORY);
+    code.op(OP_I64_EXTEND_I32_U);
+    code.op(OP_I64_SUB);
+    code.op(OP_I32_WRAP_I64);
+    code.memory_grow_at(ABI_MEMORY);
+    code.i32_const(-1);
+    code.op(self::enc::OP_I32_EQ);
+    code.open(OP_IF);
+    code.op(OP_UNREACHABLE);
+    code.op(OP_END);
+    code.op(OP_END);
 }
 
 // Reserve n bytes in the canonical window. Keep addresses at full width
@@ -1861,7 +1833,7 @@ impl A {
     // Stream buffers live only in memory 1. Grow before handing a pointer to
     // the host, and reuse the same range after each completed transfer.
     fn stream_buffer(inout self, in h: Host, n: u32) {
-        if self.code.is_wide() && !abi_per_thread(in h) {
+        if self.code.is_wide() {
             self.abi_reset(in h);
             let base = self.loc();
             abi_alloc(inout self.code, in h, n, base);
