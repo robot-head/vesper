@@ -70,6 +70,7 @@ pub(crate) fn record_owners<'a>(
 
 struct Scan {
     code: String,
+    indexed_code: String,
     result: Option<bool>,
     owner_rows: String,
     live: bool,
@@ -387,28 +388,88 @@ impl Shapes {
         }
     }
 
+    // Keep the method, nominal type and row structure separate. The kernel
+    // resolves the brand and selects opens and closes for both scans.
+    fn symbols(&mut self) -> String {
+        format!(
+            "⟨{}, {}, {}, {}, {}⟩",
+            self.label(REGION_EFFECT),
+            self.label(super::WATERMARK_TYPE),
+            self.label(super::CHECKPOINT_OPERATION),
+            self.label(super::COMMIT_OPERATION),
+            self.label(super::REWIND_OPERATION),
+        )
+    }
+
+    fn head_type(&mut self, ty: Option<&Type>) -> String {
+        let Some(Type::Named(name, args)) = ty else {
+            return ".other".into();
+        };
+        let arguments = args
+            .iter()
+            .map(|arg| {
+                let Type::Row(row) = arg else {
+                    return ".other".to_owned();
+                };
+                let effects = row
+                    .instances
+                    .iter()
+                    .map(|effect| {
+                        let label = effect.label.as_ref().map_or_else(
+                            || "none".to_owned(),
+                            |n| format!("some {}", self.label(n)),
+                        );
+                        format!(
+                            "⟨{}, {label}, {}⟩",
+                            self.label(&effect.name),
+                            effect.args.len()
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!(".row {} [{}]", row.tail.is_some(), effects.join(", "))
+            })
+            .collect::<Vec<_>>();
+        format!("(.named {} [{}])", self.label(name), arguments.join(", "))
+    }
+
+    fn statement_call(&mut self, world: &World, e: &Expr) -> String {
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return ".other".into();
+        };
+        let ExprKind::Field(_, method) = &callee.kind else {
+            return ".other".into();
+        };
+        let arguments = args
+            .iter()
+            .map(|arg| {
+                let name = match &arg.expr.kind {
+                    ExprKind::Name(n) => format!("some {}", self.label(n)),
+                    _ => "none".to_owned(),
+                };
+                format!("({name}, {})", self.head_type(ty_of(world, &arg.expr)))
+            })
+            .collect::<Vec<_>>();
+        format!(
+            ".field {} {} [{}]",
+            self.label(method),
+            self.head_type(ty_of(world, e)),
+            arguments.join(", ")
+        )
+    }
+
     fn step(&mut self, world: &World, (pat, e): Entry<'_>) -> String {
-        let tree = format!("(ScopedExpr.effects {})", self.tree(world, e));
-        let pattern = pat.map_or_else(|| "(.group [])".to_owned(), |p| self.binder(p));
+        let pattern = match pat {
+            Some(Pattern {
+                kind: PatternKind::Bind(name),
+                ..
+            }) => format!(".direct {}", self.label(name)),
+            Some(pat) => format!(".other {}", self.binder(pat)),
+            None => ".other (.group [])".to_owned(),
+        };
         let rhs = self.initializer(world, e);
-        let checkpoint = if let Some(PatternKind::Bind(name)) = pat.map(|p| &p.kind)
-            && let ExprKind::Call { callee, .. } = &e.kind
-            && matches!(&callee.kind, ExprKind::Field(_, op) if op == super::CHECKPOINT_OPERATION)
-            && let Some(cap) = ty_of(world, e).and_then(super::watermark_label)
-        {
-            format!("some ({}, {})", self.label(name), self.label(cap))
-        } else {
-            "none".to_owned()
-        };
-        let close = if let Some((super::COMMIT_OPERATION | super::REWIND_OPERATION, arg)) =
-            super::mark_operation(world, e)
-            && let ExprKind::Name(name) = &arg.kind
-        {
-            format!("some {}", self.label(name))
-        } else {
-            "none".to_owned()
-        };
-        format!("⟨{pattern}, {rhs}, {tree}, {checkpoint}, {close}⟩")
+        let tree = self.tree(world, e);
+        let call = self.statement_call(world, e);
+        format!("⟨{pattern}, {rhs}, {tree}, {call}⟩")
     }
 
     fn audit_block(
@@ -460,7 +521,16 @@ impl Shapes {
                 later.push(format!("({uses}, {names:?})"));
             }
             let name = self.label(mark);
-            let code = format!("{name} [{}] [{}]", prior.join(", "), later.join(", "));
+            let symbols = self.symbols();
+            let inputs = |steps: &str| {
+                format!(
+                    "{name} ({steps} {symbols} [{}]) [{}]",
+                    prior.join(", "),
+                    later.join(", ")
+                )
+            };
+            let code = inputs("directSteps");
+            let indexed_code = inputs("indexedSteps");
             let cap = self.label(ty_of(world, arg).and_then(super::watermark_label).unwrap());
             let owner = tables
                 .iter()
@@ -469,6 +539,7 @@ impl Shapes {
                 .expect("typed rewind missing its owner table for this region");
             scans.push(Scan {
                 code,
+                indexed_code,
                 result,
                 owner_rows: owner.rows.clone(),
                 live: owner.rejected,
@@ -485,6 +556,9 @@ fn checked_type_trees_agree_with_lean() {
         return;
     };
     let mut cases = BTreeSet::new();
+    let mut heads = BTreeSet::new();
+    let mut mark_shapes = Shapes::default();
+    let symbols = mark_shapes.symbols();
     let mut scopes = BTreeSet::new();
     let mut decisions = BTreeSet::new();
     let mut locations = BTreeSet::new();
@@ -499,6 +573,10 @@ fn checked_type_trees_agree_with_lean() {
         let parsed = crate::parser::parse(&std::fs::read_to_string(&path).unwrap());
         assert!(parsed.diagnostics.is_empty(), "{path:?}");
         let world = audit_intervals(&parsed.module, &mut scans, &mut owners);
+        for ty in world.types.values() {
+            let label = super::watermark_label(ty).map(|n| mark_shapes.label(n));
+            heads.insert((mark_shapes.head_type(Some(ty)), label));
+        }
         let mut shapes = Shapes::default();
         let types: Vec<_> = world.types.values().map(|ty| (ty, shapes.ty(ty))).collect();
         let labels = shapes.labels.clone();
@@ -548,6 +626,13 @@ fn checked_type_trees_agree_with_lean() {
     );
     let mut audit = std::fs::read_to_string("lean/StrataRegions.lean").unwrap();
     audit.push_str("\nopen Vesper.StrataRegions\n");
+    let marks = heads.iter().filter(|(_, label)| label.is_some()).count();
+    assert!(marks > 0 && marks < heads.len());
+    eprintln!("auditing {} type heads ({marks} watermarks)", heads.len());
+    for (head, label) in heads {
+        let expected = label.map_or_else(|| "none".to_owned(), |id| format!("some {id}"));
+        writeln!(audit, "example : (let k : RegionSymbols := {symbols}; let ty : HeadType := {head}; (ty.markLabel k, decodeLabel (ty.markCode k))) = ({expected}, {expected}) := rfl").unwrap();
+    }
     for (tree, id, branded, mutable) in cases {
         writeln!(audit, "example : (let t : CapShape := {tree}; (t.branded {id}, t.mutableAt {id})) = ({branded}, {mutable}) := rfl").unwrap();
     }
@@ -643,6 +728,7 @@ fn checked_type_trees_agree_with_lean() {
     let mut linear_only = 0;
     for Scan {
         code,
+        indexed_code,
         result,
         owner_rows,
         live,
@@ -662,7 +748,7 @@ fn checked_type_trees_agree_with_lean() {
         .unwrap();
         writeln!(
             audit,
-            "example : tableDecision {code} {owner_rows} = {verdict} := rfl"
+            "example : tableDecision {indexed_code} {owner_rows} = {verdict} := rfl"
         )
         .unwrap();
     }
