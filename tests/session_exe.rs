@@ -24,6 +24,7 @@ const SOURCE: &str = include_str!("fixtures/session_exe/pipe.ves");
 const ENTRY: &str = "main";
 const COMPILER: &str = env!("CARGO_BIN_EXE_vesper");
 const RUNTIME_ENV: &str = "VESPER_PULSE_RT";
+const RUNTIME_RUNFILES_DIR: &str = "VESPER_TEST_PULSE_RT_DIR";
 
 fn world(source: &str) -> check::World {
     let parsed = parser::parse(source);
@@ -119,8 +120,13 @@ fn runtime() -> &'static Path {
 }
 
 fn build_runtime() -> PathBuf {
+    let runtime = session::runtime_path().unwrap();
     if std::env::var_os(RUNTIME_ENV).is_some() {
-        return session::runtime_path().unwrap();
+        return runtime;
+    }
+    let archive = runtime.file_name().unwrap();
+    if let Some(dir) = std::env::var_os(RUNTIME_RUNFILES_DIR) {
+        return PathBuf::from(dir).join(archive);
     }
     // This archive is not in the compiler dependency graph (it uses the
     // compiler to build the Vesper drivers). Build it with the tested CLI.
@@ -133,11 +139,7 @@ fn build_runtime() -> PathBuf {
         build.arg("--release");
     }
     assert!(build.status().unwrap().success());
-    profile.join(if cfg!(windows) {
-        "vesper_pulse_rt.lib"
-    } else {
-        "libvesper_pulse_rt.a"
-    })
+    profile.join(archive)
 }
 
 #[test]
