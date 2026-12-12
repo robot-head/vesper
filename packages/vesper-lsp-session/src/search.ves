@@ -1,0 +1,300 @@
+// A structural query over the doc engine's checked function signatures.
+use @vesper/ast::lower::{lower_source};
+use @vesper/doc-engine::report::{
+    PureQuery, search_mode, search_pure, valid_search_mode, valid_search_pass
+};
+use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::commands::{get, kind_is, method_is, token};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{Answer, analysis_unavailable, find_document, invalid_params};
+use self::publish::{Standing, analyze, source_digest_hex};
+use self::query::{query_invalid, second, within_budget};
+use self::unavailable::{semantic_unavailable};
+
+const MAX_NAME_BYTES: u64 = 256;
+const MAX_DOCUMENTS: u64 = 32;
+const MAX_URI_BYTES: u64 = 4096;
+const MAX_SOURCE_BYTES: u64 = 2097152;
+const MAX_OUTPUT_BYTES: u64 = 1048576;
+const WORD_BYTES: u64 = 8;
+const NAMED_PARTS: u64 = 2;
+const FIRST_MEMBER_OFFSET: u64 = 2;
+const JSON_COMMA: u8 = 44;
+const JSON_CLOSE: u8 = 125;
+
+fn string_at(in doc: Doc, in body: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if kind_is(in doc, at, Kind::String) {
+        decoded(in doc, in body, at, inout text);
+    }
+    text
+}
+
+fn type_shape(in doc: Doc, in body: Slice[u8], at: u64, inout shape: ChunkSeq[u8]) -> bool {
+    if !kind_is(in doc, at, Kind::Object) {
+        return false;
+    }
+    let named = get(in doc, in body, at, in "Named");
+    let mut args = get(in doc, in body, at, in "Tuple");
+    if named != NO_TOKEN {
+        args = second(in doc, named);
+        if args == NO_TOKEN
+            || token(in doc, args).next != token(in doc, named).next
+            || args != wrapping_add(named, NAMED_PARTS)
+        {
+            return false;
+        }
+        let key = wrapping_add(named, 1);
+        if !kind_is(in doc, key, Kind::String) {
+            return false;
+        }
+        let name = string_at(in doc, in body, key);
+        if name.len() > MAX_NAME_BYTES || !kind_is(in doc, args, Kind::Array) {
+            return false;
+        }
+        if method_is(in name.as_slice(), in "Unit")
+            && token(in doc, args).next == wrapping_add(args, 1)
+        {
+            put(inout shape, in "{\"Tuple\":[]}");
+            return true;
+        }
+        put(inout shape, in "{\"Named\":[");
+        put_string(inout shape, in name.as_slice());
+        put(inout shape, in ",[");
+    } else {
+        put(inout shape, in "{\"Tuple\":[");
+    }
+    if !kind_is(in doc, args, Kind::Array) {
+        return false;
+    }
+    let mut i = wrapping_add(args, 1);
+    let end = token(in doc, args).next;
+    loop {
+        if i >= end {
+            break;
+        }
+        if !type_shape(in doc, in body, i, inout shape) {
+            return false;
+        }
+        i = token(in doc, i).next;
+        if i < end {
+            shape.push(JSON_COMMA);
+        }
+    }
+    if named != NO_TOKEN {
+        put(inout shape, in "]]}");
+    } else {
+        put(inout shape, in "]}");
+    }
+    true
+}
+
+fn read_query(in doc: Doc, in body: Slice[u8], at: u64, inout query: PureQuery) -> bool {
+    let ceiling = get(in doc, in body, at, in "effect_ceiling");
+    let instances = get(in doc, in body, ceiling, in "instances");
+    let tail = get(in doc, in body, ceiling, in "tail");
+    if !kind_is(in doc, instances, Kind::Array)
+        || token(in doc, instances).next != wrapping_add(instances, 1)
+        || (tail != NO_TOKEN && !kind_is(in doc, tail, Kind::Null))
+    {
+        return false;
+    }
+    let mode = string_at(in doc, in body, get(in doc, in body, at, in "result_max_mode"));
+    query.result_mode = search_mode(in mode.as_slice());
+    let result = get(in doc, in body, at, in "result");
+    if !valid_search_mode(query.result_mode)
+        || !type_shape(in doc, in body, result, inout query.shape)
+    {
+        return false;
+    }
+    let params = get(in doc, in body, at, in "parameters");
+    if !kind_is(in doc, params, Kind::Array) {
+        return false;
+    }
+    let mut i = wrapping_add(params, 1);
+    let end = token(in doc, params).next;
+    loop {
+        if i >= end {
+            return true;
+        }
+        let selector = get(in doc, in body, i, in "selector");
+        let kind = get(in doc, in body, selector, in "kind");
+        let tag = string_at(in doc, in body, kind);
+        if !method_is(in tag.as_slice(), in "All")
+            || token(in doc, selector).next != wrapping_add(kind, 1)
+            || kind != wrapping_add(selector, FIRST_MEMBER_OFFSET)
+        {
+            return false;
+        }
+        let pass = string_at(in doc, in body, get(in doc, in body, i, in "pass"));
+        let offered = string_at(in doc, in body, get(in doc, in body, i, in "mode"));
+        let value = search_mode(in offered.as_slice());
+        if !valid_search_mode(value) || !valid_search_pass(in pass.as_slice()) {
+            return false;
+        }
+        query.modes.push(value);
+        query.shape.extend(in pass.as_slice());
+        if !type_shape(in doc, in body, get(in doc, in body, i, in "ty"), inout query.shape) {
+            return false;
+        }
+        i = token(in doc, i).next;
+    }
+}
+
+fn unavailable(inout result: ChunkSeq[u8], in reason: Str) -> u64 {
+    let mut data = ChunkSeq::new[u8]();
+    put(inout data, in "{\"kind\":\"search\",\"reason\":");
+    put_string(inout data, in reason.as_bytes());
+    put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":null}");
+    analysis_unavailable(
+        inout result,
+        in "Signature search is unavailable".as_bytes(),
+        in data.as_slice()
+    )
+}
+
+fn append_document(
+    inout result: ChunkSeq[u8],
+    in query: PureQuery,
+    in uri: Slice[u8],
+    version: i64,
+    in source: Slice[u8]
+) -> u64 {
+    let text = match String::from_utf8(in source) {
+        Option::Some(v) => v,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze(in text.as_str(), inout count, inout fields);
+    if standing == Standing::StRejected {
+        return semantic_unavailable(
+            inout result,
+            in uri,
+            version,
+            in source,
+            count,
+            in fields.as_slice()
+        );
+    }
+    if standing != Standing::StChecked {
+        return Answer::AnsDeclined;
+    }
+    if uri.len() > MAX_URI_BYTES {
+        return unavailable(inout result, in "signature search URI limit exceeded");
+    }
+    let lowered = lower_source(in text.as_str());
+    put(inout result, in "{\"result\":");
+    if !search_pure(in lowered.ast, in source, in query, inout result) {
+        return Answer::AnsDeclined;
+    }
+    let hex = source_digest_hex(in source);
+    put(inout result, in ",\"source_blake3\":");
+    put_string(inout result, in hex.as_bytes());
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in uri);
+    result.push(JSON_CLOSE);
+    Answer::AnsResult
+}
+
+fn search_open(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    in query: PureQuery,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let selected = get(in doc, in body, params, in "uri");
+    put(inout result, in "{\"documents\":[");
+    if selected != NO_TOKEN {
+        if !kind_is(in doc, selected, Kind::String) {
+            return invalid_params(inout result, in "uri must be a string".as_bytes());
+        }
+        let uri = string_at(in doc, in body, selected);
+        let found = find_document(in docs, in uri.as_slice());
+        if !found.ok {
+            return invalid_params(inout result, in "document URI is not open".as_bytes());
+        }
+        let end = wrapping_add(found.text_at, found.text_len);
+        let answer = append_document(
+            inout result,
+            in query,
+            in uri.as_slice(),
+            found.version,
+            in docs[found.text_at..end]
+        );
+        if answer != Answer::AnsResult {
+            return answer;
+        }
+    } else {
+        let count = docs.try_read_u64_le(0).unwrap_or(0);
+        let mut at = WORD_BYTES;
+        let mut total: u64 = 0;
+        for i in 0..count {
+            let uri_len = docs.try_read_u64_le(at).unwrap_or(0);
+            let uri_at = wrapping_add(at, WORD_BYTES);
+            let version_at = wrapping_add(uri_at, uri_len);
+            let version = wrapping_i64(docs.try_read_u64_le(version_at).unwrap_or(0));
+            let size_at = wrapping_add(version_at, WORD_BYTES);
+            let size = docs.try_read_u64_le(size_at).unwrap_or(0);
+            let start = wrapping_add(size_at, WORD_BYTES);
+            at = wrapping_add(start, size);
+            total = wrapping_add(total, size);
+            if i != 0 {
+                result.push(JSON_COMMA);
+            }
+            let answer = append_document(
+                inout result,
+                in query,
+                in docs[uri_at..version_at],
+                version,
+                in docs[start..at]
+            );
+            if answer != Answer::AnsResult {
+                return answer;
+            }
+        }
+        if count > MAX_DOCUMENTS {
+            return unavailable(inout result, in "signature search document limit exceeded");
+        }
+        if total > MAX_SOURCE_BYTES {
+            return unavailable(inout result, in "signature search total source limit exceeded");
+        }
+    }
+    put(inout result, in "],\"proof_status\":\"unverified\",\"scope\":\"open checked buffers\"}");
+    if result.len() > MAX_OUTPUT_BYTES {
+        return unavailable(inout result, in "signature search output limit exceeded");
+    }
+    Answer::AnsResult
+}
+
+pub fn search_answer(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    if query_invalid(in doc, in body, params, inout result) {
+        return Answer::AnsError;
+    }
+    let at = get(in doc, in body, params, in "query");
+    if !within_budget(in doc, in body, at) {
+        return Answer::AnsDeclined;
+    }
+    let mut query = PureQuery {
+        result_mode: 0,
+        shape: ChunkSeq::new[u8](),
+        modes: ChunkSeq::new[u8]()
+    };
+    if !read_query(in doc, in body, at, inout query) {
+        return Answer::AnsDeclined;
+    }
+    let answer = search_open(in doc, in body, params, in docs, in query, inout result);
+    if answer == Answer::AnsDeclined {
+        result.truncate(0);
+    }
+    answer
+}
