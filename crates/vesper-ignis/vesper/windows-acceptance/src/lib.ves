@@ -42,9 +42,10 @@ use @vesper/ignis-windows::{
     StorageBufferGraphOutcome, execute_storage_buffer_copy_graph, BufferGraphPass,
     BufferGraphTextureCopy, BufferGraphTextureDirection, execute_agility_transfer_graph,
     execute_agility_profiled_transfer_graph, encode_graph_pass_timings, sample_storage_texture,
-    close_storage_texture_session, dispatch_shared_heap_word,
-    execute_shared_heap_compute_graph_with_inputs, execute_storage_heap_compute_graph_batch,
-    StorageGraphInput, StorageTextureSession, SharedGraphInput, BufferGraphComputePass
+    close_storage_texture_session, dispatch_shared_heap_word, begin_session_storage_texture_load,
+    storage_texture_descriptor_pairs, execute_shared_heap_compute_graph_with_inputs,
+    execute_storage_heap_compute_graph_batch, StorageGraphInput, StorageTextureSession,
+    SharedGraphInput, BufferGraphComputePass
 };
 use @vesper/pulse::{
     FiberEvent, IocpDispatcher, IocpPort, SchedulerState, iocp_close, iocp_dispatcher_new,
@@ -1083,6 +1084,141 @@ fn verify_storage_table_fallback(
 
 const STREAMED_MATERIAL: u64 = 0x013b0000008c00d2;
 
+fn load_session_mip(
+    inout session: StorageTextureSession,
+    in path: Str,
+    offset: u64,
+    bytes: u32,
+    mip: StorageTextureMip,
+    in primary: Slice[u8],
+    in table: Slice[u8]
+) -> Option[ResidentStorageFileTexture] eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let port = match iocp_new_checked() {
+        Result::Ok(port) => port,
+        Result::Err(_) => return Option::None,
+    };
+    let mut dispatcher = iocp_dispatcher_new(port, 1);
+    let mut scheduler = scheduler_new();
+    let pending = match begin_session_storage_texture_load(
+        inout session,
+        inout dispatcher,
+        inout scheduler,
+        1,
+        1,
+        in path,
+        offset,
+        bytes,
+        mip,
+        in primary,
+        in table
+    ) {
+        Result::Ok(pending) => pending,
+        Result::Err(_) => {
+            iocp_close(in port);
+            return Option::None;
+        },
+    };
+    let loaded = match stream_texture(
+        sink pending,
+        inout dispatcher,
+        inout scheduler,
+        FIBER_COMPLETION_TIMEOUT_MS
+    ) {
+        StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => Option::Some(texture),
+        StorageTextureLoadOutcome::StorageTextureLoadFailed(_) => Option::None,
+        StorageTextureLoadOutcome::StorageTextureLoadPending(pending) => {
+            let _ = discard_storage_texture_load(sink pending, inout dispatcher, inout scheduler);
+            Option::None
+        },
+    };
+    iocp_close(in port);
+    loaded
+}
+
+fn check_session_mip(
+    sink texture: ResidentStorageFileTexture,
+    expected: u64
+) -> bool eff [Ffi[IgnisWin32]] {
+    match read_resident_storage_texture(sink texture) {
+        Result::Ok((texture, value)) => retire_test_texture(sink texture) && value == expected,
+        Result::Err(_) => false,
+    }
+}
+
+// Keep two different textures resident across a graph dispatch, retire the
+// first and reuse its descriptors while the second still owns its table.
+fn overlapping_session_mips(
+    inout session: StorageTextureSession,
+    in path: Str,
+    first_bytes: u32,
+    second_bytes: u32,
+    mip: StorageTextureMip,
+    in direct: Slice[u8],
+    in table: Slice[u8],
+    in graph: Slice[u8],
+    expected: u64,
+    direct_supported: bool
+) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
+    let empty = ChunkSeq::new[u8]();
+    let first = match load_session_mip(
+        inout session,
+        in path,
+        0,
+        first_bytes,
+        mip,
+        in direct,
+        in table
+    ) {
+        Option::Some(texture) => texture,
+        Option::None => return false,
+    };
+    let second = match load_session_mip(
+        inout session,
+        in path,
+        widen_u64(first_bytes),
+        second_bytes,
+        mip,
+        in empty.as_slice(),
+        in table
+    ) {
+        Option::Some(texture) => texture,
+        Option::None => {
+            let _ = retire_test_texture(sink first);
+            return false;
+        },
+    };
+    let dispatch = !direct_supported
+        || shared_heap_compute_roundtrip(
+            inout session,
+            in graph,
+            in path,
+            Option::None,
+            Option::None,
+            false
+        )
+            == Result::Ok(SHARED_GRAPH_OUTPUT);
+    let first_read = check_session_mip(sink first, expected);
+    let third_read = match load_session_mip(
+        inout session,
+        in path,
+        0,
+        first_bytes,
+        mip,
+        in direct,
+        in table
+    ) {
+        Option::Some(texture) => check_session_mip(sink texture, expected),
+        Option::None => false,
+    };
+    let second_read = check_session_mip(sink second, SHARED_GRAPH_BIAS);
+    let peak_pairs = 2;
+    dispatch
+        && first_read
+        && second_read
+        && third_read
+        && storage_texture_descriptor_pairs(in session) == peak_pairs
+}
+
 fn directstorage_shader_roundtrip(
     in path: Str,
     in sdk_path: Str,
@@ -1228,6 +1364,18 @@ fn directstorage_shader_roundtrip(
         in compiled.dxil.as_slice()
     );
     let dispatched = dispatch_shared_heap_word(inout session, in compute.dxil.as_slice());
+    let overlap = overlapping_session_mips(
+        inout session,
+        in path,
+        wrapping_u32(compressed.len()),
+        wrapping_u32(compressed_bias.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice(),
+        in graph_compute.dxil.as_slice(),
+        expected,
+        indexed == Result::Ok(expected)
+    );
     let planned = shared_heap_compute_roundtrip(
         inout session,
         in graph_compute.dxil.as_slice(),
@@ -1311,7 +1459,22 @@ fn directstorage_shader_roundtrip(
         in bindless.dxil.as_slice(),
         in compiled.dxil.as_slice()
     );
+    // The texture keeps its own references to the device, heap and retirement
+    // fence. Closing the owner must leave its last published SRV usable.
+    let retained = load_session_mip(
+        inout session,
+        in path,
+        0,
+        wrapping_u32(compressed.len()),
+        mip,
+        in bindless.dxil.as_slice(),
+        in compiled.dxil.as_slice()
+    );
     let closed = close_storage_texture_session(sink session);
+    let retained_read = match retained {
+        Option::Some(texture) => check_session_mip(sink texture, expected),
+        Option::None => false,
+    };
     let rejected = execute_storage_texture_shader(
         in path,
         0,
@@ -1332,6 +1495,8 @@ fn directstorage_shader_roundtrip(
     );
     remove_file(in path);
     if result == Result::Ok(expected)
+        && overlap
+        && retained_read
         && (decoded == Result::Ok(STREAMED_MATERIAL)
             || !require_direct_heap
                 && decoded

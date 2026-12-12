@@ -3,9 +3,11 @@
 use @vesper-std/hash::blake3::{Digest, blake3, blake3_derive_key, digest_bytes};
 use self::{DxilProgram, ShaderArtifactError, check_compiled_shader_result};
 use self::dxc_protocol::MAX_RESPONSE_DIAGNOSTICS;
+use self::hlsl::hlsl_ast_digest;
 use self::metadata::{WireField};
 
-const CACHE_KEY_CONTEXT: Str = "Vesper Ignis DXIL Shader Model 6.9 cache v3";
+const CACHE_KEY_CONTEXT: Str = "Vesper Ignis DXIL Shader Model 6.9 cache v4";
+const SYNTAX_QUERY_CONTEXT: Str = "Vesper Ignis DXC HLSL query v1";
 const CACHE_HEADER_BYTES: u64 = 64;
 const CACHE_DIGEST_BYTES: u64 = 32;
 const WORD_BYTES: u64 = 8;
@@ -17,6 +19,7 @@ const DIAGNOSTIC_TAG_BYTES: u64 = WORD_BYTES;
 const DIAGNOSTIC_HEADER_BYTES: u64 = DIAGNOSTIC_TAG_BYTES + WORD_BYTES;
 
 pub copy struct ShaderCacheKey {
+    query: Digest,
     digest: Digest,
 }
 
@@ -59,6 +62,51 @@ fn append_slice(inout material: ChunkSeq[u8], in bytes: Slice[u8]) {
     material.extend(in bytes);
 }
 
+const SYNTAX_ROWS: u64 = 64;
+
+copy struct SyntaxRow {
+    spelling: Digest,
+    tree: Digest
+}
+
+pub struct ShaderSyntax {
+    rows: ChunkSeq[SyntaxRow],
+    next: u64,
+    hits: u64
+}
+
+pub fn shader_syntax() -> ShaderSyntax {
+    ShaderSyntax { rows: ChunkSeq::new[SyntaxRow](), next: 0, hits: 0 }
+}
+
+pub fn shader_syntax_hits(in syntax: ShaderSyntax) -> u64 {
+    syntax.hits
+}
+
+// The host tree depends on the source alone. Changing the compiler, wire
+// declaration or target invalidates the specialization but keeps this row.
+fn syntax_row(inout syntax: ShaderSyntax, in source: Slice[u8]) -> SyntaxRow {
+    let spelling = blake3(in source);
+    for i in 0..syntax.rows.len() {
+        if let Option::Some(row) = syntax.rows.try_get(i) {
+            if row.spelling == spelling {
+                syntax.hits = wrapping_add(syntax.hits, 1);
+                return row;
+            }
+        }
+    }
+    let row = SyntaxRow { spelling: spelling, tree: hlsl_ast_digest(in source) };
+    if syntax.rows.len() < SYNTAX_ROWS {
+        syntax.rows.push(row);
+    } else {
+        let index: u64 = syntax.next;
+        syntax.rows[? index] = row;
+        let next = wrapping_add(index, 1);
+        syntax.next = if next == SYNTAX_ROWS { 0 } else { next };
+    }
+    row
+}
+
 /// Includes the exact compiler artifact, source, entry point, ordered
 /// compiler options, target kind, and the selected wire layout contract.
 pub fn shader_cache_key(
@@ -71,12 +119,45 @@ pub fn shader_cache_key(
     in names: Slice[u8],
     in fields: Slice[WireField]
 ) -> Result[ShaderCacheKey, ShaderCacheError] {
+    let mut syntax = shader_syntax();
+    memoized_shader_cache_key(
+        inout syntax,
+        compiler,
+        in source,
+        in entry,
+        in options,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+pub fn memoized_shader_cache_key(
+    inout syntax: ShaderSyntax,
+    compiler: Digest,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in options: Slice[u8],
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCacheError] {
     if !valid_record_alignment(layout, in fields) {
         return Result::Err(ShaderCacheError::CacheRecordAlignment);
     }
+    // Group specializations by compiler and HLSL tree. Keep the exact
+    // spelling in the specialization so source locations in diagnostics
+    // never leak across otherwise equivalent edits.
+    let row = syntax_row(inout syntax, in source);
+    let mut inputs = ChunkSeq::new[u8]();
+    digest_bytes(compiler, inout inputs);
+    digest_bytes(row.tree, inout inputs);
+    let query = blake3_derive_key(in SYNTAX_QUERY_CONTEXT, in inputs.as_slice());
     let mut material = ChunkSeq::new[u8]();
-    digest_bytes(compiler, inout material);
-    digest_bytes(blake3(in source), inout material);
+    digest_bytes(query, inout material);
+    digest_bytes(row.spelling, inout material);
     append_slice(inout material, in entry);
     append_slice(inout material, in options);
     append_word(inout material, shader_kind);
@@ -104,6 +185,7 @@ pub fn shader_cache_key(
         append_word(inout material, field.alignment);
     }
     Result::Ok(ShaderCacheKey {
+        query: query,
         digest: blake3_derive_key(in CACHE_KEY_CONTEXT, in material.as_slice()),
     })
 }
@@ -120,6 +202,10 @@ fn valid_record_alignment(layout: ShaderLayoutSelection, in fields: Slice[WireFi
         }
     }
     true
+}
+
+pub fn shader_query_digest(key: ShaderCacheKey) -> Digest {
+    key.query
 }
 
 pub fn shader_key_digest(key: ShaderCacheKey) -> Digest {
@@ -165,6 +251,10 @@ pub fn shader_program(in shader: VerifiedShader) -> DxilProgram {
 
 pub fn verified_shader_key(in shader: VerifiedShader) -> ShaderCacheKey {
     shader.key
+}
+
+pub fn verified_shader_bytes(in shader: VerifiedShader) -> u64 {
+    wrapping_add(shader.bytes.len(), shader.diagnostics.len())
 }
 
 pub fn take_verified_dxil(sink shader: VerifiedShader) -> ChunkSeq[u8] {

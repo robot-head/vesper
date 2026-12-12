@@ -1,7 +1,10 @@
 //! Cache lookup and publication for the Windows WASI compiler path.
 
 use @vesper/front::shader_source::{ShaderSourceError, ShaderSourceSpan, shader_source_spans};
-use @vesper/ignis-shader::cache::{ShaderLayoutSelection, VerifiedShader};
+use @vesper/ignis-shader::cache::{
+    ShaderLayoutSelection, VerifiedShader, ShaderCacheKey, verified_shader_key,
+    verified_shader_bytes, copy_verified_shader, ShaderSyntax, shader_syntax
+};
 use @vesper/ignis-shader::annotation::{
     ParsedShaderAnnotation, ShaderAnnotationKind, ShaderAnnotationParseError,
     parse_shader_annotation, parse_shader_declaration
@@ -13,7 +16,8 @@ use @vesper/ignis-shader::wire::{
 };
 use @vesper/ignis-shader-wasi::{
     DxcProfile, DxcRequestError, ShaderCompileError, VerifiedCompilation, compile_verified_shader,
-    encode_dxc_request, shader_component_key
+    encode_dxc_request, shader_component_key, shader_component_identity, shader_request_key,
+    CompilerIdentity
 };
 use super::{ShaderStore, ShaderStoreError, lookup_shader, publish_shader};
 
@@ -60,10 +64,42 @@ pub fn compile_shader_module(
     Ffi[IgnisWasmtime],
     Ffi[IgnisWasiWin32]
 ] {
+    let mut queries = shader_queries();
+    compile_shader_module_incremental(
+        inout queries,
+        in store,
+        in component,
+        in source,
+        in wire_declarations,
+        in vector_fields,
+        fuel_per_shader
+    )
+}
+
+/// Keep these queries for as long as a Forge session owns its store.
+/// A revision re-reads the projected wire fields, target and source of
+/// each annotation. Unrelated Vesper edits leave those inputs unchanged.
+pub fn compile_shader_module_incremental(
+    inout queries: ShaderQueries,
+    in store: ShaderStore,
+    in component: Slice[u8],
+    in source: Str,
+    in wire_declarations: Slice[u8],
+    in vector_fields: Slice[u64],
+    fuel_per_shader: u64
+) -> Result[ChunkSeq[CompiledModuleShader], ShaderModuleError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
     let spans = match shader_source_spans(in source) {
         Result::Ok(spans) => spans,
         Result::Err(error) => return Result::Err(ShaderModuleError::ShaderDiscoveryFailed(error)),
     };
+    queries.revision = wrapping_add(queries.revision, 1);
+    let mut identity: Option[CompilerIdentity] = Option::None;
     let bytes = source.as_bytes();
     let mut shaders = ChunkSeq::new[CompiledModuleShader]();
     for i in 0..spans.len() {
@@ -99,14 +135,18 @@ pub fn compile_shader_module(
                     CachedShaderError::WireFailure(error)
                 )),
         };
-        let selection = ShaderAnnotation {
-            profile: annotation.profile,
-            root_annotation: annotation.root,
-            structure_annotation: annotation.structure
+        let selection = ShaderLayoutSelection {
+            root: annotation.root,
+            structure: annotation.structure,
+            size: wire.size,
+            alignment: wire.alignment
         };
-        match compile_with_wire(
+        match compile_module_query(
+            inout queries,
+            inout identity,
             in store,
             in component,
+            annotation.profile,
             selection,
             in annotation.entry.as_str(),
             in declaration.hlsl.as_str(),
@@ -124,6 +164,141 @@ pub fn compile_shader_module(
         }
     }
     Result::Ok(shaders)
+}
+
+// Retain at most one variant per query slot. Both the row count and
+// the DXIL plus diagnostic payload per row are bounded.
+const QUERY_SLOTS: u64 = 64;
+const QUERY_ROW_BYTES: u64 = 1048576;
+
+pub struct ShaderQueries {
+    syntax: ShaderSyntax,
+    revision: u64,
+    rows: ChunkSeq[VerifiedShader],
+    verified_at: ChunkSeq[u64],
+    hits: u64
+}
+
+pub fn shader_queries() -> ShaderQueries {
+    ShaderQueries {
+        syntax: shader_syntax(),
+        revision: 0,
+        rows: ChunkSeq::new[VerifiedShader](),
+        verified_at: ChunkSeq::new[u64](),
+        hits: 0
+    }
+}
+
+pub fn shader_query_hits(in queries: ShaderQueries) -> u64 {
+    queries.hits
+}
+
+fn probe_query(in queries: ShaderQueries, key: ShaderCacheKey) -> Option[(u64, VerifiedShader)] {
+    for i in 0..queries.rows.len() {
+        match queries.rows.try_get(i) {
+            Option::Some(row) => {
+                let stored = verified_shader_key(in row);
+                if stored == key {
+                    return Option::Some((i, copy_verified_shader(in row)));
+                }
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::None
+}
+
+fn remember_shader(inout queries: ShaderQueries, in shader: VerifiedShader) {
+    if verified_shader_bytes(in shader) > QUERY_ROW_BYTES {
+        return;
+    }
+    if queries.rows.len() < QUERY_SLOTS {
+        queries.rows.push(copy_verified_shader(in shader));
+        queries.verified_at.push(queries.revision);
+        return;
+    }
+    let mut oldest: u64 = 0;
+    for i in 1..queries.verified_at.len() {
+        if queries.verified_at.try_get(i).unwrap_or(0)
+            < queries.verified_at.try_get(oldest).unwrap_or(0)
+        {
+            oldest = i;
+        }
+    }
+    queries.rows[? oldest] = copy_verified_shader(in shader);
+    queries.verified_at[? oldest] = queries.revision;
+}
+
+fn compile_module_query(
+    inout queries: ShaderQueries,
+    inout identity: Option[CompilerIdentity],
+    in store: ShaderStore,
+    in component: Slice[u8],
+    profile: DxcProfile,
+    layout: ShaderLayoutSelection,
+    in entry: Str,
+    in source: Str,
+    in wire: ShaderWireLayout,
+    fuel: u64
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
+    let request = match encode_dxc_request(profile, in entry, in source) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::RequestFailure(error)),
+    };
+    let compiler = match identity {
+        Option::Some(id) => id,
+        Option::None => match shader_component_identity(in component) {
+            Result::Ok(id) => {
+                identity = Option::Some(id);
+                id
+            },
+            Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+        },
+    };
+    let key = match shader_request_key(
+        inout queries.syntax,
+        compiler,
+        request.text.as_str(),
+        request.shader_kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    ) {
+        Result::Ok(value) => value,
+        Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
+    };
+    if let Option::Some((index, shader)) = probe_query(in queries, key) {
+        queries.verified_at[? index] = queries.revision;
+        queries.hits = wrapping_add(queries.hits, 1);
+        return Result::Ok(CachedShader::CacheHit(shader));
+    }
+    let artifact = resolve_shader(
+        in store,
+        in component,
+        request.text.as_str(),
+        fuel,
+        key,
+        request.shader_kind,
+        layout,
+        in wire.names.as_slice(),
+        in wire.fields.as_slice()
+    )?;
+    match artifact {
+        CachedShader::CacheHit(shader) => {
+            remember_shader(inout queries, in shader);
+            Result::Ok(CachedShader::CacheHit(shader))
+        },
+        CachedShader::Compiled(output) => {
+            remember_shader(inout queries, in output.shader);
+            Result::Ok(CachedShader::Compiled(output))
+        },
+    }
 }
 
 pub copy enum ShaderAnnotationError {
@@ -391,6 +566,36 @@ pub fn compile_shader_cached(
         Result::Ok(value) => value,
         Result::Err(error) => return Result::Err(CachedShaderError::CompileFailure(error)),
     };
+    resolve_shader(
+        in store,
+        in component,
+        request,
+        fuel,
+        key,
+        shader_kind,
+        layout,
+        in names,
+        in fields
+    )
+}
+
+fn resolve_shader(
+    in store: ShaderStore,
+    in component: Slice[u8],
+    request: Str,
+    fuel: u64,
+    key: ShaderCacheKey,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[CachedShader, CachedShaderError] eff [
+    Ffi[StdFs],
+    Ffi[CasSys],
+    Ffi[Blake3],
+    Ffi[IgnisWasmtime],
+    Ffi[IgnisWasiWin32]
+] {
     match lookup_shader(in store, key, shader_kind, layout, in names, in fields) {
         Result::Ok(Option::Some(shader)) => return Result::Ok(CachedShader::CacheHit(shader)),
         Result::Ok(Option::None) => {},

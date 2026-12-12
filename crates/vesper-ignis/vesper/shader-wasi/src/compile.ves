@@ -5,18 +5,22 @@ use @vesper/ignis-shader::cache::{
     ShaderCacheKey,
     ShaderLayoutSelection,
     VerifiedShader,
-    shader_cache_key,
+    shader_syntax,
+    ShaderSyntax,
+    memoized_shader_cache_key,
+    shader_syntax_hits,
+    shader_query_digest,
     set_shader_diagnostics,
     verify_shader_for_cache,
 };
 use @vesper/ignis-shader::metadata::WireField;
-use @vesper-std/hash::blake3::blake3;
+use @vesper-std/hash::blake3::{Digest, blake3};
 use super::runtime::{
     ShaderGuestError, run_shader_component, shader_component_header_valid, shader_input_fits
 };
 use @vesper/ignis-shader::dxc_protocol::{
     PROTOCOL_VERSION, RESPONSE_OK, RESPONSE_ERROR, MAX_RESPONSE_DIAGNOSTICS, RESPONSE_HEADER_BYTES,
-    encode_dxc_response
+    encode_dxc_response, dxc_source_start, MAX_REQUEST_BYTES
 };
 
 const FIRST_DIGIT: u8 = 48;
@@ -157,16 +161,51 @@ pub fn shader_component_key(
     in names: Slice[u8],
     in fields: Slice[WireField]
 ) -> Result[ShaderCacheKey, ShaderCompileError] {
-    if !shader_input_fits(in component, request) {
+    if request.len() > MAX_REQUEST_BYTES {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
+    }
+    let identity = shader_component_identity(in component)?;
+    let mut syntax = shader_syntax();
+    shader_request_key(inout syntax, identity, request, shader_kind, layout, in names, in fields)
+}
+
+pub copy struct CompilerIdentity {
+    digest: Digest
+}
+
+/// All declarations in one immutable module expansion share this input.
+pub fn shader_component_identity(
+    in component: Slice[u8]
+) -> Result[CompilerIdentity, ShaderCompileError] {
+    if !shader_input_fits(in component, "") {
         return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
     }
     if !shader_component_header_valid(in component) {
         return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InvalidCompilerComponent));
     }
-    match shader_cache_key(
-        blake3(in component),
-        in request.as_bytes(),
-        in "".as_bytes(),
+    Result::Ok(CompilerIdentity { digest: blake3(in component) })
+}
+
+pub fn shader_request_key(
+    inout syntax: ShaderSyntax,
+    compiler: CompilerIdentity,
+    request: Str,
+    shader_kind: u64,
+    layout: ShaderLayoutSelection,
+    in names: Slice[u8],
+    in fields: Slice[WireField]
+) -> Result[ShaderCacheKey, ShaderCompileError] {
+    if request.len() > MAX_REQUEST_BYTES {
+        return Result::Err(ShaderCompileError::Guest(ShaderGuestError::InputTooLarge));
+    }
+    let bytes = request.as_bytes();
+    let start = dxc_source_start(in bytes);
+    let end = bytes.len();
+    match memoized_shader_cache_key(
+        inout syntax,
+        compiler.digest,
+        in bytes[start..end],
+        in bytes[0..start],
         in PROTOCOL_VERSION.as_bytes(),
         shader_kind,
         layout,
@@ -176,6 +215,82 @@ pub fn shader_component_key(
         Result::Ok(value) => Result::Ok(value),
         Result::Err(error) => Result::Err(ShaderCompileError::VerificationFailed(error)),
     }
+}
+
+@test
+fn test_shader_query_invalidation() -> bool {
+    let mut syntax = shader_syntax();
+    let compiler = CompilerIdentity { digest: blake3(in "dxc".as_bytes()) };
+    let upgrade = CompilerIdentity { digest: blake3(in "dxc2".as_bytes()) };
+    let layout = ShaderLayoutSelection { root: 0, structure: 0, size: 0, alignment: 1 };
+    let fields = ChunkSeq::new[WireField]();
+    let request = "ignis-dxc/1\ncs_6_9\nmain\nvoid main(){}";
+    let comment = "ignis-dxc/1\ncs_6_9\nmain\n/* edit */void main(){}";
+    let profile = "ignis-dxc/1\nps_6_9\nmain\nvoid main(){}";
+    let body = "ignis-dxc/1\ncs_6_9\nmain\nvoid main(){return;}";
+    let Result::Ok(original) = shader_request_key(
+        inout syntax,
+        compiler,
+        request,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(spelling) = shader_request_key(
+        inout syntax,
+        compiler,
+        comment,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(target) = shader_request_key(
+        inout syntax,
+        compiler,
+        profile,
+        0,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(recompiled) = shader_request_key(
+        inout syntax,
+        upgrade,
+        request,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let Result::Ok(changed) = shader_request_key(
+        inout syntax,
+        compiler,
+        body,
+        5,
+        layout,
+        in "".as_bytes(),
+        in fields.as_slice()
+    ) else {
+        return false;
+    };
+    let query = shader_query_digest(original);
+    shader_syntax_hits(in syntax) == 2
+        && query == shader_query_digest(spelling)
+        && query == shader_query_digest(target)
+        && query != shader_query_digest(changed)
+        && query != shader_query_digest(recompiled)
+        && original != spelling
+        && original != target
 }
 
 @test

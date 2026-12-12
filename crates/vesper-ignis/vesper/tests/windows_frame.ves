@@ -4,11 +4,12 @@
 //! The joined package also needs @vesper/pulse and Ffi[IgnisDxgi].
 use @vesper/ignis-windows::{
     StorageTextureMip, TextureSubresource, compress_storage_gdeflate, StorageTextureLoadOutcome,
-    StorageGDeflatePolicy, begin_agility_storage_texture_load, stream_texture,
-    discard_storage_texture_load, StorageTextureEvictionOutcome, evict_resident_storage_texture,
-    quarantine_storage_file_texture
+    StorageGDeflatePolicy, enable_graph_storage, begin_session_storage_texture_load, stream_texture,
+    NativeWorkGraph, discard_storage_texture_load, StorageTextureEvictionOutcome,
+    evict_resident_storage_texture, quarantine_storage_file_texture
 };
-use @vesper/ignis-windows::frame::{FrameScene, stream_background, frame_pixel};
+use @vesper/ignis-windows::frame::frame_pixel;
+use @vesper/ignis-windows::stream_graph_background;
 use @vesper/pulse::{iocp_new_checked, iocp_close, iocp_dispatcher_new, scheduler_new};
 use @vesper-std/fs::{create_new};
 const FRAME_TEST_WIDTH: u32 = 33;
@@ -38,7 +39,7 @@ const BACKGROUND: u32 = 0xff884400;
 const LOAD_TIMEOUT_MS: u32 = 10000;
 
 fn load_background(
-    inout scene: FrameScene,
+    inout graph: NativeWorkGraph,
     in path: Str
 ) -> bool eff [Ffi[IgnisWin32], Ffi[PulseSys], Ffi[StdFs]] {
     let mip = StorageTextureMip {
@@ -69,9 +70,15 @@ fn load_background(
         Result::Ok(port) => port,
         Result::Err(_) => return false,
     };
+    if enable_graph_storage(inout graph, StorageGDeflatePolicy::RequireGpu) != Result::Ok(()) {
+        iocp_close(in port);
+        return false;
+    }
     let mut dispatcher = iocp_dispatcher_new(port, 1);
     let mut scheduler = scheduler_new();
-    let pending = match begin_agility_storage_texture_load(
+    let empty = ChunkSeq::new[u8]();
+    let pending = match begin_session_storage_texture_load(
+        inout graph.storage,
         inout dispatcher,
         inout scheduler,
         1,
@@ -80,9 +87,8 @@ fn load_background(
         0,
         wrapping_u32(compressed.len()),
         mip,
-        AGILITY_VERSION,
-        in FRAME_RETAIL_PATH,
-        StorageGDeflatePolicy::RequireGpu
+        in empty.as_slice(),
+        in empty.as_slice()
     ) {
         Result::Ok(load) => load,
         Result::Err(_) => {
@@ -97,7 +103,7 @@ fn load_background(
         LOAD_TIMEOUT_MS
     ) {
         StorageTextureLoadOutcome::StorageTextureLoadReady(texture) => {
-            match stream_background(inout scene, sink texture) {
+            match stream_graph_background(inout graph, sink texture) {
                 Result::Ok(resident) => match evict_resident_storage_texture(sink resident) {
                     StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Ok(_)) => true,
                     StorageTextureEvictionOutcome::StorageTextureEvicted(Result::Err(_)) => false,
@@ -123,7 +129,21 @@ use @vesper/ignis-windows::{
     close_native_work_graph, close_composition_swap_chain, CompositionSwapChainClose,
     quarantine_composition_swap_chain, drain_composition_frames
 };
-use @vesper/ignis-windows::meshlets::MESHLET_GRAPH;
+use @vesper/ignis-windows::meshlets::{
+    gpu_meshlet_graph, MESHLET_DEPTH_ROOT, valid_gpu_offsets, MESHLET_RECORD_BYTES
+};
+use @vesper/ignis-windows::{
+    configure_gpu_frames, finish_gpu_capture, frame_resource_epoch, gpu_frame_enhanced_barriers
+};
+const FRAME_BARRIER_ERROR: i32 = 99;
+const FRAME_OFFSET_ERROR: i32 = 100;
+const FRAME_REUSE_ERROR: i32 = 98;
+use @vesper/ignis-windows::frame::{FRAME_COMPOSITE, verify_frame_depth};
+const FRAME_DEPTH_ERROR: i32 = 97;
+const FRAME_VALIDATION_COUNT: u64 = 12;
+const FRAME_NO_CAPTURE_COUNT: u64 = 12;
+const FRAME_COMPOSITE_ERROR: i32 = 95;
+const FRAME_SHARED_ERROR: i32 = 96;
 use @vesper/ignis-windows::frame::{
     new_frame_scene, append_instance, step_and_render_frame, FrameError
 };
@@ -157,19 +177,37 @@ fn verify_combined_frame(
         Result::Ok(CachedShader::Compiled(result)) => result.shader,
         Result::Err(_) => return FRAME_LIBRARY_ERROR,
     };
-    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in MESHLET_GRAPH, in "") {
+    let mut malformed = ChunkSeq::new[u8]();
+    malformed.resize(MESHLET_RECORD_BYTES, 0);
+    if !valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    malformed.try_write_u32_le(64, 1024);
+    if valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    malformed.try_write_u32_le(64, 512);
+    if valid_gpu_offsets(in malformed, 1, 512, 1024) {
+        return FRAME_OFFSET_ERROR;
+    }
+    let source = gpu_meshlet_graph();
+    let composite = match compile_native_dxc(
+        DxcStage::DxcCompute,
+        in FRAME_COMPOSITE,
+        in "Composite"
+    ) {
+        Result::Ok(value) if value.status >= 0 => value,
+        _ => return FRAME_COMPOSITE_ERROR,
+    };
+    let mesh = match compile_native_dxc(DxcStage::DxcLibrary, in source.as_str(), in "") {
         Result::Ok(value) if value.status >= 0 => value,
         _ => return FRAME_MESH_ERROR,
     };
-    let pixel = match compile_native_dxc(DxcStage::DxcPixel, in MESHLET_GRAPH, in "Pixel") {
+    let pixel = match compile_native_dxc(DxcStage::DxcPixel, in source.as_str(), in "Pixel") {
         Result::Ok(value) if value.status >= 0 => value,
         _ => return FRAME_PIXEL_ERROR,
     };
-    let root = match compile_native_dxc(
-        DxcStage::DxcPixel,
-        in "[RootSignature(\"RootFlags(0)\")] uint2 Pixel() : SV_Target { return uint2(0, 0); }",
-        in "Pixel"
-    ) {
+    let root = match compile_native_dxc(DxcStage::DxcPixel, in MESHLET_DEPTH_ROOT, in "Pixel") {
         Result::Ok(value) if value.status >= 0 => value,
         _ => return FRAME_ROOT_ERROR,
     };
@@ -213,6 +251,13 @@ fn verify_combined_frame(
     };
     let vertices = raygen_triangle();
     let mut result = 0;
+    if configure_gpu_frames(inout graph, in pipeline, in chain, in composite.dxil.as_slice(), true)
+        != Result::Ok(())
+    {
+        result = FRAME_SHARED_ERROR;
+    } else if !gpu_frame_enhanced_barriers(in graph) {
+        result = FRAME_BARRIER_ERROR;
+    }
     if build_native_raytracing_scene(inout pipeline, in vertices.as_slice()) != Result::Ok(()) {
         result = FRAME_GEOMETRY_ERROR;
     }
@@ -223,7 +268,7 @@ fn verify_combined_frame(
     values.push(2);
     if let Option::Some(scene) = new_frame_scene(FRAME_TEST_WIDTH, FRAME_TEST_HEIGHT, 0) {
         let mut scene = scene;
-        if !load_background(inout scene, in path) {
+        if !load_background(inout graph, in path) {
             result = FRAME_STORAGE_ERROR;
         }
         let added = append_instance(
@@ -239,8 +284,17 @@ fn verify_combined_frame(
         if !added || !behind {
             result = FRAME_SCENE_ERROR;
         }
-        for frame in 0..12 {
+        let frame_count = wrapping_add(FRAME_VALIDATION_COUNT, FRAME_NO_CAPTURE_COUNT);
+        let mut steady_epoch: u64 = 0;
+        for frame in 0..frame_count {
             if result == 0 {
+                if frame == FRAME_VALIDATION_COUNT && !finish_gpu_capture(inout graph) {
+                    result = FRAME_DEPTH_ERROR;
+                    break;
+                }
+                if frame == FRAME_VALIDATION_COUNT {
+                    steady_epoch = frame_resource_epoch(in graph, in pipeline);
+                }
                 // Alternate invalidation on motion with reuse of the previous depth pyramid.
                 let dt: f32 = if (frame & 1) == 0 { 1.0 } else { 0.0 };
                 result = match step_and_render_frame(
@@ -259,10 +313,24 @@ fn verify_combined_frame(
                     Result::Err(FrameError::PresentFailed(_)) => FRAME_PRESENT_ERROR,
                 };
                 if result == 0
+                    && frame < FRAME_VALIDATION_COUNT
                     && (frame_pixel(in scene, 0, 0) != Option::Some(BACKGROUND)
                         || frame_pixel(in scene, 16, 8) != Option::Some(FRAME_CENTER_RGBA))
                 {
                     result = FRAME_COLOR_ERROR;
+                }
+                if result == 0 && frame < FRAME_VALIDATION_COUNT && !verify_frame_depth(in scene) {
+                    result = FRAME_DEPTH_ERROR;
+                }
+                if result == 0 && frame >= FRAME_VALIDATION_COUNT {
+                    if steady_epoch == 0
+                        || frame_resource_epoch(in graph, in pipeline) != steady_epoch
+                    {
+                        result = FRAME_REUSE_ERROR;
+                    }
+                    if let Option::Some(_) = frame_pixel(in scene, 0, 0) {
+                        result = FRAME_COLOR_ERROR;
+                    }
                 }
             }
         }
