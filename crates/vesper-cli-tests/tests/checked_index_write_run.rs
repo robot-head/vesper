@@ -68,3 +68,25 @@ fn a_checked_index_assignment_through_an_inout_slice_writes_the_element() {
     }\n";
     assert_eq!(run(source), "42");
 }
+
+#[test]
+fn a_write_inside_an_effect_handler_body_reaches_the_element() {
+    let source = "fn main() -> u64 {\n\
+        let mut xs = ChunkSeq::new[u64]();\n\
+        xs.push(1);\n\
+        match xs.try_get_mut(0) {\n\
+            Option::Some(v) => {\n\
+                let _ = handle Fail[u64] in {\n\
+                    v = 42;\n\
+                    0u64\n\
+                } with {\n\
+                    return r => r,\n\
+                    raise(_, _) => 1u64,\n\
+                };\n\
+            },\n\
+            Option::None => {},\n\
+        }\n\
+        xs[? 0] ?? 9u64\n\
+    }\n";
+    assert_eq!(run(source), "42");
+}
