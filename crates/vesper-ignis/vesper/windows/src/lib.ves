@@ -744,23 +744,22 @@ copy struct CompositionSlot {
     terminal: u64,
 }
 
-fn empty_composition_slot() -> CompositionSlot {
-    CompositionSlot {
-        work: CopyObjects {
-            queue: 0,
-            fence: 0,
-            split_fence: 0,
-            allocator: 0,
-            list: 0,
-            upload: 0,
-            intermediate: 0,
-            independent: 0,
-            readback: 0
-        },
-        heap: 0,
-        target: 0,
-        terminal: 0
+fn empty_copy_objects() -> CopyObjects {
+    CopyObjects {
+        queue: 0,
+        fence: 0,
+        split_fence: 0,
+        allocator: 0,
+        list: 0,
+        upload: 0,
+        intermediate: 0,
+        independent: 0,
+        readback: 0
     }
+}
+
+fn empty_composition_slot() -> CompositionSlot {
+    CompositionSlot { work: empty_copy_objects(), heap: 0, target: 0, terminal: 0 }
 }
 
 fn release_composition_slot(slot: CompositionSlot) -> bool eff [Ffi[IgnisWin32]] {
@@ -798,11 +797,10 @@ pub fn drain_composition_frames(
     Result::Ok(())
 }
 
-fn reset_composition_slot(
-    inout slot: CompositionSlot
+fn reset_retired_list(
+    allocator: u64,
+    list: u64
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let allocator = slot.work.allocator;
-    let list = slot.work.list;
     let Option::Some(reset) = IgnisWin32::decode_reset_allocator(
         compute_method(allocator, ALLOCATOR_RESET_SLOT)?
     ) else {
@@ -821,6 +819,13 @@ fn reset_composition_slot(
     if opened < 0 {
         return Result::Err(FenceProbeError::CommandFailed(opened));
     }
+    Result::Ok(())
+}
+
+fn reset_composition_slot(
+    inout slot: CompositionSlot
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    reset_retired_list(slot.work.allocator, slot.work.list)?;
     let old = slot.target;
     slot.target = 0;
     if !release_if_present(old) {
@@ -15808,7 +15813,9 @@ pub linear struct NativeRaytracingPipeline {
     device: u64,
     state: u64,
     root: u64,
-    records: ChunkSeq[u8],
+    table: u64,
+    dispatch: CopyObjects,
+    terminal: u64,
     has_miss: bool,
     has_hit: bool,
     scene: NativeRayScene,
@@ -16085,14 +16092,20 @@ pub fn open_verified_raytracing_pipeline_with_tables(
         },
         Result::Err(error) => Result::Err(error),
     };
-    match result {
-        Result::Ok(records) =>
+    let uploaded = match result {
+        Result::Ok(records) => upload_ray_table(device, in records),
+        Result::Err(error) => Result::Err(error),
+    };
+    match uploaded {
+        Result::Ok(table) =>
             Result::Ok(NativeRaytracingPipeline {
                 module: module,
                 device: device,
                 state: state,
                 root: root,
-                records: records,
+                table: table,
+                dispatch: empty_copy_objects(),
+                terminal: 0,
                 has_miss: miss.len() != 0,
                 has_hit: hit_group.len() != 0,
                 scene: NativeRayScene { bottom: 0, top: 0, micromaps: 0 },
@@ -16118,11 +16131,33 @@ copy struct RaygenBinding {
     scene: u64,
 }
 
-fn raygen_binding(in pipeline: NativeRaytracingPipeline, table: u64) -> RaygenBinding {
+fn upload_ray_table(
+    device: u64,
+    in records: ChunkSeq[u8]
+) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let table = match create_buffer(
+        device,
+        HEAP_UPLOAD,
+        RESOURCE_STATE_GENERIC_READ,
+        records.len()
+    ) {
+        Result::Ok(table) => table,
+        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    };
+    if let Result::Err(error) = upload_aligned_words(in records, table) {
+        if !release_interface(table) {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+        return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
+    }
+    Result::Ok(table)
+}
+
+fn raygen_binding(in pipeline: NativeRaytracingPipeline) -> RaygenBinding {
     RaygenBinding {
         state: pipeline.state,
         root: pipeline.root,
-        table: table,
+        table: pipeline.table,
         has_miss: pipeline.has_miss,
         has_hit: pipeline.has_hit,
         scene: pipeline.scene.top
@@ -16741,49 +16776,35 @@ pub fn execute_native_raygen_plan(
     if pipeline.quarantined {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let table = match create_buffer(
-        pipeline.device,
-        HEAP_UPLOAD,
-        RESOURCE_STATE_GENERIC_READ,
-        pipeline.records.len()
-    ) {
-        Result::Ok(table) => table,
-        Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
-    };
-    let result = match upload_aligned_words(in pipeline.records, table) {
-        Result::Err(error) => Result::Err(error),
-        Result::Ok(_) => {
-            let shader = ChunkSeq::new[u8]();
-            let imported = ChunkSeq::new[BufferGraphImportedBuffer]();
-            let inputs = ChunkSeq::new[SharedGraphInput]();
-            let mut mesh_pixels = ChunkSeq::new[u64]();
-            execute_buffer_graph_with_timestamps(
-                pipeline.device,
-                false,
-                Option::None,
-                Option::None,
-                in imported.as_slice(),
-                in inputs.as_slice(),
-                Option::None,
-                Option::Some(raygen_binding(in pipeline, table)),
-                sink ChunkSeq::new[GraphTimestampTarget](),
-                in queues,
-                in resources,
-                in passes,
-                in commands,
-                in batches,
-                in barriers,
-                in shader.as_slice(),
-                readback,
-                inout signals,
-                inout mesh_pixels
-            )
-        },
+    let result = {
+        let shader = ChunkSeq::new[u8]();
+        let imported = ChunkSeq::new[BufferGraphImportedBuffer]();
+        let inputs = ChunkSeq::new[SharedGraphInput]();
+        let mut mesh_pixels = ChunkSeq::new[u64]();
+        execute_buffer_graph_with_timestamps(
+            pipeline.device,
+            false,
+            Option::None,
+            Option::None,
+            in imported.as_slice(),
+            in inputs.as_slice(),
+            Option::None,
+            Option::Some(raygen_binding(in pipeline)),
+            sink ChunkSeq::new[GraphTimestampTarget](),
+            in queues,
+            in resources,
+            in passes,
+            in commands,
+            in batches,
+            in barriers,
+            in shader.as_slice(),
+            readback,
+            inout signals,
+            inout mesh_pixels
+        )
     };
     if buffer_graph_completion_uncertain(in result) {
         pipeline.quarantined = true;
-    } else if !release_interface(table) {
-        return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     match result {
         Result::Ok((word, _)) => Result::Ok(word),
@@ -16796,21 +16817,25 @@ fn dispatch_raygen_word(
     in constants: Slice[u32],
     inout copy: CopyObjects
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    prepare_work_graph_dispatch(pipeline.device, BUFFER_BYTES, inout copy)?;
-    copy.upload = create_buffer(
-        pipeline.device,
-        HEAP_UPLOAD,
-        RESOURCE_STATE_GENERIC_READ,
-        pipeline.records.len()
-    )?;
-    upload_aligned_words(in pipeline.records, copy.upload)?;
+    if pipeline.terminal == 0 {
+        prepare_work_graph_dispatch(pipeline.device, BUFFER_BYTES, inout copy)?;
+    } else {
+        reset_retired_list(copy.allocator, copy.list)?;
+        record_legacy_transition(
+            copy.list,
+            copy.intermediate,
+            RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            RESOURCE_STATE_COPY_SOURCE,
+            RESOURCE_STATE_UNORDERED_ACCESS
+        )?;
+    }
     let values = (
         constants.try_get(0).unwrap_or(0),
         constants.try_get(1).unwrap_or(0),
         constants.try_get(2).unwrap_or(0),
         constants.try_get(3).unwrap_or(0)
     );
-    record_raygen(copy.list, raygen_binding(in pipeline, copy.upload), copy.intermediate, values)?;
+    record_raygen(copy.list, raygen_binding(in pipeline), copy.intermediate, values)?;
     record_legacy_transition(
         copy.list,
         copy.intermediate,
@@ -16829,7 +16854,7 @@ fn dispatch_raygen_word(
         }
     )?;
     let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
-    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    let _ = dispatch_copy(copy, prepared, wrapping_add(pipeline.terminal, 1))?;
     transfer_cpu_word_at(copy.readback, false, 0, 0)
 }
 
@@ -16842,34 +16867,31 @@ pub fn execute_native_raygen_word(
     if pipeline.quarantined || constants.len() != widen_u64(RAY_CONSTANT_COUNT) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
-    let mut copy = CopyObjects {
-        queue: 0,
-        fence: 0,
-        split_fence: 0,
-        allocator: 0,
-        list: 0,
-        upload: 0,
-        intermediate: 0,
-        independent: 0,
-        readback: 0
-    };
+    if wrapping_add(pipeline.terminal, 1) == D3D12_DEVICE_REMOVED_VALUE {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    let mut copy = pipeline.dispatch;
     let result = dispatch_raygen_word(in pipeline, in constants, inout copy);
-    match result {
+    let error = match result {
         Result::Err(error) if error == FenceProbeError::QueueCompletionTimeout
             || error == FenceProbeError::QueueCompletionUncertain =>
         {
             pipeline.quarantined = true;
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
         },
-        _ => (),
+        Result::Ok(word) => {
+            pipeline.dispatch = copy;
+            pipeline.terminal = wrapping_add(pipeline.terminal, 1);
+            return Result::Ok(word);
+        },
+        Result::Err(error) => error,
     };
+    pipeline.dispatch = empty_copy_objects();
+    pipeline.terminal = 0;
     if !release_copy_objects(copy) {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
-    match result {
-        Result::Ok(word) => Result::Ok(word),
-        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
-    }
+    Result::Err(ShaderDeliveryError::DeliveryRuntime(error))
 }
 
 pub fn close_native_raytracing_pipeline(
@@ -16880,7 +16902,9 @@ pub fn close_native_raytracing_pipeline(
         device,
         state,
         root,
-        records: _,
+        table,
+        dispatch,
+        terminal: _,
         has_miss: _,
         has_hit: _,
         scene,
@@ -16891,10 +16915,12 @@ pub fn close_native_raytracing_pipeline(
             FenceProbeError::QueueCompletionUncertain
         ));
     }
+    let work_released = release_copy_objects(dispatch);
+    let table_released = release_interface(table);
     let root_released = release_interface(root);
     let scene_released = release_ray_scene(scene);
     release_graph_runtime(module, device, state)?;
-    if !root_released || !scene_released {
+    if !work_released || !table_released || !root_released || !scene_released {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     Result::Ok(())

@@ -29,7 +29,7 @@ use @vesper/ignis-windows::{
     open_verified_raytracing_pipeline_with_tables, store_verified_compute_shader_database,
     verify_compute_shader_delivery
 };
-use @vesper-std/env::arg;
+use @vesper-std/env::{arg, var_bytes};
 use @vesper-std/fs::{IoError, read};
 use self::gpu::{GpuDelivery, verify_gpu_roundtrip};
 use self::graphics_psdb::{verify_forge_graphics_psdb};
@@ -59,6 +59,8 @@ const GPU_ROUNDTRIP_ERROR: i32 = 12;
 const WORK_GRAPH_ROUNDTRIP_ERROR: i32 = 13;
 const RAYTRACING_LIBRARY_ERROR: i32 = 14;
 const RAYTRACING_OPEN_ERROR: i32 = 15;
+const REQUIRE_DXR_ENV: Str = "VESPER_IGNIS_REQUIRE_DXR";
+const ENABLED_BYTE: u8 = 49;
 const RAYTRACING_SCENE_ERROR: i32 = 16;
 const RAYTRACING_MISS_ERROR: i32 = 17;
 const RAYTRACING_PLAN_ERROR: i32 = 18;
@@ -220,6 +222,7 @@ fn verify_raytracing_library(
     in component: Slice[u8],
     in sdk_path: Str
 ) -> i32 eff [
+    Ffi[StdEnv],
     Ffi[StdFs],
     Ffi[CasSys],
     Ffi[Blake3],
@@ -273,8 +276,13 @@ fn verify_raytracing_library(
             (),
         _ => return RAYTRACING_LIBRARY_ERROR,
     };
+    let required = match var_bytes(in REQUIRE_DXR_ENV) {
+        Option::Some(value) => value.len() == 1 && value.try_get(0) == Option::Some(ENABLED_BYTE),
+        Option::None => false,
+    };
+    let unavailable = if required { RAYTRACING_OPEN_ERROR } else { 0 };
     if sdk_path.len() == 0 {
-        return 0;
+        return unavailable;
     }
     let mut pipeline = match open_verified_raytracing_pipeline_with_tables(
         AGILITY_VERSION,
@@ -286,7 +294,7 @@ fn verify_raytracing_library(
         in CLOSEST_HIT_EXPORT
     ) {
         Result::Ok(pipeline) => pipeline,
-        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return 0,
+        Result::Err(ShaderDeliveryError::DeliveryRaytracingUnsupported) => return unavailable,
         Result::Err(ShaderDeliveryError::DeliveryNative(status)) => return status,
         Result::Err(_) => return RAYTRACING_OPEN_ERROR,
     };
@@ -297,17 +305,43 @@ fn verify_raytracing_library(
     constants.push(4);
     let triangle = raygen_triangle();
     let built = build_native_raytracing_scene(inout pipeline, in triangle.as_slice());
-    let result = if built != Result::Ok(()) {
-        RAYTRACING_SCENE_ERROR
-    } else if execute_native_raygen_word(inout pipeline, in constants.as_slice())
-        != Result::Ok(RAYGEN_EXPECTED)
-    {
-        RAYTRACING_MISS_ERROR
-    } else if !verify_raygen_plan(inout pipeline, RAYGEN_STANDARD_CONSTANTS, RAYGEN_PLAN_EXPECTED) {
-        RAYTRACING_PLAN_ERROR
+    let mut result = 0;
+    if built != Result::Ok(()) {
+        result = RAYTRACING_SCENE_ERROR;
     } else {
-        0
-    };
+        // Change the ray after reset so stale readback cannot pass.
+        for iteration in 0..2 {
+            let expected = if iteration == 0 {
+                RAYGEN_EXPECTED
+            } else {
+                let (red, green, blue, count) = RAYGEN_STANDARD_CONSTANTS;
+                constants.clear();
+                constants.push(red);
+                constants.push(green);
+                constants.push(blue);
+                constants.push(count);
+                RAYGEN_PLAN_EXPECTED
+            };
+            if execute_native_raygen_word(inout pipeline, in constants.as_slice())
+                != Result::Ok(expected)
+            {
+                result = if iteration == 0 {
+                    RAYTRACING_MISS_ERROR
+                } else {
+                    RAYTRACING_PLAN_ERROR
+                };
+                break;
+            }
+            if !verify_raygen_plan(
+                inout pipeline,
+                RAYGEN_STANDARD_CONSTANTS,
+                RAYGEN_PLAN_EXPECTED
+            ) {
+                result = RAYTRACING_PLAN_ERROR;
+                break;
+            }
+        }
+    }
     let closed = close_native_raytracing_pipeline(sink pipeline);
     if result == 0 && closed != Result::Ok(()) {
         return RAYTRACING_CLOSE_ERROR;
@@ -471,6 +505,7 @@ fn run_acceptance(
     in database_path: Str,
     verify_sandbox: bool
 ) -> i32 eff [
+    Ffi[StdEnv],
     Ffi[StdFs],
     Ffi[CasSys],
     Ffi[Blake3],
