@@ -3264,6 +3264,276 @@ theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
   exact ⟨fun _ live => rewind_safety safe live,
     fun _ _ read linear => rewind_preserves_linear safe read linear⟩
 
+/-! Compute all checkpoint columns in one pass, as in BlockFlow. A
+column's key is the position of its checkpoint statement. Closing or
+shadowing a name retires the key. Its old allocation rows may stay in
+the table but the next checkpoint never reuses the column. -/
+structure BlockTable where
+  height : Nat
+  names : List Nat
+  lookup : Nat → Option Nat
+  region : Nat → Nat
+  rows : Table
+
+def BlockTable.empty : BlockTable :=
+  ⟨0, [], fun _ => none, fun _ => 0, []⟩
+
+def BlockTable.active (t : BlockTable) : List Nat := t.names.filterMap t.lookup
+
+def BlockTable.advance (t : BlockTable) (s : SourceStep) : BlockTable :=
+  let add := s.checkpoint.toList.map Prod.fst
+  let names := add ++ t.names.filter (fun n => !s.hides n && (s.opens n).isNone)
+  let lookup := fun n =>
+    match s.opens n with
+    | some _ => some t.height
+    | none => if s.hides n then none else t.lookup n
+  let region := fun i => if i = t.height then (s.checkpoint.getD (0, 0)).2 else t.region i
+  let rows := bindRows t.rows t.active (rowsFor t.region (components s.pattern s.rhs))
+  ⟨t.height + 1, names, lookup, region, rows⟩
+
+def blockTable (prior : List SourceStep) : BlockTable :=
+  prior.foldl BlockTable.advance BlockTable.empty
+
+theorem table_last (prior : List SourceStep) (s : SourceStep) :
+    blockTable (prior ++ [s]) = (blockTable prior).advance s := by
+  simp [blockTable]
+
+theorem table_height (prior : List SourceStep) : (blockTable prior).height = prior.length := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => rfl
+  | cons s xs ih => simp [List.reverse_cons, table_last, BlockTable.advance, ih]
+
+theorem table_index {prior : List SourceStep} {n i : Nat}
+    (hit : (blockTable prior).lookup n = some i) :
+    i < (blockTable prior).height ∧ n ∈ (blockTable prior).names := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => cases hit
+  | cons s xs ih =>
+    rw [List.reverse_cons, table_last] at hit ⊢
+    cases op : s.opens n with
+    | some cap =>
+      simp [BlockTable.advance, op] at hit
+      have mark : s.checkpoint = some (n, cap) := by
+        unfold SourceStep.opens at op
+        split at op
+        · split at op <;> simp_all
+        · contradiction
+      simp [BlockTable.advance, mark, hit]
+    | none =>
+      cases hide : s.hides n with
+      | true => simp [BlockTable.advance, op, hide] at hit
+      | false =>
+        simp [BlockTable.advance, op, hide] at hit
+        obtain ⟨lt, mem⟩ := ih hit
+        exact ⟨Nat.lt_succ_of_lt lt, List.mem_append_right _ (List.mem_filter.mpr
+          ⟨mem, by simp [hide, op]⟩)⟩
+
+theorem table_active {prior : List SourceStep} {n i : Nat}
+    (hit : (blockTable prior).lookup n = some i) : i ∈ (blockTable prior).active :=
+  List.mem_filterMap.mpr ⟨n, (table_index hit).2, hit⟩
+
+theorem inactive_rows (rows : Table) (marks : List Nat) (bs : PatternRows) {i : Nat}
+    (absent : i ∉ marks) (fresh : isYoung rows i = fun _ => false) :
+    isYoung (bindRows rows marks bs) i = fun _ => false := by
+  funext k
+  have pending : isYoung (marks.flatMap (pendingRows rows bs)) i k = false := by
+    change (marks.flatMap _).any _ = false
+    rw [List.any_flatMap]
+    change (marks.any fun j => isYoung (pendingRows rows bs j) i k) = false
+    simp only [pending_rows_eq, List.any_eq_false]
+    intro j mem
+    have h : j ≠ i := fun eq => absent (eq ▸ mem)
+    simp [h]
+  have app (xs ys : Table) :
+      isYoung (xs ++ ys) i k = (isYoung xs i k || isYoung ys i k) := by
+    simp only [isYoung, List.any_append]
+  rw [bindRows, app, shadow_rows_eq, pending, fresh]
+  rfl
+
+theorem table_fresh (prior : List SourceStep) {i : Nat} (bound : (blockTable prior).height ≤ i) :
+    isYoung (blockTable prior).rows i = fun _ => false := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => rfl
+  | cons s xs ih =>
+    rw [List.reverse_cons, table_last] at bound ⊢
+    change (blockTable xs.reverse).height + 1 ≤ i at bound
+    apply inactive_rows
+    · intro mem
+      obtain ⟨_, _, hit⟩ := List.mem_filterMap.mp mem
+      exact Nat.not_lt_of_ge (Nat.le_of_succ_le bound) (table_index hit).1
+    · exact ih (Nat.le_of_succ_le bound)
+
+def stepYoung (cap : Nat) (young : Young) (s : SourceStep) : Young :=
+  bindCut young (bindingOrigins cap (components s.pattern s.rhs))
+
+-- Project one live column only after every earlier opening, close,
+-- assignment and simultaneous shadowing step has updated the table.
+theorem table_projects {name cap : Nat} {prior body : List SourceStep}
+    (found : resolveMark name prior = some (cap, body)) :
+    ∃ i, (blockTable prior).lookup name = some i ∧ (blockTable prior).region i = cap ∧
+      prior.drop (i + 1) = body ∧ isYoung (blockTable prior).rows i =
+        body.foldl (stepYoung cap) (fun _ => false) := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs generalizing body with
+  | nil => simp [resolveMark] at found
+  | cons s xs ih =>
+    rw [List.reverse_cons, resolve_last] at found
+    rw [List.reverse_cons, table_last]
+    unfold advanceMark at found
+    cases op : s.opens name with
+    | some c =>
+      simp [op] at found
+      obtain ⟨rfl, rfl⟩ := found
+      have mark : s.checkpoint = some (name, c) := by
+        unfold SourceStep.opens at op
+        split at op
+        · split at op <;> simp_all
+        · contradiction
+      refine ⟨(blockTable xs.reverse).height, ?_, ?_, ?_, ?_⟩
+      · simp [BlockTable.advance, op]
+      · simp [BlockTable.advance, mark]
+      · simp [table_height]
+      · apply inactive_rows
+        · intro mem
+          obtain ⟨_, _, hit⟩ := List.mem_filterMap.mp mem
+          exact Nat.lt_irrefl _ (table_index hit).1
+        · exact table_fresh _ (Nat.le_refl _)
+    | none =>
+      cases hide : s.hides name with
+      | true => simp [op, hide] at found
+      | false =>
+        cases prev : resolveMark name xs.reverse with
+        | none => simp [op, hide, prev] at found
+        | some w =>
+          obtain ⟨c, rest⟩ := w
+          simp [op, hide, prev] at found
+          obtain ⟨rfl, rfl⟩ := found
+          obtain ⟨i, hit, label, drop, eq⟩ := ih prev
+          have lt := (table_index hit).1
+          refine ⟨i, ?_, ?_, ?_, ?_⟩
+          · simp [BlockTable.advance, op, hide, hit]
+          · simp [BlockTable.advance, Nat.ne_of_lt lt, label]
+          · rw [table_height] at lt
+            rw [List.drop_append_of_le_length lt, drop]
+          · simp only [BlockTable.advance, bind_rows_eq _ _ _ (table_active hit), eq,
+              List.foldl_append, List.foldl_cons, List.foldl_nil, stepYoung]
+            simp [projectRows, rowsFor, bindingOrigins, Function.comp_def, label]
+
+theorem table_missing {name : Nat} {prior : List SourceStep}
+    (missing : resolveMark name prior = none) : (blockTable prior).lookup name = none := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => rfl
+  | cons s xs ih =>
+    rw [List.reverse_cons, resolve_last] at missing
+    rw [List.reverse_cons, table_last]
+    cases op : s.opens name with
+    | some => simp [advanceMark, op] at missing
+    | none =>
+      cases hide : s.hides name with
+      | true => simp [BlockTable.advance, op, hide]
+      | false =>
+        simp [advanceMark, op, hide] at missing
+        simp [BlockTable.advance, op, hide, ih missing]
+
+theorem interval_visit (name cap : Nat) (later : SuffixReads) (body : List SourceStep)
+    (young : Young) (wrote : Bool) :
+    (sourceBlock name later body).visit cap young wrote =
+      (!wrote && !(body.any fun s => s.tree.observe cap) &&
+        !reportDead (TypedUses.walk []) (body.foldl (stepYoung cap) young) later) := by
+  induction body generalizing young wrote with
+  | nil =>
+    simp [sourceBlock, Lexical.visit, report_dead_eq rust_reports, report_dead_eq walk_reports]
+  | cons s rest ih =>
+    simp only [sourceBlock, Lexical.visit, ih, List.any_cons, List.foldl_cons, stepYoung,
+      Bool.not_or, Bool.and_assoc]
+
+-- Unlike sourceVerdicts this procedure never replays bindings for a
+-- selected checkpoint. Scan writes starting at the saved position,
+-- read that mark's column in the shared table, then check the owners.
+def tableDecision (name : Nat) (prior : List SourceStep) (later : SuffixReads)
+    (owners : List OwnerRow) : Option Bool :=
+  let t := blockTable prior
+  (t.lookup name).map fun i =>
+    let cap := t.region i
+    let writes := (prior.drop (i + 1)).any fun s => s.tree.observe cap
+    let reads := reportDead (TypedUses.walk []) (isYoung t.rows i) later
+    !writes && !reads && !stageLive cap [] owners
+
+theorem table_decides (name : Nat) (prior : List SourceStep) (later : SuffixReads)
+    (owners : List OwnerRow) :
+    tableDecision name prior later owners = decideRewind name prior later owners := by
+  cases found : resolveMark name prior with
+  | none => simp [tableDecision, table_missing found, decideRewind, found]
+  | some w =>
+    obtain ⟨cap, body⟩ := w
+    obtain ⟨i, hit, label, drop, eq⟩ := table_projects found
+    let p := sourceBlock name later body
+    have verdicts : sourceVerdicts name prior later =
+        some (p.visit cap (fun _ => false) false, p.twoPass (fun _ => cap) name []) := by
+      simp [sourceVerdicts, found, p]
+    rw [(decision_agrees owners found verdicts).1]
+    simp [tableDecision, hit, label, drop, eq, p, interval_visit, owners_agree]
+
+-- Acceptance derives the checkpoint and the interval. The caller does
+-- not have to posit a live mark, fresh column or matching local scan.
+theorem table_safe {name : Nat} {prior : List SourceStep} {later : SuffixReads}
+    {owners : List OwnerRow} (ok : tableDecision name prior later owners = some true) :
+    ∃ earlier first body cap,
+      prior = earlier ++ first :: body ∧ first.opens name = some cap ∧
+      (∀ s ∈ body, s.keeps name) ∧
+      ∀ (m : Watermark) (env : Values) (h after : Heap) (ctx : Context) (initial : List OwnerLocal),
+        m.region = cap → AtCheckpoint m env h →
+        ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after → CanRewind ctx after m := by
+  rw [table_decides] at ok
+  cases found : resolveMark name prior with
+  | none => simp [decideRewind, found] at ok
+  | some w =>
+    obtain ⟨cap, body⟩ := w
+    obtain ⟨earlier, first, split, opened, kept⟩ := resolve_origin found
+    refine ⟨earlier, first, body, cap, split, opened, kept, ?_⟩
+    intro m env h after ctx initial label start run
+    subst cap
+    exact decision_safe found start run ok
+
+-- A query on the two abstract ages. Keep the owner check independent:
+-- even a live linear allocation need not be reachable from the roots.
+-- An unresolved interval has no exclusion proof for either age.
+def tableMayReach (name : Nat) (prior : List SourceStep) (later : SuffixReads) (a : Age) : Bool :=
+  decide (a = .retained) || tableDecision name prior later [] != some true
+
+theorem table_reaches {name : Nat} {prior body : List SourceStep} {later : SuffixReads}
+    {owners : List OwnerRow} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {initial : List OwnerLocal} {a : Address}
+    (resolved : resolveMark name prior = some (m.region, body)) (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after)
+    (live : Reachable ctx after a) : tableMayReach name prior later (age m a) = true := by
+  have covered := scoped_reachable_covered start run live name
+  unfold tableMayReach
+  cases ag : age m a with
+  | retained => simp
+  | young =>
+    rw [ag] at covered
+    simp only [table_decides, decideRewind, resolved, Option.map_some, withOwners_check,
+      stageLive, Bool.not_false, Bool.and_true]
+    suffices no : checkCut (compileCut (sourcePlan name m.region later body)) ≠ true by
+      simp [no]
+    intro ok
+    obtain ⟨roots, edges, _⟩ := of_decide_eq_true ok
+    rcases covered with root | ⟨b, root, edge⟩
+    · exact roots root
+    · cases b with
+      | retained => exact edges edge
+      | young => exact roots root
+
 -- Two cells, taken in allocation order. The first take is not at the tip.
 theorem crossing_takes :
     Balanced ⟨0, 0⟩ [] (fun _ => []) []
