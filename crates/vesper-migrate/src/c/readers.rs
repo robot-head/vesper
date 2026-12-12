@@ -655,11 +655,18 @@ impl Reader<'_> {
                     "constants are not part of a migrated signature",
                 )),
                 TRAIT | STATIC => {
-                    let prefix = if d.kind == TRAIT { "trait" } else { "static" };
+                    let (prefix, detail) = if d.kind == TRAIT {
+                        (
+                            "trait",
+                            "traits are lifted by the Pact bridge, not by vesper migrate",
+                        )
+                    } else {
+                        ("static", "global state is not lifted")
+                    };
                     self.output.refusals.push(Refusal::new(
                         format!("{prefix} {key}"),
                         RefusalReason::UnsupportedItem,
-                        "unsupported Rust item",
+                        detail,
                     ));
                 }
                 ALIAS => {

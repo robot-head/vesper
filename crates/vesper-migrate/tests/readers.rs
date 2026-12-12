@@ -50,6 +50,30 @@ fn rust_fields_resolve_chained_aliases_before_wire_layout() {
 }
 
 #[test]
+fn quoted_initializers_do_not_terminate_the_module() {
+    let source = r##"
+        const VERSION: &'static str = "v1; \" }";
+        static RAW: &str = r#" ; " ] "#;
+        pub const DELIM: char = ';';
+        pub static QUOTE: char = '\'';
+        pub fn visible() {}
+    "##;
+    let m = readers::analyze_source("r", source, Limits::default()).unwrap();
+    assert!(m.function("visible").is_some());
+    assert_eq!(
+        m.refusals
+            .iter()
+            .map(|r| r.item.as_str())
+            .collect::<Vec<_>>(),
+        ["const DELIM", "static QUOTE"]
+    );
+    assert_eq!(m.refusals[1].detail, "global state is not lifted");
+    assert!(
+        readers::analyze_source("r", "const X: &str = \"unterminated;", Limits::default()).is_err()
+    );
+}
+
+#[test]
 fn rust_raw_strings_keep_embedded_delimiters_in_the_body() {
     let source = r###"pub fn f() { let _ = r#"a " } b"#; let _ = br##" "# ] "##; }
         pub fn after() {}"###;
