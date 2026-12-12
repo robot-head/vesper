@@ -193,7 +193,10 @@ enum ProjectionError: _ {
     LinearTemporary = 7,
     SequenceCopy = 8,
     BorrowedGeneratorCapture = 9,
-    AffineGeneratorOwner = 10
+    AffineGeneratorOwner = 10,
+    ScalarIndexBase = 11,
+    SequenceIndex = 12,
+    TupleIndex = 13
 }
 
 copy struct ProjectionFault {
@@ -4948,7 +4951,21 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else {
             tc.infer_ty
         };
-        let _it = check_expr(inout tc, in a, e.b, index_goal);
+        let it = check_expr(inout tc, in a, e.b, index_goal);
+        // Returning the expected type for a failed lookup used to make a
+        // scalar shadowing a sequence appear indexable in compiler replay.
+        // Diagnose resolved scalar types only. Open integer bindings get
+        // the usual literal probe before the final fault is published.
+        if bt == tc.bool_ty || is_int_ty(in tc, bt) || is_float_type(in tc, bt) {
+            projection_fault(inout tc, a.ex(e.a), ProjectionError::ScalarIndexBase);
+        } else if !is_rng {
+            let non_integer = it == tc.bool_ty || is_float_type(in tc, it);
+            if seq_base && it != tc.u64_ty && (non_integer || is_int_ty(in tc, it)) {
+                projection_fault(inout tc, index, ProjectionError::SequenceIndex);
+            } else if tc.types.kind(bt) == TyKind::Tuple && non_integer {
+                projection_fault(inout tc, index, ProjectionError::TupleIndex);
+            }
+        }
         if is_rng && tc.types.arity(bt) > 0 {
             let sl_nm = tc.names.intern(in "Slice".as_bytes());
             named1(inout tc, sl_nm, tc.types.arg(bt, 0))
@@ -5879,7 +5896,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                     Option::None
                                 } else {
                                     let (qf, sf) = split_last_colon(inout tc.names, cname);
-                                    if qf != NONE32 {
+                                    // Static sequence and string operations belong to their
+                                    // builtin type. A bare helper in the importing module
+                                    // cannot supply their parameter modes or return type.
+                                    if qf != NONE32
+                                        && qf != tc.world.k.chunk_seq
+                                        && qf != tc.world.k.string
+                                        && qf != tc.world.k.tiled_seq
+                                    {
                                         find_fn(in a, sf)
                                     } else {
                                         Option::None
@@ -7734,6 +7758,12 @@ pub fn typecheck_ast_traits(
             "E0320 a generator cannot capture a shared borrow of a non-copy parameter at "
         } else if fault.kind == ProjectionError::AffineGeneratorOwner {
             "E0321 an affine generator cannot own a linear value across suspension at "
+        } else if fault.kind == ProjectionError::ScalarIndexBase {
+            "E0200 indexing requires a tuple at "
+        } else if fault.kind == ProjectionError::SequenceIndex {
+            "E0200 sequence or slice index must be u64 at "
+        } else if fault.kind == ProjectionError::TupleIndex {
+            "E0200 index must be an integer at "
         } else {
             "E0304 place is outside the declared parameter projections at "
         };
@@ -7955,6 +7985,65 @@ fn trait_call(
 }
 
 test {
+    fn test_index_checks_shadowed_base_and_resolved_operand() -> bool {
+        let mut names = names_new();
+        let known = @vesper/check-data::world::known_new(inout names);
+        let types = types_new(inout names);
+        let base = names.intern(in "items".as_bytes());
+        let key = names.intern(in "index".as_bytes());
+        let mut tc = tc_new(sink names, sink types, sink world_new(known), sink empty_inputs());
+        let mut a = @vesper/place-ir-lower::ast::ast_empty();
+        a.exs.push(Ex { kind: X_NAME, s0: 10, s1: 15, a: w(base), b: 0, c: 0, n: 0, m: 0, x: 0 });
+        a.exs.push(Ex { kind: X_NAME, s0: 16, s1: 21, a: w(key), b: 0, c: 0, n: 0, m: 0, x: 0 });
+        a.exs.push(Ex { kind: X_INDEX, s0: 10, s1: 22, a: 0, b: 1, c: 0, n: 0, m: 0, x: 0 });
+        let boolean = tc.bool_ty;
+        let index_ty = tc.u64_ty;
+        let infer = tc.infer_ty;
+        let seq = named1(inout tc, known.chunk_seq, boolean);
+        bind_var(inout tc, base, seq);
+        bind_var(inout tc, key, index_ty);
+        if check_expr(inout tc, in a, 2, infer) != boolean || tc.projection_fault.is_some() {
+            return false;
+        }
+        push_scope(inout tc);
+        bind_var(inout tc, base, boolean);
+        let _ = check_expr(inout tc, in a, 2, infer);
+        match tc.projection_fault {
+            Option::Some(f) if f.kind == ProjectionError::ScalarIndexBase && f.span.s0 == 10 => (),
+            _ => return false,
+        }
+        pop_scope(inout tc);
+        tc.projection_fault = Option::None;
+        bind_var(inout tc, key, boolean);
+        let _ = check_expr(inout tc, in a, 2, infer);
+        match tc.projection_fault {
+            Option::Some(f) => f.kind == ProjectionError::SequenceIndex && f.span.s0 == 16,
+            Option::None => false,
+        }
+    }
+
+    fn finish(inout value: u64) {
+        value = 1;
+    }
+
+    fn consume_empty(sink empty: ChunkSeq[u64]) -> bool {
+        handle Fail[RuntimeError] in {
+            ChunkSeq::finish(sink empty);
+            true
+        } with {
+            return ok => ok,
+            raise(error, resume) => false,
+        }
+    }
+
+    fn test_static_sequence_call_does_not_bind_bare_helper() -> bool {
+        let mut value = 0u64;
+        finish(inout value);
+        let empty = ChunkSeq::new[u64]();
+        let consumed = consume_empty(sink empty);
+        value == 1 && consumed
+    }
+
     fn same_bytes_bound(in left: Slice[u8], in right: Slice[u8]) -> bool {
         let equal = left.eq(in right);
         equal

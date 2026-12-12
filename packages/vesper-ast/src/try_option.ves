@@ -21,7 +21,7 @@
 use self::{
     Ast, ArgNode, ClauseNode, ConfNode, ExprNode, FnNode, ImplNode, ItemNode, ListRef, PatNode,
     StmtNode, TraitNode, TypeNode, TYPE_NAMED, TYPE_TUPLE, ast_clone_in_heap, expr_at, list_at,
-    list_len, none, EX_NAME, PAT_CONSTRUCTOR
+    list_len, none, EX_LITERAL, EX_NAME, PAT_CONSTRUCTOR
 };
 use self::lower::{push_decimal};
 use @vesper-std/arena::{idx_from_raw};
@@ -839,6 +839,188 @@ pub fn desugar_struct_updates(sink ast: Ast, in plan: ChunkSeq[u64], after: u64)
     };
     rewrite_module(inout r);
     r.ast
+}
+
+// One typed field path through a sequence element (§13). The anchor is
+// the whole expression borrowing the field, not merely its receiver.
+pub copy struct ElementPath {
+    pub anchor: u32,
+    pub index: u32,
+    pub exclusive: bool,
+    pub hoist_rhs: bool
+}
+
+const ELEMENT_BINDING: Str = "$elem";
+const ELEMENT_OPERAND: Str = "$operand";
+const ELEMENT_GET: Str = "try_get";
+const ELEMENT_MUT: Str = "try_get_mut";
+const ELEMENT_FAIL: Str = "Fail::raise";
+const ELEMENT_BOUNDS: Str = "RuntimeError::IndexOutOfBounds";
+const ELEMENT_INDEX: Str = "u64";
+const ELEMENT_PASS_IN: u8 = 0;
+
+fn element_pat(inout r: Rewrite, kind: u8, name: u32, fields: u32) -> u32 {
+    let at = fresh(inout r);
+    let named = if kind == PAT_BIND { none() } else { 0 };
+    alloc_pat(inout r, kind, at, at +% FRESH_WIDTH, name, fields, named)
+}
+
+fn element_name(inout r: Rewrite, name: u32) -> ExprNode {
+    let at = fresh(inout r);
+    ExprNode {
+        kind: EX_NAME,
+        start: n32(at),
+        end: n32(at +% FRESH_WIDTH),
+        a: name,
+        b: none(),
+        c: none(),
+        d: none(),
+        e: none()
+    }
+}
+
+fn element_call(inout r: Rewrite, callee: u32, value: u32, start: u64, end: u64) -> u32 {
+    let id = r.ast
+        .args
+        .alloc(ArgNode { pass: ELEMENT_PASS_IN, explicit: false, expr: value, projections: 0 });
+    let mut args = ChunkSeq::new[u32]();
+    args.push(id.raw());
+    let list = alloc_list(inout r, in args);
+    alloc_expr(inout r, EX_CALL, start, end, callee, 0, list)
+}
+
+// Bind each nonliteral index first. A right-hand side reading the same
+// root must run next, before the destination takes its exclusive view.
+fn element_operand(inout r: Rewrite, inout prelude: ChunkSeq[u32], value: u32, ty: u32) -> u32 {
+    let suffix = r.next;
+    let name = payload_name(inout r, in ELEMENT_OPERAND, suffix);
+    let pat = element_pat(inout r, PAT_BIND, name, none());
+    let statement = alloc_stmt(inout r, pat, ty, value);
+    prelude.push(statement);
+    let node = element_name(inout r, name);
+    r.ast.exprs.alloc(node).raw()
+}
+
+fn install_element_view(inout r: Rewrite, site: ElementPath) -> bool {
+    let index = expr_at(in r.ast, site.index);
+    let mut operation = expr_at(in r.ast, site.anchor);
+    if index.kind != EX_INDEX
+        || index.end <= index.start +% 1
+        || site.index == site.anchor
+        || operation.start > index.start
+        || operation.end < index.end
+        || (site.hoist_rhs && operation.kind != EX_ASSIGN)
+    {
+        return false;
+    }
+    let suffix = r.next;
+    let binding = payload_name(inout r, in ELEMENT_BINDING, suffix);
+    let use_node = element_name(inout r, binding);
+    if !r.ast.exprs.set(idx_from_raw[ExprNode](site.index), use_node) {
+        return false;
+    }
+    let mut prelude = ChunkSeq::new[u32]();
+    let mut key = index.b;
+    if expr_at(in r.ast, key).kind != EX_LITERAL {
+        let sym = r.ast.names.intern(in ELEMENT_INDEX).id();
+        let ty = alloc_type(inout r, TYPE_NAMED, sym, 0);
+        key = element_operand(inout r, inout prelude, key, ty);
+    }
+    if site.hoist_rhs {
+        let ty = alloc_type(inout r, TYPE_INFER, 0, 0);
+        operation.c = element_operand(inout r, inout prelude, operation.c, ty);
+    }
+    let body = r.ast.exprs.alloc(operation).raw();
+    let method = if site.exclusive {
+        r.ast.names.intern(in ELEMENT_MUT).id()
+    } else {
+        r.ast.names.intern(in ELEMENT_GET).id()
+    };
+    let at = fresh(inout r);
+    let callee = alloc_expr(inout r, EX_FIELD, at, at +% FRESH_WIDTH, index.a, method, none());
+    let view = element_call(inout r, callee, key, widen_u64(index.start), widen_u64(index.end));
+    let pat = element_pat(inout r, PAT_BIND, binding, none());
+    let mut fields = ChunkSeq::new[u32]();
+    fields.push(r.field);
+    fields.push(pat);
+    let list = alloc_list(inout r, in fields);
+    let some = element_pat(inout r, PAT_CONSTRUCTOR, r.some, list);
+    let absent = element_pat(inout r, PAT_CONSTRUCTOR, r.absent, 0);
+    let error_name = r.ast.names.intern(in ELEMENT_BOUNDS).id();
+    let error = element_name(inout r, error_name);
+    let argument = r.ast.exprs.alloc(error).raw();
+    let raise_name = r.ast.names.intern(in ELEMENT_FAIL).id();
+    let fail = element_name(inout r, raise_name);
+    let raise = r.ast.exprs.alloc(fail).raw();
+    let failure = element_call(
+        inout r,
+        raise,
+        argument,
+        widen_u64(index.start),
+        widen_u64(index.end) -% 1
+    );
+    let mut arms = ChunkSeq::new[u32]();
+    arms.push(some);
+    arms.push(body);
+    arms.push(absent);
+    arms.push(failure);
+    let arm_list = alloc_list(inout r, in arms);
+    let span = fresh(inout r);
+    let mut replacement = ExprNode {
+        kind: EX_MATCH,
+        start: n32(span),
+        end: n32(span +% FRESH_WIDTH),
+        a: view,
+        b: arm_list,
+        c: none(),
+        d: none(),
+        e: none()
+    };
+    if prelude.len() != 0 {
+        let tail = r.ast.exprs.alloc(replacement).raw();
+        let block = fresh(inout r);
+        replacement.kind = EX_BLOCK;
+        replacement.start = n32(block);
+        replacement.end = n32(block +% FRESH_WIDTH);
+        replacement.a = alloc_list(inout r, in prelude);
+        replacement.b = tail;
+    }
+    r.next < widen_u64(none()) && r.ast.exprs.set(idx_from_raw[ExprNode](site.anchor), replacement)
+}
+
+pub fn desugar_element_paths(
+    in a: Ast,
+    in sites: ChunkSeq[ElementPath],
+    after: u64
+) -> Option[Ast] {
+    if sites.len() == 0 || after >= widen_u64(none()) {
+        return Option::None;
+    }
+    let mut scratch = String::new();
+    let mut ast = ast_clone_in_heap(in a, inout scratch);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut r = Rewrite {
+        ast,
+        some,
+        absent,
+        field,
+        next: after,
+        count: 0,
+        tries: ChunkSeq::new[u64](),
+        updates: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
+        ok: 0,
+        err: 0
+    };
+    for site in sites.as_slice() {
+        if !install_element_view(inout r, site) {
+            return Option::None;
+        }
+    }
+    Option::Some(sink r.ast)
 }
 
 // A copy of `a` in which every place whose span is in `views` (start and end
