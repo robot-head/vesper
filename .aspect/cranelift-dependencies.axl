@@ -8,10 +8,18 @@ _COMPONENT = "vesper-cranelift-component"
 _RUNNER = "vesper-stage2-runner"
 _SERIAL = "vesper-stage2-serial"
 _NEXUS = "vesper-nexus"
+_CHROMA = "vesper-highlight-seed"
 _WASMTIME_BACKEND = "wasmtime-internal-cranelift"
 _DEV = "dev"
 _FEATURE_SETS = {"default": [], "all": ["--all-features"]}
 _CARGO_METADATA = ["metadata", "--locked", "--format-version=1"]
+_ROOT_LOCK = "Cargo.lock"
+_AUXILIARY_LOCKS = [
+    "crates/vesper-forge-runner/fixtures/guest/Cargo.lock",
+    "crates/vesper-loom-sandbox/fixtures/guest/Cargo.lock",
+    "crates/vesper-loom-sandbox/fixtures/quotation/guest/Cargo.lock",
+    "tools/logos42/Cargo.lock",
+]
 _SHIPPED_COMPILER = "//:vesper_shipped_compiler"
 _PURE_PROVIDER = "//packages/vesper-cranelift-native:"
 _VCL_PREFIX = "vcl_"
@@ -115,9 +123,9 @@ _REMAINING_HOSTS = [
 def is_cranelift(name):
     return "cranelift" in name.replace("_", "-").split("-")
 
-def _cargo_packages(metadata):
+def _cargo_packages(packages):
     found = {}
-    for package in metadata["packages"]:
+    for package in packages:
         if is_cranelift(package["name"]):
             found.setdefault(package["name"], []).append(package["version"])
     return found
@@ -176,6 +184,37 @@ def _difference(actual, expected, baseline = "_REMAINING"):
             if dep not in actual.get(name, []):
                 errors.append("remove retired path from %s: %s -> %s" % (baseline, name, dep))
     return errors
+
+def _lock_errors(lock, allowed):
+    packages = lock.get("package", [])
+    if not packages or any([not pkg.get("name") or not pkg.get("version") for pkg in packages]):
+        return ["empty or incomplete Cargo package list"]
+    found = _cargo_packages(packages)
+    errors = _difference(found, allowed, "_REMAINING_PACKAGES")
+    for name, versions in found.items():
+        if len(versions) != len({version: True for version in versions}):
+            errors.append("multiple sources for the same Cranelift package: " + name)
+    return errors
+
+def _check_lockfiles(ctx, root, allowed):
+    # Cargo metadata stops at workspace boundaries. The fixture guests have
+    # independent resolutions, and the Logos workspace is assembled only
+    # during setup. Read their actual TOML locks, including inactive edges.
+    paths = capture(ctx, "git", [
+        "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", _ROOT_LOCK, "*/" + _ROOT_LOCK,
+    ], root).split("\x00")
+    locks = sorted({path: True for path in paths if path})
+    for path in [_ROOT_LOCK] + _AUXILIARY_LOCKS:
+        if path not in locks:
+            fail("Missing Cargo dependency audit input: " + path)
+    for path in locks:
+        lock = json.decode(capture(ctx, "yq", [
+            "eval", "--input-format", "toml", "--output-format", "json", root + "/" + path,
+        ], root))
+        errors = _lock_errors(lock, allowed if path == _ROOT_LOCK else {})
+        if errors:
+            ctx.std.process.exit(1, "%s\n%s" % (path, "\n".join(errors)))
+    print("Audited %d Cargo lockfiles, with exceptions confined to the root workspace" % len(locks))
 
 def _bazel_labels(output):
     # cquery includes an opaque configuration hash after the label.
@@ -238,11 +277,12 @@ def _retired(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     data = json.decode(capture(ctx, "cargo", _CARGO_METADATA + _FEATURE_SETS["all"], root))
     edges = _cargo_edges(data)
-    forbidden = sorted(_cargo_packages(data))
+    forbidden = sorted(_cargo_packages(data["packages"]))
     if forbidden:
         ctx.std.process.exit(1, "Cranelift remains in Cargo (%d workspace packages affected): %s" % (
             len(edges), ", ".join(forbidden),
         ))
+    _check_lockfiles(ctx, root, {})
     paths = _bazel_paths(_cquery(ctx, "deps(%s)" % VESPER))
     if paths:
         ctx.std.process.exit(1, "Bazel dependency audit failed:\n" + "\n".join(paths))
@@ -252,11 +292,12 @@ def _check(ctx: TaskContext) -> int:
     if not _REMAINING:
         return _retired(ctx)
     root = ctx.std.env.aspect_root_dir()
+    _check_lockfiles(ctx, root, _REMAINING_PACKAGES)
     for mode, opts in _FEATURE_SETS.items():
         data = json.decode(capture(ctx, "cargo", _CARGO_METADATA + opts, root))
         edges = _cargo_edges(data)
         errors = _difference(edges, _REMAINING)
-        errors.extend(_difference(_cargo_packages(data), _REMAINING_PACKAGES, "_REMAINING_PACKAGES"))
+        errors.extend(_difference(_cargo_packages(data["packages"]), _REMAINING_PACKAGES, "_REMAINING_PACKAGES"))
         if errors:
             ctx.std.process.exit(1, "Cargo (%s features)\n%s" % (mode, "\n".join(errors)))
         print("Cargo (%s features): %d workspace packages still reach Cranelift" % (mode, len(edges)))
@@ -269,7 +310,11 @@ def _check(ctx: TaskContext) -> int:
     crates = [line.split()[0] for line in tree.splitlines() if line.strip()]
     if _RUNNER not in crates or _SHIM in crates or _COMPONENT in crates:
         ctx.std.process.exit(1, "Expected the Stage 2 runner without Vesper's Cranelift shim")
-    for package, features in [(_SERIAL, ["--all-features"]), (_NEXUS, ["--no-default-features", "--features", "ring-host"])]:
+    for package, features in [
+        (_SERIAL, ["--all-features"]),
+        (_NEXUS, ["--no-default-features", "--features", "ring-host"]),
+        (_CHROMA, ["--all-features"]),
+    ]:
         tree = capture(ctx, "cargo", [
             "tree", "--locked", "-p", package,
         ] + features + [
@@ -335,6 +380,16 @@ def _test(ctx: TaskContext) -> int:
         fail("Both new dependencies and stale exceptions must fail")
     if not all([is_cranelift(name) for name in [_COMPONENT, _SHIM, _WASMTIME_BACKEND, "cranelift-isle"]]):
         fail("Missing Cranelift dependency")
+    guest = {"name": "guest", "version": "0.1.0"}
+    backend = {"name": _WASMTIME_BACKEND, "version": "51.0.1"}
+    lock = {"package": [guest, backend]}
+    allowed = {_WASMTIME_BACKEND: [backend["version"]]}
+    if _lock_errors({"package": [guest]}, {}) or _lock_errors(lock, allowed):
+        fail("Rejected a clean auxiliary lock or the known root backend")
+    if not _lock_errors({}, {}) or not _lock_errors(lock, {}):
+        fail("Accepted an empty lock or a backend in an independent Cargo workspace")
+    if not _lock_errors({"package": [backend, backend]}, allowed):
+        fail("Accepted a second source of an existing backend version")
     graph_root = "@@" + VESPER + " (cfg)\n"
     if _bazel_paths(graph_root + "@@//packages/vesper-cranelift-native:package (cfg)"):
         fail("The pure Vesper provider is allowed")
