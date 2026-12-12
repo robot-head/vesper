@@ -1885,6 +1885,14 @@ fn total() -> u64 {
 }
 fn main() -> u64 { total() }
 "#,
+    // An earlier closure argument borrows the whole binding: E0301.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn take(f: fn() -> u64, sink a: ChunkSeq[u8]) -> u64 { wrapping_add(f(), a.len()) }
+fn both(sink g: Mapped) -> u64 {
+    take(|| g.map.len(), sink g.source)
+}
+fn main() -> u64 { 0 }
+"#,
     // Moving one field twice inside a call: E0301 and E0303.
     r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
 fn eat(sink a: ChunkSeq[u8], sink b: ChunkSeq[u8]) -> u64 { wrapping_add(a.len(), b.len()) }
