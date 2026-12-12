@@ -15,6 +15,7 @@ use @vesper/check-lower-input::{
     lint_opaque_text, lint_param_name, lint_shorthand_candidates, lint_sorted_functions,
     lint_world_with_target, lint_replay_world_with_target, post_checks_from_source
 };
+pub use @vesper/check-lower-input::lint_surface::{lint_structure_ok};
 use @vesper/check-lower-input::lint_surface::{lint_param_node};
 use @vesper/check-lower-input::lint_input::{
     LINT_DECLINED_TYPE_COMPLEXITY, lint_checked_parameter_type
@@ -51,9 +52,10 @@ use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_m
 use self::flow_lints::{
     ProofName, verified_findings, flow_findings, flow_message, flow_replacement, flow_rule
 };
+pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
-    OVEROWNED_VIEW, PerfRepairs, perf_findings, perf_message, perf_repairs_new, perf_replacement,
-    perf_rule, view_argument, view_argument_count, PREFER_OPERATORS
+    compiler_operators, OVEROWNED_VIEW, PerfRepairs, perf_findings, perf_message, perf_repairs_new,
+    perf_replacement, perf_rule, view_argument, view_argument_count, PREFER_OPERATORS
 };
 use self::substructural_lints::{
     allocation_region_replacement, mode_repairable, mode_tokens, substructural_findings,
@@ -82,6 +84,11 @@ const ITEM_FUNCTION: u8 = 2;
 const ITEM_CONFORMANCE: u8 = 6;
 // `MAX_BYTES` of src/lint_commands.rs: the largest source linted.
 pub use self::preflight::{MAX_SOURCE_BYTES, SOURCE_LIMIT};
+
+// Avoid repeating an analysis which rejects the graph before visiting bodies.
+pub fn exceeds_projection_limit(in ast: Ast) -> bool {
+    ast.fns.len() > MAX_FUNCTIONS && lint_sorted_functions(in ast).len() > MAX_FUNCTIONS
+}
 
 // The bounded diagnostic-only visitor needs no candidate buffer or graph
 // replay. Edits, including every package overlay, retain the port ceiling.
@@ -457,7 +464,9 @@ fn put_policy(
             put(inout o, in ", \"configured\": ");
             put(inout o, in (if configured { "true" } else { "false" }));
             put(inout o, in ", \"available\": false, \"reason\": ");
-            let reason = if pass.syntax_only {
+            let reason = if pass.compiler_report {
+                "partial compiler graph analysis"
+            } else if pass.syntax_only {
                 "syntax-only analysis"
             } else if pass.skips.len() != 0 {
                 "skipped bodies"
@@ -585,6 +594,7 @@ struct PassResult {
     unavailable_denied: ChunkSeq[u64],
     expanded: bool,
     syntax_only: bool,
+    compiler_report: bool,
     authority_complete: bool,
 }
 
@@ -1223,7 +1233,8 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         unavailable_denied: ChunkSeq::new[u64](),
         expanded: false,
         authority_complete: false,
-        syntax_only: false
+        syntax_only: false,
+        compiler_report: false
     }
 }
 
@@ -1417,6 +1428,76 @@ fn syntax_surface(
     proof: bool,
     in detail: Slice[u8]
 ) -> PassResult {
+    let empty = ChunkSeq::new[OperatorIndex]();
+    surface_report(in bytes, in levels, in executable, proof, in detail, in empty.as_slice(), 0)
+}
+
+pub fn lint_compiler_module(
+    in bytes: Slice[u8],
+    json: bool,
+    in config: Str,
+    in generated: Slice[GeneratedRange],
+    in operators: Slice[OperatorIndex],
+    module: u64,
+    exact: bool
+) -> LintRun {
+    let ok: u64 = 0;
+    let (levels, error) = handle Fail[LintFail] in {
+        (read_hierarchical_policy(in config), ok)
+    } with {
+        raise(e, _) => (ChunkSeq::new[u64](), policy_failure_code(e)),
+    };
+    if levels.len() < lint_count() {
+        return failed_run(in policy_error_message(error));
+    }
+    let pass = if exact {
+        surface_report(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in "".as_bytes(),
+            in operators,
+            module
+        )
+    } else {
+        syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in "compiler module source map unavailable".as_bytes()
+        )
+    };
+    if pass.declined {
+        return failed_run(in "lint could not parse the source within the frontend limits");
+    }
+    prepare_lint_pass(
+        in bytes,
+        json,
+        in config,
+        false,
+        false,
+        in generated,
+        in levels,
+        sink pass,
+        false,
+        false,
+        false,
+        false,
+        in "".as_bytes()
+    )
+}
+
+fn surface_report(
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in executable: Slice[u8],
+    proof: bool,
+    in detail: Slice[u8],
+    in operators: Slice[OperatorIndex],
+    module: u64
+) -> PassResult {
     let text = match String::from_utf8(in executable) {
         Option::Some(t) => t,
         Option::None => return empty_pass(true, String::new()),
@@ -1436,9 +1517,17 @@ fn syntax_surface(
     }
     let mut pass = empty_pass(false, String::new());
     pass.syntax_only = true;
+    pass.compiler_report = operators.len() != 0;
     pass.scoped_policy = scoped_policy_json(in scopes, in bytes);
     pass.excluded_bodies = conformance_bodies(in lowered.ast);
-    pass.skip_strings.extend(in SYNTAX_ONLY_REASON.as_bytes());
+    if operators.len() == 0 {
+        pass.skip_strings.extend(in SYNTAX_ONLY_REASON.as_bytes());
+    } else {
+        put(
+            inout pass.skip_strings,
+            in "lint: partial compiler graph analysis (surface rules and checked integer operators only)"
+        );
+    }
     if detail.len() != 0 {
         put(inout pass.skip_strings, in " / ");
         pass.skip_strings.extend(in detail);
@@ -1465,6 +1554,9 @@ fn syntax_surface(
         }
     }
     let mut items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, bytes.len());
+    if let Option::Some(index) = operators.try_get(0) {
+        compiler_operators(in lowered.ast, in bytes, in index, module, inout items);
+    }
     let mut proof_names = ChunkSeq::new[ProofName]();
     if proof {
         let mut diagnostics = diags_new();
@@ -1936,6 +2028,7 @@ pub fn lint_prepare_package_with_authority(
             outcome.excluded_bodies.extend(in pass.excluded_bodies.as_slice());
             outcome.unavailable_denied.extend(in pass.unavailable_denied.as_slice());
             outcome.syntax_only = pass.syntax_only;
+            outcome.compiler_report = pass.compiler_report;
             pass.items.push(finding);
             let stdout = render_report(
                 in pass,
@@ -3403,7 +3496,8 @@ fn analyze_checked_pass(
         unavailable_denied: unavailable_denied,
         expanded: expanded,
         authority_complete: false,
-        syntax_only: false
+        syntax_only: false,
+        compiler_report: false
     }
 }
 
@@ -5167,6 +5261,77 @@ test {
             )
     }
 
+    fn test_compiler_module_operators_require_exact_source_and_module() -> bool {
+        let text = "fn mix(x:u64)->u64 { wrapping_add(x, wrapping_mul(x, 2)) } fn plain(x:u64)->u64 { x +% x }";
+        let parsed = lower_source(in text);
+        let mut code: u64 = 1;
+        let world = match lint_world_with_target(in text, in parsed.ast, false, inout code) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let mut operators = ChunkSeq::new[OperatorIndex]();
+        let mut bases = ChunkSeq::new[u64]();
+        bases.push(0);
+        bases.push(text.as_bytes().len());
+        operators.push(sink operator_index(in world.l, in bases.as_slice()));
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let report = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        let other = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            1,
+            true
+        );
+        let mismatch = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            false
+        );
+        let deny = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'deny'",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        let quiet = lint_compiler_module(
+            in text.as_bytes(),
+            true,
+            in "[lints.vesper]\nprefer_arithmetic_operators = 'allow'",
+            in generated.as_slice(),
+            in operators.as_slice(),
+            0,
+            true
+        );
+        report.partial
+            && !report.denied
+            && report.candidate.len() == 0
+            && contains(in report.stdout.as_slice(), in "L0623")
+            && contains(in report.stdout.as_slice(), in "\"function\": \"mix\"")
+            && !contains(in report.stdout.as_slice(), in "\"function\": \"plain\"")
+            && !contains(in other.stdout.as_slice(), in "L0623")
+            && !contains(in mismatch.stdout.as_slice(), in "L0623")
+            && !contains(in quiet.stdout.as_slice(), in "L0623")
+            && deny.denied
+    }
+
     fn test_operator_preference_with_constant_and_width_intrinsic() -> bool {
         let source = "const OFFSET: u64 = 12; fn bump(x: u64) -> u64 { wrapping_add(wrapping_shl_u64(x, 2), OFFSET) }";
         let report = lint_prepare(in source.as_bytes(), true, in "", false);
@@ -5464,7 +5629,7 @@ test {
 
     fn test_l0103_repairs_copy_modes_and_callers_together() -> bool {
         let source = "copy struct Entry { v: u64, w: u64 }\nfn read(inout item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(sink item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    wrapping_sub(read(inout a), shared(sink a))\n}\n";
-        let expected = "copy struct Entry { v: u64, w: u64 }\nfn read(in item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(in item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    wrapping_sub(read(in a), shared(in a))\n}\n";
+        let expected = "copy struct Entry { v: u64, w: u64 }\nfn read(in item: Entry) -> u64 { item.v }\nfn inspect(in item: Entry) -> u64 { item.v }\nfn shared(in item: Entry) -> u64 { inspect(in item) }\nfn main() -> u64 {\n    let mut a = Entry { v: 42, w: 0 };\n    read(in a) -% shared(in a)\n}\n";
         let fixed = lint_prepare_with_semver(in source.as_bytes(), true, in "", true, true);
         let again = lint_prepare_with_semver(
             in fixed.candidate.as_slice(),

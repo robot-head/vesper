@@ -1,25 +1,29 @@
 // Stage 2 lint of one file in a package. The loader checks module identity
 // and exact authored bytes; the host checks the same graph before linting.
+use @vesper/stage2::{load_graph_compact, assemble_library_front, stage2_lower_library_front};
 use @vesper/driver-front::assemble::{assembled_words_from};
 use @vesper/cli-commands::fmt::{lint_candidate_formats};
 use @vesper/lsp-session::{PackageSelection, package_actions};
 use @vesper/driver-front::host::{
-    dh_assembled, stage2_heap_mark, stage2_heap_reset, dh_lint_expansion_matches,
-    dh_prepare_lint_graph, dh_same_lint_graph, dh_lint_package_clean, dh_lint_root_paths,
-    dh_lint_has_sugar, dh_lint_module_base, dh_session_ast, dh_session_text, dh_set_quiet,
-    host_session_new, HostSession
+    dh_lint_graph_check, dh_has_vsys, LintGraphCheck, compiler_root_modules, dh_assembled,
+    stage2_heap_mark, stage2_heap_reset, dh_lint_expansion_matches, dh_prepare_lint_graph,
+    dh_same_lint_graph, dh_lint_package_clean, dh_lint_root_paths, dh_lint_has_sugar,
+    dh_lint_module_base, dh_session_ast, dh_session_text, dh_set_quiet, host_session_new,
+    HostSession
 };
 use @vesper/driver-front::lint_sugar::{LintSugarGraph};
 use @vesper/driver-front::load::{
-    GraphRead, SourceOverlay, has_standard_catalog, read_lint_graph, read_lint_graph_with,
-    read_lint_package_graph, read_lint_test_graph, has_dev_catalog, is_lint_suite, lint_suite_paths
+    source_os, GraphRead, SourceOverlay, has_standard_catalog, read_lint_graph,
+    read_lint_graph_with, read_lint_package_graph, read_lint_test_graph, has_dev_catalog,
+    is_lint_suite, lint_suite_paths
 };
 use @vesper/lint-engine::{
-    LintRun, lint_report_limit, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT,
-    collect_authority, lint_prepare_checked_graph, lint_prepare_package_with_authority,
-    lint_prepare_with_provenance, lint_prepare_package_body, lint_source_limit_run,
-    lint_sugar_world, checked_sugar_equivalent, lens_candidate, package_sugar_choices,
-    read_generated_ranges, changed_test_items
+    exceeds_projection_limit, lint_structure_ok, OperatorIndex, operator_index, operator_storage,
+    retain_operators, lint_compiler_module, LintRun, lint_report_limit, MAX_SOURCE_BYTES,
+    PackageLintModule, SOURCE_LIMIT, collect_authority, lint_prepare_checked_graph,
+    lint_prepare_package_with_authority, lint_prepare_with_provenance, lint_prepare_package_body,
+    lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent, lens_candidate,
+    package_sugar_choices, read_generated_ranges, changed_test_items
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use self::lint_transaction::{PackageEdit};
@@ -478,6 +482,7 @@ fn read_lint_overlay(
 }
 
 pub copy enum PackagePaths {
+    LintPathsCompiler,
     LintPathsOrdinary,
     LintPathsSugar,
     LintPathsInvalidGraph,
@@ -517,10 +522,21 @@ pub fn lint_package_paths(
             dh_set_quiet(inout session);
             if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
                 PackagePaths::LintPathsAssemblyFailed
-            } else if dh_prepare_lint_graph(inout session, budget, budget > MAX_SOURCE_BYTES) {
+            } else {
+                let report = budget > MAX_SOURCE_BYTES;
+                let count = found.as_slice().try_read_u64_le(0).unwrap_or(0);
+                let checked = dh_lint_graph_check(inout session, budget, report);
+                if report && checked == LintGraphCheck::LintGraphDeclined {
+                    stage2_heap_reset(scratch);
+                    return PackagePaths::LintPathsCompiler;
+                }
+                if checked != LintGraphCheck::LintGraphClean {
+                    stage2_heap_reset(scratch);
+                    return PackagePaths::LintPathsCheckFailed;
+                }
+
                 paths.extend(in found.as_slice());
                 let suites = lint_suite_paths(in root, windows);
-                let count = found.as_slice().try_read_u64_le(0).unwrap_or(0);
                 let _ = paths.try_write_u64_le(0, wrapping_add(count, suites.len()));
                 for path in suites.as_slice() {
                     let offset = paths.len();
@@ -535,6 +551,14 @@ pub fn lint_package_paths(
                     paths.extend(in path.as_slice());
                 }
                 if let Option::Some(ast) = dh_session_ast(in session, in "") {
+                    if report
+                        && !dh_has_vsys(in session)
+                        && (exceeds_projection_limit(in ast)
+                            || (count > 1 && !lint_structure_ok(in ast)))
+                    {
+                        stage2_heap_reset(scratch);
+                        return PackagePaths::LintPathsCompiler;
+                    }
                     buffers
                         .authority_complete = collect_authority(
                             in manifest,
@@ -551,8 +575,6 @@ pub fn lint_package_paths(
                 } else {
                     PackagePaths::LintPathsOrdinary
                 }
-            } else {
-                PackagePaths::LintPathsCheckFailed
             }
         },
         GraphRead::GraphLoadFailed(message) | GraphRead::GraphManifestErrors(_, _, message) => {
@@ -564,6 +586,10 @@ pub fn lint_package_paths(
         GraphRead::GraphSourceLimit => PackagePaths::LintPathsSourceLimit,
         _ => PackagePaths::LintPathsInvalidGraph,
     };
+    if budget > MAX_SOURCE_BYTES && result == PackagePaths::LintPathsSourceLimit {
+        stage2_heap_reset(scratch);
+        return PackagePaths::LintPathsCompiler;
+    }
     if budget > MAX_SOURCE_BYTES {
         // Keep the immutable check alive across per-file scratch resets.
         buffers.checked_sessions.push(sink session);
@@ -575,12 +601,132 @@ pub fn lint_package_paths(
     result
 }
 
-const BATCH_REPORT_BYTES: u64 = 4194304;
+pub const BATCH_REPORT_BYTES: u64 = 4194304;
 const BATCH_EXPANSION_BYTES: u64 = 1048576;
 const MAX_FIX_ROUNDS: u64 = 8;
 
+// A read-only graph may be much larger than a single frontend input.
+// Lower the target graph once with Stage 2, retaining module-local spans.
+// No compiler-derived report can enter overlay planning or publication.
+pub struct CompilerGraph {
+    operators: ChunkSeq[OperatorIndex],
+    compiler_input: ChunkSeq[u8],
+}
+
+pub fn empty_compiler_graph() -> CompilerGraph {
+    CompilerGraph { operators: ChunkSeq::new[OperatorIndex](), compiler_input: ChunkSeq::new[u8]() }
+}
+
+pub fn compiler_paths(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    inout paths: ChunkSeq[u8],
+    capacity: u64,
+    inout error: ChunkSeq[u8]
+) -> Option[CompilerGraph] eff [Ffi[StdFs]] {
+    let mut os = match source_os(target.len() != 0, in target) {
+        Option::Some(os) => os,
+        Option::None => return Option::None,
+    };
+    if os.as_slice().eq(in "wasip2".as_bytes()) {
+        os.clear();
+    }
+    let encoded = match load_graph_compact(in root, in os.as_slice(), true, false) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    let table = compiler_root_modules(in encoded.as_slice());
+    let count = table.as_slice().try_read_u64_le(0).unwrap_or(0);
+    if count == 0 || table.len() > capacity {
+        return Option::None;
+    }
+    let mut kept = operator_storage();
+    let scratch = stage2_heap_mark();
+    let front = assemble_library_front(in encoded.as_slice(), false);
+    let mut bases = ChunkSeq::with_capacity[u64](front.modules.len());
+    for module in front.modules.as_slice() {
+        bases.push(module.base);
+    }
+    let (result, why) = stage2_lower_library_front(sink front, false);
+    let lowered = match result {
+        Option::Some(lowered) => lowered,
+        Option::None => {
+            if why.len() <= BATCH_REPORT_BYTES {
+                error.extend(in why.as_slice());
+            }
+            return Option::None;
+        },
+    };
+    let index = operator_index(in lowered.low, in bases.as_slice());
+    let operators = if retain_operators(in index, inout kept) {
+        // Keep only the encoded source and the compact site lists when
+        // opening files again. All compiler types and IR are dead here.
+        stage2_heap_reset(scratch);
+        let mut saved = ChunkSeq::new[OperatorIndex]();
+        saved.push(sink kept);
+        saved
+    } else {
+        let mut saved = ChunkSeq::new[OperatorIndex]();
+        saved.push(sink index);
+        saved
+    };
+    paths.clear();
+    paths.extend(in table.as_slice());
+    let suites = lint_suite_paths(in root, windows);
+    let _ = paths.try_write_u64_le(0, wrapping_add(count, suites.len()));
+    for path in suites.as_slice() {
+        let offset = paths.len();
+        for _ in 0..LINT_WORD_BYTES {
+            paths.push(0);
+        }
+        let _ = paths.try_write_u64_le(offset, path.len());
+        paths.extend(in path.as_slice());
+        for _ in 0..COMPILER_RANGE_BYTES {
+            paths.push(0);
+        }
+        if paths.len() > capacity {
+            return Option::None;
+        }
+    }
+    Option::Some(CompilerGraph { operators, compiler_input: encoded })
+}
+
+pub fn compiler_report(
+    in path: Slice[u8],
+    in source: Slice[u8],
+    json: bool,
+    in config: Str,
+    in paths: Slice[u8],
+    offset: u64,
+    in buffers: CompilerGraph
+) -> LintRun eff [Ffi[StdFs]] {
+    let mut at = offset;
+    let module = paths.try_read_u64_le(at).unwrap_or(0);
+    at = wrapping_add(at, LINT_WORD_BYTES);
+    let start = paths.try_read_u64_le(at).unwrap_or(0);
+    at = wrapping_add(at, LINT_WORD_BYTES);
+    let end = paths.try_read_u64_le(at).unwrap_or(0);
+    let exact = start != 0
+        && start <= end
+        && end <= buffers.compiler_input.len()
+        && buffers.compiler_input[start..end].eq(in source);
+    let generated = read_generated_ranges(in path, source.len());
+    lint_compiler_module(
+        in source,
+        json,
+        in config,
+        in generated.as_slice(),
+        in buffers.operators.as_slice(),
+        module,
+        exact
+    )
+}
+
+pub const COMPILER_RANGE_BYTES: u64 = 24;
+
 pub struct BatchBuffers {
-    checked_sessions: ChunkSeq[HostSession],
+    pub checked_sessions: ChunkSeq[HostSession],
     pub partial: bool,
     pub authority_complete: bool,
     pub unused: ChunkSeq[u8],

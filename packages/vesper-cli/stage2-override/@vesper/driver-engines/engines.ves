@@ -26,8 +26,10 @@ use @vesper/lsp-session::{
 };
 use @vesper/test-engine::{run_unit_tests};
 use self::lint_package::{
-    LINT_WORD_BYTES, batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths,
-    lint_recheck_batch, native_regions_for_target, package_lens, PackagePaths, clean_open_suite
+    CompilerGraph, BatchBuffers, BATCH_REPORT_BYTES, LINT_WORD_BYTES, COMPILER_RANGE_BYTES,
+    compiler_report, compiler_paths, empty_compiler_graph, batch_buffers, lint_buffered_plan,
+    lint_checked_package, lint_package_paths, lint_recheck_batch, native_regions_for_target,
+    package_lens, PackagePaths, clean_open_suite
 };
 use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::{
@@ -414,6 +416,108 @@ fn lint_output(in output: Slice[u8], denied: bool) -> ChunkSeq[u8] eff [Ffi[StdF
     error
 }
 
+// Only scalar values and bytes copied into the caller's buffer may
+// outlive the per-file arena. In particular, no mutable package state
+// may be rebound to a field allocated while inspecting a file.
+copy struct ReportSize {
+    bytes: u64,
+    partial: bool,
+    denied: bool,
+}
+
+fn read_batch_report(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in path: Slice[u8],
+    json: bool,
+    in config: Str,
+    in paths: Slice[u8],
+    offset: u64,
+    compiler_path: bool,
+    in compiler: CompilerGraph,
+    in batch: BatchBuffers,
+    inout output: ChunkSeq[u8]
+) -> Result[ReportSize, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mark = stage2_heap_mark();
+    let original = match read_lint_bounded(in path, false, true) {
+        Result::Ok(value) => value,
+        Result::Err(message) => return Result::Err(message),
+    };
+    let source = original.bytes.as_slice();
+    let refusal = lint_preflight_refusal(in source);
+    if refusal.found {
+        return Result::Err(refusal.error);
+    }
+    let run = if compiler_path {
+        compiler_report(in path, in source, json, in config, in paths, offset, in compiler)
+    } else {
+        let mut expanded = ChunkSeq::new[u8]();
+        match lint_checked_package(
+            in root,
+            in target,
+            windows,
+            in path,
+            in source,
+            json,
+            in config,
+            false,
+            false,
+            batch.unused.len() != 0,
+            false,
+            in batch.checked_sessions.as_slice(),
+            inout expanded
+        ) {
+            Option::Some(run) => run,
+            Option::None =>
+                return Result::Err(lint_message(
+                    in "could not plan package lint for a source file"
+                )),
+        }
+    };
+    if run.error.as_bytes().len() != 0 {
+        return Result::Err(lint_message(in run.error.as_str()));
+    }
+    let size = run.stdout.len();
+    let partial = run.partial;
+    let denied = run.denied;
+    if run.declined || size > output.len() || (json && size == 0) {
+        let mut message = lint_message(in "could not report package lint for ");
+        message.extend(in path);
+        return Result::Err(message);
+    }
+    for i in 0..size {
+        let _ = output.try_set(i, run.stdout.try_get(i).unwrap_or(0));
+    }
+    stage2_heap_reset(mark);
+    Result::Ok(ReportSize { bytes: size, partial, denied })
+}
+
+fn append_batch_report(
+    inout details: ChunkSeq[u8],
+    in path: Slice[u8],
+    in report: Slice[u8],
+    json: bool,
+    i: u64
+) {
+    if json {
+        if i != 0 {
+            details.extend(in ",".as_bytes());
+        }
+        details.extend(in "{\"path\":".as_bytes());
+        let label = lossy(in path);
+        json_string(inout details, in label.as_slice());
+        details.extend(in ",\"report\":".as_bytes());
+    } else {
+        details.extend(in path);
+        details.extend(in ":\n".as_bytes());
+    }
+    details.extend(in report);
+    if json {
+        details.extend(in "}".as_bytes());
+    }
+}
+
 fn lint_batch(
     in manifest: Slice[u8],
     in target: Slice[u8],
@@ -437,7 +541,7 @@ fn lint_batch(
         Result::Err(message) =>
             return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
     };
-    let has_sugar = match lint_package_paths(
+    let kind = lint_package_paths(
         in root,
         in target,
         windows,
@@ -450,8 +554,9 @@ fn lint_batch(
         },
         in manifest_file.bytes.as_slice(),
         inout buffers
-    ) {
-        PackagePaths::LintPathsOrdinary => false,
+    );
+    let has_sugar = match kind {
+        PackagePaths::LintPathsCompiler | PackagePaths::LintPathsOrdinary => false,
         PackagePaths::LintPathsSugar => true,
         PackagePaths::LintPathsLoadFailed if buffers.error.len() != 0 =>
             return lint_invalid_bytes(json, in buffers.error.as_slice(), true, in config_path),
@@ -486,6 +591,40 @@ fn lint_batch(
                 in config_path
             ),
     };
+    let compiler = if !fix && kind == PackagePaths::LintPathsCompiler {
+        match compiler_paths(
+            in root,
+            in target,
+            windows,
+            inout paths,
+            MAX_LINT_PATH_BYTES,
+            inout buffers.error
+        ) {
+            Option::Some(compiler) => compiler,
+            Option::None => {
+                if buffers.error.len() != 0 {
+                    return lint_invalid_bytes(
+                        json,
+                        in buffers.error.as_slice(),
+                        true,
+                        in config_path
+                    );
+                }
+                return lint_invalid(
+                    json,
+                    in "compiler could not load package lint graph",
+                    true,
+                    in config_path
+                );
+            },
+        }
+    } else {
+        empty_compiler_graph()
+    };
+    let mut retained = ChunkSeq::new[u8]();
+    if !fix {
+        retained.resize(BATCH_REPORT_BYTES, 0);
+    }
     let mut at = LINT_WORD_BYTES;
     let count = paths.as_slice().try_read_u64_le(0).unwrap_or(0);
     let mut edits = ChunkSeq::new[PackageEdit]();
@@ -494,13 +633,43 @@ fn lint_batch(
     let mut partial_files: u64 = 0;
     for i in 0..count {
         // One manifest diagnostic per capability, even in multi-file packages.
-        if i != 0 {
+        if i != 0 && kind != PackagePaths::LintPathsCompiler {
             buffers.unused.clear();
         }
         let size = paths.as_slice().try_read_u64_le(at).unwrap_or(0);
         let start = wrapping_add(at, LINT_WORD_BYTES);
         at = wrapping_add(start, size);
         let path = paths[start..at];
+        if !fix {
+            let compiler_path = kind == PackagePaths::LintPathsCompiler;
+            let report = match read_batch_report(
+                in root,
+                in target,
+                windows,
+                in path,
+                json,
+                in config_text,
+                in paths.as_slice(),
+                at,
+                compiler_path,
+                in compiler,
+                in buffers,
+                inout retained
+            ) {
+                Result::Ok(summary) => summary,
+                Result::Err(message) =>
+                    return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
+            };
+            if compiler_path {
+                at = at +% COMPILER_RANGE_BYTES;
+            }
+            denied = denied || report.denied;
+            if report.partial {
+                partial_files = partial_files +% 1;
+            }
+            append_batch_report(inout details, in path, in retained[0..report.bytes], json, i);
+            continue;
+        }
         let original = match read_lint_file(in path, false) {
             Result::Ok(value) => value,
             Result::Err(message) =>
@@ -536,24 +705,9 @@ fn lint_batch(
         }
         denied = denied || buffers.denied;
         if buffers.partial {
-            partial_files = wrapping_add(partial_files, 1);
+            partial_files = partial_files +% 1;
         }
-        if json {
-            if i != 0 {
-                details.extend(in ",".as_bytes());
-            }
-            details.extend(in "{\"path\":".as_bytes());
-            let label = lossy(in path);
-            json_string(inout details, in label.as_slice());
-            details.extend(in ",\"report\":".as_bytes());
-        } else {
-            details.extend(in path);
-            details.extend(in ":\n".as_bytes());
-        }
-        details.extend(in buffers.report.as_slice());
-        if json {
-            details.extend(in "}".as_bytes());
-        }
+        append_batch_report(inout details, in path, in buffers.report.as_slice(), json, i);
         if fix
             && buffers.candidate.len() != 0
             && !same(in original.bytes.as_slice(), in buffers.candidate.as_slice())
