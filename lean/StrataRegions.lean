@@ -3264,19 +3264,21 @@ theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
   exact ⟨fun _ live => rewind_safety safe live,
     fun _ _ read linear => rewind_preserves_linear safe read linear⟩
 
-/-! Compute all checkpoint columns in one pass, as in BlockFlow. A
-column's key is the position of its checkpoint statement. Closing or
-shadowing a name retires the key. Its old allocation rows may stay in
-the table but the next checkpoint never reuses the column. -/
+/-! Compute all checkpoint columns in one pass, as in BlockFlow.
+Allocated.mark indexes the append-only vector of checkpoints. Mark.after
+is a position in the statement list, which also counts ordinary statements.
+Closing or shadowing retires a mark without recycling its column. -/
 structure BlockTable where
   height : Nat
+  position : Nat
   names : List Nat
   lookup : Nat → Option Nat
   region : Nat → Nat
+  after : Nat → Nat
   rows : Table
 
 def BlockTable.empty : BlockTable :=
-  ⟨0, [], fun _ => none, fun _ => 0, []⟩
+  ⟨0, 0, [], fun _ => none, fun _ => 0, fun _ => 0, []⟩
 
 def BlockTable.active (t : BlockTable) : List Nat := t.names.filterMap t.lookup
 
@@ -3288,8 +3290,9 @@ def BlockTable.advance (t : BlockTable) (s : SourceStep) : BlockTable :=
     | some _ => some t.height
     | none => if s.hides n then none else t.lookup n
   let region := fun i => if i = t.height then (s.checkpoint.getD (0, 0)).2 else t.region i
+  let after := fun i => if i = t.height then t.position + 1 else t.after i
   let rows := bindRows t.rows t.active (rowsFor t.region (components s.pattern s.rhs))
-  ⟨t.height + 1, names, lookup, region, rows⟩
+  ⟨t.height + s.checkpoint.toList.length, t.position + 1, names, lookup, region, after, rows⟩
 
 def blockTable (prior : List SourceStep) : BlockTable :=
   prior.foldl BlockTable.advance BlockTable.empty
@@ -3298,7 +3301,17 @@ theorem table_last (prior : List SourceStep) (s : SourceStep) :
     blockTable (prior ++ [s]) = (blockTable prior).advance s := by
   simp [blockTable]
 
-theorem table_height (prior : List SourceStep) : (blockTable prior).height = prior.length := by
+theorem table_height (prior : List SourceStep) :
+    (blockTable prior).height = (prior.filterMap SourceStep.checkpoint).length := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => rfl
+  | cons s xs ih =>
+    cases h : s.checkpoint <;> simp [List.reverse_cons, table_last, BlockTable.advance, ih, h]
+
+theorem table_position (prior : List SourceStep) :
+    (blockTable prior).position = prior.length := by
   obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
     ⟨prior.reverse, by simp⟩
   induction xs with
@@ -3307,7 +3320,8 @@ theorem table_height (prior : List SourceStep) : (blockTable prior).height = pri
 
 theorem table_index {prior : List SourceStep} {n i : Nat}
     (hit : (blockTable prior).lookup n = some i) :
-    i < (blockTable prior).height ∧ n ∈ (blockTable prior).names := by
+    i < (blockTable prior).height ∧ n ∈ (blockTable prior).names ∧
+      (blockTable prior).after i ≤ (blockTable prior).position := by
   obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
     ⟨prior.reverse, by simp⟩
   induction xs with
@@ -3328,13 +3342,14 @@ theorem table_index {prior : List SourceStep} {n i : Nat}
       | true => simp [BlockTable.advance, op, hide] at hit
       | false =>
         simp [BlockTable.advance, op, hide] at hit
-        obtain ⟨lt, mem⟩ := ih hit
-        exact ⟨Nat.lt_succ_of_lt lt, List.mem_append_right _ (List.mem_filter.mpr
-          ⟨mem, by simp [hide, op]⟩)⟩
+        obtain ⟨lt, mem, bound⟩ := ih hit
+        refine ⟨Nat.lt_of_lt_of_le lt (Nat.le_add_right _ _),
+          List.mem_append_right _ (List.mem_filter.mpr ⟨mem, by simp [hide, op]⟩), ?_⟩
+        simpa [BlockTable.advance, Nat.ne_of_lt lt] using Nat.le_succ_of_le bound
 
 theorem table_active {prior : List SourceStep} {n i : Nat}
     (hit : (blockTable prior).lookup n = some i) : i ∈ (blockTable prior).active :=
-  List.mem_filterMap.mpr ⟨n, (table_index hit).2, hit⟩
+  List.mem_filterMap.mpr ⟨n, (table_index hit).2.1, hit⟩
 
 theorem inactive_rows (rows : Table) (marks : List Nat) (bs : PatternRows) {i : Nat}
     (absent : i ∉ marks) (fresh : isYoung rows i = fun _ => false) :
@@ -3362,12 +3377,13 @@ theorem table_fresh (prior : List SourceStep) {i : Nat} (bound : (blockTable pri
   | nil => rfl
   | cons s xs ih =>
     rw [List.reverse_cons, table_last] at bound ⊢
-    change (blockTable xs.reverse).height + 1 ≤ i at bound
+    have prev : (blockTable xs.reverse).height ≤ i :=
+      Nat.le_trans (Nat.le_add_right _ _) bound
     apply inactive_rows
     · intro mem
       obtain ⟨_, _, hit⟩ := List.mem_filterMap.mp mem
-      exact Nat.not_lt_of_ge (Nat.le_of_succ_le bound) (table_index hit).1
-    · exact ih (Nat.le_of_succ_le bound)
+      exact Nat.not_lt_of_ge prev (table_index hit).1
+    · exact ih prev
 
 def stepYoung (cap : Nat) (young : Young) (s : SourceStep) : Young :=
   bindCut young (bindingOrigins cap (components s.pattern s.rhs))
@@ -3377,7 +3393,7 @@ def stepYoung (cap : Nat) (young : Young) (s : SourceStep) : Young :=
 theorem table_projects {name cap : Nat} {prior body : List SourceStep}
     (found : resolveMark name prior = some (cap, body)) :
     ∃ i, (blockTable prior).lookup name = some i ∧ (blockTable prior).region i = cap ∧
-      prior.drop (i + 1) = body ∧ isYoung (blockTable prior).rows i =
+      prior.drop ((blockTable prior).after i) = body ∧ isYoung (blockTable prior).rows i =
         body.foldl (stepYoung cap) (fun _ => false) := by
   obtain ⟨xs, rfl⟩ : ∃ xs : List SourceStep, prior = xs.reverse :=
     ⟨prior.reverse, by simp⟩
@@ -3399,7 +3415,7 @@ theorem table_projects {name cap : Nat} {prior body : List SourceStep}
       refine ⟨(blockTable xs.reverse).height, ?_, ?_, ?_, ?_⟩
       · simp [BlockTable.advance, op]
       · simp [BlockTable.advance, mark]
-      · simp [table_height]
+      · simp [BlockTable.advance, table_position]
       · apply inactive_rows
         · intro mem
           obtain ⟨_, _, hit⟩ := List.mem_filterMap.mp mem
@@ -3420,8 +3436,10 @@ theorem table_projects {name cap : Nat} {prior body : List SourceStep}
           refine ⟨i, ?_, ?_, ?_, ?_⟩
           · simp [BlockTable.advance, op, hide, hit]
           · simp [BlockTable.advance, Nat.ne_of_lt lt, label]
-          · rw [table_height] at lt
-            rw [List.drop_append_of_le_length lt, drop]
+          · have bound := (table_index hit).2.2
+            rw [table_position] at bound
+            simp only [BlockTable.advance, ite_eq_right (Nat.ne_of_lt lt)]
+            rw [List.drop_append_of_le_length bound, drop]
           · simp only [BlockTable.advance, bind_rows_eq _ _ _ (table_active hit), eq,
               List.foldl_append, List.foldl_cons, List.foldl_nil, stepYoung]
             simp [projectRows, rowsFor, bindingOrigins, Function.comp_def, label]
@@ -3464,7 +3482,7 @@ def tableDecision (name : Nat) (prior : List SourceStep) (later : SuffixReads)
   let t := blockTable prior
   (t.lookup name).map fun i =>
     let cap := t.region i
-    let writes := (prior.drop (i + 1)).any fun s => s.tree.observe cap
+    let writes := (prior.drop (t.after i)).any fun s => s.tree.observe cap
     let reads := reportDead (TypedUses.walk []) (isYoung t.rows i) later
     !writes && !reads && !stageLive cap [] owners
 
@@ -3533,6 +3551,141 @@ theorem table_reaches {name : Nat} {prior body : List SourceStep} {later : Suffi
     · cases b with
       | retained => exact edges edge
       | young => exact roots root
+
+/-! Resolve marks from typed field calls. A method spelling alone cannot
+open or close a column. Retain the named type arguments and the entire
+effect row, including malformed arities, until the two classifiers run. -/
+structure RegionSymbols where
+  region : Nat
+  watermark : Nat
+  checkpoint : Nat
+  commit : Nat
+  rewind : Nat
+
+structure EffectHead where
+  name : Nat
+  label : Option Nat
+  arity : Nat
+
+inductive TypeArgument where
+  | other
+  | row (hasTail : Bool) (effects : List EffectHead)
+
+inductive HeadType where
+  | other
+  | named (name : Nat) (args : List TypeArgument)
+
+def HeadType.markLabel (k : RegionSymbols) : HeadType → Option Nat
+  | .named n [.row false [⟨r, some label, 0⟩]] =>
+    if n = k.watermark ∧ r = k.region then some label else none
+  | _ => none
+
+-- The indexed checker uses zero for absence and stores label + 1.
+def TypeArgument.rowCode (k : RegionSymbols) : TypeArgument → Nat
+  | .other => 0
+  | .row tail effects =>
+    if tail || effects.length != 1 then 0 else
+    match effects.head? with
+    | none => 0
+    | some e =>
+      if e.name == k.region && e.arity == 0 then (e.label.map Nat.succ).getD 0 else 0
+
+def HeadType.markCode (k : RegionSymbols) : HeadType → Nat
+  | .other => 0
+  | .named n args =>
+    if n != k.watermark || args.length != 1 then 0 else
+    (args.head?.map (TypeArgument.rowCode k)).getD 0
+
+def decodeLabel : Nat → Option Nat
+  | 0 => none
+  | n + 1 => some n
+
+theorem mark_code_eq (k : RegionSymbols) (ty : HeadType) :
+    decodeLabel (ty.markCode k) = ty.markLabel k := by
+  cases ty with
+  | other => rfl
+  | named n args =>
+    rcases args with _ | ⟨arg, _ | ⟨_, _⟩⟩ <;>
+      try simp [HeadType.markCode, HeadType.markLabel, decodeLabel]
+    cases arg with
+    | other => simp [TypeArgument.rowCode]
+    | row tail effects =>
+      rcases effects with _ | ⟨⟨r, label, arity⟩, _ | ⟨_, _⟩⟩ <;>
+        try simp [TypeArgument.rowCode]
+      cases tail <;> cases label <;> cases arity <;>
+        by_cases hn : n = k.watermark <;> by_cases hr : r = k.region <;>
+        simp [hn, hr]
+
+inductive StatementPattern where
+  | direct (name : Nat)
+  | other (pattern : Binder)
+
+inductive StatementCall where
+  | other
+  | field (op : Nat) (result : HeadType) (args : List (Option Nat × HeadType))
+
+structure TypedStatement where
+  pattern : StatementPattern
+  value : Initializer
+  expr : ScopedExpr
+  call : StatementCall
+
+def TypedStatement.lower (k : RegionSymbols) (label : HeadType → Option Nat)
+    (s : TypedStatement) : SourceStep :=
+  let pattern := match s.pattern with
+    | .direct n => Binder.group [n]
+    | .other p => p
+  let checkpoint := match s.pattern, s.call with
+    | .direct n, .field op result _ =>
+      if op = k.checkpoint then (label result).map (n, ·) else none
+    | _, _ => none
+  let close := match s.call with
+    | .field op _ [(some n, ty)] =>
+      if (op == k.commit || op == k.rewind) && (label ty).isSome then some n else none
+    | _ => none
+  ⟨pattern, s.value, s.expr.effects, checkpoint, close⟩
+
+def directSteps (k : RegionSymbols) (stmts : List TypedStatement) : List SourceStep :=
+  stmts.map (TypedStatement.lower k (HeadType.markLabel k))
+
+def indexedSteps (k : RegionSymbols) (stmts : List TypedStatement) : List SourceStep :=
+  stmts.map (TypedStatement.lower k (decodeLabel ∘ HeadType.markCode k))
+
+theorem typed_steps_eq (k : RegionSymbols) (stmts : List TypedStatement) :
+    indexedSteps k stmts = directSteps k stmts := by
+  have eq : decodeLabel ∘ HeadType.markCode k = HeadType.markLabel k :=
+    funext (mark_code_eq k)
+  rw [indexedSteps, eq, directSteps]
+
+theorem typed_decisions (k : RegionSymbols) (stmts : List TypedStatement) (name : Nat)
+    (later : SuffixReads) (owners : List OwnerRow) :
+    tableDecision name (indexedSteps k stmts) later owners =
+      decideRewind name (directSteps k stmts) later owners := by
+  rw [typed_steps_eq, table_decides]
+
+theorem typed_safe {k : RegionSymbols} {stmts : List TypedStatement} {name : Nat}
+    {later : SuffixReads} {owners : List OwnerRow}
+    (ok : tableDecision name (indexedSteps k stmts) later owners = some true) :
+    ∃ earlier first body cap,
+      directSteps k stmts = earlier ++ first :: body ∧ first.opens name = some cap ∧
+      (∀ s ∈ body, s.keeps name) ∧
+      ∀ (m : Watermark) (env : Values) (h after : Heap) (ctx : Context) (initial : List OwnerLocal),
+        m.region = cap → AtCheckpoint m env h →
+        ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after → CanRewind ctx after m := by
+  rw [typed_steps_eq] at ok
+  exact table_safe ok
+
+theorem typed_reaches {k : RegionSymbols} {stmts : List TypedStatement} {name : Nat}
+    {body : List SourceStep} {later : SuffixReads} {owners : List OwnerRow}
+    {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {initial : List OwnerLocal} {a : Address}
+    (resolved : resolveMark name (directSteps k stmts) = some (m.region, body))
+    (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after)
+    (live : Reachable ctx after a) :
+    tableMayReach name (indexedSteps k stmts) later (age m a) = true := by
+  rw [typed_steps_eq]
+  exact table_reaches resolved start run live
 
 -- Two cells, taken in allocation order. The first take is not at the tip.
 theorem crossing_takes :
