@@ -986,4 +986,6 @@ pub(crate) fn pattern_binds(p: &Pattern) -> Vec<String> {
 
 pub mod generics;
 pub mod native_runtime;
+#[cfg(test)]
+mod proof;
 pub mod store;
