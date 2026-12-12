@@ -10,6 +10,32 @@ use vesper_alloc::{
 
 // ----- fixtures ---------------------------------------------------------------
 
+#[test]
+fn linear_bytes_follow_relocation_and_block_only_covering_rewinds() {
+    let mut r = Region::new(RegionConfig::bounded(4096)).unwrap();
+    let mark = r.checkpoint().unwrap();
+    let mut h = r.alloc_linear_bytes(8, 8).unwrap();
+    let old = h;
+    r.alloc_bytes(8, 8).unwrap();
+    r.extend_bytes(&mut h, &[1]).unwrap();
+    assert_eq!(r.release_bytes(old), Err(HandleError::Stale));
+    let nested = r.checkpoint().unwrap();
+    r.rewind(nested).unwrap();
+    assert_eq!(r.stats().live_linear, 1);
+    let Err(RewindError::LinearObligationsLive { mark, count: 1 }) = r.rewind(mark) else {
+        panic!("a live linear byte allocation must protect the watermark");
+    };
+    assert_eq!(r.bytes(&h).unwrap()[8], 1);
+    r.release_bytes(h).unwrap();
+    assert_eq!(r.stats().live_linear, 0);
+    r.rewind(mark).unwrap();
+    r.alloc_linear_bytes(8, 8).unwrap();
+    assert!(matches!(
+        r.close(),
+        Err(RegionError::LinearObligationsLive { count: 1 })
+    ));
+}
+
 #[derive(Default)]
 struct Ledger {
     allocations: Cell<usize>,
