@@ -981,6 +981,48 @@ fn structural_query_errors_match_rust() {
     }
 }
 
+#[test]
+fn checked_signature_matches_equal_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    let docs = [
+        Open {
+            uri: "file:///a.ves",
+            version: 1,
+            text: "fn zero() -> u64 { 0 } fn another() -> u64 { 1 } fn other() -> bool { false }",
+        },
+        Open {
+            uri: "file:///b.ves",
+            version: 2,
+            text: "fn echo(x: u64) -> u64 { x }",
+        },
+    ];
+    let mut query = json!({"parameters": [], "result": {"Named":["u64",[]]},
+        "result_max_mode":"Copy", "effect_ceiling":{"instances":[],"tail":null}});
+    let mut cases = vec![
+        json!({"query":query}),
+        json!({"query":query,"uri":docs[0].uri}),
+    ];
+    query["result_max_mode"] = json!("Linear");
+    cases.push(json!({"query":query}));
+    query["parameters"] =
+        json!([{"ty":{"Named":["u64",[]]},"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
+    cases.push(json!({"query":query,"uri":docs[1].uri}));
+    query["parameters"][0]["mode"] = json!("Affine");
+    cases.push(json!({"query":query}));
+    query["result"] = json!({"Tuple":[{"Named":["ChunkSeq",[{"Named":["bool",[]]}]]}]});
+    cases.push(json!({"query":query}));
+    for params in cases {
+        let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(
+            vesper_request(0, &docs, METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+}
+
 /// What a sweep of one request kind saw.
 #[derive(Default)]
 struct Sweep {

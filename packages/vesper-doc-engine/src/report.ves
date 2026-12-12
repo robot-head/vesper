@@ -2086,3 +2086,121 @@ pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens, json: bool) ->
     extend_range(inout bytes, in result.as_slice(), 1, result.len());
     Report { declined: false, bytes: bytes }
 }
+
+// Structural search over the same signatures the document report admits.
+// The caller has checked the source and validated a closed, pure query
+// with whole-parameter selectors. The shape is the result type followed
+// by each pass and parameter type, in compact structural JSON.
+pub struct PureQuery {
+    result_mode: u8,
+    modes: ChunkSeq[u8],
+    shape: ChunkSeq[u8]
+}
+
+pub fn search_mode(in name: Slice[u8]) -> u8 {
+    if bytes_equal(in name, in mode_text(MODE_COPY).as_bytes()) {
+        return MODE_COPY;
+    }
+    if bytes_equal(in name, in mode_text(MODE_AFFINE).as_bytes()) {
+        return MODE_AFFINE;
+    }
+    if bytes_equal(in name, in mode_text(MODE_LINEAR).as_bytes()) {
+        return MODE_LINEAR;
+    }
+    NO_MODE
+}
+
+pub fn valid_search_mode(mode: u8) -> bool {
+    mode != NO_MODE
+}
+
+pub fn valid_search_pass(in name: Slice[u8]) -> bool {
+    bytes_equal(in name, in pass_text(PASS_IN).as_bytes())
+        || bytes_equal(in name, in pass_text(PASS_INOUT).as_bytes())
+        || bytes_equal(in name, in pass_text(PASS_SINK).as_bytes())
+}
+
+const SEARCH_EXACT_SCORE: u64 = 10;
+const SEARCH_COMPATIBLE_SCORE: u64 = 0;
+
+fn matches_pure(in a: Ast, id: u32, in query: PureQuery, inout exact: bool) -> bool {
+    let f = fn_node(in a, id);
+    let result_mode = type_mode(in a, f.generics, f.result);
+    if list_len(in a, f.params) != query.modes.len()
+        || result_mode > query.result_mode
+        || row_len(in a, id) != 0
+    {
+        return false;
+    }
+    exact = result_mode == query.result_mode;
+    let mut shape = ChunkSeq::new[u8]();
+    put_type_json(inout shape, in a, f.result);
+    for i in 0..query.modes.len() {
+        let p = param_node(in a, list_at(in a, f.params, i));
+        let required = type_mode(in a, f.generics, p.ty);
+        let offered = query.modes.try_get(i).unwrap_or(NO_MODE);
+        if offered > required {
+            return false;
+        }
+        exact = exact && offered == required;
+        put(inout shape, in pass_text(p.pass));
+        put_type_json(inout shape, in a, p.ty);
+    }
+    bytes_equal(in shape.as_slice(), in query.shape.as_slice())
+}
+
+fn append_hit(inout hits: ChunkSeq[u8], in name: Slice[u8], score: u64) {
+    if hits.len() != 0 {
+        hits.push(JSON_COMMA);
+    }
+    put(inout hits, in "{\"function\":");
+    put_json_string(inout hits, in name);
+    put(inout hits, in ",\"score\":");
+    put_number(inout hits, score);
+    put(inout hits, in "}");
+}
+
+pub fn search_pure(
+    in a: Ast,
+    in source: Slice[u8],
+    in query: PureQuery,
+    inout result: ChunkSeq[u8]
+) -> bool {
+    if !admits(in a, in source) {
+        return false;
+    }
+    let order = sorted_functions(in a);
+    let mut exact_hits = ChunkSeq::new[u8]();
+    let mut compatible = ChunkSeq::new[u8]();
+    let mut unsupported = ChunkSeq::new[u8]();
+    for i in 0..order.len() {
+        let id = order.try_get(i).unwrap_or(none());
+        let f = fn_node(in a, id);
+        let name = fn_name(in a, id);
+        if list_len(in a, f.generics) != 0 {
+            if unsupported.len() != 0 {
+                unsupported.push(JSON_COMMA);
+            }
+            put_json_string(inout unsupported, in name.as_bytes());
+            continue;
+        }
+        let mut exact = false;
+        if matches_pure(in a, id, in query, inout exact) {
+            if exact {
+                append_hit(inout exact_hits, in name.as_bytes(), SEARCH_EXACT_SCORE);
+            } else {
+                append_hit(inout compatible, in name.as_bytes(), SEARCH_COMPATIBLE_SCORE);
+            }
+        }
+    }
+    put(inout result, in "{\"matches\":[");
+    result.extend(in exact_hits.as_slice());
+    if exact_hits.len() != 0 && compatible.len() != 0 {
+        result.push(JSON_COMMA);
+    }
+    result.extend(in compatible.as_slice());
+    put(inout result, in "],\"unsupported_functions\":[");
+    result.extend(in unsupported.as_slice());
+    put(inout result, in "]}");
+    true
+}
