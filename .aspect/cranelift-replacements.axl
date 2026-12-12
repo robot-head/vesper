@@ -13,15 +13,19 @@ _SIMD_PACKAGE = "crates/vesper-simd/modules/native"
 _SIMD_COMPONENT = "simd-native.wasm"
 _STAGE2_GATE = "vesper-stage2-gate"
 _SERIAL = "vesper-stage2-serial"
+_CHROMA_GUEST = "vesper-highlight"
+_CHROMA_HOST = "vesper-highlight-seed"
+_CHROMA_TEST = "wasm_module_matches_native_and_is_measured"
+_CHROMA_RECEIPT = "Chroma Wasmi matched native output for 5 samples and 64 edits"
 _EXAMPLE = "examples/fibonacci.ves"
 _GUEST_OUT = "/out"
 _NATIVE_OBJECT_TEST = "stage2_native_objects"
 _HOSTED_SEQUENCE_TEST = "hosted_sequence_runtime_objects"
 _SIMD_ACCEPTANCE = ["test-simd-x86-64", "test-simd-aarch64"]
 
-def _require_independent_crate(ctx: TaskContext, root: str, package: str):
+def _require_independent_crate(ctx: TaskContext, root: str, package: str, edges = "normal,build"):
     tree = capture(ctx, "cargo", [
-        "tree", "--locked", "-p", package, "--target", "all", "--edges", "normal,build", "--prefix", "none",
+        "tree", "--locked", "-p", package, "--target", "all", "--edges", edges, "--prefix", "none",
     ], root)
     crates = {line.split()[0]: True for line in tree.splitlines() if line.strip()}
     if package not in crates:
@@ -87,14 +91,41 @@ qualify_stage2_serial = task(
     implementation = _qualify_serial,
 )
 
+def _qualify_chroma(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if ctx.std.env.var("VESPER_CHROMA_WASM") != None:
+        fail("Chroma qualification builds the current guest. Unset VESPER_CHROMA_WASM.")
+    _require_independent_crate(ctx, root, _CHROMA_GUEST)
+    # The ordinary developer test can skip when wasm32 std is absent. Only
+    # a completed comparison emits this receipt, so a skipped, ignored or
+    # missing test cannot qualify the host.
+    output = capture(ctx, "cargo", [
+        "test", "--locked", "-p", _CHROMA_HOST, "--test", "highlight_wasm",
+        "--", "--exact", _CHROMA_TEST, "--nocapture",
+    ], root)
+    print(output)
+    if _CHROMA_RECEIPT not in output.splitlines():
+        fail("Chroma did not compare the Wasm module with the native seed. Install wasm32-unknown-unknown.")
+    return 0
+
+qualify_chroma_wasm = task(
+    kind = "qualify-chroma-wasm",
+    group = ["ci"],
+    summary = "Compare the wasm32 Chroma guest on Wasmi with the native seed",
+    implementation = _qualify_chroma,
+)
+
 def _qualify(ctx: TaskContext) -> int:
     if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
         ctx.std.process.exit(2, "Native replacement qualification requires Linux x86-64")
     root = ctx.std.env.aspect_root_dir()
     aspect = ctx.std.env.current_exe()
     fetch_seed(ctx, root)
-    for package in [_NATIVE_LINK, _FIBER_ABI, _SIMD, _RESONANCE]:
+    for package in [_NATIVE_LINK, _FIBER_ABI, _SIMD]:
         _require_independent_crate(ctx, root, package)
+    # Workspace-wide feature unification also enables the compiler's
+    # call-graph adapter. Check this package's own test closure separately.
+    _require_independent_crate(ctx, root, _RESONANCE, edges = "normal,build,dev")
     check(ctx, "cargo", ["test", "--locked", "-p", _NATIVE_LINK], root)
     fixed_point = ["test", "--locked", "-p", _STAGE2_GATE, "--test", "fixed_point"]
     registered = capture(ctx, "cargo", fixed_point + ["--", "--list"], root)
