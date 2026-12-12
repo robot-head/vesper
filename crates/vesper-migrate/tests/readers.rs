@@ -2,6 +2,60 @@
 use vesper_migrate::{ErrorKind, Limits, readers};
 
 #[test]
+fn crate_attributes_where_clauses_and_tuple_arrays_keep_following_items() {
+    let m = readers::analyze_source(
+        "r",
+        "#![allow(dead_code)]
+         #![cfg_attr(test, allow(unused))]
+         fn helper<T>(x: T) where T: Copy {}
+         pub fn bounded<T>(x: T) where T: Copy + Fn(u32) {}
+         pub fn inspect(values: &[(u32, u32); 2]) {}
+         pub fn grouped(values: &[(u8); 4]) {}
+         pub fn visible() {}",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("helper").is_none());
+    assert!(m.function("bounded").is_none());
+    assert!(
+        m.refusals
+            .iter()
+            .any(|r| r.item == "fn bounded" && r.reason == vesper_migrate::RefusalReason::Generic)
+    );
+    assert_eq!(
+        m.function("inspect").unwrap().params[0].ty,
+        "[(u32, u32); 2]"
+    );
+    assert_eq!(m.function("grouped").unwrap().params[0].ty, "[u8; 4]");
+    assert!(m.function("visible").is_some());
+}
+
+#[test]
+fn initialized_globals_are_refused_without_losing_prototypes() {
+    let m = readers::analyze_header(
+        "r.h",
+        "static const uint32_t VERSION = 1;
+         uint32_t table[2] = {1, 2}, more = 0;
+         uint32_t another = pair(1, 2);
+         const char *text = \"; , }\";
+         void visible(void);",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("visible").is_some());
+    for global in ["VERSION", "table", "more", "another", "text"] {
+        assert!(
+            m.refusals
+                .iter()
+                .any(|r| r.item == format!("global {global}"))
+        );
+    }
+    for bad in ["int a = ;", "int a = {0, 1;", "int a = f(2;"] {
+        assert!(readers::analyze_header("bad.h", bad, Limits::default()).is_err());
+    }
+}
+
+#[test]
 fn aggregate_names_and_aliases_resolve_before_fields_are_lifted() {
     let m = readers::analyze_source(
         "r",

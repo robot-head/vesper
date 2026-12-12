@@ -5151,12 +5151,14 @@ fn rust_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode)
         decl_group(in src, inout p, BYTE_RPAREN);
         d.end_ty = p.pos;
         d.shape = DeclShape::Compound;
+        rust_array_suffix(in src, inout p, inout d);
         return;
     }
     if decl_word(in src, inout p, in "fn") {
         d.shape = DeclShape::Callback;
         decl_expect(in src, inout p, BYTE_LPAREN);
         decl_group(in src, inout p, BYTE_RPAREN);
+        rust_array_suffix(in src, inout p, inout d);
         return;
     }
     let generic = decl_word(in src, inout p, in "impl") || decl_word(in src, inout p, in "dyn");
@@ -5177,6 +5179,10 @@ fn rust_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode)
         }
         d.shape = DeclShape::Generic;
     }
+    rust_array_suffix(in src, inout p, inout d);
+}
+
+fn rust_array_suffix(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
     if d.array {
         if decl_take(in src, inout p, BYTE_SEMI) {
             let mut n = blank_decl(DeclKind::Variant);
@@ -5453,6 +5459,45 @@ fn decl_args(
     decl_expect(in src, inout p, BYTE_RPAREN);
 }
 
+// A refused global or bounded function still has to leave the reader
+// positioned at the next declaration. Stop only at a top-level delimiter.
+fn skip_bound_or_initializer(in src: Slice[u8], inout p: Declarations, initializer: bool) {
+    decl_skip(in src, inout p);
+    let start = p.pos;
+    loop {
+        decl_skip(in src, inout p);
+        if p.error != DeclError::None {
+            return;
+        }
+        let b = decl_byte(in src, p.pos);
+        if initializer && (b == BYTE_COMMA || b == BYTE_SEMI) || !initializer && b == BYTE_LBRACE {
+            if p.pos == start {
+                p.error = DeclError::Syntax;
+            }
+            return;
+        }
+        if b == DECL_EMPTY
+            || b == BYTE_RPAREN
+            || b == BYTE_RBRACKET
+            || b == BYTE_RBRACE
+            || b == BYTE_SEMI
+        {
+            p.error = DeclError::Syntax;
+            return;
+        }
+        p.pos = wrapping_add(p.pos, 1);
+        if b == BYTE_LPAREN {
+            decl_group(in src, inout p, BYTE_RPAREN);
+        } else if b == BYTE_LBRACKET {
+            decl_group(in src, inout p, BYTE_RBRACKET);
+        } else if b == BYTE_LBRACE {
+            decl_group(in src, inout p, BYTE_RBRACE);
+        } else if b == BYTE_QUOTE || b == BYTE_APOS {
+            decl_quoted(in src, inout p, b);
+        }
+    }
+}
+
 fn c_declaration(
     in src: Slice[u8],
     inout p: Declarations,
@@ -5538,6 +5583,10 @@ fn c_declaration(
             c_attrs(in src, inout p, inout item);
         } else {
             item.kind = DeclKind::Global;
+            c_array(in src, inout p, inout item);
+            if decl_take(in src, inout p, BYTE_EQUALS) {
+                skip_bound_or_initializer(in src, inout p, true);
+            }
         }
         item.children = wrapping_sub(wrapping_sub(p.nodes.len(), offset), 1);
         p.nodes.try_set(offset, item);
@@ -5601,6 +5650,12 @@ fn rust_attributes(in src: Slice[u8], inout p: Declarations, inout d: Declaratio
     loop {
         if !decl_take(in src, inout p, BYTE_HASH) {
             break;
+        }
+        // Inner attributes describe the module, not its next declaration.
+        if decl_take(in src, inout p, DECL_BANG) {
+            decl_expect(in src, inout p, BYTE_LBRACKET);
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            continue;
         }
         decl_expect(in src, inout p, BYTE_LBRACKET);
         let wrapped = decl_word(in src, inout p, in "unsafe");
@@ -5767,6 +5822,10 @@ fn rust_declaration(
         if decl_take(in src, inout p, BYTE_HYPHEN) {
             decl_expect(in src, inout p, DECL_GT);
             rust_type(in src, inout p, inout d);
+        }
+        if decl_word(in src, inout p, in "where") {
+            d.shape = DeclShape::Generic;
+            skip_bound_or_initializer(in src, inout p, false);
         }
         if signature == DeclShape::Generic || signature == DeclShape::Unsupported {
             d.shape = signature;
