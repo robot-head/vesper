@@ -22,7 +22,8 @@ use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::{lowered_run_source};
 use @vesper/place-ir-lower::lower::{L};
 use self::float_modes::{float_mode_words};
-use self::sites::{Sites, empty_sites, effect_sites};
+use self::bindings::{Bindings, empty_bindings};
+use self::sites::{Sites, empty_sites, effect_sites_with_bindings};
 use self::slot_labels::{put_formal_slot_labels};
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
 use @vesper/place-ir::codes::{Op};
@@ -334,14 +335,27 @@ pub fn lowered_replay_input(in low: L, entry: u32, fuel: u64) -> Option[ChunkSeq
 
 // `Runtime::run`'s refusals of an entry (`run_entry_error` of
 // @vesper/driver-front, which reads them from the collected world).
-const ENTRY_MISSING: Str = "missing entry function";
+pub const ENTRY_MISSING: Str = "missing entry function";
 const ENTRY_TAKES_ARGUMENTS: Str = "entry function must take no arguments";
 const ENTRY_UNHANDLED_EFFECTS: Str = "entry must handle all effects";
+pub const JIT_ENTRY_ARGUMENTS: Str = "JIT entry must take no arguments";
+const JIT_ENTRY_EFFECTS: Str = "native entry must handle all effects";
+const JIT_ENTRY_RESULT: Str = "Stage 2 JIT does not support this entry result type";
 
 // The error `Runtime::run` gives for the entry `entry` of the lowered module
 // `l`, or empty when it can run: it is a function without parameters and
 // leaves no effect unhandled (no instance, no row tail).
 pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
+    entry_error(in l, in entry, false)
+}
+
+// Packages keep the scalar entry contract of the in-process JIT. Check
+// the declared result, even when evaluating it would print a scalar.
+pub fn lowered_jit_entry_error(in l: L, in entry: Str) -> Str {
+    entry_error(in l, in entry, true)
+}
+
+fn entry_error(in l: L, in entry: Str, jit: bool) -> Str {
     let symbol = l.ctx.names.lookup(in entry.as_bytes());
     for i in 0..l.ast.fns.len() {
         let f = l.ast.function(i);
@@ -349,11 +363,31 @@ pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
             continue;
         }
         if f.param_count != 0 {
-            return ENTRY_TAKES_ARGUMENTS;
+            return if jit {
+                JIT_ENTRY_ARGUMENTS
+            } else {
+                ENTRY_TAKES_ARGUMENTS
+            };
+        }
+        if jit {
+            let result = l.ctx.types.name(f.result);
+            let k = l.ctx.world.k;
+            if result != k.bool_
+                && result != k.i64_
+                && result != k.isize_
+                && result != k.u64_
+                && result != k.usize_
+            {
+                return JIT_ENTRY_RESULT;
+            }
         }
         let row = l.ctx.types.row(f.effects);
         if row.n != 0 || row.tail != 0 {
-            return ENTRY_UNHANDLED_EFFECTS;
+            return if jit {
+                JIT_ENTRY_EFFECTS
+            } else {
+                ENTRY_UNHANDLED_EFFECTS
+            };
         }
         return "";
     }
@@ -377,7 +411,7 @@ pub fn run_input_words(
             return Option::None;
         },
     };
-    let mut words = checked_words(in source, inout l, in entry, fuel, inout why)?;
+    let mut words = checked_words(inout l, in entry, fuel, inout why)?;
     if atomic_prelude {
         put_atomic_table(inout words, in l.ctx.names, in l.program);
     } else {
@@ -387,17 +421,22 @@ pub fn run_input_words(
     Option::Some(words)
 }
 
-fn checked_words(
-    in source: Str,
+fn checked_words(inout l: L, in entry: Str, fuel: u64, inout why: u64) -> Option[ChunkSeq[u64]] {
+    let bindings = empty_bindings();
+    checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why)
+}
+
+fn checked_words_with_bindings(
     inout l: L,
     in entry: Str,
     fuel: u64,
+    in bindings: Bindings,
     inout why: u64
 ) -> Option[ChunkSeq[u64]] {
     let mut sites = empty_sites();
     let entry_name = l.ctx.names.intern(in entry.as_bytes());
-    if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
-        sites = effect_sites(inout l);
+    if bindings.has_sites() || has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
+        sites = effect_sites_with_bindings(inout l, in bindings);
         if has_sites(in l.program, in l.ctx.names, entry_name, in sites) {
             why = WHY_SITES;
             return Option::None;
@@ -419,27 +458,36 @@ const MISSING_RUNTIME_ROWS: Str = "run input: atomic or dynamic object metadata"
 
 // Run the checked module using the driver's optimized IR. Atomics and
 // dynamic objects need interception or vtable rows in the evaluator input.
-pub fn run_checked(in source: Str, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
-    let answer = run_checked_with(in source, inout l, in entry, fuel, false);
+pub fn run_checked(in _source: Str, inout l: L, in entry: Str, fuel: u64) -> RunOutput {
+    let bindings = empty_bindings();
+    run_checked_ir(inout l, in entry, fuel, in bindings)
+}
+
+// A package has multiple sources. The checked IR already contains the
+// symbols, effect sites and float modes. The loader supplies the spans
+// of matches on borrowed sequence elements and boxed object vtables.
+pub fn run_checked_ir(inout l: L, in entry: Str, fuel: u64, in bindings: Bindings) -> RunOutput {
+    let answer = run_checked_with(inout l, in entry, fuel, in bindings, false);
     RunOutput { status: answer.status, message: answer.message }
 }
 
 // `run_checked` with the resource observer on: the live obligations as a
 // JSON array and whether the observer stopped tracking at a limit.
 pub fn run_checked_observed(
-    in source: Str,
+    in _source: Str,
     inout l: L,
     in entry: Str,
     fuel: u64
 ) -> ObservedOutput {
-    run_checked_with(in source, inout l, in entry, fuel, true)
+    let bindings = empty_bindings();
+    run_checked_with(inout l, in entry, fuel, in bindings, true)
 }
 
 fn run_checked_with(
-    in source: Str,
     inout l: L,
     in entry: Str,
     fuel: u64,
+    in bindings: Bindings,
     observe: bool
 ) -> ObservedOutput {
     let atomic = l.ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
@@ -447,16 +495,19 @@ fn run_checked_with(
         let node = l.ctx.types.node(wrapping_u32(i));
         if node.kind == TyKind::Named
             && node.n != 0
-            && (node.name == l.ctx.world.k.dyn_ || node.name == atomic)
+            && (node.name == atomic
+                || (node.name == l.ctx.world.k.dyn_ && bindings.tables.len() == 0))
         {
             return declined_observed(in MISSING_RUNTIME_ROWS);
         }
     }
     let mut why = WHY_LOWERING;
-    match checked_words(in source, inout l, in entry, fuel, inout why) {
+    match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {
         Option::Some(checked) => {
             let mut words = checked;
-            put_empty_runtime_tables(inout words);
+            // No atomic interception in a checked driver input.
+            words.push(0);
+            bindings.put_vtables(inout words);
             put_formal_slot_labels(in l, inout words);
             let bytes = le_bytes(in words);
             if observe {
@@ -561,7 +612,7 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
         return lowered_replay_input(in l, sym, fuel);
     }
     let mut why = WHY_LOWERING;
-    let mut words = checked_words(in source, inout l, in entry, fuel, inout why)?;
+    let mut words = checked_words(inout l, in entry, fuel, inout why)?;
     if atomic {
         put_atomic_table(inout words, in l.ctx.names, in l.program);
     }
