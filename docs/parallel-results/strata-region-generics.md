@@ -18,6 +18,20 @@ written type arguments. This also applies at enum constructors and
 `ChunkSeq::new`, where losing the element brand would hide mutations
 from the rewind check.
 
+An explicit region label in a closed effect row must resolve in the
+caller, even if the caller has exactly one region. An unrelated label
+cannot provide it. This also applies to the unspecialized suffix of a
+partially specialized call. A missing region on a call produces E0401
+at that call. A label used there does not declare the name for types
+elsewhere in the function.
+
+An ordinary user effect named `Region` keeps its own handler clauses.
+The Stage 2 run and verifier replay inputs inspect the declaration's
+linearity, generic count and complete operation list before assigning
+any built-in semantics. A user operation called `used` still dispatches
+to the user clause. Replay continues to decline built-in storage because
+it cannot supply the required layout key.
+
 The [executable example](../../tests/regions/storage.ves) uses all three
 storage types. The following choices define the supported source operations.
 
@@ -237,6 +251,21 @@ the individual table decisions from a successful scan, with the suffix
 computed from the same typed statements. `flow_safe` then proves the
 rewind guarantee at each direct site, and `flow_reaches` proves that
 any reachable young address forces rejection of the whole block.
+
+The Rust visitor maintains a map from each live mark to its region,
+young names and ordered write spans. `rustScan` updates that map after
+each initializer. `cut_invariant` proves that every live entry has the
+region and young names of its own interval and that an empty write list
+means precisely that the interval has no publishing write. `close_agrees`
+relates consuming a cut to inspecting a Stage 2 column. `scans_agree`
+then proves equal whole-block decisions for every common typed input.
+`rust_rewind_safe` and `rust_reaches` lift safety and coverage to the
+incremental visitor under the same execution premises. In test builds
+the Rust visitor can export each actual cut immediately before consuming
+it. The kernel compares its brand, membership of every interned name
+and the entire list of spans. This checks the projection on the corpus.
+The correspondence of arbitrary ASTs and inferred types to those inputs
+still requires proof.
 
 The evaluator and JIT register linear byte allocations and detect outstanding
 obligations on rewind, close and abandoned execution. Native lowering
@@ -610,6 +639,10 @@ the original and guard addresses. Native execution remains pending on
   pointed to the second rewind at 188..204. Only the older reference
   passed. The inputs used the same source layout as the audit with
   each statement on a separate line.
+  At `59d502c11` the full library test took 52.78 seconds. It matched
+  the incremental scan on the 46 resolved cuts, the five missing cuts
+  and all 46 blocks. The block comparisons check both scans against the
+  compiler, including overlapping rewinds.
 - With `VESPER` set to the absolute path of `target/debug/vesper` and
   `VESPER_LEAN` set as above, the following passed all 48 tests.
 
@@ -617,6 +650,9 @@ the original and guard addresses. Native execution remains pending on
   cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_regions --test converted_regions_backends --test regions_backends -- --test-threads=1
   ```
 
+  The rerun at `59d502c11` passed all 48 tests and audited 177 theorems.
+  `/tmp/lean-4.35.0-linux/bin/lean -DwarningAsError=true lean/StrataRegions.lean`
+  passed separately.
   All 36 sources in `converted_regions` passed with the rebuilt Rust-free
   CLI too. None needs an expected decline for #2922. In a separate
   comparison, `vesper check <file> --json` matched Rust on 41 sources.
@@ -678,6 +714,16 @@ the original and guard addresses. Native execution remains pending on
   The checker now matches E0402, including the state initializer and
   suspended operation. The strict region tests all matched. The broader
   handler, linearity and ownership tests allowed declines.
+  The nine-test rerun during the label fix passed in 945.77 seconds.
+  On the checker sources at `6b8a6ce1f` the command
+  `cargo +1.100.0 test --locked -p vesper --test self_host_checked_diagnostics -- region_operation_errors_match_rust a_missing_region_at_a_call_does_not_bind_the_name_in_a_type region_argument_diagnostics_match_rust region_ownership_diagnostics_match_rust --test-threads=1 --nocapture`
+  passed all four tests in 962.94 seconds. The 17 operation inputs
+  require exact agreement on diagnostic rows and structured fields.
+  Eight cover missing labels, including a wrong single label, an omitted
+  suffix, two absent arguments and a branded result. The 15 ownership
+  cases again matched all 26 diagnostics and 17 help texts. The separate
+  input using the missing label in a local type must either match both
+  Rust errors or decline at type validation. The probe declined there.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_check_post_checks output_rewinds_report_only_proven_rejections -- --exact --nocapture`
   passed in 1,312 seconds. A Wasm probe of `checked_all` matched all
   171 bytes for the E0796 output publication and 129 bytes for a missing
@@ -723,7 +769,9 @@ the original and guard addresses. Native execution remains pending on
   Its Wasm build returned 42 from `main()` under Wasmtime.
   The expanded seed gate at `a7390b8ac` took 167.87 seconds and
   passed with 20 valid programs, four traps, the scalar-return test
-  and all the expected rejections.
+  and all the expected rejections. The rerun on the checker sources
+  at `6b8a6ce1f` passed in 177.79 seconds. The evaluator comparison
+  `region_payloads_match_rust` passed again in 81.45 seconds.
 - `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
   passed. The native corpus compiled 164/164 objects per target on
   x86-64 and arm64 Linux, x86-64 and arm64 macOS and x86-64 Windows MSVC.
@@ -765,8 +813,11 @@ the original and guard addresses. Native execution remains pending on
   host's memory budget. The Linux region loop ran 23 successes and
   seven faults. The five corpus totals were again 164/164 each and
   the AArch64 scanner passed all 9,600 comparisons.
+  The rerun at `6b8a6ce1f` passed in 5 minutes 8 seconds with the
+  same five corpus totals and 9,600 AArch64 comparisons.
 - `target/debug/vesper check packages/vesper-stage2-native --json`
-  returned `[]` at `7c63b82f8`. The original run found 26 errors.
+  returned `[]` at `7c63b82f8` and again after the block replay change
+  at `a7390b8ac`. The original run found 26 errors.
   The region changes specify the operation arity and failure route types
   and compute the element stride from the payload layout. The other
   native modules now initialize the sequence owner fields, check the
@@ -806,6 +857,12 @@ the original and guard addresses. Native execution remains pending on
   The wide build reported `front_reset=ok` at 1,566 MiB. The CLI used
   for this comparison and the subsequent test-engine run had SHA-256
   `664e064448442508028231795188d571cabf1ad28ea55b699814d126f65062f2`.
+  The two CLI builds for the front-end rerun used the same compiler
+  as the fixed-point test at `21e840b43`. Both produced SHA-256
+  `cee94fddb178290f250ac6553a52f4c703088c8ce4eb3d21e12612af59040eac`.
+  All five tests passed in 2,409.05 seconds, including a pause of
+  approximately 18 minutes to limit peak host memory. The 1,108 sources
+  yielded 21,627 answers, zero differences and 908 declines.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_test_engine -- --test-threads=1`
   found four mismatches in 1,807 answers, plus 756 declines. Both
   plain text and JSON failed for `closure_region_annotation.ves` and
@@ -826,7 +883,7 @@ the original and guard addresses. Native execution remains pending on
   from [#7487](https://github.com/robot-head/vesper/issues/7487) passed
   `vesper check <file> --json` in both CLIs and
   `vesper test <file> --no-cache --json` in the rebuilt Stage 2 CLI.
-  The latest run of
+  The run at `7c63b82f8` of
   `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_test_engine -- --test-threads=1 --nocapture`
   passed all four tests in 1,055.78 seconds with 1,833 answers,
   zero differences and 732 declines.
@@ -840,6 +897,30 @@ the original and guard addresses. Native execution remains pending on
   `own_region_effect.ves` (an ordinary user-defined effect). Isolating
   the first case also exposed incorrect acceptances when the caller
   declared just one region with a different label.
+  The next CLI build at `6b8a6ce1f` matched Rust on all 68 files and
+  eleven additional missing-label examples, including a call with a
+  missing suffix in a two-region specialization. The isolated test in
+  `allocation_needs_row.ves` now matched E0401. The test-engine gate
+  passed in 860.21 seconds with 1,835 answers, zero differences and
+  730 declines. The remaining embedded
+  decline ran successfully when only the effect name changed from
+  `Region` to `UserChannel`. Both spellings passed `check`.
+  At `21e840b43`,
+  `cargo +1.100.0 test --locked -p vesper --test self_host_run_input a_user_region_dispatches_ordinary_clauses_even_for_a_builtin_operation_name -- --exact --nocapture`
+  passed in 730.17 seconds. A separate Wasm probe returned 3 for the
+  user-defined `touch`, 42 for an ordinary `used` clause and 3 for a
+  built-in region read. `run_unsigned_source` replay returned
+  `Some(42)` for the user clause and `None` for built-in `r.used()`.
+  The rebuilt CLI matched Rust's exit code and both output streams
+  for all 68 files and all eleven extra missing-label examples. All
+  33 files with embedded tests passed `vesper test <file> --no-cache --json`.
+  Both `run` and the evaluator-backed `jit` returned 3 and 42 for the
+  two user effects. The separate malformed local type example still
+  declined with #2922.
+  The complete test-engine rerun at `21e840b43` required both formerly
+  declined tests to answer. All four tests passed in 812.75 seconds with
+  1,837 answers, zero differences and 728 declines. The CLI component
+  matched both front-end builds byte for byte.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_breadth -- --test-threads=1`
   passed all 18 tests in 536 seconds. The empty Place IR now serializes
   86 words. A standalone evaluator run over the same
@@ -869,6 +950,8 @@ the original and guard addresses. Native execution remains pending on
   failures and one missing corpus directory. After supplying `examples`
   from the same revision, `front_end_parses_under_wasmtime_and_vwasm --exact`
   passed in 136.75 seconds. There were no additional PR failures.
+  The rerun at `6b8a6ce1f` took 487.55 seconds and had 71 passes.
+  Comparing the sorted failure lists gave exactly the same 16 tests.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_self_compilation_fixed_point -- --exact --nocapture`
   passed in 2,253 seconds on stable inputs at `186745bd2`. Both raw
   and precompiled Wasmtime reproduced the 18,697,356-byte compiler,
@@ -896,10 +979,19 @@ the original and guard addresses. Native execution remains pending on
   both Wasmtime runs and the package comparisons. As on the earlier
   runs the gate noted a stale committed seed. It built a fresh stage A
   of 18,769,483 bytes. This branch leaves the committed seed unchanged.
+  On the stable sources at `6b8a6ce1f` the gate passed again in
+  1,333.22 seconds, including both Wasmtime paths and all package
+  comparisons. The fresh stage A measured 18,771,205 bytes. B and C
+  matched at 19,253,138 bytes with SHA-256
+  `7a22d44cdcc5857cf6eb7f432da8f988d0fd871bad97578adfaf8e4de9606cdf`.
+  The full rerun at `21e840b43` also passed in 1,266.26 seconds.
+  Stage A measured 18,770,651 bytes. B and C both measured 19,252,245
+  bytes with SHA-256
+  `5481a8cee9e82816d61c436ed61b0b6ed97805a39fc33523fecdd2c9b3b81cd6`.
 - `vesper check crates/vesper-alloc/vesper` passed. Splitting the allocator
   into eleven modules cleared the token and recursion limits. Stage 2
-  `vesper lint <file> --json` reported eighteen checked and 83 partial results
-  without findings across 112 files. Eight intentional
+  `vesper lint <file> --json` reported eighteen checked and 86 partial results
+  without findings across 115 files. Eight intentional
   rejection cases produced E0402, E0791, E0792, E0796 or E0799.
   The linter declines composite tuple construction for `nested_take.ves`
   even with an explicit type, as well as two negative fixtures.
@@ -909,9 +1001,9 @@ the original and guard addresses. Native execution remains pending on
   include syntax-only lint for the allocator and `reject_out.ves`.
   No lint exclusion was added. The CLI used for this run linked the
   Cranelift component and `tools/receipt-component/vesper-receipt-checker.wasm`.
-  For the rerun using the test-engine CLI, the two link steps were
-  `wac plug --plug tools/receipt-component/vesper-receipt-checker.wasm vesper-cli.wasm -o cli16-linked.wasm`
-  and `wac plug --plug target/wasm32-wasip2/release/vesper_cranelift_component.wasm cli16-linked.wasm -o cli16-full.wasm`.
+  For the rerun using the front-end CLI, the two link steps were
+  `wac plug --plug tools/receipt-component/vesper-receipt-checker.wasm vesper-cli.wasm -o cli18-linked.wasm`
+  and `wac plug --plug target/wasm32-wasip2/release/vesper_cranelift_component.wasm cli18-linked.wasm -o cli18-full.wasm`.
   The receipt component alone leaves an unresolved Cranelift import.
 - Focused strict Clippy on Linux and the Windows cross-target, Rust and
   Vesper formatting, Bazel package sync and the repository automation
