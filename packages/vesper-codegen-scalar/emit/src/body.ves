@@ -37,7 +37,7 @@
 // `FULL_REFRESH_VALUES` values reads every value from its register before
 // each instruction and each terminator, not just the operands.
 
-use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, Ternary, TyCode, Un};
+use @vesper/cranelift::codes::{Bin, BinImm, Cv, FloatCc, Overflow, TyCode, Un};
 use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE, SEQ_CHUNK_LAST, SEQ_CLEAR_DROP, SEQ_FINISH_EMPTY, SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT, SEQ_TRUNCATE_DROP, SEQ_TRY_SET_DROP, SHAPE_TEXT
@@ -47,7 +47,7 @@ use @vesper/cranelift::{
     cc_sgt, cc_sle, cc_slt, cc_uge, cc_ugt, cc_ule, cc_ult, create_block, current_block,
     declare_var, def_var, import_function, ins_band, ins_band_imm, ins_binary, ins_bitcast,
     ins_bnot, ins_bor, ins_brif, ins_brif0, ins_bxor, ins_call, ins_clz, ins_convert, ins_ctz,
-    ins_f32const, ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fmul, ins_fneg, ins_fsub,
+    ins_f32const, ins_f64const, ins_fadd, ins_fcmp, ins_fdiv, ins_fma, ins_fmul, ins_fneg, ins_fsub,
     ins_iadd, ins_icmp, ins_icmp_imm, ins_iconcat, ins_iconst, ins_imul, ins_ineg, ins_ireduce,
     ins_ishl, ins_isub, ins_jump, ins_jump0, ins_overflow, ins_popcnt, ins_return, ins_sdiv,
     ins_select, ins_sextend, ins_srem, ins_sshr, ins_trap, ins_udiv, ins_uextend, ins_unary,
@@ -639,6 +639,9 @@ const OP_ENTRY_WORDS: u64 = 4;
 // `mul_wide` (@vesper/codegen-scalar's `INST_MUL_WIDE`): the product's low
 // word, then its high word, stored as the pair result.
 const INST_MUL_WIDE: u64 = 149;
+// Whole, non-recursive Box releases (@vesper/codegen-scalar::box_drops).
+const INST_FREE_BOX_LOCAL: u64 = 150;
+const INST_FREE_BOX_VALUE: u64 = 151;
 const MUL_WIDE_BYTES: u64 = 16;
 const INST_PROJECT: u64 = 33;
 const INST_READ_FIELD: u64 = 34;
@@ -4905,7 +4908,7 @@ impl Body {
             let mut bytes = ChunkSeq::with_capacity[u8](n);
             let mut word: u64 = 0;
             for k in 0..n {
-                if k & LITERAL_WORD_MASK == 0 {
+                if (k & LITERAL_WORD_MASK) == 0 {
                     word = w.next();
                 }
                 bytes.push(wrapping_u8(word & BYTE_MASK));
@@ -6976,6 +6979,15 @@ impl Body {
         for k in 0..n {
             ops.push(w.next());
         }
+        if kind == INST_FREE_BOX_LOCAL || kind == INST_FREE_BOX_VALUE {
+            let ptr = if kind == INST_FREE_BOX_LOCAL {
+                self.use_local(inout b, dest)
+            } else {
+                self.read(inout b, dest);
+                self.value(dest)
+            };
+            return self.box_free(inout b, inout m, ptr);
+        }
         // `drop_temporaries`: the temporary as the walk holds it, no read.
         if kind == INST_DROP_TEMP {
             self.ensure_runtime(inout b, inout m);
@@ -8471,7 +8483,7 @@ impl Body {
             } else if cb == CB_WRAPPING_BIN {
                 emit_wide_binary(inout b, sub, a0, a1)
             } else if cb == CB_FMA {
-                Value { id: Cranelift::vcl_ternary(inout b, Ternary::Fma, a0.id, a1.id, a2.id) }
+                ins_fma(inout b, a0, a1, a2)
             } else if cb == CB_FMIN {
                 ins_binary(inout b, Bin::Fmin, a0, a1)
             } else if cb == CB_FMAX {
