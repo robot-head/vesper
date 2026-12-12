@@ -75,8 +75,8 @@ use @vesper/check-diagnostics::{
     USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
 };
 use @vesper/check-diagnostics::linear::{
-    HandlerMoves, handler_moves_find, handler_moves_names, handler_moves_new, handler_moves_of,
-    row_spans, span_count, span_end, span_start
+    FailUnwind, linear_proof, HandlerMoves, handler_moves_find, handler_moves_names,
+    handler_moves_new, handler_moves_of, row_spans, span_count, span_end, span_start
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
 use @vesper/check-data::diag::{diags_new};
@@ -820,6 +820,50 @@ fn typed_from(
     )
 }
 
+// A live linear type alone does not prove that a handle is still owned.
+// Reuse the diagnostic pass's ownership walk for functions where a rewind
+// needs that distinction. Never lower a deferred site without a proof.
+fn checked_rewinds(inout ck: Ck) -> bool {
+    if ck.pending_rewinds.len() == 0 {
+        return true;
+    }
+    let mut user = ChunkSeq::new[u8]();
+    for _i in 0..ck.params.len() {
+        user.push(1);
+    }
+    let spans = row_spans(in ck, ROW_FUNCTION);
+    let mut checked = ChunkSeq::new[bool]();
+    for _i in 0..span_count(in spans) {
+        checked.push(false);
+    }
+    for i in 0..ck.pending_rewinds.len() {
+        let pos = ck.pending_rewinds.try_get(i).unwrap_or(NONE64);
+        let mut covered = false;
+        for k in 0..span_count(in spans) {
+            let lo = span_start(in spans, k);
+            let hi = span_end(in spans, k);
+            if pos < lo || pos >= hi {
+                continue;
+            }
+            covered = true;
+            if !checked.try_get(k).unwrap_or(false) {
+                let mut findings = ChunkSeq::new[FailUnwind]();
+                let rows = ck.r#out.len();
+                let ok = linear_proof(inout ck, in user, lo, hi, inout findings);
+                ck.r#out.truncate(rows);
+                if !ok || findings.len() != 0 {
+                    return false;
+                }
+                let _ = checked.try_set(k, true);
+            }
+        }
+        if !covered {
+            return false;
+        }
+    }
+    true
+}
+
 // `typed_from`, optionally for a world whose typing found diagnostics (none
 // skipped, none of unknown type): the world checks `check_core` runs after an
 // error read the types core typing recorded.
@@ -847,7 +891,12 @@ fn typed_from_in(
     ck.answer_text.extend(in answer_texts.as_slice());
     ck.verification_scalar_handlers = verification;
     ck.verification_region_returns = verification_regions && lexical_regions_only(in w);
+    ck.check_rewind_moves = true;
     check_exprs(inout reader, in bytes, inout ck);
+    if !checked_rewinds(inout ck) {
+        code = DECLINED_TYPING;
+        return Option::None;
+    }
     let text = copy_seq(in ck.r#out);
     let rows = read_rows(in ck.ctx, in text);
     if (rows.skipped != 0 && !with_skipped) || (rows.diagnostics != 0 && !with_errors) {
