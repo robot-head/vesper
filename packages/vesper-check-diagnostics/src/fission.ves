@@ -237,7 +237,7 @@ fn extent(in a: Ast, ty: u32) -> u64 {
     if name_is(in a, n, in "u128") || name_is(in a, n, in "i128") {
         return WIDE_BYTES;
     }
-    0
+    record_bytes(in a, n)
 }
 
 fn root(in a: Ast, id: u32) -> u32 {
@@ -717,30 +717,54 @@ fn argument(inout p: Proof, pass: u8, expr: u32) -> u32 {
     p.ast.args.alloc(ArgNode { pass, expr, explicit: true, projections: 0 }).raw()
 }
 
-// The host word ABI passes a ticket by address. A post trampoline can
-// keep this representation after unwinding only if each captured ticket
-// fits its inline word and contains no pointer.
-fn word_ticket(in a: Ast, owner: u32) -> bool {
+// A flat product of words has neither padding nor borrowed pointers.
+// Use the same extent for quarantine accounting and packet admission.
+fn record_bytes(in a: Ast, owner: u32) -> u64 {
     for i in 0..a.adts.len() {
         if let Option::Some(t) = a.adts.at(i) {
             if t.name != owner || t.is_enum || list_len(in a, t.generics) != 0 {
                 continue;
             }
             if let Option::Some(v) = a.variants.at(widen_u64(list_at(in a, t.variants, 0))) {
-                if list_len(in a, v.fields) == 1 {
-                    if let Option::Some(field) = a.fields
-                        .at(widen_u64(list_at(in a, v.fields, 0)))
-                    {
-                        return name_is(in a, type_name(in a, field.ty), in WORD_TYPE);
+                let count = list_len(in a, v.fields);
+                for j in 0..count {
+                    match a.fields.at(widen_u64(list_at(in a, v.fields, j))) {
+                        Option::Some(field) => {
+                            if !name_is(in a, type_name(in a, field.ty), in WORD_TYPE) {
+                                return 0;
+                            }
+                        },
+                        Option::None => return 0,
                     }
                 }
+                return wrapping_mul(count, DOUBLE_BYTES);
             }
         }
     }
-    false
+    0
 }
 
-// One outer handler owns the lease. Closed scalar functions also keep
+fn packet_fits(in a: Ast, owner: u32, r: FnNode) -> bool {
+    let ticket = record_bytes(in a, owner);
+    let mut payload: u64 = 0;
+    for i in 1..list_len(in a, r.params) {
+        let q = param(in a, r.params, i);
+        let n = type_name(in a, q.ty);
+        let width = if name_is(in a, n, in WORD_TYPE) {
+            DOUBLE_BYTES
+        } else {
+            record_bytes(in a, n)
+        };
+        if q.pass != TyPass::Escrow || width == 0 {
+            return false;
+        }
+        payload = wrapping_add(payload, width);
+    }
+    // bind_stage2 reserves a second payload-sized region for tickets.
+    ticket != 0 && ticket <= payload
+}
+
+// One outer handler owns the lease. Closed functions also keep
 // their source calling convention through the zero-cell adapter below.
 fn word_worker(in a: Ast, f: FnNode) -> bool {
     if ceiling(in a, f.effects, in ESCROW_MEM) == 0
@@ -763,7 +787,9 @@ fn word_worker(in a: Ast, f: FnNode) -> bool {
         let q = param(in a, f.params, i);
         let ty = type_name(in a, q.ty);
         if q.pass != TyPass::In
-            || (!name_is(in a, ty, in WORD_TYPE) && !name_is(in a, ty, in "bool"))
+            || (!name_is(in a, ty, in WORD_TYPE)
+                && !name_is(in a, ty, in "bool")
+                && record_bytes(in a, ty) == 0)
         {
             return false;
         }
@@ -790,12 +816,7 @@ fn word_worker(in a: Ast, f: FnNode) -> bool {
                 continue;
             }
             if let Option::Some(r) = function(in a, reaper(in a, owner)) {
-                let q = param(in a, r.params, 1);
-                if list_len(in a, r.params) != PAIR
-                    || q.pass != TyPass::Escrow
-                    || !name_is(in a, type_name(in a, q.ty), in WORD_TYPE)
-                    || !word_ticket(in a, owner)
-                {
+                if !packet_fits(in a, owner, r) {
                     return false;
                 }
                 submitted = true;
@@ -901,7 +922,7 @@ fn post_batch(in a: Ast, inout p: Proof, f: FnNode, in jobs: ChunkSeq[u32]) -> u
         let name = expr_at(in p.ast, call.a);
         if let Option::Some(r) = function(in a, name.a) {
             let mut inside = ChunkSeq::new[u32]();
-            for j in 0..PAIR {
+            for j in 0..list_len(in a, r.params) {
                 let mut q = param(in a, r.params, j);
                 let src = arg(in p.ast, call.c, j);
                 args.push(argument(inout p, src.pass, src.expr));

@@ -77,11 +77,18 @@ impl WorkerCell {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Input {
+    Word,
+    Bool,
+    Record(usize),
+}
+
 struct Worker {
     plan: WorkerPlan,
     admission: Admission,
     arity: usize,
-    boolean_params: Vec<usize>,
+    inputs: Vec<Input>,
 }
 
 impl Worker {
@@ -100,18 +107,33 @@ impl Worker {
         {
             return Err("Pulse requires a closed word entry with space for its cell".into());
         }
-        if f.params.iter().any(|p| {
-            !matches!(p.ty.name(), WORD_TYPE | BOOLEAN) || matches!(p.pass, Pass::Inout | Pass::Out)
-        }) || f.result.name() != WORD_TYPE
-        {
-            return Err("a Pulse entry requires u64 or bool inputs and a u64 result".into());
+        if f.result.name() != WORD_TYPE {
+            return Err("a Pulse entry requires a u64 result".into());
         }
-        let boolean_params = f
-            .params
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| (p.ty.name() == BOOLEAN).then_some(i))
-            .collect();
+        let mut inputs = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            if matches!(p.pass, Pass::Inout | Pass::Out) {
+                return Err("mutable Pulse inputs require an exclusive lease".into());
+            }
+            inputs.push(match p.ty.name() {
+                WORD_TYPE => Input::Word,
+                BOOLEAN => Input::Bool,
+                _ => {
+                    let layout = Layout::of(world, &p.ty)?;
+                    let LayoutKind::Product(fields) = layout.kind else {
+                        return Err("unsupported Pulse input".into());
+                    };
+                    if p.pass != Pass::In
+                        || fields.is_empty()
+                        || fields.iter().any(|field| field.ty.name() != WORD_TYPE)
+                        || layout.size as usize != fields.len() * size_of::<u64>()
+                    {
+                        return Err("Pulse needs a flat in record of u64 fields".into());
+                    }
+                    Input::Record(fields.len())
+                }
+            });
+        }
         // A recursive invocation would share the outer activation's slot.
         let mut work = vec![entry.to_owned()];
         let mut seen = BTreeSet::new();
@@ -140,7 +162,7 @@ impl Worker {
             plan,
             admission,
             arity,
-            boolean_params,
+            inputs,
         })
     }
 
@@ -159,7 +181,7 @@ impl Worker {
                 .admission
                 .allocate_frame(layout.bytes, layout.tickets)?,
             code,
-            boolean_params: self.boolean_params.clone(),
+            inputs: self.inputs.clone(),
             _owner: owner,
         })
     }
@@ -229,12 +251,12 @@ impl PulseObject {
 pub struct PulseEntry<L = ()> {
     shard: PulseWorkerShard,
     code: WordFunction,
-    boolean_params: Vec<usize>,
+    inputs: Vec<Input>,
     _owner: L,
 }
 
 impl PulseEntry {
-    /// Compile a scalar entry and prove admission before accepting work.
+    /// Compile an entry and prove admission before accepting work.
     pub fn compile(world: &World, entry: &str, fibers: u64, capacity: u64) -> Result<Self, String> {
         let worker = Worker::check(world, entry, fibers, capacity)?;
         let code = WordFunction::compile_with(world, entry, true, false, Some(&worker.plan))?;
@@ -243,14 +265,31 @@ impl PulseEntry {
 }
 
 impl<L> PulseEntry<L> {
+    /// Bind a standalone worker using the checked source's argument layouts.
+    ///
+    /// # Safety
+    /// The address must be the standalone Pulse symbol emitted for this
+    /// exact checked entry. The owner must keep it executable until drop.
+    pub unsafe fn bind_checked_stage2(
+        address: std::ptr::NonNull<u8>,
+        owner: L,
+        world: &World,
+        entry: &str,
+        fibers: u64,
+        capacity: u64,
+    ) -> Result<Self, String> {
+        let worker = Worker::check(world, entry, fibers, capacity)?;
+        Self::standalone(address, owner, worker.admission, worker.inputs)
+    }
+
     /// Install the standalone compiler's `vesper_pulse_<entry>` symbol.
-    /// Each asynchronous ticket and its loan occupy one word apiece in
-    /// this ABI. Admission charges only the loan. The mailbox, terminal
+    /// Each inline ticket fits within the combined width of its loans.
+    /// Admission charges only the loans. The mailbox, terminal
     /// count and ticket words are private metadata.
     ///
     /// # Safety
     ///
-    /// The address must be the generated host word entry with exactly
+    /// The address must be the generated scalar-only host entry with exactly
     /// `arity` source arguments (bool positions in `boolean_params`) and
     /// one trailing cell pointer. The admitted peak must cover the entry's
     /// checked EscrowMem grade. The owner must keep the image loaded.
@@ -264,6 +303,20 @@ impl<L> PulseEntry<L> {
         if arity >= MAX_WORD_FUNCTION_ARGS || boolean_params.iter().any(|&i| i >= arity) {
             return Err("invalid Pulse word signature".into());
         }
+        let mut inputs = vec![Input::Word; arity];
+        for i in boolean_params {
+            inputs[i] = Input::Bool;
+        }
+        Self::standalone(address, owner, admission, inputs)
+    }
+
+    fn standalone(
+        address: std::ptr::NonNull<u8>,
+        owner: L,
+        admission: Admission,
+        inputs: Vec<Input>,
+    ) -> Result<Self, String> {
+        let arity = inputs.len();
         let payload = usize::try_from(admission.peak()).map_err(|_| "escrow payload overflow")?;
         let tickets = payload / size_of::<u64>();
         let bytes = payload
@@ -277,20 +330,43 @@ impl<L> PulseEntry<L> {
                 code: address.as_ptr() as usize,
                 arity: arity + 1,
             },
-            boolean_params,
+            inputs,
             _owner: owner,
         })
     }
 
-    /// Backpressure returns None without starting the activation. A detached
-    /// exit returns a terminal-completion capability to the driver.
-    pub fn run(&mut self, args: &[u64]) -> Result<Option<(u64, Option<ReapToken>)>, String> {
-        if args.len() != self.code.arity - 1 {
+    pub(super) fn arguments(&self, args: &[u64]) -> Result<[u64; MAX_WORD_FUNCTION_ARGS], String> {
+        let mut words = [0; MAX_WORD_FUNCTION_ARGS];
+        let mut rest = args;
+        for (word, input) in words.iter_mut().zip(&self.inputs) {
+            let width = match input {
+                Input::Record(n) => *n,
+                _ => 1,
+            };
+            let (arg, tail) = rest
+                .split_at_checked(width)
+                .ok_or("Pulse entry arity mismatch")?;
+            *word = match input {
+                Input::Bool if arg[0] > 1 => {
+                    return Err("invalid bool argument to Pulse entry".into());
+                }
+                Input::Record(_) => arg.as_ptr() as u64,
+                _ => arg[0],
+            };
+            rest = tail;
+        }
+        if !rest.is_empty() {
             return Err("Pulse entry arity mismatch".into());
         }
-        if self.boolean_params.iter().any(|&i| args[i] > 1) {
-            return Err("invalid bool argument to Pulse entry".into());
-        }
+        Ok(words)
+    }
+
+    /// Pass flat records as consecutive words in declaration order. Only
+    /// the generated call sees their address. Backpressure returns None
+    /// without starting the activation. A detached exit returns a
+    /// terminal-completion capability to the driver.
+    pub fn run(&mut self, args: &[u64]) -> Result<Option<(u64, Option<ReapToken>)>, String> {
+        let mut words = self.arguments(args)?;
         let mut value = 0;
         let Some((lease, token)) = self.shard.acquire_batch(run_generated, |bytes| {
             // SAFETY: this call has an exclusive lease on the entire cell.
@@ -298,9 +374,7 @@ impl<L> PulseEntry<L> {
             // A non-null mailbox always carries a positive ticket count.
             unsafe {
                 bytes[..QUEUE_BYTES as usize].fill(0);
-                let mut words = [0; MAX_WORD_FUNCTION_ARGS];
-                words[..args.len()].copy_from_slice(args);
-                words[args.len()] = bytes.as_mut_ptr() as u64;
+                words[self.inputs.len()] = bytes.as_mut_ptr() as u64;
                 value = self
                     .code
                     .call(&words[..self.code.arity])

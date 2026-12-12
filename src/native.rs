@@ -21,6 +21,9 @@ use std::{cell::RefCell, rc::Rc};
 #[path = "native_fission.rs"]
 mod fission;
 pub use fission::{PulseEntry, PulseObject};
+#[cfg(target_os = "linux")]
+#[path = "native_pulse_reads.rs"]
+pub mod pulse_reads;
 
 /// Stage 5A for the direct-fiber backend. Each suspended instruction has
 /// two separately addressable entry points, including lexical handlers.
