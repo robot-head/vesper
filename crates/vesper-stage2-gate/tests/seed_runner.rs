@@ -1804,6 +1804,52 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
     with_large_stack(|| {
         let dir = fresh("region-runtime");
         let compiler = stage_a(&dir);
+        // The same sources and results are mandatory in tests/regions_backends.rs.
+        let source = |name: &str| {
+            std::fs::read_to_string(repo().join("tests/regions").join(format!("{name}.ves")))
+                .unwrap()
+        };
+        for name in ["slots", "cycle", "storage", "unique", "partial"] {
+            let component = build(&compiler, &dir, name, &source(name)).unwrap();
+            assert_eq!(
+                support::run(&component, &support::Ctx::default()).unwrap(),
+                42,
+                "{name}"
+            );
+        }
+        for (name, reason) in [
+            (
+                "reject_capture",
+                "region argument 'a' would be captured by 'read'",
+            ),
+            (
+                "reject_repeated",
+                "region 'a' is passed for two region parameters of 'read'",
+            ),
+        ] {
+            let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
+            assert!(error.contains(&format!("E0799: {reason}")), "{error}");
+        }
+        // Also exercised by rewind_proof_includes_aggregates_aliases_and_side_effects.
+        for body in [
+            "let pair = (r.box(1), 2); r.rewind(sink m); let (x, _) = pair; r.get(x)",
+            "let x = if true { r.box(1) } else { keep }; r.rewind(sink m); r.get(x)",
+            "let x = r.box(1); let y = x; r.rewind(sink m); r.get(y)",
+            "let x = r.box(1); let (x, y) = (keep, x); r.rewind(sink m); r.get(y)",
+            "let n = r.checkpoint(); let x = r.ref(2); r.commit(sink n); r.rewind(sink m); r.get(x)",
+            "let x = r.box(1); { r.rewind(sink m); }; r.get(x)",
+            "r.set(outer, r.box(2)); r.rewind(sink m); r.get(r.get(outer))",
+            "let x = r.box(1); let moved = m; r.rewind(sink moved); r.get(x)",
+        ] {
+            let program = format!(
+                "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
+            );
+            let error = build(&compiler, &dir, "rewind-escape", &program).unwrap_err();
+            assert!(error.contains("E0796:"), "{program}: {error}");
+        }
+        let stale = build(&compiler, &dir, "stale-key", &source("stale_key")).unwrap();
+        let fault = support::run(&stale, &support::Ctx::default()).unwrap_err();
+        assert!(fault.contains("unreachable"), "{fault}");
         for (name, source) in [
             (
                 "region-tail-reclamation",
