@@ -562,8 +562,17 @@ pub fn inline_word_layout(capacity: u64) -> Option[SequenceLayout] {
     inline_layout(capacity, WORD_BYTES)
 }
 
+// Bound both operands before multiplying, including source capacities
+// that would wrap at machine width.
+fn fits_buffer(capacity: u64, stride: u64) -> bool {
+    stride != 0
+        && stride <= MAX_BUFFER_BYTES
+        && capacity <= MAX_BUFFER_BYTES
+        && wrapping_mul(capacity, stride) <= wrapping_sub(MAX_BUFFER_BYTES, DATA_OFFSET)
+}
+
 fn inline_layout(capacity: u64, stride: u64) -> Option[SequenceLayout] {
-    if stride == 0 || capacity > wrapping_sub(MAX_BUFFER_BYTES, DATA_OFFSET) / stride {
+    if !fits_buffer(capacity, stride) {
         return Option::None;
     }
     let used = add(DATA_OFFSET, wrapping_mul(capacity, stride));
@@ -628,7 +637,7 @@ pub fn sequence_op(in low: L, inst: InstRow) -> Option[u8] {
         return Option::None;
     }
     let label = pool.label;
-    let (op, first_pass, second_pass) = if count == 0
+    let (op, first_pass, second_pass): (u8, u8, u8) = if count == 0
         && low.ctx.names.spells(label, in NEW_LABEL.as_bytes())
     {
         (SequenceOp::New, TyPass::Sink, TyPass::Sink)
@@ -868,7 +877,7 @@ struct OwnerState {
     ty: u32,
     values: ChunkSeq[u64],
     pushes: u64,
-    limit: u64,
+    stride: u64,
     linear: bool,
     finish: Option[u32],
     exact: ChunkSeq[KnownLength],
@@ -888,16 +897,21 @@ fn plan_built_owner(in low: L, row: FnRow, origin: u64, at: u64, call: InstRow) 
     if owner == n32(NO_VALUE) {
         return owner;
     }
-    let bytes = match element_layout(in low, call.ty) {
-        Option::Some(element) => element.kind == ScalarKind::U8,
-        Option::None => false,
+    let element = match element_layout(in low, call.ty) {
+        Option::Some(element) => element,
+        Option::None => return n32(NO_VALUE),
     };
+    let bytes = element.kind == ScalarKind::U8;
     let mut state = OwnerState {
         name: owner,
         ty: call.ty,
         values: ChunkSeq::new[u64](),
         pushes: 0,
-        finish: Option::None
+        stride: element.stride,
+        linear: element.linear,
+        finish: Option::None,
+        exact: ChunkSeq::new[KnownLength](),
+        moved: false
     };
     state.values.push(w(call.dest));
     for b in 0..row.bc {
@@ -1126,7 +1140,7 @@ fn built_view(
 
 impl OwnerState {
     fn reserve_pushes(inout self, count: u64) -> bool {
-        if count > self.limit || self.pushes > wrapping_sub(self.limit, count) {
+        if count > MAX_BUFFER_BYTES || !fits_buffer(add(self.pushes, count), self.stride) {
             return false;
         }
         self.pushes = add(self.pushes, count);
@@ -1450,7 +1464,7 @@ pub fn plan_stack_sequence(
         ty: ctor.ty,
         values: ChunkSeq::new[u64](),
         pushes: 0,
-        limit: wrapping_sub(MAX_BUFFER_BYTES, DATA_OFFSET) / element.stride,
+        stride: element.stride,
         linear: element.linear,
         finish: Option::None,
         exact: ChunkSeq::new[KnownLength](),
