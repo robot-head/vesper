@@ -43,6 +43,10 @@ use @vesper/ast::{
     ast_clone_in_heap, ast_new, expr_at, list_at, list_len, none
 };
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
+use @vesper/ast::region_calls::{
+    RegionError, region_argument_message, passes_region_argument, specialize_regions,
+    region_source_shift
+};
 use @vesper/ast::try_option::{desugar_option_tries, desugar_view_args, functions_end};
 use @vesper/check-collect::{
     collected_of, name_text, plain_conformance_module, telemetrable_injected, uses_tensor_types,
@@ -352,6 +356,7 @@ const HELP_ISA_ENTRY: Str = "use Isa[Baseline128], Isa[Avx2], Isa[Avx512], Isa[S
 const VECTOR_LANES_MESSAGE: Str = " lanes must be u8, u32, u64, i64, f32 or f64, found ";
 const VECTOR_SHAPE_MESSAGE: Str = " is not a 128-, 256- or 512-bit vector shape";
 const CODE_REGION: Str = "E0797";
+const CODE_REGION_ARGUMENT: Str = "E0799";
 const CODE_EFFECT: Str = "E0400";
 const HELP_REGION_LABEL: Str = "bind one with `region r { ... }` or declare `eff [r: Region]`";
 const HELP_REGION_BOX: Str = "write RegionBox[r, T] for a T allocated in region r";
@@ -1413,7 +1418,7 @@ fn numeric_name(in ck: Ck, name: u32) -> bool {
 // argument is a bare label, which the source spells as a row variable.
 fn valid_region_handle(in ck: Ck, ty: u32) -> bool {
     let node = ck.ctx.types.node(ty);
-    let arity = if node.name == ck.ctx.world.k.region_box {
+    let arity = if ck.ctx.world.k.region_storage(node.name) {
         REGION_BOX_ARGS
     } else {
         WATERMARK_ARGS
@@ -1523,7 +1528,7 @@ fn maybe_invalid_type(
         // `regions::validate_type` (E0797): the arity of a region handle, a
         // capability named by a bare label, and no second region argument
         // of `TiledSeq`.
-        if name == k.region_box || name == k.watermark {
+        if k.region_handle(name) {
             if !valid_region_handle(in ck, wrapping_u32(t)) {
                 return true;
             }
@@ -1533,8 +1538,7 @@ fn maybe_invalid_type(
             return true;
         }
         let builtin = name == k.dyn_
-            || name == k.region_box
-            || name == k.watermark
+            || k.region_handle(name)
             || name == k.chunk_seq
             || name == k.slice
             || name == k.tiled_seq
@@ -3283,12 +3287,72 @@ fn report_function_bound(in a: Ast, failure: FunctionBoundFailure, inout d: Diag
     d.rows.push(row);
 }
 
+fn region_argument_error(inout d: Diags, in a: Ast, error: RegionError) {
+    let (message, help) = region_argument_message(in a, error);
+    let mut row = new_diag(
+        inout d,
+        in CODE_REGION_ARGUMENT.as_bytes(),
+        in message.as_slice(),
+        widen_u64(error.start),
+        widen_u64(error.end)
+    );
+    if help.len() != 0 {
+        let (first, last) = add_text(inout d, in help.as_slice());
+        row.has_help = true;
+        row.help_a = first;
+        row.help_b = last;
+    }
+    d.rows.push(row);
+}
+
+fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    let reason = checked_module(in source, in a, standalone, inout d);
+    if diagnostic_past_source(in d, source.len()) {
+        let mut changed = false;
+        for i in 0..d.rows.len() {
+            let mut row = diag_at(in d.rows, i);
+            let shift = region_source_shift(in a, row.start);
+            if shift != 0 {
+                changed = true;
+                row.start = wrapping_sub(row.start, shift);
+                row.end = wrapping_sub(row.end, shift);
+                d.rows.try_set(i, row);
+            }
+        }
+        for i in 0..d.rels.len() {
+            let mut rel = rel_at(in d, i);
+            let shift = region_source_shift(in a, rel.start);
+            rel.start = wrapping_sub(rel.start, shift);
+            rel.end = wrapping_sub(rel.end, shift);
+            d.rels.try_set(i, rel);
+        }
+        if changed {
+            let kept = deduplicated(in d);
+            d.rows = kept;
+        }
+    }
+    reason
+}
+
 // A module that uses tensor types is checked as Rust checks it: lowered to core
 // syntax by `tensor_types` (@vesper/check-tensor-types), then typed like any
 // module, its diagnostics pointed back at the source. A module the lowering does
 // not carry through (it has tensor diagnostics, or items it leaves to Rust) is
 // checked as it is, which declines it with the elaborating frontends' reason.
-fn checked_of(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+fn checked_module(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    // Failed substitutions leave the original module intact. Reproduce
+    // the failure here before collecting any unrelated type errors.
+    if passes_region_argument(in a) {
+        let mut scratch = String::new();
+        let mut copy = ast_clone_in_heap(in a, inout scratch);
+        match specialize_regions(inout copy) {
+            Option::Some(error) => {
+                region_argument_error(inout d, in a, error);
+                return ChunkSeq::new[u8]();
+            },
+            Option::None => (),
+        }
+    }
     if standalone {
         match elaborate_module(in a) {
             TensorStage::TensorLowered(lowered) => {
