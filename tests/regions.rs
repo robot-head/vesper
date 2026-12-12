@@ -658,6 +658,7 @@ fn unique_collections_transfer_every_element_once() {
 fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
     for source in [
         include_str!("regions/reject_publication.ves"),
+        include_str!("regions/reject_out.ves"),
         include_str!("regions/reject_growth.ves"),
         include_str!("regions/reject_state.ves"),
     ] {
