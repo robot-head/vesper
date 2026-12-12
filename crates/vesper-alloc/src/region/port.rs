@@ -240,7 +240,9 @@ impl<B: ChunkBacking> Region<B> {
     }
 
     /// Runs an allocating book call, obtaining the chunk it asks for and
-    /// repeating it once with that chunk.
+    /// repeating it once with that chunk. Keep the retry and error buffers
+    /// out of callers that can usually allocate from the current chunk.
+    #[inline(never)]
     fn placed(
         &mut self,
         call: impl Fn(&mut Book, Fresh) -> Placed,
@@ -317,6 +319,7 @@ impl<B: ChunkBacking> Region<B> {
         self.zeroed_bytes(len, align, true)
     }
 
+    #[inline]
     fn tracked(
         &mut self,
         len: usize,
