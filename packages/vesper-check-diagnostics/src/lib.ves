@@ -56,9 +56,10 @@ use @vesper/check-core-typing::regions::{row_label};
 use @vesper/check-core-typing::exprs::{
     ANSWER_DIAGNOSTIC, ANSWER_END, ANSWER_FUNCTION, ANSWER_START, ANSWER_WIDTH, Arg, Ck, Ex,
     QUERY_ENCLOSING, QUERY_END, QUERY_METHOD, QUERY_PATH, QUERY_RECEIVER, QUERY_START, QUERY_WIDTH,
-    answered_diagnostic, answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index,
-    frozen_fact, FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE,
-    FROZEN_UNTYPED_CALLEE, place_of
+    REGION_CALL_CALLEE, REGION_CALL_COUNT, REGION_CALL_HEADER, answered_diagnostic,
+    answered_function, stream_query, check_exprs, ck_new, ex_site, fn_index, frozen_fact,
+    FROZEN_CAPABILITY_CALLEE, FROZEN_MUTABLE_PLACE, FROZEN_OWNED_CALLEE, FROZEN_UNTYPED_CALLEE,
+    place_of
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -81,12 +82,13 @@ use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::clock_quotient::{check_clock_quotient};
 use self::gate_diagnostic::{
-    GateDiagnostic, gate_code, gate_message, needs_contract_check, OUT_CODE, REFINEMENT_CODE
+    GateDiagnostic, GateReason, gate_code, gate_message, needs_contract_check, OUT_CODE,
+    REFINEMENT_CODE
 };
 use self::source_contracts::{Decision, verify_contracts};
 use self::ghost::{check_ghost};
 use self::modes_4axis::{check_modes_4axis};
-use self::out_dest::{check_out_dest};
+use self::out_dest::{Destinations, STORAGE_REQUIRED, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
@@ -221,6 +223,7 @@ const MOVED_CAUSE: Str = "earlier ownership-taking use of this place";
 const MOVED_HELP: Str = "A moved non-copy place cannot be used again, including through an overlapping projection.";
 const UNCONSUMED_CODE: Str = "E0302";
 const UNKNOWN_FIELD_CODE: Str = "E0202";
+const TYPE_MISMATCH_CODE: Str = "E0200";
 const NOT_CALLABLE_CODE: Str = "E0206";
 const FIELD_AND_CALL_ROWS: u64 = 2;
 const UNCONSUMED_MESSAGE_START: Str = "linear value '";
@@ -327,6 +330,7 @@ const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borro
 const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
+const REASON_REGION_ARGUMENT: Str = "region-argument";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
 // module rewritten to borrow the whole slice.
 const REASON_VIEW_ARGS: Str = "view-args";
@@ -746,6 +750,46 @@ fn store_pass_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
     true
 }
 
+// A block's locals leave scope before its result is matched against the
+// expected type. Only order findings that close that very block.
+fn scope_precedes_mismatch(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
+    if d.rows.len() == 0 || unwinds.len() == 0 {
+        return false;
+    }
+    // The tail may have its own error. expr_expected and leave_function
+    // can also report the same mismatch twice before deduplication.
+    let row = diag_at(in d.rows, wrapping_sub(d.rows.len(), 1));
+    for i in 0..d.rows.len() {
+        let current = diag_at(in d.rows, i);
+        if current.start < row.start
+            || current.end > row.end
+            || !code_is(in d, current, in TYPE_MISMATCH_CODE)
+        {
+            return false;
+        }
+    }
+    for i in 0..unwinds.len() {
+        let u = match unwinds.try_get(i) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        if !closes_block_local(u, row.start, row.end) {
+            return false;
+        }
+    }
+    true
+}
+
+// An unconsumed binding introduced inside the block `start..end` that the
+// block's exit reports. A parameter outlives the body's result check.
+fn closes_block_local(u: FailUnwind, start: u64, end: u64) -> bool {
+    u.kind == FINDING_UNCONSUMED
+        && u.start == start
+        && u.end == end
+        && u.binding_start >= start
+        && u.binding_end <= end
+}
+
 // A failed method lookup reports the missing field and then the call.
 // Like a rejected stream loop it leaves the binding live until scope exit.
 fn witness_precedes(in d: Diags, in unwinds: ChunkSeq[FailUnwind]) -> bool {
@@ -1041,6 +1085,117 @@ fn has_word(in b: Slice[u8], in word: Str) -> bool {
         if starts_with_at(in b, i, word) && word_bounded(in b, i, t.len()) {
             return true;
         }
+    }
+    false
+}
+
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if byte_at(in x, i) != byte_at(in y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the source spells the identifier `t` (bytes) anywhere in `b`.
+fn has_word_bytes(in b: Slice[u8], in t: Slice[u8]) -> bool {
+    if t.len() == 0 || b.len() < t.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), t.len()), 1) {
+        let mut same = true;
+        for k in 0..t.len() {
+            if byte_at(in b, wrapping_add(i, k)) != byte_at(in t, k) {
+                same = false;
+                break;
+            }
+        }
+        if same && word_bounded(in b, i, t.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the source of `body` spells one of the `count` region labels
+// written by the call record at `at` of `ck.region_calls`.
+fn spells_region_label(in body: Slice[u8], in ck: Ck, at: u64, count: u64) -> bool {
+    for k in 0..count {
+        let label = u32_at(
+            in ck.region_calls,
+            wrapping_add(wrapping_add(at, REGION_CALL_HEADER), k)
+        );
+        let mut spelled = ChunkSeq::new[u8]();
+        ck.ctx.names.write(wrapping_sub(label, 1), inout spelled);
+        if has_word_bytes(in body, in spelled.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call that passes regions (`f[a: Region](..)`) names a region that
+// its callee's source spells: `Specializer::instantiate` rejects such an
+// argument as captured when the callee keeps a label or binds a value of that
+// name (E0799). The callee's whole text stands for what it binds, and so does
+// the text of every function it mentions (the argument is forwarded to the
+// regional functions it calls, `Renamer::call`). A callee not found counts too.
+fn region_capture(in source: Str, in a: Ast, in ck: Ck) -> bool {
+    let mut at: u64 = 0;
+    let total = ck.region_calls.len();
+    let text = source.as_bytes();
+    for guard in 0..total {
+        if at >= total {
+            break;
+        }
+        let callee = u32_at(in ck.region_calls, wrapping_add(at, REGION_CALL_CALLEE));
+        let count = widen_u64(u32_at(in ck.region_calls, wrapping_add(at, REGION_CALL_COUNT)));
+        let mut wanted = ChunkSeq::new[u8]();
+        ck.ctx.names.write(callee, inout wanted);
+        let mut seen = ChunkSeq::new[bool]();
+        let mut pending = ChunkSeq::new[u64]();
+        for i in 0..a.fns.len() {
+            seen.push(false);
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+                let name = name_text(in a, f.name);
+                if same_bytes(in name.as_bytes(), in wanted.as_slice()) {
+                    seen.try_set(i, true);
+                    pending.push(i);
+                }
+            }
+        }
+        if pending.len() == 0 {
+            return true;
+        }
+        for step in 0..a.fns.len() {
+            let top = match pending.pop() {
+                Option::Some(i) => i,
+                Option::None => break,
+            };
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(top))) {
+                let body = text[widen_u64(f.start)..widen_u64(f.end)];
+                if spells_region_label(in body, in ck, at, count) {
+                    return true;
+                }
+                for j in 0..a.fns.len() {
+                    if seen.try_get(j).unwrap_or(true) {
+                        continue;
+                    }
+                    if let Option::Some(g) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(j))) {
+                        let name = name_text(in a, g.name);
+                        if has_word_bytes(in body, in name.as_bytes()) {
+                            seen.try_set(j, true);
+                            pending.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        at = wrapping_add(wrapping_add(at, REGION_CALL_HEADER), count);
     }
     false
 }
@@ -2042,6 +2197,19 @@ fn borrows_frozen(
     }
     for i in 0..ck.exs.len() {
         let ex = ex_at(in ck, i);
+        if ck.rejected_clauses.len() != 0 {
+            let mut rejected = false;
+            for body in ck.rejected_clauses {
+                let clause = ck.ex(body);
+                if ex.start >= clause.start && ex.end <= clause.end {
+                    rejected = true;
+                    break;
+                }
+            }
+            if rejected {
+                continue;
+            }
+        }
         if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             if possibly_frozen(in ck, in frozen, in binders, ex.x) {
                 let place = ck.ex(ex.x);
@@ -2759,6 +2927,11 @@ fn assemble_rows(
             let mut at: u64 = 0;
             for i in 0..group.len() {
                 let row = group.try_get(i).unwrap_or(no_diag());
+                if closes_block_local(unwind, row.start, row.end)
+                    && code_is(in d, row, in TYPE_MISMATCH_CODE)
+                {
+                    break;
+                }
                 if unwind.kind == FINDING_MOVED || unwind.kind == FINDING_BORROWED_MOVE {
                     let around = row.start <= unwind.start
                         && row.end >= unwind.end
@@ -3422,6 +3595,104 @@ fn checked_core(
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let mut gate: Option[GateDiagnostic] = Option::None;
+    match destinations(in a) {
+        Destinations::OutChecked(lowered) => {
+            return checked_core(in source, in lowered, standalone, builtin_from, scan_len, inout d);
+        },
+        Destinations::OutOccupied(site) => {
+            let e = expr_at(in a, site);
+            let row = new_diag(
+                inout d,
+                in OUT_CODE.as_bytes(),
+                in STORAGE_REQUIRED.as_bytes(),
+                widen_u64(e.start),
+                widen_u64(e.end)
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutAccess(place, duplicate) => {
+            let e = expr_at(in a, place);
+            let start = widen_u64(e.start);
+            let end = widen_u64(e.end);
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "out destination '".as_bytes());
+            let bytes = source.as_bytes();
+            message.extend(in bytes[start..end]);
+            if duplicate {
+                message.extend(in "' is already initialized".as_bytes());
+            } else {
+                message.extend(in "' is write-only".as_bytes());
+            }
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                start,
+                end
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutUnwind(name, site) => {
+            let e = expr_at(in a, site);
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "unwinding would discard a linear field of '".as_bytes());
+            message.extend(in name_text(in a, name).as_bytes());
+            message.extend(in "'".as_bytes());
+            let row = new_diag(
+                inout d,
+                in ABORT_CODE.as_bytes(),
+                in message.as_slice(),
+                widen_u64(e.start),
+                widen_u64(e.end)
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutShadow(name, start, end) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "cannot shadow out destination '".as_bytes());
+            message.extend(in name_text(in a, name).as_bytes());
+            message.extend(in "'".as_bytes());
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                widen_u64(start),
+                widen_u64(end)
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutIncomplete(param, start, end) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "out destination '".as_bytes());
+            message.extend(in name_text(in a, param.name).as_bytes());
+            message.extend(in "' is not fully initialized at return".as_bytes());
+            let mut row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                widen_u64(start),
+                widen_u64(end)
+            );
+            let (first, last) = add_text(
+                inout d,
+                in "write-only destination declared here".as_bytes()
+            );
+            d.rels.push(Rel {
+                start: widen_u64(param.start),
+                end: widen_u64(param.end),
+                a: first,
+                b: last
+            });
+            row.rel_n = 1;
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        _ => {},
+    }
     if check_out_dest(in a, inout gate)
         || check_ghost(in a, inout gate)
         || check_modes_4axis(in a, inout gate)
@@ -4642,6 +4913,9 @@ fn checked_typed(
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
     }
+    if region_capture(in source, in a, in ck) {
+        return reason_text(in REASON_REGION_ARGUMENT);
+    }
     // Rust's pass 2 types the instances' copies of the source's calls: the
     // markers are the first pass's.
     if !second {
@@ -4912,10 +5186,12 @@ fn checked_typed(
         && !moved_within_one_call(in ck, in unwinds)
         && !mismatch_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds);
+    let place_scope_exits = found.len() == 0 && scope_precedes_mismatch(in d, in unwinds);
     if !clean
         && found.len() == 0
         && unwinds.len() != 0
         && !place_moved_uses
+        && !place_scope_exits
         && !mismatch_precedes(in d, in unwinds)
         && !store_pass_precedes(in d, in unwinds)
         && !witness_precedes(in d, in unwinds)
@@ -4924,7 +5200,7 @@ fn checked_typed(
         // need their original evaluation order before the driver can print them.
         return reason_text(in REASON_UNWIND_ORDER);
     }
-    if found.len() != 0 || place_moved_uses {
+    if found.len() != 0 || place_moved_uses || place_scope_exits {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
         let proof = copy_unwinds(in unwinds);
         if !assemble_rows(inout d, in a, in ck, in found, in proof, collect_end) {

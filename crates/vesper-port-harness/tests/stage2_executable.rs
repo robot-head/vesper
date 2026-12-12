@@ -12,7 +12,7 @@
 //! `//:vesper-exe-builder.wasm`), the wasmtime CLI ([`stage2::wasmtime`])
 //! and [`vesper_port_harness::COMPILER_ENV`] (the Rust compiler). Bazel
 //! passes all three. Without the builder or the compiler, the test says so
-//! and passes, unless it runs under Bazel.
+//! and passes outside Bazel and SH7 qualification.
 //!
 //! `VESPER_STAGE2_BACKEND=sh7` (the SH7 switch gate, #6826) drops the
 //! byte comparison of `stage2_executables_match_rust`' objects, which the
@@ -28,6 +28,15 @@ use vesper_port_harness::stage2::link_record::{
 };
 use vesper_port_harness::stage2::{self, ExeLinkInput, elf_compare};
 
+#[path = "stage2_executable/cross_runner.rs"]
+mod cross_runner;
+#[path = "stage2_executable/foreign_object.rs"]
+mod foreign_object;
+#[path = "stage2_executable/package_jit.rs"]
+mod package_jit;
+#[path = "stage2_executable/windows_unwind.rs"]
+mod windows_unwind;
+
 /// The fixtures, by directory under tests/stage2_executable, and whether
 /// their exit status is defined (a Unit `main` leaves the return register
 /// as it is, so only its object is compared).
@@ -37,6 +46,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("fib", true),
     ("float_remainders", true),
     ("wide_rotations", true),
+    ("checked_element_write", true),
     ("checked_wide", true),
     ("checked_unsigned_product", true),
     ("mul_wide", true),
@@ -69,6 +79,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("packed_enum_result", true),
     ("owned_string_result", true),
     ("constructor_join", true),
+    ("loop_break_join", true),
     ("handlers", true),
     ("handler_owned_parameter", true),
     ("handler_field_views", true),
@@ -78,6 +89,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("sequence_last", true),
     ("sequence_truncate_drop", true),
     ("sequence_try_set_drop", true),
+    ("sequence_extend_reversed", true),
     ("copy_sequence_temp", true),
     ("generic_inline", true),
 ];
@@ -137,8 +149,42 @@ fn bazel() -> bool {
 
 /// A path from the environment, absolute (Bazel gives runfiles paths).
 fn env_path(name: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os(name)?);
+    let path = PathBuf::from(std::env::var_os(name).filter(|v| !v.is_empty())?);
     Some(std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// A missing input must fail qualification even when Cargo runs outside Bazel.
+fn qualification_inputs() -> Option<(PathBuf, PathBuf)> {
+    component_and_reference(stage2::EXE_BUILDER_ENV)
+}
+
+fn component_and_reference(component: &str) -> Option<(PathBuf, PathBuf)> {
+    let backend = Backend::from_environment().unwrap();
+    let builder = env_path(component);
+    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
+    if let (Some(builder), Some(compiler)) = (builder, compiler) {
+        if backend == Backend::Sh7 {
+            backend.verify_builder(&builder).unwrap();
+            assert!(
+                compiler.is_file(),
+                "missing reference compiler {compiler:?}"
+            );
+            assert_ne!(compiler, builder, "the reference must be independent");
+        }
+        return Some((builder, compiler));
+    }
+    assert!(
+        !bazel() && backend != Backend::Sh7,
+        "{} and {} must be set for qualification",
+        component,
+        vesper_port_harness::COMPILER_ENV
+    );
+    eprintln!(
+        "skipped: set {} and {}",
+        component,
+        vesper_port_harness::COMPILER_ENV
+    );
+    None
 }
 
 fn run(command: &mut Command) -> Result<std::process::Output, String> {
@@ -180,10 +226,11 @@ fn checkpoint_with_name(name: &[u8]) -> Vec<u8> {
 
 #[test]
 fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
+    let backend = Backend::from_environment().unwrap();
     let Some(builder) = env_path(stage2::EXE_BUILDER_ENV) else {
         assert!(
-            !bazel(),
-            "{} is required under Bazel",
+            !bazel() && backend != Backend::Sh7,
+            "{} is required for qualification",
             stage2::EXE_BUILDER_ENV
         );
         eprintln!(
@@ -192,6 +239,7 @@ fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
         );
         return;
     };
+    backend.verify_builder(&builder).unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let path = scratch.path().join("probe.o.walk");
     let words_path = scratch.path().join("probe.o.words");
@@ -340,7 +388,11 @@ fn compare(
         }
     }
     let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
-    if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
+    if ours.0.is_none()
+        || theirs.0.is_none()
+        || (defined_status && ours.0 != theirs.0)
+        || ours.1 != theirs.1
+    {
         return Err(format!(
             "executables differ: Stage 2 exits {:?} printing {:?}, Rust exits {:?} printing {:?}",
             ours.0,
@@ -354,20 +406,7 @@ fn compare(
 
 #[test]
 fn stage2_executables_match_rust() {
-    let builder = env_path(stage2::EXE_BUILDER_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(builder), Some(compiler)) = (builder, compiler) else {
-        assert!(
-            !bazel(),
-            "{} and {} must be set under Bazel",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {} (//:vesper-exe-builder.wasm) and {} (the Rust compiler)",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -382,9 +421,13 @@ fn stage2_executables_match_rust() {
                 .map(|&(name, status)| (name, (status, false))),
         )
         .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))));
+    let mut compared = 0;
     for (name, checks) in fixtures {
         match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
-            Ok(()) => eprintln!("{name}: identical"),
+            Ok(()) => {
+                compared += 1;
+                eprintln!("{name}: identical");
+            }
             Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
@@ -396,6 +439,68 @@ fn stage2_executables_match_rust() {
         FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
         failures.join("\n")
     );
+    assert!(compared > 0);
+    println!("flip-gate differential differences=0 cases={compared}");
+}
+
+/// A successful Wasm builder run says nothing about the code generated
+/// by the native compiler it produced. In particular a lost packed write
+/// in the compiler's symbol table broke all sequence runtime lookups.
+#[test]
+fn sh7_native_programs_match_rust() {
+    if Backend::from_environment().unwrap() != Backend::Sh7 {
+        return;
+    }
+    const CANDIDATE: &str = "VESPER_SH7_COMPILER";
+    let candidate = env_path(CANDIDATE).expect("SH7 requires the freshly built native CLI");
+    let reference =
+        env_path(vesper_port_harness::COMPILER_ENV).expect("SH7 needs a Rust reference");
+    assert!(candidate.is_file() && reference.is_file());
+    assert_ne!(candidate, reference, "the reference must be independent");
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = FIXTURES
+        .iter()
+        .chain(FOREIGN_FIXTURES)
+        .copied()
+        .chain([(STATEFUL_FIXTURE, true)]);
+    let mut compared = 0;
+    let mut failures = Vec::new();
+    for (name, defined) in fixtures {
+        let dir = scratch.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let compile = |compiler: &Path, output: &str| {
+            let exe = dir.join(output);
+            checked(
+                Command::new(compiler)
+                    .args(["build", "--target", TRIPLE])
+                    .arg(self::fixtures().join(name))
+                    .arg("-o")
+                    .arg(&exe),
+            )?;
+            run(&mut Command::new(exe))
+        };
+        match (
+            compile(&reference, "rust"),
+            compile(&candidate, "candidate"),
+        ) {
+            (Ok(expected), Ok(actual))
+                if expected.status.code().is_some()
+                    && actual.status.code().is_some()
+                    && (!defined || expected.status == actual.status)
+                    && expected.stdout == actual.stdout
+                    && expected.stderr == actual.stderr =>
+            {
+                compared += 1;
+                eprintln!("{name}: matched");
+            }
+            (expected, actual) => {
+                failures.push(format!("{name}: Rust {expected:?}, SH7 {actual:?}"))
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(compared, FIXTURES.len() + FOREIGN_FIXTURES.len() + 1);
+    println!("flip-gate differential differences=0 cases={compared}");
 }
 
 /// Programs of `vesper ebpf check --load`: raw instruction slots as
@@ -450,8 +555,8 @@ fn check_ebpf_load(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// The sources of `vesper verify --extract` (#6621): a program with a
-/// contract, a program with structs and its Lean proofs, and a source the
-/// Vesper front end faults (declined, not compared).
+/// contract, a program with structs and its Lean proofs, and sources with
+/// syntax and type errors. SH7 must match the full rejection documents.
 const EXTRACT_CONTRACT: &str = "fn answer() -> u64 { 7 }\nfn ensures_answer(r: u64) -> bool { r == 7 }\nfn main() -> u64 { answer() }\n";
 const EXTRACT_STRUCTS: &str = include_str!("../../../tests/fixtures/lean_extract/structs.ves");
 const EXTRACT_STRUCTS_PROOFS: &str =
@@ -459,6 +564,18 @@ const EXTRACT_STRUCTS_PROOFS: &str =
 const EXTRACT_CONTRACT_PROOFS: &str = "theorem answer_ok : True := trivial\ntheorem answer_input : Vesper.\u{ab}answer$admissible\u{bb} := trivial\n";
 /// What a build that declines a program answers on stderr.
 const NOT_YET_TEXT: &str = ": not yet in the Rust-free vesper";
+/// The reference suite tracks incremental front-end support. A qualification
+/// run cannot count an unimplemented command as a behavioral match.
+fn declined(output: &std::process::Output, marker: &str) -> bool {
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    let refused = diagnostic.contains(marker);
+    assert!(
+        !refused || Backend::from_environment().unwrap() != Backend::Sh7,
+        "SH7 CLI declined a differential: {diagnostic}"
+    );
+    refused
+}
+
 /// The Lean the extraction replays through: `VESPER_LEAN`, else `lean`.
 const LEAN_ENV: &str = "VESPER_LEAN";
 const LEAN_VERSION_TEXT: &str = "version 4.35.0,";
@@ -486,6 +603,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     let contract = write("contract.ves", EXTRACT_CONTRACT);
     let structs = write("structs.ves", EXTRACT_STRUCTS);
     let faulty = write("faulty.ves", "fn main( -> u64 { 1 }\n");
+    let typing = write("typing.ves", "fn main() -> u64 { true }\n");
     let structs_proofs = write("structs.proofs.lean", EXTRACT_STRUCTS_PROOFS);
     let contract_proofs = write("contract.proofs.lean", EXTRACT_CONTRACT_PROOFS);
     let strs = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
@@ -494,7 +612,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     for json in [None, Some("--json")] {
         let mut tail: Vec<&str> = missing_lean.to_vec();
         tail.extend(json);
-        for source in [&contract, &structs, &faulty] {
+        for source in [&contract, &structs, &faulty, &typing] {
             let mut case = strs(&["verify", source, "--extract"]);
             case.extend(strs(&tail));
             cases.push(case);
@@ -529,7 +647,12 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
         "missing-lean",
         "--json",
     ]));
-    if let Some(lean) = extract_lean() {
+    let lean = extract_lean();
+    assert!(
+        lean.is_some() || Backend::from_environment().unwrap() != Backend::Sh7,
+        "SH7 verification needs Lean {LEAN_VERSION_TEXT} set {LEAN_ENV}"
+    );
+    if let Some(lean) = lean {
         let lean = lean.as_str();
         for json in [&[][..], &["--json"][..], &["--emit-lean"][..]] {
             let mut witness = strs(&["verify", &contract, "--extract", "--lean", lean]);
@@ -585,7 +708,7 @@ fn check_verify_extract(exe: &Path, compiler: &Path, scratch: &Path) {
     let mut compared = 0;
     for case in &cases {
         let ours = run(Command::new(exe).args(case).current_dir(&dir)).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+        if declined(&ours, NOT_YET_TEXT) {
             continue;
         }
         let theirs = run(Command::new(compiler).args(case).current_dir(&dir)).unwrap();
@@ -614,9 +737,9 @@ const VERIFY_EXTRACT_MIN_COMPARED: usize = 4;
 /// it: Rust refuses `vsys_argc` and `vsys_stdout` there too).
 const CROSS_TARGETS: &[(&str, &[&str])] = &[
     (TRIPLE, ALL_FOREIGN_FIXTURES),
-    ("aarch64-unknown-linux-gnu", ALL_FOREIGN_FIXTURES),
+    (foreign_object::ARM_LINUX, ALL_FOREIGN_FIXTURES),
     ("aarch64-apple-darwin", ALL_FOREIGN_FIXTURES),
-    ("riscv64gc-unknown-linux-gnu", RISCV64_FIXTURES),
+    (foreign_object::RISCV_LINUX, RISCV64_FIXTURES),
 ];
 /// The `.vsys` fixtures that do not import `std`'s fs or env.
 const RISCV64_FIXTURES: &[&str] = &[
@@ -661,15 +784,16 @@ fn file_name(path: &Path) -> String {
     path.file_name().unwrap().to_string_lossy().into_owned()
 }
 
-/// One `.vsys` fixture built for `triple` by both compilers: the object, the
-/// package objects compiled and the linker's arguments after the output must
-/// be the same.
+/// Compare the two compilers' objects, package sources and linker arguments.
+/// SH7 compares the objects' link interfaces on foreign targets. The host
+/// fixtures also execute under `stage2_executables_match_rust`.
 fn compare_cross(
     builder: &Path,
     wasmtime: &Path,
     compiler: &Path,
     (name, triple): (&str, &str),
     scratch: &Path,
+    runner: Option<&cross_runner::Tools>,
 ) -> Result<(), String> {
     let package = fixtures().join(name);
     let dir = scratch.join(format!("{name}-{triple}"));
@@ -703,7 +827,9 @@ fn compare_cross(
     let theirs = std::fs::read(record.join(LINK_OBJECT_FILE)).map_err(|e| format!("{e}"))?;
     // An ELF executable's functions each get a section from the Rust
     // compiler (`function_sections`) and share one `.text` in Stage 2's.
-    if ours != theirs {
+    if Backend::from_environment()? == Backend::Sh7 {
+        foreign_object::compare(triple, &ours, &theirs)?;
+    } else if ours != theirs {
         elf_compare::same_code(&ours, &theirs).map_err(|e| {
             format!(
                 "objects differ ({} bytes from Stage 2, {} from Rust): {e}",
@@ -763,28 +889,19 @@ fn compare_cross(
             "link arguments differ: Stage 2 {expected:?}, Rust {actual:?}"
         ));
     }
+    if let Some(tools) = runner {
+        tools.compare(&dir, &object, &record.join(LINK_OBJECT_FILE), &built.link)?;
+    }
     Ok(())
 }
 
 #[test]
 fn stage2_cross_target_vsys_builds_match_rust() {
-    let builder = env_path(stage2::EXE_BUILDER_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(builder), Some(compiler)) = (builder, compiler) else {
-        assert!(
-            !bazel(),
-            "{} and {} must be set under Bazel",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {} (//:vesper-exe-builder.wasm) and {} (the Rust compiler)",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
     let wasmtime = stage2::wasmtime();
+    let runners = cross_runner::configured().expect("cross-target execution tools");
     let scratch =
         std::env::temp_dir().join(format!("vesper-stage2-cross-vsys-{}", std::process::id()));
     let mut failures = Vec::new();
@@ -792,8 +909,15 @@ fn stage2_cross_target_vsys_builds_match_rust() {
     for &(triple, names) in CROSS_TARGETS {
         for &name in names {
             builds += 1;
-            match compare_cross(&builder, &wasmtime, &compiler, (name, triple), &scratch) {
-                Ok(()) => eprintln!("{name} for {triple}: identical"),
+            match compare_cross(
+                &builder,
+                &wasmtime,
+                &compiler,
+                (name, triple),
+                &scratch,
+                runners.get(triple),
+            ) {
+                Ok(()) => eprintln!("{name} for {triple}: matched"),
                 Err(e) => failures.push(format!("{name} for {triple}: {e}")),
             }
         }
@@ -806,11 +930,16 @@ fn stage2_cross_target_vsys_builds_match_rust() {
         builds,
         failures.join("\n")
     );
+    assert!(builds > 0, "no cross-target builds compared");
+    println!("flip-gate differential differences=0 cases={builds}");
 }
 
 /// The Rust-free `vesper` (packages/vesper-cli, Stage 2 retirement slice
 /// 4g, #2831), relative to this crate.
 const CLI_PACKAGE: &str = "../../packages/vesper-cli";
+const SH7_CLI_PACKAGE: &str = "../../target/sh7/packages/vesper-cli";
+const SH7_CLI_OUTPUT: &str = "../../target/flip-gate/vesper-sh7";
+const EXPORT_SH7: &str = "VESPER_SH7_EXPORT_CLI";
 /// The arguments both `vesper`s must answer byte for byte.
 const CLI_ANSWERS: &[&[&str]] = &[&[], &["--help"], &["-h"], &["--version"], &["-V"]];
 
@@ -1139,7 +1268,7 @@ const JIT_MIN_COMPARED: usize = 9;
 
 /// `vesper jit SOURCE.ves` (#6757): the native Rust-free `vesper` runs a
 /// source file on the evaluator and prints the value as the Rust compiler's
-/// JIT does, with its entry errors; a decline is skipped.
+/// JIT does, with its entry errors. SH7 must answer every case.
 fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("jit-source");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1149,7 +1278,7 @@ fn check_jit_source(exe: &Path, compiler: &Path, scratch: &Path) {
     let mut compared = 0;
     for case in JIT_CASES {
         let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+        if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
         let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
@@ -1180,6 +1309,22 @@ const EMBED_FIXTURES: &[(&str, &[u8])] = &[
     ("e_crlf.ves", b"fn main() -> i64 { 7 }\r\n"),
     ("e_bom.ves", b"\xef\xbb\xbffn main() -> i64 { 7 }\n"),
     ("e_nonl.ves", b"//! A doc.\nfn main() -> i64 { 7 }\n"),
+    (
+        "e_empty_ceiling.ves",
+        b"//! ```loom\n//! capability_ceiling = []\n//! forbid_unsafe_ffi = true\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_single_ceiling.ves",
+        b"//! ```loom\n//! capability_ceiling = [\"Fail\", \"Fail\"]\n//! ```\nfn main() -> i64 { 7 }\n",
+    ),
+    (
+        "e_restricted_ceiling.ves",
+        b"//! ```loom\r\n//! capability_ceiling = [\"Ffi[StdFs]\", \"Fail\", \"Alloc\", \"Fail\"]\r\n//! forbid_unsafe_ffi = false\r\n//! ```\r\nfn main() -> i64 { 7 }\r\n",
+    ),
+    (
+        "e_ceiling_deps.ves",
+        b"//! ```loom\n//! capability_ceiling = [\"Fail\", \"Alloc\"]\n//! [dependencies]\n//! \"@x/one\" = { version = \"0.1.0\", path = \"deps/lib1\" }\n//! ```\nuse @x/one::{one};\nfn main() -> i64 { one() }\n",
+    ),
     (
         "e_edition.ves",
         b"//! ```loom\n//! edition = \"2026\"\n//! # comment\n//! [script]\n//! tier = \"jit\"\n//! ```\nfn main() -> i64 { 7 }\n",
@@ -1223,7 +1368,7 @@ fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
         for round in 0..2 {
             let args = ["resolve", "--embed", name];
             let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
-            if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+            if declined(&ours, SCRIPT_NOT_YET_TEXT) {
                 // The default fence of a script with none carries a ceiling,
                 // which a second pass declines.
                 break;
@@ -1250,7 +1395,7 @@ fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
         &["resolve", "--embed", "e_plain.ves", "extra"],
     ] {
         let ours = run(Command::new(exe).args(args).current_dir(&ours_dir)).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+        if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
         let theirs = run(Command::new(compiler).args(args).current_dir(&theirs_dir)).unwrap();
@@ -1268,8 +1413,8 @@ fn check_embed(exe: &Path, compiler: &Path, scratch: &Path) {
 }
 
 /// `vesper [--aot|--jit|--sandbox] SCRIPT.ves` and `run|jit` of a script: the
-/// native Rust-free `vesper` answers as the Rust compiler does; the sandbox,
-/// manifest and dependency forms decline and are skipped.
+/// native Rust-free `vesper` answers as the Rust compiler does. Some of the
+/// inputs select the sandbox through the manifest alone.
 fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let dir = scratch.join("script");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1278,13 +1423,21 @@ fn check_script(exe: &Path, compiler: &Path, scratch: &Path) {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, text).unwrap();
     }
+    let path = sandbox_path(scratch);
     let mut compared = 0;
     for case in SCRIPT_CASES {
-        let ours = run(Command::new(exe).args(*case).current_dir(&dir)).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+        let invoke = |program: &Path| {
+            let mut command = Command::new(program);
+            if let Some(path) = &path {
+                command.env("PATH", path);
+            }
+            run(command.args(*case).current_dir(&dir)).unwrap()
+        };
+        let ours = invoke(exe);
+        if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
-        let theirs = run(Command::new(compiler).args(*case).current_dir(&dir)).unwrap();
+        let theirs = invoke(compiler);
         assert_eq!(
             (ours.status.code(), &ours.stdout, &ours.stderr),
             (theirs.status.code(), &theirs.stdout, &theirs.stderr),
@@ -1394,6 +1547,11 @@ const STD_SCRIPT_MIN_COMPARED: usize = 15;
 fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
     let std_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/vesper-std");
     if !std_dir.join("fs/Loom.toml").is_file() {
+        assert_ne!(
+            Backend::from_environment().unwrap(),
+            Backend::Sh7,
+            "missing vesper-std"
+        );
         eprintln!("skipped the standard-import scripts: no packages/vesper-std");
         return;
     }
@@ -1415,7 +1573,7 @@ fn check_std_script(exe: &Path, compiler: &Path, scratch: &Path) {
                 .env("VESPER_SCRIPT_CACHE", &cache);
         }
         let ours = run(&mut ours).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+        if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
         let theirs = run(&mut theirs).unwrap();
@@ -1514,23 +1672,36 @@ const SANDBOX_CASES: &[(&[&str], bool)] = &[
 /// The fewest sandbox cases the Rust-free `vesper` must run.
 const SANDBOX_MIN_COMPARED: usize = 16;
 
-/// The sandbox tier and agent mode: the native Rust-free `vesper` builds a
-/// pure script to a component and runs it with the Rust host, as the Rust
-/// compiler does. Needs the host ([`SANDBOX_HOST_ENV`]); a decline is
-/// skipped.
-fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
+/// Install the same host for both compilers, including the ordinary launcher
+/// tests. The host is found beside the compiler or on PATH under its own name.
+fn sandbox_path(scratch: &Path) -> Option<std::ffi::OsString> {
     let Some(host) = env_path(SANDBOX_HOST_ENV) else {
+        assert_ne!(
+            Backend::from_environment().unwrap(),
+            Backend::Sh7,
+            "missing {SANDBOX_HOST_ENV}"
+        );
+        return None;
+    };
+    let bin = scratch.join("sandbox-bin");
+    if !bin.exists() {
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(&host, bin.join("vesper-script-sandbox")).unwrap();
+    }
+    Some(
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap(),
+    )
+}
+
+/// The sandbox tier and agent mode. Run the same component host as Rust.
+fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
+    let Some(path) = sandbox_path(scratch) else {
         eprintln!("skipped the sandbox scripts: set {SANDBOX_HOST_ENV}");
         return;
     };
-    // The host is found beside the compiler or on PATH, under its own name.
-    let bin = scratch.join("sandbox-bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(&host, bin.join("vesper-script-sandbox")).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
     let dir = scratch.join("sandbox-script");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, text) in SANDBOX_FIXTURES {
@@ -1553,7 +1724,7 @@ fn check_sandbox_script(exe: &Path, compiler: &Path, scratch: &Path) {
             command
         };
         let ours = run(&mut command(exe)).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(SCRIPT_NOT_YET_TEXT) {
+        if declined(&ours, SCRIPT_NOT_YET_TEXT) {
             continue;
         }
         let theirs = run(&mut command(compiler)).unwrap();
@@ -1614,7 +1785,7 @@ fn check_sim_host(exe: &Path, compiler: &Path) {
     let mut compared = 0;
     for stream in SIM_HOST_STREAMS {
         let ours = run_with_input(Command::new(exe).arg("sim-host"), stream).unwrap();
-        if String::from_utf8_lossy(&ours.stderr).contains(NOT_YET_TEXT) {
+        if declined(&ours, NOT_YET_TEXT) {
             continue;
         }
         let theirs = run_with_input(Command::new(compiler).arg("sim-host"), stream).unwrap();
@@ -1634,25 +1805,16 @@ fn check_sim_host(exe: &Path, compiler: &Path) {
 
 #[test]
 fn stage2_builds_the_rust_free_vesper() {
-    let builder = env_path(stage2::EXE_BUILDER_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(builder), Some(compiler)) = (builder, compiler) else {
-        assert!(
-            !bazel(),
-            "{} and {} must be set under Bazel",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {} (//:vesper-exe-builder.wasm) and {} (the Rust compiler)",
-            stage2::EXE_BUILDER_ENV,
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
     let wasmtime = stage2::wasmtime();
     // The fixtures sit two levels below the crate.
-    let package = std::fs::canonicalize(fixtures().join("../..").join(CLI_PACKAGE)).unwrap();
+    let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
+    let root = fixtures().join("../..");
+    let package = root.join(if sh7 { SH7_CLI_PACKAGE } else { CLI_PACKAGE });
+    let package = std::fs::canonicalize(&package)
+        .unwrap_or_else(|e| panic!("cannot find CLI sources {}: {e}", package.display()));
     let scratch_dir = tempfile::Builder::new()
         .prefix("vesper-stage2-cli-")
         .tempdir()
@@ -1693,6 +1855,7 @@ fn stage2_builds_the_rust_free_vesper() {
     check_std_script(&exe, &compiler, scratch);
     check_sandbox_script(&exe, &compiler, scratch);
     check_jit_source(&exe, &compiler, scratch);
+    package_jit::check(&exe, &compiler);
     let hello = fixtures().join("hello");
     for command in ["check", "run", "jit"] {
         let ours = run(Command::new(&exe).arg(command).arg(&hello)).unwrap();
@@ -1759,11 +1922,19 @@ fn stage2_builds_the_rust_free_vesper() {
             SOURCE_MODE
         );
     }
+    // Publish only after all behavioral comparisons pass. The port ABI
+    // tests must exercise this exact executable as well as the reference.
+    if sh7 && std::env::var_os(EXPORT_SH7).is_some() {
+        let output = root.join(SH7_CLI_OUTPUT);
+        let staged = output.with_extension("pending");
+        std::fs::copy(&exe, &staged).unwrap();
+        std::fs::rename(staged, output).unwrap();
+    }
+    println!("flip-gate differential differences=0 cases=1");
 }
 
-/// The Rust-free `vesper` built for wasm32-wasip2 (`//:vesper-cli.wasm`,
-/// #2918): Stage 2 builds packages/vesper-cli and composes it with the
-/// Cranelift component, so its `build` runs under the wasmtime CLI.
+/// The Rust-free `vesper` built for wasm32-wasip2. SH7 requires the raw
+/// component without Cranelift, independently of the native CLI.
 const STAGE2_CLI_ENV: &str = "VESPER_STAGE2_CLI";
 /// Where the scratch directory is preopened in the guest.
 const GUEST_ROOT: &str = "/w";
@@ -1827,16 +1998,74 @@ fn stage2_cli(
         .args(args))
 }
 
+/// The reference backend still requires byte equality. SH7 may choose
+/// different instructions, but must retain the target and link interface.
+fn compare_cli_object(target: &str, candidate: &Path, reference: &Path) -> Result<(), String> {
+    let read = |path: &Path| {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if bytes.is_empty() {
+            return Err(format!("empty object {}", path.display()));
+        }
+        Ok(bytes)
+    };
+    let (ours, theirs) = (read(candidate)?, read(reference)?);
+    if Backend::from_environment()? == Backend::Sh7 {
+        foreign_object::compare(target, &ours, &theirs)
+    } else if ours != theirs {
+        Err(format!(
+            "objects differ ({} bytes from Stage 2, {} from reference)",
+            ours.len(),
+            theirs.len()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn compare_executables(
+    candidate: &Path,
+    reference: &Path,
+    defined_status: bool,
+) -> Result<(), String> {
+    let ours = run(&mut Command::new(candidate))?;
+    let theirs = run(&mut Command::new(reference))?;
+    if ours.status.code().is_none()
+        || theirs.status.code().is_none()
+        || (defined_status && ours.status.code() != theirs.status.code())
+        || ours.stdout != theirs.stdout
+        || ours.stderr != theirs.stderr
+    {
+        return Err(format!(
+            "executables differ: candidate {ours:?}, reference {theirs:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The host can link `emit` outputs with a valid integer main. Check their
+/// behavior too, including when independent optimization flags were used.
+fn compare_emitted_main(candidate: &Path, reference: &Path) -> Result<(), String> {
+    compare_cli_object(TRIPLE, candidate, reference)?;
+    if Backend::from_environment()? == Backend::Sh7 {
+        let executable = |object: &Path| -> Result<PathBuf, String> {
+            let exe = object.with_extension("exe");
+            checked(
+                Command::new(LINKER)
+                    .arg(object)
+                    .arg("-o")
+                    .arg(&exe)
+                    .arg(LINK_MATH),
+            )?;
+            Ok(exe)
+        };
+        compare_executables(&executable(candidate)?, &executable(reference)?, true)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn rust_free_run_matches_reference() {
-    let Some((cli, compiler)) =
-        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
-    else {
-        assert!(
-            !bazel(),
-            "the Stage 2 CLI and reference compiler are required under Bazel"
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     // The Rust-free vesper reads its input through a WASI preopen, which
@@ -1907,23 +2136,19 @@ fn rust_free_run_matches_reference() {
 const EMIT_MAINS: [(&str, &str); 3] = [
     ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
     ("argument", "fn main(x: i64) -> i64 { x }\n"),
-    ("integer", "fn main() -> i64 { 3 }\n"),
+    (INTEGER_MAIN, "fn main() -> i64 { 3 }\n"),
 ];
-const EMIT_FORMATS: [&str; 2] = ["object", "clif"];
+const EMIT_OBJECT: &str = "object";
+const EMIT_CLIF: &str = "clif";
+const EMIT_FORMATS: [&str; 2] = [EMIT_OBJECT, EMIT_CLIF];
+const INTEGER_MAIN: &str = "integer";
 /// What `build` answers a `main` of the wrong shape.
 const BAD_MAIN_MESSAGE: &str =
     "executable main must take no arguments and return an integer or Unit";
 
 #[test]
 fn rust_free_emit_compiles_any_main() {
-    let Some((cli, compiler)) =
-        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
-    else {
-        assert!(
-            !bazel(),
-            "the Stage 2 CLI and reference compiler are required under Bazel"
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let scratch = tempfile::tempdir().unwrap();
@@ -1965,14 +2190,24 @@ fn rust_free_emit_compiles_any_main() {
                 candidate.status.success(),
                 "Stage 2 emit {name} {format}: {candidate:?}"
             );
-            assert_eq!(
-                std::fs::read(&expected).unwrap(),
-                std::fs::read(&actual).unwrap(),
-                "emit {name} {format}"
-            );
+            if format == EMIT_OBJECT {
+                if name == INTEGER_MAIN {
+                    compare_emitted_main(&actual, &expected).unwrap();
+                } else {
+                    compare_cli_object(TRIPLE, &actual, &expected).unwrap();
+                }
+            } else {
+                let text = std::fs::read(&actual).unwrap();
+                assert!(!text.is_empty());
+                assert_eq!(
+                    std::fs::read(&expected).unwrap(),
+                    text,
+                    "emit {name} {format}"
+                );
+            }
         }
         // `build` still refuses a `main` of the wrong shape, as Rust does.
-        if name == "integer" {
+        if name == INTEGER_MAIN {
             continue;
         }
         let candidate = stage2_cli(
@@ -1997,14 +2232,7 @@ fn rust_free_emit_compiles_any_main() {
 
 #[test]
 fn rust_free_check_localizes_large_qualified_name_sets() {
-    let Some((cli, compiler)) =
-        env_path(STAGE2_CLI_ENV).zip(env_path(vesper_port_harness::COMPILER_ENV))
-    else {
-        assert!(
-            !bazel(),
-            "the Stage 2 CLI and reference compiler are required under Bazel"
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the reference compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     const FILLER_NAMES: usize = 4096;
@@ -2057,15 +2285,7 @@ fn rust_free_check_localizes_large_qualified_name_sets() {
 
 #[test]
 fn usage_mode_preview_matches_rust_under_wasi() {
-    let cli = env_path(STAGE2_CLI_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(cli), Some(compiler)) = (cli, compiler) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2149,6 +2369,7 @@ fn cli_executable(
     cli: &Path,
     name: &str,
     scratch: &Path,
+    verification: &[u8],
 ) -> Result<(PathBuf, PathBuf), String> {
     let dir = scratch.join(name);
     let package = vesper_port_harness::copy_package(&fixtures().join(name), &dir.join("input"))?;
@@ -2166,7 +2387,14 @@ fn cli_executable(
         scratch,
         &["build", &guest_package, "-o", &out, "--target", TRIPLE],
     )?;
-    let stderr = String::from_utf8_lossy(&built.stderr);
+    let stderr = built.stderr.strip_prefix(verification).ok_or_else(|| {
+        format!(
+            "expected verifier diagnostics {:?}, got {:?}",
+            String::from_utf8_lossy(verification),
+            String::from_utf8_lossy(&built.stderr)
+        )
+    })?;
+    let stderr = String::from_utf8_lossy(stderr);
     if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
         return Err(format!(
             "vesper build answered: {}{stderr}",
@@ -2194,17 +2422,27 @@ fn cli_compare(
     defined_status: bool,
     scratch: &Path,
 ) -> Result<(), String> {
-    let (object, stage2_exe) = cli_executable(wasmtime, cli, name, scratch)?;
     let dir = scratch.join(name);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let rust_object = dir.join("rust.o");
     let host_package = fixtures().join(name);
-    checked(
-        Command::new(compiler)
-            .args(["emit", "--emit", "object", "--target", TRIPLE])
-            .arg(&host_package)
-            .arg("-o")
-            .arg(&rust_object),
-    )?;
+    let emitted = run(Command::new(compiler)
+        .args(["emit", "--emit", "object", "--target", TRIPLE])
+        .arg(&host_package)
+        .arg("-o")
+        .arg(&rust_object))?;
+    if !emitted.status.success() {
+        return Err(format!("reference emit failed: {emitted:?}"));
+    }
+    let verification = if name == DECLINED {
+        if emitted.stderr.is_empty() {
+            return Err("no reference realtime verifier verdict".into());
+        }
+        emitted.stderr.as_slice()
+    } else {
+        &[]
+    };
+    let (object, stage2_exe) = cli_executable(wasmtime, cli, name, scratch, verification)?;
     let rust_exe = dir.join("rust");
     checked(
         Command::new(compiler)
@@ -2213,43 +2451,20 @@ fn cli_compare(
             .arg("-o")
             .arg(&rust_exe),
     )?;
-    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
-    let theirs =
-        std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
-    if ours != theirs {
-        return Err(format!(
-            "objects differ ({} bytes from the Rust-free vesper, {} from Rust)",
-            ours.len(),
-            theirs.len()
-        ));
-    }
-    let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
-    if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
-        return Err(format!(
-            "executables differ: ours exits {:?} printing {:?}, Rust's exits {:?} printing {:?}",
-            ours.0,
-            String::from_utf8_lossy(&ours.1),
-            theirs.0,
-            String::from_utf8_lossy(&theirs.1)
-        ));
-    }
-    Ok(())
+    compare_cli_object(TRIPLE, &object, &rust_object)?;
+    compare_executables(&stage2_exe, &rust_exe, defined_status)
+}
+
+/// Report the completed primary comparisons after all assertions pass.
+/// Supplemental error cases cannot qualify an empty fixture list.
+fn report_cli_comparisons(cases: usize) {
+    assert!(cases > 0, "no CLI comparisons completed");
+    println!("flip-gate differential differences=0 cases={cases}");
 }
 
 #[test]
 fn rust_free_vesper_build_matches_rust() {
-    let cli = env_path(STAGE2_CLI_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(cli), Some(compiler)) = (cli, compiler) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2261,7 +2476,11 @@ fn rust_free_vesper_build_matches_rust() {
     for args in BUILD_ARGUMENT_ERRORS {
         let ours = stage2_cli(&wasmtime, &cli, &scratch, args).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
-        if (&ours.stdout, &ours.stderr) != (&theirs.stdout, &theirs.stderr) {
+        if theirs.status.success()
+            || theirs.status.code().is_none()
+            || (ours.status.code(), &ours.stdout, &ours.stderr)
+                != (theirs.status.code(), &theirs.stdout, &theirs.stderr)
+        {
             failures.push(format!(
                 "vesper {args:?}: ours {:?} {:?}, Rust's {:?} {:?}",
                 ours.status.code(),
@@ -2271,7 +2490,12 @@ fn rust_free_vesper_build_matches_rust() {
             ));
         }
     }
-    if let Err(e) = cli_declines(&wasmtime, &cli, DECLINED, DECLINED_MESSAGE, false, &scratch) {
+    let realtime = if Backend::from_environment().unwrap() == Backend::Sh7 {
+        cli_compare(&wasmtime, &cli, &compiler, DECLINED, true, &scratch)
+    } else {
+        cli_declines(&wasmtime, &cli, DECLINED, DECLINED_MESSAGE, false, &scratch)
+    };
+    if let Err(e) = realtime {
         failures.push(format!("{DECLINED}: {e}"));
     }
     for &(name, expected) in VSYS_FIXTURES {
@@ -2281,7 +2505,7 @@ fn rust_free_vesper_build_matches_rust() {
     }
     for &(name, defined_status) in FIXTURES {
         match cli_compare(&wasmtime, &cli, &compiler, name, defined_status, &scratch) {
-            Ok(()) => eprintln!("{name}: identical"),
+            Ok(()) => eprintln!("{name}: matched"),
             Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
@@ -2296,7 +2520,9 @@ fn rust_free_vesper_build_matches_rust() {
         "option_required_effect",
         "projected_borrow_surface",
     ] {
-        match cli_executable(&wasmtime, &cli, name, &scratch).and_then(|(_, exe)| outcome(&exe)) {
+        match cli_executable(&wasmtime, &cli, name, &scratch, &[])
+            .and_then(|(_, exe)| outcome(&exe))
+        {
             Ok((Some(42), output)) if output.is_empty() => {}
             Ok(actual) => failures.push(format!("{name}: unexpected outcome {actual:?}")),
             Err(error) => failures.push(format!("{name}: {error}")),
@@ -2304,7 +2530,7 @@ fn rust_free_vesper_build_matches_rust() {
     }
     let search_out = format!("{GUEST_ROOT}/wide_surface/stage2_link_search");
     let search_pkg = format!("{GUEST_ROOT}/wide_surface/input");
-    if let Ok(built) = stage2_cli(
+    let built = stage2_cli(
         &wasmtime,
         &cli,
         &scratch,
@@ -2318,14 +2544,14 @@ fn rust_free_vesper_build_matches_rust() {
             "--link-search",
             GUEST_ROOT,
         ],
-    ) {
-        let stderr = String::from_utf8_lossy(&built.stderr);
-        if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
-            failures.push(format!(
-                "build --link-search answered: {}{stderr}",
-                String::from_utf8_lossy(&built.stdout)
-            ));
-        }
+    )
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if !built.stdout.is_empty() || !stderr.starts_with(NO_LINKER) {
+        failures.push(format!(
+            "build --link-search answered: {}{stderr}",
+            String::from_utf8_lossy(&built.stdout)
+        ));
     }
     let _ = std::fs::remove_dir_all(&scratch);
     assert!(
@@ -2334,6 +2560,7 @@ fn rust_free_vesper_build_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(FIXTURES.len());
 }
 
 /// Single source files under tests/stage2_executable/single that the Rust-free
@@ -2367,9 +2594,7 @@ fn single_input(name: &str, scratch: &Path) -> Result<(String, PathBuf), String>
     Ok((format!("{GUEST_ROOT}/{name}/input.ves"), host))
 }
 
-/// Builds the single source fixture `name` with the Rust-free `vesper build`
-/// and compares its object and executable with the Rust compiler's, or
-/// accepts a decline.
+/// Builds the single source fixture and compares its object and execution.
 fn cli_single_compare(
     wasmtime: &Path,
     cli: &Path,
@@ -2402,16 +2627,7 @@ fn cli_single_compare(
             .arg("-o")
             .arg(&rust_object),
     )?;
-    let ours = std::fs::read(&object).map_err(|e| format!("{}: {e}", object.display()))?;
-    let theirs =
-        std::fs::read(&rust_object).map_err(|e| format!("{}: {e}", rust_object.display()))?;
-    if ours != theirs {
-        return Err(format!(
-            "objects differ ({} bytes from the Rust-free vesper, {} from Rust)",
-            ours.len(),
-            theirs.len()
-        ));
-    }
+    compare_cli_object(TRIPLE, &object, &rust_object)?;
     let stage2_exe = dir.join("stage2");
     checked(
         Command::new(LINKER)
@@ -2428,17 +2644,7 @@ fn cli_single_compare(
             .arg("-o")
             .arg(&rust_exe),
     )?;
-    let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
-    if (defined_status && ours.0 != theirs.0) || ours.1 != theirs.1 {
-        return Err(format!(
-            "executables differ: ours exits {:?} printing {:?}, Rust's exits {:?} printing {:?}",
-            ours.0,
-            String::from_utf8_lossy(&ours.1),
-            theirs.0,
-            String::from_utf8_lossy(&theirs.1)
-        ));
-    }
-    Ok(())
+    compare_executables(&stage2_exe, &rust_exe, defined_status)
 }
 
 /// A single source file both `vesper`s refuse: the same message and status,
@@ -2463,7 +2669,9 @@ fn cli_single_error(
         .arg(&host)
         .arg("-o")
         .arg(scratch.join(name).join("rust")))?;
-    if String::from_utf8_lossy(&ours.stderr).contains(SINGLE_FILE_DECLINE) {
+    if Backend::from_environment()? != Backend::Sh7
+        && String::from_utf8_lossy(&ours.stderr).contains(SINGLE_FILE_DECLINE)
+    {
         return Ok(());
     }
     if (&ours.stdout, &ours.stderr, ours.status.code())
@@ -2488,19 +2696,7 @@ fn cli_single_error(
 
 #[test]
 fn rust_free_vesper_builds_single_files_like_rust() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2544,6 +2740,7 @@ fn rust_free_vesper_builds_single_files_like_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(SINGLE_FILES.len() + SINGLE_FILE_ERRORS.len());
 }
 
 /// Library fixtures for `vesper build --lib` (#2918): one ABI v1 library
@@ -2619,7 +2816,11 @@ fn cli_lib_compare(
         &theirs,
         &theirs_dir.join(LIB_OUTPUTS[0]).display().to_string(),
     );
-    if !ours.stderr.is_empty() || ours_line != theirs_line {
+    if !ours.status.success()
+        || !theirs.status.success()
+        || !ours.stderr.is_empty()
+        || ours_line != theirs_line
+    {
         return Err(format!(
             "ours printed {ours_line:?} {:?}, Rust's {theirs_line:?} {:?}",
             String::from_utf8_lossy(&ours.stderr),
@@ -2627,6 +2828,10 @@ fn cli_lib_compare(
         ));
     }
     for file in LIB_OUTPUTS {
+        if *file == LIB_OUTPUTS[0] {
+            compare_cli_object(TRIPLE, &ours_dir.join(file), &theirs_dir.join(file))?;
+            continue;
+        }
         let a = std::fs::read(ours_dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
         let b = std::fs::read(theirs_dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
         if a != b {
@@ -2647,16 +2852,7 @@ const HANDLER_LIBRARY: &str = "pub linear effect Counter {\n    fn next() -> i64
 
 #[test]
 fn rust_free_vesper_build_lib_no_opt_handler_builds() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2706,28 +2902,21 @@ fn rust_free_vesper_build_lib_no_opt_handler_builds() {
     assert!(theirs.status.success());
     let object = std::fs::read(dir.join("ours.o")).unwrap();
     assert!(!object.is_empty(), "no object was written");
+    if Backend::from_environment().unwrap() == Backend::Sh7 {
+        compare_cli_object(TRIPLE, &dir.join("ours.o"), &dir.join("theirs.o")).unwrap();
+    }
     assert_eq!(
         std::fs::read(dir.join("ours.json")).unwrap(),
         std::fs::read(dir.join("theirs.json")).unwrap(),
         "the interface differs"
     );
     let _ = std::fs::remove_dir_all(&scratch);
+    report_cli_comparisons(1);
 }
 
 #[test]
 fn rust_free_vesper_build_lib_matches_rust() {
-    let cli = env_path(STAGE2_CLI_ENV);
-    let compiler = env_path(vesper_port_harness::COMPILER_ENV);
-    let (Some(cli), Some(compiler)) = (cli, compiler) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2773,23 +2962,12 @@ fn rust_free_vesper_build_lib_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(LIB_FIXTURES.len());
 }
 
 #[test]
 fn rust_free_vesper_emit_object_matches_rust() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2831,14 +3009,8 @@ fn rust_free_vesper_emit_object_matches_rust() {
     ) {
         failures.push(e);
     } else {
-        let ours = std::fs::read(&stage2_obj).unwrap_or_default();
-        let theirs = std::fs::read(&rust_obj).unwrap_or_default();
-        if ours != theirs {
-            failures.push(format!(
-                "emit --emit object differs ({} bytes from Stage 2, {} from Rust)",
-                ours.len(),
-                theirs.len()
-            ));
+        if let Err(e) = compare_emitted_main(&stage2_obj, &rust_obj) {
+            failures.push(format!("emit --emit object: {e}"));
         }
         let link_plan = scratch.join(name).join("stage2.o.link");
         if link_plan.exists() {
@@ -2871,25 +3043,24 @@ fn rust_free_vesper_emit_object_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(1);
 }
 
-/// The bare-metal triples `emit` takes like any `--target` (Rust compiles
-/// the hosted object for the ISA; the aarch64 one has no object format and
-/// fails in the same words).
-const BARE_METAL_TRIPLES: &[&str] = &["riscv64imac-unknown-none-elf", "aarch64-unknown-none"];
+/// Unlike a freestanding image, `emit` produces a hosted object for an
+/// explicit ELF triple. Exercise the compatible Linux ABI on configured
+/// cross runners. Without an object format, construction must fail.
+const BARE_METAL_TRIPLES: &[(&str, Option<&str>)] = &[
+    (
+        foreign_object::RISCV_BARE,
+        Some(foreign_object::RISCV_LINUX),
+    ),
+    (foreign_object::ARM_ELF, Some(foreign_object::ARM_LINUX)),
+    (foreign_object::ARM_BARE, None),
+];
 
 #[test]
 fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!("skipped: set {STAGE2_CLI_ENV} and the Rust compiler");
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -2900,8 +3071,10 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
     let name = SINGLE_FILES[0].0;
     let (guest, host) = single_input(name, &scratch).unwrap();
     let mut failures = Vec::new();
-    for triple in BARE_METAL_TRIPLES {
-        for emit in ["object", "clif"] {
+    let runners = cross_runner::configured().expect("cross-target execution tools");
+    let mut cases = 0;
+    for &(triple, abi) in BARE_METAL_TRIPLES {
+        for emit in EMIT_FORMATS {
             let ours_path = scratch.join(name).join(format!("ours-{triple}.o"));
             let theirs_path = scratch.join(name).join(format!("theirs-{triple}.o"));
             let mut ours_args = vec!["emit", "--emit", emit, "--target", triple, guest.as_str()];
@@ -2910,13 +3083,15 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
             theirs
                 .args(["emit", "--emit", emit, "--target", triple])
                 .arg(&host);
-            if emit == "object" {
+            if emit == EMIT_OBJECT {
                 ours_args.extend(["-o", guest_out.as_str()]);
                 theirs.arg("-o").arg(&theirs_path);
             }
             let ours = stage2_cli(&wasmtime, &cli, &scratch, &ours_args).unwrap();
             let theirs = run(&mut theirs).unwrap();
-            if ours.status.success() != theirs.status.success()
+            if theirs.status.success() != abi.is_some()
+                || theirs.status.code().is_none()
+                || ours.status.code() != theirs.status.code()
                 || ours.stdout != theirs.stdout
                 || ours.stderr != theirs.stderr
             {
@@ -2935,13 +3110,24 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
                         .collect::<String>(),
                     String::from_utf8_lossy(&theirs.stderr)
                 ));
-            } else if emit == "object"
-                && theirs.status.success()
-                && std::fs::read(&ours_path).unwrap_or_default()
-                    != std::fs::read(&theirs_path).unwrap_or_default()
+            } else if emit == EMIT_OBJECT
+                && let Some(target) = abi
             {
-                failures.push(format!("{triple} object differs"));
+                if let Err(e) = compare_cli_object(triple, &ours_path, &theirs_path) {
+                    failures.push(format!("{triple}: {e}"));
+                } else if let Some(runner) = runners.get(target) {
+                    let dir = scratch.join(triple);
+                    std::fs::create_dir(&dir).unwrap();
+                    if let Err(e) = runner.compare(&dir, &ours_path, &theirs_path, &[]) {
+                        failures.push(format!("{triple}: {e}"));
+                    }
+                }
+            } else if emit == EMIT_OBJECT && !theirs.status.success() && ours_path.exists() {
+                failures.push(format!("{triple}: failed emission left an object"));
+            } else if emit == EMIT_CLIF && theirs.status.success() && ours.stdout.is_empty() {
+                failures.push(format!("{triple}: empty CLIF"));
             }
+            cases += 1;
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -2951,6 +3137,7 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(cases);
 }
 
 /// The optimizer flag sets `emit --emit object|clif` takes (`build` refuses
@@ -2960,23 +3147,11 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
 const OPTIMIZER_FLAGS: &[&[&str]] = &[&[], &["--no-ast-opt"], &["--no-ir-opt"], &["--no-opt"]];
 
 /// `emit --emit object` and `--emit clif` under each [`OPTIMIZER_FLAGS`] set
-/// must equal the Rust compiler's, or the Rust-free `vesper` declines (the
-/// unoptimized CLIF text is not built there).
+/// must match the reference. Only reference-mode runs may decline
+/// unoptimized CLIF.
 #[test]
 fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -3016,16 +3191,8 @@ fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
             continue;
         }
         answered += 1;
-        let (a, b) = (
-            std::fs::read(&stage2_obj).unwrap_or_default(),
-            std::fs::read(&rust_obj).unwrap_or_default(),
-        );
-        if a != b {
-            failures.push(format!(
-                "emit --emit object {flags:?} differs ({} bytes from Stage 2, {} from Rust)",
-                a.len(),
-                b.len()
-            ));
+        if let Err(e) = compare_emitted_main(&stage2_obj, &rust_obj) {
+            failures.push(format!("emit --emit object {flags:?}: {e}"));
         }
         // The CLIF text (stdout): the optimized build's only.
         let mut clif_args = vec!["emit", "--emit", "clif", "--target", TRIPLE];
@@ -3038,7 +3205,14 @@ fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
             .arg(&host))
         .unwrap();
         let declined = String::from_utf8_lossy(&ours.stderr).contains(SINGLE_FILE_DECLINE);
-        if !declined && (ours.status.code() != theirs.status.code() || ours.stdout != theirs.stdout)
+        if Backend::from_environment().unwrap() == Backend::Sh7 && declined {
+            failures.push(format!("SH7 declined emit --emit clif {flags:?}"));
+        } else if !declined
+            && (!ours.status.success()
+                || !theirs.status.success()
+                || ours.stdout.is_empty()
+                || ours.stdout != theirs.stdout
+                || ours.stderr != theirs.stderr)
         {
             failures.push(format!("emit --emit clif {flags:?} differs from Rust's"));
         }
@@ -3051,23 +3225,12 @@ fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(answered);
 }
 
 #[test]
 fn rust_free_vesper_emit_clif_matches_rust() {
-    let (Some(cli), Some(compiler)) = (
-        env_path(STAGE2_CLI_ENV),
-        env_path(vesper_port_harness::COMPILER_ENV),
-    ) else {
-        assert!(
-            !bazel(),
-            "{STAGE2_CLI_ENV} and {} must be set under Bazel",
-            vesper_port_harness::COMPILER_ENV
-        );
-        eprintln!(
-            "skipped: set {STAGE2_CLI_ENV} (//:vesper-cli.wasm) and {} (the Rust compiler)",
-            vesper_port_harness::COMPILER_ENV
-        );
+    let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
         return;
     };
     let wasmtime = stage2::wasmtime();
@@ -3096,7 +3259,7 @@ fn rust_free_vesper_emit_clif_matches_rust() {
             String::from_utf8_lossy(&ours_stdout.stderr),
             String::from_utf8_lossy(&theirs_stdout.stderr)
         ));
-    } else if ours_stdout.stdout != theirs_stdout.stdout {
+    } else if ours_stdout.stdout.is_empty() || ours_stdout.stdout != theirs_stdout.stdout {
         failures.push(format!(
             "emit --emit clif stdout differs ({} bytes from Stage 2, {} from Rust)",
             ours_stdout.stdout.len(),
@@ -3142,9 +3305,9 @@ fn rust_free_vesper_emit_clif_matches_rust() {
     ) {
         failures.push(e);
     } else {
-        let ours = std::fs::read(&stage2_clif).unwrap_or_default();
-        let theirs = std::fs::read(&rust_clif).unwrap_or_default();
-        if ours != theirs {
+        let ours = std::fs::read(&stage2_clif).unwrap();
+        let theirs = std::fs::read(&rust_clif).unwrap();
+        if ours.is_empty() || ours != theirs {
             failures.push(format!(
                 "emit --emit clif -o differs ({} bytes from Stage 2, {} from Rust)",
                 ours.len(),
@@ -3159,4 +3322,5 @@ fn rust_free_vesper_emit_clif_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(1);
 }
