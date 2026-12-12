@@ -176,13 +176,19 @@ They derive membership of executed writes in the list the scan computes.
 the Stage 2 lookup of the most recent binding. A move at the empty
 path consumes a whole owner. Moving a field still leaves the binding
 visible. `performs_region` proves the brand of pending addresses by
-induction on execution. `owners_exhausted` then derives an empty list
-of pending cells at rewind from either successful ownership scan and
-the typing relation `OwnedBy`. The relation requires each pending cell
-to have a visible owner, possibly inside nested storage or a product.
-The comparisons are finite. A universal proof that both executable
-compilers translate their ASTs to these rules, preserve `OwnedBy`
-across moves, and discharge the other typing premises remains open.
+induction on execution.
+
+`performs_tracked` follows each new linear address through local bindings
+and temporary operands. A whole move hides the old value. Pair formation,
+destructuring and taking a cell keep the owners of the remaining fields.
+`shadow_clear` and `spent_clear` use the move paths and the erased type
+to exclude loss of a live cell on rebinding and scope exit. At a statement
+boundary there are no temporaries, so `at_boundary` derives `OwnedBy`
+for the rows computed from the surviving locals. `owners_exhausted` gives
+an empty pending list when either ownership scan accepts. The execution
+rules no longer assume `OwnedBy` at the cut. A universal proof that the
+executable compilers translate every AST to these rules and satisfy their
+typing and execution premises remains open.
 
 The evaluator and JIT register linear byte allocations and detect outstanding
 obligations on rewind, close and abandoned execution. Native lowering
@@ -234,7 +240,9 @@ for [storage](../../tests/regions/storage.ves), [unique](../../tests/regions/uni
 [sequence growth](../../tests/regions/growth.ves),
 [consuming both sides of a checkpoint](../../tests/regions/consumed.ves),
 [nested tuple moves](../../tests/regions/nested_take.ves),
-[a pure closure crossing shadowed regions](../../tests/regions/identity.ves) and
+[a pure closure crossing shadowed regions](../../tests/regions/identity.ves),
+[repeated slot updates in a loop](../../tests/regions/churn.ves),
+[slot reuse above byte 2,048](../../tests/regions/wide.ves) and
 [reusing a frame after rewind](../../tests/regions/reuse.ves).
 Rewind restores the saved cursor exactly. It cannot reclaim an older slot
 just because taking newer elements exposed it at the end of the region.
@@ -250,14 +258,33 @@ produce a stale-handle diagnostic in the evaluator and JIT, an
 `unreachable` trap in Wasm, and status 70 from the Stage 2 native object.
 The latter reports status only.
 
-The standalone native backend uses a 2 KiB lexical frame limit, accepts
-two distinct borrowed regions, and needs a statically replayable allocation
-timeline for destructive operations. The planner tracks allocation
+The loop test exposed an ordinary Wasm return that reset the heap while
+the free list still pointed into the discarded range. A second region
+could overwrite a recycled slot with its own allocation table. The
+backend now removes those entries before restoring the cursor. Older
+free slots remain available. The smaller `region-scalar-reclamation`
+case and the loop program both trapped before this change and return
+42 with the rebuilt Wasm backend.
+
+Standalone native objects encode an aligned payload offset and the
+generation word index in 21 bits, leaving 42 bits for the epoch and one
+for vacancy. The indexed-reference tag uses the low bit of the payload
+offset. This addresses the full 4 KiB frame. The target still checks the
+combined size of the region, stack homes, alignment and spills. The
+wide example failed to compile with the earlier 2 KiB limit. Passing its
+retired key to lookup after reuse gives status 70.
+
+The native compiler accepts two distinct borrowed regions and needs a
+statically replayable timeline for reclamation. The planner tracks allocation
 identities through nested tuple operands and destructuring. It reserves
 the peak live prefix of a proven timeline. The reuse example allocates
-three 680-byte collections successively while preserving an older box.
+three 1,416-byte collections successively while preserving an older box.
 Summing all sites used to reject this example. Shared frames still
-reserve the sum of their allocation sites. The backend can inline a
+reserve the sum of their allocation sites. The planner checks each
+block that charges a frame for a path back to itself, including charges
+through borrowed calls. A loop can now update a preallocated arena.
+The timeline for reclamation still requires cursor changes to occur
+in a single execution of the entry block. The backend can inline a
 local copy closure reading an integer through a region handle, checking
 the generation on invocation. Indirect calls in shared frames require
 a closed empty effect row after this expansion. A pure identity closure
@@ -425,13 +452,16 @@ the original and guard addresses. Native execution remains pending on
   `cargo +1.100.0 test --locked -p vesper --lib -- --test-threads=1 --nocapture`
   passed all 188 library tests.
 - `VESPER_LEAN=/tmp/lean-4.35.0-linux/bin/lean cargo +1.100.0 test --locked -p vesper --lib regions::proof::checked_type_trees_agree_with_lean -- --exact --nocapture`
-  passed for 1,882 checked type and label pairs with 160 distinct
-  reductions, 24 live ownership tables (two E0795 rejections),
-  55 scoped bodies, 151 ordered lists of diagnostic locations,
-  202 distinct write decisions and 39 rewind sites.
-  Thirteen passed, twenty-one failed a write or use check
-  and five had no direct live mark. The CLI audit checked 124 theorems
-  against the permitted standard axioms.
+  passed for 2,404 checked type and label pairs with 169 distinct
+  reductions, 26 live ownership tables (two E0795 rejections),
+  60 scoped bodies, 168 ordered lists of diagnostic locations,
+  229 distinct write decisions and 40 rewind sites.
+  Fourteen passed, twenty-one failed a write or use check
+  and five had no direct live mark. The CLI audit checked 137 theorems
+  against the permitted standard axioms. Both CLIs also agreed byte for
+  byte on twelve scope-exit and shadowing checks for linear refs, slices
+  and slots. Six rejected with E0302. Kernel reduction checked the
+  corresponding `canBind` and `spent` decisions.
 - With `VESPER` set to the absolute path of `target/debug/vesper` and
   `VESPER_LEAN` set as above, the following passed all 47 tests.
 
@@ -452,7 +482,7 @@ the original and guard addresses. Native execution remains pending on
 - `aspect crate alloc check` passed and detected the deliberately divergent
   placement, watermark and vector builds.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_run region_payloads_match_rust -- --exact --nocapture`
-  passed all 120 comparisons of the Rust and Vesper evaluators on 20
+  passed all 132 comparisons of the Rust and Vesper evaluators on 22
   programs with six optimizer and fuel configurations, with no declines.
   Concurrent JIT and CLI builds exceeded the host memory limit. The
   evaluator test uses the smaller Place IR harness and the separate
@@ -482,33 +512,40 @@ the original and guard addresses. Native execution remains pending on
   matched Rust's E0302 and E0303 for dropping and moving state twice.
   It declined an abort that Rust diagnosed with E0402.
   The updated `scalar_handler_state_preserves_linear_obligations` test
-  in `self_host_checked_diagnostics` checks all four cases.
+  in `self_host_checked_diagnostics` checks all four cases. The rerun
+  passed all six tests in 1,254 seconds with
+  `cargo +1.100.0 test --locked -p vesper --test self_host_checked_diagnostics -- ownership_rules_certify_or_decline linear_sources_match_or_decline scalar_handler_state_preserves_linear_obligations region_ownership_diagnostics_match_rust region_argument_diagnostics_match_rust region_operation_errors_match_rust --test-threads=1 --nocapture`.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_check_post_checks output_rewinds_report_only_proven_rejections -- --exact --nocapture`
   passed in 1,312 seconds. A Wasm probe of `checked_all` matched all
   171 bytes for the E0796 output publication and 129 bytes for a missing
   assignment (E1595). The two CLIs reported E0796 at 195..221 with
   the related rewind at 231..250 in `reject_out.ves`.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_preserves_region_runtime_across_reclamation_and_copy_reads -- --exact --nocapture`
-  passed with fifteen valid programs, fourteen [rewind
+  passed with seventeen valid programs, fourteen [rewind
   rejections](../../tests/regions/rewind_cases.txt), three extra E0796
   cases for sequence growth, publication and state, malformed `NodeId`
   arity (E0797), a cross-brand argument (E0792), a live nested payload
   (E0795), a latent brand (E0791), two E0799 rejections and three
   stale handle traps. The new consuming example initially
   returned a signed 42 to the unsigned Wasm gate. It now uses the same
-  unsigned result type as the other fixtures. All fifteen examples passed
+  unsigned result type as the other fixtures. All seventeen examples passed
   Stage 2 `vesper check <file> --json`, `vesper run <file>` and
   `vesper jit <file>`. Running
   `vesper build <file> --target wasm32-wasip2 -o <out.wasm>`
   and `wasmtime run --invoke 'main()' <out.wasm>` reproduced all
-  fifteen results and all three traps.
+  sixteen results and all three traps before the Wasm return fix. The
+  seventeenth program, `churn.ves`, passed the rebuilt seed gate and
+  a direct Stage 2 build. The smaller scalar-return test also passed
+  a direct build.
 - `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
   passed. The native corpus compiled 164/164 objects per target on
   x86-64 and arm64 Linux, x86-64 and arm64 macOS and x86-64 Windows MSVC.
   The new region objects were linked and executed on x86-64 Linux.
-  `aspect ci qualify-cranelift-replacements` passed in 31 minutes 2 seconds.
-  All fifteen positive region fixtures, two additional closure and lexical
-  identity cases and three fault cases ran on Linux. All 9,600 AArch64
+  `aspect ci qualify-cranelift-replacements` passed in 6 minutes 38 seconds
+  with the loop changes. All seventeen positive region fixtures, two
+  additional closure and lexical identity cases and four fault cases
+  ran on Linux. Two attempts to repeat an allocation in a loop were
+  declined, including a call charging the caller's frame. All 9,600 AArch64
   comparisons passed under QEMU. This required `binutils-aarch64-linux-gnu`
   and `qemu-user` in addition to Wasmtime.
 - The expanded Stage 2 CLI runs caught several failures. The `generic.ves`
@@ -546,7 +583,11 @@ the original and guard addresses. Native execution remains pending on
   reserved range. Wide entry builds reserve 512 MiB. The CLI log went
   from `front_reset=OVERFLOW` at 3,710 MiB to `front_reset=ok` at
   1,565 MiB before type checking. The front-end gate checks the reset.
-  Full reruns are pending.
+  The test-engine rerun passed all four tests in 2,378 seconds with
+  1,823 answers, zero differences and 740 declines. All four examples
+  from [#7487](https://github.com/robot-head/vesper/issues/7487) passed
+  `vesper check <file> --json` in both CLIs and
+  `vesper test <file> --no-cache --json` in the rebuilt Stage 2 CLI.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_breadth -- --test-threads=1`
   passed all 18 tests in 536 seconds. The empty Place IR now serializes
   86 words. A standalone evaluator run over the same
@@ -563,7 +604,9 @@ the original and guard addresses. Native execution remains pending on
   spans on both compilers. The shared sequence parameter enters an owning frame
   instead of the push path. The guard in `generators.ves` dates to
   `2466fce8a` and is also changed in [PR #7436](https://github.com/robot-head/vesper/pull/7436).
-  No generator changes from that branch are included here.
+  All sixteen failing tests also failed in a 466-second control run
+  against the Stage 2 packages at `4b5f9655b`. No generator changes
+  from that branch are included here.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_self_compilation_fixed_point -- --exact --nocapture`
   passed in 2,253 seconds on stable inputs at `186745bd2`. Both raw
   and precompiled Wasmtime reproduced the 18,697,356-byte compiler,
@@ -571,12 +614,16 @@ the original and guard addresses. Native execution remains pending on
   edits. A later run also passed in 4,815 seconds and reproduced
   18,734,314 bytes with SHA-256
   `74844020ac90dc01fdf60c7175c51f9a4e35502c3196b42a4ad834aca3725b31`.
-  Some source edits overlapped its package probes. A separate run on
-  stable sources is in progress.
+  Some source edits overlapped its package probes. Another run passed
+  in 5,318 seconds across edits. On the stable compiler sources at
+  `4aa7dd06b`, the full test passed in 1,781 seconds, including all
+  package probes. B and C matched at 18,752,473 bytes with SHA-256
+  `734b40f51ac070b09e12e9e304a58c5fff63c2298beb3e1c166cd74ea644172f`.
+  The change to Wasm return handling requires a new run.
 - `vesper check crates/vesper-alloc/vesper` passed. Splitting the allocator
   into eleven modules cleared the token and recursion limits. Stage 2
-  `vesper lint <file> --json` reported thirteen checked and 68 partial results
-  without findings across 92 files. Eight intentional
+  `vesper lint <file> --json` reported fourteen checked and 70 partial results
+  without findings across 95 files. Eight intentional
   rejection cases produced E0402, E0791, E0792, E0796 or E0799.
   The linter declines composite tuple construction for `nested_take.ves`
   even with an explicit type, as well as two negative fixtures.
