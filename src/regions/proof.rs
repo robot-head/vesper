@@ -585,12 +585,33 @@ fn checked_type_trees_agree_with_lean() {
         "r.rewind(sink m); r.rewind(sink m); r.get(keep)",
         "let n = r.checkpoint(); let m = n; r.rewind(sink m); r.get(keep)",
         "r.commit(sink m); let m = r.checkpoint(); r.rewind(sink m); r.get(keep)",
+        "let x = r.box(2); let n = r.checkpoint(); let y = x; r.rewind(sink n); let v = r.get(y); r.rewind(sink m); v",
+        "let x = r.box(2); let n = r.checkpoint(); let y = x; r.rewind(sink n); r.rewind(sink m); r.get(y)",
+        "let n = r.checkpoint(); let x = r.box(2); r.commit(sink n); let n = r.checkpoint(); let y = x; r.rewind(sink n); r.rewind(sink m); r.get(y)",
     ]) {
         let parsed = crate::parser::parse(&format!(
             "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
         ));
         assert!(parsed.diagnostics.is_empty(), "{body}");
         audit_intervals(&parsed.module, &mut scans, &mut owners);
+    }
+    // Keep both brands live at once. A reference allocated under the
+    // outer mark is old for the inner one, even through a tuple binding.
+    for (result, accepted) in [("s.get(y)", true), ("r.get(x)", false)] {
+        let parsed = crate::parser::parse(&format!(
+            "fn main() -> i64 {{ region r {{ region s {{
+                let keep = s.ref(42); let a = r.checkpoint(); let b = s.checkpoint();
+                let (x, y) = (r.ref(1), keep);
+                s.rewind(sink b); r.rewind(sink a); {result}
+            }} }} }}"
+        ));
+        assert!(parsed.diagnostics.is_empty(), "{result}");
+        let start = scans.len();
+        audit_intervals(&parsed.module, &mut scans, &mut owners);
+        let pair = &scans[start..];
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].result, Some(true));
+        assert_eq!(pair[1].result, Some(accepted));
     }
     let rejected = owners.iter().filter(|table| table.rejected).count();
     assert!(rejected > 0 && rejected < owners.len());
@@ -637,6 +658,11 @@ fn checked_type_trees_agree_with_lean() {
         writeln!(
             audit,
             "example : decideRewind {code} {owner_rows} = {verdict} := rfl"
+        )
+        .unwrap();
+        writeln!(
+            audit,
+            "example : tableDecision {code} {owner_rows} = {verdict} := rfl"
         )
         .unwrap();
     }
