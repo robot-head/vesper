@@ -143,6 +143,7 @@ fn main() -> i64 {
     ("consumed", include_str!("regions/consumed.ves"), "42"),
     ("nested_take", include_str!("regions/nested_take.ves"), "42"),
     ("reuse", include_str!("regions/reuse.ves"), "42"),
+    ("identity", include_str!("regions/identity.ves"), "42"),
     (
         "generic_copy",
         include_str!("regions/generic_copy.ves"),

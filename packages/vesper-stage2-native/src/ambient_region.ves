@@ -264,7 +264,14 @@ fn nested_region(
             Option::Some(region) => region,
             Option::None => return Option::None,
         };
-        if nested.capability == scope.capability {
+        // Inside a shadowing block the written label selects its own
+        // binder. Only the normalized brand can still name the outer one.
+        let outer = if nested.capability == scope.capability {
+            scope.brand
+        } else {
+            scope.capability
+        };
+        if outer == 0 {
             return Option::None;
         }
         let index = lifted_function(in low, h.body, in HANDLER_BODY_PREFIX);
@@ -273,7 +280,7 @@ fn nested_region(
         }
         let body = low.ast.function(index);
         let inner = RegionScope {
-            capability: scope.capability,
+            capability: outer,
             capacity: scope.capacity,
             borrowed: nested.capability,
             brand: scope.brand,
@@ -397,16 +404,19 @@ fn summarize(
                     Op::Call => call_usage(in low, inst, scope, in rows, next, inout remaining),
                     Op::Handle =>
                         nested_region(in low, inst, scope, in rows, next, inout remaining),
-                    // An inlined read-only closure can observe this frame
-                    // but never extends its allocation timeline. Lowering
-                    // refuses unexpanded indirect calls in shared frames.
+                    // Pure closures have no region access. A closure with
+                    // a region effect must expand to a read-only operation
+                    // before lowering an indirect call in a shared frame.
                     Op::Closure => {
                         let arrow = low.ctx.types.node(inst.ty);
-                        if arrow.kind != TyKind::Fn || !region_only(in low, arrow.r2) {
+                        if arrow.kind != TyKind::Fn
+                            || (arrow.r2 != low.ctx.types.empty_row
+                                && !region_only(in low, arrow.r2))
+                        {
                             return Option::None;
                         }
                         let mut usage = empty_usage();
-                        usage.accessed = true;
+                        usage.accessed = arrow.r2 != low.ctx.types.empty_row;
                         Option::Some(usage)
                     },
                     Op::Indirect => Option::Some(empty_usage()),

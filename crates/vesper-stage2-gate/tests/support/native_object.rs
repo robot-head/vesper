@@ -2225,23 +2225,26 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ),
     ];
     let regions = [
-        ("slots.ves", 42),
-        ("cycle.ves", 42),
-        ("storage.ves", 42),
-        ("unique.ves", 42),
-        ("partial.ves", 42),
-        ("first.ves", 42),
-        ("nested.ves", 42),
-        ("captured.ves", 42),
-        ("generic_copy.ves", 42),
-        ("explicit.ves", 42),
-        ("growth.ves", 42),
-        ("consumed.ves", 42),
-        ("nested_take.ves", 42),
-        ("reuse.ves", 42),
-        ("stale_key.ves", REGION_FAULT_STATUS),
-        ("stale_capture.ves", REGION_FAULT_STATUS),
-        ("stale_growth.ves", REGION_FAULT_STATUS),
+        ("regions/slots.ves", 42),
+        ("regions/cycle.ves", 42),
+        ("regions/storage.ves", 42),
+        ("regions/unique.ves", 42),
+        ("regions/partial.ves", 42),
+        ("regions/first.ves", 42),
+        ("regions/nested.ves", 42),
+        ("regions/captured.ves", 42),
+        ("regions/generic_copy.ves", 42),
+        ("regions/explicit.ves", 42),
+        ("regions/growth.ves", 42),
+        ("regions/consumed.ves", 42),
+        ("regions/nested_take.ves", 42),
+        ("regions/reuse.ves", 42),
+        ("regions/identity.ves", 42),
+        ("regions/stale_key.ves", REGION_FAULT_STATUS),
+        ("regions/stale_capture.ves", REGION_FAULT_STATUS),
+        ("regions/stale_growth.ves", REGION_FAULT_STATUS),
+        ("vesper/regions/closure_region_annotation.ves", 5),
+        ("vesper/regions/lexical_evidence.ves", 42),
     ];
     for (path, expected, edit) in fixtures
         .into_iter()
@@ -2255,7 +2258,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         .chain(
             regions
                 .into_iter()
-                .map(|(name, value)| (repo().join("tests/regions").join(name), value, None)),
+                .map(|(name, value)| (repo().join("tests").join(name), value, None)),
         )
     {
         let fixture = path.display().to_string();
