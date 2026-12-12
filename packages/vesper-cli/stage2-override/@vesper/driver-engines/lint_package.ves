@@ -5,8 +5,9 @@ use @vesper/cli-commands::fmt::{lint_candidate_formats};
 use @vesper/lsp-session::{PackageSelection, package_actions};
 use @vesper/driver-front::host::{
     dh_assembled, stage2_heap_mark, stage2_heap_reset, dh_lint_expansion_matches,
-    dh_lint_package_clean, dh_lint_root_paths, dh_lint_has_sugar, dh_lint_module_base,
-    dh_session_ast, dh_session_text, dh_set_quiet, host_session_new, HostSession
+    dh_prepare_lint_graph, dh_same_lint_graph, dh_lint_package_clean, dh_lint_root_paths,
+    dh_lint_has_sugar, dh_lint_module_base, dh_session_ast, dh_session_text, dh_set_quiet,
+    host_session_new, HostSession
 };
 use @vesper/driver-front::lint_sugar::{LintSugarGraph};
 use @vesper/driver-front::load::{
@@ -14,10 +15,11 @@ use @vesper/driver-front::load::{
     read_lint_package_graph, read_lint_test_graph, has_dev_catalog, is_lint_suite, lint_suite_paths
 };
 use @vesper/lint-engine::{
-    LintRun, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT, collect_authority,
-    lint_prepare_checked_graph, lint_prepare_package_with_authority, lint_prepare_with_provenance,
-    lint_prepare_package_body, lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent,
-    lens_candidate, package_sugar_choices, read_generated_ranges, changed_test_items
+    LintRun, lint_report_limit, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT,
+    collect_authority, lint_prepare_checked_graph, lint_prepare_package_with_authority,
+    lint_prepare_with_provenance, lint_prepare_package_body, lint_source_limit_run,
+    lint_sugar_world, checked_sugar_equivalent, lens_candidate, package_sugar_choices,
+    read_generated_ranges, changed_test_items
 };
 use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use self::lint_transaction::{PackageEdit};
@@ -39,6 +41,7 @@ pub fn lint_checked_package(
     semver_safe: bool,
     report_authority: bool,
     known_permissions: bool,
+    in checked_sessions: Slice[HostSession],
     inout expected_expansion: ChunkSeq[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let canonical = handle Fail[IoError] in {
@@ -67,7 +70,11 @@ pub fn lint_checked_package(
         windows,
         in file.as_slice(),
         in source,
-        MAX_SOURCE_BYTES,
+        if fix {
+            MAX_SOURCE_BYTES
+        } else {
+            lint_report_limit()
+        },
         inout lint
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
@@ -78,6 +85,48 @@ pub fn lint_checked_package(
                     return Option::None;
                 },
             };
+            // Reuse the package check only for an identical assembly input,
+            // including target and foreign declarations. A test suite or a
+            // changed dependency gets its own check.
+            if !fix {
+                if let Option::Some(prior) = checked_sessions.try_get(0) {
+                    if dh_same_lint_graph(in prior, in bytes.as_slice()) {
+                        let checked_module = lint_checked_module(
+                            in prior,
+                            in file.as_slice(),
+                            in source,
+                            native_regions_for_target(in target)
+                        );
+                        let mut unused = ChunkSeq::with_capacity[u8](info.manifest.len());
+                        let complete = match checked_module {
+                            Option::Some(module) =>
+                                collect_authority(
+                                    in info.manifest.as_slice(),
+                                    in module.ast,
+                                    inout unused
+                                ),
+                            Option::None => false,
+                        };
+                        if !report_authority {
+                            unused.clear();
+                        }
+                        return Option::Some(lint_prepare_package_with_authority(
+                            in source,
+                            json,
+                            in config,
+                            in info.imports,
+                            in info.candidates,
+                            complete,
+                            in unused.as_slice(),
+                            in generated.as_slice(),
+                            false,
+                            false,
+                            in checked_module,
+                            inout expected_expansion
+                        ));
+                    }
+                }
+            }
             let mut unused = ChunkSeq::with_capacity[u8](info.manifest.len());
             // The checker and the standalone lint lowerer each need a large
             // temporary arena. Keep only the validated catalog and authority
@@ -92,7 +141,15 @@ pub fn lint_checked_package(
                 );
                 dh_set_quiet(inout session);
                 if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
-                    && dh_lint_package_clean(in session)
+                    && dh_prepare_lint_graph(
+                        inout session,
+                        if fix {
+                            MAX_SOURCE_BYTES
+                        } else {
+                            lint_report_limit()
+                        },
+                        !fix
+                    )
                 {
                     match dh_session_ast(in session, in "") {
                         Option::Some(ast) =>
@@ -144,6 +201,7 @@ pub fn lint_checked_package(
                         return Option::None;
                     }
                     return Option::Some(LintRun {
+                        partial: buffers.partial,
                         declined: false,
                         stdout: ChunkSeq::new[u8](),
                         candidate: ChunkSeq::new[u8](),
@@ -156,6 +214,7 @@ pub fn lint_checked_package(
                 }
                 expected_expansion.extend(in buffers.expansion.as_slice());
                 return Option::Some(LintRun {
+                    partial: buffers.partial,
                     declined: false,
                     stdout: buffers.report,
                     candidate: buffers.candidate,
@@ -422,6 +481,9 @@ pub copy enum PackagePaths {
     LintPathsOrdinary,
     LintPathsSugar,
     LintPathsInvalidGraph,
+    LintPathsLoadFailed,
+    LintPathsAssemblyFailed,
+    LintPathsCheckFailed,
     LintPathsSourceLimit
 }
 
@@ -431,6 +493,7 @@ pub fn lint_package_paths(
     windows: bool,
     inout paths: ChunkSeq[u8],
     capacity: u64,
+    budget: u64,
     in manifest: Slice[u8],
     inout buffers: BatchBuffers
 ) -> PackagePaths eff [Ffi[StdFs]] {
@@ -442,7 +505,7 @@ pub fn lint_package_paths(
         in target,
         windows,
         sink ChunkSeq::new[SourceOverlay](),
-        MAX_SOURCE_BYTES
+        budget
     ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let found = dh_lint_root_paths(in bytes.as_slice());
@@ -452,9 +515,9 @@ pub fn lint_package_paths(
             }
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
-            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
-                && dh_lint_package_clean(in session)
-            {
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
+                PackagePaths::LintPathsAssemblyFailed
+            } else if dh_prepare_lint_graph(inout session, budget, budget > MAX_SOURCE_BYTES) {
                 paths.extend(in found.as_slice());
                 let suites = lint_suite_paths(in root, windows);
                 let count = found.as_slice().try_read_u64_le(0).unwrap_or(0);
@@ -489,13 +552,24 @@ pub fn lint_package_paths(
                     PackagePaths::LintPathsOrdinary
                 }
             } else {
-                PackagePaths::LintPathsInvalidGraph
+                PackagePaths::LintPathsCheckFailed
             }
+        },
+        GraphRead::GraphLoadFailed(message) | GraphRead::GraphManifestErrors(_, _, message) => {
+            if message.len() <= BATCH_REPORT_BYTES {
+                buffers.error.extend(in message.as_slice());
+            }
+            PackagePaths::LintPathsLoadFailed
         },
         GraphRead::GraphSourceLimit => PackagePaths::LintPathsSourceLimit,
         _ => PackagePaths::LintPathsInvalidGraph,
     };
-    stage2_heap_reset(scratch);
+    if budget > MAX_SOURCE_BYTES {
+        // Keep the immutable check alive across per-file scratch resets.
+        buffers.checked_sessions.push(sink session);
+    } else {
+        stage2_heap_reset(scratch);
+    }
     // A Result payload allocated in the graph arena cannot survive
     // releasing that arena, including the error text on a failed check.
     result
@@ -506,6 +580,8 @@ const BATCH_EXPANSION_BYTES: u64 = 1048576;
 const MAX_FIX_ROUNDS: u64 = 8;
 
 pub struct BatchBuffers {
+    checked_sessions: ChunkSeq[HostSession],
+    pub partial: bool,
     pub authority_complete: bool,
     pub unused: ChunkSeq[u8],
     pub report: ChunkSeq[u8],
@@ -518,6 +594,8 @@ pub struct BatchBuffers {
 
 pub fn batch_buffers() -> BatchBuffers {
     BatchBuffers {
+        checked_sessions: ChunkSeq::new[HostSession](),
+        partial: false,
         authority_complete: false,
         unused: ChunkSeq::with_capacity[u8](MAX_SOURCE_BYTES),
         report: ChunkSeq::with_capacity[u8](BATCH_REPORT_BYTES),
@@ -676,6 +754,7 @@ fn lint_plan_round(
         overlay,
         buffers.authority_complete,
         in buffers.unused.as_slice(),
+        in buffers.checked_sessions.as_slice(),
         inout expanded
     ) {
         Option::Some(run) => retain_batch_plan(in run, in expanded.as_slice(), inout buffers),
@@ -856,6 +935,7 @@ fn retain_batch_plan(in run: LintRun, in expanded: Slice[u8], inout buffers: Bat
     buffers.report.extend(in run.stdout.as_slice());
     buffers.candidate.extend(in run.candidate.as_slice());
     buffers.expansion.extend(in expanded);
+    buffers.partial = run.partial;
     buffers.denied = run.denied;
     true
 }
@@ -874,10 +954,11 @@ fn lint_batch_file(
     overlay: bool,
     authority_complete: bool,
     in unused_authority: Slice[u8],
+    in checked_sessions: Slice[HostSession],
     inout expanded: ChunkSeq[u8]
 ) -> Option[LintRun] eff [Ffi[StdFs]] {
     let generated = read_generated_ranges(in path, source.len());
-    if !has_sugar {
+    if fix && !has_sugar {
         let run = lint_prepare_package_body(
             in source,
             json,
@@ -914,6 +995,7 @@ fn lint_batch_file(
             false,
             unused_authority.len() != 0,
             false,
+            in checked_sessions,
             inout expanded
         );
     }
