@@ -54,7 +54,10 @@ The source checker requires a directly bound and consumed checkpoint in
 one block. It tracks aliases and tuple components, conservatively classifies
 other branded results created under the checkpoint, and rejects uses after
 rewind or writes that could make a discarded allocation reachable (E0796).
-It also rejects a rewind with a live linear handle of the region (E0795).
+A closure may capture a branded handle even if its own type has an empty
+effect row. The checker treats such a hidden capture under a checkpoint
+as a possible write to escaping state. It also rejects a rewind with a
+live linear handle of the region (E0795).
 This can reject safe programs, including some calls and indirect transfers
 of a watermark. The former runtime case `fault_stale.ves` now fails checking.
 
@@ -105,14 +108,21 @@ shadowing any of their names.
 The evaluator, JIT, Wasm component and Linux native executable returned 42
 for [storage](../../tests/regions/storage.ves), [unique](../../tests/regions/unique.ves),
 [slots](../../tests/regions/slots.ves), [cycle](../../tests/regions/cycle.ves)
-and [partial](../../tests/regions/partial.ves). A [retired key](../../tests/regions/stale_key.ves)
-fails with a stale-handle diagnostic in the evaluator and JIT, an
+[partial specialization](../../tests/regions/partial.ves),
+[first-element access](../../tests/regions/first.ves),
+[nested aggregates](../../tests/regions/nested.ves) and
+[closure reads](../../tests/regions/captured.ves). Both a
+[retired key](../../tests/regions/stale_key.ves) and a
+[captured reference to a retired slot](../../tests/regions/stale_capture.ves)
+produce a stale-handle diagnostic in the evaluator and JIT, an
 `unreachable` trap in Wasm, and status 70 from the Stage 2 native object.
 The latter reports status only.
 
 The standalone native backend uses a 2 KiB lexical frame limit, accepts
 two distinct borrowed regions, and needs a statically replayable allocation
-timeline for destructive operations. Its support does not extend to all
+timeline for destructive operations. It can inline a local copy closure
+reading an integer through a region handle, checking the generation on
+invocation. Its support does not extend to all
 dynamic call graphs or arbitrary region counts. Cross-target corpus object
 generation alone establishes no native execution result on those hosts.
 
@@ -188,9 +198,13 @@ the original and guard addresses. Native execution remains pending on
   field data. The self-hosted checks `region_rewinds_match_rust` and
   `ownership_programs_certify` also passed.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_preserves_region_runtime_across_reclamation_and_copy_reads -- --exact --nocapture`
-  passed, including eight E0796 rejections, two E0799 rejections and the
-  stale-key trap. The five source examples above passed Stage 2
+  passed, including [twelve E0796 rejections](../../tests/regions/rewind_cases.txt),
+  malformed `NodeId` arity (E0797), two E0799 rejections and both stale
+  handle traps. The eight source examples above passed Stage 2
   `vesper check <file> --json`, `vesper run <file>` and `vesper jit <file>`.
+  Running `vesper build <file> --target wasm32-wasip2 -o <out.wasm>`
+  and `wasmtime run --invoke 'main()' <out.wasm>` also reproduced all
+  eight results and both traps.
 - `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
   passed. The native corpus compiled 164/164 objects per target on
   x86-64 and arm64 Linux, x86-64 and arm64 macOS and x86-64 Windows MSVC.
@@ -199,7 +213,7 @@ the original and guard addresses. Native execution remains pending on
   byte under Wasmtime. The full package, runner and CLI checks are pending.
 - `vesper check crates/vesper-alloc/vesper` passed. Splitting the allocator
   into eleven modules cleared the token and recursion limits. Stage 2
-  `vesper lint <file> --json` reported six checked and 55 partial results
+  `vesper lint <file> --json` reported nine checked and 57 partial results
   without findings across the positive inputs. The three intentional
   rejection cases produced E0402 (`abandoned`) or E0799 (`reject_capture`,
   `reject_repeated`). Partial results include syntax-only lint for the
