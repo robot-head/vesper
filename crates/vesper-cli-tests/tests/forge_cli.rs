@@ -851,6 +851,81 @@ fn repeated_arguments_keep_each_value_and_position() {
 }
 
 #[test]
+fn sugar_tests_isolate_expected_errors_and_keep_policy_checks() {
+    for (source, code) in [
+        (
+            r#"sugar twice: call { rule (twice!($x:expr)) => { wrapping_add($x, $x) } }
+fn answer() -> u64 { twice!(21u64) }
+test {
+    @test(expect_error = E0200)
+    fn wrong(x: u64) -> u64 { !x }
+    @test
+    fn neighbor() -> bool { answer() == 42 }
+}"#,
+            "E0200",
+        ),
+        (
+            r#"effect Log { fn event(); }
+fn log() eff [Log] { Log::event(); }
+sugar silent: call { rule (silent!()) => { log() } }
+test {
+    @test(expect_error = E0144)
+    fn wrong() eff [Log] { silent!() }
+    @test
+    fn neighbor() -> bool { true }
+}"#,
+            "E0144",
+        ),
+    ] {
+        let fixture = Fixture::new(source);
+        for filter in [None, Some("neighbor"), Some("wrong")] {
+            let mut command = support::command(&binary());
+            command
+                .arg("test")
+                .arg(&fixture.path)
+                .args(["--json", "--no-cache"]);
+            if let Some(name) = filter {
+                command.args(["--filter", name]);
+            }
+            let result = output(&mut command);
+            let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(result.status.success(), "{source}: {report}");
+            assert_eq!(report["passed"], true, "{report}");
+            let cases = report["files"][0]["tests"].as_array().unwrap();
+            assert_eq!(
+                cases.len(),
+                if filter.is_some() { 1 } else { 2 },
+                "{report}"
+            );
+            for case in cases {
+                if let Some(name) = filter {
+                    assert_eq!(case["name"], name);
+                }
+                let attribute_line = |attribute: &str| {
+                    source
+                        .lines()
+                        .position(|line| line.trim() == attribute)
+                        .unwrap()
+                        + 1
+                };
+                assert_eq!(case["column"], 5, "{report}");
+                if case["name"] == "wrong" {
+                    assert_eq!(
+                        case["line"],
+                        attribute_line(&format!("@test(expect_error = {code})"))
+                    );
+                    assert_eq!(case["message"], format!("matched {code}"));
+                } else {
+                    assert_eq!(case["name"], "neighbor");
+                    assert_eq!(case["line"], attribute_line("@test"));
+                    assert_eq!(case["result"], "true");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn standalone_test_file_discovers_and_runs_tag_and_call_sugar_cases() {
     let fixture = Fixture::new(
         r#"sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }
