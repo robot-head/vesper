@@ -2576,17 +2576,17 @@ fn back_edge(inout ck: Ck, inout st: Proof, start: u64, end: u64) {
     }
 }
 
-// A closure or handler: followed only when nothing linear is inside it
-// or reaches into it from the bindings in scope.
+// A closure: followed when it names a linear binding or holds a linear
+// value, else only noted (a closure takes the bindings it names, so the
+// handlers around it cannot name its moves, `closure_moves`).
 fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
-    // A closure takes the bindings it names (`closure_moves`): not followed here.
     note_part_move(inout st, NONE64);
+    let mut linear = false;
     for i in 0..st.binds.len() {
         let b = bound_at(in st, i);
         // A linear binding the body does not name is not captured.
         if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
-            st.ok = false;
-            return;
+            linear = true;
         }
     }
     for i in 0..ck.exs.len() {
@@ -2596,8 +2596,7 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         let ty = ex_type(in ck, wrapping_u32(i));
         if ty != NONE32 && lin_of(inout ck, st.scope, ty) != LIN_NO {
-            st.ok = false;
-            return;
+            linear = true;
         }
     }
     // A borrowed parameter owes no consumption (`Checker::closure` binds it
@@ -2609,6 +2608,62 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
             && p.end <= ex.end
             && p.pass != P_IN
             && lin_of(inout ck, st.scope, p.ty) != LIN_NO
+        {
+            st.ok = false;
+            return;
+        }
+    }
+    if linear {
+        closure_body(inout ck, inout st, ex);
+    }
+}
+
+// Whether the closure at `ex` has a jump or handler of its own, or a
+// parameter that shadows a binding of the function.
+fn closure_unfollowed(inout ck: Ck, in st: Proof, ex: Ex) -> bool {
+    for i in 0..ck.exs.len() {
+        let inner = ck.ex(wrapping_u32(i));
+        if inner.start < ex.start || inner.end > ex.end || inner.start == ex.start {
+            continue;
+        }
+        let k = inner.kind;
+        if k == E_RETURN || k == E_BREAK || k == E_CONTINUE || k == E_TRY || k == E_HANDLE {
+            return true;
+        }
+    }
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start >= ex.start && p.end <= ex.end && find(in st, p.name) != NONE64 {
+            return true;
+        }
+    }
+    false
+}
+
+// The body of a closure that captures or holds a linear value, walked in
+// place: it consumes what it captures (`Checker::closure` exhausts the
+// captured bindings), so the captures are moved at the closure. A body the
+// walk reports on, or that leaves a capture owed, is not followed (the
+// rows of Rust name the closure's own span).
+fn closure_body(inout ck: Ck, inout st: Proof, ex: Ex) {
+    if st.loop_floor != NONE64 || closure_unfollowed(inout ck, in st, ex) {
+        st.ok = false;
+        return;
+    }
+    let before = st.unwinds.len();
+    let args = st.args;
+    st.args = wrapping_add(args, 1);
+    walk(inout ck, inout st, ex.x, true);
+    st.args = args;
+    if st.unwinds.len() != before {
+        st.ok = false;
+        return;
+    }
+    for i in 0..st.binds.len() {
+        let b = bound_at(in st, i);
+        if b.lin != LIN_NO
+            && !b.consumed
+            && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end)
         {
             st.ok = false;
             return;
