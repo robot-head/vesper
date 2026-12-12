@@ -69,7 +69,7 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{
     Names, STRUCT_BASE, NODE_ID_NAME, HELP_NODE_ID, HELP_REGION_STORAGE, HELP_WATERMARK
 };
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::types::{TyKind, TyMode, display};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
 };
@@ -129,8 +129,9 @@ use self::linear::{
     FINDING_ABORT, FINDING_BORROWED_MOVE, FINDING_BRANCH, FINDING_FROZEN, FINDING_KEPT,
     FINDING_LOAN, FINDING_LOOP_MOVE, FINDING_LOOP_PLACE, FINDING_MATCH_BORROW, FINDING_MOVED,
     FINDING_NESTED_LOAN, FINDING_OVERLAP, FINDING_SHADOW, FINDING_SHARED_WRITE, FINDING_UNCONSUMED,
-    FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FailUnwind, VIEW_SOURCE_MOVED, ex_type, op_index,
-    push_span, span_count, span_end, span_start, wrapping_intrinsic
+    FINDING_VIEW_SOURCE, FINDING_LIVE_REGION, FINDING_STATE_ABORT, FAIL_EFFECT, FailUnwind,
+    VIEW_SOURCE_MOVED, ex_type, op_index, push_span, span_count, span_end, span_start,
+    wrapping_intrinsic
 };
 use self::ownership::{
     MOVE_CAUSE_WIDTH, maybe_ownership_error, one_function, shared_builtin_read, sorted_by_start,
@@ -212,6 +213,10 @@ const ABORT_CODE: Str = "E0402";
 const FAIL_UNWIND_MESSAGE: Str = "potentially abortable effect 'Fail' may discard live linear value '";
 const ABORT_EFFECT_START: Str = "potentially abortable effect '";
 const ABORT_EFFECT_END: Str = "' may discard live linear value '";
+const STATE_ABORT_START: Str = "abortable effect '";
+const STATE_ABORT_END: Str = "' may discard linear handler state ";
+const STATE_ORIGIN: Str = "linear handler state initializer";
+const STATE_ABORT_HELP: Str = "An abortable checkpoint may discard the suspended continuation and its owned linear state.";
 const NAME_QUOTE: Str = "'";
 // Separates the fields of a place's name.
 const PATH_SEPARATOR: u8 = 46;
@@ -3002,16 +3007,26 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         NAME_QUOTE
     };
     let mut message = ChunkSeq::new[u8]();
-    if kind == FINDING_ABORT && unwind.effect != NONE32 {
-        // An abortable effect other than the `Fail` of `?` and failing operations.
-        message.extend(in ABORT_EFFECT_START.as_bytes());
-        ck.ctx.names.write(unwind.effect, inout message);
-        message.extend(in ABORT_EFFECT_END.as_bytes());
+    if kind == FINDING_STATE_ABORT {
+        message.extend(in STATE_ABORT_START.as_bytes());
+        if unwind.effect == NONE32 {
+            message.extend(in FAIL_EFFECT.as_bytes());
+        } else {
+            ck.ctx.names.write(unwind.effect, inout message);
+        }
+        message.extend(in STATE_ABORT_END.as_bytes());
+        display(in ck.ctx.types, in ck.ctx.names, unwind.name, inout message);
     } else {
-        message.extend(in text.as_bytes());
+        if kind == FINDING_ABORT && unwind.effect != NONE32 {
+            message.extend(in ABORT_EFFECT_START.as_bytes());
+            ck.ctx.names.write(unwind.effect, inout message);
+            message.extend(in ABORT_EFFECT_END.as_bytes());
+        } else {
+            message.extend(in text.as_bytes());
+        }
+        ck.ctx.names.write(unwind.name, inout message);
+        message.extend(in ending.as_bytes());
     }
-    ck.ctx.names.write(unwind.name, inout message);
-    message.extend(in ending.as_bytes());
     let mut row = new_diag(
         inout d,
         in code.as_bytes(),
@@ -3019,7 +3034,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
         unwind.start,
         unwind.end
     );
-    let binding_label = if kind == FINDING_FROZEN {
+    let binding_label = if kind == FINDING_STATE_ABORT {
+        STATE_ORIGIN
+    } else if kind == FINDING_FROZEN {
         FROZEN_BINDING
     } else if kind == FINDING_MOVED {
         MOVED_BINDING
@@ -3060,7 +3077,9 @@ fn report_unwind(inout d: Diags, in ck: Ck, unwind: FailUnwind) {
             }
         }
     }
-    let help = if kind == FINDING_FROZEN {
+    let help = if kind == FINDING_STATE_ABORT {
+        STATE_ABORT_HELP
+    } else if kind == FINDING_FROZEN {
         FROZEN_HELP
     } else if kind == FINDING_MOVED {
         MOVED_HELP

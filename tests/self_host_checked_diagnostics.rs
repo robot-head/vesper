@@ -1632,8 +1632,83 @@ fn scalar_handler_state_preserves_linear_obligations() {
             "in { c.next() }",
             "in { if true { Fail[i64]::raise(1) } else { c.next() } }",
         );
-    assert!(rust(&abandoned).unwrap().iter().any(|d| d.code == "E0402"));
-    assert_rejected_exactly_or_declined(&abandoned, "ownership-linear");
+    let check_abort = |source: &str, count: usize| {
+        let expected = rust(source).unwrap();
+        assert_eq!(expected.len(), count, "{source}: {expected:?}");
+        assert!(expected.iter().all(|d| d.code == "E0402"), "{expected:?}");
+        assert_eq!(
+            vesper_fields(source),
+            Ok(hybrid_fields(&expected)),
+            "{source}"
+        );
+    };
+    check_abort(&abandoned, 1);
+    check_abort(
+        &abandoned
+            .replace("Fail[i64]::raise(1)", "1 / 0")
+            .replace("Fail[i64]", "Fail[RuntimeError]"),
+        1,
+    );
+    check_abort(
+        &abandoned
+            .replace("fn count", "effect Stop { fn halt() -> i64; } fn count")
+            .replace("Fail[i64]::raise(1)", "Stop::halt()")
+            .replace("eff [Fail[i64]]", "eff [Stop]"),
+        1,
+    );
+    // Compare the complete branded type, including the lexical or generic
+    // capability, and the related span of the state initializer.
+    let taking = abandoned.replace(
+        "let Ticket { id } = t;",
+        "let Ticket { id } = r.take(sink t);",
+    );
+    let local = taking
+        .replace("handle c:", "region r { let a = r.ref(seed); handle c:")
+        .replace("t = seed in", "t = a in");
+    check_abort(&format!("{local} }}"), 1);
+    check_abort(
+        &taking.replace(
+            "fn count(sink seed: Ticket) -> i64 eff [Fail[i64]]",
+            "fn count[r: eff](sink seed: RegionRef[r, Ticket]) -> i64 eff [r: Region, Fail[i64]]",
+        ),
+        1,
+    );
+    // The state row precedes live locals at the same checkpoint.
+    let with_local = abandoned
+        .replace("sink seed: Ticket", "sink seed: Ticket, sink other: Ticket")
+        .replace("handle c", "let val = handle c");
+    let body = with_local.strip_suffix("} }").unwrap();
+    check_abort(
+        &format!("{body}}}; let Ticket {{ id }} = other; wrapping_add(val, id) }}"),
+        2,
+    );
+
+    // Two state guards at the request, then just the outer one at resume.
+    let nested = "linear struct Ticket { id: i64 }
+        linear struct Stamp { id: i64 }
+        linear effect Read { fn next() -> i64; }
+        fn count(sink seed: Ticket, sink other: Stamp) -> i64 eff [Fail[i64]] {
+            handle c: Read state t = seed in {
+                handle d: Read state t = other in {
+                    if true { Fail[i64]::raise(1) } else { d.next() }
+                } with {
+                    return (value, t) => { let Stamp { id } = t; wrapping_add(value, id) },
+                    next(t, resume) => resume(1, sink t),
+                }
+            } with {
+                return (value, t) => { let Ticket { id } = t; wrapping_add(value, id) },
+                next(t, resume) => resume(1, sink t),
+            }
+        }";
+    check_abort(nested, 3);
+    let caught = linear_state.replace(
+        "in { c.next() }",
+        "in { handle Fail[i64] in {
+            if true { Fail[i64]::raise(1) } else { c.next() }
+        } with { return v => v, raise(e, _k) => e, } }",
+    );
+    assert!(rust(&caught).unwrap().is_empty());
+    assert_eq!(vesper_fields(&caught), Err(CERTIFIED.into()));
 }
 
 /// A Rust-rejected source: Vesper declines with `reason` or answers with
