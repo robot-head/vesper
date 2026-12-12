@@ -112,6 +112,16 @@ require that runner.
 - `cargo +nightly miri test --locked -p vesper-alloc-seed --test sharded concurrent_senders_race_with_detach_and_recycle`
   passed. The Linux seed run also passed all 62 tests in `arenas`, `sharded`
   and `zero_alloc`.
+- `aspect crate alloc check` passed and detected the deliberately divergent
+  placement, watermark and vector builds.
+- The self-hosted tests `region_rewinds_match_rust` and
+  `ownership_programs_certify` passed. The first compared all three rewind
+  fixtures against the Rust checker. The full Stage 2 package check was
+  stopped under memory pressure. The lower-input, run-input and
+  verified-input packages passed their individual checks.
+- `vesper check crates/vesper-alloc/vesper` passed. The standalone linter
+  reached its 8,192-token limit on the allocator's `lib.ves` both at the
+  base commit and with these changes.
 - Focused strict Clippy, Rust and Vesper formatting, Bazel package sync and
   the repository automation policy were checked locally. Full workspace and
   full Stage 2 platform tests were not run.
