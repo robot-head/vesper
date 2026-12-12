@@ -2,6 +2,9 @@
 // machine tape. Unsupported operations or oversized frames decline before a
 // function is defined.
 use @vesper/codegen-freestanding::util::{push16, push32};
+use self::dwarf::{
+    EVENT_ENTER, EVENT_FIRST, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, cfi_event, system_v_program
+};
 use self::scalar::{
     Record, FrameSlot, Label, align_up, word_at, read_record, valid_block_layout, CONSTANT, ADD,
     SUB, MUL, AND, OR, XOR, NEG, NOT, SHL, SHR, SAR, COMPARE, COMPARE_BYTE, COMPARE_WORD,
@@ -34,15 +37,16 @@ use self::scalar::{
     FLOAT_TO_SIGNED_SAT, is_float_to_integer, FLOAT_CEIL, FLOAT_FLOOR, FLOAT_TRUNC, FLOAT_NEAREST,
     FLOAT_MIN, FLOAT_MAX, FLOAT_FMA64, is_float_fma, STACK_ARGUMENT, FLOAT_STACK_ARGUMENT,
     CALL_STACK_ARGUMENT, FUNCTION_GOT, INDIRECT_CALL, indirect_call, is_call, TRAP_IF_ZERO,
-    STACK_POINTER, SPECTRE_BARRIER, is_conditional_trap, VECTOR_CONSTANT, VECTOR_SPLAT, VECTOR_LOAD,
-    VECTOR_STORE, VECTOR_AND, VECTOR_OR, VECTOR_XOR, VECTOR_ADD, VECTOR_SUB, VECTOR_SIGNED_SAT_ADD,
-    VECTOR_UNSIGNED_SAT_ADD, VECTOR_SIGNED_SAT_SUB, VECTOR_UNSIGNED_SAT_SUB, VECTOR_ROUNDED_AVERAGE,
-    VECTOR_PROMOTE_LOW, VECTOR_DEMOTE, VECTOR_PAIRWISE_ADD, VECTOR_SWIZZLE, VECTOR_INSERT,
-    VECTOR_EXTRACT, VECTOR_ANY_TRUE, VECTOR_ALL_TRUE, VECTOR_HIGH_BITS, VECTOR_LANE_INDEX_SHIFT,
-    VECTOR_LANE_WIDTH_MASK, is_vector_binary, uses_vector_left, vector_value, TAIL_CALL,
-    AARCH64_TAIL_RESERVED_GP, valid_vector_lane, VECTOR_INTEGER_COMPARE, VECTOR_CONDITION_SHIFT,
-    is_vector_operation, is_vector_result, VECTOR_FLOAT_ADD, VECTOR_FLOAT_SUB, VECTOR_FLOAT_MUL,
-    VECTOR_FLOAT_DIV, VECTOR_FLOAT_SQRT, VECTOR_FLOAT_COMPARE, VECTOR_FLOAT_NEG, VECTOR_FLOAT_ABS,
+    STACK_POINTER, READ_FRAME_POINTER, SPECTRE_BARRIER, is_conditional_trap, VECTOR_CONSTANT,
+    VECTOR_SPLAT, VECTOR_LOAD, VECTOR_STORE, VECTOR_AND, VECTOR_OR, VECTOR_XOR, VECTOR_ADD,
+    VECTOR_SUB, VECTOR_SIGNED_SAT_ADD, VECTOR_UNSIGNED_SAT_ADD, VECTOR_SIGNED_SAT_SUB,
+    VECTOR_UNSIGNED_SAT_SUB, VECTOR_ROUNDED_AVERAGE, VECTOR_PROMOTE_LOW, VECTOR_DEMOTE,
+    VECTOR_PAIRWISE_ADD, VECTOR_SWIZZLE, VECTOR_INSERT, VECTOR_EXTRACT, VECTOR_ANY_TRUE,
+    VECTOR_ALL_TRUE, VECTOR_HIGH_BITS, VECTOR_LANE_INDEX_SHIFT, VECTOR_LANE_WIDTH_MASK,
+    is_vector_binary, uses_vector_left, vector_value, TAIL_CALL, AARCH64_TAIL_RESERVED_GP,
+    valid_vector_lane, VECTOR_INTEGER_COMPARE, VECTOR_CONDITION_SHIFT, is_vector_operation,
+    is_vector_result, VECTOR_FLOAT_ADD, VECTOR_FLOAT_SUB, VECTOR_FLOAT_MUL, VECTOR_FLOAT_DIV,
+    VECTOR_FLOAT_SQRT, VECTOR_FLOAT_COMPARE, VECTOR_FLOAT_NEG, VECTOR_FLOAT_ABS,
     VECTOR_FLOAT_COPY_SIGN, VECTOR_FLOAT_FMA32, VECTOR_FLOAT_FMA64, vector_float_width,
     is_vector_float_unary, is_vector_float_fma, valid_vector_float_condition, VECTOR_FLOAT_CEIL,
     VECTOR_FLOAT_FLOOR, VECTOR_FLOAT_TRUNC, VECTOR_FLOAT_NEAREST, VECTOR_FLOAT_MIN,
@@ -1612,7 +1616,12 @@ fn operands(in r: Record, returns: u64) -> Option[u64] {
     if r.op == RETURN_PAIR || r.op == TRAP {
         return Option::Some(0);
     }
-    if r.op == OVERFLOW_FLAG || r.op == FENCE || r.op == STACK_POINTER || r.op == SPECTRE_BARRIER {
+    if r.op == OVERFLOW_FLAG
+        || r.op == FENCE
+        || r.op == STACK_POINTER
+        || r.op == READ_FRAME_POINTER
+        || r.op == SPECTRE_BARRIER
+    {
         return if r.left == 0 && r.right == 0 && r.extra == 0 {
             Option::Some(0)
         } else {
@@ -2788,10 +2797,8 @@ fn emit_epilogue(
         memory(inout output, true, QWORD_BITS, SP, FRAME_POINTER, callee.frame_record);
     }
     frame_registers(inout output, in callee, true);
-    if spill_mode {
-        restores.push(output.len());
-    }
     if spill_mode || adjustment != 0 {
+        restores.push(output.len());
         push32(inout output, stack_adjust(ADD_IMM, adjustment));
     }
 }
@@ -2808,6 +2815,17 @@ fn call_save_slot(frame_bytes: u64, register: u64) -> u64 {
 }
 
 fn frame_registers(inout r#out: ChunkSeq[u8], in saved: SavedRegisters, load: bool) {
+    let mut ignored = ChunkSeq::new[u64]();
+    frame_registers_with_events(inout r#out, in saved, load, false, inout ignored);
+}
+
+fn frame_registers_with_events(
+    inout r#out: ChunkSeq[u8],
+    in saved: SavedRegisters,
+    load: bool,
+    record: bool,
+    inout events: ChunkSeq[u64]
+) {
     let mut remaining = saved.mask;
     loop {
         if remaining == 0 {
@@ -2834,8 +2852,21 @@ fn frame_registers(inout r#out: ChunkSeq[u8], in saved: SavedRegisters, load: bo
                     | first
             );
             remaining = remaining & ~sh(1, next);
+            if record {
+                // Both registers become recoverable after this single STP.
+                cfi_event(
+                    inout events,
+                    EVENT_SAVE,
+                    r#out.len(),
+                    widen_u64(next),
+                    wrapping_add(offset, HOME_WORD_BYTES)
+                );
+            }
         } else {
             memory(inout r#out, load, QWORD_BITS, SP, first, offset);
+        }
+        if record {
+            cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(first), offset);
         }
     }
 }
@@ -3172,12 +3203,51 @@ pub fn encode_target(
     darwin: bool,
     inout relocations: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
+    let mut ignored = ChunkSeq::new[u8]();
+    encode_target_program(
+        in words,
+        allow_relocations,
+        darwin,
+        inout relocations,
+        false,
+        inout ignored
+    )
+}
+
+// For the ELF and runtime loaders, expose the FDE program alongside the
+// code. Failed allocation attempts discard their frame events with the code.
+pub fn encode_system_v_function(
+    in words: Slice[u64],
+    inout relocations: ChunkSeq[u64],
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    encode_target_program(in words, true, false, inout relocations, true, inout program)
+}
+
+// Darwin requires a chained frame record as well as the loader's CFI.
+pub fn encode_darwin_function(
+    in words: Slice[u64],
+    inout relocations: ChunkSeq[u64],
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    encode_target_program(in words, true, true, inout relocations, true, inout program)
+}
+
+fn encode_target_program(
+    in words: Slice[u64],
+    allow_relocations: bool,
+    darwin: bool,
+    inout relocations: ChunkSeq[u64],
+    record: bool,
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
     let mut allocation = Allocation::RegisterHomes;
     let mut long_tables = false;
     let mut use_callee_registers = true;
     for attempt in 0..ENCODING_ATTEMPTS {
         let mut retry: Option[Retry] = Option::None;
         let mut references = ChunkSeq::new[u64]();
+        let mut events = ChunkSeq::new[u64]();
         let code = encode_pass(
             in words,
             allocation,
@@ -3186,7 +3256,9 @@ pub fn encode_target(
             allow_relocations,
             darwin,
             inout retry,
-            inout references
+            inout references,
+            record,
+            inout events
         );
         match retry {
             Option::Some(Retry::Allocate(next)) => allocation = next,
@@ -3195,6 +3267,10 @@ pub fn encode_target(
             Option::None => {
                 if code.len() != 0 {
                     relocations.extend(in references.as_slice());
+                    if record {
+                        let instructions = system_v_program(in events.as_slice(), code.len(), true);
+                        program.extend(in instructions.as_slice());
+                    }
                 }
                 return code;
             },
@@ -3211,7 +3287,9 @@ fn encode_pass(
     allow_relocations: bool,
     darwin: bool,
     inout retry: Option[Retry],
-    inout relocations: ChunkSeq[u64]
+    inout relocations: ChunkSeq[u64],
+    record: bool,
+    inout events: ChunkSeq[u64]
 ) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     if words.len() < HEADER_WORDS {
@@ -3713,16 +3791,31 @@ fn encode_pass(
     let adjustment = arithmetic_immediate(frame_bytes).unwrap_or(0);
     if spill_mode || adjustment != 0 {
         push32(inout r#out, stack_adjust(SUB_IMM, adjustment));
+        if record {
+            cfi_event(inout events, EVENT_ENTER, r#out.len(), frame_bytes, 0);
+        }
     }
     if has_calls {
         memory(inout r#out, false, QWORD_BITS, SP, LINK_REGISTER, link_slot);
+        if record {
+            cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(LINK_REGISTER), link_slot);
+        }
     }
     if frame_record != NO_VALUE {
         memory(inout r#out, false, QWORD_BITS, SP, FRAME_POINTER, frame_record);
+        if record {
+            cfi_event(
+                inout events,
+                EVENT_SAVE,
+                r#out.len(),
+                widen_u64(FRAME_POINTER),
+                frame_record
+            );
+        }
         let displacement = arithmetic_immediate(frame_record).unwrap_or(0);
         push32(inout r#out, ADD_IMM | displacement | sh(SP, RN_SHIFT) | FRAME_POINTER);
     }
-    frame_registers(inout r#out, in callee, false);
+    frame_registers_with_events(inout r#out, in callee, false, record, inout events);
     let register_mask = if spill_mode {
         SPILL_REGISTER_MASK
     } else {
@@ -4386,6 +4479,8 @@ fn encode_pass(
             }
         } else if r.op == STACK_POINTER {
             push32(inout r#out, ADD_IMM | sh(SP, RN_SHIFT) | dest);
+        } else if r.op == READ_FRAME_POINTER {
+            rrr(inout r#out, ORR_REG, dest, ZERO, FRAME_POINTER);
         } else if r.op == STACK_ADDRESS || is_stack_load(r.op) {
             let displacement = wrapping_add(
                 outgoing_bytes,
@@ -4481,6 +4576,11 @@ fn encode_pass(
         );
         let adjusted = arithmetic_immediate(size).unwrap_or(0);
         write_instruction(inout r#out, 0, stack_adjust(SUB_IMM, adjusted));
+        if record {
+            // The prologue event is first. Its allocation must include
+            // precisely the spill slots the final allocation pass used.
+            let _ = events.try_set(EVENT_FIRST, size);
+        }
         for index in 0..incoming_bases.len() {
             let offset = incoming_bases.try_get(index).unwrap_or(0);
             write_instruction(
@@ -4495,6 +4595,15 @@ fn encode_pass(
                     write_instruction(inout r#out, offset, stack_adjust(ADD_IMM, adjusted)),
                 Option::None => return ChunkSeq::new[u8](),
             };
+        }
+    }
+    if record {
+        // Each ADD SP is followed by one RET or tail branch. The body
+        // resumes after that instruction if another block follows it.
+        for offset in restores.as_slice() {
+            let leave = wrapping_add(offset, INSTRUCTION_BYTES);
+            cfi_event(inout events, EVENT_LEAVE, leave, 0, 0);
+            cfi_event(inout events, EVENT_RESUME, wrapping_add(leave, INSTRUCTION_BYTES), 0, 0);
         }
     }
     r#out
