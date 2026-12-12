@@ -840,13 +840,17 @@ impl Cut {
     fn bind(&mut self, world: &crate::check::World, pat: &Pattern, value: &Expr) {
         let mut bindings = Vec::new();
         self.bindings(world, pat, value, &mut bindings);
-        for (name, young) in bindings {
-            if young {
-                self.young.insert(name);
-            } else {
-                self.young.remove(&name);
-            }
+        // Shadow the old scope before installing any component. If the
+        // pattern repeats a name, keep every possible young origin, as
+        // Stage 2 does when it appends the pending rows in rewind.ves.
+        for (name, _) in &bindings {
+            self.young.remove(name);
         }
+        self.young.extend(
+            bindings
+                .into_iter()
+                .filter_map(|(name, young)| young.then_some(name)),
+        );
     }
 }
 
