@@ -541,6 +541,28 @@ fn main() -> i64 { region a { bad[a: Region](1) } }
     );
 }
 
+/// An explicit argument renames a row-declared region even when the
+/// caller also binds a region with the formal name (#7002).
+#[test]
+fn a_call_passes_its_region_for_the_callees() {
+    evaluates(
+        r#"
+fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] {
+    r.get(b)
+}
+fn main() -> i64 {
+    region a {
+        region r {
+            let x = a.box(1);
+            read[a: Region](x)
+        }
+    }
+}
+"#,
+        1,
+    );
+}
+
 /// From `region_arguments_specialize_recursive_callees`.
 #[test]
 fn specialize_recursive_callee() {

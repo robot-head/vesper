@@ -1,4 +1,4 @@
-//! Cases converted from tests/closure_modes.rs, tests/regions.rs and
+//! Cases converted from tests/closure_modes.rs and
 //! tests/capability_effects_more.rs that Stage 2 answers differently from Rust
 //! (#7002). Programs and expectations are the Rust tests'; they run through the
 //! evaluator and stay ignored until Stage 2 agrees.
@@ -49,27 +49,6 @@ fn main() -> u64 {
 }
 "#,
         "42",
-    );
-}
-
-#[test]
-#[ignore = "#7002: Stage 2 answers this differently from Rust"]
-fn a_call_passes_its_region_for_the_callees() {
-    evaluates(
-        r#"
-fn read(b: RegionBox[r, i64]) -> i64 eff [r: Region] {
-    r.get(b)
-}
-fn main() -> i64 {
-    region a {
-        region r {
-            let x = a.box(1);
-            read[a: Region](x)
-        }
-    }
-}
-"#,
-        "1",
     );
 }
 
