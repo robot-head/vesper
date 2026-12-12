@@ -1,15 +1,56 @@
 //! GPU acceptance for a graphics PSDB produced from Forge's verified shaders.
 
+use @vesper-std/fs::{IoError, write_stdout};
 use @vesper/ignis-shader::cache::{VerifiedShader};
 use @vesper/ignis-shader-store::{CachedShader, ShaderStore, compile_shader_declaration};
 use @vesper/ignis-windows::{
     BufferGraphAllocation, BufferGraphBarrierBatch, BufferGraphPass, BufferGraphQueue,
     BufferGraphQueueKind, BufferGraphRenderTargetDraw, BufferGraphResource, BufferGraphTextureCopy,
     BufferGraphTextureDirection, CopyPlanBarrier, CopyPlanCommand, ObservedQueueSignal,
-    ShaderCacheAvailability, TextureSubresource, close_verified_graphics_session,
-    execute_graphics_graph, open_cached_graphics_session, verified_graphics_cache_availability
+    GraphicsStartup, graphics_startup, ShaderCacheAvailability, TextureSubresource,
+    close_verified_graphics_session, execute_graphics_graph, open_cached_graphics_session,
+    verified_graphics_cache_availability
 };
 use super::shader_declaration;
+
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u64 = 48;
+
+fn append_ticks(inout line: ChunkSeq[u8], value: u64) {
+    if value >= DECIMAL_BASE {
+        append_ticks(inout line, value / DECIMAL_BASE);
+    }
+    line.push(wrapping_u8(wrapping_add(ASCII_ZERO, value % DECIMAL_BASE)));
+}
+
+fn report_startup(
+    timing: Option[GraphicsStartup],
+    availability: ShaderCacheAvailability
+) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(sample) = timing else {
+        return false;
+    };
+    let mut line = ChunkSeq::new[u8]();
+    if availability == ShaderCacheAvailability::ShaderCacheReady {
+        line.extend(in "PSDB".as_bytes());
+    } else {
+        line.extend(in "Fallback".as_bytes());
+    }
+    line.extend(in " graphics startup ticks=".as_bytes());
+    append_ticks(inout line, sample.total_ticks);
+    line.extend(in " pipeline ticks=".as_bytes());
+    append_ticks(inout line, sample.pipeline_ticks);
+    line.extend(in " ticks/s=".as_bytes());
+    append_ticks(inout line, sample.ticks_per_second);
+    line.extend(in "\n".as_bytes());
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+        sample.total_ticks >= sample.pipeline_ticks && sample.ticks_per_second != 0
+    } with {
+        return valid => valid,
+        raise(_, _) => false,
+    }
+}
 
 const VERTEX_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); [RootSignature(\"SRV(t0)\")] float4 main(uint id : SV_VertexID) : SV_Position { Word item = input[0]; float shift = float(item.lo & 1) * 0.01; return float4((id == 2 ? 3 : -1) + shift, id == 1 ? 3 : -1, 0, 1); }";
 const PIXEL_SOURCE: Str = "struct Word { uint lo; uint hi; }; StructuredBuffer<Word> input : register(t0); uint2 main() : SV_Target { Word item = input[0]; return uint2(item.lo + 1, item.hi + 2); }";
@@ -130,7 +171,8 @@ pub fn verify_forge_graphics_psdb(
         Result::Ok(session) => session,
         Result::Err(_) => return false,
     };
-    let found = verified_graphics_cache_availability(in session) == Option::Some(availability);
+    let found = verified_graphics_cache_availability(in session) == Option::Some(availability)
+        && report_startup(graphics_startup(in session), availability);
     let mut queues = ChunkSeq::new[BufferGraphQueue]();
     queues.push(BufferGraphQueue {
         kind: BufferGraphQueueKind::BufferGraphDirect,

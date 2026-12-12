@@ -58,8 +58,13 @@ use self::compute::{
 };
 use self::mesh_plan::verify_mesh_plan;
 use @vesper/ignis-shader::material::streamed_material_shader;
+use @vesper/ignis-windows::motion::{
+    Motion, motion_tiles, append_motion, integrate_kinematics, motion_position
+};
 use @vesper/ignis-windows::meshlets::{ClipVertex, append_depth_meshlet, MESHLET_GRAPH};
-use @vesper/ignis-windows::depth::{new_depth_pyramid, refresh_depth, DepthBounds};
+use @vesper/ignis-windows::depth::{
+    new_depth_pyramid, refresh_depth, refresh_mesh_depth, DepthBounds
+};
 use @vesper/ignis-windows::{
     StorageGDeflatePolicy, StorageHeapPolicy, open_storage_texture_session_with_heap_policy,
     open_storage_texture_session_with_policies, probe_warp_storage_sampling_uses_direct_heap,
@@ -1687,8 +1692,8 @@ const CLIP_ONE: u32 = 0x3f800000;
 const CLIP_LEFT: u32 = 0xbf800000;
 const CLIP_HALF: u32 = 0x3f000000;
 const OUTSIDE_RIGHT: u32 = 0x40000000;
-const MESHLET_FIRST_PIXEL: u64 = 0x0000000100000001;
-const MESHLET_LAST_PIXEL: u64 = 0x0000000200000021;
+const MESHLET_FIRST_PIXEL: u64 = 0x3f00000000000001;
+const MESHLET_LAST_PIXEL: u64 = 0x3f00000000000021;
 
 fn clip_point(x: u32, y: u32) -> ClipVertex {
     ClipVertex { x_bits: x, y_bits: y, z_bits: CLIP_HALF, w_bits: CLIP_ONE }
@@ -1738,6 +1743,68 @@ fn meshlet_case(
     )
 }
 
+fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]] {
+    let width = widen_u64(MESH_TARGET_WIDTH);
+    let height = widen_u64(MESH_TARGET_HEIGHT);
+    let extent = MeshWorkGraphExtent { width: MESH_TARGET_WIDTH, height: MESH_TARGET_HEIGHT };
+    let bounds = DepthBounds { left: 0, top: 0, right: width, bottom: height };
+    let Option::Some(history) = new_depth_pyramid(width, height) else {
+        return false;
+    };
+    let mut pyramid = history;
+    let mut records = ChunkSeq::new[u8]();
+    let mut instances = motion_tiles();
+    append_motion(inout instances, Motion { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 1.0 });
+    // A half-depth occluder hides a far quad. An empty target must
+    // invalidate that occlusion and allow the far quad on the next pass.
+    for pass_index in 0..3 {
+        let dt: f32 = if pass_index < 2 { 0.5 } else { 0.0 };
+        if !integrate_kinematics(inout instances, dt) {
+            return false;
+        }
+        let z = match motion_position(in instances, 0) {
+            Option::Some((_, _, depth)) => to_bits_f32(depth),
+            Option::None => return false,
+        };
+        let expected = if pass_index == 0 { CLIP_HALF } else { CLIP_ONE };
+        if z != expected {
+            return false;
+        }
+        records.resize(0, 0);
+        let appended = append_depth_meshlet(
+            inout records,
+            in pyramid,
+            bounds,
+            ClipVertex { x_bits: CLIP_LEFT, y_bits: CLIP_ONE, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_ONE, y_bits: CLIP_ONE, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_LEFT, y_bits: CLIP_LEFT, z_bits: z, w_bits: CLIP_ONE },
+            ClipVertex { x_bits: CLIP_ONE, y_bits: CLIP_LEFT, z_bits: z, w_bits: CLIP_ONE }
+        );
+        if !appended {
+            return false;
+        }
+        let pixels = match execute_native_mesh_work_graph_target(
+            inout graph,
+            in records.as_slice(),
+            1,
+            extent
+        ) {
+            Result::Ok(target) => target,
+            Result::Err(_) => return false,
+        };
+        if !refresh_mesh_depth(inout pyramid, width, height, in pixels.as_slice()) {
+            return false;
+        }
+        for i in 0..pixels.len() {
+            let covered = pixels.try_get(i).unwrap_or(0) != 0;
+            if covered != (pass_index != 1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn meshlet_acceptance(
     in sdk_path: Str,
     in root: Slice[u8]
@@ -1772,7 +1839,8 @@ fn meshlet_acceptance(
     let verified = meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, CLIP_ONE, true)
         && meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, 0, false)
         && meshlet_case(inout graph, OUTSIDE_RIGHT, OUTSIDE_RIGHT, CLIP_ONE, false)
-        && meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, CLIP_HALF, true);
+        && meshlet_case(inout graph, CLIP_LEFT, CLIP_ONE, CLIP_HALF, true)
+        && mesh_depth_history(inout graph);
     let released = close_native_work_graph(sink graph);
     if verified && released == Result::Ok(()) {
         0
