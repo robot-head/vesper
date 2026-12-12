@@ -508,6 +508,21 @@ impl World {
     /// Designed for `< 1 ms` in-memory negative tests (`@test(expect_error = ...)`)
     /// and speculative mutant filtering.
     pub fn check_isolated_item(&self, func: &Function) -> Vec<Diagnostic> {
+        self.check_isolated_with_ceilings(func, &sugar::Ceilings::default())
+    }
+
+    /// Keep expansion permissions when a negative test is reinserted into
+    /// the checked world. Its source positions still refer to this module.
+    pub fn check_isolated_test(&self, func: &Function, module: &Module) -> Vec<Diagnostic> {
+        let ceilings = sugar::Ceilings::new(&module.sugar_origins, &module.source_layout);
+        self.check_isolated_with_ceilings(func, &ceilings)
+    }
+
+    fn check_isolated_with_ceilings(
+        &self,
+        func: &Function,
+        sugar: &sugar::Ceilings<'_>,
+    ) -> Vec<Diagnostic> {
         let mut world = self.clone();
         let mut func_norm = func.clone();
         let mut receiver_modes = BTreeMap::new();
@@ -550,7 +565,7 @@ impl World {
             let mut c = Checker {
                 capability_sources: &capability_sources,
                 receiver_modes: &receiver_modes,
-                sugar: &sugar::Ceilings::default(),
+                sugar,
                 timer_scope: None,
                 world: &world,
                 diagnostics: vec![],
@@ -652,7 +667,7 @@ impl World {
             };
             let desugared = for_sequences::desugar(&single, &for_plans, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
-                return self.check_isolated_item(&desugared_fn);
+                return self.check_isolated_with_ceilings(&desugared_fn, sugar);
             }
             return diagnostics;
         }
@@ -668,7 +683,7 @@ impl World {
             };
             let desugared = try_option::desugar(&single, &early_tries, after);
             if let Some(Item::Function(desugared_fn)) = desugared.items.into_iter().next() {
-                return self.check_isolated_item(&desugared_fn);
+                return self.check_isolated_with_ceilings(&desugared_fn, sugar);
             }
         }
         let after = func_norm
@@ -685,13 +700,13 @@ impl World {
                 script_ops::lower_view_args(&single, &view_args, after)
                     .and_then(|m| m.items.into_iter().next())
             {
-                return self.check_isolated_item(&rewritten);
+                return self.check_isolated_with_ceilings(&rewritten, sugar);
             }
         }
         if let Some(rewritten) =
             crate::seq::element_paths::desugar_function(&func_norm, &world, &types, after)
         {
-            return self.check_isolated_item(&rewritten);
+            return self.check_isolated_with_ceilings(&rewritten, sugar);
         }
 
         if diagnostics.is_empty() && !world.contracts.is_empty() {
