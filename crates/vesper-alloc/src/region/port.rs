@@ -380,7 +380,13 @@ impl<B: ChunkBacking> Region<B> {
         if !ptr_at(range.addr).is_null() {
             return Ok(range);
         }
-        // Ask for the precise fault only on failure.
+        self.full_range(slot, serial, kind)
+    }
+
+    // Keep the full descriptor and diagnostic buffers out of the
+    // common path, which only needs the byte range.
+    #[cold]
+    fn full_range(&self, slot: u32, serial: u64, kind: u64) -> Result<ByteRange, HandleError> {
         let view = self
             .book
             .view(u64::from(slot), serial, kind)
@@ -399,6 +405,7 @@ impl<B: ChunkBacking> Region<B> {
         Ok(size(self.bytes_view(h)?.len))
     }
 
+    #[inline]
     pub fn bytes(&self, h: &RegionBytes) -> Result<&[u8], HandleError> {
         let v = self.bytes_view(h)?;
         // SAFETY: a live byte slot, initialized at allocation and bounded by
