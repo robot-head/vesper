@@ -559,10 +559,11 @@ fn x86_call_arguments(
     for k in 0..n {
         let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
         let ty = f.value_type(arg);
-        if ty != param_of(in f, sig, n32(k)).ty {
+        let param = param_of(in f, sig, n32(k));
+        if ty != param.ty {
             return (ABSENT, 0);
         }
-        let low = values.lo(arg);
+        let low = m.outgoing(values.lo(arg), param);
         if low == ABSENT {
             return (ABSENT, 0);
         }
@@ -617,6 +618,12 @@ fn x86_call_arguments(
     (wrapping_add(gp, floats), floats)
 }
 
+copy struct StackArgument {
+    value: u64,
+    offset: u64,
+    bits: u64,
+}
+
 // `aarch64_call_arguments`: (records, layout word), or (ABSENT, 0).
 fn aarch64_call_arguments(
     inout m: Machine,
@@ -635,15 +642,18 @@ fn aarch64_call_arguments(
     for k in 0..AARCH64_FP_ARGUMENTS {
         fp.push(NO_VALUE);
     }
-    let mut stack: u64 = 0;
+    // All argument records must stay adjacent to the call. Delay the stack
+    // records until the last register or stack extension has been lowered.
+    let mut stack = ChunkSeq::new[StackArgument]();
     let n = param_count(in f, sig);
     for k in 0..n {
         let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
         let ty = f.value_type(arg);
-        if ty != param_of(in f, sig, n32(k)).ty {
+        let param = param_of(in f, sig, n32(k));
+        if ty != param.ty {
             return (ABSENT, 0);
         }
-        let low = values.lo(arg);
+        let low = m.outgoing(values.lo(arg), param);
         if low == ABSENT {
             return (ABSENT, 0);
         }
@@ -669,17 +679,22 @@ fn aarch64_call_arguments(
             if width == 0 {
                 return (ABSENT, 0);
             }
-            m.append(OP_CALL_STACK_ARGUMENT, low, at, width);
-            stack = wrapping_add(stack, 1);
+            stack.push(StackArgument { value: low, offset: at, bits: width });
         } else {
-            m.append(OP_CALL_STACK_ARGUMENT, low, at, INTEGER_CELL_BITS);
+            stack.push(StackArgument { value: low, offset: at, bits: INTEGER_CELL_BITS });
             let high = values.hi(arg);
             if high == ABSENT {
                 return (ABSENT, 0);
             }
-            m.append(OP_CALL_STACK_ARGUMENT, high, wrapping_add(at, WORD_BYTES), INTEGER_CELL_BITS);
-            stack = wrapping_add(stack, WIDE_INTEGER_CELLS);
+            stack.push(StackArgument {
+                value: high,
+                offset: wrapping_add(at, WORD_BYTES),
+                bits: INTEGER_CELL_BITS
+            });
         }
+    }
+    for arg in stack.as_slice() {
+        m.append(OP_CALL_STACK_ARGUMENT, arg.value, arg.offset, arg.bits);
     }
     for k in 0..layout.gp {
         m.append(OP_CALL_ARGUMENT, gp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
@@ -688,8 +703,8 @@ fn aarch64_call_arguments(
         m.append(OP_CALL_ARGUMENT, fp.try_get(k).unwrap_or(NO_VALUE), 0, 0);
     }
     (
-        wrapping_add(wrapping_add(stack, layout.gp), layout.fp),
-        wrapping_shl_u64(stack, AARCH64_CALL_FLOAT_BITS) | layout.fp
+        wrapping_add(wrapping_add(stack.len(), layout.gp), layout.fp),
+        wrapping_shl_u64(stack.len(), AARCH64_CALL_FLOAT_BITS) | layout.fp
     )
 }
 
@@ -754,17 +769,22 @@ fn call(
         if !windows_signature(in f, sig) {
             return false;
         }
+        let mut args = ChunkSeq::with_capacity[u64](n_args);
         for k in 0..n_args {
             let arg = f.resolve(f.arg(inst, wrapping_add(first, n32(k))));
             let p = param_of(in f, sig, n32(k));
             if f.value_type(arg) != p.ty {
                 return false;
             }
-            let low = values.lo(arg);
+            let low = m.outgoing(values.lo(arg), p);
             if low == ABSENT {
                 return false;
             }
-            m.append(OP_CALL_ARGUMENT, low, 0, float_width(p.ty));
+            args.push(low);
+        }
+        for k in 0..n_args {
+            let p = param_of(in f, sig, n32(k));
+            m.append(OP_CALL_ARGUMENT, args.try_get(k).unwrap_or(0), 0, float_width(p.ty));
         }
         records = n_args;
     } else if m.t.aarch64 {
@@ -961,10 +981,10 @@ fn symbol_address(inout m: Machine, in f: Func, gv: u32, width: u64) -> u64 {
     }
     let mut local = false;
     if m.decls.present {
-        if index >= m.decls.data_local.len() {
+        if index >= m.decls.data_count {
             return ABSENT;
         }
-        local = m.decls.data_local.try_get(index).unwrap_or(0) != 0;
+        local = m.decls.local.try_get(w(gv)).unwrap_or(0) != 0;
     }
     let op = if g.colocated && local {
         OP_SYMBOL_RELATIVE
@@ -1400,9 +1420,14 @@ pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: V
             return true;
         }
     }
-    if row.cat == Cat::Icmp && output == TY_I8 {
+    if (row.cat == Cat::Icmp || row.cat == Cat::IcmpImm) && output == TY_I8 {
         let (a0, a1) = pair(in f, in values, f.arg(inst, 0));
-        let (b0, b1) = pair(in f, in values, f.arg(inst, 1));
+        // The immediate is sign-extended even for an unsigned comparison.
+        let (b0, b1) = if row.cat == Cat::IcmpImm {
+            wide_immediate(inout m, row.imm, true)
+        } else {
+            pair(in f, in values, f.arg(inst, 1))
+        };
         if a0 == ABSENT || b0 == ABSENT {
             return false;
         }
@@ -1433,6 +1458,13 @@ pub fn wide_instruction(inout m: Machine, in f: Func, inst: u32, inout values: V
     values.set_lo(result, lo);
     values.set_hi(result, hi);
     true
+}
+
+fn wide_immediate(inout m: Machine, imm: u64, signed: bool) -> (u64, u64) {
+    let lo = m.append(OP_CONSTANT, imm, 0, 0);
+    let negative = signed && (imm & F64_SIGN) != 0;
+    let hi = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
+    (lo, hi)
 }
 
 fn wide_memory_operands(inout m: Machine, base: u64, offset: u64) -> (u64, u64, u64) {
@@ -1587,16 +1619,30 @@ fn wide_value(
         let b = m.append(op, hi, shift, INTEGER_CELL_BITS);
         return (a, b);
     }
-    if is_imm(row, IMM_IRSUB) {
-        let signed = row.imm;
-        let low = m.append(OP_CONSTANT, signed, 0, 0);
-        let negative = (signed & F64_SIGN) != 0;
-        let high = m.append(OP_CONSTANT, if negative { U64_MAX } else { 0 }, 0, 0);
+    if row.cat == Cat::BinaryImm {
         let (p0, p1) = pair(in f, in values, f.arg(inst, 0));
         if p0 == ABSENT {
             return none;
         }
-        return wrapping_wide(inout m, true, low, high, p0, p1);
+        let op = binary_op(row);
+        let reverse = is_imm(row, IMM_IRSUB);
+        if op == ABSENT && !reverse {
+            return none;
+        }
+        // Arithmetic accepts a signed Imm64. Bitwise masks are zero-extended.
+        let (low, high) = wide_immediate(inout m, row.imm, reverse || op == OP_ADD || op == OP_MUL);
+        if reverse {
+            return wrapping_wide(inout m, true, low, high, p0, p1);
+        }
+        if op == OP_ADD {
+            return wrapping_wide(inout m, false, p0, p1, low, high);
+        }
+        if op == OP_MUL {
+            return multiply_wide(inout m, p0, p1, low, high);
+        }
+        let lo = m.append(op, p0, low, INTEGER_CELL_BITS);
+        let hi = m.append(op, p1, high, INTEGER_CELL_BITS);
+        return (lo, hi);
     }
     if is_binary(row) {
         return wide_binary(inout m, in f, inst, row, in values);
@@ -1629,6 +1675,15 @@ fn wide_value(
     none
 }
 
+fn multiply_wide(inout m: Machine, a0: u64, a1: u64, b0: u64, b1: u64) -> (u64, u64) {
+    let lo = m.append(OP_MUL, a0, b0, INTEGER_CELL_BITS);
+    let hi = m.append(OP_UNSIGNED_MUL_HIGH, a0, b0, INTEGER_CELL_BITS);
+    let first = m.append(OP_MUL, a0, b1, INTEGER_CELL_BITS);
+    let second = m.append(OP_MUL, a1, b0, INTEGER_CELL_BITS);
+    let cross = m.append(OP_ADD, first, second, INTEGER_CELL_BITS);
+    (lo, m.append(OP_ADD, hi, cross, INTEGER_CELL_BITS))
+}
+
 fn wide_binary(
     inout m: Machine,
     in f: Func,
@@ -1645,12 +1700,7 @@ fn wide_binary(
         return none;
     }
     if is_bin(row, BIN_IMUL) {
-        let lo = m.append(OP_MUL, a0, b0, INTEGER_CELL_BITS);
-        let hi = m.append(OP_UNSIGNED_MUL_HIGH, a0, b0, INTEGER_CELL_BITS);
-        let first = m.append(OP_MUL, a0, b1, INTEGER_CELL_BITS);
-        let second = m.append(OP_MUL, a1, b0, INTEGER_CELL_BITS);
-        let cross = m.append(OP_ADD, first, second, INTEGER_CELL_BITS);
-        return (lo, m.append(OP_ADD, hi, cross, INTEGER_CELL_BITS));
+        return multiply_wide(inout m, a0, a1, b0, b1);
     }
     if is_bin(row, BIN_IADD) || is_bin(row, BIN_ISUB) {
         return wrapping_wide(inout m, is_bin(row, BIN_ISUB), a0, a1, b0, b1);

@@ -303,7 +303,7 @@ fn follow_jumps(
 }
 
 // `returned`: (true, low, high or ABSENT) for a matching `return`.
-fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
+fn returned(inout m: Machine, in f: Func, terminator: u32, in values: Values) -> (bool, u64, u64) {
     let row = f.inst(terminator);
     if row.cat != Cat::Return {
         return (false, 0, 0);
@@ -321,7 +321,7 @@ fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (b
         return (true, NO_VALUE, ABSENT);
     }
     let first = f.resolve(f.arg(terminator, 0));
-    let low = values.lo(first);
+    let low = m.outgoing(values.lo(first), return_of(in f, NONE, 0));
     if low == ABSENT {
         return (false, 0, 0);
     }
@@ -336,7 +336,7 @@ fn returned(in m: Machine, in f: Func, terminator: u32, in values: Values) -> (b
         return (true, low, ABSENT);
     }
     if n == 2 {
-        let high = values.lo(f.resolve(f.arg(terminator, 1)));
+        let high = m.outgoing(values.lo(f.resolve(f.arg(terminator, 1))), return_of(in f, NONE, 1));
         if high == ABSENT {
             return (false, 0, 0);
         }
@@ -367,7 +367,7 @@ fn path_exit(
         if m.emits_trap(in f, terminator) {
             return (EXIT_TRAP, 0, 0);
         }
-        let (ok, low, high) = returned(in m, in f, terminator, in values);
+        let (ok, low, high) = returned(inout m, in f, terminator, in values);
         if ok {
             return (EXIT_RETURN, low, high);
         }
@@ -979,7 +979,7 @@ fn cfg_terminator(
     let mut low = TRAP_VALUE;
     let mut high: u64 = 0;
     if !m.emits_trap(in f, end) {
-        let (ok, l, h) = returned(in m, in f, end, in values);
+        let (ok, l, h) = returned(inout m, in f, end, in values);
         if !ok {
             return false;
         }
@@ -998,6 +998,7 @@ fn cfg_group(
     in f: Func,
     in c: Cfg,
     in incoming: Csr,
+    inout values: Values,
     entry: u32,
     block: u32,
     slot: u64,
@@ -1014,7 +1015,7 @@ fn cfg_group(
         return false;
     }
     let labeled = m.append(OP_BLOCK_LABEL, label, home_slot, results);
-    let mut values = new_values(f.nvalues());
+    values.next_group();
     if block == entry && !entry_values(inout m, in f, block, inout values) {
         return false;
     }
@@ -1085,6 +1086,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
         m.return_cells
     };
     let mut next_edge = c.label_count;
+    let mut values = new_values(f.nvalues());
     for k in 0..c.order.len() {
         let block = u32_at(in c.order, k);
         if u32_at(in c.groups, w(block)) != block {
@@ -1095,6 +1097,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
             in f,
             in c,
             in incoming,
+            inout values,
             entry,
             block,
             slot,
@@ -1173,11 +1176,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         needs_cfg: false,
         has_entry: has_entry,
         entry: entry,
-        decls: Decls {
-            present: decls.present,
-            functions: decls.functions,
-            data_local: copy_u8s(in decls.data_local)
-        },
+        decls: self::machine::used_decls(in f, in decls),
         failed: NONE
     };
     for k in 0..f.slots.len() {
@@ -1356,4 +1355,73 @@ pub fn machine_answer(in f: Func, bits: u64) -> ChunkSeq[u64] {
     r#out.push(if p.fallback_relocations { 1 } else { 0 });
     push_words(inout r#out, in p.fallback);
     r#out
+}
+
+test {
+    use self::builder::{new_builder};
+    use self::codes::{Ext};
+    use self::func::{AbiParam, SigData};
+    use self::machine::{AARCH64_GP_ARGUMENTS, OP_SIGN_EXTEND, OP_ZERO_EXTEND};
+    use self::types::{TY_I8, TY_I16};
+
+    // Both extensions must precede the argument records, even with more
+    // parameters than the ABI has integer registers. The result needs a
+    // separate sign extension after the incoming value is normalized.
+    fn narrow_call(cc: u32, target: u64) -> bool {
+        let signed = AbiParam { ty: TY_I8, ext: Ext::Sext };
+        let unsigned = AbiParam { ty: TY_I16, ext: Ext::Uext };
+        let mut results = ChunkSeq::new[AbiParam]();
+        results.push(signed);
+        let signature = SigData { cc: cc, p0: 0, pn: 0, r0: 0, rn: 1 };
+        let mut builder = new_builder(signature, in results.as_slice());
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        let byte = builder.iconst(TY_I8, 0xff);
+        let half = builder.iconst(TY_I16, 0xffff);
+        let mut params = ChunkSeq::new[AbiParam]();
+        let mut args = ChunkSeq::new[u32]();
+        for _ in 0..AARCH64_GP_ARGUMENTS {
+            params.push(signed);
+            args.push(byte);
+        }
+        params.push(unsigned);
+        args.push(half);
+        params.push(signed);
+        args.push(byte);
+        let callee = builder
+            .import_function(0, cc, in params.as_slice(), in results.as_slice(), true);
+        if builder.call(callee, in args.as_slice()) != 1 {
+            return false;
+        }
+        let mut values = ChunkSeq::new[u32]();
+        values.push(builder.inst_result(0));
+        builder.return_(in values.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        let program = hosted_program(in f, target_flags(target), in decls);
+        let mut sign: u64 = 0;
+        let mut zero: u64 = 0;
+        let mut at = HEADER_WORDS;
+        while at < program.words.len() {
+            let op = u64_at(in program.words, at);
+            if op == OP_SIGN_EXTEND {
+                sign = wrapping_add(sign, 1);
+            } else if op == OP_ZERO_EXTEND {
+                zero = wrapping_add(zero, 1);
+            }
+            at = wrapping_add(at, INSTRUCTION_WORDS);
+        }
+        program.ok && program.relocations && sign == args.len() && zero == 1
+    }
+
+    fn test_narrow_abi_extensions_on_call_and_return() -> bool {
+        narrow_call(CC_SYSTEM_V, TARGET_X86)
+            && narrow_call(CC_WINDOWS, TARGET_X86)
+            && narrow_call(CC_SYSTEM_V, TARGET_AARCH64)
+            && narrow_call(CC_APPLE_AARCH64, TARGET_AARCH64)
+    }
 }
