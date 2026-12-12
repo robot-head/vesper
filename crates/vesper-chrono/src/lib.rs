@@ -28,6 +28,8 @@ pub mod simpulse;
 pub mod timeline;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod tracked_arena;
+#[cfg(vesper_perf)]
+mod uffd;
 pub mod wire;
 mod x86;
 
@@ -60,23 +62,16 @@ pub enum Unavailable {
     /// decoders (`ipt`, `ipt_flow`, `ete`) and the gated `capture` module
     /// exist; no hardware trace has been captured or decoded.
     HardwareBranchTrace,
-    /// The kernel write-tracking mechanisms not used (§31.1 item 2):
-    /// userfaultfd write-protect and Mach `vm_copy`. `tracked_arena` tracks
-    /// raw-pointer writes with `mprotect` faults (Linux, macOS) and write
-    /// watches (Windows); `arena::ShardArena` still tracks at its API. See
-    /// [`arena::probe_write_tracking`].
+    /// Mach vm_copy snapshots remain unavailable.
     KernelWriteTracking,
-    /// `vesper replay` CLI and Lens DAP surfaces (integration B, #136).
-    ReplayCli,
     /// Interposition on the native EvidenceVector (r15/x28) by compiled code.
     EvidenceVectorInterposition,
 }
 
 impl Unavailable {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 3] = [
         Self::HardwareBranchTrace,
         Self::KernelWriteTracking,
-        Self::ReplayCli,
         Self::EvidenceVectorInterposition,
     ];
     pub fn reason(self) -> &'static str {
@@ -85,9 +80,8 @@ impl Unavailable {
                 "Intel PT / CoreSight decoding is tested only on independently encoded streams; capture needs an intel_pt, cs_etm or arm_spe PMU, which the development and CI hosts lack"
             }
             Self::KernelWriteTracking => {
-                "TrackedArena checkpoints see raw-pointer writes through mprotect faults (Linux, macOS) or write watches (Windows), implemented in vesper-fiber-abi's write_watch module; userfaultfd write-protect (needs CAP_SYS_PTRACE or unprivileged_userfaultfd) and Mach vm_copy snapshots are not used, and the copy-on-write ShardArena still tracks writes at its API"
+                "Mach vm_copy snapshots are unavailable. Linux asynchronous userfaultfd write tracking is kernel-dependent (see arena::probe_write_tracking)."
             }
-            Self::ReplayCli => "the vesper replay CLI is integration B (#136)",
             Self::EvidenceVectorInterposition => {
                 "compiled code does not call the recorder; embedders record effect outcomes explicitly"
             }

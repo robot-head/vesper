@@ -137,6 +137,11 @@ LOOM_CRATES = {
             vsys = ["perf.vsys"],
         ),
         struct(
+            name = "perf_package_uffd",
+            directory = "vesper-perf/uffd",
+            vsys = ["uffd.vsys"],
+        ),
+        struct(
             name = "perf_package_x86_64",
             directory = "vesper-perf/x86_64",
             vsys = ["perf.vsys"],

@@ -191,7 +191,12 @@ fn kernel_write_tracking_is_probed_and_reported() {
     let used: Vec<_> = probes.iter().filter(|p| p.used).collect();
     assert_eq!(used.len(), 1, "{probes:?}");
     assert!(used[0].exercised && used[0].host_permits == Some(true));
-    let host = if cfg!(windows) {
+    let host = if probes
+        .iter()
+        .any(|p| p.mechanism == WriteTracking::UserfaultfdWriteProtect && p.exercised)
+    {
+        WriteTracking::UserfaultfdWriteProtect
+    } else if cfg!(windows) {
         WriteTracking::WindowsWriteWatch
     } else {
         WriteTracking::MprotectFaults
