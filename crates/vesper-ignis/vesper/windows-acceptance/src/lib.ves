@@ -56,6 +56,7 @@ use self::compute::{
     bound_compute_roundtrip, compute_roundtrip_with_delivery, write_compute_acceptance_database,
     graphics_pipeline_roundtrip, draw_resident_acceptance, graphics_roundtrip_with_delivery
 };
+use @vesper/ignis-windows::execute_mesh_frame;
 use self::mesh_plan::verify_mesh_plan;
 use @vesper/ignis-shader::material::streamed_material_shader;
 use @vesper/ignis-windows::motion::{
@@ -1754,6 +1755,7 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
     let mut pyramid = history;
     let mut records = ChunkSeq::new[u8]();
     let mut instances = motion_tiles();
+    let mut pixels = ChunkSeq::new[u64]();
     append_motion(inout instances, Motion { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 1.0 });
     // A half-depth occluder hides a far quad. An empty target must
     // invalidate that occlusion and allow the far quad on the next pass.
@@ -1783,15 +1785,15 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
         if !appended {
             return false;
         }
-        let pixels = match execute_native_mesh_work_graph_target(
+        if let Result::Err(_) = execute_mesh_frame(
             inout graph,
             in records.as_slice(),
             1,
-            extent
+            extent,
+            inout pixels
         ) {
-            Result::Ok(target) => target,
-            Result::Err(_) => return false,
-        };
+            return false;
+        }
         if !refresh_mesh_depth(inout pyramid, width, height, in pixels.as_slice()) {
             return false;
         }
@@ -1802,7 +1804,32 @@ fn mesh_depth_history(inout graph: NativeWorkGraph) -> bool eff [Ffi[IgnisWin32]
             }
         }
     }
-    true
+    // Shrink and restore the same graph. A retired target must not leak
+    // either its dimensions or its pixel tail into the new readback.
+    let tiny = MeshWorkGraphExtent { width: 1, height: 1 };
+    if let Result::Err(_) = execute_mesh_frame(
+        inout graph,
+        in records.as_slice(),
+        1,
+        tiny,
+        inout pixels
+    ) {
+        return false;
+    }
+    if pixels.len() != 1 || pixels.try_get(0).unwrap_or(0) == 0 {
+        return false;
+    }
+    if let Result::Err(_) = execute_mesh_frame(
+        inout graph,
+        in records.as_slice(),
+        1,
+        extent,
+        inout pixels
+    ) {
+        return false;
+    }
+    pixels.len() == wrapping_mul(width, height)
+        && pixels.try_get(wrapping_sub(pixels.len(), 1)).unwrap_or(0) != 0
 }
 
 fn meshlet_acceptance(
