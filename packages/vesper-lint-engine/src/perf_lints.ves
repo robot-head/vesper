@@ -12,7 +12,8 @@ use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_by
 use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 use @vesper/front::kinds::{
-    k_block_comment, k_colon, k_comment, k_let, k_lower, k_upper, k_whitespace, k_l_paren, k_r_paren
+    k_comma, k_eq, k_semi, k_l_brace, k_r_brace, k_block_comment, k_colon, k_comment, k_let,
+    k_lower, k_upper, k_whitespace, k_l_paren, k_r_paren
 };
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
 use @vesper-std/arena::{idx_from_raw};
@@ -25,6 +26,13 @@ pub const UNRESERVED_PUSH: u64 = 611;
 pub const INTERMEDIATE_COLLECT: u64 = 612;
 pub const OVEROWNED_VIEW: u64 = 613;
 pub const LARGE_COPY: u64 = 614;
+pub const PREFER_OPERATORS: u64 = 623;
+const WRAP_ADD: u8 = 1;
+const WRAP_SUB: u8 = 2;
+const WRAP_MUL: u8 = 3;
+const BIT_AND: u8 = 4;
+const BIT_OR: u8 = 5;
+const BIT_XOR: u8 = 6;
 pub const STACK_ARRAY: u8 = 1;
 const MISSING_SOURCE_OFFSET: u64 = 18446744073709551615;
 const SEQUENCE_VIEW: u8 = 1;
@@ -121,13 +129,28 @@ fn push_repair(inout repairs: PerfRepairs, in repair: PerfRepair) {
 
 pub fn perf_rule(code: u64) -> bool {
     code == UNRESERVED_PUSH
+        || code == PREFER_OPERATORS
         || code == INTERMEDIATE_COLLECT
         || code == OVEROWNED_VIEW
         || code == LARGE_COPY
 }
 
 pub fn perf_message(item: IdiomFinding) -> Str {
-    if item.code == UNRESERVED_PUSH {
+    if item.code == PREFER_OPERATORS {
+        if item.variant == WRAP_ADD {
+            "prefer the +% operator for wrapping addition"
+        } else if item.variant == WRAP_SUB {
+            "prefer the -% operator for wrapping subtraction"
+        } else if item.variant == WRAP_MUL {
+            "prefer the *% operator for wrapping multiplication"
+        } else if item.variant == BIT_AND {
+            "prefer the & operator for bitwise AND"
+        } else if item.variant == BIT_OR {
+            "prefer the | operator for bitwise OR"
+        } else {
+            "prefer the ^ operator for bitwise XOR"
+        }
+    } else if item.code == UNRESERVED_PUSH {
         "sequence grows in a bounded loop; consider reserving with with_capacity"
     } else if item.code == INTERMEDIATE_COLLECT {
         if item.variant == FUSED_COLLECT {
@@ -626,6 +649,7 @@ pub fn perf_replacement(
     in repairs: PerfRepairs
 ) -> Option[ChunkSeq[u8]] {
     if item.code == UNRESERVED_PUSH
+        || item.code == PREFER_OPERATORS
         || item.code == INTERMEDIATE_COLLECT
         || item.code == LENGTH_ZERO
     {
@@ -2863,6 +2887,182 @@ fn scan_blocks(
     }
 }
 
+// Only a resolved scalar intrinsic lowers to Binary with the named opcode.
+// A function of the same name lowers to Call. Operators already in infix
+// form share this opcode, so also require the original unqualified call.
+fn operator_preference(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    inst: InstRow,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+    inout repairs: PerfRepairs
+) {
+    if inst.op != Op::Binary || inst.s0 >= inst.s1 || inst.s1 > bytes.len() {
+        return;
+    }
+    let symbol = wrapping_u32(operand(in world, inst, 0));
+    let variant = if world.l.ctx.names.spells(symbol, in "wrapping_add".as_bytes()) {
+        WRAP_ADD
+    } else if world.l.ctx.names.spells(symbol, in "wrapping_sub".as_bytes()) {
+        WRAP_SUB
+    } else if world.l.ctx.names.spells(symbol, in "wrapping_mul".as_bytes()) {
+        WRAP_MUL
+    } else if world.l.ctx.names.spells(symbol, in "bit_and".as_bytes()) {
+        BIT_AND
+    } else if world.l.ctx.names.spells(symbol, in "bit_or".as_bytes()) {
+        BIT_OR
+    } else if world.l.ctx.names.spells(symbol, in "bit_xor".as_bytes()) {
+        BIT_XOR
+    } else {
+        return;
+    };
+    let ty = world.l.ctx.types.node(inst.ty);
+    if ty.kind != TyKind::Named || ty.n != 0 || !world.l.ctx.world.k.is_integer(ty.name) {
+        return;
+    }
+    for i in 0..ast.exprs.len() {
+        let call = expr_at(in ast, wrapping_u32(i));
+        if call.kind != EX_CALL || !same_span(inst, call) || list_len(in ast, call.c) != 2 {
+            continue;
+        }
+        let callee = expr_at(in ast, call.a);
+        let end = widen_u64(callee.end);
+        if callee.kind != EX_NAME
+            || callee.start != call.start
+            || end <= inst.s0
+            || end >= inst.s1
+            || !world.l.ctx.names.spells(symbol, in bytes[inst.s0..end])
+        {
+            return;
+        }
+        let left = match call_arg(in ast, call, 0) {
+            Option::Some(e) => e,
+            Option::None => return,
+        };
+        let right = match call_arg(in ast, call, 1) {
+            Option::Some(e) => e,
+            Option::None => return,
+        };
+        if left.start < callee.end
+            || left.start >= left.end
+            || left.end >= right.start
+            || right.start >= right.end
+            || right.end >= call.end
+        {
+            return;
+        }
+        found.push(finding(PREFER_OPERATORS, fi, inst.s0, inst.s1, variant));
+        if has_comments(in tokens, inst.s0, inst.s1) {
+            return;
+        }
+        let op = if variant == WRAP_ADD {
+            " +% "
+        } else if variant == WRAP_SUB {
+            " -% "
+        } else if variant == WRAP_MUL {
+            " *% "
+        } else if variant == BIT_AND {
+            " & "
+        } else if variant == BIT_OR {
+            " | "
+        } else {
+            " ^ "
+        };
+        // Expression spans may omit a closing parenthesis on a child
+        // (for example the shift in x ^ (x >> n)). Keep the entire token
+        // ranges between the two argument delimiters, including grouping.
+        let mut before = k_whitespace();
+        let mut after = k_whitespace();
+        let mut opened = false;
+        let mut second = false;
+        let mut lo = NO_INST;
+        let mut hi = 0;
+        let mut rhs = NO_INST;
+        let mut stop = 0;
+        for j in 0..tokens.kind.len() {
+            let kind = tokens.kind.try_get(j).unwrap_or(k_whitespace());
+            if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
+                continue;
+            }
+            let at = widen_u64(tokens.start.try_get(j).unwrap_or(none()));
+            if at < inst.s0 {
+                before = kind;
+            } else if at >= inst.s1 {
+                after = kind;
+                break;
+            } else if at >= end {
+                let last = token_end(in tokens, j);
+                if !opened {
+                    if kind != k_l_paren() {
+                        return;
+                    }
+                    opened = true;
+                } else if kind == k_comma()
+                    && at >= widen_u64(left.end)
+                    && at < widen_u64(right.start)
+                {
+                    second = true;
+                } else if kind == k_r_paren() && last == inst.s1 {
+                    continue;
+                } else if second {
+                    if kind == k_comma() && at >= widen_u64(right.end) {
+                        continue;
+                    }
+                    if rhs == NO_INST {
+                        rhs = at;
+                    }
+                    stop = last;
+                } else {
+                    if lo == NO_INST {
+                        lo = at;
+                    }
+                    hi = last;
+                }
+            }
+        }
+        if lo >= hi || hi >= rhs || rhs >= stop || stop >= inst.s1 {
+            return;
+        }
+        let simple = (before == k_l_paren()
+            || before == k_eq()
+            || before == k_comma()
+            || before == k_l_brace())
+            && (after == k_r_paren()
+                || after == k_semi()
+                || after == k_comma()
+                || after == k_r_brace());
+        let mut rep = ChunkSeq::new[u8]();
+        if !simple {
+            rep.extend(in "(".as_bytes());
+        }
+        operator_operand(inout rep, in bytes[lo..hi], left);
+        rep.extend(in op.as_bytes());
+        operator_operand(inout rep, in bytes[rhs..stop], right);
+        if !simple {
+            rep.extend(in ")".as_bytes());
+        }
+        push_repair(inout repairs, in PerfRepair { start: inst.s0, end: inst.s1, bytes: rep });
+        return;
+    }
+}
+
+fn operator_operand(inout rep: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
+    let group = e.kind != EX_NAME
+        && e.kind != EX_CALL
+        && e.kind != EX_LITERAL
+        && e.kind != EX_FIELD;
+    if group {
+        rep.extend(in "(".as_bytes());
+    }
+    rep.extend(in bytes);
+    if group {
+        rep.extend(in ")".as_bytes());
+    }
+}
+
 pub fn perf_findings(
     in ast: Ast,
     in world: LintWorld,
@@ -2900,6 +3100,18 @@ pub fn perf_findings(
                 continue;
             }
             let body = body_facts(in world, row);
+            for inst in body.insts.as_slice() {
+                operator_preference(
+                    in ast,
+                    in world,
+                    in tokens,
+                    in bytes,
+                    inst,
+                    fi,
+                    inout found,
+                    inout repairs
+                );
+            }
             // A copy bound is sufficient for stream fusion, but is not
             // a layout or call-site proof for signature/stack rewrites.
             if sig.generic_count != 0 {
