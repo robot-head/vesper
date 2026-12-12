@@ -73,6 +73,16 @@ const NOT_A_VIEW: u32 = 0;
 const READ_PASS_AT: u64 = 2;
 const PATH_FIELD_BYTE: u8 = 46;
 const PATH_INDEX_BYTE: u8 = 91;
+// A numbered slot name is `$slot`, digits, `_`, then the source name.
+const SLOT_PREFIX_LEN: u64 = 5;
+const BYTE_DOLLAR: u8 = 36;
+const BYTE_S: u8 = 115;
+const BYTE_L: u8 = 108;
+const BYTE_O: u8 = 111;
+const BYTE_T: u8 = 116;
+const BYTE_ZERO: u8 = 48;
+const BYTE_NINE: u8 = 57;
+const BYTE_UNDERSCORE: u8 = 95;
 
 // The `Bind` instructions that bind an element view.
 pub struct ViewBinds {
@@ -110,39 +120,87 @@ fn ends_with_some(in names: Names, sym: u32) -> bool {
         && names.byte(sym, add(at, 3)) == SOME_BYTE_3
 }
 
-// Whether `place` is `root` or a field or element path below it.
-fn rooted(in names: Names, place: u32, root: u32) -> bool {
-    if place == root {
-        return true;
-    }
-    let size = names.size(root);
-    if names.size(place) <= size {
+// Whether `place` is the name `root` spells from its byte `skip` on, or a
+// field or element path below it.
+fn rooted(in names: Names, place: u32, root: u32, skip: u64) -> bool {
+    let size = wrapping_sub(names.size(root), skip);
+    if names.size(place) < size {
         return false;
     }
     for i in 0..size {
-        if names.byte(place, i) != names.byte(root, i) {
+        if names.byte(place, i) != names.byte(root, add(skip, i)) {
             return false;
         }
+    }
+    if names.size(place) == size {
+        return true;
     }
     let next = names.byte(place, size);
     next == PATH_FIELD_BYTE || next == PATH_INDEX_BYTE
 }
 
-// Whether function `fi` writes to `name` or passes it `inout`: a view that is
-// only read needs no alias of its element.
-fn written_through(in program: Program, in names: Names, fi: u64, name: u32) -> bool {
+// The byte where the source name of the slot name `sym` starts
+// (`$slot12_view` -> `view`), or 0 when `sym` is not a numbered slot name.
+fn source_name_at(in names: Names, sym: u32) -> u64 {
+    let size = names.size(sym);
+    if size <= SLOT_PREFIX_LEN {
+        return 0;
+    }
+    if names.byte(sym, 0) != BYTE_DOLLAR
+        || names.byte(sym, 1) != BYTE_S
+        || names.byte(sym, 2) != BYTE_L
+        || names.byte(sym, 3) != BYTE_O
+        || names.byte(sym, 4) != BYTE_T
+    {
+        return 0;
+    }
+    let mut at = SLOT_PREFIX_LEN;
+    while at < size && names.byte(sym, at) >= BYTE_ZERO && names.byte(sym, at) <= BYTE_NINE {
+        at = inc(at);
+    }
+    if at == SLOT_PREFIX_LEN || at >= size || names.byte(sym, at) != BYTE_UNDERSCORE {
+        return 0;
+    }
+    inc(at)
+}
+
+// Whether function `fi` writes to the name `root` (from its byte `skip`) or
+// passes it `inout`.
+fn writes_name(in program: Program, in names: Names, fi: u64, root: u32, skip: u64) -> bool {
     let f = program.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
         let b = program.block(bi);
         for ii in b.i0..add(b.i0, b.ic) {
             let inst = program.inst(ii);
-            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), name) {
+            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), root, skip) {
                 return true;
             }
             if inst.op == Op::Read
-                && n32(program.op(inst.a)) == name
                 && program.op(add(inst.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+                && rooted(in names, n32(program.op(inst.a)), root, skip)
             {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the binding `name` of function `fi` is written through: a view that
+// is only read needs no alias of its element. A handler body, handler clause
+// or closure is lifted into a function of its own that refers to the binding
+// by its source name, so the lifted functions are scanned for that name too.
+fn written_through(in program: Program, in names: Names, fi: u64, name: u32) -> bool {
+    if writes_name(in program, in names, fi, name, 0) {
+        return true;
+    }
+    let source = source_name_at(in names, name);
+    if source == 0 {
+        return false;
+    }
+    for fj in 0..program.fn_count() {
+        if fj != fi && names.byte(program.function(fj).name, 0) == BYTE_DOLLAR {
+            if writes_name(in program, in names, fj, name, source) {
                 return true;
             }
         }
