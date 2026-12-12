@@ -46,6 +46,12 @@ other operating systems. All 82 fiber ABI tests and doctests passed on
 Linux x86-64. The Linux arm64 cross-built host walk and nine lifecycle
 tests also passed under QEMU user-mode emulation with epoll. Both glibc
 reference walks agreed on the two scheduler callers above the switch.
+The vector test writes a distinct pattern into each nonvolatile vector
+register in each of three nested calls. It checks every recovered value
+before resuming. Linux arm64 emulation recovered all 24 values in d8–d15
+with both unoptimized and optimized test code (`-C opt-level=2`). The
+Windows variant checks both halves of xmm6–xmm15. Cross-checking the
+Windows and macOS test targets leaves native execution outstanding.
 Restoring a fixed checkpoint evicts any overlapping idle stack in that
 worker's slab. The live-stack collision test and both image restore
 regressions pass.
