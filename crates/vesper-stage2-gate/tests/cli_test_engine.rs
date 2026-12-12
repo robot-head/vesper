@@ -46,8 +46,11 @@ const CLI_PACKAGE: &str = "packages/vesper-cli";
 const TEST_REFUSED: &str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
 /// The directory of the Vesper test suite, relative to the repository.
 const SUITE_ROOT: &str = "tests/vesper";
-/// The isolated main calls a function requiring an absent labeled region.
-const MISSING_REGION_TEST: &str = "tests/vesper/regions/allocation_needs_row.ves";
+/// Exercise both the built-in capability and an ordinary user effect named Region.
+const REQUIRED_REGION_TESTS: &[&str] = &[
+    "tests/vesper/regions/allocation_needs_row.ves",
+    "tests/vesper/regions/own_region_effect.ves",
+];
 /// Cases whose answers are shown when they differ.
 const MAX_SHOWN: usize = 8;
 /// The fewest answered (not declined) cases the gate accepts: the
@@ -536,8 +539,10 @@ fn cli_test_engine_answers_as_recorded() {
             let row = by_label.entry(label.clone()).or_default();
             if is_decline(&ours) {
                 assert!(
-                    !args.iter().any(|arg| arg == MISSING_REGION_TEST),
-                    "the test engine must check the missing region capability in {label}"
+                    !args
+                        .iter()
+                        .any(|arg| REQUIRED_REGION_TESTS.contains(&arg.as_str())),
+                    "the test engine must answer {label}"
                 );
                 declined += 1;
                 row.1 += 1;
