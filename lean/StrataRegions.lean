@@ -1108,4 +1108,185 @@ theorem accepted_block_safe {m : Watermark} {block : CutBlock} {env out : Values
   exact ⟨fun _ live => rewind_safety safe live,
          fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
 
+/-! The continuation after a direct rewind. The free-name visitor in
+vesper-core and the Stage 2 report/shadow loop have different traversal
+orders. In a block the initializer is visited before its pattern shadows
+the rest. A closure scopes its parameters over its body. A match arm,
+for body or handler clause scopes its own pattern, leaving the scrutinee,
+iterator and state initializer outside. These operations suffice to
+describe the external reads of those expressions. -/
+
+inductive Uses where
+  | empty
+  | name (n : Nat)
+  | both (first second : Uses)
+  | scope (names : List Nat) (body : Uses)
+  | choice (left right : Uses)
+  | loop (body : Uses)
+
+def Uses.free : Uses → List Nat
+  | .empty => []
+  | .name n => [n]
+  | .both p q | .choice p q => p.free ++ q.free
+  | .scope ns p => p.free.filter (fun n => n ∉ ns)
+  | .loop p => p.free
+
+-- Query first and erase shadowed names only on entry to their scope.
+def Uses.report (dead : Young) : Uses → Bool
+  | .empty => false
+  | .name n => dead n
+  | .both p q | .choice p q => p.report dead || q.report dead
+  | .scope ns p => p.report (fun n => if n ∈ ns then false else dead n)
+  | .loop p => p.report dead
+
+theorem report_iff_free (u : Uses) (dead : Young) :
+    u.report dead = false ↔ ∀ n ∈ u.free, dead n = false := by
+  induction u generalizing dead with
+  | empty | name => simp [Uses.free, Uses.report]
+  | both _ _ ih₁ ih₂ | choice _ _ ih₁ ih₂ =>
+    simp [Uses.free, Uses.report, ih₁, ih₂, or_imp, forall_and]
+  | loop _ ih => exact ih _
+  | scope ns p ih =>
+    rw [Uses.report, ih, Uses.free]
+    simp only [List.mem_filter, decide_eq_true_eq]
+    constructor
+    · intro clear n hn
+      simpa [hn.2] using clear n hn.1
+    · intro clear n hn
+      split
+      · rfl
+      · next h => exact clear n ⟨hn, h⟩
+
+-- Only handles read from the environment present at the cut count as
+-- external reads. A later binding may read one in its initializer. The
+-- initializer contributes those reads in the preceding 'both' node.
+inductive Reads : Values → Uses → List Address → Prop where
+  | empty : Reads env .empty []
+  | name : Reads env (.name n) (env n)
+  | both : Reads env p xs → Reads env q ys → Reads env (.both p q) (xs ++ ys)
+  | scope : Reads (fun n => if n ∈ ns then [] else env n) p xs →
+      Reads env (.scope ns p) xs
+  | left : Reads env p xs → Reads env (.choice p q) xs
+  | right : Reads env q xs → Reads env (.choice p q) xs
+  | stop : Reads env (.loop p) []
+  | again : Reads env p xs → Reads env (.loop p) ys → Reads env (.loop p) (xs ++ ys)
+
+theorem reads_covered {env : Values} {u : Uses} {xs : List Address} (ev : Reads env u xs) :
+    ∀ a ∈ xs, a ∈ u.free.flatMap env := by
+  induction ev with
+  | empty | stop => simp
+  | name => simp [Uses.free]
+  | both _ _ ih₁ ih₂ =>
+    intro a ha
+    simp only [Uses.free, List.flatMap_append, List.mem_append]
+    exact (List.mem_append.mp ha).imp (ih₁ a) (ih₂ a)
+  | left _ ih => exact fun a ha => by simp [Uses.free, List.flatMap_append, ih a ha]
+  | right _ ih => exact fun a ha => by simp [Uses.free, List.flatMap_append, ih a ha]
+  | again _ _ ih₁ ih₂ =>
+    exact fun a ha => (List.mem_append.mp ha).elim (ih₁ a) (ih₂ a)
+  | @scope ns env p xs _ ih =>
+    intro a ha
+    obtain ⟨n, used, found⟩ := List.mem_flatMap.mp (ih a ha)
+    by_cases localName : n ∈ ns
+    · simp [localName] at found
+    · exact List.mem_flatMap.mpr ⟨n, by simp [Uses.free, used, localName],
+                                  by simpa [localName] using found⟩
+
+def aliases : List Nat → Origin
+  | [] => .plain
+  | n :: ns => .pair (.alias n) (aliases ns)
+
+theorem aliases_produce (env : Values) (ns : List Nat) :
+    Produces env (aliases ns) (ns.flatMap env) := by
+  induction ns with
+  | nil => exact .plain
+  | cons n _ ih => exact .pair (.alias n) ih
+
+theorem aliases_report (u : Uses) (y : Young) : (aliases u.free).may y = u.report y := by
+  have aux (ns : List Nat) : (aliases ns).may y = false ↔ ∀ n ∈ ns, y n = false := by
+    induction ns with
+    | nil => simp [aliases, Origin.may]
+    | cons n ns ih => simp [aliases, Origin.may, ih]
+  have h := (aux u.free).trans (report_iff_free u y).symm
+  cases l : (aliases u.free).may y <;> cases r : u.report y <;> simp [l, r] at h ⊢
+
+-- The terminal carries the continuation syntax, not a set of roots
+-- supplied by a proof obligation. The read traces may take different
+-- branches on each iteration.
+inductive Flow where
+  | rewind (result locals outputs handlers : Uses)
+  | stmt (writes : Mutation) (bindings : Bindings) (rest : Flow)
+
+def Flow.scan (y : Young) : Flow → Bool
+  | .rewind r l o h => !(r.report y || l.report y || o.report y || h.report y)
+  | .stmt w bs tail => !w.mayWrite && tail.scan (bindCut y (classifyBindings bs))
+
+def Flow.block : Flow → CutBlock
+  | .rewind r l o h =>
+    .rewind (aliases r.free) (aliases l.free) (aliases o.free) (aliases h.free)
+  | .stmt w bs tail => .stmt w bs tail.block
+
+theorem flow_scan_eq (flow : Flow) (y : Young) :
+    flow.scan y = flow.block.accepts y := by
+  induction flow generalizing y with
+  | rewind => simp [Flow.scan, Flow.block, CutBlock.accepts, aliases_report]
+  | stmt _ _ _ ih => simp [Flow.scan, Flow.block, CutBlock.accepts, ih]
+
+inductive RunFlow (m : Watermark) : Flow → Values → Heap → Context → Heap → Prop where
+  | rewind {env : Values} {r l o h : Uses} {ctx : Context} {heap : Heap} :
+      Reads env r ctx.result → Reads env l ctx.locals →
+      Reads env o ctx.outputs → Reads env h ctx.handlers →
+      RunFlow m (.rewind r l o h) env heap ctx heap
+  | stmt : Executes m w heap mid → BindRun env bs env' →
+      RunFlow m tail env' mid ctx after →
+      RunFlow m (.stmt w bs tail) env heap ctx after
+
+theorem run_flow_projects {m : Watermark} {flow : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} (run : RunFlow m flow env h ctx after) :
+    ∃ out expanded, RunBlock m flow.block env h out expanded after ∧
+      ∀ a ∈ ctx.roots, a ∈ expanded.roots := by
+  induction run with
+  | @rewind env r l o handlers ctx heap hr hl ho hh =>
+    refine ⟨env, ⟨r.free.flatMap env, l.free.flatMap env, o.free.flatMap env,
+                  handlers.free.flatMap env⟩, .rewind (aliases_produce env _) (aliases_produce env _)
+                  (aliases_produce env _) (aliases_produce env _), ?_⟩
+    intro a ha
+    simp only [Context.roots, List.mem_append] at ha ⊢
+    exact ha.imp (fun prev => prev.imp (fun first =>
+      first.imp (reads_covered hr a) (reads_covered hl a)) (reads_covered ho a))
+      (reads_covered hh a)
+  | stmt effect binds _ ih =>
+    obtain ⟨out, expanded, ev, sub⟩ := ih
+    exact ⟨out, expanded, .stmt effect binds ev, sub⟩
+
+theorem flow_covers {m : Watermark} {flow : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : RunFlow m flow env h ctx after) :
+    Covers (compileCut flow.block.plan) m ctx after := by
+  obtain ⟨_, _, ev, sub⟩ := run_flow_projects run
+  have cover := compileCut_covers start (plan_sound ev)
+  exact ⟨fun a ha => cover.roots a (sub a ha), cover.edges, cover.linear⟩
+
+theorem flow_reachable_covered {m : Watermark} {flow : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : RunFlow m flow env h ctx after) (live : Reachable ctx after a) :
+    (compileCut flow.block.plan).contains (age m a) := by
+  obtain ⟨out, expanded, ev, sub⟩ := run_flow_projects run
+  apply reachable_covered start ev
+  induction live with
+  | root hr => exact .root (sub _ hr)
+  | edge _ read edge ih => exact .edge ih read edge
+
+theorem flow_rewind_safe {m : Watermark} {flow : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : RunFlow m flow env h ctx after) (ok : flow.scan (fun _ => false) = true) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  rw [flow_scan_eq, accepts_iff_checkCut] at ok
+  have safe := checkCut_sound (flow_covers start run) ok
+  exact ⟨fun _ live => rewind_safety safe live,
+         fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
+
 end Vesper.StrataRegions
