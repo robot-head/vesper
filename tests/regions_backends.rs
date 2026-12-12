@@ -150,7 +150,12 @@ fn main() -> i64 {
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
 const STALE: &str = "region handle is stale";
-const FAULTS: [(&str, &str, &str); 9] = [
+const FAULTS: [(&str, &str, &str); 10] = [
+    (
+        "stale_growth",
+        include_str!("regions/stale_growth.ves"),
+        STALE,
+    ),
     (
         "stale_capture",
         include_str!("regions/stale_capture.ves"),
