@@ -11,6 +11,22 @@ thread_local! {
 
 pub(super) struct Lease(Option<FiberStack>);
 
+/// Keep the reservation continuously owned when a fixed stack fits at
+/// the start of an idle mapping. Releasing it first lets another worker
+/// claim the address before the fixed reservation is installed.
+#[cfg(unix)]
+pub(crate) fn take_covering(start: usize, len: usize) -> Option<FiberStack> {
+    IDLE.try_with(|idle| {
+        let mut idle = idle.borrow_mut();
+        let index = idle.iter().position(|stack| {
+            stack.reservation_base() == start && stack.reservation_len() >= len
+        })?;
+        Some(idle.swap_remove(index))
+    })
+    .ok()
+    .flatten()
+}
+
 /// A floating stack can land in a hole left by a checkpoint. Never let an
 /// idle mapping block a fixed-address restore. Live leases (including all
 /// parked and kernel-owned fibers) are absent from this list.
@@ -85,6 +101,17 @@ mod tests {
         let smaller = DEFAULT_STACK_SIZE / 2;
         let restored = FiberStack::with_fixed_base(start, smaller).unwrap();
         assert_eq!(restored.reservation_base(), start);
+        assert_eq!(restored.len(), smaller);
+        assert_eq!(restored.context_slot().unwrap() as usize, start);
+        assert_eq!(
+            restored.base(),
+            start + FiberStack::page_size() + restored.guard_len()
+        );
+        // SAFETY: the header and the last usable byte are exclusively owned.
+        unsafe {
+            restored.context_slot().unwrap().write_volatile(1);
+            ((restored.top() - 1) as *mut u8).write_volatile(1);
+        }
         assert!(matches!(
             FiberStack::with_fixed_base(held.reservation_base(), smaller),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists
