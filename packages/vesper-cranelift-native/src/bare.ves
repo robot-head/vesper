@@ -36,7 +36,7 @@ const INSTRUCTION: u64 = 4;
 pub const WORD: u64 = 8;
 const STACK_ALIGNMENT: u64 = 16;
 const SAVED_REGISTERS: u64 = 16;
-const INTEGER_ARGUMENTS: u32 = 8;
+pub const INTEGER_ARGUMENTS: u32 = 8;
 const MAX_FRAME: u64 = 2032; // largest 16-aligned positive RV I-immediate
 // A positive upper immediate in LUI plus a signed low 12-bit displacement.
 const RV_FRAME_LIMIT: u64 = 0x7ffff000;
@@ -214,6 +214,7 @@ struct Emitter {
     labels: ChunkSeq[u64],
     jumps: ChunkSeq[Jump],
     slots: ChunkSeq[u64],
+    outgoing: u64,
     scratch: u64,
     frame: u64,
 }
@@ -251,7 +252,27 @@ fn home(v: u32) -> u64 {
     wrapping_mul(w(v), WORD)
 }
 
+// LP64D integer arguments beyond a7 occupy successive XLEN words at sp.
+// Reserve the largest outgoing list once below the SSA and scratch homes.
+// A call_indirect's first operand is the callee, not a parameter.
+fn outgoing_bytes(in f: Func) -> u64 {
+    let mut count = INTEGER_ARGUMENTS;
+    for i in 0..f.ninsts() {
+        let inst = f.inst(n32(i));
+        if inst.cat == Cat::Call && inst.an > count {
+            count = inst.an;
+        } else if inst.cat == Cat::CallIndirect && inst.an > count {
+            count = wrapping_sub(inst.an, 1);
+        }
+    }
+    home(wrapping_sub(count, INTEGER_ARGUMENTS))
+}
+
 impl Emitter {
+    fn value_home(in self, v: u32) -> u64 {
+        wrapping_add(self.outgoing, home(v))
+    }
+
     fn integer(in self, ty: u32) -> bool {
         ty == TY_I64 || (self.linux && ty >= TY_I8 && ty <= TY_I32)
     }
@@ -277,6 +298,32 @@ impl Emitter {
         // The RISC-V psABI widens to i32 according to signedness, then
         // sign extends the word to XLEN even when it is a u32.
         self.extend(index, abi.ty, abi.ty == TY_I32 || abi.ext == Ext::Sext);
+        true
+    }
+
+    fn call_arguments(inout self, in f: Func, i: u32, sig: u32, start: u32) -> bool {
+        let mut registers = f.sig_data(sig).pn;
+        if registers > INTEGER_ARGUMENTS {
+            if !self.linux {
+                return false;
+            }
+            // Fill the stack before the registers so a0 can be scratch.
+            // t0 holds an indirect call target and t1 addresses large slots.
+            for k in w(INTEGER_ARGUMENTS)..w(registers) {
+                let arg = f.arg(i, wrapping_add(start, n32(k)));
+                if !self.argument(in f, arg, FIRST, f.sig_param_abi(sig, n32(k))) {
+                    return false;
+                }
+                self.store(FIRST, home(wrapping_sub(n32(k), INTEGER_ARGUMENTS)));
+            }
+            registers = INTEGER_ARGUMENTS;
+        }
+        for k in 0..w(registers) {
+            let arg = f.arg(i, wrapping_add(start, n32(k)));
+            if !self.argument(in f, arg, n32(k), f.sig_param_abi(sig, n32(k))) {
+                return false;
+            }
+        }
         true
     }
 
@@ -337,8 +384,8 @@ impl Emitter {
         } else {
             return false;
         }
-        self.store(THIRD, home(f.result(i, FIRST)));
-        self.store(FIRST, home(f.result(i, SECOND)));
+        self.store(THIRD, self.value_home(f.result(i, FIRST)));
+        self.store(FIRST, self.value_home(f.result(i, SECOND)));
         true
     }
 
@@ -401,18 +448,18 @@ impl Emitter {
     // Stable homes can exceed one load/store displacement in a function
     // with hundreds of SSA definitions. Add the signed, rounded high
     // displacement in t1 and use the low bits in the following instruction.
-    fn stack_base(inout self, offset: u64) -> u32 {
+    fn stack_base(inout self, base: u32, offset: u64) -> u32 {
         if !self.linux || offset <= MAX_FRAME {
-            return RV_SP;
+            return base;
         }
         let high = wrapping_add(n32(offset), RV_UPPER_ROUND) & ~RV_IMM_MASK;
         self.push(high | (RV_T1 << RV_RD) | Rv::Lui);
-        self.push(rv_r(Rv::Add, RV_T1, RV_T1, RV_SP));
+        self.push(rv_r(Rv::Add, RV_T1, RV_T1, base));
         RV_T1
     }
 
     fn store(inout self, reg: u32, offset: u64) {
-        let base = self.stack_base(offset);
+        let base = self.stack_base(RV_SP, offset);
         self.ins(
             rv_store(Rv::Sd, wrapping_add(RV_A0, reg), base, n32(offset)),
             arm_i(Arm::Str, reg, ARM_SP, n32(offset / WORD))
@@ -420,7 +467,7 @@ impl Emitter {
     }
 
     fn load(inout self, reg: u32, offset: u64) {
-        let base = self.stack_base(offset);
+        let base = self.stack_base(RV_SP, offset);
         self.ins(
             rv_i(Rv::Ld, wrapping_add(RV_A0, reg), base, n32(offset)),
             arm_i(Arm::Ldr, reg, ARM_SP, n32(offset / WORD))
@@ -608,7 +655,7 @@ impl Emitter {
         if w(resolved) >= f.nvalues() {
             return false;
         }
-        self.load(reg, home(resolved));
+        self.load(reg, self.value_home(resolved));
         true
     }
 
@@ -625,7 +672,7 @@ impl Emitter {
         }
         for k in 0..w(d.an) {
             self.load(FIRST, wrapping_add(self.scratch, home(n32(k))));
-            self.store(FIRST, home(f.param(d.block, n32(k))));
+            self.store(FIRST, self.value_home(f.param(d.block, n32(k))));
         }
         self.jumps.push(Jump { at: self.body.bytes.len(), block: d.block });
         self.push(0);
@@ -953,7 +1000,6 @@ impl Emitter {
         } else if self.linux && r.cat == Cat::CallIndirect {
             let sig = f.sig_data(r.ent);
             if sig.cc != CC_SYSTEM_V
-                || sig.pn > INTEGER_ARGUMENTS
                 || wrapping_add(sig.pn, 1) != r.an
                 || sig.rn != r.rn
                 || !self.read(in f, FIRST, f.arg(i, FIRST))
@@ -961,17 +1007,11 @@ impl Emitter {
                 return false;
             }
             self.push(rv_i(Rv::Addi, RV_T0, RV_A0, 0));
-            for k in 0..w(sig.pn) {
-                let value = f.arg(i, n32(wrapping_add(k, 1)));
-                if !self.argument(in f, value, n32(k), f.sig_param_abi(r.ent, n32(k))) {
-                    return false;
-                }
+            if !self.call_arguments(in f, i, r.ent, 1) {
+                return false;
             }
             self.push(rv_i(Rv::Jalr, RV_RA, RV_T0, 0));
         } else if r.cat == Cat::Return || r.cat == Cat::Call {
-            if r.an > INTEGER_ARGUMENTS {
-                return false;
-            }
             if r.cat == Cat::Return {
                 if r.an != f.sig.rn {
                     return false;
@@ -989,12 +1029,8 @@ impl Emitter {
             if sig.cc != CC_SYSTEM_V || sig.pn != r.an || sig.rn != r.rn {
                 return false;
             }
-            for k in 0..w(r.an) {
-                if !self
-                    .argument(in f, f.arg(i, n32(k)), n32(k), f.sig_param_abi(callee.sig, n32(k)))
-                {
-                    return false;
-                }
+            if !self.call_arguments(in f, i, callee.sig, 0) {
+                return false;
             }
             if callee.kind == NameKind::User {
                 self.call(CALL, callee.index);
@@ -1032,7 +1068,7 @@ impl Emitter {
                 return false;
             }
             if r.cat == Cat::StackAddr {
-                let base = self.stack_base(offset);
+                let base = self.stack_base(RV_SP, offset);
                 self.ins(
                     rv_i(Rv::Addi, RV_A0, base, n32(offset)),
                     arm_i(Arm::AddImm, FIRST, ARM_SP, n32(offset))
@@ -1153,7 +1189,7 @@ impl Emitter {
                 return false;
             }
             self.extend(reg, ty, false);
-            self.store(reg, home(result));
+            self.store(reg, self.value_home(result));
         }
         true
     }
@@ -1213,11 +1249,16 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         || f.sig.cc != CC_SYSTEM_V
         || w(f.sig.rn) > GP_RESULTS
         || f.sig.pn != f.nparams(entry)
-        || f.sig.pn > INTEGER_ARGUMENTS
+        || (target != BareTarget::Rv64Linux && f.sig.pn > INTEGER_ARGUMENTS)
     {
         failure.detail.extend(in "integer encoder: unsupported signature".as_bytes());
         return Option::None;
     }
+    let outgoing = if target == BareTarget::Rv64Linux {
+        outgoing_bytes(in f)
+    } else {
+        0
+    };
     let mut e = Emitter {
         rv: target != BareTarget::Arm64,
         linux: target == BareTarget::Rv64Linux,
@@ -1229,7 +1270,8 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         labels: ChunkSeq::new[u64](),
         jumps: ChunkSeq::new[Jump](),
         slots: ChunkSeq::new[u64](),
-        scratch: wrapping_mul(WORD, f.nvalues()),
+        outgoing: outgoing,
+        scratch: wrapping_add(outgoing, wrapping_mul(WORD, f.nvalues())),
         frame: 0
     };
     e.labels.resize(f.nblocks(), NO_ADDRESS);
@@ -1262,8 +1304,17 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
             failure.detail.extend(in "integer encoder: unsupported argument type".as_bytes());
             return Option::None;
         }
-        e.extend(n32(k), ty, false);
-        e.store(n32(k), home(f.param(entry, n32(k))));
+        let mut reg = n32(k);
+        if reg >= INTEGER_ARGUMENTS {
+            // s0/fp is the caller's sp for both small and large frames.
+            // All incoming register arguments have already been saved.
+            let offset = home(wrapping_sub(reg, INTEGER_ARGUMENTS));
+            let base = e.stack_base(RV_FP, offset);
+            e.push(rv_i(Rv::Ld, RV_A0, base, n32(offset)));
+            reg = FIRST;
+        }
+        e.extend(reg, ty, false);
+        e.store(reg, e.value_home(f.param(entry, n32(k))));
     }
     let mut block = entry;
     while block != NONE {

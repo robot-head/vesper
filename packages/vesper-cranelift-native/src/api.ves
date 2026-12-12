@@ -1940,6 +1940,86 @@ test {
     const RISCV_LP64D: u32 = 4;
     const RV64_LINUX: Str = "riscv64gc-unknown-linux-gnu";
 
+    // Forward C arguments through a large frame, keeping a0 and a separate
+    // stack slot live across the call. Exercise narrow stack arguments and
+    // the caller's use of a0 for the result.
+    fn rv64_forward(count: u32, indirect: bool) -> ChunkSeq[u8] {
+        let mut m = match module_new(
+            in RV64_LINUX.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "abi".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        let first_stack = w(self::bare::INTEGER_ARGUMENTS);
+        for k in 0..w(count) {
+            if k == first_stack {
+                sig_param_ext(inout m, sig, ty_i8(), ext_sext());
+            } else if k == wrapping_add(first_stack, 1) {
+                sig_param_ext(inout m, sig, ty_i32(), ext_uext());
+            } else {
+                sig_param(inout m, sig, ty_i64());
+            }
+        }
+        sig_return(inout m, sig, ty_i64());
+        let callee = declare_function(inout m, in "consume".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "forward".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let mut args = ChunkSeq::new[u32]();
+        for k in 0..w(count) {
+            let arg = block_param(inout b, entry, n32(k));
+            args.push(arg.id);
+        }
+        let first = block_param(inout b, entry, 0);
+        let last = block_param(inout b, entry, wrapping_sub(count, 1));
+        let slot = create_stack_slot(inout b, 4096, 3);
+        ins_stack_store(inout b, last, slot, 4088);
+        let f = import_function(inout b, inout m, callee);
+        if indirect {
+            let addr = ins_func_addr(inout b, ty_i64(), f);
+            let body_sig = import_signature(inout b, in m, sig);
+            let _ = ins_call_indirect(inout b, body_sig, addr, in args.as_slice());
+        } else {
+            let _ = ins_call(inout b, f, in args.as_slice());
+        }
+        let value = inst_result(inout b, 0);
+        let kept = ins_stack_load(inout b, ty_i64(), slot, 4088);
+        let partial = ins_iadd(inout b, value, kept);
+        let result = ins_iadd(inout b, partial, first);
+        ins_return1(inout b, result);
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return ChunkSeq::new[u8]();
+        }
+        match module_finish(sink m) {
+            Option::Some(obj) => object_bytes(sink obj),
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn rv64_stack_arguments(count: u32) -> bool {
+        let direct = rv64_forward(count, false);
+        let indirect = rv64_forward(count, true);
+        direct.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV)
+            && indirect.try_read_u16_le(ELF_MACHINE) == Option::Some(EM_RISCV)
+    }
+
+    fn test_native_rv64gc_linux_stack_arguments() -> bool {
+        // The last stack argument of the third case is past a signed
+        // twelve-bit load/store displacement from both sp and fp.
+        rv64_stack_arguments(self::bare::INTEGER_ARGUMENTS)
+            && rv64_stack_arguments(11)
+            && rv64_stack_arguments(266)
+    }
+
     // An explicit ELF request is distinct from building a bare image. A
     // call that reverses two results needs both integer return registers.
     fn explicit_elf_pair(in target: Str, machine: u16, flags: u32) -> bool {
