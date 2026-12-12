@@ -1885,6 +1885,21 @@ fn total() -> u64 {
 }
 fn main() -> u64 { total() }
 "#,
+    // An `inout` method on a nested copy field of a lent element: E0307.
+    r#"pub copy struct Counter { n: u64 }
+impl Counter {
+    fn bump(inout self) { self.n = wrapping_add(self.n, 1); }
+}
+pub copy struct Inner { counter: Counter }
+pub struct Row { inner: Inner, name: ChunkSeq[u8] }
+fn bad(inout rows: ChunkSeq[Row]) -> u64 {
+    for row in rows {
+        row.inner.counter.bump();
+    }
+    0
+}
+fn main() -> u64 { 0 }
+"#,
     // An earlier closure argument borrows the whole binding: E0301.
     r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
 fn take(f: fn() -> u64, sink a: ChunkSeq[u8]) -> u64 { wrapping_add(f(), a.len()) }
