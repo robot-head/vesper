@@ -389,6 +389,41 @@ fn region_rewinds_match_rust() {
 }
 
 #[test]
+fn boxed_stream_item_is_the_trait_argument() {
+    const SOURCE: &str = r#"affine struct Source { ready: bool }
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+impl Stream[i64] for Source {
+    fn next(inout self) -> Option[i64] {
+        if !self.ready { return Option::None; }
+        self.ready = false;
+        Option::Some(42)
+    }
+}
+fn main() -> i64 {
+    let source: Box[dyn Stream[i64]] = Box::new(Source { ready: true });
+    let mut total = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}"#;
+    for source in [SOURCE.to_owned(), SOURCE.replace("i64", "u64")] {
+        let diagnostics = rust(&source).unwrap();
+        assert!(diagnostics.is_empty());
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
+    for source in [
+        SOURCE.replace("dyn Stream[i64]", "dyn Stream[bool]"),
+        SOURCE
+            .replace("main() -> i64", "main() -> u64")
+            .replace("total = 0;", "total = 0u64;"),
+    ] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "E0200");
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u64) -> u64 { x }",
@@ -1153,22 +1188,38 @@ fn untyped_enum_rows_match_rust() {
     );
 }
 
-/// The `tests/reject` fixtures the Rust-free `check` answers, each with
-/// Rust's exact rows: whole-program rejections of function objects, vtable
-/// slots that pass function values (E0630) and unhandled effect operations
-/// (#6946). The others still decline (the ignored `reject_fixtures` test).
-const REJECT_FIXTURES: &[&str] = &[
+/// All #6946 whole-program rejections must match the Rust checker,
+/// including messages, related labels, help and source spans.
+const REJECT_FIXTURES: [&str; 29] = [
+    "dyn_box/boxed_calls_use_the_boxed_trait_arguments_rej1",
+    "dyn_box/elements_are_not_lent_to_replace_their_box_rej1",
+    "dyn_box/rejected_boxed_objects_rej10",
+    "dyn_box/rejected_boxed_objects_rej5",
+    "dyn_box/rejected_boxed_objects_rej7",
+    "dyn_box/rejected_boxed_objects_rej8",
+    "dyn_fn/rejected_function_objects_rej1",
     "dyn_fn/rejected_function_objects_rej2",
     "dyn_fn/rejected_function_objects_rej3",
+    "dyn_fn/rejected_function_objects_rej4",
     "dyn_fn/rejected_function_objects_rej5",
     "dyn_fn/rejected_function_objects_rej6",
+    "dyn_fn/rejected_function_objects_rej7",
     "dyn_fn/rejected_function_objects_rej8",
     "dyn_fn/rejected_function_objects_rej9",
     "dyn_fn/review_fixes_for_function_objects_rej1",
     "dyn_fn/review_fixes_for_function_objects_rej2",
     "dyn_fn/review_fixes_for_function_objects_rej3",
+    "dyn_fn/review_fixes_for_function_objects_rej4",
     "dyn_trait/function_values_in_slots_are_refused_rej1",
     "dyn_trait/function_values_in_slots_are_refused_rej2",
+    "source_models/explicit_model_paths_check_their_brand_rej1",
+    "source_models/explicit_model_paths_check_their_brand_rej3",
+    "source_traits/obligations_report_no_solution_ambiguity_and_overflow_rej3",
+    "source_traits/qualified_projection_arguments_constrain_selection_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej2",
+    "source_traits/unresolved_projections_cannot_escape_rej3",
+    "source_traits/unresolved_projections_cannot_escape_rej4",
 ];
 
 /// Sources a clean front end used to accept: an effect operation called
@@ -1187,7 +1238,6 @@ const WHOLE_PROGRAM_SOURCES: &[&str] = &[
 
 #[test]
 fn whole_program_rejections_match_rust() {
-    let _quiet = quiet_panics();
     let mut sources: Vec<(String, String)> = REJECT_FIXTURES
         .iter()
         .map(|name| {

@@ -543,11 +543,24 @@ copy struct BoundBytesView {
     name: u32
 }
 
-// A loop frame (`ControlFrame::Loop`): whether `break` takes a value, the
+pub copy struct StreamIteration {
+    pub start: u64,
+    pub item: u32
+}
+
+enum LoopForm: _ {
+    ValueLoop = 0,
+    RangeLoop = 1,
+    SequenceLoop = 2,
+    StreamLoop = 3,
+    LinearStreamLoop = 4
+}
+
+// A loop frame (`ControlFrame::Loop`): which exits are permitted, the
 // expected type, the join of the break values (NONE32 for `Never`), how
 // many exits it has, and where its break values start in `loop_values`.
 pub copy struct LoopF {
-    value: bool,
+    form: u64,
     expected: u32,
     result: u32,
     exits: u64,
@@ -762,8 +775,8 @@ pub struct Ck {
     // checked and moves to the round's `markers` once it is checked.
     pub markers: ChunkSeq[u64],
     fn_markers: ChunkSeq[u64],
-    // The start of the iterable of each `for` over an owned stream.
-    pub stream_iters: ChunkSeq[u64],
+    // Preserve item types even for wildcard patterns that bind no name.
+    pub stream_iters: ChunkSeq[StreamIteration],
     // The start of each owned linear stream iterable without an exhaustion
     // witness (E0302): the loop does not consume it.
     pub stream_failed: ChunkSeq[u64],
@@ -947,7 +960,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         box_coercions: ChunkSeq::new[u64](),
         markers: ChunkSeq::new[u64](),
         fn_markers: ChunkSeq::new[u64](),
-        stream_iters: ChunkSeq::new[u64](),
+        stream_iters: ChunkSeq::new[StreamIteration](),
         stream_failed: ChunkSeq::new[u64](),
         fn_box_coercions: ChunkSeq::new[u64](),
         closure_free: ChunkSeq::new[u32](),
@@ -2134,7 +2147,7 @@ pub fn expr_expected(inout ck: Ck, e: u32, expected: u32) -> u32 {
     } else if ex.kind == E_ARRAY_WRITE {
         array_write(inout ck, ex)
     } else if ex.kind == E_LOOP {
-        let ty = loop_body(inout ck, ex.x, expected, true, NONE32, hole);
+        let ty = loop_body(inout ck, ex.x, expected, LoopForm::ValueLoop, NONE32, hole, NONE64);
         ty
     } else if ex.kind == E_HANDLE {
         handle_expr(inout ck, ex, expected)
@@ -3117,6 +3130,17 @@ fn probe_update(
     found
 }
 
+// `fip::active` for the constructed ADT: the built-in `Box[T]` prelude (no
+// source span, one generic, one variant), not a user struct of that name.
+fn is_prelude_box(inout ck: Ck, adt: Adt) -> bool {
+    if !adt.span_zero || adt.is_enum || adt.gn != 1 || adt.vn != 1 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(adt.name, inout text);
+    text_is(in text, BOX_HEAD)
+}
+
 // `Checker::construct`.
 fn construct(
     inout ck: Ck,
@@ -3144,6 +3168,14 @@ fn construct(
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
+    if is_prelude_box(inout ck, adt) {
+        error(
+            inout ck,
+            "E0800 Box[T] must be constructed with Box::new or Box::new_in_caller",
+            start,
+            end
+        );
+    }
     let generics = generic_names(in ck, adt);
     // A struct update's base is the last field; the others are replacements.
     let base = update_base(in ck, in fields, in values);
@@ -3514,6 +3546,10 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mut result = ck.ctx.types.unit;
+    // As in Stage 2's check_expr_value, a divergent initializer leaves
+    // later bindings and the tail to be checked. It supplies the block's
+    // result only when no tail is present.
+    let mut initializer_exit = NONE32;
     let mut byte_views = ChunkSeq::new[BoundBytesView]();
     for i in 0..w(ex.n) {
         if ck.skip {
@@ -3555,6 +3591,9 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
                 return hole;
             }
             expect_type(inout ck, ann, actual, value_ex.start, value_ex.end);
+            if ck.ctx.types.name(actual) == known.never {
+                initializer_exit = actual;
+            }
             // An array literal bound with an annotation takes its element
             // kind (`let t: [u32; 4] = [1, 2, 3, 4]`), as Stage 2 types it
             // (#2691).
@@ -3676,8 +3715,12 @@ fn block_expr(inout ck: Ck, block: u32, ex: Ex, expected: u32) -> u32 {
             }
         }
     }
-    if ck.ctx.types.name(result) != known.never && ex.x != NONE32 {
-        result = expr_expected(inout ck, ex.x, expected);
+    if ck.ctx.types.name(result) != known.never {
+        if ex.x != NONE32 {
+            result = expr_expected(inout ck, ex.x, expected);
+        } else if initializer_exit != NONE32 {
+            result = initializer_exit;
+        }
     }
     for i in 0..byte_views.len() {
         if let Option::Some(view) = byte_views.try_get(i) {
@@ -4020,6 +4063,18 @@ pub fn bind_mode(inout ck: Ck, pat_id: u32, ty: u32, pass: u8) {
         return;
     }
     // A constructor pattern.
+    if boxed_object(in ck, ty) != NONE32 {
+        fail(
+            inout ck,
+            "E0631 cannot unpack the boxed object $t: its value's type is known only to its vtable; call its methods or lend it to a `dyn` parameter",
+            w(ty),
+            0,
+            0,
+            extra.start,
+            extra.end
+        );
+        return;
+    }
     let ctor = ctor_of(in ck, extra.qualifier, pat.name);
     if ctor == NONE64 {
         fail(
@@ -4270,7 +4325,11 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     }
     let left_node = ck.ctx.types.node(left_ty);
     let right_node = ck.ctx.types.node(right_ty);
-    let common = if left_node.kind == TyKind::Lit && right_node.kind == TyKind::Lit {
+    // Total integer operations use a concrete expected width for both
+    // operands and for the result, even when the left operand disagrees.
+    let common = if total_arithmetic && goal != hole {
+        goal
+    } else if left_node.kind == TyKind::Lit && right_node.kind == TyKind::Lit {
         let hi = lit_max(lit_of(left_node), lit_of(right_node));
         named(inout ck, default_kind(in ck, hi))
     } else if left_node.kind == TyKind::Lit {
@@ -4290,8 +4349,11 @@ fn binary_expr(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         common
     };
-    expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
-    expect_type(inout ck, common, right_ty, right_ex.start, right_ex.end);
+    // expr_expected already checked both operands against a concrete goal.
+    if !total_arithmetic || goal == hole {
+        expect_type(inout ck, common, left_ty, left_ex.start, left_ex.end);
+        expect_type(inout ck, common, right_ty, right_ex.start, right_ex.end);
+    }
     if left_node.kind == TyKind::Lit {
         record(inout ck, ex.x, common);
     }
@@ -5152,6 +5214,10 @@ fn record_catch(inout ck: Ck, name: u32, found: u64) {
     ck.catches.push(handler);
 }
 
+pub fn is_handler_request(inout ck: Ck, label: u32) -> bool {
+    handler_start(inout ck, label) != NO_HANDLER
+}
+
 // The start of the handler whose capability label is `label` (`$cap<start>`),
 // or NO_HANDLER for any other label.
 fn handler_start(inout ck: Ck, label: u32) -> u64 {
@@ -5898,12 +5964,21 @@ fn return_expr(inout ck: Ck, ex: Ex) -> u32 {
 // `Checker::loop_body`: the body checked in a loop frame, with the `for`
 // pattern (`pat`, or NONE32) bound to `element`. A `loop` is the join of
 // its break values, or `Never` without a `break`; a `for` loop is `()`.
-fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, element: u32) -> u32 {
+fn loop_body(
+    inout ck: Ck,
+    body: u32,
+    expected: u32,
+    form: u64,
+    pat: u32,
+    element: u32,
+    iter_start: u64
+) -> u32 {
+    let value = form == LoopForm::ValueLoop;
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let mark = ck.env.len();
     ck.loops.push(LoopF {
-        value: value,
+        form: form,
         expected: expected,
         result: NONE32,
         exits: 0,
@@ -5920,7 +5995,7 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
     let frame = match ck.loops.pop() {
         Option::Some(f) => f,
         Option::None =>
-            LoopF { value: value, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
+            LoopF { form: form, expected: expected, result: NONE32, exits: 0, values_mark: 0 },
     };
     if ck.skip {
         return hole;
@@ -5945,6 +6020,11 @@ fn loop_body(inout ck: Ck, body: u32, expected: u32, value: bool, pat: u32, elem
         }
     }
     ck.loop_values.truncate(frame.values_mark);
+    // A rejected break invalidates the consuming iteration plan. The
+    // ownership walk still checks the enclosing binding at scope exit.
+    if form == LoopForm::LinearStreamLoop && frame.exits != 0 {
+        ck.stream_failed.push(iter_start);
+    }
     if !value {
         // A `for` loop also ends when its range is exhausted.
         return ck.ctx.types.unit;
@@ -6371,6 +6451,15 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     }
     let mut f = inherent_index(inout ck, ty, method);
     let mut inherent = true;
+    let mut application = NONE32;
+    if f == NONE32 && pass == P_INOUT {
+        f = boxed_stub(inout ck, ty, method);
+        if f != NONE32 {
+            let object = boxed_object(in ck, ty);
+            application = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+            inherent = false;
+        }
+    }
     if f == NONE32 {
         // A sequence, slice or array is iterated before any stream is looked for.
         if is_seq(in ck, ty) || is_slice(in ck, ty) || array_element(in ck, ty) != NONE32 {
@@ -6411,6 +6500,17 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     let mut vars = vars_new();
     let known = ck.ctx.world.k;
     infer(inout ck.ctx.types, known, param.ty, ty, in generics, inout vars);
+    if application != NONE32 {
+        // The stub takes Self followed by the object's trait arguments.
+        // Fix them before substituting the item type, as for a direct call.
+        let tr = ck.ctx.types.node(application);
+        if generics.len() != inc(w(tr.n)) {
+            return NONE32;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
+    }
     for i in 0..generics.len() {
         if vars.get(u32_at(in generics, i)) == NONE32 {
             return NONE32;
@@ -6467,19 +6567,18 @@ fn stream_item(inout ck: Ck, loop_start: u64, iter: Ex, e: u32) -> u32 {
 }
 
 // A `for` over an owned stream: the loop variable binds each item.
-// An iterable that is a call is typed first: only a call whose result
-// converts with `into_stream` is followed (item NONE32 before typing).
+// Type an iterable call first. Its result may already be a stream, in
+// which case the direct next method takes precedence over into_stream.
 fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     let start = ck.ex(ex.x).start;
     let actual = expr(inout ck, ex.x);
     let mut item = known_item;
     if known_item == NONE32 && !ck.skip {
-        let converted = stream_conversion(inout ck, actual, ex.start);
-        item = if next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT) == NONE32 {
-            next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT)
-        } else {
-            NONE32
-        };
+        item = next_item(inout ck, actual, ex.start, QUERY_NEXT_SLOT);
+        if item == NONE32 {
+            let converted = stream_conversion(inout ck, actual, ex.start);
+            item = next_item(inout ck, converted, ex.start, QUERY_CONVERTED_SLOT);
+        }
         if item == NONE32 {
             ck.skip = true;
         }
@@ -6522,8 +6621,13 @@ fn for_stream(inout ck: Ck, ex: Ex, known_item: u32) -> u32 {
     if ck.skip {
         return ck.ctx.types.infer;
     }
-    ck.stream_iters.push(start);
-    for_body(inout ck, ex, item)
+    ck.stream_iters.push(StreamIteration { start: start, item: item });
+    let form = if mode(inout ck, actual) == TyMode::Linear {
+        LoopForm::LinearStreamLoop
+    } else {
+        LoopForm::StreamLoop
+    };
+    for_body_text(inout ck, ex, item, form)
 }
 
 // The bounds of a range join to the loop variable's kind.
@@ -6594,17 +6698,17 @@ fn for_expr(inout ck: Ck, ex: Ex) -> u32 {
     extra_row(inout ck, iter.start, iter.start, element);
     let bool_ty = named(inout ck, known.bool_);
     extra_row(inout ck, iter.end, iter.end, bool_ty);
-    for_body_text(inout ck, ex, element, true)
+    for_body_text(inout ck, ex, element, LoopForm::RangeLoop)
 }
 
 // A `for` over a sequence, array, view or text binds its pattern through the
 // rewritten `let`, so a refutable pattern is the `let` row (`for_sequences`).
 fn for_body(inout ck: Ck, ex: Ex, element: u32) -> u32 {
-    for_body_text(inout ck, ex, element, false)
+    for_body_text(inout ck, ex, element, LoopForm::SequenceLoop)
 }
 
-// `range` names the range form, whose own check words the E0210 row.
-fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
+// Only sequence iteration is rewritten as a let before pattern checking.
+fn for_body_text(inout ck: Ck, ex: Ex, element: u32, form: u64) -> u32 {
     let pat_extra = ck.patx(ex.y);
     if !irrefutable(
         inout ck.ctx.types,
@@ -6614,7 +6718,7 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         ex.y,
         element
     ) {
-        if range {
+        if form != LoopForm::SequenceLoop {
             error(
                 inout ck,
                 "E0210 'for' pattern must be irrefutable",
@@ -6631,7 +6735,8 @@ fn for_body_text(inout ck: Ck, ex: Ex, element: u32, range: bool) -> u32 {
         }
     }
     let unit = ck.ctx.types.unit;
-    loop_body(inout ck, ex.z, unit, false, ex.y, element)
+    let iter_start = ck.ex(ex.x).start;
+    loop_body(inout ck, ex.z, unit, form, ex.y, element, iter_start)
 }
 
 // `Checker::break_expr` in the innermost loop frame.
@@ -6649,7 +6754,7 @@ fn loop_frame(in ck: Ck, index: u64) -> LoopF {
         Option::Some(f) => f,
         Option::None =>
             LoopF {
-                value: false,
+                form: LoopForm::SequenceLoop,
                 expected: ck.ctx.types.infer,
                 result: NONE32,
                 exits: 0,
@@ -6692,8 +6797,16 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     }
     let index = wrapping_sub(depth, 1);
     let outer = loop_frame(in ck, index);
+    if outer.form == LoopForm::LinearStreamLoop {
+        error(
+            inout ck,
+            "E0302 'break' would leave an owned linear generator unexhausted. Use 'for ... in inout' to keep ownership.",
+            ex.start,
+            ex.end
+        );
+    }
     let actual = if ex.y != 0 {
-        if !outer.value {
+        if outer.form != LoopForm::ValueLoop {
             let value_ex = ck.ex(ex.x);
             error(
                 inout ck,
@@ -6719,7 +6832,7 @@ fn break_expr(inout ck: Ck, ex: Ex) -> u32 {
     // The value may itself break out of this loop: read the frame again.
     let mut frame = loop_frame(in ck, index);
     frame.exits = inc(frame.exits);
-    frame.result = if !frame.value {
+    frame.result = if frame.form != LoopForm::ValueLoop {
         ck.ctx.types.unit
     } else if frame.result == NONE32 {
         actual
@@ -7609,7 +7722,7 @@ fn is_path_name(in ck: Ck, name: u32) -> bool {
 
 // Whether the special call `ex` is the fip prelude's `Box::new` or
 // `Box::new_in_caller` (`special_call` marks those only when it is active).
-fn is_box_new(in ck: Ck, ex: Ex) -> bool {
+pub fn is_box_new(in ck: Ck, ex: Ex) -> bool {
     let callee = ck.ex(ex.x);
     ex.y != 0
         && (is_qualified(in ck, callee.x, BOX_NEW)
@@ -7694,9 +7807,25 @@ fn box_call(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if boxing_object {
         let concrete = default_type(inout ck.ctx.types, actual);
         if is_object(in ck, concrete) || is_dyn_generic(inout ck, concrete) {
-            error(inout ck, "E0631", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0631 cannot box a `dyn` value as $t: box the concrete value",
+                w(inner_expected),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else if mode(inout ck, concrete) > TyMode::Affine {
-            error(inout ck, "E0205", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E0205 cannot box the linear type $t as $t: a trait object may be dropped, so its type must be at most affine",
+                w(concrete),
+                w(inner_expected),
+                0,
+                arg_ex.start,
+                arg_ex.end
+            );
         } else {
             ck.fn_box_coercions.push(ex.start);
             ck.fn_box_coercions.push(ex.end);
@@ -7852,6 +7981,12 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
     } else {
         inherent
     };
+    if inherent == NONE32 && method_index != NONE32 {
+        let object = boxed_object(in ck, receiver_ty);
+        let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+        let stub = ck.fsig(method_index);
+        return apply_specialized(inout ck, stub, ex, callee.x, expected, trait_ty);
+    }
     let method_index = if method_index == NONE32 {
         trait_call_index(inout ck, receiver_ty, callee.y, ex.start, ex.end, true, false)
     } else {
@@ -7861,6 +7996,12 @@ fn method_call(inout ck: Ck, e: u32, ex: Ex, callee: Ex, expected: u32) -> u32 {
         return hole;
     }
     if method_index == NONE32 {
+        // A named receiver can still have no such field. Once inherent,
+        // object and trait lookup have all failed, check the callee as a
+        // value, just as for a place whose receiver type is unknown.
+        if !ck.skip && root != NONE32 && unknown_place_method(inout ck, ex) {
+            return untyped_call(inout ck, e, ex);
+        }
         if root == NONE32
             && ck.ex(callee.x).kind == E_CALL
             && !trait_method(in ck, callee.y)
@@ -8078,10 +8219,7 @@ fn boxed_element_place(inout ck: Ck, arg: u32, param: ParamSig) -> bool {
         || is_dyn_generic(inout ck, param.ty)
 }
 
-// `trait_call` on a boxed trait object (§7.3) of a trait without
-// arguments: its vtable stub `vtable$<Trait>$<method>` (`dyn_trait::
-// stub_name`), or NONE32. A trait with arguments (whose stub
-// `specialize_boxed_stub` instantiates) is not ported.
+// A boxed trait object's vtable stub. Its trait arguments are bound at the call.
 fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     let object = boxed_object(in ck, receiver_ty);
     if object == NONE32 {
@@ -8089,7 +8227,7 @@ fn boxed_stub(inout ck: Ck, receiver_ty: u32, method: u32) -> u32 {
     }
     let trait_ty = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
     let trait_node = ck.ctx.types.node(trait_ty);
-    if trait_node.kind != TyKind::Named || trait_node.n != 0 {
+    if trait_node.kind != TyKind::Named {
         return NONE32;
     }
     let mut stub = ChunkSeq::new[u8]();
@@ -8115,12 +8253,35 @@ pub fn fn_generics(in ck: Ck, sig: FnSig) -> ChunkSeq[u32] {
 // `Checker::apply` for an effect-free function; `receiver` is the method
 // receiver's expression, or NONE32.
 fn apply(inout ck: Ck, sig: FnSig, ex: Ex, receiver: u32, expected: u32) -> u32 {
+    apply_specialized(inout ck, sig, ex, receiver, expected, NONE32)
+}
+
+fn apply_specialized(
+    inout ck: Ck,
+    sig: FnSig,
+    ex: Ex,
+    receiver: u32,
+    expected: u32,
+    trait_ty: u32
+) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let generics = fn_generics(in ck, sig);
     let mut vars = vars_new();
     if expected != hole {
         infer(inout ck.ctx.types, known, sig.result, expected, in generics, inout vars);
+    }
+    if trait_ty != NONE32 {
+        // The vtable stub's first generic is Self. The rest are fixed by
+        // the object, even when the surrounding context expects another type.
+        let tr = ck.ctx.types.node(trait_ty);
+        if generics.len() != inc(w(tr.n)) {
+            ck.skip = true;
+            return hole;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
     }
     let types = explicit_types(in ck, ex);
     let result_ty = apply_args(inout ck, sig, ex, receiver, in types, inout vars);
@@ -8581,16 +8742,21 @@ fn apply_args_loaned(
         }
         if param.pass == P_INOUT && place == NONE32 && arg_ex.kind == E_INDEX {
             if !boxed_element_place(inout ck, arg.expr, param) {
-                // Another element lent in place: not ported.
-                ck.skip = true;
-                return hole;
+                // A boxed element may lend its object but cannot be replaced.
+                let base_ty = peek_type(inout ck, arg_ex.x);
+                if ck.skip
+                    || !is_seq_or_slice(in ck, base_ty)
+                    || boxed_object(in ck, seq_elem(in ck, base_ty)) == NONE32
+                {
+                    ck.skip = true;
+                    return hole;
+                }
+            } else {
+                place = 0;
+                let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
+                let root = place_of(in ck, arg_ex.x, inout base_path);
+                mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
             }
-            // `boxed_element_place`: the element of a place is lent in
-            // place (`Place::element`), borrowing the sequence `inout`.
-            place = 0;
-            let mut base_path: ChunkSeq[u32] = ChunkSeq::new[u32]();
-            let root = place_of(in ck, arg_ex.x, inout base_path);
-            mark_mutable_place(inout ck, arg.expr, lookup(in ck, root));
         }
         if param.pass == P_INOUT && place == NONE32 {
             error(inout ck, "E0300 inout argument requires a place", arg_ex.start, arg_ex.end);
