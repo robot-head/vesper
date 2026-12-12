@@ -1282,6 +1282,8 @@ theorem report_iff_free (u : Uses) (dead : Young) :
 inductive Reads : Values → Uses → List Address → Prop where
   | empty : Reads env .empty []
   | name : Reads env (.name n) (env n)
+  -- A projection or a partial capture may read only some components.
+  | project : Reads env u xs → ys ⊆ xs → Reads env u ys
   | both : Reads env p xs → Reads env q ys → Reads env (.both p q) (xs ++ ys)
   | scope : Reads (fun n => if n ∈ ns then [] else env n) p xs →
       Reads env (.scope ns p) xs
@@ -1295,6 +1297,7 @@ theorem reads_covered {env : Values} {u : Uses} {xs : List Address} (ev : Reads 
   induction ev with
   | empty | stop => simp
   | name => simp [Uses.free]
+  | project _ sub ih => exact fun a ha => ih a (sub ha)
   | both _ _ ih₁ ih₂ =>
     intro a ha
     simp only [Uses.free, List.flatMap_append, List.mem_append]
@@ -1565,13 +1568,17 @@ def SourceValue.origin (cap : Nat) : SourceValue → Origin
 inductive Evaluated (env : Values) : SourceValue → List Address → Prop where
   | name (n) : Evaluated env (.name n) (env n)
   | value : Holds t xs → Evaluated env (.value t) xs
+  -- In `let (x, y) = pair`, the checker uses the source `pair` for
+  -- both names, but each concrete binding keeps only its own fields.
+  | project : Evaluated env e xs → ys ⊆ xs → Evaluated env e ys
 
 theorem typed_origin_safe {m : Watermark} {env : Values} {y : Young}
     {e : SourceValue} {xs : List Address} (tracks : Tracks m env y)
     (run : Evaluated env e xs) (clear : (e.origin m.region).may y = false) :
     ∀ a ∈ xs, Retained m a := by
-  cases run with
+  induction run with
   | name n => exact tracks n clear
+  | project _ sub ih => exact fun a ha => ih clear a (sub ha)
   | value held =>
     simp [SourceValue.origin] at clear
     split at clear
@@ -1587,12 +1594,19 @@ inductive BoundValues (env : Values) : SourceBindings → Values → Prop where
   | nil : BoundValues env [] env
   | cons : Evaluated env e xs → BoundValues env rest out →
       BoundValues env ((n, e) :: rest) (install out n xs)
+  -- Implementations can install components in either order. This
+  -- matters when more than one component binds the same name.
+  | permute : List.Perm bs cs → BoundValues env cs out → BoundValues env bs out
 
 theorem typed_batch_safe {m : Watermark} {env out : Values} {y : Young}
     {bs : SourceBindings} (tracks : Tracks m env y) (run : BoundValues env bs out) :
     Tracks m out (bindCut y (bindingOrigins m.region bs)) := by
   induction run with
   | nil => simpa [bindingOrigins, bindCut, Tracks] using tracks
+  | permute perm _ ih =>
+    have reordering := perm.map (fun (b : Nat × SourceValue) => (b.1, b.2.origin m.region))
+    simp only [bindingOrigins, bindCut_perm reordering]
+    exact ih
   | @cons e xs rest out n ev _ ih =>
     intro k
     by_cases h : n = k
@@ -1604,6 +1618,80 @@ theorem typed_batch_safe {m : Watermark} {env out : Values} {y : Young}
         | true => simp [bindingOrigins, bindCut, h] at clear
       simpa [install] using typed_origin_safe tracks ev cold
     · simpa [bindingOrigins, bindCut, install, h, Ne.symm h] using ih k
+
+-- The typed visitor can split a tuple initializer against a tuple
+-- pattern. In every other case (including constructors and tuple
+-- variables) each name inherits the origin of the entire initializer.
+inductive Binder where
+  | group (names : List Nat)
+  | tuple (left right : Binder)
+
+def Binder.names : Binder → List Nat
+  | .group ns => ns
+  | .tuple l r => l.names ++ r.names
+
+inductive Initializer where
+  | atom (source : SourceValue)
+  | tuple (ty : CapShape) (left right : Initializer)
+
+def Initializer.source : Initializer → SourceValue
+  | .atom e => e
+  | .tuple t _ _ => .value t
+
+def components : Binder → Initializer → SourceBindings
+  | .tuple p q, .tuple _ x y => components p x ++ components q y
+  | p, x => p.names.map fun n => (n, x.source)
+
+-- Only the fields selected by each name enter the environment. Selection
+-- includes dropping fields, reordering constructor fields and nesting.
+abbrev Fields := List (Nat × List Address)
+
+def putFields (fields : Fields) (env : Values) : Values :=
+  fields.foldr (fun (n, xs) rest => install rest n xs) env
+
+inductive SelectFields (xs : List Address) : List Nat → Fields → Prop where
+  | nil : SelectFields xs [] []
+  | cons : ys ⊆ xs → SelectFields xs ns rest → SelectFields xs (n :: ns) ((n, ys) :: rest)
+
+inductive Matched (env : Values) : Binder → Initializer → Fields → Prop where
+  | group : Evaluated env x.source xs → SelectFields xs ns fields →
+      Matched env (.group ns) x fields
+  | atom : Evaluated env e xs → SelectFields xs p.names fields →
+      Matched env p (.atom e) fields
+  | tuple : Matched env p x l → Matched env q y r →
+      Matched env (.tuple p q) (.tuple t x y) (l ++ r)
+
+theorem selected_bindings {env out : Values} {xs : List Address} {e : SourceValue}
+    {ns : List Nat} {fields : Fields} {rest : SourceBindings}
+    (source : Evaluated env e xs) (fieldsOk : SelectFields xs ns fields)
+    (tail : BoundValues env rest out) :
+    BoundValues env ((ns.map fun n => (n, e)) ++ rest) (putFields fields out) := by
+  induction fieldsOk with
+  | nil => exact tail
+  | cons sub _ ih => exact .cons (.project source sub) ih
+
+theorem components_bind {env out : Values} {p : Binder} {x : Initializer}
+    {fields : Fields} {rest : SourceBindings} (run : Matched env p x fields)
+    (tail : BoundValues env rest out) :
+    BoundValues env (components p x ++ rest) (putFields fields out) := by
+  induction run generalizing rest out with
+  | group source selected => exact selected_bindings source selected tail
+  | atom source selected =>
+    simp only [components, Initializer.source]
+    exact selected_bindings source selected tail
+  | tuple _ _ left right =>
+    simp only [components, List.append_assoc, putFields, List.foldr_append]
+    exact left (right tail)
+
+theorem matched_batch {env : Values} {p : Binder} {x : Initializer} {fields : Fields}
+    (run : Matched env p x fields) : BoundValues env (components p x) (putFields fields env) := by
+  simpa using components_bind run .nil
+
+theorem matched_components_safe {env : Values} {m : Watermark} {y : Young}
+    {p : Binder} {x : Initializer} {fields : Fields}
+    (tracks : Tracks m env y) (run : Matched env p x fields) :
+    Tracks m (putFields fields env) (bindCut y (bindingOrigins m.region (components p x))) :=
+  typed_batch_safe tracks (matched_batch run)
 
 -- A validated source run carries the values and types of binding
 -- expressions. No predicate on the ages of the resulting roots is assumed.
