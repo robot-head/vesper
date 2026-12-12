@@ -38,7 +38,8 @@ that are larger, arrive when all slots are busy or run without memlock
 permission use individual allocations. The Rust seed keeps its existing
 owned buffers. Each native worker can retain four guarded default-size
 stack mappings. It discards the usable pages on Linux or zeroes them
-before reuse elsewhere. A fixed-address stack bypasses this cache.
+before reuse elsewhere. Unix can convert a covering idle reservation
+in place for a fixed-address restore. Live stacks never enter the cache.
 
 ### Cancellation evidence
 
@@ -53,8 +54,12 @@ continuations and all four slots returned exactly once. A live multishot
 poll retained ownership through a successful nonterminal CQE. A split
 submission gave the kernel one of two outstanding reads before shutdown.
 Both owners returned once. A late cancellation returned ENOENT after the
-read completed, preserving the read result. Fourteen focused ring tests
-passed in the guest. The final registered-buffer implementation matched
+read completed, preserving the read result. Fifteen focused ring tests
+passed in the guest. For the alignment check, the guest mounted a
+virtio block image with the ext4 driver. Five simultaneous `O_DIRECT`
+reads returned the expected 4 KiB from each of four registered slots
+and one fallback allocation. The pool suite also passed with a 1,024
+descriptor limit on the outer host. The registered-buffer implementation matched
 the Rust reference on all 40,000 steps of
 `port_matches_the_rust_io_uring_driver` in the same guest kernel.
 Ledger fixtures independently force both acknowledgement orders.
