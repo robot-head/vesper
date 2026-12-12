@@ -54,9 +54,11 @@ poll retained ownership through a successful nonterminal CQE. A split
 submission gave the kernel one of two outstanding reads before shutdown.
 Both owners returned once. A late cancellation returned ENOENT after the
 read completed, preserving the read result. Fourteen focused ring tests
-passed in the guest. Ledger fixtures independently force both
-acknowledgement orders. These checks
-exercise the kernel ownership protocol with emulated CPUs. They do not
+passed in the guest. The final registered-buffer implementation matched
+the Rust reference on all 40,000 steps of
+`port_matches_the_rust_io_uring_driver` in the same guest kernel.
+Ledger fixtures independently force both acknowledgement orders.
+These checks exercise the kernel ownership protocol with emulated CPUs. They do not
 measure physical device DMA.
 
 ### Paired queue benchmark
