@@ -5669,6 +5669,20 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
 const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
 
 #[test]
+fn suspended_linear_local_matches_rust() {
+    let source = "linear struct Token {}
+        fn finish(sink token: Token) { let Token {} = token; }
+        gen fn items() -> u64 {
+            let token: Token = Token {};
+            yield 1;
+            finish(sink token);
+        }";
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0321"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn linear_generator_sources_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
