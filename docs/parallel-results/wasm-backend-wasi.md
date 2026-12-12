@@ -60,18 +60,19 @@ WebAssembly has no instruction for shrinking a linear memory.
 For an entry that also uses host I/O, input lifting and output lowering
 can use the same 4 GiB address space. Single-threaded components now
 grow the canonical memory on demand even when the guest uses host I/O.
-Preview 3 stdio alone reserves no mirror in the heap. It copies stream
-chunks directly between memories and reuses the buffer after completion.
-Preview 2 stdio alone reserves 64 KiB, the larger of the read and write
-limits. Poll results fit in that space and expire before the read.
+Single-threaded heaps reserve no payload mirror. Staged arguments go
+directly to canonical memory. The filesystem and stdio shims mirror
+only fixed host records. Nested pointers in preopens, directory entries,
+poll results, environment and argument lists refer to canonical memory.
+The shims read them there and copy bytes to their guest destinations.
+Receipt inputs and Cranelift slices use the same checked staging cursor.
+Cranelift writes back into the original guest buffers.
 
-Filesystem, environment, receipt and Cranelift imports still reserve a
-1 GiB range at identical offsets in the heap during execution.
-Letting a host write past the reservation would overwrite live
-guest data. A follow-up should translate each returned pointer when
-copying host records into independently allocated heap space. Threaded
-core modules retain separate fixed windows until the worker ABI can
-coordinate growth.
+Threaded cores retain their existing partitions. Workers share the
+guest heap and use different return areas. The worker entry computes
+their addresses from the main partition and worker index. Removing
+those reservations requires separating shared return areas from the
+per-instance canonical allocation cursors in the worker ABI.
 
 ## Host authority
 
@@ -277,6 +278,16 @@ types and stdin at 0.3.0. Under an 8 MiB per-memory limit, the combined
 case returned 42 and a separate scalar-only Preview 2 stdin entry returned
 1 for the byte 0x01. Both previously required a 1 GiB reservation.
 
+The same limit now covers both targets with filesystem and environment
+imports. The wide test reads a UTF-8 path from `TEST_PATH`, writes
+`[0, 255, 42]`, removes a nested directory tree, and reads back three
+bytes. The host verifies the exact file contents. Without a preopen the
+write returned the fixture's error sentinel 100. Separate 200,000-byte
+round trips returned 200,000 on both targets. Before the directory fix,
+Preview 3 copied stale descriptor slots back after reading an entry and
+trapped on handle 4294967295. The shim now reads the completed entry
+directly in canonical memory.
+
 The wide echo test repeats 256 calls containing a 256 KiB string under
 an 8 MiB per-memory limit. Its bare core also exposes `cabi_realloc`.
 Reserving 1,073,807,360 bytes returned address 16. A request for
@@ -460,6 +471,25 @@ The focused `wasm_component_targets` command above passed in 483.52 s
 with 554 of 554 Wasm builds answered. This rerun included the two
 limited stdio cases and the buffer replacement loop. The WIT and
 backend corpus figures are from the earlier full runs.
+
+With direct canonical host transfers, the seed bootstrap above produced
+byte-identical Stage B and C files of 19,008,086 bytes with SHA-256
+`c37a1e9488e6b651ad6c8abdb6f13b6e3bc8de95fdbb2cf0a9cdc08c4f071be9`.
+The `load_package_graph` heap mark in the stage log dropped from 1,028
+MiB to 4 MiB. These are allocator positions, not resident memory.
+All four touched backend files passed formatting and syntax-only lint.
+The backend package type check passed separately.
+
+The direct-transfer rerun of `wasm_component_targets` passed 554 of 554
+builds in 539.82 s. A concurrent Rust build had exhausted the memory
+budget during the preceding attempt. The retry ran after compilation.
+The following focused checks also passed, with three threaded tests
+and one WIT comparison test.
+
+```text
+cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p vesper --test self_host_wasm_backend --quiet -- wide_threaded --test-threads=1
+cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p vesper --test self_host_wit_component --quiet -- std_env_and_std_fs_match_rust --test-threads=1
+```
 
 The following checks passed.
 

@@ -4167,6 +4167,79 @@ pub fn main(in bytes: Slice[u8]) -> i64 eff [Stdin] {
             String::from_utf8_lossy(&read.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "1");
+        let manifest = package.join("Loom.toml");
+        let original = std::fs::read(&manifest).unwrap();
+        std::fs::write(
+            &manifest,
+            r#"[package]
+name = "@test/wide"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Fail","Alloc","Ffi[StdEnv]","Ffi[StdFs]"]
+
+[dependencies]
+"@vesper-std/env" = { version = "^0.1", path = "/repo/packages/vesper-std/env" }
+"@vesper-std/fs" = { version = "^0.1", path = "/repo/packages/vesper-std/fs" }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("src/main.ves"),
+            r#"use @vesper-std/env::{var};
+use @vesper-std/fs::{write_path, read_path, create_dir, remove_dir_all, IoError};
+pub fn main(in bytes: Slice[u8]) -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let path = match var(in "TEST_PATH") {
+        Option::Some(p) => p,
+        Option::None => return 99,
+    };
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in bytes);
+        create_dir(in "wide-dir");
+        create_dir(in "wide-dir/nested");
+        write_path(in "wide-dir/nested/file".as_bytes(), in bytes);
+        remove_dir_all(in "wide-dir");
+        read_path(in path.as_bytes()).len()
+    } with {
+        return n => n,
+        raise(_, _) => 100,
+    }
+}"#,
+        )
+        .unwrap();
+        for preview3 in [false, true] {
+            let args = &["/out/wide", "/out/wide.wasm"];
+            let mut run = Command::new(&runtime);
+            run.current_dir(&dir).arg("run");
+            if preview3 {
+                stage.build_wide_preview3(&dir, args, &wide).unwrap();
+                run.args(RUN_P3);
+            } else {
+                stage.build_wide(&dir, args, &wide).unwrap();
+            }
+            let result = run
+                .args(["-W", &format!("max-memory-size={WIDE_LIMIT}")])
+                .args([
+                    "--dir",
+                    ".",
+                    "--env",
+                    "TEST_PATH=wide-λ.txt",
+                    "--invoke",
+                    "main([0,255,42])",
+                ])
+                .arg(&wide)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "3");
+            let path = dir.join("wide-λ.txt");
+            assert!(!dir.join("wide-dir").exists());
+            assert_eq!(std::fs::read(&path).unwrap(), [0, 255, 42]);
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::write(manifest, original).unwrap();
         for (source, call, expected) in [
             (
                 "pub fn main(a: u8, b: i16, c: i32, d: u64, e: f32, f: f64, g: bool, h: i16, i: i16, j: i16, k: i16, l: i16, m: i16, n: i16, o: i16, sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
