@@ -402,16 +402,41 @@ fn output_rewinds_report_only_proven_rejections() {
             r.rewind(sink mark);
             value
         } }";
-    assert!(rust(scalar).unwrap().is_empty());
-    match all(scalar) {
-        Ok(fields) => assert_eq!(fields, hybrid_fields(&[])),
-        Err(reason) => assert_eq!(reason, REASON_CONTRACTS),
+    for valid in [
+        scalar.to_owned(),
+        scalar.replace("rewind", "commit"),
+        scalar.replace("42u64", "42"),
+    ] {
+        assert!(rust(&valid).unwrap().is_empty());
+        assert_eq!(all(&valid), Ok(hybrid_fields(&[])), "{valid}");
     }
-    let missing = scalar.replace("dst = 42u64;", "");
-    let diagnostics = rust(&missing).unwrap();
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].code, "E1595");
-    assert_eq!(all(&missing), Ok(hybrid_fields(&diagnostics)));
+    let fill = "fill(out value);";
+    let rewind = "r.rewind(sink mark);";
+    for (source, code) in [
+        (scalar.replace("dst = 42u64;", ""), "E1595"),
+        (scalar.replace(fill, &format!("{fill} {fill}")), "E1595"),
+        (
+            scalar.replace(rewind, &format!("{rewind} {rewind}")),
+            "E0303",
+        ),
+    ] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, code);
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+
+    // The scalar proof cannot turn a captured output into local storage,
+    // ignore an uninitialized read, or run a byte operation at word width.
+    for invalid in [
+        scalar.replace(fill, &format!("region s {{ {fill} }};")),
+        scalar.replace(fill, &format!("let early = value; {fill}")),
+        scalar.replace("42u64", "42u8"),
+        scalar.replace("let mark =", "let r = 3u64; let mark ="),
+    ] {
+        assert!(!rust(&invalid).unwrap().is_empty());
+        assert_eq!(all(&invalid), Err(REASON_CONTRACTS.into()), "{invalid}");
+    }
 }
 
 #[test]
