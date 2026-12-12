@@ -5670,6 +5670,14 @@ const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
 
 #[test]
 fn suspended_integer_widths_match_rust() {
+    for ordinary in [
+        "fn add(left: u32, right: u64) -> u64 { left +% right }",
+        "fn mul(left: u64, right: u32) -> u64 { left *% right }",
+    ] {
+        let rows = rust(ordinary).expect(ordinary);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(vesper(ordinary), Answer::Rows(rows_of(&rows)));
+    }
     let source = "gen fn items(left: u32, right: u64) -> u64 {
         yield { yield 0; left } +% { yield 0; right };
     }";
