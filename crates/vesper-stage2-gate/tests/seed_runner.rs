@@ -1852,6 +1852,14 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             let error = build(&compiler, &dir, name, &source(name)).unwrap_err();
             assert!(error.contains(code), "{name}: {error}");
         }
+        let generic = source("reject_tuple_generic");
+        let error = build(&compiler, &dir, "reject_tuple_generic", &generic).unwrap_err();
+        assert_eq!(error.matches("E0796:").count(), 1, "{error}");
+        for text in ["r.get(b)", "r.rewind(sink m)"] {
+            let at = generic.find(text).unwrap();
+            let end = at + text.len();
+            assert!(error.contains(&format!("(bytes {at}..{end})")), "{error}");
+        }
         let cases = std::fs::read_to_string(repo().join("tests/regions/rewind_cases.txt")).unwrap();
         for body in cases.lines() {
             let program = format!(

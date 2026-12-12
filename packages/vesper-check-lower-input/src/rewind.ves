@@ -1,6 +1,8 @@
 // Shared post-check for @vesper/stage2 and the standalone checker. Each
 // direct checkpoint starts a lexical cut. Visit every possible publication
 // before rewind, then check the free names of the rest of the block.
+use @vesper/ast::{Ast as SourceAst};
+use @vesper/ast::region_calls::{region_instance_shift};
 use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-data::names::{Names, REGION_OPERATIONS, region_operation};
 use @vesper/check-data::types::{TyKind, TyPass};
@@ -8,7 +10,7 @@ use @vesper/check-core-typing::regions::{type_contains_capability};
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/place-ir::codes::{Pat};
-use @vesper/place-ir-lower::ast::{Ast, Ex, call_arg_mode_pass};
+use @vesper/place-ir-lower::ast::{Ast, Ex, RegionSpan, call_arg_mode_pass};
 use @vesper/place-ir-lower::lower::{
     L, closure_free_names, free_names_new, free_names_of, expression_nodes
 };
@@ -516,6 +518,96 @@ fn check_writes(in low: L, block: Ex, mark: Mark, stop: u64, at: Ex, inout rows:
     true
 }
 
+// Collect the source offsets before the Stage 2 frontend discards unused
+// generic bodies. Ordinary modules need no entries.
+pub fn record_region_spans(in a: SourceAst, base: u64, inout spans: ChunkSeq[RegionSpan]) {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            let shift = region_instance_shift(in a, f);
+            if shift != 0 {
+                spans.push(RegionSpan {
+                    start: add(base, w(f.start)),
+                    stop: add(base, w(f.end)),
+                    shift: shift
+                });
+            }
+        }
+    }
+}
+
+fn instance_shift(in low: L, pos: u64) -> u64 {
+    for i in 0..low.ast.region_spans.len() {
+        if let Option::Some(span) = low.ast.region_spans.try_get(i) {
+            if pos >= span.start && pos < span.stop {
+                return span.shift;
+            }
+        }
+    }
+    0
+}
+
+fn same_rewind(in rows: Diags, a: DiagRow, b: DiagRow) -> bool {
+    if a.start != b.start
+        || a.stop != b.stop
+        || a.rn != b.rn
+        || wrapping_sub(a.end, a.code_a) != wrapping_sub(b.end, b.code_a)
+    {
+        return false;
+    }
+    for i in 0..w(a.rn) {
+        let left = match rows.rel.try_get(add(w(a.ra), i)) {
+            Option::Some(label) => label,
+            Option::None => return false,
+        };
+        let right = match rows.rel.try_get(add(w(b.ra), i)) {
+            Option::Some(label) => label,
+            Option::None => return false,
+        };
+        if left.start != right.start || left.stop != right.stop {
+            return false;
+        }
+    }
+    for i in 0..wrapping_sub(a.end, a.code_a) {
+        if rows.text.try_get(add(a.code_a, i)) != rows.text.try_get(add(b.code_a, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Every related label refers to a rewind in the same lexical block.
+// Collapse only repeated reports from generated bodies.
+fn source_rows(in low: L, inout rows: Diags) {
+    let mut kept = ChunkSeq::new[DiagRow]();
+    for i in 0..rows.len() {
+        let mut d = rows.row(i);
+        let shift = instance_shift(in low, d.start);
+        let mut duplicate = false;
+        if shift != 0 {
+            d.start = wrapping_sub(d.start, shift);
+            d.stop = wrapping_sub(d.stop, shift);
+            for j in 0..w(d.rn) {
+                let index = add(w(d.ra), j);
+                if let Option::Some(rel) = rows.rel.try_get(index) {
+                    let mut label = rel;
+                    label.start = wrapping_sub(label.start, shift);
+                    label.stop = wrapping_sub(label.stop, shift);
+                    rows.rel.try_set(index, label);
+                }
+            }
+            for j in 0..kept.len() {
+                if let Option::Some(prev) = kept.try_get(j) {
+                    duplicate = duplicate || same_rewind(in rows, d, prev);
+                }
+            }
+        }
+        if !duplicate {
+            kept.push(d);
+        }
+    }
+    rows.rows = kept;
+}
+
 pub fn rewind_rows(inout low: L) -> Option[Diags] {
     let mut rows = diags_new();
     if !builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region) {
@@ -578,6 +670,9 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
             rows.text.extend(in LOCAL_MARK.as_bytes());
             rows.close(code, msg, "", e.s0, e.s1);
         }
+    }
+    if rows.len() != 0 && low.ast.region_spans.len() != 0 {
+        source_rows(in low, inout rows);
     }
     Option::Some(rows)
 }
