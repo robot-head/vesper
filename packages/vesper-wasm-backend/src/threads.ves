@@ -14,7 +14,7 @@
 //
 //   0..4096            the control page (offsets below), then the static data
 //   data_end..         the main thread's cell stack, then one slab per worker
-//                      (`WORKER_SLAB_BYTES`: its cell stack, then its heap),
+//                      (`worker_slab_bytes`: its cell stack, then its heap),
 //                      then the main thread's heap
 //
 // Static data is passive. The module's start function, which every instance
@@ -35,10 +35,11 @@ use self::enc::{
 };
 use self::err::{WErr};
 use self::lower::{L, body_n, i64s};
-use self::host::{WORKER_ABI_WINDOW_BYTES, abi_per_thread};
-use self::module::{Builder, WORKER_SLAB_BYTES};
+use self::host::{RET_AREA_BYTES, WORKER_ABI_WINDOW_BYTES, abi_per_thread};
+use self::module::{Builder, worker_slab_bytes};
 
 // Consts do not cross modules here: src/enc.ves, src/module.ves.
+const NONE32: u32 = 4294967295;
 const OP_I32_LT_S: u8 = 72;
 const OP_I64_LOAD: u8 = 41;
 const OP_I64_STORE: u8 = 55;
@@ -419,15 +420,24 @@ impl L {
         code.u64_const(self.host.abi_end);
         code.op(OP_I64_ADD);
         code.tee(5);
-        code.global_set(self.host.abi_base_global);
-        code.get(5);
         code.global_set(self.host.abi_lo_global);
-        code.get(5);
-        code.global_set(self.host.abi_top);
         code.get(5);
         code.u64_const(WORKER_ABI_WINDOW_BYTES);
         code.op(OP_I64_ADD);
         code.global_set(self.host.abi_end_global);
+        if self.host.ret_global != NONE32 {
+            // The window starts with the thread's return area.
+            code.get(5);
+            code.global_set(self.host.ret_global);
+            code.get(5);
+            code.u64_const(RET_AREA_BYTES);
+            code.op(OP_I64_ADD);
+            code.set(5);
+        }
+        code.get(5);
+        code.global_set(self.host.abi_base_global);
+        code.get(5);
+        code.global_set(self.host.abi_top);
     }
 
     // `wasi_thread_start(tid, arg)`: the worker `arg` (1-based) takes slab
@@ -439,12 +449,24 @@ impl L {
         code.op(OP_I64_EXTEND_I32_U);
         code.i64_const(1);
         code.op(OP_I64_SUB);
-        code.u64_const(WORKER_SLAB_BYTES);
+        code.u64_const(worker_slab_bytes(self.ctx.facts.max_pages, self.ctx.facts.threads));
         code.op(OP_I64_MUL);
         code.global_get(self.slab_base_global());
         code.op(OP_I64_ADD);
-        code.tee(4);
-        code.global_set(self.cell_sp_global());
+        code.set(4);
+        // A worker's return area for host calls is the start of its slab (on a
+        // wide heap, of its window instead: `worker_window`), then its cell stack.
+        if self.host.ret_global != NONE32 && !abi_per_thread(in self.host) {
+            code.get(4);
+            code.global_set(self.host.ret_global);
+            code.get(4);
+            code.u64_const(RET_AREA_BYTES);
+            code.op(OP_I64_ADD);
+            code.global_set(self.cell_sp_global());
+        } else {
+            code.get(4);
+            code.global_set(self.cell_sp_global());
+        }
         code.get(4);
         code.u64_const(WORKER_CELL_BYTES);
         code.op(OP_I64_ADD);
@@ -453,7 +475,7 @@ impl L {
         code.get(3);
         code.global_set(self.heap);
         code.get(4);
-        code.u64_const(WORKER_SLAB_BYTES);
+        code.u64_const(worker_slab_bytes(self.ctx.facts.max_pages, self.ctx.facts.threads));
         code.op(OP_I64_ADD);
         code.global_set(self.heap_limit_global());
         if abi_per_thread(in self.host) {
@@ -501,21 +523,60 @@ impl L {
         code
     }
 
-    // `parallel_for(in data, n, body)` in a threaded module: the call of the
-    // pool. Not a threaded module, or another callee: false.
+    // The iterations `0..count` of a `parallel_for` in order, each a call of
+    // the body's callable block `body` with `(body, data, i)` as the pool's
+    // in-place loop makes it. The call's value is 0.
+    fn sequential_for(inout self, body: u32, data: u32, count: u32, dest: u32) {
+        let ty = self.indirect_type(2);
+        let i = self.local();
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(i);
+        self.cur_fn.code.open(OP_BLOCK);
+        self.cur_fn.code.open(OP_LOOP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(count);
+        self.cur_fn.code.op(OP_I64_GE_U);
+        self.cur_fn.code.br_if(1);
+        self.cur_fn.code.get(body);
+        self.cur_fn.code.get(data);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.get(body);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.mem(OP_I64_LOAD, ALIGN_64, 0);
+        self.cur_fn.code.op(OP_I32_WRAP_I64);
+        self.cur_fn.code.call_indirect(ty);
+        self.cur_fn.code.op(OP_DROP);
+        self.cur_fn.code.get(i);
+        self.cur_fn.code.i64_const(1);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(i);
+        self.cur_fn.code.br(0);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.op(OP_END);
+        self.cur_fn.code.i64_const(0);
+        self.cur_fn.code.set(dest);
+    }
+
+    // `parallel_for(in data, n, body)`: in a threaded module the call of the
+    // pool; in any other module the sequential schedule the prelude defines,
+    // a loop over the iterations in this function. Another callee: false.
     pub fn parallel_for_call(
         inout self,
         dest_val: u64,
         callee: u32,
         operands: u64
     ) -> bool eff [Fail[WErr]] {
-        if self.ctx.facts.threads == 0 || !self.is_op(callee, in PARALLEL_FOR) {
+        if !self.is_op(callee, in PARALLEL_FOR) {
             return false;
         }
         let data = self.seq_val(operands, 0);
         let count = self.seq_val(operands, 1);
         let body = self.seq_val(operands, 2);
         let dest = self.dest(dest_val);
+        if self.ctx.facts.threads == 0 {
+            self.sequential_for(body, data, count, dest);
+            return true;
+        }
         self.cur_fn.code.get(body);
         self.cur_fn.code.get(data);
         self.cur_fn.code.get(count);

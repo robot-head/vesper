@@ -95,6 +95,23 @@ const CALL_INDIRECT: u64 = 2;
 // the form words end with the runtime's parameter count and result flag.
 const CALL_SHARED: u64 = 3;
 const SHARED_WORDS: u64 = 2;
+// A `@vesper-std/cpu` function, a local leaf defined from machine code: the
+// form words end with the code packed into words, its length in bytes and
+// its architecture.
+const CALL_CPU: u64 = 4;
+// A direct call of a symbol another call declared first with another C
+// signature: made through the address of that declaration, with this call's
+// own signature (`foreign_import`).
+const CALL_VIA_FIRST: u64 = 5;
+// A signature key's mark between the parameters' carriers and the result's,
+// the carriers of a 64-bit word, a `bool` and a float's width above
+// `SIGNATURE_FLOAT` (`ffi_lowering::body_signature`).
+const SIGNATURE_RESULT: u64 = NONE64;
+// The words that head a `foreign_first` record, `[symbol, key length]`; the
+// key's carriers follow.
+const FIRST_HEADER_WORDS: u64 = 2;
+const SIGNATURE_FLOAT: u64 = 65536;
+const CPU_TAIL_WORDS: u64 = 2;
 pub const PARAM_SCALAR: u64 = 0;
 pub const PARAM_BOOL: u64 = 1;
 pub const PARAM_HANDLE: u64 = 2;
@@ -133,6 +150,15 @@ pub const PARAM_OPTION_POINTER: u64 = 14;
 // word is the struct's size, its layout is in the table after the fixed
 // words.
 pub const PARAM_STRUCT_POINTER: u64 = 15;
+// A tuple (or an `Option` of one) marshalled by element into a C array: its
+// planner-side form, after the facts' `PARAM_SLICE`.
+pub const PARAM_TUPLE_SLICE: u64 = 17;
+// A slice parameter's table words: flags, then the element kind.
+const SLICE_NULLABLE: u64 = 1;
+const SLICE_WRITES: u64 = 2;
+const SLICE_IDENTICAL: u64 = 4;
+const SLICE_SCALAR: u64 = 0;
+const SLICE_STRUCT: u64 = 1;
 // The field kinds of a wire layout's words.
 const WIRE_INTEGER: u64 = 0;
 const WIRE_BYTES: u64 = 1;
@@ -164,6 +190,8 @@ const RESULT_FLOAT: u64 = 5;
 const RESULT_BOOL: u64 = 6;
 const RESULT_ENUM: u64 = 7;
 const RESULT_HANDLE: u64 = 9;
+const RESULT_ADDRESS: u64 = 10;
+const RESULT_NULLABLE_ADDRESS: u64 = 11;
 // A handle the library promised (`NonNull`): `NULL` traps. Its word is the
 // handle struct's bytes when it is kept in memory, else 0.
 const RESULT_NONNULL_HANDLE: u64 = 8;
@@ -201,6 +229,9 @@ pub const SOURCE_STRUCT_INOUT: u64 = 10;
 // An integer local lent `inout` to a C pointer (its local and lane): its
 // address (`Codegen::address`), restored after the call.
 pub const SOURCE_SCALAR_INOUT: u64 = 11;
+// An integer local passed `in` to a C pointer: the same word of scratch, with
+// nothing copied back and the local left as it was.
+pub const SOURCE_SCALAR_IN: u64 = 13;
 // A word field of a split local (its leaf and the field's kind), read at
 // the call from the leaf's variable.
 pub const SOURCE_SPLIT: u64 = 12;
@@ -338,7 +369,7 @@ impl Gen {
             return false;
         }
         let call = self.foreign.word(row, 0);
-        if call != CALL_DIRECT && call != CALL_INDIRECT && call != CALL_SHARED {
+        if call != CALL_DIRECT && call != CALL_INDIRECT && call != CALL_SHARED && call != CALL_CPU {
             return false;
         }
         let nparams = self.foreign.word(row, 1);
@@ -350,7 +381,13 @@ impl Gen {
             return false;
         }
         self.body_symbol(u32_at(in self.foreign.symbol, row), inout extra);
-        extra.push(call);
+        extra.push(
+            if call == CALL_DIRECT && self.foreign_declared_otherwise(row) {
+                CALL_VIA_FIRST
+            } else {
+                call
+            }
+        );
         if call == CALL_SHARED {
             let n = u64_at(in self.foreign.n, row);
             if n < SHARED_WORDS {
@@ -361,11 +398,29 @@ impl Gen {
         }
         let fixed = add(add(2, wrapping_mul(nargs, FORM_WORDS)), inc(FORM_WORDS));
         let rows_end = u64_at(in self.foreign.n, row);
-        let enum_end = if call == CALL_SHARED {
-            wrapping_sub(rows_end, SHARED_WORDS)
-        } else {
-            rows_end
-        };
+        let mut tail_words: u64 = 0;
+        if call == CALL_SHARED {
+            tail_words = SHARED_WORDS;
+        } else if call == CALL_CPU {
+            // The architecture and length words end the row, the packed
+            // code before them.
+            if rows_end < CPU_TAIL_WORDS {
+                return false;
+            }
+            let arch = self.foreign.word(row, wrapping_sub(rows_end, 1));
+            let length = self.foreign.word(row, wrapping_sub(rows_end, CPU_TAIL_WORDS));
+            let code_words = (add(length, wrapping_sub(WORD_BYTES, 1))) / WORD_BYTES;
+            tail_words = add(CPU_TAIL_WORDS, code_words);
+            if rows_end < tail_words {
+                return false;
+            }
+            extra.push(arch);
+            extra.push(length);
+            for k in 0..code_words {
+                extra.push(self.foreign.word(row, add(wrapping_sub(rows_end, tail_words), k)));
+            }
+        }
+        let enum_end = wrapping_sub(rows_end, tail_words);
         let mut enum_at = fixed;
         let mut refused = false;
         // The function arguments: a call has one callee word, so it hands C
@@ -389,6 +444,9 @@ impl Gen {
             ops.push(v);
             let split_root = root != 0
                 && self.split_of(self.body_local(in h, wrapping_sub(root, 1))) != NONE64;
+            // A slice parameter is lent in place as a view, or marshalled by
+            // element from a tuple or an `Option` of one.
+            let tuple_slice = form == PARAM_SLICE && !self.body_is_slice(n32(u64_at(in h.vty, v)));
             if form == PARAM_ENUM {
                 let count = self.foreign.word(row, enum_at);
                 if enum_at >= enum_end
@@ -444,6 +502,7 @@ impl Gen {
                 }
             } else if form == PARAM_POINTER
                 || form == PARAM_PACKED_U32
+                || form == PARAM_FUNCTION
                 || form == PARAM_STRUCT_POINTER
             {
                 let size = self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1));
@@ -485,7 +544,7 @@ impl Gen {
                 // An integer local lent `inout` (#2909), of any width: its address
                 // (`Codegen::address`), whose word is copied to the C
                 // scratch word and back, then the local restored.
-                if pass != PASS_INOUT
+                if (pass != PASS_INOUT && pass != PASS_IN)
                     || root == 0
                     || self.program.path(self.program.op(add(at, ARG_PATH))).n != 0
                 {
@@ -499,11 +558,17 @@ impl Gen {
                 if !self.body_integer_field(ty) {
                     return false;
                 }
-                extra.push(SOURCE_SCALAR_INOUT);
+                extra.push(
+                    if pass == PASS_IN {
+                        SOURCE_SCALAR_IN
+                    } else {
+                        SOURCE_SCALAR_INOUT
+                    }
+                );
                 extra.push(l);
                 // The kind `expr` coerces the local's read to.
                 extra.push(self.body_kind(ty));
-            } else if form == PARAM_SLICE
+            } else if (form == PARAM_SLICE && !tuple_slice)
                 || form == PARAM_CSTR
                 || form == PARAM_CSTR_LIST
                 || form == PARAM_CWSTR
@@ -516,8 +581,10 @@ impl Gen {
             } else if (form != PARAM_SCALAR
                 && form != PARAM_BOOL
                 && form != PARAM_FLOAT
-                && form != PARAM_OPTION_POINTER)
-                || (pass != PASS_IN && !(form == PARAM_OPTION_POINTER && pass == PASS_INOUT))
+                && form != PARAM_OPTION_POINTER
+                && !tuple_slice)
+                || (pass != PASS_IN
+                    && !((form == PARAM_OPTION_POINTER || tuple_slice) && pass == PASS_INOUT))
             {
                 return false;
             } else if root == 0 {
@@ -564,8 +631,56 @@ impl Gen {
                 extra.push(l);
                 extra.push(read);
             }
-            extra.push(marked_form);
+            extra.push(
+                if tuple_slice {
+                    wrapping_sub(marked_form, form) | PARAM_TUPLE_SLICE
+                } else {
+                    marked_form
+                }
+            );
             extra.push(self.foreign.word(row, add(add(2, wrapping_mul(k, FORM_WORDS)), 1)));
+            if form == PARAM_SLICE {
+                if enum_at >= enum_end {
+                    return false;
+                }
+                let flags = self.foreign.word(row, enum_at);
+                let kind = self.foreign.word(row, inc(enum_at));
+                enum_at = add(enum_at, 2);
+                let identical = (flags & SLICE_IDENTICAL) != 0;
+                if kind == SLICE_SCALAR {
+                    let element = self.foreign.word(row, enum_at);
+                    enum_at = inc(enum_at);
+                    if tuple_slice
+                        && !self.body_tuple_slice(
+                            in h,
+                            n32(u64_at(in h.vty, v)),
+                            flags,
+                            kind,
+                            element,
+                            inout enum_at,
+                            row,
+                            inout extra
+                        )
+                    {
+                        return false;
+                    }
+                } else if tuple_slice {
+                    if !self.body_tuple_slice(
+                        in h,
+                        n32(u64_at(in h.vty, v)),
+                        flags,
+                        kind,
+                        0,
+                        inout enum_at,
+                        row,
+                        inout extra
+                    ) {
+                        return false;
+                    }
+                } else if !identical {
+                    enum_at = self.body_skip_wire(row, enum_at);
+                }
+            }
             if form == PARAM_OPTION_POINTER {
                 // The `Option`'s `Some` tag and payload offset, and whether
                 // the callee may write the scalar.
@@ -683,7 +798,11 @@ impl Gen {
         // import.
         let mut value_ty = ty;
         // A validated result is `Ok` of the value or `Err(ForeignInvalid)`.
-        let validated = result == RESULT_BOOL || result == RESULT_ENUM || result == RESULT_HANDLE;
+        let validated = result == RESULT_BOOL
+            || result == RESULT_ENUM
+            || result == RESULT_HANDLE
+            || result == RESULT_ADDRESS
+            || result == RESULT_NULLABLE_ADDRESS;
         if errno != ERRNO_NONE {
             pair = self.body_pair(ty, result == RESULT_OPTION_HANDLE || validated);
             if pair.size == 0
@@ -1024,6 +1143,132 @@ impl Gen {
         true
     }
 
+    // The index after a wire layout's words at `at` of the facts row.
+    fn body_skip_wire(in self, row: u64, at: u64) -> u64 {
+        let count = self.foreign.word(row, inc(at));
+        let mut i = add(at, 2);
+        for _ in 0..count {
+            let kind = self.foreign.word(row, i);
+            if kind == WIRE_INTEGER {
+                i = add(i, 4);
+            } else if kind == WIRE_BYTES {
+                i = add(i, 3);
+            } else if kind == WIRE_PADDING {
+                i = add(i, 2);
+            } else {
+                i = self.body_skip_wire(row, add(i, 2));
+            }
+        }
+        i
+    }
+
+    // A tuple argument (or an `Option` of one) marshalled element by element:
+    // `[nullable, some, some_offset, size, writes, identical, kind, n]`, the
+    // scalar word (a scalar element), the elements' native offsets and, for a
+    // wire struct element not in its C layout, its wire layout.
+    fn body_tuple_slice(
+        inout self,
+        in h: Header,
+        ty: u32,
+        flags: u64,
+        kind: u64,
+        scalar: u64,
+        inout enum_at: u64,
+        row: u64,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let nullable = (flags & SLICE_NULLABLE) != 0;
+        let mut tuple = ty;
+        let mut some: u64 = 0;
+        let mut some_offset: u64 = 0;
+        let mut size = self.body_product_size(ty);
+        if nullable {
+            let option = self.body_two_variants(ty, in OPTION_SOME, in OPTION_NONE);
+            if option.first == NONE64 || option.second == NONE64 || option.first_ty == NONE32 {
+                return false;
+            }
+            tuple = option.first_ty;
+            some = option.first;
+            some_offset = option.first_offset;
+            size = option.size;
+        }
+        if size == 0 || size % WORD_BYTES != 0 {
+            return false;
+        }
+        let mark = self.layouts.mark();
+        let d = default_type(inout self.ctx.types, tuple);
+        let l = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            d
+        );
+        let ok = l != NONE32
+            && self.body_tuple_words(
+                l,
+                flags,
+                kind,
+                scalar,
+                inout enum_at,
+                row,
+                inout extra,
+                nullable,
+                some,
+                some_offset,
+                size
+            );
+        self.layouts.reset(mark);
+        ok
+    }
+
+    fn body_tuple_words(
+        inout self,
+        l: u32,
+        flags: u64,
+        kind: u64,
+        scalar: u64,
+        inout enum_at: u64,
+        row: u64,
+        inout extra: ChunkSeq[u64],
+        nullable: bool,
+        some: u64,
+        some_offset: u64,
+        size: u64
+    ) -> bool {
+        let node = self.layouts.node(l);
+        if node.kind != L_PRODUCT || node.n == 0 {
+            return false;
+        }
+        let n = widen_u64(node.n);
+        extra.push(if nullable { 1 } else { 0 });
+        extra.push(some);
+        extra.push(some_offset);
+        extra.push(size);
+        extra.push(if (flags & SLICE_WRITES) != 0 { 1 } else { 0 });
+        extra.push(if (flags & SLICE_IDENTICAL) != 0 { 1 } else { 0 });
+        extra.push(kind);
+        extra.push(n);
+        if kind == SLICE_SCALAR {
+            extra.push(scalar);
+        }
+        let first = self.layouts.lfield(widen_u64(node.a));
+        for j in 0..n {
+            let field = self.layouts.lfield(add(widen_u64(node.a), j));
+            if kind == SLICE_SCALAR && !self.body_integer_field(field.ty) {
+                return false;
+            }
+            extra.push(wrapping_u64(widen_i64(field.offset)));
+        }
+        if kind == SLICE_STRUCT && (flags & SLICE_IDENTICAL) == 0 {
+            if enum_at >= u64_at(in self.foreign.n, row) {
+                return false;
+            }
+            return self.body_wire(row, inout enum_at, first.layout, inout extra);
+        }
+        true
+    }
+
     // A wire struct's layout words at `at` of the facts row (`wire_words`),
     // each field with its source field's offset: the source struct's
     // fields are the wire fields but padding, in order. `[size, count,
@@ -1117,33 +1362,159 @@ impl Gen {
 }
 
 impl Gen {
+    // Whether direct call row `row`'s symbol was first called with another C
+    // signature: the call then goes through that declaration's address. The
+    // first signature a symbol is planned with is kept.
+    fn foreign_declared_otherwise(inout self, row: u64) -> bool {
+        let mut key: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        if !self.foreign_signature_key(row, inout key) {
+            return false;
+        }
+        let symbol = widen_u64(u32_at(in self.foreign.symbol, row));
+        let mut at: u64 = 0;
+        loop {
+            if at >= self.foreign_first.len() {
+                break;
+            }
+            let length = u64_at(in self.foreign_first, inc(at));
+            if u64_at(in self.foreign_first, at) == symbol {
+                if length != key.len() {
+                    return true;
+                }
+                for k in 0..length {
+                    if u64_at(in self.foreign_first, add(add(at, FIRST_HEADER_WORDS), k))
+                        != u64_at(in key, k)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            at = add(add(at, FIRST_HEADER_WORDS), length);
+        }
+        self.foreign_first.push(symbol);
+        self.foreign_first.push(key.len());
+        for k in 0..key.len() {
+            self.foreign_first.push(u64_at(in key, k));
+        }
+        false
+    }
+
+    // The C signature of direct call row `row` as the carriers it declares
+    // its symbol with (`ffi_lowering::body_signature`): false for a row
+    // whose forms have no carrier.
+    fn foreign_signature_key(in self, row: u64, inout key: ChunkSeq[u64]) -> bool {
+        let params = self.foreign.word(row, 1);
+        let mut at: u64 = 2;
+        for _ in 0..params {
+            let form = self.foreign.word(row, at) & PARAM_FORM_MASK;
+            let word = self.foreign.word(row, inc(at));
+            at = add(at, FORM_WORDS);
+            if form == PARAM_SCALAR || form == PARAM_ENUM {
+                key.push(foreign_carrier(word));
+            } else if form == PARAM_BOOL {
+                key.push(widen_u64(BYTE_BITS));
+            } else if form == PARAM_FLOAT {
+                key.push(wrapping_add(SIGNATURE_FLOAT, word));
+            } else if form == PARAM_SLICE || form == PARAM_PINNED || form == PARAM_MAPPING_SINK {
+                key.push(widen_u64(WORD_BITS));
+                key.push(widen_u64(WORD_BITS));
+            } else if form == PARAM_HANDLE
+                || form == PARAM_CSTR
+                || form == PARAM_CSTR_LIST
+                || form == PARAM_CWSTR
+                || form == PARAM_POINTER
+                || form == PARAM_SCALAR_POINTER
+                || form == PARAM_OPTION_POINTER
+                || form == PARAM_STRUCT_POINTER
+                || form == PARAM_PACKED_U32
+                || form == PARAM_FUNCTION
+            {
+                key.push(widen_u64(WORD_BITS));
+            } else {
+                return false;
+            }
+        }
+        key.push(SIGNATURE_RESULT);
+        let result = self.foreign.word(row, at);
+        let word = self.foreign.word(row, inc(at));
+        if result == RESULT_SCALAR || result == RESULT_ENUM {
+            key.push(foreign_carrier(word));
+        } else if result == RESULT_OPTION_HANDLE
+            || result == RESULT_CWSTR
+            || result == RESULT_NONNULL_HANDLE
+            || result == RESULT_HANDLE
+            || result == RESULT_ADDRESS
+            || result == RESULT_NULLABLE_ADDRESS
+            || result == RESULT_CSTR
+        {
+            key.push(widen_u64(WORD_BITS));
+        } else if result == RESULT_FLOAT {
+            key.push(wrapping_add(SIGNATURE_FLOAT, word));
+        } else if result == RESULT_BOOL {
+            key.push(widen_u64(BYTE_BITS));
+        } else if result != RESULT_UNIT {
+            return false;
+        }
+        true
+    }
+}
+
+// A scalar word as its signature carrier: a 64-bit one without its sign.
+fn foreign_carrier(word: u64) -> u64 {
+    if (word & SCALAR_BITS) == widen_u64(WORD_BITS) {
+        widen_u64(WORD_BITS)
+    } else {
+        word
+    }
+}
+
+impl Gen {
     // The one field that path `path` names in struct local `l`: its offset
-    // and type, offset NONE64 for any other path.
+    // and type, offset NONE64 for any other path. A path through fields that
+    // are structs held in place (a product inside a product) adds their
+    // offsets.
     fn body_field(inout self, in h: Header, l: u64, path: u64) -> Field {
         let mut r#out = Field { offset: NONE64, ty: NONE32 };
-        if self.program.path(path).n != 1 {
+        let depth = self.program.path(path).n;
+        if depth == 0 {
             return r#out;
         }
-        let name = self.program.path_name(path, 0);
         let mark = self.layouts.mark();
         let d = default_type(inout self.ctx.types, self.body_local_type(in h, l));
-        let lay = layout_of(
+        let mut lay = layout_of(
             inout self.layouts,
             inout self.ctx.types,
             inout self.ctx.names,
             in self.ctx.world,
             d
         );
-        if lay != NONE32 && self.layouts.node(lay).kind == L_PRODUCT {
+        let mut offset: u64 = 0;
+        for step in 0..depth {
+            if lay == NONE32 || self.layouts.node(lay).kind != L_PRODUCT {
+                self.layouts.reset(mark);
+                return Field { offset: NONE64, ty: NONE32 };
+            }
+            let name = self.program.path_name(path, step);
             let node = self.layouts.node(lay);
+            let mut next = NONE32;
+            let mut found = false;
             for k in 0..widen_u64(node.n) {
                 let f = self.layouts.lfield(add(widen_u64(node.a), k));
                 if f.name == name {
-                    r#out.offset = wrapping_u64(widen_i64(f.offset));
+                    offset = add(offset, wrapping_u64(widen_i64(f.offset)));
                     r#out.ty = f.ty;
+                    next = f.layout;
+                    found = true;
                 }
             }
+            if !found {
+                self.layouts.reset(mark);
+                return Field { offset: NONE64, ty: NONE32 };
+            }
+            lay = next;
         }
+        r#out.offset = offset;
         self.layouts.reset(mark);
         r#out
     }

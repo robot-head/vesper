@@ -537,7 +537,10 @@ pub fn plan_with(
         .collect();
     let public = &callable;
     // SH4 swap point (#1286): the `plan` hook may plan the interface.
-    if let Some(hook) = crate::codegen_swap::installed().plan
+    if !public
+        .iter()
+        .any(|name| world.contracts.has_signature(name))
+        && let Some(hook) = crate::codegen_swap::installed().plan
         && let Some(r) = hook(world, public, library, directives)
     {
         return r;
@@ -760,6 +763,15 @@ impl Planner<'_> {
         instance_of: Option<String>,
     ) -> Result<ExportedFunction, ExportError> {
         let function = export_name.to_string();
+        if self.world.contracts.has_signature(&f.name) {
+            return Err(ExportError::Type {
+                function,
+                ty: f.name.clone(),
+                reason:
+                    "requires a destination or refinement contract the export ABI cannot express"
+                        .into(),
+            });
+        }
         if !f.generics.is_empty() {
             return Err(ExportError::Generic { function });
         }
@@ -1335,6 +1347,7 @@ fn pass_name(pass: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -1855,6 +1868,7 @@ fn instance_wrappers(
                 Pass::In => ("in ", "in "),
                 Pass::Inout => ("inout ", "inout "),
                 Pass::Sink => ("sink ", "sink "),
+                Pass::Out => unreachable!("out destinations cannot reach native export"),
             };
             params.push(format!("{declared}{}: {ty}", p.name));
             args.push(format!("{passed}{}", p.name));
@@ -1946,6 +1960,17 @@ fn compile_foreign(
     }
     let checked = crate::ffi_lowering::check_module(module, &imports)
         .map_err(|e| ExportError::Compile(e.to_string()))?;
+    // This export only writes an object and bindings. It cannot verify
+    // which archive a downstream linker will provide to an isolated gate.
+    if checked
+        .calls()
+        .iter()
+        .any(|call| call.handler == crate::ffi_lowering::Handler::IsolatedMpk)
+    {
+        return Err(ExportError::Directive(
+            "isolated(mpk) requires an executable build with a pinned archive".into(),
+        ));
+    }
     let interface =
         plan_with(checked.world(), public, options.library, directives).map_err(joined)?;
     let object = checked

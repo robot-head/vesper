@@ -9,7 +9,7 @@
 // The checker reports no E1531 view diagnostics, which the clean corpus
 // never raises.
 
-use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
@@ -17,16 +17,19 @@ use self::exprs::{
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
     literal_unconstrained, trait_call_index, trait_method, join, TRAIT_REPORTED, integer,
     mark_shared_view_operand, note_place_marker, previous_pass_type, E_BYTE_STRING,
-    drop_unchecked_expr
+    drop_unchecked_expr, ctor_of
 };
-use self::report::{error, fail};
+use self::report::{error, fail, widening_error};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::floats::{float_to_integer};
+use self::intrinsics::{paths_overlap};
 use self::opfacts::{mark_narrow, mark_partial};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
+// A struct literal's qualifier word when it names no path (`ctor_of`).
+const UNQUALIFIED: u32 = 0;
 
 // Expression kinds (keep equal to exprs.ves).
 const E_INT: u8 = 1;
@@ -44,6 +47,7 @@ const P_SINK: u8 = 2;
 const NO_ELEMENT_VIEW: u8 = 255;
 const AS_SLICE: Str = "as_slice";
 const AS_SLICE_MUT: Str = "as_slice_mut";
+const TRY_GET_MUT: Str = "try_get_mut";
 const AS_BYTES: Str = "as_bytes";
 const AS_STR: Str = "as_str";
 // Pattern kinds (keep equal to patterns.ves).
@@ -188,9 +192,27 @@ fn is_place(in ck: Ck, e: u32) -> bool {
     place_of(in ck, e, inout path) != NONE32
 }
 
+// The name of the struct an unqualified struct literal builds, when the
+// struct is not generic (`receiver_type`'s `adts` lookup), or NONE32.
+fn struct_literal_type(in ck: Ck, ex: Ex) -> u32 {
+    if ex.y != UNQUALIFIED {
+        return NONE32;
+    }
+    let ctor = ctor_of(in ck, ex.y, ex.z);
+    if ctor == NONE64 {
+        return NONE32;
+    }
+    let adt = ck.ctx.world.adt(n32(ctor >> 32));
+    if adt.is_enum || adt.gn != 0 {
+        return NONE32;
+    }
+    adt.name
+}
+
 // `Checker::receiver_type`: the static type of a receiver before it is
-// checked, or the hole. A call resolved through a trait, and a struct
-// literal receiver, skip the function.
+// checked, or the hole. A call resolved through a trait skips the function.
+// A struct literal has its struct's type when the struct is not generic, as
+// in Rust; any other struct literal receiver skips the function.
 pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let ex = ck.ex(e);
@@ -207,6 +229,10 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
         return peeked;
     }
     if ex.kind == E_STRUCT {
+        let struct_type = struct_literal_type(in ck, ex);
+        if struct_type != NONE32 {
+            return named(inout ck, struct_type);
+        }
         ck.skip = true;
         return hole;
     }
@@ -663,9 +689,25 @@ pub fn shared_view_base(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
+// The base of the text view `s.as_str()`, or NONE32.
+pub fn text_view_base(in ck: Ck, e: u32) -> u32 {
+    let ex = ck.ex(e);
+    if ex.kind != E_CALL || ex.n != 0 {
+        return NONE32;
+    }
+    let callee = ck.ex(ex.x);
+    if callee.kind == E_FIELD && is_method(in ck, callee.y, AS_STR) {
+        return callee.x;
+    }
+    NONE32
+}
+
 pub fn shared_sequence_view(inout ck: Ck, source: u32, actual: u32, expected: u32) -> u32 {
     if is_slice(in ck, expected) && is_seq(in ck, actual) && is_place(in ck, source) {
         ck.view_rewrite = true;
+        let place = ck.ex(source);
+        ck.view_sites.push(place.start);
+        ck.view_sites.push(place.end);
         slice_of(inout ck, seq_elem(in ck, actual))
     } else {
         actual
@@ -836,6 +878,44 @@ fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
     op
 }
 
+// `builtin_receiver_pass` for a receiver that is no sequence, slice or text,
+// or a method that is none of that type's operations.
+pub const NO_RECEIVER_PASS: u8 = 255;
+
+// How the method `method` of `operands` arguments borrows a receiver of type
+// `ty` when it is a sequence, slice or `String`/`Str` operation
+// (`SeqOp::receiver_pass`, which `element_paths` asks), else NO_RECEIVER_PASS.
+pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> u8 {
+    if is_seq_or_slice(in ck, ty) {
+        let seq = is_seq(in ck, ty);
+        let op = seq_resolve(in ck, method, seq, operands);
+        if op.code == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        // A mutable element view or view of the whole place takes an `inout`
+        // pass Rust records beside the operation's (`element_view`): not
+        // modelled here.
+        if is_method(in ck, method, TRY_GET_MUT) || is_method(in ck, method, AS_SLICE_MUT) {
+            return NO_RECEIVER_PASS;
+        }
+        if seq_mutates(op) || (op.code == SEQ_SET && !seq) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    if is_string(in ck, ty) || is_str(in ck, ty) {
+        let op = resolve(in ck, method, ty);
+        if op == OP_NONE {
+            return NO_RECEIVER_PASS;
+        }
+        if mutates(op) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
+    NO_RECEIVER_PASS
+}
+
 // The receiver's own loan for a whole sequence view. Its enclosing
 // argument can impose a mutable loan even on the shared method.
 pub fn sequence_view_pass(in ck: Ck, ex: Ex, callee: Ex, receiver: u32) -> Option[u8] {
@@ -963,6 +1043,36 @@ fn seq_source_arg(op: SeqOp, i: u64) -> bool {
         || (c == SEQ_COPY_FROM && i == 1)
 }
 
+// `seq::check`'s E0301: the source operand `source` of a sequence operation
+// reads (an implicit view of, or a view of) the sequence `receiver` the
+// operation writes. Comparisons only read both.
+fn source_overlaps_receiver(
+    in ck: Ck,
+    op: SeqOp,
+    receiver: u32,
+    source: u32,
+    source_ty: u32
+) -> bool {
+    let c = op.code;
+    if c == SEQ_BYTES_EQ || c == SEQ_BYTES_CMP || c == SEQ_EQ_IGNORE_ASCII_CASE {
+        return false;
+    }
+    let mut written: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let written_root = place_of(in ck, receiver, inout written);
+    if written_root == NONE32 {
+        return false;
+    }
+    let viewed = view_base(in ck, source);
+    // Only a view expression or a `ChunkSeq` undergoing the implicit view
+    // conversion reads the receiver: an existing `Slice` binding does not.
+    if viewed == NONE32 && !is_seq(in ck, source_ty) {
+        return false;
+    }
+    let target = if viewed != NONE32 { viewed } else { source };
+    let mut read: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    place_of(in ck, target, inout read) == written_root && paths_overlap(in read, in written)
+}
+
 // The base of a view `e` (`s.as_slice()`, `s.as_slice_mut()`,
 // `s.as_bytes()` or `s[a..b]`), or NONE32.
 pub fn view_base(in ck: Ck, e: u32) -> u32 {
@@ -1056,6 +1166,25 @@ fn simple_view_arm(in ck: Ck, pat_id: u32) -> bool {
     }
     let kind = ck.pats.pat(ck.pats.kid(w(pat.kid_start))).kind;
     kind == P_BIND || kind == P_WILD
+}
+
+// Whether `e` is a whole shared view (`a.as_slice()`) of a parameter passed
+// `in`, which nothing can write.
+fn in_param_view(in ck: Ck, e: u32) -> bool {
+    let base = shared_view_base(in ck, e);
+    if base == NONE32 {
+        return false;
+    }
+    let receiver = ck.ex(base);
+    if receiver.kind != E_NAME || receiver.y != 0 {
+        return false;
+    }
+    let resolved = lookup(in ck, receiver.x);
+    if resolved == NONE32 {
+        return false;
+    }
+    let source = binding(in ck, resolved);
+    source.pat == NONE32 && source.pass == P_IN
 }
 
 // `Checker::seq_method_call`: a method on a `ChunkSeq[T]` or `Slice[T]`
@@ -1153,18 +1282,29 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         || c == SEQ_EXTEND_FROM_WITHIN
         || c == SEQ_EXTEND_REVERSED;
     let drops_elements = c == SEQ_SET || c == SEQ_TRY_SET || c == SEQ_CLEAR || c == SEQ_TRUNCATE;
-    let mut misuse = elem_known
-        && ((((reads_element && !viewed) || copies) && elem_mode != TyMode::Copy)
+    if elem_known && reads_element && !viewed && elem_mode != TyMode::Copy {
+        noncopy_read(inout ck, elem_ty, ex);
+    }
+    let misuse = elem_known
+        && ((copies && elem_mode != TyMode::Copy)
             || (drops_elements && elem_mode == TyMode::Linear));
     if elem_known && (c == SEQ_WIDE || byte_scan(op)) {
         let defaulted = default_type(inout ck.ctx.types, elem_ty);
         if !is_named(in ck, defaulted, known.u8_) {
-            misuse = true;
+            fail(
+                inout ck,
+                "E1525 '$n' reads and writes bytes, so it needs a ChunkSeq[u8] or Slice[u8], found element type '$t'",
+                w(callee.y),
+                w(elem_ty),
+                0,
+                ex.start,
+                ex.end
+            );
         }
     }
     let updates = seq_mutates(op) || (c == SEQ_SET && !seq);
     if misuse || (view != NONE32 && updates) {
-        // E1521-E1523 and E1525.
+        // Non-copy bulk operations, linear drops and writes through views.
         ck.skip = true;
         return typed_as(hole);
     }
@@ -1172,9 +1312,13 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if ex.n != arity {
         error(inout ck, "E0207", ex.start, ex.end);
     }
-    // A read of a named place (`b.len()`, `b.try_get(0)`) is a shared loan of
-    // it, as a bound view's uses must be.
-    if !seq_mutates(op) && element_view != P_INOUT && ck.ex(base).kind == E_NAME {
+    // A read of a named place (`b.len()`, `b.try_get(0)`) or of a whole view of
+    // an `in` parameter (`a.as_slice().eq(in b)`) is a shared loan of it, as a
+    // bound view's uses must be.
+    if !seq_mutates(op)
+        && element_view != P_INOUT
+        && (ck.ex(base).kind == E_NAME || in_param_view(in ck, base))
+    {
         let set = ck.shared_view_args.try_set(w(base), true);
     }
     if view != NONE32 {
@@ -1204,8 +1348,28 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let ty = expr(inout ck, arg.expr);
             if !ck.skip {
                 let want = slice_of(inout ck, elem_ty);
-                let ty = shared_sequence_view(inout ck, arg.expr, ty, want);
+                let overlaps = source_overlaps_receiver(in ck, op, base, arg.expr, ty);
+                // Rust reports the overlap where it checks the implicit view
+                // and rewrites no view in that call.
+                let ty = if overlaps && is_seq(in ck, ty) {
+                    want
+                } else {
+                    shared_sequence_view(inout ck, arg.expr, ty, want)
+                };
                 expect_type(inout ck, want, ty, arg_ex.start, arg_ex.end);
+                if overlaps {
+                    ck.self_sources.push(arg_ex.start);
+                    ck.self_sources.push(arg_ex.end);
+                    fail(
+                        inout ck,
+                        "E0301 $n cannot read from the sequence it writes",
+                        w(callee.y),
+                        0,
+                        0,
+                        arg_ex.start,
+                        arg_ex.end
+                    );
+                }
                 if !arg.explicit || arg.pass == P_IN {
                     mark_shared_view_operand(inout ck, arg.expr, ty);
                 }
@@ -1350,10 +1514,16 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
     }
     let mut ty = hole;
     let mut uniform = true;
+    // Literal elements each have a type of their own; the join below gives
+    // the one the index reads, as `join_types` does for Rust.
+    let mut literals = true;
     for i in 0..w(node.n) {
         let t = item(in ck.ctx.types, add(w(node.a), i));
         if t != item(in ck.ctx.types, w(node.a)) {
             uniform = false;
+        }
+        if ck.ctx.types.kind(t) != TyKind::Lit {
+            literals = false;
         }
         ty = join(inout ck, ty, t, ex.start, ex.end);
     }
@@ -1387,16 +1557,27 @@ fn tuple_index(inout ck: Ck, ex: Ex) -> u32 {
     {
         return item(in ck.ctx.types, add(w(node.a), index_ex.mag));
     }
-    if !uniform {
+    if !uniform && !literals {
         ck.skip = true;
         return hole;
     }
     ty
 }
 
+fn noncopy_read(inout ck: Ck, elem_ty: u32, ex: Ex) {
+    fail(
+        inout ck,
+        "E1522 cannot copy '$t' out of a sequence because it is not copy; use pop, or borrow it in place: `f(in s[i])`, `f(inout s[i])`, `match s.try_get(i) { Some(x) => .. }`",
+        w(elem_ty),
+        0,
+        0,
+        ex.start,
+        ex.end
+    );
+}
+
 // `base[index]` and `base[lo..hi]`: `Checker::string_interval`,
-// `Checker::seq_index` and `slice_view`. Indexing tuples and arrays is not
-// ported and skips the function.
+// `Checker::seq_index` and `slice_view`.
 pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -1438,16 +1619,14 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
     // lent to an `in` parameter (an element view, §13); `Box` elements
     // are foreign.
     let lent = ck.lent_element == ex.start;
-    if elem_ty != hole && mode(inout ck, elem_ty) != TyMode::Copy && !lent {
-        // E1522: not ported.
-        ck.skip = true;
-        return hole;
-    }
     expr(inout ck, base);
     if ck.skip {
         return hole;
     }
     arg_of_type(inout ck, ex.z, u64_ty);
+    if elem_ty != hole && mode(inout ck, elem_ty) != TyMode::Copy && !lent {
+        noncopy_read(inout ck, elem_ty, ex);
+    }
     mark_partial(inout ck.facts, ex.start, ex.end);
     elem_ty
 }
@@ -1722,7 +1901,7 @@ pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32
     }
     // A failing `narrow_k` raises `Fail[ArithOverflow]` (lane 8's effects).
     if conv.family == CONV_WIDEN && !widens_to(in ck, node.name, conv.to) {
-        error(inout ck, "E0200", arg_ex.start, arg_ex.end);
+        widening_error(inout ck, name, node.name, conv.to, arg_ex.start, arg_ex.end);
     }
     if conv.family == CONV_NARROW && !widens_to(in ck, node.name, conv.to) {
         mark_narrow(inout ck.facts, ex.start, ex.end, conv.to);

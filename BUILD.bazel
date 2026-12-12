@@ -14,13 +14,23 @@ exports_files([
     "Cargo.toml",
 ])
 
-# The tools written in Vesper (#6647): packages/vesper-tool-<name>, built by
+# The tools written in Vesper (#6647), built by
 # the shipped compiler's `vesper build` (tools/bazel/vesper_tool.bzl) on every
 # platform, as `vesper-<name>.exe` on Windows. Each replaced the Rust
-# `vesper-<name>` (deleted for all but attest and top, #6970), except on
-# Windows for the tools in `_RUST_ON_WINDOWS`, and is checked against the
+# `vesper-<name>` (all deleted, #6970, #7073) and is checked against the
 # recorded answers of that twin (crates/vesper-tools/tests/vesper_tools.rs,
-# goldens/).
+# goldens/). `attest` and `publish` link the crypto library (the attestation
+# gate); `top` and `publish` ask the shipped compiler (`vesper tool-facts`).
+# attest, publish and top were linked as Windows executables with the xwin
+# cross toolchain and run under Wine (#7073).
+# Anvil also serves as the Stage 2 test command's integration runner.
+vesper_tool(
+    name = "shipped_tool_anvil",
+    compiler = ":vesper_shipped_compiler",
+    package = "//packages/vesper-anvil/runner:package",
+    tool = "vesper-anvil",
+)
+
 _VESPER_TOOLS = [
     "attest",
     "audit",
@@ -28,25 +38,22 @@ _VESPER_TOOLS = [
     "grammar",
     "highlight",
     "json",
+    "publish",
     "replay",
     "resolve",
     "sbom",
     "semver",
+    "shot",
     "simd",
     "tee",
     "top",
     "traceparent",
 ]
 
-# The tools whose Vesper package has no Windows source yet: they keep the Rust
-# binary there. `attest` links the crypto library, whose Windows link has not
-# been run (#6809). `top` runs the compiler through @vesper-std/process, whose
-# Windows build of this tool has not been run (#7073).
-_RUST_ON_WINDOWS = ["attest", "top"]
-
 # The native libraries a tool's package links (`vesper build --link-search`).
 _TOOL_LINK_LIBRARIES = {
     "attest": ["//crates/vesper-crypto-sys:vesper-crypto-sys-static"],
+    "publish": ["//crates/vesper-crypto-sys:vesper-crypto-sys-static"],
 }
 
 [
@@ -66,22 +73,11 @@ _TOOL_LINK_LIBRARIES = {
         actual = ":vesper_tool_" + tool,
     )
     for tool in _VESPER_TOOLS
-    if tool not in _RUST_ON_WINDOWS
-]
-
-[
-    alias(
-        name = "shipped_tool_" + tool,
-        actual = select({
-            "@platforms//os:windows": "//crates/vesper-tools:bin/vesper-" + tool,
-            "//conditions:default": ":vesper_tool_" + tool,
-        }),
-    )
-    for tool in _RUST_ON_WINDOWS
 ]
 
 # The `vesper-<tool>` binaries (crates/vesper-tools, self-hosting SH0 lane 2).
 _TOOLS = [
+    ":shipped_tool_anvil",
     ":shipped_tool_attest",
     ":shipped_tool_audit",
     "//crates/vesper-tools:bin/vesper-bench",
@@ -91,14 +87,14 @@ _TOOLS = [
     ":shipped_tool_highlight",
     ":shipped_tool_json",
     "//crates/vesper-tools:bin/vesper-migrate",
-    "//crates/vesper-tools:bin/vesper-publish",
+    ":shipped_tool_publish",
     "//crates/vesper-tools:bin/vesper-refute",
     ":shipped_tool_replay",
     ":shipped_tool_resolve",
     ":shipped_tool_sbom",
     "//crates/vesper-loom-sandbox:bin/vesper-script-sandbox",
-    "//crates/vesper-tools:bin/vesper-shot",
     ":shipped_tool_semver",
+    ":shipped_tool_shot",
     ":shipped_tool_simd",
     ":shipped_tool_tee",
     ":shipped_tool_top",
@@ -254,7 +250,12 @@ vesper_crate(
         "lean/RewriteWitness.lean",
         "tools/proof-audit/Audit.lean",
     ],
-    extra_compile_data = ["//packages/vesper-preludes:assets"],
+    extra_compile_data = [
+        "//packages/vesper-build-viz:files",
+        "//packages/vesper-chroma-kit:files",
+        "//packages/vesper-cli:assets",
+        "//packages/vesper-preludes:assets",
+    ],
     extra_files = _LOOM_PACKAGE_FILES,
     extra_integration_compile_data = [
         "//crates/vesper-doc:files",
@@ -294,7 +295,11 @@ vesper_crate(
         "lean/**",
     ],
     remote_tests = ["test/self_host_front_end"],
+    # Source verification needs the compiler library and the pinned solver.
+    # Keep the shipped Stage 2 CLI build out of this test's dependencies.
+    tests_without_dev_deps = ["test/source_contracts"],
     test_data_by_target = {
+        "test/source_contracts": [],
         # @vesper-std (#897) replays the Strata conformance traces of #847.
         "test/vesper_std": [
             ":files",
@@ -344,7 +349,7 @@ vesper_crate(
             "tests/self_host_parse.rs",
             "tests/self_host_front_end.rs",
             "tests/self_host_front_v2.rs",
-        ]) + _LOOM_SOURCES + loom_files("packages/vesper-ast") + loom_files("packages/vesper-check-data") + loom_files("packages/vesper-front") + loom_files("packages/vesper-std") + ["//crates/vesper-syntax:files"],
+        ]) + _LOOM_SOURCES + loom_files("packages/vesper-ast") + loom_files("packages/vesper-check-data") + loom_files("packages/vesper-front") + loom_files("packages/vesper-parse-words") + loom_files("packages/vesper-std") + ["//crates/vesper-syntax:files"],
         # Self-hosting SH2 lane 4 (#1176): @vesper/check-data and the shared
         # differential harness over the corpus the root package can declare
         # (crates/* are their own Bazel packages; Cargo runs the full corpus).
@@ -797,6 +802,7 @@ vesper_crate(
         "test/self_host_checked_diagnostics": glob([
             "examples/**",
             "tests/fixtures/**",
+            "tests/reject/for_sequences/**",
         ]) + _LOOM_FILES,
         # #5978: the package graph's diagnostics, over every Loom package of
         # the corpus.
@@ -1088,13 +1094,18 @@ vesper_crate(
         ] + glob([
             "tests/fixtures/proof-lens-toolchain/**",
         ]) + loom_files("packages/vesper-lsp") + ["//packages/vesper-lsp-proof-run:package"] + loom_files("packages/vesper-std"),
+        "test/bench_kernel_port": [
+            ":files",
+            "//packages/vesper-bench-kernel:package",
+        ],
         "test/bench_pmu_port": [
             ":files",
             "//crates/vesper-bench-pmu:vesper_pkg",
         ],
-        "test/pulse_port": [
+        "test/bench_runner_port": [
             ":files",
-            "//crates/vesper-pulse/vesper:vesper_pkg",
+            "//packages/vesper-tool-bench:package",
+            "//crates/vesper-bench:port_package",
         ],
         "test/chrono_port": [
             ":files",
@@ -1143,6 +1154,7 @@ vesper_crate(
     # the full corpus. Bazel checks every n-th corpus world (and fewer fuzz
     # rounds); Cargo (`cargo test --test <name>`) still runs them whole.
     test_env_by_target = {
+        "test/source_contracts": {"VESPER_REQUIRE_BITWUZLA": "1"},
         "test/hybrid_ir_check": {"CHECK_HARNESS_STRIDE": "4"},
         "test/self_host_ast": {"VESPER_AST_FUZZ": "1000"},
         "test/self_host_check_core_typing_exprs": {"CHECK_HARNESS_STRIDE": "4"},
@@ -1176,6 +1188,7 @@ vesper_crate(
         },
     },
     test_path_binaries = {
+        "test/source_contracts": ["//tools/bazel:bitwuzla"],
         "test/self_host_front_end": [],
     },
     # The corpus implements TEST_TOTAL_SHARDS/TEST_SHARD_INDEX itself
@@ -1934,6 +1947,9 @@ stage2_port_builder(
 
 # The Rust-free `vesper` (packages/vesper-cli, #2831) built for wasm32-wasip2
 # the same way, so its `build` (#2918) runs under the pinned wasmtime CLI.
+# Its `check` of a compiler package holds the package's whole graph (15 MB of
+# source and more) and needs more than the default 4 GiB heap: that heap traps
+# on the grow, so it gets the 64-bit heap too (#7259).
 # crates/vesper-port-harness/tests/stage2_executable.rs builds the fixtures
 # with it: WASI starts no linker, so the test links the objects it writes.
 stage2_port_builder(
@@ -1941,6 +1957,7 @@ stage2_port_builder(
     out = "vesper-cli.wasm",
     compiler = ":stage2_compiler",
     cranelift = "//crates/vesper-cranelift-component:component",
+    heap_pages = STAGE2_WIDE_HEAP_PAGES,
     package = "//packages/vesper-cli:package",
     receipt_checker = "//tools/receipt-component:receipt_checker_component",
     visibility = ["//visibility:public"],

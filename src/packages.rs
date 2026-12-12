@@ -502,16 +502,39 @@ impl Assembled {
     }
 
     /// The Bridge imports of every package in the graph ([`Self::vsys`]) for
-    /// an object of `target` (the host when `None`), each with the `direct`
-    /// handler, for [`crate::ffi_lowering::check_module`].
+    /// an object of `target` (the host when `None`). A root module can select
+    /// a handler for a carried library using the same directive as --lib.
     pub fn imports(&self, target: Option<&str>) -> Result<crate::ffi_lowering::Imports, String> {
         let mut imports = crate::ffi_lowering::Imports::new();
+        let mut links = BTreeMap::new();
+        if let Some(root) = self.sources.files.get(self.root_module.unwrap_or(0))
+            && root.text.contains("vsys")
+        {
+            let directives = crate::native::export::Directives::parse(&root.text, target)
+                .map_err(|e| e.to_string())?;
+            if directives
+                .vsys
+                .iter()
+                .any(|lib| lib.handler == crate::ffi_lowering::Handler::IsolatedMpk)
+            {
+                return Err("isolated(mpk) requires a manifest .vsys library".into());
+            }
+            for link in directives.links {
+                links.insert(link.library, link.handler);
+            }
+        }
         for v in &self.vsys {
             let source = v
                 .source_for(target)
                 .map_err(|e| format!("{}: {e}", v.display))?;
+            let descriptor = vesper_ffi::sys::parse(&source, vesper_ffi::sys::Limits::default())
+                .map_err(|e| format!("{}: {e}", v.display_for(target)))?;
+            let handler = links
+                .remove(descriptor.name())
+                .flatten()
+                .unwrap_or(crate::ffi_lowering::Handler::Direct);
             let library = imports
-                .add(&source, crate::ffi_lowering::Handler::Direct)
+                .add_descriptor(descriptor, handler)
                 .map_err(|e| format!("{}: {e}", v.display_for(target)))?;
             // A package's objects provide its own static libraries
             // (manuscript §16.3).
@@ -522,6 +545,9 @@ impl Assembled {
                 let name = link.name().to_owned();
                 imports.provide_by_objects(&name, &v.package);
             }
+        }
+        if let Some(name) = links.keys().next() {
+            return Err(format!("@export vsys: no carried library '{name}'"));
         }
         Ok(imports)
     }
@@ -3175,6 +3201,45 @@ impl Renamer<'_> {
                     *t = Type::Infer;
                 }
             }
+            Type::Named(n, args) if is_effect_grade(n) || n == GHOST_INDEX_EXPR => {
+                args.visit_spans(&mut |span| self.span(span));
+            }
+            Type::Named(n, args) if n == QUOTIENT_TYPE => {
+                if let [_, repr, ..] = args.as_mut_slice() {
+                    self.ty(repr, span);
+                }
+            }
+            Type::Named(n, args)
+                if matches!(
+                    n.as_str(),
+                    SUBSET_REFINEMENT_TYPE
+                        | PATTERN_REFINEMENT_TYPE
+                        | ENSURES_TYPE
+                        | PARAM_INDEX_SELECTOR
+                ) =>
+            {
+                if let Some((base, terms)) = args.split_first_mut() {
+                    self.ty(base, span);
+                    for term in terms {
+                        term.visit_spans(&mut |span| self.span(span));
+                    }
+                }
+            }
+            Type::Named(n, args) if n == LATER_TYPE => {
+                if let [_, payload] = args.as_mut_slice() {
+                    self.ty(payload, span);
+                }
+            }
+            Type::Named(n, args)
+                if matches!(
+                    n.as_str(),
+                    STRONG_UPDATE_TYPE | GHOST_TYPE | GHOST_MEASURE_TYPE | MODE_SPEC_TYPE
+                ) =>
+            {
+                for argument in args {
+                    self.ty(argument, span);
+                }
+            }
             Type::Named(n, args) if n == PROJECTION_TYPE && args.len() == PROJECTION_ARITY => {
                 self.ty(&mut args[PROJECTION_SUBJECT], span);
                 if let Type::Named(trait_name, trait_args) = &mut args[PROJECTION_TRAIT] {
@@ -3221,6 +3286,7 @@ impl Renamer<'_> {
                 self.effects(effects, span);
             }
             Type::Row(e) => self.effects(e, span),
+            Type::PartITerm(_) => t.visit_spans(&mut |span| self.span(span)),
             Type::IntLiteral(_) | Type::Infer => {}
         }
     }
@@ -3351,10 +3417,19 @@ impl Renamer<'_> {
     }
     /// Resolve a trait reference in the scope of the occurrence.
     fn trait_ref(&mut self, t: &mut TraitRef) {
+        if matches!(
+            t.name.as_str(),
+            CLOCK_BOUND_TYPE | WHERE_PREDICATE | GHOST_DECL | GHOST_INDEX_BOUND | MODE_SPEC_TYPE
+        ) {
+            t.args.visit_spans(&mut |span| self.span(span));
+            self.span(&mut t.span);
+            return;
+        }
         let span = t.span.clone();
-        if let Some(streaming_trait) = t.name.strip_prefix(GENERATOR_STREAM_TRAIT_PREFIX) {
+        if let Some(streaming_trait) = crate::stream_effects::generator_stream_trait(t) {
             if let Some(name) = self.resolver.streaming_name(streaming_trait, Kind::Trait) {
                 t.name = name;
+                t.package = None;
             }
         } else if let Some(package) = &t.package {
             let mut path = format!("{package}::{}", t.name);

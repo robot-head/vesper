@@ -156,7 +156,13 @@ const MIN_SAME_FUNCTIONS: usize = 136;
 /// opens the tuple's bound literals like a plain `let`, so their later uses
 /// settle their kinds; `tuple_join_open` (136 functions in the small
 /// libraries) covers it.
-const MIN_SAME_PORT_FUNCTIONS: usize = 18212;
+///
+/// Lowered to 16184 (#7302): crates/vesper-hybrid was deleted (#6955), and
+/// its four port libraries (`hybrid_layout`, `hybrid_parse`,
+/// `hybrid_check_layout`, `hybrid_ir_check`) left `ports::PORTS` with it, and
+/// with them the functions of their dependencies that no other port reads.
+/// The 49 libraries that remain lower 16184 functions as Rust does, 0 differ.
+const MIN_SAME_PORT_FUNCTIONS: usize = 16184;
 
 /// Set to print the Rust and Stage 2 bodies of each function that differs.
 const SHOW_DIFFS: &str = "VESPER_STAGE2_CALLS_DIFFS";
@@ -588,6 +594,18 @@ pub fn tagged(x: u64) -> Result[u8, u64] { fail_with(x) }",
         "breaks",
         "pub fn digits(n: u64) -> u64 { let mut d: u64 = 1; let mut x = n; loop { if x < 10 { break; } x = x / 10; d = wrapping_add(d, 1); } d }",
         &["digits"],
+    ),
+    // The workers prelude's `parallel_for`, expanded in each caller (#7144).
+    (
+        "scoped_workers",
+        "struct Job { total: Atomic[u64] }
+fn worker_pure(in job: Job, i: u64) { job.total.fetch_add(i, MemoryOrder::Relaxed); }
+pub fn run_pure() -> u64 {
+    let job = Job { total: Atomic::new(0) };
+    parallel_for(in job, 4, worker_pure);
+    job.total.load(MemoryOrder::SeqCst)
+}",
+        &["run_pure"],
     ),
     // A sub-slice view passed as an argument needs no element check.
     (

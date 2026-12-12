@@ -25,6 +25,8 @@ use vesper::{dyn_fn, dyn_trait, native};
 
 #[path = "common/check_harness.rs"]
 mod check_harness;
+#[path = "common/frozen_rust.rs"]
+mod frozen_rust;
 use check_harness::*;
 
 const PACKAGE: &str = "packages/vesper-check-dyn";
@@ -83,6 +85,7 @@ fn pass(p: Pass) -> &'static str {
         Pass::In => "in",
         Pass::Inout => "inout",
         Pass::Sink => "sink",
+        Pass::Out => "out",
     }
 }
 
@@ -161,6 +164,17 @@ impl Dump {
             }
             Type::Infer => self.line(d, "T _"),
             Type::IntLiteral(_) => self.line(d, "T int"),
+            // As @vesper/ast's dump writes a Part I term in type position.
+            Type::PartITerm(term) => match term.as_ref() {
+                PartITerm::Expr(expr) => {
+                    self.line(d, "T expr");
+                    self.expr(expr, d + 1);
+                }
+                PartITerm::Pattern(pattern) => {
+                    self.line(d, "T pattern");
+                    self.pat(pattern, d + 1);
+                }
+            },
         }
     }
 
@@ -851,6 +865,11 @@ fn repository_sources() -> Vec<PathBuf> {
     }
     let mut out = vec![];
     walk(&root(), &mut out);
+    // The Rust checker reads neither the generator forms nor the value enum
+    // members as Vesper's does (common/frozen_rust.rs).
+    out.retain(|path| {
+        !std::fs::read_to_string(path).is_ok_and(|text| frozen_rust::frozen_rust_gap(&text))
+    });
     out.sort();
     out
 }

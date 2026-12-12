@@ -15,19 +15,24 @@
 // effect, every `?` and every failing operation (core typing's `P` and
 // `O` rows) is an abortable checkpoint.
 
+use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD};
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function, checked_mode_at,
-    effect_decl, ex_site, fn_index, frozen_fact, is_capability_effect, place_of, region_call_at
+    effect_decl, ex_site, fn_index, frozen_fact, is_box_new, is_capability_effect, place_of,
+    region_call_at
 };
 use @vesper/check-core-typing::methods::{
     conversion_of,
     inherent_index,
     is_conversion,
+    is_method,
     is_seq_or_slice,
+    is_text,
     shared_view_base,
 };
 use @vesper/check-data::names::{SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
+use @vesper/check-core-typing::vectors::{is_isa_profile_handler};
 use @vesper/check-data::util::{u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{constructor};
 
@@ -193,6 +198,10 @@ pub const FINDING_LOAN: u8 = 6;
 pub const FINDING_OVERLAP: u8 = 15;
 // A write, `inout` loan or move of the place a bound view is taken of (E1531).
 pub const FINDING_VIEW_SOURCE: u8 = 16;
+// `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
+// place, or moves it.
+pub const VIEW_SOURCE_WRITTEN: u64 = 0;
+pub const VIEW_SOURCE_MOVED: u64 = 1;
 
 // `moved_start` of a binding whose consumption has several causes (both
 // branches of an `if` consumed it): a later use cannot name them.
@@ -225,6 +234,8 @@ copy struct Kept {
 
 struct Proof {
     scope: u64,
+    // The end of the function being walked.
+    scope_end: u64,
     binds: ChunkSeq[Bound],
     unwinds: ChunkSeq[FailUnwind],
     // The handled bodies the walk is inside, outermost first (`handler_frames`
@@ -238,6 +249,10 @@ struct Proof {
     // The bindings a handler of a body keeps across an abort (its `kept`).
     kept: ChunkSeq[Kept],
     ok: bool,
+    // The handled bodies the walk is inside whose handler state is linear, as
+    // their depth in `frame_start` (`Checker::state_guards`): an abortable
+    // checkpoint beyond the catching handler may discard that state (E0402).
+    guards: ChunkSeq[u64],
     // The bindings below this index were bound outside the innermost loop
     // being walked (NONE64 outside loops).
     loop_floor: u64,
@@ -663,7 +678,7 @@ pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
 }
 
 // Whether the symbol `name` is `<type>::method`.
-pub fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
+pub fn names_method(in ck: Ck, name: u32, method: u32) -> bool {
     let mut full = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout full);
     let mut tail = ChunkSeq::new[u8]();
@@ -683,7 +698,7 @@ pub fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
 
 // Whether `ty` is a builtin text or sequence type, whose methods core
 // typing checks itself.
-pub fn builtin_receiver(inout ck: Ck, ty: u32) -> bool {
+pub fn builtin_receiver(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -834,6 +849,40 @@ fn copy_binds(in binds: ChunkSeq[Bound]) -> ChunkSeq[Bound] {
     r#out
 }
 
+// Whether a value-producing expression of the function being walked is
+// linear (a call, constructor, tuple, block, `if` or `match`): a pending
+// argument may hold a linear temporary no binding names.
+fn function_has_linear(inout ck: Ck, in st: Proof) -> bool {
+    for i in 0..ck.exs.len() {
+        let at = ck.ex_start(wrapping_u32(i));
+        if at < st.scope || ck.ex_end(wrapping_u32(i)) > st.scope_end {
+            continue;
+        }
+        let ty = ex_type(in ck, wrapping_u32(i));
+        let kind = ck.ex_kind(wrapping_u32(i));
+        let produces = kind == E_CALL
+            || kind == E_STRUCT
+            || kind == E_TUPLE
+            || kind == E_BLOCK
+            || kind == E_IF
+            || kind == E_MATCH;
+        if produces && !is_never(in ck, ty) && lin_of(inout ck, st.scope, ty) == LIN_YES {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether any binding in scope is linear or of unknown mode.
+fn holds_linear(in st: Proof) -> bool {
+    for i in 0..st.binds.len() {
+        if bound_at(in st, i).lin != LIN_NO {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the binding still owes its consumption.
 fn owes(b: Bound) -> bool {
     b.owned && b.lin != LIN_NO && !b.consumed
@@ -934,6 +983,10 @@ fn exhaust_rows(inout ck: Ck, inout st: Proof, from: u64, start: u64, end: u64, 
 
 // An abortable checkpoint (E0402): no owned linear binding may be live.
 fn checkpoint(inout st: Proof) {
+    if st.guards.len() != 0 {
+        st.ok = false;
+        return;
+    }
     exhaust_from(inout st, 0);
 }
 
@@ -1034,6 +1087,10 @@ fn innermost_floor(in st: Proof) -> u64 {
 // innermost handled body is not followed.
 fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32) {
     let frame = catching_frame(inout ck, in st, start, end, effect);
+    if guarded_beyond(in st, frame) {
+        st.ok = false;
+        return;
+    }
     let mut previous = NONE32;
     loop {
         let mut found = NONE64;
@@ -1047,7 +1104,7 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             if find(in st, b.name) != i {
                 continue;
             }
-            if b.lin == LIN_UNKNOWN || b.start == st.scope {
+            if b.lin == LIN_UNKNOWN {
                 st.ok = false;
                 return;
             }
@@ -1083,6 +1140,19 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             binding_end: b.end
         });
     }
+}
+
+// Whether a handled body with linear state lies inside the handler that
+// catches the abort (`frame`: an index of `frame_start`, or NO_FRAME and
+// UNSURE_FRAME when none is known): those guards report the abort.
+fn guarded_beyond(in st: Proof, frame: u64) -> bool {
+    for i in 0..st.guards.len() {
+        let depth = u64_at(in st.guards, i);
+        if frame == NO_FRAME || frame == UNSURE_FRAME || depth > frame {
+            return true;
+        }
+    }
+    false
 }
 
 // The handler `frame` keeps binding `index` across the abort at `start..end`
@@ -1537,6 +1607,18 @@ fn borrowed_parameter(in ck: Ck, b: Bound) -> bool {
 // A move out of part of the place `e`: never of a linear binding (E0306,
 // or a linear value left partly consumed).
 fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
+    part_place(inout ck, inout st, e, true);
+}
+
+// A write into part of the place `e` (`x.f = v`) is a borrow of the place
+// (`Usage::Borrow(Pass::Inout)`), not a move out of it: a linear binding may
+// be written through, and only the part's own mode matters (E0302 at the
+// assignment). The handlers' exact moves stay unknown, as for a move.
+fn part_write(inout ck: Ck, inout st: Proof, e: u32) {
+    part_place(inout ck, inout st, e, false);
+}
+
+fn part_place(inout ck: Ck, inout st: Proof, e: u32, moved: bool) {
     let root = place_root(in ck, e);
     if root == NONE32 {
         note_part_move(inout st, NONE64);
@@ -1546,7 +1628,7 @@ fn part_move(inout ck: Ck, inout st: Proof, e: u32) {
     if i != NONE64 {
         note_part_move(inout st, i);
     }
-    if i != NONE64 && bound_at(in st, i).lin != LIN_NO {
+    if moved && i != NONE64 && bound_at(in st, i).lin != LIN_NO {
         st.ok = false;
     }
 }
@@ -1562,7 +1644,7 @@ pub fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
 
 // The one method `<receiver type>::method` (a `fns` index), or NONE32.
 pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
-    if receiver == NONE32 || builtin_receiver(inout ck, receiver) {
+    if receiver == NONE32 || builtin_receiver(in ck, receiver) {
         return NONE32;
     }
     let node = ck.ctx.types.node(receiver);
@@ -1576,7 +1658,7 @@ pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
     let mut found = NONE32;
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != NONE32 || !names_method(inout ck, sig.name, method) {
+        if sig.effect != NONE32 || !names_method(in ck, sig.name, method) {
             continue;
         }
         let mut full = ChunkSeq::new[u8]();
@@ -1667,6 +1749,65 @@ fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
     found
 }
 
+const FOR_PREFIX: Str = "$for";
+const SEQUENCE_SUFFIX: Str = "_seq";
+const DRAIN_METHOD: Str = "drain";
+
+fn push_loop_index(inout name: ChunkSeq[u8], index: u64) {
+    if index >= DECIMAL {
+        push_loop_index(inout name, index / DECIMAL);
+    }
+    name.push(wrapping_u8(wrapping_add(widen_u64(DIGIT_ZERO), index % DECIMAL)));
+}
+
+// The checker only types the generator's step body. Its generated drain
+// still has the same abortable effects, and owns the cursor at each poll.
+pub fn drain_checkpoint(inout ck: Ck, inout unwinds: ChunkSeq[FailUnwind], site: u64) -> bool {
+    let exhaust = ck.ctx.names.intern(in GENERATOR_EXHAUST_METHOD.as_bytes());
+    let drain = ck.ctx.names.intern(in DRAIN_METHOD.as_bytes());
+    let mut effect = NONE32;
+    let mut start: u64 = 0;
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(i));
+        if sig.param_count != 1 || !names_method(in ck, sig.name, drain) {
+            continue;
+        }
+        let receiver = ck.param(widen_u64(sig.param_start));
+        if receiver.pass != P_SINK || method_fn(inout ck, receiver.ty, exhaust) == NONE32 {
+            continue;
+        }
+        let found = abort_effect(in ck, wrapping_u32(i), false);
+        if found == NONE32 {
+            continue;
+        }
+        if effect != NONE32 || site == NONE64 || ck.stream_iters.len() != 0 {
+            return false;
+        }
+        effect = found;
+        start = receiver.start;
+    }
+    if effect == NONE32 {
+        return true;
+    }
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in FOR_PREFIX.as_bytes());
+    push_loop_index(inout name, site);
+    name.extend(in SEQUENCE_SUFFIX.as_bytes());
+    let hidden = ck.ctx.names.intern(in name.as_slice());
+    unwinds.push(FailUnwind {
+        kind: FINDING_ABORT,
+        effect,
+        use_start: 0,
+        use_end: 0,
+        start: start,
+        end: start,
+        name: hidden,
+        binding_start: site,
+        binding_end: wrapping_add(site, 1)
+    });
+    true
+}
+
 fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
     for i in 0..widen_u64(ex.n) {
         walk(inout ck, inout st, u32_at(in ck.kids, wrapping_add(widen_u64(ex.a), i)), true);
@@ -1710,6 +1851,15 @@ fn lent_seq_method(inout ck: Ck, receiver: u32, method: u32) -> bool {
             || (name_is(inout ck, method, SEQUENCE_IS_EMPTY)
                 && inherent_index(inout ck, receiver, method) == NONE32)
             || name_is(inout ck, method, SEQ_LEN))
+}
+
+// The builtin text methods that cannot fail: the others are prelude functions
+// with a `Fail` effect row (`char_at`) and stay abortable checkpoints.
+fn infallible_text_method(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, "len")
+        || is_method(in ck, method, "is_empty")
+        || is_method(in ck, method, "as_bytes")
+        || is_method(in ck, method, "as_str")
 }
 
 fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
@@ -1775,9 +1925,12 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         if f != NONE32 {
             effectful = abortable_call(in ck, f);
-        } else if !reported && is_seq_or_slice(in ck, receiver_ty) {
+        } else if !reported
+            && (is_seq_or_slice(in ck, receiver_ty)
+                || (is_text(in ck, receiver_ty) && infallible_text_method(in ck, callee.y)))
+        {
             // A builtin method of a sequence or slice has no effect row of its
-            // own: its failures are `P` rows.
+            // own: its failures are `P` rows; so are a text's length and views.
             effectful = false;
         }
         if lent {
@@ -1807,7 +1960,11 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                 if f != NONE32 {
                     is_op = true;
                     effectful = abortable_effect(in ck, ck.fsig(f).effect);
-                } else if constructor(in ck.ctx.world, NONE32, callee.z) != NONE64 {
+                } else if is_box_new(in ck, ex)
+                    || constructor(in ck.ctx.world, NONE32, callee.z) != NONE64
+                {
+                    // Box constructors take their operand by value, including
+                    // when the boxed trait's mode check rejects that operand.
                     by_value = true;
                     effectful = false;
                 } else if frozen_fact(in ck, ex.x) == FROZEN_UNTYPED_CALLEE {
@@ -2260,7 +2417,12 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32, items: 
     st.loop_exited = false;
     if pat != NONE32 {
         // The items of an owned stream may be linear.
-        bind_pattern(inout ck, inout st, pat, NONE32, items, true);
+        let item = if items {
+            stream_element(in ck, ck.ex(ex.x).start)
+        } else {
+            NONE32
+        };
+        bind_pattern(inout ck, inout st, pat, item, items, true);
     }
     walk(inout ck, inout st, body, true);
     // An unused linear loop body value must be consumed (E0302).
@@ -2306,12 +2468,18 @@ fn loop_body(inout ck: Ck, inout st: Proof, ex: Ex, body: u32, pat: u32, items: 
 // Whether the iterable starting at `start` is an owned stream core typing
 // recorded.
 pub fn streams_iter(in ck: Ck, start: u64) -> bool {
+    stream_element(in ck, start) != NONE32
+}
+
+fn stream_element(in ck: Ck, start: u64) -> u32 {
     for i in 0..ck.stream_iters.len() {
-        if ck.stream_iters.try_get(i).unwrap_or(NONE64) == start {
-            return true;
+        if let Option::Some(iter) = ck.stream_iters.try_get(i) {
+            if iter.start == start {
+                return iter.item;
+            }
         }
     }
-    false
+    NONE32
 }
 
 // Whether the iterable starting at `start` is a linear stream core typing
@@ -2325,11 +2493,12 @@ fn failed_stream(in ck: Ck, start: u64) -> bool {
     false
 }
 
-// Whether the body of the `for` `lp` contains a `break` or `return`.
-fn leaves_early(in ck: Ck, lp: Ex) -> bool {
+// Core typing checks break against the innermost loop frame. A return
+// can still leave every enclosing linear stream unexhausted.
+fn leaves_early(in ck: Ck, lp: Ex, unknown: bool) -> bool {
     for i in 0..ck.exs.len() {
         let inner = ck.ex(wrapping_u32(i));
-        if (inner.kind == E_BREAK || inner.kind == E_RETURN)
+        if ((unknown && inner.kind == E_BREAK) || inner.kind == E_RETURN)
             && inner.start >= lp.start
             && inner.end <= lp.end
         {
@@ -2455,11 +2624,11 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
 fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != ex.y || !names_method(inout ck, sig.name, op) {
+        if sig.effect != ex.y || !names_method(in ck, sig.name, op) {
             continue;
         }
         if i == widen_u64(sig.param_count) && ex.z != NONE32 {
-            return (P_SINK, ex_type(in ck, ex.z), false);
+            return (P_SINK, ex_type(in ck, ex.z), true);
         }
         if i >= widen_u64(sig.param_count) {
             return (P_SINK, NONE32, !abortable_effect(in ck, ex.y));
@@ -2474,7 +2643,7 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
 fn declares_operation(inout ck: Ck, ex: Ex, op: u32) -> bool {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect == ex.y && names_method(inout ck, sig.name, op) {
+        if sig.effect == ex.y && names_method(in ck, sig.name, op) {
             return true;
         }
     }
@@ -2645,7 +2814,8 @@ fn leave_handler(inout st: Proof, frame: u64) {
 }
 
 // A `handle` evaluates its state before installation. Scalar state is copy
-// and needs no linear state guard. Other state still requires its own proof.
+// and needs no linear state guard; linear state guards its handled body
+// (`guards`), and a state of no known mode is not followed.
 fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     let frame = st.frame_counter;
     st.frame_counter = wrapping_add(st.frame_counter, 1);
@@ -2654,10 +2824,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     st.frame_ends.push(ex.end);
     st.frame_floors.push(st.binds.len());
     st.frame_exact.push(true);
+    let mut guarded = false;
     if ex.z != NONE32 {
-        if !known_scalar(in ck, ex_type(in ck, ex.z)) {
-            st.ok = false;
-            return;
+        let state_ty = ex_type(in ck, ex.z);
+        if !known_scalar(in ck, state_ty) {
+            let state_lin = lin_of(inout ck, st.scope, state_ty);
+            if state_lin == LIN_UNKNOWN {
+                st.ok = false;
+                return;
+            }
+            guarded = state_lin == LIN_YES;
         }
         walk(inout ck, inout st, ex.z, true);
     }
@@ -2670,10 +2846,16 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     }
     let id = st.next_frame;
     st.next_frame = wrapping_add(id, 1);
+    if guarded {
+        st.guards.push(st.frame_start.len());
+    }
     st.frame_start.push(ex.start);
     st.frame_floor.push(st.binds.len());
     st.frame_id.push(id);
     walk(inout ck, inout st, ex.x, true);
+    if guarded {
+        let _depth = st.guards.pop();
+    }
     leave_handler(inout st, frame);
     let depth = wrapping_sub(st.frame_start.len(), 1);
     st.frame_start.truncate(depth);
@@ -2719,6 +2901,19 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     if k == E_NAME {
         use_name(inout ck, inout st, e, own);
     } else if k == E_FIELD {
+        // field_expr checks a non-place base with Usage::Own and emits
+        // E0306 for a linear temporary. Projecting a copy field does not
+        // turn that temporary into a borrowed binding.
+        if ty != NONE32
+            && mode_at(inout ck, ty, st.scope) == TyMode::Copy
+            && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) == LIN_YES
+        {
+            let mut path = ChunkSeq::new[u32]();
+            if place_of(in ck, e, inout path) == NONE32 {
+                walk(inout ck, inout st, ex.x, true);
+                return;
+            }
+        }
         if own && (ty == NONE32 || mode_at(inout ck, ty, st.scope) != TyMode::Copy) {
             part_move(inout ck, inout st, e);
         }
@@ -2779,6 +2974,15 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
                 }
                 return;
             }
+            // With no linear binding in scope and no linear value in the
+            // function (an argument already evaluated may be a temporary) the
+            // jump drops nothing: only its operand is read.
+            if !holds_linear(in st) && !function_has_linear(inout ck, in st) {
+                if ex.y != 0 {
+                    walk(inout ck, inout st, ex.x, true);
+                }
+                return;
+            }
             st.ok = false;
             return;
         }
@@ -2817,7 +3021,17 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         } else {
             NONE64
         };
-        if held != NONE64 && bound_at(in st, held).lin == LIN_YES && bound_at(in st, held).owned {
+        // Replacing a linear field also discards the old value. Core
+        // typing reports E0302 and the containing place stays borrowed.
+        let replaces_field = k == E_ASSIGN
+            && target.kind == E_FIELD
+            && place_root(in ck, ex.x) != NONE32
+            && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) == LIN_YES;
+        if replaces_field
+            || (held != NONE64
+                && bound_at(in st, held).lin == LIN_YES
+                && bound_at(in st, held).owned)
+        {
             walk(inout ck, inout st, ex.x, false);
             walk(inout ck, inout st, ex.z, true);
         } else {
@@ -2825,7 +3039,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             if lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO {
                 st.ok = false;
             }
-            part_move(inout ck, inout st, ex.x);
+            part_write(inout ck, inout st, ex.x);
             walk(inout ck, inout st, ex.x, false);
         }
     } else if k == E_RANGE {
@@ -2842,11 +3056,11 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         let stream = streams_iter(in ck, iter.start);
         let literal = array_literal_iter(inout ck, ex.x);
         let text = static_text_iter(in ck, ex.x);
-        // A linear stream without an exhaustion witness (E0302 from core
-        // typing): the loop reads it without consuming it.
+        // Rejected iteration leaves a named stream live. A call result
+        // has no enclosing binding and is still evaluated by value.
         if failed_stream(in ck, iter.start) {
-            walk(inout ck, inout st, ex.x, false);
-            loop_body(inout ck, inout st, ex, ex.z, ex.y, false);
+            walk(inout ck, inout st, ex.x, stream && iter.kind == E_CALL);
+            loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
             return;
         }
         if !range
@@ -2859,12 +3073,12 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             st.ok = false;
             return;
         }
-        if stream
-            && lin_of(inout ck, st.scope, ex_type(in ck, ex.x)) != LIN_NO
-            && leaves_early(in ck, ex)
-        {
-            st.ok = false;
-            return;
+        if stream {
+            let linear = lin_of(inout ck, st.scope, ex_type(in ck, ex.x));
+            if linear != LIN_NO && leaves_early(in ck, ex, linear == LIN_UNKNOWN) {
+                st.ok = false;
+                return;
+            }
         }
         if !text {
             walk(inout ck, inout st, ex.x, range || stream || literal);
@@ -2885,19 +3099,88 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
 }
 
-// Whether the checked function spanning `lo..hi` has an expression or a
-// parameter (its own or a closure's) that is linear, or a handler.
-pub fn linear_function(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) -> bool {
+// What `linear_function` reads of the checker, flat: each read of an
+// expression, statement or parameter record copies it, and the question is
+// asked of every checked function over all of them.
+pub struct LinearFacts {
+    ex_starts: ChunkSeq[u64],
+    ex_ends: ChunkSeq[u64],
+    // The value and type of each `let` whose annotation is not left to inference.
+    let_values: ChunkSeq[u32],
+    let_types: ChunkSeq[u32],
+    // Start, end and type of each parameter.
+    params: ChunkSeq[u64],
+}
+
+// The words of one parameter in `LinearFacts::params`.
+const PARAM_FACT_WIDTH: u64 = 3;
+const PARAM_FACT_END: u64 = 1;
+const PARAM_FACT_TYPE: u64 = 2;
+
+pub fn linear_facts(in ck: Ck) -> LinearFacts {
+    let mut ex_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
+    let mut ex_ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
-        if ex.start < lo || ex.end > hi {
+        ex_starts.push(ex.start);
+        ex_ends.push(ex.end);
+    }
+    let mut let_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut let_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.stmts.len() {
+        let s = match ck.stmts.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if !s.is_let || is_infer(in ck, s.ty) {
             continue;
         }
+        let_values.push(s.value);
+        let_types.push(s.ty);
+    }
+    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        params.push(p.start);
+        params.push(p.end);
+        params.push(widen_u64(p.ty));
+    }
+    LinearFacts {
+        ex_starts: ex_starts,
+        ex_ends: ex_ends,
+        let_values: let_values,
+        let_types: let_types,
+        params: params
+    }
+}
+
+// Whether the checked function spanning `lo..hi` has an expression or a
+// parameter (its own or a closure's) that is linear, or a handler.
+pub fn linear_function(
+    inout ck: Ck,
+    in facts: LinearFacts,
+    in user: ChunkSeq[u8],
+    lo: u64,
+    hi: u64
+) -> bool {
+    for i in 0..facts.ex_starts.len() {
+        if u64_at(in facts.ex_starts, i) < lo || u64_at(in facts.ex_ends, i) > hi {
+            continue;
+        }
+        let ex = ck.ex(wrapping_u32(i));
         // A handler binds its continuation, linear for a linear effect. A
         // capability effect has none: `Checker::handle` rejects it (E0701)
         // before it types the body or the clauses.
         if ex.kind == E_HANDLE {
-            if ex.m == 0 && is_capability_effect(in ck, ex.y) {
+            if is_capability_effect(in ck, ex.y)
+                && (ex.m == 0
+                    || is_isa_profile_handler(
+                        in ck,
+                        ex.y,
+                        u32_at(in ck.targs, widen_u64(ex.b)),
+                        ex.m
+                    ))
+            {
                 continue;
             }
             return true;
@@ -2914,25 +3197,32 @@ pub fn linear_function(inout ck: Ck, in user: ChunkSeq[u8], lo: u64, hi: u64) ->
     }
     // A `let` whose annotation is linear binds a linear value whatever its value
     // is typed (an unknown annotated type, or a mismatched value).
-    for i in 0..ck.stmts.len() {
-        let s = match ck.stmts.try_get(i) {
-            Option::Some(s) => s,
-            Option::None => continue,
+    for j in 0..facts.let_values.len() {
+        // A value outside the expressions reads as an expression at 0..0.
+        let value = widen_u64(u32_at(in facts.let_values, j));
+        let (start, end) = if value < facts.ex_starts.len() {
+            (u64_at(in facts.ex_starts, value), u64_at(in facts.ex_ends, value))
+        } else {
+            (0, 0)
         };
-        if !s.is_let || is_infer(in ck, s.ty) {
-            continue;
-        }
-        let value = ck.ex(s.value);
-        if value.start >= lo && value.end <= hi && lin_of(inout ck, lo, s.ty) == LIN_YES {
+        if start >= lo
+            && end <= hi
+            && lin_of(inout ck, lo, u32_at(in facts.let_types, j)) == LIN_YES
+        {
             return true;
         }
     }
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
+    for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
+        let base = wrapping_mul(i, PARAM_FACT_WIDTH);
         if marked(in user, wrapping_u32(i))
-            && p.start >= lo
-            && p.end <= hi
-            && lin_of(inout ck, lo, p.ty) != LIN_NO
+            && u64_at(in facts.params, base) >= lo
+            && u64_at(in facts.params, wrapping_add(base, PARAM_FACT_END)) <= hi
+            && lin_of(
+                inout ck,
+                lo,
+                wrapping_u32(u64_at(in facts.params, wrapping_add(base, PARAM_FACT_TYPE)))
+            )
+                != LIN_NO
         {
             return true;
         }
@@ -3005,6 +3295,31 @@ fn append_moves(inout into: HandlerMoves, in from: HandlerMoves) {
     }
 }
 
+// The last expression inside `lo..hi`, or NONE32. These two scans take the
+// checker `in`, so Stage 2 frees what they allocate; inline in `proof_run`
+// (which takes it `inout`) they read a record for every expression of the
+// module per linear function: 2 MiB each, 1 GB on parse-words.
+fn last_expr_inside(in ck: Ck, lo: u64, hi: u64) -> u32 {
+    let mut last = NONE32;
+    for i in 0..ck.exs.len() {
+        if ck.ex_start(wrapping_u32(i)) >= lo && ck.ex_end(wrapping_u32(i)) <= hi {
+            last = wrapping_u32(i);
+        }
+    }
+    last
+}
+
+// Whether an expression inside `lo..hi` starts before `start`.
+fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let at = ck.ex_start(wrapping_u32(i));
+        if at >= lo && ck.ex_end(wrapping_u32(i)) <= hi && at < start {
+            return true;
+        }
+    }
+    false
+}
+
 fn proof_run(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -3026,12 +3341,7 @@ fn proof_run(
         }
     }
     if body == NONE32 {
-        for i in 0..ck.exs.len() {
-            let ex = ck.ex(wrapping_u32(i));
-            if ex.start >= lo && ex.end <= hi {
-                body = wrapping_u32(i);
-            }
-        }
+        body = last_expr_inside(in ck, lo, hi);
     }
     if body == NONE32 {
         return true;
@@ -3044,6 +3354,7 @@ fn proof_run(
     }
     let mut st = Proof {
         scope: lo,
+        scope_end: hi,
         binds: ChunkSeq::new[Bound](),
         unwinds: ChunkSeq::new[FailUnwind](),
         frame_start: ChunkSeq::new[u64](),
@@ -3052,6 +3363,7 @@ fn proof_run(
         next_frame: 0,
         kept: ChunkSeq::new[Kept](),
         ok: true,
+        guards: ChunkSeq::new[u64](),
         loop_floor: NONE64,
         loop_entry: ChunkSeq::new[Bound](),
         loop_exit: ChunkSeq::new[Bound](),
@@ -3091,12 +3403,9 @@ fn proof_run(
             moved_end: 0
         });
     }
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.start >= lo && ex.end <= hi && ex.start < root.start {
-            // An expression of the function outside its body.
-            return false;
-        }
+    // An expression of the function outside its body.
+    if expr_before_inside(in ck, lo, hi, root.start) {
+        return false;
     }
     walk(inout ck, inout st, body, true);
     exhaust_report(inout ck, inout st, 0, root.start, root.end);

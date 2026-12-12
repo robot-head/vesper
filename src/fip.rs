@@ -42,6 +42,7 @@ pub(crate) mod aot_runtime;
 pub mod native_runtime;
 
 pub const BOX_TYPE: &str = "Box";
+pub(crate) const BOX_FIELD: &str = "0";
 pub const BOX_NEW: &str = "Box::new";
 pub const BOX_NEW_IN_CALLER: &str = "Box::new_in_caller";
 pub const ALLOC_EFFECT: &str = "Alloc";
@@ -145,7 +146,7 @@ pub fn prelude() -> Vec<Item> {
         variants: vec![Variant {
             name: BOX_TYPE.into(),
             fields: vec![Field {
-                name: "0".into(),
+                name: BOX_FIELD.into(),
                 ty: Type::Named("T".into(), vec![]),
                 modality: None,
                 temperature: None,
@@ -222,7 +223,7 @@ pub fn is_box_pattern(world: &World, pat: &Pattern) -> bool {
             PatternKind::Constructor { name, fields, .. }
                 if matches!(name.as_str(), "Box" | "Box::Box")
                     && fields.len() == 1
-                    && fields[0].0 == "0"
+                    && fields[0].0 == BOX_FIELD
         )
 }
 
@@ -253,7 +254,7 @@ fn type_mentions_box(t: &Type) -> bool {
             .instances
             .iter()
             .any(|e| e.args.iter().any(type_mentions_box)),
-        Type::IntLiteral(_) | Type::Infer => false,
+        Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
     }
 }
 
@@ -393,7 +394,11 @@ pub fn type_contains_box(world: &World, ty: &Type) -> bool {
                 seen.remove(n);
                 found
             }
-            Type::Function { .. } | Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Function { .. }
+            | Type::Row(_)
+            | Type::IntLiteral(_)
+            | Type::Infer
+            | Type::PartITerm(_) => false,
         }
     }
     visit(world, ty, &mut BTreeSet::new())
@@ -584,7 +589,7 @@ fn slots_match(world: &World, generics: &[Generic], a: &Type, b: &Type) -> Resul
                 params.iter().any(|(_, t)| has_generic(t, generics))
                     || has_generic(result, generics)
             }
-            Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Row(_) | Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
         }
     }
     let a_norm = crate::numeric::default_type(a);
@@ -635,7 +640,7 @@ pub(crate) fn slot_key(
                 params.iter().any(|(_, t)| has_generic(t, generics))
                     || has_generic(result, generics)
             }
-            Type::Row(_) | Type::IntLiteral(_) | Type::Infer => false,
+            Type::Row(_) | Type::IntLiteral(_) | Type::Infer | Type::PartITerm(_) => false,
         }
     }
     let norm = crate::numeric::default_type(t);
