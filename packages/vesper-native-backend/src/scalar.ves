@@ -15,7 +15,8 @@ use self::x86_64::{
     store_immediate, store_immediate_fits, VECTOR_BITS, PAND, POR, PXOR, PackedInteger,
     PackedRelation, packed_integer_opcode, BitOperation, Rounding, PackedShift, ROL_EXTENSION,
     ROR_EXTENSION, WIN64_ARGUMENTS, win64_arg_register, win64_reserved_registers,
-    WIN64_XMM_LEFT_SCRATCH, WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK
+    WIN64_XMM_LEFT_SCRATCH, WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK, DISP32_MAX,
+    STACK_PROBE_INTERVAL
 };
 use @vesper/codegen-freestanding::util::{push16};
 use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, cfi_event, system_v_program};
@@ -311,9 +312,10 @@ const VECTOR_SLOT_BYTES: u64 = VECTOR_BITS / BYTE_BITS;
 const LEFT_SCRATCH: u8 = RAX;
 const RIGHT_SCRATCH: u8 = R10;
 const THIRD_SCRATCH: u8 = R11;
-// One Linux x86-64 base page. Larger frames need stack probes.
-const STACK_PROBE_INTERVAL: u64 = 4096;
 pub const MAX_ARGUMENTS: u64 = ARGUMENTS + STACK_PROBE_INTERVAL / SPILL_SLOT_BYTES - 1;
+// Both SUB RSP, imm32 and memory operands use signed displacements.
+// Leave room for the incoming arguments above the entire local frame.
+const MAX_PROBED_FRAME: u64 = DISP32_MAX - MAX_ARGUMENTS * SPILL_SLOT_BYTES - RETURN_ADDRESS_BYTES;
 const MIN_FOLDED_ADDS: u64 = 4;
 const MAX_FOLDED_ADDS: u64 = 0x7fffffff;
 
@@ -364,6 +366,7 @@ pub copy struct TableFixup {
 
 struct FrameLayout {
     slots: ChunkSeq[FrameSlot],
+    limit: u64,
     size: u64,
     used: bool,
     outgoing: u64,
@@ -639,7 +642,7 @@ fn aligned_frame_size(used: u64) -> u64 {
     )
 }
 
-fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
+fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLayout] {
     let mut slots = ChunkSeq::new[FrameSlot]();
     let mut used: u64 = 0;
     for index in 0..count {
@@ -651,13 +654,13 @@ fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
         if alignment == 0
             || alignment > STACK_ALIGNMENT
             || (alignment & wrapping_sub(alignment, 1)) != 0
-            || record.left > STACK_PROBE_INTERVAL
+            || record.left > limit
         {
             return Option::None;
         }
         let offset = align_up(used, alignment);
         used = wrapping_add(offset, record.left);
-        if used > STACK_PROBE_INTERVAL {
+        if used > limit {
             return Option::None;
         }
         slots.push(FrameSlot { offset: offset, size: record.left });
@@ -667,11 +670,12 @@ fn frame_layout(in words: Slice[u64], count: u64) -> Option[FrameLayout] {
     } else {
         aligned_frame_size(used)
     };
-    if size > STACK_PROBE_INTERVAL {
+    if size > limit {
         return Option::None;
     }
     Option::Some(FrameLayout {
         slots: slots,
+        limit: limit,
         size: size,
         used: false,
         outgoing: 0,
@@ -1198,7 +1202,7 @@ fn vector_binary_opcode(op: u64, width: u64) -> u8 {
         VECTOR_AND => return PAND,
         VECTOR_OR => return POR,
         VECTOR_XOR => return PXOR,
-        VECTOR_ADD => PackedInteger::Add,
+        VECTOR_ADD => PackedInteger::PackedAdd,
         VECTOR_SUB => PackedInteger::Subtract,
         VECTOR_SIGNED_SAT_ADD => PackedInteger::SignedSaturatingAdd,
         VECTOR_UNSIGNED_SAT_ADD => PackedInteger::UnsignedSaturatingAdd,
@@ -2522,7 +2526,7 @@ fn allocate(
             }
             let offset = wrapping_add(spill_base, wrapping_mul(slot, slot_bytes));
             if slot == spill_ends.len() {
-                if aligned_frame_size(wrapping_add(offset, slot_bytes)) > STACK_PROBE_INTERVAL {
+                if aligned_frame_size(wrapping_add(offset, slot_bytes)) > frame.limit {
                     return Option::None;
                 }
                 spill_ends.push(end);
@@ -2565,7 +2569,7 @@ fn allocate(
             callee_gp_bytes,
             callee_xmm_bytes
         ))
-            <= STACK_PROBE_INTERVAL
+            <= frame.limit
         {
             local_frame = shifted_local_frame;
             save_frame = frame.outgoing;
@@ -2593,7 +2597,7 @@ fn allocate(
     } else {
         aligned_frame_size(stack_end)
     };
-    if size > STACK_PROBE_INTERVAL {
+    if size > frame.limit {
         return Option::None;
     }
     for argument in register_arguments..arguments {
@@ -2996,11 +3000,11 @@ fn emit_atomic(
     let width = record.extra;
     if !live && record.op != ATOMIC_EXCHANGE {
         let op = if record.op == ATOMIC_ADD {
-            AtomicMemory::Add
+            AtomicMemory::AtomicAdd
         } else {
             AtomicMemory::Subtract
         };
-        emit(inout output, in Instruction::Atomic(op, input, base, width));
+        emit(inout output, in Instruction::X86Atomic(op, input, base, width));
         return;
     }
     let register = match result {
@@ -3020,7 +3024,7 @@ fn emit_atomic(
     } else {
         AtomicMemory::FetchAdd
     };
-    emit(inout output, in Instruction::Atomic(op, register, base, width));
+    emit(inout output, in Instruction::X86Atomic(op, register, base, width));
     if live {
         if width < DWORD_BITS {
             emit(inout output, in Instruction::Truncate(register, register, width));
@@ -3202,7 +3206,7 @@ fn emit_atomic_cas(
     let width = wrapping_shl_u64(BYTE_BITS, wrapping_u32(wrapping_sub(record.op, ATOMIC_CAS_BYTE)));
     emit(
         inout r#out,
-        in Instruction::Atomic(AtomicMemory::CompareExchange, replacement, base, width)
+        in Instruction::X86Atomic(AtomicMemory::CompareExchange, replacement, base, width)
     );
     if width < DWORD_BITS {
         emit(inout r#out, in Instruction::Truncate(RAX, RAX, width));
@@ -3894,7 +3898,14 @@ fn encode_block_pass(
     {
         return ChunkSeq::new[u8]();
     }
-    let mut frame = match frame_layout(in words, count) {
+    // Keep the one-page contract of the standalone integer block API.
+    // Full function encoders generate stack probes, including for spills.
+    let limit = if allow_relocations {
+        MAX_PROBED_FRAME
+    } else {
+        STACK_PROBE_INTERVAL
+    };
+    let mut frame = match frame_layout(in words, count, limit) {
         Option::Some(layout) => layout,
         Option::None => return ChunkSeq::new[u8](),
     };
@@ -4119,7 +4130,7 @@ fn encode_block_pass(
             if next.op == BLOCK_LABEL && next.left == record.left {
                 continue;
             }
-            emit(inout output, in Instruction::Jump);
+            emit(inout output, in Instruction::X86Jump);
             fixups.push(Fixup { target: record.left, end: output.len(), block: true });
             continue;
         }
@@ -4531,7 +4542,7 @@ fn encode_block_pass(
                     width
                 )
             } else {
-                Instruction::Compare(destination, left, right, cc, width)
+                Instruction::X86Compare(destination, left, right, cc, width)
             };
             emit(inout output, in instruction);
         } else if record.op == OVERFLOW_FLAG {
