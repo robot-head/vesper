@@ -15,13 +15,13 @@
 // effect, every `?` and every failing operation (core typing's `P` and
 // `O` rows) is an abortable checkpoint.
 
+use @vesper/check-data::names::{GENERATOR_EXHAUST_METHOD};
 use @vesper/check-core-typing::exprs::{
     Ck, Ex, FROZEN_UNTYPED_CALLEE, answered_diagnostic, answered_function, checked_mode_at,
     effect_decl, ex_site, fn_index, frozen_fact, is_capability_effect, place_of, region_call_at
 };
 use @vesper/check-core-typing::methods::{
     conversion_of,
-    inherent_index,
     is_conversion,
     is_method,
     is_seq_or_slice,
@@ -1675,7 +1675,7 @@ fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
 
 const FOR_PREFIX: Str = "$for";
 const SEQUENCE_SUFFIX: Str = "_seq";
-const POLL_METHOD: Str = "next";
+const DRAIN_METHOD: Str = "drain";
 
 fn push_loop_index(inout name: ChunkSeq[u8], index: u64) {
     if index >= DECIMAL {
@@ -1684,52 +1684,35 @@ fn push_loop_index(inout name: ChunkSeq[u8], index: u64) {
     name.push(wrapping_u8(wrapping_add(widen_u64(DIGIT_ZERO), index % DECIMAL)));
 }
 
-// A generated drain polls its owned source before entering the loop
-// body. The for-sequence rewrite allocates the hidden binding one past
-// the checked world's last span. Other rewrites can advance that cursor.
-pub fn drain_checkpoints(inout ck: Ck, inout unwinds: ChunkSeq[FailUnwind]) -> bool {
-    // The generated drain and next methods share their declaration span.
-    // Look up the drain body directly instead of resolving the span to next.
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.kind != E_FOR || ex.start != ck.ex(ex.x).start {
+// The checker only types the generator's step body. Its generated drain
+// still has the same abortable effects, and owns the cursor at each poll.
+pub fn drain_checkpoint(inout ck: Ck, inout unwinds: ChunkSeq[FailUnwind], site: u64) -> bool {
+    let exhaust = ck.ctx.names.intern(in GENERATOR_EXHAUST_METHOD.as_bytes());
+    let drain = ck.ctx.names.intern(in DRAIN_METHOD.as_bytes());
+    let mut effect = NONE32;
+    let mut start: u64 = 0;
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(wrapping_u32(i));
+        if sig.param_count != 1 || !names_method(in ck, sig.name, drain) {
             continue;
         }
-        let ty = ex_type(in ck, ex.x);
-        if lin_of(inout ck, ex.start, ty) == LIN_YES
-            && !drain_checkpoint(inout ck, inout unwinds, ex, ty)
-        {
+        let receiver = ck.param(widen_u64(sig.param_start));
+        if receiver.pass != P_SINK || method_fn(inout ck, receiver.ty, exhaust) == NONE32 {
+            continue;
+        }
+        let found = abort_effect(in ck, wrapping_u32(i), false);
+        if found == NONE32 {
+            continue;
+        }
+        if effect != NONE32 || site == NONE64 || ck.stream_iters.len() != 0 {
             return false;
         }
+        effect = found;
+        start = receiver.start;
     }
-    true
-}
-
-fn drain_checkpoint(inout ck: Ck, inout unwinds: ChunkSeq[FailUnwind], ex: Ex, ty: u32) -> bool {
-    let next = ck.ctx.names.intern(in POLL_METHOD.as_bytes());
-    let method = inherent_index(inout ck, ty, next);
-    let effect = abort_effect(in ck, method, false);
     if effect == NONE32 {
         return true;
     }
-    if ck.stream_iters.len() != 1 {
-        return false;
-    }
-    let mut last = ex.end;
-    for i in 0..ck.exs.len() {
-        let end = ck.ex_end(wrapping_u32(i));
-        if end > last {
-            last = end;
-        }
-    }
-    for i in 0..ck.checked_functions.len() {
-        if let Option::Some(f) = ck.checked_functions.try_get(i) {
-            if f.end > last {
-                last = f.end;
-            }
-        }
-    }
-    let site = wrapping_add(last, 1);
     let mut name = ChunkSeq::new[u8]();
     name.extend(in FOR_PREFIX.as_bytes());
     push_loop_index(inout name, site);
@@ -1740,8 +1723,8 @@ fn drain_checkpoint(inout ck: Ck, inout unwinds: ChunkSeq[FailUnwind], ex: Ex, t
         effect,
         use_start: 0,
         use_end: 0,
-        start: ex.start,
-        end: ck.ex(ex.x).start,
+        start: start,
+        end: start,
         name: hidden,
         binding_start: site,
         binding_end: wrapping_add(site, 1)
