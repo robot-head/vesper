@@ -1,6 +1,5 @@
 "use strict";
 // Offline counterpart of @vesper/doc-engine's query and matcher.
-const CODEX_HREF = "index.html";
 const MAX_QUERY_BYTES = 4096, MAX_WORD = 128, MAX_TOKENS = 512, MAX_DEPTH = 16;
 const MAX_PARAMS = 64, MAX_PATHS = 64;
 const EXACT_SCORE = 10, PROVED_SCORE = 5, AUDITED_SCORE = 2;
@@ -294,6 +293,7 @@ function search(query, index) {
   hits.sort((a, b) => b.score - a.score || cmp(a.path, b.path));
   return hits;
 }
+if (typeof module !== "undefined") module.exports = { parseQuery, search };
 if (typeof document !== "undefined") {
   const index = JSON.parse(document.getElementById("codex-index").textContent);
   const input = document.getElementById("q");

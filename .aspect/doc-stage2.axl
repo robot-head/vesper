@@ -12,6 +12,9 @@ _WASI_WORK = "/out"
 _CLI_OPTIONS = "options"
 _CLI_HELPERS = "helper-doc-json"
 _SYNTAX_ERROR = "\nfn broken( {\n"
+# The current Cargo driver delegates doc to Stage 2. Its recursion guard
+# rejects accidental comparisons with that wrapper as the Rust reference.
+_REFERENCE_ENV = {"VESPER_DOC_DELEGATED": "1"}
 
 def _require(condition, message):
     if not condition:
@@ -28,6 +31,7 @@ def _doc(ctx, h, args, invalid = False):
 
 def _replay(ctx, h, work, directory, lean, proof, reference):
     """Exercise real kernel replay separately from the synthetic rejection cases."""
+    _require(reference not in [h.binary, proof], "Use an independent pre-switch CLI for the audit reference")
     fs = ctx.std.fs
     build = work + "/lean"
     fs.create_dir_all(build)
@@ -42,13 +46,13 @@ def _replay(ctx, h, work, directory, lean, proof, reference):
     _require(report == capture(ctx, reference, args, h.root), "Audit output differs between implementations")
     fs.write(work + "/verified.json", report)
     store = ["doc", "store-olean", "--proof-audit", work + "/verified.json", "--root", build, "--store", work + "/peer", "--json"]
-    peer = decode_object(capture(ctx, reference, store, h.root))
+    peer = decode_object(capture(ctx, reference, store, h.root, _REFERENCE_ENV))
     # The reference's single-file reader cannot resolve the package's
     # cross-file comment. Keep the same proof anchor and declaration.
     fs.write(work + "/charge.ves", "/// @proof(Ledger.charge_eq)\nfn charge(in value: u64) -> u64 { value }\n")
     reverse = decode_object(capture(ctx, reference, [
         "doc", work + "/charge.ves", "--json", "--proof-audit", work + "/verified.json", "--olean-store", work + "/verified",
-    ], h.root))
+    ], h.root, _REFERENCE_ENV))
     _require(reverse["badges"][0]["level"] == "proved" and len(reverse["certificates"]) == 2 and all([c["status"] == "linked" for c in reverse["certificates"]]), "Native reader failed to verify Stage 2 objects")
     audit = ["--proof-audit", directory + "/verified.json"]
     for name in ["verified", "peer"]:
@@ -59,7 +63,7 @@ def _replay(ctx, h, work, directory, lean, proof, reference):
         _require(all([c["status"] == "linked" for c in linked["certificates"]]), "Missing certificate")
     _doc(ctx, h, [_PACKAGE, "--bundle", directory + "/real"] + lookup)
     for artifact in result["artifact_files"]:
-        check(ctx, "cmp", [build + "/" + artifact["path"], work + "/real/certificates/" + artifact["blake3"] + ".olean"], h.root)
+        check(ctx, "cmp", [build + "/" + artifact["path"], work + "/real/certs/" + artifact["blake3"] + ".olean"], h.root)
     digest = linked["certificates"][0]["object_id"].split(":")[-1]
     # The reference store protects its published objects as read-only.
     # Tamper with the temporary Vesper store, preserving the exact length.
@@ -87,12 +91,14 @@ def _helper_sources(text):
     return sources
 
 def _compare(ctx, h, work, directory, reference):
-    """Use the recorded argv and exits with fresh answers from a native peer."""
+    """Use recorded arguments and exits with an independent pre-switch CLI."""
+    _require(reference != h.binary, "The documentation reference must be a distinct executable")
     fs = ctx.std.fs
     base = h.root + "/crates/vesper-stage2-gate/"
     sources = _helper_sources(fs.read_to_string(base + "tests/cli_front.rs"))
     for name, source in sources.items():
         fs.write(work + "/" + name + ".ves", source)
+    total = 0
     for family in [_CLI_HELPERS, "doc-json", "doc", _CLI_OPTIONS]:
         cases = fs.read_to_string(base + "goldens/cli_front/" + family + ".answers")
         checked = 0
@@ -115,7 +121,7 @@ def _compare(ctx, h, work, directory, reference):
                 path = None
             host = argv if path == None else argv[:-1] + [work + "/" + path]
             guest = argv if path == None else argv[:-1] + [directory + "/" + path]
-            expected = command(ctx, reference, host, h.root).stdout("piped").stderr("piped").spawn().wait_with_output()
+            expected = command(ctx, reference, host, h.root, _REFERENCE_ENV).stdout("piped").stderr("piped").spawn().wait_with_output()
             actual = command(ctx, h.binary, h.prefix + guest, h.root).stdout("piped").stderr("piped").spawn().wait_with_output()
             _require("vesper: declined" not in actual.stderr and "not available in the Rust-free vesper" not in actual.stderr, "Decline for " + case)
             _require(str(expected.status.code) == code and expected.status.code == actual.status.code, "Exit mismatch for " + case)
@@ -124,6 +130,8 @@ def _compare(ctx, h, work, directory, reference):
         _require(checked > 0, "Empty doc corpus " + family)
         _require(family != _CLI_HELPERS or checked == 2 * len(sources), "Incomplete doc helpers")
         ctx.std.io.stdout.write("%s matched %d cases\n" % (family, checked))
+        total += checked
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % total)
 
 def _check(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -223,6 +231,11 @@ def _check(ctx: TaskContext) -> int:
         fs.write(work + "/linear.ves", fs.read_to_string(root + "/" + transaction[0]) + "\nfn bad() -> u64 { let tx = open(7); " + body + " }\n")
         _require(code in _doc(ctx, h, [directory + "/linear.ves", "--json"], invalid = True), "Lost " + code + " after updating a Copy field")
 
+    invalid_write = fs.read_to_string(root + "/" + transaction[0]).replace("tx.total = ", "tx.id = ")
+    fs.write(work + "/projection.ves", invalid_write)
+    invalid = decode_object(_doc(ctx, h, [directory + "/projection.ves", "--json"], invalid = True))
+    _require(invalid["error"] == "source check failed: E0304: 'tx.id' is outside the parameter's declared projections", "Incorrect projection diagnostic")
+
     imports = decode_object(_doc(ctx, h, [_FIXTURES + "imports", "--json"]))
     names = imports["files"][1]["document"]["intra_doc_links"]["references"]
     _require([n["display"] for n in names] == ["add_one", "rates::increment", "accounts::math::increment"], "Import references")
@@ -270,14 +283,27 @@ fn leaf(in x: u64) -> u64 eff [Realtime] { wrapping_add(x, 1) }
 fn step(in x: u64) -> u64 eff [Realtime] { wrapping_add(leaf(x), 2) }
 fn top(in x: u64) -> u64 eff [Realtime] { wrapping_add(step(x), 3) }
 fn generic_rt[T](sink x: T) -> T eff [Realtime] { x }
+fn choose(in yes: bool, in x: u64) -> u64 eff [Realtime] { if yes { step(x) } else { x } }
+fn neg(in x: i32) -> i32 eff [Realtime] { wrapping_sub(0, x) }
+copy struct Pair { left: u64, right: u64 }
+fn sum(in pair: Pair) -> u64 eff [Realtime] { wrapping_add(pair.left, pair.right) }
 """)
     realtime = [directory + "/rt/src/dsp.ves", "--wcsd-stack", "--target"]
     for arch, expected in [("x86_64", 48), ("aarch64", 32)]:
         target = arch + "-unknown-linux-gnu"
-        measured = decode_object(_doc(ctx, h, realtime + [target, "--json"]))
+        report = _doc(ctx, h, realtime + [target, "--json"])
+        if peer:
+            reference = capture(ctx, peer, ["doc", work + "/rt/src/dsp.ves"] + realtime[1:] + [target, "--json"], root, _REFERENCE_ENV)
+            _require(report == reference, "Standalone WCSD report differs on " + arch)
+        measured = decode_object(report)
         caps = {item["item"]: item for item in measured["capabilities"]["items"]}
         stack = caps["top"]["wcsd_stack"]
         _require(stack["worst_case_bytes"] == expected and stack["worst_path"] == ["top", "step", "leaf"] and stack["target"] == target, "Wrong compiled stack bound")
+        branch = caps["choose"]["wcsd_stack"]
+        _require(branch["worst_case_bytes"] == expected and branch["worst_path"] == ["choose", "step", "leaf"], "Conditional WCSD")
+        for name in ["neg", "sum"]:
+            leaf = caps[name]["wcsd_stack"]
+            _require(leaf["worst_path"] == [name] and leaf["worst_case_bytes"] == caps["leaf"]["wcsd_stack"]["worst_case_bytes"], "Scalar or aggregate leaf bound")
         _require("generic" in caps["generic_rt"]["wcsd_stack"]["unavailable_reason"] and "wcsd_stack" not in caps["pure_fn"], "Unjustified stack claim")
         _require("via top -> step -> leaf" in caps["top"]["badges"][-1]["evidence"], "Stack evidence")
         _require('class="wcsd-bound"' in _doc(ctx, h, realtime + [target]), "Stack pill missing from HTML")
@@ -286,6 +312,27 @@ fn generic_rt[T](sink x: T) -> T eff [Realtime] { x }
     _doc(ctx, h, rt + ["--bundle", directory + "/rt-doc"])
     _require('class="wcsd-bound"' in fs.read_to_string(work + "/rt-doc/files/src/dsp.ves.html"), "WCSD missing on package page")
     _require(decode_object(_doc(ctx, h, rt + ["--json"]))["package"]["capability_ceiling"] == ["Realtime"], "Realtime ceiling missing")
+
+    # Check source-level method names and the stricter entry policy separately
+    # from the package fixture, whose ceiling allows only Realtime.
+    fs.write(work + "/entry.ves", """copy struct Entry { total: u64, count: u64 }
+trait Score { fn score(in self) -> u64 eff [Realtime]; }
+impl Score for Entry { fn score(in self) -> u64 eff [Realtime] { self.total } }
+model ByCount: Score for Entry { fn score(in self) -> u64 eff [Realtime] { self.count } }
+""")
+    methods = [directory + "/entry.ves", "--json", "--wcsd-stack", "--target", "aarch64-unknown-linux-gnu"]
+    defns = decode_object(_doc(ctx, h, methods))["capabilities"]["items"]
+    rows = {f["item"]: f["wcsd_stack"] for f in defns}
+    for display, key in [("Entry as Score::score", "impl$Score.Entry$score"), ("model ByCount::score", "model$ByCount$score")]:
+        _require(rows[display]["worst_path"] == [key] and rows[display]["worst_case_bytes"] == 0, "Missing AArch64 method bound for " + display)
+    fs.write(work + "/entry.ves", """effect More { fn go() -> u64; }
+fn more(in n: u64) -> u64 eff [Realtime, More] { n }
+fn add(in x: u64) -> u64 eff [Realtime, Fail[ArithOverflow]] { x + 1 }
+""")
+    defns = decode_object(_doc(ctx, h, methods))["capabilities"]["items"]
+    rows = {f["item"]: f["wcsd_stack"] for f in defns}
+    _require(rows["more"]["unavailable_reason"] == "native entry must handle all effects", "Standalone emitter accepted an unhandled effect")
+    _require(rows["add"]["worst_path"] == ["add"], "Closed Realtime and Fail row lost its bound")
 
     paths = decode_object(_doc(ctx, h, [_FIXTURES + "paths.ves", "--json"]))
     accesses = {
@@ -338,6 +385,9 @@ fn generic_rt[T](sink x: T) -> T eff [Realtime] { x }
     _doc(ctx, h, plain + ["--proof-audit", directory + "/invalid.json"], invalid = True)
 
     report_text = fs.read_to_string(root + "/" + _AUDIT)
+    digest = decode_object(report_text)["lean_binary_blake3"]
+    fs.write(work + "/truncated.json", report_text.replace(digest, digest[:2]))
+    _doc(ctx, h, plain + ["--proof-audit", directory + "/truncated.json"], invalid = True)
     fs.write(work + "/unreplayed.json", report_text.replace('"kernel_replayed": true', '"kernel_replayed": false'))
     unreplayed = decode_object(_doc(ctx, h, plain + ["--proof-audit", directory + "/unreplayed.json"]))
     _require(unreplayed["files"][1]["badges"][0]["level"] == "unverified", "Unreplayed evidence granted a badge")
@@ -363,7 +413,7 @@ fn generic_rt[T](sink x: T) -> T eff [Realtime] { x }
         _require('href="' + ref["href"] + '"' in html, "Missing cross-file link")
         _require('id="' + ref["anchor"] + '"' in fs.read_to_string(work + "/first/" + dest["href"]), "Missing target")
         _require("&lt;tags&gt; &amp;" in html and "<tags>" not in html and "def charge" in html, "Unescaped Lean source")
-    certificate = "certificates/" + checked["certificates"][0]["blake3"] + ".olean"
+    certificate = "certs/" + checked["certificates"][0]["blake3"] + ".olean"
     _require(fs.read_to_string(work + "/first/" + certificate) == _ARTIFACT, "Downloaded bytes")
     _require('../../../' + certificate in html, "Relative certificate link")
     fs.write(work + "/store/objects/v1/artifact/blob/" + _OBJECT[:2] + "/" + _OBJECT, "bad")
@@ -377,4 +427,39 @@ check_doc_stage2 = task(
     summary = "Check Stage 2 alias footprints, linked packages, audit evidence and offline HTML",
     implementation = _check,
     args = {"tool_args": args.trailing_var_args(description = "Pass -- --binary <vesper> or -- --wasm <WASI entry point>. Use --trusted-precompiled only with locally compiled Wasmtime artifacts. Append --replay LEAN NATIVE_STAGE2_PROOF_CLI NATIVE_REFERENCE for kernel and CAS checks. Append --compare NATIVE_REFERENCE last to compare all cli_front doc cases.")},
+)
+
+def _command_gate(ctx: TaskContext) -> int:
+    """Run the native command gate against a separately built Rust reference."""
+    _require(len(ctx.args.tool_args) == 2, "Supply the pre-switch Rust and Stage 2 executable paths")
+    root = ctx.std.env.aspect_root_dir()
+    reference, candidate = [root_path(ctx.std.env.current_dir(), path) for path in ctx.args.tool_args]
+    examples = "crates/vesper-doc/examples/"
+    source = examples + "api.ves"
+    workloads = [
+        ("file-html", [source]),
+        ("file-json", [source, "--json"]),
+        ("package-json", [examples + "package", "--json"]),
+    ]
+    config = scratch_dir(ctx, "doc-command") + "/gate.json"
+    ctx.std.fs.write(config, json.encode({
+        "lane": "SH5-15",
+        "native": False,  # Both executables are already built.
+        "tests": [{"run": ["aspect", "acceptance", "check-doc-links", "--", "--binary", candidate]}],
+        "differential": {"run": ["aspect", "acceptance", "check-doc-stage2", "--", "--binary", candidate, "--compare", reference]},
+        "abba": [{
+            "workload": name,
+            "rust": {"argv": [reference, "doc"] + argv, "env": _REFERENCE_ENV},
+            "vesper": [candidate, "doc"] + argv,
+        } for name, argv in workloads],
+    }))
+    check(ctx, ctx.std.env.current_exe(), ["ci", "flip-gate", "--", "doc-command", "--config", config, "--quiet"], root)
+    return 0
+
+doc_command_gate = task(
+    kind = "doc-command-gate",
+    group = ["ci"],
+    summary = "Check the native documentation command and time file and package rendering",
+    implementation = _command_gate,
+    args = {"tool_args": args.trailing_var_args(description = "Paths to a pre-switch Rust CLI and the native Stage 2 CLI.")},
 )
