@@ -158,7 +158,7 @@ fn shape<'a>(w: &'a World, ty: &'a Type, bounds: &BTreeMap<String, Mode>) -> Sha
             if crate::vector::shape_of(ty).is_some() {
                 return Shape::Leaf(Mode::Copy);
             }
-            if crate::numeric::is_scalar_name(n) {
+            if crate::numeric::is_scalar_name(n) || n == crate::regions::NODE_TYPE {
                 return Shape::Leaf(Mode::Copy);
             }
             if n == crate::strings::STRING_TYPE || n == crate::strings::STR_TYPE {
@@ -216,7 +216,7 @@ pub fn reference(w: &World, ty: &Type, bounds: &BTreeMap<String, Mode>) -> Mode 
                 if crate::vector::shape_of(ty).is_some() {
                     return Mode::Copy;
                 }
-                if crate::numeric::is_scalar_name(n) {
+                if crate::numeric::is_scalar_name(n) || n == crate::regions::NODE_TYPE {
                     return Mode::Copy;
                 }
                 if n == crate::strings::STRING_TYPE || n == crate::strings::STR_TYPE {

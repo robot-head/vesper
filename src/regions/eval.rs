@@ -74,7 +74,10 @@ impl Runtime<'_> {
         let fault = |e: crate::regions::store::RegionFault| e.to_string();
         if let Some(name) = regions::allocation_type(op) {
             let len = args.len();
-            let mut items = Vec::with_capacity(len);
+            if len > 1 && self.unique_region_payload(&args[0])? {
+                args = vec![Value::Tuple(args)];
+            }
+            let mut items = Vec::with_capacity(args.len());
             for payload in args {
                 let (size, linear) = self.region_payload_layout(&payload)?;
                 items.push(
@@ -86,7 +89,7 @@ impl Runtime<'_> {
             let storage = if regions::collection(name) {
                 let table = self
                     .regions
-                    .alloc(id, regions::table_size(len), None)
+                    .alloc(id, regions::table_size(items.len()), None)
                     .map_err(fault)?;
                 self.regions
                     .store(id, table, regions::LENGTH_WORD, len as u64)
@@ -112,6 +115,10 @@ impl Runtime<'_> {
             | regions::SET_OPERATION
             | regions::TAKE_OPERATION
             | regions::LEN_OPERATION
+            | regions::KEY_OPERATION
+            | regions::LOOKUP_OPERATION
+            | regions::REMOVE_OPERATION
+            | regions::INSERT_OPERATION
             | regions::AT_OPERATION => {
                 let storage = arg(0)?;
                 let Value::Data { ty, .. } = &storage else {
@@ -125,21 +132,63 @@ impl Runtime<'_> {
                         .map_err(fault)?;
                     return Ok(Control::Return(Value::UInt(len, 64)));
                 }
+                let mut offset = regions::FIRST_ELEMENT;
                 let index = if regions::collection(ty) {
-                    let offset = if op == regions::AT_OPERATION {
+                    let key = if matches!(op, regions::LOOKUP_OPERATION | regions::REMOVE_OPERATION)
+                    {
+                        let key = handle_index(&arg(1)?, regions::NODE_TYPE, id)?;
+                        let len = self
+                            .regions
+                            .load(id, raw, regions::LENGTH_WORD)
+                            .map_err(fault)?;
+                        // The table immediately follows its children. Recover
+                        // the candidate position, then compare the entire key.
+                        let distance = raw.wrapping_sub(key) & regions::INDEX_MASK;
+                        if distance == 0 || distance > len {
+                            return Err(fault(regions::store::RegionFault::Stale));
+                        }
+                        offset = len + regions::FIRST_ELEMENT - distance;
+                        Some(key)
+                    } else if matches!(
+                        op,
+                        regions::AT_OPERATION | regions::KEY_OPERATION | regions::INSERT_OPERATION
+                    ) {
                         let Value::UInt(i, _) = arg(1)? else {
                             return Err("expected a u64 index".into());
                         };
-                        i.saturating_add(regions::FIRST_ELEMENT)
+                        offset = i.saturating_add(regions::FIRST_ELEMENT);
+                        None
                     } else {
-                        regions::FIRST_ELEMENT
+                        None
                     };
-                    self.regions.load(id, raw, offset).map_err(fault)?
+                    let item = self.regions.load(id, raw, offset).map_err(fault)?;
+                    if key.is_some_and(|k| item != k)
+                        || (item & regions::VACANT != 0) != (op == regions::INSERT_OPERATION)
+                    {
+                        return Err(fault(regions::store::RegionFault::Stale));
+                    }
+                    item & !regions::VACANT
                 } else {
                     raw
                 };
                 match op {
-                    regions::AT_OPERATION => handle(regions::REF_TYPE, id, index),
+                    regions::AT_OPERATION | regions::LOOKUP_OPERATION => {
+                        handle(regions::REF_TYPE, id, index)
+                    }
+                    regions::KEY_OPERATION => handle(regions::NODE_TYPE, id, index),
+                    regions::INSERT_OPERATION => {
+                        self.regions.set(id, index, arg(2)?).map_err(fault)?;
+                        self.regions.store(id, raw, offset, index).map_err(fault)?;
+                        handle(regions::NODE_TYPE, id, index)
+                    }
+                    regions::REMOVE_OPERATION => {
+                        let value = self.regions.get(id, index).map_err(fault)?.clone();
+                        let fresh = self.regions.rekey(id, index).map_err(fault)?;
+                        self.regions
+                            .store(id, raw, offset, fresh | regions::VACANT)
+                            .map_err(fault)?;
+                        value
+                    }
                     regions::GET_OPERATION => self.regions.get(id, index).map_err(fault)?.clone(),
                     regions::SET_OPERATION => {
                         self.regions.set(id, index, arg(1)?).map_err(fault)?;
@@ -175,6 +224,16 @@ impl Runtime<'_> {
             _ => return Err(format!("unknown region operation '{op}'")),
         };
         Ok(Control::Return(value))
+    }
+
+    fn unique_region_payload(&self, first: &Value) -> Result<bool, String> {
+        let ty = match self.stack.last() {
+            Some(Frame::IrResume { ty, .. }) => regions::payload_parts(ty).map(|(_, t)| t.clone()),
+            _ => None,
+        }
+        .or_else(|| value_type(self.world, first))
+        .ok_or("cannot determine the region payload mode")?;
+        Ok(self.world.mode(&ty, &BTreeMap::new()) != Mode::Copy)
     }
 
     /// Native layout size of a payload: from the call's checked result type

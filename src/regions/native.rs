@@ -113,7 +113,17 @@ impl<M: Module> Codegen<'_, '_, M> {
         Ok(Some(var))
     }
 
-    /// Normal exit of a region block.
+    /// A clause can return without resuming some or all of the suspended
+    /// handlers. Unwind in reverse lexical order. A resumed handler has
+    /// already cleared its id on the normal exit edge.
+    pub(super) fn region_unwind(&mut self, depth: usize) -> Result<(), String> {
+        for index in (depth..self.open_regions.len()).rev() {
+            self.region_exit(Some(self.open_regions[index]))?;
+        }
+        Ok(())
+    }
+
+    /// Normal or abandoned exit of a region block.
     pub(super) fn region_exit(&mut self, region: Option<Variable>) -> Result<(), String> {
         if let Some(var) = region
             && self.b.current_block().is_some()
@@ -126,6 +136,8 @@ impl<M: Module> Codegen<'_, '_, M> {
             {
                 self.region_call(crate::regions::CLOSE_SYMBOL, &[id])?;
             }
+            let closed = self.zero();
+            self.b.def_var(var, closed);
         }
         Ok(())
     }
@@ -176,12 +188,27 @@ impl<M: Module> Codegen<'_, '_, M> {
         use crate::codegen_swap::{numeric as n, word};
         match op {
             op if regions::allocation_type(op).is_some() => {
-                let ty = self.ty(&args[0].expr);
+                let element = self.ty(&args[0].expr);
+                let len = args.len();
+                let unique = len > 1 && self.world.mode(&element, &BTreeMap::new()) != Mode::Copy;
+                let ty = if unique {
+                    Type::Tuple(vec![element; len])
+                } else {
+                    element
+                };
                 let layout = Layout::of(self.world, &ty)?;
-                let values = args
-                    .iter()
-                    .map(|arg| self.expr(&arg.expr))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let values = if unique {
+                    let fields = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| (i.to_string(), &a.expr))
+                        .collect();
+                    vec![self.data(None, fields, &ty)?]
+                } else {
+                    args.iter()
+                        .map(|arg| self.expr(&arg.expr))
+                        .collect::<Result<Vec<_>, _>>()?
+                };
                 let linear = self.world.mode(&ty, &BTreeMap::new()) == Mode::Linear;
                 if op == regions::BOX_OPERATION
                     && !linear
@@ -212,16 +239,35 @@ impl<M: Module> Codegen<'_, '_, M> {
                     .ins()
                     .iconst(types::I64, regions::table_size(items.len()) as i64);
                 let table = self.region_call(crate::regions::ALLOC_SYMBOL, &[id, bytes])?;
-                let len = self.b.ins().iconst(types::I64, items.len() as i64);
+                let len = self.b.ins().iconst(types::I64, len as i64);
                 for (i, item) in std::iter::once(len).chain(items).enumerate() {
                     let offset = self.b.ins().iconst(types::I64, i as i64);
                     self.region_call(crate::regions::STORE_SYMBOL, &[id, table, offset, item])?;
                 }
                 Ok(table)
             }
-            regions::AT_OPERATION | regions::LEN_OPERATION => {
+            regions::LOOKUP_OPERATION | regions::REMOVE_OPERATION => {
                 let table = self.expr(&args[0].expr)?;
-                let offset = if op == regions::AT_OPERATION {
+                let key = self.expr(&args[1].expr)?;
+                let length = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+                let len = self.region_call(regions::LOAD_SYMBOL, &[id, table, length])?;
+                let (offset, handle) = self.region_lookup(id, table, len, key)?;
+                if op == regions::LOOKUP_OPERATION {
+                    return Ok(handle);
+                }
+                let ty = payload_of(self, &args[0].expr)?;
+                let value = self.region_load_payload(id, handle, &ty)?;
+                let fresh = self.region_call(regions::REKEY_SYMBOL, &[id, handle])?;
+                let vacant = self.b.ins().bor_imm(fresh, regions::VACANT as i64);
+                self.region_call(regions::STORE_SYMBOL, &[id, table, offset, vacant])?;
+                Ok(value)
+            }
+            regions::AT_OPERATION
+            | regions::LEN_OPERATION
+            | regions::KEY_OPERATION
+            | regions::INSERT_OPERATION => {
+                let table = self.expr(&args[0].expr)?;
+                let offset = if op != regions::LEN_OPERATION {
                     let index = self.expr(&args[1].expr)?;
                     // Saturate so u64::MAX never wraps back to the length.
                     let word = self.b.ins().iadd_imm(index, regions::FIRST_ELEMENT as i64);
@@ -229,7 +275,31 @@ impl<M: Module> Codegen<'_, '_, M> {
                 } else {
                     self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64)
                 };
-                self.region_call(crate::regions::LOAD_SYMBOL, &[id, table, offset])
+                let insert = if op == regions::INSERT_OPERATION {
+                    Some(self.expr(&args[2].expr)?)
+                } else {
+                    None
+                };
+                let entry = self.region_call(regions::LOAD_SYMBOL, &[id, table, offset])?;
+                if let Some(value) = insert {
+                    // Toggling the vacancy bit makes an occupied slot an
+                    // invalid handle, rejected before the first word is set.
+                    let item = self.b.ins().bxor_imm(entry, regions::VACANT as i64);
+                    let ty = payload_of(self, &args[0].expr)?;
+                    let layout = Layout::of(self.world, &ty)?;
+                    let zero = self.zero();
+                    self.region_call(regions::LOAD_SYMBOL, &[id, item, zero])?;
+                    self.region_store_payload(id, item, &layout, value)?;
+                    self.region_call(regions::STORE_SYMBOL, &[id, table, offset, item])?;
+                    return Ok(item);
+                }
+                if op != regions::LEN_OPERATION
+                    && self.ty(&args[0].expr).name() == regions::ARENA_TYPE
+                {
+                    let zero = self.zero();
+                    self.region_call(regions::LOAD_SYMBOL, &[id, entry, zero])?;
+                }
+                Ok(entry)
             }
             regions::GET_OPERATION | crate::regions::TAKE_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
@@ -294,6 +364,43 @@ impl<M: Module> Codegen<'_, '_, M> {
             },
             _ => Err(format!("unknown region operation '{op}'")),
         }
+    }
+
+    /// Arena children and their table are consecutive allocations. Only
+    /// the low bits participate in locating a candidate. Always validate
+    /// the full key, including its serial, before exposing the reference.
+    fn region_lookup(
+        &mut self,
+        id: ir::Value,
+        table: ir::Value,
+        len: ir::Value,
+        key: ir::Value,
+    ) -> Result<(ir::Value, ir::Value), String> {
+        let delta = self.b.ins().isub(table, key);
+        let distance = self.b.ins().band_imm(delta, regions::INDEX_MASK as i64);
+        let last = self.b.ins().iadd_imm(len, regions::FIRST_ELEMENT as i64);
+        let offset = self.b.ins().isub(last, distance);
+        let valid = self.b.ins().icmp(IntCC::UnsignedLessThan, offset, last);
+        let first = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::FIRST_ELEMENT as i64);
+        let in_range = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, offset, first);
+        let valid = self.b.ins().band(valid, in_range);
+        let stale = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::INVALID_HANDLE as i64);
+        let checked_table = self.b.ins().select(valid, table, stale);
+        let entry = self.region_call(regions::LOAD_SYMBOL, &[id, checked_table, offset])?;
+        let matches = self.b.ins().icmp(IntCC::Equal, entry, key);
+        let handle = self.b.ins().select(matches, entry, stale);
+        let zero = self.zero();
+        self.region_call(regions::LOAD_SYMBOL, &[id, handle, zero])?;
+        Ok((offset, handle))
     }
 
     fn region_first(

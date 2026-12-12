@@ -90,10 +90,16 @@ impl std::error::Error for RegionFault {}
 
 struct Boxed<T> {
     bytes: RegionBytes,
+    generation: u64,
     /// The evaluator's payload value (`None` for native word payloads,
     /// which live in the region bytes themselves).
     value: Option<T>,
 }
+
+// Unlike the generated runtime, this table retains tombstones across
+// rewinds. Reserve a full u32 for its monotonically increasing index.
+const TABLE_MASK: u64 = u32::MAX as u64;
+const NEXT_GENERATION: u64 = TABLE_MASK + 1;
 
 struct Block<T: 'static> {
     region: Region,
@@ -157,6 +163,9 @@ impl<T: 'static> Regions<T> {
         linear: bool,
     ) -> Result<u64, RegionFault> {
         let b = self.block(id)?;
+        if b.boxes.len() as u64 > TABLE_MASK {
+            return Err(RegionFault::Exhausted("too many handles".into()));
+        }
         let size = size
             .checked_next_multiple_of(SLOT_ALIGN)
             .ok_or_else(|| RegionFault::Exhausted("payload size overflow".into()))?
@@ -167,19 +176,39 @@ impl<T: 'static> Regions<T> {
             b.region.alloc_bytes(size, SLOT_ALIGN)
         }
         .map_err(|e| RegionFault::Exhausted(format!("{e:?}")))?;
-        b.boxes.push(Some(Boxed { bytes, value }));
+        b.boxes.push(Some(Boxed {
+            bytes,
+            value,
+            generation: 0,
+        }));
         Ok(b.boxes.len() as u64 - 1)
     }
     fn boxed(b: &mut Block<T>, handle: u64) -> Result<&mut Boxed<T>, RegionFault> {
-        let boxed = usize::try_from(handle)
+        if handle & super::VACANT != 0 {
+            return Err(RegionFault::Stale);
+        }
+        let boxed = usize::try_from(handle & TABLE_MASK)
             .ok()
             .and_then(|i| b.boxes.get_mut(i))
             .ok_or(RegionFault::UnknownHandle)?
             .as_mut()
             .ok_or(RegionFault::Stale)?;
+        if handle & !TABLE_MASK != boxed.generation {
+            return Err(RegionFault::Stale);
+        }
         // The allocator decides whether the bytes are still live.
         b.region.len(&boxed.bytes).map_err(|_| RegionFault::Stale)?;
         Ok(boxed)
+    }
+    /// Retire every outstanding alias without moving the backing bytes.
+    pub fn rekey(&mut self, id: u64, handle: u64) -> Result<u64, RegionFault> {
+        let boxed = Self::boxed(self.block(id)?, handle)?;
+        let next = handle + NEXT_GENERATION;
+        if next & super::VACANT != 0 {
+            return Err(RegionFault::Exhausted("slot generation exhausted".into()));
+        }
+        boxed.generation = next & !TABLE_MASK;
+        Ok(next)
     }
     /// The evaluator's `r.get(b)`.
     pub fn get(&mut self, id: u64, handle: u64) -> Result<&T, RegionFault> {
@@ -201,7 +230,9 @@ impl<T: 'static> Regions<T> {
     pub fn take(&mut self, id: u64, handle: u64) -> Result<Option<T>, RegionFault> {
         let b = self.block(id)?;
         Self::boxed(b, handle)?;
-        let boxed = b.boxes[handle as usize].take().ok_or(RegionFault::Stale)?;
+        let boxed = b.boxes[(handle & TABLE_MASK) as usize]
+            .take()
+            .ok_or(RegionFault::Stale)?;
         b.region
             .release_bytes(boxed.bytes)
             .map_err(|_| RegionFault::Stale)?;

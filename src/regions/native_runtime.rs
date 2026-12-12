@@ -71,6 +71,10 @@ pub fn symbols() -> [(&'static str, *const u8); crate::regions::RUNTIME_SYMBOLS]
             vesper_region_release as *const u8,
         ),
         (
+            crate::regions::REKEY_SYMBOL,
+            vesper_region_rekey as *const u8,
+        ),
+        (
             crate::regions::CHECKPOINT_SYMBOL,
             vesper_region_checkpoint as *const u8,
         ),
@@ -126,6 +130,9 @@ pub extern "C" fn vesper_region_store(id: u64, handle: u64, index: u64, word: u6
 /// Releases a payload moved out by `take`.
 pub extern "C" fn vesper_region_release(id: u64, handle: u64) -> u64 {
     with(|n| n.regions.take(id, handle).map(|_| 0))
+}
+pub extern "C" fn vesper_region_rekey(id: u64, handle: u64) -> u64 {
+    with(|n| n.regions.rekey(id, handle))
 }
 pub extern "C" fn vesper_region_checkpoint(id: u64) -> u64 {
     with(|n| n.regions.checkpoint(id))
