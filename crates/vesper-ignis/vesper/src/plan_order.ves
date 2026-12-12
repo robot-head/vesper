@@ -345,31 +345,61 @@ const EDGE_WAW: u32 = 2;
 const EDGE_LAYOUT: u32 = 3;
 const EDGE_ELIDED: u32 = 5;
 
+fn hazard_kind(buffer: bool, overlaps: bool, aw: bool, bw: bool, same_layout: bool) -> u32 {
+    if !overlaps && !(buffer && aw && bw) {
+        EDGE_ELIDED
+    } else if aw && bw {
+        EDGE_WAW
+    } else if aw {
+        EDGE_RAW
+    } else if bw {
+        EDGE_WAR
+    } else if buffer || same_layout {
+        EDGE_ELIDED
+    } else {
+        EDGE_LAYOUT
+    }
+}
+
+// Postcondition consumed by the Lean extractor and by the finite-domain test.
+fn ensures_hazard_kind(
+    buffer: bool,
+    overlaps: bool,
+    aw: bool,
+    bw: bool,
+    same_layout: bool,
+    result: u32
+) -> bool {
+    let ordered = (buffer && aw && bw) || (overlaps && (aw || bw || (!buffer && !same_layout)));
+    if !ordered {
+        result == EDGE_ELIDED
+    } else if !aw && !bw {
+        result == EDGE_LAYOUT
+    } else if !bw {
+        result == EDGE_RAW
+    } else if !aw {
+        result == EDGE_WAR
+    } else {
+        result == EDGE_WAW
+    }
+}
+
 fn push_hazard(inout r#out: ChunkSeq[Edge], i: u64, j: u64, a: Use, b: Use) {
-    let aw = access_is_write(a.access);
-    let bw = access_is_write(b.access);
-    let buffer_writers = a.bytes && aw && bw;
-    if buffer_writers || uses_overlap(a, b) {
-        let kind: u32 = if aw && bw {
-            EDGE_WAW
-        } else if aw {
-            EDGE_RAW
-        } else if bw {
-            EDGE_WAR
-        } else if a.bytes || (a.has_layout && b.has_layout && a.layout == b.layout) {
-            EDGE_ELIDED
-        } else {
-            EDGE_LAYOUT
-        };
-        if kind != EDGE_ELIDED {
-            r#out.push(Edge {
-                before: wrapping_u32(i),
-                after: wrapping_u32(j),
-                kind: kind,
-                has_resource: 1,
-                resource: a.resource
-            });
-        }
+    let kind = hazard_kind(
+        a.bytes,
+        uses_overlap(a, b),
+        access_is_write(a.access),
+        access_is_write(b.access),
+        a.has_layout && b.has_layout && a.layout == b.layout
+    );
+    if kind != EDGE_ELIDED {
+        r#out.push(Edge {
+            before: wrapping_u32(i),
+            after: wrapping_u32(j),
+            kind: kind,
+            has_resource: 1,
+            resource: a.resource
+        });
     }
 }
 
@@ -418,6 +448,10 @@ fn pairwise_uav_hazards() -> bool {
         let bw = (bits & consumer_write) != 0;
         let disjoint = (bits & disjoint_bit) != 0;
         let generic = (bits & layout_bit) != 0;
+        let result = hazard_kind(buffer, !disjoint, aw, bw, !generic);
+        if !ensures_hazard_kind(buffer, !disjoint, aw, bw, !generic, result) {
+            return false;
+        }
         let a = hazard_fixture(buffer, aw, 0, false);
         let b = hazard_fixture(buffer, bw, if disjoint { 1 } else { 0 }, generic);
         let mut edges = ChunkSeq::new[Edge]();
