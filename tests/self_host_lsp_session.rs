@@ -956,6 +956,7 @@ fn structural_query_errors_match_rust() {
     const OVER_LIMIT: usize = 65;
     const QUERY_BYTES: usize = 32_768;
     const QUERY_NODES: usize = 8192;
+    const OVER_NAME_LIMIT: usize = 257;
     let overhead = serde_json::to_vec_pretty(&json!({"x":""})).unwrap().len();
     let fill = QUERY_BYTES - overhead;
     for query in [
@@ -973,6 +974,9 @@ fn structural_query_errors_match_rust() {
         json!({"effect_ceiling":{"instances":null}}),
         json!({"parameters":[],"result":{"Tuple":[]},"result_max_mode":"Other","effect_ceiling":{"instances":[]}}),
         json!({"parameters":[],"result":"Infer","result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"IntLiteral":-1},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"Row":{"instances":[]}},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
+        json!({"parameters":[],"result":{"Named":["x".repeat(OVER_NAME_LIMIT),[]]},"result_max_mode":"Copy","effect_ceiling":{"instances":[]}}),
         json!({"z":true, "a":false}),
         json!({"parameters":[null]}),
         json!({"parameters":[{}]}),
@@ -1033,6 +1037,19 @@ fn checked_signature_matches_equal_rust() {
         json!({"query":query}),
         json!({"query":query,"uri":docs[0].uri}),
     ];
+    const OVER_ITEM_LIMIT: usize = 257;
+    let metadata: String = (0..OVER_ITEM_LIMIT)
+        .map(|i| format!("struct D{i}{{}}"))
+        .collect();
+    let oversized = [Open {
+        uri: "opaque:metadata",
+        version: 1,
+        text: &metadata,
+    }];
+    let params = json!({"query":query});
+    let error = rust_request(json!({}), &oversized, METHOD, params.clone());
+    assert!(matches!(error, Reply::Error(_)), "{error:?}");
+    assert_eq!(vesper_request(0, &oversized, METHOD, params), error);
     query["result_max_mode"] = json!("Linear");
     cases.push(json!({"query":query}));
     let mut effectful = query.clone();
@@ -1048,6 +1065,9 @@ fn checked_signature_matches_equal_rust() {
     query["parameters"] =
         json!([{"ty":{"Named":["u64",[]]},"mode":"Copy","pass":"In","selector":{"kind":"All"}}]);
     cases.push(json!({"query":query,"uri":docs[1].uri}));
+    let mut output = query.clone();
+    output["parameters"][0]["pass"] = json!("Out");
+    cases.push(json!({"query":output}));
     let mut projected = query.clone();
     projected["parameters"][0]["selector"] = json!({"kind":"Paths","paths":[["a","b"],["c"]]});
     cases.push(json!({"query":projected}));

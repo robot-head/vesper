@@ -5,7 +5,7 @@ use @vesper/doc-engine::report::{
     SignatureQuery, search_mode, search_signatures, valid_search_mode, valid_search_pass
 };
 use @vesper/lsp::{NO_TOKEN, decoded};
-use @vesper/lsp::commands::{get, kind_is, method_is, token};
+use @vesper/lsp::commands::{get, int32, kind_is, method_is, token};
 use @vesper/lsp-features::json::{put, put_string};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{Answer, analysis_unavailable, find_document, invalid_params};
@@ -15,6 +15,7 @@ use self::unavailable::{semantic_unavailable};
 
 const MAX_NAME_BYTES: u64 = 256;
 const MAX_DOCUMENTS: u64 = 32;
+const MAX_DOCUMENT_ITEMS: u64 = 256;
 const MAX_URI_BYTES: u64 = 4096;
 const MAX_SOURCE_BYTES: u64 = 2097152;
 const MAX_OUTPUT_BYTES: u64 = 1048576;
@@ -357,8 +358,34 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
     }
     let mut shape = ChunkSeq::new[u8]();
     let name = string_at(in doc, in body, result);
-    let inferred = method_is(in name.as_slice(), in "Infer");
-    if result != NO_TOKEN && !inferred && !type_shape(in doc, in body, result, inout shape) {
+    let literal = get(in doc, in body, result, in "IntLiteral");
+    let inferred = method_is(in name.as_slice(), in "Infer")
+        || match int32(in doc, in body, literal)
+    {
+        Option::Some(_) => true,
+        Option::None => false,
+    };
+    let result_row = get(in doc, in body, result, in "Row");
+    let result_instances = get(in doc, in body, result_row, in "instances");
+    let result_tail = get(in doc, in body, result_row, in "tail");
+    let empty_row = kind_is(in doc, result_instances, Kind::Array)
+        && token(in doc, result_instances).next == wrapping_add(result_instances, 1)
+        && (result_tail == NO_TOKEN || kind_is(in doc, result_tail, Kind::Null));
+    let named = get(in doc, in body, result, in "Named");
+    let args = second(in doc, named);
+    let long_name = args != NO_TOKEN
+        && args == wrapping_add(named, NAMED_PARTS)
+        && kind_is(in doc, wrapping_add(named, 1), Kind::String)
+        && token(in doc, wrapping_add(named, 1)).decoded_len > MAX_NAME_BYTES
+        && kind_is(in doc, args, Kind::Array)
+        && token(in doc, args).next == wrapping_add(args, 1)
+        && token(in doc, args).next == token(in doc, named).next;
+    if result != NO_TOKEN
+        && !inferred
+        && !empty_row
+        && !long_name
+        && !type_shape(in doc, in body, result, inout shape)
+    {
         return Answer::AnsDeclined;
     }
     if mode != NO_TOKEN {
@@ -381,6 +408,16 @@ fn contract_error(in doc: Doc, in body: Slice[u8], at: u64, inout answer: ChunkS
     }
     if row == NO_TOKEN {
         return invalid_params(inout answer, in "missing field `effect_ceiling`".as_bytes());
+    }
+    if long_name {
+        return invalid_params(inout answer, in "type name limit exceeded".as_bytes());
+    }
+    if empty_row {
+        return invalid_params(
+            inout answer,
+            in "unsupported query contract: row-valued type requires a richer scoped contract"
+                .as_bytes()
+        );
     }
     if inferred {
         return invalid_params(
@@ -461,16 +498,26 @@ fn read_query(
     }
 }
 
-fn unavailable(inout result: ChunkSeq[u8], in reason: Str) -> u64 {
+fn search_unavailable(inout result: ChunkSeq[u8], in reason: Str, in uri: Slice[u8]) -> u64 {
     let mut data = ChunkSeq::new[u8]();
     put(inout data, in "{\"kind\":\"search\",\"reason\":");
     put_string(inout data, in reason.as_bytes());
-    put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":null}");
+    put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":");
+    if uri.len() == 0 {
+        put(inout data, in "null");
+    } else {
+        put_string(inout data, in uri);
+    }
+    data.push(JSON_CLOSE);
     analysis_unavailable(
         inout result,
         in "Signature search is unavailable".as_bytes(),
         in data.as_slice()
     )
+}
+
+fn unavailable(inout result: ChunkSeq[u8], in reason: Str) -> u64 {
+    search_unavailable(inout result, in reason, in "".as_bytes())
 }
 
 fn append_document(
@@ -504,6 +551,13 @@ fn append_document(
         return unavailable(inout result, in "signature search URI limit exceeded");
     }
     let lowered = lower_source(in text.as_str());
+    if lowered.ast.m_items.len() > MAX_DOCUMENT_ITEMS {
+        return search_unavailable(
+            inout result,
+            in "documentation source/item budget exceeded",
+            in uri
+        );
+    }
     put(inout result, in "{\"result\":");
     if !search_signatures(in lowered.ast, in source, in query, inout result) {
         return Answer::AnsDeclined;
