@@ -2240,6 +2240,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("regions/nested_take.ves", 42),
         ("regions/reuse.ves", 42),
         ("regions/wide.ves", 42),
+        ("regions/churn.ves", 42),
         ("regions/identity.ves", 42),
         ("regions/stale_key.ves", REGION_FAULT_STATUS),
         ("regions/stale_capture.ves", REGION_FAULT_STATUS),
@@ -2354,6 +2355,25 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     )
     .unwrap();
     assert_ne!(compile("main"), 0, "accepted boxes from the wrong region");
+    // A repeated charge cannot reserve one static slot. Check the call
+    // summary too, where the allocation is in the borrowed frame.
+    for charge in ["r.box(7u64)", "store[r: Region](7u64)"] {
+        std::fs::write(
+            package.join("src/lib.ves"),
+            format!(
+                "fn store[r: Region](n: u64) -> RegionBox[r, u64] {{ r.box(n) }}\n\
+                 fn main() -> u64 {{ region r(16) {{ \
+                     for i in 0..4 {{ let _ = {charge}; }} r.used() \
+                 }} }}\n"
+            ),
+        )
+        .unwrap();
+        assert_ne!(
+            compile("main"),
+            0,
+            "reserved a single slot for repeated {charge}"
+        );
+    }
     std::fs::write(
         package.join("src/lib.ves"),
         "copy enum LocalError { Stop }\n\
