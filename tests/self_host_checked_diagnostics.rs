@@ -1605,7 +1605,35 @@ fn scalar_handler_state_preserves_linear_obligations() {
             next(t, resume) => resume(1, sink t),
         } }";
     assert!(rust(linear_state).unwrap().is_empty());
-    assert_eq!(vesper_fields(linear_state), Err("ownership-linear".into()));
+    // The state guard follows an owned value into both clauses (#7434).
+    assert_eq!(vesper_fields(linear_state), Err(CERTIFIED.into()));
+    for (source, code) in [
+        (
+            linear_state.replace("let Ticket { id } = t; wrapping_add(value, id)", "value"),
+            "E0302",
+        ),
+        (
+            linear_state.replace(
+                "resume(1, sink t)",
+                "{ let Ticket { id } = t; resume(id, sink t) }",
+            ),
+            "E0303",
+        ),
+    ] {
+        let expected = rust(&source).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].code, code);
+        assert_eq!(vesper_fields(&source), Ok(hybrid_fields(&expected)));
+    }
+    // A non-resuming exit can abandon the owner even with valid clauses.
+    let abandoned = linear_state
+        .replace("i64 { handle", "i64 eff [Fail[i64]] { handle")
+        .replace(
+            "in { c.next() }",
+            "in { if true { Fail[i64]::raise(1) } else { c.next() } }",
+        );
+    assert!(rust(&abandoned).unwrap().iter().any(|d| d.code == "E0402"));
+    assert_rejected_exactly_or_declined(&abandoned, "ownership-linear");
 }
 
 /// A Rust-rejected source: Vesper declines with `reason` or answers with
