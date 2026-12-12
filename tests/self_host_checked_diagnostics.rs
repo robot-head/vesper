@@ -6043,6 +6043,14 @@ fn tensor_shape_errors_match_rust() {
 /// Rejected region operations must preserve the complete diagnostic sequence,
 /// including discarded linear results and unconsumed owners at block exit.
 const REGION_OPERATION_SOURCES: &[&str] = &[
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { f() }",
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn g() -> i64 eff [s: Region] { f() }",
+    "fn f() -> i64 eff [r: Region] { r.get(r.box(1)) } fn main() -> i64 { region s { f() } }",
+    "fn f[r: Region]() -> i64 { r.get(r.box(1)) } fn main() -> i64 { f[absent: Region]() }",
+    "fn f[r: Region, s: Region]() -> u64 { r.used() +% s.used() } fn main() -> u64 { f[first: Region, second: Region]() }",
+    "fn f[r: Region, s: Region]() -> u64 { r.used() +% s.used() } fn g() -> u64 eff [a: Region] { f[a: Region]() }",
+    "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) } fn main() -> u64 { let _ = f[miss: Region](); 3u64 }",
+    "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) } fn main() -> u64 { region q { let _ = f[miss : Region](); 3u64 } }",
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.get(p) } } }",
     "fn f() -> u64 { region a(64) { region b(64) { let p = a.box(5); b.set(p, 6); 0 } } }",
     "fn f() -> u64 { region a(64) { region b(64) { let m = a.checkpoint(); b.rewind(m); 0 } } }",
@@ -6065,6 +6073,19 @@ fn region_operation_errors_match_rust() {
             hybrid_fields(&expected),
             "{source}"
         );
+    }
+}
+
+#[test]
+fn a_missing_region_at_a_call_does_not_bind_the_name_in_a_type() {
+    let source = "fn f[r: Region]() -> RegionRef[r, u64] { r.ref(2u64) }
+        fn main() -> u64 { let _ = f[miss: Region](); let a: RegionRef[miss, u64] = 0; 3u64 }";
+    let expected = rust(source).unwrap();
+    assert!(expected.iter().any(|d| d.code == "E0401"));
+    assert!(expected.iter().any(|d| d.code == "E0797"));
+    match vesper_fields(source) {
+        Ok(fields) => assert_eq!(fields, hybrid_fields(&expected)),
+        Err(reason) => assert_eq!(reason, "type-validity"),
     }
 }
 
