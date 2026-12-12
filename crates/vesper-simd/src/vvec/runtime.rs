@@ -7,7 +7,11 @@ use super::{IsaProfile, Lmul, MASK_WORDS, MAX_LANES, VMask, VVec};
 use std::cell::Cell;
 
 pub const SYMBOL: &str = "vesper_scalable_u8";
-pub const ARGUMENTS: usize = 6;
+pub const OPCODE_SLOT: usize = 0;
+pub const RESULT_SLOT: usize = OPCODE_SLOT + 1;
+pub const OPERAND_START: usize = RESULT_SLOT + 1;
+pub const OPERANDS: usize = 4;
+pub const ARGUMENTS: usize = OPERAND_START + OPERANDS;
 pub const MASK_BYTES: usize = MASK_WORDS * size_of::<u64>();
 
 /// ABI shared with the compiler. The first argument selects the operation.
@@ -144,7 +148,12 @@ pub unsafe extern "C" fn vesper_scalable_u8(
     unsafe { execute(p, op, out, [a, b, c, d]) }
 }
 
-unsafe fn execute<P: IsaProfile>(p: P, op: Op, out: usize, [a, b, c, d]: [usize; 4]) -> usize {
+unsafe fn execute<P: IsaProfile>(
+    p: P,
+    op: Op,
+    out: usize,
+    [a, b, c, d]: [usize; OPERANDS],
+) -> usize {
     let vector = |addr: usize| VVec {
         profile: p,
         // SAFETY: checked aggregate operand, copied before writing the result.
@@ -241,6 +250,43 @@ mod tests {
             assert_eq!(GROUP.get(), Lmul::M4);
         });
         assert_eq!(GROUP.get(), Lmul::M1);
+    }
+
+    #[test]
+    fn scalable_memory_intersects_sparse_masks_with_the_view() {
+        let _guard = crate::port_test_lock();
+        const FILL: u8 = 0xee;
+        const UNTOUCHED: u8 = 0x55;
+        let src: [u8; MAX_LANES] = std::array::from_fn(|i| i as u8);
+        for lanes in [1, 48, 65, MAX_LANES] {
+            let p = Scalar::new(lanes).unwrap();
+            let bits = [0x5555_5555_5555_5555u64; MASK_WORDS];
+            let mask = bits.as_ptr() as usize;
+            for len in [0, 1, lanes - 1, lanes, MAX_LANES] {
+                let mut loaded = [0u8; MAX_LANES];
+                let mut dst = [UNTOUCHED; MAX_LANES];
+                let input = if len == 0 { 0 } else { src.as_ptr() as usize };
+                let output = if len == 0 {
+                    0
+                } else {
+                    dst.as_mut_ptr() as usize
+                };
+                let slot = loaded.as_mut_ptr() as usize;
+                // SAFETY: both buffers cover len bytes, the zero-length case
+                // needs no address, and the mask and slot have full ABI size.
+                unsafe {
+                    execute(p, Op::Load, slot, [input, len, mask, FILL.into()]);
+                    execute(p, Op::Store, 0, [output, len, mask, slot]);
+                }
+                for i in 0..MAX_LANES {
+                    let enabled = i < lanes.min(len) && i % 2 == 0;
+                    if i < lanes {
+                        assert_eq!(loaded[i], if enabled { src[i] } else { FILL });
+                    }
+                    assert_eq!(dst[i], if enabled { src[i] } else { UNTOUCHED });
+                }
+            }
+        }
     }
 
     #[test]
