@@ -4428,6 +4428,20 @@ const AFFINE_FINDING_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn suspended_linear_local_matches_rust() {
+    let source = "linear struct Token {}
+        fn finish(sink token: Token) { let Token {} = token; }
+        gen fn items() -> u64 {
+            let token: Token = Token {};
+            yield 1;
+            finish(sink token);
+        }";
+    let rows = rust(source).expect(source);
+    assert!(rows.iter().any(|d| d.code == "E0321"));
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn affine_findings_match_rust_or_decline() {
     let mut tally = Tally {
         clean_means_clean: true,
@@ -5667,20 +5681,6 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
 /// The valid sources (the first two and the pass-through of a `sink`
 /// parameter after an earlier `yield`) certify.
 const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
-
-#[test]
-fn suspended_linear_local_matches_rust() {
-    let source = "linear struct Token {}
-        fn finish(sink token: Token) { let Token {} = token; }
-        gen fn items() -> u64 {
-            let token: Token = Token {};
-            yield 1;
-            finish(sink token);
-        }";
-    let rows = rust(source).expect(source);
-    assert!(rows.iter().any(|d| d.code == "E0321"));
-    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
-}
 
 #[test]
 fn linear_generator_sources_match_rust_or_decline() {
