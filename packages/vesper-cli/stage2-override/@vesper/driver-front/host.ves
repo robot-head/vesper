@@ -30,6 +30,7 @@ use @vesper/check-collect::{
     TYPING_BOUNDS, TYPING_CONFORMANCE, TYPING_GENERATOR, TYPING_MODEL_USES, TYPING_OTHER_FRONTEND,
     TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
 };
+use @vesper/check-data::names::{GENERATED_PRELUDE_FILE};
 use @vesper/check-data::input::{Reader, read_ctx};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
@@ -1645,14 +1646,25 @@ copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
     ExpandedFiles,
-    RootModules
+    RootModules,
+    CompilerModules
+}
+
+// Stage 2 compiler input has no driver envelope. Keep module indices for
+// the high word of IR spans and byte ranges into that exact input.
+pub fn compiler_root_modules(in input: Slice[u8]) -> ChunkSeq[u8] {
+    graph_text(in input, GraphText::CompilerModules)
 }
 
 // The text of every file of the graph the session kept, from the input's
 // file and module tables (as `graph_file` reads them).
 fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
     let mut at: u64 = 0;
-    let input_len = read_word(in graph, inout at);
+    let input_len = if kind == GraphText::CompilerModules {
+        graph.len()
+    } else {
+        read_word(in graph, inout at)
+    };
     let input_start = at;
     let input = graph[at..wrapping_add(at, input_len)];
     let input_end = wrapping_add(at, input_len);
@@ -1685,7 +1697,10 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
     }
     let modules = read_word(in input, inout at);
     let mut root_files = ChunkSeq::new[u64]();
-    for _ in 0..modules {
+    let mut compiler = ChunkSeq::new[u8]();
+    put_u64(inout compiler, 0);
+    let mut count: u64 = 0;
+    for module in 0..modules {
         let package = read_word(in input, inout at);
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
@@ -1697,6 +1712,18 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
         }
         let (start, end) = read_range(in input, inout at);
         let row = wrapping_mul(module_file, GRAPH_FILE_ROW);
+        if kind == GraphText::CompilerModules && package == 0 && module_file < files {
+            let lo = table.try_get(row).unwrap_or(0);
+            let hi = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            if input[lo..hi].eq(in GENERATED_PRELUDE_FILE.as_bytes()) {
+                continue;
+            }
+            put_len_bytes(inout compiler, in input[lo..hi]);
+            put_u64(inout compiler, module);
+            put_u64(inout compiler, start);
+            put_u64(inout compiler, end);
+            count = wrapping_add(count, 1);
+        }
         if module_file < files
             && table.try_get(wrapping_add(row, GRAPH_TEXT_END)).unwrap_or(0) == 0
         {
@@ -1705,6 +1732,10 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
             let _ = table
                 .try_set(wrapping_add(row, GRAPH_TEXT_END), wrapping_add(input_start, end));
         }
+    }
+    if kind == GraphText::CompilerModules {
+        let _ = compiler.try_write_u64_le(0, count);
+        return compiler;
     }
     if kind == GraphText::RootModules {
         let mut paths = ChunkSeq::new[u8]();
@@ -1840,31 +1871,41 @@ pub fn dh_heap_reset(mark: u64) {
 // The package lint only consumes a clean check, without printing check's
 // diagnostics or confusing an unsupported checker path with a clean graph.
 pub fn dh_lint_package_clean(in s: HostSession) -> bool {
-    !s.vsys && lint_graph_clean(in s, MAX_LINT_GRAPH_BYTES)
+    !s.vsys && lint_graph_check(in s, MAX_LINT_GRAPH_BYTES) == LintGraphCheck::LintGraphClean
 }
 
 // Reporting may inspect the checked nominal FFI rows. Publication still
 // requires the stricter replay graph and refuses opaque system libraries.
 pub fn dh_prepare_lint_graph(inout s: HostSession, budget: u64, report: bool) -> bool {
+    dh_lint_graph_check(inout s, budget, report) == LintGraphCheck::LintGraphClean
+}
+
+pub copy enum LintGraphCheck {
+    LintGraphClean,
+    LintGraphDeclined,
+    LintGraphInvalid
+}
+
+pub fn dh_lint_graph_check(inout s: HostSession, budget: u64, report: bool) -> LintGraphCheck {
     if s.vsys {
         if !report {
-            return false;
+            return LintGraphCheck::LintGraphInvalid;
         }
         // Use the same Bridge lowering as check. Keep that exact AST in
         // the session for authority, typed facts and per-file reporting.
         let lowered = match dh_vsys_ast(in s) {
             Option::Some(module) => module,
-            Option::None => return false,
+            Option::None => return LintGraphCheck::LintGraphInvalid,
         };
         s.merged.clear();
         s.merged.push(sink lowered);
     }
-    lint_graph_clean(in s, budget)
+    lint_graph_check(in s, budget)
 }
 
-fn lint_graph_clean(in s: HostSession, budget: u64) -> bool {
+fn lint_graph_check(in s: HostSession, budget: u64) -> LintGraphCheck {
     if !s.packaged || s.include_tests {
-        return false;
+        return LintGraphCheck::LintGraphInvalid;
     }
     let scratch = dh_heap_mark();
     let clean = lint_checked_fields(in s, budget);
@@ -1876,21 +1917,31 @@ pub fn dh_same_lint_graph(in s: HostSession, in graph: Slice[u8]) -> bool {
     s.packaged && s.graph.as_slice().eq(in graph)
 }
 
-fn lint_checked_fields(in s: HostSession, budget: u64) -> bool {
+// A diagnostic from the ordinary checker must never be downgraded to
+// partial lint. Only a front-end decline permits a compiler retry.
+fn lint_checked_fields(in s: HostSession, budget: u64) -> LintGraphCheck {
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     if joined.len() > budget {
-        return false;
+        return LintGraphCheck::LintGraphInvalid;
     }
     let text = match String::from_utf8(in joined.as_slice()) {
         Option::Some(text) => text,
-        Option::None => return false,
+        Option::None => return LintGraphCheck::LintGraphInvalid,
     };
     match s.merged.try_get(0) {
         Option::Some(merged) => match checked_all_of(in text.as_str(), in merged) {
-            CheckedFields::Fields(count, _fields) => count == 0,
-            CheckedFields::Declined(_reason) => false,
+            CheckedFields::Fields(count, _fields) => if count == 0 {
+                LintGraphCheck::LintGraphClean
+            } else {
+                LintGraphCheck::LintGraphInvalid
+            },
+            CheckedFields::Declined(_reason) => if s.vsys {
+                LintGraphCheck::LintGraphInvalid
+            } else {
+                LintGraphCheck::LintGraphDeclined
+            },
         },
-        Option::None => false,
+        Option::None => LintGraphCheck::LintGraphInvalid,
     }
 }
 
