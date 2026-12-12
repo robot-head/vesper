@@ -31,7 +31,7 @@ struct Target {
     draws: Vec<Vec<u64>>,
 }
 
-fn targets() -> [Target; 3] {
+fn targets() -> Vec<Target> {
     let mut clamp: Vec<_> = [i64::MIN, i64::MIN + 1, -1, 0, 1, 9, 10, 11, i64::MAX]
         .into_iter()
         .map(|v| vec![v as u64])
@@ -64,7 +64,13 @@ fn targets() -> [Target; 3] {
         midpoint.push(vec![word() & max, word() & max]);
         choose.push(vec![word() & 1, word()]);
     }
-    [
+    // Give the associated function the same signed inputs as the free one.
+    vec![
+        Target {
+            name: "Math::positive",
+            object: "positive.o",
+            draws: clamp.clone(),
+        },
         Target {
             name: "clamp",
             object: "coverage.o",
