@@ -106,6 +106,10 @@ live in a private, leased workspace for one invocation. A restore rechecks
 readiness, runs exactly one selected case and stops the monitor. Normal
 cleanup removes the workspace. The native reclaimer can retry abandoned
 workspaces. There is no cross-run snapshot reuse or reset latency guarantee.
+When the monotonic clock is available, each successful restore reports
+`Anvil Aether reset_ms=…` on stderr. Timing starts before digest verification
+and ends after the monitor loads the snapshot and all services pass readiness.
+It excludes namespace setup, seed capture, test execution and teardown.
 
 - `aspect ci tests anvil-stage2` exercises the shipped CLI, Anvil companion
   and resolver. It compares actual lock bytes and `vesper graph` projections
@@ -115,9 +119,11 @@ workspaces. There is no cross-run snapshot reuse or reset latency guarantee.
   writes sparse test RAM and exercises capture, restore, failed readiness,
   altered state, child exit status and monitor cleanup. To also run the
   hardware regression, set all three Aether host inputs and
-  `ANVIL_BUSYBOX_STATIC` to a static BusyBox with httpd and wget. Rebuild
-  the initramfs with the current guest binaries first. Both restored cases
-  must fetch the expected HTTP response from both guest services.
+  `ANVIL_BUSYBOX_STATIC` to a static BusyBox with CGI-enabled httpd and wget.
+  Rebuild the initramfs with the current guest binaries first. The fixture
+  uses `ldd` and GNU `cp` to package a native CGI program. In each restored
+  case, both services must start with no marker on their private tmpfs,
+  write one on the first request and return its contents on the second.
 - `aspect ci tests anvil` runs the wider regression. With `ANVIL_BUSYBOX_STATIC`,
   the native OCI prerequisites and the three Aether host inputs configured,
   it also requires two successful restores on KVM.

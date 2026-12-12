@@ -10,6 +10,7 @@ _NETNS = _RUNNER + "/netns"
 _POD_RUNNER = _RUNNER + "/pod"
 _AETHER_DIGEST_LENGTH = 64
 _AETHER_OBJECT_COUNT = 3
+_RESET_PREFIX = "Anvil Aether reset_ms="
 _TCP_PROBE = _PACKAGE + "/containers/tcp-probe"
 _WATCHDOG = _PACKAGE + "/containers/watchdog"
 _MOCK = _PACKAGE + "/containers/tests/mock-podman"
@@ -2849,16 +2850,18 @@ _HTTP_CLIENT = """use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, exists, write};
 use @vesper-std/process::{arg, command, output};
 
-fn connect() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+fn fetch(in first: Str, in second: Str, in expected: Str) -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     match var(in "ANVIL_ARTIFACT_http") {
         Option::Some(binary) => {
             let mut client = command(in binary.as_str());
-            for value in ["wget", "-q", "-O", "-", "http://127.0.0.1:18080/kept", "http://127.0.0.1:18081/kept"] {
+            for value in ["wget", "-q", "-O", "-"] {
                 arg(inout client, in value);
             }
+            arg(inout client, in first);
+            arg(inout client, in second);
             let response = output(sink client);
             response.status.exited && response.status.code == 0
-                && response.stdout.as_slice().eq(in "newnew".as_bytes())
+                && response.stdout.as_slice().eq(in expected.as_bytes())
         },
         Option::None => false,
     }
@@ -2911,7 +2914,8 @@ fn bounded() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Fail[IoError]] {
 
 test {
     fn test_pod_mounts() -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-        connect() && restricted() && bounded()
+        fetch(in "http://127.0.0.1:18080/kept", in "http://127.0.0.1:18081/kept", in "newnew")
+            && restricted() && bounded()
     }
 }
 """ % ("true" if filesystem else "false", json.encode(allowed), json.encode(allowed), json.encode(outside)))
@@ -2978,6 +2982,9 @@ def _check_aether_protocol(ctx, supervisor, monitor, layout, store, config, root
                 "test", root, "--no-cache", "--filter", "test_anvil_fresh_case"]
         result = command(ctx, supervisor, args, root, env).stdout("piped").stderr("piped").spawn().wait_with_output()
         _require(exit_code(result.status) == expected, "Unexpected snapshot " + name + " result: " + result.stderr)
+        timings = [line.removeprefix(_RESET_PREFIX) for line in result.stderr.splitlines() if line.startswith(_RESET_PREFIX)]
+        _require(len(timings) == (0 if expected == _POD_FAILED else 1) and all([int(ms) >= 0 for ms in timings]),
+                 "Only ready snapshots should report reset time: " + name)
         _require((marker in result.stdout) == (expected != _POD_FAILED)
                  and ("test_anvil_fresh_case" in result.stdout) == (name == "pass"),
                  "Suite selection or readiness violated for " + name)
@@ -3131,11 +3138,20 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
         ctx.std.fs.write(config_path, _http_client_config(root, work, image, busybox))
         ctx.std.fs.write(work + "/tests/endpoint.ves", _HTTP_CLIENT + """
 test {
-    fn test_first() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { connect() }
-    fn test_second() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { connect() }
+    fn test_first() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { isolated() }
+    fn test_second() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { isolated() }
+}
+
+const FIRST: Str = "http://127.0.0.1:18080/cgi-bin/mark";
+const SECOND: Str = "http://127.0.0.1:18081/cgi-bin/mark";
+
+fn isolated() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    fetch(in FIRST, in SECOND, in "cleanclean") && fetch(in FIRST, in SECOND, in "dirtydirty")
 }
 """)
-        restored = capture(ctx, runner, command_line, root, guest)
+        run = command(ctx, runner, command_line, root, guest).stdout("piped").spawn().wait_with_output()
+        restored = run.stdout
+        _require(run.status.success, "Guest state did not reset between snapshot forks: " + restored)
         _require(restored.count("Anvil Aether snapshot fork ready") == 2 and 'tests="2" failures="0"' in ctx.std.fs.read_to_string(guest["ANVIL_JUNIT"]),
                  "The configured snapshot provider did not restore both cases")
         ctx.std.fs.write(work + "/tests/endpoint.ves", source)
@@ -3257,6 +3273,51 @@ test {
     _require(not any([entry.path.rsplit("/", 1)[-1].startswith(".anvil-") for entry in ctx.std.fs.read_dir(work)]),
              "The native runner left suite or pod staging")
 
+def _add_guest_marker(ctx, compiler, root, work, layer):
+    # A native CGI program runs once per request. Its only state is a file
+    # on each service's guest tmpfs, so a second request must observe a write.
+    package = work + "/marker"
+    ctx.std.fs.create_dir_all(package + "/src")
+    ctx.std.fs.write(package + "/" + _MANIFEST, """[package]
+name = "@vesper-test/anvil-guest-marker"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Alloc", "Fail", "Ffi[StdFs]"]
+
+[dependencies]
+"@vesper-std/fs" = { version = "^0.1", path = %s }
+""" % json.encode(root + "/packages/vesper-std/fs"))
+    ctx.std.fs.write(package + "/src/main.ves", """use @vesper-std/fs::{IoError, exists, read_string, write, write_stdout};
+
+const MARKER: Str = "/tmp/marker";
+const DIRTY: Str = "dirty";
+
+fn main() -> i64 eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in "Content-Type: text/plain\\r\\n\\r\\n".as_bytes());
+        if exists(in MARKER) {
+            let value = read_string(in MARKER);
+            write_stdout(in value.as_bytes());
+        } else {
+            write(in MARKER, in DIRTY.as_bytes());
+            write_stdout(in "clean".as_bytes());
+        }
+        0
+    } with {
+        return status => status,
+        raise(_, _) => 1,
+    }
+}
+""")
+    ctx.std.fs.create_dir_all(layer + "/cgi-bin")
+    binary = layer + "/cgi-bin/mark"
+    _build(ctx, root, compiler, package, binary)
+    # Include the host compiler's loader and libraries at their ELF paths.
+    for line in capture(ctx, "ldd", [binary], root).splitlines():
+        path = line.split("=>")[-1].strip().split(" ")[0]
+        if path.startswith("/"):
+            check(ctx, "cp", ["-L", "--parents", path, layer], root)
+
 def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runner):
     umoci = ctx.std.env.var("ANVIL_UMOCI") or "/usr/bin/umoci"
     bubblewrap = "/usr/bin/bwrap"
@@ -3295,6 +3356,8 @@ def _check_oci_bundle(ctx, compiler, work, root, netns, probe, runner, pod_runne
         stream.close()
         _require(written == len(data), "Short write copying the OCI fixture executable")
         check(ctx, "/usr/bin/chmod", ["0755", executable], root)
+        if ctx.std.env.var("ANVIL_AETHER_VMM"):
+            _add_guest_marker(ctx, compiler, root, work, first)
         process = {
             "Entrypoint": ["/bin/busybox"],
             "Cmd": ["env"],
