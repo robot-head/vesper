@@ -454,8 +454,6 @@ fn malformed_unsupported_and_resource_inputs_never_publish_partial_acceptance() 
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn package_and_bounded_policy_configuration_cannot_supply_approval_or_unknown_grants() {
     let fixture = Fixture::new(KEEP);
     assert_eq!(
@@ -612,8 +610,6 @@ fn mixed_expansion_enforces_sugar_and_macro_effect_authority() {
 }
 
 #[test]
-// Refused until the Rust-free engine lands (#1996); remove this mark then.
-#[should_panic(expected = "`vesper forge` is not available in the Rust-free vesper yet")]
 fn call_and_infix_sugar_compose_in_both_directions() {
     let keep = "sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }";
     let inputs = [
@@ -674,8 +670,6 @@ fn assert_sugar_run(source: &str, expected: i64) {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn sugar_repeated_expression_evaluates_an_inout_call_once() {
     let source = r#"sugar twice: expr {
     rule (twice $x:expr $body:block) => { wrapping_add($x, $x) }
@@ -693,8 +687,6 @@ fn main() -> i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn sugar_template_binder_does_not_capture_a_caller_local() {
     let source = r#"sugar combine: expr {
     rule (combine $x:expr $body:block) => {{
@@ -710,8 +702,6 @@ fn main() -> i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn sugar_statement_tail_stops_at_the_inner_block() {
     let source = r#"sugar bias: stmt {
     rule (bias $amount:expr; $..rest:stmts) => {{
@@ -728,8 +718,6 @@ fn main() -> i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn scope_cleanup_runs_once_before_resuming_each_exit() {
     let source = r#"sugar defer:stmt {
  rule (defer $cleanup:block $..rest:scope) => {{
@@ -761,8 +749,6 @@ fn main()->i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn memoized_holes_keep_their_evaluation_order_in_calls_branches_and_loops() {
     let source = r#"
 sugar sampled:expr {
@@ -798,8 +784,6 @@ fn main()->i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn sugar_definition_free_helper_survives_a_same_named_caller_binding() {
     assert_sugar_run(
         "fn helper(x:i64)->i64{wrapping_mul(x,2)} sugar apply:expr {rule(apply $x:expr $body:block)=>{helper($x)}} fn main()->i64{let helper=21;apply helper {} }",
@@ -808,8 +792,6 @@ fn sugar_definition_free_helper_survives_a_same_named_caller_binding() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn nested_scope_cleanups_use_lifo_order_on_return_and_option_question() {
     let source = r#"sugar defer:stmt {
  rule (defer $cleanup:block $..rest:scope) => {{
@@ -833,8 +815,6 @@ fn main()->i64 {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn generated_item_defines_a_function_called_by_main() {
     assert_sugar_run(
         r#"sugar define : item {
@@ -847,8 +827,6 @@ fn generated_item_defines_a_function_called_by_main() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn tagged_strings_and_braces_execute_the_declared_rules() {
     assert_sugar_run(
         r#"sugar num : tag { rule (num{ $n:expr }) => { $n } }
@@ -859,8 +837,6 @@ fn tagged_strings_and_braces_execute_the_declared_rules() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn repeated_arguments_keep_each_value_and_position() {
     assert_sugar_run(
         r#"sugar tuple : tag {
@@ -906,8 +882,6 @@ fn standalone_test_file_discovers_and_runs_tag_and_call_sugar_cases() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn sugar_expands_in_match_pattern_and_exposes_the_callers_binder() {
     assert_sugar_run(
         "sugar present:pat {rule(present $p:pat)=>{Option::Some($p)}} fn main()->i64{match Option::Some(42) { present found => found, Option::None => 0 }}",
@@ -916,8 +890,6 @@ fn sugar_expands_in_match_pattern_and_exposes_the_callers_binder() {
 }
 
 #[test]
-// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
-#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn ordinary_builds_skip_unresolved_sugar_in_disabled_test_blocks() {
     let source = r#"sugar literal: tag { rule (literal{ $n:expr }) => { $n } }
     test { fn test_future() -> bool { missing_sugar {} } }

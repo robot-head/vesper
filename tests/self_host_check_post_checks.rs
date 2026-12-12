@@ -310,6 +310,19 @@ impl Tally {
 }
 
 #[test]
+fn complete_out_destinations_match_rust() {
+    for source in [
+        "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t=T{x:0,y:0}; init(out t); t.x}",
+        "copy struct T {x:u64,y:u64} copy struct U {t:T} fn init(out u:U,b:bool) {if b {u.t.x=1;} else {u.t.x=2;} u.t.y=3;}",
+        "fn init(out x:u64) {x=2;} fn forward(out y:u64) {init(out y);}",
+    ] {
+        let diagnostics = rust(source).expect("feature parses");
+        assert!(diagnostics.is_empty(), "{source}: {diagnostics:?}");
+        assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn static_string_results_reach_post_checks() {
     let source = r#"
         fn literal() -> Str { "static" }

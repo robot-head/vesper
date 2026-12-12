@@ -20,6 +20,100 @@ library half (port wave P0 lane 8, issue #897; survey in
 `tests/` is the `@vesper-std/tests` package: unit tests for every public
 function, and Vesper ports of the Strata conformance trace generators.
 
+## Catalog sugar
+
+Import each declaration by name, for example `use @vesper-std/core::chorus::{send, recv, close};`.
+The channel operations rebind the same local after each protocol step.
+
+| Module | Declarations | Use |
+|---|---|---|
+| `@vesper-std/core::mem` | `emplace` | `emplace out frame.pkt { magic: m, crc: c };` initializes a named destination or field in source order. |
+| `@vesper-std/core::chorus` | `send`, `recv`, `close` | `send req on sink ch; recv reply from sink ch; close sink ch;` calls the channel's consuming methods. |
+| `@vesper-std/core::silicon` | `modify_reg` | `modify_reg inout uart.cr { .txe = 1, .rxe = 1 };` reads once, applies the word's setters in order and writes once. The register must support both operations. |
+| `@vesper-std/core::fip` | `morph` | `morph sink node { Color::Black(n) => Color::Red(n), other => other }` rebuilds a box. Use `@fip` to require reuse. |
+| `@vesper-std/core::pulse` | `par`, `within` | `par { a() } and { b() }` joins both children. `within d { work() } on_timeout { recover() }` requires a recovery arm. |
+| `@vesper-std/verify` | `ghost_calc`, `while_verified` | `ghost calc { a == b; <= c }` shares the middle term. `while c invariant p decreases d { step(); }` also accepts a loop with no `decreases` clause. |
+
+A local destination needs an explicit type and exclusive storage.
+
+```vesper
+use @vesper-std/core::mem::emplace;
+
+struct Pair { left: u64, right: u64 }
+
+fn fill(out dst: Pair) {
+    emplace out dst { left: 19, right: 23 };
+}
+
+pub fn main() -> u64 {
+    let mut p: Pair = uninit;
+    fill(out p);
+    wrapping_add(p.left, p.right)
+}
+```
+
+Each returning path must initialize every leaf exactly once. The checker
+tracks nested fields, forwarded writes and branch joins within the
+compiler's field schema budget. The parameter remains write-only through
+return. Completion makes a local an ordinary owned value, including its
+linear consumption obligation. A call only initializes its destination
+on the normal return edge. A later abort cannot discard an initialized
+linear field or record. Overwriting an existing owned non-copy value
+with `out` is rejected.
+
+Channel operations consume the current endpoint and rebind a local
+to its successor. Every returning path must consume the final endpoint.
+Register updates require `read_for_update` and `write`. A local or field
+path keeps the address stable across the two operations.
+
+The compiler pairs `@fip` box construction with storage released by a
+consuming pattern. Stage 2 records the source binding and slot index in
+`BoxReuse`. A control-flow join transfers the selected predecessor's
+pointer. An eligible tail call forwards the caller's destination as a
+hidden argument. The callee writes the returned box there. An unmatched
+allocation fails the `@fip` check. The imported catalog test measures
+Wasm heap movement around successive rewrites, after allocating the input.
+
+`Pulse::scope` lends two closures until both have joined. Their results
+can have different types and appear in source order. The native JIT
+uses the worker pool for independent, thread-safe calls. Calls requiring
+the parent's effect handlers run on the parent. The evaluator and
+single-threaded Wasm use a serial schedule. Siblings may share reads
+and write disjoint fields or slices. For example, with a shared immutable
+`mid`, two arms can pass `out s[0..mid]` and `out s[mid..s.len()]` to
+functions that initialize the entire slice with `fill`. The descriptor
+already exists. Its length is available while its elements are write-only.
+A conditional `try_set` cannot prove complete initialization.
+
+`Pulse::timeout` uses milliseconds from the caller's monotonic `Clock` handler.
+`within 5.ms() { work() } on_timeout { recover() }` evaluates its
+duration once. Cancellation is cooperative.
+Call `Cancel::check()` inside long computations. The runtime checks once
+more on completion and skips the body for a zero duration. Other effects
+retain the caller's handlers. For example, `Fail::raise` exits through
+the caller's `Fail` handler without running the timeout recovery block.
+
+Nested deadlines have a known limitation (#7361). An explicit
+`Cancel::check()` in an inner task can select the outer handler. Normal
+completion still checks the inner deadline. With a clock advancing one
+tick per read, an outer budget of 20 ticks and an inner budget of one,
+a `Fail::raise` immediately after that checkpoint can reach the caller
+instead of running the inner recovery. This affects the evaluator,
+native JIT and Stage 2 Wasm.
+
+The source verifier checks `ghost calc` in integer proofs and verifies
+word-loop invariants and decreasing measures before masking the checked
+annotations. Masking preserves the byte offsets of executable code.
+Stage 2 checks proofs during package loading. For a Cargo-built
+compiler, place the Vesper verifier `vesper-proof` next to `vesper` or
+on `PATH` before running a package containing proof syntax. Build it
+from `packages/vesper-tool-proof`. The compiler rejects those modules
+if the verifier is unavailable or cannot verify the annotations.
+Stage 2 `vesper emit file.ves --emit lean` includes the checked chains
+as Lean `calc` blocks and the loop obligations as Boolean formulas for
+`bv_decide`. The word verifier requires a decreasing measure. A loop
+can supply a function's only proof obligations.
+
 ## Using it
 
 Add a path dependency and import by module:

@@ -2,6 +2,8 @@
 //! operations. Caller expressions keep their original lexical permissions.
 use super::*;
 
+const PULSE_TIMEOUT: &str = "vesper_2std__core__pulse__Pulse::timeout";
+
 struct Entry<'a> {
     region: &'a SugarEffectRegion,
     max_end: usize,
@@ -62,6 +64,38 @@ impl<'a> Ceilings<'a> {
             )
             .with_related(region.rule.clone(), "effect introduced by this rule"),
         )
+    }
+
+    fn supplied(&self, call: &Span, body: &Span) -> bool {
+        contains(call, body)
+            && self
+                .enclosing(call)
+                .all(|r| r.holes.iter().any(|h| contains(h, body)))
+    }
+
+    /// Only the inferred row of a caller-supplied child is forwarded.
+    /// The timeout's fixed Clock requirement and any operations authored
+    /// around the child are checked independently at their own sites.
+    pub(super) fn child_row(&self, f: &Function, args: &[Arg], call: &Span) -> bool {
+        if self.is_empty() || args.len() != f.params.len() {
+            return false;
+        }
+        let children = if crate::atomics::pulse_pair(f) {
+            args
+        } else if f.name == PULSE_TIMEOUT
+            && let [duration, task] = f.params.as_slice()
+            && duration.ty == Type::named("u64")
+            && matches!(&task.ty, Type::Function { params, effects, .. }
+                if params.is_empty() && effects.tail == f.effects.tail)
+        {
+            &args[1..]
+        } else {
+            return false;
+        };
+        children.iter().all(|a| {
+            matches!(&a.expr.kind, ExprKind::Closure { body, infer_effects: true, .. }
+                if self.supplied(call, &body.span))
+        })
     }
 
     pub(super) fn effect(&self, site: &Span, effect: &Effect) -> Option<Diagnostic> {
