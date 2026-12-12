@@ -9,7 +9,7 @@ use crate::ast::{
 };
 use crate::check::{World, free_names};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -20,6 +20,16 @@ thread_local! {
     // Capture the environment after moving the mark. A rejected rewind
     // need not leave a typed body in the final world.
     static OWNER_SCANS: RefCell<Option<OwnerLog>> = const { RefCell::new(None) };
+    // Snapshots in consumption order for the single block under audit.
+    static CUT_SCANS: RefCell<Option<VecDeque<Cut>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn record_cut(cut: &Cut) {
+    CUT_SCANS.with_borrow_mut(|scans| {
+        if let Some(log) = scans {
+            log.push_back(cut.clone());
+        }
+    });
 }
 
 // A module has one namespace for the owner scan, checkpoint resolution
@@ -71,6 +81,7 @@ pub(crate) fn record_owners<'a>(
 struct Scan {
     code: String,
     indexed_code: String,
+    snapshot: String,
     result: Option<bool>,
     owner_rows: String,
     live: bool,
@@ -498,7 +509,9 @@ impl Shapes {
             .collect();
         let mut proven = BTreeSet::new();
         let mut rows = vec![];
+        CUT_SCANS.set(Some(VecDeque::new()));
         super::rewind_flow(world, statements, tail.as_deref(), &mut proven, &mut rows);
+        let mut cuts = CUT_SCANS.take().unwrap();
         let mut accepted = rows.is_empty();
         let mut block_owners = BTreeMap::new();
         let mut has_rewind = false;
@@ -542,6 +555,24 @@ impl Shapes {
             };
             let code = inputs("directSteps");
             let indexed_code = inputs("indexedSteps");
+            // Inspect the cut before Rust invalidates the names. Check
+            // both membership and absence over the entire interned scope,
+            // including aliases that have since been shadowed.
+            let expected = if result.is_some() {
+                let cut = cuts.pop_front().expect("missing snapshot for a direct cut");
+                let brand = self.label(cut.cap.label.as_deref().unwrap());
+                let mut young: Vec<_> = cut.young.iter().map(|n| self.label(n)).collect();
+                young.sort_unstable();
+                let writes: Vec<_> = cut.writes.iter().map(|s| (s.start, s.end)).collect();
+                format!("some ({brand}, {young:?}, {writes:?})")
+            } else {
+                "none".to_owned()
+            };
+            let snapshot = format!(
+                "(rustMarks {symbols} [{}] {name}).map (fun c => (c.cap, (List.range {}).filter c.young, c.writes)) = {expected}",
+                prior.join(", "),
+                self.labels.len()
+            );
             let cap = self.label(ty_of(world, arg).and_then(super::watermark_label).unwrap());
             let owner = tables
                 .iter()
@@ -553,12 +584,14 @@ impl Shapes {
             scans.push(Scan {
                 code,
                 indexed_code,
+                snapshot,
                 result,
                 owner_rows: owner.rows.clone(),
                 live: owner.rejected,
             });
         }
         assert!(proven.is_empty());
+        assert!(cuts.is_empty());
         if has_rewind {
             let statements = entries
                 .into_iter()
@@ -571,7 +604,7 @@ impl Shapes {
                 .collect::<Vec<_>>();
             blocks.push(BlockScan {
                 code: format!(
-                    "flowScan {} [] noDead [{}]",
+                    "(let k : RegionSymbols := {}; let block : List FlowStatement := [{}]; (rustScan k (fun _ => none) noDead block, flowScan k [] noDead block))",
                     self.symbols(),
                     statements.join(", ")
                 ),
@@ -759,7 +792,7 @@ fn checked_type_trees_agree_with_lean() {
     assert!(passed > 0 && passed < blocks.len());
     eprintln!("auditing {} full blocks ({passed} accepted)", blocks.len());
     for BlockScan { code, accepted } in blocks {
-        writeln!(audit, "example : {code} = {accepted} := rfl").unwrap();
+        writeln!(audit, "example : {code} = ({accepted}, {accepted}) := rfl").unwrap();
     }
     let rejected = owners.iter().filter(|table| table.rejected).count();
     assert!(rejected > 0 && rejected < owners.len());
@@ -792,11 +825,13 @@ fn checked_type_trees_agree_with_lean() {
     for Scan {
         code,
         indexed_code,
+        snapshot,
         result,
         owner_rows,
         live,
     } in scans
     {
+        writeln!(audit, "example : {snapshot} := rfl").unwrap();
         let expected = result.map_or_else(|| "none".to_owned(), |ok| format!("some ({ok}, {ok})"));
         writeln!(audit, "example : sourceVerdicts {code} = {expected} := rfl").unwrap();
         if live && result == Some(true) {

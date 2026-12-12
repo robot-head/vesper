@@ -755,6 +755,7 @@ fn mark_operation<'a>(world: &crate::check::World, e: &'a Expr) -> Option<(&'a s
 /// A cut in a lexical block. Values created between the cut and the rewind
 /// that can reach the region are treated as young unless proven aliases of
 /// an older binding. Reject writes through which they could escape the cut.
+#[cfg_attr(test, derive(Clone))]
 struct Cut {
     cap: Effect,
     young: std::collections::BTreeSet<String>,
@@ -928,6 +929,8 @@ fn rewind_flow(
             && let Some(cut) = marks.remove(mark)
         {
             proven.insert(e.span.start);
+            #[cfg(test)]
+            proof::record_cut(&cut);
             for write in cut.writes {
                 out.push(
                     Diagnostic::new(
