@@ -92,44 +92,44 @@ impl Shapes {
 
     // Keep every use, including locally bound occurrences that share a
     // spelling with a captured name. The kernel computes the free set.
-    fn uses(&mut self, world: &World, e: &Expr) -> String {
+    fn tree(&mut self, world: &World, e: &Expr) -> String {
         fn sequence(parts: impl Iterator<Item = String>) -> String {
             parts
                 .reduce(|a, b| format!("(.both {a} {b})"))
                 .unwrap_or_else(|| ".empty".into())
         }
 
-        match &e.kind {
+        let children = match &e.kind {
             ExprKind::Literal(_) | ExprKind::Continue => ".empty".into(),
             ExprKind::Name(n) => format!("(.name {} {})", self.label(n), self.expression(world, e)),
-            ExprKind::Tuple(es) => sequence(es.iter().map(|v| self.uses(world, v))),
+            ExprKind::Tuple(es) => sequence(es.iter().map(|v| self.tree(world, v))),
             ExprKind::Struct { fields, .. } => {
-                sequence(fields.iter().map(|(_, v)| self.uses(world, v)))
+                sequence(fields.iter().map(|(_, v)| self.tree(world, v)))
             }
             ExprKind::Block { statements, tail } => {
-                let tail = sequence(tail.iter().map(|v| self.uses(world, v)));
+                let tail = sequence(tail.iter().map(|v| self.tree(world, v)));
                 statements.iter().rev().fold(tail, |rest, s| match s {
                     Statement::Let { pat, value, .. } => format!(
                         "(.both {} (.scope {:?} {rest}))",
-                        self.uses(world, value),
+                        self.tree(world, value),
                         self.names([pat])
                     ),
-                    Statement::Expr(v) => format!("(.both {} {rest})", self.uses(world, v)),
+                    Statement::Expr(v) => format!("(.both {} {rest})", self.tree(world, v)),
                 })
             }
             ExprKind::Call { callee, args, .. } => sequence(
                 std::iter::once(callee.as_ref())
                     .chain(args.iter().map(|arg| &arg.expr))
-                    .map(|v| self.uses(world, v)),
+                    .map(|v| self.tree(world, v)),
             ),
-            ExprKind::Field(v, _) | ExprKind::Try(v) | ExprKind::Unary(_, v) => self.uses(world, v),
+            ExprKind::Field(v, _) | ExprKind::Try(v) | ExprKind::Unary(_, v) => self.tree(world, v),
             ExprKind::Index(a, b)
             | ExprKind::Binary(_, a, b)
             | ExprKind::Assign(_, a, b)
             | ExprKind::Range {
                 start: a, end: b, ..
             } => {
-                format!("(.both {} {})", self.uses(world, a), self.uses(world, b))
+                format!("(.both {} {})", self.tree(world, a), self.tree(world, b))
             }
             ExprKind::If {
                 condition,
@@ -137,33 +137,36 @@ impl Shapes {
                 otherwise,
             } => format!(
                 "(.both {} (.choice {} {}))",
-                self.uses(world, condition),
-                self.uses(world, then),
-                sequence(otherwise.iter().map(|v| self.uses(world, v))),
+                self.tree(world, condition),
+                self.tree(world, then),
+                sequence(otherwise.iter().map(|v| self.tree(world, v))),
             ),
             ExprKind::Match { value, arms } => {
-                let cases = arms.iter().fold(".empty".to_owned(), |rest, (pat, v)| {
-                    format!(
-                        "(.choice (.scope {:?} {}) {rest})",
-                        self.names([pat]),
-                        self.uses(world, v)
-                    )
-                });
-                format!("(.both {} {cases})", self.uses(world, value))
+                let cases = arms
+                    .iter()
+                    .rev()
+                    .fold(".empty".to_owned(), |rest, (pat, v)| {
+                        format!(
+                            "(.choice (.scope {:?} {}) {rest})",
+                            self.names([pat]),
+                            self.tree(world, v)
+                        )
+                    });
+                format!("(.both {} {cases})", self.tree(world, value))
             }
-            ExprKind::Loop(body) => format!("(.loop {})", self.uses(world, body)),
+            ExprKind::Loop(body) => format!("(.loop {})", self.tree(world, body)),
             ExprKind::For { pat, iter, body } => format!(
                 "(.both {} (.loop (.scope {:?} {})))",
-                self.uses(world, iter),
+                self.tree(world, iter),
                 self.names([pat]),
-                self.uses(world, body)
+                self.tree(world, body)
             ),
             ExprKind::Break(v) | ExprKind::Return(v) => {
-                sequence(v.iter().map(|v| self.uses(world, v)))
+                sequence(v.iter().map(|v| self.tree(world, v)))
             }
             ExprKind::Closure { params, body, .. } => {
                 let ns: Vec<_> = params.iter().map(|p| self.label(&p.name)).collect();
-                format!("(.scope {ns:?} {})", self.uses(world, body))
+                format!("(.scope {ns:?} {})", self.tree(world, body))
             }
             ExprKind::Handle {
                 state,
@@ -172,20 +175,64 @@ impl Shapes {
                 ops,
                 ..
             } => {
-                let init = sequence(state.iter().map(|(_, v)| self.uses(world, v)));
+                let init = sequence(state.iter().map(|(_, v)| self.tree(world, v)));
                 let clauses = sequence(std::iter::once(ret.as_ref()).chain(ops).map(|c| {
                     format!(
                         "(.scope {:?} {})",
                         self.names(&c.pats),
-                        self.uses(world, &c.body)
+                        self.tree(world, &c.body)
                     )
                 }));
                 format!(
                     "(.both {init} (.both {} {clauses}))",
-                    self.uses(world, body)
+                    self.tree(world, body)
                 )
             }
-        }
+        };
+        // Export the callee and all actuals, including the mode of
+        // each argument. Lean reconstructs the implicit writes.
+        let op = match &e.kind {
+            ExprKind::Assign(_, _, rhs) => format!(".assign {}", self.expression(world, rhs)),
+            ExprKind::Closure { .. } => format!(".closure {}", self.expression(world, e)),
+            ExprKind::Handle {
+                state: Some((_, init)),
+                ..
+            } => {
+                format!(".handler {}", self.expression(world, init))
+            }
+            ExprKind::Call { callee, args, .. } => {
+                let target = match &callee.kind {
+                    ExprKind::Name(n) if world.functions.contains_key(n) => ".globalFn".to_owned(),
+                    ExprKind::Name(_) => format!("(.localFn {})", self.expression(world, callee)),
+                    ExprKind::Field(obj, op) => format!(
+                        "(.method {} {})",
+                        self.expression(world, obj),
+                        matches!(op.as_str(), SET_OPERATION | INSERT_OPERATION)
+                    ),
+                    _ => format!("(.indirect {})", self.expression(world, callee)),
+                };
+                let actuals = args
+                    .iter()
+                    .map(|arg| {
+                        format!(
+                            "({}, {})",
+                            self.expression(world, &arg.expr),
+                            arg.pass == Pass::Inout
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                format!(".call {target} [{}]", actuals.join(", "))
+            }
+            _ => return children,
+        };
+        format!(
+            "(.node ({}, {}) ({op}) {children})",
+            e.span.start, e.span.end
+        )
+    }
+
+    fn uses(&mut self, world: &World, e: &Expr) -> String {
+        format!("(ScopedExpr.reads {})", self.tree(world, e))
     }
 
     // Export syntax and types, leaving brand tests and the decision about
@@ -267,11 +314,7 @@ impl Shapes {
     }
 
     fn step(&mut self, world: &World, (pat, e): Entry<'_>) -> String {
-        let mut sites = Vec::new();
-        visit_expr(e, &mut |node| sites.extend(self.sites(world, node)));
-        let tree = sites.into_iter().fold(".pure".to_owned(), |acc, site| {
-            format!("(.seq (.write ({site})) {acc})")
-        });
+        let tree = format!("(ScopedExpr.effects {})", self.tree(world, e));
         let pattern = pat.map_or_else(|| "(.group [])".to_owned(), |p| self.binder(p));
         let rhs = self.initializer(world, e);
         let checkpoint = if let Some(PatternKind::Bind(name)) = pat.map(|p| &p.kind)
@@ -357,6 +400,7 @@ fn checked_type_trees_agree_with_lean() {
     let mut cases = BTreeSet::new();
     let mut scopes = BTreeSet::new();
     let mut decisions = BTreeSet::new();
+    let mut locations = BTreeSet::new();
     let mut scans = Vec::new();
     let mut count = 0;
     for entry in std::fs::read_dir("tests/regions").unwrap() {
@@ -398,6 +442,8 @@ fn checked_type_trees_agree_with_lean() {
                     writes: vec![],
                 };
                 cut.observe(&world, body);
+                let spans: Vec<_> = cut.writes.iter().map(|s| (s.start, s.end)).collect();
+                locations.insert((shapes.tree(&world, body), id, spans));
                 visit_expr(body, &mut |e| {
                     let sites = shapes.sites(&world, e);
                     if !sites.is_empty() {
@@ -425,6 +471,15 @@ fn checked_type_trees_agree_with_lean() {
         writeln!(audit, "example : (let t : TypedUses := {tree}; let ns : List Nat := {free:?}; let raw := t.walk []; raw.all ns.contains && ns.all raw.contains) = true := rfl").unwrap();
     }
     assert!(decisions.iter().any(|(_, _, observed)| *observed));
+    assert!(locations.iter().any(|(_, _, locs)| !locs.is_empty()));
+    eprintln!("auditing {} ordered write-location lists", locations.len());
+    for (tree, id, spans) in locations {
+        writeln!(
+            audit,
+            "example : ScopedExpr.locations {id} {tree} = {spans:?} := rfl"
+        )
+        .unwrap();
+    }
     assert!(decisions.iter().any(|(_, _, observed)| !observed));
     eprintln!("auditing {} distinct write decisions", decisions.len());
     for (sites, id, observed) in decisions {
