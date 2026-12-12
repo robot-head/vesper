@@ -11,6 +11,7 @@ pub(super) fn check(exe: &Path, compiler: &Path) {
     let workspace = packages.join("workspace/app");
     let models = packages.join("accept/models_across_modules");
     let traits = packages.join("accept/traits_across_modules");
+    let boxed = packages.join("accept/trait_model_namespaces");
     let unhandled = packages.join("accept/telemetrable_across_modules");
     let recursive = fixtures().join("fib");
     let handled = fixtures().join("option_required_effect");
@@ -38,11 +39,13 @@ pub(super) fn check(exe: &Path, compiler: &Path) {
         (&wide_constants, "main", "42\n"),
     ];
     // The published Stage 2 native JIT refuses these definitions. Its
-    // replacement must preserve the mutable element aliases as Rust does.
+    // replacement must preserve mutable element aliases and dispatch
+    // boxed trait methods as Rust does.
     if Backend::from_environment().unwrap() == Backend::Sh7 {
         cases.extend([
             (&float_views, "main", "42\n"),
             (&aggregate_views, "main", "42\n"),
+            (&boxed, "main", "42\n"),
         ]);
     }
     for flags in OPTIMIZER_FLAGS {
