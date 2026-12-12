@@ -22,7 +22,9 @@ use @vesper/check-core-typing::exprs::{
 use @vesper/check-core-typing::methods::{
     conversion_of,
     is_conversion,
+    is_method,
     is_seq_or_slice,
+    is_text,
     shared_view_base,
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, substitute, vars_new};
@@ -192,6 +194,10 @@ pub const FINDING_LOAN: u8 = 6;
 pub const FINDING_OVERLAP: u8 = 15;
 // A write, `inout` loan or move of the place a bound view is taken of (E1531).
 pub const FINDING_VIEW_SOURCE: u8 = 16;
+// `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
+// place, or moves it.
+pub const VIEW_SOURCE_WRITTEN: u64 = 0;
+pub const VIEW_SOURCE_MOVED: u64 = 1;
 
 // `moved_start` of a binding whose consumption has several causes (both
 // branches of an `if` consumed it): a later use cannot name them.
@@ -662,7 +668,7 @@ pub fn names_inside(in ck: Ck, root: u32, start: u64, end: u64) -> bool {
 }
 
 // Whether the symbol `name` is `<type>::method`.
-pub fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
+pub fn names_method(in ck: Ck, name: u32, method: u32) -> bool {
     let mut full = ChunkSeq::new[u8]();
     ck.ctx.names.write(name, inout full);
     let mut tail = ChunkSeq::new[u8]();
@@ -682,7 +688,7 @@ pub fn names_method(inout ck: Ck, name: u32, method: u32) -> bool {
 
 // Whether `ty` is a builtin text or sequence type, whose methods core
 // typing checks itself.
-pub fn builtin_receiver(inout ck: Ck, ty: u32) -> bool {
+pub fn builtin_receiver(in ck: Ck, ty: u32) -> bool {
     if ty == NONE32 {
         return false;
     }
@@ -1561,7 +1567,7 @@ pub fn param_pass_of(in ck: Ck, f: u32, i: u64) -> u8 {
 
 // The one method `<receiver type>::method` (a `fns` index), or NONE32.
 pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
-    if receiver == NONE32 || builtin_receiver(inout ck, receiver) {
+    if receiver == NONE32 || builtin_receiver(in ck, receiver) {
         return NONE32;
     }
     let node = ck.ctx.types.node(receiver);
@@ -1575,7 +1581,7 @@ pub fn method_fn(inout ck: Ck, receiver: u32, method: u32) -> u32 {
     let mut found = NONE32;
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != NONE32 || !names_method(inout ck, sig.name, method) {
+        if sig.effect != NONE32 || !names_method(in ck, sig.name, method) {
             continue;
         }
         let mut full = ChunkSeq::new[u8]();
@@ -1709,6 +1715,15 @@ fn lent_seq_method(inout ck: Ck, receiver: u32, method: u32) -> bool {
             || name_is(inout ck, method, SEQ_LEN))
 }
 
+// The builtin text methods that cannot fail: the others are prelude functions
+// with a `Fail` effect row (`char_at`) and stay abortable checkpoints.
+fn infallible_text_method(in ck: Ck, method: u32) -> bool {
+    is_method(in ck, method, "len")
+        || is_method(in ck, method, "is_empty")
+        || is_method(in ck, method, "as_bytes")
+        || is_method(in ck, method, "as_str")
+}
+
 fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD && region_call_at(in ck, ex.start, ex.end) {
@@ -1772,9 +1787,12 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         }
         if f != NONE32 {
             effectful = abortable_call(in ck, f);
-        } else if !reported && is_seq_or_slice(in ck, receiver_ty) {
+        } else if !reported
+            && (is_seq_or_slice(in ck, receiver_ty)
+                || (is_text(in ck, receiver_ty) && infallible_text_method(in ck, callee.y)))
+        {
             // A builtin method of a sequence or slice has no effect row of its
-            // own: its failures are `P` rows.
+            // own: its failures are `P` rows; so are a text's length and views.
             effectful = false;
         }
         if lent {
@@ -2453,7 +2471,7 @@ fn opaque(inout ck: Ck, inout st: Proof, ex: Ex) {
 fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect != ex.y || !names_method(inout ck, sig.name, op) {
+        if sig.effect != ex.y || !names_method(in ck, sig.name, op) {
             continue;
         }
         if i == widen_u64(sig.param_count) && ex.z != NONE32 {
@@ -2472,7 +2490,7 @@ fn clause_pass(inout ck: Ck, ex: Ex, op: u32, i: u64) -> (u8, u32, bool) {
 fn declares_operation(inout ck: Ck, ex: Ex, op: u32) -> bool {
     for f in 0..ck.fns.len() {
         let sig = ck.fsig(wrapping_u32(f));
-        if sig.effect == ex.y && names_method(inout ck, sig.name, op) {
+        if sig.effect == ex.y && names_method(in ck, sig.name, op) {
             return true;
         }
     }
@@ -2883,14 +2901,69 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
 }
 
-// Whether the checked function spanning `lo..hi` has an expression or a
-// parameter (its own or a closure's) that is linear, or a handler.
-pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
+// What `linear_function` reads of the checker, flat: each read of an
+// expression, statement or parameter record copies it, and the question is
+// asked of every checked function over all of them.
+pub struct LinearFacts {
+    ex_starts: ChunkSeq[u64],
+    ex_ends: ChunkSeq[u64],
+    // The value and type of each `let` whose annotation is not left to inference.
+    let_values: ChunkSeq[u32],
+    let_types: ChunkSeq[u32],
+    // Start, end and type of each parameter.
+    params: ChunkSeq[u64],
+}
+
+// The words of one parameter in `LinearFacts::params`.
+const PARAM_FACT_WIDTH: u64 = 3;
+const PARAM_FACT_END: u64 = 1;
+const PARAM_FACT_TYPE: u64 = 2;
+
+pub fn linear_facts(in ck: Ck) -> LinearFacts {
+    let mut ex_starts: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
+    let mut ex_ends: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](ck.exs.len());
     for i in 0..ck.exs.len() {
         let ex = ck.ex(wrapping_u32(i));
-        if ex.start < lo || ex.end > hi {
+        ex_starts.push(ex.start);
+        ex_ends.push(ex.end);
+    }
+    let mut let_values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut let_types: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    for i in 0..ck.stmts.len() {
+        let s = match ck.stmts.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => continue,
+        };
+        if !s.is_let || is_infer(in ck, s.ty) {
             continue;
         }
+        let_values.push(s.value);
+        let_types.push(s.ty);
+    }
+    let mut params: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        params.push(p.start);
+        params.push(p.end);
+        params.push(widen_u64(p.ty));
+    }
+    LinearFacts {
+        ex_starts: ex_starts,
+        ex_ends: ex_ends,
+        let_values: let_values,
+        let_types: let_types,
+        params: params
+    }
+}
+
+// Whether the checked function spanning `lo..hi` has an expression or a
+// parameter (its own or a closure's) that is linear, or a handler.
+pub fn linear_function(inout ck: Ck, in facts: LinearFacts, lo: u64, hi: u64) -> bool {
+    for i in 0..facts.ex_starts.len() {
+        if u64_at(in facts.ex_starts, i) < lo || u64_at(in facts.ex_ends, i) > hi {
+            continue;
+        }
+        let ex = ck.ex(wrapping_u32(i));
         // A handler binds its continuation, linear for a linear effect. A
         // capability effect has none: `Checker::handle` rejects it (E0701)
         // before it types the body or the clauses.
@@ -2920,22 +2993,32 @@ pub fn linear_function(inout ck: Ck, lo: u64, hi: u64) -> bool {
     }
     // A `let` whose annotation is linear binds a linear value whatever its value
     // is typed (an unknown annotated type, or a mismatched value).
-    for i in 0..ck.stmts.len() {
-        let s = match ck.stmts.try_get(i) {
-            Option::Some(s) => s,
-            Option::None => continue,
+    for j in 0..facts.let_values.len() {
+        // A value outside the expressions reads as an expression at 0..0.
+        let value = widen_u64(u32_at(in facts.let_values, j));
+        let (start, end) = if value < facts.ex_starts.len() {
+            (u64_at(in facts.ex_starts, value), u64_at(in facts.ex_ends, value))
+        } else {
+            (0, 0)
         };
-        if !s.is_let || is_infer(in ck, s.ty) {
-            continue;
-        }
-        let value = ck.ex(s.value);
-        if value.start >= lo && value.end <= hi && lin_of(inout ck, lo, s.ty) == LIN_YES {
+        if start >= lo
+            && end <= hi
+            && lin_of(inout ck, lo, u32_at(in facts.let_types, j)) == LIN_YES
+        {
             return true;
         }
     }
-    for i in 0..ck.params.len() {
-        let p = ck.param(i);
-        if p.start >= lo && p.end <= hi && lin_of(inout ck, lo, p.ty) != LIN_NO {
+    for i in 0..facts.params.len() / PARAM_FACT_WIDTH {
+        let base = wrapping_mul(i, PARAM_FACT_WIDTH);
+        if u64_at(in facts.params, base) >= lo
+            && u64_at(in facts.params, wrapping_add(base, PARAM_FACT_END)) <= hi
+            && lin_of(
+                inout ck,
+                lo,
+                wrapping_u32(u64_at(in facts.params, wrapping_add(base, PARAM_FACT_TYPE)))
+            )
+                != LIN_NO
+        {
             return true;
         }
     }
@@ -3007,6 +3090,31 @@ fn append_moves(inout into: HandlerMoves, in from: HandlerMoves) {
     }
 }
 
+// The last expression inside `lo..hi`, or NONE32. These two scans take the
+// checker `in`, so Stage 2 frees what they allocate; inline in `proof_run`
+// (which takes it `inout`) they read a record for every expression of the
+// module per linear function: 2 MiB each, 1 GB on parse-words.
+fn last_expr_inside(in ck: Ck, lo: u64, hi: u64) -> u32 {
+    let mut last = NONE32;
+    for i in 0..ck.exs.len() {
+        if ck.ex_start(wrapping_u32(i)) >= lo && ck.ex_end(wrapping_u32(i)) <= hi {
+            last = wrapping_u32(i);
+        }
+    }
+    last
+}
+
+// Whether an expression inside `lo..hi` starts before `start`.
+fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let at = ck.ex_start(wrapping_u32(i));
+        if at >= lo && ck.ex_end(wrapping_u32(i)) <= hi && at < start {
+            return true;
+        }
+    }
+    false
+}
+
 fn proof_run(
     inout ck: Ck,
     in user: ChunkSeq[u8],
@@ -3028,12 +3136,7 @@ fn proof_run(
         }
     }
     if body == NONE32 {
-        for i in 0..ck.exs.len() {
-            let ex = ck.ex(wrapping_u32(i));
-            if ex.start >= lo && ex.end <= hi {
-                body = wrapping_u32(i);
-            }
-        }
+        body = last_expr_inside(in ck, lo, hi);
     }
     if body == NONE32 {
         return true;
@@ -3093,12 +3196,9 @@ fn proof_run(
             moved_end: 0
         });
     }
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(wrapping_u32(i));
-        if ex.start >= lo && ex.end <= hi && ex.start < root.start {
-            // An expression of the function outside its body.
-            return false;
-        }
+    // An expression of the function outside its body.
+    if expr_before_inside(in ck, lo, hi, root.start) {
+        return false;
     }
     walk(inout ck, inout st, body, true);
     exhaust_report(inout ck, inout st, 0, root.start, root.end);
