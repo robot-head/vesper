@@ -235,6 +235,27 @@ const fn helper() -> u32 { 0 }
 }
 
 #[test]
+fn array_parameters_decay_after_typedef_resolution() {
+    let m = readers::analyze_header(
+        "h",
+        "typedef uint32_t Words[4]; typedef Words Block;
+         void fill(Words words); void paint(Block block); void direct(uint32_t words[4]);
+         void sized(Block block, size_t count); void single(uint32_t *word);",
+        Limits::default(),
+    )
+    .unwrap();
+    for name in ["fill", "paint", "direct"] {
+        assert!(m.function(name).is_none());
+        assert!(m.refusals.iter().any(|r| r.item == format!("fn {name}")
+            && r.reason == vesper_migrate::RefusalReason::ArrayWithoutLength));
+    }
+    let sized = &m.function("sized").unwrap().params;
+    assert_eq!(sized.len(), 1);
+    assert_eq!(sized[0].ty, "Option[CSlice[u32]]");
+    assert!(m.function("single").is_some());
+}
+
+#[test]
 fn c_typedef_array_keeps_the_bound() {
     let m = readers::analyze_header(
         "h",
