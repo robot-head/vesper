@@ -977,7 +977,8 @@ fn checked_request_label(in f: Facts, in l: L, label: u32, name: u32) -> u32 {
         // is empty for an unlabelled request.
         let text = ctx_text(in l.ctx.names, sym);
         let mut start = NONE64;
-        for i in LINT_LATENT_PREFIX.as_bytes().len()..text.len() {
+        let prefix = LINT_LATENT_PREFIX.as_bytes();
+        for i in prefix.len()..text.len() {
             if text.try_get(i).unwrap_or(0) == LABEL_SEPARATOR {
                 if start == NONE64 {
                     start = wrapping_add(i, 1);
@@ -1194,6 +1195,10 @@ fn put_actions(
                             }
                         }
                     }
+                } else if injected_option_method(in l, callee, in text.as_slice()) {
+                    // These prelude methods consume only copy values. Their
+                    // argument reads are already present in the caller.
+                    continue;
                 } else {
                     let split = split_qualified(in text.as_slice());
                     if split == NONE64 {
@@ -1686,13 +1691,46 @@ pub fn lint_facts_in_graph(in a: Ast, inout w: LintWorld) -> LintFacts {
     checked_lint_facts(in a, inout w)
 }
 
+// The checker injects the four Option methods together. Exclude these
+// synthetic definitions from the count of authored functions. An explicit
+// impl stays on the ordinary checked call path via user_names.
+fn injected_option_method(in l: L, sym: u32, in text: Slice[u8]) -> bool {
+    if !text.eq(in "Option::unwrap_or".as_bytes())
+        && !text.eq(in "Option::or".as_bytes())
+        && !text.eq(in "Option::is_some".as_bytes())
+        && !text.eq(in "Option::is_none".as_bytes())
+    {
+        return false;
+    }
+    let i = l.ast.fn_index(sym);
+    if i == NONE64 {
+        return false;
+    }
+    let method = l.ast.function(i);
+    let ty = l.ctx.types.node(method.effects);
+    if !method.has_body || ty.kind != TyKind::Row {
+        return false;
+    }
+    let row = l.ctx.types.row(ty.r2);
+    row.n == 0 && row.tail == 0
+}
+
+// A Str parameter introduces the string prelude, including methods with
+// nonempty effects. Exclude only their synthetic definitions from the count.
+// Calls still go through put_actions and must account for their effects.
+fn string_prelude_name(in text: Slice[u8]) -> bool {
+    let str = "Str::".as_bytes();
+    let string = "String::".as_bytes();
+    (text.len() > str.len() && text[0..str.len()].eq(in str))
+        || (text.len() > string.len() && text[0..string.len()].eq(in string))
+}
+
 fn checked_lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     if !lint_types_within_depth(in w.l.ctx.types) {
         return declined(LINT_DECLINED_TYPE_COMPLEXITY);
     }
     let ids = sorted_entries(in a);
-    // The world's functions are the module's own: the lowered program has
-    // those and the functions lifted from closures and handlers, nothing else.
+    // Separate authored functions from lifts and injected methods.
     let mut user_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..ids.len() {
         let t = entry_name(in a, ids.try_get(i).unwrap_or(0));
@@ -1703,7 +1741,11 @@ fn checked_lint_facts(in a: Ast, inout w: LintWorld) -> LintFacts {
     for i in 0..w.l.ast.fns.len() {
         let f = w.l.ast.function(i);
         let t = ctx_text(in w.l.ctx.names, f.name);
-        if !has_prefix_dollar(in t.as_slice()) {
+        if !has_prefix_dollar(in t.as_slice())
+            && !((injected_option_method(in w.l, f.name, in t.as_slice())
+                || string_prelude_name(in t.as_slice()))
+                && !lists_name(in user_names.as_slice(), in t.as_slice()))
+        {
             named = wrapping_add(named, 1);
         }
     }

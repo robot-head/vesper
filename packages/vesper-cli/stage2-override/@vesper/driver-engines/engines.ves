@@ -12,11 +12,12 @@ use @vesper/cli-commands::{
 };
 use @vesper/cli-commands::fmt::{lint_candidate_formats};
 use @vesper/doc-engine::{doc_packed, error_envelope};
+use @vesper/driver-front::{lint_verified_source};
 use @vesper/driver-front::host::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/forge-engine::{forge_source};
 use @vesper/lint-engine::{
     MAX_SOURCE_BYTES, SOURCE_LIMIT, lint_preflight_refusal, lint_prepare_with_provenance,
-    lint_prepare_with_target, lint_refusal, read_generated_ranges
+    lint_prepare_with_target, lint_verified_contracts, lint_refusal, read_generated_ranges
 };
 use @vesper/lsp-session::{publish_diagnostics, session_request};
 use @vesper/test-engine::{run_unit_tests};
@@ -262,6 +263,21 @@ pub fn lint_run(
     } else {
         let refusal = lint_refusal(in source.bytes.as_slice());
         if refusal.found {
+            if !fix && !lint_preflight_refusal(in source.bytes.as_slice()).found {
+                if let Option::Some(erased) = lint_verified_source(in source.bytes.as_slice()) {
+                    let generated = read_generated_ranges(in path, source.bytes.len());
+                    let proof = lint_verified_contracts(
+                        in source.bytes.as_slice(),
+                        in erased.as_bytes(),
+                        json,
+                        in config_text.as_str(),
+                        in generated.as_slice()
+                    );
+                    if !proof.declined && proof.error.as_bytes().len() == 0 {
+                        return lint_output(in proof.stdout.as_slice(), proof.denied);
+                    }
+                }
+            }
             return lint_invalid_bytes(
                 json,
                 in refusal.error.as_slice(),
@@ -289,6 +305,8 @@ pub fn lint_run(
             in config_text.as_str(),
             fix,
             semver_safe,
+            true,
+            file_readonly(source.id) != Option::None,
             inout expected_expansion
         ) {
             Option::Some(report) => report,
@@ -393,12 +411,20 @@ fn lint_batch(
     }
     let root = directory.as_slice();
     let mut paths = ChunkSeq::with_capacity[u8](MAX_LINT_PATH_BYTES);
+    let mut buffers = batch_buffers();
+    let manifest_file = match read_lint_file(in manifest, true) {
+        Result::Ok(value) => value,
+        Result::Err(message) =>
+            return lint_invalid_bytes(json, in message.as_slice(), true, in config_path),
+    };
     let has_sugar = match lint_package_paths(
         in root,
         in target,
         windows,
         inout paths,
-        MAX_LINT_PATH_BYTES
+        MAX_LINT_PATH_BYTES,
+        in manifest_file.bytes.as_slice(),
+        inout buffers
     ) {
         Result::Ok(value) => value,
         Result::Err(message) => return lint_invalid(json, in message, true, in config_path),
@@ -408,8 +434,11 @@ fn lint_batch(
     let mut edits = ChunkSeq::new[PackageEdit]();
     let mut details = ChunkSeq::new[u8]();
     let mut denied = false;
-    let mut buffers = batch_buffers();
     for i in 0..count {
+        // One manifest diagnostic per capability, even in multi-file packages.
+        if i != 0 {
+            buffers.unused.clear();
+        }
         let size = paths.as_slice().try_read_u64_le(at).unwrap_or(0);
         let start = wrapping_add(at, LINT_WORD_BYTES);
         at = wrapping_add(start, size);
@@ -434,6 +463,7 @@ fn lint_batch(
             in config_text,
             fix,
             semver_safe,
+            file_readonly(original.id) != Option::None,
             inout buffers
         ) {
             if buffers.error.len() != 0 {

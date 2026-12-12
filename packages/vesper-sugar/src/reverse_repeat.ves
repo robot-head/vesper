@@ -137,6 +137,7 @@ fn append_number(inout result: ChunkSeq[u8], number: u64) {
 copy struct RepeatExtent {
     root: u64,
     rows: u64,
+    sibling_slot: u64,
 }
 
 pub fn nested_variant(variant: u64) -> (u64, u64) {
@@ -273,95 +274,98 @@ fn call_token(in toks: Toks, at: u64) -> bool {
     kind(in toks, at) == k_lower() && kind(in toks, inc(at)) == k_l_paren()
 }
 
-fn call_anchors(in template: ChunkSeq[u8], in tt: Toks) -> Option[(u64, u64)] {
-    for at in 0..len(in tt) {
-        if repeat_start(in tt, at) {
-            let outer = repetition(in tt, at)?;
-            if !call_token(in tt, outer.first) {
+// Each level can be introduced by its own distinct call. An anchor
+// nominates a width only. The specialized template still has to match
+// every delimiter, argument, pass mode and intervening statement.
+fn call_anchors(in template: ChunkSeq[u8], in tt: Toks, outer: Repeat) -> Option[ChunkSeq[u64]] {
+    let mut anchors = ChunkSeq::new[u64]();
+    let mut group = outer;
+    while anchors.len() < MAX_REVERSE_REPEAT_DEPTH {
+        if !call_token(in tt, group.first) {
+            return Option::None;
+        }
+        for prior in anchors.as_slice() {
+            if same_text(in template, in tt, prior, in template, in tt, group.first) {
                 return Option::None;
             }
-            for inside in outer.first..outer.close {
-                if repeat_start(in tt, inside) {
-                    let inner = repetition(in tt, inside)?;
-                    if call_token(in tt, inner.first)
-                        && !same_text(
-                            in template,
-                            in tt,
-                            outer.first,
-                            in template,
-                            in tt,
-                            inner.first
-                        )
-                    {
-                        return Option::Some((outer.first, inner.first));
-                    }
-                    return Option::None;
-                }
-            }
         }
+        anchors.push(group.first);
+        let mut at = group.first;
+        while at < group.close && !repeat_start(in tt, at) {
+            at = tree_end(in tt, at);
+        }
+        if at == group.close {
+            break;
+        }
+        group = repetition(in tt, at)?;
     }
-    Option::None
+    if anchors.len() >= 2 {
+        Option::Some(anchors)
+    } else {
+        Option::None
+    }
 }
 
-fn statement_extent(
+fn statement_shape(
     in source: ChunkSeq[u8],
     in toks: Toks,
     opener: u64,
     in template: ChunkSeq[u8],
     in tt: Toks,
-    outer: u64,
-    inner: u64,
+    in anchors: ChunkSeq[u64],
     inout budget: u64
-) -> Option[(u64, u64)] {
+) -> Option[ChunkSeq[u64]] {
+    let mut shape = ChunkSeq::new[u64]();
+    let mut path = ChunkSeq::new[u64]();
+    path.push(0);
+    shape.push(0);
+    shape.push(0);
     let limit = sub(tree_end(in toks, opener), 1);
     let mut at = inc(opener);
-    let mut arity: u64 = 0;
-    let mut width: u64 = 0;
-    let mut reversed: u64 = 0;
-    let mut wide = false;
     while at < limit && budget != 0 {
         budget = sub(budget, 1);
         if call_token(in toks, at) {
-            if same_text(in source, in toks, at, in template, in tt, outer) {
-                if arity == MAX_REVERSE_ARITY {
+            for depth in 0..anchors.len() {
+                if !same_text(in source, in toks, at, in template, in tt, anchors.try_get(depth)?) {
+                    continue;
+                }
+                let parent = path.try_get(depth)?;
+                let width = shape.try_get(inc(parent))?;
+                if width == MAX_REVERSE_ARITY {
                     return Option::None;
                 }
-                if arity != 0 {
-                    reversed = (reversed << NESTED_SLOT_WIDTH) | width;
+                let _ = shape.try_set(inc(parent), inc(width));
+                path.truncate(inc(depth));
+                if inc(depth) < anchors.len() {
+                    if shape.len() / EXTENT_WORDS >= MAX_TREE_PARENTS {
+                        return Option::None;
+                    }
+                    let next = child_coordinate(shape.try_get(parent)?, width);
+                    path.push(shape.len());
+                    shape.push(next);
+                    shape.push(0);
                 }
-                width = 0;
-                arity = inc(arity);
-            } else if same_text(in source, in toks, at, in template, in tt, inner) {
-                if arity == 0 || width == MAX_REVERSE_ARITY {
-                    return Option::None;
-                }
-                width = inc(width);
-                wide = wide || width >= NESTED_RADIX;
+                break;
             }
         }
         at = tree_end(in toks, at);
     }
-    if arity == 0 || budget == 0 || (!wide && arity < NESTED_RADIX) {
-        return Option::None;
+    if budget == 0 || shape.try_get(1)? == 0 {
+        Option::None
+    } else {
+        Option::Some(shape)
     }
-    reversed = (reversed << NESTED_SLOT_WIDTH) | width;
-    Option::Some((arity, packed_rows(reversed, arity)))
 }
 
 // Lists of grouped rows nominate larger arities without enumerating their
 // Cartesian product. The specialized rule and exact forward replay both
 // have to accept the resulting invocation.
-pub fn nested_source_extents(in source: ChunkSeq[u8], in template: ChunkSeq[u8]) -> ChunkSeq[u64] {
+pub fn nested_source_extents(in source: ChunkSeq[u8]) -> ChunkSeq[u64] {
     let mut extents = ChunkSeq::new[u64]();
     let toks = match reverse_tokens(in source) {
         Option::Some(value) => value,
         Option::None => return extents,
     };
-    let tt = match reverse_tokens(in template) {
-        Option::Some(value) => value,
-        Option::None => return extents,
-    };
-    let anchors = call_anchors(in template, in tt);
     let mut budget = NESTED_SHAPE_WORK;
     let mut at: u64 = 0;
     while at < len(in toks) && budget != 0 && (extents.len() >> 1) < MAX_ADAPTIVE_SHAPES {
@@ -374,32 +378,203 @@ pub fn nested_source_extents(in source: ChunkSeq[u8], in template: ChunkSeq[u8])
                     }
                 }
             }
-            if kind(in toks, at) == k_l_brace() {
-                if let Option::Some((outer, inner)) = anchors {
-                    if let Option::Some((arity, rows)) = statement_extent(
-                        in source,
-                        in toks,
-                        at,
-                        in template,
-                        in tt,
-                        outer,
-                        inner,
-                        inout budget
-                    ) {
-                        push_source_extent(arity, rows, inout extents);
-                    }
-                }
-            }
         }
         at = inc(at);
     }
     extents
 }
 
+// A deeper repetition needs an independent width at every parent path.
+// Use the same one-based, four-bit coordinates as the specialized holes.
+// The vector contains (parent coordinate, width) pairs, beginning at root.
+const EXTENT_WORDS: u64 = 2;
+const MIN_TREE_DEPTH: u64 = 3;
+const MAX_TREE_PARENTS: u64 = 128;
+
+fn child_coordinate(parent: u64, row: u64) -> u64 {
+    add(parent << NESTED_SLOT_WIDTH, inc(row))
+}
+
+fn tree_width(in tree: ChunkSeq[u64], parent: u64) -> Option[u64] {
+    for i in 0..tree.len() / EXTENT_WORDS {
+        let at = wrapping_mul(i, EXTENT_WORDS);
+        if tree.try_get(at) == Option::Some(parent) {
+            return tree.try_get(inc(at));
+        }
+    }
+    Option::None
+}
+
+// Determine the fixed prefix in each grouped template row. The repeated
+// suffix can be empty, including after a trailing comma.
+fn row_prefixes(in tt: Toks, outer: Repeat) -> Option[ChunkSeq[u64]] {
+    let mut prefixes = ChunkSeq::new[u64]();
+    let mut group = outer;
+    while prefixes.len() < MAX_REVERSE_REPEAT_DEPTH {
+        prefixes.push(0);
+        if !list_open(kind(in tt, group.first)) || tree_end(in tt, group.first) != group.close {
+            break;
+        }
+        let mut prefix: u64 = 0;
+        let stop = sub(group.close, 1);
+        let mut at = inc(group.first);
+        while at < stop && !repeat_start(in tt, at) {
+            if list_separator(kind(in tt, at)) {
+                prefix = inc(prefix);
+            }
+            at = tree_end(in tt, at);
+        }
+        if at == stop {
+            break;
+        }
+        group = repetition(in tt, at)?;
+        if group.after != stop || prefix > MAX_REVERSE_ARITY {
+            return Option::None;
+        }
+        let position = sub(prefixes.len(), 1);
+        let _ = prefixes.try_set(position, prefix);
+    }
+    if prefixes.len() >= MIN_TREE_DEPTH {
+        Option::Some(prefixes)
+    } else {
+        Option::None
+    }
+}
+
+fn grouped_shape(
+    in toks: Toks,
+    opener: u64,
+    first: u64,
+    in prefixes: ChunkSeq[u64],
+    depth: u64,
+    coordinate: u64,
+    inout shape: ChunkSeq[u64],
+    inout budget: u64
+) -> bool {
+    if shape.len() / EXTENT_WORDS >= MAX_TREE_PARENTS || budget == 0 {
+        return false;
+    }
+    shape.push(coordinate);
+    let width_at = shape.len();
+    shape.push(0);
+    let stop = sub(tree_end(in toks, opener), 1);
+    let mut start = first;
+    let mut width: u64 = 0;
+    while start < stop {
+        let end = item_end(in toks, start, stop, inout budget);
+        if end == start || budget == 0 || width == MAX_REVERSE_ARITY {
+            return false;
+        }
+        if inc(depth) < prefixes.len() {
+            if !list_open(kind(in toks, start)) || tree_end(in toks, start) != end {
+                return false;
+            }
+            let mut inner = inc(start);
+            for _ in 0..prefixes.try_get(depth).unwrap_or(0) {
+                let finish = item_end(in toks, inner, sub(end, 1), inout budget);
+                if finish == inner || finish >= sub(end, 1) {
+                    return false;
+                }
+                inner = inc(finish);
+            }
+            if !grouped_shape(
+                in toks,
+                start,
+                inner,
+                in prefixes,
+                inc(depth),
+                child_coordinate(coordinate, width),
+                inout shape,
+                inout budget
+            ) {
+                return false;
+            }
+        }
+        width = inc(width);
+        start = inc(end);
+    }
+    let _ = shape.try_set(width_at, width);
+    true
+}
+
+pub fn tree_source_extents(
+    in source: ChunkSeq[u8],
+    in template: ChunkSeq[u8]
+) -> ChunkSeq[ChunkSeq[u64]] {
+    let mut trees = ChunkSeq::new[ChunkSeq[u64]]();
+    let tt = match reverse_tokens(in template) {
+        Option::Some(t) => t,
+        Option::None => return trees,
+    };
+    for pos in 0..len(in tt) {
+        if !repeat_start(in tt, pos) {
+            continue;
+        }
+        let outer = match repetition(in tt, pos) {
+            Option::Some(group) => group,
+            Option::None => return trees,
+        };
+        let prefixes = match row_prefixes(in tt, outer) {
+            Option::Some(values) => values,
+            Option::None => ChunkSeq::new[u64](),
+        };
+        let anchors = match call_anchors(in template, in tt, outer) {
+            Option::Some(values) => values,
+            Option::None => ChunkSeq::new[u64](),
+        };
+        if prefixes.len() == 0 && anchors.len() == 0 {
+            return trees;
+        }
+        let toks = match reverse_tokens(in source) {
+            Option::Some(t) => t,
+            Option::None => return trees,
+        };
+        let mut budget = NESTED_SHAPE_WORK;
+        for at in 0..len(in toks) {
+            if budget == 0 || trees.len() >= MAX_ADAPTIVE_SHAPES {
+                break;
+            }
+            if kind(in toks, at) == k_l_brace() && anchors.len() != 0 {
+                if let Option::Some(shape) = statement_shape(
+                    in source,
+                    in toks,
+                    at,
+                    in template,
+                    in tt,
+                    in anchors,
+                    inout budget
+                ) {
+                    trees.push(sink shape);
+                }
+            }
+            if prefixes.len() != 0
+                && list_open(kind(in toks, at))
+                && list_open(kind(in toks, inc(at)))
+            {
+                let mut shape = ChunkSeq::new[u64]();
+                if grouped_shape(
+                    in toks,
+                    at,
+                    inc(at),
+                    in prefixes,
+                    0,
+                    0,
+                    inout shape,
+                    inout budget
+                ) {
+                    trees.push(sink shape);
+                }
+            }
+        }
+        break;
+    }
+    trees
+}
+
 fn ancestor_coordinate(coordinate: u64, levels: u64) -> u64 {
     let mut prefix = coordinate;
     for _ in 0..levels {
-        prefix = prefix >> 4;
+        prefix = prefix >> NESTED_SLOT_WIDTH;
     }
     prefix
 }
@@ -413,6 +588,7 @@ fn render_repeat(
     in names: ChunkSeq[u64],
     in depths: ChunkSeq[u64],
     extent: RepeatExtent,
+    in tree: ChunkSeq[u64],
     depth: u64,
     coordinate: u64,
     outer: u64,
@@ -421,7 +597,12 @@ fn render_repeat(
     if depth > MAX_REVERSE_REPEAT_DEPTH || result.len() > MAX_SPECIALIZED_BYTES {
         return false;
     }
-    let count = if depth == 1 {
+    let mut count = if tree.len() != 0 {
+        match tree_width(in tree, coordinate) {
+            Option::Some(width) => width,
+            Option::None => return false,
+        }
+    } else if depth == 1 {
         extent.root
     } else {
         nested_arity(extent, outer)
@@ -441,6 +622,20 @@ fn render_repeat(
                 in names
             ) {
                 if depths.try_get(slot).unwrap_or(0) >= depth {
+                    if extent.sibling_slot != 0 {
+                        let width = if slot < extent.sibling_slot {
+                            extent.root
+                        } else {
+                            extent.rows
+                        };
+                        // A template may zip sibling captures only at equal widths.
+                        if driver && width != count {
+                            return false;
+                        }
+                        count = width;
+                        driver = true;
+                        continue;
+                    }
                     driver = true;
                     break;
                 }
@@ -457,7 +652,7 @@ fn render_repeat(
                 in fragment[tok_s(in toks, repeat.separator)..tok_e(in toks, repeat.separator)]
             );
         }
-        let next_coordinate = add(coordinate << 4, inc(row));
+        let next_coordinate = child_coordinate(coordinate, row);
         let active_outer = if depth == 1 { row } else { outer };
         let mut cursor = tok_e(in toks, open);
         let mut at = repeat.first;
@@ -480,6 +675,7 @@ fn render_repeat(
                     in names,
                     in depths,
                     extent,
+                    in tree,
                     inc(depth),
                     next_coordinate,
                     active_outer,
@@ -526,56 +722,63 @@ fn render_repeat(
     true
 }
 
-fn specialize(
+pub fn specialize(
     in pattern: ChunkSeq[u8],
     in template: ChunkSeq[u8],
     root: u64,
-    rows: u64
+    rows: u64,
+    in tree: ChunkSeq[u64]
 ) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
     let pt = reverse_tokens(in pattern)?;
     let tt = reverse_tokens(in template)?;
-    let mut first = len(in pt);
+    let mut names = ChunkSeq::new[u64]();
+    let mut depths = ChunkSeq::new[u64]();
+    let mut sibling_slot: u64 = 0;
+    let mut new_pattern = ChunkSeq::new[u8]();
+    let mut offset: u64 = 0;
     let mut i: u64 = 0;
     while i < len(in pt) {
         if repeat_start(in pt, i) {
-            if first != len(in pt) {
+            if sibling_slot != 0 {
                 return Option::None;
             }
-            first = i;
-            i = repetition(in pt, i)?.after;
+            sibling_slot = names.len();
+            let group = repetition(in pt, i)?;
+            if !captures(in pt, group, 1, inout names, inout depths)
+                || names.len() == sibling_slot
+            {
+                return Option::None;
+            }
+            new_pattern.extend(in pattern[offset..tok_s(in pt, i)]);
+            let current = RepeatExtent { root, rows, sibling_slot };
+            if !render_repeat(
+                in pattern,
+                in pt,
+                group,
+                in pattern,
+                in pt,
+                in names,
+                in depths,
+                current,
+                in tree,
+                1,
+                0,
+                0,
+                inout new_pattern
+            ) {
+                return Option::None;
+            }
+            i = group.after;
+            offset = tok_e(in pt, sub(i, 1));
         } else {
             i = inc(i);
         }
     }
-    if first == len(in pt) {
+    if offset == 0 {
         return Option::None;
     }
-    let group = repetition(in pt, first)?;
-    let mut names = ChunkSeq::new[u64]();
-    let mut depths = ChunkSeq::new[u64]();
-    if !captures(in pt, group, 1, inout names, inout depths) || names.len() == 0 {
-        return Option::None;
-    }
-    let extent = RepeatExtent { root, rows };
-    let mut new_pattern = ChunkSeq::new[u8]();
-    new_pattern.extend(in pattern[0..tok_s(in pt, first)]);
-    if !render_repeat(
-        in pattern,
-        in pt,
-        group,
-        in pattern,
-        in pt,
-        in names,
-        in depths,
-        extent,
-        1,
-        0,
-        0,
-        inout new_pattern
-    ) {
-        return Option::None;
-    }
-    new_pattern.extend(in pattern[tok_e(in pt, sub(group.after, 1))..pattern.len()]);
+    let extent = RepeatExtent { root, rows, sibling_slot };
+    new_pattern.extend(in pattern[offset..pattern.len()]);
     let mut new_template = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
     let mut cursor: u64 = 0;
@@ -595,6 +798,7 @@ fn specialize(
             in names,
             in depths,
             extent,
+            in tree,
             1,
             0,
             0,
@@ -659,10 +863,19 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
         Option::None => return 0,
     };
     let mut groups: u64 = 0;
+    let mut roots: u64 = 0;
+    let mut group_end: u64 = 0;
+    let mut nested = false;
     let mut sequences: u64 = 0;
     for i in 0..len(in toks) {
         if repeat_start(in toks, i) {
             groups = inc(groups);
+            if i < group_end {
+                nested = true;
+            } else if let Option::Some(group) = repetition(in toks, i) {
+                roots = inc(roots);
+                group_end = group.after;
+            }
         }
         if sequence_start(in toks, i) {
             let sort = sequence_sort(in pattern, in toks, add(i, 4));
@@ -679,7 +892,11 @@ pub fn variable_extents(in pattern: ChunkSeq[u8]) -> u64 {
     if groups != 0 && sequences != 0 {
         return 0;
     }
-    if groups > 1 {
+    if nested {
+        // Packed row sizes describe one tree, never a sibling's flat width.
+        if roots != 1 {
+            return 0;
+        }
         return NESTED_EXTENT;
     }
     add(groups, sequences)
@@ -822,7 +1039,8 @@ pub fn specialize_arity(
     second: u64
 ) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] {
     if has_repeat(in pattern) {
-        return specialize(in pattern, in template, first, second);
+        let empty = ChunkSeq::new[u64]();
+        return specialize(in pattern, in template, first, second, in empty);
     }
     let pt = reverse_tokens(in pattern)?;
     let tt = reverse_tokens(in template)?;
