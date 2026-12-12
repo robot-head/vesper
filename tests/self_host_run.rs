@@ -1365,6 +1365,8 @@ fn region_payloads_match_rust() {
         ("wide", include_str!("regions/wide.ves")),
         ("churn", include_str!("regions/churn.ves")),
         ("weighted", include_str!("regions/weighted.ves")),
+        ("repeated", include_str!("regions/repeated.ves")),
+        ("loop_bound", include_str!("regions/loop_bound.ves")),
         ("identity", include_str!("regions/identity.ves")),
         (
             "lexical_evidence",
