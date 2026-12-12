@@ -7,6 +7,8 @@ use wasm_encoder::{
 
 const VCL: &str = "vesper:cranelift/vcl@0.1.0";
 const VCL_DATA_NEW: &str = "vcl-data-new";
+const MONOTONIC_CLOCK: &str = "wasi:clocks/monotonic-clock@0.2.0";
+const NOW: &str = "now";
 const PAGES: u64 = 3;
 const HEAP: u32 = 1;
 
@@ -61,6 +63,61 @@ fn program(vcl: bool, shared: bool) -> Vec<u8> {
 #[test]
 fn runs_serial_wasi_with_a_memory64_heap() {
     assert_eq!(run(&program(false, false), host()).unwrap(), PAGES as i32);
+}
+
+fn clock_program(interface: &str, member: &str, result: ValType) -> Vec<u8> {
+    const CLOCK_TYPE: u32 = 0;
+    const RUN_TYPE: u32 = 1;
+    const CLOCK_IMPORT: u32 = 0;
+    let mut types = TypeSection::new();
+    types.ty().function([], [result]);
+    types.ty().function([], [ValType::I32]);
+    let mut imports = ImportSection::new();
+    imports.import(interface, member, EntityType::Function(CLOCK_TYPE));
+    let mut functions = FunctionSection::new();
+    functions.function(RUN_TYPE);
+    let mut exports = ExportSection::new();
+    exports.export(RUN_EXPORT, ExportKind::Func, imports.len());
+    let mut body = Function::new([]);
+    body.instruction(&Instruction::Call(CLOCK_IMPORT));
+    body.instruction(&Instruction::Call(CLOCK_IMPORT));
+    body.instruction(&match result {
+        ValType::I64 => Instruction::I64LeU,
+        ValType::I32 => Instruction::I32LeU,
+        _ => unreachable!(),
+    });
+    body.instruction(&Instruction::End);
+    let mut code = CodeSection::new();
+    code.function(&body);
+    let mut module = Module::new();
+    module
+        .section(&types)
+        .section(&imports)
+        .section(&functions)
+        .section(&exports)
+        .section(&code);
+    module.finish()
+}
+
+#[test]
+fn monotonic_clock_returns_nondecreasing_unsigned_instants() {
+    let module = clock_program(MONOTONIC_CLOCK, NOW, ValType::I64);
+    assert_eq!(run(&module, host()).unwrap(), 1);
+}
+
+#[test]
+fn rejects_unimplemented_clock_imports_and_incorrect_now_signature() {
+    const WALL_CLOCK: &str = "wasi:clocks/wall-clock@0.2.0";
+    const RESOLUTION: &str = "resolution";
+    for (interface, member) in [(MONOTONIC_CLOCK, RESOLUTION), (WALL_CLOCK, NOW)] {
+        let module = clock_program(interface, member, ValType::I64);
+        let error = run(&module, host()).unwrap_err();
+        assert_eq!(error, format!("unsupported import {interface}#{member}"));
+    }
+    // This module validates, but the host import has a 64-bit return type.
+    let module = clock_program(MONOTONIC_CLOCK, NOW, ValType::I32);
+    let error = run(&module, host()).unwrap_err();
+    assert!(error.starts_with("instantiate:"), "{error}");
 }
 
 #[test]

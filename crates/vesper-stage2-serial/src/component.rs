@@ -2,7 +2,7 @@
 //! may run other code during instantiation or lift an entirely different
 //! entry point. Never bypass that code by running its first module.
 
-use crate::{RUN_EXPORT, wasi};
+use crate::{MONOTONIC_CLOCK, NOW, RUN_EXPORT, wasi};
 use wasmparser::{
     CanonicalFunction, CanonicalOption, ComponentAlias, ComponentExternalKind as Kind,
     ComponentInstance, ComponentTypeRef, ExternalKind, Instance, Operator, Parser, Payload,
@@ -20,7 +20,7 @@ const ACTUAL: &str = "actual";
 const SHIM: &str = "shim";
 const UNSUPPORTED: &str = "unsupported composition: expected a serial Stage 2 WASI command";
 
-pub(super) fn is_wasi(name: &str) -> bool {
+fn is_wasi(name: &str) -> bool {
     matches!(
         name,
         wasi::ENVIRONMENT
@@ -29,7 +29,12 @@ pub(super) fn is_wasi(name: &str) -> bool {
             | wasi::STDOUT
             | wasi::STDERR
             | wasi::STREAMS
+            | MONOTONIC_CLOCK
     )
+}
+
+pub(super) fn is_wasi_function(interface: &str, name: &str) -> bool {
+    is_wasi(interface) && (interface != MONOTONIC_CLOCK || name == NOW)
 }
 
 fn require(valid: bool) -> Result<(), String> {
@@ -173,7 +178,7 @@ impl<'a> Wiring<'a> {
                     .interfaces
                     .get(instance_index as usize)
                     .ok_or(UNSUPPORTED)?;
-                require(is_wasi(interface))?;
+                require(is_wasi_function(interface, name))?;
                 self.lifted.push(Binding::Wasi(interface, name));
             }
             ComponentAlias::InstanceExport {

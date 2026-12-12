@@ -6,10 +6,13 @@ mod engine;
 #[path = "../../vesper-stage2-runner/src/wasi.rs"]
 mod wasi;
 
+use std::time::Instant;
 pub use wasi::WasiHost;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 
 pub const RUN_EXPORT: &str = "wasi:cli/run@0.2.0#run";
+const MONOTONIC_CLOCK: &str = "wasi:clocks/monotonic-clock@0.2.0";
+const NOW: &str = "now";
 
 // Large generated Stage 2 functions can exhaust Wasmi's default value
 // stack when compiling the native backend. Match the Stage 2 gate's stack
@@ -34,7 +37,7 @@ pub fn run_with_limit(
     let engine = Engine::new(&config);
     let module = Module::new(&engine, core).map_err(|e| format!("module: {e}"))?;
     for import in module.imports() {
-        if !component::is_wasi(import.module()) {
+        if !component::is_wasi_function(import.module(), import.name()) {
             return Err(format!(
                 "unsupported import {}#{}",
                 import.module(),
@@ -44,6 +47,14 @@ pub fn run_with_limit(
     }
     let mut linker = Linker::new(&engine);
     wasi::add_to_linker(&mut linker).map_err(|e| format!("WASI imports: {e}"))?;
+    // The WASI instant is an unsigned nanosecond count from an arbitrary
+    // origin. As in the component host, each command gets its own origin.
+    let origin = Instant::now();
+    linker
+        .func_wrap(MONOTONIC_CLOCK, NOW, move || {
+            u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        })
+        .map_err(|e| format!("WASI clock: {e}"))?;
     let mut limits = StoreLimitsBuilder::new();
     if let Some(bytes) = max_memory {
         limits = limits.memory_size(bytes);
