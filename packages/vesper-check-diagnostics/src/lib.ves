@@ -327,6 +327,7 @@ const GENERATOR_BORROW_MESSAGE: Str = "a generator cannot capture a shared borro
 const REASON_GENERATOR_DROP: Str = "generator-drop";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
+const REASON_REGION_ARGUMENT: Str = "region-argument";
 // A `ChunkSeq` place passed to a shared `Slice` operand: Rust checks the
 // module rewritten to borrow the whole slice.
 const REASON_VIEW_ARGS: Str = "view-args";
@@ -1041,6 +1042,84 @@ fn has_word(in b: Slice[u8], in word: Str) -> bool {
         if starts_with_at(in b, i, word) && word_bounded(in b, i, t.len()) {
             return true;
         }
+    }
+    false
+}
+
+fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    if x.len() != y.len() {
+        return false;
+    }
+    for i in 0..x.len() {
+        if byte_at(in x, i) != byte_at(in y, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the source spells the identifier `t` (bytes) anywhere in `b`.
+fn has_word_bytes(in b: Slice[u8], in t: Slice[u8]) -> bool {
+    if t.len() == 0 || b.len() < t.len() {
+        return false;
+    }
+    for i in 0..wrapping_add(wrapping_sub(b.len(), t.len()), 1) {
+        let mut same = true;
+        for k in 0..t.len() {
+            if byte_at(in b, wrapping_add(i, k)) != byte_at(in t, k) {
+                same = false;
+                break;
+            }
+        }
+        if same && word_bounded(in b, i, t.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call that passes regions (`f[a: Region](..)`) names a region that
+// its callee's source spells: `Specializer::instantiate` rejects such an
+// argument as captured when the callee keeps a label or binds a value of that
+// name (E0799). The callee's whole text stands for what it binds. A callee
+// not found counts too.
+fn region_capture(in source: Str, in a: Ast, in ck: Ck) -> bool {
+    let mut at: u64 = 0;
+    let total = ck.region_calls.len();
+    for guard in 0..total {
+        if at >= total {
+            break;
+        }
+        let callee = u32_at(in ck.region_calls, at);
+        let count = widen_u64(u32_at(in ck.region_calls, wrapping_add(at, 1)));
+        let mut wanted = ChunkSeq::new[u8]();
+        ck.ctx.names.write(callee, inout wanted);
+        let mut found = false;
+        for i in 0..a.fns.len() {
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
+                let name = name_text(in a, f.name);
+                if same_bytes(in name.as_bytes(), in wanted.as_slice()) {
+                    found = true;
+                    let text = source.as_bytes();
+                    let body = text[widen_u64(f.start)..widen_u64(f.end)];
+                    for k in 0..count {
+                        let label = u32_at(
+                            in ck.region_calls,
+                            wrapping_add(wrapping_add(at, 2), k)
+                        );
+                        let mut spelled = ChunkSeq::new[u8]();
+                        ck.ctx.names.write(wrapping_sub(label, 1), inout spelled);
+                        if has_word_bytes(in body, in spelled.as_slice()) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return true;
+        }
+        at = wrapping_add(wrapping_add(at, 2), count);
     }
     false
 }
@@ -4641,6 +4720,9 @@ fn checked_typed(
     }
     if typing_rows(in ck.r#out.as_slice(), source.len(), inout d) {
         return reason_text(in REASON_SKIPPED);
+    }
+    if region_capture(in source, in a, in ck) {
+        return reason_text(in REASON_REGION_ARGUMENT);
     }
     // Rust's pass 2 types the instances' copies of the source's calls: the
     // markers are the first pass's.
