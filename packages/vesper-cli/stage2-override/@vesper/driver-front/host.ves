@@ -7,13 +7,15 @@
 // loader never reads it.
 use @vesper/driver::{Args, cmd_check, exclusive, parse, parsed_ok, slot_entry, slot_input};
 use @vesper/driver::triple::{vsys_target_abi};
+use self::lint_sugar::{MAX_LINT_GRAPH_BYTES};
+use @vesper/sugar::reverse_tail::{graph_expansions_equivalent};
 use @vesper/ffi-rewrite::{
     BridgeLowered, bridge_declined, bridge_lower, decline_detail, decline_name
 };
 use @vesper/driver::cli::{cli_help};
 use @vesper-std/env::{var_bytes};
 use @vesper-std/fmt::{fmt, write_u64};
-use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/fs::{IoError, canonicalize_path, write_stderr, write_stdout};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-diagnostics::callbacks::{callback_source};
 use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
@@ -29,7 +31,7 @@ use @vesper/check-collect::{
     TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
 };
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{l_new, lower_all};
 use @vesper/run::{RUN_OK, RUN_DECLINED};
@@ -1627,7 +1629,8 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
 copy enum GraphText {
     DiagnosticFiles,
     JoinedSource,
-    ExpandedFiles
+    ExpandedFiles,
+    RootModules
 }
 
 // The text of every file of the graph the session kept, from the input's
@@ -1666,13 +1669,17 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
         table.push(0);
     }
     let modules = read_word(in input, inout at);
+    let mut root_files = ChunkSeq::new[u64]();
     for _ in 0..modules {
-        let _ = read_word(in input, inout at);
+        let package = read_word(in input, inout at);
         let segments = read_word(in input, inout at);
         for _ in 0..segments {
             let _ = read_range(in input, inout at);
         }
         let module_file = read_word(in input, inout at);
+        if kind == GraphText::RootModules && package == 0 && module_file < files {
+            root_files.push(module_file);
+        }
         let (start, end) = read_range(in input, inout at);
         let row = wrapping_mul(module_file, GRAPH_FILE_ROW);
         if module_file < files
@@ -1683,6 +1690,17 @@ fn graph_text(in graph: Slice[u8], kind: GraphText) -> ChunkSeq[u8] {
             let _ = table
                 .try_set(wrapping_add(row, GRAPH_TEXT_END), wrapping_add(input_start, end));
         }
+    }
+    if kind == GraphText::RootModules {
+        let mut paths = ChunkSeq::new[u8]();
+        put_u64(inout paths, root_files.len());
+        for i in 0..root_files.len() {
+            let row = wrapping_mul(root_files.try_get(i).unwrap_or(0), GRAPH_FILE_ROW);
+            let start = table.try_get(row).unwrap_or(0);
+            let end = table.try_get(wrapping_add(row, 1)).unwrap_or(0);
+            put_len_bytes(inout paths, in graph[start..end]);
+        }
+        return paths;
     }
     // After the input: the `.vsys` libraries, the objects, then the original
     // texts of the modules whose sugar was expanded, which are files of
@@ -1768,7 +1786,11 @@ fn check_package(inout s: HostSession) -> i64 {
         return declined(inout s, WHY_PACKAGE_TESTS_INCLUDED);
     }
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    let text = match String::from_utf8(in joined.as_slice()) {
+    check_joined_package(inout s, in joined.as_slice())
+}
+
+fn check_joined_package(inout s: HostSession, in joined: Slice[u8]) -> i64 {
+    let text = match String::from_utf8(in joined) {
         Option::Some(t) => t,
         Option::None => return declined(inout s, WHY_PACKAGE_TEXT_NOT_UTF8),
     };
@@ -1788,7 +1810,6 @@ fn check_package(inout s: HostSession) -> i64 {
     }
 }
 
-const MAX_LINT_PACKAGE_CHECK_BYTES: u64 = 131072;
 const NO_HEAP_MARK: u64 = 0;
 
 pub fn dh_heap_mark() -> u64 {
@@ -1803,15 +1824,125 @@ pub fn dh_heap_reset(mark: u64) {
 
 // The package lint only consumes a clean check, without printing check's
 // diagnostics or confusing an unsupported checker path with a clean graph.
-pub fn dh_lint_package_clean(inout s: HostSession) -> bool {
-    if !s.packaged || s.vsys {
+pub fn dh_lint_package_clean(in s: HostSession) -> bool {
+    if !s.packaged || s.vsys || s.include_tests {
         return false;
     }
+    let scratch = @vesper/check-data::util::stage2_heap_mark();
+    let clean = lint_checked_fields(in s);
+    @vesper/check-data::util::stage2_heap_reset(scratch);
+    clean
+}
+
+fn lint_checked_fields(in s: HostSession) -> bool {
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
-    if joined.len() > MAX_LINT_PACKAGE_CHECK_BYTES {
+    if joined.len() > MAX_LINT_GRAPH_BYTES {
         return false;
     }
-    check_package(inout s) == PASS_DONE && s.count == 0
+    let text = match String::from_utf8(in joined.as_slice()) {
+        Option::Some(text) => text,
+        Option::None => return false,
+    };
+    match s.merged.try_get(0) {
+        Option::Some(merged) => match checked_all_of(in text.as_str(), in merged) {
+            CheckedFields::Fields(count, _fields) => count == 0,
+            CheckedFields::Declined(_reason) => false,
+        },
+        Option::None => false,
+    }
+}
+
+pub fn dh_lint_root_paths(in graph: Slice[u8]) -> ChunkSeq[u8] {
+    graph_text(in graph, GraphText::RootModules)
+}
+
+// An unexpanded authored file is a contiguous range of the package text.
+// Expanded files have two entries for the same display path and require
+// a finer source map before typed edits can be offered.
+pub fn dh_lint_module_base(
+    in s: HostSession,
+    in file: Slice[u8],
+    in source: Slice[u8]
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let mut at: u64 = 0;
+    let count = read_word(in files.as_slice(), inout at);
+    let mut base: Option[u64] = Option::None;
+    for _ in 0..count {
+        let start = read_word(in files.as_slice(), inout at);
+        let display_len = read_word(in files.as_slice(), inout at);
+        let ds = at;
+        let de = wrapping_add(ds, display_len);
+        at = de;
+        let text_len = read_word(in files.as_slice(), inout at);
+        let ts = at;
+        let te = wrapping_add(ts, text_len);
+        at = te;
+        let same = handle Fail[IoError] in {
+            let path = canonicalize_path(in files.as_slice()[ds..de]);
+            path.as_slice().eq(in file)
+        } with {
+            raise(_e, _) => false,
+        };
+        if same {
+            if base.is_some() || !files.as_slice()[ts..te].eq(in source) {
+                return Option::None;
+            }
+            base = Option::Some(start);
+        }
+    }
+    base
+}
+
+// Expanded files precede their authored counterparts at the same display
+// path. Verify the bytes the actual package checker received for the overlay.
+pub fn dh_lint_expansion_matches(
+    in s: HostSession,
+    in file: Slice[u8],
+    in candidate: Slice[u8],
+    in expected: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let mut at: u64 = 0;
+    let count = read_word(in files.as_slice(), inout at);
+    for _ in 0..count {
+        let _ = read_word(in files.as_slice(), inout at);
+        let display_len = read_word(in files.as_slice(), inout at);
+        let ds = at;
+        let de = wrapping_add(ds, display_len);
+        at = de;
+        let text_len = read_word(in files.as_slice(), inout at);
+        let ts = at;
+        let te = wrapping_add(ts, text_len);
+        at = te;
+        if !files[ts..te].eq(in candidate) {
+            continue;
+        }
+        let display = files[ds..de];
+        let is_file = handle Fail[IoError] in {
+            let canonical = canonicalize_path(in display);
+            canonical.as_slice().eq(in file)
+        } with {
+            return v => v,
+            raise(_e, _) => false,
+        };
+        if is_file {
+            if expected.len() == 0 {
+                return true;
+            }
+            return match graph_text_of(in files.as_slice(), in display) {
+                Option::Some(expanded) =>
+                    graph_expansions_equivalent(
+                        in expected,
+                        in expanded.as_bytes(),
+                        in "".as_bytes(),
+                        in "".as_bytes()
+                    ),
+                Option::None => false,
+            };
+        }
+    }
+    false
 }
 
 // The `.vsys` target a check reads the libraries for: the reference platform
@@ -2123,7 +2254,7 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
         let text_len = read_word(in files, inout at);
         let text = files[at..wrapping_add(at, text_len)];
         at = wrapping_add(at, text_len);
-        if shown == display {
+        if shown.eq(in display) {
             return String::from_utf8(in text);
         }
     }

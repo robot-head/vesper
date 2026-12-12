@@ -5,15 +5,15 @@
 // so a source that is refused is answered byte for byte; a source the
 // engine cannot tell is left to the analysis, which declines it.
 use @vesper/ast::lower::{lower_source};
-use @vesper/check-diagnostics::{CheckedFields, is_clean_decline, option_try_module};
-use @vesper/check-lower-input::{
-    SURFACE_ADMITTED, SURFACE_UNKNOWN, checked_complete, lint_surface_text, lint_surface_verdict,
-    post_checks_from_source
-};
+use @vesper/check-diagnostics::{CheckedFields};
+use @vesper/check-lower-input::{SURFACE_ADMITTED, SURFACE_UNKNOWN, checked_all, lint_surface_text};
+use @vesper/check-lower-input::lint_surface::{lint_engine_surface};
 use @vesper/front::{Diags};
+use @vesper/sugar::driver::{expand_module, imports_none, may_declare_sugar};
 use self::preflight::{
-    VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS, VERDICT_IDENTIFIER, VERDICT_LEXICAL,
-    VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS, VERDICT_TOKEN_RUN, preflight_verdict
+    SOURCE_LIMIT, TYPE_NESTING_LIMIT, VERDICT_ADMITTED, VERDICT_BYTES, VERDICT_CONDITIONALS,
+    VERDICT_IDENTIFIER, VERDICT_LEXICAL, VERDICT_NESTING, VERDICT_RECURSIVE, VERDICT_TOKENS,
+    VERDICT_TOKEN_RUN, VERDICT_TYPE_DEPTH, preflight_verdict
 };
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex_raw};
@@ -230,24 +230,7 @@ fn put_checked(inout o: ChunkSeq[u8], count: u64, in f: Slice[u8]) {
     o.push(LIST_CLOSE);
 }
 
-// The checker's diagnostics of `text`: the front end's, then the
-// post-checks when it is clean. `Fields(0, ..)` for a clean source; a
-// decline when the Vesper chain does not tell.
-fn checked_diagnostics_of(in text: Str) -> CheckedFields {
-    match checked_complete(in text) {
-        CheckedFields::Fields(count, fields) => return CheckedFields::Fields(count, fields),
-        CheckedFields::Declined(reason) => {
-            if !is_clean_decline(in reason.as_slice()) {
-                return CheckedFields::Declined(reason);
-            }
-        },
-    }
-    post_checks_from_source(in text)
-}
-
-// The preflight's refusal as `preflight` of src/tooling/lint.rs words it. A
-// source over the byte limit is refused by the reader before this, so it is
-// not found.
+// Render the preflight's refusal before checking or editing the source.
 fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if verdict == VERDICT_LEXICAL {
@@ -258,7 +241,12 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
         return refused_with(sink error);
     }
     if verdict == VERDICT_BYTES {
-        return none_found();
+        put(inout error, in SOURCE_LIMIT);
+        return refused_with(sink error);
+    }
+    if verdict == VERDICT_TYPE_DEPTH {
+        put(inout error, in TYPE_NESTING_LIMIT);
+        return refused_with(sink error);
     }
     let message = if verdict == VERDICT_TOKENS {
         "lint token limit (8192)"
@@ -279,27 +267,23 @@ fn preflight_error(verdict: u64, in bytes: Slice[u8]) -> Refusal {
     refused_with(sink error)
 }
 
-const GENERATOR_FN: Str = "gen fn";
+pub fn lint_preflight_refusal(in bytes: Slice[u8]) -> Refusal {
+    preflight_error(preflight_verdict(in bytes), in bytes)
+}
 
-// Whether `text` holds `needle`.
-fn has_text(in text: Slice[u8], in needle: Str) -> bool {
-    let n = needle.as_bytes();
-    if text.len() < n.len() {
-        return false;
+// Large package modules can exceed the typed fact budget while still
+// fitting the bounded surface parser. Preserve partial read-only reporting
+// in that case. An edit always needs the full preflight and checked replay.
+pub fn lint_package_preflight(in bytes: Slice[u8], fix: bool) -> (Refusal, bool) {
+    let verdict = preflight_verdict(in bytes);
+    if !fix
+        && (verdict == VERDICT_TOKENS
+            || verdict == VERDICT_RECURSIVE
+            || verdict == VERDICT_CONDITIONALS)
+    {
+        return (none_found(), true);
     }
-    for at in 0..wrapping_add(wrapping_sub(text.len(), n.len()), 1) {
-        let mut same = true;
-        for k in 0..n.len() {
-            if text.try_get(wrapping_add(at, k)).unwrap_or(0) != n.try_get(k).unwrap_or(1) {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return true;
-        }
-    }
-    false
+    (preflight_error(verdict, in bytes), false)
 }
 
 // The error `lint` of the file `bytes` ends with before the analysis, when
@@ -307,14 +291,31 @@ fn has_text(in text: Slice[u8], in needle: Str) -> bool {
 // source none of them refuses, or that the engine cannot decide, is not
 // found.
 pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
+    let preflight = lint_preflight_refusal(in bytes);
+    if preflight.found {
+        return preflight;
+    }
+    // The ordinary parser does not consume sugar declarations. Check
+    // their expansion just as the typed analysis does, with both budgets.
+    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
+    source.extend(in bytes);
+    if may_declare_sugar(in source) {
+        if let Result::Ok(expanded) = expand_module(in source, in imports_none()) {
+            let verdict = lint_preflight_refusal(in expanded.source.as_slice());
+            if verdict.found {
+                return verdict;
+            }
+            return checked_refusal(in expanded.source.as_slice());
+        }
+    }
+    checked_refusal(in bytes)
+}
+
+fn checked_refusal(in bytes: Slice[u8]) -> Refusal {
     let text = match String::from_utf8(in bytes) {
         Option::Some(t) => t,
         Option::None => return none_found(),
     };
-    let verdict = preflight_verdict(in bytes);
-    if verdict != VERDICT_ADMITTED {
-        return preflight_error(verdict, in bytes);
-    }
     let lowered = lower_source(in text.as_str());
     if lowered.p.d.code.len() != 0 {
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -322,27 +323,16 @@ pub fn lint_refusal(in bytes: Slice[u8]) -> Refusal {
         put_diags(inout error, in lowered.p.d);
         return refused_with(sink error);
     }
-    // A generator is lowered to items the Rust parser does not make.
-    if lowered.desync != 0 || has_text(in bytes, in GENERATOR_FN) {
-        return none_found();
-    }
-    let surface = lint_surface_verdict(in lowered.ast);
-    if surface == SURFACE_UNKNOWN {
-        return none_found();
-    }
-    if surface != SURFACE_ADMITTED {
+    // An unmodeled surface still goes through the compiler's checker.
+    // It can reject invalid imports, bounds and early returns even where
+    // there is no typed lint representation of the body.
+    let surface = lint_engine_surface(in lowered.ast);
+    if lowered.desync == 0 && surface != SURFACE_UNKNOWN && surface != SURFACE_ADMITTED {
         let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put(inout error, in lint_surface_text(surface));
         return refused_with(sink error);
     }
-    // Rust's `lint` answers a module with an early-returning `?` syntax-only
-    // (the cli_front goldens, even where `check` has rows), so the rows of
-    // its rewritten module are not an error here.
-    match option_try_module(in text.as_str(), in lowered.ast) {
-        Option::Some(_) => return none_found(),
-        Option::None => {},
-    }
-    match checked_diagnostics_of(in text.as_str()) {
+    match checked_all(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {
             if count == 0 {
                 return none_found();
