@@ -4061,6 +4061,101 @@ fn plain_check_source(args: &[String]) -> Option<&str> {
     }
 }
 
+/// Exercise checked package lint separately from standalone syntax lint.
+/// A prebuilt Stage 2 component can be supplied for focused local reruns.
+#[test]
+#[ignore = "focused Stage 2 package lint run"]
+fn typed_package_lint() {
+    with_large_stack(|| {
+        let dir = fresh("typed-package");
+        let bytes = match std::env::var_os("VESPER_STAGE2_LINT_CLI") {
+            Some(path) => std::fs::read(path).unwrap(),
+            None => {
+                let stage = stage_a(&dir);
+                stage
+                    .build_wide(
+                        &dir,
+                        &[CLI_PACKAGE, "/out/vesper-cli.wasm"],
+                        &dir.join("vesper-cli.wasm"),
+                    )
+                    .unwrap()
+            }
+        };
+        let cli = Compiler::new("vesper-cli", bytes, None);
+        let lint = |cwd: &Path, file: &str| {
+            // Package lint checks the graph before constructing the typed catalog.
+            const PACKAGE_LINT_FUEL: u64 = 400_000_000_000;
+            let args = ["vesper", "lint", file, "--json"].map(str::to_owned);
+            let answer = cli
+                .prepared
+                .answer_with_budget(&args, cwd, &[], PACKAGE_LINT_FUEL)
+                .unwrap();
+            let report = String::from_utf8(answer.stdout).unwrap();
+            eprintln!("{file}: {} diagnostics", report.matches("\"code\"").count());
+            report
+        };
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Loom.toml"),
+            r#"[package]
+name = "@test/typed-lint"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/dep.ves"),
+            "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n",
+        )
+        .unwrap();
+        const PADDING_LINES: usize = 9000;
+        let source = "// keep\n".repeat(PADDING_LINES)
+            + "use self::dep::{number};\npub fn main() -> bool { let x = number(); x == x }\n";
+        let start = source.find("x == x").unwrap();
+        let end = start + "x == x".len();
+        std::fs::write(dir.join("src/lib.ves"), source).unwrap();
+        let report = lint(&dir, "src/lib.ves");
+        assert!(report.contains("typed package catalog only"));
+        assert!(report.contains("L0601"));
+        assert!(report.contains(&format!("\"start\": {start}")));
+        assert!(report.contains(&format!("\"end\": {end}")));
+        assert!(!report.contains("unrelated"));
+        // Exercise a non-root module with the backend's unchanged encoder.
+        std::fs::copy(
+            repo().join("packages/vesper-wasm-backend/src/enc.ves"),
+            dir.join("src/enc.ves"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.ves"),
+            "use self::enc::{uleb_size};\npub fn main() -> u64 { uleb_size(1) }\n",
+        )
+        .unwrap();
+        let backend = lint(&dir, "src/enc.ves");
+        assert!(backend.contains("typed package catalog only"), "{backend}");
+    });
+}
+
+const PARKED_CLAUSE: &str = r#"linear effect Ask { fn ask() -> i64; }
+pub fn main() -> i64 {
+    handle Ask in { Ask::ask() } with {
+        return x => x,
+        ask(k) => {
+            let mut i: i64 = 0;
+            loop {
+                if i == 1000000 { break; }
+                let scratch = ChunkSeq::with_capacity[u8](64);
+                if scratch.len() == 0 { i = wrapping_add(i, 1); }
+            }
+            wrapping_add(k(i), 1)
+        },
+    }
+}"#;
+const WASM_PAGE_BYTES: usize = 65536;
+const LOOP_MEMORY_PAGES: usize = 66;
+const LOOP_MEMORY_BYTES: usize = LOOP_MEMORY_PAGES * WASM_PAGE_BYTES;
+
 /// Compile through the actual CLI, including its component encoder. Run the
 /// resulting artifacts under the pinned Wasmtime CLI so Preview 3, the
 /// stack-switching proposal and hard memory limits are exercised together.
@@ -4240,6 +4335,24 @@ pub fn main(in bytes: Slice[u8]) -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
             std::fs::remove_file(path).unwrap();
         }
         std::fs::write(manifest, original).unwrap();
+        // The portable driver restores a CPS suffix. The CLI exercises
+        // the same program with native stack switching below.
+        std::fs::write(package.join("src/main.ves"), PARKED_CLAUSE).unwrap();
+        stage
+            .build(&dir, &["/out/wide", "/out/wide.wasm"], &wide)
+            .unwrap();
+        let restored = Command::new(&runtime)
+            .args(["run", "-W", &format!("max-memory-size={LOOP_MEMORY_BYTES}")])
+            .args(["--invoke", "main()"])
+            .arg(&wide)
+            .output()
+            .unwrap();
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&restored.stdout).trim(), "1000001");
         for (source, call, expected) in [
             (
                 "pub fn main(a: u8, b: i16, c: i32, d: u64, e: f32, f: f64, g: bool, h: i16, i: i16, j: i16, k: i16, l: i16, m: i16, n: i16, o: i16, sink xs: ChunkSeq[String]) -> ChunkSeq[String] { xs }",
@@ -4295,9 +4408,7 @@ fn check_components(cli: &Compiler, dir: &Path, runtime: &Path) {
     const PREVIEW_3: &str = "wasm32-wasip3";
     // The entry starts with 65 pages. Give it only one more page, much
     // less than a million allocations, even for a one-word record.
-    const PAGE_BYTES: usize = 65536;
-    const MEMORY_PAGES: usize = 66;
-    const MEMORY_LIMIT_BYTES: usize = MEMORY_PAGES * PAGE_BYTES;
+    const MEMORY_LIMIT_BYTES: usize = LOOP_MEMORY_BYTES;
     let memory_limit = format!("max-memory-size={MEMORY_LIMIT_BYTES}");
     const RESOURCE: &str = "app.wasm";
     let artifact = dir.join(RESOURCE);
@@ -4520,8 +4631,53 @@ fn main() -> i64 {
         );
         let limited = [flags, &["-W", memory_limit.as_str()]].concat();
         run(&limited, "main()", b"", "1000001");
+        // Fresh sequence storage is local to the resumed computation.
+        build(
+            r#"linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    handle Ask in {
+        let step = Ask::ask();
+        let mut i: i64 = 0;
+        loop {
+            if i == 1000000 { break; }
+            let scratch = ChunkSeq::with_capacity[u8](64);
+            if scratch.len() == 0 { i = wrapping_add(i, step); }
+        }
+        i
+    } with {
+        return x => x,
+        ask(k) => wrapping_add(k(1), 1),
+    }
+}"#,
+            target,
+        );
+        run(&limited, "main()", b"", "1000001");
+        // The continuation stays parked until the clause loop exits.
+        build(PARKED_CLAUSE, target);
+        run(&limited, "main()", b"", "1000001");
     }
     for source in [
+        // A surviving borrowed view must remain valid through compaction.
+        r#"fn count(in xs: Slice[i64]) -> i64 {
+    let mut bytes = ChunkSeq::new[i64]();
+    let mut i = 0;
+    loop {
+        if i == 1000000 { break; }
+        if i % 2 == 0 {
+            bytes.push(i);
+        } else {
+            if bytes.try_get(0).unwrap_or(-1) != wrapping_sub(i, 1) { return -1; }
+            bytes = ChunkSeq::new[i64]();
+        }
+        i = wrapping_add(i, xs.try_get(0).unwrap_or(-1));
+    }
+    i
+}
+fn main() -> i64 {
+    let mut xs = ChunkSeq::new[i64]();
+    xs.push(1);
+    count(in xs.as_slice())
+}"#,
         r#"fn main() -> i64 {
     let mut bytes = ChunkSeq::new[i64]();
     let mut i = 0;

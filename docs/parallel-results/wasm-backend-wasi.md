@@ -134,10 +134,14 @@ the header, including names in tuple and constructor patterns, are
 initialized afresh. Assignments to outer places remain roots. For a
 copyable `inout` record or a tail handler's aggregate state, the adapter
 updates the original cell after moving every live payload. Scalar-element
-buffers and slices keep their addresses except for a sole non-cell
-buffer root allocated inside the loop with no region free list. In
-that case an overlapping copy moves the header and capacity together
-to the original mark and updates the local. When a buffer grows across
+buffers and slices keep their addresses except for one candidate
+local buffer. The compiler first pins every other buffer and view.
+It moves the candidate only if its header is strictly above that
+boundary, it has no cell or handler-state alias, no aggregate awaits
+evacuation and no region free list exists. A surviving interior view
+raises the boundary above the candidate header and blocks the move.
+An overlapping copy moves the header and capacity together and
+updates the local. When a buffer grows across
 the mark, its full capacity stays live. Each back edge starts from the
 original loop mark and raises the rewind boundary to the furthest
 aligned end among surviving buffers and views. Replacing a buffer with
@@ -153,6 +157,22 @@ captures and hidden writes and records which places are assigned. A
 borrowed generator frame can stay in its cell when the loop cannot
 advance or replace it. Pre-existing region and continuation roots
 remain below the loop mark.
+
+The same proof covers a parked operation clause if all paths back
+to the header have only scalar writes and local operations. Fresh
+sequence allocation and read-only queries are allowed. A writable
+element alias disqualifies the loop. A resume on a one-way exit does
+not carry scratch back into the loop. The portable CPS backend adds
+restoration branches to the dominator graph. It rejects a restored
+suffix on a cycle, but permits a later loop that acquires its own mark.
+
+Under a 66-page limit, the earlier compiler trapped on a replaced
+buffer with a live borrowed slice and on a scratch sequence allocated
+after resumption. Both targets now return 1,000,000 and 1,000,001
+respectively. A third case keeps the continuation parked for a million
+iterations before resuming. It returns 1,000,001 using either portable
+CPS or WasmFX. The portable backend previously refused this case at
+site 54.
 
 Shared heaps, explicit heap movement and unknown live references still
 prevent a rewind. Extending this to loops that suspend or write into
@@ -522,8 +542,8 @@ received syntax-only lint with no findings.
   30 changed Vesper files. All 30 lint results were syntax-only, with no findings.
   The Stage 2 file linter falls back to syntax analysis for package-dependent
   inputs outside its checked subset. Directory lint is unavailable in
-  this CLI. The follow-up is to supply resolved package facts to the
-  lint engine. The package checks above cover type checking separately.
+  this CLI. The package lint follow-up below adds resolved facts for
+  individual authored files.
 - `rustfmt +1.100.0 --edition 2024 --check crates/vesper-stage2-gate/tests/cli_front.rs tests/common/wasm_words.rs tests/self_host_wasm_backend.rs tests/self_host_wasm_input.rs`
 - `cargo +1.100.0 fmt --all -- --check`
 - `cargo +1.100.0 clippy --locked -p vesper --test self_host_wasm_backend --test self_host_wasm_input --test wasm_seed_rust_differential -p vesper-stage2-gate --test cli_front --quiet -- -D warnings`
@@ -534,3 +554,37 @@ received syntax-only lint with no findings.
 
 These are targeted compiler and component checks. The workspace-wide
 suite and platform workflows were not run.
+
+### Suspended roots and package lint follow-up
+
+The backend package check, all four evaluator comparisons and all 554
+Stage 2 CLI cases passed.
+The bootstrap produced byte-identical Stage B and C binaries of
+19,025,846 bytes each, SHA-256
+`2e4c20e4f60048f162f2d0091964357bf47f4e839f9f09a5830eae7e04e96d40`.
+
+```text
+cargo +1.100.0 test --config profile.dev.package.vesper.opt-level=1 --locked -p vesper --test self_host_wasm_backend --quiet -- loop_lifetimes_match_the_evaluator wasmfx_captured_continuations_match_the_evaluator scoped_generator_rows_preserve_handler_identity generator_preserves_narrow_integers_across_yields --test-threads=1
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front wasm_component_targets -- --ignored --nocapture
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front typed_package_lint -- --ignored --nocapture
+```
+
+The typed catalog uses the checked package graph and reports spans
+relative to the requested file. The regression uses a dependency and
+9,000 comment lines to exercise an L0601 diagnostic beyond byte 65,535.
+It checks that the dependency's unrelated definition stays out of the
+report. The second input is an unchanged copy of the backend's
+`enc.ves` imported by a small package. Both reached the typed catalog.
+The encoder reported no diagnostics.
+
+With the full backend graph, `vesper lint packages/vesper-wasm-backend/src/cfg.ves --json`
+reported syntax-only analysis. The `threads.ves` probe also failed to
+confirm typed coverage. Neither counts as a clean typed result. The
+next step is to expose the individual graph-check and lowering decline
+reasons through the CLI and use those to isolate the failing phase.
+
+Coverage remains partial. The catalog requires a clean graph and an
+exact match to the authored bytes. Expanded sources need an origin map
+before diagnostics can be projected safely. Interprocedural effects,
+modes and shorthand still need package-aware analysis. The CLI lists
+these omissions in the report.
