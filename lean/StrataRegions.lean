@@ -843,9 +843,23 @@ def tip (h : Heap) (m : Watermark) : Address := ⟨m.region, (h m.region).length
 def publish (h : Heap) (a : Address) (c : Cell) (grow : Bool) (xs : List Address) : Heap :=
   writeCell h a (some { c with edges := (if grow then c.edges else []) ++ xs })
 
+-- The scan is relative to one region. An unbranded value may still
+-- contain pointers into *other* heaps. Keep these edges in the graph.
+inductive Published (m : Watermark) : Origin → List Address → Prop where
+  | known : Produces env e xs → Published m e xs
+  | other : (∀ a ∈ xs, a.region ≠ m.region) → Published m .plain xs
+
+theorem published_cold {m : Watermark} {e : Origin} {xs : List Address}
+    (ev : Published m e xs) (clear : e.may (fun _ => true) = false) :
+    ∀ a ∈ xs, Retained m a := by
+  cases ev with
+  | known run => exact origin_sound (y := fun _ => true) (by simp [Tracks]) run clear
+  | other diff => exact fun a mem eq => False.elim (diff a mem eq)
+
 inductive Executes (m : Watermark) : Mutation → Heap → Heap → Prop where
   | skip : Executes m .skip h h
-  | publish : readCell h a = some c → Produces env e xs →
+  | noWrite : Executes m (.publish e) h h
+  | publish : readCell h a = some c → Published m e xs →
       Executes m (.publish e) h (publish h a c grow xs)
   | allocate : m.floor ≤ (h m.region).length →
       Executes m .allocate h (appendCell h m.region ⟨xs, false⟩)
@@ -904,7 +918,7 @@ theorem read_publish {h : Heap} {a : Address} {c : Cell} {grow : Bool} {xs : Lis
 theorem no_new_obligations {m : Watermark} {p : Mutation} {h out : Heap}
     (run : Executes m p h out) (a : Address) : Owes out a → Owes h a := by
   induction run with
-  | skip | stop => exact id
+  | skip | stop | noWrite => exact id
   | left _ ih | right _ ih => exact ih
   | seq _ _ ih₁ ih₂ | iterate _ _ ih₁ ih₂ => exact fun o => ih₁ (ih₂ o)
   | nestedRewind =>
@@ -914,7 +928,7 @@ theorem no_new_obligations {m : Watermark} {p : Mutation} {h out : Heap}
     by_cases e : b = a
     · simp [e, Owes, take_consumes]
     · simp [Owes, read_write_other _ _ e]
-  | @publish h b c env e xs grow read _ =>
+  | @publish h b c e xs grow read _ =>
     by_cases eq : b = a
     · subst b
       rintro ⟨d, r, lin⟩
@@ -955,7 +969,7 @@ theorem write_scan_sound {m : Watermark} {p : Mutation} {h out : Heap}
     (run : Executes m p h out) (ok : p.mayWrite = false) (old : OldEdges m h) :
     OldEdges m out := by
   induction run with
-  | skip | stop => exact old
+  | skip | stop | noWrite => exact old
   | left _ ih => simp [Mutation.mayWrite] at ok; exact ih ok.1 old
   | right _ ih => simp [Mutation.mayWrite] at ok; exact ih ok.2 old
   | seq _ _ ih₁ ih₂ =>
@@ -966,7 +980,7 @@ theorem write_scan_sound {m : Watermark} {p : Mutation} {h out : Heap}
   | consume => exact consume_preserves_edges _ old
   | allocate floor => exact append_preserves_edges _ old floor
   | owning floor _ ih => exact consume_preserves_edges _ (ih ok (append_preserves_edges _ old floor))
-  | @publish h b c env e xs grow read ev =>
+  | @publish h b c e xs grow read ev =>
     intro a d keep atCell
     by_cases eq : b = a
     · subst b
@@ -977,7 +991,7 @@ theorem write_scan_sound {m : Watermark} {p : Mutation} {h out : Heap}
       · cases grow with
         | false => simp at prev
         | true => exact old a c keep read v prev
-      · exact origin_sound (m := m) (y := fun _ => true) (by simp [Tracks]) ev ok v new
+      · exact published_cold ev ok v new
     · unfold publish at atCell
       rw [read_write_other _ _ eq] at atCell
       exact old a d keep atCell
@@ -1667,5 +1681,220 @@ theorem typed_interval_safe {i : Nat} {p : Interval} {rows : Table}
     (ok : p.scan i rows = true) : CanRewind ctx after m := by
   rw [interval_scan_eq live, fresh, flow_scan_eq, accepts_iff_checkCut] at ok
   exact checkCut_sound (typed_covers start run) ok
+
+/-! Classifying the effects visited between a checkpoint and a rewind.
+    A direct call can write through a storage argument, including one
+    nested in a tuple. A method can retain a handle in its receiver.
+    For a closure, record invisible captures when the closure is built
+    and check its visible signature when called. The checks are per
+    argument and are combined by the expression traversal. -/
+
+inductive Channel : CapShape → List Address → Prop where
+  | storage : Holds t xs → Channel (.storage r t) xs
+  | left : Channel l xs → Channel (.pair l r) xs
+  | right : Channel r xs → Channel (.pair l r) xs
+  | parameter : Holds p xs → Channel (.function p t e) xs
+  | result : Holds t xs → Channel (.function p t e) xs
+  | effect : Holds args xs → Channel (.function p t (.effect label args)) xs
+
+theorem channel_carries {t : CapShape} {xs : List Address} {a : Address}
+    (ch : Channel t xs) (mem : a ∈ xs) : t.mutableAt a.region = true := by
+  induction ch with
+  | storage h => exact held_brand h mem
+  | left _ ih | right _ ih => simp [CapShape.mutableAt, ih mem]
+  | parameter h | result h | effect h =>
+    simp [CapShape.mutableAt, CapShape.branded, held_brand h mem]
+
+inductive Receiver where
+  | named
+  | method (object : CapShape)
+  | indirect
+
+inductive WriteSite where
+  | assign (value : CapShape)
+  | handler (initial : CapShape)
+  | capture (signature environment : CapShape)
+  | invoke (signature : CapShape)
+  | argument (receiver : Receiver) (ty : CapShape) (inoutArg stored : Bool)
+
+def WriteSite.observe (cap : Nat) : WriteSite → Bool
+  | .assign t | .handler t | .invoke t => t.branded cap
+  | .capture sig env => hiddenCapture cap sig env
+  | .argument receiver t inoutArg store =>
+    t.branded cap && (inoutArg || store || match receiver with
+      | .named => t.mutableAt cap
+      | .method object => object.branded cap
+      | .indirect => false)
+
+-- Typed operations that can add edges, independently of the Boolean
+-- test. A type-visible capture flows through a normal typed binding.
+inductive Stores (cap : Nat) : WriteSite → List Address → Prop where
+  | assign : Holds t xs → Stores cap (.assign t) xs
+  | handler : Holds t xs → Stores cap (.handler t) xs
+  | capture : cap ∉ sig.labels → Holds env xs → Stores cap (.capture sig env) xs
+  | invoke : Channel sig xs → Stores cap (.invoke sig) xs
+  | inoutArg : Holds t xs → Stores cap (.argument r t true s) xs
+  | stored : Holds t xs → Stores cap (.argument r t b true) xs
+  | receiver : Holds obj xs → Holds t xs → Stores cap (.argument (.method obj) t b s) xs
+  | direct : Channel t xs → Stores cap (.argument .named t b s) xs
+
+theorem observed_store {cap : Nat} {site : WriteSite} {xs : List Address} {a : Address}
+    (store : Stores cap site xs) (mem : a ∈ xs) (same : a.region = cap) :
+    site.observe cap = true := by
+  subst cap
+  cases store with
+  | assign h | handler h => exact held_brand h mem
+  | capture absent h =>
+    rw [← branded_iff] at absent
+    simp [WriteSite.observe, hiddenCapture, absent, held_brand h mem]
+  | invoke h => exact channel_branded _ _ (channel_carries h mem)
+  | inoutArg h | stored h => simp [WriteSite.observe, held_brand h mem]
+  | receiver obj h => simp [WriteSite.observe, held_brand obj mem, held_brand h mem]
+  | direct ch =>
+    have writes := channel_carries ch mem
+    simp [WriteSite.observe, writes, channel_branded _ _ writes]
+
+def WriteSite.origin (cap : Nat) (site : WriteSite) : Origin :=
+  if site.observe cap then .branded else .plain
+
+theorem published_store {m : Watermark} {site : WriteSite} {xs : List Address}
+    (store : Stores m.region site xs) : Published m (site.origin m.region) xs := by
+  unfold WriteSite.origin
+  split
+  · exact .known (env := fun _ => []) (.branded xs)
+  · rename_i off
+    exact .other fun _ mem same => off (observed_store store mem same)
+
+-- A source expression's traversal inspects both branches and the
+-- loop body. At runtime an untaken write need not occur, and the body
+-- can execute many times. A scoped linear allocation pairs its take.
+inductive EffectsTree where
+  | pure
+  | write (site : WriteSite)
+  | allocate
+  | consume
+  | owning (body : EffectsTree)
+  | nested
+  | seq (left right : EffectsTree)
+  | branch (left right : EffectsTree)
+  | loop (body : EffectsTree)
+
+def EffectsTree.observe (cap : Nat) : EffectsTree → Bool
+  | .pure | .allocate | .consume | .nested => false
+  | .write site => site.observe cap
+  | .owning body | .loop body => body.observe cap
+  | .seq l r | .branch l r => l.observe cap || r.observe cap
+
+def EffectsTree.lower (cap : Nat) : EffectsTree → Mutation
+  | .pure => .skip
+  | .write site => .publish (site.origin cap)
+  | .allocate => .allocate
+  | .consume => .consume
+  | .owning body => .owning (body.lower cap)
+  | .nested => .nestedRewind
+  | .seq l r => .seq (l.lower cap) (r.lower cap)
+  | .branch l r => .branch (l.lower cap) (r.lower cap)
+  | .loop body => .loop (body.lower cap)
+
+theorem observe_eq (cap : Nat) (tree : EffectsTree) :
+    tree.observe cap = (tree.lower cap).mayWrite := by
+  induction tree with
+  | write site =>
+    cases h : site.observe cap <;>
+      simp [EffectsTree.observe, EffectsTree.lower, Mutation.mayWrite, WriteSite.origin,
+            Origin.may, h]
+  | _ => simp_all [EffectsTree.observe, EffectsTree.lower, Mutation.mayWrite]
+
+inductive Happens (m : Watermark) : EffectsTree → Heap → Heap → Prop where
+  | pure : Happens m .pure h h
+  | noWrite : Happens m (.write site) h h
+  | write : readCell h a = some c → Stores m.region site xs →
+      Happens m (.write site) h (publish h a c grow xs)
+  | allocate : m.floor ≤ (h m.region).length →
+      Happens m .allocate h (appendCell h m.region ⟨xs, false⟩)
+  | consume : Happens m .consume h (writeCell h a none)
+  | owning : m.floor ≤ (h m.region).length →
+      Happens m p (appendCell h m.region ⟨xs, true⟩) out →
+      Happens m (.owning p) h (writeCell out (tip h m) none)
+  | nested : Happens m .nested h (rewind h inner)
+  | seq : Happens m p h mid → Happens m q mid out → Happens m (.seq p q) h out
+  | left : Happens m p h out → Happens m (.branch p q) h out
+  | right : Happens m q h out → Happens m (.branch p q) h out
+  | stop : Happens m (.loop p) h h
+  | iterate : Happens m p h mid → Happens m (.loop p) mid out → Happens m (.loop p) h out
+
+theorem effects_project {m : Watermark} {tree : EffectsTree} {h out : Heap}
+    (run : Happens m tree h out) : Executes m (tree.lower m.region) h out := by
+  induction run with
+  | pure => exact .skip
+  | noWrite => exact .noWrite
+  | write read stores => exact .publish read (published_store stores)
+  | allocate floor => exact .allocate floor
+  | consume => exact .consume
+  | owning floor _ ih => exact .owning floor ih
+  | nested => exact .nestedRewind
+  | seq _ _ ih₁ ih₂ => exact .seq ih₁ ih₂
+  | left _ ih => exact .left ih
+  | right _ ih => exact .right ih
+  | stop => exact .stop
+  | iterate _ _ ih₁ ih₂ => exact .iterate ih₁ ih₂
+
+-- A checked block, before the traversal turns its statements into
+-- origins and heap effects. Binding types come from the pre-binding
+-- environment, including every element of a simultaneous pattern.
+inductive CheckedBlock where
+  | rewind (result locals outputs handlers : Uses)
+  | stmt (tree : EffectsTree) (bindings : SourceBindings) (tail : CheckedBlock)
+
+def CheckedBlock.scan (cap : Nat) (young : Young) : CheckedBlock → Bool
+  | .rewind r l o h => !(r.report young || l.report young || o.report young || h.report young)
+  | .stmt tree bs tail =>
+    !tree.observe cap && tail.scan cap (bindCut young (bindingOrigins cap bs))
+
+def CheckedBlock.lower (cap : Nat) : CheckedBlock → Flow
+  | .rewind r l o h => .rewind r l o h
+  | .stmt tree bs tail =>
+    .stmt (tree.lower cap) (bindingOrigins cap bs) (tail.lower cap)
+
+theorem checked_scan_eq (block : CheckedBlock) (cap : Nat) (young : Young) :
+    block.scan cap young = (block.lower cap).scan young := by
+  induction block generalizing young with
+  | rewind => rfl
+  | stmt tree bs _ ih =>
+    simp only [CheckedBlock.scan, CheckedBlock.lower, Flow.scan, observe_eq, classified_types, ih]
+
+inductive CheckedRun (m : Watermark) : CheckedBlock → Values → Heap → Context → Heap → Prop where
+  | rewind {env : Values} {r l o h : Uses} {ctx : Context} {heap : Heap} :
+      Reads env r ctx.result → Reads env l ctx.locals →
+      Reads env o ctx.outputs → Reads env h ctx.handlers →
+      CheckedRun m (.rewind r l o h) env heap ctx heap
+  | stmt : Happens m tree heap mid → BoundValues env bs env' →
+      CheckedRun m tail env' mid ctx after →
+      CheckedRun m (.stmt tree bs tail) env heap ctx after
+
+theorem checked_projects {m : Watermark} {p : CheckedBlock} {env : Values}
+    {h after : Heap} {ctx : Context} (run : CheckedRun m p env h ctx after) :
+    TypedRun m (p.lower m.region) env h ctx after := by
+  induction run with
+  | rewind r l o h => exact .rewind r l o h
+  | stmt effect bound _ ih => exact .stmt (effects_project effect) bound ih
+
+theorem checked_reachable_covered {m : Watermark} {p : CheckedBlock} {env : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : CheckedRun m p env h ctx after) (live : Reachable ctx after a) :
+    (compileCut (p.lower m.region).block.plan).contains (age m a) :=
+  typed_reachable_covered start (checked_projects run) live
+
+theorem checked_block_preserves {m : Watermark} {p : CheckedBlock} {env : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : CheckedRun m p env h ctx after) (ok : p.scan m.region (fun _ => false) = true) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  rw [checked_scan_eq, flow_scan_eq, accepts_iff_checkCut] at ok
+  have safe := checkCut_sound (typed_covers start (checked_projects run)) ok
+  exact ⟨fun _ live => rewind_safety safe live,
+         fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
 
 end Vesper.StrataRegions

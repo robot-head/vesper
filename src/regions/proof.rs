@@ -1,7 +1,11 @@
 //! Check the model against the types the source checker actually assigned.
 //! Intern labels, including generated ones, without assuming their spelling.
-use super::{REGION_EFFECT, is_handle_name, payload_parts, row_label};
-use crate::ast::{Effect, Effects, Type};
+use super::{
+    Cut, INSERT_OPERATION, REGION_EFFECT, SET_OPERATION, is_handle_name, payload_parts, row_label,
+    ty_of, visit_expr,
+};
+use crate::ast::{Effect, Effects, Expr, ExprKind, Pass, Type};
+use crate::check::{World, free_names};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -67,6 +71,70 @@ impl Shapes {
             Type::Infer | Type::IntLiteral(_) | Type::PartITerm(_) => ".empty".to_string(),
         }
     }
+
+    fn expression(&mut self, world: &World, e: &Expr) -> String {
+        self.ty(ty_of(world, e).unwrap_or(&Type::Infer))
+    }
+
+    // Export syntax and types, leaving brand tests and the decision about
+    // whether a call can publish an edge to the kernel. All argument sites
+    // of a call contribute to a single diagnostic at the call's span.
+    fn sites(&mut self, world: &World, e: &Expr) -> Vec<String> {
+        let mut sites = Vec::new();
+        match &e.kind {
+            ExprKind::Assign(_, _, rhs) => {
+                sites.push(format!(".assign {}", self.expression(world, rhs)));
+            }
+            ExprKind::Handle {
+                state: Some((_, init)),
+                ..
+            } => {
+                sites.push(format!(".handler {}", self.expression(world, init)));
+            }
+            ExprKind::Closure { body, .. } => {
+                let free = free_names(e);
+                let mut captured = Vec::new();
+                visit_expr(body, &mut |use_site| {
+                    if let ExprKind::Name(name) = &use_site.kind
+                        && free.contains(name)
+                    {
+                        captured.push(self.expression(world, use_site));
+                    }
+                });
+                sites.push(format!(
+                    ".capture {} {}",
+                    self.expression(world, e),
+                    Self::product(captured.into_iter())
+                ));
+            }
+            ExprKind::Call { callee, args, .. } => {
+                let receiver = match &callee.kind {
+                    ExprKind::Field(object, _) => {
+                        format!("(.method {})", self.expression(world, object))
+                    }
+                    ExprKind::Name(_) => ".named".into(),
+                    _ => ".indirect".into(),
+                };
+                match &callee.kind {
+                    ExprKind::Name(name) if world.functions.contains_key(name) => {}
+                    ExprKind::Field(..) => {}
+                    _ => sites.push(format!(".invoke {}", self.expression(world, callee))),
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    let stored = i + 1 == args.len()
+                        && matches!(&callee.kind,
+                        ExprKind::Field(_, op) if matches!(op.as_str(), SET_OPERATION | INSERT_OPERATION));
+                    sites.push(format!(
+                        ".argument {receiver} {} {} {stored}",
+                        self.expression(world, &arg.expr),
+                        arg.pass == Pass::Inout
+                    ));
+                }
+            }
+            _ => {}
+        }
+        sites
+    }
 }
 
 #[test]
@@ -76,6 +144,7 @@ fn checked_type_trees_agree_with_lean() {
         return;
     };
     let mut cases = BTreeSet::new();
+    let mut decisions = BTreeSet::new();
     let mut count = 0;
     for entry in std::fs::read_dir("tests/regions").unwrap() {
         let path = entry.unwrap().path();
@@ -87,7 +156,7 @@ fn checked_type_trees_agree_with_lean() {
         let world = crate::check::check(&parsed.module).world;
         let mut shapes = Shapes::default();
         let types: Vec<_> = world.types.values().map(|ty| (ty, shapes.ty(ty))).collect();
-        for (label, id) in shapes.labels {
+        for (label, id) in shapes.labels.clone() {
             let cap = Effect {
                 label: Some(label),
                 name: REGION_EFFECT.to_owned(),
@@ -98,6 +167,20 @@ fn checked_type_trees_agree_with_lean() {
                 let mutable = super::contains_storage_of(ty, &cap);
                 cases.insert((tree.clone(), id, branded, mutable));
                 count += 1;
+            }
+            for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
+                let mut cut = Cut {
+                    cap: cap.clone(),
+                    young: BTreeSet::new(),
+                    writes: vec![],
+                };
+                cut.observe(&world, body);
+                visit_expr(body, &mut |e| {
+                    let sites = shapes.sites(&world, e);
+                    if !sites.is_empty() {
+                        decisions.insert((sites.join(", "), id, cut.writes.contains(&e.span)));
+                    }
+                });
             }
         }
     }
@@ -111,6 +194,12 @@ fn checked_type_trees_agree_with_lean() {
     audit.push_str("\nopen Vesper.StrataRegions\n");
     for (tree, id, branded, mutable) in cases {
         writeln!(audit, "example : (let t : CapShape := {tree}; (t.branded {id}, t.mutableAt {id})) = ({branded}, {mutable}) := rfl").unwrap();
+    }
+    assert!(decisions.iter().any(|(_, _, observed)| *observed));
+    assert!(decisions.iter().any(|(_, _, observed)| !observed));
+    eprintln!("auditing {} distinct write decisions", decisions.len());
+    for (sites, id, observed) in decisions {
+        writeln!(audit, "example : ([{sites}] : List WriteSite).any (WriteSite.observe {id}) = {observed} := rfl").unwrap();
     }
     let mut child = Command::new(lean)
         .arg("--stdin")
