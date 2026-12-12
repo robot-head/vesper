@@ -34,6 +34,9 @@ exit status, subject to the OS exit-code width. Unit returns zero.
 A product or enum returns zero and writes one JSON value to stdout.
 An enum includes the variant name and only that variant's fields.
 Unhandled declared failures print their type and payload on stderr.
+The standalone compiler rejects `String` and `Str` anywhere in the result
+or a declared failure, including fields of inactive variants. Their native
+headers contain addresses that cannot be exported as ordinary JSON fields.
 Reads use standard input. Pipes use stream semantics and regular
 files use increasing offsets. Driver selection honors `VESPER_PULSE_DRIVER`.
 An unhandled failure or a driver setup error goes to stderr and exits
@@ -68,10 +71,12 @@ use a pipe and a regular file and exercise driver selection failure,
 arithmetic overflow and missing runtime imports. Native execution on macOS
 and Windows needs those hosts.
 
-On Linux x86-64 the four executable tests and ten source suspension tests
+On Linux x86-64 the five executable tests and ten source suspension tests
 passed with Rust 1.100.0. The pipe and JIT each returned 42. The nested
 ticket tally agreed field by field. Checked fallible sessions preserve
 the completion data for arithmetic overflow and division by zero. The
+object emitter rejected a string result, a string in an inactive enum
+variant and a declared failure containing a string. The
 outer host denied io_uring setup, so the native run used epoll.
 Cross-builds produced archives for Linux arm64, macOS arm64 and MSVC x64.
 The Linux arm64 object linked with GCC 14 and the arm64 runtime.

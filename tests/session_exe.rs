@@ -88,6 +88,31 @@ fn session_main_imports_the_versioned_driver_on_each_object_format() {
     ));
 }
 
+#[test]
+fn standalone_outputs_reject_text_headers_at_every_depth() {
+    const DECLARATIONS: &str = r#"
+        copy enum Tick { Ticked, TickFailed(u32), TickCancelled }
+        linear effect Pulse { fn pause() -> Tick; }
+        struct Details { message: String }
+        enum Response { Empty, WithDetails(Details) }
+    "#;
+    // The descriptor covers all variants and declared failures, even if the
+    // particular execution would never take the text-bearing branch.
+    for entry in [
+        "fn main() -> String eff [Pulse] { Pulse::pause(); String::with_capacity(4) }",
+        "fn main() -> Response eff [Pulse] { Pulse::pause(); Empty }",
+        "fn main() -> u64 eff [Pulse, Fail[Details]] { Pulse::pause(); 0 }",
+    ] {
+        let w = world(&format!("{DECLARATIONS}\n{entry}"));
+        let bindings = session::pulse_bindings(&w, ENTRY).unwrap();
+        let error = session::executable_object(&w, ENTRY, &bindings, None, true).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Codegen(message) if message.contains("text output String")),
+            "{entry}: {error}"
+        );
+    }
+}
+
 fn runtime() -> &'static Path {
     static RUNTIME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     RUNTIME.get_or_init(build_runtime)

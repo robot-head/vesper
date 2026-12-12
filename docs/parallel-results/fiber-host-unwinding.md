@@ -52,9 +52,10 @@ before resuming. Linux arm64 emulation recovered all 24 values in d8–d15
 with both unoptimized and optimized test code (`-C opt-level=2`). The
 Windows variant checks both halves of xmm6–xmm15. Cross-checking the
 Windows and macOS test targets leaves native execution outstanding.
-Restoring a fixed checkpoint evicts any overlapping idle stack in that
-worker's slab. The live-stack collision test and both image restore
-regressions pass.
+When an idle Unix stack starts at the requested base and covers the
+checkpoint, restore keeps the address reserved and moves the guard above
+the context page. Other overlapping idle stacks in that worker's slab
+are evicted. The live-stack collision and image restore tests pass.
 
 ## Checkpoint sharing
 

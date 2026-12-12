@@ -148,6 +148,11 @@ fn fields(layout: &[LayoutField]) -> Result<Vec<OutputSlot>, String> {
 
 fn shape(layout: &Layout) -> Result<OutputShape, String> {
     let ty = &layout.ty;
+    // String and Str have product layouts, but the data word is an address.
+    // The process boundary only owns the frame bytes, not the pointed-to text.
+    if crate::strings::is_text(ty) {
+        return Err(format!("unsupported standalone session text output {ty}"));
+    }
     if crate::dyn_trait::is_object(ty) || crate::seq::is_slice_type(ty) {
         return Err(format!("cannot export borrowed session value {ty}"));
     }
