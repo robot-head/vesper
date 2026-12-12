@@ -1,7 +1,7 @@
 //! Two-triangle meshlets in D3D clip coordinates. Supply a conservative
 //! 2x2 footprint from the max-depth pyramid for conventional (near=0) Z.
 //! Use depth 1 for uncovered texels or when no depth history is available.
-use self::depth::{DepthPyramid, DepthBounds, depth_footprint};
+use self::depth::{DepthPyramid, DepthBounds, DepthFootprint, depth_footprint};
 
 pub const MESHLET_RECORD_BYTES: u64 = 80;
 const VERTEX_BYTES: u64 = 16;
@@ -9,6 +9,8 @@ const Y_OFFSET: u64 = 4;
 const Z_OFFSET: u64 = 8;
 const W_OFFSET: u64 = 12;
 const DEPTH_OFFSET: u64 = 64;
+const SAMPLE_BYTES: u64 = 4;
+const SAMPLE_COUNT: u64 = 4;
 
 pub copy struct ClipVertex {
     pub x_bits: u32,
@@ -47,6 +49,17 @@ pub fn append_depth_meshlet(
     d: ClipVertex
 ) -> bool {
     let footprint = depth_footprint(in pyramid, bounds);
+    append_footprint_meshlet(inout bytes, footprint, a, b, c, d)
+}
+
+pub fn append_footprint_meshlet(
+    inout bytes: ChunkSeq[u8],
+    footprint: DepthFootprint,
+    a: ClipVertex,
+    b: ClipVertex,
+    c: ClipVertex,
+    d: ClipVertex
+) -> bool {
     let item = Meshlet {
         a: a,
         b: b,
@@ -86,9 +99,53 @@ pub fn append_meshlet(inout bytes: ChunkSeq[u8], in item: Meshlet) -> bool {
     true
 }
 
+/// Root SRVs carry an address without a size. Validate every address in
+/// externally supplied GPU records before dispatching the culling node.
+pub fn valid_gpu_offsets(in records: ChunkSeq[u8], count: u32, start: u64, end: u64) -> bool {
+    if records.len() != wrapping_mul(widen_u64(count), MESHLET_RECORD_BYTES) {
+        return false;
+    }
+    for i in 0..widen_u64(count) {
+        let base = wrapping_add(wrapping_mul(i, MESHLET_RECORD_BYTES), DEPTH_OFFSET);
+        let absent = records.try_read_u32_le(base).unwrap_or(0) == 0;
+        for j in 0..SAMPLE_COUNT {
+            let at = wrapping_add(base, wrapping_mul(j, SAMPLE_BYTES));
+            let Option::Some(offset) = records.try_read_u32_le(at) else {
+                return false;
+            };
+            let address = widen_u64(offset);
+            if (address == 0) != absent {
+                return false;
+            }
+            if address != 0 && (address < start || address >= end || address % SAMPLE_BYTES != 0) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The graphics root signature for the GPU depth-history variant.
+pub const MESHLET_DEPTH_ROOT: Str = r#"
+[RootSignature("SRV(t0)")] uint2 Pixel() : SV_Target { return uint2(0,0); }
+"#;
+
+pub fn gpu_meshlet_graph() -> String {
+    let mut source = String::new();
+    source.push_str(in "#define GPU_DEPTH 1\n");
+    source.push_str(in MESHLET_GRAPH);
+    source
+}
+
 pub const MESHLET_GRAPH: Str = r#"
+#ifdef GPU_DEPTH
+GlobalRootSignature GraphRoot = { "SRV(t0)" };
+ByteAddressBuffer history : register(t0);
+struct Cluster { float4 a,b,c,d; uint4 offsets; };
+#else
 GlobalRootSignature GraphRoot = { "RootFlags(0)" };
 struct Cluster { float4 a,b,c,d,depth; };
+#endif
 struct Triangle { float4 a,b,c; };
 struct Vertex { float4 position : SV_Position; };
 uint outside(float4 p) {
@@ -103,7 +160,17 @@ void Cull(DispatchNodeInputRecord<Cluster> input,
           [MaxRecords(1)] [NodeID("Expand")] NodeOutput<Cluster> output) {
     Cluster p = input.Get();
     uint planes = outside(p.a) & outside(p.b) & outside(p.c) & outside(p.d);
+#ifdef GPU_DEPTH
+    float farthest = 1.0f;
+    if (p.offsets.x != 0) {
+        uint2 top = uint2(history.Load(p.offsets.x),history.Load(p.offsets.y));
+        uint2 bottom = uint2(history.Load(p.offsets.z),history.Load(p.offsets.w));
+        uint2 pair = max(top,bottom);
+        farthest = asfloat(max(pair.x,pair.y));
+    }
+#else
     float farthest = max(max(p.depth.x,p.depth.y),max(p.depth.z,p.depth.w));
+#endif
     float4 w = float4(p.a.w,p.b.w,p.c.w,p.d.w);
     float4 z = float4(p.a.z,p.b.z,p.c.z,p.d.z);
     bool hidden = all(w > 0) && all(z > farthest*w);
