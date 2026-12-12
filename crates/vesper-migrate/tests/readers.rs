@@ -2,6 +2,99 @@
 use vesper_migrate::{ErrorKind, Limits, readers};
 
 #[test]
+fn invalid_enum_carriers_refuse_the_abi_in_both_directions() {
+    let m = readers::analyze_source(
+        "r",
+        r#"
+        pub enum E { A, B }
+        #[repr(u8)] pub enum TooLarge { A = 256 }
+        #[no_mangle] pub extern "C" fn take(x: E) {}
+        #[no_mangle] pub extern "C" fn give() -> E { E::A }
+        #[no_mangle] pub extern "C" fn overflow() -> TooLarge { TooLarge::A }
+    "#,
+        Limits::default(),
+    )
+    .unwrap();
+    for (name, ty) in [("take", "E"), ("give", "E"), ("overflow", "TooLarge")] {
+        let why = m.enumeration(ty).unwrap().carrier.as_ref().unwrap_err();
+        let err = m.function(name).unwrap().sys.as_ref().unwrap_err();
+        assert_eq!(err.reason, why.reason);
+        assert!(err.detail.contains(&why.detail));
+    }
+}
+
+#[test]
+fn rust_fields_resolve_chained_aliases_before_wire_layout() {
+    let m = readers::analyze_source(
+        "r",
+        "pub type Count = u32; pub type Index = Count;
+        #[repr(C)] pub struct S { pub x: Index }",
+        Limits::default(),
+    )
+    .unwrap();
+    let s = m.structure("S").unwrap();
+    assert_eq!(s.fields[0].ty, "u32");
+    assert!(s.wire.is_ok());
+    let private = readers::analyze_source(
+        "r",
+        "type Count = u32;
+        #[repr(C)] pub struct S { pub x: Count }",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(private.structure("S").is_none());
+    assert_eq!(
+        private.refusals[0].detail,
+        "field `x`: unknown type `Count` (not a public crate item or supported std type)"
+    );
+}
+
+#[test]
+fn rust_raw_strings_keep_embedded_delimiters_in_the_body() {
+    let source = r###"pub fn f() { let _ = r#"a " } b"#; let _ = br##" "# ] "##; }
+        pub fn after() {}"###;
+    let m = readers::analyze_source("r", source, Limits::default()).unwrap();
+    assert!(m.function("after").is_some());
+    assert!(
+        readers::analyze_source("r", "pub fn f() { let _ = r#\"x\"; }", Limits::default()).is_err()
+    );
+}
+
+#[test]
+fn unsupported_abi_results_keep_their_surface_declarations() {
+    let m = readers::analyze_source(
+        "r",
+        "pub struct S { pub x: u32 }
+        pub fn make() -> S { S { x: 0 } }
+        pub fn real() -> f64 { 1.0 }",
+        Limits::default(),
+    )
+    .unwrap();
+    for (name, ty) in [("make", "S"), ("real", "f64")] {
+        let f = m.function(name).unwrap();
+        assert_eq!(f.result, ty);
+        assert!(f.sys.is_err());
+    }
+}
+
+#[test]
+fn c_bounds_use_enumerators_and_operator_precedence() {
+    let m = readers::analyze_header(
+        "h",
+        "enum Size { N = 4 };
+        struct S { uint8_t data[N]; uint8_t more[(N + 1) * 2]; };
+        void after(void);",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("after").is_some());
+    assert_eq!(
+        vesper_migrate::synth::wire_sizes(&m),
+        [("S".to_owned(), 14, 1)]
+    );
+}
+
+#[test]
 fn malformed_items_and_budget_exhaustion_cannot_export_a_prefix() {
     let limits = Limits::default();
     for source in [
