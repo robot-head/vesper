@@ -13,6 +13,9 @@ use @vesper/pulse::{
     iocp_dispatcher_port, iocp_new_checked, scheduler_apply_step, scheduler_cancel_io_wait,
     scheduler_enqueue_io, scheduler_new, scheduler_poll_iocp, scheduler_pop_ready
 };
+use @vesper/ignis-storage::pool::{
+    SlotLedger, fixed_slot_ledger, claim_slot, release_slot, slot_owner, slots_busy
+};
 use @vesper/ignis-storage::{
     EvictionDeferred,
     FencePoint,
@@ -1748,7 +1751,7 @@ struct BufferGraphObjects {
     allocators: ChunkSeq[u64],
     lists: ChunkSeq[RecordedList],
     scoped_fences: ChunkSeq[u64],
-    descriptor_heaps: ChunkSeq[u64],
+    render_target_heap: u64,
     compute: Option[BufferGraphPipeline],
     graphics: Option[BufferGraphPipeline],
     imported: ChunkSeq[BufferGraphImportedBuffer],
@@ -2086,7 +2089,7 @@ fn execute_buffer_graph_with_timestamps(
         allocators: ChunkSeq::new[u64](),
         lists: ChunkSeq::new[RecordedList](),
         scoped_fences: ChunkSeq::new[u64](),
-        descriptor_heaps: ChunkSeq::new[u64](),
+        render_target_heap: 0,
         compute: borrowed,
         graphics: graphics,
         imported: bindings,
@@ -3104,33 +3107,37 @@ fn prepare_render_target_pass(
             target,
         _ => return Result::Err(FenceProbeError::UnsupportedCopyPlan),
     };
-    let heap = match create_descriptor_heap(
-        device,
-        RENDER_TARGET_VIEW_HEAP_KIND,
-        SINGLE_RENDER_TARGET_VIEW,
-        DESCRIPTOR_HEAP_FLAG_NONE
-    ) {
-        Result::Ok(heap) => heap,
-        Result::Err(StorageNativeError::ShaderViewHeapFailed(status)) =>
-            return Result::Err(FenceProbeError::CommandFailed(status)),
-        Result::Err(_) => return Result::Err(FenceProbeError::InvalidInterface),
-    };
-    objects.descriptor_heaps.push(heap);
-    let start = IgnisWin32::decode_shader_view_heap_cpu_start(
-        compute_method(heap, DESCRIPTOR_HEAP_CPU_START_SLOT)?
-    );
-    let view = IgnisWin32::decode_create_render_target_view(
-        compute_method(device, DEVICE_CREATE_RENDER_TARGET_VIEW_SLOT)?
-    );
-    let (start, view) = match (start, view) {
-        (Option::Some(start), Option::Some(view)) => (start, view),
-        _ => return Result::Err(FenceProbeError::InvalidInterface),
-    };
-    let mut handle = 0;
-    let _ = IgnisWin32::ShaderViewHeapCpuStart(start, heap, inout handle);
-    if handle == 0 {
-        return Result::Err(FenceProbeError::InvalidInterface);
+    // One stable descriptor per resource shared by clears, draws and mesh passes.
+    if objects.render_target_heap == 0 {
+        let count = wrapping_u32(resources.len());
+        if widen_u64(count) != resources.len() {
+            return Result::Err(FenceProbeError::UnsupportedCopyPlan);
+        }
+        objects
+            .render_target_heap = match create_descriptor_heap(
+                device,
+                RENDER_TARGET_VIEW_HEAP_KIND,
+                count,
+                DESCRIPTOR_HEAP_FLAG_NONE
+            )
+        {
+            Result::Ok(heap) => heap,
+            Result::Err(StorageNativeError::ShaderViewHeapFailed(status)) =>
+                return Result::Err(FenceProbeError::CommandFailed(status)),
+            Result::Err(_) => return Result::Err(FenceProbeError::InvalidInterface),
+        };
     }
+    let handle = descriptor_cpu_handle(
+        device,
+        objects.render_target_heap,
+        RENDER_TARGET_VIEW_HEAP_KIND,
+        texture
+    )?;
+    let Option::Some(view) = IgnisWin32::decode_create_render_target_view(
+        compute_method(device, DEVICE_CREATE_RENDER_TARGET_VIEW_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
     let array = target.slice != 0;
     let desc = RenderTargetViewDesc {
         format: FORMAT_R32G32_UINT,
@@ -3548,10 +3555,8 @@ fn release_buffer_graph(in objects: BufferGraphObjects) -> bool eff [Ffi[IgnisWi
         let closed = release_if_present(objects.scoped_fences.try_get(i).unwrap_or(0));
         released = released && closed;
     }
-    for i in 0..objects.descriptor_heaps.len() {
-        let closed = release_if_present(objects.descriptor_heaps.try_get(i).unwrap_or(0));
-        released = released && closed;
-    }
+    let heap_released = release_if_present(objects.render_target_heap);
+    released = released && heap_released;
     if let Option::Some(compute) = objects.compute {
         let pipeline = release_interface(compute.pipeline);
         let root = release_interface(compute.root);
@@ -9610,6 +9615,15 @@ fn shader_descriptor_cpu_handle(
     heap: u64,
     index: u32
 ) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    descriptor_cpu_handle(device, heap, SHADER_VIEW_HEAP_KIND, index)
+}
+
+fn descriptor_cpu_handle(
+    device: u64,
+    heap: u64,
+    kind: u32,
+    index: u32
+) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let start = IgnisWin32::decode_shader_view_heap_cpu_start(
         compute_method(heap, DESCRIPTOR_HEAP_CPU_START_SLOT)?
     );
@@ -9620,11 +9634,7 @@ fn shader_descriptor_cpu_handle(
         (Option::Some(start), Option::Some(increment)) => {
             let mut base = 0;
             let _ = IgnisWin32::ShaderViewHeapCpuStart(start, heap, inout base);
-            let increment = IgnisWin32::DescriptorHandleIncrement(
-                increment,
-                device,
-                SHADER_VIEW_HEAP_KIND
-            );
+            let increment = IgnisWin32::DescriptorHandleIncrement(increment, device, kind);
             if base == 0 || increment == 0 {
                 return Result::Err(FenceProbeError::InvalidInterface);
             }
@@ -10137,7 +10147,6 @@ const PARALLEL_STORAGE_REQUESTS: u64 = 2;
 copy struct StorageBufferPoolSlot {
     objects: StorageWordObjects,
     quarantined: bool,
-    generation: u64,
 }
 
 pub linear struct PendingStoragePoolReadback {
@@ -10196,7 +10205,7 @@ pub linear struct StorageBufferPool {
     dispatcher: IocpDispatcher,
     slots: ChunkSeq[StorageBufferPoolSlot],
     slot_bytes: u32,
-    next_generation: u64,
+    leases: SlotLedger,
 }
 
 /// Size the native placed-resource heap in whole aligned slots. The slot
@@ -10265,7 +10274,7 @@ pub fn open_storage_buffer_pool(
         dispatcher: iocp_dispatcher_new(port, widen_u64(slot_count)),
         slots: ChunkSeq::new[StorageBufferPoolSlot](),
         slot_bytes: slot_bytes,
-        next_generation: STORAGE_FENCE_VALUE,
+        leases: fixed_slot_ledger(widen_u64(slot_count)),
     };
     let heap = match create_storage_heap(
         device,
@@ -10296,8 +10305,7 @@ pub fn open_storage_buffer_pool(
             },
             Result::Err(error) => Result::Err(error),
         };
-        pool.slots
-            .push(StorageBufferPoolSlot { objects: objects, quarantined: false, generation: 0 });
+        pool.slots.push(StorageBufferPoolSlot { objects: objects, quarantined: false });
         if let Result::Err(_) = initialization {
             break;
         }
@@ -10327,14 +10335,15 @@ pub fn read_storage_buffer_pool_slot(
     if slot.quarantined {
         return Result::Err(StorageNativeError::StorageReleaseFailed);
     }
-    if slot.generation != 0 {
+    if slot_owner(in pool.leases, index) != 0 {
         return Result::Err(StorageNativeError::StoragePoolSlotBusy);
     }
-    let generation = pool.next_generation;
-    if generation == D3D12_DEVICE_REMOVED_VALUE || !storage_range_valid(range, pool.slot_bytes) {
+    if !storage_range_valid(range, pool.slot_bytes) {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    pool.next_generation = wrapping_add(generation, 1);
+    let Option::Some(generation) = claim_slot(inout pool.leases, index) else {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    };
     let result = read_storage_range(
         inout pool.dispatcher,
         pool.device,
@@ -10343,6 +10352,7 @@ pub fn read_storage_buffer_pool_slot(
         generation,
         Option::None
     );
+    let _ = release_slot(inout pool.leases, index, generation);
     if let Result::Err(error) = result {
         if storage_release_uncertain(error) {
             slot.quarantined = true;
@@ -10366,7 +10376,7 @@ pub fn begin_available_storage_readback(
         if let Option::Some(slot) = pool.slots.try_get(index) {
             if !slot.quarantined {
                 usable = true;
-                if slot.generation == 0 {
+                if slot_owner(in pool.leases, index) == 0 {
                     return begin_storage_pool_readback(inout pool, wrapping_u32(index), range);
                 }
             }
@@ -10392,18 +10402,17 @@ pub fn begin_storage_pool_readback(
     if slot.quarantined {
         return Result::Err(StorageNativeError::StorageReleaseFailed);
     }
-    if slot.generation != 0 {
+    if slot_owner(in pool.leases, index) != 0 {
         return Result::Err(StorageNativeError::StoragePoolSlotBusy);
     }
-    let generation = pool.next_generation;
-    if generation == D3D12_DEVICE_REMOVED_VALUE || !storage_range_valid(range, pool.slot_bytes) {
+    if !storage_range_valid(range, pool.slot_bytes) {
         return Result::Err(StorageNativeError::InvalidRequestSize);
     }
-    pool.next_generation = wrapping_add(generation, 1);
+    let Option::Some(generation) = claim_slot(inout pool.leases, index) else {
+        return Result::Err(StorageNativeError::InvalidRequestSize);
+    };
     match begin_buffer_range(inout pool.dispatcher, pool.device, slot.objects, range, generation) {
         Result::Ok(flight) => {
-            slot.generation = generation;
-            pool.slots.try_set(index, slot);
             Result::Ok(PendingStoragePoolReadback {
                 port: pool.port,
                 slot: index,
@@ -10414,6 +10423,7 @@ pub fn begin_storage_pool_readback(
             })
         },
         Result::Err(error) => {
+            let _ = release_slot(inout pool.leases, index, generation);
             if storage_release_uncertain(error) {
                 slot.quarantined = true;
                 pool.slots.try_set(index, slot);
@@ -10464,12 +10474,12 @@ fn storage_pool_request_slot(
     in pool: StorageBufferPool,
     in pending: PendingStoragePoolReadback
 ) -> Option[StorageBufferPoolSlot] {
-    match pool.slots.try_get(pending.slot) {
-        Option::Some(slot) if pool.port.port == pending.port.port
-            && slot.generation == pending.generation =>
-            Option::Some(slot),
-        _ => Option::None,
+    if pool.port.port != pending.port.port
+        || slot_owner(in pool.leases, pending.slot) != pending.generation
+    {
+        return Option::None;
     }
+    pool.slots.try_get(pending.slot)
 }
 
 /// Waits for the DirectStorage completion and enqueues the GPU readback.
@@ -10527,7 +10537,12 @@ pub fn submit_storage_pool_consumer(
                 }
             ),
         Result::Err(error) => {
-            release_storage_pool_slot(inout pool, index, storage_release_uncertain(error));
+            release_storage_pool_slot(
+                inout pool,
+                index,
+                generation,
+                storage_release_uncertain(error)
+            );
             StoragePoolSubmitOutcome::StoragePoolSubmitFailed(error)
         },
     }
@@ -10625,7 +10640,7 @@ pub fn discard_storage_pool_readback(
         Result::Ok(_) => false,
         Result::Err(error) => storage_release_uncertain(error),
     };
-    release_storage_pool_slot(inout pool, index, quarantined);
+    release_storage_pool_slot(inout pool, index, generation, quarantined);
     StoragePoolDiscardOutcome::StoragePoolDiscarded(result)
 }
 
@@ -10670,7 +10685,7 @@ fn retire_submitted_storage_pool_readback(
     let PendingStoragePoolReadback {
         port: _,
         slot: index,
-        generation: _,
+        generation,
         consumer_fence: _,
         load_completion: _,
         phase
@@ -10691,7 +10706,7 @@ fn retire_submitted_storage_pool_readback(
         Result::Ok(_) => false,
         Result::Err(error) => storage_release_uncertain(error),
     };
-    release_storage_pool_slot(inout pool, index, quarantined);
+    release_storage_pool_slot(inout pool, index, generation, quarantined);
     result
 }
 
@@ -10731,10 +10746,17 @@ fn finish_storage_pool_consumer(
     }
 }
 
-fn release_storage_pool_slot(inout pool: StorageBufferPool, index: u64, quarantined: bool) {
+fn release_storage_pool_slot(
+    inout pool: StorageBufferPool,
+    index: u64,
+    generation: u64,
+    quarantined: bool
+) {
+    if !release_slot(inout pool.leases, index, generation) {
+        return;
+    }
     if let Option::Some(slot) = pool.slots.try_get(index) {
         let mut slot = slot;
-        slot.generation = 0;
         slot.quarantined = quarantined;
         pool.slots.try_set(index, slot);
     }
@@ -10772,22 +10794,11 @@ pub fn quarantine_storage_pool_readback(
     }
 }
 
-fn storage_pool_has_pending(in slots: Slice[StorageBufferPoolSlot]) -> bool {
-    for i in 0..slots.len() {
-        if let Option::Some(slot) = slots.try_get(i) {
-            if slot.generation != 0 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Returns the original pool while a load or consumer still owns a slot.
 pub fn close_storage_buffer_pool(
     sink pool: StorageBufferPool
 ) -> StoragePoolCloseOutcome eff [Ffi[IgnisWin32], Ffi[PulseSys]] {
-    if storage_pool_has_pending(in pool.slots.as_slice()) {
+    if slots_busy(in pool.leases) {
         return StoragePoolCloseOutcome::StoragePoolCloseDeferred(pool);
     }
     StoragePoolCloseOutcome::StoragePoolClosed(release_idle_storage_buffer_pool(sink pool))
@@ -10812,9 +10823,9 @@ fn release_idle_storage_buffer_pool(
         dispatcher: _,
         slots,
         slot_bytes: _,
-        next_generation: _
+        leases
     } = pool;
-    if storage_pool_has_pending(in slots.as_slice()) {
+    if slots_busy(in leases) {
         return Result::Err(StorageNativeError::StoragePoolSlotBusy);
     }
     let mut released = true;
@@ -13711,11 +13722,60 @@ fn write_graphics_pipeline_stream(
 }
 
 pub linear struct VerifiedGraphicsSession {
+    startup: Option[GraphicsStartup],
     module: u64,
     device: u64,
     pipeline: BufferGraphPipeline,
     cache: Option[GraphicsCacheRuntime],
     quarantined: bool,
+}
+
+/// CPU wall time, including device creation but excluding shader verification
+/// and the first draw. Pipeline ticks include root signature creation.
+pub copy struct GraphicsStartup {
+    pub ticks_per_second: u64,
+    pub total_ticks: u64,
+    pub pipeline_ticks: u64,
+}
+
+pub fn graphics_startup(in session: VerifiedGraphicsSession) -> Option[GraphicsStartup] {
+    session.startup
+}
+
+fn graphics_clock() -> Option[u64] eff [Ffi[IgnisWin32]] {
+    let mut clock = GraphicsClock { ticks: 0 };
+    if IgnisWin32::QueryPerformanceCounter(inout clock) == 0 {
+        return Option::None;
+    }
+    Option::Some(clock.ticks)
+}
+
+fn finish_graphics_startup(
+    begin: Option[u64],
+    pipeline: Option[u64]
+) -> Option[GraphicsStartup] eff [Ffi[IgnisWin32]] {
+    let Option::Some(end) = graphics_clock() else {
+        return Option::None;
+    };
+    let Option::Some(start) = begin else {
+        return Option::None;
+    };
+    let Option::Some(created) = pipeline else {
+        return Option::None;
+    };
+    let mut frequency = GraphicsClock { ticks: 0 };
+    if created < start
+        || end < created
+        || IgnisWin32::QueryPerformanceFrequency(inout frequency) == 0
+        || frequency.ticks == 0
+    {
+        return Option::None;
+    }
+    Option::Some(GraphicsStartup {
+        ticks_per_second: frequency.ticks,
+        total_ticks: wrapping_sub(end, start),
+        pipeline_ticks: wrapping_sub(end, created)
+    })
 }
 
 copy struct GraphicsCacheRuntime {
@@ -13760,6 +13820,7 @@ pub fn open_verified_graphics_session(
     sink vertex: VerifiedShader,
     sink pixel: VerifiedShader
 ) -> Result[VerifiedGraphicsSession, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let started = graphics_clock();
     let stages = shader_program(in vertex).shader_kind == DXIL_VERTEX_SHADER_KIND
         && shader_program(in pixel).shader_kind == DXIL_PIXEL_SHADER_KIND;
     let vertex = take_verified_dxil(sink vertex);
@@ -13772,9 +13833,11 @@ pub fn open_verified_graphics_session(
         Result::Ok(value) => value,
         Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     };
+    let pipeline_start = graphics_clock();
     match materialize_graphics_pipeline(device, 0, in vertex.as_slice(), in pixel.as_slice()) {
         Result::Ok(pipeline) =>
             Result::Ok(VerifiedGraphicsSession {
+                startup: finish_graphics_startup(started, pipeline_start),
                 module: module,
                 device: device,
                 pipeline: pipeline,
@@ -13805,6 +13868,7 @@ pub fn open_cached_graphics_session(
     sink vertex: VerifiedShader,
     sink pixel: VerifiedShader
 ) -> Result[VerifiedGraphicsSession, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let started = graphics_clock();
     let stages = shader_program(in vertex).shader_kind == DXIL_VERTEX_SHADER_KIND
         && shader_program(in pixel).shader_kind == DXIL_PIXEL_SHADER_KIND;
     let vertex = take_verified_dxil(sink vertex);
@@ -13840,6 +13904,7 @@ pub fn open_cached_graphics_session(
         engine_version,
         in path
     );
+    let pipeline_start = graphics_clock();
     let result = match opened {
         Result::Ok(availability) =>
             match materialize_graphics_pipeline(
@@ -13858,6 +13923,7 @@ pub fn open_cached_graphics_session(
         Result::Ok((pipeline, availability)) => {
             objects.pipeline = pipeline.pipeline;
             Result::Ok(VerifiedGraphicsSession {
+                startup: finish_graphics_startup(started, pipeline_start),
                 module: module,
                 device: objects.device,
                 pipeline: pipeline,
@@ -13984,7 +14050,14 @@ pub fn execute_graphics_graph(
 pub fn close_verified_graphics_session(
     sink session: VerifiedGraphicsSession
 ) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
-    let VerifiedGraphicsSession { module, device, pipeline, cache, quarantined } = session;
+    let VerifiedGraphicsSession {
+        startup: _,
+        module,
+        device,
+        pipeline,
+        cache,
+        quarantined
+    } = session;
     if quarantined {
         return Result::Err(ShaderDeliveryError::DeliveryRuntime(
             FenceProbeError::QueueCompletionUncertain
@@ -14674,6 +14747,7 @@ pub linear struct NativeWorkGraph {
     quarantined: bool,
     mesh: bool,
     mesh_root: u64,
+    mesh_rtv_heap: u64,
     mesh_record_limit: u32,
 }
 
@@ -15217,6 +15291,7 @@ pub fn open_native_work_graph(
                 quarantined: false,
                 mesh: false,
                 mesh_root: 0,
+                mesh_rtv_heap: 0,
                 mesh_record_limit: 0,
             }),
         Result::Err(error) => {
@@ -15477,6 +15552,7 @@ pub fn open_native_mesh_work_graph_with_limit(
                 quarantined: false,
                 mesh: true,
                 mesh_root: root,
+                mesh_rtv_heap: 0,
                 mesh_record_limit: record_limit
             }),
         Result::Err(error) => {
@@ -17496,24 +17572,30 @@ pub fn execute_native_mesh_work_graph_target(
     if records.len() != 0 {
         delivery_upload(in records, inout native)?;
     }
-    let heap = match create_descriptor_heap(
-        graph.device,
-        RENDER_TARGET_VIEW_HEAP_KIND,
-        SINGLE_RENDER_TARGET_VIEW,
-        DESCRIPTOR_HEAP_FLAG_NONE
-    ) {
-        Result::Ok(heap) => heap,
-        Result::Err(error) => {
-            if !free_local_if_present(native) {
-                return Result::Err(ShaderDeliveryError::DeliveryRelease);
-            }
-            return Result::Err(ShaderDeliveryError::DeliveryRuntime(match error {
-                StorageNativeError::ShaderViewHeapFailed(status) =>
-                    FenceProbeError::CommandFailed(status),
-                _ => FenceProbeError::InvalidInterface,
-            }));
-        },
-    };
+    // This synchronous path retires the prior submission before reuse.
+    if graph.mesh_rtv_heap == 0 {
+        graph
+            .mesh_rtv_heap = match create_descriptor_heap(
+                graph.device,
+                RENDER_TARGET_VIEW_HEAP_KIND,
+                SINGLE_RENDER_TARGET_VIEW,
+                DESCRIPTOR_HEAP_FLAG_NONE
+            )
+        {
+            Result::Ok(heap) => heap,
+            Result::Err(error) => {
+                if !free_local_if_present(native) {
+                    return Result::Err(ShaderDeliveryError::DeliveryRelease);
+                }
+                return Result::Err(ShaderDeliveryError::DeliveryRuntime(match error {
+                    StorageNativeError::ShaderViewHeapFailed(status) =>
+                        FenceProbeError::CommandFailed(status),
+                    _ => FenceProbeError::InvalidInterface,
+                }));
+            },
+        };
+    }
+    let heap = graph.mesh_rtv_heap;
     let input = WorkGraphDispatchCpu {
         mode: NATIVE_WORK_GRAPH_CPU_INPUT,
         pad: 0,
@@ -17546,9 +17628,8 @@ pub fn execute_native_mesh_work_graph_target(
         graph.quarantined = true;
     } else {
         let copy_released = release_copy_objects(copy);
-        let heap_released = release_interface(heap);
         let record_released = free_local_if_present(native);
-        if !copy_released || !heap_released || !record_released {
+        if !copy_released || !record_released {
             return Result::Err(ShaderDeliveryError::DeliveryRelease);
         }
     }
@@ -17951,6 +18032,7 @@ pub fn close_native_work_graph(
         quarantined,
         mesh: _,
         mesh_root,
+        mesh_rtv_heap,
         mesh_record_limit: _
     } = graph;
     if quarantined {
@@ -17959,8 +18041,9 @@ pub fn close_native_work_graph(
     let backing_released = backing == 0 || release_interface(backing);
     let name_released = free_local_if_present(name);
     let root_released = release_if_present(mesh_root);
+    let heap_released = release_if_present(mesh_rtv_heap);
     release_graph_runtime(module, device, state)?;
-    if !backing_released || !name_released || !root_released {
+    if !backing_released || !name_released || !root_released || !heap_released {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     Result::Ok(())

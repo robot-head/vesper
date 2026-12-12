@@ -10,6 +10,12 @@ const LAST_GENERATION: u64 = 18446744073709551615;
 
 pub struct VramTilePool {
     heap: u64,
+    slots: SlotLedger,
+}
+
+/// A generation identifies one use of a placed slot. The enclosing pool
+/// owns the heap identity and checks completion before releasing the slot.
+pub struct SlotLedger {
     limit: u64,
     sequence: u64,
     owners: ChunkSeq[u64],
@@ -45,13 +51,60 @@ pub enum TileCompletion[T] {
     PoolFailed(i32, RetiredFenceReceipt),
 }
 
-pub fn tile_pool(heap: u64, budget_bytes: u64) -> VramTilePool {
-    VramTilePool {
-        heap: heap,
-        limit: budget_bytes / TILE_BYTES,
-        sequence: 0,
-        owners: ChunkSeq::new[u64]()
+pub fn slot_ledger(limit: u64) -> SlotLedger {
+    SlotLedger { limit: limit, sequence: 0, owners: ChunkSeq::new[u64]() }
+}
+
+/// Allocate ownership records at heap creation, before frame submission.
+pub fn fixed_slot_ledger(limit: u64) -> SlotLedger {
+    let mut slots = slot_ledger(limit);
+    for _ in 0..limit {
+        slots.owners.push(FREE);
     }
+    slots
+}
+
+pub fn slot_owner(in slots: SlotLedger, index: u64) -> u64 {
+    match slots.owners.try_get(index) {
+        Option::Some(owner) => owner,
+        Option::None => FREE,
+    }
+}
+
+pub fn claim_slot(inout slots: SlotLedger, index: u64) -> Option[u64] {
+    if index >= slots.limit
+        || slots.sequence >= wrapping_sub(LAST_GENERATION, 1)
+        || slot_owner(in slots, index) != FREE
+    {
+        return Option::None;
+    }
+    while slots.owners.len() <= index {
+        slots.owners.push(FREE);
+    }
+    slots.sequence = wrapping_add(slots.sequence, 1);
+    slots.owners.try_set(index, slots.sequence);
+    Option::Some(slots.sequence)
+}
+
+pub fn release_slot(inout slots: SlotLedger, index: u64, generation: u64) -> bool {
+    if generation == FREE || slot_owner(in slots, index) != generation {
+        return false;
+    }
+    slots.owners.try_set(index, FREE);
+    true
+}
+
+pub fn slots_busy(in slots: SlotLedger) -> bool {
+    for i in 0..slots.owners.len() {
+        if slot_owner(in slots, i) != FREE {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn tile_pool(heap: u64, budget_bytes: u64) -> VramTilePool {
+    VramTilePool { heap: heap, slots: slot_ledger(budget_bytes / TILE_BYTES) }
 }
 
 pub fn reserve_tile[T](
@@ -60,30 +113,20 @@ pub fn reserve_tile[T](
     fence: FencePoint,
     srv: u32
 ) -> Option[PendingTileLoad[T]] {
-    if pool.heap == 0
-        || pool.sequence == LAST_GENERATION
-        || fence.value == 0
-        || fence.value == LAST_GENERATION
-    {
+    if pool.heap == 0 || fence.value == 0 || fence.value == LAST_GENERATION {
         return Option::None;
     }
-    let mut slot = pool.owners.len();
-    for i in 0..pool.owners.len() {
-        if pool.owners.try_get(i) == Option::Some(FREE) {
+    let mut slot = pool.slots.owners.len();
+    for i in 0..pool.slots.owners.len() {
+        if pool.slots.owners.try_get(i) == Option::Some(FREE) {
             slot = i;
             break;
         }
     }
-    if slot >= pool.limit {
+    let Option::Some(generation) = claim_slot(inout pool.slots, slot) else {
         return Option::None;
-    }
-    pool.sequence = wrapping_add(pool.sequence, 1);
-    if slot == pool.owners.len() {
-        pool.owners.push(pool.sequence);
-    } else {
-        pool.owners.try_set(slot, pool.sequence);
-    }
-    let allocation = Allocation { heap: pool.heap, slot: slot, generation: pool.sequence };
+    };
+    let allocation = Allocation { heap: pool.heap, slot: slot, generation: generation };
     Option::Some(PendingTileLoad {
         allocation: allocation,
         load: track_submitted_load(request, fence, slot, srv)
@@ -145,15 +188,37 @@ pub fn reclaim_verified_slot(
 ) -> Result[Unit, RetiredFenceReceipt] {
     let RetiredFenceReceipt { allocation } = receipt;
     if pool.heap != allocation.heap
-        || pool.owners.try_get(allocation.slot) != Option::Some(allocation.generation)
+        || !release_slot(inout pool.slots, allocation.slot, allocation.generation)
     {
         return Result::Err(RetiredFenceReceipt { allocation: allocation });
     }
-    pool.owners.try_set(allocation.slot, FREE);
     Result::Ok(())
 }
 
 test {
+    // @case stale_slot_generation()
+    fn stale_slot_generation() -> bool {
+        let mut slots = fixed_slot_ledger(3);
+        let Option::Some(first) = claim_slot(inout slots, 2) else {
+            return false;
+        };
+        if claim_slot(inout slots, 2) != Option::None
+            || claim_slot(inout slots, 3) != Option::None
+            || release_slot(inout slots, 0, first)
+            || !release_slot(inout slots, 2, first)
+        {
+            return false;
+        }
+        let Option::Some(second) = claim_slot(inout slots, 2) else {
+            return false;
+        };
+        second != first
+            && !release_slot(inout slots, 2, first)
+            && slots_busy(in slots)
+            && release_slot(inout slots, 2, second)
+            && !slots_busy(in slots)
+    }
+
     fn abandon(sink proof: RetiredFenceReceipt) {
         let RetiredFenceReceipt { allocation: _ } = proof;
     }
@@ -222,8 +287,7 @@ test {
             Result::Ok(_) => return false,
         };
         match reclaim_verified_slot(inout pool, sink proof) {
-            Result::Ok(_) =>
-                aligned && bound && full && pool.owners.try_get(0) == Option::Some(FREE),
+            Result::Ok(_) => aligned && bound && full && !slots_busy(in pool.slots),
             Result::Err(proof) => {
                 abandon(sink proof);
                 false
