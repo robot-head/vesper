@@ -449,7 +449,7 @@ impl Reader<'_> {
                 Refusal::new(
                     format!("enum {key}"),
                     RefusalReason::UnsupportedItem,
-                    "data-carrying variants are unsupported",
+                    "data-carrying enums are not lifted",
                 ),
             );
             return Ok(());
