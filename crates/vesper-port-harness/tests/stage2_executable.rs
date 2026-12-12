@@ -1847,6 +1847,21 @@ fn continuation_fission_matches_reference() {
     let source =
         std::fs::read_to_string(fixtures().join("../../../../examples/continuation_fission.ves"))
             .unwrap();
+    let batch = std::fs::read_to_string(
+        fixtures().join("../../../../examples/continuation_fission_batch.ves"),
+    )
+    .unwrap();
+    let stateful = batch
+        .replace(
+            "handle Checkpoint in {",
+            "handle Checkpoint state counter = 0u64 in {",
+        )
+        .replace(
+            "return value => value",
+            "return (value, counter) => value +% counter",
+        )
+        .replace("poll(abort, k)", "poll(abort, counter, k)")
+        .replace("k.resume(35u64)", "k.resume(33u64, counter +% 1u64)");
     let forwarded = r#"
         effect Stop { fn stop() -> u64; }
         linear struct Tx {
@@ -2026,7 +2041,8 @@ fn continuation_fission_matches_reference() {
             "unused operation result",
             source.replace("let value = Checkpoint::poll();", "Checkpoint::poll(); let value = 35u64;"),
         ),
-        ("batch", std::fs::read_to_string(fixtures().join("../../../../examples/continuation_fission_batch.ves")).unwrap()),
+        ("stateful", stateful),
+        ("batch", batch),
         ("valid", source),
     ] {
         std::fs::write(&input, &fixture).unwrap();
@@ -2047,6 +2063,7 @@ fn continuation_fission_matches_reference() {
                 | "ordinary sinks"
                 | "sequential tickets"
                 | "batch"
+                | "stateful"
                 | "unused operation result"
         );
         assert_eq!(reference.status.success(), valid, "{label}");
@@ -2065,7 +2082,7 @@ fn continuation_fission_matches_reference() {
             );
             assert_eq!(ours.stdout, reference.stdout, "{label}");
         }
-        if matches!(label, "valid" | "batch") {
+        if matches!(label, "valid" | "batch" | "stateful") {
             compare_fission_image(&wasmtime, &cli, &compiler, root, &input, &guest, label);
         }
     }

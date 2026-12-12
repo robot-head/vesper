@@ -53,6 +53,7 @@ const FRESH_STRIDE: u32 = 2;
 const FUNCTION_ITEM: u8 = 2;
 const CELL_NAME: Str = "$pulse_cell";
 const CAPTURE_NAME: Str = "$pulse_capture";
+const RESUME_STATE: Str = "$resume_state";
 const WORD_TYPE: Str = "u64";
 const HALF_BYTES: u64 = 2;
 const WORD_BYTES: u64 = 4;
@@ -1016,6 +1017,7 @@ copy struct Cut {
     result: u32,
     ret: ClauseNode,
     stateful: bool,
+    suffix_state: u32,
     pattern: u32,
     k: u32
 }
@@ -1202,6 +1204,10 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
         }
         statements.push(bind_result(in a, inout p, cut, resumed));
         if cut.suffix != none() {
+            if cut.suffix_state != none() {
+                let replacement = arg(in a, x.c, 1);
+                statements.push(let_stmt(inout p, cut.suffix_state, none(), replacement.expr));
+            }
             block(inout p, id, in statements, cut.suffix);
             return 1;
         }
@@ -1210,10 +1216,7 @@ fn choices(in a: Ast, inout p: Proof, cut: Cut, id: u32) -> u64 {
             // Evaluate the replacement state before the suspended suffix,
             // keeping the handler's state parameter out of the resumed body.
             let argument = arg(in a, x.c, 1);
-            let mut temporary = String::new();
-            temporary.push_str(in "$resume_state");
-            push_decimal(inout temporary, widen_u64(id));
-            let name = p.ast.names.intern(in temporary.as_str()).id();
+            let name = fresh_name(inout p, in RESUME_STATE, widen_u64(id));
             let mut binder = pat_at(in a, cut.pattern);
             binder.a = name;
             binder.start = x.start;
@@ -1641,6 +1644,10 @@ fn check_normal_exit(in a: Ast, inout p: Proof, cut: Cut, op: ClauseNode, h: Exp
         block(inout p, normal, in statements, cut.ret.body);
     } else {
         statements.truncate(1);
+        if cut.suffix_state != none() {
+            let state = fresh(inout p, EX_NAME, pat_at(in a, h.b).a, none(), none());
+            statements.push(let_stmt(inout p, cut.suffix_state, none(), state));
+        }
         block(inout p, normal, in statements, cut.suffix);
     }
     let literal = p.ast.lits.alloc(Lit { kind: LIT_BOOL, bits: 0, hi: 0, neg: false }).raw();
@@ -1691,7 +1698,7 @@ fn check_exhaustion(in a: Ast, inout p: Proof, cut: Cut) {
 
 fn lower_cut(in a: Ast, inout p: Proof, f: FnNode, id: u32, h: ExprNode, body: ExprNode) {
     let floor = p.live.len();
-    lower_segment(in a, inout p, f, id, h, body, floor, 0);
+    lower_segment(in a, inout p, f, id, h, body, floor, 0, h.b);
 }
 
 fn later_operation(in a: Ast, h: ExprNode, op: ClauseNode, body: ExprNode, start: u64) -> bool {
@@ -1716,7 +1723,8 @@ fn lower_segment(
     h: ExprNode,
     body: ExprNode,
     floor: u64,
-    start: u64
+    start: u64,
+    state_pattern: u32
 ) {
     if body.kind != EX_BLOCK || list_len(in a, h.e) != PAIR {
         walk(in a, inout p, f, h.d, none());
@@ -1727,7 +1735,7 @@ fn lower_segment(
     let projected = projects(in a, op);
     let mut before = ChunkSeq::new[u32]();
     let stateful = h.b != none();
-    if stateful {
+    if stateful && start == 0 {
         walk(in a, inout p, f, h.c, none());
         before.push(let_stmt(inout p, h.b, none(), h.c));
     }
@@ -1758,6 +1766,7 @@ fn lower_segment(
                 result: none(),
                 ret,
                 stateful,
+                suffix_state: none(),
                 pattern,
                 k: k.a
             };
@@ -1799,7 +1808,7 @@ fn lower_segment(
                     before.push(let_stmt(inout p, list_at(in a, op.pats, j), q.ty, value.expr));
                 }
                 if stateful {
-                    let initial = pat_at(in a, h.b);
+                    let initial = pat_at(in p.ast, state_pattern);
                     if initial.kind != BIND {
                         fail(inout p, x, GateReason::FissionChoice);
                         return;
@@ -1818,6 +1827,7 @@ fn lower_segment(
                     result: g.result,
                     ret,
                     stateful,
+                    suffix_state: none(),
                     pattern,
                     k: k.a
                 };
@@ -1828,10 +1838,29 @@ fn lower_segment(
                 // original node IDs for the current suspension.
                 let next = wrapping_add(index, 1);
                 let mut exits = ChunkSeq::new[Ticket]();
-                if !stateful && later_operation(in a, h, op, body, next) {
+                if later_operation(in a, h, op, body, next) {
                     let saved = snapshot(in p);
                     let segment = p.ast.exprs.alloc(body).raw();
-                    lower_segment(in a, inout p, f, segment, h, body, floor, next);
+                    // A resumed segment receives the replacement state
+                    // once. Never re-evaluate the handler initializer.
+                    if stateful {
+                        let mut binder = pat_at(in a, h.b);
+                        binder.a = fresh_name(inout p, in RESUME_STATE, widen_u64(segment));
+                        binder.start = x.start;
+                        binder.end = x.start +% 1;
+                        cut.suffix_state = p.ast.pats.alloc(binder).raw();
+                    }
+                    lower_segment(
+                        in a,
+                        inout p,
+                        f,
+                        segment,
+                        h,
+                        body,
+                        floor,
+                        next,
+                        cut.suffix_state
+                    );
                     exits = replace(inout p.live, sink saved);
                     let mut cloner = cloner_new();
                     cut.suffix = clone_expr(inout p.ast, inout cloner, segment);
