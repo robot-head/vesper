@@ -146,10 +146,11 @@ def _verified_native(source):
 def _native_lib(source, owned_batch):
     # A Rust builder used to outlive resets of the guest heap. In a Vesper
     # builder declarations, edits, cold helpers and bodies live in that heap.
-    for mark in ["body_from", "segment_from", "simd_from", "outline_from", "declare_from"]:
+    for mark in ["body_from", "segment_from", "simd_from", "outline_from"]:
         source = source.replace("let " + mark + " = stage2_heap_mark();", "")
         source = source.replace("stage2_heap_reset(" + mark + ");", "")
-    source = source.replace("let d = keep_declared(sink d, declare_from);", "")
+    source = _required(source, "let d = keep_declared(sink d, declare_from);", """let (kept_module, d) = keep_declarations(in m, in d, declare_from);
+    m = kept_module;""")
     # Every successful parent definition advances the terminal counter.
     # Keep this at the build layer so the provider remains pure.
     definition = "stats.emitted_functions = wrapping_add(stats.emitted_functions, 1);"
@@ -164,14 +165,22 @@ def _native_lib(source, owned_batch):
     source = source.replace("batch.len() >= OPTIMIZE_BATCH", "wrapping_add(step, 1) % OWNED_GROUP == 0")
     source = source.replace("failures = flush_batch(\n", "failures = flush_batch(\n                inout m,\n                inout log,\n")
     source = source.replace("                inout pending,\n                inout pending_at,\n", "")
-    source = source.replace("        if failures != 0 {", """        if failures == 0 && refused == 0 && !keep && !checking && checkpoint != NO_HEAP_MARK
+    source = _required(source, "            refused = wrapping_add(refused, failures);\n        }", """            refused = wrapping_add(refused, failures);
+        }
+        if !keep && !checking && checkpoint != NO_HEAP_MARK
             && (step == count || wrapping_add(step, 1) % OWNED_GROUP == 0) {
             drained(sink batch);
-            m = compact_module(in m, checkpoint);
+            let (module_copy, messages, locations_copy, counters) = keep_group(
+                in m, in errors, in origin, in stats, checkpoint
+            );
+            m = module_copy;
+            errors = messages;
+            origin = locations_copy;
+            stats = counters;
+            log = clif_log_new(false);
             batch = ChunkSeq::new[Builder]();
             batch_at = ChunkSeq::new[u64]();
-        }
-        if failures != 0 {""")
+        }""")
     source = _between(source, "pub fn executable_object_publish(", "fn serialized_object(", "fn serialized_object(")
     source = _between(source, "if publish {", "Option::None => {\n            let message = new_error_text();", """(true, object_bytes(sink product), clif)
         },

@@ -4,6 +4,67 @@
 // moving the module out of this batch's Stage 2 scratch space.
 const OWNED_GROUP: u64 = 16;
 
+// The declaration pass reads the entire program. Its replayable rows
+// and the module's own symbol/signature tables must move together before
+// releasing that read. NO_HEAP_MARK requests a deep copy without a reset.
+fn keep_declarations(in m: Module, in d: Declared, from: u64) -> (Module, Declared) {
+    let top = stage2_heap_mark();
+    let high = compact_module(in m, NO_HEAP_MARK);
+    let rows = copy_declared(in d);
+    let size = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || size > wrapping_sub(top, from) {
+        return (high, rows);
+    }
+    stage2_heap_reset(from);
+    (compact_module(in high, NO_HEAP_MARK), copy_declared(in rows))
+}
+
+fn kept_bytes(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut retained = ChunkSeq::with_capacity[u8](bytes.len());
+    retained.extend(in bytes.as_slice());
+    retained
+}
+
+fn kept_stats(in stats: BuildStats) -> BuildStats {
+    BuildStats {
+        verdict: kept_bytes(in stats.verdict),
+        reporting: stats.reporting,
+        emitted_functions: stats.emitted_functions,
+        optimized_functions: stats.optimized_functions,
+        vectorized_loops: stats.vectorized_loops,
+        outlined_helpers: stats.outlined_helpers
+    }
+}
+
+// A refusal changes how subsequent builders are emitted. It does not
+// make their temporary graphs permanent. Retain every diagnostic and
+// the first refusal's origin. Stage 2 also reallocates the counters'
+// record when a field changes, so it cannot straddle a reset either.
+fn keep_group(
+    in m: Module,
+    in errors: ChunkSeq[u8],
+    in origin: ChunkSeq[u8],
+    in stats: BuildStats,
+    from: u64
+) -> (Module, ChunkSeq[u8], ChunkSeq[u8], BuildStats) {
+    let top = stage2_heap_mark();
+    let high = compact_module(in m, NO_HEAP_MARK);
+    let messages = kept_bytes(in errors);
+    let first = kept_bytes(in origin);
+    let counters = kept_stats(in stats);
+    let size = wrapping_sub(stage2_heap_mark(), top);
+    if from == NO_HEAP_MARK || top < from || size > wrapping_sub(top, from) {
+        return (high, messages, first, counters);
+    }
+    stage2_heap_reset(from);
+    (
+        compact_module(in high, NO_HEAP_MARK),
+        kept_bytes(in messages),
+        kept_bytes(in first),
+        kept_stats(in counters)
+    )
+}
+
 // Count each successful parent definition once, after its cold helpers.
 // Batch assembly, non-interactive builds and Wasm never call into the UI.
 fn record_definition(inout stats: BuildStats) eff [Ffi[CodegenProgress]] {
