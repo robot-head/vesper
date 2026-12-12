@@ -2,6 +2,74 @@
 use vesper_migrate::{ErrorKind, Limits, readers};
 
 #[test]
+fn rust_item_context_and_type_spelling_survive_lifting() {
+    let m = readers::analyze_source(
+        "r",
+        r##"pub struct S { pub items: Vec<u8> }
+pub struct Unit;
+impl Default for Unit { fn default() -> Self { Unit } }
+struct Hidden;
+impl Hidden { pub fn answer() -> u32 { 0 } }
+#[repr(C)] pub struct Buffer { pub bytes: [u8; 1_024] }
+#[repr(C)] pub struct Pair { pub data: crate::Buffer }
+#[repr(u32)] pub enum E { A = 0b10_10u32, B = 0o17, C = 0x1_au32 }
+impl Buffer { pub fn consume(other: Self) -> Self { other } }
+const fn helper() -> u32 { 0 }
+#[inline] pub const fn visible() -> u32 { 1 }
+#[allow(dead_code)] #[doc = "look"] pub fn inspect(s: &crate::Buffer) {}
+#[no_mangle] pub extern "C" fn string(text: &str) {}
+#[no_mangle] pub extern "C" fn borrow(b: &bool) {}
+#[no_mangle] pub extern "C" fn fl(f: &mut f64) {}
+#[no_mangle] pub extern "C" fn en(e: &E) {}
+"##,
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("visible").is_some());
+    assert!(m.function("Hidden::answer").is_none());
+    let f = m.function("Buffer::consume").unwrap();
+    assert_eq!((&*f.params[0].ty, &*f.result), ("Buffer", "Buffer"));
+    assert_eq!(m.function("inspect").unwrap().params[0].ty, "Buffer");
+    assert_eq!(m.structure("S").unwrap().fields[0].ty, "Vec[u8]");
+    assert_eq!(m.structure("Pair").unwrap().fields[0].ty, "Buffer");
+    assert_eq!(m.structure("Buffer").unwrap().fields[0].ty, "[u8; 1024]");
+    assert_eq!(
+        m.enumeration("E")
+            .unwrap()
+            .variants
+            .iter()
+            .map(|v| v.1)
+            .collect::<Vec<_>>(),
+        [10, 15, 26]
+    );
+    for (name, ty) in [
+        ("string", "Str"),
+        ("borrow", "bool"),
+        ("fl", "f64"),
+        ("en", "E"),
+    ] {
+        let f = m.function(name).unwrap();
+        assert_eq!(f.params[0].ty, ty);
+        assert!(f.sys.is_err());
+    }
+}
+
+#[test]
+fn c_typedef_array_keeps_the_bound() {
+    let m = readers::analyze_header(
+        "h",
+        "typedef uint8_t Bytes[4]; struct S { Bytes data; }; void visible(void);",
+        Limits::default(),
+    )
+    .unwrap();
+    assert!(m.function("visible").is_some());
+    assert_eq!(
+        vesper_migrate::synth::wire_sizes(&m),
+        [("S".to_owned(), 4, 1)]
+    );
+}
+
+#[test]
 fn invalid_enum_carriers_refuse_the_abi_in_both_directions() {
     let m = readers::analyze_source(
         "r",
