@@ -3578,6 +3578,8 @@ const HEADERLESS_TAPE: &[u8] = b"ff\nff\n";
 const WRONG_HEADER_TAPE: &[u8] = b"vesper-crucible-tape/9\nff\n";
 const BAD_VALUE_TAPE: &[u8] = b"vesper-crucible-tape/1\nff\nxyz\n";
 const FUZZ_FILES: &[(&str, &[u8])] = &[("fuzz.ves", FUZZ_MODULE), ("magic.ves", MAGIC_MODULE)];
+const FUZZ_SCRIPT: &[u8] = b"\xef\xbb\xbf#!/usr/bin/env vesper\r\n//! Counterexamples.\r\nfn midpoint(a:u8,b:u8)->u8 eff [Fail[ArithOverflow]]{(a+b)/2}\n";
+const REFUTE_MANIFEST: &[u8] = b"//! ```loom\r\n//! [package]\r\n//! name = \"sample\"\r\n//! ```\r\nfn positive(x:i64)->bool{x>0}\n";
 const FUZZ_BROKEN_FILES: &[(&str, &[u8])] =
     &[("fuzz.ves", FUZZ_MODULE), ("broken.ves", BROKEN_MODULE)];
 const FUZZ_CORPUS_FILES: &[(&str, &[u8])] = &[
@@ -4077,6 +4079,17 @@ const FUZZ_CASES: &[Case] = &[
         FUZZ_FILES,
         &[],
     ),
+    with_files(
+        &[
+            "script.ves",
+            "--target",
+            "midpoint",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("script.ves", FUZZ_SCRIPT)],
+        &["out.ves"],
+    ),
 ];
 
 const REFUTE_CASES: &[Case] = &[
@@ -4275,6 +4288,17 @@ const REFUTE_CASES: &[Case] = &[
         ],
         FUZZ_BROKEN_FILES,
         &["broken.ves"],
+    ),
+    with_files(
+        &[
+            "manifest.ves",
+            "--contract",
+            "positive",
+            "--regressions",
+            "out.ves",
+        ],
+        &[("manifest.ves", REFUTE_MANIFEST)],
+        &["out.ves"],
     ),
 ];
 
@@ -9097,6 +9121,48 @@ mod golden {
         fields.join("\t")
     }
 
+    /// The tool whose JSON names the host it ran on (`vesper-simd`).
+    const HOST_REPORTING_TOOL: &str = "simd";
+    /// The architecture that tool's answers were recorded on.
+    const RECORDED_ARCH: &str = "x86_64";
+    /// The JSON keys whose values describe the host, each with the character
+    /// that ends its value.
+    const HOST_KEYS: [(&str, char); 2] =
+        [("\"target\": \"", '"'), ("\"enabled_isa_flags\": [", ']')];
+    const HOST_MASK: &str = "<host>";
+
+    /// `row` with the host's target triple and ISA flags masked.
+    fn host_neutral(row: &str) -> String {
+        HOST_KEYS.iter().fold(row.to_string(), |text, &(key, end)| {
+            masked_until(&text, key, end)
+        })
+    }
+
+    /// `text` with what follows each `key` up to `end` replaced by
+    /// [`HOST_MASK`].
+    fn masked_until(text: &str, key: &str, end: char) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(key) {
+            let start = at + key.len();
+            out.push_str(&rest[..start]);
+            out.push_str(HOST_MASK);
+            rest = rest[start..].find(end).map_or("", |n| &rest[start + n..]);
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Whether `row` answers like `golden`. Off the architecture its answers
+    /// were recorded on, the host-reporting tool names another host and its
+    /// ISA flags; everything else must still match.
+    fn same_answer(tool: &str, golden: &str, row: &str) -> bool {
+        golden == row
+            || (tool == HOST_REPORTING_TOOL
+                && std::env::consts::ARCH != RECORDED_ARCH
+                && host_neutral(golden) == host_neutral(row))
+    }
+
     /// The goldens of one tool.
     pub struct Goldens {
         path: PathBuf,
@@ -9155,7 +9221,7 @@ mod golden {
             let case = row.split('\t').next().unwrap().to_string();
             self.seen.push(case.clone());
             match self.rows.get(&case) {
-                Some(golden) if *golden == row => {}
+                Some(golden) if same_answer(tool, golden, &row) => {}
                 _ if self.bless => {
                     self.rows.insert(case, row);
                     self.changed += 1;

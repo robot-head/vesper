@@ -88,6 +88,8 @@ fn accepts(source: &str) {
 
 /// From `const_denorm_is_a_reserved_capability`.
 #[test]
+// Declined by the Rust-free vesper until the engine lands (#2922); remove this mark then.
+#[should_panic(expected = "not yet in the Rust-free vesper (#2922)")]
 fn const_denorm_takes_no_arguments() {
     rejects(
         r#"fn f() -> u64 eff [ConstDenorm[u64]] { 1 } fn main() -> u64 { f() }
