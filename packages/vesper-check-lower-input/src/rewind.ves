@@ -9,7 +9,9 @@ use @vesper/check-regions-seqs::regions::{watermark_label};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/place-ir::codes::{Pat};
 use @vesper/place-ir-lower::ast::{Ast, Ex, call_arg_mode_pass};
-use @vesper/place-ir-lower::lower::{L, free_names_of, expression_nodes};
+use @vesper/place-ir-lower::lower::{
+    L, closure_free_names, free_names_new, free_names_of, expression_nodes
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -25,6 +27,7 @@ const STATEMENT_VALUE: u64 = 2;
 // A constructor pattern's field: its name, then its pattern.
 const FIELD_PATTERN_WORDS: u64 = 2;
 const X_ASSIGN: u8 = 9;
+const X_CLOSURE: u8 = 21;
 const X_HANDLE: u8 = 22;
 const LET: u64 = 1;
 const ARG_WORDS: u64 = 2;
@@ -176,6 +179,30 @@ fn contains_storage(in low: L, ty: u32, cap: u32) -> bool {
 }
 
 fn publishes(in low: L, e: Ex, cap: u32) -> bool {
+    // A closure can retain a handle even if its signature and effect
+    // row omit the brand. Treat this as a write to hidden closure state.
+    if e.kind == X_CLOSURE && !branded(in low, e, cap) {
+        let mut state = free_names_new();
+        let (free, known) = closure_free_names(in low.ast, in low.ctx.names, inout state, e);
+        if !known {
+            return true;
+        }
+        let nodes = match expression_nodes(in low.ast, e.c) {
+            Option::Some(nodes) => nodes,
+            Option::None => return true,
+        };
+        for i in 0..nodes.len() {
+            let site = low.ast.ex(u64_at(in nodes, i));
+            if site.kind == X_NAME && branded(in low, site, cap) {
+                for j in 0..free.len() {
+                    if n32(site.a) == u32_at(in free, j) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     if e.kind == X_ASSIGN {
         return branded(in low, low.ast.ex(e.c), cap);
     }
