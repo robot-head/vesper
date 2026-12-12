@@ -1814,6 +1814,120 @@ def WriteSite.observe (cap : Nat) : WriteSite → Bool
       | .method object => object.branded cap
       | .indirect => false)
 
+/-! The Vesper free-name walk adds bound names on scope entry and
+    restores the previous trail on exit. Rust instead removes those names
+    on the way back up. Keep the type of each occurrence, including
+    occurrences of the same spelling inside a shadowing scope. -/
+inductive TypedUses where
+  | empty
+  | name (n : Nat) (ty : CapShape)
+  | both (first second : TypedUses)
+  | scope (names : List Nat) (body : TypedUses)
+  | choice (left right : TypedUses)
+  | loop (body : TypedUses)
+
+def TypedUses.erase : TypedUses → Uses
+  | .empty => .empty
+  | .name n _ => .name n
+  | .both p q => .both p.erase q.erase
+  | .scope ns p => .scope ns p.erase
+  | .choice p q => .choice p.erase q.erase
+  | .loop p => .loop p.erase
+
+def TypedUses.walk (bound : List Nat) : TypedUses → List Nat
+  | .empty => []
+  | .name n _ => if n ∈ bound then [] else [n]
+  | .both p q | .choice p q => p.walk bound ++ q.walk bound
+  | .scope ns p => p.walk (ns ++ bound)
+  | .loop p => p.walk bound
+
+theorem walk_free (u : TypedUses) (bound : List Nat) (n : Nat) :
+    n ∈ u.walk bound ↔ n ∈ u.erase.free ∧ n ∉ bound := by
+  induction u generalizing bound with
+  | empty => simp [TypedUses.walk, TypedUses.erase, Uses.free]
+  | name k t => by_cases h : k ∈ bound <;>
+      simp [TypedUses.walk, TypedUses.erase, Uses.free, h] <;> grind
+  | scope ns p ih =>
+    simp [TypedUses.walk, TypedUses.erase, Uses.free, ih, and_assoc]
+  | loop _ ih => exact ih _
+  | both _ _ ih₁ ih₂ | choice _ _ ih₁ ih₂ =>
+    simp [TypedUses.walk, TypedUses.erase, Uses.free, ih₁, ih₂, or_and_right]
+
+theorem walk_reports (u : TypedUses) (dead : Young) :
+    (u.walk []).any dead = u.erase.report dead := by
+  apply Bool.eq_iff_iff.mpr
+  rw [← Bool.not_eq_false, ← Bool.not_eq_false, report_iff_free]
+  simp [walk_free]
+
+def TypedUses.nodes : TypedUses → List (Nat × CapShape)
+  | .empty => []
+  | .name n t => [(n, t)]
+  | .both p q | .choice p q => p.nodes ++ q.nodes
+  | .scope _ p | .loop p => p.nodes
+
+-- Only the part of a use reading the outer environment contributes
+-- to capture. A local use reads no component of that environment.
+def TypedUses.typed (env : Values) : TypedUses → Prop
+  | .empty => True
+  | .name n t => Holds t (env n)
+  | .both p q | .choice p q => p.typed env ∧ q.typed env
+  | .scope ns p => p.typed (fun n => if n ∈ ns then [] else env n)
+  | .loop p => p.typed env
+
+theorem typed_use {u : TypedUses} {env : Values} {n : Nat}
+    (types : u.typed env) (used : n ∈ u.erase.free) :
+    ∃ t, (n, t) ∈ u.nodes ∧ Holds t (env n) := by
+  induction u generalizing env with
+  | empty => simp [TypedUses.erase, Uses.free] at used
+  | name k t =>
+    simp [TypedUses.erase, Uses.free] at used
+    subst k
+    exact ⟨t, by simp [TypedUses.nodes], types⟩
+  | loop _ ih => exact ih types used
+  | scope ns p ih =>
+    simp [TypedUses.erase, Uses.free] at used
+    obtain ⟨t, found, held⟩ := ih (env := fun k => if k ∈ ns then [] else env k) types used.1
+    exact ⟨t, found, by simpa [used.2] using held⟩
+  | both _ _ ih₁ ih₂ | choice _ _ ih₁ ih₂ =>
+    simp [TypedUses.erase, Uses.free] at used
+    simp only [TypedUses.typed] at types
+    rcases used with left | right
+    · obtain ⟨t, found, held⟩ := ih₁ types.1 left
+      exact ⟨t, List.mem_append_left _ found, held⟩
+    · obtain ⟨t, found, held⟩ := ih₂ types.2 right
+      exact ⟨t, List.mem_append_right _ found, held⟩
+
+def captureShape (free : List Nat) : List (Nat × CapShape) → CapShape
+  | [] => .empty
+  | (n, t) :: rest =>
+    if n ∈ free then .pair t (captureShape free rest) else captureShape free rest
+
+theorem capture_shape_hit {free : List Nat} {n : Nat} {t : CapShape} {cap : Nat}
+    {nodes : List (Nat × CapShape)} (useSite : (n, t) ∈ nodes) (external : n ∈ free)
+    (brand : t.branded cap = true) : (captureShape free nodes).branded cap = true := by
+  induction nodes with
+  | nil => simp at useSite
+  | cons node rest ih =>
+    obtain ⟨k, ty⟩ := node
+    rcases List.mem_cons.mp useSite with same | later
+    · cases same
+      simp [captureShape, external, CapShape.branded, brand]
+    · by_cases h : k ∈ free <;> simp [captureShape, h, CapShape.branded, ih later]
+
+def closureSite (sig : CapShape) (u : TypedUses) : WriteSite :=
+  .capture sig (captureShape (u.walk []) u.nodes)
+
+-- Derive the environment test from the actual read, with no premise
+-- that a precomputed list of captures contains the handle.
+theorem closure_read_covered {u : TypedUses} {env : Values} {xs : List Address} {a : Address}
+    (sig : CapShape) (types : u.typed env) (run : Reads env u.erase xs) (mem : a ∈ xs) :
+    (sig.branded a.region || (closureSite sig u).observe a.region) = true := by
+  obtain ⟨n, used, held⟩ := List.mem_flatMap.mp (reads_covered run a mem)
+  obtain ⟨t, found, shape⟩ := typed_use types used
+  have free : n ∈ u.walk [] := (walk_free u [] n).mpr ⟨used, by simp⟩
+  have brand := capture_shape_hit found free (held_brand shape held)
+  simp [closureSite, WriteSite.observe, hiddenCapture, brand]
+
 -- Typed operations that can add edges, independently of the Boolean
 -- test. A type-visible capture flows through a normal typed binding.
 inductive Stores (cap : Nat) : WriteSite → List Address → Prop where
@@ -1991,29 +2105,35 @@ reads of one initializer followed by the names it shadows. Reads through
 a new binding are local to the continuation, even when the same name was
 dead at the start. Results, live locals, outputs and handler state may
 each select a different set of reads from the same continuation. -/
-abbrev SuffixReads := List (Uses × List Nat)
+abbrev SuffixReads := List (TypedUses × List Nat)
 
 def scopedReads : SuffixReads → Uses
   | [] => .empty
-  | (u, shadow) :: rest => .both u (.scope shadow (scopedReads rest))
+  | (u, shadow) :: rest => .both u.erase (.scope shadow (scopedReads rest))
 
-def reportDead (dead : Young) : SuffixReads → Bool
+def reportDead (collect : TypedUses → List Nat) (dead : Young) : SuffixReads → Bool
   | [] => false
   | (u, shadow) :: rest =>
-    u.free.any dead || reportDead (fun n => if n ∈ shadow then false else dead n) rest
+    (collect u).any dead || reportDead collect (fun n => if n ∈ shadow then false else dead n) rest
 
 theorem free_hit_eq (u : Uses) (dead : Young) : u.free.any dead = u.report dead := by
   apply Bool.eq_iff_iff.mpr
   rw [← Bool.not_eq_false, ← Bool.not_eq_false, report_iff_free]
   simp
 
-theorem report_dead_eq (suffix : SuffixReads) (dead : Young) :
-    reportDead dead suffix = (scopedReads suffix).report dead := by
+theorem report_dead_eq {collect : TypedUses → List Nat}
+    (hits : ∀ u d, (collect u).any d = u.erase.report d) (suffix : SuffixReads) (dead : Young) :
+    reportDead collect dead suffix = (scopedReads suffix).report dead := by
   induction suffix generalizing dead with
   | nil => rfl
   | cons entry rest ih =>
     obtain ⟨u, names⟩ := entry
-    simp only [reportDead, scopedReads, Uses.report, ih, free_hit_eq]
+    simp only [reportDead, scopedReads, Uses.report, ih, hits]
+
+def rustReads (u : TypedUses) : List Nat := u.erase.free
+
+theorem rust_reports (u : TypedUses) (dead : Young) :
+    (rustReads u).any dead = u.erase.report dead := free_hit_eq u.erase dead
 
 -- Flatten the nodes inspected by check_writes. A loop contributes a
 -- single body even when its execution visits that body multiple times.
@@ -2049,14 +2169,15 @@ def Lexical.writes : Lexical → List WriteSite
 -- names while inspecting each statement, then reports dead reads.
 def Lexical.visit (cap : Nat) (young : Young) (wrote : Bool) : Lexical → Bool
   | .rewind r l o h =>
-    !wrote && !(reportDead young r || reportDead young l || reportDead young o || reportDead young h)
+    let check := reportDead rustReads young
+    !wrote && !(check r || check l || check o || check h)
   | .stmt _ tree bs rest =>
     rest.visit cap (bindCut young (bindingOrigins cap bs)) (wrote || tree.observe cap)
 
 theorem visit_eq (p : Lexical) (cap : Nat) (young : Young) (wrote : Bool) :
     p.visit cap young wrote = (!wrote && p.block.scan cap young) := by
   induction p generalizing young wrote with
-  | rewind => simp only [Lexical.visit, Lexical.block, CheckedBlock.scan, report_dead_eq]
+  | rewind => simp only [Lexical.visit, Lexical.block, CheckedBlock.scan, report_dead_eq rust_reports]
   | stmt _ _ _ _ ih =>
     simp only [Lexical.visit, Lexical.block, CheckedBlock.scan, ih, Bool.not_or, Bool.and_assoc]
 
@@ -2067,8 +2188,8 @@ def rowsFor (region : Nat → Nat) (bs : SourceBindings) : PatternRows :=
 -- revisits the expressions in the interval to inspect their write sites.
 def Lexical.readRows (region : Nat → Nat) (i : Nat) (rows : Table) : Lexical → Bool
   | .rewind r l o h =>
-    let dead := isYoung rows i
-    !(reportDead dead r || reportDead dead l || reportDead dead o || reportDead dead h)
+    let check := reportDead (TypedUses.walk []) (isYoung rows i)
+    !(check r || check l || check o || check h)
   | .stmt marks _ bs rest => rest.readRows region i (bindRows rows marks (rowsFor region bs))
 
 def Lexical.twoPass (p : Lexical) (region : Nat → Nat) (i : Nat) (rows : Table) : Bool :=
@@ -2079,7 +2200,7 @@ theorem two_pass_eq {p : Lexical} {i : Nat} (live : p.live i) (region : Nat → 
   induction p generalizing rows with
   | rewind =>
     simp [Lexical.twoPass, Lexical.writes, Lexical.readRows, Lexical.block, CheckedBlock.scan,
-          report_dead_eq]
+          report_dead_eq walk_reports]
   | stmt marks tree bs rest ih =>
     obtain ⟨here, later⟩ := live
     have step := ih later (bindRows rows marks (rowsFor region bs))
