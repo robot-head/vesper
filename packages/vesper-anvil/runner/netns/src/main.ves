@@ -27,6 +27,10 @@ const GUEST_WORKSPACE: Str = "/run/.anvil-pod-1-1";
 const GUEST_DEVICE: Str = "/dev/vda";
 const GUEST_USER: Str = "1000";
 const GUEST_INIT: Str = "/init";
+const GUEST_ROOT: Str = "/run/root";
+const ROOT: Str = "/";
+const CURRENT_DIRECTORY: Str = ".";
+const DELEGATED_DIRECTORY_MODE: u32 = 0o755;
 const INIT_PID: i32 = 1;
 const GUEST_CGROUP: Str = "/sys/fs/cgroup";
 const GUEST_WATCH_MS: Str = "86400000";
@@ -432,8 +436,26 @@ fn guest_link() -> bool eff [Ffi[StdProcess]] {
     run(sink nat) == 0
 }
 
-fn guest_init() -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    if !guest_mount(in "devtmpfs", in "/dev")
+fn root_mount(in operation: Str, in source: Str, in target: Str) -> bool eff [Ffi[StdProcess]] {
+    let mut mount = command(in MOUNT);
+    argument(inout mount, in "-i");
+    argument(inout mount, in "-n");
+    argument(inout mount, in operation);
+    argument(inout mount, in source);
+    argument(inout mount, in target);
+    run(sink mount) == 0
+}
+
+fn guest_init() -> i64 eff [Ffi[AnvilNetns], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    // Bubblewrap cannot pivot_root away from the initial rootfs. Move a
+    // bind mount over it before adding submounts. The namespace root must
+    // match the process root for CLONE_NEWUSER to succeed.
+    create_dir_all(in GUEST_ROOT);
+    if !root_mount(in "--bind", in ROOT, in GUEST_ROOT)
+        || AnvilNetns::chdir(in GUEST_ROOT.as_bytes()) != Result::Ok(0)
+        || !root_mount(in "--move", in CURRENT_DIRECTORY, in ROOT)
+        || AnvilNetns::chroot(in CURRENT_DIRECTORY.as_bytes()) != Result::Ok(0)
+        || !guest_mount(in "devtmpfs", in "/dev")
         || !guest_mount(in "proc", in "/proc")
         || !guest_mount(in "sysfs", in "/sys")
         || !guest_mount(in "cgroup2", in GUEST_CGROUP)
@@ -451,7 +473,10 @@ fn guest_init() -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     argument(inout owner, in GUEST_WORKSPACE);
     argument(inout owner, in GUEST_CGROUP);
     argument(inout owner, in "/sys/fs/cgroup/cgroup.procs");
-    if run(sink owner) != 0 {
+    // The cgroup2 root starts read-only for its owner even after chown.
+    if run(sink owner) != 0
+        || AnvilNetns::chmod(in GUEST_CGROUP.as_bytes(), DELEGATED_DIRECTORY_MODE) != Result::Ok(0)
+    {
         return FAILED_SETUP;
     }
     let mut unpack = guest_user();

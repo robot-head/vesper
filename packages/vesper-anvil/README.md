@@ -113,7 +113,11 @@ workspaces. There is no cross-run snapshot reuse or reset latency guarantee.
 - `aspect ci tests anvil-aether` checks image pins and reclamation without
   KVM. Its native Unix socket fixture records the actual monitor requests,
   writes sparse test RAM and exercises capture, restore, failed readiness,
-  altered state, child exit status and monitor cleanup.
+  altered state, child exit status and monitor cleanup. To also run the
+  hardware regression, set all three Aether host inputs and
+  `ANVIL_BUSYBOX_STATIC` to a static BusyBox with httpd and wget. Rebuild
+  the initramfs with the current guest binaries first. Both restored cases
+  must fetch the expected HTTP response from both guest services.
 - `aspect ci tests anvil` runs the wider regression. With `ANVIL_BUSYBOX_STATIC`,
   the native OCI prerequisites and the three Aether host inputs configured,
   it also requires two successful restores on KVM.
