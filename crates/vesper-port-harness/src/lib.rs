@@ -90,6 +90,11 @@ pub const CHECK_ONLY_ENV: &str = "VESPER_PORT_CHECK_ONLY";
 pub const CLIPPY_ENV: &str = "CLIPPY_ARGS";
 /// The [`CHECK_ONLY_ENV`] value that turns check-only builds on.
 const CHECK_ONLY_ON: &str = "1";
+/// The variables through which a Cargo or Make jobserver reaches a child
+/// process (the `jobserver` crate reads them in this order).
+const JOBSERVER_ENVS: [&str; 3] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"];
+/// The outer build's `-j` value, which Cargo gives every build script.
+const NUM_JOBS_ENV: &str = "NUM_JOBS";
 
 /// Whether a build script should skip compiling ports: under
 /// `cargo clippy` (`clippy` is [`CLIPPY_ENV`]) or with [`CHECK_ONLY_ENV`]
@@ -977,6 +982,7 @@ pub fn compiler() -> Result<PathBuf, String> {
         // Flags the outer build chose for its own target, not this host tool.
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_TARGET_DIR");
+    own_jobserver(&mut command, std::env::var(NUM_JOBS_ENV).ok().as_deref());
     if std::env::var_os("CLIPPY_ARGS").is_some() {
         // The host compiler is a build dependency of the linted package.
         command
@@ -986,6 +992,25 @@ pub fn compiler() -> Result<PathBuf, String> {
     run(&mut command, Path::new(&cargo))?;
     let exe = format!("vesper{}", std::env::consts::EXE_SUFFIX);
     Ok(target_dir.join(host).join(PROFILE).join(exe))
+}
+
+/// Give the nested compiler build its own jobserver with `jobs` slots (the
+/// outer build's `-j`, from [`NUM_JOBS_ENV`]) instead of the outer build's.
+///
+/// Every port crate's build script calls [`compiler`], and all but the
+/// first wait on the nested target directory's lock while still holding an
+/// outer job slot. With the outer jobserver, those waiting scripts held all
+/// of its slots, so the nested optimized compiler build, which every port
+/// waits for, ran one rustc at a time: on 2026-12-12 a clean `cargo build
+/// -j8` sat 28 of its 36 minutes with 8 blocked scripts and nothing else
+/// running.
+fn own_jobserver(command: &mut Command, jobs: Option<&str>) {
+    for name in JOBSERVER_ENVS {
+        command.env_remove(name);
+    }
+    if let Some(jobs) = jobs {
+        command.args(["--jobs", jobs]);
+    }
 }
 
 /// Cargo resolves registry dependencies from the lockfile. Watch the local
@@ -1079,7 +1104,7 @@ fn env(name: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Backend, check_only, port_builder, vsys_target};
+    use super::{Backend, JOBSERVER_ENVS, check_only, own_jobserver, port_builder, vsys_target};
 
     #[test]
     fn sh7_requires_a_builder_for_every_port_including_unlisted_ones() {
@@ -1115,6 +1140,27 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn the_nested_compiler_build_runs_its_own_jobserver() {
+        let removed = |command: &std::process::Command| {
+            command
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(name, _)| name.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut command = std::process::Command::new("cargo");
+        own_jobserver(&mut command, Some("8"));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--jobs", "8"]);
+        let mut expected = JOBSERVER_ENVS.map(str::to_owned).to_vec();
+        expected.sort();
+        assert_eq!(removed(&command), expected);
+        let mut command = std::process::Command::new("cargo");
+        own_jobserver(&mut command, None);
+        assert_eq!(command.get_args().count(), 0);
+        assert_eq!(removed(&command), expected);
     }
 
     #[test]
