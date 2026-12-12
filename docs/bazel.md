@@ -49,13 +49,15 @@ with a temporary `HOME` where the elan proxy cannot find its toolchains.
 ### Profiling the standalone semantic checker
 
 On Linux with GNU `nm` and `cmp`, run
-`aspect bootstrap check-profile -- packages/vesper-native-lib 180`.
+`aspect bootstrap check-profile -- packages/vesper-native-lib 420`.
 The package and sampling deadline in seconds are optional and default to
 the values shown. The task builds `//:cli_wasm` and verifies that the
 compiler's symbol map belongs to a byte-identical CLI core. This setup
-time is outside the sampling deadline.
+time is outside the sampling deadline. Increase the deadline to 2400
+seconds to capture later passes and the final checker result on large graphs.
 
 The task writes the check's JSON to stdout and a summary to stderr.
+It enables `VESPER_DECLINE_WHY` so a checker decline includes the reason.
 Each ten-second window shows the innermost function common to all samples,
 the most frequent leaf functions (self), and the most frequent functions
 on some stacks (inclusive). Inclusive counts overlap. Recursive calls
