@@ -19,7 +19,7 @@ use @vesper/driver::{
     slot_target, slot_package, slot_entry, has, is, value_start, value_end, lib_mode, native_output,
     package_checks, record, record_format as driver_record_format
 };
-use @vesper/driver::triple::{is_freestanding};
+use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/env::{arg_count, arg_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path, replace_path};
@@ -41,7 +41,7 @@ use self::load::{GraphRead, read_graph};
 // The checked world's declarations from the Vesper collector (#2024).
 use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{FrontParse, cst_text, cst_token_count, parse_front};
+use self::front::{FrontParse, cst_text, cst_token_count, parse_front, source_needs_wasm_package};
 use self::interface::{interface_json};
 // `vesper emit --emit ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
@@ -632,7 +632,7 @@ pub fn drive_front_colored(
     diagnostic_dawn: Option[bool]
 ) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let mut stats = front_stats(false);
-    drive_front_measured(inout s, in o, diagnostic_dawn, inout stats)
+    drive_front_measured(inout s, in o, diagnostic_dawn, false, inout stats)
 }
 
 pub copy struct FrontStats {
@@ -650,6 +650,7 @@ pub fn drive_front_measured(
     inout s: HostSession,
     in o: Options,
     diagnostic_dawn: Option[bool],
+    stage2_wasm: bool,
     inout stats: FrontStats
 ) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
     let c = o.command;
@@ -745,7 +746,20 @@ pub fn drive_front_measured(
         }
         return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));
     }
+    // Stage 2 checks erased streams and nested sequence borrows in the
+    // package compiler before emitting the component.
+    let wasm_source = stage2_wasm && held && !lib && !package && c == cmd_build();
+    if wasm_source && source_needs_wasm_package(in source.as_slice()) {
+        return FrontEnd::FrontChecked(source, held);
+    }
     let r = check(inout s);
+    // For a plain file Stage 2's check_frontend reports a checker decline
+    // as fail_code(). The package compiler can resolve more programs,
+    // including borrowed generator loops inside handlers. It must check
+    // the file itself. Diagnostics (positive counts) and panics still exit.
+    if wasm_source && r == fail_code() {
+        return FrontEnd::FrontChecked(source, held);
+    }
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
@@ -791,7 +805,6 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image, eBPF and a component are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
-const TARGET_WASI: Str = "wasm32-wasip2";
 
 // The whole-program check the Rust CLI runs before it builds a package
 // executable: `Some(exit code)` when the check reported errors (the same
@@ -815,7 +828,7 @@ pub fn check_package_build(
     let target = value(in o, slot_target());
     if is_freestanding(in target.as_slice())
         || is(in o, slot_target(), in TARGET_BPF)
-        || is(in o, slot_target(), in TARGET_WASI)
+        || is_wasi_target(true, in target.as_slice())
     {
         return Option::None;
     }
