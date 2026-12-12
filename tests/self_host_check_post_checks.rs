@@ -1158,6 +1158,7 @@ fn untyped_enum_rows_match_rust() {
 /// slots that pass function values (E0630) and unhandled effect operations
 /// (#6946). The others still decline (the ignored `reject_fixtures` test).
 const REJECT_FIXTURES: &[&str] = &[
+    "dyn_box/rejected_boxed_objects_rej5",
     "dyn_fn/rejected_function_objects_rej2",
     "dyn_fn/rejected_function_objects_rej3",
     "dyn_fn/rejected_function_objects_rej5",
@@ -1169,6 +1170,28 @@ const REJECT_FIXTURES: &[&str] = &[
     "dyn_fn/review_fixes_for_function_objects_rej3",
     "dyn_trait/function_values_in_slots_are_refused_rej1",
     "dyn_trait/function_values_in_slots_are_refused_rej2",
+];
+
+// #6946: a decline is still possible for these programs. If the checker
+// answers, require the full rejection, including spans and related rows.
+const PENDING_REJECTIONS: &[&str] = &[
+    "dyn_box/boxed_calls_use_the_boxed_trait_arguments_rej1",
+    "dyn_box/elements_are_not_lent_to_replace_their_box_rej1",
+    "dyn_box/rejected_boxed_objects_rej10",
+    "dyn_box/rejected_boxed_objects_rej7",
+    "dyn_box/rejected_boxed_objects_rej8",
+    "dyn_fn/rejected_function_objects_rej1",
+    "dyn_fn/rejected_function_objects_rej4",
+    "dyn_fn/rejected_function_objects_rej7",
+    "dyn_fn/review_fixes_for_function_objects_rej4",
+    "source_models/explicit_model_paths_check_their_brand_rej1",
+    "source_models/explicit_model_paths_check_their_brand_rej3",
+    "source_traits/obligations_report_no_solution_ambiguity_and_overflow_rej3",
+    "source_traits/qualified_projection_arguments_constrain_selection_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej1",
+    "source_traits/unresolved_projections_cannot_escape_rej2",
+    "source_traits/unresolved_projections_cannot_escape_rej3",
+    "source_traits/unresolved_projections_cannot_escape_rej4",
 ];
 
 /// Sources a clean front end used to accept: an effect operation called
@@ -1190,6 +1213,7 @@ fn whole_program_rejections_match_rust() {
     let _quiet = quiet_panics();
     let mut sources: Vec<(String, String)> = REJECT_FIXTURES
         .iter()
+        .chain(PENDING_REJECTIONS)
         .map(|name| {
             let path = check_harness::repo()
                 .join("tests/reject")
@@ -1213,10 +1237,12 @@ fn whole_program_rejections_match_rust() {
         match std::panic::catch_unwind(|| all(source)) {
             Ok(Ok(fields)) if fields == hybrid_fields(&r) => {}
             Ok(Ok(_)) => differ.push(format!("{name}: rows differ from Rust's {r:?}")),
+            Ok(Err(_)) if PENDING_REJECTIONS.contains(&name.as_str()) => {}
             Ok(Err(reason)) => differ.push(format!("{name}: declined {reason}")),
             Err(_) => differ.push(format!("{name}: the Vesper chain failed")),
         }
     }
+    drop(_quiet);
     assert!(differ.is_empty(), "{differ:#?}");
 }
 
