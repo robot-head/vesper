@@ -2774,55 +2774,158 @@ theorem performs_prepend {m : Watermark} {e : ScopedExpr} {sites : List WriteSit
   | take _ read ih => exact ih sub (.take read rest)
   | inner _ keep ih => exact ih sub (.inner keep rest)
 
-inductive ScopedRun (m : Watermark) (later : SuffixReads) :
+-- At rewind Rust visits the visible environment and tests for a move
+-- at the empty path. Stage 2 walks the binding table, keeping the most
+-- recent binding of each name. A field move cannot clear the entire row.
+-- Each storage node records the payload mode in the enclosing bounds.
+inductive OwnerShape where
+  | empty
+  | storage (region : Nat) (linear : Bool) (payload : OwnerShape)
+  | pair (left right : OwnerShape)
+
+def OwnerShape.linearAt (region : Nat) : OwnerShape → Bool
+  | .empty => false
+  | .storage r linear payload => (region == r && linear) || payload.linearAt region
+  | .pair left right => left.linearAt region || right.linearAt region
+
+inductive LinearOwner (a : Address) : OwnerShape → Prop where
+  | cell : LinearOwner a (.storage a.region true payload)
+  | nested : LinearOwner a payload → LinearOwner a (.storage r linear payload)
+  | left : LinearOwner a x → LinearOwner a (.pair x y)
+  | right : LinearOwner a y → LinearOwner a (.pair x y)
+
+theorem owner_detected {a : Address} {ty : OwnerShape} (owns : LinearOwner a ty) :
+    ty.linearAt a.region = true := by
+  induction owns <;> simp_all [OwnerShape.linearAt]
+
+structure OwnerRow where
+  name : Nat
+  ty : OwnerShape
+  moved : List (List Nat)
+
+-- Innermost first. A moved inner binding still shadows the earlier one.
+def visibleOwners : List OwnerRow → List OwnerRow
+  | [] => []
+  | b :: bs => b :: (visibleOwners bs).filter (fun x => x.name != b.name)
+
+def OwnerRow.live (cap : Nat) (b : OwnerRow) : Bool :=
+  !b.moved.any List.isEmpty && b.ty.linearAt cap
+
+def stageLive (cap : Nat) (seen : List Nat) : List OwnerRow → Bool
+  | [] => false
+  | b :: bs => (!seen.contains b.name && b.live cap) || stageLive cap (b.name :: seen) bs
+
+theorem stage_live_iff (cap : Nat) (bs : List OwnerRow) (seen : List Nat) :
+    stageLive cap seen bs = true ↔
+      ∃ b ∈ visibleOwners bs, b.name ∉ seen ∧ b.live cap = true := by
+  induction bs generalizing seen with
+  | nil => simp [stageLive, visibleOwners]
+  | cons b bs ih =>
+    simp [stageLive, ih, visibleOwners]
+    grind
+
+theorem owners_agree (cap : Nat) (bs : List OwnerRow) :
+    (visibleOwners bs).any (OwnerRow.live cap) = stageLive cap [] bs := by
+  apply Bool.eq_iff_iff.mpr
+  simp [List.any_eq_true, stage_live_iff]
+
+def ownersClear (cap : Nat) (bs : List OwnerRow) : Prop :=
+  (visibleOwners bs).any (OwnerRow.live cap) = false ∨ stageLive cap [] bs = false
+
+-- Ownership typing relates each unconsumed address to a visible binding.
+-- The relation permits pending cells, including cells inside aggregates.
+def OwnedBy (pending : List Address) (bs : List OwnerRow) : Prop :=
+  ∀ a ∈ pending, ∃ b ∈ visibleOwners bs, [] ∉ b.moved ∧ LinearOwner a b.ty
+
+def PendingIn (cap : Nat) (pending : List Address) : Prop :=
+  ∀ a ∈ pending, a.region = cap
+
+theorem owners_exhausted {cap : Nat} {pending : List Address} {bs : List OwnerRow}
+    (brand : PendingIn cap pending) (owned : OwnedBy pending bs) (ok : ownersClear cap bs) :
+    pending = [] := by
+  cases pending with
+  | nil => rfl
+  | cons a rest =>
+    have mem : a ∈ a :: rest := List.mem_cons_self
+    obtain ⟨b, visible, unmoved, owns⟩ := owned a mem
+    have live : b.live cap = true := by
+      have openPath : b.moved.any List.isEmpty = false := by
+        simp [List.any_eq_false]
+        exact fun x mem eq => unmoved (eq ▸ mem)
+      simp [OwnerRow.live, openPath, ← brand a mem, owner_detected owns]
+    have found := List.any_eq_true.mpr ⟨b, visible, live⟩
+    simp [ownersClear, ← owners_agree, found] at ok
+
+theorem performs_region {m : Watermark} {e : ScopedExpr} {h mid : Heap} {p q : List Address}
+    (run : Performs m e h p mid q) (brand : PendingIn m.region p) : PendingIn m.region q := by
+  induction run with
+  | skip => exact brand
+  | seq _ _ ih₁ ih₂ | repeatBody _ _ ih₁ ih₂ => exact ih₂ (ih₁ brand)
+  | left _ ih | right _ ih | scope _ ih | children _ ih | store _ _ _ ih
+    | alloc _ _ ih | inner _ _ ih => exact ih brand
+  | linear _ _ ih =>
+    intro a mem
+    rcases List.mem_cons.mp mem with rfl | other
+    · rfl
+    · exact ih brand a other
+  | take _ _ ih => exact fun a mem => ih brand a (List.mem_filter.mp mem).1
+
+inductive ScopedRun (m : Watermark) (later : SuffixReads) (owners : List OwnerRow) :
     List SourceStep → Values → Heap → List Address → Context → Heap → Prop where
   | done {env : Values} {ctx : Context} :
       Reads env (scopedReads later) ctx.result → Reads env (scopedReads later) ctx.locals →
       Reads env (scopedReads later) ctx.outputs → Reads env (scopedReads later) ctx.handlers →
-      ScopedRun m later [] env h [] ctx h
+      OwnedBy pending owners → ScopedRun m later owners [] env h pending ctx h
   | next {s : SourceStep} {e : ScopedExpr} :
       s.tree = e.effects → Performs m e h p mid q → Matched env s.pattern s.rhs fields →
-      ScopedRun m later rest (putFields fields env) mid q ctx last →
-      ScopedRun m later (s :: rest) env h p ctx last
+      ScopedRun m later owners rest (putFields fields env) mid q ctx last →
+      ScopedRun m later owners (s :: rest) env h p ctx last
 
-theorem scoped_trace {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+theorem scoped_trace {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
     {env : Values} {h after : Heap} {pending : List Address} {ctx : Context}
-    (run : ScopedRun m later body env h pending ctx after) (name : Nat) :
+    (run : ScopedRun m later owners body env h pending ctx after) (brand : PendingIn m.region pending)
+    (clear : ownersClear m.region owners) (name : Nat) :
     SourceMatches later body env ctx ∧ ∀ sites, (sourceBlock name later body).writes ⊆ sites →
       Balanced m sites h pending after := by
   induction run with
-  | done r l o s => exact ⟨.done r l o s, fun _ _ => .done⟩
+  | done r l o s owned =>
+    cases owners_exhausted brand owned clear
+    exact ⟨.done r l o s, fun _ _ => .done⟩
   | next eq act matched _ ih =>
+    have ih := ih (performs_region act brand)
     refine ⟨.next matched ih.1, fun sites sub => ?_⟩
     simp only [sourceBlock, Lexical.writes, eq] at sub
     exact performs_prepend act (fun _ mem => sub (List.mem_append_left _ mem))
       (ih.2 sites (fun _ mem => sub (List.mem_append_right _ mem)))
 
-theorem scoped_covers {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+theorem scoped_covers {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
     {env : Values} {h after : Heap} {ctx : Context}
-    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after) (name : Nat) :
+    (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h [] ctx after) (name : Nat) :
     Covers (compileCut (sourcePlan name m.region later body)) m ctx after := by
-  obtain ⟨matchesBody, trace⟩ := scoped_trace run name
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) clear name
   exact balanced_covers start matchesBody (trace _ (fun _ mem => mem))
 
-theorem scoped_reachable_covered {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+theorem scoped_reachable_covered {m : Watermark} {later : SuffixReads} {owners : List OwnerRow} {body : List SourceStep}
     {env : Values} {h after : Heap} {ctx : Context} {a : Address}
-    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after)
+    (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h [] ctx after)
     (live : Reachable ctx after a) (name : Nat) :
     (compileCut (sourcePlan name m.region later body)).contains (age m a) :=
-  summary_reaches (scoped_covers start run name) live
+  summary_reaches (scoped_covers clear start run name) live
 
 theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
-    {later : SuffixReads} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {later : SuffixReads} {owners : List OwnerRow} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
     {rust stage : Bool} (resolved : resolveMark name prior = some (m.region, body))
-    (start : AtCheckpoint m env h) (run : ScopedRun m later body env h [] ctx after)
+    (clear : ownersClear m.region owners) (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h [] ctx after)
     (result : sourceVerdicts name prior later = some (rust, stage)) (ok : rust || stage) :
     (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
         readCell (rewind after m) a = readCell after a) ∧
     (∀ a c, readCell after a = some c → c.linear = true →
         readCell (rewind after m) a = some c) := by
   obtain ⟨_, _, rfl, opened, kept⟩ := resolve_origin resolved
-  obtain ⟨matchesBody, trace⟩ := scoped_trace run name
+  obtain ⟨matchesBody, trace⟩ := scoped_trace run (by simp [PendingIn]) clear name
   exact balanced_rewind_safe opened kept start matchesBody (trace _ (fun _ mem => mem)) result ok
 
 -- Two cells, taken in allocation order. The first take is not at the tip.
