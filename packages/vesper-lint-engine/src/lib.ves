@@ -13,7 +13,7 @@ use @vesper/check-lower-input::{
     DECLINED_LINT_TYPE_COMPLEXITY, LintFacts, LintWorld, lint_body_start, lint_effect_count,
     lint_effect_json, lint_facts, lint_facts_in_graph, lint_fn_node, lint_name_bytes,
     lint_opaque_text, lint_param_name, lint_shorthand_candidates, lint_sorted_functions,
-    lint_world_with_target, post_checks_from_source
+    lint_world_with_target, lint_replay_world_with_target, post_checks_from_source
 };
 use @vesper/check-lower-input::lint_surface::{lint_param_node};
 use @vesper/check-lower-input::lint_input::{
@@ -132,6 +132,7 @@ const EDIT_WORDS: u64 = 6;
 
 // What one run answers: the standard output text, or a decline.
 pub struct LintRun {
+    pub partial: bool,
     pub declined: bool,
     pub stdout: ChunkSeq[u8],
     pub denied: bool,
@@ -141,6 +142,7 @@ pub struct LintRun {
 
 fn declined_run() -> LintRun {
     LintRun {
+        partial: false,
         declined: true,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -155,6 +157,7 @@ pub fn lint_source_limit_run() -> LintRun {
 
 fn failed_run(in message: Str) -> LintRun {
     LintRun {
+        partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -1369,7 +1372,7 @@ pub fn lint_verified_contracts(
     if levels.len() < lint_count() || bytes.len() != erased.len() {
         return failed_run(in "invalid verified lint input");
     }
-    let before = syntax_surface(in bytes, in levels.as_slice(), in erased, true);
+    let before = syntax_surface(in bytes, in levels.as_slice(), in erased, true, in "".as_bytes());
     if before.declined {
         return failed_run(in "could not parse verified executable");
     }
@@ -1390,15 +1393,29 @@ pub fn lint_verified_contracts(
     )
 }
 
+// Carry the refusal stage through the fallback. A syntax report must
+// distinguish a missing source map from a checked graph beyond the limits.
+fn declined_stage(in stage: Str, code: u64) -> PassResult {
+    let mut pass = empty_pass(true, String::new());
+    put(inout pass.skip_strings, in stage);
+    if code != 0 {
+        put(inout pass.skip_strings, in " (code ");
+        put_number(inout pass.skip_strings, code);
+        pass.skip_strings.push(41);
+    }
+    pass
+}
+
 fn syntax_pass(in bytes: Slice[u8], in levels: Slice[u64]) -> PassResult {
-    syntax_surface(in bytes, in levels, in bytes, false)
+    syntax_surface(in bytes, in levels, in bytes, false, in "".as_bytes())
 }
 
 fn syntax_surface(
     in bytes: Slice[u8],
     in levels: Slice[u64],
     in executable: Slice[u8],
-    proof: bool
+    proof: bool,
+    in detail: Slice[u8]
 ) -> PassResult {
     let text = match String::from_utf8(in executable) {
         Option::Some(t) => t,
@@ -1422,6 +1439,10 @@ fn syntax_surface(
     pass.scoped_policy = scoped_policy_json(in scopes, in bytes);
     pass.excluded_bodies = conformance_bodies(in lowered.ast);
     pass.skip_strings.extend(in SYNTAX_ONLY_REASON.as_bytes());
+    if detail.len() != 0 {
+        put(inout pass.skip_strings, in " / ");
+        pass.skip_strings.extend(in detail);
+    }
     pass.skips.push(SkipEntry {
         function_at: 0,
         function_len: 0,
@@ -1731,10 +1752,16 @@ pub fn lint_prepare_package_with_authority(
                 module.base,
                 module.native_regions
             ),
-        Option::None => syntax_pass(in bytes, in levels.as_slice()),
+        Option::None => declined_stage(in "checked module source map unavailable", 0),
     };
     if pass.declined {
-        pass = syntax_pass(in bytes, in levels.as_slice());
+        pass = syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in pass.skip_strings.as_slice()
+        );
     }
     if pass.error.as_bytes().len() != 0 {
         return failed_run(in pass.error.as_str());
@@ -1927,6 +1954,7 @@ pub fn lint_prepare_package_with_authority(
             );
             expected_expansion.extend(in plan.expansion.as_slice());
             return LintRun {
+                partial: outcome.syntax_only || outcome.skips.len() != 0,
                 declined: false,
                 stdout,
                 denied: outcome.denied != 0 || outcome.unavailable_denied.len() != 0,
@@ -1953,6 +1981,7 @@ pub fn lint_prepare_package_with_authority(
         false
     );
     LintRun {
+        partial: pass.syntax_only || pass.skips.len() != 0,
         declined: false,
         stdout,
         denied: pass.denied != 0 || pass.unavailable_denied.len() != 0,
@@ -2267,7 +2296,7 @@ fn analyze_package_pass(
     native_regions: bool
 ) -> PassResult {
     if !preflight_admits(in bytes) {
-        return empty_pass(true, String::new());
+        return declined_stage(in "module preflight declined", 0);
     }
     let scopes = read_scopes(in bytes, in levels);
     if scopes.error.as_bytes().len() != 0 {
@@ -2278,7 +2307,7 @@ fn analyze_package_pass(
     let end = wrapping_add(base, bytes.len());
     let checked_bytes = checked_text.as_bytes();
     if end > checked_bytes.len() || !checked_bytes[base..end].eq(in bytes) {
-        return empty_pass(true, String::new());
+        return declined_stage(in "module bytes do not match checked source", 0);
     }
     let mut mappings = ChunkSeq::with_capacity[u64](MAP_WORDS);
     mappings.push(base);
@@ -2448,16 +2477,16 @@ fn analyze_checked_pass(
 ) -> PassResult {
     let checked_bytes = checked_text.as_bytes();
     let mut code: u64 = 1;
-    let mut world = match lint_world_with_target(
-        in checked_text,
-        in ast,
-        native_regions,
-        inout code
-    ) {
+    let lowered = if package_graph {
+        lint_replay_world_with_target(in checked_text, in ast, native_regions, inout code)
+    } else {
+        lint_world_with_target(in checked_text, in ast, native_regions, inout code)
+    };
+    let mut world = match lowered {
         Option::Some(w) => w,
         Option::None if code == DECLINED_LINT_TYPE_COMPLEXITY =>
             return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT)),
-        Option::None => return empty_pass(true, String::new()),
+        Option::None => return declined_stage(in "typed lowering declined", code),
     };
     let mut facts = if package_graph {
         lint_facts_in_graph(in ast, inout world)
@@ -2468,7 +2497,7 @@ fn analyze_checked_pass(
         return empty_pass(false, str_to_string(in TYPE_NESTING_LIMIT));
     }
     if facts.declined != 0 {
-        return empty_pass(true, String::new());
+        return declined_stage(in "lint fact extraction declined", facts.declined);
     }
     let sorted = lint_sorted_functions(in ast);
     let referenced = value_references(in ast);
@@ -2495,7 +2524,7 @@ fn analyze_checked_pass(
     }
     let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
         Option::Some(t) => t,
-        Option::None => return empty_pass(true, String::new()),
+        Option::None => return declined_stage(in "invalid fact text", 0),
     };
     let result = handle Fail[LintFail] in {
         let limits = AnalysisLimits {
@@ -2510,7 +2539,7 @@ fn analyze_checked_pass(
         raise(_e, _) => ChunkSeq::new[u64](),
     };
     if result.len() < 2 {
-        return empty_pass(true, String::new());
+        return declined_stage(in "projection analysis refused graph", 0);
     }
     let work = word(in result, 0);
     let findings = word(in result, 1);
@@ -4007,7 +4036,13 @@ fn render_report(
             o.push(10);
         }
         if before.syntax_only {
-            put(inout o, in SYNTAX_ONLY_REASON);
+            let skip = before.skips.try_get(0).unwrap_or(no_skip());
+            extend_range(
+                inout o,
+                in before.skip_strings.as_slice(),
+                skip.reason_at,
+                skip.reason_at +% skip.reason_len
+            );
             o.push(10);
         }
         put(inout o, in "lint: ");
@@ -4360,7 +4395,13 @@ fn lint_prepare_target_mode(
         lexical_sugar_edits
     );
     if before.declined {
-        before = syntax_pass(in bytes, in levels.as_slice());
+        before = syntax_surface(
+            in bytes,
+            in levels.as_slice(),
+            in bytes,
+            false,
+            in before.skip_strings.as_slice()
+        );
         if before.declined {
             if fix {
                 return failed_run(
@@ -4503,6 +4544,7 @@ fn apply_scheduled(
         return failed_run(in "autofix edit validation failed");
     }
     LintRun {
+        partial: false,
         declined: false,
         stdout: ChunkSeq::new[u8](),
         denied: false,
@@ -4621,6 +4663,7 @@ fn prepare_lint_pass(
     let mut before = before;
     if before.error.as_bytes().len() != 0 {
         return LintRun {
+            partial: false,
             declined: false,
             stdout: ChunkSeq::new[u8](),
             denied: false,
@@ -4646,6 +4689,7 @@ fn prepare_lint_pass(
             false
         );
         return LintRun {
+            partial: before.syntax_only || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
@@ -4776,6 +4820,7 @@ fn prepare_lint_pass(
             semver_safe
         );
         return LintRun {
+            partial: before.syntax_only || before.skips.len() != 0,
             declined: false,
             stdout: out_bytes,
             denied: before.denied != 0 || before.unavailable_denied.len() != 0,
@@ -4823,6 +4868,7 @@ fn prepare_lint_pass(
             }
         }
         return LintRun {
+            partial: false,
             declined: false,
             stdout: render_report(
                 in before,
@@ -4973,6 +5019,7 @@ fn prepare_lint_pass(
         semver_safe
     );
     LintRun {
+        partial: false,
         declined: false,
         stdout: out_bytes,
         denied: after.denied != 0 || after.unavailable_denied.len() != 0,
@@ -5104,6 +5151,8 @@ test {
             false
         );
         !report.declined
+            && report.partial
+            && enforce.partial
             && !report.denied
             && contains(in report.stdout.as_slice(), in "\"status\": \"partial\"")
             && contains(in report.stdout.as_slice(), in "\"function\": \"report\"")
@@ -5116,6 +5165,12 @@ test {
                 in enforce.stdout.as_slice(),
                 in "\"unavailable_denied_rules\": [\"unused_effect_capability\"]"
             )
+    }
+
+    fn test_operator_preference_with_constant_and_width_intrinsic() -> bool {
+        let source = "const OFFSET: u64 = 12; fn bump(x: u64) -> u64 { wrapping_add(wrapping_shl_u64(x, 2), OFFSET) }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        !report.declined && !report.partial && contains(in report.stdout.as_slice(), in "L0623")
     }
 
     fn test_operator_preference_nested_and_policy() -> bool {

@@ -13,7 +13,7 @@ use @vesper/cli-commands::{
 use @vesper/cli-commands::fmt::{lint_candidate_formats};
 use @vesper/doc-engine::{doc_packed, error_envelope};
 use @vesper/driver-front::{lint_verified_source};
-use @vesper/driver-front::host::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/driver-front::host::{HostSession, stage2_heap_mark, stage2_heap_reset};
 use @vesper/forge-engine::{forge_source};
 use @vesper/lint-engine::{
     MAX_SOURCE_BYTES, SOURCE_LIMIT, lint_preflight_refusal, lint_prepare_with_provenance,
@@ -313,6 +313,7 @@ pub fn lint_run(
         } else {
             directory
         };
+        let no_sessions = ChunkSeq::new[HostSession]();
         match lint_checked_package(
             in root.as_slice(),
             in target,
@@ -325,6 +326,7 @@ pub fn lint_run(
             semver_safe,
             true,
             file_readonly(source.id) != Option::None,
+            in no_sessions.as_slice(),
             inout expected_expansion
         ) {
             Option::Some(report) => report,
@@ -441,26 +443,55 @@ fn lint_batch(
         windows,
         inout paths,
         MAX_LINT_PATH_BYTES,
+        if fix {
+            MAX_SOURCE_BYTES
+        } else {
+            lint_report_limit()
+        },
         in manifest_file.bytes.as_slice(),
         inout buffers
     ) {
         PackagePaths::LintPathsOrdinary => false,
         PackagePaths::LintPathsSugar => true,
-        PackagePaths::LintPathsInvalidGraph =>
+        PackagePaths::LintPathsLoadFailed if buffers.error.len() != 0 =>
+            return lint_invalid_bytes(json, in buffers.error.as_slice(), true, in config_path),
+        PackagePaths::LintPathsAssemblyFailed =>
+            return lint_invalid(
+                json,
+                in "package lint requires a checked package graph (assembly failed)",
+                true,
+                in config_path
+            ),
+        PackagePaths::LintPathsCheckFailed =>
+            return lint_invalid(
+                json,
+                in "package lint requires a checked package graph (type check declined or reported errors)",
+                true,
+                in config_path
+            ),
+        PackagePaths::LintPathsLoadFailed | PackagePaths::LintPathsInvalidGraph =>
             return lint_invalid(
                 json,
                 in "package lint requires a checked package graph",
                 true,
                 in config_path
             ),
-        PackagePaths::LintPathsSourceLimit =>
+        PackagePaths::LintPathsSourceLimit if fix =>
             return lint_invalid(json, in SOURCE_LIMIT, true, in config_path),
+        PackagePaths::LintPathsSourceLimit =>
+            return lint_invalid(
+                json,
+                in "lint source or graph exceeds the report budget (1 MiB)",
+                true,
+                in config_path
+            ),
     };
     let mut at = LINT_WORD_BYTES;
     let count = paths.as_slice().try_read_u64_le(0).unwrap_or(0);
     let mut edits = ChunkSeq::new[PackageEdit]();
     let mut details = ChunkSeq::new[u8]();
     let mut denied = false;
+    let mut partial_files: u64 = 0;
     for i in 0..count {
         // One manifest diagnostic per capability, even in multi-file packages.
         if i != 0 {
@@ -504,6 +535,9 @@ fn lint_batch(
             );
         }
         denied = denied || buffers.denied;
+        if buffers.partial {
+            partial_files = wrapping_add(partial_files, 1);
+        }
         if json {
             if i != 0 {
                 details.extend(in ",".as_bytes());
@@ -580,6 +614,10 @@ fn lint_batch(
     }
     if !json {
         details.extend(in "lint: ".as_bytes());
+        if partial_files != 0 {
+            push_decimal(inout details, partial_files);
+            details.extend(in " partial, ".as_bytes());
+        }
         push_decimal(inout details, count);
         details.extend(in " package file(s), ".as_bytes());
         push_decimal(inout details, edits.len());
@@ -587,13 +625,26 @@ fn lint_batch(
         return lint_output(in details.as_slice(), denied);
     }
     let mut output = lint_message(in "{\"schema_version\":1,\"status\":");
-    json_string(inout output, in (if denied { "denied" } else { "passed" }).as_bytes());
+    json_string(
+        inout output,
+        in (
+            if denied {
+                "denied"
+            } else if partial_files != 0 {
+                "partial"
+            } else {
+                "passed"
+            }
+        ).as_bytes()
+    );
     output.extend(in ",\"root\":".as_bytes());
     let label = lossy(in root);
     json_string(inout output, in label.as_slice());
     output.extend(in ",\"manifest\":".as_bytes());
     let manifest_label = lossy(in manifest);
     json_string(inout output, in manifest_label.as_slice());
+    output.extend(in ",\"partial_files\":".as_bytes());
+    push_decimal(inout output, partial_files);
     output.extend(in ",\"changed_files\":".as_bytes());
     push_decimal(inout output, edits.len());
     output.extend(in ",\"files\":[".as_bytes());
