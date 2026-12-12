@@ -17,19 +17,18 @@ use self::region_fault::{REGION_FAULT_STATUS};
 use self::memory::{load_product, product_cells, store_fields};
 use self::native::{Function};
 use self::region::{
-    MAX_LEXICAL_STORAGE_BYTES, MAX_REGION_CHARGE, REGION_WORD_BYTES, REGION_USED_OFFSET, RegionOp,
-    box_payload
+    MAX_LEXICAL_STORAGE_BYTES, MAX_REGION_CHARGE, REGION_WORD_BYTES, REGION_WORD_SHIFT,
+    REGION_OFFSET_BITS, REGION_USED_OFFSET, RegionOp, box_payload
 };
 use self::region_timeline::{discardable_payload};
 
-// Native addresses are word aligned. The low bit distinguishes an indexed
-// reference from a plain RegionRef. Keep the two offsets below the epoch.
-const OFFSET_BITS: u64 = 11;
-const OFFSET_LIMIT: u64 = 1 << OFFSET_BITS;
-const OFFSET_MASK: u64 = OFFSET_LIMIT - 1;
+// Payload and generation addresses are word aligned. The payload uses
+// a tagged byte offset. Pack the generation word index directly above it
+// by overlapping the alignment zeros, which the decoder masks back out.
+const GENERATION_SHIFT: u64 = REGION_OFFSET_BITS - REGION_WORD_SHIFT;
+const ALIGNED_OFFSET_MASK: u64 = MAX_LEXICAL_STORAGE_BYTES - REGION_WORD_BYTES;
 const INDEXED: u64 = 1;
-const PAYLOAD_MASK: u64 = OFFSET_MASK - INDEXED;
-const EPOCH_STEP: u64 = OFFSET_LIMIT * OFFSET_LIMIT;
+const EPOCH_STEP: u64 = 1 << (REGION_OFFSET_BITS + GENERATION_SHIFT);
 const VACANT: u64 = 1 << (QWORD_BITS - 1);
 const LENGTH: u64 = 0;
 const FIRST_ENTRY: u64 = REGION_WORD_BYTES;
@@ -56,8 +55,7 @@ fn records(in low: L, inst: InstRow) -> u64 {
 pub fn collection_bytes(in low: L, inst: InstRow) -> u64 {
     let count = records(in low, inst);
     let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
-    if MAX_LEXICAL_STORAGE_BYTES > OFFSET_LIMIT
-        || cells == 0
+    if cells == 0
         || count == 0
         || cells > MAX_REGION_CHARGE / REGION_WORD_BYTES
         || count > MAX_REGION_CHARGE / REGION_WORD_BYTES
@@ -122,7 +120,7 @@ pub fn collection_store(
     for i in 0..entries {
         let index = wrapping_mul(inc(i), REGION_WORD_BYTES);
         let generation = offset(first, index, inout m);
-        let upper = m.record(SHL, generation, OFFSET_BITS, QWORD_BITS);
+        let upper = m.record(SHL, generation, GENERATION_SHIFT, QWORD_BITS);
         let payload = offset(first, add(add(start, wrapping_mul(i, stride)), INDEXED), inout m);
         let handle = m.record(OR, upper, payload, QWORD_BITS);
         m.store_addressed(table, handle, ScalarKind::U64, index);
@@ -167,13 +165,13 @@ fn masked(value: u64, mask: u64, inout m: Function) -> u64 {
 }
 
 fn generation_address(handle: u64, base: u64, inout m: Function) -> u64 {
-    let upper = m.record(SHR, handle, OFFSET_BITS, QWORD_BITS);
-    let index = masked(upper, OFFSET_MASK, inout m);
+    let upper = m.record(SHR, handle, GENERATION_SHIFT, QWORD_BITS);
+    let index = masked(upper, ALIGNED_OFFSET_MASK, inout m);
     m.record(ADD, base, index, QWORD_BITS)
 }
 
 fn payload_address(handle: u64, base: u64, inout m: Function) -> u64 {
-    let data = masked(handle, PAYLOAD_MASK, inout m);
+    let data = masked(handle, ALIGNED_OFFSET_MASK, inout m);
     m.record(ADD, base, data, QWORD_BITS)
 }
 

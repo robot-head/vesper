@@ -1362,6 +1362,7 @@ fn region_payloads_match_rust() {
         ("consumed", include_str!("regions/consumed.ves")),
         ("nested_take", include_str!("regions/nested_take.ves")),
         ("reuse", include_str!("regions/reuse.ves")),
+        ("wide", include_str!("regions/wide.ves")),
         ("identity", include_str!("regions/identity.ves")),
         (
             "lexical_evidence",

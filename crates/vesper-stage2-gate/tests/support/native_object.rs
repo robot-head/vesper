@@ -2239,6 +2239,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("regions/consumed.ves", 42),
         ("regions/nested_take.ves", 42),
         ("regions/reuse.ves", 42),
+        ("regions/wide.ves", 42),
         ("regions/identity.ves", 42),
         ("regions/stale_key.ves", REGION_FAULT_STATUS),
         ("regions/stale_capture.ves", REGION_FAULT_STATUS),
@@ -2260,6 +2261,11 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                 .into_iter()
                 .map(|(name, value)| (repo().join("tests").join(name), value, None)),
         )
+        .chain(std::iter::once((
+            repo().join("tests/regions/wide.ves"),
+            REGION_FAULT_STATUS,
+            Some(("r.lookup(high, fresh)", "r.lookup(high, old)")),
+        )))
     {
         let fixture = path.display().to_string();
         let dest = package.join("src/lib.ves");
