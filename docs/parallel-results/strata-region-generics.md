@@ -1,7 +1,7 @@
 # Source regions and allocator validation
 
 This branch carries the work through `9acf1fcf9` onto `6a091156d`,
-includes `main` through `1362c02d5` and
+includes `main` through `4b5f9655b` and
 tracks [#7354](https://github.com/robot-head/vesper/issues/7354),
 [#588](https://github.com/robot-head/vesper/issues/588),
 [#610](https://github.com/robot-head/vesper/issues/610) and SYS-02.
@@ -121,15 +121,51 @@ establishes that publishing an edge into the region through any of the
 modeled channels triggers a write observation. `checked_reachable_covered`
 and `checked_block_preserves` combine the binding and publication proofs.
 
+The pattern proof starts from the two sides of a binding separately.
+`matched_components_safe` covers nested tuple projections, including
+destructuring a name that denotes a whole aggregate. Each selection
+may carry only a subset of the addresses in that aggregate.
+
+`walk_free` proves that extending a trail of bound names on descent in
+Stage 2 finds the same free uses as subtracting locals on return in Rust.
+The two visitors use these different algorithms to inspect the suffix
+of a rewind. `closure_read_covered` derives coverage for an actual
+external read from typed occurrences, even if the name is shadowed
+elsewhere in the closure. Either the visible signature carries the
+region or the hidden-capture check fires.
+
 `visitors_agree` relates Rust's running set of writes to Stage 2's second
 pass over the interval. Both check the reads of each later initializer
 before removing names shadowed by its pattern. `lexical_rewind_safe`
-applies the preservation theorem if either visitor accepts. These
-theorems quantify over the Lean syntax and its execution rules. The
-source audit projects actual checked blocks into both scans, including
-the initializer types, source aliases, names, writes and the suffix
-after each rewind. The comparisons are finite. Verification of the
-translation from both executable ASTs to these rules remains open.
+applies the preservation theorem if either visitor accepts.
+
+The audit supplies the whole prefix of each enclosing block. Lean selects
+the interval itself. `resolve_iff` proves that a mark is found exactly when
+a direct acquisition precedes the rewind with no intervening close or
+shadow of that binding. A later acquisition starts with an empty history.
+`source_agreement` establishes agreement of the verdicts for the selected
+interval. `source_reachable_covered` and `source_rewind_safe` start from
+runtime pattern matching and give the coverage and preservation results
+for this interval. All four kinds of roots may draw from the same suffix.
+
+The heap trace in `Balanced` can spend many statements between allocation
+and take. It tracks outstanding linear addresses separately from the list
+of write sites. Taking a cell removes only its address. A nested rewind
+has to retain the tracked cells. Finishing requires an empty list.
+`crossing_takes` exercises two overlapping lifetimes that end in allocation
+order. `balanced_reachable_covered` and `balanced_rewind_safe` apply the
+coverage and preservation results to such traces, including writes that
+grow a collection or create a cycle.
+
+These theorems quantify over the Lean syntax and its execution rules.
+The audit translates the checked Rust block to initializer types, source
+aliases, patterns, writes, checkpoint events and scoped reads after each
+rewind. The kernel computes the captured names from the scope tree. The
+audit also checks both inclusions against Rust's free-name set for each
+function body. The comparisons are finite. The trace rules still require every executed
+store to belong to the scanned site list and every new linear cell to
+have a matching take. Verification of the translation from both
+executable ASTs to these rules remains open.
 
 The evaluator and JIT register linear byte allocations and detect outstanding
 obligations on rewind, close and abandoned execution. Native lowering
@@ -170,8 +206,11 @@ for [storage](../../tests/regions/storage.ves), [unique](../../tests/regions/uni
 [closure reads](../../tests/regions/captured.ves),
 [generic copy payloads](../../tests/regions/generic_copy.ves),
 [explicit type arguments](../../tests/regions/explicit.ves),
-[sequence growth](../../tests/regions/growth.ves) and
-[consuming both sides of a checkpoint](../../tests/regions/consumed.ves).
+[sequence growth](../../tests/regions/growth.ves),
+[consuming both sides of a checkpoint](../../tests/regions/consumed.ves),
+[nested tuple moves](../../tests/regions/nested_take.ves),
+[a pure closure crossing shadowed regions](../../tests/regions/identity.ves) and
+[reusing a frame after rewind](../../tests/regions/reuse.ves).
 Rewind restores the saved cursor exactly. It cannot reclaim an older slot
 just because taking newer elements exposed it at the end of the region.
 Both evaluators consult the enclosing Place IR function's mode bounds
@@ -188,9 +227,19 @@ The latter reports status only.
 
 The standalone native backend uses a 2 KiB lexical frame limit, accepts
 two distinct borrowed regions, and needs a statically replayable allocation
-timeline for destructive operations. It can inline a local copy closure
-reading an integer through a region handle, checking the generation on
-invocation. Sequences of copy handles retain the full generation word.
+timeline for destructive operations. The planner tracks allocation
+identities through nested tuple operands and destructuring. It reserves
+the peak live prefix of a proven timeline. The reuse example allocates
+three 680-byte collections successively while preserving an older box.
+Summing all sites used to reject this example. Shared frames still
+reserve the sum of their allocation sites. The backend can inline a
+local copy closure reading an integer through a region handle, checking
+the generation on invocation. Indirect calls in shared frames require
+a closed empty effect row after this expansion. A pure identity closure
+can thus return a handle to its caller without accessing the frame.
+A nested region with the same name routes reads of the outer handle
+by its normalized brand. Sequences of copy handles retain the full
+generation word.
 Pure helpers without mutable arguments can select a handle without
 changing the cursor. The backend does not infer an allocation identity
 for their results. Its support does not extend to all
@@ -270,6 +319,32 @@ spare chunks. `cargo +1.100.0 test --locked -p vesper-alloc -p vesper-alloc-seed
 passed on both implementations, including a finalizer test that reuses
 a relocated buffer and its frozen successor for different kinds of payload.
 
+The current-chunk fast path for bytes and values has no finalizer or
+linear obligation. Vesper checks the maximum allocation count, next
+serial, alignment, size and available space before advancing the cursor.
+It uses the same slot publication code as the normal allocation path.
+A miss leaves the book unchanged and requests a full allocation. That
+path also handles outstanding actions, spares and new backing storage.
+The warmed-chunk test checks failure atomicity, the allocation limit,
+rewind and typed-handle invalidation after reuse by a byte allocation.
+
+To compare with the previous port, repeat the CPU 3 paired procedure
+above using `ba3bf032b` as the previous version. The candidate took
+0.752× as long for values and 0.704× for bytes (45 pairs each, other
+compiler jobs running). For the two gate runs below those jobs were
+paused. Each command passed both allocator suites and the differential
+with zero differences on 5,380 cases. Each workload ran nine ABBA epochs.
+
+| Workload | `aspect ci flip-gate -- vesper-alloc --json /tmp/alloc-bump.json` | `taskset --cpu-list 3 aspect ci flip-gate -- vesper-alloc --json /tmp/alloc-bump-pin.json` |
+| --- | ---: | ---: |
+| Vector push | 1.31× [1.06, 1.58] | 1.34× [1.02, 1.46] |
+| Values | 1.37× [0.92, 1.64] | 1.21× [1.01, 1.31] |
+| Bytes | 1.41× [1.09, 1.86] | 1.60× [1.41, 1.84] |
+
+The pinned run placed the whole interval below the 1.50× reference for
+vector push and values. Both intervals for bytes cross the reference.
+#7365 remains open.
+
 Remote frees publish batches with release compare-and-swap. The owner
 detaches a list with an acquire swap. Pools retain nodes until heap teardown
 and reuse them for both claimed and unbound senders. Claiming and parking a
@@ -294,10 +369,11 @@ the original and guard addresses. Native execution remains pending on
 - `cargo +1.100.0 test --locked -p vesper --test regions --test regions_backends`
   passed 56 tests, including evaluator, JIT and executable comparisons.
 - `VESPER_LEAN=/tmp/lean-4.35.0-linux/bin/lean cargo +1.100.0 test --locked -p vesper --lib regions::proof::checked_type_trees_agree_with_lean -- --exact --nocapture`
-  passed for 1,638 checked type and label pairs with 156 distinct
-  reductions, 186 distinct write decisions and 25 lexical intervals
-  (seven accepted, eighteen rejected). The CLI audit checks 81 theorem
-  dependencies against the permitted standard axioms.
+  passed for 1,807 checked type and label pairs with 160 distinct
+  reductions, 50 scoped bodies, 192 distinct write decisions and
+  38 rewind sites. Thirteen passed, twenty failed a write or use check
+  and five had no direct live mark. The CLI
+  audit checks 109 theorem dependencies against the permitted standard axioms.
 - With `VESPER` set to the absolute path of `target/debug/vesper` and
   `VESPER_LEAN` set as above, the following passed all 47 tests.
 
@@ -318,29 +394,42 @@ the original and guard addresses. Native execution remains pending on
 - `aspect crate alloc check` passed and detected the deliberately divergent
   placement, watermark and vector builds.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_run region_payloads_match_rust -- --exact --nocapture`
-  passed all 90 comparisons of the Rust and Vesper evaluators on 15
+  passed all 120 comparisons of the Rust and Vesper evaluators on 20
   programs with six optimizer and fuel configurations, with no declines.
   Concurrent JIT and CLI builds exceeded the host memory limit. The
   evaluator test uses the smaller Place IR harness and the separate
   source checks exercise the full compiler.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_checked_diagnostics region_argument_diagnostics_match_rust -- --exact --nocapture`
   passed both E0799 examples, comparing the full rendered rows and encoded
-  field data. The self-hosted checks `region_rewinds_match_rust` and
+  field data. `region_ownership_diagnostics_match_rust` matched all
+  twelve sources, including 22 diagnostics. The older test for nine
+  operation errors permitted one decline. A rejected `get` on a linear
+  payload had an argument error, a discarded result and an outstanding
+  owner. The ownership pass now preserves the two core errors before
+  reporting the owner at scope exit. Rust and Stage 2 matched on all
+  nine JSON results and all nine encoded field blocks. The test now
+  requires both comparisons and allows no declines.
+  Nine additional watermark probes matched Rust's encoded fields. These
+  include a moved mark, repeated consumption, reuse after commit and
+  shadowing an unconsumed watermark. Stage 2 now tracks restrictions on
+  jumps through a region or handler separately from outstanding argument
+  loans. The previous test declined shadowing even outside an argument.
+  The self-hosted checks `region_rewinds_match_rust` and
   `ownership_programs_certify` also passed.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_preserves_region_runtime_across_reclamation_and_copy_reads -- --exact --nocapture`
-  passed with twelve valid programs, fourteen [rewind
+  passed with fifteen valid programs, fourteen [rewind
   rejections](../../tests/regions/rewind_cases.txt), three extra E0796
   cases for sequence growth, publication and state, malformed `NodeId`
   arity (E0797), a cross-brand argument (E0792), a live nested payload
   (E0795), a latent brand (E0791), two E0799 rejections and three
   stale handle traps. The new consuming example initially
   returned a signed 42 to the unsigned Wasm gate. It now uses the same
-  unsigned result type as the other fixtures. All twelve examples passed
+  unsigned result type as the other fixtures. All fifteen examples passed
   Stage 2 `vesper check <file> --json`, `vesper run <file>` and
   `vesper jit <file>`. Running
   `vesper build <file> --target wasm32-wasip2 -o <out.wasm>`
   and `wasmtime run --invoke 'main()' <out.wasm>` reproduced all
-  twelve results and all three traps.
+  fifteen results and all three traps.
 - `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
   passed. The native corpus compiled 164/164 objects per target on
   x86-64 and arm64 Linux, x86-64 and arm64 macOS and x86-64 Windows MSVC.
@@ -361,19 +450,42 @@ the original and guard addresses. Native execution remains pending on
   Thirteen `tool-facts` recordings also changed. The two CLIs matched
   byte for byte on `publish`, `chroma` and `shot` for all 18 affected
   region and verified-codegen inputs before updating the snapshots.
+  The next run reached 21,587 front-end answers, with 36 differences
+  in emitted Lean and package interfaces. For each of the twelve changed
+  inputs, Rust and Stage 2 matched byte for byte on
+  `vesper emit <file> --emit lean` with and without `--no-ast-opt`, and
+  `vesper emit <file> --emit interface --package @demo/corpus`.
+  The three recordings now use those verified results. The rerun of
+  `cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_front cli_front_answers_as_recorded -- --exact --nocapture --test-threads=1`
+  matched all 21,587 answers with 908 declines over 1,106 sources.
+- `cargo +1.100.0 test --locked -p vesper-stage2-gate --test cli_test_engine -- --test-threads=1`
+  found four mismatches in 1,807 answers, plus 756 declines. Both
+  plain text and JSON failed for `closure_region_annotation.ves` and
+  `lexical_evidence.ves`. The first fix normalizes written closure
+  parameters and results in the enclosing lexical scope. The second
+  resolves the normalized capability of a dereference before looking
+  up an inner handler with the same spelling. Both programs passed
+  `vesper test <file> --no-cache` with and without `--json` on the rebuilt
+  CLI, as well as `run`, `jit` and Wasm component execution. The results
+  were 5 and 42 respectively. No test-engine recordings changed.
   Full reruns are pending.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_self_compilation_fixed_point -- --exact --nocapture`
   passed in 2,253 seconds on stable inputs at `186745bd2`. Both raw
   and precompiled Wasmtime reproduced the 18,697,356-byte compiler,
   including the package comparisons. Earlier attempts spanned source
-  edits. The ownership changes came after this successful run.
+  edits. A later run also passed in 4,815 seconds and reproduced
+  18,734,314 bytes with SHA-256
+  `74844020ac90dc01fdf60c7175c51f9a4e35502c3196b42a4ad834aca3725b31`.
+  Some source edits overlapped its package probes. A separate run on
+  stable sources is in progress.
 - `vesper check crates/vesper-alloc/vesper` passed. Splitting the allocator
   into eleven modules cleared the token and recursion limits. Stage 2
-  `vesper lint <file> --json` reported eleven checked and 66 partial results
+  `vesper lint <file> --json` reported thirteen checked and 66 partial results
   without findings across the positive inputs. Eight intentional
   rejection cases produced E0402, E0791, E0792, E0796 or E0799.
-  The linter declines inferred composite tuples in two negative
-  fixtures. Both CLIs report E0796 at bytes 117..125 with a related
+  The linter declines composite tuple construction for `nested_take.ves`
+  even with an explicit type, as well as two negative fixtures.
+  Both CLIs report E0796 at bytes 117..125 with a related
   span of 95..111 for `reject_tuple_generic.ves` and E0795 at bytes
   168..187 with a related span of 79..83 for `reject_live.ves`. Partial results
   include syntax-only lint for the allocator. No lint exclusion was added.
