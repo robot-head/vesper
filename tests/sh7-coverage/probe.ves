@@ -2,7 +2,7 @@
 // The independent Rust fuzz-serve answer for clamp has two functions,
 // five edges and one comparison. The unrelated main must stay unreachable.
 use @vesper-std/fs::{IoError, read_path, write_path};
-use @vesper/ast::{none};
+use @vesper/ast::{Ast, none};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/ast::lower::{lower_source};
 use self::coverage_input::{wrap};
@@ -10,14 +10,12 @@ use self::coverage::{compile_coverage};
 use @vesper/native-lib::coverage::{Instrumenter};
 
 const NO_HEAP_MARK: u64 = 0;
-const MIDPOINT: u64 = 0;
-const CHOOSE: u64 = 1;
-const CLAMP: u64 = 2;
-const CASES: u64 = 3;
 const TARGET: Str = "x86_64-unknown-linux-gnu";
 const PACKAGE: Str = "case";
 const INPUT: Str = "case/src/lib.ves";
 const OUTPUT: Str = "coverage.o";
+const MIDPOINT_OBJECT: Str = "midpoint.o";
+const CHOOSE_OBJECT: Str = "choose.o";
 const WRAPPER_ERROR: u64 = 5;
 const CASE_LABEL: u64 = 8090;
 const CLAMP_LABEL: u64 = 3950;
@@ -47,79 +45,45 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
         },
         Result::Ok(_wrapper) => return WRAPPER_ERROR,
     }
-    for entry in 0..CASES {
-        let scratch = stage2_heap_mark();
-        let name = if entry == MIDPOINT {
-            "midpoint"
-        } else if entry == CHOOSE {
-            "choose"
-        } else {
-            "clamp"
-        };
-        let w = match wrap(in parsed.ast, in source.as_str(), in name) {
-            Result::Ok(w) => w,
-            Result::Err(_why) => return WRAPPER_ERROR,
-        };
-        if w.result == none() || w.fail_at.len() != (if entry == MIDPOINT { 2 } else { 1 }) {
-            return WRAPPER_ERROR;
-        }
-        let written = handle Fail[IoError] in {
-            write_path(in INPUT.as_bytes(), in w.source.as_slice());
-            true
-        } with {
-            return ok => ok,
-            raise(_e, _k) => false,
-        };
-        if !written {
-            return WRITE_ERROR;
-        }
-        let (bytes, result) = compile_coverage(
-            in PACKAGE.as_bytes(),
-            in TARGET.as_bytes(),
-            w.params.len(),
-            w.result != none()
-        );
-        let probe = match result {
-            Option::Some(probe) => probe,
-            Option::None => return COMPILE_ERROR,
-        };
-        if bytes.len() == 0
-            || probe.stubs != w.params.len()
-            || probe.sinks != 1
-            || probe.functions != 2
-        {
-            return WRONG_LAYOUT;
-        }
-        let output = if entry == MIDPOINT {
-            "midpoint.o"
-        } else if entry == CHOOSE {
-            "choose.o"
-        } else {
-            OUTPUT
-        };
-        let saved = handle Fail[IoError] in {
-            write_path(in output.as_bytes(), in bytes.as_slice());
-            true
-        } with {
-            return ok => ok,
-            raise(_e, _k) => false,
-        };
-        if !saved {
-            return WRITE_ERROR;
-        }
-        if entry == CLAMP && !clamp_layout(in probe) {
-            return WRONG_LAYOUT;
-        }
-        if entry == MIDPOINT && (probe.edges.len() != 17 || probe.locations.len() != 3) {
-            return WRONG_LAYOUT;
-        }
-        if entry == CHOOSE && (probe.edges.len() != 5 || probe.locations.len() != 1) {
-            return WRONG_LAYOUT;
-        }
-        // Nothing from one object survives except the file on disk.
-        if scratch != NO_HEAP_MARK {
-            stage2_heap_reset(scratch);
-        }
+    let mark = stage2_heap_mark();
+    let midpoint = check(
+        in parsed.ast,
+        in source.as_str(),
+        in "midpoint",
+        in MIDPOINT_OBJECT,
+        1,
+        17,
+        3,
+        false
+    );
+    if midpoint != 0 {
+        return midpoint;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let choice = check(
+        in parsed.ast,
+        in source.as_str(),
+        in "choose",
+        in CHOOSE_OBJECT,
+        0,
+        5,
+        1,
+        false
+    );
+    if choice != 0 {
+        return choice;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
+    }
+    let clamp = check(in parsed.ast, in source.as_str(), in "clamp", in OUTPUT, 0, 5, 1, true);
+    if clamp != 0 {
+        return clamp;
+    }
+    if mark != NO_HEAP_MARK {
+        stage2_heap_reset(mark);
     }
     let (error, missing) = compile_coverage(
         in PACKAGE.as_bytes(),
@@ -137,16 +101,64 @@ pub fn main() -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
     }
 }
 
-fn clamp_layout(in probe: Instrumenter) -> bool {
-    if probe.functions != 2
-        || probe.edges.len() != 5
-        || probe.locations.len() != 1
-        || probe.stubs != 1
-        || probe.sinks != 1
-        || probe.fuel_checks != probe.edges.len()
-    {
-        return false;
+fn save(in path: Str, in bytes: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in bytes);
+        true
+    } with {
+        return ok => ok,
+        raise(_e, _k) => false,
     }
+}
+
+fn check(
+    in ast: Ast,
+    in source: Str,
+    in name: Str,
+    in output: Str,
+    failures: u64,
+    edges: u64,
+    comparisons: u64,
+    check_labels: bool
+) -> u64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let w = match wrap(in ast, in source, in name) {
+        Result::Ok(w) => w,
+        Result::Err(_why) => return WRAPPER_ERROR,
+    };
+    if w.result == none() || w.fail_at.len() != wrapping_add(failures, 1) {
+        return WRAPPER_ERROR;
+    }
+    if !save(in INPUT, in w.source.as_slice()) {
+        return WRITE_ERROR;
+    }
+    let (bytes, result) = compile_coverage(
+        in PACKAGE.as_bytes(),
+        in TARGET.as_bytes(),
+        w.params.len(),
+        w.result != none()
+    );
+    let probe = match result {
+        Option::Some(probe) => probe,
+        Option::None => return COMPILE_ERROR,
+    };
+    if bytes.len() == 0
+        || probe.functions != 2
+        || probe.edges.len() != edges
+        || probe.locations.len() != comparisons
+        || probe.stubs != w.params.len()
+        || probe.sinks != 1
+        || probe.fuel_checks != edges
+        || check_labels && !clamp_layout(in probe)
+    {
+        return WRONG_LAYOUT;
+    }
+    if !save(in output, in bytes.as_slice()) {
+        return WRITE_ERROR;
+    }
+    0
+}
+
+fn clamp_layout(in probe: Instrumenter) -> bool {
     let mut found_case = false;
     let mut found_clamp = false;
     for edge in probe.edges.as_slice() {
