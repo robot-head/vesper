@@ -1121,6 +1121,76 @@ fn nested_signature_contracts_match_rust() {
 }
 
 #[test]
+fn signature_variant_representations_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    let unit = json!({"Tuple":[]});
+    let base = json!({"parameters":[],"result":unit,"result_max_mode":"Copy","effect_ceiling":{"instances":[]}});
+    let mut queries = Vec::new();
+    for selector in [
+        json!([]),
+        json!(["All"]),
+        json!(["All", null]),
+        json!(["All", []]),
+        json!(["All", null, 2]),
+        json!(["Paths"]),
+        json!(["Paths", []]),
+        json!(["Paths", [["x"]]]),
+        json!(["Paths", [["x"]], 3]),
+        json!(["Paths", false]),
+        json!(["Other"]),
+        json!([null]),
+        json!([1]),
+        json!([{"All":null},null]),
+        json!({"kind":"All","other":3}),
+        json!({"kind":"Paths","paths":[],"other":"x"}),
+        json!({"other":3}),
+        json!({"kind":{"Paths":null},"paths":[]}),
+        json!({"kind":{"All":null}}),
+        json!({"kind":"Other","abc":2}),
+        json!({"kind":"Other","xxx":2}),
+        json!({"kind":"Paths","paths":false,"foo":2}),
+        json!({"kind":"Paths","paths":false,"zzz":2}),
+        json!({"kind":"All","paths":null}),
+        json!({"kind":{},"paths":3}),
+        json!({"kind":{"All":true}}),
+        json!({"kind":{"Other":null}}),
+        json!({"kind":"All","a":"a","b":false}),
+    ] {
+        let mut query = base.clone();
+        query["parameters"] =
+            json!([{"pass":{"In":null},"ty":unit,"mode":{"Copy":null},"selector":selector}]);
+        queries.push(query);
+    }
+    for mode in [
+        json!({}),
+        json!({"Copy":null}),
+        json!({"Copy":"aaa"}),
+        json!({"Copy":[]}),
+        json!({"Copy":5,"Other":true}),
+        json!({"Other":12}),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!({"Copy":"\0\n\r\t\u{3}\u{8}\u{c}\u{7f}\\\""}),
+    ] {
+        let mut query = base.clone();
+        query["result_max_mode"] = mode;
+        queries.push(query);
+    }
+    for value in [json!(u64::MAX), json!(i64::MIN)] {
+        let mut query = base.clone();
+        query["result"] = json!({"IntLiteral":value});
+        queries.push(query);
+    }
+    for query in queries {
+        let params = json!({"query":query});
+        let expected = rust_request(json!({}), &[], METHOD, params.clone());
+        let actual = vesper_request(0, &[], METHOD, params.clone());
+        assert_eq!(actual, expected, "{params}");
+    }
+}
+
+#[test]
 fn checked_signature_matches_equal_rust() {
     use serde_json::json;
     const METHOD: &str = "vesper/signatureSearch";
