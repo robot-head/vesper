@@ -569,6 +569,9 @@ mod native {
     #[must_use = "a recorded activation owns a parked continuation"]
     #[derive(Debug)]
     pub struct RecordedActivation {
+        // Only the usable pages of this fiber, never its context or guard.
+        #[cfg(vesper_perf)]
+        stack_watch: std::io::Result<crate::uffd::Watch>,
         parked: Parked,
         /// The data frame as the fiber left it at this park.
         data_at_park: Vec<u8>,
@@ -610,12 +613,42 @@ mod native {
             if fiber.state() != FiberState::Created {
                 return Err(CheckpointError::NotFresh);
             }
-            Ok(Self::wrap(fiber.start(), Vec::new()))
+            #[cfg(vesper_perf)]
+            let stack_watch = crate::uffd::Watch::register(fiber.stack_range());
+            Ok(Self::wrap(
+                fiber.start(),
+                Vec::new(),
+                #[cfg(vesper_perf)]
+                stack_watch,
+            ))
         }
 
-        fn wrap(outcome: Outcome, journal: Vec<JournalEntry>) -> Step {
+        /// Ascending page indices relative to the usable stack base since
+        /// start, image restore, or the last collection. Re-arms this stack
+        /// alone. Unavailable kernel support is an error, never a clean epoch.
+        /// The ordinary journal and image paths work without page tracking.
+        pub fn take_dirty_stack_pages(&mut self) -> std::io::Result<Vec<usize>> {
+            #[cfg(vesper_perf)]
+            match &mut self.stack_watch {
+                Ok(watch) => watch.take_dirty(),
+                Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+            }
+            #[cfg(not(vesper_perf))]
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "stack page tracking requires the Linux Chrono userfaultfd backend",
+            ))
+        }
+
+        fn wrap(
+            outcome: Outcome,
+            journal: Vec<JournalEntry>,
+            #[cfg(vesper_perf)] stack_watch: std::io::Result<crate::uffd::Watch>,
+        ) -> Step {
             match outcome {
                 Outcome::Parked(parked) => Step::Parked(Self {
+                    #[cfg(vesper_perf)]
+                    stack_watch,
                     data_at_park: parked.data().to_vec(),
                     parked,
                     journal,
@@ -687,11 +720,18 @@ mod native {
             match self.parked.resume(resumption) {
                 Ok(outcome) => {
                     journal.push(entry);
-                    Ok(Self::wrap(outcome, journal))
+                    Ok(Self::wrap(
+                        outcome,
+                        journal,
+                        #[cfg(vesper_perf)]
+                        self.stack_watch,
+                    ))
                 }
                 Err(rejected) => Err(Box::new(RejectedResume {
                     error: rejected.error,
                     activation: Self {
+                        #[cfg(vesper_perf)]
+                        stack_watch: self.stack_watch,
                         parked: rejected.continuation,
                         data_at_park: std::mem::take(&mut self.data_at_park),
                         journal,
@@ -739,6 +779,8 @@ mod native {
             let parked =
                 Fiber::from_image(template, &image).map_err(|r| CheckpointError::Image(r.error))?;
             let activation = RecordedActivation {
+                #[cfg(vesper_perf)]
+                stack_watch: crate::uffd::Watch::register(parked.fiber().stack_range()),
                 parked,
                 data_at_park: self.data_at_park.clone(),
                 journal: self.journal.clone(),

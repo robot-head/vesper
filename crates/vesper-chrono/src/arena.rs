@@ -13,8 +13,8 @@
 //! ([`ShardArena::write`], [`ShardArena::shard_mut`]), exactly at shard
 //! granularity, not by trapping stores in the MMU. For memory written
 //! through raw pointers use [`crate::tracked_arena::TrackedArena`], whose
-//! writes the kernel records (`mprotect` faults on Linux and macOS, write
-//! watches on Windows, implemented in `vesper_fiber_abi::write_watch`) and
+//! writes the kernel records (Linux userfaultfd WP or mprotect faults,
+//! macOS mprotect faults, Windows write watches) and
 //! whose deltas use this module's [`ArenaDelta`] format.
 //! [`probe_write_tracking`] reports each mechanism on the host, exercising
 //! the one `TrackedArena` uses and the Linux soft-dirty bit for real.
@@ -549,7 +549,11 @@ pub fn probe_write_tracking() -> Vec<TrackingProbe> {
     let mut out = vec![host];
     #[cfg(target_os = "linux")]
     {
-        out.push(linux::userfaultfd());
+        let uffd = linux::userfaultfd();
+        if uffd.used {
+            out[0].used = false;
+        }
+        out.push(uffd);
         out.push(linux::soft_dirty());
     }
     #[cfg(target_os = "macos")]
@@ -570,6 +574,7 @@ pub fn probe_write_tracking() -> Vec<TrackingProbe> {
 fn host_tracking() -> TrackingProbe {
     use vesper_fiber_abi::write_watch::{Mechanism, TrackedRegion};
     let mechanism = match Mechanism::HOST {
+        Mechanism::UserfaultfdWriteProtect => WriteTracking::UserfaultfdWriteProtect,
         Mechanism::MprotectFaults => WriteTracking::MprotectFaults,
         Mechanism::WindowsWriteWatch => WriteTracking::WindowsWriteWatch,
     };
@@ -610,8 +615,6 @@ mod linux {
     use super::{TrackingProbe, WriteTracking};
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    /// `CAP_SYS_PTRACE`, a bit of the `CapEff` mask.
-    const CAP_SYS_PTRACE: u32 = 19;
     /// The page size the soft-dirty probe assumes (4 KiB).
     const PAGE_BYTES: usize = 4096;
     /// One `/proc/self/pagemap` entry per page.
@@ -623,33 +626,33 @@ mod linux {
     /// An smaps line of a mapping with 4 KiB kernel pages.
     const SMAPS_4K_PAGES: &str = "KernelPageSize:        4 kB";
 
-    fn cap_sys_ptrace() -> Option<bool> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        let line = status.lines().find(|l| l.starts_with("CapEff:"))?;
-        let caps = u64::from_str_radix(line.split_whitespace().nth(1)?, 16).ok()?;
-        Some(caps & (1 << CAP_SYS_PTRACE) != 0)
-    }
-
     pub(super) fn userfaultfd() -> TrackingProbe {
-        let unprivileged = std::fs::read_to_string("/proc/sys/vm/unprivileged_userfaultfd")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        let ptrace = cap_sys_ptrace();
-        let device = std::fs::File::open("/dev/userfaultfd").is_ok();
-        let host_permits = match (unprivileged, ptrace) {
-            (Some(1), _) | (_, Some(true)) => Some(true),
-            _ if device => Some(true),
-            (Some(0), Some(false)) => Some(false),
-            _ => None,
-        };
+        #[cfg(vesper_perf)]
+        let result = (|| -> std::io::Result<()> {
+            use vesper_fiber_abi::write_watch::TrackedRegion;
+            let mut region = TrackedRegion::new(1)?;
+            let (start, end) = region.range();
+            let mut watch = crate::uffd::Watch::register((start as u64, end as u64))?;
+            region.write(0, &[1])?;
+            if watch.take_dirty()? != [0] || !watch.take_dirty()?.is_empty() {
+                return Err(std::io::Error::other("incorrect dirty page or re-arm"));
+            }
+            Ok(())
+        })();
+        #[cfg(not(vesper_perf))]
+        let result: std::io::Result<()> = Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Linux userfaultfd backend not linked",
+        ));
         TrackingProbe {
             mechanism: WriteTracking::UserfaultfdWriteProtect,
-            host_permits,
-            exercised: false,
-            used: false,
-            detail: format!(
-                "unprivileged_userfaultfd={unprivileged:?}, CAP_SYS_PTRACE={ptrace:?}, /dev/userfaultfd openable={device}; not used: TrackedArena uses mprotect faults, which need no privilege; CI runners usually lack CAP_SYS_PTRACE"
-            ),
+            host_permits: Some(result.is_ok()),
+            exercised: result.is_ok(),
+            used: result.is_ok(),
+            detail: match result {
+                Ok(()) => "userfaultfd WP_ASYNC recorded a store and re-armed".into(),
+                Err(e) => format!("userfaultfd WP_ASYNC unavailable: {e}"),
+            },
         }
     }
 
@@ -708,7 +711,7 @@ mod linux {
             exercised: true,
             used: false,
             detail: format!(
-                "{detail}; soft-dirty bits are process-wide and need pagemap scans, so TrackedArena uses mprotect faults instead"
+                "{detail}; clearing soft-dirty bits affects the entire process, so TrackedArena uses per-mapping write protection"
             ),
         }
     }
