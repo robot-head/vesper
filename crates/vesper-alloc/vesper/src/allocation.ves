@@ -1,9 +1,9 @@
 use self::{Fault, Placed, Book, Place};
 use self::placement::{place};
 use self::records::{
-    MAX_U64, Kind, State, inc, mul_bytes, ChunkWord, SlotWord, SLOT_WORDS, cget, sget, pack
+    MAX_U64, Kind, State, inc, mul_bytes, ChunkWord, SlotWord, SLOT_WORDS, cget, sget, pack, kind_of
 };
-use self::backing::{chunk_at, slot_at, set_slot, addr_of};
+use self::backing::{chunk_at, slot_at, set_slot};
 
 pub fn reserve_slot(in b: Book) -> Option[Fault] {
     if b.nslots >= b.cfg.max_allocations {
@@ -15,6 +15,7 @@ pub fn reserve_slot(in b: Book) -> Option[Fault] {
     Option::None
 }
 
+// Return the slot, serial and address already in registers at publication.
 pub fn push_slot(
     inout b: Book,
     chunk: u64,
@@ -24,20 +25,24 @@ pub fn push_slot(
     align: u64,
     flags: u64,
     fin: u64
-) -> u64 {
+) -> (u64, u64, u64) {
     let serial = b.next_serial;
     b.next_serial = inc(serial);
     let addr = wrapping_add(cget(in b, chunk, ChunkWord::Base), start);
-    // Reuse the initialized word storage after rewind. The logical bound
-    // is nslots. Overwrite every field before publishing the next slot.
+    // A new record starts zeroed. Only element buffers ever write the
+    // element fields. Clear those fields on reuse, including relocated
+    // buffers whose Elems bit was cleared when ownership moved.
     let base = wrapping_mul(b.nslots, SLOT_WORDS);
     if base == b.slots.len() {
         b.slots.resize(wrapping_add(base, SLOT_WORDS), 0);
     } else {
-        b.slots.try_set(wrapping_add(base, SlotWord::Elen), 0);
-        b.slots.try_set(wrapping_add(base, SlotWord::Ecap), 0);
-        b.slots.try_set(wrapping_add(base, SlotWord::Esize), 0);
-        b.slots.try_set(wrapping_add(base, SlotWord::Edrop), 0);
+        let previous = kind_of(sget(in b, b.nslots, SlotWord::Flags));
+        if previous == Kind::Elements || previous == Kind::Frozen {
+            b.slots.try_set(wrapping_add(base, SlotWord::Elen), 0);
+            b.slots.try_set(wrapping_add(base, SlotWord::Ecap), 0);
+            b.slots.try_set(wrapping_add(base, SlotWord::Esize), 0);
+            b.slots.try_set(wrapping_add(base, SlotWord::Edrop), 0);
+        }
     }
     b.slots.try_set(wrapping_add(base, SlotWord::Serial), serial);
     b.slots.try_set(wrapping_add(base, SlotWord::Chunk), chunk);
@@ -53,18 +58,13 @@ pub fn push_slot(
     if fin != 0 {
         b.finalize_end = b.nslots;
     }
-    i
+    (i, serial, addr)
 }
 
 // ----- allocation ----------------------------------------------------------------
 
-fn done(in b: Book, slot: u64, addr: u64) -> Placed {
-    Placed::Done {
-        slot: slot,
-        serial: sget(in b, slot, SlotWord::Serial),
-        addr: addr,
-        pending: b.pending.len()
-    }
+fn done(in b: Book, slot: u64, serial: u64, addr: u64) -> Placed {
+    Placed::Done { slot: slot, serial: serial, addr: addr, pending: b.pending.len() }
 }
 
 // A tracked byte (kind 0) or value (kind 1) allocation. `fin` is the value's
@@ -87,7 +87,7 @@ pub fn book_alloc(
     }
     match place(inout b, size, align, fresh_base, fresh_cap) {
         Place::At { chunk, prior, start } => {
-            let i = push_slot(
+            let (i, serial, addr) = push_slot(
                 inout b,
                 chunk,
                 prior,
@@ -100,8 +100,7 @@ pub fn book_alloc(
             if lin {
                 b.live_linear = inc(b.live_linear);
             }
-            let addr = sget(in b, i, SlotWord::Addr);
-            done(in b, i, addr)
+            done(in b, i, serial, addr)
         },
         Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
         Place::Fail(f) => Placed::Fail(f),
@@ -160,7 +159,16 @@ pub fn book_alloc_elems(
     }
     match place(inout b, bytes, align, fresh_base, fresh_cap) {
         Place::At { chunk, prior, start } => {
-            let i = push_slot(inout b, chunk, prior, start, bytes, align, Kind::Elements, 0);
+            let (i, serial, addr) = push_slot(
+                inout b,
+                chunk,
+                prior,
+                start,
+                bytes,
+                align,
+                Kind::Elements,
+                0
+            );
             let mut s = slot_at(in b, i);
             s.elems = true;
             s.elen = 0;
@@ -169,8 +177,7 @@ pub fn book_alloc_elems(
             s.edrop = edrop;
             s.elin = elin;
             set_slot(inout b, i, s);
-            let addr = addr_of(in b, s);
-            done(in b, i, addr)
+            done(in b, i, serial, addr)
         },
         Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
         Place::Fail(f) => Placed::Fail(f),
