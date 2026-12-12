@@ -1,11 +1,8 @@
 // The long-lived compiler session of vesper-fuzz and vesper-refute (#7489).
 // One checked module, one reply per input line. Lower a requested entry
 // once and start a fresh evaluator with the original fuel for each draw.
-use @vesper/ast::{
-    Ast, EffectsNode, FnNode, ItemNode, ParamNode, expr_at, list_at, list_len, none, type_name
-};
-use @vesper/ast::lower::{lower_source};
-use @vesper/check-collect::{decls_bytes, name_text};
+use @vesper/ast::{Ast, EffectsNode, FnNode, ParamNode, expr_at, list_at, list_len, none, type_name};
+use @vesper/check-collect::{Collected, SRC_MODULE, collected, decls_bytes, entry_at, name_text};
 use @vesper/check-data::input::{Reader};
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-diagnostics::{CheckedFields};
@@ -33,7 +30,6 @@ use @vesper-std/env::{os};
 use @vesper-std/fs::{IoError, read_path};
 use @vesper-std/process::{read_wait, stdin_handle};
 
-const FUNCTION_ITEM: u8 = 2;
 const PASS_IN: u8 = 0;
 const OPEN_PAREN: u8 = 40;
 const CLOSE_PAREN: u8 = 41;
@@ -129,18 +125,20 @@ fn checked_names(in source: Str) -> Option[ChunkSeq[u8]] {
     Option::Some(reply)
 }
 
-fn find_function(in a: Ast, in name: Str) -> Option[FnNode] {
-    let symbol = a.names.lookup(in name)?;
-    for i in 0..a.m_items.len() {
-        let decl = a.items.get(idx_from_raw[ItemNode](a.m_items.try_get(i)?))?;
-        if decl.kind == FUNCTION_ITEM {
-            let f = a.fns.get(idx_from_raw[FnNode](decl.node))?;
-            if f.name == symbol.id() {
-                return Option::Some(f);
-            }
-        }
+// The collector owns qualified method keys. AST symbols only contain
+// their unqualified names, so use the function node as the cache key.
+fn function_id(in world: Collected, in name: Str) -> Option[u32] {
+    let key = world.c.functions.keys.lookup(in name)?;
+    let entry = entry_at(in world.c.functions, key.id());
+    if entry.src != SRC_MODULE {
+        return Option::None;
     }
-    Option::None
+    Option::Some(entry.node)
+}
+
+fn find_function(in world: Collected, in name: Str) -> Option[FnNode] {
+    let node = function_id(in world, in name)?;
+    world.s.module.fns.get(idx_from_raw[FnNode](node))
 }
 
 fn type_head(in a: Ast, ty: u32) -> String {
@@ -170,31 +168,35 @@ fn carrier(in name: Slice[u8]) -> u8 {
 
 const UNKNOWN_CARRIER: u8 = 255;
 
-fn target(in a: Ast, in name: Str, in role: Str) -> Option[ChunkSeq[u8]] {
+fn target(in world: Collected, in name: Str, in role: Str) -> Option[ChunkSeq[u8]] {
     let mut why = ChunkSeq::new[u8]();
     put(inout why, in role);
     put(inout why, in " '");
     put(inout why, in name);
     put(inout why, in "'");
-    let f = match find_function(in a, in name) {
+    let f = match find_function(in world, in name) {
         Option::Some(node) => node,
         Option::None => {
             put(inout why, in " is not a function of the module");
             return Option::Some(error(in why.as_slice()));
         },
     };
-    if list_len(in a, f.generics) != 0 {
+    if list_len(in world.s.module, f.generics) != 0 {
         put(inout why, in " is generic; fuzz a concrete instance");
         return Option::Some(error(in why.as_slice()));
     }
     let mut reply = ChunkSeq::new[u8]();
     put(inout reply, in "{\"carriers\":[");
-    for i in 0..list_len(in a, f.params) {
-        let param = a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i)))?;
-        let ty = type_head(in a, param.ty);
+    for i in 0..list_len(in world.s.module, f.params) {
+        let param = world
+            .s
+            .module
+            .params
+            .get(idx_from_raw[ParamNode](list_at(in world.s.module, f.params, i)))?;
+        let ty = type_head(in world.s.module, param.ty);
         if param.pass != PASS_IN || carrier(in ty.as_bytes()) == UNKNOWN_CARRIER {
             put(inout why, in " parameter '");
-            put(inout why, in name_text(in a, param.name).as_str());
+            put(inout why, in name_text(in world.s.module, param.name).as_str());
             if param.pass != PASS_IN {
                 put(inout why, in "' is not passed by value");
             } else {
@@ -213,12 +215,12 @@ fn target(in a: Ast, in name: Str, in role: Str) -> Option[ChunkSeq[u8]] {
         put(inout why, in " has no body");
         return Option::Some(error(in why.as_slice()));
     }
-    let row = a.effects.get(idx_from_raw[EffectsNode](f.effects))?;
-    let effectful = list_len(in a, row.instances) != 0 || row.tail != none();
+    let row = world.s.module.effects.get(idx_from_raw[EffectsNode](f.effects))?;
+    let effectful = list_len(in world.s.module, row.instances) != 0 || row.tail != none();
     put(inout reply, in "],\"effectful\":");
     put_bool(inout reply, effectful);
     put(inout reply, in ",\"result\":");
-    put_string(inout reply, in type_head(in a, f.result).as_bytes());
+    put_string(inout reply, in type_head(in world.s.module, f.result).as_bytes());
     put(inout reply, in "}");
     Option::Some(reply)
 }
@@ -235,15 +237,15 @@ fn space(b: u8) -> bool {
     b == SPACE || (b >= TAB && b <= CR)
 }
 
-fn tail(in a: Ast, in source: Slice[u8], in name: Str) -> ChunkSeq[u8] {
-    let f = match find_function(in a, in name) {
+fn tail(in world: Collected, in source: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let f = match find_function(in world, in name) {
         Option::Some(node) => node,
         Option::None => return error(in "target is not a function of the module".as_bytes()),
     };
     if f.body == none() {
         return error(in "target has no body".as_bytes());
     }
-    let mut end = widen_u64(expr_at(in a, f.body).start);
+    let mut end = widen_u64(expr_at(in world.s.module, f.body).start);
     if end > source.len() || end < widen_u64(f.start) {
         return error(in "target span is outside the source".as_bytes());
     }
@@ -280,14 +282,14 @@ fn tail(in a: Ast, in source: Slice[u8], in name: Str) -> ChunkSeq[u8] {
 }
 
 copy struct Entry {
-    name: u32,
+    node: u32,
     start: u64,
     end: u64,
 }
 
 struct Campaign {
     source: String,
-    ast: Ast,
+    world: Collected,
     fuel: u64,
     entries: ChunkSeq[Entry],
     programs: ChunkSeq[u8],
@@ -355,18 +357,17 @@ fn evaluate(in program: Slice[u8], in doc: Doc, arguments: u64) -> Option[ChunkS
     Option::Some(reply)
 }
 
-fn program_for(inout session: Campaign, in name: Str) -> Option[Entry] {
-    let id = session.ast.names.lookup(in name)?;
+fn program_for(inout session: Campaign, in name: Str, node: u32) -> Option[Entry] {
     for i in 0..session.entries.len() {
         let e = session.entries.try_get(i)?;
-        if e.name == id.id() {
+        if e.node == node {
             return Option::Some(e);
         }
     }
     let input = run_input_bytes(in session.source.as_str(), in name, session.fuel)?;
     let start = session.programs.len();
     session.programs.extend(in input.as_slice());
-    let e = Entry { name: id.id(), start: start, end: session.programs.len() };
+    let e = Entry { node: node, start: start, end: session.programs.len() };
     session.entries.push(e);
     Option::Some(e)
 }
@@ -407,22 +408,26 @@ fn answer(inout session: Campaign, in doc: Doc) -> Option[ChunkSeq[u8]] {
             Option::Some(s) => s,
             Option::None => return Option::Some(missing(in KEY_ROLE)),
         };
-        return target(in session.ast, in entry.as_str(), in role.as_str());
+        return target(in session.world, in entry.as_str(), in role.as_str());
     }
     if str_is(in doc, op, in OP_TAIL.as_bytes()) {
         let entry = match name {
             Option::Some(n) => n,
             Option::None => return Option::Some(missing(in KEY_NAME)),
         };
-        return Option::Some(tail(in session.ast, in session.source.as_bytes(), in entry.as_str()));
+        return Option::Some(tail(
+            in session.world,
+            in session.source.as_bytes(),
+            in entry.as_str()
+        ));
     }
     if str_is(in doc, op, in OP_EVAL.as_bytes()) {
         let entry = match name {
             Option::Some(n) => n,
             Option::None => return Option::Some(missing(in KEY_NAME)),
         };
-        match session.ast.names.lookup(in entry.as_str()) {
-            Option::Some(_) => {},
+        let node = match function_id(in session.world, in entry.as_str()) {
+            Option::Some(n) => n,
             Option::None => {
                 let mut why = ChunkSeq::new[u8]();
                 put(inout why, in "unknown function '");
@@ -430,8 +435,8 @@ fn answer(inout session: Campaign, in doc: Doc) -> Option[ChunkSeq[u8]] {
                 put(inout why, in "'");
                 return Option::Some(quoted(in "{\"err\":", in why.as_slice()));
             },
-        }
-        let e = program_for(inout session, in entry.as_str())?;
+        };
+        let e = program_for(inout session, in entry.as_str(), node)?;
         let arguments = field(in doc, request, KEY_ARGS);
         return evaluate(in session.programs[e.start..e.end], in doc, arguments);
     }
@@ -556,10 +561,10 @@ pub fn fuzz_serve(
         },
         Option::None => return delegate(),
     }
-    let parsed = lower_source(in source.as_str());
+    let world = collected(in source.as_str());
     let mut session = Campaign {
         source: source,
-        ast: parsed.ast,
+        world: world,
         fuel: fuel,
         entries: ChunkSeq::new[Entry](),
         programs: ChunkSeq::new[u8]()
