@@ -16,7 +16,7 @@ use crate::backing::ChunkBacking;
 use crate::error::{
     AllocError, ConfigError, HandleError, RegionError, RewindError, ValueAllocError,
 };
-use crate::port_binding::{Action, Book, Cfg, Extended, Fault, Placed, View};
+use crate::port_binding::{Action, Book, ByteRange, Cfg, Extended, Fault, Placed, View};
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -353,8 +353,31 @@ impl<B: ChunkBacking> Region<B> {
         }
     }
 
-    fn bytes_view(&self, h: &RegionBytes) -> Result<View, HandleError> {
-        self.view(h.region, h.slot, h.serial, KIND_BYTES)
+    fn payload_range(
+        &self,
+        region: RegionId,
+        slot: u32,
+        serial: u64,
+        kind: u64,
+    ) -> Result<ByteRange, HandleError> {
+        self.check_region(region)?;
+        let range = self.book.try_range(u64::from(slot), serial, kind);
+        if !ptr_at(range.addr).is_null() {
+            return Ok(range);
+        }
+        // Ask for the precise fault only on failure.
+        let view = self
+            .book
+            .view(u64::from(slot), serial, kind)
+            .map_err(handle_error)?;
+        Ok(ByteRange {
+            addr: view.addr,
+            len: view.len,
+        })
+    }
+
+    fn bytes_view(&self, h: &RegionBytes) -> Result<ByteRange, HandleError> {
+        self.payload_range(h.region, h.slot, h.serial, KIND_BYTES)
     }
 
     pub fn len(&self, h: &RegionBytes) -> Result<usize, HandleError> {
@@ -537,7 +560,7 @@ impl<B: ChunkBacking> Region<B> {
         slot: u32,
         serial: u64,
     ) -> Result<*mut T, HandleError> {
-        let v = self.view(region, slot, serial, KIND_VALUE)?;
+        let v = self.payload_range(region, slot, serial, KIND_VALUE)?;
         Ok(ptr_at(v.addr).cast::<T>())
     }
 
