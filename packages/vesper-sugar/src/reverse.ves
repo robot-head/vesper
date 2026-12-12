@@ -24,8 +24,9 @@ use self::reverse_ensure::{
 };
 use self::reverse_guard::{guard_fold, guard_option_template, guard_template};
 use self::reverse_repeat::{
-    MAX_REVERSE_ARITY, NESTED_EXTENT, NESTED_VARIANTS, nested_source_extents, nested_variant,
-    specialize, specialize_arity, terminal_scope, tree_source_extents, variable_extents
+    FOREST_EXTENT, MAX_ADAPTIVE_SHAPES, MAX_REVERSE_ARITY, NESTED_EXTENT, NESTED_VARIANTS,
+    forest_source_extents, nested_source_extents, nested_variant, specialize, specialize_arity,
+    terminal_scope, tree_source_extents, variable_extents
 };
 use self::reverse_tail::{TailFold, graph_expansions_equivalent, tail_tokens_match};
 use self::scope::{ScopeJump, recover_scope_jumps};
@@ -2595,15 +2596,31 @@ fn compile_decl_rules(
         } else {
             0
         };
-        if extents > 2 && extents != NESTED_EXTENT {
+        if extents > 2 && extents != NESTED_EXTENT && extents != FOREST_EXTENT {
             continue;
         }
         let mut trees = ChunkSeq::new[ChunkSeq[u64]]();
+        if (extents == FOREST_EXTENT || extents == NESTED_EXTENT || extents == 2)
+            && spend(inout work, shape_source.len())
+        {
+            let template = children_of(in cst, rule_node, NodeKind::SugarTemplate);
+            if template.len() == 1 {
+                let pat = fragment(in source, in cst, w64(in pattern, 0));
+                let body = fragment(in source, in cst, w64(in template, 0));
+                trees = forest_source_extents(in shape_source, in pat, in body);
+            }
+        }
         let adaptive = if extents == NESTED_EXTENT && spend(inout work, shape_source.len()) {
             let template = children_of(in cst, rule_node, NodeKind::SugarTemplate);
             if template.len() == 1 {
                 let body = fragment(in source, in cst, w64(in template, 0));
-                trees = tree_source_extents(in shape_source, in body);
+                let mut anchored = tree_source_extents(in shape_source, in body);
+                while trees.len() != 0 && anchored.len() < MAX_ADAPTIVE_SHAPES {
+                    if let Option::Some(tree) = trees.pop() {
+                        anchored.push(sink tree);
+                    }
+                }
+                trees = anchored;
                 nested_source_extents(in shape_source)
             } else {
                 ChunkSeq::new[u64]()
@@ -2633,6 +2650,9 @@ fn compile_decl_rules(
                     rules.push(sink rule);
                 }
             }
+        }
+        if extents == FOREST_EXTENT {
+            continue;
         }
         let first_limit = if extents == NESTED_EXTENT {
             sub(add(adaptive_count, NESTED_VARIANTS), 1)
@@ -3844,6 +3864,66 @@ test {
             Option::Some(found) => text_eq(in found.replacement, in "dual!([1,2],[3,4,5])"),
             Option::None => false,
         }
+    }
+
+    fn forest_replay(in text: Str, in expected: Str) -> bool {
+        let code = source(in text);
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in code,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK
+        );
+        if expected.as_bytes().len() == 0 {
+            return matches.len() == 0;
+        }
+        matches.len() == 1 && match matches.try_get(0) {
+            Option::Some(found) => text_eq(in found.replacement, in expected),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_candidate_mixed_siblings_reordered() -> bool {
+        forest_replay(
+            in "sugar mix: call { rule (mix!([$([$($x:expr),*]),*],[$($y:expr),+])) => { helpers::combine_collections([$($y),+],[$([$($x),*]),*]) } } fn f(){helpers::combine_collections([1,2,3,4],[[5,6],[],[7]]);}",
+            in "mix!([[5,6],[],[7]],[1,2,3,4])"
+        )
+    }
+
+    fn test_checked_candidate_independent_inner_siblings() -> bool {
+        forest_replay(
+            in "sugar rows: call { rule (rows!($(([$($x:expr),*],[$($y:expr),*])),*)) => { helpers::build_collections($(([$($x),*],[$($y),*])),*) } } fn f(){helpers::build_collections(([1,2],[]),([],[3,4,5]));}",
+            in "rows!(([1,2],[]),([],[3,4,5]))"
+        )
+    }
+
+    fn test_checked_candidate_three_siblings() -> bool {
+        forest_replay(
+            in "sugar layers: call { rule (layers!([$($a:expr),*],[$($b:expr),*],[$($c:expr),*])) => { helpers::assemble_layers([$($a),*],[$($b),*],[$($c),*]) } } fn f(){helpers::assemble_layers([1,2,3,4,5,6,7],[],[8]);}",
+            in "layers!([1,2,3,4,5,6,7],[],[8])"
+        )
+    }
+
+    fn test_checked_candidate_declines_empty_nonempty_sibling() -> bool {
+        forest_replay(
+            in "sugar mix: call { rule (mix!([$([$($x:expr),*]),*],[$($y:expr),+])) => { helpers::combine_collections([$($y),+],[$([$($x),*]),*]) } } fn f(){helpers::combine_collections([],[[5,6],[],[7]]);}",
+            in ""
+        )
+    }
+
+    fn test_checked_candidate_recovers_sibling_statement_anchors() -> bool {
+        forest_replay(
+            in "sugar report: tag { rule (report{$($r:expr => [$($v:expr),*]),*; $($t:expr),*}) => { { $(row_mark($r); $(item_mark($v);)*)* $(tail_mark($t);)* } } } fn f(){ { row_mark(1); item_mark(2); item_mark(3); row_mark(4); tail_mark(5); tail_mark(6); } }",
+            in "report{1 => [2,3],4 => []; 5,6}"
+        )
+    }
+
+    fn test_checked_candidate_declines_inconsistent_sibling_widths() -> bool {
+        forest_replay(
+            in "sugar mix: call { rule (mix!([$([$($x:expr),*]),*],[$($y:expr),*])) => { helpers::combine_collections([$($y),*],[$([$($x),*]),*],[$($y),*]) } } fn f(){helpers::combine_collections([1,2],[[5,6],[],[7]],[1]);}",
+            in ""
+        )
     }
 
     fn test_checked_candidate_replays_deep_ragged_matrix() -> bool {

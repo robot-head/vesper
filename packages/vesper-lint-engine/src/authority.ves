@@ -1,5 +1,6 @@
 // L0401 consumes the checker's merged module, including dependency bodies.
-use @vesper/ast::{Ast, TYPE_NAMED, list_at, list_len, type_at, none};
+use @vesper/ast::{Ast, GenericNode, TYPE_NAMED, list_at, list_len, type_at, none};
+use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-lower-input::{lint_name_bytes};
 use @vesper/check-lower-input::lint_surface::{lint_effect_node};
 use @vesper-std/toml::{Doc, parse};
@@ -10,6 +11,10 @@ const NO_CAPABILITY: u8 = 0;
 const FS_CAPABILITY: u8 = 1;
 const NET_CAPABILITY: u8 = 2;
 const ENV_CAPABILITY: u8 = 3;
+const STD_FS: u8 = 4;
+const STD_NET: u8 = 5;
+const STD_ENV: u8 = 6;
+const MAX_CAPABILITY: u8 = STD_ENV;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -20,8 +25,10 @@ fn unavailable() -> AuthorityAudit {
     AuthorityAudit { complete: false, unused: ChunkSeq::new[ChunkSeq[u8]]() }
 }
 
-// Normal dependency edges are resolved by package assembly. Configurations
-// with alternative roots need evidence for those other roots as well.
+// Package assembly has already selected the production graph for this
+// invocation. Neither optional edges left dormant by the resolver nor dev
+// dependencies contribute rows merely by appearing in a manifest. Keep
+// refusing alternate entry points absent from that graph.
 fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     let fields = match doc.table_fields(id) {
         Option::Some(fields) => fields,
@@ -35,6 +42,14 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
                     if !name.eq(in "package".as_bytes())
                         && !name.eq(in "lints".as_bytes())
                         && !name.eq(in "dependencies".as_bytes())
+                        && !name.eq(in "features".as_bytes())
+                        && !name.eq(in "dev-dependencies".as_bytes())
+                        && !name.eq(in "test-sandbox".as_bytes())
+                        && !name.eq(in "test-containers".as_bytes())
+                        && !name.eq(in "test-artifacts".as_bytes())
+                        && !name.eq(in "build-sandbox".as_bytes())
+                        && !name.eq(in "resolver".as_bytes())
+                        && !name.eq(in "verification".as_bytes())
                     {
                         return false;
                     }
@@ -43,6 +58,10 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
                     && !name.eq(in "edition".as_bytes())
                     && !name.eq(in "license".as_bytes())
                     && !name.eq(in "capability_ceiling".as_bytes())
+                    && !name.eq(in "forbid_unsafe_ffi".as_bytes())
+                    && !name.eq(in "vsys".as_bytes())
+                    && !name.eq(in "objects".as_bytes())
+                    && !name.eq(in "windows_subsystem".as_bytes())
                 {
                     return false;
                 }
@@ -58,6 +77,9 @@ pub fn capability_name(code: u8) -> Str {
         FS_CAPABILITY => "Fs",
         NET_CAPABILITY => "Net",
         ENV_CAPABILITY => "Env",
+        STD_FS => "Ffi[StdFs]",
+        STD_NET => "Ffi[StdNet]",
+        STD_ENV => "Ffi[StdEnv]",
         _ => "",
     }
 }
@@ -105,6 +127,12 @@ fn host_capability(in name: Slice[u8]) -> u8 {
         NET_CAPABILITY
     } else if name.eq(in capability_name(ENV_CAPABILITY).as_bytes()) {
         ENV_CAPABILITY
+    } else if name.eq(in capability_name(STD_FS).as_bytes()) {
+        STD_FS
+    } else if name.eq(in capability_name(STD_NET).as_bytes()) {
+        STD_NET
+    } else if name.eq(in capability_name(STD_ENV).as_bytes()) {
+        STD_ENV
     } else {
         NO_CAPABILITY
     }
@@ -136,7 +164,19 @@ pub fn collect_authority(
 // A plain type, variable or import named Fs is not a capability reference.
 fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
     let mut used = ChunkSeq::new[bool]();
-    used.resize(wrapping_add(widen_u64(ENV_CAPABILITY), 1), false);
+    used.resize(wrapping_add(widen_u64(MAX_CAPABILITY), 1), false);
+    let mut variables = ChunkSeq::new[bool]();
+    for i in 0..checked.generics.len() {
+        let generic = checked.generics.get(idx_from_raw[GenericNode](wrapping_u32(i)))?;
+        let sym = widen_u64(generic.name);
+        if generic.name == none() {
+            return Option::None;
+        }
+        if sym >= variables.len() {
+            variables.resize(wrapping_add(sym, 1), false);
+        }
+        let _ = variables.try_set(sym, true);
+    }
     for i in 0..checked.effect_nodes.len() {
         let effect = lint_effect_node(in checked, wrapping_u32(i));
         if effect.name == none() {
@@ -149,18 +189,26 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
                 return Option::None;
             }
             let arg = type_at(in checked, list_at(in checked, effect.args, 0));
-            if arg.kind != TYPE_NAMED {
+            if arg.kind != TYPE_NAMED
+                || arg.a == none()
+                || variables.try_get(widen_u64(arg.a)).unwrap_or(false)
+                || list_len(in checked, arg.b) != 0
+            {
                 return Option::None;
             }
             let host = lint_name_bytes(in checked, arg.a);
+            // Bridge capabilities are nominal. A concrete opaque library
+            // has its own Ffi tag, even if its implementation uses the OS.
+            // Never infer a second declared effect from its symbol spelling.
             if effect_item(in host.as_slice(), in "StdFs") {
                 code = FS_CAPABILITY;
+                let _ = used.try_set(widen_u64(STD_FS), true);
             } else if effect_item(in host.as_slice(), in "StdNet") {
                 code = NET_CAPABILITY;
+                let _ = used.try_set(widen_u64(STD_NET), true);
             } else if effect_item(in host.as_slice(), in "StdEnv") {
                 code = ENV_CAPABILITY;
-            } else {
-                return Option::None;
+                let _ = used.try_set(widen_u64(STD_ENV), true);
             }
         }
         if code != NO_CAPABILITY {
@@ -259,6 +307,25 @@ test {
         let ast = ast_new();
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n[targets.demo]\nentry = 'demo.ves'\n";
         let audit = audit_authority(in manifest.as_bytes(), in ast);
+        !audit.complete && audit.unused.len() == 0
+    }
+
+    fn test_authority_uses_only_selected_dependency_rows() -> bool {
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs','Net','Ffi[StdFs]','Ffi[StdEnv]']\n[features.online]\nenables_effects = ['Net']\n[dependencies]\nremote = {version='1',optional=true,effects=['Net']}\n[dev-dependencies]\ntest = '1'\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn active() eff [Ffi[StdFs], Ffi[StdProcess], Ffi[Opaque]] {}"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.len() == 2
+            && unused.try_get(0) == Option::Some(NET_CAPABILITY)
+            && unused.try_get(1) == Option::Some(STD_ENV)
+    }
+
+    fn test_open_bridge_is_not_a_proof_of_absence() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Env']\n";
+        let lowered = @vesper/ast::lower::lower_source(in "fn open[T]() eff [Ffi[T]] {}");
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         !audit.complete && audit.unused.len() == 0
     }
 }

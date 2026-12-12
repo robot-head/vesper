@@ -1,7 +1,9 @@
-// Checked, diagnostic-only subsets of the §19.7 performance rules.
+// Checked findings and source repairs for the §19.7 performance rules.
 use @vesper/ast::{
     Ast, AdtNode, ArgNode, ExprNode, FnNode, StmtNode, expr_at, list_at, list_len, lit_at, none,
-    pat_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_UNARY, LIT_INT
+    pat_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_UNARY, LIT_INT,
+    LIT_BOOL, ItemNode, ImplNode, ParamNode, EffectsNode, type_at, TYPE_NAMED, TYPE_FUNCTION,
+    PAT_CONSTRUCTOR
 };
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{push_decimal, same_bytes};
@@ -9,11 +11,14 @@ use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_by
 use @vesper/front::{Tokens};
 use @vesper/front::lex::{token_end};
 use @vesper/front::kinds::{
-    k_block_comment, k_colon, k_comment, k_let, k_lower, k_upper, k_whitespace
+    k_block_comment, k_colon, k_comment, k_let, k_lower, k_upper, k_whitespace, k_l_paren, k_r_paren
 };
 use @vesper/place-ir::{FnRow, InstRow, Op, Pat, PoolKind, Tag};
 use @vesper-std/arena::{idx_from_raw};
-use self::idioms::{IdiomFinding, push_children};
+use self::idioms::{
+    IdiomFinding, push_children, LENGTH_ZERO, VECTOR_REDUCE, INVARIANT_SCAN, FIND_ANY, ABS_DIFF,
+    POWER_OF_TWO, DIV_CEIL, math_idiom
+};
 
 pub const UNRESERVED_PUSH: u64 = 611;
 pub const INTERMEDIATE_COLLECT: u64 = 612;
@@ -36,6 +41,9 @@ const EX_CLOSURE: u8 = 15;
 const EX_HANDLE: u8 = 16;
 const FUSED_COLLECT: u8 = 1;
 const CONSTANT_COLLECT_LENGTH: u8 = 2;
+const SINGLE_USE_COLLECT: u8 = 3;
+const COUNT_COLLECT: u8 = 4;
+const BUILDER_USES: u64 = 3;
 const COLLECT_AND_FOLD_STATEMENTS: u64 = 4;
 const CONSTRUCTOR_AND_LOOP: u64 = 2;
 const READ_PATH: u64 = 1;
@@ -124,6 +132,8 @@ pub fn perf_message(item: IdiomFinding) -> Str {
     } else if item.code == INTERMEDIATE_COLLECT {
         if item.variant == FUSED_COLLECT {
             "temporary sequence is only used by a wrapping sum; accumulate directly in the producer loop"
+        } else if item.variant == SINGLE_USE_COLLECT {
+            "temporary sequence is iterated once; consume its elements in the producer loop"
         } else {
             "temporary sequence is used only for its length; consider counting without collecting"
         }
@@ -654,7 +664,10 @@ pub fn perf_replacement(
     item: IdiomFinding,
     in repairs: PerfRepairs
 ) -> Option[ChunkSeq[u8]] {
-    if item.code == UNRESERVED_PUSH || item.code == INTERMEDIATE_COLLECT {
+    if item.code == UNRESERVED_PUSH
+        || item.code == INTERMEDIATE_COLLECT
+        || item.code == LENGTH_ZERO
+    {
         for i in 0..repairs.spans.len() {
             if let Option::Some(repair) = repairs.spans.try_get(i) {
                 if repair.start == item.start && repair.end == item.end {
@@ -1061,6 +1074,233 @@ fn fuse_wrapping_fold(
     Option::Some(PerfRepair { start: start, end: end, bytes: replacement })
 }
 
+// Interleave two loops only when the producer is a total, immutable projection.
+// The builder is private and its element is a scalar, so there is no user drop
+// to reschedule. Keep the consumer's block and an explicitly typed binding to
+// preserve its local scope, literal inference, and per-iteration evaluation.
+fn fuse_single_use(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    k: u64,
+    root: u64,
+    ty: u32,
+    push: ExprNode,
+    sig_index: u64
+) -> Option[PerfRepair] {
+    let next = wrapping_add(k, 1);
+    if next > list_len(in ast, block.a) || body.lifted || widen_u64(block.end) > bytes.len() {
+        return Option::None;
+    }
+    let builder = pat_at(in ast, statement(in ast, block, wrapping_sub(k, 1)).pat);
+    let producer = expr_at(in ast, statement(in ast, block, k).value);
+    let source = expr_at(in ast, producer.b);
+    let index = pat_at(in ast, producer.a);
+    let direct = only_expression(in ast, expr_at(in ast, producer.c));
+    let projection = call_arg(in ast, push, 0)?;
+    let element_ty = world.l.ctx.types.arg(ty, 0);
+    if index.kind != PAT_BIND
+        || index.a == builder.a
+        || scalar_copy_bytes(in world, element_ty) == 0
+        || list_len(in ast, push.c) != 1
+        || !pure_projection(in ast, projection, index.a)
+        || (direct.kind == EX_IF && !loop_element_read(in ast, expr_at(in ast, direct.a), index.a))
+    {
+        return Option::None;
+    }
+    let mut at = next;
+    let candidate = statement(in ast, block, next);
+    if candidate.kind == STMT_LET {
+        // Only move an effect-free scalar initializer ahead of the producer.
+        let init_pat = pat_at(in ast, candidate.pat);
+        if init_pat.kind != PAT_BIND
+            || init_pat.a == builder.a
+            || init_pat.a == index.a
+            || expr_at(in ast, candidate.value).kind != EX_LITERAL
+            || lit_at(in ast, expr_at(in ast, candidate.value).a).kind != LIT_INT
+        {
+            return Option::None;
+        }
+        at = wrapping_add(at, 1);
+    }
+    if at > list_len(in ast, block.a) {
+        return Option::None;
+    }
+    let stmt = if at == list_len(in ast, block.a) {
+        StmtNode { kind: STMT_EXPR, pat: none(), ty: none(), value: block.b, mutable: false }
+    } else {
+        statement(in ast, block, at)
+    };
+    let consumer = expr_at(in ast, stmt.value);
+    let saved = pat_at(in ast, consumer.a);
+    let view = expr_at(in ast, consumer.b);
+    let method = expr_at(in ast, view.a);
+    let use_body = expr_at(in ast, consumer.c);
+    if stmt.kind != STMT_EXPR
+        || consumer.kind != EX_FOR
+        || saved.kind != PAT_BIND
+        || use_body.kind != EX_BLOCK
+        || saved.a == builder.a
+        || !(local_named(view, builder.a)
+            || (view.kind == EX_CALL
+                && list_len(in ast, view.c) == 0
+                && method.kind == EX_FIELD
+                && spelled(in ast, method.b, in "as_slice")
+                && local_named(expr_at(in ast, method.a), builder.a)))
+    {
+        return Option::None;
+    }
+    let start = let_start(in tokens, widen_u64(builder.start))?;
+    let end = widen_u64(consumer.end);
+    let body_start = widen_u64(use_body.start);
+    let name = lint_name_bytes(in ast, builder.a);
+    let index_name = lint_name_bytes(in ast, index.a);
+    if !(start < widen_u64(producer.start)
+        && producer.start < push.start
+        && push.start < projection.start
+        && projection.start < projection.end
+        && projection.end < push.end
+        && push.end < producer.end
+        && producer.end <= consumer.start
+        && consumer.start < saved.start
+        && saved.start < saved.end
+        && saved.end < use_body.start
+        && use_body.start < use_body.end
+        && use_body.end == consumer.end
+        && consumer.end <= block.end)
+        || has_comments(in tokens, start, end)
+        || read_count(in tokens, in bytes, in name.as_slice(), start, widen_u64(block.end))
+            != BUILDER_USES
+        || (saved.a != index.a
+            && read_count(in tokens, in bytes, in index_name.as_slice(), body_start, end) != 0)
+    {
+        return Option::None;
+    }
+    if source.kind == EX_NAME {
+        let source_name = lint_name_bytes(in ast, source.a);
+        if !scan_input(
+            in ast,
+            in world,
+            in body,
+            in tokens,
+            in bytes,
+            sig_index,
+            start,
+            source,
+            true
+        )
+            || read_count(
+                in tokens,
+                in bytes,
+                in source_name.as_slice(),
+                widen_u64(producer.end),
+                end
+            )
+                != 0
+        {
+            return Option::None;
+        }
+    } else if !range_is_bounded(in ast, source) {
+        return Option::None;
+    }
+    let mut checked_projection = projection.kind == EX_NAME || projection.kind == EX_FIELD;
+    let mut viewed = false;
+    for inst in body.insts.as_slice() {
+        if builtin(in world, inst, in "AsSlice")
+            && checked_receiver(in world, in body, inst, root, TyPass::In, ty)
+        {
+            viewed = true;
+        }
+        if same_span(inst, projection)
+            && inst.op == Op::Unary
+            && inst.fallible == 0
+            && world
+                .l
+                .ctx
+                .names
+                .spells(wrapping_u32(operand(in world, inst, 0)), in "widen_u64".as_bytes())
+        {
+            checked_projection = true;
+        }
+    }
+    if !checked_projection || !viewed {
+        return Option::None;
+    }
+    let scalar = world.l.ctx.types.node(element_ty).name;
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in bytes[widen_u64(producer.end)..widen_u64(consumer.start)]);
+    rep.extend(in bytes[widen_u64(producer.start)..widen_u64(push.start)]);
+    rep.extend(in "{ let ".as_bytes());
+    rep.extend(in bytes[widen_u64(saved.start)..widen_u64(saved.end)]);
+    rep.extend(in ": ".as_bytes());
+    for i in 0..world.l.ctx.names.size(scalar) {
+        rep.push(world.l.ctx.names.byte(scalar, i));
+    }
+    rep.extend(in " = ".as_bytes());
+    rep.extend(in bytes[widen_u64(projection.start)..widen_u64(projection.end)]);
+    rep.extend(in "; ".as_bytes());
+    rep.extend(in bytes[body_start..end]);
+    rep.extend(in " }".as_bytes());
+    rep.extend(in bytes[widen_u64(push.end)..widen_u64(producer.end)]);
+    Option::Some(PerfRepair { start, end, bytes: rep })
+}
+
+// Count a literal-bounded producer without collecting. The fresh binding
+// reuses the unaliased builder name. No predicate or range is reevaluated.
+fn count_without_collecting(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    k: u64,
+    push: ExprNode,
+    tail: ExprNode,
+    empty: bool
+) -> Option[PerfRepair] {
+    let builder = pat_at(in ast, statement(in ast, block, wrapping_sub(k, 1)).pat);
+    let producer = expr_at(in ast, statement(in ast, block, k).value);
+    let projection = call_arg(in ast, push, 0)?;
+    let index = pat_at(in ast, producer.a);
+    if index.kind != PAT_BIND
+        || builder.a == index.a
+        || !(projection.kind == EX_LITERAL || local_named(projection, index.a))
+    {
+        return Option::None;
+    }
+    let start = let_start(in tokens, widen_u64(builder.start))?;
+    let end = widen_u64(tail.end);
+    let name = lint_name_bytes(in ast, builder.a);
+    if !(start < widen_u64(producer.start)
+        && producer.start < push.start
+        && push.start < push.end
+        && push.end < producer.end
+        && producer.end <= tail.start
+        && end <= bytes.len())
+        || read_count(in tokens, in bytes, in name.as_slice(), start, end) != BUILDER_USES
+        || has_comments(in tokens, start, end)
+    {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in "let mut ".as_bytes());
+    rep.extend(in name.as_slice());
+    rep.extend(in ": u64 = 0; ".as_bytes());
+    rep.extend(in bytes[widen_u64(producer.start)..widen_u64(push.start)]);
+    rep.extend(in name.as_slice());
+    rep.extend(in " = wrapping_add(".as_bytes());
+    rep.extend(in name.as_slice());
+    rep.extend(in ", 1)".as_bytes());
+    rep.extend(in bytes[widen_u64(push.end)..widen_u64(tail.start)]);
+    rep.extend(in name.as_slice());
+    if empty {
+        rep.extend(in " == 0".as_bytes());
+    }
+    Option::Some(PerfRepair { start, end, bytes: rep })
+}
+
 fn scan_block(
     in ast: Ast,
     in world: LintWorld,
@@ -1068,6 +1308,7 @@ fn scan_block(
     in tokens: Tokens,
     in bytes: Slice[u8],
     block: ExprNode,
+    sig_index: u64,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
     inout repairs: PerfRepairs
@@ -1162,6 +1403,29 @@ fn scan_block(
             push_repair(inout repairs, in repair);
             continue;
         }
+        if let Option::Some(repair) = fuse_single_use(
+            in ast,
+            in world,
+            in body,
+            in tokens,
+            in bytes,
+            block,
+            k,
+            root,
+            ty,
+            push,
+            sig_index
+        ) {
+            found.push(finding(
+                INTERMEDIATE_COLLECT,
+                fi,
+                repair.start,
+                repair.end,
+                SINGLE_USE_COLLECT
+            ));
+            push_repair(inout repairs, in repair);
+            continue;
+        }
         // For a collect-to-length, all actual accesses to the builder must be
         // the single push and length. Copy scalars have no element-drop costs.
         // A literal range and a pure projection avoid recommending that
@@ -1217,6 +1481,26 @@ fn scan_block(
                             }
                         }
                     }
+                    if let Option::Some(repair) = count_without_collecting(
+                        in ast,
+                        in tokens,
+                        in bytes,
+                        block,
+                        k,
+                        push,
+                        tail,
+                        emptiness
+                    ) {
+                        found.push(finding(
+                            INTERMEDIATE_COLLECT,
+                            fi,
+                            repair.start,
+                            repair.end,
+                            COUNT_COLLECT
+                        ));
+                        push_repair(inout repairs, in repair);
+                        continue;
+                    }
                     found.push(finding(
                         INTERMEDIATE_COLLECT,
                         fi,
@@ -1238,6 +1522,781 @@ fn scan_block(
     }
 }
 
+const MAX_LANES: u64 = 64;
+const MAX_REDUCTION_NODES: u64 = 127;
+const BINARY_LHS: u64 = 1;
+const BINARY_RHS: u64 = 2;
+const VECTOR_VALUE: u64 = 2;
+const VECTOR_ONE_ARG: u64 = 3;
+const EXTRACT_PREFIX: Str = "Lanes { intrinsic: Extract, shape: ";
+const INDEX_PREFIX: Str = ", constants: [";
+const INDEX_SUFFIX: Str = "] }";
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const ASCII_NINE: u8 = 57;
+
+fn decimal_lane(in text: Slice[u8]) -> Option[u64] {
+    if text.len() == 0 {
+        return Option::None;
+    }
+    let mut value: u64 = 0;
+    for digit in text {
+        if digit < ASCII_ZERO || digit > ASCII_NINE {
+            return Option::None;
+        }
+        value = wrapping_add(
+            wrapping_mul(value, DECIMAL_BASE),
+            widen_u64(wrapping_sub(digit, ASCII_ZERO))
+        );
+        if value > MAX_LANES {
+            return Option::None;
+        }
+    }
+    Option::Some(value)
+}
+
+fn extracted_lane(in world: LintWorld, inst: InstRow) -> Option[u64] {
+    if inst.op != Op::Vector || inst.n != VECTOR_ONE_ARG || operand(in world, inst, 1) != 1 {
+        return Option::None;
+    }
+    let pool = world.l.program.pool_row(operand(in world, inst, 0));
+    if pool.kind != PoolKind::MakeVector {
+        return Option::None;
+    }
+    let label = world.l.ctx.names.text.as_slice();
+    let start = world.l.ctx.names.start(pool.label);
+    let end = world.l.ctx.names.end(pool.label);
+    let prefix = EXTRACT_PREFIX.as_bytes();
+    let marker = INDEX_PREFIX.as_bytes();
+    let suffix = INDEX_SUFFIX.as_bytes();
+    let shape = wrapping_add(start, prefix.len());
+    if wrapping_add(shape, wrapping_add(marker.len(), suffix.len())) >= end
+        || !label[start..shape].eq(in prefix)
+    {
+        return Option::None;
+    }
+    let limit = wrapping_sub(end, suffix.len());
+    if !label[limit..end].eq(in suffix) {
+        return Option::None;
+    }
+    for at in shape..wrapping_sub(limit, marker.len()) {
+        let index = wrapping_add(at, marker.len());
+        if label[at..index].eq(in marker) {
+            return decimal_lane(in label[index..limit]);
+        }
+    }
+    Option::None
+}
+
+// The reduction is associative only for modular addition and bitwise
+// integer operators. Every leaf must extract a different constant lane of
+// the very same, unprojected IR place, without an intervening computation.
+fn lane_repair(
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    root: InstRow
+) -> Option[PerfRepair] {
+    if root.op != Op::Binary
+        || root.s0 >= root.s1
+        || root.s1 > bytes.len()
+        || !world.l.ctx.world.k.is_integer(world.l.ctx.types.node(root.ty).name)
+    {
+        return Option::None;
+    }
+    let op = wrapping_u32(operand(in world, root, 0));
+    let intrinsic = if world.l.ctx.names.spells(op, in "wrapping_add".as_bytes()) {
+        "Vec::reduce_add("
+    } else if world.l.ctx.names.spells(op, in "^".as_bytes()) {
+        "Vec::reduce_xor("
+    } else if world.l.ctx.names.spells(op, in "|".as_bytes()) {
+        "Vec::reduce_or("
+    } else if world.l.ctx.names.spells(op, in "&".as_bytes()) {
+        "Vec::reduce_and("
+    } else {
+        return Option::None;
+    };
+    let mut work = ChunkSeq::new[u64]();
+    work.push(widen_u64(root.dest));
+    let mut place = NO_INST;
+    let mut receiver = root;
+    let mut count: u64 = 0;
+    let mut seen: u64 = 0;
+    let mut lanes: u64 = 0;
+    for _ in 0..MAX_REDUCTION_NODES {
+        let id = match work.pop() {
+            Option::Some(value) => value,
+            Option::None => break,
+        };
+        let inst = body.insts.try_get(body.defs.try_get(id)?)?;
+        if inst.ty != root.ty || inst.fallible != 0 || inst.s0 < root.s0 || inst.s1 > root.s1 {
+            return Option::None;
+        }
+        if inst.op == Op::Binary && wrapping_u32(operand(in world, inst, 0)) == op {
+            work.push(operand(in world, inst, BINARY_RHS));
+            work.push(operand(in world, inst, BINARY_LHS));
+            continue;
+        }
+        let lane = extracted_lane(in world, inst)?;
+        let arg = operand(in world, inst, VECTOR_VALUE);
+        let read = body.insts.try_get(body.defs.try_get(arg)?)?;
+        if read.op != Op::Read
+            || read.fallible != 0
+            || read.s0 >= read.s1
+            || read.s0 < inst.s0
+            || read.s1 > inst.s1
+            || operand(in world, read, READ_PROJECTIONS) != 0
+            || world.l.program.path(operand(in world, read, READ_PATH)).n != 0
+        {
+            return Option::None;
+        }
+        if count == 0 {
+            let ty = world.l.ctx.types.node(read.ty);
+            if ty.kind != TyKind::Named || ty.name != world.l.ctx.world.k.vec || ty.n != 2 {
+                return Option::None;
+            }
+            let size = world.l.ctx.types.node(world.l.ctx.types.arg(read.ty, 1));
+            if size.kind != TyKind::Named {
+                return Option::None;
+            }
+            let lo = world.l.ctx.names.start(size.name);
+            let hi = world.l.ctx.names.end(size.name);
+            lanes = decimal_lane(in world.l.ctx.names.text[lo..hi])?;
+            receiver = read;
+            place = operand(in world, read, 0);
+        }
+        if lane >= lanes
+            || read.ty != receiver.ty
+            || operand(in world, read, 0) != place
+            || read.tin != receiver.tin
+            || !bytes[read.s0..read.s1].eq(in bytes[receiver.s0..receiver.s1])
+        {
+            return Option::None;
+        }
+        let bit = wrapping_shl_u64(1, wrapping_u32(lane));
+        if (seen & bit) != 0 {
+            return Option::None;
+        }
+        seen = seen | bit;
+        count = wrapping_add(count, 1);
+    }
+    if work.len() != 0 || count != lanes || count < 2 || has_comments(in tokens, root.s0, root.s1) {
+        return Option::None;
+    }
+    let mut depth: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if at >= root.s1 {
+            break;
+        }
+        if at >= root.s0 {
+            let k = tokens.kind.try_get(i).unwrap_or(0);
+            if k == k_l_paren() {
+                depth = wrapping_add(depth, 1);
+            } else if k == k_r_paren() {
+                if depth == 0 {
+                    return Option::None;
+                }
+                depth = wrapping_sub(depth, 1);
+            }
+        }
+    }
+    if depth != 0 {
+        return Option::None;
+    }
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in intrinsic.as_bytes());
+    rep.extend(in bytes[receiver.s0..receiver.s1]);
+    rep.extend(in ")".as_bytes());
+    Option::Some(PerfRepair { start: root.s0, end: root.s1, bytes: rep })
+}
+
+const HOISTED_SCAN: Str = "lint_scan_result_";
+const MAX_SCAN_NODES: u64 = 1024;
+
+fn scan_input(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    sig_index: u64,
+    start: u64,
+    e: ExprNode,
+    receiver: bool
+) -> bool {
+    if !receiver && e.kind == EX_LITERAL {
+        return lit_at(in ast, e.a).kind == LIT_INT;
+    }
+    if e.kind != EX_NAME || widen_u64(e.start) < start {
+        return false;
+    }
+    let sig = world.l.ast.function(sig_index);
+    let name = lint_name_bytes(in ast, e.a);
+    let sym = world.l.ctx.names.lookup(in name.as_slice());
+    for i in 0..sig.param_count {
+        let p = world.l.ast.param(wrapping_add(sig.param_start, i));
+        if p.name != sym || p.proj_count != 0 || p.pass == TyPass::Inout {
+            continue;
+        }
+        let t = world.l.ctx.types.node(p.ty);
+        if t.kind != TyKind::Named
+            || (receiver && (p.pass != TyPass::In || t.name != world.l.ctx.world.k.slice))
+            || (!receiver
+                && !(world.l.ctx.world.k.is_integer(t.name)
+                    || (p.pass == TyPass::In && t.name == world.l.ctx.world.k.slice)))
+        {
+            return false;
+        }
+        // No binder can shadow this formal before its use. The function's
+        // borrow discipline prevents mutation through another shared view.
+        return read_count(in tokens, in bytes, in name.as_slice(), p.s1, widen_u64(e.start)) == 0
+            && !has_write_to(in world, in body, widen_u64(sym));
+    }
+    false
+}
+
+// Hoist only known, total sequence primitives on immutable formal parameters.
+// A user method with the same spelling is an ordinary call in Place IR.
+// The scan result is Copy, so moving it across a zero-trip or short-circuit
+// path introduces no drop, allocation, failure, or observable effect.
+fn invariant_scan(
+    in ast: Ast,
+    in world: LintWorld,
+    in body: BodyFacts,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    sig_index: u64,
+    loop_expr: ExprNode
+) -> Option[PerfRepair] {
+    let start = widen_u64(loop_expr.start);
+    let end = widen_u64(loop_expr.end);
+    if start >= end || end > bytes.len() || body.lifted {
+        return Option::None;
+    }
+    let mut pending = ChunkSeq::new[u32]();
+    pending.push(loop_expr.c);
+    for _ in 0..MAX_SCAN_NODES {
+        let id = pending.pop()?;
+        if id == none() {
+            continue;
+        }
+        let e = expr_at(in ast, id);
+        if e.kind == EX_FOR || e.kind == EX_CLOSURE || e.kind == EX_HANDLE {
+            continue;
+        }
+        push_children(in ast, e, inout pending);
+        if e.kind != EX_CALL
+            || e.start <= loop_expr.start
+            || e.end >= loop_expr.end
+            || e.start >= e.end
+        {
+            continue;
+        }
+        let method = expr_at(in ast, e.a);
+        if method.kind != EX_FIELD
+            || !(spelled(in ast, method.b, in "find_byte")
+                || spelled(in ast, method.b, in "find_either")
+                || spelled(in ast, method.b, in "find_not_in")
+                || spelled(in ast, method.b, in "eq")
+                || spelled(in ast, method.b, in "cmp")
+                || spelled(in ast, method.b, in "sum_be16"))
+        {
+            continue;
+        }
+        let mut valid = false;
+        for inst in body.insts.as_slice() {
+            if same_span(inst, e)
+                && inst.fallible == 0
+                && (builtin(in world, inst, in "FindByte")
+                    || builtin(in world, inst, in "FindEither")
+                    || builtin(in world, inst, in "FindNotIn")
+                    || builtin(in world, inst, in "BytesEq")
+                    || builtin(in world, inst, in "BytesCmp")
+                    || builtin(in world, inst, in "SumBe16"))
+            {
+                valid = true;
+                break;
+            }
+        }
+        if !valid
+            || !scan_input(
+                in ast,
+                in world,
+                in body,
+                in tokens,
+                in bytes,
+                sig_index,
+                start,
+                expr_at(in ast, method.a),
+                true
+            )
+        {
+            continue;
+        }
+        for i in 0..list_len(in ast, e.c) {
+            let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, e.c, i)))?;
+            if !scan_input(
+                in ast,
+                in world,
+                in body,
+                in tokens,
+                in bytes,
+                sig_index,
+                start,
+                expr_at(in ast, arg.expr),
+                false
+            ) {
+                valid = false;
+                break;
+            }
+        }
+        let lo = widen_u64(e.start);
+        let hi = widen_u64(e.end);
+        if !valid || has_comments(in tokens, start, end) {
+            continue;
+        }
+        let mut binding = ChunkSeq::new[u8]();
+        binding.extend(in HOISTED_SCAN.as_bytes());
+        push_decimal(inout binding, lo);
+        if read_count(in tokens, in bytes, in binding.as_slice(), 0, bytes.len()) != 0 {
+            continue;
+        }
+        let mut rep = ChunkSeq::new[u8]();
+        rep.extend(in "let ".as_bytes());
+        rep.extend(in binding.as_slice());
+        rep.extend(in " = ".as_bytes());
+        rep.extend(in bytes[lo..hi]);
+        rep.extend(in "; ".as_bytes());
+        rep.extend(in bytes[start..lo]);
+        rep.extend(in binding.as_slice());
+        rep.extend(in bytes[hi..end]);
+        return Option::Some(PerfRepair { start, end, bytes: rep });
+    }
+    Option::None
+}
+
+const FREE_ITEM: u8 = 2;
+const HELPER_ARGS: u64 = 2;
+const FIND_NAME: Str = "find";
+const ANY_NAME: Str = "any";
+const ANY_STREAM: Str = "any_stream";
+const MAX_HELPER_LOOKUP: u64 = 4096;
+const MATCH_EXPR: u8 = 14;
+const ARM_WORDS: u64 = 2;
+const BOOLEAN_ARMS: u64 = 4;
+const WILDCARD: u8 = 1;
+const IMPLICIT_SELF_TYPE: u8 = 5;
+
+fn formal(in ast: Ast, f: FnNode, i: u64) -> Option[ParamNode] {
+    ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+}
+
+fn singleton_helper(in ast: Ast, in name: Str) -> Option[FnNode] {
+    if ast.m_items.len() > MAX_HELPER_LOOKUP
+        || ast.pats.len() > MAX_HELPER_LOOKUP
+        || ast.params.len() > MAX_HELPER_LOOKUP
+    {
+        return Option::None;
+    }
+    let mut candidate = none();
+    for id in ast.m_items.as_slice() {
+        let item = ast.items.get(idx_from_raw[ItemNode](id))?;
+        if item.kind != FREE_ITEM {
+            continue;
+        }
+        let f = lint_fn_node(in ast, item.node);
+        if spelled(in ast, f.name, in name) {
+            if candidate != none() || f.body == none() {
+                return Option::None;
+            }
+            candidate = item.node;
+        }
+    }
+    if candidate == none() {
+        return Option::None;
+    }
+    let f = lint_fn_node(in ast, candidate);
+    for i in 0..ast.params.len() {
+        let p = ast.params.get(idx_from_raw[ParamNode](wrapping_u32(i)))?;
+        if p.name == f.name {
+            return Option::None;
+        }
+    }
+    for i in 0..ast.pats.len() {
+        let p = pat_at(in ast, wrapping_u32(i));
+        if p.kind == PAT_BIND && p.a == f.name {
+            return Option::None;
+        }
+    }
+    Option::Some(f)
+}
+
+fn math_operands(in ast: Ast, e: ExprNode, kind: u8) -> (u32, u32) {
+    if kind == POWER_OF_TWO {
+        (expr_at(in ast, e.b).b, none())
+    } else if kind == DIV_CEIL {
+        let numerator = expr_at(in ast, e.b);
+        (expr_at(in ast, numerator.b).b, e.c)
+    } else {
+        let cmp = expr_at(in ast, e.a);
+        (cmp.b, cmp.c)
+    }
+}
+
+// No substitution by name alone. A helper must implement the checked
+// expression, on exactly the same unsigned width. In particular a total
+// div_ceil is not equivalent to (x+y-1)/y when x+y can overflow.
+fn arithmetic_helper(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    kind: u8
+) -> Option[PerfRepair] {
+    let name = if kind == POWER_OF_TWO {
+        "is_power_of_two"
+    } else if kind == ABS_DIFF {
+        "abs_diff"
+    } else {
+        "div_ceil"
+    };
+    let helper = singleton_helper(in ast, in name)?;
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    let arity = if kind == POWER_OF_TWO { 1 } else { HELPER_ARGS };
+    if helper.start <= e.start && e.end <= helper.end
+        || helper.fip
+        || list_len(in ast, helper.generics) != 0
+        || list_len(in ast, helper.params) != arity
+        || start >= end
+        || end > bytes.len()
+        || has_comments(in tokens, start, end)
+    {
+        return Option::None;
+    }
+    let block = expr_at(in ast, helper.body);
+    if block.kind != EX_BLOCK || list_len(in ast, block.a) != 0 {
+        return Option::None;
+    }
+    let impl_expr = expr_at(in ast, block.b);
+    if math_idiom(in ast, in world, impl_expr) != kind {
+        return Option::None;
+    }
+    let (x, y) = math_operands(in ast, e, kind);
+    let (a, b) = math_operands(in ast, impl_expr, kind);
+    let mut rep = ChunkSeq::new[u8]();
+    rep.extend(in name.as_bytes());
+    rep.extend(in "(".as_bytes());
+    for i in 0..arity {
+        let p = formal(in ast, helper, i)?;
+        let value = expr_at(in ast, if i == 0 { x } else { y });
+        let binding = expr_at(in ast, if i == 0 { a } else { b });
+        let declared = type_at(in ast, p.ty);
+        let lo = widen_u64(value.start);
+        let hi = widen_u64(value.end);
+        let ty = world.l.ctx.world.expr_type(lo, hi);
+        if p.pass != TyPass::In
+            || declared.kind != TYPE_NAMED
+            || list_len(in ast, declared.b) != 0
+            || !local_named(binding, p.name)
+            || ty == none()
+            || lo < start
+            || lo >= hi
+            || hi > end
+        {
+            return Option::None;
+        }
+        let spelling = lint_name_bytes(in ast, declared.a);
+        if !world.l.ctx.names.spells(world.l.ctx.types.node(ty).name, in spelling.as_slice()) {
+            return Option::None;
+        }
+        if i != 0 {
+            rep.extend(in ", ".as_bytes());
+        }
+        rep.extend(in bytes[lo..hi]);
+    }
+    rep.extend(in ")".as_bytes());
+    // An infix span starts at the first operand. In (x+y-1)/y the
+    // opening parenthesis belongs to the surrounding source, but the
+    // closing one is inside the replaced span. Keep that outer grouping.
+    let mut depth: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let at = widen_u64(tokens.start.try_get(i).unwrap_or(none()));
+        if at >= end {
+            break;
+        }
+        if at >= start {
+            let k = tokens.kind.try_get(i).unwrap_or(0);
+            if k == k_l_paren() {
+                depth = wrapping_add(depth, 1);
+            } else if k == k_r_paren() {
+                if depth == 0 {
+                    rep.extend(in ")".as_bytes());
+                } else {
+                    depth = wrapping_sub(depth, 1);
+                }
+            }
+        }
+    }
+    if depth != 0 {
+        return Option::None;
+    }
+    Option::Some(PerfRepair { start, end, bytes: rep })
+}
+
+fn search_test(in ast: Ast, e: ExprNode) -> Option[ExprNode] {
+    if e.kind != EX_CALL || list_len(in ast, e.c) != 0 {
+        return Option::None;
+    }
+    let method = expr_at(in ast, e.a);
+    if method.kind != EX_FIELD || !spelled(in ast, method.b, in "is_some") {
+        return Option::None;
+    }
+    let call = expr_at(in ast, method.a);
+    if call.kind == EX_CALL {
+        Option::Some(call)
+    } else {
+        Option::None
+    }
+}
+
+fn closed_empty(in ast: Ast, row: u32) -> bool {
+    if row == none() {
+        return true;
+    }
+    if let Option::Some(effects) = ast.effects.get(idx_from_raw[EffectsNode](row)) {
+        return effects.tail == none() && list_len(in ast, effects.instances) == 0;
+    }
+    false
+}
+
+fn search_body(in ast: Ast, wrapper: FnNode) -> Option[ExprNode] {
+    let block = expr_at(in ast, wrapper.body);
+    if block.kind != EX_BLOCK
+        || list_len(in ast, block.a) != 0
+        || wrapper.fip
+        || !closed_empty(in ast, wrapper.effects)
+        || list_len(in ast, wrapper.params) != HELPER_ARGS
+    {
+        return Option::None;
+    }
+    let tail = expr_at(in ast, block.b);
+    if tail.kind != MATCH_EXPR {
+        return search_test(in ast, tail);
+    }
+    if list_len(in ast, tail.b) != BOOLEAN_ARMS {
+        return Option::None;
+    }
+    for i in 0..HELPER_ARGS {
+        let at = wrapping_mul(i, ARM_WORDS);
+        let pat = pat_at(in ast, list_at(in ast, tail.b, at));
+        let result = expr_at(in ast, list_at(in ast, tail.b, wrapping_add(at, 1)));
+        if pat.kind != PAT_CONSTRUCTOR || pat.c != 0 || result.kind != EX_LITERAL {
+            return Option::None;
+        }
+        let value = lit_at(in ast, result.a);
+        if value.kind != LIT_BOOL {
+            return Option::None;
+        }
+        if spelled(in ast, pat.a, in "Option::Some") {
+            if value.bits != 1
+                || list_len(in ast, pat.b) != ARM_WORDS
+                || pat_at(in ast, list_at(in ast, pat.b, 1)).kind != WILDCARD
+            {
+                return Option::None;
+            }
+        } else if !spelled(in ast, pat.a, in "Option::None")
+            || value.bits != 0
+            || list_len(in ast, pat.b) != 0
+        {
+            return Option::None;
+        }
+    }
+    let call = expr_at(in ast, tail.a);
+    if call.kind == EX_CALL {
+        Option::Some(call)
+    } else {
+        Option::None
+    }
+}
+
+fn same_pass_type(in ast: Ast, a: ParamNode, b: ParamNode) -> bool {
+    if a.pass != b.pass
+        || list_len(in ast, a.projections) != 0
+        || list_len(in ast, b.projections) != 0
+    {
+        return false;
+    }
+    let x = type_at(in ast, a.ty);
+    let y = type_at(in ast, b.ty);
+    if x.kind == IMPLICIT_SELF_TYPE && y.kind == IMPLICIT_SELF_TYPE {
+        return a.name == b.name && spelled(in ast, a.name, in "self");
+    }
+    if x.kind == TYPE_NAMED
+        && y.kind == TYPE_NAMED
+        && x.a == y.a
+        && list_len(in ast, x.b) == 0
+        && list_len(in ast, y.b) == 0
+    {
+        return true;
+    }
+    if x.kind != TYPE_FUNCTION
+        || y.kind != TYPE_FUNCTION
+        || x.d != y.d
+        || !closed_empty(in ast, x.c)
+        || !closed_empty(in ast, y.c)
+        || list_len(in ast, x.a) != ARM_WORDS
+        || list_len(in ast, y.a) != ARM_WORDS
+        || list_at(in ast, x.a, 0) != list_at(in ast, y.a, 0)
+    {
+        return false;
+    }
+    let arg = type_at(in ast, list_at(in ast, x.a, 1));
+    let other = type_at(in ast, list_at(in ast, y.a, 1));
+    return arg.kind == TYPE_NAMED
+        && other.kind == TYPE_NAMED
+        && arg.a == other.a
+        && list_len(in ast, arg.b) == 0
+        && list_len(in ast, other.b) == 0
+        && type_at(in ast, x.b).kind == TYPE_NAMED
+        && type_at(in ast, y.b).kind == TYPE_NAMED
+        && spelled(in ast, type_at(in ast, x.b).a, in "bool")
+        && spelled(in ast, type_at(in ast, y.b).a, in "bool");
+}
+
+// Require an actual forwarding implementation on the same receiver. Merely
+// having methods named find/any is not a contract on what either one does.
+fn boolean_search(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode
+) -> Option[PerfRepair] {
+    let call = search_test(in ast, e)?;
+    let method = expr_at(in ast, call.a);
+    let member = method.kind == EX_FIELD;
+    if member {
+        if !spelled(in ast, method.b, in FIND_NAME) || list_len(in ast, call.c) != 1 {
+            return Option::None;
+        }
+    } else if method.kind != EX_NAME
+        || !spelled(in ast, method.a, in FIND_NAME)
+        || list_len(in ast, call.c) != HELPER_ARGS
+    {
+        return Option::None;
+    }
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if end > bytes.len()
+        || e.start != call.start
+        || call.end >= e.end
+        || method.start < e.start
+        || method.end >= call.end
+        || has_comments(in tokens, start, end)
+        || ast.fns.len() > MAX_HELPER_LOOKUP
+    {
+        return Option::None;
+    }
+    for i in 0..ast.fns.len() {
+        if spelled(in ast, lint_fn_node(in ast, wrapping_u32(i)).name, in "is_some") {
+            return Option::None;
+        }
+    }
+    let result = world.l.ctx.world.expr_type(widen_u64(call.start), widen_u64(call.end));
+    if result == none()
+        || world.l.ctx.types.node(result).kind != TyKind::Named
+        || !world.l.ctx.names.spells(world.l.ctx.types.node(result).name, in "Option".as_bytes())
+        || world.l.ctx.types.node(result).n != 1
+        || scalar_copy_bytes(in world, world.l.ctx.types.arg(result, 0)) == 0
+    {
+        return Option::None;
+    }
+    let mut find_id = none();
+    let mut any_id = none();
+    let mut rep = ChunkSeq::new[u8]();
+    let (find, any) = if member {
+        let receiver = expr_at(in ast, method.a);
+        let ty = world.l.ctx.world.expr_type(widen_u64(receiver.start), widen_u64(receiver.end));
+        if ty == none() || receiver.kind != EX_NAME || world.l.ctx.types.node(ty).n != 0 {
+            return Option::None;
+        }
+        for i in 0..ast.impls.len() {
+            let owner = ast.impls.get(idx_from_raw[ImplNode](wrapping_u32(i)))?;
+            let t = type_at(in ast, owner.ty);
+            if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+                continue;
+            }
+            let name = lint_name_bytes(in ast, t.a);
+            if !world.l.ctx.names.spells(world.l.ctx.types.node(ty).name, in name.as_slice()) {
+                continue;
+            }
+            for j in 0..list_len(in ast, owner.methods) {
+                let id = list_at(in ast, owner.methods, j);
+                let f = lint_fn_node(in ast, id);
+                if spelled(in ast, f.name, in FIND_NAME) {
+                    find_id = id;
+                } else if spelled(in ast, f.name, in ANY_NAME) {
+                    any_id = id;
+                }
+            }
+        }
+        if any_id == none() || find_id == none() || receiver.end >= method.end {
+            return Option::None;
+        }
+        rep.extend(in bytes[start..widen_u64(receiver.end)]);
+        rep.extend(in ".any".as_bytes());
+        (lint_fn_node(in ast, find_id), lint_fn_node(in ast, any_id))
+    } else {
+        rep.extend(in ANY_STREAM.as_bytes());
+        (singleton_helper(in ast, in FIND_NAME)?, singleton_helper(in ast, in ANY_STREAM)?)
+    };
+    if any.start <= e.start && e.end <= any.end
+        || find.start <= e.start && e.end <= find.end
+        || list_len(in ast, find.params) != HELPER_ARGS
+        || list_len(in ast, find.generics) != list_len(in ast, any.generics)
+    {
+        return Option::None;
+    }
+    let forwarded = search_body(in ast, any)?;
+    let callee = expr_at(in ast, forwarded.a);
+    let source = formal(in ast, any, 0)?;
+    let needle = formal(in ast, any, 1)?;
+    if !same_pass_type(in ast, formal(in ast, find, 0)?, source)
+        || !same_pass_type(in ast, formal(in ast, find, 1)?, needle)
+        || !local_named(call_arg(in ast, forwarded, if member { 0 } else { 1 })?, needle.name)
+    {
+        return Option::None;
+    }
+    if member {
+        if callee.kind != EX_FIELD
+            || callee.b != method.b
+            || !local_named(expr_at(in ast, callee.a), source.name)
+            || list_len(in ast, forwarded.c) != 1
+            || list_len(in ast, find.generics) != 0
+        {
+            return Option::None;
+        }
+    } else {
+        let arg = ast.args.get(idx_from_raw[ArgNode](list_at(in ast, forwarded.c, 0)))?;
+        if callee.kind != EX_NAME
+            || callee.a != method.a
+            || !local_named(expr_at(in ast, arg.expr), source.name)
+            || source.pass != TyPass::Inout
+            || !arg.explicit
+            || arg.pass != source.pass
+            || list_len(in ast, forwarded.c) != HELPER_ARGS
+        {
+            return Option::None;
+        }
+    }
+    rep.extend(in bytes[widen_u64(method.end)..widen_u64(call.end)]);
+    Option::Some(PerfRepair { start, end, bytes: rep })
+}
+
 fn scan_blocks(
     in ast: Ast,
     in world: LintWorld,
@@ -1245,6 +2304,7 @@ fn scan_blocks(
     in tokens: Tokens,
     in bytes: Slice[u8],
     root_expr: u32,
+    sig_index: u64,
     fi: u64,
     inout found: ChunkSeq[IdiomFinding],
     inout repairs: PerfRepairs
@@ -1267,7 +2327,55 @@ fn scan_blocks(
         }
         let _ = visited.try_set(at, true);
         let e = expr_at(in ast, id);
+        if e.kind == EX_CALL {
+            if let Option::Some(repair) = boolean_search(in ast, in world, in tokens, in bytes, e) {
+                found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, FIND_ANY));
+                push_repair(inout repairs, in repair);
+            }
+        } else if e.kind == EX_BINARY || e.kind == EX_IF {
+            let math = math_idiom(in ast, in world, e);
+            if math != 0 {
+                if let Option::Some(repair) = arithmetic_helper(
+                    in ast,
+                    in world,
+                    in tokens,
+                    in bytes,
+                    e,
+                    math
+                ) {
+                    push_repair(inout repairs, in repair);
+                }
+            }
+        }
         if e.kind == EX_BLOCK {
+            let statements = list_len(in ast, e.a);
+            for index in 0..wrapping_add(statements, 1) {
+                let child = if index == statements {
+                    e.b
+                } else {
+                    let stmt = statement(in ast, e, index);
+                    if stmt.kind != STMT_EXPR {
+                        continue;
+                    }
+                    stmt.value
+                };
+                let loop_expr = expr_at(in ast, child);
+                if loop_expr.kind != EX_FOR {
+                    continue;
+                }
+                if let Option::Some(repair) = invariant_scan(
+                    in ast,
+                    in world,
+                    in body,
+                    in tokens,
+                    in bytes,
+                    sig_index,
+                    loop_expr
+                ) {
+                    found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, INVARIANT_SCAN));
+                    push_repair(inout repairs, in repair);
+                }
+            }
             scan_block(
                 in ast,
                 in world,
@@ -1275,6 +2383,7 @@ fn scan_blocks(
                 in tokens,
                 in bytes,
                 e,
+                sig_index,
                 fi,
                 inout found,
                 inout repairs
@@ -1324,6 +2433,18 @@ pub fn perf_findings(
                 continue;
             }
             let body = body_facts(in world, row);
+            for inst in body.insts.as_slice() {
+                if let Option::Some(repair) = lane_repair(
+                    in world,
+                    in body,
+                    in tokens,
+                    in bytes,
+                    inst
+                ) {
+                    found.push(finding(LENGTH_ZERO, fi, repair.start, repair.end, VECTOR_REDUCE));
+                    push_repair(inout repairs, in repair);
+                }
+            }
             scan_blocks(
                 in ast,
                 in world,
@@ -1331,6 +2452,7 @@ pub fn perf_findings(
                 in tokens,
                 in bytes,
                 f.body,
+                ai,
                 fi,
                 inout found,
                 inout repairs
@@ -1419,6 +2541,7 @@ pub fn perf_findings(
 }
 
 test {
+    use self::idioms::{idiom_findings};
     use @vesper/ast::lower::{lower_source};
     use @vesper/check-lower-input::{lint_facts, lint_sorted_functions, lint_world_of};
     use @vesper/front::diag::{diags_new};
@@ -1465,6 +2588,183 @@ test {
             }
         }
         true
+    }
+
+    fn has_perf_edit(in source: Str, code: u64, in expected: Str) -> bool {
+        let lowered = lower_source(in source);
+        let mut status = 0;
+        let mut world = match lint_world_of(in source, in lowered.ast, inout status) {
+            Option::Some(w) => w,
+            Option::None => return false,
+        };
+        let facts = lint_facts(in lowered.ast, inout world);
+        if facts.declined != 0 {
+            return false;
+        }
+        let sorted = lint_sorted_functions(in lowered.ast);
+        let mut diags = diags_new();
+        let tokens = lex_raw(in source.as_bytes(), inout diags);
+        let mut repairs = perf_repairs_new();
+        let findings = perf_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts,
+            false,
+            inout repairs
+        );
+        let mut candidates = idiom_findings(
+            in lowered.ast,
+            in world,
+            in tokens,
+            in source.as_bytes(),
+            in sorted,
+            in facts
+        );
+        candidates.extend(in findings.as_slice());
+        let prefix = expected.as_bytes();
+        for item in candidates.as_slice() {
+            if item.code == code {
+                if let Option::Some(rep) = perf_replacement(
+                    in tokens,
+                    in source.as_bytes(),
+                    item,
+                    in repairs
+                ) {
+                    return prefix.len() > 0
+                        && rep.len() >= prefix.len()
+                        && rep[0..prefix.len()].eq(in prefix);
+                }
+            }
+        }
+        prefix.len() == 0
+    }
+
+    fn test_perf_any_requires_a_forwarding_declaration() -> bool {
+        has_perf_edit(
+            in "copy struct Hay { n: u64 }\nimpl Hay {\n    fn find(in self, x: u64) -> Option[u64] { if self.n == x { Option::Some(x) } else { Option::None } }\n    fn any(in self, x: u64) -> bool { self.find(x).is_some() }\n}\nfn has(in h: Hay, k: u64) -> bool { h.find(k).is_some() }",
+            LENGTH_ZERO,
+            in "h.any(k)"
+        )
+            && has_perf_edit(
+                in "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => true, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }",
+                LENGTH_ZERO,
+                in "any_stream(inout input, x)"
+            )
+            && has_perf_edit(
+                in "copy struct Hay { n: u64 }\nimpl Hay {\n    fn find(in self, x: u64) -> Option[u64] { if self.n == x { Option::Some(x) } else { Option::None } }\n    fn any(in self, x: u64) -> bool { false }\n}\nfn has(in h: Hay, k: u64) -> bool { h.find(k).is_some() }",
+                LENGTH_ZERO,
+                in ""
+            )
+            && has_perf_edit(
+                in "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => false, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_math_requires_equal_failure_semantics() -> bool {
+        has_perf_edit(
+            in "fn is_power_of_two(n: u64) -> bool eff [Fail[ArithOverflow]] { n != 0 && (n & (n - 1)) == 0 }\nfn power(x: u64) -> bool eff [Fail[ArithOverflow]] { x != 0 && (x & (x - 1)) == 0 }",
+            LENGTH_ZERO,
+            in "is_power_of_two(x)"
+        )
+            && has_perf_edit(
+                in "fn abs_diff(a:u64,b:u64)->u64 eff [Fail[ArithOverflow]] {if a>=b {a-b} else {b-a}}\nfn distance(x:u64,y:u64)->u64 eff [Fail[ArithOverflow]] {if x>y {x-y} else {y-x}}",
+                LENGTH_ZERO,
+                in "abs_diff(x, y)"
+            )
+            && has_perf_edit(
+                in "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(a+b-1)/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}",
+                LENGTH_ZERO,
+                in "div_ceil(x, y)"
+            )
+            && has_perf_edit(
+                in "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {a/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_lane_coverage_and_shared_read() -> bool {
+        has_perf_edit(
+            in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(v, 1) }",
+            LENGTH_ZERO,
+            in "Vec::reduce_xor(v)"
+        )
+            && has_perf_edit(
+                in "fn four(v: Vec[u32, 4]) -> u32 eff [Isa[Baseline128]] { Vec::extract(v, 0) | Vec::extract(v, 2) | Vec::extract(v, 3) | Vec::extract(v, 1) }",
+                LENGTH_ZERO,
+                in "Vec::reduce_or(v)"
+            )
+            && has_perf_edit(
+                in "fn add(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { wrapping_add(Vec::extract(v, 0), Vec::extract(v, 1)) }",
+                LENGTH_ZERO,
+                in "Vec::reduce_add(v)"
+            )
+            && has_perf_edit(
+                in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(v, 0) }",
+                LENGTH_ZERO,
+                in ""
+            )
+            && has_perf_edit(
+                in "fn all(w: Vec[u64, 2], v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ Vec::extract(w, 1) }",
+                LENGTH_ZERO,
+                in ""
+            )
+            && has_perf_edit(
+                in "fn all(v: Vec[u64, 2]) -> u64 eff [Isa[Baseline128]] { Vec::extract(v, 0) ^ /* keep */ Vec::extract(v, 1) }",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_invariant_primitive_scan() -> bool {
+        has_perf_edit(
+            in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if text.eq(in more) { count = wrapping_add(count, i); } } count }",
+            LENGTH_ZERO,
+            in "let lint_scan_result_"
+        )
+            && has_perf_edit(
+                in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { let more = text; if text.eq(in more) { count = wrapping_add(count, i); } } count }",
+                LENGTH_ZERO,
+                in ""
+            )
+            && has_perf_edit(
+                in "fn look(in text: Slice[u8], in more: Slice[u8]) -> u64 { let mut count: u64 = 0; for i in 0..8 { if /* keep */ text.eq(in more) { count = wrapping_add(count, i); } } count }",
+                LENGTH_ZERO,
+                in ""
+            )
+    }
+
+    fn test_perf_single_consumer_and_filtered_count() -> bool {
+        has_perf_edit(
+            in "fn project(in input: Slice[u64], inout outp: ChunkSeq[u64]) { let mut xs = ChunkSeq::new[u64](); for i in input { xs.push(i); } for item in xs.as_slice() { outp.push(item); } }",
+            INTERMEDIATE_COLLECT,
+            in " for i in input"
+        )
+            && has_perf_edit(
+                in "fn single() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = n ^ item; } n }",
+                INTERMEDIATE_COLLECT,
+                in " let mut n: u64 = 0; for i"
+            )
+            && has_perf_edit(
+                in "fn filtered() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { if i != 3 { xs.push(i); } } xs.len() }",
+                INTERMEDIATE_COLLECT,
+                in "let mut xs: u64 = 0;"
+            )
+            && has_perf_edit(
+                in "fn single() -> u64 { let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = n ^ xs.len(); } n }",
+                INTERMEDIATE_COLLECT,
+                in ""
+            )
+            && has_perf_edit(
+                in "fn single() -> u64 { let i: u64 = 2; let mut xs = ChunkSeq::new[u64](); for i in 0..8 { xs.push(i); } let mut n: u64 = 0; for item in xs.as_slice() { n = i ^ item; } n }",
+                INTERMEDIATE_COLLECT,
+                in ""
+            )
     }
 
     fn test_perf_loop_push() -> bool {
