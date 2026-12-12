@@ -8,7 +8,7 @@ use self::abi::{ScalarKind, abi_width, instantiated_field_type, is_wide, product
 use self::call_graph::{
     ARGUMENT_VALUE, PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity
 };
-use self::patterns::{PATTERN_HEADER_WORDS};
+use self::patterns::{PATTERN_HEADER_WORDS, CONSTRUCTOR_PATTERN_COUNT, pattern_payload};
 use self::region::{RegionOp, RegionScope, allocation_bytes, box_payload, region_call};
 use self::region_collections::{indexed_operation};
 
@@ -17,7 +17,7 @@ const MAX_MODE_DEPTH: u64 = 32;
 const MAX_MODE_FIELDS: u64 = 4096;
 const EXPLICIT_COPY_FIELD: u8 = 1;
 const BIND_PATTERN: u64 = 1;
-const BIND_NAME: u64 = BIND_PATTERN + PATTERN_HEADER_WORDS;
+const PATTERN_DEPTH_LIMIT: u64 = 32;
 
 enum State: _ {
     Box = 0,
@@ -33,9 +33,17 @@ copy struct Entry {
     copy_payload: bool,
 }
 
+// Tuple operands refer to immutable Place IR values. Keep their operand
+// position so a later destructuring can recover each allocation identity.
+copy enum Origin {
+    Unknown,
+    Entry(u64),
+    Tuple(u64)
+}
+
 copy struct Alias {
     source: u64,
-    entry: u64,
+    origin: Origin,
     block: u64,
 }
 
@@ -122,15 +130,93 @@ impl Timeline {
     }
 }
 
-fn lookup(in aliases: ChunkSeq[Alias], source: u64, block: u64) -> u64 {
+fn lookup(in aliases: ChunkSeq[Alias], source: u64, block: u64) -> Origin {
     for i in 0..aliases.len() {
         if let Option::Some(alias) = aliases.try_get(wrapping_sub(aliases.len(), inc(i))) {
             if alias.source == source && (alias.block == 0 || alias.block == block) {
-                return alias.entry;
+                return alias.origin;
             }
         }
     }
-    NO_VALUE
+    Origin::Unknown
+}
+
+// Only entry-block values can affect a destructive operation. Propagate
+// origins through aliases and nested tuple patterns, clearing shadowed
+// names even when a component has no tracked allocation.
+fn bind_origin(
+    in low: L,
+    inout timeline: Timeline,
+    origin: Origin,
+    at: u64,
+    end: u64,
+    depth: u64
+) -> u64 {
+    let next = pattern_payload(in low, at, end);
+    if next == NO_VALUE || depth == 0 {
+        return NO_VALUE;
+    }
+    let field = add(at, PATTERN_HEADER_WORDS);
+    match low.program.op(at) {
+        Pat::Wild => next,
+        Pat::Bind => {
+            if low.program.tag(field) != Tag::Name {
+                return NO_VALUE;
+            }
+            timeline
+                .bindings
+                .push(Alias { source: low.program.op(field), origin: origin, block: 0 });
+            next
+        },
+        Pat::Tuple | Pat::Constructor => {
+            let named = low.program.op(at) == Pat::Constructor;
+            let count = low.program.op(
+                if named {
+                    add(at, CONSTRUCTOR_PATTERN_COUNT)
+                } else {
+                    field
+                }
+            );
+            if count > wrapping_sub(end, next) / PATTERN_HEADER_WORDS {
+                return NO_VALUE;
+            }
+            let tuple = match origin {
+                Origin::Tuple(source) => if named { NO_VALUE } else { source },
+                _ => NO_VALUE,
+            };
+            if tuple != NO_VALUE && low.program.op(tuple) != count {
+                return NO_VALUE;
+            }
+            let mut child = next;
+            for i in 0..count {
+                if named {
+                    if child >= end || low.program.tag(child) != Tag::Name {
+                        return NO_VALUE;
+                    }
+                    child = inc(child);
+                }
+                let part = if tuple == NO_VALUE {
+                    Origin::Unknown
+                } else {
+                    let value = low.program.op(add(inc(tuple), i));
+                    lookup(in timeline.values, value, 0)
+                };
+                child = bind_origin(
+                    in low,
+                    inout timeline,
+                    part,
+                    child,
+                    end,
+                    wrapping_sub(depth, 1)
+                );
+                if child == NO_VALUE {
+                    return NO_VALUE;
+                }
+            }
+            child
+        },
+        _ => NO_VALUE,
+    }
 }
 
 pub fn discardable_payload(in low: L, ty: u32) -> bool {
@@ -231,21 +317,28 @@ fn timeline_instruction(
         {
             return false;
         }
-        if inst.op == Op::Bind
-            && block == 0
-            && inst.n == inc(BIND_NAME)
-            && low.program.op(add(inst.a, BIND_PATTERN)) == Pat::Bind
-        {
-            let value = lookup(in timeline.values, low.program.op(inst.a), block);
-            let name = low.program.op(add(inst.a, BIND_NAME));
-            timeline.bindings.push(Alias { source: name, entry: value, block: 0 });
+        if inst.op == Op::Tuple && block == 0 {
+            if inst.n == 0 || low.program.op(inst.a) != wrapping_sub(inst.n, 1) {
+                return false;
+            }
+            timeline
+                .values
+                .push(Alias { source: w(inst.dest), origin: Origin::Tuple(inst.a), block: block });
         } else if inst.op == Op::Bind {
+            let at = add(inst.a, BIND_PATTERN);
+            let end = add(inst.a, inst.n);
+            if block == 0 {
+                let value = lookup(in timeline.values, low.program.op(inst.a), block);
+                return bind_origin(in low, inout timeline, value, at, end, PATTERN_DEPTH_LIMIT)
+                    == end;
+            }
             // Don't propagate aliases between sibling branches.
-            for operand in add(inst.a, BIND_PATTERN)..add(inst.a, inst.n) {
-                if low.program.tag(operand) == Tag::Name
-                    && lookup(in timeline.bindings, low.program.op(operand), 0) != NO_VALUE
-                {
-                    return false;
+            for operand in at..end {
+                if low.program.tag(operand) == Tag::Name {
+                    match lookup(in timeline.bindings, low.program.op(operand), 0) {
+                        Origin::Unknown => (),
+                        _ => return false,
+                    };
                 }
             }
         } else if inst.op == Op::Read
@@ -253,10 +346,8 @@ fn timeline_instruction(
             && low.program.op(add(inst.a, READ_PROJECTIONS)) == 0
             && low.program.path(low.program.op(add(inst.a, READ_PATH))).n == 0
         {
-            let id = lookup(in timeline.bindings, low.program.op(inst.a), 0);
-            if id != NO_VALUE {
-                timeline.values.push(Alias { source: w(inst.dest), entry: id, block: block });
-            }
+            let origin = lookup(in timeline.bindings, low.program.op(inst.a), 0);
+            timeline.values.push(Alias { source: w(inst.dest), origin: origin, block: block });
         }
         return true;
     }
@@ -286,11 +377,16 @@ fn timeline_instruction(
             timeline.marks = inc(timeline.marks);
             timeline.push(State::Watermark, 0, false)
         };
-        timeline.values.push(Alias { source: w(inst.dest), entry: id, block: block });
+        timeline
+            .values
+            .push(Alias { source: w(inst.dest), origin: Origin::Entry(id), block: block });
         return true;
     }
     let operand = low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE));
-    let id = lookup(in timeline.values, operand, block);
+    let id = match lookup(in timeline.values, operand, block) {
+        Origin::Entry(id) => id,
+        _ => return false,
+    };
     let entry = match timeline.entries.try_get(id) {
         Option::Some(entry) => entry,
         Option::None => return false,
