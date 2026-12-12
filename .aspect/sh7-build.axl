@@ -150,6 +150,16 @@ def _native_lib(source, owned_batch):
     for mark in ["body_from", "segment_from", "simd_from", "outline_from"]:
         source = source.replace("let " + mark + " = stage2_heap_mark();", "")
         source = source.replace("stage2_heap_reset(" + mark + ");", "")
+    # A pass only reads the serialized function. Release its tables before
+    # applying the edits so that mutations of the owned builder survive.
+    for result, compute in [
+        ("script", "run_steps(in words.as_slice(), in segment.as_slice())"),
+        ("answer", "vectorize_script(in words.as_slice())"),
+        ("script", "outline_script(in words.as_slice())"),
+    ]:
+        source = _required(source, "let %s = %s;" % (result, compute), """let pass_from = stage2_heap_mark();
+        let edits = %s;
+        let %s = keep_pass_edits(sink edits, pass_from);""" % (compute, result))
     source = _required(source, "let d = keep_declared(sink d, declare_from);", """let (kept_module, d) = keep_declarations(in m, in d, declare_from);
     m = kept_module;""")
     # Every successful parent definition advances the terminal counter.
@@ -163,13 +173,17 @@ def _native_lib(source, owned_batch):
     source = _between(source, "struct OptimizeJob {", "// The body plans of the program", owned_batch + "\n// The body plans of the program")
     source = source.replace("use @vesper/cranelift::{", "use @vesper/cranelift::{compact_module, ")
     source = source.replace("    // One step more than there are definitions:", "    let checkpoint = stage2_heap_mark();\n    // One step more than there are definitions:")
-    source = source.replace("batch.len() >= OPTIMIZE_BATCH", "wrapping_add(step, 1) % OWNED_GROUP == 0")
+    # A large body can occupy most of the heap on its own. Capture the
+    # existing worker-size flag before flush_batch clears it, then reclaim
+    # the same group that was just drained.
+    source = _required(source, "if failures == 0 && refused == 0 && (step == count || batch.len() >= OPTIMIZE_BATCH) {", """let close_group = step == count || batch_big != 0
+            || wrapping_add(step, 1) % OWNED_GROUP == 0;
+        if failures == 0 && refused == 0 && close_group {""")
     source = source.replace("failures = flush_batch(\n", "failures = flush_batch(\n                inout m,\n                inout log,\n")
     source = source.replace("                inout pending,\n                inout pending_at,\n", "")
     source = _required(source, "            refused = wrapping_add(refused, failures);\n        }", """            refused = wrapping_add(refused, failures);
         }
-        if !keep && !checking && checkpoint != NO_HEAP_MARK
-            && (step == count || wrapping_add(step, 1) % OWNED_GROUP == 0) {
+        if !keep && !checking && checkpoint != NO_HEAP_MARK && close_group {
             drained(sink batch);
             let (module_copy, messages, locations_copy, counters) = keep_group(
                 in m, in errors, in origin, in stats, checkpoint
