@@ -92,6 +92,8 @@ pub struct ForeignCall {
     buf_ends: ChunkSeq[u64],
     // Whether C may write buffer `i`.
     buf_written: ChunkSeq[bool],
+    // Buffer indices whose words pass an array of string pointers.
+    string_lists: ChunkSeq[u64],
     // Per parameter: its buffer (or NONE64) and its element count.
     param_bufs: ChunkSeq[u64],
     param_lens: ChunkSeq[u64],
@@ -117,6 +119,7 @@ pub fn call_new() -> ForeignCall {
         buf_starts: ChunkSeq::new[u64](),
         buf_ends: ChunkSeq::new[u64](),
         buf_written: ChunkSeq::new[bool](),
+        string_lists: ChunkSeq::new[u64](),
         param_bufs: ChunkSeq::new[u64](),
         param_lens: ChunkSeq::new[u64](),
         refused: false,
@@ -195,11 +198,36 @@ pub fn function_name(in machine: M, call: ForeignCall) -> ChunkSeq[u8] {
 
 // The C symbol the call binds: `#[link_name]`, else the function's name.
 pub fn call_symbol(in machine: M, call: ForeignCall) -> ChunkSeq[u8] {
-    let fun = machine.fs.fun(call.fun);
+    link_symbol(in machine, machine.fs.fun(call.fun))
+}
+
+fn link_symbol(in machine: M, fun: Fun) -> ChunkSeq[u8] {
     if fun.link != NONE32 {
         return desc_bytes(in machine, fun.link);
     }
     desc_bytes(in machine, fun.sym)
+}
+
+pub fn library_count(in machine: M) -> u64 {
+    machine.fs.libs.len()
+}
+
+pub fn library_is_isolated(in machine: M, index: u64) -> bool {
+    machine.fs.lib(index).handler == H_MPK
+}
+
+// Each selected library contributes all direct declarations, including
+// aliases. A callback type has no independent symbol to resolve.
+pub fn library_symbols(in machine: M, index: u64) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut symbols = ChunkSeq::new[ChunkSeq[u8]]();
+    let lib = machine.fs.lib(index);
+    for i in 0..lib.fun_count {
+        let fun = machine.fs.fun(add(lib.fun_start, i));
+        if !fun.indirect {
+            symbols.push(link_symbol(in machine, fun));
+        }
+    }
+    symbols
 }
 
 // Whether the call is a callback type's: its first word is the C function
@@ -749,8 +777,9 @@ fn marshal_string(
     inout call: ForeignCall,
     index: u64,
     in items: ChunkSeq[Val],
-    wide: bool
+    tag: u8
 ) {
+    let wide = tag == P_CWSTR;
     let width = if wide { UTF16_UNIT_BYTES } else { 1 };
     let size = wrapping_mul(inc(items.len()), width);
     let buffer = new_buffer(inout call, size, false);
@@ -762,7 +791,8 @@ fn marshal_string(
         } else {
             raw & BYTE_MASK
         };
-        if word == 0 && !call.refused {
+        // A CStrList uses NUL to separate strings, including empty ones.
+        if tag != P_CSTR_LIST && word == 0 && !call.refused {
             call.refused = true;
             call.refused_at = k;
         }
@@ -771,6 +801,9 @@ fn marshal_string(
     }
     // new_buffer zero-filled the final unit.
     if !machine.failed && !call.refused {
+        if tag == P_CSTR_LIST {
+            call.string_lists.push(buffer);
+        }
         set_param(inout call, index, buffer, items.len());
         push_address(inout call, buffer);
     }
@@ -906,9 +939,9 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
         } else if par.tag == P_HANDLE {
             let word = handle_word(inout machine, value);
             push_word(inout call, word);
-        } else if par.tag == P_CSTR || par.tag == P_CWSTR {
+        } else if par.tag == P_CSTR || par.tag == P_CWSTR || par.tag == P_CSTR_LIST {
             let items = elements(inout machine, value);
-            marshal_string(inout machine, inout call, i, in items, par.tag == P_CWSTR);
+            marshal_string(inout machine, inout call, i, in items, par.tag);
             if call.refused {
                 return call;
             }
@@ -951,8 +984,7 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
                 push_address(inout call, buffer);
             }
         } else {
-            // `CStrList` needs a separate array of host pointers.
-            decline(inout machine, "a foreign call passing a wide or listed C string: ", fun.sym);
+            decline(inout machine, "an unsupported foreign parameter in ", fun.sym);
             return call;
         }
         if machine.failed || machine.declined {
@@ -1289,6 +1321,33 @@ test {
         }
         machine.arg_vals.push(seq);
         machine
+    }
+
+    fn test_cstr_list_keeps_separators_and_terminates_last_string() -> bool {
+        let units = ChunkSeq::new[u16]();
+        let mut machine = wide_call_machine(in units.as_slice());
+        let mut par = machine.fs.par(0);
+        par.tag = P_CSTR_LIST;
+        let _ = machine.fs.params.try_set(0, par);
+        let seq = new_seq(inout machine);
+        for byte in [0u8, 97u8, 0u8, 0u8, 98u8] {
+            push_item(inout machine, seq.payload, Val { tag: K_U8, payload: widen_u64(byte) });
+        }
+        let _ = machine.arg_vals.try_set(0, seq);
+        let call = take_foreign_call(inout machine);
+        !machine.failed
+            && !machine.declined
+            && !call.refused
+            && call.word_bufs.len() == 1
+            && call.string_lists.len() == 1
+            && call.string_lists.try_get(0) == call.word_bufs.try_get(0)
+            && call.buf_data.len() == 6
+            && call.buf_data.try_get(0) == Option::Some(0)
+            && call.buf_data.try_get(1) == Option::Some(97)
+            && call.buf_data.try_get(2) == Option::Some(0)
+            && call.buf_data.try_get(3) == Option::Some(0)
+            && call.buf_data.try_get(4) == Option::Some(98)
+            && call.buf_data.try_get(5) == Option::Some(0)
     }
 
     fn test_cwstr_round_trip_preserves_units() -> bool {
