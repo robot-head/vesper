@@ -1085,6 +1085,7 @@ fn compile_session_with_linkage<M: Module>(
         }
         let denorm = crate::capability_effects::const_denorm_spans(world);
         let mut c = Codegen {
+            worker_cell: None,
             b,
             m,
             world,
