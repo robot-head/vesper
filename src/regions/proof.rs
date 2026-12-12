@@ -78,6 +78,111 @@ impl Shapes {
         self.ty(ty_of(world, e).unwrap_or(&Type::Infer))
     }
 
+    fn names<'a>(&mut self, pats: impl IntoIterator<Item = &'a Pattern>) -> Vec<usize> {
+        pats.into_iter()
+            .flat_map(pattern_binds)
+            .map(|n| self.label(&n))
+            .collect()
+    }
+
+    // Keep every use, including locally bound occurrences that share a
+    // spelling with a captured name. The kernel computes the free set.
+    fn uses(&mut self, world: &World, e: &Expr) -> String {
+        fn sequence(parts: impl Iterator<Item = String>) -> String {
+            parts
+                .reduce(|a, b| format!("(.both {a} {b})"))
+                .unwrap_or_else(|| ".empty".into())
+        }
+
+        match &e.kind {
+            ExprKind::Literal(_) | ExprKind::Continue => ".empty".into(),
+            ExprKind::Name(n) => format!("(.name {} {})", self.label(n), self.expression(world, e)),
+            ExprKind::Tuple(es) => sequence(es.iter().map(|v| self.uses(world, v))),
+            ExprKind::Struct { fields, .. } => {
+                sequence(fields.iter().map(|(_, v)| self.uses(world, v)))
+            }
+            ExprKind::Block { statements, tail } => {
+                let tail = sequence(tail.iter().map(|v| self.uses(world, v)));
+                statements.iter().rev().fold(tail, |rest, s| match s {
+                    Statement::Let { pat, value, .. } => format!(
+                        "(.both {} (.scope {:?} {rest}))",
+                        self.uses(world, value),
+                        self.names([pat])
+                    ),
+                    Statement::Expr(v) => format!("(.both {} {rest})", self.uses(world, v)),
+                })
+            }
+            ExprKind::Call { callee, args, .. } => sequence(
+                std::iter::once(callee.as_ref())
+                    .chain(args.iter().map(|arg| &arg.expr))
+                    .map(|v| self.uses(world, v)),
+            ),
+            ExprKind::Field(v, _) | ExprKind::Try(v) | ExprKind::Unary(_, v) => self.uses(world, v),
+            ExprKind::Index(a, b)
+            | ExprKind::Binary(_, a, b)
+            | ExprKind::Assign(_, a, b)
+            | ExprKind::Range {
+                start: a, end: b, ..
+            } => {
+                format!("(.both {} {})", self.uses(world, a), self.uses(world, b))
+            }
+            ExprKind::If {
+                condition,
+                then,
+                otherwise,
+            } => format!(
+                "(.both {} (.choice {} {}))",
+                self.uses(world, condition),
+                self.uses(world, then),
+                sequence(otherwise.iter().map(|v| self.uses(world, v))),
+            ),
+            ExprKind::Match { value, arms } => {
+                let cases = arms.iter().fold(".empty".to_owned(), |rest, (pat, v)| {
+                    format!(
+                        "(.choice (.scope {:?} {}) {rest})",
+                        self.names([pat]),
+                        self.uses(world, v)
+                    )
+                });
+                format!("(.both {} {cases})", self.uses(world, value))
+            }
+            ExprKind::Loop(body) => format!("(.loop {})", self.uses(world, body)),
+            ExprKind::For { pat, iter, body } => format!(
+                "(.both {} (.loop (.scope {:?} {})))",
+                self.uses(world, iter),
+                self.names([pat]),
+                self.uses(world, body)
+            ),
+            ExprKind::Break(v) | ExprKind::Return(v) => {
+                sequence(v.iter().map(|v| self.uses(world, v)))
+            }
+            ExprKind::Closure { params, body, .. } => {
+                let ns: Vec<_> = params.iter().map(|p| self.label(&p.name)).collect();
+                format!("(.scope {ns:?} {})", self.uses(world, body))
+            }
+            ExprKind::Handle {
+                state,
+                body,
+                ret,
+                ops,
+                ..
+            } => {
+                let init = sequence(state.iter().map(|(_, v)| self.uses(world, v)));
+                let clauses = sequence(std::iter::once(ret.as_ref()).chain(ops).map(|c| {
+                    format!(
+                        "(.scope {:?} {})",
+                        self.names(&c.pats),
+                        self.uses(world, &c.body)
+                    )
+                }));
+                format!(
+                    "(.both {init} (.both {} {clauses}))",
+                    self.uses(world, body)
+                )
+            }
+        }
+    }
+
     // Export syntax and types, leaving brand tests and the decision about
     // whether a call can publish an edge to the kernel. All argument sites
     // of a call contribute to a single diagnostic at the call's span.
@@ -93,20 +198,11 @@ impl Shapes {
             } => {
                 sites.push(format!(".handler {}", self.expression(world, init)));
             }
-            ExprKind::Closure { body, .. } => {
-                let free = free_names(e);
-                let mut captured = Vec::new();
-                visit_expr(body, &mut |use_site| {
-                    if let ExprKind::Name(name) = &use_site.kind
-                        && free.contains(name)
-                    {
-                        captured.push(self.expression(world, use_site));
-                    }
-                });
+            ExprKind::Closure { .. } => {
                 sites.push(format!(
-                    ".capture {} {}",
+                    "closureSite {} {}",
                     self.expression(world, e),
-                    Self::product(captured.into_iter())
+                    self.uses(world, e)
                 ));
             }
             ExprKind::Call { callee, args, .. } => {
@@ -146,7 +242,7 @@ impl Shapes {
                 format!("(.tuple {} {tail})", self.binder(p))
             });
         }
-        let names: Vec<_> = pattern_binds(pat).iter().map(|n| self.label(n)).collect();
+        let names = self.names([pat]);
         format!("(.group {names:?})")
     }
 
@@ -168,16 +264,8 @@ impl Shapes {
     fn interval(&mut self, world: &World, before: &[Entry<'_>], after: &[Entry<'_>]) -> String {
         let mut suffix = Vec::new();
         for &(pat, e) in after {
-            let uses = free_names(e)
-                .into_iter()
-                .fold(".empty".to_owned(), |acc, n| {
-                    format!("(.both (.name {}) {acc})", self.label(&n))
-                });
-            let names: Vec<_> = pat
-                .into_iter()
-                .flat_map(pattern_binds)
-                .map(|n| self.label(&n))
-                .collect();
+            let uses = self.uses(world, e);
+            let names = self.names(pat);
             suffix.push(format!("({uses}, {names:?})"));
         }
         let mut block = format!("(.rewind [] [{}] [] [])", suffix.join(", "));
@@ -253,6 +341,7 @@ fn checked_type_trees_agree_with_lean() {
         return;
     };
     let mut cases = BTreeSet::new();
+    let mut scopes = BTreeSet::new();
     let mut decisions = BTreeSet::new();
     let mut scans = Vec::new();
     let mut count = 0;
@@ -267,7 +356,16 @@ fn checked_type_trees_agree_with_lean() {
         audit_intervals(&world, &mut scans);
         let mut shapes = Shapes::default();
         let types: Vec<_> = world.types.values().map(|ty| (ty, shapes.ty(ty))).collect();
-        for (label, id) in shapes.labels.clone() {
+        let labels = shapes.labels.clone();
+        for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
+            let tree = shapes.uses(&world, body);
+            let names: Vec<_> = free_names(body)
+                .iter()
+                .map(|name| shapes.label(name))
+                .collect();
+            scopes.insert((tree, names));
+        }
+        for (label, id) in labels {
             let cap = Effect {
                 label: Some(label),
                 name: REGION_EFFECT.to_owned(),
@@ -305,6 +403,12 @@ fn checked_type_trees_agree_with_lean() {
     audit.push_str("\nopen Vesper.StrataRegions\n");
     for (tree, id, branded, mutable) in cases {
         writeln!(audit, "example : (let t : CapShape := {tree}; (t.branded {id}, t.mutableAt {id})) = ({branded}, {mutable}) := rfl").unwrap();
+    }
+    eprintln!("auditing {} distinct scoped bodies", scopes.len());
+    for (tree, free) in scopes {
+        // Rust uses a set. Stage 2 sorts and deduplicates after walking.
+        // Compare both inclusions so neither order nor duplicates matter.
+        writeln!(audit, "example : (let t : TypedUses := {tree}; let ns : List Nat := {free:?}; let raw := t.walk []; raw.all ns.contains && ns.all raw.contains) = true := rfl").unwrap();
     }
     assert!(decisions.iter().any(|(_, _, observed)| *observed));
     assert!(decisions.iter().any(|(_, _, observed)| !observed));
