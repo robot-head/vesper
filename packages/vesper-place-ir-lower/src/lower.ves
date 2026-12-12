@@ -1277,6 +1277,10 @@ pub fn expr(inout l: L, id: u64) -> u32 {
             }
         }
         if l.native_scalar_handlers {
+            if !nested_scalar && empty_identity_handler(in l, ex) {
+                let body = l.ast.handler(ex.a).body;
+                return expr(inout l, body);
+            }
             if let Option::Some(plan) = scalar_resume(in l, ex, true) {
                 let h = l.ast.handler(ex.a);
                 let decl = l.ast.effect_decl(l.ast.effect_index(h.eff_name));
@@ -5270,6 +5274,92 @@ fn scalar_return_state(
         state_name: n32(state_name.a),
         return_body: ret.body
     })
+}
+
+// This builtin borrows an existing sequence. It does not produce an owner
+// that needs cleanup when an enclosing failure handler takes its error edge.
+fn identity_slice_argument(in l: L, arg: Ex) -> bool {
+    if arg.kind != X_CALL || arg.n != 0 {
+        return false;
+    }
+    let method = l.ast.ex(arg.a);
+    if method.kind != X_FIELD || !l.ctx.names.spells(n32(method.b), in AS_SLICE_METHOD.as_bytes()) {
+        return false;
+    }
+    let base = l.ast.ex(method.a);
+    if base.kind != X_NAME {
+        return false;
+    }
+    let seq = span_type(in l, base.s0, base.s1);
+    let view = span_type(in l, arg.s0, arg.s1);
+    is_seq_type(in l.ctx, seq)
+        && is_slice_type(in l.ctx, view)
+        && l.ctx.types.arg(seq, 0) == l.ctx.types.arg(view, 0)
+        && !unresolved(in l.ctx.types, view)
+}
+
+// After checking, an operation-free effect has no runtime dispatch. With
+// an identity return clause and no state or moves the body can run in the
+// existing graph, including under any enclosing failure handler. Restrict
+// this to a direct call with simple arguments so no local cleanup, capture
+// or nonlocal control edge crosses the removed boundary.
+fn empty_identity_handler(in l: L, ex: Ex) -> bool {
+    let h = l.ast.handler(ex.a);
+    if h.label != 0 || h.has_state || h.arg_ty_count != 0 || h.op_count != 0 || h.move_count != 0 {
+        return false;
+    }
+    let index = l.ast.effect_index(h.eff_name);
+    if index == NONE64 {
+        return false;
+    }
+    let decl = l.ast.effect_decl(index);
+    if decl.linear || decl.generic_count != 0 || decl.op_count != 0 {
+        return false;
+    }
+    let ret = l.ast.clause(h.return_clause);
+    if ret.pattern_count != 1 {
+        return false;
+    }
+    let binder = l.ast.pt(l.ast.x(ret.pattern_start));
+    let returned = l.ast.ex(ret.body);
+    if binder.kind != Pat::Bind || returned.kind != X_NAME || binder.a != returned.a {
+        return false;
+    }
+    let body = l.ast.ex(h.body);
+    if body.kind != X_BLOCK || body.n != 0 || body.b == NONE64 {
+        return false;
+    }
+    let call = l.ast.ex(body.b);
+    if call.kind != X_CALL {
+        return false;
+    }
+    let callee = l.ast.ex(call.a);
+    if callee.kind != X_NAME || !is_fn(in l, n32(callee.a)) {
+        return false;
+    }
+    for i in 0..call.n {
+        let at = add(call.b, wrapping_mul(i, CALL_ARG_WORDS));
+        let mode = l.ast.x(at);
+        if mode != call_arg_mode_word(TyPass::In, true)
+            && mode != call_arg_mode_word(TyPass::In, false)
+            && mode != call_arg_mode_word(TyPass::Inout, true)
+        {
+            return false;
+        }
+        let arg = l.ast.ex(l.ast.x(add(at, CALL_ARG_VALUE_OFFSET)));
+        if arg.kind != X_NAME
+            && arg.kind != X_LITERAL
+            && (mode == call_arg_mode_word(TyPass::Inout, true)
+                || !identity_slice_argument(in l, arg))
+        {
+            return false;
+        }
+    }
+    let ty = span_type(in l, ex.s0, ex.s1);
+    !is_never(in l, ty)
+        && !unresolved(in l.ctx.types, ty)
+        && span_type(in l, call.s0, call.s1) == ty
+        && span_type(in l, body.s0, body.s1) == ty
 }
 
 fn scalar_resume(in l: L, ex: Ex, native: bool) -> Option[ScalarHandler] {

@@ -169,6 +169,9 @@ struct Server {
     publication: u64,
     // Only the live transport can resolve filesystem-backed package actions.
     pending_action: Option[Env],
+    // Standalone diagnostics stay authoritative unless the live provider
+    // proves the exact open integration suite clean in its package.
+    pending_publish: ChunkSeq[u8],
     method: ChunkSeq[u8],
     client: Client
 }
@@ -808,6 +811,13 @@ fn native_document(
         observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
     } else {
         forget(inout s.checked_docs, in doc, in body, env.params);
+        // The package loader can overlay one snapshot here. A second
+        // unsaved buffer could invalidate a result checked against disk.
+        // Never put a package-only success into the standalone symbol cache.
+        if s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
+            s.pending_publish = params;
+            return Next::NextGo;
+        }
     }
     publish(inout s, limits, in params.as_slice())
 }
@@ -1080,6 +1090,7 @@ fn serve_stream(
         hierarchical: false,
         publication: 0,
         pending_action: Option::None,
+        pending_publish: ChunkSeq::new[u8](),
         method: ChunkSeq::new(),
         client: no_client(native)
     };
@@ -1204,6 +1215,7 @@ pub fn serve_live(
         hierarchical: false,
         publication: 0,
         pending_action: Option::None,
+        pending_publish: ChunkSeq::new[u8](),
         method: ChunkSeq::new(),
         client: client
     };
@@ -1260,6 +1272,25 @@ pub fn serve_live(
         let end = wrapping_add(from, read.len);
         start = wrapping_add(start, cursor.pos);
         let mut next = frame(inout s, inout doc, in pending[from..end], limits);
+        if s.pending_publish.len() != 0 {
+            let mut original = ChunkSeq::new[u8]();
+            swap(inout original, inout s.pending_publish);
+            let docs = pack_documents(in s.snapshots);
+            let mut params = ChunkSeq::new[u8]();
+            let outcome = lsp_live_request(
+                in pending[from..end],
+                in docs.as_slice(),
+                s.publication,
+                inout params
+            );
+            next = if outcome == SESSION_RESULT
+                && ends_with(in params.as_slice(), in CHECKED_PARAMS_END)
+            {
+                publish(inout s, limits, in params.as_slice())
+            } else {
+                publish(inout s, limits, in original.as_slice())
+            };
+        }
         if let Option::Some(env) = s.pending_action {
             s.pending_action = Option::None;
             let docs = pack_documents(in s.snapshots);

@@ -951,6 +951,8 @@ pub const PNODE_BOX: u64 = 6;
 // bytes, then the struct's `PNODE_FIELDS`. `bind_ir` unregisters the
 // buffer's range from the foreign range registry first.
 pub const PNODE_PINNED: u64 = 7;
+// A discarded fresh owning tuple, followed by its full drop tree.
+pub const PNODE_DROP: u64 = 8;
 
 // Sub-operations of `INST_WIDE_UNARY`.
 const WUN_BNOT: u64 = 1;
@@ -3969,7 +3971,7 @@ impl Gen {
         o.push(PNODE_BOX);
         o.push(copy);
         o.push(lane);
-        self.body_pattern(in h, sub, inner, bind, inout o)
+        self.body_pattern(in h, sub, inner, bind, false, inout o)
     }
 
     // The nodes of pattern `p` (place-ir words, prefix order) over a value
@@ -3982,17 +3984,26 @@ impl Gen {
         p: u64,
         t: u32,
         bind: bool,
+        owning_tuple: bool,
         inout o: ChunkSeq[u64]
     ) -> u64 {
         let pkind = self.program.op(p);
         if pkind == Pat::Wild {
+            if owning_tuple && type_needs_drop(inout self.ctx, t) {
+                return NONE64;
+            }
             o.push(PNODE_NONE);
             return add(p, PAT_WILD_WORDS);
         }
         if pkind == Pat::Bind {
             if bind {
-                let k = self.body_local(in h, self.program.op(add(p, PAT_BIND_NAME_OFFSET)));
-                if k == NONE64 {
+                let name = self.program.op(add(p, PAT_BIND_NAME_OFFSET));
+                let k = self.body_local(in h, name);
+                if k == NONE64
+                    || (owning_tuple
+                        && type_needs_drop(inout self.ctx, t)
+                        && self.body_drop_bit(name) == 0)
+                {
                     return NONE64;
                 }
                 let split = self.split_of(k);
@@ -4014,6 +4025,9 @@ impl Gen {
             return add(p, PAT_BIND_WORDS);
         }
         if pkind == Pat::Literal {
+            if owning_tuple && type_needs_drop(inout self.ctx, t) {
+                return NONE64;
+            }
             if bind {
                 o.push(PNODE_NONE);
                 return add(p, PAT_LIT_WORDS);
@@ -4086,7 +4100,7 @@ impl Gen {
             // A destructuring bind loads each field as `bind_ir` does (an
             // aggregate field is its address), so the fields' own shapes
             // matter only to a condition, which compares them.
-            let shaped = if bind {
+            let shaped = if bind || owning_tuple {
                 self.layouts.node(l).kind == L_PRODUCT
             } else {
                 self.body_plain_product(t)
@@ -4107,6 +4121,10 @@ impl Gen {
                 o.push(stride);
             }
             o.push(PNODE_FIELDS);
+        }
+        if owning_tuple && n != field_count {
+            self.layouts.reset(mark);
+            return NONE64;
         }
         o.push(n);
         for k in 0..n {
@@ -4129,7 +4147,7 @@ impl Gen {
             let lf = self.layouts.lfield(add(field_base, index));
             o.push(wrapping_u64(widen_i64(lf.offset)));
             o.push(self.body_lane(lf.ty));
-            q = self.body_pattern(in h, q, lf.ty, bind, inout o);
+            q = self.body_pattern(in h, q, lf.ty, bind, owning_tuple, inout o);
             if q == NONE64 {
                 break;
             }
@@ -5584,7 +5602,21 @@ impl Gen {
                     );
                 }
             } else if pat == Pat::Wild {
-                extra.push(NO_LOCAL);
+                let vt = n32(u64_at(in h.vty, u64_at(in ops, 0)));
+                if self.body_matches_owned_tuple(
+                    self.program.function(self.fi),
+                    self.program.op(i.a),
+                    vt
+                ) {
+                    kind = INST_BIND_FIELDS;
+                    extra.push(0);
+                    extra.push(PNODE_DROP);
+                    if !self.body_drop_tree(vt, inout extra) {
+                        return false;
+                    }
+                } else {
+                    extra.push(NO_LOCAL);
+                }
             } else if pat == Pat::Literal {
                 // A match arm's literal over a scalar binds nothing, as in
                 // Rust `bind_ir` (#2830).
@@ -5627,7 +5659,15 @@ impl Gen {
                 {
                     return false;
                 }
-                if self.body_pattern(in h, inc(i.a), vt, true, inout extra) == NONE64 {
+                let owning_tuple = pat == Pat::Tuple
+                    && self.body_matches_owned_tuple(
+                        self.program.function(self.fi),
+                        self.program.op(i.a),
+                        vt
+                    );
+                if self.body_pattern(in h, inc(i.a), vt, true, owning_tuple, inout extra)
+                    == NONE64
+                {
                     return false;
                 }
             } else {
@@ -7998,6 +8038,7 @@ impl Gen {
             }
             let vdefault = default_type(inout self.ctx.types, vty);
             let vtext = self.is_text(vdefault);
+            let owning_tuple = self.body_matches_owned_tuple(f, self.program.op(ta), vty);
             let narms = self.program.op(inc(ta));
             let mut arms_words: ChunkSeq[u64] = ChunkSeq::new[u64]();
             let mut p = add(ta, 2);
@@ -8074,7 +8115,7 @@ impl Gen {
                     // A struct or tuple pattern (#2654): its target, then
                     // its nodes.
                     let mut nodes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-                    let after = self.body_pattern(in h, p, vty, false, inout nodes);
+                    let after = self.body_pattern(in h, p, vty, false, owning_tuple, inout nodes);
                     if after == NONE64 {
                         return false;
                     }
@@ -8556,6 +8597,151 @@ impl Gen {
             }
         }
         false
+    }
+
+    // A tuple temporary may be consumed by its selected arm only when the
+    // match and the initial binds of its uniquely reached arms are all its
+    // uses. This excludes shared scrutinees, guarded retries and aliases.
+    fn body_fresh_tuple_match(in self, f: FnRow, value: u64) -> bool {
+        let mut owner = NONE64;
+        for bi in 0..f.bc {
+            let block = self.program.block(add(f.b0, bi));
+            if block.term == Term::Match && self.program.op(block.ta) == value {
+                if owner != NONE64 || block.ic == 0 {
+                    return false;
+                }
+                let last = self.program.inst(wrapping_sub(add(block.i0, block.ic), 1));
+                if last.op != Op::Tuple || widen_u64(last.dest) != value {
+                    return false;
+                }
+                owner = bi;
+            }
+        }
+        if owner == NONE64 {
+            return false;
+        }
+        let block = self.program.block(add(f.b0, owner));
+        let arms = self.program.op(inc(block.ta));
+        let mut targets = ChunkSeq::new[u64]();
+        let mut p = add(block.ta, 2);
+        for k in 0..arms {
+            let shape = self.program.op(p);
+            if shape != Pat::Tuple && !(shape == Pat::Wild && inc(k) == arms) {
+                return false;
+            }
+            p = self.body_pattern_end(p, NONE64, 0);
+            if p == NONE64 {
+                return false;
+            }
+            let target = self.program.op(p);
+            if target == 0 || target >= f.bc || target == owner || word_in(in targets, target) {
+                return false;
+            }
+            let arm = self.program.block(add(f.b0, target));
+            if arm.ic == 0 {
+                return false;
+            }
+            let bind = self.program.inst(arm.i0);
+            if bind.op != Op::Bind
+                || self.program.op(bind.a) != value
+                || self.program.op(inc(bind.a)) != shape
+            {
+                return false;
+            }
+            targets.push(target);
+            p = inc(p);
+        }
+        if targets.len() == 0 {
+            return false;
+        }
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for j in 0..row.ic {
+                let inst = self.program.inst(add(row.i0, j));
+                if widen_u64(inst.dest) == value && !(bi == owner && inc(j) == row.ic) {
+                    return false;
+                }
+                let first_bind = j == 0 && word_in(in targets, bi);
+                for k in 0..inst.n {
+                    let at = add(inst.a, k);
+                    if self.program.tag(at) == Tag::Value
+                        && self.program.op(at) == value
+                        && !(first_bind && k == 0)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for k in 0..row.tn {
+                let at = add(row.ta, k);
+                let tag = self.program.tag(at);
+                let operand = self.program.op(at);
+                if (tag == Tag::Value && operand == value && !(bi == owner && k == 0))
+                    || (tag == Tag::Block && bi != owner && word_in(in targets, operand))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn body_matches_owned_tuple(inout self, f: FnRow, value: u64, ty: u32) -> bool {
+        if self.ctx.types.node(ty).kind != TyKind::Tuple
+            || !type_needs_drop(inout self.ctx, ty)
+            || contains_box(inout self.ctx, ty)
+            || !self.body_fresh_tuple_match(f, value)
+        {
+            return false;
+        }
+        let mark = self.layouts.mark();
+        let layout = layout_of(
+            inout self.layouts,
+            inout self.ctx.types,
+            inout self.ctx.names,
+            in self.ctx.world,
+            ty
+        );
+        let supported = layout != NONE32 && self.body_tuple_drop_supported(ty, layout);
+        self.layouts.reset(mark);
+        supported
+    }
+
+    // The existing drop tree releases ordinary buffers and strings. Pinned
+    // ranges and owning sequence elements can require additional cleanup.
+    fn body_tuple_drop_supported(inout self, ty: u32, layout: u32) -> bool {
+        if self.body_is_pinned(ty) {
+            return false;
+        }
+        if self.body_seq_type(ty) {
+            return !self.body_seq_owns_elements(ty);
+        }
+        if self.body_string_type(ty) {
+            return true;
+        }
+        let node = self.layouts.node(layout);
+        if node.kind == L_PRODUCT {
+            for i in 0..widen_u64(node.n) {
+                let field = self.layouts.lfield(add(widen_u64(node.a), i));
+                if !self.body_tuple_drop_supported(field.ty, field.layout) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if node.kind == L_ENUM {
+            for i in 0..widen_u64(node.n) {
+                let v = self.layouts.lvariant(add(widen_u64(node.a), i));
+                for j in 0..widen_u64(v.fc) {
+                    let field = self.layouts.lfield(add(widen_u64(v.fa), j));
+                    if !self.body_tuple_drop_supported(field.ty, field.layout) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        ! type_needs_drop(inout self.ctx, ty)
     }
 
     fn body_unique_definition(in self, f: FnRow, value: u64) -> bool {
@@ -10682,5 +10868,29 @@ test {
         }
         n = 0;
         !update_scalar(inout n, positive_value, 0) && n == 99
+    }
+
+    fn optional_buffer(present: bool) -> Option[ChunkSeq[u64]] {
+        if present {
+            let mut values = ChunkSeq::with_capacity[u64](2);
+            values.push(1);
+            Option::Some(values)
+        } else {
+            Option::None
+        }
+    }
+
+    fn owning_tuple_arm(left: bool, right: bool) -> u64 {
+        match (optional_buffer(left), optional_buffer(right)) {
+            (Option::Some(a), Option::Some(b)) => wrapping_add(a.len(), b.len()),
+            _ => 0,
+        }
+    }
+
+    fn test_owning_tuple_match_consumes_selected_arm_or_drops_fallback() -> bool {
+        owning_tuple_arm(true, true) == 2
+            && owning_tuple_arm(true, false) == 0
+            && owning_tuple_arm(false, true) == 0
+            && owning_tuple_arm(false, false) == 0
     }
 }

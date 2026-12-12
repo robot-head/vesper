@@ -20,11 +20,14 @@ use @vesper/lint-engine::{
     lint_prepare_with_target, lint_report_limit, lint_verified_contracts, lint_refusal,
     read_generated_ranges
 };
-use @vesper/lsp-session::{Answer, package_action_request, publish_diagnostics, session_request};
+use @vesper/lsp-session::{
+    Answer, checked_package_params, package_action_request, package_notification,
+    publish_diagnostics, session_request
+};
 use @vesper/test-engine::{run_unit_tests};
 use self::lint_package::{
     LINT_WORD_BYTES, batch_buffers, lint_buffered_plan, lint_checked_package, lint_package_paths,
-    lint_recheck_batch, native_regions_for_target, package_lens, PackagePaths
+    lint_recheck_batch, native_regions_for_target, package_lens, PackagePaths, clean_open_suite
 };
 use self::lint_transaction::{PackageEdit, publish_lint_batch};
 use @vesper-std/fs::{
@@ -1005,6 +1008,22 @@ fn local_uri_path(in uri: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::Some(path)
 }
 
+fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let Option::Some(path) = local_uri_path(in uri) else {
+        return false;
+    };
+    let windows = path.try_get(1) == Option::Some(COLON);
+    let Result::Ok(manifest) = find_lint_manifest(in path.as_slice(), windows) else {
+        return false;
+    };
+    if manifest.len() == 0 {
+        return false;
+    }
+    let mut missing = false;
+    let root = parent(in manifest.as_slice(), windows, inout missing);
+    !missing && clean_open_suite(in root.as_slice(), in path.as_slice(), windows, in source)
+}
+
 // Keep filesystem access out of the pure session replay. A package lookup
 // that fails verification must never fall back to an isolated lexical fix.
 pub fn lsp_live_request(
@@ -1013,6 +1032,21 @@ pub fn lsp_live_request(
     flags: u64,
     inout result: ChunkSeq[u8]
 ) -> u64 eff [Ffi[StdFs]] {
+    if let Option::Some(snapshot) = package_notification(in body, in docs) {
+        let mark = stage2_heap_mark();
+        let clean = clean_suite_snapshot(in snapshot.uri.as_slice(), in snapshot.text.as_slice());
+        stage2_heap_reset(mark);
+        if !clean {
+            return Answer::AnsDeclined;
+        }
+        checked_package_params(
+            in snapshot.uri.as_slice(),
+            snapshot.version,
+            in snapshot.text.as_slice(),
+            inout result
+        );
+        return Answer::AnsResult;
+    }
     if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
         let prefix = LOCAL_URI.as_bytes();
         if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
