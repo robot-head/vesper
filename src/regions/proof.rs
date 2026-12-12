@@ -13,6 +13,11 @@ use std::process::{Command, Stdio};
 
 type Entry<'a> = (Option<&'a Pattern>, &'a Expr);
 
+struct Scan {
+    code: String,
+    result: Option<bool>,
+}
+
 #[derive(Default)]
 struct Shapes {
     labels: BTreeMap<String, usize>,
@@ -261,38 +266,35 @@ impl Shapes {
         }
     }
 
-    fn interval(&mut self, world: &World, before: &[Entry<'_>], after: &[Entry<'_>]) -> String {
-        let mut suffix = Vec::new();
-        for &(pat, e) in after {
-            let uses = self.uses(world, e);
-            let names = self.names(pat);
-            suffix.push(format!("({uses}, {names:?})"));
-        }
-        let mut block = format!("(.rewind [] [{}] [] [])", suffix.join(", "));
-        for &(pat, e) in before.iter().rev() {
-            let mut sites = Vec::new();
-            visit_expr(e, &mut |node| sites.extend(self.sites(world, node)));
-            let tree = sites.into_iter().fold(".pure".to_owned(), |acc, site| {
-                format!("(.seq (.write ({site})) {acc})")
-            });
-            let binds = pat.map_or_else(
-                || "[]".to_owned(),
-                |p| {
-                    format!(
-                        "(components {} {})",
-                        self.binder(p),
-                        self.initializer(world, e)
-                    )
-                },
-            );
-            // Project onto one checkpoint. The proof also permits other
-            // active marks to come and go at each statement.
-            block = format!("(.stmt [0] {tree} {binds} {block})");
-        }
-        block
+    fn step(&mut self, world: &World, (pat, e): Entry<'_>) -> String {
+        let mut sites = Vec::new();
+        visit_expr(e, &mut |node| sites.extend(self.sites(world, node)));
+        let tree = sites.into_iter().fold(".pure".to_owned(), |acc, site| {
+            format!("(.seq (.write ({site})) {acc})")
+        });
+        let pattern = pat.map_or_else(|| "(.group [])".to_owned(), |p| self.binder(p));
+        let rhs = self.initializer(world, e);
+        let checkpoint = if let Some(PatternKind::Bind(name)) = pat.map(|p| &p.kind)
+            && let ExprKind::Call { callee, .. } = &e.kind
+            && matches!(&callee.kind, ExprKind::Field(_, op) if op == super::CHECKPOINT_OPERATION)
+            && let Some(cap) = ty_of(world, e).and_then(super::watermark_label)
+        {
+            format!("some ({}, {})", self.label(name), self.label(cap))
+        } else {
+            "none".to_owned()
+        };
+        let close = if let Some((super::COMMIT_OPERATION | super::REWIND_OPERATION, arg)) =
+            super::mark_operation(world, e)
+            && let ExprKind::Name(name) = &arg.kind
+        {
+            format!("some {}", self.label(name))
+        } else {
+            "none".to_owned()
+        };
+        format!("⟨{pattern}, {rhs}, {tree}, {checkpoint}, {close}⟩")
     }
 
-    fn audit_block(&mut self, world: &World, block: &Expr, scans: &mut Vec<(String, usize, bool)>) {
+    fn audit_block(&mut self, world: &World, block: &Expr, scans: &mut Vec<Scan>) {
         let ExprKind::Block { statements, tail } = &block.kind else {
             return;
         };
@@ -307,28 +309,40 @@ impl Shapes {
         let mut proven = BTreeSet::new();
         let mut rows = vec![];
         super::rewind_flow(world, statements, tail.as_deref(), &mut proven, &mut rows);
-        for (i, &(_, e)) in entries.iter().enumerate() {
-            if !proven.remove(&e.span.start) {
+        for (i, &(pat, e)) in entries.iter().enumerate() {
+            let Some((super::REWIND_OPERATION, arg)) = super::mark_operation(world, e) else {
                 continue;
-            }
-            let (op, arg) = super::mark_operation(world, e).unwrap();
-            assert_eq!(op, super::REWIND_OPERATION);
-            let ExprKind::Name(mark) = &arg.kind else {
-                panic!("indirect mark certified")
             };
-            let start = entries[..i]
+            let ExprKind::Name(mark) = &arg.kind else {
+                continue;
+            };
+            // Only the compiler's verdict comes from rewind_flow. Pass the
+            // entire prefix, including commits, to the kernel for selection.
+            let result = proven.remove(&e.span.start).then(|| {
+                !rows
+                    .iter()
+                    .any(|d| d.related.iter().any(|r| r.span == e.span))
+            });
+            let prior = entries[..i]
                 .iter()
-                .rposition(|(pat, _)| pat.is_some_and(|p| pattern_binds(p).contains(mark)))
-                .expect("certified rewind has a lexical binder");
-            let (_, init) = entries[start];
-            let cap = self.label(super::watermark_label(ty_of(world, init).unwrap()).unwrap());
-            assert!(matches!(&init.kind, ExprKind::Call { callee, .. }
-                if matches!(&callee.kind, ExprKind::Field(_, op) if op == super::CHECKPOINT_OPERATION)));
-            let accepted = !rows
-                .iter()
-                .any(|d| d.related.iter().any(|r| r.span == e.span));
-            let syntax = self.interval(world, &entries[start + 1..i], &entries[i + 1..]);
-            scans.push((syntax, cap, accepted));
+                .map(|&s| self.step(world, s))
+                .collect::<Vec<_>>();
+            let mut later = Vec::new();
+            if pat.is_some() {
+                later.push(format!("(.empty, {:?})", self.names(pat)));
+            }
+            for &(pat, expr) in &entries[i + 1..] {
+                let uses = self.uses(world, expr);
+                let names = self.names(pat);
+                later.push(format!("({uses}, {names:?})"));
+            }
+            let name = self.label(mark);
+            let code = format!(
+                "sourceVerdicts {name} [{}] [{}]",
+                prior.join(", "),
+                later.join(", ")
+            );
+            scans.push(Scan { code, result });
         }
         assert!(proven.is_empty());
     }
@@ -425,6 +439,10 @@ fn checked_type_trees_agree_with_lean() {
         "let x = r.ref(1); r.rewind(sink m); let x = r.get(x); x",
         "let n = r.checkpoint(); let x = r.box(2); r.rewind(sink n); r.rewind(sink m); r.get(keep)",
         "let (x, y) = (keep, r.ref(1)); r.rewind(sink m); r.get(x)",
+        "r.commit(sink m); r.rewind(sink m); r.get(keep)",
+        "r.rewind(sink m); r.rewind(sink m); r.get(keep)",
+        "let n = r.checkpoint(); let m = n; r.rewind(sink m); r.get(keep)",
+        "r.commit(sink m); let m = r.checkpoint(); r.rewind(sink m); r.get(keep)",
     ]) {
         let parsed = crate::parser::parse(&format!(
             "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
@@ -432,14 +450,16 @@ fn checked_type_trees_agree_with_lean() {
         assert!(parsed.diagnostics.is_empty(), "{body}");
         audit_intervals(&crate::check::check(&parsed.module).world, &mut scans);
     }
-    let accepted = scans.iter().filter(|(_, _, ok)| *ok).count();
-    assert!(accepted > 0 && accepted < scans.len());
+    let accepted = scans.iter().filter(|s| s.result == Some(true)).count();
+    let missing = scans.iter().filter(|s| s.result.is_none()).count();
+    assert!(accepted > 0 && missing > 0 && accepted + missing < scans.len());
     eprintln!(
-        "auditing {} lexical intervals ({accepted} accepted)",
+        "auditing {} rewind sites ({accepted} accepted, {missing} without a direct mark)",
         scans.len()
     );
-    for (block, cap, ok) in scans {
-        writeln!(audit, "example : (let p : Lexical := {block}; (p.visit {cap} (fun _ => false) false, p.twoPass (fun _ => {cap}) 0 [])) = ({ok}, {ok}) := rfl").unwrap();
+    for Scan { code, result } in scans {
+        let expected = result.map_or_else(|| "none".to_owned(), |ok| format!("some ({ok}, {ok})"));
+        writeln!(audit, "example : {code} = {expected} := rfl").unwrap();
     }
     let mut child = Command::new(lean)
         .arg("--stdin")
@@ -455,7 +475,7 @@ fn checked_type_trees_agree_with_lean() {
     assert!(child.wait().unwrap().success());
 }
 
-fn audit_intervals(world: &World, scans: &mut Vec<(String, usize, bool)>) {
+fn audit_intervals(world: &World, scans: &mut Vec<Scan>) {
     let mut shapes = Shapes::default();
     for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
         visit_expr(body, &mut |node| shapes.audit_block(world, node, scans));
