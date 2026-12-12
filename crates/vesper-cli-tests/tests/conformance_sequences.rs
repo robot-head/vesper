@@ -95,10 +95,82 @@ fn main() -> u64 { 0 }"#,
     },
 ];
 
+/// From tests/sh5_check_gaps.rs. last copies its element out.
+#[test]
+fn last_refuses_non_copy_elements() {
+    assert_rejected(
+        "last_non_copy",
+        r#"fn f(in s: ChunkSeq[String]) -> u64 {
+    match s.last() {
+        Option::Some(x) => 1,
+        Option::None => 0,
+    }
+}
+fn main() -> u64 { 0 }"#,
+        "E1522",
+        "cannot copy 'String' out of a sequence",
+    );
+}
+
 /// Second-class slices, element modes, bound views and the review findings.
 #[test]
 fn sequence_and_slice_misuse_is_rejected() {
     assert_all_rejected(REJECTED);
+}
+
+#[test]
+fn bound_views_cannot_transfer_ownership() {
+    let text = &["E0305", "E1530"][..];
+    let slice = &["E0305", "E1520"][..];
+    let repeated = &["E0305", "E0303", "E0305", "E1530"][..];
+    for (index, (source, expected)) in [
+        ("fn f(in s: String) -> Str { let v = s.as_str(); v }", text),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); return v; }",
+            text,
+        ),
+        (
+            "fn f() -> Str { let s = String::new(); let v = s.as_str(); v }",
+            text,
+        ),
+        (
+            "fn f(inout s: String) -> Str { let v = s.as_str(); v }",
+            text,
+        ),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); let y = v; y }",
+            text,
+        ),
+        (
+            "fn f(in s: String) -> Str { let v = s.as_str(); let y = v; v }",
+            repeated,
+        ),
+        (
+            "fn f(in s: String) -> Slice[u8] { let v = s.as_bytes(); v }",
+            slice,
+        ),
+        (
+            "fn f(in s: ChunkSeq[u8]) -> Slice[u8] { let v = s.as_slice(); v }",
+            slice,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (accepted, rows) = check(&format!("bound_view_move_{index}"), source);
+        assert!(!accepted, "{source}");
+        let codes: Vec<_> = rows.iter().map(|row| row.code.as_str()).collect();
+        assert_eq!(codes, expected, "{source}");
+        assert_eq!(rows[0].at, "v");
+        assert_eq!(
+            rows[0].message,
+            "cannot move 'v' through a borrowed parameter"
+        );
+    }
+    assert_accepted(
+        "read_bound_view",
+        "fn f(in s: String) -> u64 { let v = s.as_str(); v.len() }",
+    );
 }
 
 /// The fixture programs of tests/fixtures/seq and what `main` returns.
@@ -132,6 +204,30 @@ fn executables_run_sequences() {
     for (name, expected) in FIXTURES {
         assert_executable_exits(name, &fixture(name), *expected);
     }
+}
+
+/// The negative half of the byte comparison test in tests/str_literals.rs,
+/// plus related scans and a wide access through a slice.
+#[test]
+fn byte_methods_reject_non_byte_elements() {
+    for (index, source) in [
+        "fn main() -> i32 { let mut s: ChunkSeq[u64] = ChunkSeq::new(); s.cmp(in s.as_slice()) }",
+        "fn f(in s: Slice[u16]) -> i32 { s.cmp(in s) }",
+        "fn f(in s: Slice[u32]) -> bool { s.eq(in s) }",
+        "fn f(in s: Slice[u32]) -> u64 { s.sum_be16() }",
+        "fn f(in s: Slice[u16]) -> Option[u32] { s.try_read_u32_le(0) }",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_rejected(
+            &format!("non_byte_method_{index}"),
+            source,
+            "E1525",
+            "reads and writes bytes",
+        );
+    }
+    assert_accepted("byte_cmp", "fn f(in s: Slice[u8]) -> i32 { s.cmp(in s) }");
 }
 
 /// An interval past the end of a sequence.
