@@ -1825,6 +1825,7 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "nested_take",
             "reuse",
             "wide",
+            "churn",
             "identity",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
@@ -1892,6 +1893,27 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
             "{malformed}"
         );
         for (name, source) in [
+            // Returning a scalar reclaims the callee's heap. Its recycled
+            // slots must be unlinked before the next table reuses the bytes.
+            (
+                "region-scalar-reclamation",
+                r#"
+fn shared() -> u64 {
+    region r(40) {
+        let a = r.slots(20u64, 0u64);
+        r.get(a)
+    }
+}
+
+fn main() -> u64 {
+    let subtotal = shared();
+    region r(40) {
+        let b = r.slice(22u64, 0u64);
+        subtotal +% r.get(b)
+    }
+}
+"#,
+            ),
             (
                 "region-tail-reclamation",
                 r#"
