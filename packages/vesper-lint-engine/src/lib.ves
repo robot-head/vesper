@@ -34,8 +34,13 @@ use @vesper/lint::policy::{
     lint_explicit, lint_name, lint_severity, policy_error_message, policy_failure_code,
     policy_usage_offset, read_hierarchical_policy, severity_name
 };
-use @vesper/sugar::driver::{Imports, PackageSugarCandidate, expand_module, imports_none};
-use @vesper/sugar::reverse::{DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_matches};
+use @vesper/sugar::driver::{
+    HelperAlias, Imports, PackageSugarCandidate, expand_module, imports_none
+};
+use @vesper/sugar::reverse::{
+    DEFAULT_REVERSE_WORK, ReverseSugarMatch, reverse_matches,
+    reverse_matches_with_imports_checked_candidates
+};
 use self::idioms::{
     BOOLEAN_IF, LENGTH_ZERO, IdiomFinding, idiom_boolean_replacement, idiom_findings, idiom_message,
     length_zero_replacement, syntax_idiom_findings
@@ -1724,6 +1729,33 @@ pub fn lint_prepare_package_with_authority(
                     first = wrapping_add(i, 2);
                 }
             }
+            put(inout pass.strings, in "],\"sugar_choices\":[");
+            // Offsets refer to the original source. Never mark a package
+            // proposal applicable before replaying its complete import graph.
+            let mut comma = false;
+            let available = plan.actions.as_slice();
+            for action in available {
+                if comma {
+                    put(inout pass.strings, in ",");
+                }
+                comma = true;
+                put(inout pass.strings, in "{\"requires_recheck\":true,\"sugar\":");
+                put_json_string(inout pass.strings, in action.name.as_slice());
+                put(inout pass.strings, in ",\"replacement\":");
+                put_json_string(inout pass.strings, in action.replacement.as_slice());
+                if action.path.len() != 0 {
+                    put(inout pass.strings, in ",\"import\":");
+                    put_json_string(inout pass.strings, in action.path.as_slice());
+                    put(inout pass.strings, in ",\"header\":{\"start\":");
+                    put_number(inout pass.strings, action.import_start);
+                    put(inout pass.strings, in ",\"end\":");
+                    put_number(inout pass.strings, action.import_end);
+                    put(inout pass.strings, in ",\"replacement\":");
+                    put_json_string(inout pass.strings, in action.import_text.as_slice());
+                    put(inout pass.strings, in "}");
+                }
+                put(inout pass.strings, in "}");
+            }
             put(inout pass.strings, in "]");
         }
         put(inout pass.strings, in "}");
@@ -2154,6 +2186,109 @@ fn value_references(in ast: Ast) -> ChunkSeq[bool] {
 // @vesper/lint analyzes a pinned body for local findings but charges
 // direct callers its entire declared row, including through recursion.
 const PINNED_EFFECT_BODY: u64 = 2;
+
+// The standalone checker has no package aliases. For candidates outside
+// exact lexical round trips, expand and replay the entire file with the same
+// target on both sides. Keep the original bindings and evaluation schedule.
+fn standalone_matches(
+    in source: ChunkSeq[u8],
+    in checked_text: Str,
+    in ast: Ast,
+    native_regions: bool
+) -> ChunkSeq[ReverseSugarMatch] {
+    let mut matches = reverse_matches(in source, DEFAULT_REVERSE_WORK);
+    let aliases = ChunkSeq::new[HelperAlias]();
+    let candidates = reverse_matches_with_imports_checked_candidates(
+        in source,
+        in imports_none(),
+        in aliases,
+        DEFAULT_REVERSE_WORK
+    );
+    if candidates.len() == 0 {
+        return matches;
+    }
+    let before = match lint_sugar_world(in checked_text, in ast, native_regions) {
+        Option::Some(world) => world,
+        Option::None => return matches,
+    };
+    let mut remaining = DEFAULT_REVERSE_WORK;
+    let mut attempts: u64 = 0;
+    for i in 0..candidates.len() {
+        if let Option::Some(m) = candidates.try_get(i) {
+            if m.start >= m.end || m.end > source.len() || m.replacement_cost >= m.original_cost {
+                continue;
+            }
+            let mut duplicate = false;
+            for j in 0..matches.len() {
+                if let Option::Some(existing) = matches.try_get(j) {
+                    if existing.start == m.start
+                        && existing.end == m.end
+                        && existing.replacement.as_slice().eq(in m.replacement.as_slice())
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+            }
+            if duplicate {
+                continue;
+            }
+            let size = wrapping_add(
+                wrapping_sub(source.len(), wrapping_sub(m.end, m.start)),
+                m.replacement.len()
+            );
+            if size > MAX_SOURCE_BYTES || size > remaining || attempts >= MAX_LEXICAL_REPLAYS {
+                // Never resolve a tie from just a prefix of the candidates.
+                return ChunkSeq::new[ReverseSugarMatch]();
+            }
+            remaining = wrapping_sub(remaining, size);
+            attempts = wrapping_add(attempts, 1);
+            let mut edited = ChunkSeq::with_capacity[u8](size);
+            edited.extend(in source[0..m.start]);
+            edited.extend(in m.replacement.as_slice());
+            edited.extend(in source[m.end..source.len()]);
+            let expanded = match expand_module(in edited, in imports_none()) {
+                Result::Err(_) => continue,
+                Result::Ok(value) => value,
+            };
+            if !preflight_admits(in expanded.source.as_slice()) {
+                continue;
+            }
+            let text = match String::from_utf8(in expanded.source.as_slice()) {
+                Option::Some(value) => value,
+                Option::None => continue,
+            };
+            let lowered = lower_source(in text.as_str());
+            if lowered.p.d.code.len() != 0 || !has_no_diagnostics(in text.as_str()) {
+                continue;
+            }
+            if let Option::Some(after) = lint_sugar_world(
+                in text.as_str(),
+                in lowered.ast,
+                native_regions
+            ) {
+                if checked_sugar_equivalent(in before, in after) {
+                    let mut name = ChunkSeq::new[u8]();
+                    name.extend(in m.name.as_slice());
+                    let mut replacement = ChunkSeq::new[u8]();
+                    replacement.extend(in m.replacement.as_slice());
+                    matches.push(ReverseSugarMatch {
+                        start: m.start,
+                        end: m.end,
+                        name,
+                        replacement,
+                        original_cost: m.original_cost,
+                        replacement_cost: m.replacement_cost,
+                        comprehension_or_tag: m.comprehension_or_tag
+                    });
+                }
+            }
+        }
+    }
+    matches
+}
+
+const MAX_LEXICAL_REPLAYS: u64 = 32;
 
 fn analyze_checked_pass(
     in bytes: Slice[u8],
@@ -2843,7 +2978,7 @@ fn analyze_checked_pass(
                     flow_replacement(in ast, in world, in tokens, in checked_bytes, item)
                 } else if item.code == LENGTH_ZERO && item.variant == 0 {
                     length_zero_replacement(in world, in tokens, in checked_bytes, item)
-                } else if perf_rule(item.code) {
+                } else if perf_rule(item.code) || item.code == LENGTH_ZERO {
                     perf_replacement(in tokens, in checked_bytes, item, in perf_repairs)
                 } else {
                     substructural_replacement(in tokens, in checked_bytes, item)
@@ -2898,16 +3033,29 @@ fn analyze_checked_pass(
         }
     }
 
-    // Automatic compile-graph / lexical sugar folding (L0502).
-    let sugar_rule = rule_for_number(CODE_NUMBER_SUGAR);
-    let sugar_matches = reverse_matches(in raw_seq, DEFAULT_REVERSE_WORK);
+    // Match the package planner's policy split even without an import graph.
+    let sugar_matches = if expanded && !package_graph && lexical_sugar_edits {
+        standalone_matches(in raw_seq, in checked_text, in ast, native_regions)
+    } else {
+        reverse_matches(in raw_seq, DEFAULT_REVERSE_WORK)
+    };
     for i in 0..sugar_matches.len() {
         match sugar_matches.try_get(i) {
             Option::None => {},
             Option::Some(m) => {
-                if m.start >= m.end || m.end > bytes.len() {
+                if m.start >= m.end
+                    || m.end > bytes.len()
+                    || m.replacement_cost >= m.original_cost
+                {
                     continue;
                 }
+                let sugar_rule = rule_for_number(
+                    if m.comprehension_or_tag {
+                        COMPREHENSION
+                    } else {
+                        CODE_NUMBER_SUGAR
+                    }
+                );
                 let saved = wrapping_sub(m.original_cost, m.replacement_cost);
                 let mut best_saved = saved;
                 let mut ties: u64 = 0;
@@ -2915,7 +3063,22 @@ fn analyze_checked_pass(
                     match sugar_matches.try_get(j) {
                         Option::None => {},
                         Option::Some(other) => {
-                            if other.start == m.start && other.end == m.end {
+                            if other.start == m.start
+                                && other.end == m.end
+                                && other.replacement_cost < other.original_cost
+                            {
+                                let other_rule = rule_for_number(
+                                    if other.comprehension_or_tag {
+                                        COMPREHENSION
+                                    } else {
+                                        CODE_NUMBER_SUGAR
+                                    }
+                                );
+                                if effective_level(in scopes, in levels, other_rule, m.start, m.end)
+                                    <= LEVEL_ALLOW
+                                {
+                                    continue;
+                                }
                                 let osaved = wrapping_sub(
                                     other.original_cost,
                                     other.replacement_cost
@@ -3605,6 +3768,110 @@ pub fn lint_source(in bytes: Slice[u8], json: bool) -> LintRun {
     lint_prepare(in bytes, json, in "", false)
 }
 
+// A single user-selected rewrite. Alternative replacements share the same
+// original document and must never be combined in the automatic fix batch.
+pub copy struct SugarChoice {
+    pub start: u64,
+    pub end: u64,
+    pub text_start: u64,
+    pub text_end: u64,
+}
+
+const MAX_LENS_CHOICES: u64 = 16;
+
+pub fn lexical_sugar_choices(
+    in bytes: Slice[u8],
+    first: u64,
+    last: u64,
+    inout replacements: ChunkSeq[u8]
+) -> ChunkSeq[SugarChoice] {
+    let mut choices = ChunkSeq::new[SugarChoice]();
+    let levels = handle Fail[LintFail] in {
+        read_hierarchical_policy(in "")
+    } with {
+        raise(_, _) => ChunkSeq::new[u64](),
+    };
+    if levels.len() < lint_count() || last < first || last > bytes.len() {
+        return choices;
+    }
+    let before = analyze_pass(in bytes, in levels.as_slice(), true, false, true);
+    if before.declined
+        || before.error.as_bytes().len() != 0
+        || before.skips.len() != 0
+        || before.unavailable_denied.len() != 0
+        || before.excluded_bodies.len() != 0
+    {
+        return choices;
+    }
+    let sugar = wrapping_add(CODE_CATALOG_BASE, rule_for_number(CODE_NUMBER_SUGAR));
+    let tag = wrapping_add(CODE_CATALOG_BASE, rule_for_number(COMPREHENSION));
+    let mut selected = ChunkSeq::new[bool]();
+    selected.resize(before.items.len(), false);
+    let mut attempts: u64 = 0;
+    for i in 0..before.items.len() {
+        let item = before.items.try_get(i).unwrap_or(no_found());
+        if (item.code != sugar && item.code != tag)
+            || item.rep_len == 0
+            || item.fn_index == NONE
+            || item.start < before.fn_body_starts.try_get(item.fn_index).unwrap_or(NONE)
+            || item.end <= first
+            || (
+                if first == last {
+                    item.start > first
+                } else {
+                    item.start >= last
+                }
+            )
+        {
+            continue;
+        }
+        if attempts >= MAX_LENS_CHOICES {
+            return ChunkSeq::new[SugarChoice]();
+        }
+        attempts = wrapping_add(attempts, 1);
+        let mut edits = ChunkSeq::new[PlannedEdit]();
+        edits.push(PlannedEdit {
+            finding: i,
+            start: item.start,
+            end: item.end,
+            rep_at: item.rep_at,
+            rep_len: item.rep_len
+        });
+        let applied = apply_scheduled(in bytes, in before, in edits);
+        if applied.declined || applied.error.as_bytes().len() != 0 || applied.candidate.len() == 0 {
+            continue;
+        }
+        let after = analyze_pass(
+            in applied.candidate.as_slice(),
+            in levels.as_slice(),
+            true,
+            false,
+            true
+        );
+        let _ = selected.try_set(i, true);
+        let accepted = !after.declined
+            && after.error.as_bytes().len() == 0
+            && validate_fix_delta(in before, in after, in selected.as_slice());
+        let _ = selected.try_set(i, false);
+        if accepted {
+            let text_start = replacements.len();
+            extend_range(
+                inout replacements,
+                in before.reps.as_slice(),
+                item.rep_at,
+                wrapping_add(item.rep_at, item.rep_len)
+            );
+            choices.push(SugarChoice {
+                start: item.start,
+                end: item.end,
+                text_start,
+                text_end: replacements.len()
+            });
+        }
+    }
+    choices
+}
+
 pub fn lint_prepare(in bytes: Slice[u8], json: bool, in config: Str, fix: bool) -> LintRun {
     lint_prepare_with_semver(in bytes, json, in config, fix, false)
 }
@@ -3997,6 +4264,11 @@ fn prepare_lint_pass(
         return failed_run(in "autofix refused: conservative unsupported evidence");
     }
 
+    // A mode rewrite also changes its callers. Run it after body edits so
+    // newly introduced calls are checked against the original signature.
+    let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
+    let defer_modes = !graph_recheck && generated.len() == 0;
+    let mut deferred = false;
     // Sort body edits shortest-span first so nested idioms/sugars resolve cleanly.
     let mut body_order = ChunkSeq::new[u64]();
     for idx in 0..before.items.len() {
@@ -4021,7 +4293,10 @@ fn prepare_lint_pass(
                 .unwrap_or(no_found());
             let alen = wrapping_sub(a.edit_end, a.edit_start);
             let blen = wrapping_sub(b.edit_end, b.edit_start);
-            if alen < blen || (alen == blen && a.edit_start < b.edit_start) {
+            let order_modes = defer_modes && (a.code == mode) != (b.code == mode);
+            if (order_modes && b.code == mode)
+                || (!order_modes && (alen < blen || (alen == blen && a.edit_start < b.edit_start)))
+            {
                 let hv = body_order.try_get(y).unwrap_or(0);
                 let _ = body_order.try_set(y, body_order.try_get(wrapping_sub(y, 1)).unwrap_or(0));
                 let _ = body_order.try_set(wrapping_sub(y, 1), hv);
@@ -4036,6 +4311,10 @@ fn prepare_lint_pass(
         let item = before.items.try_get(idx).unwrap_or(no_found());
         if !overlaps_any(in scheduled.as_slice(), item.edit_start, item.edit_end) {
             if item.edit_kind == EDIT_VIEW && view_edit_overlap(in before, in scheduled, item) {
+                if defer_modes && item.code == mode {
+                    deferred = true;
+                    let _ = scheduled_finding.try_set(idx, true);
+                }
                 continue;
             }
             scheduled.push(PlannedEdit {
@@ -4152,8 +4431,7 @@ fn prepare_lint_pass(
     // transaction against the original findings. Sidecar offsets describe
     // only the original source, so never replay them on an edited file.
     let mut edit_count = scheduled.len();
-    let mut forwarded = false;
-    let mode = wrapping_add(CODE_CATALOG_BASE, rule_for_number(103));
+    let mut forwarded = deferred;
     for edit in scheduled.as_slice() {
         if before.items.try_get(edit.finding).unwrap_or(no_found()).code == mode {
             forwarded = true;
@@ -4434,6 +4712,27 @@ test {
             && contains(in block_run.stdout.as_slice(), in "\"suppressed\": 1")
     }
 
+    fn test_search_folds_before_rechecking_forwarded_modes() -> bool {
+        let source = "fn find(inout n: u64, x: u64) -> Option[u64] { if n == x { Option::Some(x) } else { Option::None } }\nfn any_stream(inout n: u64, x: u64) -> bool { match find(inout n, x) { Option::Some(_) => true, Option::None => false } }\nfn has(inout input: u64, x: u64) -> bool { find(inout input, x).is_some() }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let repeat = lint_prepare(in fixed.candidate.as_slice(), true, in "", true);
+        contains(in fixed.candidate.as_slice(), in "any_stream(in input, x)")
+            && contains(in fixed.candidate.as_slice(), in "fn any_stream(in n:")
+            && !repeat.declined
+            && repeat.error.as_bytes().len() == 0
+            && repeat.candidate.len() == 0
+    }
+
+    fn test_grouped_numerator_preserves_external_parenthesis() -> bool {
+        let source = "fn div_ceil(a:u64,b:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(a+b-1)/b}\nfn ceil(x:u64,y:u64)->u64 eff [Fail[ArithOverflow],Fail[RuntimeError]] {(x+y-1)/y}";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let repeat = lint_prepare(in fixed.candidate.as_slice(), true, in "", true);
+        contains(in fixed.candidate.as_slice(), in "(div_ceil(x, y))")
+            && !repeat.declined
+            && repeat.error.as_bytes().len() == 0
+            && repeat.candidate.len() == 0
+    }
+
     fn test_l0503_checked_range_accumulator() -> bool {
         let source = "fn total() -> i64 eff [Fail[ArithOverflow]] { let mut acc: i64 = 0; for item in 0..4 { acc += item; } acc }";
         let wrapped = "fn total() -> i64 { let mut acc: i64 = 0; for item in 0..4 { acc = wrapping_add(acc, item); } acc }";
@@ -4473,7 +4772,20 @@ test {
             true,
             inout expansion
         );
-        contains(in fixed.stdout.as_slice(), in "\"code\": \"L0503\"")
+        if lint_refusal(in source.as_bytes()).found {
+            return false;
+        }
+        let lexical = lint_prepare(in source.as_bytes(), true, in "", true);
+        let ignored = lint_prepare(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nuse_comprehension_or_tag = \"allow\"",
+            true
+        );
+        contains(in lexical.stdout.as_slice(), in "\"code\": \"L0503\"")
+            && contains(in lexical.candidate.as_slice(), in "decimal\"42\"")
+            && ignored.candidate.len() == 0
+            && contains(in fixed.stdout.as_slice(), in "\"code\": \"L0503\"")
             && !contains(in fixed.stdout.as_slice(), in "\"code\": \"L0502\"")
             && contains(in fixed.candidate.as_slice(), in "decimal\"42\"")
             && suppressed.candidate.len() == 0
@@ -4494,6 +4806,21 @@ test {
         let recheck = lint_prepare(in fixed.candidate.as_slice(), true, in "", false);
         let tied = "sugar a: stmt { rule (a $c:expr $b:block) => { if $c $b } }\nsugar b: stmt { rule (b $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(ok: bool) { if (ok) { ping(); } }";
         let tied_fix = lint_prepare(in tied.as_bytes(), true, in "", true);
+        let mut options = ChunkSeq::new[u8]();
+        let choices = lexical_sugar_choices(
+            in tied.as_bytes(),
+            0,
+            tied.as_bytes().len(),
+            inout options
+        );
+        let outside = lexical_sugar_choices(in tied.as_bytes(), 0, 1, inout options);
+        if choices.len() != 2
+            || outside.len() != 0
+            || !contains(in options.as_slice(), in "a ok { ping(); }")
+            || !contains(in options.as_slice(), in "b ok { ping(); }")
+        {
+            return false;
+        }
         contains(in report.stdout.as_slice(), in "\"code\": \"L0502\"")
             && contains(in report.stdout.as_slice(), in "\"fixable\": true")
             && contains(in fixed.stdout.as_slice(), in "\"changed\": true")
