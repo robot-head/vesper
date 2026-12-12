@@ -1,5 +1,6 @@
 """Profile a bounded standalone Stage 2 semantic check with Wasmtime guest stacks."""
 
+load("@std//time.axl", "monotonic_ns")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "scratch_dir")
 
 _DEFAULT_PACKAGE = "packages/vesper-native-lib"
@@ -15,6 +16,32 @@ _HEAP_PAGES = 262144
 _CORE = "bazel-bin/cli_wasm_core.wasm"
 _COMPILER = "bazel-bin/stage2_compiler_stage2b.cwasm"
 _COMPONENT = "bazel-bin/vesper-cli.wasm"
+
+_NS_PER_MS = 1000000
+
+def _native_lib(ctx):
+    root = ctx.std.env.aspect_root_dir()
+    work = scratch_dir(ctx, "vesper-native-lib-")
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    check(ctx, "bazel", ["build", "//:cli_wasm", "--remote_download_toplevel"], root)
+    start = monotonic_ns()
+    result = capture(ctx, wasmtime, [
+        "run", "-W", "timeout=%ds" % _DEFAULT_SECONDS,
+        "--dir", ".::.", "--dir", work + "::/out",
+        "--env", "TMPDIR=/out", "--env", "VESPER_DECLINE_WHY=1",
+        "--argv0", "vesper", _COMPONENT, "check", _DEFAULT_PACKAGE, "--json",
+    ], root)
+    if json.decode(result) != []:
+        fail("Expected a clean standalone native-lib check, got " + result)
+    ctx.std.io.stdout.write("Standalone native-lib check passed in %d ms\n" % ((monotonic_ns() - start) // _NS_PER_MS))
+    return 0
+
+native_lib = task(
+    kind = "test-native-lib-check",
+    group = ["acceptance"],
+    summary = "Require an empty diagnostic array within the native-lib sampling budget",
+    implementation = _native_lib,
+)
 
 def _symbols(ctx, root, work, wasmtime):
     # Rebuild only for the optional function-index sidecar. Never use names

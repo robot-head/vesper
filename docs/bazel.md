@@ -65,6 +65,12 @@ count once per sample. Unmapped leaves include host calls and code outside
 the CLI core. A sampling timeout returns 124 and leaves the semantic
 result unknown. A completed check returns the check's exit code.
 
+Run `aspect acceptance test-native-lib-check` for a pass/fail regression
+test. It requires the standalone CLI to exit successfully with an empty
+diagnostic array within the default 420-second guest budget. Build time is
+excluded. For ownership call and move declines, the profiler includes the
+enclosing function, byte range in the joined source and expression text.
+
 ## How targets are derived from Cargo
 
 Every Cargo workspace member has a `BUILD.bazel` that calls `vesper_crate()`
