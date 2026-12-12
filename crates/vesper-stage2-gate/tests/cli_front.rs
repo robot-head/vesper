@@ -4367,6 +4367,9 @@ fn check_catalog_routes(cli: &Compiler, dir: &Path) {
     assert_eq!(filled.code, 0);
     assert_eq!(filled.stdout, b"42\n");
     for source in [
+        "fn main() -> u64 { let uninit = 42u64; let x = uninit; x }",
+        "fn get(uninit:u64)->u64 {let mut x:u64=uninit;x} fn main()->u64 {get(42)}",
+        "fn main()->u64 {let (uninit,b)=(40u64,2u64);{let x=uninit;wrapping_add(x,b)}}",
         "fn put(out x:u64){x=42;} fn main()->u64 {let mut x:u64=uninit;put(out x);x}",
         "copy struct Pair {a:u64,b:u64} copy struct Packet{p:Pair} fn put(out x:Pair){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x.p);wrapping_add(x.p.a,x.p.b)}",
         "struct Packet {a:u64,b:u64} fn put(out x:Packet){x.a=19;x.b=23;} fn main()->u64 {let mut x:Packet=uninit;put(out x);wrapping_add(x.a,x.b)}",
