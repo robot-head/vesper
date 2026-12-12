@@ -1120,14 +1120,33 @@ fn has_word_bytes(in b: Slice[u8], in t: Slice[u8]) -> bool {
     false
 }
 
+// Whether the source of `body` spells one of the `count` region labels
+// written by the call record at `at` of `ck.region_calls`.
+fn spells_region_label(in body: Slice[u8], in ck: Ck, at: u64, count: u64) -> bool {
+    for k in 0..count {
+        let label = u32_at(
+            in ck.region_calls,
+            wrapping_add(wrapping_add(at, REGION_CALL_HEADER), k)
+        );
+        let mut spelled = ChunkSeq::new[u8]();
+        ck.ctx.names.write(wrapping_sub(label, 1), inout spelled);
+        if has_word_bytes(in body, in spelled.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether a call that passes regions (`f[a: Region](..)`) names a region that
 // its callee's source spells: `Specializer::instantiate` rejects such an
 // argument as captured when the callee keeps a label or binds a value of that
-// name (E0799). The callee's whole text stands for what it binds. A callee
-// not found counts too.
+// name (E0799). The callee's whole text stands for what it binds, and so does
+// the text of every function it mentions (the argument is forwarded to the
+// regional functions it calls, `Renamer::call`). A callee not found counts too.
 fn region_capture(in source: Str, in a: Ast, in ck: Ck) -> bool {
     let mut at: u64 = 0;
     let total = ck.region_calls.len();
+    let text = source.as_bytes();
     for guard in 0..total {
         if at >= total {
             break;
@@ -1136,30 +1155,44 @@ fn region_capture(in source: Str, in a: Ast, in ck: Ck) -> bool {
         let count = widen_u64(u32_at(in ck.region_calls, wrapping_add(at, REGION_CALL_COUNT)));
         let mut wanted = ChunkSeq::new[u8]();
         ck.ctx.names.write(callee, inout wanted);
-        let mut found = false;
+        let mut seen = ChunkSeq::new[bool]();
+        let mut pending = ChunkSeq::new[u64]();
         for i in 0..a.fns.len() {
+            seen.push(false);
             if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(i))) {
                 let name = name_text(in a, f.name);
                 if same_bytes(in name.as_bytes(), in wanted.as_slice()) {
-                    found = true;
-                    let text = source.as_bytes();
-                    let body = text[widen_u64(f.start)..widen_u64(f.end)];
-                    for k in 0..count {
-                        let label = u32_at(
-                            in ck.region_calls,
-                            wrapping_add(wrapping_add(at, REGION_CALL_HEADER), k)
-                        );
-                        let mut spelled = ChunkSeq::new[u8]();
-                        ck.ctx.names.write(wrapping_sub(label, 1), inout spelled);
-                        if has_word_bytes(in body, in spelled.as_slice()) {
-                            return true;
+                    seen.try_set(i, true);
+                    pending.push(i);
+                }
+            }
+        }
+        if pending.len() == 0 {
+            return true;
+        }
+        for step in 0..a.fns.len() {
+            let top = match pending.pop() {
+                Option::Some(i) => i,
+                Option::None => break,
+            };
+            if let Option::Some(f) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(top))) {
+                let body = text[widen_u64(f.start)..widen_u64(f.end)];
+                if spells_region_label(in body, in ck, at, count) {
+                    return true;
+                }
+                for j in 0..a.fns.len() {
+                    if seen.try_get(j).unwrap_or(true) {
+                        continue;
+                    }
+                    if let Option::Some(g) = a.fns.get(idx_from_raw[FnNode](wrapping_u32(j))) {
+                        let name = name_text(in a, g.name);
+                        if has_word_bytes(in body, in name.as_bytes()) {
+                            seen.try_set(j, true);
+                            pending.push(j);
                         }
                     }
                 }
             }
-        }
-        if !found {
-            return true;
         }
         at = wrapping_add(wrapping_add(at, REGION_CALL_HEADER), count);
     }
