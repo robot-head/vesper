@@ -145,6 +145,7 @@ fn main() -> i64 {
     ("reuse", include_str!("regions/reuse.ves"), "42"),
     ("wide", include_str!("regions/wide.ves"), "42"),
     ("churn", include_str!("regions/churn.ves"), "42"),
+    ("weighted", include_str!("regions/weighted.ves"), "42"),
     ("identity", include_str!("regions/identity.ves"), "42"),
     (
         "generic_copy",

@@ -2241,6 +2241,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("regions/reuse.ves", 42),
         ("regions/wide.ves", 42),
         ("regions/churn.ves", 42),
+        ("regions/weighted.ves", 42),
         ("regions/identity.ves", 42),
         ("regions/stale_key.ves", REGION_FAULT_STATUS),
         ("regions/stale_capture.ves", REGION_FAULT_STATUS),
@@ -2355,6 +2356,13 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     )
     .unwrap();
     assert_ne!(compile("main"), 0, "accepted boxes from the wrong region");
+    // The third lexical frame is the first argument to dispatch, and
+    // the third argument to weighted. Charge it for the allocation.
+    let weighted = std::fs::read_to_string(repo().join("tests/regions/weighted.ves")).unwrap();
+    let limited = weighted.replace("region third {", "region third(1) {");
+    assert_ne!(limited, weighted);
+    std::fs::write(package.join("src/lib.ves"), limited).unwrap();
+    assert_ne!(compile("main"), 0, "overcommitted a forwarded region");
     // A repeated charge cannot reserve one static slot. Check the call
     // summary too, where the allocation is in the borrowed frame.
     for charge in ["r.box(7u64)", "store[r: Region](7u64)"] {

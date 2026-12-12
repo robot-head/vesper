@@ -15,7 +15,7 @@ use @vesper/stage2::region_flow::{builtin_region};
 use self::abi::{
     ScalarKind, abi_width, enum_field_cells, is_aggregate, is_float, scalar_kind, sysv_shape
 };
-use self::ambient_region::{lexical_region_brand, region_only, region_usage};
+use self::ambient_region::{lexical_region_brand, only_region_effects, region_usage};
 use self::call_graph::{
     ARGUMENT_VALUE, ARGUMENT_WORDS, CALL_ARGUMENTS, CALL_COUNT, CallGraph, body_uses_only_local_ops,
     PLAIN_READ_WORDS, READ_PATH, READ_PROJECTIONS, call_argument, call_arity,
@@ -23,7 +23,9 @@ use self::call_graph::{
 };
 use self::memory::{load_product, product_cells, store_fields};
 use self::failure::{defer_region_failure, fail_only};
-use self::native::{Function, HOME_SLOT, handler_call, sysv_signature, declared_value_type};
+use self::native::{
+    Function, HOME_SLOT, handler_call, emit_handler_call, sysv_signature, declared_value_type
+};
 use self::region_collections::{
     collection_bytes, indexed_operation, collection_store, collection_access, reference_address,
     collection_value, first_address
@@ -71,29 +73,80 @@ pub const REGION_OFFSET_BITS: u64 = 12;
 pub const MAX_LEXICAL_STORAGE_BYTES: u64 = 1 << REGION_OFFSET_BITS;
 pub const MAX_REGION_CHARGE: u64 = MAX_LEXICAL_STORAGE_BYTES - REGION_WORD_BYTES;
 
-pub copy struct RegionScope {
-    capability: u32,
-    capacity: u64,
-    borrowed: u32,
+// A lifted body owns at most one frame. Helpers borrow every frame in
+// their effect row in row order. Keep lexical labels and unique brands
+// together so shadowing cannot redirect a dereference to an inner frame.
+pub copy struct RegionBinding {
+    label: u32,
     brand: u32,
-    borrowed_brand: u32,
-    fail_ty: u32,
 }
 
-// A lexical region has positive capacity. For a callee with two ambient
-// capabilities, both words in the frame are pointers into the owners.
-pub fn borrows_pair(scope: RegionScope) -> bool {
-    scope.capacity == 0 && scope.borrowed != 0 && scope.capability != 0
+pub struct RegionScope {
+    capability: u32,
+    capacity: u64,
+    brand: u32,
+    fail_ty: u32,
+    loans: ChunkSeq[RegionBinding],
 }
 
 pub fn region_scope_binding(capability: u32, capacity: u64) -> RegionScope {
     RegionScope {
         capability: capability,
         capacity: capacity,
-        borrowed: 0,
         brand: 0,
-        borrowed_brand: 0,
-        fail_ty: 0
+        fail_ty: 0,
+        loans: ChunkSeq::new[RegionBinding]()
+    }
+}
+
+impl RegionScope {
+    pub fn loan(in self, index: u64) -> RegionBinding {
+        self.loans.try_get(index).unwrap_or(RegionBinding { label: 0, brand: 0 })
+    }
+
+    pub fn find_loan(in self, label: u32) -> u64 {
+        for i in 0..self.loans.len() {
+            if self.loan(i).label == label {
+                return i;
+            }
+        }
+        NO_VALUE
+    }
+
+    pub fn identity(in self, label: u32) -> u32 {
+        if label == self.capability {
+            self.brand
+        } else {
+            let index = self.find_loan(label);
+            if index == NO_VALUE {
+                0
+            } else {
+                self.loan(index).brand
+            }
+        }
+    }
+
+    pub fn visible_as(in self, binding: RegionBinding) -> u32 {
+        if binding.label == self.capability {
+            binding.brand
+        } else {
+            binding.label
+        }
+    }
+
+    // Use the same ordering for the capacity proof and for passing
+    // pointers to a lifted body. A private frame needs no pointer.
+    pub fn inherit(inout self, in parent: RegionScope, shared: bool) {
+        for i in 0..parent.loans.len() {
+            let loan = parent.loan(i);
+            let label = self.visible_as(loan);
+            self.loans.push(RegionBinding { label: label, brand: loan.brand });
+        }
+        if shared && parent.capability != 0 {
+            let binding = RegionBinding { label: parent.capability, brand: parent.brand };
+            let label = self.visible_as(binding);
+            self.loans.push(RegionBinding { label: label, brand: binding.brand });
+        }
     }
 }
 
@@ -246,8 +299,8 @@ pub fn region_scope(in low: L, h: Hd) -> Option[RegionScope] {
 }
 
 // Lower before the ordinary call ABI, which rejects a capability operand.
-pub fn region_call(in low: L, inst: InstRow, scope: RegionScope) -> u8 {
-    if (scope.capability == 0 && scope.borrowed == 0)
+pub fn region_call(in low: L, inst: InstRow, in scope: RegionScope) -> u8 {
+    if (scope.capability == 0 && scope.loans.len() == 0)
         || inst.op != Op::Call
         || inst.n < CALL_ARGUMENTS
     {
@@ -300,34 +353,37 @@ pub fn region_call(in low: L, inst: InstRow, scope: RegionScope) -> u8 {
     };
     let type_count = add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS));
     let capability = add(inst.a, inc(type_count));
-    let receiver = region_receiver(in low, inst, scope);
+    let receiver = region_receiver(in low, inst, in scope);
     if inst.n != inc(inc(type_count))
         || low.program.op(add(inst.a, CALL_COUNT)) != count
         || low.program.op(add(inst.a, type_count)) != 0
         || low.program.tag(capability) != Tag::OptName
         || receiver == 0
-        || (receiver != scope.capability && receiver != scope.borrowed)
+        || (receiver != scope.capability && scope.find_loan(receiver) == NO_VALUE)
     {
         return RegionOp::Unsupported;
     }
     op
 }
 
-pub fn region_receiver(in low: L, inst: InstRow, scope: RegionScope) -> u32 {
+pub fn region_receiver(in low: L, inst: InstRow, in scope: RegionScope) -> u32 {
     // A dereference carries the normalized brand of its operand. An
     // explicit method call carries the lexical label.
     let label = n32(low.program.op(wrapping_sub(add(inst.a, inst.n), 1)));
     if label != 0 && label == scope.brand {
-        scope.capability
-    } else if label != 0 && label == scope.borrowed_brand {
-        scope.borrowed
-    } else {
-        label
+        return scope.capability;
     }
+    for i in 0..scope.loans.len() {
+        let binding = scope.loan(i);
+        if label != 0 && label == binding.brand {
+            return binding.label;
+        }
+    }
+    label
 }
 
-pub fn scoped_call_arity(in low: L, inst: InstRow, scope: RegionScope) -> u64 {
-    let call = region_call(in low, inst, scope);
+pub fn scoped_call_arity(in low: L, inst: InstRow, in scope: RegionScope) -> u64 {
+    let call = region_call(in low, inst, in scope);
     if call == RegionOp::Other {
         return call_arity(in low, inst);
     }
@@ -403,34 +459,21 @@ pub fn single_execution(in low: L, row: FnRow, site: u64) -> bool {
 pub fn region_plan(
     in low: L,
     row: FnRow,
-    scope: RegionScope,
+    sink scope: RegionScope,
     in rows: ChunkSeq[u32]
 ) -> Option[RegionPlan] {
-    if scope.borrowed != 0 {
-        let borrowed = RegionScope {
-            capability: scope.borrowed,
-            capacity: MAX_REGION_CHARGE,
-            borrowed: scope.capability,
-            brand: scope.borrowed_brand,
-            borrowed_brand: scope.brand,
-            fail_ty: scope.fail_ty
-        };
-        if region_usage(in low, row, borrowed, in rows).is_none() {
+    for i in 0..scope.loans.len() {
+        let label = scope.loan(i).label;
+        if region_usage(in low, row, in scope, label, in rows).is_none() {
             return Option::None;
         }
-        if scope.capability == 0 || borrows_pair(scope) {
-            let mut plan = RegionPlan::empty();
-            plan.scope = scope;
-            if borrows_pair(scope) {
-                if region_usage(in low, row, scope, in rows).is_none() {
-                    return Option::None;
-                }
-                plan.shared = true;
-            }
-            return Option::Some(plan);
-        }
     }
-    if let Option::Some(usage) = region_usage(in low, row, scope, in rows) {
+    if scope.capability == 0 {
+        let mut plan = RegionPlan::empty();
+        plan.scope = scope;
+        return Option::Some(plan);
+    }
+    if let Option::Some(usage) = region_usage(in low, row, in scope, scope.capability, in rows) {
         if usage.shared {
             if usage.bytes > scope.capacity {
                 return Option::None;
@@ -443,7 +486,7 @@ pub fn region_plan(
                 changes: ChunkSeq::new[RegionChange]()
             });
         }
-    } else if scope.borrowed != 0 || scope.fail_ty != 0 {
+    } else if scope.loans.len() != 0 || scope.fail_ty != 0 {
         return Option::None;
     }
     let mut plan = RegionPlan {
@@ -458,11 +501,13 @@ pub fn region_plan(
         let before = plan.bytes;
         for i in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(i);
-            let op = region_call(in low, inst, scope);
+            let op = region_call(in low, inst, in plan.scope);
             if op == RegionOp::Unsupported {
                 return Option::None;
             }
-            if op != RegionOp::Other && region_receiver(in low, inst, scope) == scope.borrowed {
+            if op != RegionOp::Other
+                && region_receiver(in low, inst, in plan.scope) != plan.scope.capability
+            {
                 continue;
             }
             if op == RegionOp::Checkpoint
@@ -492,7 +537,7 @@ pub fn region_plan(
             return Option::None;
         }
     }
-    if wrapping_sub(plan.bytes, REGION_WORD_BYTES) > scope.capacity {
+    if wrapping_sub(plan.bytes, REGION_WORD_BYTES) > plan.scope.capacity {
         // Summing every site also bounds mutually exclusive paths.
         return Option::None;
     }
@@ -527,41 +572,42 @@ pub fn lower_region_handle(
             scope.fail_ty = parent.error_ty;
         }
     }
-    let mut ambient = NO_VALUE;
-    let outer = if m.region.shared {
-        m.region.scope.capability
-    } else {
-        m.region.scope.borrowed
-    };
-    if outer != 0 && m.region.scope.borrowed != m.region.scope.capability {
+    scope.inherit(in m.region.scope, m.region.shared);
+    let mut ambient = ChunkSeq::new[u64]();
+    if scope.loans.len() != 0 {
         let number = u32_at(in graph.rows, w(body.name));
         if number == 0 {
             return NO_VALUE;
         }
         let row = low.program.function(wrapping_sub(w(number), 1));
-        let brand = m.region_brand(outer);
-        let tracked = RegionScope {
-            capability: if scope.capability == outer {
-                brand
-            } else {
-                outer
-            },
-            capacity: MAX_REGION_CHARGE,
-            borrowed: scope.capability,
-            brand: brand,
-            borrowed_brand: scope.brand,
-            fail_ty: scope.fail_ty
-        };
-        if let Option::Some(usage) = region_usage(in low, row, tracked, in graph.rows) {
-            if usage.accessed {
-                scope.borrowed = tracked.capability;
-                scope.borrowed_brand = tracked.brand;
-                ambient = m.region_context(outer);
-                if ambient == NO_VALUE {
-                    return NO_VALUE;
+        let mut needed = ChunkSeq::new[RegionBinding]();
+        for i in 0..scope.loans.len() {
+            let loan = scope.loan(i);
+            if let Option::Some(usage) = region_usage(
+                in low,
+                row,
+                in scope,
+                loan.label,
+                in graph.rows
+            ) {
+                if usage.accessed {
+                    // The visible label may now be the outer binding's
+                    // unique brand. Load the pointer by its parent label.
+                    let source = if i == m.region.scope.loans.len() {
+                        m.region.scope.capability
+                    } else {
+                        m.region.scope.loan(i).label
+                    };
+                    let pointer = m.region_context(source);
+                    if pointer == NO_VALUE {
+                        return NO_VALUE;
+                    }
+                    needed.push(loan);
+                    ambient.push(pointer);
                 }
             }
         }
+        scope.loans = needed;
     }
     let kind = scalar_kind(in low, inst.ty);
     let aggregate = is_aggregate(kind);
@@ -571,12 +617,12 @@ pub fn lower_region_handle(
         || low.ast.param(ret.param_start).ty != body.result
         || scalar_kind(in low, body.result) != kind
         || !(sysv_signature(in low, body, Option::None)
-            || (scope.borrowed != 0
-                && region_only(in low, body.effects)
+            || (scope.loans.len() != 0
+                && only_region_effects(in low, body.effects)
                 && sysv_shape(in low, body)))
         || !(sysv_signature(in low, ret, Option::None)
-            || (scope.borrowed != 0
-                && region_only(in low, ret.effects)
+            || (scope.loans.len() != 0
+                && only_region_effects(in low, ret.effects)
                 && sysv_shape(in low, ret)
                 && body_uses_only_local_ops(in low, ret.name, in graph)))
     {
@@ -585,8 +631,8 @@ pub fn lower_region_handle(
     if aggregate && !region_returns_argument(in low, ret, in graph) {
         return NO_VALUE;
     }
-    let target = graph.with_region_route(body_index, scope, routing);
-    let value = handler_call(
+    let target = graph.with_region_route(body_index, in scope, routing);
+    let value = emit_handler_call(
         in low,
         owner,
         body,
@@ -595,8 +641,10 @@ pub fn lower_region_handle(
         block,
         NO_VALUE,
         kind,
-        ambient,
+        NO_VALUE,
         routing,
+        false,
+        in ambient,
         inout m
     );
     if value == NO_VALUE || aggregate {
@@ -632,31 +680,23 @@ fn region_returns_argument(in low: L, ret: FnR, in graph: CallGraph) -> bool {
 }
 
 impl Function {
-    pub fn region_brand(in self, label: u32) -> u32 {
-        if label == self.region.scope.borrowed {
-            self.region.scope.borrowed_brand
-        } else if label == self.region.scope.capability {
-            self.region.scope.brand
-        } else {
-            0
-        }
-    }
-
     pub fn region_context(inout self, label: u32) -> u64 {
-        if label != 0 && label == self.region.scope.borrowed {
-            return self.load_cell(add(self.region_home, self.region.bytes), ScalarKind::U64);
+        if label == 0 {
+            return NO_VALUE;
         }
         if self.region.shared && label == self.region.scope.capability {
-            if borrows_pair(self.region.scope) {
-                return self.load_cell(add(self.region_home, REGION_WORD_BYTES), ScalarKind::U64);
-            }
             return self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0);
         }
-        NO_VALUE
+        let index = self.region.scope.find_loan(label);
+        if index == NO_VALUE {
+            return NO_VALUE;
+        }
+        let offset = add(self.region.bytes, wrapping_mul(index, REGION_WORD_BYTES));
+        self.load_cell(add(self.region_home, offset), ScalarKind::U64)
     }
 
     pub fn is_region_call(in self, in low: L, inst: InstRow) -> bool {
-        region_call(in low, inst, self.region.scope) != RegionOp::Other
+        region_call(in low, inst, in self.region.scope) != RegionOp::Other
     }
 
     pub fn init_region(inout self) {
@@ -677,7 +717,7 @@ impl Function {
         if sym == low.ctx.world.k.region_box {
             return handle;
         }
-        let base = if receiver == self.region.scope.borrowed || self.region.shared {
+        let base = if receiver != self.region.scope.capability || self.region.shared {
             self.region_context(receiver)
         } else {
             self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0)
@@ -702,9 +742,9 @@ impl Function {
         block: u64,
         inout graph: CallGraph
     ) -> u64 {
-        let op = region_call(in low, inst, self.region.scope);
-        let receiver = region_receiver(in low, inst, self.region.scope);
-        let shared = receiver == self.region.scope.borrowed || self.region.shared;
+        let op = region_call(in low, inst, in self.region.scope);
+        let receiver = region_receiver(in low, inst, in self.region.scope);
+        let shared = receiver != self.region.scope.capability || self.region.shared;
         let used_home = add(self.region_home, REGION_USED_OFFSET);
         if op == RegionOp::Used {
             if shared {

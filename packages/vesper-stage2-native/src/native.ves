@@ -43,11 +43,10 @@ use self::wide_integer::{
     wrapping_arithmetic as wide_wrapping, mismatch as wide_mismatch
 };
 use self::region::{
-    RegionPlan, RegionScope, scoped_call_arity, region_plan, lower_region_handle, borrows_pair
+    RegionPlan, RegionBinding, scoped_call_arity, region_plan, lower_region_handle,
+    region_scope_binding
 };
-use self::ambient_region::{
-    RegionBrandPair, formal_region_brand, region_call_layout, requested_regions
-};
+use self::ambient_region::{region_call_layout, requested_regions};
 use self::sequence::{SequenceFrame, plan_sequence_uses};
 use self::sequence_builder::{lower_builder_call};
 use self::sequence_option::{sequence_option, word_row_tags};
@@ -86,13 +85,13 @@ use self::call_graph::{
     ARGUMENT_VALUE, BLOCK_INCOMING_COUNT, BLOCK_INCOMING_WORDS, BRANCH_FALSE, BRANCH_TRUE,
     BRANCH_WORDS, HANDLE_ALIASES, HANDLE_FIRST_ALIAS, HANDLE_POOL, HANDLER_BODY_PREFIX,
     HANDLER_CLAUSE_PREFIX, JUMP_ARGUMENT, JUMP_ARGUMENT_COUNT, PLAIN_READ_WORDS, READ_PATH,
-    READ_PROJECTIONS, ArithmeticExit, ArithmeticFault, CallGraph, CallTarget, ClauseCaptures,
-    FailExit, NativeImport, ReadonlyText, TailOperation, STATEFUL_RESUME_ARITY, TEXT_ORDER_FUNCTION,
-    handler_operation, arithmetic_route, body_raises, argument_root, block_bit, block_parameter,
-    body_uses_only_local_ops, call_argument, call_arity, clause_captures, capture_root,
-    capture_passes_address, direct_resumptions, enters_abort_operation, forwarded_operation,
-    handler_body, direct_call_effects, import_symbol, is_call, is_raise, lifted_function,
-    literal_successor, needs_environment, returns_operation, shared_capture_row,
+    READ_PROJECTIONS, ArithmeticExit, ArithmeticFault, CallGraph, CallTarget, RegionRoute,
+    ClauseCaptures, FailExit, NativeImport, ReadonlyText, TailOperation, STATEFUL_RESUME_ARITY,
+    TEXT_ORDER_FUNCTION, handler_operation, arithmetic_route, body_raises, argument_root, block_bit,
+    block_parameter, body_uses_only_local_ops, call_argument, call_arity, clause_captures,
+    capture_root, capture_passes_address, direct_resumptions, enters_abort_operation,
+    forwarded_operation, handler_body, direct_call_effects, import_symbol, is_call, is_raise,
+    lifted_function, literal_successor, needs_environment, returns_operation, shared_capture_row,
     starts_with_operation, tail_call, transparent_scope, uses_abort_pointer, uses_parameter,
     uses_parent_control, write_place, writes_body_capture
 };
@@ -1332,7 +1331,7 @@ fn lower_call(
         raw_name
     };
     let index = low.ast.fn_index(name);
-    let count = scoped_call_arity(in low, inst, m.region.scope);
+    let count = scoped_call_arity(in low, inst, in m.region.scope);
     if count == NO_VALUE || !supported_worker_call(in low, caller, row, inst, count, in m) {
         return NO_VALUE;
     }
@@ -1481,23 +1480,12 @@ fn lower_call(
         return lower_float_unary(in low, symbol, inst.ty, source_kind, value, inout m, inout graph);
     }
     let callee = low.ast.function(index);
-    let (ambient, other) = if indirect {
-        (0, 0)
+    let requested = if indirect {
+        region_scope_binding(0, 0)
     } else {
         requested_regions(in low, callee, m.region.scope.fail_ty)
     };
-    let brands = RegionBrandPair {
-        actual: if ambient == 0 {
-            0
-        } else {
-            m.region_brand(ambient)
-        },
-        formal: formal_region_brand(in low, callee, ambient),
-        source_label: ambient,
-        other_actual: if other == 0 { 0 } else { m.region_brand(other) },
-        other_formal: formal_region_brand(in low, callee, other),
-        other_label: other
-    };
+    let ambient = requested.loans.len() != 0;
     let result = scalar_kind(in low, inst.ty);
     let aggregate = is_aggregate(result);
     let pointer = low.program.op(inst.a);
@@ -1535,11 +1523,19 @@ fn lower_call(
         }
     } else if count != callee.param_count
         || !(sysv_signature(in low, callee, m.operation)
-            || (ambient != 0 && sysv_shape(in low, callee))
+            || (ambient && sysv_shape(in low, callee))
             || worker_call_signature(in low, callee, in m))
         || result != scalar_kind(in low, callee.result)
         || (aggregate
-            && !region_call_layout(in low, callee, in graph, brands, inst.ty, callee.result))
+            && !region_call_layout(
+                in low,
+                callee,
+                in graph,
+                in m.region.scope,
+                in requested,
+                inst.ty,
+                callee.result
+            ))
     {
         return NO_VALUE;
     }
@@ -1550,24 +1546,19 @@ fn lower_call(
         result_pointer = m.record(STACK_ADDRESS, HOME_SLOT, buffer, 0);
         arguments.push(result_pointer, 0, inout m);
     }
-    if ambient != 0 {
+    if ambient {
         if (m.handler.is_some() && m.region.scope.fail_ty == 0)
             || m.operation.is_some()
             || selection.is_some()
         {
             return NO_VALUE;
         }
-        let region = m.region_context(ambient);
-        if region == NO_VALUE {
-            return NO_VALUE;
-        }
-        arguments.push(region, 0, inout m);
-        if other != 0 {
-            let second = m.region_context(other);
-            if second == NO_VALUE {
+        for i in 0..requested.loans.len() {
+            let region = m.region_context(requested.loan(i).label);
+            if region == NO_VALUE {
                 return NO_VALUE;
             }
-            arguments.push(second, 0, inout m);
+            arguments.push(region, 0, inout m);
         }
     }
     let forwards_operation = scoped
@@ -1701,7 +1692,8 @@ fn lower_call(
                                 in low,
                                 callee,
                                 in graph,
-                                brands,
+                                in m.region.scope,
+                                in requested,
                                 product.ty,
                                 ty
                             ))
@@ -1749,19 +1741,8 @@ fn lower_call(
         m.read(add(m.arguments, pointer), block)
     } else if let Option::Some(active) = selection {
         graph.scoped_selector(index, active)
-    } else if ambient != 0 {
-        graph.with_region_route(
-            index,
-            RegionScope {
-                capability: other,
-                capacity: 0,
-                borrowed: ambient,
-                brand: brands.other_formal,
-                borrowed_brand: brands.formal,
-                fail_ty: m.region.scope.fail_ty
-            },
-            m.handler
-        )
+    } else if ambient {
+        graph.with_region_route(index, in requested, m.handler)
     } else if forwards_operation {
         match m.operation {
             Option::Some(op) => if let Option::Some(parent) = m.handler {
@@ -4243,6 +4224,7 @@ pub fn handler_call(
     routing: Option[FailExit],
     inout m: Function
 ) -> u64 {
+    let regions = ChunkSeq::new[u64]();
     emit_handler_call(
         in low,
         owner,
@@ -4255,11 +4237,12 @@ pub fn handler_call(
         environment,
         routing,
         false,
+        in regions,
         inout m
     )
 }
 
-fn emit_handler_call(
+pub fn emit_handler_call(
     in low: L,
     owner: FnR,
     callee: FnR,
@@ -4271,6 +4254,7 @@ fn emit_handler_call(
     environment: u64,
     routing: Option[FailExit],
     lexical: bool,
+    in regions: ChunkSeq[u64],
     inout m: Function
 ) -> u64 {
     let mut arguments = CallArguments::new();
@@ -4284,6 +4268,13 @@ fn emit_handler_call(
     };
     if environment != NO_VALUE {
         arguments.push(environment, 0, inout m);
+    }
+    for i in 0..regions.len() {
+        let pointer = regions.try_get(i).unwrap_or(NO_VALUE);
+        if pointer == NO_VALUE {
+            return NO_VALUE;
+        }
+        arguments.push(pointer, 0, inout m);
     }
     if lexical {
         push_abort_pointer(inout arguments, inout m);
@@ -5184,6 +5175,7 @@ fn lower_handle(
                     .push(snapshot, if is_float(kind) { abi_width(kind) } else { 0 }, inout m);
             }
         }
+        let regions = ChunkSeq::new[u64]();
         let value = emit_handler_call(
             in low,
             owner,
@@ -5196,6 +5188,7 @@ fn lower_handle(
             environment,
             Option::None,
             lexical,
+            in regions,
             inout m
         );
         if value == NO_VALUE {
@@ -5313,7 +5306,7 @@ fn lower_block(
             }
             continue;
         }
-        if inst.op == Op::Indirect && (m.region.shared || m.region.scope.borrowed != 0) {
+        if inst.op == Op::Indirect && (m.region.shared || m.region.scope.loans.len() != 0) {
             // A closed pure function cannot access a frame in its caller.
             // Region-effect closures must already have been expanded above.
             let ty = match declared_value_type(in low, row, m.arguments, low.program.op(at)) {
@@ -6346,6 +6339,16 @@ fn lower_terminator(in low: L, row: FnRow, b: BlockRow, block: u64, inout m: Fun
     true
 }
 
+// Hidden frame pointers come before source parameters. AAPCS64 puts
+// excess arguments in entry loads, after any floating argument records.
+fn incoming_integer(in m: Function, gp: u64, stack_start: u64) -> u64 {
+    if m.aarch64 && gp >= m.integer_registers {
+        add(stack_start, wrapping_sub(gp, m.integer_registers))
+    } else {
+        gp
+    }
+}
+
 fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
     // The encoder expects all floating argument records before ordinary SSA.
     let mut float_start = NO_VALUE;
@@ -6431,33 +6434,35 @@ fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
         }
         gp = inc(gp);
     }
-    if m.region.scope.borrowed != 0 {
-        m.store_cell(gp, add(m.region_home, m.region.bytes), ScalarKind::U64);
+    for i in 0..m.region.scope.loans.len() {
+        let offset = add(m.region.bytes, wrapping_mul(i, HOME_BYTES));
+        let pointer = incoming_integer(in m, gp, stack_start);
+        m.store_cell(pointer, add(m.region_home, offset), ScalarKind::U64);
         gp = inc(gp);
-        if borrows_pair(m.region.scope) {
-            m.store_cell(gp, add(m.region_home, HOME_BYTES), ScalarKind::U64);
-            gp = inc(gp);
-        }
     }
     if m.operation_environment {
         let offset = m.environment_home();
-        m.store_cell(gp, offset, ScalarKind::U64);
+        let pointer = incoming_integer(in m, gp, stack_start);
+        m.store_cell(pointer, offset, ScalarKind::U64);
         gp = inc(gp);
     }
     if m.lexical_body {
         let home = m.abort_pointer_home();
-        m.store_cell(gp, home, ScalarKind::U64);
+        let pointer = incoming_integer(in m, gp, stack_start);
+        m.store_cell(pointer, home, ScalarKind::U64);
         gp = inc(gp);
     }
     if let Option::Some(route) = m.handler {
         if needs_environment(route) {
             let offset = m.environment_home();
-            m.store_cell(gp, offset, ScalarKind::U64);
+            let pointer = incoming_integer(in m, gp, stack_start);
+            m.store_cell(pointer, offset, ScalarKind::U64);
             gp = inc(gp);
         }
         if uses_abort_pointer(route) {
             let home = m.abort_pointer_home();
-            m.store_cell(gp, home, ScalarKind::U64);
+            let pointer = incoming_integer(in m, gp, stack_start);
+            m.store_cell(pointer, home, ScalarKind::U64);
             gp = inc(gp);
         }
     }
@@ -6465,7 +6470,11 @@ fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
     if m.resumed_body() {
         gp = inc(gp);
     }
-    let mut stack = m.integer_registers;
+    let mut stack = if gp > m.integer_registers {
+        gp
+    } else {
+        m.integer_registers
+    };
     for arg in 0..m.arguments {
         let kind = m.value_kind(arg);
         let inout_arg = m.is_inout(arg);
@@ -6489,11 +6498,7 @@ fn lower_entry(in low: L, f: FnR, inout m: Function) -> bool {
             gp = inc(gp);
             cell
         } else {
-            let cell = if m.aarch64 {
-                add(stack_start, wrapping_sub(stack, m.integer_registers))
-            } else {
-                stack
-            };
+            let cell = incoming_integer(in m, stack, stack_start);
             stack = inc(stack);
             if floating {
                 m.record(BITS_TO_FLOAT, cell, 0, abi_width(kind))
@@ -6546,7 +6551,7 @@ fn lower_function(
     pure_arguments: u64,
     scoped_arguments: u64,
     selector: Option[ScopedCallable],
-    scope: Option[RegionScope],
+    scope: Option[RegionRoute],
     target_format: u8,
     symbol: u64,
     canonical_nans: bool,
@@ -6613,9 +6618,15 @@ fn lower_function(
         return ChunkSeq::new[u8]();
     }
     let region = match scope {
-        Option::Some(scope) => match region_plan(in low, row, scope, in graph.rows) {
-            Option::Some(plan) => plan,
-            Option::None => return ChunkSeq::new[u8](),
+        Option::Some(route) => {
+            let bindings = match graph.region_scope_for(route) {
+                Option::Some(bindings) => bindings,
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            match region_plan(in low, row, sink bindings, in graph.rows) {
+                Option::Some(plan) => plan,
+                Option::None => return ChunkSeq::new[u8](),
+            }
         },
         Option::None => RegionPlan::empty(),
     };
@@ -6711,7 +6722,7 @@ fn lower_function(
     if m.sequence.output.is_some() {
         m.gp_arguments = inc(m.gp_arguments);
     }
-    if m.region.scope.borrowed != 0 {
+    if m.region.scope.loans.len() != 0 {
         if (handler.is_some() && m.region.scope.fail_ty == 0)
             || operation.is_some()
             || continuation_return != NO_VALUE
@@ -6719,10 +6730,7 @@ fn lower_function(
         {
             return ChunkSeq::new[u8]();
         }
-        m.gp_arguments = inc(m.gp_arguments);
-        if borrows_pair(m.region.scope) {
-            m.gp_arguments = inc(m.gp_arguments);
-        }
+        m.gp_arguments = add(m.gp_arguments, m.region.scope.loans.len());
     }
     if operation_environment {
         m.gp_arguments = inc(m.gp_arguments);
@@ -6823,12 +6831,7 @@ fn lower_function(
     }
     m.region_home = frame_bytes;
     m.sequence_home = add(frame_bytes, m.region.bytes);
-    if m.region.scope.borrowed != 0 {
-        m.sequence_home = add(m.sequence_home, HOME_BYTES);
-        if borrows_pair(m.region.scope) {
-            m.sequence_home = add(m.sequence_home, HOME_BYTES);
-        }
-    }
+    m.sequence_home = add(m.sequence_home, wrapping_mul(m.region.scope.loans.len(), HOME_BYTES));
     frame_bytes = add(m.sequence_home, m.sequence.bytes);
     if m.string_scope.is_some() {
         m.string_home = frame_bytes;
@@ -6980,6 +6983,7 @@ pub fn compile_object(
         imports: ChunkSeq::new[u64](),
         typed_scopes: ChunkSeq::new[TypedScope](),
         pending: ChunkSeq::new[CallTarget](),
+        region_bindings: ChunkSeq::new[RegionBinding](),
         readonly_text: ChunkSeq::new[ReadonlyText](),
         scalar_handlers: ChunkSeq::new[FailExit](),
         lexical_owners: ChunkSeq::new[bool](),
