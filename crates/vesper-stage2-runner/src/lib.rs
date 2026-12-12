@@ -16,6 +16,7 @@
 
 pub mod component;
 pub mod ctl;
+mod engine;
 pub mod shared;
 pub mod sources;
 pub mod threads;
