@@ -62,7 +62,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-data::{pack_text};
 use @vesper/check-data::input::{Reader, read_ctx};
-use @vesper/check-data::names::{Names, STRUCT_BASE};
+use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY, STRUCT_BASE};
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{
     add, n32, push_decimal, stage2_heap_mark, stage2_heap_reset, u32_at, u64_at, u8_at, w
@@ -116,7 +116,9 @@ use self::unknown_types::{
     invalid_isa_entries, invalid_vector_types, type_at
 };
 use self::effects::{isa_profile_nodes, maybe_invalid_rows, unknown_signature_effects};
-use @vesper/check-core-typing::methods::{is_method, is_seq_or_slice, is_string, seq_elem};
+use @vesper/check-core-typing::methods::{
+    inherent_index, is_method, is_seq_or_slice, is_string, seq_elem
+};
 use @vesper/check-core-typing::vectors::{is_vector_intrinsic};
 use @vesper/check-core-typing::floats::{is_float_intrinsic};
 use self::linear::{
@@ -1890,6 +1892,8 @@ fn seq_method_may_lend(inout ck: Ck, ex: Ex, callee: Ex) -> bool {
     }
     !(
         is_method(in ck, callee.y, "len")
+            || (is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
+                && inherent_index(inout ck, receiver, callee.y) == NONE32)
             || is_method(in ck, callee.y, "try_get")
             || is_method(in ck, callee.y, "get")
             || is_method(in ck, callee.y, "as_slice")
@@ -3613,6 +3617,7 @@ fn checked_lowered(
     scan_len: u64,
     inout d: Diags
 ) -> ChunkSeq[u8] {
+    let telemetry_injected = scan_len < source.len() && telemetrable_injected(in source, in a);
     // Pact reports declaration failures first, whether or not the rest of the
     // module is one core typing can take (unused trait declarations are).
     let builtins = builtin_from != NO_BUILTINS;
@@ -3638,6 +3643,7 @@ fn checked_lowered(
                     in a,
                     false,
                     scan_len,
+                    telemetry_injected,
                     false,
                     NONE64,
                     inout d
@@ -3657,6 +3663,7 @@ fn checked_lowered(
                     in a,
                     true,
                     scan_len,
+                    telemetry_injected,
                     false,
                     NONE64,
                     inout d
@@ -3664,7 +3671,18 @@ fn checked_lowered(
             Option::None => (),
         }
     }
-    checked_typed(in source, in a, false, in a, false, scan_len, false, NONE64, inout d)
+    checked_typed(
+        in source,
+        in a,
+        false,
+        in a,
+        false,
+        scan_len,
+        telemetry_injected,
+        false,
+        NONE64,
+        inout d
+    )
 }
 
 // The text the second pass's spans index: the source, then each instance's
@@ -3711,6 +3729,7 @@ fn checked_pass2(
     sink b: Ast,
     in plan: InstancePlan,
     in original: Ast,
+    telemetry_injected: bool,
     inout d: Diags
 ) -> ChunkSeq[u8] {
     if !plan.ok {
@@ -3731,6 +3750,7 @@ fn checked_pass2(
         in original,
         true,
         text.len(),
+        telemetry_injected,
         true,
         NONE64,
         inout d
@@ -3777,6 +3797,7 @@ fn pass2_reason(
     in original: Ast,
     in ck: Ck,
     input_types: u64,
+    telemetry_injected: bool,
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let mut scratch = String::new();
@@ -3784,7 +3805,14 @@ fn pass2_reason(
     let outcome = mono_plan_reported(in ck, in original, inout b, input_types);
     match outcome.plan {
         Option::Some(plan) => {
-            let reason = checked_pass2(in source, sink b, in plan, in original, inout d);
+            let reason = checked_pass2(
+                in source,
+                sink b,
+                in plan,
+                in original,
+                telemetry_injected,
+                inout d
+            );
             // `dyn_metadata`: refused once the instances have checked clean.
             if is_clean_decline(in reason.as_slice())
                 && d.rows.len() == 0
@@ -4477,6 +4505,7 @@ fn checked_typed(
     in original: Ast,
     resolving: bool,
     scan_len: u64,
+    telemetry_injected: bool,
     // The module is pass 2's: instances in place of bounded functions.
     second: bool,
     // The first span past the module before this chain rewrote it (`?`,
@@ -4515,6 +4544,7 @@ fn checked_typed(
                     in rewritten,
                     false,
                     scan_len,
+                    telemetry_injected,
                     false,
                     loops,
                     inout d
@@ -4527,6 +4557,7 @@ fn checked_typed(
                 in original,
                 resolving,
                 scan_len,
+                telemetry_injected,
                 false,
                 loops,
                 inout d
@@ -4557,6 +4588,7 @@ fn checked_typed(
                         in rewritten,
                         false,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout d
@@ -4569,6 +4601,7 @@ fn checked_typed(
                     in original,
                     resolving,
                     scan_len,
+                    telemetry_injected,
                     false,
                     loops,
                     inout d
@@ -4696,6 +4729,7 @@ fn checked_typed(
                         in rewritten,
                         false,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout next
@@ -4708,6 +4742,7 @@ fn checked_typed(
                         in original,
                         resolving,
                         scan_len,
+                        telemetry_injected,
                         false,
                         loops,
                         inout next
@@ -4754,7 +4789,15 @@ fn checked_typed(
             ) {
                 return ChunkSeq::new[u8]();
             }
-            return pass2_reason(in source, in a, in original, in ck, input_types, inout d);
+            return pass2_reason(
+                in source,
+                in a,
+                in original,
+                in ck,
+                input_types,
+                telemetry_injected,
+                inout d
+            );
         }
         if diagnostic_past_source(in d, source.len()) {
             return reason_text(in REASON_MONOMORPHIZE);
@@ -4949,10 +4992,7 @@ fn checked_typed(
             // A module the builtin or `Telemetrable` items were appended to
             // does not reach the post-checks that add the rules' rows, so a
             // row of theirs declines it.
-            let injected = scan_len < source.len();
-            let telemetrable = injected
-                && beacon == TRACE_BEACON_TELEMETRABLE
-                && telemetrable_injected(in source, in a);
+            let telemetrable = telemetry_injected && beacon == TRACE_BEACON_TELEMETRABLE;
             if beacon != TRACE_BEACON_ONLY && !telemetrable {
                 return reason_text(in REASON_TRACE);
             }
@@ -5586,7 +5626,7 @@ pub fn pact_pass2_diagnostics(in source: Str) -> ChunkSeq[u64] {
             Option::Some(first) => {
                 let mut b = first;
                 let plan = plan_from_comments(inout b, in source);
-                checked_pass2(in source, sink b, in plan, in a, inout d)
+                checked_pass2(in source, sink b, in plan, in a, false, inout d)
             },
             Option::None => reason_text(in REASON_MONOMORPHIZE),
         },
