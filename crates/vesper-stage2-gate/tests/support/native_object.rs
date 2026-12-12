@@ -2233,6 +2233,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("first.ves", 42),
         ("nested.ves", 42),
         ("captured.ves", 42),
+        ("generic_copy.ves", 42),
         ("stale_key.ves", REGION_FAULT_STATUS),
         ("stale_capture.ves", REGION_FAULT_STATUS),
     ];

@@ -1810,7 +1810,15 @@ fn stage2_preserves_region_runtime_across_reclamation_and_copy_reads() {
                 .unwrap()
         };
         for name in [
-            "slots", "cycle", "storage", "unique", "partial", "first", "nested", "captured",
+            "slots",
+            "cycle",
+            "storage",
+            "unique",
+            "partial",
+            "first",
+            "nested",
+            "captured",
+            "generic_copy",
         ] {
             let component = build(&compiler, &dir, name, &source(name)).unwrap();
             assert_eq!(

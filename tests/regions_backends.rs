@@ -17,7 +17,7 @@ const REGION_FAULT_STATUS: i32 = 70;
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 17] = [
+const PROGRAMS: [(&str, &str, &str); 18] = [
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -138,6 +138,11 @@ fn main() -> i64 {
     ("first", include_str!("regions/first.ves"), "42"),
     ("nested", include_str!("regions/nested.ves"), "42"),
     ("captured", include_str!("regions/captured.ves"), "42"),
+    (
+        "generic_copy",
+        include_str!("regions/generic_copy.ves"),
+        "42",
+    ),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
