@@ -4,17 +4,31 @@ Run `aspect ci measure-verifier-coverage` with Lean 4.35.0 and the pinned Wasmti
 
 ## Measured results
 
-In the standard library, compiler and CLIF samples, ordinary verification certified **20 of 27 annotated functions (74.1%)**. Those functions account for **27 of 49 written postconditions (55.1%)** and 96 independently checked model or refutation queries. The remaining 578 functions in these samples have no postcondition. These figures leave the plan's greater-than-90% VC goal unestablished. [Versioned results](native-verifier-coverage-v1.json)
+The [third measurement](native-verifier-coverage-v3.json) verifies **38 of 45 annotated functions (84.4%)**, or **38 of all 760 sampled functions (5.0%)**. The task looks up the same path and function pairs from both historical snapshots and rejects lost members or a reduction in their clause counts.
 
-| Population | Functions | With postconditions | Verified | Postconditions in verified functions / written | Checked queries |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Standard library | 125 | 17 | 12 | 19 / 34 | 34 |
-| Compiler | 379 | 9 | 7 | 7 / 14 | 60 |
-| CLIF | 101 | 1 | 1 | 1 / 1 | 2 |
-| Certificate package | 155 | 9 | 9 | 11 / 11 | 25 |
-| **All** | **760** | **36** | **29** | **38 / 60** | **121** |
+| Cohort | Verified / annotated | Postconditions in verified functions / written | Validity queries | Model witnesses |
+| --- | ---: | ---: | ---: | ---: |
+| [Original annotations](native-verifier-coverage-v1.json) | 29 / 36 | 38 / 60 | 88 | 33 |
+| [Second measurement](native-verifier-coverage-v2.json) | 36 / 43 | 46 / 68 | 573 | 40 |
+| [Third measurement](native-verifier-coverage-v3.json) | 38 / 45 | 48 / 70 | 955 | 42 |
 
-On the original 18 functions, the ordinary CLI returned 11 verified and 7 invalid. BTree's out-of-bounds fallback read now has a checked model and goal. FlatTable's total read has a checked model and goal for each arm and rejects a changed in-bounds result. The graph fill helpers `filled32` and `filled_bool`, the stable sort's `write_next`, the lexer's `lex_step` and name resolution's `c_find` now record a checked goal for each postcondition, so they verify instead of returning `uncertified`. For `lex_step` and `c_find` the goal covers each evaluation edge; the match between the source and those edges is still checked syntactically. FlatTable's `mix` now verifies with a checked refutation. Its products by dense 64-bit constants have more gate variables than the search budget, so the root refutation derives one root unit at a time, and the independent checker builds a model's wire table once instead of on every read. All six newly specified graph and lexer helpers verify. Across all 760 functions the report records 29 verified, 7 invalid and 724 missing contracts.
+The two new lexer checks cover `is_ident` and `is_hex`. Their postconditions specify byte ranges, including underscore. The verifier substitutes a single same-width word argument into an unannotated Boolean helper and checks its body against the caller's column. A helper can use literal constants. The checker rejects ambiguous names, free variables, nested predicate calls, recursion and arithmetic outside this fragment. Each classifier produced 191 integer refutations and one integer model. Independent Lean replay accepted all 384 records. Changing either result to constant false produced E0701.
+
+| Population | Functions | With postconditions | Verified | Postconditions in verified functions / written | Validity queries | Model witnesses |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard library | 125 | 18 | 13 | 21 / 36 | 22 | 17 |
+| Compiler | 379 | 15 | 13 | 13 / 20 | 914 | 13 |
+| CLIF | 101 | 3 | 3 | 3 / 3 | 3 | 3 |
+| Certificate package | 155 | 9 | 9 | 11 / 11 | 16 | 9 |
+| **All** | **760** | **45** | **38** | **48 / 70** | **955** | **42** |
+
+Excluding the certificate package gives 29 of 36 annotated functions across 605 declarations, 37 of 59 postconditions, 939 validity queries and 33 model witnesses. This population differs from the original 36 annotations. Across all 760 declarations, 715 have no written postcondition. Seven annotated declarations with 22 postconditions have no complete manifest. The snapshot leaves `intended_vcs` null. The missing dependency is a compiler pass that enumerates all evaluation paths, callee requirements, heap transitions and loop preservation and descent obligations even when the first unsupported operation prevents lowering. The 955 checked validity queries alone cannot establish the greater-than-90% VC target.
+
+The original 18 functions still give 11 verified and seven invalid. The verifier cannot certify FlatTable insertion and removal, BTree insertion, `stable_sort`, `sort`, `parse_build` or `c_check`. The [seven remaining correspondence proofs](native-verifier-corpus.md#the-seven-remaining-public-functions) describe the missing transition for each body. For `lex_step` and `c_find`, the goals cover each evaluation edge. The match between the source and those edges is still checked syntactically.
+
+The task reports `intended_vcs` for a nonempty group of written contracts only if every annotated declaration supplied a complete, independently replayed manifest. The 742 declarations outside the original 18 include 27 annotated functions. Those 27 account for 944 validity checks and 31 model witnesses. The other 715 have no written postcondition. The 944 checks exclude all seven lowering failures, so they cannot serve as the denominator for production coverage.
+
+The new lexer contracts cover whitespace, trivia, option operators and indentation. Each rejects a constant false result. CLIF's `inc` rejects returning the unchanged argument and `set_u32` rejects an omitted store. The standard library's `saturating_add_u64` specifies both overflow and ordinary addition. Replacing saturation with unconditional wrapping addition produces a counterexample.
 
 ## Sampling frame
 

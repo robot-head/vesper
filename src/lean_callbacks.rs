@@ -29,6 +29,7 @@ struct Capture {
     arrow: Type,
     result: Type,
     slot: String,
+    direct: bool,
     carriers: Vec<Carrier>,
     lifted: BTreeMap<String, Function>,
     construction: BTreeMap<Site, (usize, String)>,
@@ -161,8 +162,11 @@ impl Capture {
         else {
             return None;
         };
+        // A Copy parameter can be stored directly in the frame. Older
+        // constructors move it through an Option slot across suspension.
         let mut slots = frame.variants.iter().flat_map(|v| &v.fields).filter(|field| {
-            matches!(&field.ty, Type::Named(n,args) if n == "Option" && matches!(args.as_slice(), [item] if item == &callback.ty))
+            (field.name == callback.name && field.ty == callback.ty)
+                || matches!(&field.ty, Type::Named(n,args) if n == "Option" && matches!(args.as_slice(), [item] if item == &callback.ty))
         });
         let slot = slots.next()?;
         if slots.next().is_some()
@@ -181,6 +185,7 @@ impl Capture {
             arrow: callback.ty.clone(),
             result: result.as_ref().clone(),
             slot: slot.name.clone(),
+            direct: slot.ty == callback.ty,
             carriers: vec![],
             lifted: BTreeMap::new(),
             construction: BTreeMap::new(),
@@ -305,8 +310,23 @@ impl Capture {
                         _ => None,
                     })
                     .collect();
-                let initialized = matches!(stores.as_slice(), [slot] if matches!(&definitions[slot].op,
-                    Op::Data(n,fields) if n=="Option::Some" && matches!(fields.as_slice(), [(_,value)] if matches!(&definitions[value].op,Op::Read{root,path,..} if root==input && path.is_empty()))));
+                let initialized = match stores.as_slice() {
+                    [slot] => {
+                        let value = match &definitions[slot].op {
+                            _ if self.direct => Some(slot),
+                            Op::Data(n, fields) if n == "Option::Some" => match fields.as_slice() {
+                                [(_, value)] => Some(value),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        value.is_some_and(|v| {
+                            matches!(&definitions[v].op,
+                            Op::Read { root, path, .. } if root == input && path.is_empty())
+                        })
+                    }
+                    _ => false,
+                };
                 if !initialized {
                     return Err(format!(
                         "Lean extraction could not trace the constructor input to {}.{}",

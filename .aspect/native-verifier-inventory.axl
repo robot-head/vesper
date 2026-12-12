@@ -372,6 +372,18 @@ def _selected_coverage(ctx, root, work, wasmtime, inventory, runtime):
         members.append(member)
     return dict(members = members, source_blobs = blobs, summary = coverage_summary(members))
 
+def _historical_cohort(ctx, root, members, snapshot):
+    previous = decode_object(ctx.std.fs.read_to_string(root + "/" + snapshot))
+    historical = previous["selected"]["members"] + previous["expansion"]["members"]
+    keys = {(m["path"], m["function"]): m["postconditions"] for m in historical if m["postconditions"]}
+    current = [m for m in members if (m["path"], m["function"]) in keys]
+    if len(keys) != previous["summary"]["with_postcondition"] or len(current) != len(keys):
+        fail("Missing or ambiguous historical coverage member in " + snapshot)
+    for m in current:
+        if m["postconditions"] < keys[(m["path"], m["function"])]:
+            fail("Lost a historical postcondition in " + m["path"] + " " + m["function"])
+    return coverage_summary(current)
+
 def _measure_coverage(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
     paths = [root_path(ctx.std.env.current_dir(), value) for value in ctx.args.tool_args]
@@ -397,10 +409,15 @@ def _measure_coverage(ctx: TaskContext) -> int:
     runtime = struct(cli = cli, root = root, exporter = cached_exporter, checker = build_receipt_checker(ctx, root, work))
     selected = _selected_coverage(ctx, root, work, wasmtime, compiled, runtime)
     expansion = expanded_coverage(ctx, root, work, wasmtime, compiled, runtime)
+    members = selected["members"] + expansion["members"]
     ctx.std.io.stdout.write(json.encode(dict(
         schema = "vesper.shipped-verifier-coverage/1", artifacts = inputs,
         selected = selected, expansion = expansion,
-        summary = coverage_summary(selected["members"] + expansion["members"]),
+        historical_cohorts = {
+            version: _historical_cohort(ctx, root, members, "docs/maintenance/native-verifier-coverage-" + version + ".json")
+            for version in ["v1", "v2"]
+        },
+        summary = coverage_summary(members),
     )) + "\n")
     return 0
 
