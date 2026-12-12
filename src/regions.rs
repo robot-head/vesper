@@ -757,6 +757,26 @@ impl Cut {
 
     fn observe(&mut self, world: &crate::check::World, value: &Expr) {
         visit_expr(value, &mut |e| {
+            // A pure closure can retain a handle without reading through
+            // it. Its function type then hides the brand, even if that
+            // closure later escapes inside an otherwise plain aggregate.
+            if let ExprKind::Closure { body, .. } = &e.kind
+                && !self.branded(world, e)
+            {
+                let free = crate::check::free_names(e);
+                let mut captures = false;
+                visit_expr(body, &mut |use_site| {
+                    if let ExprKind::Name(name) = &use_site.kind
+                        && free.contains(name)
+                        && self.branded(world, use_site)
+                    {
+                        captures = true;
+                    }
+                });
+                if captures {
+                    self.writes.push(e.span.clone());
+                }
+            }
             let can_escape = match &e.kind {
                 ExprKind::Assign(_, _, rhs) => self.branded(world, rhs),
                 ExprKind::Call { callee, args, .. } => {

@@ -655,16 +655,7 @@ fn unique_collections_transfer_every_element_once() {
 
 #[test]
 fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
-    for body in [
-        "let pair = (r.box(1), 2); r.rewind(sink m); let (x, _) = pair; r.get(x)",
-        "let x = if true { r.box(1) } else { keep }; r.rewind(sink m); r.get(x)",
-        "let x = r.box(1); let y = x; r.rewind(sink m); r.get(y)",
-        "let x = r.box(1); let (x, y) = (keep, x); r.rewind(sink m); r.get(y)",
-        "let n = r.checkpoint(); let x = r.ref(2); r.commit(sink n); r.rewind(sink m); r.get(x)",
-        "let x = r.box(1); { r.rewind(sink m); }; r.get(x)",
-        "r.set(outer, r.box(2)); r.rewind(sink m); r.get(r.get(outer))",
-        "let x = r.box(1); let moved = m; r.rewind(sink moved); r.get(x)",
-    ] {
+    for body in include_str!("regions/rewind_cases.txt").lines() {
         rejects(
             &format!(
                 "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
