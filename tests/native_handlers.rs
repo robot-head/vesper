@@ -181,29 +181,39 @@ fn generic_effects_share_code_and_preserve_aggregate_results() {
     );
 }
 
-#[test]
-fn object_copies_nested_products_out_of_the_runtime() {
-    use object::{Object, ObjectSymbol};
-    use std::{fs, process::Command};
+fn nested_product() -> check::World {
     let source = include_str!("fixtures/native_handlers/generic_record.ves")
         .replace("main()", "product()")
         .replace("(i64, bool)", "(i64, Pair[bool])")
         .replace("q.left)", "q)");
-    let w = world(&source);
+    world(&source)
+}
+
+#[test]
+fn product_objects_import_the_handler_runtime() {
+    use object::{Object, ObjectSymbol};
+    let w = nested_product();
     for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
         let (bytes, _) = vesper::native::object_for_target(&w, "product", Some(target)).unwrap();
         let file = object::File::parse(&*bytes).unwrap();
         assert!(file.symbols().any(|symbol| symbol.is_undefined()
             && symbol.name().ok() == Some(native_handlers::runtime::RUN)));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires cargo build -p vesper-fiber-abi in the test profile and a C linker"]
+fn linked_handler_executables_match_the_evaluator() {
+    use object::{Object, ObjectSymbol};
+    use std::{fs, process::Command};
     let archive = native_handlers::runtime_archive().unwrap_or_else(|| {
         Path::new(env!("CARGO_BIN_EXE_vesper")).with_file_name(native_handlers::RUNTIME_ARCHIVE)
     });
-    if !cfg!(target_os = "linux") || !archive.is_file() {
-        return;
-    }
+    assert!(archive.is_file(), "missing runtime {}", archive.display());
     let dir = std::env::temp_dir().join(format!("vesper-handler-product-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let w = nested_product();
     let object = dir.join("product.o");
     let exe = dir.join("caller");
     fs::write(
@@ -216,7 +226,7 @@ fn object_copies_nested_products_out_of_the_runtime() {
     let link = Command::new("cc")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native_handlers/caller.c"))
         .arg(&object)
-        .arg(archive)
+        .arg(&archive)
         .args(["-ldl", "-lpthread", "-lm", "-o"])
         .arg(&exe)
         .output()
@@ -227,6 +237,45 @@ fn object_copies_nested_products_out_of_the_runtime() {
         String::from_utf8_lossy(&link.stderr)
     );
     assert!(Command::new(&exe).status().unwrap().success());
+    big_stack({
+        let exe = dir.join("scalar");
+        move || {
+            for path in fixtures() {
+                // The aggregate entry uses the C output pointer checked above.
+                if path.ends_with("generic_record.ves") {
+                    continue;
+                }
+                let w = world(&fs::read_to_string(&path).unwrap());
+                let expected = evaluate(&w).parse::<i64>().unwrap();
+                let build = Command::new(env!("CARGO_BIN_EXE_vesper"))
+                    .env("VESPER_HANDLER_RUNTIME", &archive)
+                    .arg("build")
+                    .arg(&path)
+                    .arg("-o")
+                    .arg(&exe)
+                    .output()
+                    .unwrap();
+                assert!(
+                    build.status.success(),
+                    "{}: {}",
+                    path.display(),
+                    String::from_utf8_lossy(&build.stderr)
+                );
+                let bytes = fs::read(&exe).unwrap();
+                let binary = object::File::parse(&*bytes).unwrap();
+                assert!(binary.symbols().any(|s| s.is_definition() && s.name() == Ok(native_handlers::runtime::RUN)),
+                    "{} bypassed the handler ABI", path.display());
+                let status = Command::new(&exe).status().unwrap();
+                // Linux exposes only the low byte of main's result.
+                assert_eq!(
+                    status.code(),
+                    Some(i32::from(expected as u8)),
+                    "{}",
+                    path.display()
+                );
+            }
+        }
+    });
     fs::remove_dir_all(dir).unwrap();
 }
 

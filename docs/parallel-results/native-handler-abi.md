@@ -146,9 +146,17 @@ outside its lowering.
 
 ## Reproducing the checks
 
-Build the runtime archive first so the C linkage test can find it in
-`target/debug`. The host ran the x86-64 executable and checked object
-emission for AArch64. The AArch64 object was not executed.
+Build the runtime archive in the same profile as the test. The Linux
+linkage test requires the archive and a C linker. Run it explicitly with
+`--ignored` as shown below. The Native handler ABI workflow runs it on
+Linux x86-64 and Arm64 runners. The separate cross-target test checks
+the runtime import in each object without executing it.
+
+On an AMD EPYC 4344P, all 21 scalar fixtures built through `vesper build`,
+contained the runtime entry symbol, and returned the evaluator's low byte
+as their Linux exit status. The C caller checked the full nested product
+derived from `generic_record`. The JIT compared full values for all 22
+fixtures. These local runs used the `port-compiler` profile.
 
 The separate `self_host_wasm_backend::port_matches_rust` differential
 exercised the serialized interface under four configurations. It found
@@ -165,6 +173,7 @@ convention on the handler fixtures.
 cargo +1.100.0 build --locked -p vesper-fiber-abi
 cargo +1.100.0 test --locked -p vesper-fiber-abi
 cargo +1.100.0 test --locked -p vesper --test native_handlers --test native_handler_loops -- --nocapture
+cargo +1.100.0 test --locked -p vesper --test native_handlers -- linked_handler_executables_match_the_evaluator --ignored
 cargo +1.100.0 test --locked -p vesper --test native_handlers -- measure_linked_handler_programs --ignored --nocapture
 cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_first_class_handler_corpus
 cargo +1.100.0 test --locked -p vesper --profile port-compiler --test self_host_wasm_backend -- port_matches_rust --test-threads=1 --nocapture
