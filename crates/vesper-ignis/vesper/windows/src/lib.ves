@@ -14753,6 +14753,13 @@ pub linear struct NativeWorkGraph {
     mesh: bool,
     mesh_root: u64,
     mesh_rtv_heap: u64,
+    mesh_dispatch: CopyObjects,
+    mesh_width: u32,
+    mesh_height: u32,
+    mesh_terminal: u64,
+    mesh_row: ChunkSeq[u8],
+    input_address: u64,
+    input_capacity: u64,
     mesh_record_limit: u32,
 }
 
@@ -15297,6 +15304,13 @@ pub fn open_native_work_graph(
                 mesh: false,
                 mesh_root: 0,
                 mesh_rtv_heap: 0,
+                mesh_dispatch: empty_copy_objects(),
+                mesh_width: 0,
+                mesh_height: 0,
+                mesh_terminal: 0,
+                mesh_row: ChunkSeq::new[u8](),
+                input_address: 0,
+                input_capacity: 0,
                 mesh_record_limit: 0,
             }),
         Result::Err(error) => {
@@ -15558,6 +15572,13 @@ pub fn open_native_mesh_work_graph_with_limit(
                 mesh: true,
                 mesh_root: root,
                 mesh_rtv_heap: 0,
+                mesh_dispatch: empty_copy_objects(),
+                mesh_width: 0,
+                mesh_height: 0,
+                mesh_terminal: 0,
+                mesh_row: ChunkSeq::new[u8](),
+                input_address: 0,
+                input_capacity: 0,
                 mesh_record_limit: record_limit
             }),
         Result::Err(error) => {
@@ -17159,6 +17180,19 @@ fn read_mesh_target(
     extent: MeshWorkGraphExtent,
     footprint: StorageMipFootprint
 ) -> Result[ChunkSeq[u64], FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let mut pixels = ChunkSeq::new[u64]();
+    let mut row = ChunkSeq::new[u8]();
+    read_mesh_target_into(resource, extent, footprint, inout row, inout pixels)?;
+    Result::Ok(pixels)
+}
+
+fn read_mesh_target_into(
+    resource: u64,
+    extent: MeshWorkGraphExtent,
+    footprint: StorageMipFootprint,
+    inout row: ChunkSeq[u8],
+    inout pixels: ChunkSeq[u64]
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let map = IgnisWin32::decode_map_buffer(compute_method(resource, RESOURCE_MAP_SLOT)?);
     let unmap = IgnisWin32::decode_unmap_buffer(compute_method(resource, RESOURCE_UNMAP_SLOT)?);
     let (map, unmap) = match (map, unmap) {
@@ -17177,8 +17211,7 @@ fn read_mesh_target(
     if status < 0 {
         return Result::Err(FenceProbeError::CommandFailed(status));
     }
-    let mut pixels = ChunkSeq::new[u64]();
-    let mut row = ChunkSeq::new[u8]();
+    pixels.clear();
     row.resize(wrapping_mul(widen_u64(extent.width), BUFFER_BYTES), 0);
     let process = IgnisWin32::GetCurrentProcess();
     let mut complete = address != 0;
@@ -17206,7 +17239,7 @@ fn read_mesh_target(
     if !complete {
         return Result::Err(FenceProbeError::MappedMemoryAccess);
     }
-    Result::Ok(pixels)
+    Result::Ok(())
 }
 
 fn mesh_work_graph_list_iid() -> Guid {
@@ -17255,31 +17288,43 @@ fn dispatch_mesh_work_graph_target(
     id: NativeProgramId,
     in input: WorkGraphDispatchCpu,
     extent: MeshWorkGraphExtent,
-    inout copy: CopyObjects
-) -> Result[ChunkSeq[u64], FenceProbeError] eff [Ffi[IgnisWin32]] {
+    inout copy: CopyObjects,
+    inout pixels: ChunkSeq[u64]
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let device = graph.device;
-    copy.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
-    copy.fence = create_fence(device, 0)?;
-    copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
-    let iid = mesh_work_graph_list_iid();
-    copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
-    let mut desc = texel_texture_desc(TextureSubresource { mip: 0, slice: 0 });
-    desc.flags = RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    desc.width = widen_u64(extent.width);
-    desc.height = extent.height;
-    copy.intermediate = create_committed_resource(
-        device,
-        HEAP_DEFAULT,
-        RESOURCE_STATE_RENDER_TARGET,
-        in desc
-    )?;
     let footprint = storage_mip_footprint(extent.width, extent.height);
-    copy.readback = create_buffer(
-        device,
-        HEAP_READBACK,
-        RESOURCE_STATE_COPY_DEST,
-        wrapping_mul(widen_u64(footprint.row_pitch), widen_u64(extent.height))
-    )?;
+    if graph.mesh_terminal == 0 {
+        copy.queue = create_queue(device, COMMAND_LIST_DIRECT)?;
+        copy.fence = create_fence(device, 0)?;
+        copy.allocator = create_allocator(device, COMMAND_LIST_DIRECT)?;
+        let iid = mesh_work_graph_list_iid();
+        copy.list = create_list_with_iid(device, copy.allocator, COMMAND_LIST_DIRECT, in iid)?;
+        let mut desc = texel_texture_desc(TextureSubresource { mip: 0, slice: 0 });
+        desc.flags = RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        desc.width = widen_u64(extent.width);
+        desc.height = extent.height;
+        copy.intermediate = create_committed_resource(
+            device,
+            HEAP_DEFAULT,
+            RESOURCE_STATE_RENDER_TARGET,
+            in desc
+        )?;
+        copy.readback = create_buffer(
+            device,
+            HEAP_READBACK,
+            RESOURCE_STATE_COPY_DEST,
+            wrapping_mul(widen_u64(footprint.row_pitch), widen_u64(extent.height))
+        )?;
+    } else {
+        reset_retired_list(copy.allocator, copy.list)?;
+        record_legacy_transition(
+            copy.list,
+            copy.intermediate,
+            RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            RESOURCE_STATE_COPY_SOURCE,
+            RESOURCE_STATE_RENDER_TARGET
+        )?;
+    }
     let handle = mesh_target_handle(device, heap, copy.intermediate)?;
     let program = work_graph_program(in graph, id)?;
     record_mesh_work_graph(copy.list, graph.mesh_root, handle, in program, in input, extent)?;
@@ -17303,9 +17348,9 @@ fn dispatch_mesh_work_graph_target(
     destination.row_pitch = footprint.row_pitch;
     IgnisWin32::CopyTextureRegion(transfer, copy.list, in destination, 0, 0, 0, in source, 0);
     let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
-    let _ = dispatch_copy(copy, prepared, COPY_TERMINAL_VALUE)?;
+    let _ = dispatch_copy(copy, prepared, wrapping_add(graph.mesh_terminal, 1))?;
     graph.initialized = true;
-    read_mesh_target(copy.readback, extent, footprint)
+    read_mesh_target_into(copy.readback, extent, footprint, inout graph.mesh_row, inout pixels)
 }
 
 fn record_native_work_graph(
@@ -17583,6 +17628,20 @@ pub fn execute_native_mesh_work_graph_target(
     record_count: u32,
     extent: MeshWorkGraphExtent
 ) -> Result[ChunkSeq[u64], ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    let mut pixels = ChunkSeq::new[u64]();
+    execute_mesh_frame(inout graph, in records, record_count, extent, inout pixels)?;
+    Result::Ok(pixels)
+}
+
+/// Reuse retired resources when the target extent is unchanged. The caller
+/// may retain the output allocation across frames. Pixels are valid on success.
+pub fn execute_mesh_frame(
+    inout graph: NativeWorkGraph,
+    in records: Slice[u8],
+    record_count: u32,
+    extent: MeshWorkGraphExtent,
+    inout pixels: ChunkSeq[u64]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let stride = widen_u64(graph.info.first_entry_record_bytes);
     if !valid_mesh_records(in graph, record_count, records.len())
         || extent.width == 0
@@ -17594,9 +17653,25 @@ pub fn execute_native_mesh_work_graph_target(
     }
     ensure_work_graph_backing(inout graph)?;
     let id = mesh_work_graph_identifier(graph.state, graph.name)?;
-    let mut native = 0;
-    if records.len() != 0 {
-        delivery_upload(in records, inout native)?;
+    if records.len() > graph.input_capacity {
+        if !free_local_if_present(graph.input_address) {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+        graph.input_address = 0;
+        graph.input_capacity = 0;
+        delivery_upload(in records, inout graph.input_address)?;
+        graph.input_capacity = records.len();
+    } else if records.len() != 0 {
+        let mut written = 0;
+        let ok = IgnisWin32::write_process_bytes(
+            IgnisWin32::GetCurrentProcess(),
+            graph.input_address,
+            in records,
+            inout written
+        );
+        if ok == 0 || written != records.len() {
+            return Result::Err(ShaderDeliveryError::DeliveryMemory);
+        }
     }
     // This synchronous path retires the prior submission before reuse.
     if graph.mesh_rtv_heap == 0 {
@@ -17610,9 +17685,6 @@ pub fn execute_native_mesh_work_graph_target(
         {
             Result::Ok(heap) => heap,
             Result::Err(error) => {
-                if !free_local_if_present(native) {
-                    return Result::Err(ShaderDeliveryError::DeliveryRelease);
-                }
                 return Result::Err(ShaderDeliveryError::DeliveryRuntime(match error {
                     StorageNativeError::ShaderViewHeapFailed(status) =>
                         FenceProbeError::CommandFailed(status),
@@ -17627,41 +17699,48 @@ pub fn execute_native_mesh_work_graph_target(
         pad: 0,
         entry: 0,
         record_count: record_count,
-        records: native,
+        records: graph.input_address,
         stride: stride,
         tail: 0
     };
-    let mut copy = CopyObjects {
-        queue: 0,
-        fence: 0,
-        split_fence: 0,
-        allocator: 0,
-        list: 0,
-        upload: 0,
-        intermediate: 0,
-        independent: 0,
-        readback: 0
-    };
+    if graph.mesh_width != extent.width
+        || graph.mesh_height != extent.height
+        || wrapping_add(graph.mesh_terminal, 1) == D3D12_DEVICE_REMOVED_VALUE
+    {
+        let old = graph.mesh_dispatch;
+        graph.mesh_dispatch = empty_copy_objects();
+        graph.mesh_terminal = 0;
+        if !release_copy_objects(old) {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+    }
+    let mut copy = graph.mesh_dispatch;
     let result = dispatch_mesh_work_graph_target(
         inout graph,
         heap,
         id,
         in input,
         extent,
-        inout copy
+        inout copy,
+        inout pixels
     );
     if buffer_graph_completion_uncertain(in result) {
         graph.quarantined = true;
-    } else {
-        let copy_released = release_copy_objects(copy);
-        let record_released = free_local_if_present(native);
-        if !copy_released || !record_released {
+    } else if let Result::Err(_) = result {
+        graph.mesh_dispatch = empty_copy_objects();
+        graph.mesh_terminal = 0;
+        if !release_copy_objects(copy) {
             return Result::Err(ShaderDeliveryError::DeliveryRelease);
         }
+    } else {
+        graph.mesh_dispatch = copy;
+        graph.mesh_width = extent.width;
+        graph.mesh_height = extent.height;
+        graph.mesh_terminal = wrapping_add(graph.mesh_terminal, 1);
     }
     match result {
         Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
-        Result::Ok(pixels) => Result::Ok(pixels),
+        Result::Ok(_) => Result::Ok(()),
     }
 }
 
@@ -18059,6 +18138,13 @@ pub fn close_native_work_graph(
         mesh: _,
         mesh_root,
         mesh_rtv_heap,
+        mesh_dispatch,
+        mesh_width: _,
+        mesh_height: _,
+        mesh_terminal: _,
+        mesh_row: _,
+        input_address,
+        input_capacity: _,
         mesh_record_limit: _
     } = graph;
     if quarantined {
@@ -18068,8 +18154,16 @@ pub fn close_native_work_graph(
     let name_released = free_local_if_present(name);
     let root_released = release_if_present(mesh_root);
     let heap_released = release_if_present(mesh_rtv_heap);
+    let work_released = release_copy_objects(mesh_dispatch);
+    let input_released = free_local_if_present(input_address);
     release_graph_runtime(module, device, state)?;
-    if !backing_released || !name_released || !root_released || !heap_released {
+    if !backing_released
+        || !name_released
+        || !root_released
+        || !heap_released
+        || !work_released
+        || !input_released
+    {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
     Result::Ok(())
