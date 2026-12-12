@@ -76,8 +76,17 @@ outer host denied io_uring setup, so the native run used epoll.
 Cross-builds produced archives for Linux arm64, macOS arm64 and MSVC x64.
 The Linux arm64 object linked with GCC 14 and the arm64 runtime.
 QEMU user-mode execution returned 42 with the same two input words.
-This is emulation. The macOS and Windows jobs build the archive and
-exercise a real park and resume through the versioned runtime entry.
+The arm64 ticket tally returned ticket 207, two reads, 32 bytes and a
+sum of 549. The typed executable returned 42 for input 168 and reported
+`ArithOverflow` and `RuntimeError` with `DivisionByZero` for the
+overflow and empty inputs. These are emulated Linux results.
+
+`crates/vesper-pulse-rt/tests/standalone.c` links the archive with only
+the system libraries. It checks the v2 context and evidence, parks and
+resumes, and returns the same result through both exported entry points.
+It passed on Linux x86-64 and under Linux arm64 emulation. Clang produced
+Mach-O and COFF objects for this fixture. The automatic macOS and
+Windows jobs link and run it using those hosts' toolchains.
 The compiler-level executable tests require the Rust compiler crate,
 which those Stage 2 jobs exclude.
 The platform linker lists use the native libraries reported by
