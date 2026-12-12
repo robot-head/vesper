@@ -1344,6 +1344,47 @@ fn vesper_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
     decode(&entry().words(&input))
 }
 
+// These programs must run even if the broader corpus allows a decline.
+#[test]
+fn region_payloads_match_rust() {
+    for (name, source) in [
+        ("slots", include_str!("regions/slots.ves")),
+        ("cycle", include_str!("regions/cycle.ves")),
+        ("unique", include_str!("regions/unique.ves")),
+        ("storage", include_str!("regions/storage.ves")),
+        ("partial", include_str!("regions/partial.ves")),
+        ("first", include_str!("regions/first.ves")),
+        ("nested", include_str!("regions/nested.ves")),
+        ("captured", include_str!("regions/captured.ves")),
+        ("generic_copy", include_str!("regions/generic_copy.ves")),
+        ("explicit", include_str!("regions/explicit.ves")),
+        ("growth", include_str!("regions/growth.ves")),
+        ("stale_key", include_str!("regions/stale_key.ves")),
+        ("stale_growth", include_str!("regions/stale_growth.ves")),
+        ("stale_capture", include_str!("regions/stale_capture.ves")),
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{name}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{name}: {:?}",
+            checked.diagnostics
+        );
+        for &(optimize, fuel) in CONFIGS {
+            assert_eq!(
+                vesper_answer(&checked.world, optimize, fuel),
+                rust_answer(&checked.world, optimize, fuel),
+                "{name} (optimize {optimize}, fuel {fuel})"
+            );
+        }
+    }
+}
+
 #[test]
 fn run_matches_rust() {
     let mut ran = 0usize;
