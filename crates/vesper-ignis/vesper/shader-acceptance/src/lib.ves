@@ -25,7 +25,7 @@ use @vesper/ignis-windows::{
     CopyPlanBarrier, CopyPlanCommand, NativeRaytracingPipeline, ObservedQueueSignal,
     OpacityMicromap, OpacityMicromapFormat, ShaderDeliveryError, build_native_raytracing_scene,
     build_native_raytracing_scene_with_opacity, close_native_raytracing_pipeline,
-    execute_native_raygen_word, execute_native_raygen_plan,
+    execute_native_raygen_word, execute_native_raygen_plan, execute_native_raygen_frame,
     open_verified_raytracing_pipeline_with_tables, store_verified_compute_shader_database,
     verify_compute_shader_delivery
 };
@@ -83,7 +83,7 @@ const PARAMS_SCHEMA: Str = "sys library Fields(target=\"x86_64-pc-windows-msvc\"
 const SHADER: Str = "#warning Ignis_DXC_warning_fixture\ncbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RWStructuredBuffer<uint> output : register(u0); [RootSignature(\"CBV(b0), UAV(u0)\")] [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) { output[id.x] = (red + green + blue) * count; }";
 const INVALID_SHADER: Str = "[numthreads(1,1,1)] void main() { invalid_identifier(); }";
 const FILESYSTEM_SHADER: Str = "#include \"ignis-forbidden.hlsl\"\n[numthreads(1,1,1)] void main() {}";
-const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig1 PipelineConfig = { 1, RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS }; TriangleHitGroup HitGroup = { \"Filter\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit, anyhit) : write(caller, miss, closesthit, anyhit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"anyhit\")] void Filter(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += 32; IgnoreHit(); } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; static const uint ForceTwoState = 5; uint flags = blue == ForceTwoState ? RAY_FLAG_FORCE_OMM_2_STATE : RAY_FLAG_NONE; dx::HitObject hit = dx::HitObject::TraceRay(Scene, flags, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); output[DispatchRaysIndex().x] = uint2(data.value, outcome); }";
+const RAYTRACING_SHADER: Str = "GlobalRootSignature Root = { \"RootConstants(num32BitConstants=4, b0), UAV(u0), SRV(t0)\" }; RaytracingShaderConfig ShaderConfig = { 4, 8 }; RaytracingPipelineConfig1 PipelineConfig = { 1, RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS }; TriangleHitGroup HitGroup = { \"Filter\", \"Closest\" }; cbuffer Params : register(b0) { uint red; uint green; uint blue; uint count; }; RaytracingAccelerationStructure Scene : register(t0); RWStructuredBuffer<uint2> output : register(u0); struct [raypayload] MissPayload { uint value : read(caller, miss, closesthit, anyhit) : write(caller, miss, closesthit, anyhit); }; [shader(\"miss\")] void Miss(inout MissPayload data) { data.value += count; } [shader(\"anyhit\")] void Filter(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += 32; IgnoreHit(); } [shader(\"closesthit\")] void Closest(inout MissPayload data, BuiltInTriangleIntersectionAttributes attr) { data.value += count + 7; } [shader(\"raygeneration\")] void RayGen() { RayDesc ray = { float3((float)red - 2.0,0,0), 0.0, float3(0,0,1), 1.0 }; MissPayload data; data.value = (red + green + blue) * count; static const uint ForceTwoState = 5; uint flags = blue == ForceTwoState ? RAY_FLAG_FORCE_OMM_2_STATE : RAY_FLAG_NONE; dx::HitObject hit = dx::HitObject::TraceRay(Scene, flags, 0xff, 0, 1, 0, ray, data); uint outcome = hit.IsHit() ? asuint(hit.GetRayTCurrent()) : count; dx::MaybeReorderThread(hit, count, 2); dx::HitObject::Invoke(hit, data); uint pixel = DispatchRaysIndex().y * DispatchRaysDimensions().x + DispatchRaysIndex().x; output[pixel] = uint2(data.value + pixel, outcome); }";
 // The pinned DXC reflects the payload and triangle attributes ahead of Params.
 const RAYTRACING_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, Params, 0, 3)";
 const RAYTRACING_WRONG_ANNOTATION: Str = "@hlsl_sm69(lib_6_9, WrongParams, 0, 3)";
@@ -92,6 +92,8 @@ const MISS_EXPORT: Str = "Miss";
 const HIT_GROUP_EXPORT: Str = "HitGroup";
 const CLOSEST_HIT_EXPORT: Str = "Closest";
 const RAYGEN_EXPECTED: u64 = 0x000000040000001c;
+const RAY_FRAME_WIDTH: u32 = 33;
+const RAY_FRAME_HEIGHT: u32 = 3;
 const RAYGEN_PLAN_EXPECTED: u64 = 0x3f0000000000001b;
 const RAYGEN_TRANSPARENT_PLAN_EXPECTED: u64 = 0x0000000200000014;
 const RAYGEN_UNKNOWN_PLAN_EXPECTED: u64 = 0x0000000200000034;
@@ -309,6 +311,7 @@ fn verify_raytracing_library(
     if built != Result::Ok(()) {
         result = RAYTRACING_SCENE_ERROR;
     } else {
+        let mut pixels = ChunkSeq::new[u64]();
         // Change the ray after reset so stale readback cannot pass.
         for iteration in 0..2 {
             let expected = if iteration == 0 {
@@ -330,6 +333,29 @@ fn verify_raytracing_library(
                 } else {
                     RAYTRACING_PLAN_ERROR
                 };
+                break;
+            }
+            if execute_native_raygen_frame(
+                inout pipeline,
+                in constants.as_slice(),
+                RAY_FRAME_WIDTH,
+                RAY_FRAME_HEIGHT,
+                inout pixels
+            )
+                != Result::Ok(())
+                || pixels.len()
+                    != wrapping_mul(widen_u64(RAY_FRAME_WIDTH), widen_u64(RAY_FRAME_HEIGHT))
+            {
+                result = RAYTRACING_PLAN_ERROR;
+                break;
+            }
+            for i in 0..pixels.len() {
+                if pixels.try_get(i) != Option::Some(wrapping_add(expected, i)) {
+                    result = RAYTRACING_PLAN_ERROR;
+                    break;
+                }
+            }
+            if result != 0 {
                 break;
             }
             if !verify_raygen_plan(
