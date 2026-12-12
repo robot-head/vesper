@@ -24,10 +24,25 @@ unsafe extern "C" {
     fn vesper_hybrid_native_backend_seq_free(seq: i64) -> i64;
     fn vesper_hybrid_native_backend_live_allocations() -> i64;
     fn vesper_hybrid_native_backend_box_new(size: i64) -> i64;
+    fn vesper_hybrid_native_backend_aarch64_darwin_function(words: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_aarch64_darwin_relocatable_block(words: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_aarch64_eh_frame(
+        functions: *mut u64,
+        programs: *mut u64,
+    ) -> i64;
     fn vesper_hybrid_native_backend_aarch64_elf_object(words: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_aarch64_integer_leaf(words: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_aarch64_relocatable_block(words: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_aarch64_system_v_function(words: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_elf_object_with_unwind(
+        words: *mut u64,
+        bytes: *mut u64,
+        aarch64: i64,
+        functions: *mut u64,
+        programs: *mut u64,
+    ) -> i64;
     fn vesper_hybrid_native_backend_macho_object(words: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_riscv64_elf_object(words: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_x86_64_coff_object(words: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_x86_64_eh_frame(functions: *mut u64, programs: *mut u64)
     -> i64;
@@ -35,6 +50,7 @@ unsafe extern "C" {
     fn vesper_hybrid_native_backend_x86_64_integer_block(words: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_x86_64_relocatable_block(words: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_x86_64_system_v_function(words: *mut u64) -> i64;
+    fn vesper_hybrid_native_backend_x86_64_windows_dwarf_function(words: *mut u64) -> i64;
     fn vesper_hybrid_native_backend_x86_64_windows_function(words: *mut u64) -> i64;
 }
 
@@ -48,6 +64,41 @@ pub const RUNTIME: vesper_port_abi::SeqRuntime = vesper_port_abi::SeqRuntime {
 pub fn live_allocations() -> i64 {
     // SAFETY: the function only reads two counters.
     unsafe { vesper_hybrid_native_backend_live_allocations() }
+}
+
+/// Calls `aarch64_darwin_function` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_aarch64_darwin_function`).
+pub fn aarch64_darwin_function(words: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_aarch64_darwin_function` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| unsafe {
+        vesper_hybrid_native_backend_aarch64_darwin_function(view_words)
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `aarch64_darwin_relocatable_block` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_aarch64_darwin_relocatable_block`).
+pub fn aarch64_darwin_relocatable_block(words: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_aarch64_darwin_relocatable_block` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| unsafe {
+        vesper_hybrid_native_backend_aarch64_darwin_relocatable_block(view_words)
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `aarch64_eh_frame` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_aarch64_eh_frame`).
+pub fn aarch64_eh_frame(functions: &[u64], programs: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_aarch64_eh_frame` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(functions, |view_functions| {
+        vesper_port_abi::with_slice(programs, |view_programs| unsafe {
+            vesper_hybrid_native_backend_aarch64_eh_frame(view_functions, view_programs)
+        })
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `aarch64_elf_object` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_aarch64_elf_object`).
@@ -85,6 +136,46 @@ pub fn aarch64_relocatable_block(words: &[u64]) -> Vec<u8> {
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
+/// Calls `aarch64_system_v_function` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_aarch64_system_v_function`).
+pub fn aarch64_system_v_function(words: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_aarch64_system_v_function` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| unsafe {
+        vesper_hybrid_native_backend_aarch64_system_v_function(view_words)
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `elf_object_with_unwind` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_elf_object_with_unwind`).
+pub fn elf_object_with_unwind(
+    words: &[u64],
+    bytes: &[u8],
+    aarch64: bool,
+    functions: &[u64],
+    programs: &[u8],
+) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_elf_object_with_unwind` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| {
+        vesper_port_abi::with_slice(bytes, |view_bytes| {
+            vesper_port_abi::with_slice(functions, |view_functions| {
+                vesper_port_abi::with_slice(programs, |view_programs| unsafe {
+                    vesper_hybrid_native_backend_elf_object_with_unwind(
+                        view_words,
+                        view_bytes,
+                        aarch64 as i64,
+                        view_functions,
+                        view_programs,
+                    )
+                })
+            })
+        })
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
 /// Calls `macho_object` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_macho_object`).
 pub fn macho_object(words: &[u64], bytes: &[u8]) -> Vec<u8> {
     // SAFETY: `vesper_hybrid_native_backend_macho_object` has exactly this signature in the export ABI; every
@@ -93,6 +184,19 @@ pub fn macho_object(words: &[u64], bytes: &[u8]) -> Vec<u8> {
     let raw = vesper_port_abi::with_slice(words, |view_words| {
         vesper_port_abi::with_slice(bytes, |view_bytes| unsafe {
             vesper_hybrid_native_backend_macho_object(view_words, view_bytes)
+        })
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `riscv64_elf_object` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_riscv64_elf_object`).
+pub fn riscv64_elf_object(words: &[u64], bytes: &[u8]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_riscv64_elf_object` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| {
+        vesper_port_abi::with_slice(bytes, |view_bytes| unsafe {
+            vesper_hybrid_native_backend_riscv64_elf_object(view_words, view_bytes)
         })
     });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
@@ -166,6 +270,17 @@ pub fn x86_64_system_v_function(words: &[u64]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(words, |view_words| unsafe {
         vesper_hybrid_native_backend_x86_64_system_v_function(view_words)
+    });
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `x86_64_windows_dwarf_function` of the Vesper library `hybrid_native_backend` (`vesper_hybrid_native_backend_x86_64_windows_dwarf_function`).
+pub fn x86_64_windows_dwarf_function(words: &[u64]) -> Vec<u8> {
+    // SAFETY: `vesper_hybrid_native_backend_x86_64_windows_dwarf_function` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(words, |view_words| unsafe {
+        vesper_hybrid_native_backend_x86_64_windows_dwarf_function(view_words)
     });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }

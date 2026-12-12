@@ -5,20 +5,20 @@ use self::x86_64::{
     ALU_OR_EXTENSION, ALU_SUB_EXTENSION, ALU_XOR_EXTENSION, ALL_REGISTER_BITS, AND_RM_R64,
     ARGUMENTS, BYTE_BITS, DWORD_BITS, QWORD_BITS, WORD_BITS, CC_A, CC_AE, CC_B, CC_BE, CC_E, CC_G,
     CC_GE, CC_L, CC_LE, CC_NE, CC_O, AtomicMemory, AtomicUpdate, FixedArithmetic, Instruction,
-    NEG_EXTENSION, NOT_EXTENSION, OR_RM_R64, R10, R11, RAX, RDX, RSP, SAR_EXTENSION, SHL_EXTENSION,
-    SHR_EXTENSION, SBB_RM_R64, SUB_RM_R64, UNASSIGNED, XOR_RM_R64, ALL_REGISTER_CODES,
-    REGISTER_CODES, arg_register, emit, emit_direct_call, emit_direct_jump, emit_indirect_call,
-    emit_reference_call, emit_jump_table, emit_jump_table_entry, emit_symbol_address,
-    callee_saved_registers, find_callee_saved_register, find_register, fits_signed_byte,
-    patch_forward_branch, patch_relative_branch, patch_relative_offset, register_bit, home_register,
-    xmm_home_register, HOME_REGISTERS, cheap_immediate, move_constant, store_immediate,
-    store_immediate_fits, VECTOR_BITS, PAND, POR, PXOR, PackedInteger, PackedRelation,
-    packed_integer_opcode, BitOperation, Rounding, PackedShift, ROL_EXTENSION, ROR_EXTENSION,
-    WIN64_ARGUMENTS, win64_arg_register, win64_reserved_registers, WIN64_XMM_LEFT_SCRATCH,
-    WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK
+    NEG_EXTENSION, NOT_EXTENSION, OR_RM_R64, R10, R11, RAX, RBP, RDX, RSP, SAR_EXTENSION,
+    SHL_EXTENSION, SHR_EXTENSION, SBB_RM_R64, SUB_RM_R64, UNASSIGNED, XOR_RM_R64,
+    ALL_REGISTER_CODES, REGISTER_CODES, arg_register, emit, emit_direct_call, emit_direct_jump,
+    emit_indirect_call, emit_reference_call, emit_jump_table, emit_jump_table_entry,
+    emit_symbol_address, callee_saved_registers, find_callee_saved_register, find_register,
+    fits_signed_byte, patch_forward_branch, patch_relative_branch, patch_relative_offset,
+    register_bit, home_register, xmm_home_register, HOME_REGISTERS, cheap_immediate, move_constant,
+    store_immediate, store_immediate_fits, VECTOR_BITS, PAND, POR, PXOR, PackedInteger,
+    PackedRelation, packed_integer_opcode, BitOperation, Rounding, PackedShift, ROL_EXTENSION,
+    ROR_EXTENSION, WIN64_ARGUMENTS, win64_arg_register, win64_reserved_registers,
+    WIN64_XMM_LEFT_SCRATCH, WIN64_XMM_RIGHT_SCRATCH, WIN64_NONVOLATILE_XMM_MASK
 };
 use @vesper/codegen-freestanding::util::{push16};
-use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, system_v_program};
+use self::dwarf::{EVENT_ENTER, EVENT_LEAVE, EVENT_RESUME, EVENT_SAVE, cfi_event, system_v_program};
 
 // Integer block opcodes shared with src/native_machine.rs.
 pub const CONSTANT: u64 = 0;
@@ -231,6 +231,8 @@ pub const VECTOR_INTEGER_MIN_MAX: u64 = 206;
 pub const VECTOR_WIDEN: u64 = 207;
 pub const VECTOR_NARROW: u64 = 208;
 pub const VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
+// Read the physical register, including when the ABI leaves it unchanged.
+pub const READ_FRAME_POINTER: u64 = 210;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
 const POWER_NEGATIVE: u64 = 0x80;
@@ -1010,6 +1012,7 @@ fn reads_left(in record: Record) -> bool {
         && op != VECTOR_CONSTANT
         && op != STACK_SLOT
         && op != STACK_POINTER
+        && op != READ_FRAME_POINTER
         && op != STACK_ADDRESS
         && op != STACK_LOAD
         && op != FLOAT_STACK_LOAD
@@ -1664,6 +1667,7 @@ fn find_last_reads(
         if (record.op > BYTE_SWAP
             && record.op != FUNCTION_GOT
             && record.op != STACK_POINTER
+            && record.op != READ_FRAME_POINTER
             && record.op != FLOAT_TO_INTEGER_TRUNC
             && !is_float_to_integer(record.op)
             && !is_conditional_trap(record.op)
@@ -1851,7 +1855,7 @@ fn find_last_reads(
         if is_conditional_trap(record.op) && (record.right != 0 || record.extra != 0) {
             return Option::None;
         }
-        if record.op == STACK_POINTER {
+        if record.op == STACK_POINTER || record.op == READ_FRAME_POINTER {
             if record.left != 0 || record.right != 0 || record.extra != 0 {
                 return Option::None;
             }
@@ -2322,6 +2326,7 @@ fn allocate(
     let mut saved_masks = ChunkSeq::new[u32]();
     let mut save_slots: u64 = 0;
     let mut has_calls = false;
+    let mut next_call: u64 = 0;
     for argument in 0..arguments {
         if argument < register_arguments {
             let reg = if windows_abi {
@@ -2462,8 +2467,25 @@ fn allocate(
                 continue;
             }
         }
+        // A load cannot be rematerialized after a call that might change
+        // its source. Keep it in a nonvolatile register when available.
+        // Advance this cursor only for loads; the tape is scanned once.
+        let mut preserved = UNASSIGNED;
+        if record.op == LOAD && result_live {
+            if next_call <= index {
+                next_call = wrapping_add(index, 1);
+                while next_call < count && !is_call(read_record(in words, next_call).op) {
+                    next_call = wrapping_add(next_call, 1);
+                }
+            }
+            if next_call < count && end > wrapping_add(arguments, next_call) {
+                preserved = find_callee_saved_register(used);
+            }
+        }
         // The retry can use unused nonvolatile registers before spilling.
-        let register = if register == UNASSIGNED && spills && !floating && result_live {
+        let register = if preserved != UNASSIGNED {
+            preserved
+        } else if register == UNASSIGNED && spills && !floating && result_live {
             find_callee_saved_register(used)
         } else {
             register
@@ -2740,13 +2762,6 @@ fn emit_return(
     emit_frame_leave(inout output, in allocation, inout cfi);
     emit(inout output, in Instruction::Return);
     cfi_resume(inout cfi, output.len());
-}
-
-fn cfi_event(inout cfi: ChunkSeq[u64], kind: u64, offset: u64, first: u64, second: u64) {
-    cfi.push(kind);
-    cfi.push(offset);
-    cfi.push(first);
-    cfi.push(second);
 }
 
 fn cfi_resume(inout cfi: ChunkSeq[u64], offset: u64) {
@@ -3057,7 +3072,8 @@ fn preserve_registers(
 fn emit_win64_prologue(
     inout r#out: ChunkSeq[u8],
     in allocation: Allocation,
-    inout unwind: ChunkSeq[u8]
+    inout unwind: ChunkSeq[u8],
+    inout cfi: ChunkSeq[u64]
 ) -> bool {
     let size = widen_u64(allocation.frame_size);
     let saved = allocation.callee_save_mask;
@@ -3071,6 +3087,7 @@ fn emit_win64_prologue(
         return false;
     }
     emit(inout r#out, in Instruction::FrameEnter(allocation.frame_size));
+    cfi_event(inout cfi, EVENT_ENTER, r#out.len(), size, 0);
     let stack_end = wrapping_u8(r#out.len());
     let mut saves = ChunkSeq::new[Win64Save]();
     let mut gp_slot = allocation.callee_save_frame;
@@ -3094,6 +3111,7 @@ fn emit_win64_prologue(
                 (slot, slot / SPILL_SLOT_BYTES, QWORD_BITS, WIN64_UNWIND_SAVE_NONVOL, reg)
             };
             emit(inout r#out, in Instruction::Store(reg, RSP, wrapping_u32(slot), width));
+            cfi_event(inout cfi, EVENT_SAVE, r#out.len(), widen_u64(reg), slot);
             saves.push(Win64Save {
                 code_end: wrapping_u8(r#out.len()),
                 operation: wrapping_shl_u8(register, WIN64_UNWIND_INFO_SHIFT) | opcode,
@@ -3436,7 +3454,18 @@ pub fn encode_system_v_function(
     inout relocations: ChunkSeq[u64],
     inout program: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
-    if (word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0 {
+    encode_dwarf_function(in words, false, inout relocations, inout program)
+}
+
+// The fiber loader reads DWARF on every host. For Win64, collect the
+// register stores from the very prologue used to write UNWIND_INFO.
+pub fn encode_dwarf_function(
+    in words: Slice[u64],
+    windows: bool,
+    inout relocations: ChunkSeq[u64],
+    inout program: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    if ((word_at(in words, ARGUMENT_COUNT) & WINDOWS_ABI) != 0) != windows {
         return ChunkSeq::new[u8]();
     }
     let mut unwind = ChunkSeq::new[u8]();
@@ -3446,11 +3475,11 @@ pub fn encode_system_v_function(
         true,
         inout relocations,
         true,
-        false,
+        windows,
         inout unwind,
         inout cfi
     );
-    let frame_program = system_v_program(in cfi.as_slice(), code.len());
+    let frame_program = system_v_program(in cfi.as_slice(), code.len(), false);
     program.extend(in frame_program.as_slice());
     code
 }
@@ -4022,7 +4051,7 @@ fn encode_block_pass(
 
     let mut output = ChunkSeq::new[u8]();
     if windows_abi && windows_frames {
-        if !emit_win64_prologue(inout output, in allocation, inout unwind) {
+        if !emit_win64_prologue(inout output, in allocation, inout unwind, inout cfi) {
             return ChunkSeq::new[u8]();
         }
     } else {
@@ -4448,6 +4477,8 @@ fn encode_block_pass(
             );
         } else if record.op == STACK_POINTER {
             emit(inout output, in Instruction::Move(destination, RSP));
+        } else if record.op == READ_FRAME_POINTER {
+            emit(inout output, in Instruction::Move(destination, RBP));
         } else if is_symbol(record.op) {
             let kind = match record.op {
                 FUNCTION_GOT => if windows_abi {
