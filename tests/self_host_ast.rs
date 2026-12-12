@@ -1956,6 +1956,8 @@ fn parse_words_restores_cst_diagnostics_and_ast() {
         "fn delayed(in value: Later[k, ]) {}",
         "struct Later[T] { value: T } fn nominal(in value: Later[u8]) {}",
         "fn proof() { ghost /* retain */ true }",
+        "@proof /* helper */ fn release(sink t: Ticket) { let Ticket {} = t; }",
+        "@proof fn identity(in proof: bool) -> bool { proof }",
         "@0 linear struct Slot[@n: u32] {} fn close[@i: u32](@0 sink token: Slot[@i]) { let @0 Slot {} = token; }",
         "fn f(@0 n: u32, x: u64) -> @0 u32 { n } fn g() { let @0 x = f(@0 1, 2); }",
         "fn use_len[@n: usize](in xs: Slice[u8, @n]) { let @0 size = n; }",
