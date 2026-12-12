@@ -4,7 +4,7 @@
 
 use @vesper-std/hash::blake3::{Digest, blake3_derive_key};
 
-const TREE_DOMAIN: Str = "Vesper Ignis HLSL syntax v1";
+const TREE_DOMAIN: Str = "Vesper Ignis HLSL syntax v2";
 const OPAQUE_DOMAIN: Str = "Vesper Ignis HLSL preprocessing input v1";
 const TREE_END: u8 = 0;
 const WORD_NODE: u8 = 1;
@@ -16,6 +16,7 @@ const INDEX_NODE: u8 = 6;
 const END_GROUP: u8 = 7;
 const STATEMENT_END: u8 = 8;
 const ARGUMENT_END: u8 = 9;
+const NUMBER_NODE: u8 = 10;
 const NUL: u8 = 0;
 const TAB: u8 = 9;
 const LF: u8 = 10;
@@ -27,22 +28,30 @@ const SINGLE_QUOTE: u8 = 39;
 const LEFT_PAREN: u8 = 40;
 const RIGHT_PAREN: u8 = 41;
 const STAR: u8 = 42;
+const PLUS: u8 = 43;
 const COMMA: u8 = 44;
+const MINUS: u8 = 45;
+const DOT: u8 = 46;
 const SLASH: u8 = 47;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const SEMICOLON: u8 = 59;
 const UPPER_A: u8 = 65;
+const UPPER_E: u8 = 69;
+const UPPER_P: u8 = 80;
 const UPPER_Z: u8 = 90;
 const LEFT_BRACKET: u8 = 91;
 const ESCAPE: u8 = 92;
 const RIGHT_BRACKET: u8 = 93;
 const UNDERSCORE: u8 = 95;
 const LOWER_A: u8 = 97;
+const LOWER_E: u8 = 101;
+const LOWER_P: u8 = 112;
 const LOWER_Z: u8 = 122;
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
 const COMMENT_PAIR: u64 = 2;
+const FIRST_NON_ASCII: u8 = 128;
 
 fn word(c: u8) -> bool {
     (c >= UPPER_A && c <= UPPER_Z)
@@ -57,6 +66,8 @@ fn whitespace(c: u8) -> bool {
 
 fn punctuation(c: u8) -> bool {
     c != NUL
+        && c < FIRST_NON_ASCII
+        && c != DOT
         && c != SLASH
         && c != ESCAPE
         && c != DIRECTIVE
@@ -72,6 +83,23 @@ fn punctuation(c: u8) -> bool {
         && c != COMMA
         && !whitespace(c)
         && !word(c)
+}
+
+// A preprocessing number includes its decimal points and any sign
+// immediately after e/E or p/P. DXC decides whether that spelling is a
+// valid literal. Trivia cannot split one number without changing its tree.
+fn number_end(in source: Slice[u8], start: u64) -> u64 {
+    let mut pos = wrapping_add(start, 1);
+    let mut exponent = false;
+    while pos < source.len() {
+        let c = source.try_get(pos).unwrap_or(NUL);
+        if !word(c) && c != DOT && !(exponent && (c == PLUS || c == MINUS)) {
+            break;
+        }
+        exponent = c == LOWER_E || c == UPPER_E || c == LOWER_P || c == UPPER_P;
+        pos = wrapping_add(pos, 1);
+    }
+    pos
 }
 
 fn quoted_end(in source: Slice[u8], start: u64, delimiter: u8) -> Option[u64] {
@@ -127,9 +155,15 @@ fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
         let c = source.try_get(start)?;
         pos = wrapping_add(pos, 1);
         let next = source.try_get(pos).unwrap_or(NUL);
-        if c == DIRECTIVE || c == ESCAPE || c == NUL {
-            // Macro stringification, token pasting and splices are sensitive
-            // to spelling. Never approximate preprocessing on the host.
+        if c == DIRECTIVE
+            || c == ESCAPE
+            || c == NUL
+            || c >= FIRST_NON_ASCII
+            || (c == UNDERSCORE && next == UNDERSCORE)
+            || (c == DOT && next == DOT)
+        {
+            // Keep full spelling for directives, line splices, builtins
+            // such as __LINE__, and lexical extensions left to DXC.
             return Option::None;
         } else if whitespace(c) {
             continue;
@@ -157,9 +191,17 @@ fn tree_digest(in source: Slice[u8]) -> Option[Digest] {
             if c == SINGLE_QUOTE || c == DOUBLE_QUOTE {
                 pos = quoted_end(in source, start, c)?;
                 tree.push(QUOTED_NODE);
+            } else if (c >= ZERO && c <= NINE) || (c == DOT && next >= ZERO && next <= NINE) {
+                pos = number_end(in source, start);
+                tree.push(NUMBER_NODE);
             } else if word(c) {
                 while word(source.try_get(pos).unwrap_or(NUL)) {
                     pos = wrapping_add(pos, 1);
+                }
+                let following = source.try_get(pos).unwrap_or(NUL);
+                if following == DOUBLE_QUOTE || following == SINGLE_QUOTE {
+                    // Literal prefixes must stay attached to their quotes.
+                    return Option::None;
                 }
                 tree.push(WORD_NODE);
             } else {
@@ -189,6 +231,22 @@ pub fn hlsl_ast_digest(in source: Slice[u8]) -> Digest {
 }
 
 test {
+    fn test_hlsl_numeric_token_boundaries() -> bool {
+        hlsl_ast_digest(in "1.0f".as_bytes()) != hlsl_ast_digest(in "1 . 0f".as_bytes())
+            && hlsl_ast_digest(in "x=.5".as_bytes()) != hlsl_ast_digest(in "x=. 5".as_bytes())
+            && hlsl_ast_digest(in "1e-3".as_bytes()) != hlsl_ast_digest(in "1e/**/-3".as_bytes())
+            && hlsl_ast_digest(in "0x1.fp+2".as_bytes())
+                != hlsl_ast_digest(in "0x1.fp +2".as_bytes())
+            && hlsl_ast_digest(in "x=.5".as_bytes()) == hlsl_ast_digest(in "x = .5".as_bytes())
+    }
+
+    fn test_hlsl_macro_and_operator_boundaries() -> bool {
+        hlsl_ast_digest(in "__LINE__".as_bytes()) != hlsl_ast_digest(in "\n__LINE__".as_bytes())
+            && hlsl_ast_digest(in "a>=b".as_bytes()) != hlsl_ast_digest(in "a> =b".as_bytes())
+            && hlsl_ast_digest(in "a/=b".as_bytes()) != hlsl_ast_digest(in "a/ =b".as_bytes())
+            && hlsl_ast_digest(in "L\"x\"".as_bytes()) != hlsl_ast_digest(in "L \"x\"".as_bytes())
+    }
+
     fn test_hlsl_groups_and_comments() -> bool {
         let a = hlsl_ast_digest(in "float f(){return v[0];}".as_bytes());
         let b = hlsl_ast_digest(in "float /* } */ f() { // (\n return v[0]; }".as_bytes());
