@@ -762,6 +762,33 @@ fn finalizers_run_lifo_and_taken_values_are_not_finalized() {
 }
 
 #[test]
+fn relocated_and_frozen_slots_do_not_carry_finalizers_into_reuse() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut region = Region::new(RegionConfig::bounded(4096)).unwrap();
+    let first = region.checkpoint().unwrap();
+    let mut values = region.vec_with_capacity::<Tracked>(1).unwrap();
+    region.vec_push(&mut values, tracked(1, &log)).unwrap();
+    // A live intervening allocation forces the vector off its original slot.
+    region.alloc_bytes(8, 1).unwrap();
+    region.vec_push(&mut values, tracked(2, &log)).unwrap();
+    let frozen = region.vec_freeze(values).unwrap();
+    region.rewind(first).unwrap();
+    assert_eq!(*log.borrow(), [2, 1]);
+
+    let next = region.checkpoint().unwrap();
+    let bytes = region.alloc_bytes_copy(b"second", 1).unwrap();
+    let value = region.alloc_value(tracked(3, &log)).unwrap();
+    let linear = region.alloc_linear_bytes(8, 8).unwrap();
+    assert_eq!(region.slice_len(&frozen), Err(HandleError::Stale));
+    assert_eq!(region.bytes(&bytes).unwrap(), b"second");
+    assert_eq!(region.get(&value).unwrap().id, 3);
+    assert_eq!(region.stats().live_linear, 1);
+    region.release_bytes(linear).unwrap();
+    region.rewind(next).unwrap();
+    assert_eq!(*log.borrow(), [2, 1, 3]);
+}
+
+#[test]
 fn live_linear_payloads_block_rewind_and_reset() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let (mut r, _) = counting(small(4096));
