@@ -6900,7 +6900,9 @@ pub(crate) fn contains_capability(t: &Type, cap: &Effect) -> bool {
             effects,
             ..
         } => {
-            effects.instances.iter().any(|e| e.label == cap.label)
+            effects.instances.iter().any(|e| {
+                e.label == cap.label || e.args.iter().any(|t| contains_capability(t, cap))
+            })
                 || params.iter().any(|(_, t)| contains_capability(t, cap))
                 || contains_capability(result, cap)
         }

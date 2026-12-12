@@ -7,6 +7,8 @@
 // typing.
 
 use @vesper/check-data::names::{REGION_OPERATIONS};
+use @vesper/check-data::world::{normalize_regions};
+use @vesper/check-data::types::{vars_new};
 use @vesper/check-data::util::{add, n32, u32_at, w};
 use @vesper/check-data::types::{EffNode, Types, default_type, TyKind, TyMode};
 use self::exprs::{
@@ -204,76 +206,21 @@ fn tiled_label(in ck: Ck, ty: u32) -> u32 {
     row_label(in ck, item(in ck.ctx.types, add(w(node.a), TILED_REGION_ARG)))
 }
 
-// The source label (symbol + 1) a region argument spells: a plain name
-// `r`, or the parser's row variable `r`; 0 for another type.
-fn source_label(in ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.n == 0 {
-        return wrapping_add(node.name, 1);
-    }
-    if node.kind == TyKind::Row {
-        let row = ck.ctx.types.row(node.r2);
-        if row.n == 0 {
-            return row.tail;
-        }
-    }
-    0
-}
-
-// `Checker::region_annotation` (`regions::normalize` with the capability
-// aliases): source region labels in `ty` become capability rows.
+// The checker stores labels as symbol + 1. A later binding shadows the
+// earlier one even in a function's nested effect arguments.
 pub fn region_annotation(inout ck: Ck, ty: u32) -> u32 {
-    let node = ck.ctx.types.node(ty);
-    if node.kind == TyKind::Named && node.n != 0 {
-        let mut args: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            args.push(region_annotation(inout ck, t));
-        }
-        let handle = ck.ctx.world.k.region_handle(node.name);
-        if handle {
-            let source = source_label(in ck, u32_at(in args, 0));
-            let cap = if source == 0 {
-                0
-            } else {
-                lookup_alias(in ck, source)
-            };
-            if cap != 0 {
-                let row = region_row(inout ck, cap);
-                let ok = args.try_set(0, row);
-            }
-        }
-        return ck.ctx.types.named(node.name, in args);
+    if ck.alias_from.len() == 0 {
+        return ty;
     }
-    if node.kind == TyKind::Tuple {
-        let mut parts: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            parts.push(region_annotation(inout ck, t));
+    let mut labels = vars_new();
+    for i in 0..ck.alias_from.len() {
+        let source = u32_at(in ck.alias_from, i);
+        let target = u32_at(in ck.alias_to, i);
+        if source != 0 && target != 0 {
+            labels.set(wrapping_sub(source, 1), wrapping_sub(target, 1));
         }
-        return ck.ctx.types.tuple(in parts);
     }
-    if node.kind == TyKind::Fn {
-        let mut params: ChunkSeq[u32] = ChunkSeq::new[u32]();
-        let mut passes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        for i in 0..w(node.n) {
-            let t = item(in ck.ctx.types, add(w(node.a), i));
-            params.push(region_annotation(inout ck, t));
-            passes.push(ck.ctx.types.param_pass(ty, i));
-        }
-        let result = region_annotation(inout ck, node.r);
-        return ck.ctx.types.mk_with(
-            TyKind::Fn,
-            node.mode,
-            node.name,
-            in params,
-            in passes,
-            result,
-            node.r2,
-            node.lit
-        );
-    }
-    ty
+    normalize_regions(inout ck.ctx.types, ck.ctx.world.k, ty, in labels)
 }
 
 // `contains_capability(t, cap)`: `ty` mentions the capability `label`.
@@ -290,11 +237,9 @@ pub fn type_contains_capability(in types: Types, ty: u32, label: u32) -> bool {
             if eff.label == label {
                 return true;
             }
-            if node.kind == TyKind::Row {
-                for j in 0..w(eff.n) {
-                    if type_contains_capability(in types, item(in types, add(w(eff.a), j)), label) {
-                        return true;
-                    }
+            for j in 0..w(eff.n) {
+                if type_contains_capability(in types, item(in types, add(w(eff.a), j)), label) {
+                    return true;
                 }
             }
         }

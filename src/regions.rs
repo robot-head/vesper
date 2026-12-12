@@ -534,11 +534,22 @@ pub fn normalize(t: &Type, labels: &BTreeMap<String, String>) -> Type {
                 .map(|(p, t)| (*p, normalize(t, labels)))
                 .collect(),
             result: Box::new(normalize(result, labels)),
-            effects: effects.clone(),
+            effects: normalize_effects(effects, labels),
             mode: *mode,
         },
+        Type::Row(effects) => Type::Row(normalize_effects(effects, labels)),
         _ => t.clone(),
     }
+}
+
+fn normalize_effects(row: &Effects, labels: &BTreeMap<String, String>) -> Effects {
+    let mut row = row.clone();
+    for effect in &mut row.instances {
+        for arg in &mut effect.args {
+            *arg = normalize(arg, labels);
+        }
+    }
+    row
 }
 
 /// A region argument as written in source: the parser reads the lower-case
