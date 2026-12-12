@@ -8,13 +8,13 @@ use @vesper/backend-checks::input::{
 use @vesper/backend-checks::util::{put};
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{Names, names_new};
-use @vesper/check-data::util::{add, packed_text_words, w};
+use @vesper/check-data::util::{add, n32, packed_text_words, w};
 use @vesper/check-effects::prog::{Prog};
 use self::build::{constant_time, det_float, realtime, world_function};
 use self::capabilities::{capture};
 use self::metadata::{source_words};
 
-const FORMAT_VERSION: u64 = 1;
+const FORMAT_VERSION: u64 = 2;
 const HEADER_WORDS: u64 = 2;
 
 pub struct SourceSection {
@@ -25,13 +25,27 @@ pub struct SourceSection {
 // Before constructing an ISA, propagate canonical_nan into the target
 // even for a nested DetFloat closure. The restore step checks it again.
 pub fn from_typed(inout src: Ctx, in prog: Prog, capabilities: bool) -> Option[SourceSection] {
-    let names = names_new();
+    from_typed_at(inout src, in prog, capabilities, in "".as_bytes(), in "".as_bytes())
+}
+
+// Capture the exact package snapshot that produced the typed spans. Neither
+// the package graph nor its interner survives the executable builder reset.
+pub fn from_typed_at(
+    inout src: Ctx,
+    in prog: Prog,
+    capabilities: bool,
+    in file: Slice[u8],
+    in source: Slice[u8]
+) -> Option[SourceSection] {
+    let mut names = names_new();
+    let path = w(names.intern(in file));
+    let text = w(names.intern(in source));
     let mode = if capabilities {
         MODE_CAPABILITIES
     } else {
         MODE_EMITTED
     };
-    let mut ctx = new_context(sink names, mode, 0, 0, 0, false);
+    let mut ctx = new_context(sink names, mode, 0, path, text, false);
     if !capture(inout ctx, inout src, in prog) {
         return Option::None;
     }
@@ -43,7 +57,9 @@ pub fn store(in ctx: Cx) -> ChunkSeq[u8] {
     if ctx.failed {
         return bytes;
     }
-    let rows = source_words(in ctx);
+    let mut rows = source_words(in ctx);
+    ctx.names.put_words(n32(ctx.file), inout rows);
+    ctx.names.put_words(n32(ctx.source), inout rows);
     bytes.resize(wrapping_mul(add(HEADER_WORDS, rows.len()), WORD_BYTES), 0);
     let _ = bytes.try_write_u64_le(0, FORMAT_VERSION);
     let _ = bytes.try_write_u64_le(WORD_BYTES, ctx.mode);
@@ -209,6 +225,8 @@ fn decode(inout ctx: Cx, in bytes: Slice[u8]) -> bool {
         }
         det_float(inout ctx, name, in allowed.as_slice(), fma);
     }
+    ctx.file = cursor.symbol(in bytes, inout ctx.names);
+    ctx.source = cursor.symbol(in bytes, inout ctx.names);
     cursor.ok && cursor.pos == bytes.len()
 }
 
