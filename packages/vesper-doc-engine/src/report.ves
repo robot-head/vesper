@@ -11,7 +11,8 @@
 // caller refuses it as an engine the Rust compiler still owns.
 use @vesper/ast::{
     Ast, expr_at, list_at, list_len, none, pat_at, type_at, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD,
-    EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, TYPE_NAMED, TYPE_TUPLE
+    EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE
 };
 use @vesper/ast::{ExprNode, GenericNode};
 use @vesper-std/arena::{idx_from_raw};
@@ -305,6 +306,26 @@ fn type_nodes(in a: Ast, t: u32, depth: u64) -> u64 {
     }
     let n = type_at(in a, t);
     let mut count: u64 = 1;
+    // Function b is a result type id, not an argument-list id. Include
+    // its children even when search only records the generic as unsupported.
+    if n.kind == TYPE_FUNCTION {
+        let next = wrapping_add(depth, 1);
+        let params = list_len(in a, n.a) / FUNCTION_PARAM_WORDS;
+        if params > MAX_PARAMETERS || list_len(in a, effects_node(in a, n.c).instances) != 0 {
+            return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+        }
+        for i in 0..params {
+            let k = wrapping_add(wrapping_mul(i, FUNCTION_PARAM_WORDS), FUNCTION_PARAM_TYPE);
+            count = wrapping_add(count, type_nodes(in a, list_at(in a, n.a, k), next));
+            if count > MAX_MODULE_TYPE_NODES {
+                return count;
+            }
+        }
+        return wrapping_add(count, type_nodes(in a, n.b, next));
+    }
+    if n.kind != TYPE_TUPLE && n.kind != TYPE_NAMED {
+        return wrapping_add(MAX_MODULE_TYPE_NODES, 1);
+    }
     let items = if n.kind == TYPE_TUPLE { n.a } else { n.b };
     for i in 0..list_len(in a, items) {
         count = wrapping_add(
@@ -545,30 +566,38 @@ fn plain_function(in a: Ast, id: u32, op: bool, search: bool) -> bool {
     for i in 0..list_len(in a, f.generics) {
         let g = generic_node(in a, list_at(in a, f.generics, i));
         let gname = name_text(in a, g.name);
-        if g.row || g.name == none() || gname.len() > MAX_NAME_BYTES {
+        if (g.row && !search) || g.name == none() || gname.len() > MAX_NAME_BYTES {
             return false;
         }
     }
     if list_len(in a, f.generics) > MAX_GENERICS || list_len(in a, f.params) > MAX_PARAMETERS {
         return false;
     }
+    // Rust lists generic functions in unsupported_functions without
+    // attempting to instantiate or compare their parameter and result types.
+    let generic = search && !op && list_len(in a, f.generics) != 0;
     let result = signature_mode(in a, f.generics, f.result, search);
-    if result == NO_MODE || result == MODE_LINEAR {
+    if !generic && (result == NO_MODE || result == MODE_LINEAR) {
         return false;
     }
-    if !effects_ok(in a, f.generics, f.effects) {
+    if !effects_ok(in a, f.generics, f.effects) && !(generic && row_len(in a, id) == 0) {
         return false;
     }
     for i in 0..list_len(in a, f.params) {
         let p = param_node(in a, list_at(in a, f.params, i));
-        if list_len(in a, p.projections) != 0 || p.name == none() {
+        if p.name == none()
+            || (!search && list_len(in a, p.projections) != 0)
+            || (search
+                && (!valid_projections(in a, p.projections)
+                    || name_text(in a, p.name).len() > MAX_LOCAL_NAME_BYTES))
+        {
             return false;
         }
-        if list_len(in a, p.projection_passes) != 0 || p.pass > PASS_SINK {
+        if (!search && list_len(in a, p.projection_passes) != 0) || p.pass > PASS_SINK {
             return false;
         }
         let mode = signature_mode(in a, f.generics, p.ty, search);
-        if mode == NO_MODE || mode == MODE_LINEAR {
+        if !generic && (mode == NO_MODE || mode == MODE_LINEAR) {
             return false;
         }
     }
@@ -2120,7 +2149,90 @@ pub struct SignatureQuery {
     modes: ChunkSeq[u8],
     shape: ChunkSeq[u8],
     ceiling: ChunkSeq[u8],
-    restricted: bool
+    paths: ChunkSeq[u8],
+    path_starts: ChunkSeq[u64]
+}
+
+// One byte range per parameter. Each path consists of adjacent JSON
+// strings followed by PATH_END, which cannot occur in a quoted string.
+// Segment boundaries matter: "a" is a prefix of "a""b", never of "ab".
+pub const PATH_END: u8 = 0;
+pub const MAX_SELECTOR_PATHS: u64 = 64;
+pub const MAX_SELECTOR_SEGMENTS: u64 = 32;
+pub const MAX_LOCAL_NAME_BYTES: u64 = 128;
+
+fn valid_projections(in a: Ast, paths: u32) -> bool {
+    if list_len(in a, paths) > MAX_SELECTOR_PATHS {
+        return false;
+    }
+    for i in 0..list_len(in a, paths) {
+        let path = list_at(in a, paths, i);
+        if list_len(in a, path) == 0 || list_len(in a, path) > MAX_SELECTOR_SEGMENTS {
+            return false;
+        }
+        for j in 0..list_len(in a, path) {
+            let field = name_text(in a, list_at(in a, path, j));
+            if field.len() == 0 || field.len() > MAX_LOCAL_NAME_BYTES {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn path_end(in paths: Slice[u8], start: u64) -> u64 {
+    let mut i = start;
+    while i < paths.len() && paths.try_get(i).unwrap_or(PATH_END) != PATH_END {
+        i = wrapping_add(i, 1);
+    }
+    i
+}
+
+// Each requested access must lie under at least one permitted path.
+// An empty range represents All, never an empty Paths selector.
+fn within(in requested: Slice[u8], in permitted: Slice[u8]) -> bool {
+    if permitted.len() == 0 {
+        return true;
+    }
+    if requested.len() == 0 {
+        return false;
+    }
+    let mut i: u64 = 0;
+    while i < requested.len() {
+        let end = path_end(in requested, i);
+        let mut j: u64 = 0;
+        let mut covered = false;
+        while j < permitted.len() {
+            let stop = path_end(in permitted, j);
+            let size = wrapping_sub(stop, j);
+            if size <= wrapping_sub(end, i)
+                && bytes_equal(in requested[i..wrapping_add(i, size)], in permitted[j..stop])
+            {
+                covered = true;
+                break;
+            }
+            j = wrapping_add(stop, 1);
+        }
+        if !covered {
+            return false;
+        }
+        i = wrapping_add(end, 1);
+    }
+    true
+}
+
+fn covers(in a: Ast, paths: u32, in allowed: Slice[u8], inout exact: bool) -> bool {
+    let mut declared = ChunkSeq::new[u8]();
+    for i in 0..list_len(in a, paths) {
+        let path = list_at(in a, paths, i);
+        for j in 0..list_len(in a, path) {
+            let field = name_text(in a, list_at(in a, path, j));
+            put_json_string(inout declared, in field.as_bytes());
+        }
+        declared.push(PATH_END);
+    }
+    exact = exact && within(in allowed, in declared.as_slice());
+    within(in declared.as_slice(), in allowed)
 }
 
 pub fn search_mode(in name: Slice[u8]) -> u8 {
@@ -2154,10 +2266,7 @@ const SEARCH_COMPATIBLE_SCORE: u64 = 0;
 fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: bool) -> bool {
     let f = fn_node(in a, id);
     let result_mode = signature_mode(in a, f.generics, f.result, true);
-    if list_len(in a, f.params) != query.modes.len()
-        || result_mode > query.result_mode
-        || query.restricted
-    {
+    if list_len(in a, f.params) != query.modes.len() || result_mode > query.result_mode {
         return false;
     }
     let mut effects = ChunkSeq::new[u8]();
@@ -2177,6 +2286,12 @@ fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: 
         let required = signature_mode(in a, f.generics, p.ty, true);
         let offered = query.modes.try_get(i).unwrap_or(NO_MODE);
         if offered > required {
+            return false;
+        }
+        let start = query.path_starts.try_get(i).unwrap_or(query.paths.len());
+        let end = query.path_starts.try_get(wrapping_add(i, 1)).unwrap_or(query.paths.len());
+        let paths = query.paths.as_slice();
+        if !covers(in a, p.projections, in paths[start..end], inout exact) {
             return false;
         }
         exact = exact && offered == required;
