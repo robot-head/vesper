@@ -1677,6 +1677,35 @@ fn unique(inout result: Enums, inout work: u64, in full: ChunkSeq[u8]) -> bool {
 }
 fn main() -> u64 { 0 }
 "#,
+    // A view of a field of a lent element, iterated in the body, is read in place.
+    r#"pub copy struct Member { number: u32 }
+pub struct Decl { values: ChunkSeq[Member], tag: u64 }
+pub struct Enums { declarations: ChunkSeq[Decl] }
+fn total(in enums: Enums) -> u64 {
+    let mut t: u64 = 0;
+    for declaration in enums.declarations {
+        for member in declaration.values.as_slice() {
+            t = wrapping_add(t, widen_u64(member.number));
+        }
+        t = wrapping_add(t, declaration.tag);
+    }
+    t
+}
+fn main() -> u64 { 0 }
+"#,
+    // Moves of two sibling fields of a `sink` parameter inside one call.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+pub struct Output { source: ChunkSeq[u8], source_map: ChunkSeq[u8] }
+fn bounded(sink generated: Mapped, limit: u64) -> Result[Output, u64] {
+    if generated.source.len() > limit
+        || generated.map.len() > wrapping_sub(limit, generated.source.len())
+    {
+        return Result::Err(1);
+    }
+    Result::Ok(Output { source: generated.source, source_map: generated.map })
+}
+fn main() -> u64 { 0 }
+"#,
 ];
 
 /// The same shapes, but the argument reads the sequence the receiver writes:
@@ -1855,6 +1884,22 @@ fn total() -> u64 {
     0
 }
 fn main() -> u64 { total() }
+"#,
+    // Moving one field twice inside a call: E0301 and E0303.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn eat(sink a: ChunkSeq[u8], sink b: ChunkSeq[u8]) -> u64 { wrapping_add(a.len(), b.len()) }
+fn both(sink g: Mapped) -> u64 {
+    eat(sink g.source, sink g.source)
+}
+fn main() -> u64 { 0 }
+"#,
+    // A field moved beside the whole binding in a call: E0301 and E0303.
+    r#"pub struct Mapped { source: ChunkSeq[u8], map: ChunkSeq[u8] }
+fn eat(sink a: ChunkSeq[u8], sink b: Mapped) -> u64 { a.len() }
+fn both(sink g: Mapped) -> u64 {
+    eat(sink g.source, sink g)
+}
+fn main() -> u64 { 0 }
 "#,
     // A user method named `as_slice` is not the builtin view: its own pass counts.
     r#"struct Node { id: u64 }
