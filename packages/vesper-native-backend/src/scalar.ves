@@ -234,6 +234,10 @@ pub const VECTOR_NARROW: u64 = 208;
 pub const VECTOR_SIGNED_DWORDS_TO_FLOAT: u64 = 209;
 // Read the physical register, including when the ABI leaves it unchanged.
 pub const READ_FRAME_POINTER: u64 = 210;
+// A checked floating call defines an FP value and a CALL_HIGH status.
+// AArch64 distinguishes the scalar width when moving the low result.
+pub const CALL_FLOAT_PAIR: u64 = 211;
+pub const CALL_FLOAT32_PAIR: u64 = 212;
 const POWER_SHIFT_MASK: u64 = QWORD_BITS - 1;
 const POWER_SIGNED: u64 = 0x40;
 const POWER_NEGATIVE: u64 = 0x80;
@@ -248,7 +252,7 @@ pub const VECTOR_MINMAX_SIGNED: u64 = 0x100;
 pub const VECTOR_MINMAX_MINIMUM: u64 = 0x200;
 pub const VECTOR_CONVERSION_SIGNED: u64 = 0x100;
 pub const VECTOR_WIDEN_HIGH: u64 = 0x200;
-const X86_VECTOR_WIDEN_SSE41: u64 = 0x400;
+pub const X86_VECTOR_WIDEN_SSE41: u64 = 0x400;
 pub const VECTOR_NARROW_UNSIGNED_INPUT: u64 = 0x200;
 const X86_SWIZZLE_ZERO_HIGH: u64 = 1;
 const X86_HARDWARE_POPCOUNT: u64 = 1;
@@ -289,6 +293,7 @@ pub const NO_VALUE: u64 = 0xffffffffffffffff;
 pub const TRAP_VALUE: u64 = NO_VALUE - 1;
 const PAIRED_RESULTS: u64 = 2;
 pub const FLOAT_RETURN_LAYOUT: u64 = PAIRED_RESULTS + 1;
+pub const FLOAT_PAIR_LAYOUT: u64 = FLOAT_RETURN_LAYOUT + 1;
 pub const DISP32_MASK: u64 = 0xffffffff;
 pub const LIBCALL_TARGET_BASE: u64 = DISP32_MASK + 1;
 pub const INDIRECT_CALL: u64 = 0x8000000000000000;
@@ -808,7 +813,11 @@ pub fn is_conditional_trap(op: u64) -> bool {
 }
 
 pub fn is_call(op: u64) -> bool {
-    op == CALL || op == CALL_VOID || op == CALL_PAIR || op == CALL_FLOAT || op == CALL_FLOAT32
+    op == CALL || op == CALL_VOID || is_pair_call(op) || op == CALL_FLOAT || op == CALL_FLOAT32
+}
+
+pub fn is_pair_call(op: u64) -> bool {
+    op == CALL_PAIR || op == CALL_FLOAT_PAIR || op == CALL_FLOAT32_PAIR
 }
 
 fn has_call(in words: Slice[u64], count: u64) -> bool {
@@ -1231,6 +1240,8 @@ fn is_float_result(op: u64) -> bool {
         || op == BITS_TO_FLOAT
         || op == FLOAT_SELECT
         || op == CALL_FLOAT
+        || op == CALL_FLOAT_PAIR
+        || op == CALL_FLOAT32_PAIR
         || op == FLOAT_STACK_LOAD
         || op == FLOAT_COPY_SIGN
         || (op >= CALL_FLOAT32 && op <= UNSIGNED_TO_FLOAT)
@@ -1591,7 +1602,7 @@ fn prepare_sysv_call(
     {
         return false;
     }
-    if record.op == CALL_PAIR
+    if is_pair_call(record.op)
         && (wrapping_add(index, 1) == count
             || read_record(in words, wrapping_add(index, 1)).op != CALL_HIGH)
     {
@@ -1671,6 +1682,7 @@ fn find_last_reads(
         let cas = is_atomic_cas(record.op);
         let atomic_retry = atomic_uses_retry(record.op);
         if (record.op > BYTE_SWAP
+            && record.op != CALL_FLOAT_PAIR
             && record.op != FUNCTION_GOT
             && record.op != STACK_POINTER
             && record.op != READ_FRAME_POINTER
@@ -1689,16 +1701,22 @@ fn find_last_reads(
             && !is_vector_operation(record.op))
             || (!labeled && is_cfg_record(record.op))
             || (record.op == STACK_SLOT && index >= frame.slots.len())
-            || (record.op == RETURN_PAIR && (reverse_index != 0 || record.left >= value))
+            || (record.op == RETURN_PAIR
+                && (reverse_index != 0
+                    || record.left >= value
+                    || record.right != 0
+                    || (record.extra != 0 && record.extra != FLOAT_PAIR_LAYOUT)))
             || (record.op == TRAP && (reverse_index != 0 || result != NO_VALUE))
             || (record.op == FLOAT_RETURN && (reverse_index != 0 || result == NO_VALUE))
-            || (windows_abi && (tail_call || record.op == CALL_PAIR || record.op == CALL_FLOAT32))
+            || (windows_abi && (tail_call || is_pair_call(record.op) || record.op == CALL_FLOAT32))
             || (tail_call
                 && (reverse_index != 0 || labeled || result != NO_VALUE || arguments > ARGUMENTS))
         {
             return Option::None;
         }
-        if record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_COPY_SIGN {
+        if (record.op >= FLOAT_ARGUMENT && record.op <= FLOAT_COPY_SIGN)
+            || record.op == CALL_FLOAT_PAIR
+        {
             frame.floating = true;
             let entry_start = wrapping_add(frame.slots.len(), if labeled { 1 } else { 0 });
             if record.op == FLOAT_ARGUMENT {
@@ -1995,7 +2013,7 @@ fn find_last_reads(
             return Option::None;
         }
         if record.op == CALL_HIGH
-            && (index == 0 || read_record(in words, wrapping_sub(index, 1)).op != CALL_PAIR)
+            && (index == 0 || !is_pair_call(read_record(in words, wrapping_sub(index, 1)).op))
         {
             return Option::None;
         }
@@ -2422,7 +2440,8 @@ fn allocate(
             }
             saved_masks.push(saved);
         }
-        let implicit_result = if record.op == CALL_FLOAT {
+        let fp_call = record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR;
+        let implicit_result = if fp_call {
             XMM0
         } else {
             fixed_result(record.op)
@@ -2437,9 +2456,7 @@ fn allocate(
             RAX
         } else if atomic && right != UNASSIGNED && right != left {
             right
-        } else if (fixed || record.op == CALL_FLOAT)
-            && (survivors & register_bit(implicit_result)) == 0
-        {
+        } else if (fixed || fp_call) && (survivors & register_bit(implicit_result)) == 0 {
             implicit_result
         } else if (record.op == SELECT || record.op == FLOAT_SELECT || is_float_min_max(record.op))
             && right != UNASSIGNED
@@ -2754,6 +2771,7 @@ fn emit_return(
     // result first preserves RAX when it holds that result.
     if floating {
         move_return(inout output, in low, XMM0);
+        move_return(inout output, in high, RAX);
     } else if in_register(in high, RAX) {
         if in_register(in low, RDX) {
             emit(inout output, in Instruction::Exchange(RAX, RDX));
@@ -3310,8 +3328,9 @@ fn emit_call(
         Option::Some(emit_direct_call(inout r#out))
     };
     // Copy both return registers before restoring the live caller registers.
-    if record.op == CALL_FLOAT {
+    if record.op == CALL_FLOAT || record.op == CALL_FLOAT_PAIR {
         save_result(inout r#out, in low, XMM0);
+        save_result(inout r#out, in high, RAX);
     } else if in_register(in low, RDX) {
         if in_register(in high, RAX) {
             emit(inout r#out, in Instruction::Exchange(RAX, RDX));
@@ -3414,7 +3433,7 @@ fn emit_call_relocation(
         };
         return;
     }
-    let high = if record.op == CALL_PAIR {
+    let high = if is_pair_call(record.op) {
         assigned(in allocation.locations, wrapping_add(value, 1))
     } else {
         Location::Absent
@@ -3939,13 +3958,20 @@ fn encode_block_pass(
     } else {
         NO_VALUE
     };
-    let float_return = if labeled {
-        first.extra == FLOAT_RETURN_LAYOUT
+    let mixed = if labeled {
+        first.extra == FLOAT_PAIR_LAYOUT
     } else {
-        tail.op == FLOAT_RETURN
+        tail.op == RETURN_PAIR && tail.extra == FLOAT_PAIR_LAYOUT
+    };
+    let float_return = if labeled {
+        first.extra == FLOAT_RETURN_LAYOUT || mixed
+    } else {
+        tail.op == FLOAT_RETURN || mixed
     };
     frame.floating = frame.floating || float_return;
-    let return_arity = if float_return {
+    let return_arity = if mixed {
+        PAIRED_RESULTS
+    } else if float_return {
         1
     } else if labeled {
         first.extra

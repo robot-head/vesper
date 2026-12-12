@@ -2,7 +2,7 @@
 // linear path walk, the labeled CFG with frame homes, and
 // `integer_program`'s choice between them.
 
-use @vesper/native-backend::scalar::{MAX_PROBED_FRAME};
+use @vesper/native-backend::scalar::{FLOAT_PAIR_LAYOUT, MAX_PROBED_FRAME};
 use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
 use self::machine::{
     ABSENT, Decls, CC_APPLE_AARCH64, CC_SYSTEM_V, CC_TAIL, CC_WINDOWS, CFG_HOME_BYTES,
@@ -1087,7 +1087,9 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if c.home_bytes != 0 {
         let declared = m.append(OP_STACK_SLOT, c.home_bytes, CFG_HOME_BYTES, 0);
     }
-    let results = if m.float_return {
+    let results = if m.float_return && m.return_cells == GP_RESULTS {
+        FLOAT_PAIR_LAYOUT
+    } else if m.float_return {
         FLOAT_RETURN_LAYOUT
     } else {
         m.return_cells
@@ -1156,7 +1158,7 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
         arity = cells;
     }
     let float_return = returns_float(in f, NONE);
-    let mut return_cells: u64 = 1;
+    let mut return_cells = w(f.sig.rn);
     if !float_return {
         return_cells = integer_return_cells(in f, NONE);
         if return_cells == ABSENT {
@@ -1218,7 +1220,8 @@ pub fn integer_program(in f: Func, t: Target, in decls: Decls, convention: u32) 
     if kind == EXIT_RETURN {
         set_u64(inout m.words, RETURN_VALUE, low);
         if high != ABSENT {
-            let pair = m.append(OP_RETURN_PAIR, high, 0, 0);
+            let layout = if float_return { FLOAT_PAIR_LAYOUT } else { 0 };
+            let pair = m.append(OP_RETURN_PAIR, high, 0, layout);
         } else if float_return {
             let fr = m.append(OP_FLOAT_RETURN, 0, 0, 0);
         }
@@ -1365,11 +1368,82 @@ pub fn machine_answer(in f: Func, bits: u64) -> ChunkSeq[u64] {
 }
 
 test {
-    use self::builder::{new_builder};
-    use self::codes::{Ext};
-    use self::func::{AbiParam, SigData};
-    use self::machine::{AARCH64_GP_ARGUMENTS, OP_SIGN_EXTEND, OP_ZERO_EXTEND};
-    use self::types::{TY_I8, TY_I16};
+    use @vesper/native-backend::scalar::{VECTOR_WIDEN};
+    use self::builder::{new_builder, row};
+    use self::clif_apply::{made};
+    use self::clif_codes::{UN_SCALAR_TO_VECTOR, UN_SWIDEN_LOW, UN_SWIDEN_HIGH};
+    use self::codes::{Ext, Trap};
+    use self::func::{AbiParam, SigData, new_func};
+    use self::machine::{
+        AARCH64_GP_ARGUMENTS, OP_SIGN_EXTEND, OP_ZERO_EXTEND, OP_VECTOR_CONSTANT, OP_VECTOR_INSERT
+    };
+    use self::types::{TY_I8, TY_I16, TY_I64, TY_F32, TY_F64, vector};
+
+    // Construct the rows written by the CLIF vectorizer. A splat here
+    // would silently duplicate the source in the upper half of a reduction.
+    fn edited_vector(target: u64, widen: u32) -> bool {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I32, ext: Ext::Unextended });
+        abi.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        let mut f = new_func(sig, in abi.as_slice());
+        let entry = f.make_block();
+        f.append_block(entry);
+        let value = f.append_param(entry, TY_I32);
+        let narrow = vector(TY_I32, 2);
+        let wide = vector(TY_I64, 1);
+        let mut args = ChunkSeq::new[u32]();
+        let mut results = ChunkSeq::new[u32]();
+        args.push(value);
+        results.push(narrow);
+        let init = row(Cat::Unary, UN_SCALAR_TO_VECTOR, narrow);
+        let a = made(inout f, init, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(a, 0));
+        results.clear();
+        results.push(wide);
+        let extend = row(Cat::Unary, widen, narrow);
+        let b = made(inout f, extend, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(b, 0));
+        results.clear();
+        results.push(TY_I64);
+        let lane = row(Cat::Extractlane, 0, wide);
+        let c = made(inout f, lane, in args.as_slice(), in results.as_slice(), entry, NONE);
+        args.clear();
+        args.push(f.result(c, 0));
+        results.clear();
+        let ret = row(Cat::Return, 0, 0);
+        let _ = made(inout f, ret, in args.as_slice(), in results.as_slice(), entry, NONE);
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let flags = target_flags(target);
+        let program = hosted_program(in f, flags, in decls);
+        let mut zero = false;
+        let mut inserted = false;
+        let mut widened = false;
+        let mut at = HEADER_WORDS;
+        while at < program.words.len() {
+            let op = u64_at(in program.words, at);
+            if op == OP_VECTOR_CONSTANT {
+                zero = u64_at(in program.words, wrapping_add(at, 1)) == 0
+                    && u64_at(in program.words, wrapping_add(at, 2)) == 0;
+            } else if op == OP_VECTOR_INSERT {
+                inserted = zero;
+            } else if op == VECTOR_WIDEN {
+                widened = inserted;
+            }
+            at = wrapping_add(at, INSTRUCTION_WORDS);
+        }
+        let packet = self::encode::encode_hosted(in f, flags, in decls);
+        program.ok && widened && packet.len() != 0
+    }
+
+    fn test_vectorized_scalar_insert_and_signed_widen() -> bool {
+        edited_vector(TARGET_X86, UN_SWIDEN_LOW)
+            && edited_vector(TARGET_X86 | TARGET_SSE41, UN_SWIDEN_HIGH)
+            && edited_vector(TARGET_AARCH64, UN_SWIDEN_LOW)
+            && edited_vector(TARGET_AARCH64, UN_SWIDEN_HIGH)
+    }
 
     // Keep one word more than a page live across a back edge. The landing
     // block must receive every parameter through its own frame cell.
@@ -1464,5 +1538,70 @@ test {
             && narrow_call(CC_WINDOWS, TARGET_X86)
             && narrow_call(CC_SYSTEM_V, TARGET_AARCH64)
             && narrow_call(CC_APPLE_AARCH64, TARGET_AARCH64)
+    }
+
+    // Checked scalar callees use independent FP and integer return
+    // registers. A trapping exit forces the labeled CFG representation.
+    fn mixed_pair(target: u64, ty: u32, indirect: bool) -> bool {
+        let mut results = ChunkSeq::new[AbiParam]();
+        results.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        results.push(AbiParam { ty: TY_I64, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: n32(GP_RESULTS) };
+        let mut b = new_builder(sig, in results.as_slice());
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let args = ChunkSeq::new[u32]();
+        let params = ChunkSeq::new[AbiParam]();
+        let count = if indirect {
+            let callee = b.import_signature(
+                CC_SYSTEM_V,
+                in params.as_slice(),
+                in results.as_slice()
+            );
+            let address = b.iconst(TY_I64, 0);
+            b.call_indirect(callee, address, in args.as_slice())
+        } else {
+            let callee = b.import_function(
+                0,
+                CC_SYSTEM_V,
+                in params.as_slice(),
+                in results.as_slice(),
+                true
+            );
+            b.call(callee, in args.as_slice())
+        };
+        if w(count) != GP_RESULTS {
+            return false;
+        }
+        let mut values = ChunkSeq::new[u32]();
+        let value = b.inst_result(0);
+        let status = b.inst_result(1);
+        values.push(value);
+        values.push(status);
+        if indirect {
+            let error = b.create_block();
+            let done = b.create_block();
+            b.brif(status, error, in args.as_slice(), done, in args.as_slice());
+            b.switch_to_block(error);
+            b.trap(Trap::IntegerOverflow);
+            b.switch_to_block(done);
+        }
+        b.return_(in values.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let f = b.into_func();
+        let decls = Decls { present: true, functions: 1, data_local: ChunkSeq::new[u8]() };
+        let flags = target_flags(target | TARGET_HARDWARE_FAULTS);
+        let encoded = self::encode::encode_hosted(in f, flags, in decls);
+        encoded.len() != 0
+    }
+
+    fn test_checked_float_call_and_return() -> bool {
+        mixed_pair(TARGET_X86, TY_F32, false)
+            && mixed_pair(TARGET_X86, TY_F64, true)
+            && mixed_pair(TARGET_AARCH64, TY_F32, false)
+            && mixed_pair(TARGET_AARCH64, TY_F64, true)
     }
 }
