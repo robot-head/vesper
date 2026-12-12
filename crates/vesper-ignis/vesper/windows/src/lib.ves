@@ -467,6 +467,47 @@ pub fn open_composition_swap_chain(
     width: u32,
     height: u32
 ) -> Result[CompositionSwapChain, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    open_composition_on(0, sdk_version, in sdk_path, width, height)
+}
+
+/// Retain a separate COM reference so the panel and graph may close in either order.
+pub fn open_graph_swap_chain(
+    in graph: NativeWorkGraph,
+    width: u32,
+    height: u32
+) -> Result[CompositionSwapChain, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    if graph.quarantined {
+        return Result::Err(CompositionSwapChainError::CompositionRuntime(
+            FenceProbeError::QueueCompletionUncertain
+        ));
+    }
+    open_composition_on(graph.device, 0, in "", width, height)
+}
+
+fn retain_device_interface(
+    device: u64,
+    in iid: Guid
+) -> Result[(u64, u64), FenceProbeError] eff [Ffi[IgnisWin32]] {
+    let module = match load(in D3D12_DLL, SEARCH_SYSTEM32) {
+        Result::Ok(module) => module,
+        Result::Err(error) => return Result::Err(FenceProbeError::RuntimeUnavailable(error)),
+    };
+    match query_composition_interface(device, in iid) {
+        Result::Ok(retained) => Result::Ok((module, retained)),
+        Result::Err(error) => {
+            let _ = IgnisWin32::FreeLibrary(module);
+            Result::Err(error)
+        },
+    }
+}
+
+fn open_composition_on(
+    existing: u64,
+    sdk_version: u32,
+    in sdk_path: Str,
+    width: u32,
+    height: u32
+) -> Result[CompositionSwapChain, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
     if width == 0
         || height == 0
         || width > TEXTURE_2D_DIMENSION_LIMIT
@@ -481,7 +522,13 @@ pub fn open_composition_swap_chain(
                 FenceProbeError::RuntimeUnavailable(error)
             )),
     };
-    let opened = match open_agility_device(sdk_version, in sdk_path) {
+    let selected = if existing == 0 {
+        open_agility_device(sdk_version, in sdk_path)
+    } else {
+        let iid = device_iid();
+        retain_device_interface(existing, in iid)
+    };
+    let opened = match selected {
         Result::Ok((d3d12, device)) => {
             let chain = match create_queue(device, COMMAND_LIST_DIRECT) {
                 Result::Ok(queue) => match create_composition_chain(dxgi, queue, width, height) {
@@ -696,14 +743,112 @@ fn composition_rtv(
 
 const COMPOSITION_PIXEL_BYTES: u32 = 4;
 
+fn composition_pitch(width: u32) -> u32 {
+    let row_bytes = wrapping_mul(width, COMPOSITION_PIXEL_BYTES);
+    let mask = wrapping_sub(TEXTURE_COPY_ROW_PITCH, 1);
+    wrapping_add(row_bytes, mask) & ~mask
+}
+
+/// Byte stride of a full RGBA8 row including the D3D12 footprint padding.
+pub fn composition_row_pitch(in session: CompositionSwapChain) -> u64 {
+    widen_u64(composition_pitch(session.width))
+}
+
+pub fn composition_extent_matches(
+    in session: CompositionSwapChain,
+    width: u32,
+    height: u32
+) -> bool {
+    session.width == width && session.height == height
+}
+
+pub fn present_composition_pixels(
+    inout session: CompositionSwapChain,
+    in pixels: Slice[u8],
+    interval: u32
+) -> Result[Unit, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    if pixels.len() != wrapping_mul(composition_row_pitch(in session), widen_u64(session.height)) {
+        return Result::Err(CompositionSwapChainError::InvalidCompositionExtent);
+    }
+    present_composition_content(inout session, Option::None, interval, in pixels)
+}
+
+fn record_composition_pixels(
+    device: u64,
+    inout slot: CompositionSlot,
+    width: u32,
+    height: u32,
+    in pixels: Slice[u8]
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
+    if slot.work.upload == 0 {
+        slot.work
+            .upload = create_buffer(
+                device,
+                HEAP_UPLOAD,
+                RESOURCE_STATE_GENERIC_READ,
+                pixels.len()
+            )?;
+    }
+    let resource = slot.work.upload;
+    let list = slot.work.list;
+    let map = IgnisWin32::decode_map_buffer(compute_method(resource, RESOURCE_MAP_SLOT)?);
+    let unmap = IgnisWin32::decode_unmap_buffer(compute_method(resource, RESOURCE_UNMAP_SLOT)?);
+    let (map, unmap) = match (map, unmap) {
+        (Option::Some(map), Option::Some(unmap)) => (map, unmap),
+        _ => return Result::Err(FenceProbeError::InvalidInterface),
+    };
+    let empty = MemoryRange { begin: 0, end: 0 };
+    let mut address = 0;
+    let status = IgnisWin32::MapBuffer(
+        map,
+        resource,
+        SINGLE_BUFFER_SUBRESOURCE,
+        in empty,
+        inout address
+    );
+    if status < 0 {
+        return Result::Err(FenceProbeError::CommandFailed(status));
+    }
+    let mut written = 0;
+    let ok = IgnisWin32::write_process_bytes(
+        IgnisWin32::GetCurrentProcess(),
+        address,
+        in pixels,
+        inout written
+    );
+    let range = MemoryRange { begin: 0, end: pixels.len() };
+    IgnisWin32::UnmapBuffer(unmap, resource, SINGLE_BUFFER_SUBRESOURCE, in range);
+    if ok == 0 || written != pixels.len() {
+        return Result::Err(FenceProbeError::MappedMemoryAccess);
+    }
+    let Option::Some(copy) = IgnisWin32::decode_copy_texture(
+        compute_method(list, LIST_COPY_TEXTURE_REGION_SLOT)?
+    ) else {
+        return Result::Err(FenceProbeError::InvalidInterface);
+    };
+    let mut source = texture_copy_location(resource, TEXTURE_COPY_FOOTPRINT);
+    source.format = COMPOSITION_RGBA8_UNORM;
+    source.width = width;
+    source.height = height;
+    source.row_pitch = composition_pitch(width);
+    let destination = texture_copy_location(slot.target, TEXTURE_COPY_SUBRESOURCE);
+    record_legacy_transition(
+        list,
+        slot.target,
+        0,
+        RESOURCE_STATE_COMMON,
+        RESOURCE_STATE_COPY_DEST
+    )?;
+    IgnisWin32::CopyTextureRegion(copy, list, in destination, 0, 0, 0, in source, 0);
+    record_legacy_transition(list, slot.target, 0, RESOURCE_STATE_COPY_DEST, RESOURCE_STATE_COMMON)
+}
+
 fn record_composition_readback(
     in session: CompositionSwapChain,
     inout frame: CopyObjects,
     resource: u64
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
-    let row_bytes = wrapping_mul(session.width, COMPOSITION_PIXEL_BYTES);
-    let row_mask = wrapping_sub(TEXTURE_COPY_ROW_PITCH, 1);
-    let row_pitch = wrapping_add(row_bytes, row_mask) & ~row_mask;
+    let row_pitch = composition_pitch(session.width);
     let bytes = wrapping_mul(widen_u64(row_pitch), widen_u64(session.height));
     frame.readback = create_buffer(session.device, HEAP_READBACK, RESOURCE_STATE_COPY_DEST, bytes)?;
     let Option::Some(copy) = IgnisWin32::decode_copy_texture(
@@ -839,7 +984,10 @@ fn submit_composition_slot(
     queue: u64,
     chain: u64,
     inout slot: CompositionSlot,
-    color: CompositionClearColor
+    color: Option[CompositionClearColor],
+    width: u32,
+    height: u32,
+    in pixels: Slice[u8]
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
     if slot.terminal == 0 {
         slot.work.queue = queue;
@@ -860,34 +1008,38 @@ fn submit_composition_slot(
         reset_composition_slot(inout slot)?;
     }
     slot.target = composition_back_buffer(chain)?;
-    let handle = composition_rtv(device, slot.heap, slot.target)?;
     let list = slot.work.list;
-    let Option::Some(clear) = IgnisWin32::decode_clear_render_target_view(
-        compute_method(list, LIST_CLEAR_RENDER_TARGET_VIEW_SLOT)?
-    ) else {
-        return Result::Err(FenceProbeError::InvalidInterface);
-    };
-    let native = RenderTargetColor {
-        red: color.red_bits,
-        green: color.green_bits,
-        blue: color.blue_bits,
-        alpha: color.alpha_bits
-    };
-    record_legacy_transition(
-        list,
-        slot.target,
-        0,
-        RESOURCE_STATE_COMMON,
-        RESOURCE_STATE_RENDER_TARGET
-    )?;
-    IgnisWin32::ClearRenderTargetView(clear, list, handle, in native, 0, 0);
-    record_legacy_transition(
-        list,
-        slot.target,
-        0,
-        RESOURCE_STATE_RENDER_TARGET,
-        RESOURCE_STATE_COMMON
-    )?;
+    if let Option::Some(color) = color {
+        let handle = composition_rtv(device, slot.heap, slot.target)?;
+        let Option::Some(clear) = IgnisWin32::decode_clear_render_target_view(
+            compute_method(list, LIST_CLEAR_RENDER_TARGET_VIEW_SLOT)?
+        ) else {
+            return Result::Err(FenceProbeError::InvalidInterface);
+        };
+        let native = RenderTargetColor {
+            red: color.red_bits,
+            green: color.green_bits,
+            blue: color.blue_bits,
+            alpha: color.alpha_bits
+        };
+        record_legacy_transition(
+            list,
+            slot.target,
+            0,
+            RESOURCE_STATE_COMMON,
+            RESOURCE_STATE_RENDER_TARGET
+        )?;
+        IgnisWin32::ClearRenderTargetView(clear, list, handle, in native, 0, 0);
+        record_legacy_transition(
+            list,
+            slot.target,
+            0,
+            RESOURCE_STATE_RENDER_TARGET,
+            RESOURCE_STATE_COMMON
+        )?;
+    } else {
+        record_composition_pixels(device, inout slot, width, height, in pixels)?;
+    }
     let prepared = prepare_copy_dispatch(queue, list)?;
     let terminal = wrapping_add(slot.terminal, 1);
     if terminal == D3D12_DEVICE_REMOVED_VALUE {
@@ -904,6 +1056,15 @@ pub fn present_composition_frame(
     inout session: CompositionSwapChain,
     color: CompositionClearColor,
     interval: u32
+) -> Result[Unit, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    present_composition_content(inout session, Option::Some(color), interval, in "".as_bytes())
+}
+
+fn present_composition_content(
+    inout session: CompositionSwapChain,
+    color: Option[CompositionClearColor],
+    interval: u32,
+    in pixels: Slice[u8]
 ) -> Result[Unit, CompositionSwapChainError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
     if session.quarantined {
         return Result::Err(CompositionSwapChainError::CompositionRuntime(
@@ -927,7 +1088,10 @@ pub fn present_composition_frame(
         session.queue,
         session.chain,
         inout slot,
-        color
+        color,
+        session.width,
+        session.height,
+        in pixels
     );
     if let Result::Err(error) = submitted {
         if error == FenceProbeError::QueueCompletionUncertain {
@@ -15837,6 +16001,8 @@ pub linear struct NativeRaytracingPipeline {
     table: u64,
     dispatch: CopyObjects,
     terminal: u64,
+    capacity: u64,
+    ray_row: ChunkSeq[u8],
     has_miss: bool,
     has_hit: bool,
     scene: NativeRayScene,
@@ -16078,6 +16244,51 @@ pub fn open_verified_raytracing_pipeline_with_tables(
     in hit_group: Str,
     in closest_hit: Str
 ) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    open_raytracing_on(
+        0,
+        version,
+        in sdk_path,
+        sink shader,
+        in raygen,
+        in miss,
+        in hit_group,
+        in closest_hit
+    )
+}
+
+pub fn open_graph_raytracing_pipeline(
+    in graph: NativeWorkGraph,
+    sink shader: VerifiedShader,
+    in raygen: Str,
+    in miss: Str,
+    in hit_group: Str,
+    in closest_hit: Str
+) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if graph.quarantined {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
+    open_raytracing_on(
+        graph.device,
+        0,
+        in "",
+        sink shader,
+        in raygen,
+        in miss,
+        in hit_group,
+        in closest_hit
+    )
+}
+
+fn open_raytracing_on(
+    existing: u64,
+    version: u32,
+    in sdk_path: Str,
+    sink shader: VerifiedShader,
+    in raygen: Str,
+    in miss: Str,
+    in hit_group: Str,
+    in closest_hit: Str
+) -> Result[NativeRaytracingPipeline, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
     let program = shader_program(in shader);
     if program.shader_kind != LIBRARY_SHADER_KIND
         || program.shader_model != TARGET_SHADER_MODEL
@@ -16086,7 +16297,12 @@ pub fn open_verified_raytracing_pipeline_with_tables(
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     let iid = device5_iid();
-    let (module, device) = match open_agility_device_iid(version, in sdk_path, in iid) {
+    let selected = if existing == 0 {
+        open_agility_device_iid(version, in sdk_path, in iid)
+    } else {
+        retain_device_interface(existing, in iid)
+    };
+    let (module, device) = match selected {
         Result::Ok(objects) => objects,
         Result::Err(error) => return Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
     };
@@ -16127,6 +16343,8 @@ pub fn open_verified_raytracing_pipeline_with_tables(
                 table: table,
                 dispatch: empty_copy_objects(),
                 terminal: 0,
+                capacity: 0,
+                ray_row: ChunkSeq::new[u8](),
                 has_miss: miss.len() != 0,
                 has_hit: hit_group.len() != 0,
                 scene: NativeRayScene { bottom: 0, top: 0, micromaps: 0 },
@@ -16189,7 +16407,9 @@ fn record_raygen(
     list: u64,
     binding: RaygenBinding,
     output: u64,
-    constants: (u32, u32, u32, u32)
+    constants: (u32, u32, u32, u32),
+    width: u32,
+    height: u32
 ) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     let set_root = IgnisWin32::decode_set_compute_object(
         compute_method(list, LIST_SET_COMPUTE_ROOT_SIGNATURE_SLOT)?
@@ -16240,8 +16460,8 @@ fn record_raygen(
         callable_address: 0,
         callable_bytes: 0,
         callable_stride: 0,
-        width: 1,
-        height: 1,
+        width: width,
+        height: height,
         depth: 1,
         tail_pad: 0
     };
@@ -16776,7 +16996,7 @@ fn record_buffer_graph_raygen(
     objects.lists.push(RecordedList { queue: pass.queue, list: list });
     let output = objects.resources.try_get(index).unwrap_or(0);
     record_graph_pass_timestamp(in objects, list, TIMESTAMP_BEGIN_INDEX)?;
-    record_raygen(list, binding, output, pass.constants)?;
+    record_raygen(list, binding, output, pass.constants, 1, 1)?;
     close_timed_graph_pass(in objects, list)
 }
 
@@ -16833,13 +17053,16 @@ pub fn execute_native_raygen_plan(
     }
 }
 
-fn dispatch_raygen_word(
+fn dispatch_raygen_target(
+    width: u32,
+    height: u32,
+    bytes: u64,
     in pipeline: NativeRaytracingPipeline,
     in constants: Slice[u32],
     inout copy: CopyObjects
-) -> Result[u64, FenceProbeError] eff [Ffi[IgnisWin32]] {
+) -> Result[Unit, FenceProbeError] eff [Ffi[IgnisWin32]] {
     if pipeline.terminal == 0 {
-        prepare_work_graph_dispatch(pipeline.device, BUFFER_BYTES, inout copy)?;
+        prepare_work_graph_dispatch(pipeline.device, bytes, inout copy)?;
     } else {
         reset_retired_list(copy.allocator, copy.list)?;
         record_legacy_transition(
@@ -16856,7 +17079,14 @@ fn dispatch_raygen_word(
         constants.try_get(2).unwrap_or(0),
         constants.try_get(3).unwrap_or(0)
     );
-    record_raygen(copy.list, raygen_binding(in pipeline), copy.intermediate, values)?;
+    record_raygen(
+        copy.list,
+        raygen_binding(in pipeline),
+        copy.intermediate,
+        values,
+        width,
+        height
+    )?;
     record_legacy_transition(
         copy.list,
         copy.intermediate,
@@ -16871,12 +17101,12 @@ fn dispatch_raygen_word(
             source_offset: 0,
             destination: copy.readback,
             destination_offset: 0,
-            bytes: BUFFER_BYTES
+            bytes: bytes
         }
     )?;
     let prepared = prepare_copy_dispatch(copy.queue, copy.list)?;
     let _ = dispatch_copy(copy, prepared, wrapping_add(pipeline.terminal, 1))?;
-    transfer_cpu_word_at(copy.readback, false, 0, 0)
+    Result::Ok(())
 }
 
 /// Dispatches a single ray-generation shader with four root constants and one
@@ -16885,14 +17115,76 @@ pub fn execute_native_raygen_word(
     inout pipeline: NativeRaytracingPipeline,
     in constants: Slice[u32]
 ) -> Result[u64, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    run_raygen_target(inout pipeline, in constants, 1, 1)?;
+    match transfer_cpu_word_at(pipeline.dispatch.readback, false, 0, 0) {
+        Result::Ok(word) => Result::Ok(word),
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    }
+}
+
+/// Dispatch a row-major uint2 output per pixel. The shader must linearize
+/// DispatchRaysIndex().xy with DispatchRaysDimensions().x as the stride.
+pub fn execute_native_raygen_frame(
+    inout pipeline: NativeRaytracingPipeline,
+    in constants: Slice[u32],
+    width: u32,
+    height: u32,
+    inout pixels: ChunkSeq[u64]
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    run_raygen_target(inout pipeline, in constants, width, height)?;
+    let pitch = wrapping_mul(width, wrapping_u32(BUFFER_BYTES));
+    let footprint = StorageMipFootprint { row_pitch: pitch, bytes: wrapping_mul(pitch, height) };
+    let extent = MeshWorkGraphExtent { width: width, height: height };
+    match read_mesh_target_into(
+        pipeline.dispatch.readback,
+        extent,
+        footprint,
+        inout pipeline.ray_row,
+        inout pixels
+    ) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(ShaderDeliveryError::DeliveryRuntime(error)),
+    }
+}
+
+fn run_raygen_target(
+    inout pipeline: NativeRaytracingPipeline,
+    in constants: Slice[u32],
+    width: u32,
+    height: u32
+) -> Result[Unit, ShaderDeliveryError] eff [Ffi[IgnisWin32]] {
+    if width == 0
+        || height == 0
+        || width > TEXTURE_2D_DIMENSION_LIMIT
+        || height > TEXTURE_2D_DIMENSION_LIMIT
+    {
+        return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
+    }
     if pipeline.quarantined || constants.len() != widen_u64(RAY_CONSTANT_COUNT) {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
     if wrapping_add(pipeline.terminal, 1) == D3D12_DEVICE_REMOVED_VALUE {
         return Result::Err(ShaderDeliveryError::DeliveryInvalidInput);
     }
+    let bytes = wrapping_mul(wrapping_mul(widen_u64(width), widen_u64(height)), BUFFER_BYTES);
+    if bytes > pipeline.capacity {
+        let old = pipeline.dispatch;
+        pipeline.dispatch = empty_copy_objects();
+        pipeline.terminal = 0;
+        pipeline.capacity = 0;
+        if !release_copy_objects(old) {
+            return Result::Err(ShaderDeliveryError::DeliveryRelease);
+        }
+    }
     let mut copy = pipeline.dispatch;
-    let result = dispatch_raygen_word(in pipeline, in constants, inout copy);
+    let result = dispatch_raygen_target(
+        width,
+        height,
+        bytes,
+        in pipeline,
+        in constants,
+        inout copy
+    );
     let error = match result {
         Result::Err(error) if error == FenceProbeError::QueueCompletionTimeout
             || error == FenceProbeError::QueueCompletionUncertain =>
@@ -16900,15 +17192,19 @@ pub fn execute_native_raygen_word(
             pipeline.quarantined = true;
             return Result::Err(ShaderDeliveryError::DeliveryRuntime(error));
         },
-        Result::Ok(word) => {
+        Result::Ok(_) => {
+            if pipeline.terminal == 0 {
+                pipeline.capacity = bytes;
+            }
             pipeline.dispatch = copy;
             pipeline.terminal = wrapping_add(pipeline.terminal, 1);
-            return Result::Ok(word);
+            return Result::Ok(());
         },
         Result::Err(error) => error,
     };
     pipeline.dispatch = empty_copy_objects();
     pipeline.terminal = 0;
+    pipeline.capacity = 0;
     if !release_copy_objects(copy) {
         return Result::Err(ShaderDeliveryError::DeliveryRelease);
     }
@@ -16926,6 +17222,8 @@ pub fn close_native_raytracing_pipeline(
         table,
         dispatch,
         terminal: _,
+        capacity: _,
+        ray_row: _,
         has_miss: _,
         has_hit: _,
         scene,

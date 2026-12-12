@@ -1,0 +1,221 @@
+//! Composition across independently opened Agility devices. Mesh visibility
+//! and DXR lighting are read back after their fences retire, then combined
+//! in a padded RGBA8 upload for the WinUI frame ring.
+use super::{
+    CompositionSwapChain, CompositionSwapChainError, NativeWorkGraph, NativeRaytracingPipeline,
+    MeshWorkGraphExtent, ShaderDeliveryError, composition_row_pitch, present_composition_pixels,
+    execute_mesh_frame, execute_native_raygen_frame, ResidentStorageFileTexture, StorageNativeError,
+    read_resident_storage_texture
+};
+use self::depth::{DepthBounds, DepthPyramid, new_depth_pyramid, refresh_mesh_depth};
+use self::motion::{
+    Motion, MotionTiles, motion_tiles, append_motion, motion_position, integrate_kinematics
+};
+use self::meshlets::{ClipVertex, append_depth_meshlet};
+
+const CLIP_W: u32 = 0x3f800000;
+const OPAQUE: u32 = 0xff000000;
+const PIXEL_BYTES: u64 = 4;
+
+pub enum FrameError {
+    InvalidScene,
+    VisibilityFailed(ShaderDeliveryError),
+    LightingFailed(ShaderDeliveryError),
+    PresentFailed(CompositionSwapChainError),
+}
+
+pub struct FrameScene {
+    width: u32,
+    height: u32,
+    positions: MotionTiles,
+    radii: ChunkSeq[f32],
+    records: ChunkSeq[u8],
+    visibility: ChunkSeq[u64],
+    lighting: ChunkSeq[u64],
+    rgba: ChunkSeq[u8],
+    pitch: u64,
+    history: DepthPyramid,
+    background: u32,
+}
+
+pub fn new_frame_scene(width: u32, height: u32, background: u32) -> Option[FrameScene] {
+    let history = new_depth_pyramid(widen_u64(width), widen_u64(height))?;
+    Option::Some(FrameScene {
+        width: width,
+        height: height,
+        positions: motion_tiles(),
+        radii: ChunkSeq::new[f32](),
+        records: ChunkSeq::new[u8](),
+        visibility: ChunkSeq::new[u64](),
+        lighting: ChunkSeq::new[u64](),
+        rgba: ChunkSeq::new[u8](),
+        pitch: 0,
+        history: history,
+        background: background
+    })
+}
+
+/// Capture the selected resident texel as the scene background. The caller
+/// still owns the asset and must retire it through its normal eviction path.
+pub fn stream_background(
+    inout scene: FrameScene,
+    sink texture: ResidentStorageFileTexture
+) -> Result[ResidentStorageFileTexture, StorageNativeError] eff [Ffi[IgnisWin32]] {
+    let (resident, texel) = read_resident_storage_texture(sink texture)?;
+    scene.background = wrapping_u32(texel);
+    Result::Ok(resident)
+}
+
+/// A clip-space quad expands into two triangles in the mesh node.
+pub fn append_instance(inout scene: FrameScene, item: Motion, radius: f32) -> bool {
+    if !(radius > 0.0) {
+        return false;
+    }
+    append_motion(inout scene.positions, item);
+    scene.radii.push(radius);
+    self::depth::invalidate_depth(inout scene.history);
+    true
+}
+
+/// Inspect a composed RGBA8 pixel. The padded part of each row is private.
+pub fn frame_pixel(in scene: FrameScene, x: u32, y: u32) -> Option[u32] {
+    if scene.pitch == 0 || x >= scene.width || y >= scene.height {
+        return Option::None;
+    }
+    scene.rgba.try_read_u32_le(wrapping_add(
+        wrapping_mul(widen_u64(y), scene.pitch),
+        wrapping_mul(widen_u64(x), PIXEL_BYTES)
+    ))
+}
+
+fn point(x: f32, y: f32, z: f32) -> ClipVertex {
+    ClipVertex {
+        x_bits: to_bits_f32(x),
+        y_bits: to_bits_f32(y),
+        z_bits: to_bits_f32(z),
+        w_bits: CLIP_W
+    }
+}
+
+fn build_records(inout scene: FrameScene, dt: f32) -> bool {
+    if !integrate_kinematics(inout scene.positions, dt) {
+        return false;
+    }
+    scene.records.clear();
+    // The conservative whole-screen bound avoids false negatives at the
+    // viewport edge. Do not use previous occluders after scene motion.
+    let bounds = DepthBounds {
+        left: 0,
+        top: 0,
+        right: widen_u64(scene.width),
+        bottom: widen_u64(scene.height)
+    };
+    for i in 0..scene.radii.len() {
+        let Option::Some((x, y, z)) = motion_position(in scene.positions, i) else {
+            return false;
+        };
+        let r = scene.radii.try_get(i).unwrap_or(0.0);
+        if !append_depth_meshlet(
+            inout scene.records,
+            in scene.history,
+            bounds,
+            point(x - r, y + r, z),
+            point(x + r, y + r, z),
+            point(x - r, y - r, z),
+            point(x + r, y - r, z)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn compose(inout scene: FrameScene, pitch: u64) -> bool {
+    let width = widen_u64(scene.width);
+    let height = widen_u64(scene.height);
+    let count = wrapping_mul(width, height);
+    if scene.visibility.len() != count
+        || scene.lighting.len() != count
+        || pitch < wrapping_mul(width, PIXEL_BYTES)
+    {
+        return false;
+    }
+    scene.pitch = pitch;
+    scene.rgba.resize(wrapping_mul(pitch, height), 0);
+    for y in 0..height {
+        let row = wrapping_mul(y, pitch);
+        for x in 0..width {
+            let index = wrapping_add(wrapping_mul(y, width), x);
+            let visible = wrapping_u32(scene.visibility.try_get(index).unwrap_or(0)) != 0;
+            let color = if visible {
+                wrapping_u32(scene.lighting.try_get(index).unwrap_or(0))
+            } else {
+                scene.background
+            };
+            scene
+                .rgba
+                .try_write_u32_le(wrapping_add(row, wrapping_mul(x, PIXEL_BYTES)), color | OPAQUE);
+        }
+    }
+    true
+}
+
+/// The ray generation shader writes packed RGB in the low word of each
+/// row-major uint2. The mesh graph must implement the MESHLET_GRAPH ABI.
+pub fn step_and_render_frame(
+    inout scene: FrameScene,
+    inout graph: NativeWorkGraph,
+    inout pipeline: NativeRaytracingPipeline,
+    inout chain: CompositionSwapChain,
+    in constants: Slice[u32],
+    dt: f32,
+    interval: u32
+) -> Result[Unit, FrameError] eff [Ffi[IgnisWin32], Ffi[IgnisDxgi]] {
+    let count = wrapping_u32(scene.radii.len());
+    if count == 0
+        || widen_u64(count) != scene.radii.len()
+        || !super::composition_extent_matches(in chain, scene.width, scene.height)
+    {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    if dt != 0.0 {
+        self::depth::invalidate_depth(inout scene.history);
+    }
+    if !build_records(inout scene, dt) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    let extent = MeshWorkGraphExtent { width: scene.width, height: scene.height };
+    if let Result::Err(error) = execute_mesh_frame(
+        inout graph,
+        in scene.records.as_slice(),
+        count,
+        extent,
+        inout scene.visibility
+    ) {
+        return Result::Err(FrameError::VisibilityFailed(error));
+    }
+    if !refresh_mesh_depth(
+        inout scene.history,
+        widen_u64(scene.width),
+        widen_u64(scene.height),
+        in scene.visibility.as_slice()
+    ) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    if let Result::Err(error) = execute_native_raygen_frame(
+        inout pipeline,
+        in constants,
+        scene.width,
+        scene.height,
+        inout scene.lighting
+    ) {
+        return Result::Err(FrameError::LightingFailed(error));
+    }
+    if !compose(inout scene, composition_row_pitch(in chain)) {
+        return Result::Err(FrameError::InvalidScene);
+    }
+    match present_composition_pixels(inout chain, in scene.rgba.as_slice(), interval) {
+        Result::Ok(_) => Result::Ok(()),
+        Result::Err(error) => Result::Err(FrameError::PresentFailed(error)),
+    }
+}
