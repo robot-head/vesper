@@ -1838,6 +1838,45 @@ fn bad(inout result: Enums) -> u64 {
 }
 fn main() -> u64 { 0 }
 "#,
+    // Moving the immutable source of a view the loop lends from: E1531.
+    r#"struct Node { id: u64, kids: ChunkSeq[u64] }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1, kids: ChunkSeq::new[u64]() });
+    v
+}
+fn eat(sink rows: ChunkSeq[Node]) -> u64 { rows.len() }
+fn total() -> u64 {
+    let rows = make();
+    for row in rows.as_slice() {
+        let n = eat(sink rows);
+        return wrapping_add(n, row.id);
+    }
+    0
+}
+fn main() -> u64 { total() }
+"#,
+    // A user method named `as_slice` is not the builtin view: its own pass counts.
+    r#"struct Node { id: u64 }
+impl Node {
+    fn as_slice(inout self) -> u64 { self.id = wrapping_add(self.id, 1); self.id }
+}
+fn observe(in v: u64) -> u64 { v }
+fn make() -> ChunkSeq[Node] {
+    let mut v: ChunkSeq[Node] = ChunkSeq::new[Node]();
+    v.push(Node { id: 1 });
+    v
+}
+fn run() -> u64 {
+    let nodes = make();
+    let mut t: u64 = 0;
+    for row in nodes.as_slice() {
+        t = wrapping_add(t, observe(row.as_slice()));
+    }
+    t
+}
+fn main() -> u64 { run() }
+"#,
 ];
 
 #[test]
