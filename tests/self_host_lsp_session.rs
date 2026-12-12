@@ -1805,6 +1805,8 @@ fn rejected_buffer_lens_matches_rust() {
     sweep_lens_documents(&rejected_lens_documents(), &mut completion, &mut inlay);
     completion.report("rejected completion");
     inlay.report("rejected inlay hints");
+    assert_eq!(completion.declined, 0);
+    assert_eq!(inlay.declined, 0);
     assert!(
         completion.results >= MIN_REJECTED_LENS_RESULTS
             && inlay.results >= MIN_REJECTED_LENS_RESULTS,
@@ -1854,6 +1856,8 @@ fn damaged_buffer_lens_matches_rust() {
     sweep_lens_documents(&damaged_lens_documents(), &mut completion, &mut inlay);
     completion.report("damaged completion");
     inlay.report("damaged inlay hints");
+    assert_eq!(completion.declined, 0);
+    assert_eq!(inlay.declined, 0);
     assert!(
         completion.results >= MIN_DAMAGED_LENS_RESULTS && inlay.results >= MIN_DAMAGED_LENS_RESULTS,
         "only {} completion and {} inlay results",
