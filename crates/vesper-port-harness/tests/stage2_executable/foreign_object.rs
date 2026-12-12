@@ -7,10 +7,11 @@ use object::{
 use std::collections::BTreeSet;
 
 const X86_LINUX: &str = "x86_64-unknown-linux-gnu";
-const ARM_LINUX: &str = "aarch64-unknown-linux-gnu";
-const RISCV_LINUX: &str = "riscv64gc-unknown-linux-gnu";
+pub(super) const ARM_LINUX: &str = "aarch64-unknown-linux-gnu";
+pub(super) const RISCV_LINUX: &str = "riscv64gc-unknown-linux-gnu";
 pub(super) const RISCV_BARE: &str = "riscv64imac-unknown-none-elf";
 pub(super) const ARM_BARE: &str = "aarch64-unknown-none";
+pub(super) const ARM_ELF: &str = "aarch64-unknown-none-elf";
 const ARM_MAC: &str = "aarch64-apple-darwin";
 const X86_MAC: &str = "x86_64-apple-darwin";
 const X86_WINDOWS: &str = "x86_64-pc-windows-msvc";
@@ -29,7 +30,7 @@ pub(super) fn inspect<'a>(
 ) -> Result<Interface<'a>, Box<dyn std::error::Error>> {
     let expected = match target {
         X86_LINUX => (BinaryFormat::Elf, Architecture::X86_64),
-        ARM_LINUX | ARM_BARE => (BinaryFormat::Elf, Architecture::Aarch64),
+        ARM_LINUX | ARM_BARE | ARM_ELF => (BinaryFormat::Elf, Architecture::Aarch64),
         RISCV_LINUX | RISCV_BARE => (BinaryFormat::Elf, Architecture::Riscv64),
         ARM_MAC => (BinaryFormat::MachO, Architecture::Aarch64),
         X86_MAC => (BinaryFormat::MachO, Architecture::X86_64),

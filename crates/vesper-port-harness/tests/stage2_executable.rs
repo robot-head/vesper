@@ -671,9 +671,9 @@ const VERIFY_EXTRACT_MIN_COMPARED: usize = 4;
 /// it: Rust refuses `vsys_argc` and `vsys_stdout` there too).
 const CROSS_TARGETS: &[(&str, &[&str])] = &[
     (TRIPLE, ALL_FOREIGN_FIXTURES),
-    ("aarch64-unknown-linux-gnu", ALL_FOREIGN_FIXTURES),
+    (foreign_object::ARM_LINUX, ALL_FOREIGN_FIXTURES),
     ("aarch64-apple-darwin", ALL_FOREIGN_FIXTURES),
-    ("riscv64gc-unknown-linux-gnu", RISCV64_FIXTURES),
+    (foreign_object::RISCV_LINUX, RISCV64_FIXTURES),
 ];
 /// The `.vsys` fixtures that do not import `std`'s fs or env.
 const RISCV64_FIXTURES: &[&str] = &[
@@ -2357,6 +2357,13 @@ fn cli_compare(
     compare_executables(&stage2_exe, &rust_exe, defined_status)
 }
 
+/// Report the completed primary comparisons after all assertions pass.
+/// Supplemental error cases cannot qualify an empty fixture list.
+fn report_cli_comparisons(cases: usize) {
+    assert!(cases > 0, "no CLI comparisons completed");
+    println!("flip-gate differential differences=0 cases={cases}");
+}
+
 #[test]
 fn rust_free_vesper_build_matches_rust() {
     let Some((cli, compiler)) = component_and_reference(STAGE2_CLI_ENV) else {
@@ -2371,7 +2378,11 @@ fn rust_free_vesper_build_matches_rust() {
     for args in BUILD_ARGUMENT_ERRORS {
         let ours = stage2_cli(&wasmtime, &cli, &scratch, args).unwrap();
         let theirs = run(Command::new(&compiler).args(*args)).unwrap();
-        if (&ours.stdout, &ours.stderr) != (&theirs.stdout, &theirs.stderr) {
+        if theirs.status.success()
+            || theirs.status.code().is_none()
+            || (ours.status.code(), &ours.stdout, &ours.stderr)
+                != (theirs.status.code(), &theirs.stdout, &theirs.stderr)
+        {
             failures.push(format!(
                 "vesper {args:?}: ours {:?} {:?}, Rust's {:?} {:?}",
                 ours.status.code(),
@@ -2396,7 +2407,7 @@ fn rust_free_vesper_build_matches_rust() {
     }
     for &(name, defined_status) in FIXTURES {
         match cli_compare(&wasmtime, &cli, &compiler, name, defined_status, &scratch) {
-            Ok(()) => eprintln!("{name}: identical"),
+            Ok(()) => eprintln!("{name}: matched"),
             Err(e) => failures.push(format!("{name}: {e}")),
         }
     }
@@ -2451,6 +2462,7 @@ fn rust_free_vesper_build_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(FIXTURES.len());
 }
 
 /// Single source files under tests/stage2_executable/single that the Rust-free
@@ -2630,6 +2642,7 @@ fn rust_free_vesper_builds_single_files_like_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(SINGLE_FILES.len() + SINGLE_FILE_ERRORS.len());
 }
 
 /// Library fixtures for `vesper build --lib` (#2918): one ABI v1 library
@@ -2800,6 +2813,7 @@ fn rust_free_vesper_build_lib_no_opt_handler_builds() {
         "the interface differs"
     );
     let _ = std::fs::remove_dir_all(&scratch);
+    report_cli_comparisons(1);
 }
 
 #[test]
@@ -2850,6 +2864,7 @@ fn rust_free_vesper_build_lib_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(LIB_FIXTURES.len());
 }
 
 #[test]
@@ -2930,12 +2945,20 @@ fn rust_free_vesper_emit_object_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(1);
 }
 
-/// The bare-metal triples `emit` takes like any `--target` (Rust compiles
-/// the hosted object for the ISA; the aarch64 one has no object format and
-/// fails in the same words).
-const BARE_METAL_TRIPLES: &[&str] = &[foreign_object::RISCV_BARE, foreign_object::ARM_BARE];
+/// Unlike a freestanding image, `emit` produces a hosted object for an
+/// explicit ELF triple. Exercise the compatible Linux ABI on configured
+/// cross runners. Without an object format, construction must fail.
+const BARE_METAL_TRIPLES: &[(&str, Option<&str>)] = &[
+    (
+        foreign_object::RISCV_BARE,
+        Some(foreign_object::RISCV_LINUX),
+    ),
+    (foreign_object::ARM_ELF, Some(foreign_object::ARM_LINUX)),
+    (foreign_object::ARM_BARE, None),
+];
 
 #[test]
 fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
@@ -2950,7 +2973,9 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
     let name = SINGLE_FILES[0].0;
     let (guest, host) = single_input(name, &scratch).unwrap();
     let mut failures = Vec::new();
-    for triple in BARE_METAL_TRIPLES {
+    let runners = cross_runner::configured().expect("cross-target execution tools");
+    let mut cases = 0;
+    for &(triple, abi) in BARE_METAL_TRIPLES {
         for emit in EMIT_FORMATS {
             let ours_path = scratch.join(name).join(format!("ours-{triple}.o"));
             let theirs_path = scratch.join(name).join(format!("theirs-{triple}.o"));
@@ -2966,7 +2991,9 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
             }
             let ours = stage2_cli(&wasmtime, &cli, &scratch, &ours_args).unwrap();
             let theirs = run(&mut theirs).unwrap();
-            if ours.status.success() != theirs.status.success()
+            if theirs.status.success() != abi.is_some()
+                || theirs.status.code().is_none()
+                || ours.status.code() != theirs.status.code()
                 || ours.stdout != theirs.stdout
                 || ours.stderr != theirs.stderr
             {
@@ -2986,15 +3013,23 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
                     String::from_utf8_lossy(&theirs.stderr)
                 ));
             } else if emit == EMIT_OBJECT
-                && theirs.status.success()
-                && let Err(e) = compare_cli_object(triple, &ours_path, &theirs_path)
+                && let Some(target) = abi
             {
-                failures.push(format!("{triple}: {e}"));
+                if let Err(e) = compare_cli_object(triple, &ours_path, &theirs_path) {
+                    failures.push(format!("{triple}: {e}"));
+                } else if let Some(runner) = runners.get(target) {
+                    let dir = scratch.join(triple);
+                    std::fs::create_dir(&dir).unwrap();
+                    if let Err(e) = runner.compare(&dir, &ours_path, &theirs_path, &[]) {
+                        failures.push(format!("{triple}: {e}"));
+                    }
+                }
             } else if emit == EMIT_OBJECT && !theirs.status.success() && ours_path.exists() {
                 failures.push(format!("{triple}: failed emission left an object"));
             } else if emit == EMIT_CLIF && theirs.status.success() && ours.stdout.is_empty() {
                 failures.push(format!("{triple}: empty CLIF"));
             }
+            cases += 1;
         }
     }
     let _ = std::fs::remove_dir_all(&scratch);
@@ -3004,6 +3039,7 @@ fn rust_free_vesper_emit_bare_metal_triples_match_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(cases);
 }
 
 /// The optimizer flag sets `emit --emit object|clif` takes (`build` refuses
@@ -3074,7 +3110,11 @@ fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
         if Backend::from_environment().unwrap() == Backend::Sh7 && declined {
             failures.push(format!("SH7 declined emit --emit clif {flags:?}"));
         } else if !declined
-            && (ours.status.code() != theirs.status.code() || ours.stdout != theirs.stdout)
+            && (!ours.status.success()
+                || !theirs.status.success()
+                || ours.stdout.is_empty()
+                || ours.stdout != theirs.stdout
+                || ours.stderr != theirs.stderr)
         {
             failures.push(format!("emit --emit clif {flags:?} differs from Rust's"));
         }
@@ -3087,6 +3127,7 @@ fn rust_free_vesper_emit_split_optimizer_flags_match_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(answered);
 }
 
 #[test]
@@ -3183,4 +3224,5 @@ fn rust_free_vesper_emit_clif_matches_rust() {
         failures.len(),
         failures.join("\n")
     );
+    report_cli_comparisons(1);
 }
