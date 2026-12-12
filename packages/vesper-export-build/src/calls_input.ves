@@ -27,7 +27,8 @@ use @vesper/stage2::{
     put_handler_facts, stage2_lower_dir_for_evaluation, stage2_lower_dir_tensor
 };
 use @vesper/stage2::loader::{PackageGraph};
-use self::{foreign_inputs, foreign_inputs_with_discovery, jit_object_error, link_plan_for};
+use @vesper/stage2::ffi::{jit_calls_checked, jit_imports};
+use self::{foreign_inputs_with_discovery, jit_object_error, link_plan_for};
 
 const NONE64: u64 = 18446744073709551615;
 const WORD_BYTES: u64 = 8;
@@ -458,17 +459,21 @@ pub fn stage2_entry_calls_input(
 pub fn stage2_lower_jit_entry(
     in root_dir: Slice[u8],
     in os: Slice[u8],
+    in triple: Slice[u8],
     ast_optimize: bool,
+    inout effects: ChunkSeq[u32],
+    inout libraries: ChunkSeq[u64],
     inout err: ChunkSeq[u8]
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
-    let (sources, graph) = match foreign_inputs(in root_dir, in os) {
+    let mut graph: Option[PackageGraph] = Option::None;
+    let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
         Option::Some(found) => found,
         Option::None => {
             err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
             return Option::None;
         },
     };
-    let lw = stage2_lower_dir_for_evaluation(
+    let mut lw = stage2_lower_dir_for_evaluation(
         in root_dir,
         in os,
         in sources,
@@ -486,6 +491,36 @@ pub fn stage2_lower_jit_entry(
             if jit_object_error(in packages, in sources, in called, inout err) {
                 return Option::None;
             }
+        } else {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        let refusal = foreign_target_refusal(inout lw.foreign, in called, in triple);
+        if refusal.len() != 0 {
+            err.extend(in refusal.as_slice());
+            return Option::None;
+        }
+        if !jit_calls_checked(
+            in lw.foreign,
+            in lw.low.ast,
+            inout lw.low.ctx.names,
+            in lw.low.ctx.types,
+            in lw.low.ctx.world,
+            in lw.low.program
+        )
+            || !jit_imports(
+                in lw.foreign,
+                in sources,
+                inout lw.low.ctx.names,
+                inout effects,
+                inout libraries
+            )
+        {
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return Option::None;
+        }
+        if called.len() == 0 {
+            libraries.clear();
         }
     }
     Option::Some(lw)

@@ -341,22 +341,45 @@ const ENTRY_UNHANDLED_EFFECTS: Str = "entry must handle all effects";
 pub const JIT_ENTRY_ARGUMENTS: Str = "JIT entry must take no arguments";
 const JIT_ENTRY_EFFECTS: Str = "native entry must handle all effects";
 const JIT_ENTRY_RESULT: Str = "Stage 2 JIT does not support this entry result type";
+pub const FOREIGN_PREFIX: Str = "Ffi$";
 
 // The error `Runtime::run` gives for the entry `entry` of the lowered module
 // `l`, or empty when it can run: it is a function without parameters and
 // leaves no effect unhandled (no instance, no row tail).
 pub fn lowered_entry_error(in l: L, in entry: Str) -> Str {
-    entry_error(in l, in entry, false)
+    let no_imports = ChunkSeq::new[u32]();
+    let mut effects = ChunkSeq::new[u32]();
+    entry_error(in l, in entry, false, in no_imports, inout effects)
 }
 
 // Check the declared entry type before evaluation. The evaluator can
 // render every integer width directly, including narrow and wide results,
 // and the empty tuple that Rust prints for a Unit entry.
 pub fn lowered_jit_entry_error(in l: L, in entry: Str) -> Str {
-    entry_error(in l, in entry, true)
+    let no_imports = ChunkSeq::new[u32]();
+    let mut effects = ChunkSeq::new[u32]();
+    entry_error(in l, in entry, true, in no_imports, inout effects)
 }
 
-fn entry_error(in l: L, in entry: Str, jit: bool) -> Str {
+// The only effects supplied by the native host are the linear effects of
+// this package's checked descriptors. Labels and open rows are not handled.
+pub fn imported_jit_entry_error(
+    in l: L,
+    in entry: Str,
+    in imports: ChunkSeq[u32],
+    inout bindings: Bindings
+) -> Str {
+    bindings.host_effects.clear();
+    entry_error(in l, in entry, true, in imports, inout bindings.host_effects)
+}
+
+fn entry_error(
+    in l: L,
+    in entry: Str,
+    jit: bool,
+    in imports: ChunkSeq[u32],
+    inout effects: ChunkSeq[u32]
+) -> Str {
     let symbol = l.ctx.names.lookup(in entry.as_bytes());
     for i in 0..l.ast.fns.len() {
         let f = l.ast.function(i);
@@ -382,12 +405,33 @@ fn entry_error(in l: L, in entry: Str, jit: bool) -> Str {
             }
         }
         let row = l.ctx.types.row(f.effects);
-        if row.n != 0 || row.tail != 0 {
+        if row.tail != 0 || (row.n != 0 && imports.len() == 0) {
             return if jit {
                 JIT_ENTRY_EFFECTS
             } else {
                 ENTRY_UNHANDLED_EFFECTS
             };
+        }
+        for j in 0..w(row.n) {
+            let effect = l.ctx.types.effect_at(add(w(row.a), j));
+            if effect.n != 0
+                || effect.label != 0
+                || !l.ctx.names.has_prefix(effect.name, in FOREIGN_PREFIX.as_bytes())
+                || !l.ast.effect_decl(l.ast.effect_index(effect.name)).linear
+            {
+                return JIT_ENTRY_EFFECTS;
+            }
+            let mut supplied = false;
+            for k in 0..imports.len() {
+                if u32_at(in imports, k) == effect.name {
+                    supplied = true;
+                    break;
+                }
+            }
+            if !supplied {
+                return JIT_ENTRY_EFFECTS;
+            }
+            effects.push(effect.name);
         }
         return "";
     }
@@ -490,6 +534,30 @@ fn run_checked_with(
     in bindings: Bindings,
     observe: bool
 ) -> ObservedOutput {
+    let bytes = match checked_ir_bytes(inout l, in entry, fuel, in bindings) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(problem) => return problem,
+    };
+    if observe {
+        return evaluate_observed(in bytes.as_slice());
+    }
+    let answer = evaluate(in bytes.as_slice());
+    ObservedOutput {
+        status: answer.status,
+        message: answer.message,
+        truncated: false,
+        obligations: ChunkSeq::new[u8]()
+    }
+}
+
+// Both evaluator drivers use the same checked stream and reject missing
+// runtime metadata before any foreign operation can be performed.
+pub fn checked_ir_bytes(
+    inout l: L,
+    in entry: Str,
+    fuel: u64,
+    in bindings: Bindings
+) -> Result[ChunkSeq[u8], ObservedOutput] {
     let atomic = l.ctx.names.lookup(in ATOMIC_TYPE.as_bytes());
     for i in 0..l.ctx.types.nodes.len() {
         let node = l.ctx.types.node(wrapping_u32(i));
@@ -498,7 +566,7 @@ fn run_checked_with(
             && (node.name == atomic
                 || (node.name == l.ctx.world.k.dyn_ && bindings.tables.len() == 0))
         {
-            return declined_observed(in MISSING_RUNTIME_ROWS);
+            return Result::Err(declined_observed(in MISSING_RUNTIME_ROWS));
         }
     }
     let mut why = WHY_LOWERING;
@@ -509,19 +577,9 @@ fn run_checked_with(
             words.push(0);
             bindings.put_vtables(inout words);
             put_formal_slot_labels(in l, inout words);
-            let bytes = le_bytes(in words);
-            if observe {
-                return evaluate_observed(in bytes.as_slice());
-            }
-            let answer = evaluate(in bytes.as_slice());
-            ObservedOutput {
-                status: answer.status,
-                message: answer.message,
-                truncated: false,
-                obligations: ChunkSeq::new[u8]()
-            }
+            Result::Ok(le_bytes(in words))
         },
-        Option::None => declined_observed(in reason(why)),
+        Option::None => Result::Err(declined_observed(in reason(why))),
     }
 }
 

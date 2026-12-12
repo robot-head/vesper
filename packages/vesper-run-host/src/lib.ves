@@ -27,10 +27,11 @@ use @vesper/run::{
 };
 
 // The link names of the libraries a native process already links.
-const PROCESS_LIBRARIES: Str = "c m pthread dl System";
-// The file name of a library of link name `name` is `lib<name>.so`.
+const PROCESS_LIBRARIES: Str = "c m pthread dl";
+const DARWIN_PROCESS_LIBRARIES: Str = "c m pthread dl System";
 const LIBRARY_PREFIX: Str = "lib";
 const LIBRARY_SUFFIX: Str = ".so";
+const DARWIN_LIBRARY_SUFFIX: Str = ".dylib";
 // A directory separator, and the space between link names above.
 const SLASH: u8 = 47;
 const SPACE: u8 = 32;
@@ -72,6 +73,7 @@ pub struct HostState {
     names: Strings,
     handles: ChunkSeq[u64],
     search: Strings,
+    checked_object_providers: bool,
 }
 
 pub fn host_new() -> HostState {
@@ -79,7 +81,17 @@ pub fn host_new() -> HostState {
         names: strings_new(),
         handles: ChunkSeq::new[u64](),
         search: strings_new(),
+        checked_object_providers: false,
     }
+}
+
+// The package JIT checks the full manifest graph for linked objects before
+// dispatch. A static descriptor without a provider still names a library
+// that the process loader may resolve (vsys_commands::host_symbols).
+pub fn jit_host_new() -> HostState {
+    let mut host = host_new();
+    host.checked_object_providers = true;
+    host
 }
 
 // A directory `--link-search` names, tried before the system's path.
@@ -362,7 +374,11 @@ fn library_path(in dir: Slice[u8], in name: Slice[u8]) -> ChunkSeq[u8] {
     }
     path.extend(in LIBRARY_PREFIX.as_bytes());
     path.extend(in name);
-    path.extend(in LIBRARY_SUFFIX.as_bytes());
+    if RunHost::DARWIN != 0 {
+        path.extend(in DARWIN_LIBRARY_SUFFIX.as_bytes());
+    } else {
+        path.extend(in LIBRARY_SUFFIX.as_bytes());
+    }
     path
 }
 
@@ -372,7 +388,12 @@ fn open_library(
     inout host: HostState,
     in name: Slice[u8]
 ) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
-    if listed(in name, in PROCESS_LIBRARIES) {
+    let linked = if RunHost::DARWIN != 0 {
+        listed(in name, in DARWIN_PROCESS_LIBRARIES)
+    } else {
+        listed(in name, in PROCESS_LIBRARIES)
+    };
+    if linked {
         return Result::Ok(RunHost::RTLD_DEFAULT);
     }
     for i in 0..host.names.count() {
@@ -408,11 +429,27 @@ fn open_library(
             },
             Result::Err(_) => {},
         }
+        // dlerror's buffer belongs to the calling thread. Copy it before
+        // attempting the next candidate.
+        let address = RunHost::dlerror();
+        let mut reason = ChunkSeq::new[u8]();
+        if address != 0 {
+            let size = RunHost::string_length(address);
+            if size != 0 {
+                reason.resize(size, 0);
+                let _ = RunHost::read_bytes(address, inout reason.as_slice_mut());
+            }
+        }
         if tried.len() != 0 {
             tried.extend(in "; ".as_bytes());
         }
         tried.extend(in candidates.data[from..to]);
-        tried.extend(in ": dlopen failed".as_bytes());
+        tried.extend(in ": ".as_bytes());
+        if reason.len() == 0 {
+            tried.extend(in "dlopen failed".as_bytes());
+        } else {
+            tried.extend(in reason.as_slice());
+        }
     }
     Result::Err(tried)
 }
@@ -443,7 +480,7 @@ fn host_call(
     let mut handle: u64 = 0;
     if !indirect {
         // Assembly objects are linked by `vesper build` only.
-        if library_is_static(in machine, call.lib) {
+        if library_is_static(in machine, call.lib) && !host.checked_object_providers {
             why.extend(in "run: library ".as_bytes());
             why.extend(in lib_text.as_slice());
             why.extend(
