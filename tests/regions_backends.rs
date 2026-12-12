@@ -144,6 +144,7 @@ fn main() -> i64 {
     ("nested_take", include_str!("regions/nested_take.ves"), "42"),
     ("reuse", include_str!("regions/reuse.ves"), "42"),
     ("wide", include_str!("regions/wide.ves"), "42"),
+    ("churn", include_str!("regions/churn.ves"), "42"),
     ("identity", include_str!("regions/identity.ves"), "42"),
     (
         "generic_copy",

@@ -364,33 +364,21 @@ pub fn allocation_bytes(in low: L, inst: InstRow) -> u64 {
     wrapping_mul(cells, REGION_WORD_BYTES)
 }
 
-// A topological walk proves no region box site can be revisited. All branch
-// targets, including nested match arms, carry Place IR's Block operand tag.
-pub fn acyclic(in low: L, row: FnRow) -> bool {
-    let mut incoming = ChunkSeq::new[u64]();
-    incoming.resize(row.bc, 0);
-    for index in 0..row.bc {
-        let block = low.program.block(add(row.b0, index));
-        for operand in block.ta..add(block.ta, block.tn) {
-            if low.program.tag(operand) == Tag::Block {
-                let target = low.program.op(operand);
-                let count = match incoming.try_get(target) {
-                    Option::Some(count) => count,
-                    Option::None => return false,
-                };
-                let _ = incoming.try_set(target, inc(count));
-            }
-        }
+// An allocation or a call that charges this frame may run at most once.
+// Explore successors of that block only. A loop elsewhere can safely
+// revisit reads, updates and slot operations without reusing an allocation.
+// Branch and match targets carry Place IR's Block operand tag.
+pub fn single_execution(in low: L, row: FnRow, site: u64) -> bool {
+    if site >= row.bc {
+        return false;
     }
-    let mut ready = ChunkSeq::new[u64]();
-    for index in 0..row.bc {
-        if incoming.try_get(index) == Option::Some(0) {
-            ready.push(index);
-        }
-    }
+    let mut seen = ChunkSeq::new[u64]();
+    seen.resize(row.bc, 0);
+    let mut work = ChunkSeq::new[u64]();
+    work.push(site);
     let mut cursor: u64 = 0;
-    while cursor < ready.len() {
-        let index = match ready.try_get(cursor) {
+    while cursor < work.len() {
+        let index = match work.try_get(cursor) {
             Option::Some(index) => index,
             Option::None => return false,
         };
@@ -398,20 +386,18 @@ pub fn acyclic(in low: L, row: FnRow) -> bool {
         for operand in block.ta..add(block.ta, block.tn) {
             if low.program.tag(operand) == Tag::Block {
                 let target = low.program.op(operand);
-                let count = match incoming.try_get(target) {
-                    Option::Some(count) => count,
-                    Option::None => return false,
-                };
-                let left = wrapping_sub(count, 1);
-                let _ = incoming.try_set(target, left);
-                if left == 0 {
-                    ready.push(target);
+                if target == site || target >= row.bc {
+                    return false;
+                }
+                if seen.try_get(target) == Option::Some(0) {
+                    let _ = seen.try_set(target, 1);
+                    work.push(target);
                 }
             }
         }
         cursor = inc(cursor);
     }
-    cursor == row.bc
+    true
 }
 
 pub fn region_plan(
@@ -469,6 +455,7 @@ pub fn region_plan(
     };
     for index in 0..row.bc {
         let block = low.program.block(add(row.b0, index));
+        let before = plan.bytes;
         for i in block.i0..add(block.i0, block.ic) {
             let inst = low.program.inst(i);
             let op = region_call(in low, inst, scope);
@@ -487,7 +474,9 @@ pub fn region_plan(
                 // scanned. Only entry-block sites can advance this cursor.
                 plan.bytes = REGION_WORD_BYTES;
                 plan.boxes = ChunkSeq::new[RegionSlot]();
-                if !acyclic(in low, row) || !prove_region_timeline(in low, row, inout plan) {
+                if !single_execution(in low, row, 0)
+                    || !prove_region_timeline(in low, row, inout plan)
+                {
                     return Option::None;
                 }
                 return Option::Some(plan);
@@ -499,9 +488,9 @@ pub fn region_plan(
                 }
             }
         }
-    }
-    if plan.boxes.len() != 0 && !acyclic(in low, row) {
-        return Option::None;
+        if plan.bytes != before && !single_execution(in low, row, index) {
+            return Option::None;
+        }
     }
     if wrapping_sub(plan.bytes, REGION_WORD_BYTES) > scope.capacity {
         // Summing every site also bounds mutually exclusive paths.
