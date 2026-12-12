@@ -26,7 +26,9 @@ with `cargo build --locked -p vesper-stage2-runner --no-default-features`
 to omit the `vesper-cranelift-sys` dependency and reject any builder that
 still imports `vesper:cranelift/vcl`. The default `vcl-host` feature serves
 these imports for the reference port and executable builders. Both builds
-still use Wasmtime's own Cranelift backend to execute Wasm.
+still use Wasmtime's own Cranelift backend to execute Wasm. The separate
+[`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
+and serial builders without either Cranelift dependency.
 
 ## Threads
 
