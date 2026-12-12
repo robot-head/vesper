@@ -738,20 +738,20 @@ pub fn forge_frontend(
         return policy_rejection(check, in FILE_BYTE_LIMIT, in original.as_slice());
     }
     let policy = if has_policy {
-        parse(in policy_bytes)
-    } else {
-        parse(in "{}".as_bytes())
-    };
-    if has_policy {
-        match policy_stage(check, in policy, in policy_bytes, in package, in original.as_slice()) {
+        let doc = parse(in policy_bytes);
+        match policy_stage(check, in doc, in policy_bytes, in package, in original.as_slice()) {
             PolicyStage::StageStop(run) => return run,
             PolicyStage::StageGo => {},
         }
-    } else if package.len() == 0 || package.len() > MAX_PACKAGE_BYTES {
-        let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
-        r.has_source = true;
-        return rejected_run(check, in r, in original.as_slice());
-    }
+        Option::Some(doc)
+    } else {
+        if package.len() == 0 || package.len() > MAX_PACKAGE_BYTES {
+            let mut r = rejection(Stage::StageConfig, in MSG_INVALID_CONFIGURATION.as_bytes());
+            r.has_source = true;
+            return rejected_run(check, in r, in original.as_slice());
+        }
+        Option::None
+    };
     if has_text(in original.as_slice(), in "sugar") && may_declare_sugar(in original) {
         match expand_for_forge(in original) {
             Result::Err(d) => {
@@ -800,7 +800,7 @@ pub fn forge_frontend(
 fn compile_macros(
     action: u32,
     in package: Slice[u8],
-    in policy: Doc,
+    in policy: Option[Doc],
     in original: Slice[u8],
     in source: Slice[u8],
     in maps: ChunkSeq[u64],
@@ -824,7 +824,10 @@ fn compile_macros(
     }
     let has_macro = words.try_get(HEADER_DEFINITIONS).unwrap_or(1) != 0
         || words.try_get(HEADER_INVOCATIONS).unwrap_or(1) != 0;
-    let bind_paths = has_macro || entries(in policy, root(in policy)) != 0;
+    let bind_paths = has_macro || match policy {
+        Option::Some(doc) => entries(in doc, root(in doc)) != 0,
+        Option::None => false,
+    };
     let effects = if bind_paths && has_text(in source, in "effect") {
         match bind_effects(in source, in words.as_slice()) {
             Option::Some(value) => value,
@@ -833,17 +836,30 @@ fn compile_macros(
     } else {
         empty_effects()
     };
-    let grants = match resolve_grants(
-        check,
-        in original,
-        in source,
-        in words,
-        in policy,
-        in effects,
-        in package
-    ) {
-        Result::Ok(g) => g,
-        Result::Err(run) => return run,
+    let grants = match policy {
+        Option::Some(doc) =>
+            match resolve_grants(
+                check,
+                in original,
+                in source,
+                in words,
+                in doc,
+                in effects,
+                in package
+            )
+        {
+            Result::Ok(g) => g,
+            Result::Err(run) => return run,
+        },
+        Option::None => {
+            // The default policy grants no effects. Preserve the row for
+            // each definition without parsing JSON or searching grant keys.
+            let mut ceiling = empty_sets();
+            begin_set(inout ceiling);
+            let mut emits = empty_sets();
+            emits.starts.resize(rows_of(in words.as_slice()).defs, 0);
+            Grants { ceiling, names_macros: false, emits }
+        },
     };
     let mut x = if has_macro {
         expand_macros(

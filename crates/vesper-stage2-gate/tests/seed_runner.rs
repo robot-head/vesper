@@ -1196,6 +1196,28 @@ pub sugar twice : call {
         .unwrap();
         let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
         assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        // An imported template must call its public definition-site
+        // helper through the package root, even with an existing import,
+        // alias or competing caller declaration.
+        for caller in [
+            r#"use self::helpers::{twice, helper};
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+            r#"use self::helpers::{twice, helper as bump};
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+            r#"use self::helpers::twice;
+fn helper(n:u64)->u64{n}
+pub fn main() -> u64 { let helper: u64 = 21; twice helper {} }"#,
+        ] {
+            write_probe(&package, &manifest("call-sugar"), caller);
+            std::fs::write(
+                package.join("src/helpers.ves"),
+                r#"pub fn helper(n: u64) -> u64 { wrapping_add(n,n) }
+pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; helper($n) } } }"#,
+            )
+            .unwrap();
+            let wasm = build_compiler_package_probe(&compiler, &dir).unwrap();
+            assert_eq!(support::run(&wasm, &support::Ctx::default()).unwrap(), 42);
+        }
         let source = r#"
 linear struct Ticket { id: u64 }
 sugar keep: call {
@@ -1500,6 +1522,32 @@ wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
                 "core",
                 r#"use @vesper-std/core::pulse::{par};
 fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x == y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x <= y {
+        let (_,_) = par {put(inout s[0..x],19)} and {put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            ),
+            (
+                "core",
+                r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
 fn split(out s:Slice[u64], in mid:u64) {let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
 pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
 split(out s[0..2],1);
@@ -1553,6 +1601,24 @@ wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
             ),
             (
                 "core",
+                r#"use @vesper-std/core::pulse::{within,par,Clock,Cancel};
+fn forbidden(in n:u64)->u64 eff [Fail[u64]] {Fail::raise(n)}
+pub fn main()->u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 1.ms() {
+                let (a,b) = par {Cancel::check(); forbidden(98u64)} and {forbidden(99u64)};
+                wrapping_add(a,b)
+            } on_timeout { wrapping_add(Clock::now(), 40) }
+        } with {
+            return (v,tick) => if tick == 3 {v} else {0},
+            now(tick,resume) => resume(tick, wrapping_add(tick,1)),
+        }
+    } with {return v => v, raise(e,_) => e,}
+}"#,
+            ),
+            (
+                "core",
                 r#"copy struct Pair { left: u64, right:u64 }
 fn put(out dst:u64, in v:u64) { dst=v; }
 pub fn main()->u64 {let mut p:Pair=uninit;p.right=42;put(out p.left, in p.right); p.left}"#,
@@ -1589,6 +1655,26 @@ pub fn main()->u64 {let mut p:Pair=uninit;p.right=42;put(out p.left, in p.right)
 copy struct Pair{a:u64,b:u64} fn bump(inout p:u64){p=wrapping_add(p,1);}pub fn main()->u64{let mut p=Pair{a:18,b:22};let (_,_) = par {bump(inout p.a)} and {bump(inout p.a)}; wrapping_add(p.a,p.b)}"#,
             r#"use @vesper-std/core::pulse::{par};
 copy struct Pair{a:u64,b:u64} fn bump(inout p:u64){p=wrapping_add(p,1);}pub fn main()->u64{let mut p=Pair{a:18,b:22};let (_,_) = par {bump(inout p.a)} and {p.a}; wrapping_add(p.a,p.b)}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x >= y {
+        let (_,_) = par {put(inout s[0..x],19)} and {put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+            r#"use @vesper-std/core::pulse::{par};
+fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
+fn split(inout s:Slice[u64], in x:u64, in y:u64) {
+    if x == y {
+        let (_,_) = par {put(inout s[0..x],19)} and {let y=0u64;put(inout s[y..2],23)};
+    }
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(inout s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
             r#"use @vesper-std/core::pulse::{par};
 fn put(inout p:Slice[u64], n:u64){p.try_set(0,n);}
 pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
@@ -1715,6 +1801,26 @@ pub fn main()->u64 {handle Cancel in {go()} with {return x=>x,check(k)=>0u64,}}"
             "pub fn main()->u64 {let mut x:u64=uninit; if true {x=42;} x}".to_owned(),
             PLACEMENT.replace("p: Pair = uninit", "p = Pair { a: 0, b: 0 }"),
             "struct P{v:u64} fn fill(out x:P){x.v=42;} pub fn main()->u64 {let mut x=P{v:0};fill(out x);x.v}".to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x <= y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
+            r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in x:u64, in y:u64) {
+    if x != y {
+        let (_,_) = par {put(out s[0..x],19)} and {put(out s[y..s.len()],23)};
+    } else {s.fill(0);}
+}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1,1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),
             r#"use @vesper-std/core::pulse::{par};
 fn put(out p:Slice[u64], n:u64){p.fill(n);}
 fn split(out s:Slice[u64], in mid:u64) {let (_,_) = par {put(out s[0..mid],19)} and {put(out s[2..s.len()],23)};}
