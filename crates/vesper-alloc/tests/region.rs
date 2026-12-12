@@ -321,6 +321,43 @@ fn backing_failure_is_reported_and_value_ownership_returned() {
 }
 
 #[test]
+fn rejected_allocations_in_a_warm_chunk_leave_the_watermark_intact() {
+    let (mut r, _) = counting(RegionConfig {
+        max_align: 64,
+        max_allocations: 2,
+        ..small(1024)
+    });
+    let kept = r.alloc_bytes_copy(b"kept", 1).unwrap();
+    let mark = r.checkpoint().unwrap();
+    let before = r.stats();
+    assert_eq!(
+        r.alloc_bytes_copy(b"x", 3),
+        Err(AllocError::InvalidAlignment { align: 3 })
+    );
+    assert_eq!(
+        r.alloc_bytes(1, 128),
+        Err(AllocError::AlignmentTooLarge {
+            align: 128,
+            max: 64
+        })
+    );
+    assert_eq!(r.alloc_bytes(usize::MAX, 1), Err(AllocError::SizeOverflow));
+    assert_eq!(r.stats(), before);
+
+    let value = r.alloc_value(42u64).unwrap();
+    assert_eq!(
+        r.alloc_bytes_copy(b"x", 1),
+        Err(AllocError::TooManyAllocations { limit: 2 })
+    );
+    assert_eq!(*r.get(&value).unwrap(), 42);
+    r.rewind(mark).unwrap();
+    let replacement = r.alloc_bytes_copy(b"new", 1).unwrap();
+    assert_eq!(r.get(&value), Err(HandleError::Stale));
+    assert_eq!(r.bytes(&kept).unwrap(), b"kept");
+    assert_eq!(r.bytes(&replacement).unwrap(), b"new");
+}
+
+#[test]
 fn allocation_and_checkpoint_limits_are_enforced() {
     let (mut r, _) = counting(RegionConfig {
         max_allocations: 2,
