@@ -46,6 +46,23 @@ Tests that run Lean use `VESPER_LEAN` when it is set; give it the real binary
 (`VESPER_LEAN=$(elan which lean) bazel test //...`), because Bazel runs tests
 with a temporary `HOME` where the elan proxy cannot find its toolchains.
 
+### Profiling the standalone semantic checker
+
+On Linux with GNU `nm` and `cmp`, run
+`aspect bootstrap check-profile -- packages/vesper-native-lib 180`.
+The package and sampling deadline in seconds are optional and default to
+the values shown. The task builds `//:cli_wasm` and verifies that the
+compiler's symbol map belongs to a byte-identical CLI core. This setup
+time is outside the sampling deadline.
+
+The task writes the check's JSON to stdout and a summary to stderr.
+Each ten-second window shows the innermost function common to all samples,
+the most frequent leaf functions (self), and the most frequent functions
+on some stacks (inclusive). Inclusive counts overlap. Recursive calls
+count once per sample. Unmapped leaves include host calls and code outside
+the CLI core. A sampling timeout returns 124 and leaves the semantic
+result unknown. A completed check returns the check's exit code.
+
 ## How targets are derived from Cargo
 
 Every Cargo workspace member has a `BUILD.bazel` that calls `vesper_crate()`
