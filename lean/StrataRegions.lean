@@ -976,4 +976,136 @@ theorem checked_rewind {m : Watermark} {plan : CutPlan} {env out : Values}
       readCell (rewind after m) a = readCell after a :=
   rewind_safety (checkCut_sound (compileCut_covers start run) ok) live
 
+/-! A lexical block starts immediately after acquisition and ends at the
+direct rewind. The terminal expressions describe the demanded bindings in
+the continuation, including values read by closures and handlers. We keep
+the branch taken at runtime independent of the branch scanned statically. -/
+
+-- The source checker copies the age of an exact alias. For other
+-- expressions it only knows whether the type can carry this brand.
+def Origin.classify (e : Origin) : Origin :=
+  match e with
+  | .alias n => .alias n
+  | _ => if e.may (fun _ => true) then .branded else .plain
+
+theorem plain_empty {env : Values} {e : Origin} {xs : List Address}
+    (ev : Produces env e xs) (no : e.may (fun _ => true) = false) : xs = [] := by
+  induction ev with
+  | plain => rfl
+  | alias | branded => simp [Origin.may] at no
+  | pair _ _ hl hr =>
+    simp [Origin.may] at no
+    simp [hl no.1, hr no.2]
+  | left _ ih => simp [Origin.may] at no; exact ih no.1
+  | right _ ih => simp [Origin.may] at no; exact ih no.2
+  | capture _ ih => exact ih no
+
+theorem classify_sound {env : Values} {e : Origin} {xs : List Address}
+    (ev : Produces env e xs) : Produces env e.classify xs := by
+  unfold Origin.classify
+  split
+  · exact ev
+  · split
+    · exact .branded _
+    · rename_i no
+      rw [plain_empty ev (Bool.eq_false_iff.mpr no)]
+      exact .plain
+
+def classifyBindings (bs : Bindings) : Bindings :=
+  bs.map fun (n, e) => (n, e.classify)
+
+theorem classify_bindings_sound {env out : Values} {bs : Bindings}
+    (ev : BindRun env bs out) : BindRun env (classifyBindings bs) out := by
+  induction ev with
+  | nil => exact .nil
+  | cons ev _ ih => exact .cons (classify_sound ev) ih
+
+inductive CutBlock where
+  | rewind (result locals outputs handlers : Origin)
+  | stmt (writes : Mutation) (bindings : Bindings) (rest : CutBlock)
+
+-- One pass in source order. The write visitor sees the statement before
+-- its names enter scope. The final check is the union of post-cut uses.
+def CutBlock.accepts (y : Young) : CutBlock → Bool
+  | .rewind r l o h => !(r.may y || l.may y || o.may y || h.may y)
+  | .stmt w bs tail => !w.mayWrite && tail.accepts (bindCut y (classifyBindings bs))
+
+def CutBlock.plan : CutBlock → CutPlan
+  | .rewind r l o h => ⟨[], r, l, o, h, .skip⟩
+  | .stmt w bs tail =>
+    let p := tail.plan
+    { p with lets := classifyBindings bs :: p.lets, effects := .seq w p.effects }
+
+inductive RunBlock (m : Watermark) : CutBlock → Values → Heap → Values → Context → Heap → Prop where
+  | rewind : Produces env r ctx.result → Produces env l ctx.locals →
+      Produces env o ctx.outputs → Produces env h ctx.handlers →
+      RunBlock m (.rewind r l o h) env heap env ctx heap
+  | stmt : Executes m w heap mid → BindRun env bs env' →
+      RunBlock m tail env' mid out ctx after →
+      RunBlock m (.stmt w bs tail) env heap out ctx after
+
+theorem plan_sound {m : Watermark} {block : CutBlock} {env out : Values}
+    {h after : Heap} {ctx : Context} (run : RunBlock m block env h out ctx after) :
+    CutRun m block.plan env h out ctx after := by
+  induction run with
+  | rewind r l o h => exact ⟨.nil, r, l, o, h, .skip⟩
+  | stmt effect bind _ ih =>
+    exact ⟨.cons (classify_bindings_sound bind) ih.bindings, ih.result, ih.locals,
+           ih.outputs, ih.handlers, .seq effect ih.effects⟩
+
+theorem accepts_scan (block : CutBlock) (y : Young) :
+    block.accepts y = true ↔ block.plan.effects.mayWrite = false ∧
+      block.plan.roots.may (scanCut y block.plan.lets) = false := by
+  induction block generalizing y with
+  | rewind => simp [CutBlock.accepts, CutBlock.plan, CutPlan.roots, Origin.may,
+                    Mutation.mayWrite, scanCut]
+  | stmt w bs tail ih =>
+    simp [CutBlock.accepts, ih, CutBlock.plan, CutPlan.roots, Mutation.mayWrite,
+          scanCut, and_assoc]
+
+theorem accepts_iff_checkCut (block : CutBlock) :
+    block.accepts (fun _ => false) = true ↔ checkCut (compileCut block.plan) = true := by
+  rw [accepts_scan]
+  cases a : block.plan.effects.mayWrite <;>
+    cases b : block.plan.roots.may (scanCut (fun _ => false) block.plan.lets) <;>
+    simp [checkCut, compileCut, a, b]
+
+-- With two ages any reachable age has a simple path of length at most
+-- one from some root age. Concrete paths can have arbitrary length.
+def Summary.contains (s : Summary) (a : Age) : Prop :=
+  a ∈ s.roots ∨ ∃ b ∈ s.roots, (b, a) ∈ s.edges
+
+theorem reachable_covered {m : Watermark} {block : CutBlock} {env out : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : RunBlock m block env h out ctx after) (live : Reachable ctx after a) :
+    (compileCut block.plan).contains (age m a) := by
+  have cover := compileCut_covers start (plan_sound run)
+  induction live with
+  | root hr => exact .inl (cover.roots _ hr)
+  | @edge u v c _ read hb ih =>
+    have step := cover.edges u c read v hb
+    rcases ih with root | ⟨r, root, prev⟩
+    · exact .inr ⟨_, root, step⟩
+    · have cases' : age m v = r ∨ age m v = age m u ∨ age m u = r := by
+        cases r <;> cases age m u <;> cases age m v <;> simp
+      rcases cases' with eq | eq | eq
+      · exact .inl (eq.symm ▸ root)
+      · rw [eq]
+        exact .inr ⟨_, root, prev⟩
+      · rw [eq] at step
+        exact .inr ⟨_, root, step⟩
+
+theorem accepted_block_safe {m : Watermark} {block : CutBlock} {env out : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : RunBlock m block env h out ctx after)
+    (ok : block.accepts (fun _ => false) = true) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  have check := (accepts_iff_checkCut block).mp ok
+  have safe := checkCut_sound (compileCut_covers start (plan_sound run)) check
+  exact ⟨fun _ live => rewind_safety safe live,
+         fun _ _ read lin => (retained_read (safe.obligations _ _ read lin)).trans read⟩
+
 end Vesper.StrataRegions
