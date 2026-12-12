@@ -949,6 +949,38 @@ fn vesper_request_in(
     (reply, record)
 }
 
+#[test]
+fn structural_query_errors_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    const OVER_LIMIT: usize = 65;
+    for query in [
+        json!({"z":true, "a":false}),
+        json!({"parameters":[null]}),
+        json!({"parameters":[{"extra":0}]}),
+        json!({"parameters":[{"ty":{"Named":["List",[false]]}}]}),
+        json!({"parameters":vec![json!({}); OVER_LIMIT]}),
+        json!({"result":{}}),
+        json!({"result":{"Tuple":[],"Named":[]}}),
+        json!({"result":{"Tuple":["Infer",{"Unknown":null}]}}),
+        json!({"result":{"Function":{"params":[["In",42]]}}}),
+        json!({"result":{"Function":{"effects":{"bad":null}}}}),
+        json!({"result":{"Row":{"instances":[{"unexpected":1}]}}}),
+        json!({"effect_ceiling":false}),
+        json!({"effect_ceiling":{"instances":vec![json!({}); OVER_LIMIT]}}),
+        json!({"effect_ceiling":{"instances":[{"args":[{"bad'\"λ":true}]}]}}),
+    ] {
+        let params = json!({"uri":false, "query":query});
+        let expected = rust_request(json!({}), &[], METHOD, params.clone());
+        assert!(matches!(expected, Reply::Error(_)));
+        assert_eq!(
+            vesper_request(0, &[], METHOD, params.clone()),
+            expected,
+            "{params}"
+        );
+    }
+}
+
 /// What a sweep of one request kind saw.
 #[derive(Default)]
 struct Sweep {
