@@ -1023,24 +1023,16 @@ structure CutRun (m : Watermark) (plan : CutPlan) (env : Values) (before : Heap)
   handlers : Produces out plan.handlers ctx.handlers
   effects : Executes m plan.effects before after
 
-/-- Coverage is derived from the pre-checkpoint bounds and execution,
-including the unobserved arm of a join and a loop of arbitrary length.
-There is no hypothesis about the final graph's coverage. -/
-theorem compileCut_covers {m : Watermark} {plan : CutPlan} {env out : Values}
+theorem cover_from_roots {m : Watermark} {plan : CutPlan} {env : Values}
     {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
-    (run : CutRun m plan env h out ctx after) :
-    Covers (compileCut plan) m ctx after := by
+    (effects : Executes m plan.effects h after)
+    (cold : plan.roots.may (scanCut (fun _ => false) plan.lets) = false →
+      ∀ a ∈ ctx.roots, Retained m a) : Covers (compileCut plan) m ctx after := by
   constructor
   · intro a member
-    have tracks : Tracks m env (fun _ => false) :=
-      fun n _ b hb => before_floor start (start.locals n b hb)
-    have roots : Produces out plan.roots ctx.roots :=
-      .pair (.pair (.pair run.result run.locals) run.outputs) run.handlers
     cases ok : plan.roots.may (scanCut (fun _ => false) plan.lets) with
     | true => cases age m a <;> simp [compileCut, ok]
-    | false =>
-      have keep := origin_sound (scanCut_sound tracks run.bindings) roots ok a member
-      simp [compileCut, ok, (age_retained m a).mpr keep]
+    | false => simp [compileCut, ok, (age_retained m a).mpr (cold ok a member)]
   · intro a c read b member
     have old : OldEdges m h :=
       fun v d _ r w e => before_floor start (start.edges v d r w e)
@@ -1050,16 +1042,30 @@ theorem compileCut_covers {m : Watermark} {plan : CutPlan} {env out : Values}
       cases ea : age m a with
       | young => cases age m b <;> simp [compileCut, clear]
       | retained =>
-        have keep := write_scan_sound run.effects clear old a c
+        have keep := write_scan_sound effects clear old a c
           ((age_retained m a).mp ea) read b member
         simp [compileCut, clear, (age_retained m b).mpr keep]
   · intro a c read linear
-    obtain ⟨d, prev, _⟩ := no_new_obligations run.effects a ⟨c, read, linear⟩
+    obtain ⟨d, prev, _⟩ := no_new_obligations effects a ⟨c, read, linear⟩
     have bound : a.slot < (h a.region).length := by
       by_cases lt : a.slot < (h a.region).length
       · exact lt
       · simp [readCell, List.getElem?_eq_none (Nat.le_of_not_lt lt)] at prev
     simp [compileCut, (age_retained m a).mpr (before_floor start bound)]
+
+/-- Coverage is derived from the pre-checkpoint bounds and execution,
+including the unobserved arm of a join and a loop of arbitrary length.
+There is no hypothesis about the final graph's coverage. -/
+theorem compileCut_covers {m : Watermark} {plan : CutPlan} {env out : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : CutRun m plan env h out ctx after) :
+    Covers (compileCut plan) m ctx after := by
+  apply cover_from_roots start run.effects
+  have tracks : Tracks m env (fun _ => false) :=
+    fun n _ b hb => before_floor start (start.locals n b hb)
+  have roots : Produces out plan.roots ctx.roots :=
+    .pair (.pair (.pair run.result run.locals) run.outputs) run.handlers
+  exact origin_sound (scanCut_sound tracks run.bindings) roots
 
 /-- Every path through the graph after a successful scan, with no depth
 limit even if it revisits the same handle, reads exactly the old contents. -/
@@ -1170,11 +1176,9 @@ theorem accepts_iff_checkCut (block : CutBlock) :
 def Summary.contains (s : Summary) (a : Age) : Prop :=
   a ∈ s.roots ∨ ∃ b ∈ s.roots, (b, a) ∈ s.edges
 
-theorem reachable_covered {m : Watermark} {block : CutBlock} {env out : Values}
-    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
-    (run : RunBlock m block env h out ctx after) (live : Reachable ctx after a) :
-    (compileCut block.plan).contains (age m a) := by
-  have cover := compileCut_covers start (plan_sound run)
+theorem summary_reaches {m : Watermark} {s : Summary} {h : Heap}
+    {ctx : Context} {a : Address} (cover : Covers s m ctx h) (live : Reachable ctx h a) :
+    s.contains (age m a) := by
   induction live with
   | root hr => exact .inl (cover.roots _ hr)
   | @edge u v c _ read hb ih =>
@@ -1189,6 +1193,12 @@ theorem reachable_covered {m : Watermark} {block : CutBlock} {env out : Values}
         exact .inr ⟨_, root, prev⟩
       · rw [eq] at step
         exact .inr ⟨_, root, step⟩
+
+theorem reachable_covered {m : Watermark} {block : CutBlock} {env out : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : RunBlock m block env h out ctx after) (live : Reachable ctx after a) :
+    (compileCut block.plan).contains (age m a) :=
+  summary_reaches (compileCut_covers start (plan_sound run)) live
 
 theorem accepted_block_safe {m : Watermark} {block : CutBlock} {env out : Values}
     {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
@@ -1429,5 +1439,233 @@ theorem interval_rewind_safe {i : Nat} {p : Interval} {rows : Table}
         readCell (rewind after m) a = some c) := by
   rw [interval_scan_eq live, fresh] at ok
   exact flow_rewind_safe start run ok
+
+/-! Type-directed classification at an active cut. A product is also the
+spine of type arguments of a named aggregate. A row consists of labelled
+instances and their type arguments. A closure's visible signature and
+its free environment are checked separately by the visitor. -/
+inductive CapShape where
+  | empty
+  | key (label : Nat)
+  | storage (label : Nat) (payload : CapShape)
+  | pair (left right : CapShape)
+  | effect (label : Option Nat) (args : CapShape)
+  | function (parameters result effects : CapShape)
+
+def CapShape.labels : CapShape → List Nat
+  | .empty => []
+  | .key r => [r]
+  | .storage r t => r :: t.labels
+  | .pair l r => l.labels ++ r.labels
+  | .effect name args => name.toList ++ args.labels
+  | .function p t e => p.labels ++ t.labels ++ e.labels
+
+def CapShape.branded (cap : Nat) : CapShape → Bool
+  | .empty => false
+  | .key r => r == cap
+  | .storage r t => r == cap || t.branded cap
+  | .pair l r => l.branded cap || r.branded cap
+  | .effect name args => name == some cap || args.branded cap
+  | .function p t e => e.branded cap || p.branded cap || t.branded cap
+
+-- A reference is a publication channel for the capabilities in its
+-- payload. A key alone cannot be used to overwrite a cell.
+def CapShape.channels : CapShape → List Nat
+  | .storage _ t => t.labels
+  | .pair l r => l.channels ++ r.channels
+  | .function p t e => p.labels ++ t.labels ++ e.labels
+  | _ => []
+
+def CapShape.mutableAt (cap : Nat) : CapShape → Bool
+  | .storage _ t => t.branded cap
+  | .pair l r => l.mutableAt cap || r.mutableAt cap
+  | .function p t e => (CapShape.function p t e).branded cap
+  | _ => false
+
+theorem branded_iff (t : CapShape) (cap : Nat) :
+    t.branded cap = true ↔ cap ∈ t.labels := by
+  induction t with
+  | effect name args ih => cases name <;> simp [CapShape.branded, CapShape.labels, ih] <;> grind
+  | _ => simp_all [CapShape.branded, CapShape.labels] <;> grind
+
+theorem mutableAt_iff (t : CapShape) (cap : Nat) :
+    t.mutableAt cap = true ↔ cap ∈ t.channels := by
+  induction t <;> simp_all [CapShape.mutableAt, CapShape.channels, branded_iff, CapShape.labels]
+
+theorem channel_branded (t : CapShape) (cap : Nat) (write : t.mutableAt cap = true) :
+    t.branded cap = true := by
+  induction t <;> simp_all [CapShape.mutableAt, CapShape.branded] <;> grind
+
+-- A typed binding can hide a free environment even when no label is
+-- present in the visible function type. These are the two tests at a
+-- closure: mark a branded result young or report an invisible capture.
+def hiddenCapture (cap : Nat) (signature captured : CapShape) : Bool :=
+  !signature.branded cap && captured.branded cap
+
+theorem capture_classified (cap : Nat) (sig env : CapShape) :
+    (sig.branded cap || hiddenCapture cap sig env) = true ↔
+    cap ∈ sig.labels ++ env.labels := by
+  rw [List.mem_append, ← branded_iff, ← branded_iff]
+  unfold hiddenCapture
+  cases sig.branded cap <;> simp
+
+-- Concrete typed roots. The storage case contains the pointer itself.
+-- The heap step of Reachable follows its payload, including back edges.
+inductive Holds : CapShape → List Address → Prop where
+  | none : Holds t []
+  | key (a : Address) : Holds (.key a.region) [a]
+  | storage (a : Address) : Holds (.storage a.region t) [a]
+  | pair : Holds l xs → Holds r ys → Holds (.pair l r) (xs ++ ys)
+  | field : Holds t xs → Holds (.pair l t) xs
+  | variant : Holds t xs → Holds (.pair t r) xs
+  | capture : Holds t xs → Holds (.pair (.function p v e) t) xs
+
+theorem held_brand {t : CapShape} {xs : List Address} (holds : Holds t xs)
+    {a : Address} (member : a ∈ xs) : t.branded a.region = true := by
+  induction holds with
+  | none => simp at member
+  | key | storage => simp only [List.mem_singleton] at member; subst a; simp [CapShape.branded]
+  | pair _ _ hl hr =>
+    rw [CapShape.branded, Bool.or_eq_true]
+    exact (List.mem_append.mp member).imp hl hr
+  | field _ ih | variant _ ih | capture _ ih => simp [CapShape.branded, ih member]
+
+theorem unbranded_retained {t : CapShape} {xs : List Address} {m : Watermark}
+    (holds : Holds t xs) (clear : t.branded m.region = false) :
+    ∀ a ∈ xs, Retained m a := by
+  intro a member eq
+  have found := held_brand holds member
+  simp [eq, clear] at found
+
+-- The binding visitor treats exact names as aliases of their old
+-- environment, and all other expressions by type. A batch can shadow
+-- names on either side of the tuple, including repeated names.
+inductive SourceValue where
+  | name (n : Nat)
+  | value (t : CapShape)
+
+def SourceValue.origin (cap : Nat) : SourceValue → Origin
+  | .name n => .alias n
+  | .value t => if t.branded cap then .branded else .plain
+
+inductive Evaluated (env : Values) : SourceValue → List Address → Prop where
+  | name (n) : Evaluated env (.name n) (env n)
+  | value : Holds t xs → Evaluated env (.value t) xs
+
+theorem typed_origin_safe {m : Watermark} {env : Values} {y : Young}
+    {e : SourceValue} {xs : List Address} (tracks : Tracks m env y)
+    (run : Evaluated env e xs) (clear : (e.origin m.region).may y = false) :
+    ∀ a ∈ xs, Retained m a := by
+  cases run with
+  | name n => exact tracks n clear
+  | value held =>
+    simp [SourceValue.origin] at clear
+    split at clear
+    · contradiction
+    · exact unbranded_retained held (Bool.eq_false_iff.mpr (by assumption))
+
+abbrev SourceBindings := List (Nat × SourceValue)
+
+def bindingOrigins (cap : Nat) (bs : SourceBindings) : Bindings :=
+  bs.map fun (n, e) => (n, e.origin cap)
+
+inductive BoundValues (env : Values) : SourceBindings → Values → Prop where
+  | nil : BoundValues env [] env
+  | cons : Evaluated env e xs → BoundValues env rest out →
+      BoundValues env ((n, e) :: rest) (install out n xs)
+
+theorem typed_batch_safe {m : Watermark} {env out : Values} {y : Young}
+    {bs : SourceBindings} (tracks : Tracks m env y) (run : BoundValues env bs out) :
+    Tracks m out (bindCut y (bindingOrigins m.region bs)) := by
+  induction run with
+  | nil => simpa [bindingOrigins, bindCut, Tracks] using tracks
+  | @cons e xs rest out n ev _ ih =>
+    intro k
+    by_cases h : n = k
+    · subst k
+      intro clear
+      have cold : (e.origin m.region).may y = false := by
+        cases h : (e.origin m.region).may y with
+        | false => rfl
+        | true => simp [bindingOrigins, bindCut, h] at clear
+      simpa [install] using typed_origin_safe tracks ev cold
+    · simpa [bindingOrigins, bindCut, install, h, Ne.symm h] using ih k
+
+-- A validated source run carries the values and types of binding
+-- expressions. No predicate on the ages of the resulting roots is assumed.
+inductive TypedRun (m : Watermark) : Flow → Values → Heap → Context → Heap → Prop where
+  | rewind {env : Values} {r l o h : Uses} {ctx : Context} {heap : Heap} :
+      Reads env r ctx.result → Reads env l ctx.locals →
+      Reads env o ctx.outputs → Reads env h ctx.handlers →
+      TypedRun m (.rewind r l o h) env heap ctx heap
+  | stmt : Executes m w heap mid → BoundValues env bs env' →
+      TypedRun m tail env' mid ctx after →
+      TypedRun m (.stmt w (bindingOrigins m.region bs) tail) env heap ctx after
+
+theorem reading_cold {env : Values} {y : Young} {m : Watermark}
+    {u : Uses} {xs : List Address} (tracks : Tracks m env y) (read : Reads env u xs)
+    (cold : (aliases u.free).may y = false) : ∀ a ∈ xs, Retained m a := by
+  intro a member
+  exact origin_sound tracks (aliases_produce env u.free) cold a (reads_covered read a member)
+
+theorem classified_types (cap : Nat) (bs : SourceBindings) :
+    classifyBindings (bindingOrigins cap bs) = bindingOrigins cap bs := by
+  induction bs with
+  | nil => rfl
+  | cons b bs ih =>
+    obtain ⟨n, e⟩ := b
+    cases e with
+    | name => simp [classifyBindings, bindingOrigins, SourceValue.origin, Origin.classify] at ih ⊢
+              exact ih
+    | value t =>
+      cases h : t.branded cap <;>
+        simp [classifyBindings, bindingOrigins, SourceValue.origin, Origin.classify,
+              Origin.may, h] at ih ⊢ <;> exact ih
+
+theorem typed_roots {m : Watermark} {p : Flow} {env : Values} {y : Young}
+    {h after : Heap} {ctx : Context} (tracks : Tracks m env y)
+    (run : TypedRun m p env h ctx after) :
+    Executes m p.block.plan.effects h after ∧
+    (p.block.plan.roots.may (scanCut y p.block.plan.lets) = false →
+      ∀ a ∈ ctx.roots, Retained m a) := by
+  induction run generalizing y with
+  | rewind r l o h =>
+    refine ⟨.skip, ?_⟩
+    intro cold a member
+    simp only [Flow.block, CutBlock.plan, CutPlan.roots, scanCut, Origin.may,
+               Bool.or_eq_false_iff] at cold
+    simp only [Context.roots, List.mem_append] at member
+    rcases member with ((hr | hl) | ho) | hh
+    · exact reading_cold tracks r cold.1.1.1 a hr
+    · exact reading_cold tracks l cold.1.1.2 a hl
+    · exact reading_cold tracks o cold.1.2 a ho
+    · exact reading_cold tracks h cold.2 a hh
+  | stmt w bindings _ ih =>
+    have rest := ih (typed_batch_safe tracks bindings)
+    refine ⟨.seq w rest.1, ?_⟩
+    simpa only [Flow.block, CutBlock.plan, CutPlan.roots, scanCut, classified_types] using rest.2
+
+theorem typed_covers {m : Watermark} {p : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (run : TypedRun m p env h ctx after) :
+    Covers (compileCut p.block.plan) m ctx after := by
+  have tracks : Tracks m env (fun _ => false) :=
+    fun n _ b hb => before_floor start (start.locals n b hb)
+  obtain ⟨effects, cold⟩ := typed_roots tracks run
+  exact cover_from_roots start effects cold
+
+theorem typed_reachable_covered {m : Watermark} {p : Flow} {env : Values}
+    {h after : Heap} {ctx : Context} {a : Address} (start : AtCheckpoint m env h)
+    (run : TypedRun m p env h ctx after) (live : Reachable ctx after a) :
+    (compileCut p.block.plan).contains (age m a) :=
+  summary_reaches (typed_covers start run) live
+
+theorem typed_interval_safe {i : Nat} {p : Interval} {rows : Table}
+    {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    (live : p.active i) (fresh : isYoung rows i = fun _ => false)
+    (start : AtCheckpoint m env h) (run : TypedRun m (p.project i) env h ctx after)
+    (ok : p.scan i rows = true) : CanRewind ctx after m := by
+  rw [interval_scan_eq live, fresh, flow_scan_eq, accepts_iff_checkCut] at ok
+  exact checkCut_sound (typed_covers start run) ok
 
 end Vesper.StrataRegions
