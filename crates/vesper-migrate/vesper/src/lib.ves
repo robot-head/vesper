@@ -4919,8 +4919,13 @@ fn c_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
 // Pointer qualifiers belong to one declarator, never to a comma sibling.
 fn c_pointer(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
     d.pointer = decl_take(in src, inout p, BYTE_STAR);
-    if d.pointer && decl_take(in src, inout p, BYTE_STAR) {
-        d.shape = DeclShape::NestedPointer;
+    if d.pointer {
+        // Qualifying the pointer itself leaves its pointee's access unchanged.
+        let _ = decl_word(in src, inout p, in "const");
+        if decl_take(in src, inout p, BYTE_STAR) {
+            d.shape = DeclShape::NestedPointer;
+            let _ = decl_word(in src, inout p, in "const");
+        }
     }
     d.nonnull = decl_word(in src, inout p, in "_Nonnull");
     d.nullable = decl_word(in src, inout p, in "_Nullable");
@@ -5183,10 +5188,21 @@ fn rust_type(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode)
     }
 }
 
+fn rust_public(in src: Slice[u8], inout p: Declarations) -> bool {
+    if !decl_word(in src, inout p, in "pub") {
+        return false;
+    }
+    if decl_take(in src, inout p, BYTE_LPAREN) {
+        decl_group(in src, inout p, BYTE_RPAREN);
+        return false;
+    }
+    true
+}
+
 fn rust_member(in src: Slice[u8], inout p: Declarations, field: bool) {
     let mut d = blank_decl(DeclKind::Member);
     if field {
-        let _ = decl_word(in src, inout p, in "pub");
+        let _ = rust_public(in src, inout p);
     } else {
         if decl_take(in src, inout p, BYTE_LPAREN) {
             decl_group(in src, inout p, BYTE_RPAREN);
@@ -5545,12 +5561,43 @@ fn c_declaration(
     }
 }
 
-fn rust_declaration(
-    in src: Slice[u8],
-    inout p: Declarations,
-    inout d: DeclarationNode,
-    params: u64
-) {
+// Keep literal doc attributes in the same stream as triple-slash comments.
+// An attr such as doc(hidden) carries no text for the annotation parser.
+fn rust_doc(in src: Slice[u8], inout p: Declarations) {
+    if !decl_take(in src, inout p, BYTE_EQUALS) {
+        decl_group(in src, inout p, BYTE_RBRACKET);
+        return;
+    }
+    let mut line = blank_decl(DeclKind::Doc);
+    if decl_take(in src, inout p, BYTE_QUOTE) {
+        line.ty = p.pos;
+        decl_quoted(in src, inout p, BYTE_QUOTE);
+        line.end_ty = wrapping_sub(p.pos, 1);
+    } else {
+        let raw = p.pos;
+        if !decl_take(in src, inout p, RAW_STRING_PREFIX) || !decl_raw_string(in src, inout p) {
+            p.pos = raw;
+            decl_group(in src, inout p, BYTE_RBRACKET);
+            return;
+        }
+        let hashes = wrapping_add(raw, 1);
+        let mut quote = hashes;
+        loop {
+            if decl_byte(in src, quote) != BYTE_HASH {
+                break;
+            }
+            quote = wrapping_add(quote, 1);
+        }
+        line.ty = wrapping_add(quote, 1);
+        line.end_ty = wrapping_sub(p.pos, wrapping_sub(quote, raw));
+    }
+    if p.error == DeclError::None {
+        p.nodes.push(line);
+    }
+    decl_expect(in src, inout p, BYTE_RBRACKET);
+}
+
+fn rust_attributes(in src: Slice[u8], inout p: Declarations, inout d: DeclarationNode) {
     loop {
         if !decl_take(in src, inout p, BYTE_HASH) {
             break;
@@ -5583,6 +5630,9 @@ fn rust_declaration(
             d.conditional = true;
             decl_expect(in src, inout p, BYTE_LPAREN);
             decl_group(in src, inout p, BYTE_RPAREN);
+        } else if !wrapped && decl_word(in src, inout p, in "doc") {
+            rust_doc(in src, inout p);
+            continue;
         } else if !wrapped
             && (decl_word(in src, inout p, in "inline")
                 || decl_word(in src, inout p, in "allow")
@@ -5591,7 +5641,6 @@ fn rust_declaration(
                 || decl_word(in src, inout p, in "forbid")
                 || decl_word(in src, inout p, in "must_use")
                 || decl_word(in src, inout p, in "deprecated")
-                || decl_word(in src, inout p, in "doc")
                 || decl_word(in src, inout p, in "cold")
                 || decl_word(in src, inout p, in "test"))
         {
@@ -5609,6 +5658,14 @@ fn rust_declaration(
         }
         decl_expect(in src, inout p, BYTE_RBRACKET);
     }
+}
+
+fn rust_declaration(
+    in src: Slice[u8],
+    inout p: Declarations,
+    inout d: DeclarationNode,
+    params: u64
+) {
     if decl_take(in src, inout p, BYTE_RBRACE) {
         d.kind = DeclKind::ScopeEnd;
         return;
@@ -5629,7 +5686,7 @@ fn rust_declaration(
         decl_expect(in src, inout p, BYTE_LBRACE);
         return;
     }
-    d.private_symbol = !decl_word(in src, inout p, in "pub");
+    d.private_symbol = !rust_public(in src, inout p);
     if decl_word(in src, inout p, in "use") {
         d.kind = DeclKind::Import;
         rust_skip_item(in src, inout p);
@@ -5761,8 +5818,16 @@ pub fn migrate_declarations(
             break;
         }
         count = wrapping_add(count, 1);
-        let offset = p.nodes.len();
         let mut d = blank_decl(DeclKind::Function);
+        if rust {
+            p.collect_docs = true;
+            rust_attributes(in src, inout p, inout d);
+            p.collect_docs = false;
+            if p.error != DeclError::None {
+                break;
+            }
+        }
+        let offset = p.nodes.len();
         p.nodes.push(d);
         if rust {
             rust_declaration(in src, inout p, inout d, params);
@@ -5856,6 +5921,11 @@ pub fn migrate_field_accesses(in src: Slice[u8], in param: Slice[u8]) -> Declara
                     decl_ident(in src, inout p, inout part, false);
                 }
                 decl_skip(in src, inout p);
+                if decl_take(in src, inout p, BYTE_COLON) {
+                    decl_expect(in src, inout p, BYTE_COLON);
+                    rust_generics(in src, inout p, inout part, false);
+                    decl_skip(in src, inout p);
+                }
                 if decl_byte(in src, p.pos) == BYTE_LPAREN {
                     method = true;
                     break;
@@ -5919,6 +5989,13 @@ pub fn migrate_type_parts(in src: Slice[u8]) -> Declarations {
     };
     let mut head = blank_decl(DeclKind::Member);
     let mut close = DECL_EMPTY;
+    // A trait object inside a container has no concrete layout either.
+    // Preserve the reason when decomposing e.g. Box<dyn Fn(u32)>.
+    if decl_word(in src, inout p, in "dyn") || decl_word(in src, inout p, in "impl") {
+        head.shape = DeclShape::Generic;
+        p.nodes.push(head);
+        return p;
+    }
     if decl_take(in src, inout p, BYTE_LPAREN) {
         head.kind = DeclKind::Paren;
         close = BYTE_RPAREN;

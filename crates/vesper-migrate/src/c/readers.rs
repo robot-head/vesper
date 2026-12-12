@@ -53,6 +53,7 @@ const INTERIOR: u8 = 0;
 const STD_STRING: u8 = 15;
 const STD_UNARY: u8 = 16;
 const STD_RESULT: u8 = 17;
+const NAMED_TYPE: u8 = 19;
 const FLOAT_TYPES: &[&str] = &["f32", "f64"];
 const SIGNED_SIZE: &str = "isize";
 const SINGLE_MODULE_NOTE: &str =
@@ -138,13 +139,32 @@ fn scalar(s: &str) -> Option<Scalar> {
     SCALARS.iter().copied().find(|v| v.name() == s)
 }
 
+// A well-formed but unliftable type refuses only its enclosing item.
+// Malformed input and budget errors still invalidate the whole source.
+enum TypeFailure {
+    Invalid(MigrateError),
+    Refused(RefusalReason, String),
+}
+
+impl From<MigrateError> for TypeFailure {
+    fn from(error: MigrateError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+fn unknown_type(t: &str) -> String {
+    format!("unknown type `{t}` (not a public crate item or supported std type)")
+}
+
 struct Reader<'a> {
     text: &'a str,
     rust: bool,
     type_depth: usize,
+    type_budget: usize,
     aliases: BTreeMap<String, CType>,
     const_aliases: BTreeSet<String>,
     constants: BTreeMap<String, i128>,
+    rust_types: BTreeSet<String>,
     rust_aliases: BTreeMap<String, Option<Node>>,
     rejected: BTreeMap<String, Refusal>,
     output: Migration,
@@ -372,8 +392,21 @@ impl Reader<'_> {
                     let (node, text) = self
                         .unalias(field, ty(self.text, field)?)
                         .ok_or_else(|| syntax("unresolved Rust field alias"))?;
-                    self.aggregate_label(node, text)?
-                        .unwrap_or_else(|| t.vesper())
+                    match self.aggregate_label(node, text) {
+                        Ok(label) => label.unwrap_or_else(|| t.vesper()),
+                        Err(TypeFailure::Invalid(e)) => return Err(e),
+                        Err(TypeFailure::Refused(reason, detail)) => {
+                            self.rejected.insert(
+                                key.into(),
+                                Refusal::new(
+                                    format!("struct {key}"),
+                                    reason,
+                                    format!("field `{id}`: {detail}"),
+                                ),
+                            );
+                            return Ok(());
+                        }
+                    }
                 } else {
                     t.vesper()
                 },
@@ -745,6 +778,9 @@ impl Reader<'_> {
                 _ => return Err(syntax("unknown declaration kind")),
             }
         }
+        // Resolve Rust fields against every visible declaration, including
+        // later records. The second pass removes dependants of refused items.
+        self.rust_types = types;
         // A rejected field type also rejects its containing type, even
         // when the definition appears later in another module.
         for (key, d, fields) in &records {
@@ -809,10 +845,12 @@ fn read(text: &str, origin: Origin, limits: Limits) -> Result<Migration, Migrate
         text,
         rust: matches!(origin, Origin::RustCrate { .. }),
         type_depth: limits.nesting.min(Limits::default().nesting),
+        type_budget: limits.source_bytes,
         aliases: BTreeMap::new(),
         const_aliases: BTreeSet::new(),
         constants: BTreeMap::new(),
         rejected: BTreeMap::new(),
+        rust_types: BTreeSet::new(),
         rust_aliases: BTreeMap::new(),
         output: Migration {
             origin,
@@ -899,9 +937,7 @@ impl Reader<'_> {
             {
                 return Ok(Some((
                     RefusalReason::UnsupportedType,
-                    format!(
-                        "field `{field}`: unknown type `{t}` (not a public crate item or supported std type)"
-                    ),
+                    format!("field `{field}`: {}", unknown_type(t)),
                 )));
             }
             let Some((f, t)) = self.unalias(f, t) else {
@@ -926,11 +962,29 @@ impl Reader<'_> {
                     ),
                 )));
             }
+            if f.shape != COMPOUND
+                && binding::migrate_rust_path_type_tag(last.as_bytes()) == NAMED_TYPE
+                && !self.rust_types.contains(t)
+            {
+                return Ok(Some((
+                    RefusalReason::UnsupportedType,
+                    format!("field `{field}`: {}", unknown_type(t)),
+                )));
+            }
             if let Some(err) = self.rejected.get(last) {
                 return Ok(Some((
                     err.reason,
                     format!("field `{field}` uses refused type `{last}`"),
                 )));
+            }
+            if f.shape == COMPOUND && !self.rejected.is_empty() {
+                match self.render_type(t) {
+                    Ok(_) => (),
+                    Err(TypeFailure::Invalid(e)) => return Err(e),
+                    Err(TypeFailure::Refused(reason, detail)) => {
+                        return Ok(Some((reason, format!("field `{field}`: {detail}"))));
+                    }
+                }
             }
         }
         Ok(None)
@@ -1034,28 +1088,70 @@ impl Reader<'_> {
 
     // Render a checked type tree. A type with no Bridge carrier may
     // still be a useful Vesper signature, but can never become a syscall.
-    fn render_type(&self, text: &str, depth: usize) -> Result<String, MigrateError> {
+    fn render_type(&self, text: &str) -> Result<String, TypeFailure> {
+        let mut budget = self.type_budget;
+        self.render_part(text, 0, &mut budget)
+    }
+
+    fn render_part(
+        &self,
+        text: &str,
+        depth: usize,
+        budget: &mut usize,
+    ) -> Result<String, TypeFailure> {
         if depth > self.type_depth {
-            return Err(MigrateError::new(
-                ErrorKind::Limit,
-                None,
-                "type nesting exceeded",
-            ));
+            return Err(MigrateError::new(ErrorKind::Limit, None, "type nesting exceeded").into());
+        }
+        let text = text.trim();
+        let text = if text.contains('<') {
+            text
+        } else {
+            local_type(text)
+        };
+        if let Some(alias) = self.rust_aliases.get(text) {
+            let alias = alias
+                .filter(|a| !a.private_symbol && !a.pointer && a.shape != CALLBACK)
+                .ok_or_else(|| {
+                    TypeFailure::Refused(RefusalReason::UnsupportedType, unknown_type(text))
+                })?;
+            // A short chain of tuple aliases can double the expansion at
+            // every hop. Bound all branches together, in addition to depth.
+            let body = ty(self.text, alias)?;
+            *budget = budget.checked_sub(body.len()).ok_or_else(|| {
+                MigrateError::new(
+                    ErrorKind::Limit,
+                    None,
+                    "type alias expansion exceeds source byte budget",
+                )
+            })?;
+            let target = self.render_part(body, depth + 1, budget)?;
+            return if alias.array {
+                let n = array_len(span(self.text, alias.size, alias.end_size)?)?;
+                Ok(format!("[{target}; {n}]"))
+            } else {
+                Ok(target)
+            };
         }
         let parts = binding::migrate_type_parts(text.as_bytes());
         let view = parts.as_ref();
         if view.error() != 0 {
-            return Err(syntax("malformed Rust type"));
+            return Err(syntax("malformed Rust type").into());
         }
         let mut nodes = view.nodes().iter();
         let head = nodes.next().ok_or_else(|| syntax("missing type"))?;
+        if head.shape == GENERIC {
+            return Err(TypeFailure::Refused(
+                RefusalReason::Generic,
+                "`impl Trait`/`dyn Trait` has no concrete layout".into(),
+            ));
+        }
         let mut args = Vec::new();
         for node in nodes {
             let value = ty(text, node)?;
             if node.kind == OPERAND {
                 args.push(array_len(value)?.to_string());
             } else {
-                args.push(self.render_type(value, depth + 1)?);
+                args.push(self.render_part(value, depth + 1, budget)?);
             }
         }
         if head.kind == PAREN {
@@ -1068,10 +1164,16 @@ impl Reader<'_> {
         if head.array {
             return match args.as_slice() {
                 [elem, len] => Ok(format!("[{elem}; {len}]")),
-                _ => Err(syntax("unsupported unsized element")),
+                _ => Err(syntax("unsupported unsized element").into()),
             };
         }
         let t = local_type(name(text, head)?);
+        if let Some(err) = self.rejected.get(t) {
+            return Err(TypeFailure::Refused(
+                err.reason,
+                format!("uses `{t}`, which was refused: {}", err.detail),
+            ));
+        }
         match (
             binding::migrate_rust_path_type_tag(t.as_bytes()),
             args.len(),
@@ -1080,26 +1182,31 @@ impl Reader<'_> {
             (STD_STRING, 0) => Ok(t.into()),
             (_, 0)
                 if self.rust_value(t).is_ok()
-                    || self.output.structure(t).is_some()
+                    || self.rust_types.contains(t)
                     || FLOAT_TYPES.contains(&t)
                     || t == SIGNED_SIZE =>
             {
                 Ok(t.into())
             }
-            _ => Err(syntax(format!(
-                "unsupported type or argument count for '{t}'"
-            ))),
+            (NAMED_TYPE, _) if !self.rust_types.contains(t) => Err(TypeFailure::Refused(
+                RefusalReason::UnsupportedType,
+                unknown_type(t),
+            )),
+            _ => Err(TypeFailure::Refused(
+                RefusalReason::Generic,
+                format!("unsupported type or argument count for '{t}'"),
+            )),
         }
     }
 
-    fn aggregate_label(&self, d: Node, t: &str) -> Result<Option<String>, MigrateError> {
+    fn aggregate_label(&self, d: Node, t: &str) -> Result<Option<String>, TypeFailure> {
         let compound =
             d.shape == COMPOUND || binding::migrate_rust_path_type_tag(t.as_bytes()) == STD_STRING;
         if d.array {
-            let elem = self.render_type(t, 0)?;
+            let elem = self.render_type(t)?;
             return Ok(Some(if d.size == d.end_size {
                 if !d.pointer {
-                    return Err(syntax("unsized array by value"));
+                    return Err(syntax("unsized array by value").into());
                 }
                 slice_type(&elem)
             } else {
@@ -1108,7 +1215,7 @@ impl Reader<'_> {
             }));
         }
         if compound {
-            self.render_type(t, 0).map(Some)
+            self.render_type(t).map(Some)
         } else {
             Ok(None)
         }
@@ -1292,13 +1399,10 @@ impl Reader<'_> {
             let mut footprint = None;
             let aggregate = match self.aggregate_label(arg, t) {
                 Ok(label) => label,
-                Err(e) if arg.shape == COMPOUND && e.kind == ErrorKind::Syntax => {
-                    return refuse(
-                        RefusalReason::Generic,
-                        format!("parameter `{id}`: {}", e.message),
-                    );
+                Err(TypeFailure::Refused(reason, detail)) => {
+                    return refuse(reason, format!("parameter `{id}`: {detail}"));
                 }
-                Err(e) => return Err(e),
+                Err(TypeFailure::Invalid(e)) => return Err(e),
             };
             let param = if arg.pointer
                 && arg.nonnull
@@ -1513,7 +1617,13 @@ impl Reader<'_> {
                 format!("return type: uses `{t}`, which was refused: {}", err.detail),
             );
         }
-        let aggregate = self.aggregate_label(result_node, t)?;
+        let aggregate = match self.aggregate_label(result_node, t) {
+            Ok(label) => label,
+            Err(TypeFailure::Refused(reason, detail)) => {
+                return refuse(reason, format!("return type: {detail}"));
+            }
+            Err(TypeFailure::Invalid(e)) => return Err(e),
+        };
         let result = if t.is_empty() && d.ty == d.end_ty {
             SysValue::Unit
         } else if let Some(label) = &aggregate {
