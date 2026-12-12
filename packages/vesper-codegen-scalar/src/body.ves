@@ -1049,6 +1049,8 @@ const KEPT_RESULT: u64 = 18446744073709551614;
 // The terminator codes (`Term`) the plan writes.
 const TERM_RETURN: u64 = 0;
 const TERM_JUMP: u64 = 1;
+// Jump operands start with the target and the argument count.
+const JUMP_ARGUMENTS: u64 = 2;
 const TERM_BRANCH: u64 = 2;
 const TERM_MATCH: u64 = 3;
 const TERM_UNREACHABLE: u64 = 4;
@@ -5908,6 +5910,7 @@ impl Gen {
             // also yields a word zero (Codegen::exit_to).
             if self.body_lane(i.ty) == LANE_PRODUCT
                 && !(zero_value && (kind == INST_ICONST || kind == INST_PLANNED))
+                && !(kind == INST_ICONST && kept == 0 && self.body_bool_join(in h, i))
                 && kind != INST_READ
                 && kind != INST_READ_COPY
                 && kind != INST_READ_COPY_MOVED
@@ -7323,6 +7326,51 @@ impl Gen {
         true
     }
 
+    // A checked indexed write desugars to a match. A synthetic boolean arm
+    // can share its empty span with the stored record and inherit its type.
+    // Keep the literal's actual bits only when every use passes the value
+    // to a boolean block parameter. Never pass those bits as a record.
+    fn body_bool_join(in self, in h: Header, i: InstRow) -> bool {
+        if i.op != Op::Const
+            || i.s0 != i.s1
+            || self.program.op(i.a) != Lit::Bool
+            || self.program.op(inc(i.a)) > 1
+        {
+            return false;
+        }
+        let f = self.program.function(self.fi);
+        let v = widen_u64(i.dest);
+        let mut joined = false;
+        for bi in 0..f.bc {
+            let b = add(f.b0, bi);
+            let row = self.program.block(b);
+            for ii in 0..row.ic {
+                if self.array_uses(add(row.i0, ii), v) {
+                    return false;
+                }
+            }
+            if !self.array_term_uses(b, v) {
+                continue;
+            }
+            if row.term != Term::Jump {
+                return false;
+            }
+            let target = self.program.block(add(f.b0, self.program.op(row.ta)));
+            for k in 0..self.program.op(inc(row.ta)) {
+                if self.program.op(add(add(row.ta, JUMP_ARGUMENTS), k)) == v {
+                    let param = self.body_block_param(in h, target.ha, k);
+                    if param == NONE64
+                        || self.ctx.types.name(n32(u64_at(in h.vty, param))) != self.ops.bool_
+                    {
+                        return false;
+                    }
+                    joined = true;
+                }
+            }
+        }
+        joined
+    }
+
     // Whether value `v` is an operand of a sequence or string operation:
     // the receiver it borrows `inout` (a string's `reserve`, #2653; a
     // slice's element stores, #2829) or a slice a hoisted bounds guard
@@ -7745,7 +7793,7 @@ impl Gen {
             o.push(target);
             o.push(n);
             for k in 0..n {
-                let v = self.body_value(in h, self.program.op(add(add(ta, 2), k)));
+                let v = self.body_value(in h, self.program.op(add(add(ta, JUMP_ARGUMENTS), k)));
                 let param = self.body_block_param(in h, trow.ha, k);
                 if v == NONE64
                     || param == NONE64
