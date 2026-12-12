@@ -93,7 +93,7 @@ const VECTOR_SPILL_CELLS: u64 = 2;
 // x18 is reserved on Darwin. Keep x29 available for a frame pointer.
 const FIRST_CALLEE_REGISTER: u32 = 19;
 const CALLEE_REGISTERS: u64 = 10;
-const CALLS_FOR_CALLEE_REGISTERS: u64 = 2;
+const CALLS_FOR_SAVED_ARGUMENTS: u64 = 2;
 const FIRST_RESULT: u32 = 0;
 const SECOND_RESULT: u32 = 1;
 const FP_RESULT: u32 = 0;
@@ -3721,7 +3721,20 @@ fn encode_pass(
     }
 
     let has_calls = call_sites.len() != 0;
-    let callee_count = if use_callee_registers && call_sites.len() >= CALLS_FOR_CALLEE_REGISTERS {
+    // With just one call, moving an incoming argument out of its ABI
+    // register costs an extra instruction. Keep those arguments in the
+    // caller-save area. Computed values can be produced directly in a
+    // nonvolatile register, making them recoverable at a suspended call.
+    let preserve_arguments = call_sites.len() >= CALLS_FOR_SAVED_ARGUMENTS;
+    if has_calls && !preserve_arguments {
+        let call = call_sites.try_get(0).unwrap_or(values);
+        for arg in 0..args {
+            if last_read(in ends, arg) > call {
+                max_live_across_calls = wrapping_sub(max_live_across_calls, 1);
+            }
+        }
+    }
+    let callee_count = if use_callee_registers && has_calls {
         if max_live_across_calls < CALLEE_REGISTERS {
             max_live_across_calls
         } else {
@@ -3870,7 +3883,7 @@ fn encode_pass(
                 return ChunkSeq::new[u8]();
             }
             let available = callee_mask & ~used & ~home_mask;
-            if available != 0 && last > next_call {
+            if preserve_arguments && available != 0 && last > next_call {
                 assigned = trailing_zeros_u64(widen_u64(available));
                 rrr(inout r#out, ORR_REG, assigned, ZERO, reg);
             }

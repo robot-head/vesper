@@ -20,6 +20,30 @@ use vesper_fiber_abi::{
 };
 use vesper_native_encoder_tests::{binding, fiber::*};
 
+// Check the actual load destination even when the host cannot run Arm
+// code. The context's data pointer and the mid-frame secret share a byte
+// offset, so use the final matching load before the call.
+fn arm_secret_register(before_call: &[u8], slot: usize) -> gimli::Register {
+    const LDR_X_UNSIGNED: u32 = 0xf940_0000;
+    const SLOT_SHIFT: u32 = 10;
+    const OPERAND_REGISTERS: u32 = (1 << SLOT_SHIFT) - 1;
+    const DESTINATION: u32 = 0x1f;
+    const NONVOLATILE_GP: std::ops::RangeInclusive<u16> = 19..=28;
+    let load = LDR_X_UNSIGNED | ((slot as u32) << SLOT_SHIFT);
+    let (instructions, tail) = before_call.as_chunks::<{ size_of::<u32>() }>();
+    assert!(tail.is_empty());
+    let instruction = instructions
+        .iter()
+        .rev()
+        .copied()
+        .map(u32::from_le_bytes)
+        .find(|word| word & !OPERAND_REGISTERS == load)
+        .expect("load of the value live across the call");
+    let register = (instruction & DESTINATION) as u16;
+    assert!(NONVOLATILE_GP.contains(&register), "secret in x{register}");
+    gimli::Register(register)
+}
+
 #[test]
 fn every_prototype_has_unwind_info_at_each_direct_call() {
     use gimli::{
@@ -113,6 +137,19 @@ fn every_prototype_has_unwind_info_at_each_direct_call() {
                     matches!(row.cfa(), CfaRule::RegisterAndOffset { register, offset } if *register == sp && *offset > 0)
                 );
                 assert!(matches!(row.register(ra), RegisterRule::Offset(offset) if offset < 0));
+                if matches!(target, Arm | Darwin) && matches!(id, ENTRY | MID) {
+                    let slot = if id == ENTRY {
+                        ENTRY_SECRET
+                    } else {
+                        MID_SECRET
+                    };
+                    let call_at = u64::from_le_bytes(*offset) as usize;
+                    let register = arm_secret_register(&code[..call_at], slot);
+                    assert!(
+                        matches!(row.register(register), RegisterRule::Offset(offset) if offset < 0),
+                        "{target:?} {name} does not describe the save of {register:?}"
+                    );
+                }
                 if matches!(target, Darwin) {
                     assert!(
                         matches!(row.register(ARM_FP), RegisterRule::Offset(offset) if offset < 0)
