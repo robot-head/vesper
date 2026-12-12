@@ -5669,6 +5669,17 @@ const LINEAR_GENERATOR_SOURCES: &[&str] = &[
 const MIN_LINEAR_GENERATORS_COMPUTED: usize = 3;
 
 #[test]
+fn suspended_integer_widths_match_rust() {
+    let source = "gen fn items(left: u32, right: u64) -> u64 {
+        yield { yield 0; left } +% { yield 0; right };
+    }";
+    let rows = rust(source).expect(source);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].code, "E0200");
+    assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)));
+}
+
+#[test]
 fn linear_generator_sources_match_rust_or_decline() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
