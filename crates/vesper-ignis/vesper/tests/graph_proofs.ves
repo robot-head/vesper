@@ -23,6 +23,7 @@ const GRAPH: Str = "crates/vesper-ignis/vesper/src/graph.ves";
 const PASSES: Str = "crates/vesper-ignis/vesper/src/plan_passes.ves";
 const SLOTS: Str = "crates/vesper-ignis/vesper/src/assemble_slots.ves";
 const ASSEMBLY: Str = "crates/vesper-ignis/vesper/src/assemble.ves";
+const LOWERING: Str = "crates/vesper-ignis/vesper/src/lower.ves";
 const CHECKER: Str = "crates/vesper-ignis/vesper/tests/graph_certificates.ves";
 const MATRIX: Str = "crates/vesper-ignis/vesper/tests/graph_barriers.ves";
 
@@ -533,13 +534,92 @@ noncomputable def sound (bits : Nat) : Bool :=
 
 set_option maxHeartbeats 4000000
 set_option maxRecDepth 8192
+-- Compare the lowered streams with the already checked plan. Queue
+-- waits and signals retain their source indices, hence the fence values
+-- proved above. Only Metal may drop a layout-only or split-begin record.
+def vkCompute : UInt64 := 0x800
+def vkRead : UInt64 := 0x20
+def vkReadWrite : UInt64 := 0x60
+def mtlDispatch : UInt32 := 0x8000000
+def firstEvent : UInt32 := 1
+def barrierTag : UInt32 := 1
+def splitSync : UInt32 := 0x80000000
+def uavAccess : UInt32 := 0x10
 
--- Texture/buffer, each pass's access, queue crossing, distance and split support.
-theorem all_features : (List.range 64).all sound = true := by decide +kernel
+def vkAccess (a : UInt32) : UInt64 := if a == uavAccess then vkReadWrite else vkRead
 
-theorem compiler_sound (bits : Nat) (h : bits < 64) : sound bits = true :=
-  List.all_eq_true.mp all_features bits (List.mem_range.mpr h)
+def preserve (target : GpuApiTarget) (b : BarrierRec) : Bool :=
+  match target with
+  | .Metal4 => b.sync_after != splitSync && b.sync_before != 0
+  | _ => true
 
+def nativeOk (target : GpuApiTarget) (b : BarrierRec) (n : Native) : Bool :=
+  let beginSplit := b.sync_after == splitSync
+  let endSplit := b.sync_before == splitSync
+  let src := if b.sync_before == 0 then 0 else vkCompute
+  let prior := if b.sync_before == 0 then 0 else vkAccess b.access_before
+  let scope := fun s d a z =>
+    !beginSplit && !endSplit && s == src && d == vkCompute && a == prior && z == vkAccess b.access_after
+  match target, n with
+  | .D3D12Agility1620, .D3D12 => true
+  | .Vulkan14, .ImageBarrier2 s d a z => b.texture && scope s d a z
+  | .Vulkan14, .BufferBarrier2 s d a z => !b.texture && scope s d a z
+  | .Vulkan14, .SplitEventSignal id s => beginSplit && id == firstEvent && s == vkCompute
+  | .Vulkan14, .SplitEventWait id d a z =>
+    endSplit && id == firstEvent && d == vkCompute && a == prior && z == vkAccess b.access_after
+  | .Metal4, .Metal4StageBarrier s d => s == mtlDispatch && d == mtlDispatch
+  | _, _ => false
+
+noncomputable def lowered (target : GpuApiTarget) (p : PlanOut) : Bool :=
+  let keys := p.barriers.map fun b => KeyedBarrier.mk 0 b
+  match «lower_plan$fuel» (m := Option) planFuel target #[.Direct,.Compute] p.cmds keys with
+  | none => false
+  | some result =>
+    let kept := p.cmds.toList.zipIdx.filter fun (c, _) =>
+      c.tag != barrierTag || (p.barriers[c.a.toNat]?.any (preserve target))
+    let guards := p.barriers.toList.filter (preserve target)
+    result.cmds.size == kept.length && result.natives.size == guards.length &&
+    (kept.zip result.cmds.toList).all fun ((c, i), out) =>
+      out.source == i.toUInt64 && out.stream == c.queue && out.tag == c.tag &&
+      if c.tag != barrierTag then out.count == 0 else
+      match p.barriers[c.a.toNat]?, result.natives[out.start.toNat]? with
+      | some b, some entry => out.count == 1 && entry.source == c.a && nativeOk target b entry.native
+      | _, _ => false
+
+noncomputable def allTargets (bits : Nat) : Bool :=
+  match «matrix_plan$fuel» (m := Option) planFuel bits.toUInt32 with
+  | some (some p) => lowered .D3D12Agility1620 p && lowered .Vulkan14 p && lowered .Metal4 p
+  | _ => false
+
+noncomputable def verified (bits : Nat) : Bool := sound bits && allTargets bits
+
+-- Check a row of eight at a time to bound temporary kernel terms. The
+-- concatenation proof checks for missing, reordered or duplicated inputs.
+theorem all_features_0 : (List.range' 0 8).all verified = true := by decide +kernel
+theorem all_features_1 : (List.range' 8 8).all verified = true := by decide +kernel
+theorem all_features_2 : (List.range' 16 8).all verified = true := by decide +kernel
+theorem all_features_3 : (List.range' 24 8).all verified = true := by decide +kernel
+theorem all_features_4 : (List.range' 32 8).all verified = true := by decide +kernel
+theorem all_features_5 : (List.range' 40 8).all verified = true := by decide +kernel
+theorem all_features_6 : (List.range' 48 8).all verified = true := by decide +kernel
+theorem all_features_7 : (List.range' 56 8).all verified = true := by decide +kernel
+
+theorem all_features : (List.range 64).all verified = true := by
+  have pieces : List.range 64 =
+      (List.range' 0 8) ++
+      (List.range' 8 8) ++
+      (List.range' 16 8) ++
+      (List.range' 24 8) ++
+      (List.range' 32 8) ++
+      (List.range' 40 8) ++
+      (List.range' 48 8) ++
+      (List.range' 56 8) := by decide +kernel
+  rw [pieces]
+  simp only [List.all_append, all_features_0, all_features_1, all_features_2, all_features_3, all_features_4, all_features_5, all_features_6, all_features_7, Bool.and_self]
+
+theorem preserves_hazards (bits : Nat) (h : bits < 64) :
+    sound bits = true ∧ allTargets bits = true :=
+  Bool.and_eq_true_iff.mp (List.all_eq_true.mp all_features bits (List.mem_range.mpr h))
 end IgnisCompiler
 "#;
 
@@ -590,6 +670,7 @@ fn run() -> i32 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
         || !append_file(in PASSES, in "", inout compiler)
         || !append_file(in SLOTS, in "", inout compiler)
         || !append_file(in ASSEMBLY, in "", inout compiler)
+        || !append_file(in LOWERING, in "", inout compiler)
         || !append_file(in CHECKER, in CHECKER_END, inout compiler)
         || !append_file(in MATRIX, in GRAPH_END, inout compiler)
     {
