@@ -1816,6 +1816,35 @@ fn rejected_buffer_lens_matches_rust() {
     );
 }
 
+/// Semantic refusals must retain the exact checker diagnostics and any
+/// live obligations at each position, including invalid positions.
+#[test]
+fn rejected_buffer_hover_matches_rust() {
+    use serde_json::json;
+    let mut hover = Sweep::default();
+    let uri = "file:///rejected.ves";
+    for text in rejected_lens_documents() {
+        let docs = [Open {
+            uri,
+            version: 1,
+            text: &text,
+        }];
+        for (line, character) in hover_positions(&text) {
+            hover.compare(
+                json!({}),
+                0,
+                &docs,
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}}),
+            );
+        }
+    }
+    hover.report("rejected hover");
+    assert_eq!(hover.declined, 0);
+    assert!(hover.checker_differs.is_empty());
+    assert!(hover.errors > 0);
+}
+
 /// Syntax-damaged variants of the Lens documents: each body cut after an
 /// unfinished member access or call, a truncated document, and a damaged
 /// header or member beside a complete `main`.
