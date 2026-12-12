@@ -77,6 +77,27 @@ fn reported(path: &Path) -> (bool, Vec<String>) {
     (!out.status.success(), codes)
 }
 
+/// The front end transports these as numbers, including compact loan and
+/// borrow tags. Check the full decimal encoding before the checker runs.
+#[test]
+fn sequence_parser_codes_round_trip() {
+    for fixture in [
+        "generator_lexical_boundaries.ves",
+        "generator_lexical_boundaries_5.ves",
+        "generator_lexical_boundaries_6.ves",
+        "generator_reserves_the_named_sequence_throughout_iteration.ves",
+    ] {
+        let path = Path::new(FIXTURE_ROOT).join("for_sequences").join(fixture);
+        let source = fs::read_to_string(support::repo_root().join(&path)).unwrap();
+        let expected = expected_code(&source).unwrap();
+        let (failed, codes) = reported(&path);
+        assert!(
+            failed && codes.iter().any(|code| code == expected),
+            "{fixture}: expected rejection with {expected}, got {codes:?}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "#6946: Stage 2 `check` misses whole-program rejections that Rust reports"]
 fn every_rejected_program_reports_its_code() {
