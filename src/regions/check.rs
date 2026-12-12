@@ -371,6 +371,7 @@ impl Checker<'_> {
                         .collect::<Vec<_>>();
                     #[cfg(test)]
                     regions::proof::record_owners(
+                        &span,
                         &cap,
                         env.bindings
                             .iter()

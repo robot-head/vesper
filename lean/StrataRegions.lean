@@ -3217,6 +3217,32 @@ theorem scoped_check {name cap : Nat} {prior body : List SourceStep}
     rfl
   simp [withOwners_check, owners_agree, verdict, eq]
 
+-- A single executable decision on the exported prefix, suffix and owner
+-- table. Resolve the checkpoint before selecting the region in either scan.
+def decideRewind (name : Nat) (prior : List SourceStep) (later : SuffixReads)
+    (owners : List OwnerRow) : Option Bool :=
+  (resolveMark name prior).map fun (cap, body) =>
+    checkCut ((compileCut (sourcePlan name cap later body)).withOwners (stageLive cap [] owners))
+
+theorem decision_agrees {name cap : Nat} {prior body : List SourceStep}
+    {later : SuffixReads} (owners : List OwnerRow) {rust stage : Bool}
+    (resolved : resolveMark name prior = some (cap, body))
+    (result : sourceVerdicts name prior later = some (rust, stage)) :
+    decideRewind name prior later owners =
+      some (rust && !(visibleOwners owners).any (OwnerRow.live cap)) ∧
+    decideRewind name prior later owners = some (stage && !stageLive cap [] owners) := by
+  simp only [decideRewind, resolved, Option.map_some, Option.some.injEq]
+  exact scoped_check owners resolved result
+
+theorem decision_safe {name : Nat} {prior body : List SourceStep}
+    {later : SuffixReads} {owners : List OwnerRow} {m : Watermark}
+    {env : Values} {h after : Heap} {ctx : Context} {initial : List OwnerLocal}
+    (resolved : resolveMark name prior = some (m.region, body)) (start : AtCheckpoint m env h)
+    (run : ScopedRun m later owners body env h ⟨[], initial, []⟩ ctx after)
+    (ok : decideRewind name prior later owners = some true) : CanRewind ctx after m := by
+  simp only [decideRewind, resolved, Option.map_some, Option.some.injEq] at ok
+  exact checkCut_sound (scoped_all_covers start run name) ok
+
 theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
     {later : SuffixReads} {owners : List OwnerRow} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
     {rust stage : Bool} (resolved : resolveMark name prior = some (m.region, body))
@@ -3232,11 +3258,9 @@ theorem scoped_rewind_safe {name : Nat} {prior body : List SourceStep}
   have noOwner : stageLive m.region [] owners = false := by
     simpa [ownersClear, owners_agree] using clear
   have accepted : stage = true := by simpa [eq] using ok
-  have checked := (scoped_check owners resolved result).2
-  rw [noOwner, accepted] at checked
-  have cover := scoped_all_covers start run name
-  rw [noOwner] at cover
-  have safe := checkCut_sound cover checked
+  have checked := (decision_agrees owners resolved result).2
+  rw [accepted, noOwner] at checked
+  have safe := decision_safe resolved start run checked
   exact ⟨fun _ live => rewind_safety safe live,
     fun _ _ read linear => rewind_preserves_linear safe read linear⟩
 
