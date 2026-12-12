@@ -1327,6 +1327,17 @@ fn put_generics_json(inout o: ChunkSeq[u8], in a: Ast, gens: u32) {
     }
 }
 
+fn put_effect_json(inout o: ChunkSeq[u8], in a: Ast, id: u32, k: u64) {
+    let name = row_name(in a, id, k);
+    put(inout o, in "{\"label\":null,\"name\":");
+    put_json_string(inout o, in name.as_bytes());
+    put(inout o, in ",\"args\":[");
+    if is_fail_instance(in a, id, k) {
+        put_type_json(inout o, in a, row_arg(in a, id, k));
+    }
+    put(inout o, in "]}");
+}
+
 // `Effects`' serde form.
 fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
     put(inout o, in "{\"instances\":[");
@@ -1334,14 +1345,7 @@ fn put_effects_json(inout o: ChunkSeq[u8], in a: Ast, id: u32) {
         if k != 0 {
             o.push(JSON_COMMA);
         }
-        let name = row_name(in a, id, k);
-        put(inout o, in "{\"label\":null,\"name\":");
-        put_json_string(inout o, in name.as_bytes());
-        put(inout o, in ",\"args\":[");
-        if is_fail_instance(in a, id, k) {
-            put_type_json(inout o, in a, row_arg(in a, id, k));
-        }
-        put(inout o, in "]}");
+        put_effect_json(inout o, in a, id, k);
     }
     put(inout o, in "],\"tail\":null}");
 }
@@ -2088,13 +2092,15 @@ pub fn report_json(in a: Ast, in source: Slice[u8], in t: Tokens, json: bool) ->
 }
 
 // Structural search over the same signatures the document report admits.
-// The caller has checked the source and validated a closed, pure query
-// with whole-parameter selectors. The shape is the result type followed
+// The caller has checked the source and validated a structural query
+// with a closed effect ceiling. The shape is the result type followed
 // by each pass and parameter type, in compact structural JSON.
-pub struct PureQuery {
+pub struct SignatureQuery {
     result_mode: u8,
     modes: ChunkSeq[u8],
-    shape: ChunkSeq[u8]
+    shape: ChunkSeq[u8],
+    ceiling: ChunkSeq[u8],
+    restricted: bool
 }
 
 pub fn search_mode(in name: Slice[u8]) -> u8 {
@@ -2123,16 +2129,25 @@ pub fn valid_search_pass(in name: Slice[u8]) -> bool {
 const SEARCH_EXACT_SCORE: u64 = 10;
 const SEARCH_COMPATIBLE_SCORE: u64 = 0;
 
-fn matches_pure(in a: Ast, id: u32, in query: PureQuery, inout exact: bool) -> bool {
+fn signature_matches(in a: Ast, id: u32, in query: SignatureQuery, inout exact: bool) -> bool {
     let f = fn_node(in a, id);
     let result_mode = type_mode(in a, f.generics, f.result);
     if list_len(in a, f.params) != query.modes.len()
         || result_mode > query.result_mode
-        || row_len(in a, id) != 0
+        || query.restricted
     {
         return false;
     }
-    exact = result_mode == query.result_mode;
+    let mut effects = ChunkSeq::new[u8]();
+    for k in 0..row_len(in a, id) {
+        let mut item = ChunkSeq::new[u8]();
+        put_effect_json(inout item, in a, id, k);
+        if !set_has(in query.ceiling.as_slice(), in item.as_slice()) {
+            return false;
+        }
+        set_add(inout effects, in item.as_slice());
+    }
+    exact = result_mode == query.result_mode && effects.len() == query.ceiling.len();
     let mut shape = ChunkSeq::new[u8]();
     put_type_json(inout shape, in a, f.result);
     for i in 0..query.modes.len() {
@@ -2160,10 +2175,10 @@ fn append_hit(inout hits: ChunkSeq[u8], in name: Slice[u8], score: u64) {
     put(inout hits, in "}");
 }
 
-pub fn search_pure(
+pub fn search_signatures(
     in a: Ast,
     in source: Slice[u8],
-    in query: PureQuery,
+    in query: SignatureQuery,
     inout result: ChunkSeq[u8]
 ) -> bool {
     if !admits(in a, in source) {
@@ -2185,7 +2200,7 @@ pub fn search_pure(
             continue;
         }
         let mut exact = false;
-        if matches_pure(in a, id, in query, inout exact) {
+        if signature_matches(in a, id, in query, inout exact) {
             if exact {
                 append_hit(inout exact_hits, in name.as_bytes(), SEARCH_EXACT_SCORE);
             } else {
