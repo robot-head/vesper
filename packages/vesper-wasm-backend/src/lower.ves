@@ -12,7 +12,7 @@ use @vesper/check-data::types::{TyKind, TyPass, Vars, vars_new};
 use self::enc::{
     Code, OP_I32_SHL, OP_I32_SHR_S, OP_I32_SHR_U, ValTy, code_for, function_bytes, uleb, vt
 };
-use self::cfg::{Cfg, cfg_of, topological};
+use self::cfg::{Cfg, cfg_of, reaches_header, topological};
 use self::cps::{CpsPoint, CpsEmit, cps_emit_new, prepare_cps};
 use self::handlers::{FxTypes, abort_matches, abort_pending, emit_pending_resumes, fx_types};
 use self::err::{
@@ -148,6 +148,7 @@ const K_ENTRY: u8 = 1;
 const K_LIMIT: u8 = 2;
 const K_INVALID: u8 = 3;
 const K_NOT_PORTED: u8 = 5;
+const E_CPS_LOOP_REENTRY: u64 = 54;
 const U_FUNCTION_VALUE: u8 = 0;
 const U_STRING: u8 = 1;
 const U_INDEX: u8 = 3;
@@ -2133,8 +2134,18 @@ impl L {
         self.scan_heap_moves(fn_index);
         let (order, acyclic) = topological(in self.ctx.ir, fn_index);
         if loops || !acyclic {
+            let mut resume_targets = ChunkSeq::new[u64]();
             if self.cur_fn.cps.active {
-                Fail::raise(werr(K_NOT_PORTED, 0, 54));
+                for i in 0..self.cps_points.len() {
+                    match self.cps_points.try_get(i) {
+                        Option::Some(point) => {
+                            if point.function == fn_index {
+                                resume_targets.push(point.suffix);
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
             }
             for block_index in 0..row.bc {
                 let (param_at, param_count) = self.ctx.ir.block_params(fn_index, block_index);
@@ -2143,7 +2154,22 @@ impl L {
                     let dest = self.dest(param_val);
                 }
             }
-            let cfg = cfg_of(in self.ctx.ir, fn_index, in order);
+            let cfg = cfg_of(in self.ctx.ir, fn_index, in order, in resume_targets);
+            if self.cur_fn.cps.active {
+                // Restoring into a cycle could reuse a mark from a different
+                // activation. A loop strictly downstream is safe because its
+                // initialization always captures a new mark after restoration.
+                let entry = u64_at(in order, 0);
+                for i in 0..resume_targets.len() {
+                    let target = u64_at(in resume_targets, i);
+                    if target == entry
+                        || cfg.header.try_get(entry).unwrap_or(0) != 0
+                        || self::cfg::on_cycle(in self.ctx.ir, fn_index, in cfg, target)
+                    {
+                        Fail::raise(werr(K_NOT_PORTED, 0, E_CPS_LOOP_REENTRY));
+                    }
+                }
+            }
             self.cur_fn.structured = true;
             self.do_tree(fn_index, u64_at(in order, 0), in cfg);
             self.cur_fn.code.op(OP_END);
@@ -2265,6 +2291,18 @@ impl L {
         in cfg: Cfg
     ) eff [Fail[WErr]] {
         if k >= ys.len() {
+            if self.cur_fn.cps.active && x == u64_at(in cfg.order, 0) {
+                self.cur_fn.cps.prologue_at = self.cur_fn.code.bytes.len();
+                let count = self.ctx.ir.program.function(fn_index).bc;
+                self.cur_fn.cps.position.resize(count, NONE64);
+                // CpsEmit.finish expects one-based positions relative to
+                // the innermost block. It adds the restoration if frames.
+                let n = self.cur_fn.frames.len();
+                for i in 0..n {
+                    let target = u64_at(in self.cur_fn.frames, i);
+                    let _ = self.cur_fn.cps.position.try_set(target, wrapping_sub(n, i));
+                }
+            }
             let empty = ChunkSeq::new[u64]();
             self.block_code(fn_index, x, 0, in empty);
             return;
@@ -2489,7 +2527,20 @@ impl L {
         );
         if self.cur_fn.heap_mark == NONE32 {
             let inst = self.cur_fn.inst;
-            if inst.role == R_HANDLER_BODY {
+            if inst.role == R_OP_CLAUSE {
+                // The parked stack or CPS record predates this mark. Do
+                // not cross a resume or publish a new pointer to the frame.
+                if !isolated {
+                    return NONE32;
+                }
+                for i in 0..written.len() {
+                    let name = u32_at(in written, i);
+                    let declared = self.ctx.ir.local_type(self.cur_fn.info, name);
+                    if declared == NONE32 || !self.scalar_root(declared) {
+                        return NONE32;
+                    }
+                }
+            } else if inst.role == R_HANDLER_BODY {
                 let h = self.plan.handler(inst.handler);
                 // A leaf loop cannot publish to a suspended stack, a CPS
                 // suffix or a region. Their existing roots predate the mark.
@@ -2558,6 +2609,24 @@ impl L {
         }
     }
 
+    // These sequence operations allocate fresh storage or read a value.
+    // An inout try_get produces a writable element alias, so it is excluded.
+    fn isolated_sequence(in self, args: u64) -> bool {
+        let op = widen_u64(self.seq_code(self.ctx.ir.word(args)));
+        if op == SQ_TRY_GET {
+            return self.ctx.ir.word(self.seq_arg(args, 0)) != widen_u64(TyPass::Inout);
+        }
+        op == SQ_NEW
+            || op == SQ_WITH_CAPACITY
+            || op == SQ_LEN
+            || op == SQ_SLICE_LEN
+            || op == SQ_STR_LEN
+            || op == SQ_STR_TRY_BYTE_AT
+            || op == SQ_BYTES_EQ
+            || op == SQ_BYTES_CMP
+            || op == SQ_LAST
+    }
+
     // Place IR gives a shadowed binding its own symbol. A binding
     // introduced below this header is initialized anew before every use.
     // Its old contents (often a scratch ChunkSeq) are dead on the back edge.
@@ -2572,8 +2641,17 @@ impl L {
     ) -> ChunkSeq[u32] {
         let row = self.ctx.ir.program.function(fn_index);
         let mut fresh = ChunkSeq::new[u32]();
+        let clause = self.cur_fn.inst.role == R_OP_CLAUSE;
+        let reaches = if clause {
+            reaches_header(in self.ctx.ir, fn_index, in cfg, header)
+        } else {
+            ChunkSeq::new[u8]()
+        };
         for i in 0..cfg.order.len() {
             let index = u64_at(in cfg.order, i);
+            if clause && reaches.try_get(index).unwrap_or(0) == 0 {
+                continue;
+            }
             let mut ancestor = index;
             loop {
                 if ancestor == header {
@@ -2597,6 +2675,10 @@ impl L {
                     let (root, _) = self.split_place(n32(self.ctx.ir.word(inst.a)));
                     written.push(root);
                     if root == NONE32 {
+                        isolated = false;
+                    }
+                } else if inst.op == Op::Seq {
+                    if !self.isolated_sequence(inst.a) {
                         isolated = false;
                     }
                 } else if inst.op != Op::Const
@@ -2649,6 +2731,14 @@ impl L {
             let place = self.ctx.ir.local(add(info.local_start, i));
             if contains32(in fresh, place.name) {
                 continue;
+            }
+            // Direct continuations live in the hidden clause frame, not
+            // in a named Wasm local. A leaf loop cannot replace the frame.
+            if self.cur_fn.inst.role == R_OP_CLAUSE && place.name == self.cur_fn.resume {
+                if isolated && !contains32(in written, place.name) {
+                    continue;
+                }
+                return false;
             }
             let ty = self.subst(place.ty);
             if self.ctx.shape(ty).kind == SH_SCALAR {
@@ -2728,11 +2818,45 @@ impl L {
         }
     }
 
+    // Keep every other buffer and slice at its original address. If any
+    // surviving view aliases this buffer, its end is above the header and
+    // the comparison fails. Only the last, disjoint buffer may slide into
+    // the gap after the other roots. Include even an empty buffer's header.
+    fn compact_loop_buffer(inout self, protected: u32, value: u32, ty: u32) eff [Fail[WErr]] {
+        let dest = self.local();
+        self.cur_fn.code.get(protected);
+        self.cur_fn.code.set(dest);
+        self.pin_buffer(protected, value, ty);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.op(OP_I64_GT_U);
+        self.cur_fn.code.open(OP_IF);
+        let size = self.local();
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.get(protected);
+        self.cur_fn.code.get(value);
+        self.cur_fn.code.op(OP_I64_SUB);
+        self.cur_fn.code.tee(size);
+        self.cur_fn.code.addr();
+        self.cur_fn.code.memory_copy();
+        self.cur_fn.code.get(dest);
+        self.cur_fn.code.tee(value);
+        self.cur_fn.code.get(size);
+        self.cur_fn.code.op(OP_I64_ADD);
+        self.cur_fn.code.set(protected);
+        self.cur_fn.code.op(OP_END);
+    }
+
     fn reclaim_iteration(inout self, mark: u32, in roots: ChunkSeq[LoopRoot]) eff [Fail[WErr]] {
         // Recompute the protected prefix from the original loop entry on
         // every back edge. A replaced buffer may no longer pin its storage,
         // but a surviving slice still contributes its own boundary.
         let mut protected = mark;
+        let mut candidate = NONE32;
+        let mut candidate_ty = NONE32;
         let mut types = ChunkSeq::new[u32]();
         let mut values = ChunkSeq::new[u32]();
         let mut cells = ChunkSeq::new[u32]();
@@ -2767,41 +2891,30 @@ impl L {
                     self.cur_fn.code.get(mark);
                     self.cur_fn.code.set(protected);
                 }
-                self.pin_buffer(protected, value, root.ty);
-                // A sole local scalar buffer allocated inside this loop has
-                // no surviving view or cell to update. Slide its header and
-                // capacity together, including the header of an empty buffer.
-                // memory.copy permits the source and destination to overlap.
-                if roots.len() == 1
-                    && self.region_free == NONE32
+                if self.region_free == NONE32
                     && !root.cell
-                    && !root.state && self.seq_kind(root.ty) != SK_VIEW
+                    && !root.state && self.seq_kind(root.ty) == SK_BUF
                 {
-                    self.cur_fn.code.get(value);
-                    self.cur_fn.code.get(mark);
-                    self.cur_fn.code.op(OP_I64_GT_U);
-                    self.cur_fn.code.open(OP_IF);
-                    let size = self.local();
-                    self.cur_fn.code.get(mark);
-                    self.cur_fn.code.addr();
-                    self.cur_fn.code.get(value);
-                    self.cur_fn.code.addr();
-                    self.cur_fn.code.get(protected);
-                    self.cur_fn.code.get(value);
-                    self.cur_fn.code.op(OP_I64_SUB);
-                    self.cur_fn.code.tee(size);
-                    self.cur_fn.code.addr();
-                    self.cur_fn.code.memory_copy();
-                    self.cur_fn.code.get(mark);
-                    self.cur_fn.code.tee(value);
-                    self.cur_fn.code.get(size);
-                    self.cur_fn.code.op(OP_I64_ADD);
-                    self.cur_fn.code.set(protected);
-                    self.cur_fn.code.op(OP_END);
+                    if candidate != NONE32 {
+                        self.pin_buffer(protected, candidate, candidate_ty);
+                    }
+                    candidate = value;
+                    candidate_ty = root.ty;
+                } else {
+                    self.pin_buffer(protected, value, root.ty);
                 }
             } else {
                 types.push(root.ty);
                 values.push(value);
+            }
+        }
+        if candidate != NONE32 {
+            // The record copier still needs every byte of aggregate roots.
+            // Never overwrite them before their payloads are evacuated.
+            if types.len() == 0 {
+                self.compact_loop_buffer(protected, candidate, candidate_ty);
+            } else {
+                self.pin_buffer(protected, candidate, candidate_ty);
             }
         }
         self.reclaim_roots(protected, in types, in values, true);
