@@ -2,6 +2,7 @@
 // linear path walk, the labeled CFG with frame homes, and
 // `integer_program`'s choice between them.
 
+use @vesper/native-backend::scalar::{MAX_PROBED_FRAME};
 use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
 use self::machine::{
     ABSENT, Decls, CC_APPLE_AARCH64, CC_SYSTEM_V, CC_TAIL, CC_WINDOWS, CFG_HOME_BYTES,
@@ -691,10 +692,16 @@ fn cfg_incoming(in f: Func, entry: u32, inout c: Cfg) -> bool {
 
 // Gives each home value a run of frame cells that no other value with an
 // overlapping lifetime holds.
-fn cfg_homes(in f: Func, inout c: Cfg) -> bool {
+fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
     let nblocks = f.nblocks();
     let stride = wrapping_add(nblocks, wrapping_sub(WORD_BITS, 1)) / WORD_BITS;
-    let max_cells = STACK_PROBE_INTERVAL / CFG_HOME_BYTES;
+    // The hosted x86 encoder probes each page of the final frame, including
+    // spills and these homes. Its signed-displacement limit still applies.
+    let max_cells = if x86 {
+        MAX_PROBED_FRAME / CFG_HOME_BYTES
+    } else {
+        STACK_PROBE_INTERVAL / CFG_HOME_BYTES
+    };
     let uses = csr(f.nvalues(), in c.in_value, in c.in_group);
     let mut classes = ChunkSeq::new[u32]();
     let mut occupied = ChunkSeq::new[u64]();
@@ -1072,7 +1079,7 @@ fn labeled_cfg(inout m: Machine, in f: Func, entry: u32) -> bool {
     if !cfg_incoming(in f, entry, inout c) {
         return false;
     }
-    if !cfg_homes(in f, inout c) {
+    if !cfg_homes(in f, inout c, m.t.x86) {
         return false;
     }
     let incoming = csr(nblocks, in c.in_group, in c.in_value);
@@ -1363,6 +1370,40 @@ test {
     use self::func::{AbiParam, SigData};
     use self::machine::{AARCH64_GP_ARGUMENTS, OP_SIGN_EXTEND, OP_ZERO_EXTEND};
     use self::types::{TY_I8, TY_I16};
+
+    // Keep one word more than a page live across a back edge. The landing
+    // block must receive every parameter through its own frame cell.
+    fn test_x86_back_edge_homes_can_span_multiple_pages() -> bool {
+        let params = ChunkSeq::new[AbiParam]();
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 0 };
+        let mut builder = new_builder(sig, in params.as_slice());
+        let entry = builder.create_block();
+        let header = builder.create_block();
+        let exit = builder.create_block();
+        builder.switch_to_block(entry);
+        let mut initial = ChunkSeq::new[u32]();
+        let mut carried = ChunkSeq::new[u32]();
+        let count = wrapping_add(STACK_PROBE_INTERVAL / CFG_HOME_BYTES, 1);
+        for i in 0..count {
+            initial.push(builder.iconst(self::types::TY_I64, i));
+            carried.push(builder.append_block_param(header, self::types::TY_I64));
+        }
+        builder.jump(header, in initial.as_slice());
+        builder.switch_to_block(header);
+        let empty = ChunkSeq::new[u32]();
+        let condition = builder.iconst(TY_I8, 0);
+        builder.brif(condition, header, in carried.as_slice(), exit, in empty.as_slice());
+        builder.switch_to_block(exit);
+        builder.return_(in empty.as_slice());
+        builder.seal_all_blocks();
+        if !builder.finalize() {
+            return false;
+        }
+        let f = builder.into_func();
+        let decls = Decls { present: true, functions: 0, data_local: ChunkSeq::new[u8]() };
+        let packet = self::encode::encode_hosted(in f, target_flags(TARGET_X86), in decls);
+        packet.len() > 0
+    }
 
     // Both extensions must precede the argument records, even with more
     // parameters than the ABI has integer registers. The result needs a
