@@ -1,16 +1,16 @@
 // Build the same entry graph as NativeCoverage::compile. Only names
 // resolved against the checked module enter the generated source.
 use @vesper/ast::{
-    Ast, EffectNode, EffectsNode, FnNode, ItemNode, ParamNode, TYPE_NAMED, TYPE_TUPLE, list_at,
-    list_len, none, type_at, type_name
+    Ast, EffectNode, EffectsNode, FnNode, ParamNode, TYPE_NAMED, TYPE_TUPLE, list_at, list_len,
+    none, type_at, type_name
 };
 use @vesper/backend-checks::coverage::{MAX_ARGS};
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{Collected, SRC_MODULE, entry_at, name_text};
+use @vesper-std/intern::{symbol_from_id};
 use @vesper/check-data::util::{push_decimal};
 use @vesper/native-lib::coverage::{ARG_PREFIX, CASE_ENTRY, RESULT_SINK};
 use @vesper-std/arena::{idx_from_raw};
 
-const FUNCTION_ITEM: u8 = 2;
 const PASS_IN: u8 = 0;
 const RESERVED: Str = "__vesper_fuzz_";
 const FAIL: Str = "Fail";
@@ -181,40 +181,44 @@ fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
     append(inout w.source, in "\n");
 }
 
-pub fn wrap(in a: Ast, in source: Str, in name: Str) -> Result[Wrapper, ChunkSeq[u8]] {
-    let mut found: Option[FnNode] = Option::None;
-    let mut collision = false;
-    for i in 0..a.m_items.len() {
-        let id = a.m_items.try_get(i).unwrap_or(none());
-        let item = match a.items.get(idx_from_raw[ItemNode](id)) {
-            Option::Some(item) => item,
-            Option::None => return Result::Err(message(in INVALID)),
-        };
-        if item.kind == FUNCTION_ITEM {
-            let f = match a.fns.get(idx_from_raw[FnNode](item.node)) {
-                Option::Some(f) => f,
-                Option::None => return Result::Err(message(in INVALID)),
-            };
-            let key = name_text(in a, f.name);
-            if reserved(in key.as_bytes(), in RESERVED.as_bytes()) {
-                collision = true;
-            }
-            if spells(in a, f.name, in name) {
-                found = Option::Some(f);
-            }
-        }
-    }
-    let f = match found {
-        Option::Some(f) => f,
+pub fn wrap(in world: Collected, in source: Str, in name: Str) -> Result[Wrapper, ChunkSeq[u8]] {
+    let key = match world.c.functions.keys.lookup(in name) {
+        Option::Some(key) => key,
         Option::None =>
             return Result::Err(problem(in name, in " is not a function of the module", false)),
     };
-    if collision {
+    let entry = entry_at(in world.c.functions, key.id());
+    if entry.src != SRC_MODULE {
+        return Result::Err(problem(in name, in " is not a function of the module", false));
+    }
+    let f = match world.s.module.fns.get(idx_from_raw[FnNode](entry.node)) {
+        Option::Some(f) => f,
+        Option::None => return Result::Err(message(in INVALID)),
+    };
+    for i in 0..world.c.functions.keys.len() {
+        let mut key_name = String::new();
+        let _ = world
+            .c
+            .functions
+            .keys
+            .resolve_into(symbol_from_id(wrapping_u32(i)), inout key_name);
+        if !reserved(in key_name.as_bytes(), in RESERVED.as_bytes()) {
+            continue;
+        }
         let mut err = message(in "names starting with '");
         append(inout err, in RESERVED);
         append(inout err, in "' are reserved for native coverage");
         return Result::Err(err);
     }
+    generate_wrapper(in world.s.module, in source, in name, f)
+}
+
+fn generate_wrapper(
+    in a: Ast,
+    in source: Str,
+    in name: Str,
+    f: FnNode
+) -> Result[Wrapper, ChunkSeq[u8]] {
     if list_len(in a, f.generics) != 0 {
         return Result::Err(problem(in name, in " is generic", false));
     }
