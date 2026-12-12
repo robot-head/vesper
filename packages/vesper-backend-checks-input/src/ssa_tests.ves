@@ -1,11 +1,84 @@
 test {
     use @vesper/cranelift-native::builder::{Builder, new_builder};
     use @vesper/cranelift-native::clif_codes::{BIN_IADD};
-    use @vesper/cranelift-native::codes::{Bin};
+    use @vesper/cranelift-native::codes::{Bin, Un};
     use @vesper/cranelift-native::func::{AbiParam, SigData};
     use @vesper/cranelift-native::machine::{CC_SYSTEM_V};
-    use @vesper/cranelift-native::types::{TY_I8, TY_I32, TY_I64};
+    use @vesper/cranelift-native::types::{TY_F32, TY_F64, TY_I8, TY_I16, TY_I32, TY_I64, vector};
     use self::ssa::{verify_function};
+
+    const RESERVED_UNARY_OP: u32 = 17;
+    const FOUR_LANES_LOG2: u32 = 2;
+    const TWO_LANES_LOG2: u32 = 1;
+
+    // Leave the result unused so neither the return ABI nor a downstream
+    // consumer can reject a malformed operation on the verifier's behalf.
+    fn unary_case(op: u32, input: u32, valid: bool) -> bool {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: input, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 0 };
+        let mut b = new_builder(sig, in abi.as_slice());
+        let entry = b.create_block();
+        let x = b.append_block_param(entry, input);
+        b.switch_to_block(entry);
+        let y = b.unary(op, x);
+        let empty = ChunkSeq::new[u32]();
+        b.return_(in empty.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let mut f = b.into_func();
+        if !valid {
+            return !verify_function(in f);
+        }
+        if !verify_function(in f) {
+            return false;
+        }
+        let i = f.value_inst(y);
+        let mut row = f.inst(i);
+        row.op = RESERVED_UNARY_OP;
+        f.put_inst(i, row);
+        if verify_function(in f) {
+            return false;
+        }
+        row.op = op;
+        row.ty = if row.ty == TY_I32 { TY_I64 } else { TY_I32 };
+        f.put_inst(i, row);
+        if verify_function(in f) {
+            return false;
+        }
+        // Even agreement between row and result is insufficient.
+        f.set_value_type(y, row.ty);
+        !verify_function(in f)
+    }
+
+    fn test_verify_unary_scalar_constraints() -> bool {
+        unary_case(Un::Sqrt, TY_I64, false)
+            && unary_case(Un::Sqrt, TY_F64, true)
+            && unary_case(Un::Floor, TY_I32, false)
+            && unary_case(Un::Bnot, TY_F32, true)
+            && unary_case(Un::Ineg, TY_F32, false)
+            && unary_case(Un::Bswap, TY_I8, false)
+            && unary_case(Un::Bswap, TY_I16, true)
+            && unary_case(Un::Clz, TY_I64, true)
+    }
+
+    fn test_verify_unary_vector_constraints() -> bool {
+        let i32x4 = vector(TY_I32, FOUR_LANES_LOG2);
+        let f32x4 = vector(TY_F32, FOUR_LANES_LOG2);
+        let f64x2 = vector(TY_F64, TWO_LANES_LOG2);
+        unary_case(Un::Popcnt, i32x4, true)
+            && unary_case(Un::Ctz, i32x4, false)
+            && unary_case(Un::Sqrt, f32x4, true)
+            && unary_case(Un::Sqrt, i32x4, false)
+            && unary_case(Un::VanyTrue, f64x2, true)
+            && unary_case(Un::VallTrue, TY_I8, false)
+            && unary_case(Un::FvpromoteLow, f32x4, true)
+            && unary_case(Un::FvpromoteLow, vector(TY_F32, TWO_LANES_LOG2), false)
+            && unary_case(Un::Fvdemote, f64x2, true)
+            && unary_case(Un::Fvdemote, f32x4, false)
+    }
 
     fn scalar_builder() -> Builder {
         let mut abi = ChunkSeq::new[AbiParam]();

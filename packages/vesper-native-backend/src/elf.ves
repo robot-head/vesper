@@ -685,7 +685,7 @@ pub fn write_elf(in words: Slice[u64], in bytes: Slice[u8], aarch64: bool) -> Ch
 // RV64 freestanding uses the integer LP64 ABI and uncompressed instructions.
 // Keep e_flags zero, as in the boot stub. There are no host unwind records.
 pub fn write_riscv64_elf(in words: Slice[u64], in bytes: Slice[u8]) -> ChunkSeq[u8] {
-    write_object(in words, in bytes, Em::Riscv, 0, in words[0..0], in bytes[0..0])
+    write_object(in words, in bytes, Em::Riscv, 0, in words[0..0], in bytes[0..0], in words[0..0])
 }
 
 // Linux RV64GC uses LP64D, including for modules with only integer
@@ -697,7 +697,8 @@ pub fn write_riscv64gc_linux_elf(in words: Slice[u64], in bytes: Slice[u8]) -> C
         Em::Riscv,
         EF_RISCV_FLOAT_ABI_DOUBLE,
         in words[0..0],
-        in bytes[0..0]
+        in bytes[0..0],
+        in words[0..0]
     )
 }
 
@@ -712,8 +713,30 @@ pub fn write_elf_unwind(
     in functions: Slice[u64],
     in programs: Slice[u8]
 ) -> ChunkSeq[u8] {
+    write_elf_unwind_sections(
+        in words,
+        in bytes,
+        aarch64,
+        in functions,
+        in programs,
+        in words[0..0]
+    )
+}
+
+// A module may mix encoded functions with raw bodies lacking unwind
+// information. For split text, give the zero-based subsection of each
+// described function in ascending order. An empty map retains the dense
+// interface's requirement of one descriptor per subsection.
+pub fn write_elf_unwind_sections(
+    in words: Slice[u64],
+    in bytes: Slice[u8],
+    aarch64: bool,
+    in functions: Slice[u64],
+    in programs: Slice[u8],
+    in subsections: Slice[u64]
+) -> ChunkSeq[u8] {
     let machine: u16 = if aarch64 { Em::Aarch64 } else { EM_X86_64 };
-    write_object(in words, in bytes, machine, 0, in functions, in programs)
+    write_object(in words, in bytes, machine, 0, in functions, in programs, in subsections)
 }
 
 fn write_object(
@@ -722,7 +745,8 @@ fn write_object(
     machine: u16,
     elf_flags: u32,
     in functions: Slice[u64],
-    in programs: Slice[u8]
+    in programs: Slice[u8],
+    in subsections: Slice[u64]
 ) -> ChunkSeq[u8] {
     let aarch64 = machine == Em::Aarch64;
     let unwind = functions.len() != 0;
@@ -739,6 +763,20 @@ fn write_object(
     };
     if extended && (extra == 0 || extra >= Shn::Loreserve) {
         return ChunkSeq::new[u8]();
+    }
+    if subsections.len() != 0 {
+        if subsections.len() > extra
+            || functions.len() != wrapping_mul(subsections.len(), FUNCTION_WORDS)
+        {
+            return ChunkSeq::new[u8]();
+        }
+        let mut next = 0;
+        for index in subsections {
+            if index < next || index >= extra {
+                return ChunkSeq::new[u8]();
+            }
+            next = wrapping_add(index, 1);
+        }
     }
     let section_count = wrapping_add(SECTION_COUNT, extra);
     let symbol_start = if extended {
@@ -821,7 +859,10 @@ fn write_object(
     let mut frame_size = 0;
     let mut frame_relocs = ChunkSeq::new[u64]();
     if unwind {
-        if extended && functions.len() != wrapping_mul(extra, FUNCTION_WORDS) {
+        if extended
+            && subsections.len() == 0
+            && functions.len() != wrapping_mul(extra, FUNCTION_WORDS)
+        {
             return ChunkSeq::new[u8]();
         }
         let frame = frame_section(in functions, in programs, aarch64, true, inout frame_relocs);
@@ -897,8 +938,9 @@ fn write_object(
             let at = wrapping_mul(i, FUNCTION_WORDS);
             let value = word(in functions, at);
             let size = word(in functions, wrapping_add(at, FUNCTION_LENGTH));
+            let subsection = subsections.try_get(i).unwrap_or(i);
             let ordinal = if extended {
-                wrapping_add(SECTION_COUNT, i)
+                wrapping_add(SECTION_COUNT, subsection)
             } else {
                 TEXT
             };
@@ -910,7 +952,7 @@ fn write_object(
                 return ChunkSeq::new[u8]();
             }
             let symbol = if extended {
-                wrapping_add(symbols.text_symbol, i)
+                wrapping_add(symbols.text_symbol, subsection)
             } else {
                 symbols.text_symbol
             };

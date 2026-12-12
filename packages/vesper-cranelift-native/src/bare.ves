@@ -4,7 +4,7 @@
 // keeps freestanding absolute addresses and Linux PIC relocations distinct.
 use self::codes::{Bin, BinImm, Cv, Ext, IntCc, Load, MemFlag, Overflow, Store, Ternary, Trap, Un};
 use self::func::{AbiParam, Cat, Dest, Func, InstData, LibCall, NameKind, NONE, n32, u32_at, w};
-use self::machine::{CC_SYSTEM_V, GP_RESULTS};
+use self::machine::{CC_SYSTEM_V, GP_RESULTS, integer_bits, sign_extend};
 use self::module::{LIBCALL_MEMMOVE, LIBCALL_MEMSET, PACKET_PLT_LIBCALL};
 use self::types::{TY_I8, TY_I16, TY_I32, TY_I64, bytes, lane_bits};
 
@@ -856,8 +856,11 @@ impl Emitter {
         if !self.read(in f, FIRST, src) {
             return false;
         }
-        if row.offset != 0 {
-            self.imm(SECOND, row.offset);
+        // A raw builder can pass an Offset32 either as its low word or
+        // already sign-extended. Both denote the same byte displacement.
+        let displacement = sign_extend(row.offset, lane_bits(TY_I32));
+        if displacement != 0 {
+            self.imm(SECOND, displacement);
             let _ = self.binary(Bin::Iadd);
         }
         if store {
@@ -1137,6 +1140,9 @@ impl Emitter {
                 if !self.read(in f, SECOND, f.arg(i, 1)) {
                     return false;
                 }
+            } else if r.cat == Cat::BinaryImm && r.op == BinImm::UdivImm {
+                // Both the zero-divisor guard and DIVU read this register.
+                self.imm(SECOND, integer_bits(r.imm, r.ty));
             } else {
                 self.imm(SECOND, r.imm);
             }
@@ -1351,4 +1357,103 @@ pub fn bare_code(in f: Func, target: u32, inout failure: Failure) -> Option[Bare
         }
     }
     Option::Some(e.body)
+}
+
+test {
+    use self::builder::{Builder, new_builder};
+    use self::func::{SigData};
+
+    fn unary_builder(ty: u32) -> Builder {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        abi.push(AbiParam { ty: ty, ext: Ext::Unextended });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 1, r0: 1, rn: 1 };
+        new_builder(sig, in abi.as_slice())
+    }
+
+    fn emitted(sink builder: Builder, result: u32, target: u32) -> ChunkSeq[u8] {
+        let mut b = builder;
+        let mut results = ChunkSeq::new[u32]();
+        results.push(result);
+        b.return_(in results.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return ChunkSeq::new[u8]();
+        }
+        let f = b.into_func();
+        let mut failure = Failure { instruction: NONE, detail: ChunkSeq::new[u8]() };
+        match bare_code(in f, target, inout failure) {
+            Option::Some(code) => code.bytes,
+            Option::None => ChunkSeq::new[u8](),
+        }
+    }
+
+    fn same_code(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
+        if left.len() == 0 || left.len() != right.len() {
+            return false;
+        }
+        for k in 0..left.len() {
+            if left.try_get(k) != right.try_get(k) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn unsigned_division(ty: u32, divisor: u64) -> ChunkSeq[u8] {
+        let mut b = unary_builder(ty);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let value = b.block_param(entry, FIRST);
+        let quotient = b.binary_imm(BinImm::UdivImm, value, divisor);
+        emitted(sink b, quotient, BareTarget::Rv64Linux)
+    }
+
+    fn narrow_division(ty: u32, max: u64) -> bool {
+        // All ones must divide as the unsigned lane maximum. An immediate
+        // with only a bit above the lane must take the zero-divisor trap.
+        let negative = unsigned_division(ty, wrapping_sub(0, 1));
+        let maximum = unsigned_division(ty, max);
+        let overflowed = unsigned_division(ty, wrapping_add(max, 1));
+        let zero = unsigned_division(ty, 0);
+        same_code(in negative, in maximum)
+            && same_code(in overflowed, in zero)
+            && !same_code(in maximum, in zero)
+    }
+
+    fn test_rv64_linux_masks_unsigned_divisors_before_the_zero_check() -> bool {
+        narrow_division(TY_I8, 0xff)
+            && narrow_division(TY_I16, 0xffff)
+            && narrow_division(TY_I32, 0xffffffff)
+    }
+
+    fn increment_word(target: u32, displacement: u64) -> ChunkSeq[u8] {
+        let mut b = unary_builder(TY_I64);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let base = b.block_param(entry, FIRST);
+        let old = b.load(Load::Uload32, TY_I64, MemFlag::Notrap, base, displacement);
+        let next = b.binary_imm(BinImm::IaddImm, old, 1);
+        b.store(Store::Istore32, MemFlag::Notrap, next, base, displacement);
+        emitted(sink b, old, target)
+    }
+
+    fn signed_offsets(target: u32) -> bool {
+        let low = increment_word(target, 0xfffffffc);
+        let extended = increment_word(target, 0xfffffffffffffffc);
+        let positive = increment_word(target, 4);
+        let minimum = increment_word(target, 0x80000000);
+        let signed_minimum = increment_word(target, 0xffffffff80000000);
+        same_code(in low, in extended)
+            && same_code(in minimum, in signed_minimum)
+            && !same_code(in low, in positive)
+    }
+
+    fn test_integer_load_store_use_signed_offset32() -> bool {
+        signed_offsets(BareTarget::Rv64Linux)
+            && signed_offsets(BareTarget::Rv64)
+            && signed_offsets(BareTarget::Arm64)
+    }
 }

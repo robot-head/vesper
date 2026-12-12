@@ -1,7 +1,7 @@
 // `@vesper/cranelift`'s Module, Data and Object in Vesper (SH7 step 3 of
 // #2216, claim #6824): signatures, declarations, defined functions and
 // data, and `finish`, which writes a Linux ELF relocatable object through
-// the backend's serializer (`elf_object_with_unwind`).
+// the backend's serializer (`write_elf_unwind_sections`).
 //
 // A function is defined from a finished `Builder`: its machine words and
 // the backend's relocation packet come from encode.ves,
@@ -19,11 +19,11 @@
 // unwind records).
 
 use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset};
-use @vesper/native-backend::{elf_object_with_unwind, macho_object, x86_64_coff_object};
+use @vesper/native-backend::{macho_object, x86_64_coff_object};
 use @vesper/native-backend::elf::{
     ABS32, R_AARCH64_ABS32, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADD_ABS_LO12_NC, R_RISCV_32,
     R_RISCV_64, R_RISCV_CALL_PLT, R_RISCV_GOT_HI20, R_RISCV_PCREL_LO12_I, RV_INSTRUCTION_BYTES,
-    write_riscv64_elf, write_riscv64gc_linux_elf
+    write_elf_unwind_sections, write_riscv64_elf, write_riscv64gc_linux_elf
 };
 use self::bare::{BareTarget, Failure, bare_code};
 use self::codes::{RelocKind as K, RelocTarget as T, RelocLibcall as L};
@@ -230,7 +230,8 @@ copy struct FuncDecl {
     reloc: u64,
     relocs: u64,
     // DWARF FDE instructions or Windows UNWIND_INFO in `Module::unwinds`.
-    // Even a frameless ELF function has an FDE, with an empty program.
+    // The encoder's empty program describes a frameless leaf. A raw
+    // definition with no frame information has dwarf=false instead.
     dwarf: bool,
     unwind: u64,
     unwind_len: u64,
@@ -1685,7 +1686,10 @@ impl Module {
         decl.code = self.code.len();
         decl.code_len = bytes.len();
         decl.alignment = align;
-        decl.dwarf = self.emit_dwarf && self.format == FORMAT_ELF;
+        // Raw bytes carry no frame information. In particular, an empty
+        // program would incorrectly apply the entry CFA throughout a
+        // body that adjusts the stack or saves its return address.
+        decl.dwarf = false;
         self.last_function = func;
         self.last_traps.truncate(0);
         self.code.extend(in bytes);
@@ -2652,6 +2656,7 @@ impl Module {
         );
         let mut i = 0;
         let mut frames = ChunkSeq::new[u64]();
+        let mut frame_subsections = ChunkSeq::new[u64]();
         for f in self.funcs.as_slice() {
             let imported = f.linkage == LINKAGE_IMPORT;
             let value = if imported {
@@ -2662,6 +2667,9 @@ impl Module {
             let size = if imported { 0 } else { f.code_len };
             let section = function_sections.try_get(i).unwrap_or(NO_SECTION);
             if f.dwarf && !imported {
+                if self.split {
+                    frame_subsections.push(wrapping_sub(section, SECTION_COUNT));
+                }
                 frames.push(value);
                 frames.push(size);
                 frames.push(f.unwind);
@@ -2815,12 +2823,13 @@ impl Module {
         if self.bare == BareTarget::Rv64 {
             return write_riscv64_elf(in words.as_slice(), in bytes.as_slice());
         }
-        elf_object_with_unwind(
+        write_elf_unwind_sections(
             in words.as_slice(),
             in bytes.as_slice(),
             self.aarch64,
             in frames.as_slice(),
-            in self.unwinds.as_slice()
+            in self.unwinds.as_slice(),
+            in frame_subsections.as_slice()
         )
     }
 }
@@ -2959,6 +2968,65 @@ test {
             && contains(in object.as_slice(), in "caller".as_bytes())
             && contains(in object.as_slice(), in "table".as_bytes())
             && contains(in object.as_slice(), in "counter".as_bytes())
+    }
+
+    fn raw_and_leaf(split: bool, include_leaf: bool) -> ChunkSeq[u8] {
+        let mut m = match module_new_format(
+            in "raw".as_bytes(),
+            TARGET_X86 | TARGET_HARDWARE_FAULTS,
+            FORMAT_ELF
+        ) {
+            Option::Some(x) => x,
+            Option::None => return ChunkSeq::new[u8](),
+        };
+        m.split = split;
+        let raw_sig = m.sig_new(CC_SYSTEM_V);
+        let raw = m.declare_function(in "opaque".as_bytes(), LINKAGE_EXPORT, raw_sig);
+        // push rbp; pop rbp; ret. At the pop, the entry CFA would be wrong.
+        let mut code = ChunkSeq::new[u8]();
+        code.push(0x55);
+        code.push(0x5d);
+        code.push(0xc3);
+        let relocs = ChunkSeq::new[u64]();
+        if !m.define_bytes(raw, X86_FUNCTION_ALIGNMENT, in code.as_slice(), in relocs.as_slice()) {
+            return ChunkSeq::new[u8]();
+        }
+        if include_leaf {
+            let sig = m.sig_new(CC_SYSTEM_V);
+            let _ = m.sig_return(sig, TY_I64);
+            let id = m.declare_function(in "leaf".as_bytes(), LINKAGE_EXPORT, sig);
+            let mut b = match m.builder_for(sig) {
+                Option::Some(x) => x,
+                Option::None => return ChunkSeq::new[u8](),
+            };
+            let entry = b.create_block();
+            b.switch_to_block(entry);
+            let mut values = ChunkSeq::new[u32]();
+            values.push(b.iconst(TY_I64, ANSWER));
+            b.return_(in values.as_slice());
+            b.seal_all_blocks();
+            if !b.finalize() || !m.define_function(id, sink b) {
+                return ChunkSeq::new[u8]();
+            }
+        }
+        m.finish()
+    }
+
+    fn test_raw_unwind_omits_unknown_frames() -> bool {
+        let object = raw_and_leaf(false, false);
+        is_elf(in object)
+            && contains(in object.as_slice(), in "opaque".as_bytes())
+            && !contains(in object.as_slice(), in ".eh_frame".as_bytes())
+    }
+
+    fn test_raw_unwind_keeps_the_encoded_leaf_in_its_own_section() -> bool {
+        // The leaf is longer than the preceding raw body. Relocating its
+        // FDE to subsection zero would fail the writer's range check.
+        let object = raw_and_leaf(true, true);
+        is_elf(in object)
+            && contains(in object.as_slice(), in "opaque".as_bytes())
+            && contains(in object.as_slice(), in "leaf".as_bytes())
+            && contains(in object.as_slice(), in ".rela.eh_frame".as_bytes())
     }
 
     fn test_split_elf_keeps_call_and_address_relocations_without_unwind() -> bool {
