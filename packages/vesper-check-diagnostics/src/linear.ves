@@ -263,9 +263,10 @@ struct Proof {
     // The operations that may fail (abortable checkpoints), as start, end
     // pairs.
     ops: ChunkSeq[u64],
-    // How many argument lists, handler clauses and region or in-loop
-    // handled bodies the walk is inside (no jump out of one is followed).
+    // Argument lists may have outstanding loans by name. A region body
+    // or handler clause restricts jumps without creating such a loan.
     args: u64,
+    no_jump: bool,
     // How many `if` branches and `match` arms the walk is inside.
     branches: u64,
     // The handlers whose state or body the walk is inside, innermost last: each
@@ -2790,12 +2791,10 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
         walk(inout ck, inout st, ex.z, true);
     }
     let floor = st.loop_floor;
-    let args = st.args;
+    let no_jump = st.no_jump;
     // A `return` may leave a handled body outside a loop (a `break` or
     // `continue` there finds no loop), but not a region block.
-    if floor != NONE64 || ex.y == ck.ctx.world.k.region {
-        st.args = wrapping_add(st.args, 1);
-    }
+    st.no_jump = no_jump || floor != NONE64 || ex.y == ck.ctx.world.k.region;
     let id = st.next_frame;
     st.next_frame = wrapping_add(id, 1);
     st.frame_start.push(ex.start);
@@ -2810,7 +2809,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
     kept_report(inout ck, inout st, id);
     // No jump leaves a clause.
     st.loop_floor = NONE64;
-    st.args = wrapping_add(args, 1);
+    st.no_jump = true;
     for c in 0..widen_u64(ex.n) {
         if !st.ok {
             return;
@@ -2818,7 +2817,7 @@ fn handle(inout ck: Ck, inout st: Proof, ex: Ex) {
         clause(inout ck, inout st, ex, c);
     }
     st.loop_floor = floor;
-    st.args = args;
+    st.no_jump = no_jump;
 }
 
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
@@ -2914,7 +2913,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     } else if k == E_MATCH {
         match_expr(inout ck, inout st, ex);
     } else if k == E_RETURN {
-        if st.args != 0 {
+        if st.args != 0 || st.no_jump {
             // A `return` core typing refused in a handler clause (E0213)
             // leaves nothing behind: only its operand is read.
             if clause_return(in ck, ex.start) {
@@ -2931,7 +2930,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         exhaust_jump(inout ck, inout st, 0, ex.start, ex.end);
     } else if k == E_BREAK || k == E_CONTINUE {
-        if st.args != 0 || st.loop_floor == NONE64 {
+        if st.args != 0 || st.no_jump || st.loop_floor == NONE64 {
             st.ok = false;
             return;
         }
@@ -3306,6 +3305,7 @@ fn proof_run(
         branch_floor: 0,
         ops: ops,
         args: 0,
+        no_jump: false,
         branches: 0,
         frame_ids: ChunkSeq::new[u64](),
         frame_starts: ChunkSeq::new[u64](),

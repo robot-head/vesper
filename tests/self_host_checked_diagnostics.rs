@@ -4048,6 +4048,11 @@ fn region_argument_diagnostics_match_rust() {
 fn region_ownership_diagnostics_match_rust() {
     let sources = [
         include_str!("regions/reject_live.ves"),
+        // A region body forbids jumps. It does not create an argument
+        // loan that would make a shadowing diagnostic ambiguous.
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let n = r.checkpoint(); let m = n; r.rewind(sink m); 0 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let m = r.checkpoint(); r.rewind(sink m); 0 } }",
+        "fn main() -> i64 { region r { let m = r.checkpoint(); let n = r.checkpoint(); let m = n; 0 } }",
         "linear struct T { v: i64 }
          fn main() -> i64 { region r {
              let z = r.ref(T { v: 9 }); let a = r.box(T { v: 33 });
