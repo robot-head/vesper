@@ -1,0 +1,169 @@
+use self::{Fault, Placed, Book, Place};
+use self::placement::{place};
+use self::records::{MAX_U64, Kind, State, inc, mul_bytes, ChunkWord, SlotWord, cget, sget, pack};
+use self::backing::{chunk_at, slot_at, set_slot, addr_of};
+
+pub fn reserve_slot(in b: Book) -> Option[Fault] {
+    if b.nslots >= b.cfg.max_allocations {
+        return Option::Some(Fault::TooManyAllocations(b.cfg.max_allocations));
+    }
+    if b.next_serial == MAX_U64 {
+        return Option::Some(Fault::ExhaustedSerials);
+    }
+    Option::None
+}
+
+pub fn push_slot(
+    inout b: Book,
+    chunk: u64,
+    prior: u64,
+    start: u64,
+    len: u64,
+    align: u64,
+    flags: u64,
+    fin: u64
+) -> u64 {
+    let serial = b.next_serial;
+    b.next_serial = inc(serial);
+    let addr = wrapping_add(cget(in b, chunk, ChunkWord::Base), start);
+    b.slots.push(serial);
+    b.slots.push(chunk);
+    b.slots.push(prior);
+    b.slots.push(start);
+    b.slots.push(len);
+    b.slots.push(align);
+    b.slots.push(flags);
+    b.slots.push(fin);
+    b.slots.push(addr);
+    b.slots.push(0);
+    b.slots.push(0);
+    b.slots.push(0);
+    b.slots.push(0);
+    let i = b.nslots;
+    b.nslots = inc(i);
+    if fin != 0 {
+        b.finalize_end = b.nslots;
+    }
+    i
+}
+
+// ----- allocation ----------------------------------------------------------------
+
+fn done(in b: Book, slot: u64, addr: u64) -> Placed {
+    Placed::Done {
+        slot: slot,
+        serial: sget(in b, slot, SlotWord::Serial),
+        addr: addr,
+        pending: b.pending.len()
+    }
+}
+
+// A tracked byte (kind 0) or value (kind 1) allocation. `fin` is the value's
+// drop function and `linear` marks a live linear obligation.
+pub fn book_alloc(
+    inout b: Book,
+    size: u64,
+    align: u64,
+    kind: u64,
+    fin: u64,
+    lin: bool,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Placed {
+    match reserve_slot(in b) {
+        Option::Some(f) => {
+            return Placed::Fail(f);
+        },
+        Option::None => (),
+    }
+    match place(inout b, size, align, fresh_base, fresh_cap) {
+        Place::At { chunk, prior, start } => {
+            let i = push_slot(
+                inout b,
+                chunk,
+                prior,
+                start,
+                size,
+                align,
+                pack(kind, State::Live, lin, false, false),
+                fin
+            );
+            if lin {
+                b.live_linear = inc(b.live_linear);
+            }
+            let addr = sget(in b, i, SlotWord::Addr);
+            done(in b, i, addr)
+        },
+        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Fail(f) => Placed::Fail(f),
+    }
+}
+
+// An untracked raw bump allocation (no slot, no finalizer).
+pub fn book_alloc_raw(
+    inout b: Book,
+    size: u64,
+    align: u64,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Placed {
+    match place(inout b, size, align, fresh_base, fresh_cap) {
+        Place::At { chunk, prior, start } =>
+            Placed::Done {
+                slot: MAX_U64,
+                serial: 0,
+                addr: wrapping_add(chunk_at(in b, chunk).base, start),
+                pending: b.pending.len()
+            },
+        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Fail(f) => Placed::Fail(f),
+    }
+}
+
+// An element buffer (kind 2) for `cap` elements of `esize` bytes. A
+// zero-sized element type has capacity `MAX_U64` and no bytes.
+pub fn book_alloc_elems(
+    inout b: Book,
+    cap: u64,
+    esize: u64,
+    align: u64,
+    edrop: u64,
+    elin: bool,
+    fresh_base: u64,
+    fresh_cap: u64
+) -> Placed {
+    let ecap = if esize == 0 { MAX_U64 } else { cap };
+    let bytes = if esize == 0 {
+        0
+    } else {
+        match mul_bytes(cap, esize) {
+            Option::Some(n) => n,
+            Option::None => {
+                return Placed::Fail(Fault::SizeOverflow);
+            },
+        }
+    };
+    match reserve_slot(in b) {
+        Option::Some(f) => {
+            return Placed::Fail(f);
+        },
+        Option::None => (),
+    }
+    match place(inout b, bytes, align, fresh_base, fresh_cap) {
+        Place::At { chunk, prior, start } => {
+            let i = push_slot(inout b, chunk, prior, start, bytes, align, Kind::Elements, 0);
+            let mut s = slot_at(in b, i);
+            s.elems = true;
+            s.elen = 0;
+            s.ecap = ecap;
+            s.esize = esize;
+            s.edrop = edrop;
+            s.elin = elin;
+            set_slot(inout b, i, s);
+            let addr = addr_of(in b, s);
+            done(in b, i, addr)
+        },
+        Place::Need { cap, align } => Placed::Need { cap: cap, align: align },
+        Place::Fail(f) => Placed::Fail(f),
+    }
+}
