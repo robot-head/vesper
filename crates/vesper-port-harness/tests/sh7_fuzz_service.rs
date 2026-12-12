@@ -49,17 +49,36 @@ const EXHAUSTION: &str = r#"{"op":"coverage","name":"midpoint"}
 {"op":"coverage_run","id":0,"args":[5,2],"shadow":true}
 "#;
 
-fn run(compiler: &Path, fuel: &str, requests: &str) -> String {
+const BATCH_SOURCE: &str = r#"fn one(x: i64) -> i32 { wrapping_i32(x) }
+fn small(x: u64) -> u16 { wrapping_u16(x) }
+fn f() -> f64 { 3.5 }
+fn tuple(x: u64) -> (u64, u64) { (x, x) }
+fn rec(x: u64) -> u64 { if x == 0 { x } else { rec(0) } }
+fn forever() -> u64 { loop {} }
+fn half() -> f32 { 0.5 }
+fn signed(x: i64) -> i8 { wrapping_i8(x) }
+fn first(x: u64) -> u64 { second(x) }
+fn second(x: u64) -> u64 { if x == 0 { x } else { first(0) } }
+fn nothing() {}
+"#;
+const BATCH: &str = r#"{"op":"native","name":"one","tail":"-> i32","args":[{"carrier":"i64","value":458705}]}
+{"op":"native","name":"small","tail":"-> u16","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"f","tail":"-> f64","args":[]}
+{"op":"native","name":"tuple","tail":"-> (u64, u64)","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"rec","tail":"-> u64","args":[{"carrier":"u64","value":458705}]}
+{"op":"native","name":"forever","tail":"-> u64","args":[]}
+{"op":"native","name":"signed","tail":"-> i8","args":[{"carrier":"i64","value":255}]}
+{"op":"native","name":"half","tail":"-> f32","args":[]}
+{"op":"native","name":"first","tail":"-> u64","args":[{"carrier":"u64","value":1}]}
+{"op":"native","name":"nothing","tail":"","args":[]}
+"#;
+
+fn run(compiler: &Path, source: &Path, fuel: &str, requests: &str) -> String {
     let mut child = Command::new(compiler)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args([
-            "tool-facts",
-            "fuzz-serve",
-            "--source",
-            SOURCE,
-            "--fuel",
-            fuel,
-        ])
+        .args(["tool-facts", "fuzz-serve", "--source"])
+        .arg(source)
+        .args(["--fuel", fuel])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,9 +114,16 @@ fn sh7_native_campaigns_match_rust() {
     let reference = Path::new(&reference).canonicalize().unwrap();
     let native = Path::new(&native).canonicalize().unwrap();
     assert_ne!(reference, native);
-    for (fuel, requests) in [(DRAW_FUEL, CAMPAIGN), (EXHAUSTED_FUEL, EXHAUSTION)] {
-        let expected = run(&reference, fuel, requests);
-        let actual = run(&native, fuel, requests);
+    let scratch = tempfile::tempdir().unwrap();
+    let batch = scratch.path().join("batch.ves");
+    std::fs::write(&batch, BATCH_SOURCE).unwrap();
+    for (source, fuel, requests) in [
+        (Path::new(SOURCE), DRAW_FUEL, CAMPAIGN),
+        (Path::new(SOURCE), EXHAUSTED_FUEL, EXHAUSTION),
+        (batch.as_path(), DRAW_FUEL, BATCH),
+    ] {
+        let expected = run(&reference, source, fuel, requests);
+        let actual = run(&native, source, fuel, requests);
         for (index, (left, right)) in expected.lines().zip(actual.lines()).enumerate() {
             assert_eq!(left, right, "fuel {fuel}, reply {index}");
         }

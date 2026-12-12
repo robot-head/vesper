@@ -22,7 +22,26 @@ const BYTE: Str = "u8";
 const NATIVE: Str = "--native-coverage: ";
 const INVALID: Str = "incomplete coverage target";
 
+// Batch has more result types than coverage. Normalize those to a word
+// at the sink while keeping their original display and protocol semantics.
+pub enum BatchFormat: _ {
+    Direct = 0,
+    NarrowSigned = 1,
+    NarrowUnsigned = 2,
+    Float32 = 3,
+    Float64 = 4,
+}
+
+const I8_NAME: Str = "i8";
+const I16_NAME: Str = "i16";
+const I32_NAME: Str = "i32";
+const U16_NAME: Str = "u16";
+const F32_NAME: Str = "f32";
+const F64_NAME: Str = "f64";
+const UNIT_NAME: Str = "Unit";
+
 pub struct Wrapper {
+    format: u8,
     source: ChunkSeq[u8],
     params: ChunkSeq[u32],
     result: u32,
@@ -137,7 +156,11 @@ fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
         append(inout w.source, in "\nfn ");
         append(inout w.source, in RESULT_SINK);
         append(inout w.source, in "(value: ");
-        symbol(inout w.source, in a, w.result);
+        if w.format == BatchFormat::Direct {
+            symbol(inout w.source, in a, w.result);
+        } else {
+            append(inout w.source, in CARRIER_U64);
+        }
         append(inout w.source, in ") -> i64 {\n    0\n}\n");
     }
     append(inout w.source, in "\nfn ");
@@ -158,6 +181,15 @@ fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
         append(inout w.source, in RESULT_SINK);
         append(inout w.source, in "(");
     }
+    if w.format == BatchFormat::Float32 {
+        append(inout w.source, in "widen_u64(to_bits_f32(");
+    } else if w.format == BatchFormat::Float64 {
+        append(inout w.source, in "to_bits_f64(");
+    } else if w.format == BatchFormat::NarrowSigned {
+        append(inout w.source, in "wrapping_u64(widen_i64(");
+    } else if w.format == BatchFormat::NarrowUnsigned {
+        append(inout w.source, in "widen_u64(");
+    }
     append(inout w.source, in name);
     append(inout w.source, in "(");
     for i in 0..w.params.len() {
@@ -165,6 +197,11 @@ fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
             append(inout w.source, in ", ");
         }
         argument(inout w.source, i);
+    }
+    if w.format == BatchFormat::Float32 || w.format == BatchFormat::NarrowSigned {
+        append(inout w.source, in "))");
+    } else if w.format != BatchFormat::Direct {
+        append(inout w.source, in ")");
     }
     if w.result != none() {
         append(inout w.source, in ")");
@@ -182,6 +219,15 @@ fn generate(inout w: Wrapper, in a: Ast, in name: Str) {
 }
 
 pub fn wrap(in world: Collected, in source: Str, in name: Str) -> Result[Wrapper, ChunkSeq[u8]] {
+    wrap_target(in world, in source, in name, false)
+}
+
+pub fn wrap_target(
+    in world: Collected,
+    in source: Str,
+    in name: Str,
+    batch: bool
+) -> Result[Wrapper, ChunkSeq[u8]] {
     let key = match world.c.functions.keys.lookup(in name) {
         Option::Some(key) => key,
         Option::None =>
@@ -210,14 +256,15 @@ pub fn wrap(in world: Collected, in source: Str, in name: Str) -> Result[Wrapper
         append(inout err, in "' are reserved for native coverage");
         return Result::Err(err);
     }
-    generate_wrapper(in world.s.module, in source, in name, f)
+    generate_wrapper(in world.s.module, in source, in name, f, batch)
 }
 
 fn generate_wrapper(
     in a: Ast,
     in source: Str,
     in name: Str,
-    f: FnNode
+    f: FnNode,
+    batch: bool
 ) -> Result[Wrapper, ChunkSeq[u8]] {
     if list_len(in a, f.generics) != 0 {
         return Result::Err(problem(in name, in " is generic", false));
@@ -298,10 +345,37 @@ fn generate_wrapper(
         offsets.push(failures.len());
     }
     let result = type_name(in a, f.result);
+    let mut format = BatchFormat::Direct;
+    if batch && !scalar(in a, result) && f.result != none() {
+        let t = type_at(in a, f.result);
+        let unit = spells(in a, result, in UNIT_NAME)
+            || (t.kind == TYPE_TUPLE && list_len(in a, t.a) == 0);
+        if spells(in a, result, in I8_NAME)
+            || spells(in a, result, in I16_NAME)
+            || spells(in a, result, in I32_NAME)
+        {
+            format = BatchFormat::NarrowSigned;
+        } else if spells(in a, result, in U16_NAME) {
+            format = BatchFormat::NarrowUnsigned;
+        } else if spells(in a, result, in F32_NAME) {
+            format = BatchFormat::Float32;
+        } else if spells(in a, result, in F64_NAME) {
+            format = BatchFormat::Float64;
+        } else if !unit {
+            let mut err = message(in "native batch unsupported scalar type ");
+            let _ = effect_type(inout err, in a, f.result);
+            return Result::Err(err);
+        }
+    }
     let mut w = Wrapper {
+        format: format,
         source: message(in source),
         params: params,
-        result: if scalar(in a, result) { result } else { none() },
+        result: if format != BatchFormat::Direct || scalar(in a, result) {
+            result
+        } else {
+            none()
+        },
         failures: failures,
         fail_at: offsets
     };
