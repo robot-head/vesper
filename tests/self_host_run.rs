@@ -1366,6 +1366,7 @@ fn region_payloads_match_rust() {
         ("churn", include_str!("regions/churn.ves")),
         ("weighted", include_str!("regions/weighted.ves")),
         ("repeated", include_str!("regions/repeated.ves")),
+        ("balanced", include_str!("regions/balanced.ves")),
         ("loop_bound", include_str!("regions/loop_bound.ves")),
         ("identity", include_str!("regions/identity.ves")),
         (
