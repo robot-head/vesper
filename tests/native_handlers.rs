@@ -360,6 +360,44 @@ fn continuation_values_and_lexical_evidence_use_runtime_calls() {
 }
 
 #[test]
+fn widened_function_locals_receive_only_their_own_capabilities() {
+    let source = include_str!("fixtures/native_handlers/widened_function_value.ves");
+    for call in [
+        "let f: fn(i64) -> i64 eff [Ask] = id; f(42)",
+        "let mut f: fn(i64) -> i64 eff [Ask] = id; f = id; f(42)",
+    ] {
+        let w = world(&source.replace("apply(id, 42)", call));
+        assert_eq!(evaluate(&w), "42");
+        assert_eq!(
+            native_handlers::jit(&w, "main").unwrap().value.to_string(),
+            "42"
+        );
+    }
+}
+
+#[test]
+fn projected_operation_writes_after_resume_reach_the_current_root() {
+    let source = include_str!("fixtures/native_handlers/write_after_resume.ves")
+        .replace("fn main()", "copy struct Counter { value: i64 } fn main()")
+        .replace(
+            "let mut x = 1;",
+            "let mut p = Counter { value: 1 }; let saved = p;",
+        )
+        .replace("inout x)", "inout p.value)")
+        .replace("wrapping_add(x, y)", "wrapping_add(p.value, y)")
+        .replace(
+            "wrapping_add(result, x)",
+            "if saved.value == 1 { wrapping_add(result, p.value) } else { 0 }",
+        );
+    let w = world(&source);
+    assert_eq!(evaluate(&w), "42");
+    assert_eq!(
+        native_handlers::jit(&w, "main").unwrap().value.to_string(),
+        "42"
+    );
+}
+
+#[test]
 fn projected_writes_survive_resumption() {
     let projected = include_str!("fixtures/native_handlers/inout_record.ves")
         .replace(

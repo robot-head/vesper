@@ -13,10 +13,14 @@ in declaration order. An enum points to a tag and a payload pointer. The
 payload uses the same layout as a product. A field write rebuilds its
 path, preserving earlier copies. An `inout` local travels through a
 shared word. The caller reads the word before checking for cancellation,
-preserving writes on abort. Borrowed operation arguments refer to slots
-that outlive their parked frames. A clause can observe changes made by
-the continuation. A destructuring pattern retains the path to each field.
+preserving writes on abort. A borrowed operation argument points to an
+accessor and its live root slot. The accessor follows the current path
+on each read and copies the parent records before a write. This keeps
+earlier snapshots intact even when a clause writes after resumption.
+A destructuring pattern retains the path to each field.
 Closure records contain the code address followed by captured values.
+When a function value gains effects, an adapter forwards only the
+capabilities its original signature expects.
 The ABI uses the platform calling convention.
 
 | Generated function | Arguments in order |
@@ -81,8 +85,8 @@ The portable compiler rejects escaping continuations.
 
 ## Measurements on Linux x86-64
 
-The baseline checkout was `47507c691`. The comparison uses Rust 1.100.0
-and Cargo's test profile with debug info disabled. The JIT optimizes
+The comparison uses the branch based on `ae16813fa`, Rust 1.100.0,
+Cargo's `port-compiler` profile and an AMD EPYC 4344P. The JIT optimizes
 generated code for speed. `code_size_against_the_specializing_path` sums
 JIT function sizes and compares them with text sections emitted by the
 general object backend, selected via the emission observer. Both measures
@@ -93,14 +97,14 @@ exclude the shared runtime.
 | `shared_function` | 1,464 | 185 |
 | `runtime_closures` | 2,450 | 152 |
 | `returned_closures` | 983 | 14 |
-| `generic_record` | 1,309 | 27 |
+| `generic_record` | 1,538 | 27 |
 | `inout_record` | 865 | 14 |
-| `tuple_continuation` | 674 | 30 |
-| `option_resume` | 950 | 14 |
-| `wide_operation` | 739 | 14 |
-| `borrowed_after_resume` | 556 | 68 |
-| `borrowed_fields` | 929 | 14 |
-| `write_after_resume` | 658 | 76 |
+| `tuple_continuation` | 808 | 30 |
+| `option_resume` | 1,055 | 14 |
+| `wide_operation` | 1,304 | 14 |
+| `borrowed_after_resume` | 685 | 68 |
+| `borrowed_fields` | 1,143 | 14 |
+| `write_after_resume` | 861 | 76 |
 | `forward_resume` | 582 | 68 |
 | `effect_instances` | 980 | 14 |
 | `forwarded_abandon` | 848 | 14 |
@@ -130,9 +134,9 @@ creation, execution, result conversion and teardown.
 
 | Fixture | Runs per batch | Compile and link | Median per run |
 |---|---:|---:|---:|
-| `shared_function` | 100 | 3.80 ms | 28.4 µs |
-| `generic_record` | 100 | 2.30 ms | 16.7 µs |
-| `deep_recursion` | 10 | 2.21 ms | 1.91 ms |
+| `shared_function` | 100 | 1.29 ms | 32.3 µs |
+| `generic_record` | 100 | 1.33 ms | 21.9 µs |
+| `deep_recursion` | 10 | 1.41 ms | 405 µs |
 
 These times are descriptive samples from a shared build host. Non-tail
 resumption depth still consumes stack, and arena storage lasts for one run.
@@ -152,11 +156,16 @@ linkage test requires the archive and a C linker. Run it explicitly with
 Linux x86-64 and Arm64 runners. The separate cross-target test checks
 the runtime import in each object without executing it.
 
-On an AMD EPYC 4344P, all 21 scalar fixtures built through `vesper build`,
+On both Linux hosts, all 21 scalar fixtures built through `vesper build`,
 contained the runtime entry symbol, and returned the evaluator's low byte
 as their Linux exit status. The C caller checked the full nested product
 derived from `generic_record`. The JIT compared full values for all 22
-fixtures. These local runs used the `port-compiler` profile.
+fixtures. The x86-64 host used the `port-compiler` profile. The AArch64
+run used a 16-core Neoverse V2 VM (Google Cloud C4A, Ubuntu 24.04)
+and the Cargo test profile with debug info and incremental builds off.
+Each host passed all 103 tests across `native_handlers`,
+`native_handler_loops`, `source_contracts` and `for_sequences`, including
+the manual timing test. Both executed the generated code directly.
 
 The separate `self_host_wasm_backend::port_matches_rust` differential
 exercised the serialized interface under four configurations. It found
