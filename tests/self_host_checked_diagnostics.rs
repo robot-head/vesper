@@ -1433,6 +1433,10 @@ fn operations_on_declared_capability_labels_reach_post_checks() {
 
 #[test]
 fn scalar_handler_state_preserves_linear_obligations() {
+    // The copy handle passes the ownership check. Its use as state is a
+    // publication for the subsequent region rewind check (E0796).
+    let region_state = include_str!("regions/reject_state.ves");
+    assert_eq!(vesper_fields(region_state), Err("post-checks".into()));
     let counting = include_str!("fixtures/packages/workspace/geometry/src/counting.ves");
     let initialized = "linear struct Ticket { id: i64 }
         fn spend(sink t: Ticket) -> i64 { let Ticket { id } = t; id }
