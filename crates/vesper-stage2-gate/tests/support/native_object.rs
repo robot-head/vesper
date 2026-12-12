@@ -2242,6 +2242,8 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("regions/wide.ves", 42),
         ("regions/churn.ves", 42),
         ("regions/weighted.ves", 42),
+        ("regions/repeated.ves", 42),
+        ("regions/loop_bound.ves", REGION_FAULT_STATUS),
         ("regions/identity.ves", 42),
         ("regions/stale_key.ves", REGION_FAULT_STATUS),
         ("regions/stale_capture.ves", REGION_FAULT_STATUS),
@@ -2263,11 +2265,28 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                 .into_iter()
                 .map(|(name, value)| (repo().join("tests").join(name), value, None)),
         )
-        .chain(std::iter::once((
-            repo().join("tests/regions/wide.ves"),
-            REGION_FAULT_STATUS,
-            Some(("r.lookup(high, fresh)", "r.lookup(high, old)")),
-        )))
+        .chain([
+            (
+                repo().join("tests/regions/wide.ves"),
+                REGION_FAULT_STATUS,
+                Some(("r.lookup(high, fresh)", "r.lookup(high, old)")),
+            ),
+            (
+                repo().join("tests/regions/repeated.ves"),
+                REGION_FAULT_STATUS,
+                Some(("region r(104)", "region r(103)")),
+            ),
+            (
+                repo().join("tests/regions/loop_bound.ves"),
+                REGION_FAULT_STATUS,
+                Some(("store[r: Region](7u64)", "r.box(7u64)")),
+            ),
+            (
+                repo().join("tests/regions/loop_bound.ves"),
+                32,
+                Some(("region r(16)", "region r(32)")),
+            ),
+        ])
     {
         let fixture = path.display().to_string();
         let dest = package.join("src/lib.ves");
@@ -2363,14 +2382,14 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert_ne!(limited, weighted);
     std::fs::write(package.join("src/lib.ves"), limited).unwrap();
     assert_ne!(compile("main"), 0, "overcommitted a forwarded region");
-    // A repeated charge cannot reserve one static slot. Check the call
-    // summary too, where the allocation is in the borrowed frame.
+    // A repeated charge needs the whole bound. The default bound cannot
+    // fit in the stack frame, including when the callee does the charging.
     for charge in ["r.box(7u64)", "store[r: Region](7u64)"] {
         std::fs::write(
             package.join("src/lib.ves"),
             format!(
                 "fn store[r: Region](n: u64) -> RegionBox[r, u64] {{ r.box(n) }}\n\
-                 fn main() -> u64 {{ region r(16) {{ \
+                 fn main() -> u64 {{ region r {{ \
                      for i in 0..4 {{ let _ = {charge}; }} r.used() \
                  }} }}\n"
             ),

@@ -5,7 +5,7 @@
 use @vesper/check-data::util::{add, inc};
 use @vesper/native-backend::scalar::{
     ADD, AND, BRANCH_ZERO, COMPARE, CONSTANT, EARLY_RETURN, EQUAL, FLOAT_LOAD, LOAD, MUL, NO_VALUE,
-    NOT_EQUAL, OR, SELECT, SHL, SHR, SUB, TRAP_VALUE, UNSIGNED_GREATER_EQUAL
+    NOT_EQUAL, OR, SELECT, SHL, SHR, SUB, TRAP_VALUE, UNSIGNED_GREATER, UNSIGNED_GREATER_EQUAL
 };
 use @vesper/native-backend::x86_64::{QWORD_BITS};
 use @vesper/place-ir::{InstRow};
@@ -17,8 +17,8 @@ use self::region_fault::{REGION_FAULT_STATUS};
 use self::memory::{load_product, product_cells, store_fields};
 use self::native::{Function};
 use self::region::{
-    MAX_LEXICAL_STORAGE_BYTES, MAX_REGION_CHARGE, REGION_WORD_BYTES, REGION_WORD_SHIFT,
-    REGION_OFFSET_BITS, REGION_USED_OFFSET, RegionOp, box_payload
+    MAX_REGION_CHARGE, REGION_WORD_BYTES, REGION_WORD_SHIFT, REGION_OFFSET_BITS, REGION_USED_OFFSET,
+    RegionOp, box_payload
 };
 use self::region_timeline::{discardable_payload};
 
@@ -26,7 +26,7 @@ use self::region_timeline::{discardable_payload};
 // a tagged byte offset. Pack the generation word index directly above it
 // by overlapping the alignment zeros, which the decoder masks back out.
 const GENERATION_SHIFT: u64 = REGION_OFFSET_BITS - REGION_WORD_SHIFT;
-const ALIGNED_OFFSET_MASK: u64 = MAX_LEXICAL_STORAGE_BYTES - REGION_WORD_BYTES;
+const ALIGNED_OFFSET_MASK: u64 = MAX_REGION_CHARGE;
 const INDEXED: u64 = 1;
 const EPOCH_STEP: u64 = 1 << (REGION_OFFSET_BITS + GENERATION_SHIFT);
 const VACANT: u64 = 1 << (QWORD_BITS - 1);
@@ -79,13 +79,45 @@ fn arg(in low: L, inst: InstRow, index: u64, in m: Function) -> u64 {
     add(m.arguments, low.program.op(add(call_argument(inst.a, index), ARGUMENT_VALUE)))
 }
 
+pub fn shared_used(base: u64, inout m: Function) -> u64 {
+    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    masked(header, ALIGNED_OFFSET_MASK, inout m)
+}
+
+// Return the old cursor. Check the unpacked sum before updating the
+// header or touching any payload. A full frame plus one word must fault
+// instead of carrying into the limit bits and wrapping to offset zero.
+pub fn advance_cursor(
+    base: u64,
+    size: u64,
+    shared: bool,
+    inout m: Function,
+    inout graph: CallGraph
+) -> u64 {
+    let header = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let before = if shared {
+        let cursor = masked(header, ALIGNED_OFFSET_MASK, inout m);
+        let limit = m.record(SHR, header, REGION_OFFSET_BITS, QWORD_BITS);
+        let next = offset(cursor, size, inout m);
+        let exhausted = m.record(COMPARE, next, limit, UNSIGNED_GREATER);
+        guard(exhausted, inout m, inout graph);
+        cursor
+    } else {
+        header
+    };
+    let after = offset(header, size, inout m);
+    m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
+    before
+}
+
 pub fn collection_store(
     in low: L,
     inst: InstRow,
     block: u64,
     base: u64,
     shared: bool,
-    inout m: Function
+    inout m: Function,
+    inout graph: CallGraph
 ) -> u64 {
     let size = collection_bytes(in low, inst);
     if size == 0 {
@@ -104,7 +136,7 @@ pub fn collection_store(
     if add(start, wrapping_mul(fields.len(), REGION_WORD_BYTES)) != size {
         return NO_VALUE;
     }
-    let before = m.record(LOAD, base, REGION_USED_OFFSET, QWORD_BITS);
+    let before = advance_cursor(base, size, shared, inout m, inout graph);
     let first = if shared {
         offset(before, REGION_WORD_BYTES, inout m)
     } else {
@@ -116,7 +148,8 @@ pub fn collection_store(
     let table = m.record(ADD, base, first, QWORD_BITS);
     let length = constant(count, inout m);
     m.store_addressed(table, length, ScalarKind::U64, LENGTH);
-    let stride = wrapping_sub(size, start) / entries;
+    let cells = enum_field_cells(in low, box_payload(in low, inst.ty));
+    let stride = wrapping_mul(cells, REGION_WORD_BYTES);
     for i in 0..entries {
         let index = wrapping_mul(inc(i), REGION_WORD_BYTES);
         let generation = offset(first, index, inout m);
@@ -129,8 +162,6 @@ pub fn collection_store(
     if !store_fields(in fields, data, block, inout m) {
         return NO_VALUE;
     }
-    let after = offset(before, size, inout m);
-    m.store_addressed(base, after, ScalarKind::U64, REGION_USED_OFFSET);
     table
 }
 

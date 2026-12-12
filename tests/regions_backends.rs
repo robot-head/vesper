@@ -146,6 +146,7 @@ fn main() -> i64 {
     ("wide", include_str!("regions/wide.ves"), "42"),
     ("churn", include_str!("regions/churn.ves"), "42"),
     ("weighted", include_str!("regions/weighted.ves"), "42"),
+    ("repeated", include_str!("regions/repeated.ves"), "42"),
     ("identity", include_str!("regions/identity.ves"), "42"),
     (
         "generic_copy",
@@ -157,7 +158,13 @@ fn main() -> i64 {
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
 const STALE: &str = "region handle is stale";
-const FAULTS: [(&str, &str, &str); 10] = [
+const BOUND_EXHAUSTED: &str = "region bound exhausted";
+const FAULTS: [(&str, &str, &str); 11] = [
+    (
+        "loop_bound",
+        include_str!("regions/loop_bound.ves"),
+        BOUND_EXHAUSTED,
+    ),
     (
         "stale_growth",
         include_str!("regions/stale_growth.ves"),
@@ -200,7 +207,7 @@ const FAULTS: [(&str, &str, &str); 10] = [
     (
         "fault_bound",
         include_str!("fixtures/regions/fault_bound.ves"),
-        "region bound exhausted",
+        BOUND_EXHAUSTED,
     ),
     (
         "bounds",

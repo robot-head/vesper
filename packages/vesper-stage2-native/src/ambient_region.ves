@@ -26,6 +26,7 @@ const MAX_BRANDED_TYPE_DEPTH: u64 = 32;
 
 pub copy struct Usage {
     bytes: u64,
+    repeated: bool,
     accessed: bool,
     shared: bool,
     takes: bool,
@@ -245,7 +246,14 @@ pub fn region_call_layout(
 }
 
 fn empty_usage() -> Usage {
-    Usage { bytes: 0, accessed: false, shared: false, takes: false, measures: false }
+    Usage {
+        bytes: 0,
+        repeated: false,
+        accessed: false,
+        shared: false,
+        takes: false,
+        measures: false
+    }
 }
 
 fn nested_region(
@@ -291,6 +299,7 @@ fn nested_region(
         };
         return Option::Some(Usage {
             bytes: use.bytes,
+            repeated: use.repeated,
             accessed: use.accessed,
             shared: use.accessed,
             takes: use.takes,
@@ -360,6 +369,7 @@ fn call_usage(
     // The callee receives the capability even if this implementation does not use it.
     Option::Some(Usage {
         bytes: usage.bytes,
+        repeated: usage.repeated,
         accessed: true,
         shared: true,
         takes: usage.takes,
@@ -381,7 +391,8 @@ fn summarize(
     }
     let next = wrapping_sub(depth, 1);
     let mut total = empty_usage();
-    // Sum all sites, including mutually exclusive branches and repeated calls.
+    // Sum each site once. A back edge that can revisit a charge requires
+    // reserving the entire bound and checking each advance at runtime.
     for index in 0..row.bc {
         let before = total.bytes;
         let block = low.program.block(add(row.b0, index));
@@ -448,6 +459,7 @@ fn summarize(
                 }
                 Usage {
                     bytes: bytes,
+                    repeated: false,
                     accessed: true,
                     shared: false,
                     takes: op == RegionOp::Take,
@@ -457,6 +469,7 @@ fn summarize(
                 return Option::None;
             };
             total.bytes = add(total.bytes, usage.bytes);
+            total.repeated = total.repeated || usage.repeated;
             total.accessed = total.accessed || usage.accessed;
             total.shared = total.shared || usage.shared;
             total.takes = total.takes || usage.takes;
@@ -471,8 +484,13 @@ fn summarize(
             }
         }
         if total.bytes != before && !single_execution(in low, row, index) {
-            return Option::None;
+            total.repeated = true;
         }
+    }
+    // A consuming take can reclaim a suffix. A monotone cursor could
+    // otherwise fault on a later iteration that should fit.
+    if total.repeated && total.takes {
+        return Option::None;
     }
     Option::Some(total)
 }
