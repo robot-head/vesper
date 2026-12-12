@@ -68,6 +68,8 @@ use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::out_dest::{output_probe};
+use @vesper/check-diagnostics::source_contracts::{Decision, verify_contracts};
+use @vesper/check-diagnostics::gate_diagnostic::{OUT_CODE};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
     checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
@@ -80,7 +82,7 @@ use @vesper/check-diagnostics::linear::{
     handler_moves_new, handler_moves_of, row_spans, span_count, span_end, span_start
 };
 use @vesper/check-diagnostics::telemetry::{telemetry_rows};
-use @vesper/check-data::diag::{diags_new};
+use @vesper/check-data::diag::{Diags, diags_new};
 use @vesper/check-diagnostics::trace::{
     TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, merge_diags, trace_rows
 };
@@ -100,7 +102,7 @@ use @vesper/check-world::{
     verification_typing_input_words, without_generated_bodies
 };
 use @vesper/ir-check::{ir_check_task};
-use @vesper/place-ir::{Program, program_new, put_names, put_program, put_types};
+use @vesper/place-ir::{Op, Program, program_new, put_names, put_program, put_types};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use self::chroma::{collect_chroma};
@@ -1493,6 +1495,7 @@ const REASON_STR_RESULT: Str = "post-checks Str result";
 // (rewind.ves): a hidden free name (a foreign row) declines it.
 const REASON_REWIND: Str = "post-checks region rewind";
 const REWIND_WORDS: Str = " rewind ";
+const CHECKPOINT_WORDS: Str = " checkpoint ";
 // A module whose `Trace` rules the walk does not follow.
 const REASON_TRACE: Str = "post-checks trace";
 // A lowered tensor module whose post-checks report a diagnostic.
@@ -2030,18 +2033,64 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
     with_member_rows(in a, sink fields)
 }
 
+const OUTPUT_READ_HEAD: Str = "cannot read write-only or uninitialized destination '";
+const OUTPUT_READ_END: Str = "'";
+const OUTPUT_BOUNDARY: Str = "out destinations cannot cross a closure or handler boundary";
+const OUTPUT_FRESH: Str = "out requires fresh storage or an out parameter";
+
+fn output_row(inout rows: Diags, in message: Str, start: u32, stop: u32) {
+    let code = rows.open(OUT_CODE);
+    let msg = rows.text.len();
+    rows.text.extend(in message.as_bytes());
+    rows.close(code, msg, "", widen_u64(start), widen_u64(stop));
+}
+
+// The contract verifier identifies the invalid source read. Resolve its
+// unique lowered binding without trying to reproduce slot numbering.
+fn output_read(in low: L, start: u32, stop: u32) -> Option[u32] {
+    let mut found: Option[u32] = Option::None;
+    for i in 0..low.program.insts.len() {
+        let inst = low.program.inst(i);
+        if inst.op == Op::Read && inst.s0 == widen_u64(start) && inst.s1 == widen_u64(stop) {
+            if found.is_some() {
+                return Option::None;
+            }
+            found = Option::Some(wrapping_u32(low.program.op(inst.a)));
+        }
+    }
+    found
+}
+
 // A source contract may be outside the finite verifier's domain. Even
 // then a typed write through an output can invalidate a rewind. Only
 // return a rejection. An empty scan cannot certify the original contract.
 fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
-    let probe = output_probe(in a)?;
+    let mut probe = output_probe(in a)?;
     let mut code = PRODUCED;
     let mut typed = typed_of(in source, in probe, inout code)?;
     let mut low = lowered_world(inout typed, false, false, inout code)?;
     record_region_spans(in probe, 0, inout low.ast.region_spans);
-    let rows = rewind_rows(inout low)?;
+    let mut rows = rewind_rows(inout low)?;
     if rows.len() == 0 {
-        return Option::None;
+        match verify_contracts(in a, inout probe) {
+            Decision::ReadOutput(start, stop) => {
+                let name = output_read(in low, start, stop)?;
+                let code = rows.open(OUT_CODE);
+                let msg = rows.text.len();
+                rows.text.extend(in OUTPUT_READ_HEAD.as_bytes());
+                low.ctx.names.write(name, inout rows.text);
+                rows.text.extend(in OUTPUT_READ_END.as_bytes());
+                rows.close(code, msg, "", widen_u64(start), widen_u64(stop));
+            },
+            Decision::CapturedOutput(start, stop, call_start, call_stop) => {
+                // As in the Rust checker, report the lifted body first.
+                if call_start != none() {
+                    output_row(inout rows, in OUTPUT_FRESH, call_start, call_stop);
+                }
+                output_row(inout rows, in OUTPUT_BOUNDARY, start, stop);
+            },
+            _ => return Option::None,
+        }
     }
     let mut post = post_new();
     post.add_diags(in rows);
@@ -2052,7 +2101,7 @@ fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
 fn probe_output(in source: Str, in reason: ChunkSeq[u8]) -> bool {
     reason.len() == REASON_CONTRACTS.len()
         && starts_with_at(in reason.as_slice(), 0, in REASON_CONTRACTS.as_bytes())
-        && mentions_any(in source, REWIND_WORDS)
+        && (mentions_any(in source, REWIND_WORDS) || mentions_any(in source, CHECKPOINT_WORDS))
 }
 
 // `check::check(source).diagnostics`: the front end's rows, with the world

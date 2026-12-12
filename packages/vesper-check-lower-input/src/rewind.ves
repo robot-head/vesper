@@ -5,7 +5,7 @@ use @vesper/ast::{Ast as SourceAst};
 use @vesper/ast::region_calls::{region_instance_shift};
 use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-data::names::{
-    Names, REGION_OPERATIONS, region_operation, REGION_REWIND, REGION_CHECKPOINT
+    Names, REGION_OPERATIONS, region_operation, REGION_REWIND, REGION_CHECKPOINT, REGION_COMMIT
 };
 use @vesper/check-data::types::{TyKind, TyPass};
 use @vesper/check-core-typing::regions::{type_contains_capability};
@@ -316,24 +316,26 @@ fn bind(in low: L, inout flow: BlockFlow, pattern: u64, value: Ex, after: u64) {
     }
 }
 
-// The watermark name `value` is `mark.rewind(name)`'s argument, or NONE32.
-fn rewind_mark(in ast: Ast, value: Ex, rewind: u32) -> u32 {
+// A direct commit and a direct rewind both consume their argument.
+fn mark_argument(in low: L, value: Ex, operation: u32) -> u32 {
     if value.kind != X_CALL || value.n != 1 {
         return NONE32;
     }
-    let callee = ast.ex(value.a);
-    if callee.kind != X_FIELD || n32(callee.b) != rewind {
+    let callee = low.ast.ex(value.a);
+    if callee.kind != X_FIELD || n32(callee.b) != operation {
         return NONE32;
     }
-    let arg = ast.ex(ast.x(inc(value.b)));
-    if arg.kind == X_NAME {
+    let arg = low.ast.ex(low.ast.x(inc(value.b)));
+    if arg.kind == X_NAME
+        && watermark_label(in low.ctx.types, low.ctx.world.k, expression_type(in low, arg)) != 0
+    {
         n32(arg.a)
     } else {
         NONE32
     }
 }
 
-fn rewind(inout flow: BlockFlow, value: Ex, name: u32) -> Option[Mark] {
+fn close_mark(inout flow: BlockFlow, value: Ex, name: u32, discard: bool) -> Option[Mark] {
     if name == NONE32 {
         return Option::None;
     }
@@ -345,6 +347,10 @@ fn rewind(inout flow: BlockFlow, value: Ex, name: u32) -> Option[Mark] {
         if mark.live && mark.name == name {
             mark.live = false;
             let _ = flow.marks.try_set(i, mark);
+            // Committing retires the column without invalidating any handle.
+            if !discard {
+                return Option::None;
+            }
             for j in 0..flow.boxes.len() {
                 let tracked = match flow.boxes.try_get(j) {
                     Option::Some(row) => row,
@@ -490,10 +496,10 @@ fn statement_value(in ast: Ast, block: Ex, index: u64) -> u64 {
     ast.x(add(add(block.a, wrapping_mul(index, STATEMENT_WORDS)), STATEMENT_VALUE))
 }
 
-fn block_rewinds(in ast: Ast, block: Ex, rewind: u32) -> bool {
+fn block_rewinds(in low: L, block: Ex, rewind: u32) -> bool {
     for i in 0..inc(block.n) {
-        let id = statement_value(in ast, block, i);
-        if id != NONE64 && rewind_mark(in ast, ast.ex(id), rewind) != NONE32 {
+        let id = statement_value(in low.ast, block, i);
+        if id != NONE64 && mark_argument(in low, low.ast.ex(id), rewind) != NONE32 {
             return true;
         }
     }
@@ -616,6 +622,7 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
         return Option::Some(rows);
     }
     let rewind_name = low.ctx.names.lookup(in REGION_REWIND.as_bytes());
+    let commit_name = low.ctx.names.lookup(in REGION_COMMIT.as_bytes());
     if rewind_name == NONE32 {
         return Option::Some(rows);
     }
@@ -623,7 +630,7 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
     proven.resize(low.ast.exs.len(), false);
     for i in 0..low.ast.exs.len() {
         let block = low.ast.ex(i);
-        if block.kind != X_BLOCK || !block_rewinds(in low.ast, block, rewind_name) {
+        if block.kind != X_BLOCK || !block_rewinds(in low, block, rewind_name) {
             continue;
         }
         let mut flow = BlockFlow {
@@ -641,8 +648,14 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
                 return Option::None;
             }
             let value = low.ast.ex(id);
-            let name = rewind_mark(in low.ast, value, rewind_name);
-            if let Option::Some(mark) = rewind(inout flow, value, name) {
+            let mark_name = mark_argument(in low, value, rewind_name);
+            let discard = mark_name != NONE32;
+            let name = if discard || commit_name == NONE32 {
+                mark_name
+            } else {
+                mark_argument(in low, value, commit_name)
+            };
+            if let Option::Some(mark) = close_mark(inout flow, value, name, discard) {
                 if !check_writes(in low, block, mark, j, value, inout rows) {
                     return Option::None;
                 }
