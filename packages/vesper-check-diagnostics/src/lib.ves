@@ -2901,7 +2901,8 @@ pub fn injected_answers(
     let bytes = stream_bytes(in words, STREAM_PAYLOAD_WORD);
     let (first, _) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
-    for _ in 0..MAX_RESOLVE_RUNS {
+    let runs = resolver_run_budget(in ck);
+    for _ in 0..runs {
         if ck.queries.len() == 0
             || !answer_queries(in ck, in m.original, inout answers, inout texts)
         {
@@ -3406,9 +3407,53 @@ fn diagnostic_past_source(in d: Diags, length: u64) -> bool {
     false
 }
 
-// The most core typing runs the resolver loop makes: a chained trait call's
-// receiver type needs the answers of the calls before it, one run each.
-const MAX_RESOLVE_RUNS: u64 = 8;
+// A chained trait call's receiver type needs the answers of the calls
+// before it, one run each.
+const BASE_RESOLVE_RUNS: u64 = 8;
+const DERIVED_EQ_CALL: Str = "Eq::eq";
+const DERIVED_ORD_CALL: Str = "Ord::cmp";
+const DERIVED_HASH_CALL: Str = "Hash::hash";
+
+// Typing stops at the first unanswered call in each body. A synthesized
+// conformance has one path call per field, even for a flat expression.
+// Independent methods advance together, so only the widest receiver
+// among the pending builtin queries determines the extra rounds.
+fn resolver_run_budget(in ck: Ck) -> u64 {
+    let mut runs = BASE_RESOLVE_RUNS;
+    for q in 0..ck.queries.len() / QUERY_WIDTH {
+        let row = wrapping_mul(q, QUERY_WIDTH);
+        if u64_at(in ck.queries, add(row, QUERY_PATH)) == 0 {
+            continue;
+        }
+        let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
+        if method != ck.ctx.names.lookup(in DERIVED_EQ_CALL.as_bytes())
+            && method != ck.ctx.names.lookup(in DERIVED_ORD_CALL.as_bytes())
+            && method != ck.ctx.names.lookup(in DERIVED_HASH_CALL.as_bytes())
+        {
+            continue;
+        }
+        let enclosing = ck.fsig(n32(u64_at(in ck.queries, add(row, QUERY_ENCLOSING))));
+        if enclosing.param_count == 0 {
+            continue;
+        }
+        let receiver = ck.ctx.types.node(ck.param(w(enclosing.param_start)).ty);
+        if receiver.kind != TyKind::Named {
+            continue;
+        }
+        let index = ck.ctx.world.lookup(receiver.name);
+        if index == NONE32 {
+            continue;
+        }
+        let adt = ck.ctx.world.adt(index);
+        if !adt.is_enum && adt.vn == 1 {
+            let fields = w(ck.ctx.world.variant(w(adt.va)).fc);
+            if fields > runs {
+                runs = fields;
+            }
+        }
+    }
+    runs
+}
 
 // One run of core typing over the stream `bytes`, with `answers` for its
 // trait calls, and the number of types the input held.
@@ -3585,6 +3630,9 @@ fn answer_queries(
         let row = wrapping_mul(q, QUERY_WIDTH);
         let start = u64_at(in ck.queries, add(row, QUERY_START));
         let end = u64_at(in ck.queries, add(row, QUERY_END));
+        if answered_query(in answers, start, end) {
+            continue;
+        }
         let method = n32(u64_at(in ck.queries, add(row, QUERY_METHOD)));
         let receiver = n32(u64_at(in ck.queries, add(row, QUERY_RECEIVER)));
         if u64_at(in ck.queries, add(row, QUERY_PATH)) != 0 {
@@ -3743,7 +3791,7 @@ fn typed_first(
         // Every conformance is an inherent method here, so a stream method
         // the type lacks has no conformance either: Rust's `stream_plan`
         // takes the iterable as not a stream, with no row.
-        for _ in 0..MAX_RESOLVE_RUNS {
+        for _ in 0..BASE_RESOLVE_RUNS {
             if !silent_stream_answers(in ck, inout answers, inout texts) {
                 break;
             }
@@ -3752,7 +3800,8 @@ fn typed_first(
         }
     }
     if resolving {
-        for _ in 0..MAX_RESOLVE_RUNS {
+        let runs = resolver_run_budget(in ck);
+        for _ in 0..runs {
             if ck.queries.len() == 0
                 || !answer_queries(in ck, in original, inout answers, inout texts)
             {
@@ -4957,7 +5006,8 @@ pub fn pact_mono_computed_dump(in source: Str) -> ChunkSeq[u64] {
     let (first, first_types) = typed_run(in bytes, in answers, in texts);
     let mut ck = first;
     let mut input_types = first_types;
-    for _ in 0..MAX_RESOLVE_RUNS {
+    let runs = resolver_run_budget(in ck);
+    for _ in 0..runs {
         if ck.queries.len() == 0 || !answer_queries(in ck, in a, inout answers, inout texts) {
             break;
         }
@@ -4992,4 +5042,22 @@ pub fn checked_fields_packed(in source: Str) -> ChunkSeq[u64] {
         },
     }
     pack_text(in r#out)
+}
+
+test {
+    fn test_wide_builtin_derivations_reach_post_checks() -> bool {
+        let source = "copy struct Wide {a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32,i:u32,j:u32} impl Eq for Wide {} impl Ord for Wide {} impl Hash for Wide {}";
+        match checked_fields_deferred(in source) {
+            DeferredFields::CleanModule(_) => true,
+            _ => false,
+        }
+    }
+
+    fn test_wide_derive_still_rejects_an_unordered_last_field() -> bool {
+        let source = "copy struct Missing {z:u32} copy struct Wide {a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32,i:Missing} impl Ord for Wide {}";
+        match checked_fields(in source) {
+            CheckedFields::Fields(1, _) => true,
+            _ => false,
+        }
+    }
 }

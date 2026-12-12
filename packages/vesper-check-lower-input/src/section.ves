@@ -172,12 +172,22 @@ const SRC_FLOATS: u8 = 7;
 const SRC_SECRET: u8 = 8;
 const SRC_REGION: u8 = 9;
 
+// A checked trait call for Lean extraction. A method receiver becomes
+// the selected function's first argument with its declared pass.
+copy struct ResolvedCall {
+    start: u64,
+    end: u64,
+    function: u32,
+    pass: u8
+}
+
 // Core typing's facts of the closures and handlers, by span: a closure's
 // moves (`exact`, the names at `names[first..first + count]`, each moved
 // whole) or a handler's outer bindings its state or body could move, and a
 // handler's outgoing effects (an empty function type carrying the row, or
 // NONE32 when unknown).
 pub struct Facts {
+    resolved: ChunkSeq[ResolvedCall],
     starts: ChunkSeq[u64],
     ends: ChunkSeq[u64],
     exact: ChunkSeq[bool],
@@ -192,6 +202,7 @@ pub struct Facts {
 
 pub fn facts_new() -> Facts {
     Facts {
+        resolved: ChunkSeq::new[ResolvedCall](),
         starts: ChunkSeq::new[u64](),
         ends: ChunkSeq::new[u64](),
         exact: ChunkSeq::new[bool](),
@@ -201,6 +212,21 @@ pub fn facts_new() -> Facts {
         rows: ChunkSeq::new[u32](),
         known: ChunkSeq::new[bool]()
     }
+}
+
+pub fn add_resolved_call(inout facts: Facts, start: u64, end: u64, function: u32, pass: u8) {
+    facts.resolved.push(ResolvedCall { start: start, end: end, function: function, pass: pass });
+}
+
+fn resolved_call(in facts: Facts, start: u64, end: u64) -> ResolvedCall {
+    for i in 0..facts.resolved.len() {
+        if let Option::Some(call) = facts.resolved.try_get(i) {
+            if call.start == start && call.end == end {
+                return call;
+            }
+        }
+    }
+    ResolvedCall { start: start, end: end, function: NONE32, pass: 0 }
 }
 
 // Adds the facts of the closure or handler at `start..end`.
@@ -869,16 +895,40 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         w.push(tail);
         kind = X_BLOCK;
     } else if n.kind == A_CALL {
-        let c = expr(inout lw, inout ctx, in a, n.a, shift);
         let callee = expr_at(in a, n.a);
-        let class = if callee.kind == A_NAME {
+        let answer = resolved_call(in lw.facts, s, t);
+        let target = if callee.kind == A_NAME || callee.kind == A_FIELD {
+            answer.function
+        } else {
+            NONE32
+        };
+        let c = if target == NONE32 {
+            expr(inout lw, inout ctx, in a, n.a, shift)
+        } else {
+            // Preserve the original span so the lowered expression and
+            // the type checker continue to share the same source keys.
+            let id = lw.expr_count;
+            lw.exprs.push(X_NAME);
+            lw.exprs.push(widen_u64(wrapping_add(callee.start, shift)));
+            lw.exprs.push(widen_u64(wrapping_add(callee.end, shift)));
+            lw.exprs.push(widen_u64(target));
+            lw.expr_count = wrapping_add(lw.expr_count, 1);
+            id
+        };
+        let class = if callee.kind == A_NAME && target == NONE32 {
             let t = name_text(in a, callee.a);
             intrinsic_class(in t.as_str())
         } else {
             0
         };
         let m = list_len(in a, n.c);
+        let mut count = m;
         let mut kids = ChunkSeq::new[u64]();
+        if target != NONE32 && callee.kind == A_FIELD {
+            kids.push(widen_u64(answer.pass));
+            kids.push(expr(inout lw, inout ctx, in a, unmarked_receiver(in a, callee.a), shift));
+            count = wrapping_add(count, 1);
+        }
         for i in 0..m {
             let arg = arg_node(in a, list_at(in a, n.c, i));
             kids.push(widen_u64(arg.pass));
@@ -891,7 +941,7 @@ fn expr(inout lw: Lw, inout ctx: Ctx, in a: Ast, x: u32, shift: u32) -> u64 {
         }
         w.push(c);
         w.push(class);
-        w.push(m);
+        w.push(count);
         w.extend(in kids.as_slice());
         w.push(k);
         w.extend(in ts.as_slice());
