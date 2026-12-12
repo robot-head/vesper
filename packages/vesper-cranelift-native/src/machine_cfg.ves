@@ -2,6 +2,7 @@
 // linear path walk, the labeled CFG with frame homes, and
 // `integer_program`'s choice between them.
 
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/native-backend::scalar::{FLOAT_PAIR_LAYOUT, MAX_PROBED_FRAME};
 use self::func::{Cat, Func, NONE, ValKind, n32, u32_at, w};
 use self::machine::{
@@ -26,6 +27,7 @@ const EXIT_RETURN: u64 = 1;
 const EXIT_TRAP: u64 = 2;
 
 const WORD_BITS: u64 = 64;
+const NO_HEAP_MARK: u64 = 0;
 const ALIGN_SHIFT_LIMIT: u32 = 64;
 // Fibonacci hashing for the (group, value) set.
 const HASH_MULTIPLIER: u64 = 11400714819323198485;
@@ -107,15 +109,19 @@ fn filled_u8(n: u64) -> ChunkSeq[u8] {
     s
 }
 
-fn bit_get(in s: ChunkSeq[u64], base: u64, k: u64) -> bool {
-    let word = s.try_get(wrapping_add(base, k / WORD_BITS)).unwrap_or(0);
-    (wrapping_shr_u64(word, wrapping_u32(k % WORD_BITS)) & 1) != 0
-}
-
-fn bit_set(inout s: ChunkSeq[u64], base: u64, k: u64) {
-    let at = wrapping_add(base, k / WORD_BITS);
-    let word = s.try_get(at).unwrap_or(0);
-    let ok = s.try_set(at, word | wrapping_shl_u64(1, wrapping_u32(k % WORD_BITS)));
+// Queue each predecessor group once. Keep the nonempty word indices so
+// short lifetimes do not scan the entire bitmap for every candidate cell.
+fn mark_live(inout live: Slice[u64], inout words: ChunkSeq[u64], group: u32) -> bool {
+    let at = w(group) / WORD_BITS;
+    let word = live.try_get(at).unwrap_or(0);
+    let bit = wrapping_shl_u64(1, wrapping_u32(w(group) % WORD_BITS));
+    if (word & bit) != 0 {
+        return false;
+    }
+    if word == 0 {
+        words.push(at);
+    }
+    live.try_set(at, word | bit)
 }
 
 // Rows grouped by key: items[start[k]..start[k+1]] hold key k's values
@@ -756,8 +762,6 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
     let mut classes = ChunkSeq::new[u32]();
     let mut occupied = ChunkSeq::new[u64]();
     let mut live = filled_u64(stride, 0);
-    let mut members = ChunkSeq::new[u32]();
-    let mut pending = ChunkSeq::new[u32]();
     for h in 0..c.home_values.len() {
         let value = u32_at(in c.home_values, h);
         let ty = f.value_type(value);
@@ -767,14 +771,12 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
         } else if integer_width(ty) == 0 && float_width(ty) == 0 {
             return false;
         }
-        // Walk back from the loads to the definition. A parameter's
-        // lifetime starts at its block, which each incoming edge writes.
-        for k in 0..members.len() {
-            let b = w(u32_at(in members, k));
-            let ok = live.try_set(b / WORD_BITS, 0);
-        }
-        members.clear();
-        pending.clear();
+        // Only the fixed bitmap and the chosen cell survive the search.
+        // On Stage 2 the worklist and boxed table reads otherwise accumulate
+        // across every value in a large graph.
+        let scratch = stage2_heap_mark();
+        let mut words = ChunkSeq::new[u64]();
+        let mut pending = ChunkSeq::new[u32]();
         let def = owner(in f, value);
         if def == NONE {
             return false;
@@ -783,24 +785,27 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
         if home_group == NONE {
             return false;
         }
-        bit_set(inout live, 0, w(home_group));
-        members.push(home_group);
+        // Walk backwards from the loads, stopping at the definition.
+        if !mark_live(inout live.as_slice_mut(), inout words, home_group) {
+            return false;
+        }
         for k in 0..uses.count(value) {
-            pending.push(uses.item(value, k));
+            let group = uses.item(value, k);
+            if mark_live(inout live.as_slice_mut(), inout words, group) {
+                pending.push(group);
+            }
         }
         loop {
             let b = match pending.pop() {
                 Option::Some(b) => b,
                 Option::None => break,
             };
-            if !bit_get(in live, 0, w(b)) {
-                bit_set(inout live, 0, w(b));
-                members.push(b);
-                for k in 0..c.preds.count(b) {
-                    let g = u32_at(in c.groups, w(c.preds.item(b, k)));
-                    if g == NONE {
-                        return false;
-                    }
+            for k in 0..c.preds.count(b) {
+                let g = u32_at(in c.groups, w(c.preds.item(b, k)));
+                if g == NONE {
+                    return false;
+                }
+                if mark_live(inout live.as_slice_mut(), inout words, g) {
                     pending.push(g);
                 }
             }
@@ -817,8 +822,10 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
                         break;
                     }
                     let base = wrapping_mul(cell, stride);
-                    for k in 0..members.len() {
-                        if bit_get(in occupied, base, w(u32_at(in members, k))) {
+                    for k in 0..words.len() {
+                        let at = u64_at(in words, k);
+                        let mask = u64_at(in live, at);
+                        if (u64_at(in occupied, wrapping_add(base, at)) & mask) != 0 {
                             fits = false;
                             break;
                         }
@@ -833,6 +840,9 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
                 }
             }
         }
+        if scratch != NO_HEAP_MARK {
+            stage2_heap_reset(scratch);
+        }
         if start == ncells {
             if wrapping_add(start, width) > max_cells {
                 return false;
@@ -844,10 +854,16 @@ fn cfg_homes(in f: Func, inout c: Cfg, x86: bool) -> bool {
                 }
             }
         }
-        for j in 0..width {
-            let base = wrapping_mul(wrapping_add(start, j), stride);
-            for k in 0..members.len() {
-                bit_set(inout occupied, base, w(u32_at(in members, k)));
+        for k in 0..stride {
+            let bits = u64_at(in live, k);
+            if bits != 0 {
+                for j in 0..width {
+                    let base = wrapping_mul(wrapping_add(start, j), stride);
+                    let at = wrapping_add(base, k);
+                    let mask = u64_at(in occupied, at);
+                    set_u64(inout occupied, at, mask | bits);
+                }
+                set_u64(inout live, k, 0);
             }
         }
         set_u64(inout c.homes, w(value), wrapping_mul(start, CFG_HOME_BYTES));
@@ -1531,6 +1547,22 @@ test {
 
     fn test_linear_branch_budget_includes_both_arms() -> bool {
         fork_chain(MAX_LINEARIZED_BRANCHES) && fork_chain(wrapping_add(MAX_LINEARIZED_BRANCHES, 1))
+    }
+
+    fn test_live_groups_share_words_but_only_queue_once() -> bool {
+        let mut live = filled_u64(2, 0);
+        let mut words = ChunkSeq::new[u64]();
+        let last = wrapping_sub(WORD_BITS, 1);
+        mark_live(inout live.as_slice_mut(), inout words, n32(last))
+            && mark_live(inout live.as_slice_mut(), inout words, n32(WORD_BITS))
+            && mark_live(inout live.as_slice_mut(), inout words, 0)
+            && !mark_live(inout live.as_slice_mut(), inout words, n32(last))
+            && !mark_live(inout live.as_slice_mut(), inout words, n32(WORD_BITS))
+            && words.len() == live.len()
+            && u64_at(in words, 0) == 0
+            && u64_at(in words, 1) == 1
+            && u64_at(in live, 0) == (1 | wrapping_shl_u64(1, n32(last)))
+            && u64_at(in live, 1) == 1
     }
 
     // Keep one word more than a page live across a back edge. The landing
