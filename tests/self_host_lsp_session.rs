@@ -954,7 +954,16 @@ fn structural_query_errors_match_rust() {
     use serde_json::json;
     const METHOD: &str = "vesper/signatureSearch";
     const OVER_LIMIT: usize = 65;
+    const QUERY_BYTES: usize = 32_768;
+    const QUERY_NODES: usize = 8192;
+    let overhead = serde_json::to_vec_pretty(&json!({"x":""})).unwrap().len();
+    let fill = QUERY_BYTES - overhead;
     for query in [
+        json!({"x":"a".repeat(QUERY_BYTES)}),
+        json!({"x":"a".repeat(fill + 1)}),
+        json!({"x":"a".repeat(fill)}),
+        json!({"x":"a".repeat(fill - 1)}),
+        json!({"x":vec![false; QUERY_NODES]}),
         json!({}),
         json!({"parameters":[]}),
         json!({"parameters":[],"result":{"Tuple":[]}}),
