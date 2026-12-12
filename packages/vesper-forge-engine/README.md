@@ -87,23 +87,39 @@ multiple machine words. Set
 `VESPER_FORGE_BENCH_REFERENCE` to enable live comparisons for these
 cases as well as timings. A decline fails the Forge differential test.
 
-The #7361 bootstrap matched all 6,101 recorded and 768 generated
-Forge comparisons with zero declines. The sugar flip gate matched all
-4,032 comparisons. Over 12 ABBA epochs the median time for sugar
-expansion was 1.827× Rust's time (interval 1.784–1.999×), up from
-1.72×. The gate records speed separately from correctness.
+The #7361 bootstrap matched 6,109 recorded and 896 live Forge
+comparisons with zero declines. The sugar flip gate passed all 4,040
+comparisons. The table gives the ratio of Vesper time to Rust time
+over 12 ABBA epochs. The interval for the median uses the binomial
+order statistics from `.aspect/lib/flip-statistics.axl`.
 
-The Forge CLI benchmark compares a fresh Rust process with a prepared
-Stage 2 component across 16 commands per epoch. The median ratio over
-12 ABBA epochs went from 5.618× to 4.937×. The expansion path now
-shares the parsed syntax tree with the checker and reuses its types
-for lowering and metadata accounting. The timings include startup, so
-the change in ratio cannot be attributed to these passes alone.
+| Workload | Median | Interval |
+| --- | ---: | ---: |
+| 16 Forge commands, fresh Rust process and prepared Stage 2 component | 6.236× | 5.940–6.466× |
+| Sugar expansion, 1,511 programs with and without tests | 1.723× | 1.715–1.775× |
+
+The CLI timings include startup. The Vesper engine shares parsed syntax
+and checked types between passes and constructs empty grants directly
+when no policy was supplied. The sugar driver avoids copying its pending
+queue and repeated syntax kind lookups. A separate phase measurement
+spent 11.4 ms encoding, 329.4 ms in the Vesper call and 11.0 ms decoding.
+Expansion returned close to its earlier 1.720× median after measuring
+1.827× on the draft. The CLI median rose from 4.937×. These timings
+include startup and cannot isolate the cost of a single pass. The Forge
+speed follow-up remains open in #6319.
 
 The shipped Stage 2 commands do not launch a Rust frontend. A failed
 internal check stops the command. Do not count it as a language
 diagnostic in a comparison. The hybrid macro row decoder and the
 registration hooks for expansion and macro inputs have been removed.
-The seed compiler, package loader and editor previews still consume Rust
-frontend APIs. The sugar flip gate assigns retirement of the seed
-expander to the Rust compiler retirement lane (SH6 lane 2).
+The remaining Rust callers have distinct retirement conditions.
+
+| Caller | Dependency and retirement |
+| --- | --- |
+| Rust compiler and package loader | `src/packages/sugar.rs` uses `expand_sugar_with_scopes_for_execution`. Package and script diagnostics translate original spans with `SugarSourceSpan`. The sugar flip gate assigns these compiler dependencies to SH6 lane 2. |
+| Rust CLI and differential tests | `src/forge_commands.rs` uses `src/forge_frontend` for expansion, policy, authority and lowering. The live CLI comparisons use this executable as their reference. Keep that reference until the comparison harness has an independent replacement. |
+| Editor | `src/lsp/macro_preview.rs` consumes the checked expansion, invocation audit and source map. Retire this dependency with the editor preview migration and its unsaved-buffer tests. |
+
+The committed Wasm bootstrap seed is separate from these Rust callers.
+The compiler builds the Stage 2 CLI from Vesper sources without linking
+any of the three callers above.
