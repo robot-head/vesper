@@ -145,11 +145,28 @@ impl<T: 'static> Regions<T> {
     /// `r.box(..)`: reserves [`slot_bytes`]`(size)` zeroed bytes, holding
     /// `value` for the evaluator.
     pub fn alloc(&mut self, id: u64, size: usize, value: Option<T>) -> Result<u64, RegionFault> {
+        self.alloc_payload(id, size, value, false)
+    }
+    /// Register the payload's obligation on the allocation itself. No extra
+    /// bytes or allocation slots are charged for a linear payload.
+    pub fn alloc_payload(
+        &mut self,
+        id: u64,
+        size: usize,
+        value: Option<T>,
+        linear: bool,
+    ) -> Result<u64, RegionFault> {
         let b = self.block(id)?;
-        let bytes = b
-            .region
-            .alloc_bytes(slot_bytes(size), SLOT_ALIGN)
-            .map_err(|e| RegionFault::Exhausted(format!("{e:?}")))?;
+        let size = size
+            .checked_next_multiple_of(SLOT_ALIGN)
+            .ok_or_else(|| RegionFault::Exhausted("payload size overflow".into()))?
+            .max(SLOT_ALIGN);
+        let bytes = if linear {
+            b.region.alloc_linear_bytes(size, SLOT_ALIGN)
+        } else {
+            b.region.alloc_bytes(size, SLOT_ALIGN)
+        }
+        .map_err(|e| RegionFault::Exhausted(format!("{e:?}")))?;
         b.boxes.push(Some(Boxed { bytes, value }));
         Ok(b.boxes.len() as u64 - 1)
     }
@@ -237,7 +254,8 @@ impl<T: 'static> Regions<T> {
         let b = self.block(id)?;
         let mark = Self::mark(b, handle)?;
         b.region.rewind(mark).map_err(|e| match e {
-            vesper_alloc::RewindError::LinearObligationsLive { count, .. } => {
+            vesper_alloc::RewindError::LinearObligationsLive { count, mark } => {
+                b.marks[handle as usize] = Some(mark);
                 RegionFault::LinearLive(count)
             }
             vesper_alloc::RewindError::Handle(_) => RegionFault::Stale,
@@ -277,13 +295,16 @@ impl<T: 'static> Regions<T> {
         })
     }
     /// Closes every block still open (after an abort unwound past them).
-    pub fn close_all(&mut self) -> usize {
+    pub fn close_all(&mut self) -> Result<usize, RegionFault> {
         let ids: Vec<u64> = self.open.keys().copied().collect();
         let n = ids.len();
+        let mut result = Ok(n);
         for id in ids {
-            let _ = self.close(id);
+            if let Err(fault) = self.close(id) {
+                result = result.and(Err(fault));
+            }
         }
-        n
+        result
     }
     /// `(opened, closed, open now)` counters.
     pub fn counts(&self) -> (u64, u64, usize) {

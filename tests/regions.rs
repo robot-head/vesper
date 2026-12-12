@@ -540,6 +540,116 @@ fn main() -> i64 { region r { let b = alloc(40); r.get(b) } }"
 }
 
 #[test]
+fn partial_region_arguments_forward_the_renamed_suffix() {
+    assert_eq!(both(
+        "fn join[left: Region, right: Region](x: RegionRef[left, i64], y: RegionRef[right, i64]) -> i64 {
+            left.get(x) +% right.get(y)
+        }
+        fn relay[first: Region, right: Region]() -> i64 {
+            join[first: Region](first.ref(40), right.ref(2))
+        }
+        fn main() -> i64 { region a { region b { relay[a: Region, b: Region]() } } }"
+    ), "42");
+}
+
+#[test]
+fn package_check_specializes_storage_and_reports_original_spans() {
+    use vesper::pact_frontend::{check_package, default_identity};
+    let parsed = parser::parse(include_str!("regions/storage.ves"));
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let result = check_package(&parsed.module, &default_identity()).checked;
+    assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+    assert!(result.world.functions.contains_key("read$region$a"));
+    let source = "fn f[r: Region]() -> i64 { r.get(1) }
+        fn main() -> i64 { region a { f[a: Region]() } }";
+    let result = check_package(&parser::parse(source).module, &default_identity()).checked;
+    let errors: Vec<_> = result
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E0798")
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(&source[errors[0].span.clone()], "1");
+}
+
+#[test]
+fn region_storage_preserves_brand_and_linear_mode() {
+    for op in ["ref", "slice", "slots"] {
+        rejects(
+            &format!("fn main() -> i64 {{ region a {{ region b {{ b.get(a.{op}(2)) }} }} }}"),
+            "E0792",
+        );
+        rejects(
+            &format!("fn main() -> i64 {{ region a {{ a.{op}(2) }}; 1 }}"),
+            "E0791",
+        );
+        let prefix = format!(
+            "linear struct T {{ v: i64 }} fn main() -> i64 {{ region r {{ let m = r.checkpoint(); let t = r.{op}(T {{ v: 1 }});"
+        );
+        rejects(&format!("{prefix} r.commit(sink m); 1 }} }}"), "E0302");
+        rejects(
+            &format!("{prefix} r.rewind(sink m); let T {{ v }} = r.take(sink t); v }} }}"),
+            "E0795",
+        );
+        rejects(
+            &format!("{prefix} r.commit(sink m); let T {{ v }} = r.get(t); v }} }}"),
+            "E0793",
+        );
+        rejects(
+            &format!(
+                "fn main() -> i64 {{ region r {{ let mark = r.checkpoint(); let c = r.{op}(1); r.rewind(sink mark); r.get(c) }} }}"
+            ),
+            "E0796",
+        );
+    }
+}
+
+#[test]
+fn rewind_proof_includes_aggregates_aliases_and_side_effects() {
+    for body in [
+        "let pair = (r.box(1), 2); r.rewind(sink m); let (x, _) = pair; r.get(x)",
+        "let x = if true { r.box(1) } else { keep }; r.rewind(sink m); r.get(x)",
+        "let x = r.box(1); let y = x; r.rewind(sink m); r.get(y)",
+        "let x = r.box(1); let (x, y) = (keep, x); r.rewind(sink m); r.get(y)",
+        "let n = r.checkpoint(); let x = r.ref(2); r.commit(sink n); r.rewind(sink m); r.get(x)",
+        "let x = r.box(1); { r.rewind(sink m); }; r.get(x)",
+        "r.set(outer, r.box(2)); r.rewind(sink m); r.get(r.get(outer))",
+        "let x = r.box(1); let moved = m; r.rewind(sink moved); r.get(x)",
+    ] {
+        rejects(
+            &format!(
+                "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
+            ),
+            "E0796",
+        );
+    }
+    rejects(
+        "fn replace[r: Region](inout old: RegionRef[r, i64]) -> Unit { old = r.ref(2); }
+        fn main() -> i64 { region r {
+            let mut old = r.ref(1);
+            let m = r.checkpoint();
+            replace(inout old);
+            r.rewind(sink m);
+            r.get(old)
+        } }",
+        "E0796",
+    );
+    assert_eq!(
+        both(
+            "fn main() -> i64 { region r { region s {
+            let keep = r.ref(40);
+            let m = r.checkpoint();
+            let (alias, other) = (keep, s.ref(2));
+            let _ = r.slice(1, 2);
+            r.rewind(sink m);
+            r.get(alias) +% s.get(other)
+        } } }"
+        ),
+        "42"
+    );
+}
+
+#[test]
 fn a_call_passes_its_region_for_the_callees() {
     // The program `region_parameters_are_instantiated_per_call` rejects,
     // with the region passed explicitly. A row-declared region takes region
