@@ -2834,8 +2834,7 @@ def _bundle_fixture_pin(ctx, blobs, layers, process):
     })
     return "local/bundle@" + _oci_digest(ctx, blobs, manifest)
 
-def _check_native_pod_mounts(ctx, runner, command_line, work, config, environment, busybox):
-    root = ctx.std.env.aspect_root_dir()
+def _http_client_config(root, work, config, busybox):
     config = config.replace('"Ffi[StdEnv]"]\n\n[dev-dependencies]',
                             '"Ffi[StdEnv]", "Ffi[StdFs]", "Ffi[StdProcess]"]\n\n[dev-dependencies]')
     dependency_root = "../" * len([segment for segment in work.split("/") if segment])
@@ -2844,17 +2843,9 @@ def _check_native_pod_mounts(ctx, runner, command_line, work, config, environmen
 "@vesper-std/fs" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]", "Fail"] }
 "@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdProcess]", "Fail"] }
 """ % (json.encode(dependency_root + "fs"), json.encode(dependency_root + "process")))
-    config += "\n[test-artifacts]\nhttp = %s\n" % json.encode(busybox)
-    allowed = work + "-allowed"
-    outside = work + "-hidden"
-    ctx.std.fs.write(allowed, "declared")
-    ctx.std.fs.write(outside, "hidden")
-    for filesystem in [False, True]:
-        settings = "scratch_quota_mib = 1"
-        if filesystem:
-            settings += "\nfilesystem_read = [%s, %s]" % (json.encode(root + "/packages/vesper-std"), json.encode(allowed))
-        ctx.std.fs.write(work + "/tests/Anvil.toml", config.replace("[test-sandbox]", "[test-sandbox]\n" + settings))
-        ctx.std.fs.write(work + "/tests/endpoint.ves", """use @vesper-std/env::{var};
+    return config + "\n[test-artifacts]\nhttp = %s\n" % json.encode(busybox)
+
+_HTTP_CLIENT = """use @vesper-std/env::{var};
 use @vesper-std/fs::{IoError, exists, write};
 use @vesper-std/process::{arg, command, output};
 
@@ -2873,6 +2864,21 @@ fn connect() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     }
 }
 
+"""
+
+def _check_native_pod_mounts(ctx, runner, command_line, work, config, environment, busybox):
+    root = ctx.std.env.aspect_root_dir()
+    config = _http_client_config(root, work, config, busybox)
+    allowed = work + "-allowed"
+    outside = work + "-hidden"
+    ctx.std.fs.write(allowed, "declared")
+    ctx.std.fs.write(outside, "hidden")
+    for filesystem in [False, True]:
+        settings = "scratch_quota_mib = 1"
+        if filesystem:
+            settings += "\nfilesystem_read = [%s, %s]" % (json.encode(root + "/packages/vesper-std"), json.encode(allowed))
+        ctx.std.fs.write(work + "/tests/Anvil.toml", config.replace("[test-sandbox]", "[test-sandbox]\n" + settings))
+        ctx.std.fs.write(work + "/tests/endpoint.ves", _HTTP_CLIENT + """
 fn restricted() -> bool eff [Ffi[StdFs], Fail[IoError]] {
     if !%s { return true; }
     let denied = handle Fail[IoError] in {
@@ -3037,12 +3043,19 @@ def _test_aether(ctx):
         runner = scratch + "/vesper-anvil"
         _build(ctx, root, compiler, _RUNNER, runner)
     _check_native_reclaim(ctx, runner, compiler, scratch + "/reclaim", root, supervisor)
+    if ctx.std.env.var("ANVIL_AETHER_VMM"):
+        _require(ctx.std.env.var("ANVIL_BUSYBOX_STATIC"), "The KVM regression requires ANVIL_BUSYBOX_STATIC")
+        netns = scratch + "/vesper-anvil-netns"
+        probe = scratch + "/vesper-anvil-tcp-probe"
+        _build(ctx, root, compiler, _NETNS, netns)
+        _build(ctx, root, compiler, _TCP_PROBE, probe)
+        _check_oci_bundle(ctx, compiler, scratch + "/oci-bundle", root, netns, probe, runner, supervisor)
     return 0
 
 anvil_aether = task(
     kind = "anvil-aether",
     group = ["ci", "tests"],
-    summary = "Check pinned Aether guest disks, failed captures and reclamation without KVM",
+    summary = "Check Aether snapshot handling and run native OCI and KVM checks when configured",
     implementation = _test_aether,
 )
 
@@ -3114,8 +3127,14 @@ readiness_probe = { kind = "tcp_banner", port = "http", timeout_ms = 5000 }
         guest = dict(environment)
         guest["ANVIL_AETHER_VMM"] = vmm
         image = ctx.std.fs.read_to_string(config_path).replace("memory_limit_mib = 64", "memory_limit_mib = 256")
-        ctx.std.fs.write(config_path, image.replace("timeout_ms = 5000", "timeout_ms = 30000"))
-        ctx.std.fs.write(work + "/tests/endpoint.ves", "test { fn test_first() -> bool { true } fn test_second() -> bool { true } }\n")
+        image = image.replace("timeout_ms = 5000", "timeout_ms = 30000")
+        ctx.std.fs.write(config_path, _http_client_config(root, work, image, busybox))
+        ctx.std.fs.write(work + "/tests/endpoint.ves", _HTTP_CLIENT + """
+test {
+    fn test_first() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { connect() }
+    fn test_second() -> bool eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] { connect() }
+}
+""")
         restored = capture(ctx, runner, command_line, root, guest)
         _require(restored.count("Anvil Aether snapshot fork ready") == 2 and 'tests="2" failures="0"' in ctx.std.fs.read_to_string(guest["ANVIL_JUNIT"]),
                  "The configured snapshot provider did not restore both cases")
