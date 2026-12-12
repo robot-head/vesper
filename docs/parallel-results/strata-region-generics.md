@@ -421,9 +421,31 @@ to the Rust seed, followed by the gate's interval.
 | CPU 3 repeat 1 | 1.26× [0.97, 1.52] | 1.10× [1.03, 1.22] | 1.42× [1.23, 1.84] |
 | CPU 3 repeat 2 | 1.04× [0.87, 1.42] | 1.07× [1.03, 1.37] | 1.48× [1.22, 1.59] |
 
-The census uses the first pinned result. All three pinned byte medians
-fell below the 1.50× reference. Their intervals still cross it, and
-#7365 remains open.
+All three pinned byte medians fell below the 1.50× reference. Their
+intervals still cross it.
+
+The next change keeps the full placement call, error buffers and retry
+outside the inlined path for a warmed chunk. Repeat the paired procedure
+with `31c406399` as the previous version, alternating order over seven
+runs per workload. The candidate took 0.922× as long for values and
+0.925× for bytes over 63 pairs each. The Vesper book still performs
+the same allocation checks and the default implementation is unchanged.
+
+Run `taskset --cpu-list 3 aspect ci flip-gate -- vesper-alloc --json /tmp/alloc-inline-pin.json`
+and repeat with `alloc-inline-pin2.json` and `alloc-inline-pin3.json`.
+Each run passed both test suites with zero differences on 5,380 cases.
+Each cell gives a nine-epoch median and interval relative to the Rust
+seed with `RUSTFLAGS="-C target-cpu=native"` on Linux x86-64.
+
+| Run | Vector push | Values | Bytes |
+| --- | ---: | ---: | ---: |
+| CPU 3 | 1.14× [1.06, 1.33] | 1.46× [1.29, 1.70] | 1.38× [1.26, 1.58] |
+| CPU 3 repeat 1 | 1.28× [1.17, 1.35] | 0.99× [0.95, 1.09] | 1.30× [1.22, 1.41] |
+| CPU 3 repeat 2 | 1.25× [1.20, 1.28] | 1.01× [0.98, 1.03] | 1.28× [1.22, 1.37] |
+
+The census uses the median of the three run medians for each workload.
+Compiler tests ran concurrently on the shared host. The first run's
+intervals for values and bytes still cross 1.50×. Keep #7365 open.
 
 Remote frees publish batches with release compare-and-swap. The owner
 detaches a list with an acquire swap. Pools retain nodes until heap teardown
