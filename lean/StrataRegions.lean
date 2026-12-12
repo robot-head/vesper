@@ -3687,6 +3687,172 @@ theorem typed_reaches {k : RegionSymbols} {stmts : List TypedStatement} {name : 
   rw [typed_steps_eq]
   exact table_reaches resolved start run live
 
+/-! The compiler walks a block once, holding one set of discarded names.
+Several nested rewinds may add the same name. Replacing its diagnostic
+location keeps its membership, and a later binding removes the name only
+after the initializer is checked. Read the suffix and the owner table
+from the same block as the checkpoint, including the rewind's binder. -/
+structure FlowStatement where
+  stmt : TypedStatement
+  owners : List OwnerRow
+
+def FlowStatement.names (s : FlowStatement) : List Nat :=
+  match s.stmt.pattern with
+  | .direct n => [n]
+  | .other p => p.names
+
+def flowReads (rest : List FlowStatement) : SuffixReads :=
+  rest.map fun s => (s.stmt.expr.reads, s.names)
+
+def afterRewind (s : FlowStatement) (rest : List FlowStatement) : SuffixReads :=
+  (.empty, s.names) :: flowReads rest
+
+inductive RewindSite where
+  | other
+  | indirect
+  | direct (name : Nat)
+
+def FlowStatement.site (k : RegionSymbols) (s : FlowStatement) : RewindSite :=
+  match s.stmt.call with
+  | .field op _ [(arg, ty)] =>
+    if op == k.rewind && ty.markCode k != 0 then
+      match arg with
+      | none => .indirect
+      | some n => .direct n
+    else .other
+  | _ => .other
+
+def noDead : Young := fun _ => false
+
+def unionDead (d e : Young) : Young := fun n => d n || e n
+
+def clearDead (names : List Nat) (d : Young) : Young :=
+  fun n => if n ∈ names then false else d n
+
+theorem clear_union (ns : List Nat) (d e : Young) :
+    clearDead ns (unionDead d e) = unionDead (clearDead ns d) (clearDead ns e) := by
+  funext n
+  by_cases h : n ∈ ns <;> simp [clearDead, unionDead, h]
+
+theorem reads_union (xs : SuffixReads) (d e : Young) :
+    reportDead (TypedUses.walk []) (unionDead d e) xs =
+      (reportDead (TypedUses.walk []) d xs || reportDead (TypedUses.walk []) e xs) := by
+  simp only [report_dead_eq walk_reports, ← free_hit_eq]
+  apply Bool.eq_iff_iff.mpr
+  simp [List.any_eq_true, unionDead, and_or_left, exists_or]
+
+-- A commit never adds discarded names. Failure to resolve a rewind
+-- rejects the block even if the suffix contains no reads at all.
+def closeColumn (k : RegionSymbols) (prior : List TypedStatement) (s : FlowStatement) :
+    Bool × Young :=
+  match s.site k with
+  | .other => (true, noDead)
+  | .indirect => (false, noDead)
+  | .direct n =>
+    let steps := indexedSteps k prior
+    let t := blockTable steps
+    match t.lookup n with
+    | none => (false, noDead)
+    | some i =>
+      let cap := t.region i
+      let writes := (steps.drop (t.after i)).any fun step => step.tree.observe cap
+      (!writes && !stageLive cap [] s.owners, isYoung t.rows i)
+
+def flowScan (k : RegionSymbols) (prior : List TypedStatement) (dead : Young) :
+    List FlowStatement → Bool
+  | [] => true
+  | s :: rest =>
+    let close := closeColumn k prior s
+    !(s.stmt.expr.reads.walk []).any dead && close.1 &&
+      flowScan k (prior ++ [s.stmt]) (clearDead s.names (unionDead dead close.2)) rest
+
+-- Split the influence of the incoming set from that of all later
+-- rewinds. The two sets need not be disjoint.
+theorem flow_split (k : RegionSymbols) (prior : List TypedStatement) (dead : Young)
+    (xs : List FlowStatement) :
+    flowScan k prior dead xs =
+      (!reportDead (TypedUses.walk []) dead (flowReads xs) && flowScan k prior noDead xs) := by
+  induction xs generalizing prior dead with
+  | nil => rfl
+  | cons s rest ih =>
+    let cur := closeColumn k prior s
+    have empty : unionDead noDead cur.2 = cur.2 := by
+      funext n
+      simp [noDead, unionDead]
+    have miss : (s.stmt.expr.reads.walk []).any noDead = false := by simp [noDead]
+    rw [flowScan, flowScan, miss, empty, clear_union, ih,
+      ih (prior ++ [s.stmt]) (clearDead s.names cur.2), reads_union]
+    unfold clearDead cur
+    simp only [flowReads, List.map_cons, reportDead, Bool.not_false, Bool.true_and,
+      Bool.not_or, Bool.and_assoc]
+    ac_rfl
+
+theorem flow_cons (k : RegionSymbols) (prior : List TypedStatement) (s : FlowStatement)
+    (rest : List FlowStatement) :
+    flowScan k prior noDead (s :: rest) =
+      ((closeColumn k prior s).1 &&
+       !reportDead (TypedUses.walk []) (closeColumn k prior s).2 (afterRewind s rest) &&
+       flowScan k (prior ++ [s.stmt]) noDead rest) := by
+  have empty : unionDead noDead (closeColumn k prior s).2 = (closeColumn k prior s).2 := by
+    funext n
+    simp [noDead, unionDead]
+  have miss : (s.stmt.expr.reads.walk []).any noDead = false := by simp [noDead]
+  rw [flowScan, miss, empty, flow_split k (prior ++ [s.stmt])]
+  unfold clearDead
+  simp [afterRewind, reportDead, TypedUses.walk, Bool.and_assoc]
+
+theorem flow_direct {k : RegionSymbols} {prior : List TypedStatement} {s : FlowStatement}
+    {rest : List FlowStatement} {name : Nat} (site : s.site k = .direct name) :
+    flowScan k prior noDead (s :: rest) = true ↔
+      tableDecision name (indexedSteps k prior) (afterRewind s rest) s.owners = some true ∧
+      flowScan k (prior ++ [s.stmt]) noDead rest = true := by
+  rw [flow_cons]
+  cases h : (blockTable (indexedSteps k prior)).lookup name <;>
+    simp [closeColumn, site, tableDecision, h, and_comm, and_left_comm]
+
+theorem flow_at {k : RegionSymbols} {prior : List TypedStatement} {before rest : List FlowStatement}
+    {s : FlowStatement} {name : Nat} (site : s.site k = .direct name)
+    (ok : flowScan k prior noDead (before ++ s :: rest) = true) :
+    tableDecision name (indexedSteps k (prior ++ before.map FlowStatement.stmt))
+      (afterRewind s rest) s.owners = some true := by
+  induction before generalizing prior with
+  | nil => simpa using (flow_direct site |>.mp ok).1
+  | cons first before ih =>
+    rw [List.cons_append, flow_cons] at ok
+    simpa using ih (Bool.and_eq_true _ _ |>.mp ok).2
+
+theorem flow_safe {k : RegionSymbols} {before rest : List FlowStatement}
+    {s : FlowStatement} {name : Nat} (site : s.site k = .direct name)
+    (ok : flowScan k [] noDead (before ++ s :: rest) = true) :
+    ∃ earlier first body cap,
+      directSteps k (before.map FlowStatement.stmt) = earlier ++ first :: body ∧
+      first.opens name = some cap ∧ (∀ step ∈ body, step.keeps name) ∧
+      ∀ (m : Watermark) (env : Values) (h after : Heap) (ctx : Context) (initial : List OwnerLocal),
+        m.region = cap → AtCheckpoint m env h →
+        ScopedRun m (afterRewind s rest) s.owners body env h ⟨[], initial, []⟩ ctx after →
+        CanRewind ctx after m := by
+  apply typed_safe
+  simpa using flow_at site ok
+
+theorem flow_reaches {k : RegionSymbols} {before rest : List FlowStatement}
+    {s : FlowStatement} {name : Nat} {body : List SourceStep} {m : Watermark}
+    {env : Values} {h after : Heap} {ctx : Context} {initial : List OwnerLocal} {a : Address}
+    (site : s.site k = .direct name)
+    (resolved : resolveMark name (directSteps k (before.map FlowStatement.stmt)) =
+      some (m.region, body)) (start : AtCheckpoint m env h)
+    (run : ScopedRun m (afterRewind s rest) s.owners body env h ⟨[], initial, []⟩ ctx after)
+    (live : Reachable ctx after a) :
+    age m a = .retained ∨ flowScan k [] noDead (before ++ s :: rest) = false := by
+  by_cases ok : flowScan k [] noDead (before ++ s :: rest) = true
+  · have accepted := flow_at site ok
+    simp only [List.nil_append, typed_decisions, decideRewind, resolved, Option.map_some,
+      Option.some.injEq, withOwners_check, Bool.and_eq_true] at accepted
+    have covered := typed_reaches resolved start run live
+    apply Or.inl
+    simpa [tableMayReach, typed_decisions, decideRewind, resolved, withOwners_check,
+      stageLive, accepted.1] using covered
+  · exact Or.inr (Bool.eq_false_iff.mpr ok)
+
 -- Two cells, taken in allocation order. The first take is not at the tip.
 theorem crossing_takes :
     Balanced ⟨0, 0⟩ [] (fun _ => []) []
