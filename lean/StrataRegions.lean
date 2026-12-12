@@ -1037,9 +1037,10 @@ structure CutRun (m : Watermark) (plan : CutPlan) (env : Values) (before : Heap)
   handlers : Produces out plan.handlers ctx.handlers
   effects : Executes m plan.effects before after
 
-theorem cover_from_roots {m : Watermark} {plan : CutPlan} {env : Values}
+theorem cover_from_parts {m : Watermark} {plan : CutPlan} {env : Values}
     {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
-    (effects : Executes m plan.effects h after)
+    (edges : plan.effects.mayWrite = false → OldEdges m h → OldEdges m after)
+    (linearLive : ∀ a, Owes after a → Owes h a)
     (cold : plan.roots.may (scanCut (fun _ => false) plan.lets) = false →
       ∀ a ∈ ctx.roots, Retained m a) : Covers (compileCut plan) m ctx after := by
   constructor
@@ -1056,16 +1057,23 @@ theorem cover_from_roots {m : Watermark} {plan : CutPlan} {env : Values}
       cases ea : age m a with
       | young => cases age m b <;> simp [compileCut, clear]
       | retained =>
-        have keep := write_scan_sound effects clear old a c
+        have keep := edges clear old a c
           ((age_retained m a).mp ea) read b member
         simp [compileCut, clear, (age_retained m b).mpr keep]
   · intro a c read linear
-    obtain ⟨d, prev, _⟩ := no_new_obligations effects a ⟨c, read, linear⟩
+    obtain ⟨d, prev, _⟩ := linearLive a ⟨c, read, linear⟩
     have bound : a.slot < (h a.region).length := by
       by_cases lt : a.slot < (h a.region).length
       · exact lt
       · simp [readCell, List.getElem?_eq_none (Nat.le_of_not_lt lt)] at prev
     simp [compileCut, (age_retained m a).mpr (before_floor start bound)]
+
+theorem cover_from_roots {m : Watermark} {plan : CutPlan} {env : Values}
+    {h after : Heap} {ctx : Context} (start : AtCheckpoint m env h)
+    (effects : Executes m plan.effects h after)
+    (cold : plan.roots.may (scanCut (fun _ => false) plan.lets) = false →
+      ∀ a ∈ ctx.roots, Retained m a) : Covers (compileCut plan) m ctx after := by
+  exact cover_from_parts start (write_scan_sound effects) (no_new_obligations effects) cold
 
 /-- Coverage is derived from the pre-checkpoint bounds and execution,
 including the unobserved arm of a join and a loop of arbitrary length.
@@ -2407,5 +2415,170 @@ theorem source_rewind_safe {name : Nat} {prior body : List SourceStep} {first : 
   apply lexical_rewind_safe (region := fun _ => m.region) (rows := [])
     (source_live name later body) rfl rfl start (source_projects run name)
   exact Or.symm (Bool.or_eq_true_iff.mp ok)
+
+-- The visitors do not log allocations. Their write list can describe a
+-- whole execution, even when a linear value is allocated in one statement
+-- and taken several statements later. Track individual addresses so two
+-- lifetimes may overlap without nesting. Only the empty list can finish.
+inductive Balanced (m : Watermark) (sites : List WriteSite) :
+    Heap → List Address → Heap → Prop where
+  | done : Balanced m sites h [] h
+  | alloc : m.floor ≤ (h m.region).length →
+      Balanced m sites (appendCell h m.region ⟨xs, false⟩) pending out →
+      Balanced m sites h pending out
+  | linear : m.floor ≤ (h m.region).length →
+      Balanced m sites (appendCell h m.region ⟨xs, true⟩) (tip h m :: pending) out →
+      Balanced m sites h pending out
+  | take : readCell h a = some c →
+      Balanced m sites (writeCell h a none) (pending.filter (· != a)) out →
+      Balanced m sites h pending out
+  | inner : (∀ a ∈ pending, Retained inner a) →
+      Balanced m sites (rewind h inner) pending out →
+      Balanced m sites h pending out
+  | store : site ∈ sites → readCell h a = some c → Stores m.region site xs →
+      Balanced m sites (publish h a c grow xs) pending out →
+      Balanced m sites h pending out
+
+theorem balance_live {m : Watermark} {sites : List WriteSite} {h out : Heap}
+    {pending : List Address} (run : Balanced m sites h pending out) (a : Address) :
+    Owes out a → Owes h a ∧ a ∉ pending := by
+  induction run with
+  | done => exact fun live => ⟨live, by simp⟩
+  | @alloc h xs _ _ floor _ ih =>
+    intro live
+    obtain ⟨owed, free⟩ := ih live
+    exact ⟨no_new_obligations (.allocate (xs := xs) floor) a owed, free⟩
+  | @linear h xs _ _ _ _ ih =>
+    intro live
+    obtain ⟨owed, free⟩ := ih live
+    simp only [List.mem_cons, not_or] at free
+    exact ⟨by simpa [Owes, read_append_other _ free.1] using owed, free.2⟩
+  | @take h b _ _ _ _ _ ih =>
+    intro live
+    obtain ⟨owed, free⟩ := ih live
+    by_cases eq : b = a
+    · simp [eq, Owes, take_consumes] at owed
+    · exact ⟨by simpa [Owes, read_write_other _ _ eq] using owed,
+        fun mem => free (List.mem_filter.mpr ⟨mem, by simp [Ne.symm eq]⟩)⟩
+  | inner _ _ ih =>
+    intro live
+    obtain ⟨⟨c, read, lin⟩, free⟩ := ih live
+    exact ⟨⟨c, read_rewind_inv read, lin⟩, free⟩
+  | @store _ _ _ _ _ grow _ _ _ read st _ ih =>
+    intro live
+    obtain ⟨owed, free⟩ := ih live
+    exact ⟨no_new_obligations (effects_project (.write (grow := grow) read st)) a owed, free⟩
+
+theorem balance_edges {m : Watermark} {sites : List WriteSite} {h out : Heap}
+    {pending : List Address} (run : Balanced m sites h pending out)
+    (clear : sites.any (WriteSite.observe m.region) = false) (old : OldEdges m h) :
+    OldEdges m out := by
+  induction run with
+  | done => exact old
+  | alloc floor _ ih | linear floor _ ih => exact ih (append_preserves_edges _ old floor)
+  | take _ _ ih => exact ih (consume_preserves_edges _ old)
+  | inner _ _ ih =>
+    exact ih (fun a c keep read => old a c keep (read_rewind_inv read))
+  | @store site _ _ _ _ grow _ _ mem read st _ ih =>
+    have quiet : site.observe m.region = false := by
+      apply Bool.eq_false_iff.mpr
+      intro fired
+      exact Bool.false_ne_true (clear.symm.trans (List.any_eq_true.mpr ⟨site, mem, fired⟩))
+    have exec := effects_project (Happens.write (grow := grow) read st)
+    apply ih
+    exact write_scan_sound exec ((observe_eq _ _).symm.trans quiet) old
+
+-- Bindings are simultaneous, but do not constrain the order of
+-- successful takes in the heap trace.
+inductive SourceMatches (later : SuffixReads) :
+    List SourceStep → Values → Context → Prop where
+  | done {env : Values} {ctx : Context} :
+      Reads env (scopedReads later) ctx.result → Reads env (scopedReads later) ctx.locals →
+      Reads env (scopedReads later) ctx.outputs → Reads env (scopedReads later) ctx.handlers →
+      SourceMatches later [] env ctx
+  | next {s : SourceStep} :
+      Matched env s.pattern s.rhs fields →
+      SourceMatches later rest (putFields fields env) ctx →
+      SourceMatches later (s :: rest) env ctx
+
+def sourcePlan (name cap : Nat) (later : SuffixReads) (body : List SourceStep) : CutPlan :=
+  ((sourceBlock name later body).block.lower cap).block.plan
+
+theorem source_writes (name cap : Nat) (later : SuffixReads) (body : List SourceStep) :
+    ((sourceBlock name later body).writes.any (WriteSite.observe cap)) =
+      (sourcePlan name cap later body).effects.mayWrite := by
+  induction body with
+  | nil => rfl
+  | cons s rest ih =>
+    simp only [sourcePlan, sourceBlock, Lexical.writes, Lexical.block, CheckedBlock.lower,
+      Flow.block, CutBlock.plan, List.any_append, sites_observe_eq, Mutation.mayWrite,
+      observe_eq] at ih ⊢
+    rw [ih]
+
+theorem source_roots {m : Watermark} {later : SuffixReads} {body : List SourceStep}
+    {env : Values} {ctx : Context} {y : Young}
+    (matchesBody : SourceMatches later body env ctx) (tracks : Tracks m env y) (name : Nat) :
+    let plan := sourcePlan name m.region later body
+    plan.roots.may (scanCut y plan.lets) = false → ∀ a ∈ ctx.roots, Retained m a := by
+  induction matchesBody generalizing y with
+  | done r l o h =>
+    exact (typed_roots tracks (TypedRun.rewind (heap := fun _ => []) r l o h)).2
+  | next matched _ ih =>
+    have step := ih (matched_components_safe tracks matched)
+    simpa only [sourcePlan, sourceBlock, Lexical.block, CheckedBlock.lower, Flow.block,
+      CutBlock.plan, CutPlan.roots, scanCut, classified_types] using step
+
+theorem balanced_covers {m : Watermark} {name : Nat} {later : SuffixReads}
+    {body : List SourceStep} {env : Values} {h after : Heap} {ctx : Context}
+    (start : AtCheckpoint m env h) (bindings : SourceMatches later body env ctx)
+    (trace : Balanced m (sourceBlock name later body).writes h [] after) :
+    Covers (compileCut (sourcePlan name m.region later body)) m ctx after := by
+  apply cover_from_parts start
+  · rw [← source_writes]
+    exact balance_edges trace
+  · exact fun a live => (balance_live trace a live).1
+  · exact source_roots bindings
+      (fun n _ a mem => before_floor start (start.locals n a mem)) name
+
+theorem balanced_rewind_safe {name : Nat} {prior body : List SourceStep} {first : SourceStep}
+    {later : SuffixReads} {m : Watermark} {env : Values} {h after : Heap} {ctx : Context}
+    {rust stage : Bool} (opened : first.opens name = some m.region)
+    (kept : ∀ s ∈ body, s.keeps name) (start : AtCheckpoint m env h)
+    (bindings : SourceMatches later body env ctx)
+    (trace : Balanced m (sourceBlock name later body).writes h [] after)
+    (result : sourceVerdicts name (prior ++ first :: body) later = some (rust, stage))
+    (ok : rust || stage) :
+    (∀ a, Reachable ctx after a → Retained m a ∧ Reachable ctx (rewind after m) a ∧
+        readCell (rewind after m) a = readCell after a) ∧
+    (∀ a c, readCell after a = some c → c.linear = true →
+        readCell (rewind after m) a = some c) := by
+  have eq := source_agreement _ _ _ result
+  have accepted : rust = true := by simpa [← eq] using ok
+  simp only [sourceVerdicts, resolve_direct prior opened kept, Option.map_some, Option.some.injEq,
+    Prod.mk.injEq, visit_eq, Bool.not_false, Bool.true_and] at result
+  have checked := result.1.trans accepted
+  rw [checked_scan_eq, flow_scan_eq, accepts_iff_checkCut] at checked
+  have safe := checkCut_sound (balanced_covers start bindings trace) checked
+  exact ⟨fun _ live => rewind_safety safe live,
+    fun _ _ read linear => rewind_preserves_linear safe read linear⟩
+
+theorem balanced_reachable_covered {m : Watermark} {name : Nat} {later : SuffixReads}
+    {body : List SourceStep} {env : Values} {h after : Heap} {ctx : Context} {a : Address}
+    (start : AtCheckpoint m env h) (bindings : SourceMatches later body env ctx)
+    (trace : Balanced m (sourceBlock name later body).writes h [] after)
+    (live : Reachable ctx after a) :
+    (compileCut (sourcePlan name m.region later body)).contains (age m a) :=
+  summary_reaches (balanced_covers start bindings trace) live
+
+-- Two cells, taken in allocation order. The first take is not at the tip.
+theorem crossing_takes :
+    Balanced ⟨0, 0⟩ [] (fun _ => []) []
+      (writeCell (writeCell (appendCell (appendCell (fun _ => []) 0 ⟨[], true⟩)
+        0 ⟨[], true⟩) ⟨0, 0⟩ none) ⟨0, 1⟩ none) := by
+  apply Balanced.linear (xs := []) (Nat.zero_le _)
+  apply Balanced.linear (xs := []) (Nat.zero_le _)
+  apply Balanced.take (a := ⟨0, 0⟩) (c := ⟨[], true⟩) rfl
+  apply Balanced.take (a := ⟨0, 1⟩) (c := ⟨[], true⟩) rfl
+  exact .done
 
 end Vesper.StrataRegions
