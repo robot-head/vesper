@@ -57,7 +57,10 @@ use @vesper/check-collect::{
     Collected, checked_collected, checked_collected_of, has_generator, lexical_regions_only,
     region_active, typing_declined_why
 };
-use @vesper/check-core-typing::exprs::{Ck, check_exprs, ck_new};
+use @vesper/check-core-typing::exprs::{
+    ANSWER_START, ANSWER_END, ANSWER_WIDTH, ANSWER_FUNCTION, ANSWER_KIND, ANSWER_A, Ck, check_exprs,
+    ck_new, fn_index
+};
 use @vesper/check-core-typing::str_results::{StrResults, str_results};
 use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
@@ -135,7 +138,7 @@ use self::regions::{
 use self::post::{mentions_any, post_new};
 use self::rewind::{rewind_rows};
 use self::rows::{read_rows, set_world_rows};
-use self::section::{Facts, add_fact, facts_new, lowering_section, mark_known};
+use self::section::{Facts, add_fact, add_resolved_call, facts_new, lowering_section, mark_known};
 
 // The first word of `lower_input_words`: the stream follows `PRODUCED`;
 // any other value names why the module is declined.
@@ -325,6 +328,17 @@ fn lean_lower_input_words_kind(in source: Str, in a: Ast, generators: bool) -> C
     let mut code = PRODUCED;
     let mut t = match typed_of_kind(in source, in a, generators, inout code) {
         Option::Some(t) => t,
+        // Standalone derived Eq/Ord needs the checked instances built
+        // after prelude injection and specialization.
+        Option::None if !generators && a.confs.len() != 0 => {
+            match pact_lowering_module(in source, in a) {
+                Option::Some(m) if !m.tensor
+                    && !m.injected
+                    && text_extends(in m.text.as_str(), in source) =>
+                    return lean_lower_input_words_pact(in m),
+                _ => return status(code),
+            }
+        },
         Option::None => return status(code),
     };
     lean_lower_words_typed(inout t)
@@ -405,7 +419,7 @@ pub fn optimizer_types_pact(in m: InjectedModule) -> Option[OptimizerTypes] {
 }
 
 fn lean_lower_words_typed(inout t: Typed) -> ChunkSeq[u64] {
-    let lower = lower_typed(inout t);
+    let lower = lower_typed_kind(inout t, true);
     if word_at(in lower.words, 0) != PRODUCED {
         return lower.words;
     }
@@ -875,10 +889,40 @@ fn lower_input_of(in source: Str, in a: Ast) -> LowerInput {
 
 // `lower_input` of a typed world.
 fn lower_typed(inout t: Typed) -> LowerInput {
+    lower_typed_kind(inout t, false)
+}
+
+fn lower_typed_kind(inout t: Typed, lean: bool) -> LowerInput {
     if t.ck.struct_updates.len() != 0 {
         return declined(DECLINED_STRUCT_UPDATE);
     }
-    let facts = closure_facts(inout t.ck);
+    let mut facts = closure_facts(inout t.ck);
+    if lean {
+        // The Lean call section records generic substitutions, but not
+        // the function selected for a trait call such as Ord::cmp.
+        // Carry the checked answer through at its exact call span.
+        for i in 0..t.ck.answers.len() / ANSWER_WIDTH {
+            let row = wrapping_mul(i, ANSWER_WIDTH);
+            if word_at(in t.ck.answers, wrapping_add(row, ANSWER_KIND)) == ANSWER_FUNCTION {
+                let name = wrapping_u32(word_at(in t.ck.answers, wrapping_add(row, ANSWER_A)));
+                let index = fn_index(in t.ck, name);
+                if index == none() {
+                    return declined(DECLINED_UNCHECKED);
+                }
+                let sig = t.ck.fsig(index);
+                if sig.param_count == 0 {
+                    return declined(DECLINED_UNCHECKED);
+                }
+                add_resolved_call(
+                    inout facts,
+                    word_at(in t.ck.answers, wrapping_add(row, ANSWER_START)),
+                    word_at(in t.ck.answers, wrapping_add(row, ANSWER_END)),
+                    name,
+                    t.ck.param(widen_u64(sig.param_start)).pass
+                );
+            }
+        }
+    }
     let section = lowering_section(inout t.ck.ctx, in t.w, sink facts);
     if section.foreign {
         return declined(DECLINED_FOREIGN);
