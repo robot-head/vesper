@@ -337,18 +337,24 @@ fn evaluator_jit_and_executables_agree() {
     }
     for &(name, source, expected) in PROGRAMS {
         let world = accepted(name, source);
-        let mut runtime = Runtime::new(&world);
-        let evaluated = runtime
-            .run("main", vec![])
-            .unwrap_or_else(|e| panic!("{name}: {e}"))
-            .to_string();
-        let (opened, closed, open) = runtime.region_counts();
-        assert_eq!(
-            (opened, open),
-            (closed, 0),
-            "{name}: evaluator regions closed"
-        );
-        assert_eq!(evaluated, expected, "{name}: evaluator");
+        for optimize in [false, true] {
+            let mut runtime = Runtime::new(&world);
+            runtime.optimize = optimize;
+            let evaluated = runtime
+                .run("main", vec![])
+                .unwrap_or_else(|e| panic!("{name} (optimize={optimize}): {e}"))
+                .to_string();
+            let (opened, closed, open) = runtime.region_counts();
+            assert_eq!(
+                (opened, open),
+                (closed, 0),
+                "{name}: evaluator regions closed (optimize={optimize})"
+            );
+            assert_eq!(
+                evaluated, expected,
+                "{name}: evaluator (optimize={optimize})"
+            );
+        }
         let jit = native::jit(&world, "main")
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .to_string();
