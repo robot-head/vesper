@@ -1499,6 +1499,78 @@ fn signature_projection_coverage_matches_rust() {
 }
 
 #[test]
+fn checked_signature_arrows_and_sums_match_rust() {
+    use serde_json::json;
+    const METHOD: &str = "vesper/signatureSearch";
+    // Build the search contract from the checked Rust document, so this
+    // tests actual matches and not just equal empty responses.
+    for text in [
+        "fn id(sink f: fn(u64) -> u64) -> fn(u64) -> u64 { f }",
+        "fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }",
+        "fn echo(x: Option[u64]) -> Option[u64] { x }",
+        "fn echo(x: Result[u64,u64]) -> Result[u64,u64] { x }",
+        "fn echo(sink x: String) -> String { x }",
+        "fn echo(sink f: fn(Unit) -> Unit) -> fn(Unit) -> Unit { f }",
+        "fn echo(sink x: Option[String]) -> Option[String] { x }",
+        "fn echo(sink x: Result[u64,String]) -> Result[u64,String] { x }",
+        "fn echo(sink x: fn(u64) -> u64) -> fn(u64) -> u64 { x }",
+        "fn echo(sink x: fn(inout u64) -> Unit) -> fn(inout u64) -> Unit { x }",
+        "fn echo(in x: Str) -> u64 { 0 }",
+        "fn echo(x: u64) -> u64 eff [Fail[Unit]] { x }",
+        "fn echo(x: u64) -> u64 eff [a: Fail[u64], b: Fail[Unit]] { x }",
+        "fn echo(x: u64) -> u64 eff [Fail[Option[String]]] { x }",
+        "fn echo(x: u64) -> u64 eff [Fail[fn(u64) -> Unit]] { x }",
+        "effect Log { fn log(x: u64) -> u64; } fn echo(x: u64) -> u64 eff [a: Log] { x }",
+        "fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) } fn accepts(f: fn(u64) -> u64 eff [Fail[u64]]) -> u64 { 0 } fn fail[T](x: T) -> u64 eff [Fail[T]] { 0 }",
+    ] {
+        let snapshot = check_source(text, AnalysisLimits::default()).unwrap();
+        let document =
+            vesper::tooling::doc::document_checked(&snapshot, vesper_doc::Limits::default())
+                .unwrap();
+        let f = document
+            .functions
+            .iter()
+            .find(|f| matches!(f.name.as_str(), "apply" | "id" | "echo"))
+            .unwrap();
+        let parameters: Vec<_> = f
+            .parameters
+            .iter()
+            .map(|p| json!({"ty":p.ty,"pass":p.pass,"mode":p.mode,"selector":p.selector}))
+            .collect();
+        let query = json!({"parameters":parameters, "result":f.result, "result_max_mode":f.result_mode,"effect_ceiling":f.effects});
+        let mut different = query.clone();
+        different["parameters"][0]["ty"] = json!({"Named":["bool",[]]});
+        let docs = [Open {
+            uri: "file:///arrows.ves",
+            version: 1,
+            text,
+        }];
+        for (contract, matches) in [(query, true), (different, false)] {
+            let params = json!({"query":contract});
+            let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+            let Reply::Result(ref body) = expected else {
+                panic!("{text}: {expected:?}")
+            };
+            assert_eq!(
+                body.contains(&format!(r#""function":"{}""#, f.name)),
+                matches,
+                "{text}: {body}"
+            );
+            assert_eq!(vesper_request(0, &docs, METHOD, params), expected, "{text}");
+        }
+        if !f.effects.instances.is_empty() {
+            let params = json!({"query":{"parameters":parameters,"result":f.result,"result_max_mode":f.result_mode,"effect_ceiling":{"instances":[]}}});
+            let expected = rust_request(json!({}), &docs, METHOD, params.clone());
+            assert!(
+                matches!(&expected, Reply::Result(body) if body.contains(r#""matches":[]"#)),
+                "{text}: {expected:?}"
+            );
+            assert_eq!(vesper_request(0, &docs, METHOD, params), expected, "{text}");
+        }
+    }
+}
+
+#[test]
 fn signature_local_modes_match_rust() {
     use serde_json::json;
     const METHOD: &str = "vesper/signatureSearch";
