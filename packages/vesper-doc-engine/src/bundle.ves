@@ -7,7 +7,7 @@ use @vesper/doc::codex::{FUNS, SPECS, signature_page};
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::lex_raw;
 use @vesper/loom-calculus::loader::parse_manifest;
-use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same_str, strs_new};
+use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same, same_str, strs_new};
 use @vesper-std/bytes::ascii::{
     BACKSLASH, COLON, DOT, SLASH, HYPHEN, UNDERSCORE, LOWER_A, LOWER_Z, UPPER_A, UPPER_Z,
     DIGIT_ZERO, DIGIT_NINE
@@ -26,12 +26,12 @@ use self::report::{INDEX_HEAD, INDEX_TAIL, inventory};
 
 const MAX_DEPTH: u64 = 64;
 const MAX_ENTRIES: u64 = 65536;
-const MAX_FILES: u64 = 1024;
-const MAX_PACKAGE_SOURCE: u64 = 2097152;
+pub const MAX_FILES: u64 = 1024;
+pub const MAX_PACKAGE_SOURCE: u64 = 2097152;
 const MAX_PACKAGE_OUTPUT: u64 = 8388608;
 const MAX_MANIFEST: u64 = 65536;
-const MANIFEST: Str = "Loom.toml";
-const SUFFIX: Str = ".ves";
+pub const MANIFEST: Str = "Loom.toml";
+pub const SUFFIX: Str = ".ves";
 const BAZEL: Str = "bazel-";
 const TARGET: Str = "target";
 const INDEX: Str = "index.html";
@@ -73,7 +73,7 @@ fn portable(in name: Slice[u8]) -> bool {
     name.len() != 0
 }
 
-fn discover(
+pub fn discover(
     in root: Slice[u8],
     in rel: Slice[u8],
     depth: u64,
@@ -107,18 +107,19 @@ fn discover(
         if entry_kind(in level, i) == kind_dir() {
             let path = join(in root, in child.as_slice(), false);
             let manifest = join(in path.as_slice(), in MANIFEST.as_bytes(), false);
-            if !regular(in manifest.as_slice()) {
-                if !portable(in name)
-                    || !discover(
-                        in root,
-                        in child.as_slice(),
-                        wrapping_add(depth, 1),
-                        inout seen,
-                        inout files
-                    )
-                {
-                    return false;
-                }
+            if regular(in manifest.as_slice()) {
+                continue;
+            }
+            if !portable(in name)
+                || !discover(
+                    in root,
+                    in child.as_slice(),
+                    wrapping_add(depth, 1),
+                    inout seen,
+                    inout files
+                )
+            {
+                return false;
             }
         } else if entry_kind(in level, i) == kind_file()
             && name.len() > SUFFIX.len()
@@ -171,7 +172,11 @@ fn index_json(in job: Job) -> ChunkSeq[u8] {
     index
 }
 
-pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRun eff [Ffi[StdFs]] {
+pub fn package_run(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
     if req.output.len() != 0 {
         return failed_text(
             in "a package directory takes --json or --bundle (not -o, --query or --wire)",
@@ -181,10 +186,60 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
     if !req.json && req.bundle.len() == 0 {
         return failed_text(in "a package directory needs --json or --bundle DIR", false);
     }
-    job.package = true;
     let mut name = ChunkSeq::new[u8]();
+    let mut sources = strs_new();
+    let mut api = ChunkSeq::new[u8]();
+    let ready = prepare(in root, in req, inout job, inout name, inout sources, inout api);
+    if ready.declined || ready.error.len() != 0 {
+        return ready;
+    }
+    let mut release = ChunkSeq::new[u8]();
+    if req.baseline.len() != 0 {
+        let mut previous = self::context::job_new();
+        let mut old_name = ChunkSeq::new[u8]();
+        let mut old_sources = strs_new();
+        let mut old = ChunkSeq::new[u8]();
+        let prior = prepare(
+            in req.baseline.as_slice(),
+            in req,
+            inout previous,
+            inout old_name,
+            inout old_sources,
+            inout old
+        );
+        if prior.declined || prior.error.len() != 0 {
+            return prior;
+        }
+        if !same(in name.as_slice(), in old_name.as_slice()) {
+            return failed_text(in "--baseline package name does not match", req.json);
+        }
+        let errors = self::versions::diff(
+            inout release,
+            in old.as_slice(),
+            in api.as_slice(),
+            in previous.version.as_slice(),
+            in job.version.as_slice()
+        );
+        if errors.len() != 0 {
+            return failed_run(in errors.as_slice(), req.json);
+        }
+    }
+    render(in req, inout job, in name, in sources, in release)
+}
+
+fn prepare(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job,
+    inout name: ChunkSeq[u8],
+    inout sources: Strs,
+    inout api: ChunkSeq[u8]
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
+    job.package = true;
     let manifest = join(in root, in MANIFEST.as_bytes(), false);
     let has_manifest = regular(in manifest.as_slice());
+    let mut manifest_bytes = ChunkSeq::new[u8]();
+    let mut imports = false;
     if has_manifest {
         let data = read_source(in manifest.as_slice());
         if data.failed || data.bytes.len() > MAX_MANIFEST {
@@ -195,7 +250,13 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
             return failed_text(in "Loom.toml: invalid manifest", req.json);
         }
         name.extend(in parsed.pool[parsed.name_start..parsed.name_end]);
+        job.version.extend(in parsed.pool[parsed.version_start..parsed.version_end]);
+        self::package_caps::load(inout job.caps, in parsed);
+        manifest_bytes = data.bytes;
     } else {
+        if req.baseline.len() != 0 {
+            return failed_text(in "--baseline needs two packages with Loom.toml", req.json);
+        }
         put(inout name, in "(no Loom.toml)");
     }
     let mut seen = 0u64;
@@ -211,7 +272,6 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
     if !lean(in root, in FUNS, inout job.funs) || !lean(in root, in SPECS, inout job.specs) {
         return failed_text(in "invalid or oversized extracted Lean source", req.json);
     }
-    let mut sources = strs_new();
     for i in 0..count(in job.files) {
         let file = get(in job.files, i);
         let path = join(in root, in file.as_slice(), false);
@@ -233,18 +293,48 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
         };
         let mut diags = diags_new();
         let tokens = lex_raw(in src.bytes.as_slice(), inout diags);
-        if diags.code.len() != 0 || budget_error(in tokens).len() != 0 {
+        let budget = budget_error(in tokens);
+        if diags.code.len() != 0 || budget.len() != 0 {
             return checked_source(in src.bytes.as_slice(), req.json, inout job);
         }
         let lowered = lower_source(in text.as_str());
         if lowered.p.d.code.len() != 0 || lowered.desync != 0 {
             return checked_source(in src.bytes.as_slice(), req.json, inout job);
         }
-        if !inventory(inout job.symbols, in lowered.ast) {
+        if lowered.ast.m_uses.len() != 0 || lowered.ast.m_model_uses.len() != 0 {
+            imports = true;
+        }
+        if !inventory(inout job.symbols, in lowered.ast, true) {
             return failed_text(in "intra-doc link budget exceeded", req.json);
         }
         push(inout sources, in src.bytes.as_slice());
     }
+    if imports || req.baseline.len() != 0 {
+        let errors = self::assembly::check(
+            inout job.symbols,
+            in root,
+            in manifest_bytes.as_slice(),
+            in job.files,
+            in sources,
+            req.baseline.len() != 0,
+            inout api
+        );
+        if errors.len() != 0 {
+            return failed_run(in errors.as_slice(), req.json);
+        }
+        job.package_checked = true;
+    }
+    success(req.json, ChunkSeq::new[u8]())
+}
+
+fn render(
+    in req: Request,
+    inout job: Job,
+    in name: ChunkSeq[u8],
+    in sources: Strs,
+    in release: ChunkSeq[u8]
+) -> DocRun eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let has_manifest = job.version.len() != 0;
     let mut data = ChunkSeq::new[u8]();
     let mut pages = strs_new();
     for i in 0..count(in sources) {
@@ -276,9 +366,22 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
         } else {
             put(inout buf, in "false");
         }
-        put(inout buf, in "},\"files\":[");
+        put(inout buf, in ",\"capability_ceiling\":");
+        self::package_caps::ceiling(inout buf, in job.caps);
+        if has_manifest {
+            put(inout buf, in ",\"version\":");
+            put_json_string(inout buf, in job.version.as_slice());
+        }
+        put(inout buf, in "}");
+        if release.len() != 0 {
+            put(inout buf, in ",\"semver\":");
+            buf.extend(in release.as_slice());
+        }
+        put(inout buf, in ",\"files\":[");
         buf.extend(in data.as_slice());
-        put(inout buf, in "],\"search_index\":");
+        put(inout buf, in "],\"capabilities\":");
+        self::package_caps::summary(inout buf, in job.caps);
+        put(inout buf, in ",\"search_index\":");
         let index = index_json(in job);
         buf.extend(in index.as_slice());
         self::search::put_results(inout buf, in job.search);
@@ -297,13 +400,16 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
     put_json_string(inout buf, in name.as_slice());
     put(inout buf, in ",\"files\":[");
     buf.extend(in job.summaries.as_slice());
-    put(inout buf, in "],\"search_href\":\"search.html\"}");
+    put(inout buf, in "],\"caps\":");
+    self::package_caps::summary(inout buf, in job.caps);
+    put(inout buf, in ",\"search_href\":\"search.html\"}");
     let mut page = ChunkSeq::new[u8]();
     if !render_package(
         inout page,
         in buf.as_slice(),
         in job.funs.as_slice(),
-        in job.specs.as_slice()
+        in job.specs.as_slice(),
+        in release.as_slice()
     ) {
         return declined_run(false);
     }
@@ -311,7 +417,10 @@ pub fn package_run(in root: Slice[u8], in req: Request, inout job: Job) -> DocRu
 }
 
 fn create(in path: Slice[u8], in bytes: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
-    let name = String::from_utf8(in path).unwrap_or(String::new());
+    let name = match String::from_utf8(in path) {
+        Option::Some(v) => v,
+        Option::None => @vesper-std/fs::raise_kind[String](@vesper-std/fs::invalid_input()),
+    };
     create_new(in name.as_str(), in bytes);
 }
 
@@ -326,7 +435,7 @@ fn publish(
         Option::None => return failed_text(in "invalid bundle path", false),
     };
     let index = index_json(in job);
-    let search = signature_page(in job.search.html.as_slice());
+    let search = signature_page(in job.search.html.as_slice(), in index.as_slice());
     handle Fail[IoError] in {
         create_dir(in target.as_str());
         if count(in job.proofs.files.names) != 0 {
@@ -349,13 +458,19 @@ fn publish(
             let contents = get(in pages, i);
             create(in path.as_slice(), in contents.as_slice());
         }
-        create(in join(in dir, in SEARCH_INDEX.as_bytes(), false).as_slice(), in index.as_slice());
-        create(in join(in dir, in SEARCH.as_bytes(), false).as_slice(), in search.as_slice());
-        create(in join(in dir, in INDEX.as_bytes(), false).as_slice(), in page);
+        let search_index_path = join(in dir, in SEARCH_INDEX.as_bytes(), false);
+        create(in search_index_path.as_slice(), in index.as_slice());
+        let search_path = join(in dir, in SEARCH.as_bytes(), false);
+        create(in search_path.as_slice(), in search.as_slice());
+        let index_path = join(in dir, in INDEX.as_bytes(), false);
+        create(in index_path.as_slice(), in page);
         success(false, sink ChunkSeq::new[u8]())
     } with {
         return v => v,
-        raise(e, _) => failed_run(in error_text(e).as_slice(), false),
+        raise(e, _) => {
+            let message = error_text(e);
+            failed_run(in message.as_slice(), false)
+        },
     }
 }
 
@@ -367,11 +482,15 @@ pub fn write_output(in req: Request, in job: Job, sink run: DocRun) -> DocRun ef
     if req.output.len() == 0 {
         return run;
     }
+    let json = req.json;
     handle Fail[IoError] in {
         create(in req.output.as_slice(), in run.stdout.as_slice());
         success(req.json, sink ChunkSeq::new[u8]())
     } with {
         return v => v,
-        raise(e, _) => failed_run(in error_text(e).as_slice(), req.json),
+        raise(e, _) => {
+            let message = error_text(e);
+            failed_run(in message.as_slice(), json)
+        },
     }
 }

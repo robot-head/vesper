@@ -1,0 +1,555 @@
+// Standalone WCSD over checked scalar bodies. Compile only reachable
+// functions. Read back the actual machine code and relocations, and fail
+// closed if the emitted calls or frame disagree with the lowering.
+use @vesper/ast::{
+    Ast, EX_BLOCK, EX_CALL, EX_LITERAL, EX_NAME, EX_TUPLE, LIT_INT, TYPE_NAMED, expr_at, list_at,
+    list_len, lit_at, none, pat_at, type_at
+};
+use @vesper/check-collect::name_text;
+use @vesper/cranelift::{
+    Module, Builder, Value, FuncId, SigId, ty_i64, call_conv_default, linkage_local, sig_new,
+    sig_param, sig_return, declare_function, module_new, module_free, builder_new, builder_free,
+    create_block, switch_to_block, append_block_params_for_function_params, block_param,
+    seal_all_blocks, ins_iconst, ins_iadd, ins_imul, ins_isub, ins_call1, ins_call, ins_return,
+    ins_return1, import_function, invalid, is_invalid, is_invalid_func, value_word, compile,
+    module_last_code, module_last_frame_size, module_last_relocs, module_last_call_sites,
+    isa_triple_arch, arch_x86_64, arch_aarch64, arch_riscv64, func_word
+};
+use @vesper/prologue::{measure_x86_64, measure_aarch64, pack};
+use @vesper-std/bytes::ascii::HYPHEN;
+use self::walk::{arg_node, effects_node, fn_node, named_text, param_node, stmt_node};
+use self::emit::{JSON_COMMA, put, put_json_string, put_number};
+use self::report::{unit_type, PASS_INOUT};
+
+const MODULE: Str = "vesper-doc";
+const FLAGS: Str = "enable_llvm_abi_extensions=true\nis_pic=true";
+const U64: Str = "u64";
+const I64: Str = "i64";
+const ADD: Str = "wrapping_add";
+const SUB: Str = "wrapping_sub";
+const MUL: Str = "wrapping_mul";
+const PAT_BIND: u8 = 2;
+const STMT_LET: u8 = 1;
+const BINARY_ARGS: u64 = 2;
+const MAX_FRAME: u64 = 4294967295;
+const MAX_DEPTH: u64 = 128;
+// Cranelift's vcl_module_last_relocs and vcl_module_last_call_sites.
+const RELOCATION_WORDS: u64 = 5;
+const TARGET_KIND: u64 = 2;
+const TARGET_ID: u64 = 3;
+const FUNCTION: u64 = 0;
+const CALL_WORDS: u64 = 2;
+const PREFIX: Str = "the checker's Realtime discipline holds for the body; ";
+const GENERIC: Str = "generic function requires concrete type arguments";
+const METHOD: Str = "standalone stack measurement needs a concrete receiver entry point";
+const NOT_SCALAR: Str = "standalone stack measurement needs closed, direct scalar calls";
+const CODEGEN: Str = "cannot compile standalone function for stack measurement";
+const UNBOUNDED: Str = "worst-case stack depth is unbounded";
+
+pub fn supported(in target: Slice[u8]) -> bool eff [Ffi[Cranelift]] {
+    let m = match module_new(in target, in FLAGS.as_bytes(), in MODULE.as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let arch = isa_triple_arch(in m);
+    module_free(sink m);
+    arch == arch_x86_64() || arch == arch_aarch64() || arch == arch_riscv64()
+}
+
+struct Declarations {
+    ids: ChunkSeq[u32],
+    functions: ChunkSeq[FuncId],
+    signatures: ChunkSeq[SigId]
+}
+
+fn scalar(in a: Ast, t: u32) -> bool {
+    let node = type_at(in a, t);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return false;
+    }
+    let n = named_text(in a, t);
+    self::emit::bytes_equal(in n.as_bytes(), in U64.as_bytes())
+        || self::emit::bytes_equal(in n.as_bytes(), in I64.as_bytes())
+}
+
+fn accepts(in a: Ast, id: u32) -> bool {
+    let f = fn_node(in a, id);
+    if list_len(in a, f.generics) != 0
+        || effects_node(in a, f.effects).tail != none()
+        || (!scalar(in a, f.result) && !unit_type(in a, f.result))
+    {
+        return false;
+    }
+    for j in 0..list_len(in a, f.params) {
+        let p = param_node(in a, list_at(in a, f.params, j));
+        if p.pass == PASS_INOUT || !scalar(in a, p.ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn declare(
+    inout m: Module,
+    in a: Ast,
+    in order: ChunkSeq[u32]
+) -> Declarations eff [Ffi[Cranelift]] {
+    let mut d = Declarations {
+        ids: ChunkSeq::new[u32](),
+        functions: ChunkSeq::new[FuncId](),
+        signatures: ChunkSeq::new[SigId]()
+    };
+    for i in 0..order.len() {
+        let id = order.try_get(i).unwrap_or(none());
+        if !accepts(in a, id) {
+            continue;
+        }
+        let f = fn_node(in a, id);
+        let sig = sig_new(inout m, call_conv_default());
+        for _ in 0..list_len(in a, f.params) {
+            sig_param(inout m, sig, ty_i64());
+        }
+        if !unit_type(in a, f.result) {
+            sig_return(inout m, sig, ty_i64());
+        }
+        let func = declare_function(
+            inout m,
+            in name_text(in a, f.name).as_bytes(),
+            linkage_local(),
+            sig
+        );
+        if is_invalid_func(func) {
+            continue;
+        }
+        d.ids.push(id);
+        d.functions.push(func);
+        d.signatures.push(sig);
+    }
+    d
+}
+
+copy struct Binding {
+    sym: u32,
+    value: Value
+}
+
+struct Body {
+    locals: ChunkSeq[Binding],
+    calls: ChunkSeq[u64]
+}
+
+fn unit() -> Value {
+    Value { id: invalid() }
+}
+
+fn lower(
+    inout m: Module,
+    inout b: Builder,
+    inout body: Body,
+    in d: Declarations,
+    in a: Ast,
+    id: u32,
+    depth: u64
+) -> Option[Value] eff [Ffi[Cranelift]] {
+    if id == none() || depth > MAX_DEPTH {
+        return Option::None;
+    }
+    let x = expr_at(in a, id);
+    let next = wrapping_add(depth, 1);
+    if x.kind == EX_LITERAL {
+        let lit = lit_at(in a, x.a);
+        if lit.kind != LIT_INT || lit.hi != 0 {
+            return Option::None;
+        }
+        return Option::Some(ins_iconst(inout b, ty_i64(), wrapping_i64(lit.bits)));
+    }
+    if x.kind == EX_NAME {
+        let mut i = body.locals.len();
+        while i > 0 {
+            i = wrapping_sub(i, 1);
+            let local = body.locals.try_get(i).unwrap_or(Binding { sym: none(), value: unit() });
+            if local.sym == x.a {
+                return Option::Some(local.value);
+            }
+        }
+        return Option::None;
+    }
+    if x.kind == EX_TUPLE && list_len(in a, x.a) == 0 {
+        return Option::Some(unit());
+    }
+    if x.kind == EX_BLOCK {
+        let mark = body.locals.len();
+        for i in 0..list_len(in a, x.a) {
+            let stmt = stmt_node(in a, list_at(in a, x.a, i));
+            let value = match lower(inout m, inout b, inout body, in d, in a, stmt.value, next) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            };
+            if stmt.kind == STMT_LET {
+                let p = pat_at(in a, stmt.pat);
+                if p.kind != PAT_BIND {
+                    return Option::None;
+                }
+                body.locals.push(Binding { sym: p.a, value: value });
+            }
+        }
+        let result = if x.b == none() {
+            Option::Some(unit())
+        } else {
+            lower(inout m, inout b, inout body, in d, in a, x.b, next)
+        };
+        body.locals.truncate(mark);
+        return result;
+    }
+    if x.kind != EX_CALL {
+        return Option::None;
+    }
+    let callee = expr_at(in a, x.a);
+    if callee.kind != EX_NAME {
+        return Option::None;
+    }
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..list_len(in a, x.c) {
+        let arg = arg_node(in a, list_at(in a, x.c, i));
+        let value = match lower(inout m, inout b, inout body, in d, in a, arg.expr, next) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if is_invalid(value) {
+            return Option::None;
+        }
+        args.push(wrapping_u32(value_word(value)));
+    }
+    for i in 0..d.ids.len() {
+        let f = fn_node(in a, d.ids.try_get(i).unwrap_or(none()));
+        if f.name != callee.a {
+            continue;
+        }
+        if args.len() != list_len(in a, f.params) {
+            return Option::None;
+        }
+        let func = d.functions.try_get(i).unwrap_or(FuncId { id: invalid() });
+        let called = import_function(inout b, inout m, func);
+        body.calls.push(i);
+        if unit_type(in a, f.result) {
+            ins_call(inout b, called, in args.as_slice());
+            return Option::Some(unit());
+        }
+        return Option::Some(ins_call1(inout b, called, in args.as_slice()));
+    }
+    if args.len() != BINARY_ARGS {
+        return Option::None;
+    }
+    let op = name_text(in a, callee.a);
+    let lhs = Value { id: args.try_get(0).unwrap_or(invalid()) };
+    let rhs = Value { id: args.try_get(1).unwrap_or(invalid()) };
+    if self::emit::bytes_equal(in op.as_bytes(), in ADD.as_bytes()) {
+        return Option::Some(ins_iadd(inout b, lhs, rhs));
+    }
+    if self::emit::bytes_equal(in op.as_bytes(), in SUB.as_bytes()) {
+        return Option::Some(ins_isub(inout b, lhs, rhs));
+    }
+    if self::emit::bytes_equal(in op.as_bytes(), in MUL.as_bytes()) {
+        return Option::Some(ins_imul(inout b, lhs, rhs));
+    }
+    Option::None
+}
+
+// Each direct callee must be accounted for by an emitted function relocation.
+// Reject libcalls, indirect calls and optimizations that change this graph.
+fn verified_calls(
+    in m: Module,
+    in d: Declarations,
+    in calls: ChunkSeq[u64]
+) -> bool eff [Ffi[Cranelift]] {
+    let relocs = module_last_relocs(in m);
+    let sites = module_last_call_sites(in m);
+    if sites.len() != wrapping_mul(calls.len(), CALL_WORDS)
+        || relocs.len() != wrapping_mul(calls.len(), RELOCATION_WORDS)
+    {
+        return false;
+    }
+    for i in 0..calls.len() {
+        let start = wrapping_mul(i, RELOCATION_WORDS);
+        let target = calls.try_get(i).unwrap_or(d.ids.len());
+        let f = d.functions.try_get(target).unwrap_or(FuncId { id: invalid() });
+        if relocs.try_get(wrapping_add(start, TARGET_KIND)).unwrap_or(MAX_FRAME) != FUNCTION
+            || relocs.try_get(wrapping_add(start, TARGET_ID)).unwrap_or(MAX_FRAME) != func_word(f)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+copy struct Edge {
+    caller: u64,
+    callee: u64
+}
+copy struct Frame {
+    bytes: u64,
+    name: u32
+}
+struct StackGraph {
+    frames: ChunkSeq[Frame],
+    calls: ChunkSeq[Edge]
+}
+const END: u64 = 18446744073709551615;
+copy struct Path {
+    complete: bool,
+    bytes: u64,
+    next: u64
+}
+fn pending() -> Path {
+    Path { complete: false, bytes: 0, next: END }
+}
+
+// Bottom up over the reachable call graph. An unresolved root after
+// |functions| rounds implies a reachable cycle. Keep a successor even
+// when its frame takes zero bytes (e.g. a leaf on AArch64).
+fn longest(in g: StackGraph) -> ChunkSeq[Path] {
+    let mut paths = ChunkSeq::new[Path]();
+    for _ in 0..g.frames.len() {
+        paths.push(pending());
+    }
+    for _ in 0..g.frames.len() {
+        for i in 0..g.frames.len() {
+            if paths.try_get(i).unwrap_or(pending()).complete {
+                continue;
+            }
+            let mut path = Path { complete: true, bytes: 0, next: END };
+            for j in 0..g.calls.len() {
+                let edge = g.calls.try_get(j).unwrap_or(Edge { caller: END, callee: END });
+                if edge.caller != i {
+                    continue;
+                }
+                let child = paths.try_get(edge.callee).unwrap_or(pending());
+                if !child.complete {
+                    path.complete = false;
+                    break;
+                }
+                if path.next == END || child.bytes > path.bytes {
+                    path.bytes = child.bytes;
+                    path.next = edge.callee;
+                }
+            }
+            if path.complete {
+                let frame = g.frames.try_get(i).unwrap_or(Frame { bytes: 0, name: none() });
+                path.bytes = wrapping_add(frame.bytes, path.bytes);
+                let _ = paths.try_set(i, path);
+            }
+        }
+        if paths.try_get(0).unwrap_or(pending()).complete {
+            break;
+        }
+    }
+    paths
+}
+
+fn link(inout g: StackGraph, inout todo: ChunkSeq[u64], caller: u64, callee: u64) {
+    for j in 0..todo.len() {
+        if todo.try_get(j).unwrap_or(MAX_FRAME) == callee {
+            g.calls.push(Edge { caller: caller, callee: j });
+            return;
+        }
+    }
+    g.calls.push(Edge { caller: caller, callee: todo.len() });
+    todo.push(callee);
+}
+
+fn build_graph(
+    inout m: Module,
+    in a: Ast,
+    in d: Declarations,
+    root: u32,
+    inout g: StackGraph
+) -> Str eff [Ffi[Cranelift]] {
+    let mut todo = ChunkSeq::new[u64]();
+    for i in 0..d.ids.len() {
+        if d.ids.try_get(i).unwrap_or(none()) == root {
+            todo.push(i);
+        }
+    }
+    if todo.len() == 0 {
+        return NOT_SCALAR;
+    }
+    let mut i = 0u64;
+    while i < todo.len() {
+        let at = todo.try_get(i).unwrap_or(d.ids.len());
+        let f = fn_node(in a, d.ids.try_get(at).unwrap_or(none()));
+        let sig = d.signatures.try_get(at).unwrap_or(SigId { id: invalid() });
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(v) => v,
+            Option::None => return CODEGEN,
+        };
+        let entry = create_block(inout b);
+        append_block_params_for_function_params(inout b, entry);
+        switch_to_block(inout b, entry);
+        let mut body = Body { locals: ChunkSeq::new[Binding](), calls: ChunkSeq::new[u64]() };
+        for j in 0..list_len(in a, f.params) {
+            let p = param_node(in a, list_at(in a, f.params, j));
+            body.locals.push(Binding {
+                sym: p.name,
+                value: block_param(inout b, entry, wrapping_u32(j))
+            });
+        }
+        let value = match lower(inout m, inout b, inout body, in d, in a, f.body, 0) {
+            Option::Some(v) => v,
+            Option::None => {
+                builder_free(sink b);
+                return NOT_SCALAR;
+            },
+        };
+        if is_invalid(value) != unit_type(in a, f.result) {
+            builder_free(sink b);
+            return NOT_SCALAR;
+        }
+        if is_invalid(value) {
+            let args = ChunkSeq::new[u32]();
+            ins_return(inout b, in args.as_slice());
+        } else {
+            ins_return1(inout b, value);
+        }
+        seal_all_blocks(inout b);
+        let size = match compile(inout m, sink b) {
+            Option::Some(n) => n,
+            Option::None => return CODEGEN,
+        };
+        let code = module_last_code(in m);
+        if size == 0 || size != code.len() {
+            return CODEGEN;
+        }
+        if !verified_calls(in m, in d, in body.calls) {
+            return "cannot verify emitted call graph";
+        }
+        let words = pack(in code.as_slice());
+        let prologue = if isa_triple_arch(in m) == arch_x86_64() {
+            measure_x86_64(in words.as_slice(), 0, code.len())
+        } else {
+            measure_aarch64(in words.as_slice(), 0, code.len())
+        };
+        let bytes = wrapping_add(prologue.clobber, prologue.sp_sub);
+        let total = wrapping_add(bytes, wrapping_add(prologue.call_push, prologue.frame_record));
+        if total > MAX_FRAME || bytes < module_last_frame_size(in m) {
+            return "measured prologue does not cover the compiled frame";
+        }
+        g.frames.push(Frame { bytes: total, name: f.name });
+        for j in 0..body.calls.len() {
+            link(inout g, inout todo, i, body.calls.try_get(j).unwrap_or(MAX_FRAME));
+        }
+        i = wrapping_add(i, 1);
+    }
+    ""
+}
+
+fn unavailable(
+    inout evidence: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in target: Slice[u8],
+    in why: Slice[u8]
+) {
+    put(inout evidence, in "WCSD stack bound unavailable on ");
+    evidence.extend(in target);
+    put(inout evidence, in ": ");
+    evidence.extend(in why);
+    put(inout stack, in ",\"unavailable_reason\":");
+    put_json_string(inout stack, in why);
+}
+
+fn bound(
+    inout evidence: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in a: Ast,
+    in order: ChunkSeq[u32],
+    root: u32,
+    in target: Slice[u8]
+) eff [Ffi[Cranelift]] {
+    if list_len(in a, fn_node(in a, root).generics) != 0 {
+        unavailable(inout evidence, inout stack, in target, in GENERIC.as_bytes());
+        return;
+    }
+    let mut m = match module_new(in target, in FLAGS.as_bytes(), in MODULE.as_bytes()) {
+        Option::Some(v) => v,
+        Option::None => {
+            unavailable(inout evidence, inout stack, in target, in CODEGEN.as_bytes());
+            return;
+        },
+    };
+    if isa_triple_arch(in m) == arch_riscv64() {
+        module_free(sink m);
+        let mut why = ChunkSeq::new[u8]();
+        put(inout why, in "stack verifier supports x86_64 and aarch64, not ");
+        for i in 0..target.len() {
+            let c = target.try_get(i).unwrap_or(HYPHEN);
+            if c == HYPHEN {
+                break;
+            }
+            why.push(c);
+        }
+        unavailable(inout evidence, inout stack, in target, in why.as_slice());
+        return;
+    }
+    let d = declare(inout m, in a, in order);
+    let mut g = StackGraph { frames: ChunkSeq::new[Frame](), calls: ChunkSeq::new[Edge]() };
+    let error = build_graph(inout m, in a, in d, root, inout g);
+    module_free(sink m);
+    if error.len() != 0 {
+        unavailable(inout evidence, inout stack, in target, in error.as_bytes());
+        return;
+    }
+    let paths = longest(in g);
+    let worst = paths.try_get(0).unwrap_or(pending());
+    if !worst.complete {
+        unavailable(inout evidence, inout stack, in target, in UNBOUNDED.as_bytes());
+        return;
+    }
+    let bytes = worst.bytes;
+    put(inout evidence, in "worst-case stack depth ");
+    put_number(inout evidence, bytes);
+    put(inout evidence, in " bytes on ");
+    evidence.extend(in target);
+    put(inout stack, in ",\"worst_case_bytes\":");
+    put_number(inout stack, bytes);
+    put(inout stack, in ",\"worst_path\":[");
+    let mut i = 0u64;
+    while i != END {
+        let frame = g.frames.try_get(i).unwrap_or(Frame { bytes: 0, name: none() });
+        let name = name_text(in a, frame.name);
+        if i != 0 {
+            stack.push(JSON_COMMA);
+            put(inout evidence, in " -> ");
+        } else {
+            put(inout evidence, in " via ");
+        }
+        evidence.extend(in name.as_bytes());
+        put_json_string(inout stack, in name.as_bytes());
+        i = paths.try_get(i).unwrap_or(pending()).next;
+    }
+    put(inout stack, in "]");
+}
+
+pub fn measure(
+    inout o: ChunkSeq[u8],
+    inout stack: ChunkSeq[u8],
+    in a: Ast,
+    in order: ChunkSeq[u32],
+    index: u64,
+    in target: Slice[u8]
+) eff [Ffi[Cranelift]] {
+    let mut evidence = ChunkSeq::new[u8]();
+    put(inout evidence, in PREFIX);
+    if target.len() == 0 {
+        put(inout evidence, in "no WCSD stack byte bound is computed");
+    } else {
+        put(inout stack, in ",\"wcsd_stack\":{\"target\":");
+        put_json_string(inout stack, in target);
+        match order.try_get(index) {
+            Option::Some(root) =>
+                bound(inout evidence, inout stack, in a, in order, root, in target),
+            Option::None =>
+                unavailable(inout evidence, inout stack, in target, in METHOD.as_bytes()),
+        }
+        put(inout stack, in "}");
+    }
+    put_json_string(inout o, in evidence.as_slice());
+}

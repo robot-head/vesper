@@ -1,19 +1,22 @@
-// Name queries match package-qualified paths. Keep contract queries on
-// the separate structural matcher until it can prove all constraints.
-use @vesper-std/bytes::ascii::{
-    DIGIT_ZERO, DIGIT_NINE, LOWER_A, LOWER_Z, UPPER_A, UPPER_Z, UNDERSCORE
-};
+// Rank name and structural queries over the same checked entries.
+use @vesper/ast::Ast;
+use @vesper/check-collect::Collected;
+use self::matcher::{candidate, miss};
+use self::query::{Query, empty};
+use @vesper-std/bytes::ascii::{LOWER_A, UPPER_A, UPPER_Z};
 use @vesper/proof-audit::strs::{Strs, byte, count, get, push, same, same_str, strs_new};
 use self::emit::{JSON_COMMA, bytes_less, put, put_json_string, put_number};
 use self::proofs::{PROVED, AUDITED};
 use @vesper/doc::codex::signature_link;
 
-const EXACT_SCORE: u64 = 10;
+pub const EXACT_SCORE: u64 = 10;
 const PROVED_SCORE: u64 = 5;
 const AUDITED_SCORE: u64 = 2;
 
 pub struct Search {
     query: ChunkSeq[u8],
+    pattern: Query,
+    structural: Query,
     hits: Strs,
     paths: Strs,
     scores: ChunkSeq[u64],
@@ -23,6 +26,8 @@ pub struct Search {
 pub fn empty_search() -> Search {
     Search {
         query: ChunkSeq::new[u8](),
+        pattern: empty(),
+        structural: empty(),
         hits: strs_new(),
         paths: strs_new(),
         scores: ChunkSeq::new[u64](),
@@ -38,16 +43,6 @@ fn lower(b: u8) -> u8 {
         ));
     }
     b
-}
-
-pub fn name_query(in q: Slice[u8]) -> bool {
-    for i in 0..q.len() {
-        let c = lower(byte(in q, i));
-        if (c < LOWER_A || c > LOWER_Z) && (c < DIGIT_ZERO || c > DIGIT_NINE) && c != UNDERSCORE {
-            return false;
-        }
-    }
-    true
 }
 
 fn matches(in path: Slice[u8], in q: Slice[u8]) -> bool {
@@ -71,6 +66,10 @@ fn matches(in path: Slice[u8], in q: Slice[u8]) -> bool {
 
 pub fn add_entry(
     inout search: Search,
+    in world: Collected,
+    in a: Ast,
+    id: u32,
+    receiver: u32,
     package: bool,
     in path: Slice[u8],
     in name: Slice[u8],
@@ -80,10 +79,22 @@ pub fn add_entry(
     in badge: Slice[u8]
 ) {
     signature_link(inout search.html, in href, in path, in signature, in badge);
-    if !matches(in path, in search.query.as_slice()) {
+    if search.query.len() == 0 {
         return;
     }
-    let exact = same(in name, in search.query.as_slice());
+    let mut result = miss();
+    if search.pattern.name.len() != 0 {
+        if !matches(in path, in search.pattern.name.as_slice()) {
+            return;
+        }
+        result.exact = same(in name, in search.pattern.name.as_slice());
+    } else {
+        result = candidate(in search.pattern, in world, in a, id, receiver, false);
+        if !result.matched {
+            return;
+        }
+    }
+    let exact = result.exact;
     let mut score = if exact { EXACT_SCORE } else { 0 };
     if same_str(in badge, in PROVED) {
         score = wrapping_add(score, PROVED_SCORE);
@@ -112,7 +123,9 @@ pub fn add_entry(
     put(inout hit, in if exact { "true" } else { "false" });
     put(inout hit, in ",\"badge\":");
     put_json_string(inout hit, in badge);
-    put(inout hit, in ",\"instantiation\":[]}");
+    put(inout hit, in ",\"instantiation\":[");
+    hit.extend(in result.bindings.as_slice());
+    put(inout hit, in "]}");
     push(inout search.hits, in hit.as_slice());
     push(inout search.paths, in path);
     search.scores.push(score);

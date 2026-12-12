@@ -26,7 +26,14 @@ fn product(in a: Ast, ty: u32) -> u32 {
     none()
 }
 
-fn leaves(inout values: Strs, in a: Ast, id: u32, in prefix: Slice[u8], depth: u64) -> bool {
+fn leaves(
+    inout values: Strs,
+    inout opaque: ChunkSeq[u8],
+    in a: Ast,
+    id: u32,
+    in prefix: Slice[u8],
+    depth: u64
+) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -42,13 +49,30 @@ fn leaves(inout values: Strs, in a: Ast, id: u32, in prefix: Slice[u8], depth: u
         }
         path.extend(in name.as_bytes());
         let inner = product(in a, field.ty);
-        if inner == none() {
+        let ty = type_at(in a, field.ty);
+        let structural = ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0;
+        if structural || inner == none() {
+            if structural {
+                if opaque.len() != 0 {
+                    opaque.push(JSON_COMMA);
+                }
+                put(inout opaque, in "[");
+                put_json_string(inout opaque, in path.as_slice());
+                put(inout opaque, in ",\"generic, tuple or function type is a single leaf\"]");
+            }
             if count(in values) >= MAX_LEAVES {
                 return false;
             }
             push(inout values, in path.as_slice());
         } else {
-            if !leaves(inout values, in a, inner, in path.as_slice(), wrapping_add(depth, 1)) {
+            if !leaves(
+                inout values,
+                inout opaque,
+                in a,
+                inner,
+                in path.as_slice(),
+                wrapping_add(depth, 1)
+            ) {
                 return false;
             }
         }
@@ -199,7 +223,13 @@ pub fn put_type_heatmaps(
         let is_enum = adt_node(in a, id).is_enum;
         let mut paths = strs_new();
         let used = has_borrow(in a, in order, id);
-        if !is_enum && used && !leaves(inout paths, in a, id, in "".as_bytes(), 0) {
+        let generic = list_len(in a, adt_node(in a, id).generics) != 0;
+        let mut opaque = ChunkSeq::new[u8]();
+        if !is_enum
+            && !generic
+            && used
+            && !leaves(inout paths, inout opaque, in a, id, in "".as_bytes(), 0)
+        {
             return false;
         }
         let width = count(in paths);
@@ -232,7 +262,9 @@ pub fn put_type_heatmaps(
             }
             put(inout notes, in "[");
             put_json_string(inout notes, in name.as_bytes());
-            if is_enum {
+            if generic && !is_enum {
+                put(inout notes, in ",\"generic struct needs concrete arguments\"]");
+            } else if is_enum {
                 put(inout notes, in ",\"enum variants overlap: no FieldTree heatmap\"]");
             } else {
                 if used && width == 0 {
@@ -259,7 +291,9 @@ pub fn put_type_heatmaps(
         totals(inout o, in cells, width, ACCESS_READ);
         put(inout o, in "],\"consumers\":[");
         totals(inout o, in cells, width, ACCESS_CONSUME);
-        put(inout o, in "],\"opaque\":[]}");
+        put(inout o, in "],\"opaque\":[");
+        o.extend(in opaque.as_slice());
+        put(inout o, in "]}");
     }
     put(inout o, in "],\"unsupported\":[");
     o.extend(in notes.as_slice());
