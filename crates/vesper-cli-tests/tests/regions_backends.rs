@@ -36,7 +36,14 @@ impl Drop for Temp {
 
 const NAMESPACE: &str = "Vesper.StrataRegions";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-const KEY_THEOREMS: [&str; 170] = [
+const KEY_THEOREMS: [&str; 177] = [
+    "cut_extend",
+    "cut_invariant",
+    "site_agrees",
+    "close_agrees",
+    "scans_agree",
+    "rust_rewind_safe",
+    "rust_reaches",
     "clear_union",
     "reads_union",
     "flow_split",

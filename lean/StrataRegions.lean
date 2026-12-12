@@ -3853,6 +3853,172 @@ theorem flow_reaches {k : RegionSymbols} {before rest : List FlowStatement}
       stageLive, accepted.1] using covered
   · exact Or.inr (Bool.eq_false_iff.mpr ok)
 
+/-! The Rust visitor updates all live cuts after each initializer. It
+retains ordered write spans and young names, without rescanning a prefix.
+Compare the whole state of each live cut with its resolved interval.
+The two scans share the typed input, but use different mark classifiers,
+read visitors, owner lookups and write accumulation strategies. -/
+structure RustCut where
+  cap : Nat
+  young : Young
+  writes : List Location
+
+abbrev RustMarks := Nat → Option RustCut
+
+def RustCut.observe (c : RustCut) (k : RegionSymbols) (s : TypedStatement) : RustCut :=
+  let step := s.lower k (HeadType.markLabel k)
+  ⟨c.cap, stepYoung c.cap c.young step, c.writes ++ s.expr.locations c.cap⟩
+
+def advanceCuts (k : RegionSymbols) (marks : RustMarks) (s : TypedStatement) : RustMarks :=
+  let step := s.lower k (HeadType.markLabel k)
+  fun n => match step.opens n with
+    | some cap => some ⟨cap, noDead, []⟩
+    | none => if step.hides n then none else (marks n).map fun c => c.observe k s
+
+def rustMarks (k : RegionSymbols) (prior : List TypedStatement) : RustMarks :=
+  prior.foldl (advanceCuts k) (fun _ => none)
+
+def RustCut.matchesWindow (c : RustCut) (w : Window) : Prop :=
+  c.cap = w.1 ∧ c.young = w.2.foldl (stepYoung w.1) noDead ∧
+    c.writes.isEmpty = !(w.2.any fun s => s.tree.observe w.1)
+
+def cutMatches : Option RustCut → Option Window → Prop
+  | none, none => True
+  | some c, some w => c.matchesWindow w
+  | _, _ => False
+
+theorem cut_extend {c : RustCut} {w : Window} (k : RegionSymbols) (s : TypedStatement)
+    (h : c.matchesWindow w) :
+    (c.observe k s).matchesWindow (w.1, w.2 ++ [s.lower k (HeadType.markLabel k)]) := by
+  have emptyAppend (p q : List Location) : (p ++ q).isEmpty = (p.isEmpty && q.isEmpty) := by
+    cases p <;> rfl
+  obtain ⟨cap, young, writes⟩ := h
+  have tree : (s.lower k (HeadType.markLabel k)).tree = s.expr.effects := rfl
+  simp [RustCut.observe, RustCut.matchesWindow, cap, young, writes, emptyAppend, locations_agree, tree]
+
+theorem cut_invariant (k : RegionSymbols) (prior : List TypedStatement) (n : Nat) :
+    cutMatches (rustMarks k prior n) (resolveMark n (directSteps k prior)) := by
+  obtain ⟨xs, rfl⟩ : ∃ xs : List TypedStatement, prior = xs.reverse :=
+    ⟨prior.reverse, by simp⟩
+  induction xs with
+  | nil => trivial
+  | cons s xs ih =>
+    rw [List.reverse_cons]
+    let prior := xs.reverse
+    have last : rustMarks k (prior ++ [s]) = advanceCuts k (rustMarks k prior) s := by
+      simp [rustMarks]
+    have steps : directSteps k (prior ++ [s]) =
+        directSteps k prior ++ [s.lower k (HeadType.markLabel k)] := by simp [directSteps]
+    rw [last, steps, resolve_last]
+    cases opened : (s.lower k (HeadType.markLabel k)).opens n with
+    | some cap =>
+      simp [advanceCuts, advanceMark, opened, cutMatches, RustCut.matchesWindow]
+    | none =>
+      cases hide : (s.lower k (HeadType.markLabel k)).hides n with
+      | true =>
+        simp [advanceCuts, advanceMark, opened, hide, cutMatches]
+      | false =>
+        simp only [advanceCuts, advanceMark, opened, hide, Bool.false_eq_true, ↓reduceIte]
+        change cutMatches (rustMarks k prior n) (resolveMark n (directSteps k prior)) at ih
+        cases h : rustMarks k prior n <;> cases r : resolveMark n (directSteps k prior) <;>
+          simp [h, r, cutMatches] at ih ⊢
+        exact cut_extend k s ih
+
+def FlowStatement.rustSite (k : RegionSymbols) (s : FlowStatement) : RewindSite :=
+  match s.stmt.call with
+  | .field op _ [(arg, ty)] =>
+    if op == k.rewind && (ty.markLabel k).isSome then
+      match arg with
+      | none => .indirect
+      | some n => .direct n
+    else .other
+  | _ => .other
+
+theorem site_agrees (k : RegionSymbols) (s : FlowStatement) : s.rustSite k = s.site k := by
+  have code (ty : HeadType) : (ty.markLabel k).isSome = (ty.markCode k != 0) := by
+    rw [← mark_code_eq]
+    cases ty.markCode k <;> rfl
+  unfold FlowStatement.rustSite FlowStatement.site
+  split <;> simp [code]
+
+def closeCut (k : RegionSymbols) (marks : RustMarks) (s : FlowStatement) : Bool × Young :=
+  match s.rustSite k with
+  | .other => (true, noDead)
+  | .indirect => (false, noDead)
+  | .direct n =>
+    match marks n with
+    | none => (false, noDead)
+    | some c =>
+      (c.writes.isEmpty && !(visibleOwners s.owners).any (OwnerRow.live c.cap), c.young)
+
+theorem close_agrees (k : RegionSymbols) (prior : List TypedStatement) (s : FlowStatement) :
+    closeCut k (rustMarks k prior) s = closeColumn k prior s := by
+  rw [closeCut, site_agrees, closeColumn, typed_steps_eq]
+  cases s.site k with
+  | other | indirect => rfl
+  | direct n =>
+    have inv := cut_invariant k prior n
+    cases found : resolveMark n (directSteps k prior) with
+    | none =>
+      cases hit : rustMarks k prior n <;>
+        simp [hit, found, cutMatches, table_missing found] at inv ⊢
+    | some w =>
+      obtain ⟨cap, body⟩ := w
+      obtain ⟨i, hit, label, drop, young⟩ := table_projects found
+      cases c : rustMarks k prior n with
+      | none => simp [c, found, cutMatches] at inv
+      | some cut =>
+        simp only [c, found, cutMatches, RustCut.matchesWindow] at inv
+        simp [c, hit, label, drop, young, inv.1, inv.2.1, inv.2.2, owners_agree]
+        rfl
+
+def rustScan (k : RegionSymbols) (marks : RustMarks) (dead : Young) :
+    List FlowStatement → Bool
+  | [] => true
+  | s :: rest =>
+    let close := closeCut k marks s
+    !(rustReads s.stmt.expr.reads).any dead && close.1 &&
+      rustScan k (advanceCuts k marks s.stmt) (clearDead s.names (unionDead dead close.2)) rest
+
+theorem scans_agree (k : RegionSymbols) (prior : List TypedStatement) (dead : Young)
+    (stmts : List FlowStatement) :
+    rustScan k (rustMarks k prior) dead stmts = flowScan k prior dead stmts := by
+  induction stmts generalizing prior dead with
+  | nil => rfl
+  | cons s rest ih =>
+    have last : rustMarks k (prior ++ [s.stmt]) = advanceCuts k (rustMarks k prior) s.stmt := by
+      simp [rustMarks]
+    simp only [rustScan, flowScan, close_agrees, rust_reports, walk_reports, ← last, ih]
+
+theorem rust_rewind_safe {k : RegionSymbols} {before rest : List FlowStatement}
+    {s : FlowStatement} {name : Nat} (site : s.rustSite k = .direct name)
+    (ok : rustScan k (fun _ => none) noDead (before ++ s :: rest) = true) :
+    ∃ earlier first body cap,
+      directSteps k (before.map FlowStatement.stmt) = earlier ++ first :: body ∧
+      first.opens name = some cap ∧ (∀ step ∈ body, step.keeps name) ∧
+      ∀ (m : Watermark) (env : Values) (h after : Heap) (ctx : Context) (initial : List OwnerLocal),
+        m.region = cap → AtCheckpoint m env h →
+        ScopedRun m (afterRewind s rest) s.owners body env h ⟨[], initial, []⟩ ctx after →
+        CanRewind ctx after m := by
+  rw [site_agrees] at site
+  apply flow_safe site
+  rw [← scans_agree]
+  exact ok
+
+theorem rust_reaches {k : RegionSymbols} {before rest : List FlowStatement}
+    {s : FlowStatement} {name : Nat} {body : List SourceStep} {m : Watermark}
+    {env : Values} {h after : Heap} {ctx : Context} {initial : List OwnerLocal} {a : Address}
+    (site : s.rustSite k = .direct name)
+    (resolved : resolveMark name (directSteps k (before.map FlowStatement.stmt)) =
+      some (m.region, body)) (start : AtCheckpoint m env h)
+    (run : ScopedRun m (afterRewind s rest) s.owners body env h ⟨[], initial, []⟩ ctx after)
+    (live : Reachable ctx after a) :
+    age m a = .retained ∨ rustScan k (fun _ => none) noDead (before ++ s :: rest) = false := by
+  rw [site_agrees] at site
+  have result := flow_reaches site resolved start run live
+  rw [← scans_agree] at result
+  exact result
+
 -- Two cells, taken in allocation order. The first take is not at the tip.
 theorem crossing_takes :
     Balanced ⟨0, 0⟩ [] (fun _ => []) []
