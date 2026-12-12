@@ -1,0 +1,98 @@
+test {
+    use @vesper/cranelift-native::builder::{Builder, new_builder};
+    use @vesper/cranelift-native::clif_codes::{BIN_IADD};
+    use @vesper/cranelift-native::codes::{Bin};
+    use @vesper/cranelift-native::func::{AbiParam, SigData};
+    use @vesper/cranelift-native::machine::{CC_SYSTEM_V};
+    use @vesper/cranelift-native::types::{TY_I8, TY_I32, TY_I64};
+    use self::ssa::{verify_function};
+
+    fn scalar_builder() -> Builder {
+        let mut abi = ChunkSeq::new[AbiParam]();
+        abi.push(AbiParam { ty: TY_I64, ext: 0 });
+        let sig = SigData { cc: CC_SYSTEM_V, p0: 0, pn: 0, r0: 0, rn: 1 };
+        new_builder(sig, in abi.as_slice())
+    }
+
+    fn test_verify_diamond_and_bad_dominance() -> bool {
+        let mut b = scalar_builder();
+        let entry = b.create_block();
+        let arm = b.create_block();
+        let join = b.create_block();
+        let merged = b.append_block_param(join, TY_I64);
+        b.switch_to_block(entry);
+        let cond = b.iconst(TY_I8, 1);
+        let base = b.iconst(TY_I64, 10);
+        let empty = ChunkSeq::new[u32]();
+        let mut args = ChunkSeq::new[u32]();
+        args.push(base);
+        b.brif(cond, arm, in empty.as_slice(), join, in args.as_slice());
+        b.switch_to_block(arm);
+        let local = b.binary(BIN_IADD, base, base);
+        args[? 0] = local;
+        b.jump(join, in args.as_slice());
+        b.switch_to_block(join);
+        args[? 0] = merged;
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let mut f = b.into_func();
+        if !verify_function(in f) {
+            return false;
+        }
+        let ret = f.last_inst(join);
+        f.set_arg(ret, 0, local);
+        if verify_function(in f) {
+            return false;
+        }
+        f.set_arg(ret, 0, merged);
+        let branch = f.last_inst(entry);
+        let direct = f.dest_id(branch, 1);
+        f.set_dest_arg(direct, 0, cond);
+        !verify_function(in f)
+    }
+
+    fn test_verify_result_type_and_order() -> bool {
+        let mut b = scalar_builder();
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let x = b.iconst(TY_I64, 5);
+        let y = b.binary(BIN_IADD, x, x);
+        let z = b.binary(BIN_IADD, y, x);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(z);
+        b.return_(in args.as_slice());
+        b.seal_all_blocks();
+        if !b.finalize() {
+            return false;
+        }
+        let mut f = b.into_func();
+        if !verify_function(in f) {
+            return false;
+        }
+        let i = f.value_inst(y);
+        let mut row = f.inst(i);
+        row.op = Bin::Fadd;
+        f.put_inst(i, row);
+        if verify_function(in f) {
+            return false;
+        }
+        row.op = BIN_IADD;
+        f.put_inst(i, row);
+        f.set_arg(i, 0, z);
+        if verify_function(in f) {
+            return false;
+        }
+        f.set_arg(i, 0, x);
+        f.set_value_type(z, TY_I32);
+        if verify_function(in f) {
+            return false;
+        }
+        f.set_value_type(z, TY_I64);
+        let ret = f.last_inst(entry);
+        f.remove_inst(ret);
+        !verify_function(in f)
+    }
+}
