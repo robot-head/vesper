@@ -1,6 +1,8 @@
 // Stage 2 lint of one file in a package. The loader checks module identity
 // and exact authored bytes; the host checks the same graph before linting.
 use @vesper/driver-front::assemble::{assembled_words_from};
+use @vesper/cli-commands::fmt::{lint_candidate_formats};
+use @vesper/lsp-session::{PackageSelection, package_actions};
 use @vesper/driver-front::host::{
     dh_assembled, stage2_heap_mark, stage2_heap_reset, dh_lint_expansion_matches,
     dh_lint_package_clean, dh_lint_root_paths, dh_lint_has_sugar, dh_lint_module_base,
@@ -9,15 +11,15 @@ use @vesper/driver-front::host::{
 use @vesper/driver-front::lint_sugar::{LintSugarGraph};
 use @vesper/driver-front::load::{
     GraphRead, SourceOverlay, has_standard_catalog, read_lint_graph, read_lint_graph_with,
-    read_lint_package_graph
+    read_lint_package_graph, read_lint_test_graph, has_dev_catalog, is_lint_suite, lint_suite_paths
 };
 use @vesper/lint-engine::{
     LintRun, MAX_SOURCE_BYTES, PackageLintModule, SOURCE_LIMIT, collect_authority,
     lint_prepare_checked_graph, lint_prepare_package_with_authority, lint_prepare_with_provenance,
     lint_prepare_package_body, lint_source_limit_run, lint_sugar_world, checked_sugar_equivalent,
-    read_generated_ranges
+    lens_candidate, package_sugar_choices, read_generated_ranges, changed_test_items
 };
-use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path};
+use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
 use self::lint_transaction::{PackageEdit};
 
 pub fn native_regions_for_target(in target: Slice[u8]) -> bool {
@@ -146,8 +148,10 @@ pub fn lint_checked_package(
                         stdout: ChunkSeq::new[u8](),
                         candidate: ChunkSeq::new[u8](),
                         denied: false,
-                        error: String::from_utf8(in buffers.error.as_slice())
-                            .unwrap_or(String::new())
+                        error: match String::from_utf8(in buffers.error.as_slice()) {
+                            Option::Some(message) => message,
+                            Option::None => String::new(),
+                        }
                     });
                 }
                 expected_expansion.extend(in buffers.expansion.as_slice());
@@ -183,13 +187,147 @@ pub fn lint_checked_package(
         },
         GraphRead::GraphSourceLimit => {
             stage2_heap_reset(scratch);
-            Option::Some(lint_source_limit_run())
+            // The graph budget is mandatory for publishing edits. A
+            // read-only request can still report module-local findings,
+            // with explicit skipped rules when its imports need the graph.
+            if fix {
+                Option::Some(lint_source_limit_run())
+            } else {
+                Option::None
+            }
         },
         _ => {
             stage2_heap_reset(scratch);
             Option::None
         },
     }
+}
+
+// Each alternative starts from the same open document, including any
+// unsaved changes. Check both the import and the fold as one overlay.
+pub fn package_lens(
+    in root: Slice[u8],
+    in path: Slice[u8],
+    windows: bool,
+    in selection: PackageSelection,
+    in manifest: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let file = handle Fail[IoError] in {
+        canonicalize_path(in path)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if file.len() == 0 {
+        return false;
+    }
+    // A sidecar names offsets in the on-disk source. A versioned edit
+    // cannot update its mapping atomically with the open document.
+    let mut sidecar = ChunkSeq::new[u8]();
+    sidecar.extend(in file.as_slice());
+    sidecar.extend(in ".map".as_bytes());
+    if is_file_path(in sidecar.as_slice()) {
+        return false;
+    }
+    let target = "".as_bytes();
+    let mut session = host_session_new();
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    match read_lint_graph_with(
+        inout session,
+        in root,
+        in target,
+        windows,
+        in file.as_slice(),
+        in selection.text.as_slice(),
+        true,
+        MAX_SOURCE_BYTES,
+        inout lint
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0
+                || !dh_lint_package_clean(in session)
+            {
+                return false;
+            }
+        },
+        _ => return false,
+    }
+    let info = match lint {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let policy = match String::from_utf8(in manifest) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let generated = read_generated_ranges(in file.as_slice(), selection.text.len());
+    let plan = match package_sugar_choices(
+        in selection.text,
+        in info.imports,
+        in info.candidates,
+        in policy.as_str(),
+        in generated.as_slice(),
+        selection.first,
+        selection.last
+    ) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let mut accepted = ChunkSeq::with_capacity[bool](plan.actions.len());
+    for i in 0..plan.actions.len() {
+        let scratch = stage2_heap_mark();
+        let ok = if let Option::Some(candidate) = lens_candidate(
+            in selection.text.as_slice(),
+            in plan,
+            i
+        ) {
+            let mut next = host_session_new();
+            match read_lint_overlay(
+                inout next,
+                in root,
+                in target,
+                windows,
+                in file.as_slice(),
+                in candidate.as_slice()
+            ) {
+                GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+                    let words = assembled_words_from(
+                        sink assembly,
+                        in graph.as_slice(),
+                        in origins,
+                        true
+                    );
+                    dh_set_quiet(inout next);
+                    dh_assembled(inout next, in words.as_slice(), in bytes.as_slice()) == 0
+                        && dh_lint_package_clean(in next)
+                        && checked_graph_equivalence(
+                            in session,
+                            in next,
+                            native_regions_for_target(in target)
+                        )
+                            .unwrap_or(false)
+                        && lint_candidate_formats(in candidate.as_slice(), MAX_SOURCE_BYTES)
+                        && prove_test_overlay(
+                            in root,
+                            in target,
+                            windows,
+                            in file.as_slice(),
+                            in selection.text.as_slice(),
+                            in candidate.as_slice()
+                        )
+                },
+                _ => false,
+            }
+        } else {
+            false
+        };
+        stage2_heap_reset(scratch);
+        accepted.push(ok);
+    }
+    package_actions(in selection, in plan, in accepted.as_slice(), inout result)
 }
 
 fn lint_checked_module(
@@ -223,6 +361,17 @@ fn read_lint_overlay(
     text.extend(in source);
     let mut overlays = ChunkSeq::new[SourceOverlay]();
     overlays.push(SourceOverlay { path, text });
+    if is_lint_suite(in root, in file, windows) {
+        return read_lint_test_graph(
+            inout session,
+            in root,
+            in target,
+            windows,
+            in file,
+            sink overlays,
+            MAX_SOURCE_BYTES
+        );
+    }
     read_lint_package_graph(
         inout session,
         in root,
@@ -233,6 +382,13 @@ fn read_lint_overlay(
     )
 }
 
+pub copy enum PackagePaths {
+    LintPathsOrdinary,
+    LintPathsSugar,
+    LintPathsInvalidGraph,
+    LintPathsSourceLimit
+}
+
 pub fn lint_package_paths(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -241,10 +397,9 @@ pub fn lint_package_paths(
     capacity: u64,
     in manifest: Slice[u8],
     inout buffers: BatchBuffers
-) -> Result[bool, Str] eff [Ffi[StdFs]] {
+) -> PackagePaths eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     let mut session = host_session_new();
-    let graph_required = "package lint requires a checked package graph";
     let result = match read_lint_package_graph(
         inout session,
         in root,
@@ -257,7 +412,7 @@ pub fn lint_package_paths(
             let found = dh_lint_root_paths(in bytes.as_slice());
             if found.len() > capacity {
                 stage2_heap_reset(scratch);
-                return Result::Err(graph_required);
+                return PackagePaths::LintPathsInvalidGraph;
             }
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
@@ -265,6 +420,21 @@ pub fn lint_package_paths(
                 && dh_lint_package_clean(in session)
             {
                 paths.extend(in found.as_slice());
+                let suites = lint_suite_paths(in root, windows);
+                let count = found.as_slice().try_read_u64_le(0).unwrap_or(0);
+                let _ = paths.try_write_u64_le(0, wrapping_add(count, suites.len()));
+                for path in suites.as_slice() {
+                    let offset = paths.len();
+                    if wrapping_add(wrapping_add(offset, LINT_WORD_BYTES), path.len()) > capacity {
+                        stage2_heap_reset(scratch);
+                        return PackagePaths::LintPathsInvalidGraph;
+                    }
+                    for _ in 0..LINT_WORD_BYTES {
+                        paths.push(0);
+                    }
+                    let _ = paths.try_write_u64_le(offset, path.len());
+                    paths.extend(in path.as_slice());
+                }
                 if let Option::Some(ast) = dh_session_ast(in session, in "") {
                     buffers
                         .authority_complete = collect_authority(
@@ -273,15 +443,25 @@ pub fn lint_package_paths(
                             inout buffers.unused
                         );
                 }
-                Result::Ok(dh_lint_has_sugar(in session) || has_standard_catalog(in root, windows))
+                if suites.len() != 0
+                    || dh_lint_has_sugar(in session)
+                    || has_dev_catalog(in root, windows, in manifest)
+                    || has_standard_catalog(in root, windows)
+                {
+                    PackagePaths::LintPathsSugar
+                } else {
+                    PackagePaths::LintPathsOrdinary
+                }
             } else {
-                Result::Err(graph_required)
+                PackagePaths::LintPathsInvalidGraph
             }
         },
-        GraphRead::GraphSourceLimit => Result::Err(SOURCE_LIMIT),
-        _ => Result::Err(graph_required),
+        GraphRead::GraphSourceLimit => PackagePaths::LintPathsSourceLimit,
+        _ => PackagePaths::LintPathsInvalidGraph,
     };
     stage2_heap_reset(scratch);
+    // A Result payload allocated in the graph arena cannot survive
+    // releasing that arena, including the error text on a failed check.
     result
 }
 
@@ -774,8 +954,9 @@ pub fn lint_recheck_batch(
             dh_set_quiet(inout session);
             dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
                 && dh_lint_package_clean(in session)
-                && batch_matches(in session, in edits)
+                && batch_matches(in root, windows, in session, in edits)
                 && prove_batch_sugar(in root, in target, windows, in session, in edits)
+                && prove_batch_tests(in root, in target, windows, in edits)
         },
         _ => false,
     };
@@ -784,11 +965,16 @@ pub fn lint_recheck_batch(
 }
 
 fn batch_matches(
+    in root: Slice[u8],
+    windows: bool,
     in session: @vesper/driver-front::host::HostSession,
     in edits: ChunkSeq[PackageEdit]
 ) -> bool eff [Ffi[StdFs]] {
     for i in 0..edits.len() {
         if let Option::Some(edit) = edits.try_get(i) {
+            if is_lint_suite(in root, in edit.identity.as_slice(), windows) {
+                continue;
+            }
             if !dh_lint_expansion_matches(
                 in session,
                 in edit.identity.as_slice(),
@@ -853,6 +1039,145 @@ fn prove_batch_sugar(
     }
 }
 
+fn test_overlay(in identity: Slice[u8], in bytes: Slice[u8]) -> SourceOverlay {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in identity);
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in bytes);
+    SourceOverlay { path, text }
+}
+
+fn assemble_tests(
+    inout session: HostSession,
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in suite: Slice[u8],
+    sink overlays: ChunkSeq[SourceOverlay]
+) -> bool eff [Ffi[StdFs]] {
+    match read_lint_test_graph(
+        inout session,
+        in root,
+        in target,
+        windows,
+        in suite,
+        sink overlays,
+        MAX_SOURCE_BYTES
+    ) {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            dh_set_quiet(inout session);
+            dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) == 0
+                && dh_lint_package_clean(in session)
+        },
+        _ => false,
+    }
+}
+
+// Production replay erases test blocks. Independently require a clean
+// test graph and matching checked bodies before and after each fold.
+fn compare_tests(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in suite: Slice[u8],
+    sink before: ChunkSeq[SourceOverlay],
+    sink after: ChunkSeq[SourceOverlay]
+) -> bool eff [Ffi[StdFs]] {
+    let mut baseline = host_session_new();
+    let mut candidate = host_session_new();
+    assemble_tests(inout baseline, in root, in target, windows, in suite, sink before)
+        && assemble_tests(inout candidate, in root, in target, windows, in suite, sink after)
+        && checked_graph_equivalence(
+            in baseline,
+            in candidate,
+            native_regions_for_target(in target)
+        )
+            .unwrap_or(false)
+}
+
+fn prove_batch_tests(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
+    let mut changed = false;
+    for edit in edits {
+        if is_lint_suite(in root, in edit.identity.as_slice(), windows) {
+            let scratch = stage2_heap_mark();
+            let ok = prove_test_batch_for(
+                in root,
+                in target,
+                windows,
+                in edit.identity.as_slice(),
+                in edits
+            );
+            stage2_heap_reset(scratch);
+            if !ok {
+                return false;
+            }
+        } else if edit.fold_base.len() != 0
+            && changed_test_items(in edit.fold_base.as_slice(), in edit.candidate.as_slice())
+        {
+            changed = true;
+        }
+    }
+    if !changed {
+        return true;
+    }
+    prove_test_batch_for(in root, in target, windows, in "".as_bytes(), in edits)
+}
+
+fn prove_test_batch_for(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in suite: Slice[u8],
+    in edits: ChunkSeq[PackageEdit]
+) -> bool eff [Ffi[StdFs]] {
+    let mut before = ChunkSeq::new[SourceOverlay]();
+    let mut after = ChunkSeq::new[SourceOverlay]();
+    for edit in edits {
+        let file = edit.identity.as_slice();
+        if edit.fold_base.len() == 0 {
+            before.push(test_overlay(in file, in edit.candidate.as_slice()));
+        } else {
+            before.push(test_overlay(in file, in edit.fold_base.as_slice()));
+        }
+        after.push(test_overlay(in file, in edit.candidate.as_slice()));
+    }
+    compare_tests(in root, in target, windows, in suite, sink before, sink after)
+}
+
+fn prove_test_overlay(
+    in root: Slice[u8],
+    in target: Slice[u8],
+    windows: bool,
+    in file: Slice[u8],
+    in original: Slice[u8],
+    in candidate: Slice[u8]
+) -> bool eff [Ffi[StdFs]] {
+    if is_lint_suite(in root, in file, windows) || !changed_test_items(in original, in candidate) {
+        return true;
+    }
+    let mut before = ChunkSeq::new[SourceOverlay]();
+    let mut after = ChunkSeq::new[SourceOverlay]();
+    before.push(test_overlay(in file, in original));
+    after.push(test_overlay(in file, in candidate));
+    compare_tests(in root, in target, windows, in "".as_bytes(), sink before, sink after)
+}
+
+// Diagnostics must outlive the temporary assembly heap. Retain only
+// references to static text until the scratch space has been released.
+const OVERLAY_ASSEMBLY: Str = "autofix candidate failed package assembly";
+const OVERLAY_CHECK: Str = "autofix candidate failed package recheck";
+const OVERLAY_EXPANSION: Str = "autofix candidate expansion differs in the package graph";
+const OVERLAY_FOLD: Str = "autofix could not prove checked equivalence of the sugar fold";
+const OVERLAY_TESTS: Str = "autofix could not prove checked equivalence with tests enabled";
+const OVERLAY_GRAPH: Str = "autofix candidate failed to load its package graph";
+const OVERLAY_OK: Str = "";
+
 fn check_overlay(
     in root: Slice[u8],
     in target: Slice[u8],
@@ -873,16 +1198,16 @@ fn check_overlay(
         in file,
         in candidate
     );
-    let failure = match graph {
+    let failure: Str = match graph {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
             dh_set_quiet(inout session);
             if dh_assembled(inout session, in words.as_slice(), in bytes.as_slice()) != 0 {
-                "autofix candidate failed package assembly"
+                OVERLAY_ASSEMBLY
             } else if !dh_lint_package_clean(in session) {
-                "autofix candidate failed package recheck"
+                OVERLAY_CHECK
             } else if !dh_lint_expansion_matches(in session, in file, in candidate, in expected) {
-                "autofix candidate expansion differs in the package graph"
+                OVERLAY_EXPANSION
             } else if expected.len() != 0
                 && !prove_sugar_overlay(
                     in root,
@@ -893,17 +1218,28 @@ fn check_overlay(
                     in session
                 )
             {
-                "autofix could not prove checked equivalence of the sugar fold"
+                OVERLAY_FOLD
+            } else if expected.len() != 0
+                && !prove_test_overlay(
+                    in root,
+                    in target,
+                    windows,
+                    in file,
+                    in original,
+                    in candidate
+                )
+            {
+                OVERLAY_TESTS
             } else {
-                ""
+                OVERLAY_OK
             }
         },
         GraphRead::GraphSourceLimit => SOURCE_LIMIT,
-        _ => "autofix candidate failed to load its package graph",
+        _ => OVERLAY_GRAPH,
     };
     stage2_heap_reset(scratch);
     error.extend(in failure.as_bytes());
-    failure.as_bytes().len() == 0
+    failure == OVERLAY_OK
 }
 
 // Replay the pre-fold module in the same package and target configuration.

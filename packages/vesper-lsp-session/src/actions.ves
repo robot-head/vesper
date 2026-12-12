@@ -11,7 +11,7 @@
 // Never send mutually exclusive choices as source.fixAll.
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{interface_scalar_only};
-use @vesper/lint-engine::{lexical_sugar_choices, lint_source};
+use @vesper/lint-engine::{SugarImportFix, lexical_sugar_choices, lint_source};
 use @vesper/lsp-features::json::{put, put_i64, put_string};
 use @vesper/lsp-features::nav::{cursor, index_new, put_source_range};
 use @vesper/lsp::{NO_TOKEN, decoded};
@@ -201,12 +201,90 @@ fn sugar_actions(
     true
 }
 
+pub struct PackageSelection {
+    pub uri: ChunkSeq[u8],
+    pub text: ChunkSeq[u8],
+    pub version: i64,
+    pub first: u64,
+    pub last: u64,
+}
+
+pub fn package_actions(
+    in selection: PackageSelection,
+    in plan: SugarImportFix,
+    in accepted: Slice[bool],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let source = match String::from_utf8(in selection.text.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let limits = default_index_limits();
+    let mut index = index_new(sink source, in limits);
+    let mut actions = ChunkSeq::new[u8]();
+    put(inout actions, in "[");
+    for i in 0..plan.actions.len() {
+        if !accepted.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        if let Option::Some(choice) = plan.actions.try_get(i) {
+            if actions.len() > 1 {
+                put(inout actions, in ",");
+            }
+            put(inout actions, in "{\"edit\":{\"documentChanges\":[{\"edits\":[");
+            if choice.path.len() > 0 {
+                put(inout actions, in "{\"newText\":");
+                put_string(inout actions, in choice.import_text.as_slice());
+                put(inout actions, in ",\"range\":");
+                if !put_source_range(
+                    inout actions,
+                    inout index,
+                    choice.import_start,
+                    choice.import_end
+                ) {
+                    return false;
+                }
+                put(inout actions, in "},");
+            }
+            put(inout actions, in "{\"newText\":");
+            put_string(inout actions, in choice.replacement.as_slice());
+            put(inout actions, in ",\"range\":");
+            if !put_source_range(inout actions, inout index, plan.start, plan.end) {
+                return false;
+            }
+            put(inout actions, in "}],\"textDocument\":{\"uri\":");
+            put_string(inout actions, in selection.uri.as_slice());
+            put(inout actions, in ",\"version\":");
+            put_i64(inout actions, selection.version);
+            put(inout actions, in "}}]},\"kind\":\"quickfix\",\"title\":");
+            let mut title = ChunkSeq::new[u8]();
+            put(inout title, in "Fold into ");
+            if choice.path.len() > 0 {
+                title.extend(in choice.path.as_slice());
+            } else {
+                title.extend(in choice.replacement.as_slice());
+            }
+            put_string(inout actions, in title.as_slice());
+            put(inout actions, in "}");
+            if actions.len() >= widen_u64(limits.max_output_bytes) {
+                return false;
+            }
+        }
+    }
+    put(inout actions, in "]");
+    result.clear();
+    result.extend(in actions.as_slice());
+    true
+}
+
 pub fn code_action_result(
     in doc: Doc,
     in body: Slice[u8],
     params: u64,
     in docs: Slice[u8],
     flags: u64,
+    package_lookup: bool,
+    inout selected: Option[PackageSelection],
     inout result: ChunkSeq[u8]
 ) -> u64 {
     if (flags & SESSION_CODE_ACTIONS) == 0 {
@@ -265,6 +343,32 @@ pub fn code_action_result(
         result.truncate(0);
         result.extend(in NO_ACTIONS.as_bytes());
         return Answer::AnsResult;
+    }
+    // A package buffer can use imports the isolated checker cannot see.
+    // Validate the request here, then let the live driver check the actual
+    // graph with the versioned, possibly unsaved buffer as its overlay.
+    if package_lookup && quickfix && text.len() <= DOCUMENT_BOUND_BYTES {
+        let source = match String::from_utf8(in text) {
+            Option::Some(v) => v,
+            Option::None => return Answer::AnsDeclined,
+        };
+        let mut index = index_new(sink source, in default_index_limits());
+        let mut first: u64 = 0;
+        let mut last: u64 = 0;
+        if cursor(inout index, word_u32(in positions, 0), word_u32(in positions, 1), inout first)
+            && cursor(inout index, word_u32(in positions, 2), word_u32(in positions, 3), inout last)
+        {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in text);
+            selected = Option::Some(PackageSelection {
+                uri,
+                text: bytes,
+                version: found.version,
+                first,
+                last
+            });
+        }
+        return Answer::AnsDeclined;
     }
     let rejected = snapshot_error(in uri.as_slice(), in docs, found, inout result);
     if rejected != Answer::AnsDeclined {

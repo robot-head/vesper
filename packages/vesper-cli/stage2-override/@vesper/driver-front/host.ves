@@ -42,7 +42,8 @@ use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, packag
 use @vesper/ast::merge::{ast_merge};
 use super::{error_word, io_error_text, read_args, step_run, step_vsys_run, value};
 use self::check::{CH_LF, report_text};
-use self::front::{report_of};
+use self::front::{expansion_map, expansion_source, report_of};
+use @vesper/driver::{remap_diagnostics_stream};
 
 // A pass the Rust-free vesper does not run yet.
 const NOT_YET: Str = "not yet in the Rust-free vesper (#2922)";
@@ -236,31 +237,39 @@ pub fn dh_close(inout s: HostSession) {}
 
 // `NOT_YET` as the failed pass's message.
 fn not_yet(inout s: HostSession) -> i64 {
-    s.text.clear();
-    s.text.extend(in NOT_YET.as_bytes());
+    not_yet_text(inout s.text)
+}
+
+fn not_yet_text(inout text: ChunkSeq[u8]) -> i64 {
+    text.clear();
+    text.extend(in NOT_YET.as_bytes());
     PASS_FAILED
 }
 
 // The check's diagnostics of the session's standalone source, from the
 // Vesper checker (@vesper/check-diagnostics, then the post-checks of
-// @vesper/check-lower-input for a clean front end); `NOT_YET` when it declines
-// the source, when the parse was a sugar expansion, or with the test
-// blocks included.
+// @vesper/check-lower-input for a clean front end). An expanded source
+// retains its original bytes for rendering mapped semantic diagnostics.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
         return check_package(inout s);
     }
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.include_tests {
         return not_yet(inout s);
     }
-    let text = match String::from_utf8(in s.source.as_slice()) {
+    let text = match session_text(in s) {
         Option::Some(t) => t,
         Option::None => return not_yet(inout s),
     };
     match checked_all(in text.as_str()) {
         CheckedFields::Fields(count, fields) => {
             s.count = count;
-            s.fields = fields;
+            s.fields = if count != 0 && s.expansion.len() != 0 {
+                let map = expansion_map(in s.expansion);
+                remap_diagnostics_stream(in map.as_slice(), in fields.as_slice())
+            } else {
+                fields
+            };
             PASS_DONE
         },
         CheckedFields::Declined(_) => not_yet(inout s),
@@ -290,6 +299,25 @@ fn check_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
 // session's text; `NOT_YET` when the collector declined the module (the
 // Rust session would encode its checked world).
 fn world_decls(inout s: HostSession, in arg: Slice[u8]) -> i64 {
+    // The driver only holds the parse for plain files. For a sugar file
+    // collect main and the interface from the same expanded AST we checked.
+    if arg.len() == 0 && !s.packaged && s.expansion.len() != 0 && !s.include_tests {
+        let text = match session_text(in s) {
+            Option::Some(t) => t,
+            Option::None => return not_yet(inout s),
+        };
+        let parsed = lower_source(in text.as_str()).ast;
+        if has_generator(in parsed) {
+            return not_yet(inout s);
+        }
+        return match decls_bytes_of(in text.as_str(), sink parsed) {
+            Option::Some(bytes) => {
+                s.text = bytes;
+                PASS_DONE
+            },
+            Option::None => not_yet(inout s),
+        };
+    }
     if arg.len() == 0 {
         return not_yet(inout s);
     }
@@ -464,6 +492,10 @@ fn session_text(in s: HostSession) -> Option[String] {
         let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
         return String::from_utf8(in joined.as_slice());
     }
+    if s.expansion.len() != 0 {
+        let source = expansion_source(in s.expansion);
+        return String::from_utf8(in source.as_slice());
+    }
     String::from_utf8(in s.source.as_slice())
 }
 
@@ -542,7 +574,7 @@ fn lowering_parse(in s: HostSession, in text: Str, generators: bool) -> Option[(
 // `lowering_module`, answering a single-file module with generators when
 // `generators` (the Lean extraction's world holds their frames).
 fn lowering_module_of(in s: HostSession, generators: bool) -> Lowering {
-    if s.expansion.len() != 0 || s.include_tests {
+    if s.include_tests {
         return Lowering::LowerDeclined;
     }
     let text = match session_text(in s) {
@@ -757,9 +789,7 @@ const LINEAR_CAPTURE_PREFIX: Str = "$generator_linear_capture_";
 fn has_linear_capture(in a: Ast) -> bool {
     for i in 0..a.names.len() {
         let text = name_text(in a, wrapping_u32(i));
-        if text.as_bytes().len() >= LINEAR_CAPTURE_PREFIX.as_bytes().len()
-            && starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes())
-        {
+        if starts_with_prefix(in text.as_bytes(), in LINEAR_CAPTURE_PREFIX.as_bytes()) {
             return true;
         }
     }
@@ -1374,9 +1404,7 @@ fn sorted_pairs(in pairs: Slice[u8], in starts: Slice[u64]) -> ChunkSeq[u8] {
     let mut width: u64 = 1;
     while width < n {
         merge_pair_runs(in pairs, in order.as_slice(), inout scratch.as_slice_mut(), width);
-        let previous = order;
-        order = scratch;
-        scratch = previous;
+        swap(inout order, inout scratch);
         width = pair_run_end(width, width, n);
     }
     let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1565,7 +1593,7 @@ fn check_joined_package(inout s: HostSession, in joined: Slice[u8]) -> i64 {
     };
     let fields = match s.merged.try_get(0) {
         Option::Some(merged) => checked_all_of(in text.as_str(), in merged),
-        Option::None => return not_yet(inout s),
+        Option::None => return not_yet_text(inout s.text),
     };
     match fields {
         CheckedFields::Fields(count, fields) => {
@@ -1645,13 +1673,13 @@ pub fn dh_lint_module_base(
         let te = wrapping_add(ts, text_len);
         at = te;
         let same = handle Fail[IoError] in {
-            let path = canonicalize_path(in files.as_slice()[ds..de]);
+            let path = canonicalize_path(in files[ds..de]);
             path.as_slice().eq(in file)
         } with {
             raise(_e, _) => false,
         };
         if same {
-            if base.is_some() || !files.as_slice()[ts..te].eq(in source) {
+            if base.is_some() || !files[ts..te].eq(in source) {
                 return Option::None;
             }
             base = Option::Some(start);
@@ -1890,7 +1918,7 @@ fn vsys_run(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     let mut scratch = String::new();
     let copy = match s.merged.try_get(0) {
         Option::Some(merged) => ast_clone_in_heap(in merged, inout scratch),
-        Option::None => return not_yet(inout s),
+        Option::None => return not_yet_text(inout s.text),
     };
     let joined = graph_text(in s.graph.as_slice(), GraphText::JoinedSource);
     let source = match String::from_utf8(in joined.as_slice()) {
@@ -1979,8 +2007,9 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
             let help_len = read_word(in stream, inout at);
             at = wrapping_add(at, help_len);
         }
-        if display == UNLOCATED_FILE.as_bytes() {
-            terminal.extend(in format_unlocated_error(in code, in message).as_slice());
+        if display.eq(in UNLOCATED_FILE.as_bytes()) {
+            let unlocated = format_unlocated_error(in code, in message);
+            terminal.extend(in unlocated.as_slice());
             continue;
         }
         let text = match graph_text_of(in files.as_slice(), in display) {
@@ -1991,7 +2020,8 @@ fn package_report(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
         put_u64(inout fields, ONE_DIAGNOSTIC);
         fields.extend(in stream[fields_start..at]);
         let report = report_of(in text.as_str(), in display, in fields, false);
-        terminal.extend(in report_text(in report.as_slice()).as_slice());
+        let rendered = report_text(in report.as_slice());
+        terminal.extend(in rendered.as_slice());
     }
     dh_print(STREAM_STDERR, in terminal.as_slice());
     wrapping_i64(s.count)
@@ -2163,7 +2193,8 @@ pub fn dh_assembled(
                 in fields,
                 false
             );
-            terminal.extend(in report_text(in report.as_slice()).as_slice());
+            let rendered = report_text(in report.as_slice());
+            terminal.extend(in rendered.as_slice());
         }
     }
     if s.quiet {

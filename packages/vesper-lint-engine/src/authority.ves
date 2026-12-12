@@ -1,8 +1,13 @@
 // L0401 consumes the checker's merged module, including dependency bodies.
-use @vesper/ast::{Ast, GenericNode, TYPE_NAMED, list_at, list_len, type_at, none};
+use @vesper/ast::{
+    Ast, FnNode, GenericNode, EX_CALL, EX_NAME, TYPE_NAMED, expr_at, list_at, list_len, type_at,
+    none
+};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/check-lower-input::{lint_name_bytes};
-use @vesper/check-lower-input::lint_surface::{lint_effect_node};
+use @vesper/check-lower-input::lint_surface::{
+    ITEM_FUNCTION, item_node, lint_effect_node, lint_effects_node, lint_fn_node
+};
 use @vesper-std/toml::{Doc, parse};
 
 pub const UNUSED_AUTHORITY: u64 = 401;
@@ -15,6 +20,7 @@ const STD_FS: u8 = 4;
 const STD_NET: u8 = 5;
 const STD_ENV: u8 = 6;
 const MAX_CAPABILITY: u8 = STD_ENV;
+const MAX_BRIDGE_WORK: u64 = 1000000;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -157,6 +163,150 @@ pub fn collect_authority(
     audit.complete
 }
 
+// Bridge capabilities are nominal. A concrete opaque library has its own
+// Ffi tag, even if its implementation uses the OS.
+fn record_bridge(in checked: Ast, name: u32, inout used: ChunkSeq[bool]) {
+    let host = lint_name_bytes(in checked, name);
+    if effect_item(in host.as_slice(), in "StdFs") {
+        let _ = used.try_set(widen_u64(FS_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_FS), true);
+    } else if effect_item(in host.as_slice(), in "StdNet") {
+        let _ = used.try_set(widen_u64(NET_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_NET), true);
+    } else if effect_item(in host.as_slice(), in "StdEnv") {
+        let _ = used.try_set(widen_u64(ENV_CAPABILITY), true);
+        let _ = used.try_set(widen_u64(STD_ENV), true);
+    }
+}
+
+copy struct BridgeParameter {
+    name: u32,
+    index: u64,
+    count: u64
+}
+
+fn bridge_parameter(in checked: Ast, f: FnNode, name: u32) -> Option[BridgeParameter] {
+    let count = list_len(in checked, f.generics);
+    for i in 0..count {
+        let slot = list_at(in checked, f.generics, i);
+        let formal = checked.generics.get(idx_from_raw[GenericNode](slot))?;
+        if !formal.row && formal.name == name {
+            return Option::Some(BridgeParameter { name: f.name, index: i, count });
+        }
+    }
+    Option::None
+}
+
+// Resolve the formal in its lexical function, never by spelling across
+// unrelated generic declarations. Only a normal top-level function has a
+// closed, enumerable set of direct call sites in the merged program.
+fn bridge_owner(in checked: Ast, effect: u32, variable: u32) -> Option[BridgeParameter] {
+    for id in checked.m_items.as_slice() {
+        let item = item_node(in checked, id);
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in checked, item.node);
+            let effects = lint_effects_node(in checked, f.effects);
+            for i in 0..list_len(in checked, effects.instances) {
+                if list_at(in checked, effects.instances, i) == effect {
+                    return bridge_parameter(in checked, f, variable);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn bridge_caller(in checked: Ast, start: u32, end: u32, variable: u32) -> Option[BridgeParameter] {
+    for id in checked.m_items.as_slice() {
+        let item = item_node(in checked, id);
+        if item.kind == ITEM_FUNCTION {
+            let f = lint_fn_node(in checked, item.node);
+            if f.start <= start && f.end >= end {
+                return bridge_parameter(in checked, f, variable);
+            }
+        }
+    }
+    Option::None
+}
+
+// Solve the reverse substitution graph. Each (function, formal) pair is
+// visited once per root, so recursive forwarding does not force a cutoff.
+// Keep open, exported, inferred or address-taken cases unavailable.
+fn resolve_bridge(
+    in checked: Ast,
+    root: BridgeParameter,
+    in variables: ChunkSeq[bool],
+    inout used: ChunkSeq[bool],
+    inout work: u64
+) -> bool {
+    let mut pending = ChunkSeq::new[BridgeParameter]();
+    pending.push(root);
+    let mut at: u64 = 0;
+    let mut concrete = false;
+    while at < pending.len() {
+        let slot = pending.try_get(at).unwrap_or(root);
+        at = wrapping_add(at, 1);
+        work = wrapping_add(work, wrapping_add(checked.exprs.len(), checked.m_public.len()));
+        if work > MAX_BRIDGE_WORK {
+            return false;
+        }
+        for public_name in checked.m_public.as_slice() {
+            if public_name == slot.name {
+                return false;
+            }
+        }
+        let mut calls: u64 = 0;
+        let mut references: u64 = 0;
+        for i in 0..checked.exprs.len() {
+            let expr = expr_at(in checked, wrapping_u32(i));
+            if expr.kind == EX_NAME && expr.a == slot.name {
+                references = wrapping_add(references, 1);
+            }
+            if expr.kind != EX_CALL {
+                continue;
+            }
+            let callee = expr_at(in checked, expr.a);
+            if callee.kind != EX_NAME || callee.a != slot.name {
+                continue;
+            }
+            if list_len(in checked, expr.b) != slot.count {
+                return false;
+            }
+            calls = wrapping_add(calls, 1);
+            let arg = type_at(in checked, list_at(in checked, expr.b, slot.index));
+            if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
+                return false;
+            }
+            if !variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
+                record_bridge(in checked, arg.a, inout used);
+                concrete = true;
+                continue;
+            }
+            work = wrapping_add(work, wrapping_add(checked.m_items.len(), pending.len()));
+            if work > MAX_BRIDGE_WORK {
+                return false;
+            }
+            let caller = match bridge_caller(in checked, expr.start, expr.end, arg.a) {
+                Option::Some(caller) => caller,
+                Option::None => return false,
+            };
+            let mut seen = false;
+            for previous in pending.as_slice() {
+                if previous.name == caller.name && previous.index == caller.index {
+                    seen = true;
+                }
+            }
+            if !seen {
+                pending.push(caller);
+            }
+        }
+        if calls == 0 || calls != references {
+            return false;
+        }
+    }
+    concrete
+}
+
 // Every function is a root for package authority, including private callbacks.
 // The union over all roots of their transitive rows equals the union of the
 // local rows over this closed graph, including recursive components. Effect
@@ -177,38 +327,33 @@ fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
         }
         let _ = variables.try_set(sym, true);
     }
+    let mut work: u64 = 0;
     for i in 0..checked.effect_nodes.len() {
         let effect = lint_effect_node(in checked, wrapping_u32(i));
         if effect.name == none() {
             return Option::None;
         }
         let name = lint_name_bytes(in checked, effect.name);
-        let mut code = effect_capability(in name.as_slice());
+        let code = effect_capability(in name.as_slice());
         if name.as_slice().eq(in "Ffi".as_bytes()) {
             if list_len(in checked, effect.args) != 1 {
                 return Option::None;
             }
             let arg = type_at(in checked, list_at(in checked, effect.args, 0));
-            if arg.kind != TYPE_NAMED
-                || arg.a == none()
-                || variables.try_get(widen_u64(arg.a)).unwrap_or(false)
-                || list_len(in checked, arg.b) != 0
-            {
+            if arg.kind != TYPE_NAMED || arg.a == none() || list_len(in checked, arg.b) != 0 {
                 return Option::None;
             }
-            let host = lint_name_bytes(in checked, arg.a);
-            // Bridge capabilities are nominal. A concrete opaque library
-            // has its own Ffi tag, even if its implementation uses the OS.
-            // Never infer a second declared effect from its symbol spelling.
-            if effect_item(in host.as_slice(), in "StdFs") {
-                code = FS_CAPABILITY;
-                let _ = used.try_set(widen_u64(STD_FS), true);
-            } else if effect_item(in host.as_slice(), in "StdNet") {
-                code = NET_CAPABILITY;
-                let _ = used.try_set(widen_u64(STD_NET), true);
-            } else if effect_item(in host.as_slice(), in "StdEnv") {
-                code = ENV_CAPABILITY;
-                let _ = used.try_set(widen_u64(STD_ENV), true);
+            if variables.try_get(widen_u64(arg.a)).unwrap_or(false) {
+                work = wrapping_add(work, checked.m_items.len());
+                if work > MAX_BRIDGE_WORK {
+                    return Option::None;
+                }
+                let slot = bridge_owner(in checked, wrapping_u32(i), arg.a)?;
+                if !resolve_bridge(in checked, slot, in variables, inout used, inout work) {
+                    return Option::None;
+                }
+            } else {
+                record_bridge(in checked, arg.a, inout used);
             }
         }
         if code != NO_CAPABILITY {
@@ -320,6 +465,26 @@ test {
             && unused.len() == 2
             && unused.try_get(0) == Option::Some(NET_CAPABILITY)
             && unused.try_get(1) == Option::Some(STD_ENV)
+    }
+
+    fn test_closed_generic_bridge_tracks_every_substitution() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Fs','Net','Env','Ffi[StdFs]']\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Ffi[L] {} copy struct StdFs {} copy struct StdNet {}\nfn leaf[L]() eff [Ffi[L]] {}\nfn forward[T]() eff [Ffi[T]] { leaf[T]() }\nfn first() eff [Ffi[StdFs]] { forward[StdFs]() }\nfn second() eff [Ffi[StdNet]] { forward[StdNet]() }"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.len() == 1
+            && unused.try_get(0) == Option::Some(ENV_CAPABILITY)
+    }
+
+    fn test_exported_bridge_is_open_even_with_known_callers() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "pub fn open[L]() eff [Ffi[L]] {} fn caller() eff [Ffi[StdFs]] { open[StdFs]() }"
+        );
+        let manifest = "[package]\ncapability_ceiling = ['Net']\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        !audit.complete && audit.unused.len() == 0
     }
 
     fn test_open_bridge_is_not_a_proof_of_absence() -> bool {
