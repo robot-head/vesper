@@ -611,6 +611,52 @@ fn port_matches_the_rust_io_uring_driver() {
 }
 
 #[test]
+fn registered_slots_are_local_and_return_on_terminal_completion() {
+    let Some(_reference) = open_reference(8) else {
+        return;
+    };
+    let mut worker = Port::<usize>::new(8).unwrap();
+    let capacity = worker.fixed_available();
+    if capacity == 0 {
+        eprintln!("kernel refused fixed buffer registration");
+        return;
+    }
+    let other = Port::<usize>::new(8).unwrap();
+    let independent = other.fixed_available();
+    let mut writers = Vec::new();
+    // One more than the registered capacity exercises the owned fallback.
+    for tag in 0..=capacity {
+        let (reader, writer) = pipe();
+        worker
+            .submit(Request {
+                file: reader,
+                buffer: vec![0; 4],
+                continuation: tag,
+                operation: Operation::Read,
+                offset: 0,
+            })
+            .map_err(|(e, _)| e)
+            .unwrap();
+        writers.push(writer);
+        assert_eq!(worker.fixed_available(), capacity.saturating_sub(tag + 1));
+    }
+    assert_eq!(other.fixed_available(), independent);
+    worker.cancel_all().unwrap();
+    assert_eq!(worker.fixed_available(), 0);
+    let mut released = Vec::new();
+    while worker.pending() > 0 {
+        for c in worker.poll(true).unwrap() {
+            assert!(c.result.is_err());
+            released.push(c.request.continuation);
+        }
+    }
+    released.sort_unstable();
+    assert_eq!(released, (0..=capacity).collect::<Vec<_>>());
+    assert_eq!(worker.fixed_available(), capacity);
+    eprintln!("validated {capacity} registered slots and one fallback");
+}
+
+#[test]
 fn shutdown_returns_every_owner_cancelled() {
     let Some(mut a) = open_reference(8) else {
         return;
