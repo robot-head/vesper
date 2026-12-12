@@ -4,7 +4,10 @@
 // declined by the engine, so the refusal texts are not needed here (the
 // full port with texts is @vesper/lsp-features `lint_preflight`).
 use @vesper/front::{Tokens};
-use @vesper/front::lex::{lex_raw, max_source_bytes, token_end};
+use @vesper/front::lex::{
+    lex_raw, lex_sugar_raw_with_limits, max_diagnostics, max_source_bytes, max_tokens, token_end
+};
+use @vesper/sugar::driver::{inspect_module_sugars};
 use @vesper/front::diag::{diags_new};
 use @vesper/front::kinds::{
     k_whitespace, k_comment, k_block_comment, k_upper, k_lower, k_if, k_l_paren, k_r_paren,
@@ -216,6 +219,32 @@ fn verdict(in bytes: Slice[u8], scoped: bool) -> u64 {
     let mut d = diags_new();
     let t = lex_raw(in bytes, inout d);
     if d.code.len() > 0 {
+        // Infix declarations quote their operator with backticks. Admit the
+        // surface lexer only after budgeting its tokens and confirming the
+        // module actually declares sugar.
+        if scoped {
+            let mut errors = diags_new();
+            let surface = lex_sugar_raw_with_limits(
+                in bytes,
+                inout errors,
+                bound,
+                max_tokens(),
+                max_diagnostics()
+            );
+            if !surface.rejected && !surface.limited && errors.code.len() == 0 {
+                let cost = budgets(in surface, scoped);
+                if cost != VERDICT_ADMITTED {
+                    return cost;
+                }
+                let mut source = ChunkSeq::new[u8]();
+                source.extend(in bytes);
+                if let Option::Some(module_info) = inspect_module_sugars(in source, true) {
+                    if module_info.has_sugar {
+                        return VERDICT_ADMITTED;
+                    }
+                }
+            }
+        }
         return VERDICT_LEXICAL;
     }
     if !scoped && t.kind.len() > MAX_TOKENS {
@@ -238,6 +267,13 @@ pub fn preflight_admits(in bytes: Slice[u8]) -> bool {
 }
 
 test {
+    fn test_operator_surface_preflight() -> bool {
+        let decl = "pub sugar pair: infix(`|>`, pipeline, left) { rule ($x:expr |> $f:ident) => { $f($x) } }";
+        package_verdict(in decl.as_bytes()) == VERDICT_ADMITTED
+            && package_verdict(in "fn bad() { ` }".as_bytes()) == VERDICT_LEXICAL
+            && preflight_verdict(in decl.as_bytes()) == VERDICT_LEXICAL
+    }
+
     fn test_sibling_conditions_do_not_consume_recursive_stack() -> bool {
         let mut source = ChunkSeq::new[u8]();
         source.extend(in "fn choose(x: bool) -> bool { ".as_bytes());
