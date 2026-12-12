@@ -10,6 +10,11 @@ reported 206 code blocks, including 43 Lean listings. The new Section 19.7
 listing cites the fresh-spelling theorem in `SugarFoldAndClippySafety`.
 The Tempest history listings now cite `TempestHistory`.
 
+Both `aspect manuscript test` and `aspect manuscript verify` passed on
+this edition. The verifier confirmed preservation of all 206 code blocks,
+audited 41 cited Lean modules and 85 matrix theorems, and reported no
+layout errors.
+
 ## Earlier Appendix A correspondence and publication
 
 Both `aspect manuscript test` and `aspect manuscript verify` passed on
