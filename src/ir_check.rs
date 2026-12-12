@@ -1020,7 +1020,10 @@ impl<'a> Flow<'a> {
                             .world
                             .initializers
                             .contains(&(i.span.start, i.span.end));
-                    if !initialization && self.mode(&t) == Mode::Linear {
+                    if !initialization
+                        && self.mode(&t) == Mode::Linear
+                        && !self.world.contracts.out_param(&self.function.name, &p.root)
+                    {
                         self.caused(
                             "IR assignment overwrites a linear obligation",
                             i.span.clone(),

@@ -8,13 +8,21 @@ use @vesper/ast::{
 use @vesper/check-collect::{name_text};
 use @vesper/check-data::types::{TyPass};
 use @vesper/check-data::util::{n32};
-use @vesper/check-data::names::{OUT_INITIALIZE, OUT_STORAGE, PULSE_SCOPE, PULSE_ARMS, names_new};
-use @vesper/check-data::world::{known_new};
+use @vesper/check-data::names::{OUT_INITIALIZE, OUT_STORAGE, PULSE_SCOPE, PULSE_ARMS};
 use @vesper-std/arena::{idx_from_raw};
 use self::gate_diagnostic::{GateDiagnostic, GateReason, reject_gate};
 use self::projections::{overlaps};
 
 pub fn check_out_dest(in a: Ast, inout result: Option[GateDiagnostic]) -> bool {
+    if let Option::Some(marker) = a.names.lookup(in OUT_STORAGE) {
+        for i in 0..a.exprs.len() {
+            let e = expr_at(in a, n32(i));
+            if e.kind == EX_UNARY && e.a == marker.id() {
+                reject_out_dest(inout result, e.start, e.end);
+                return true;
+            }
+        }
+    }
     let selector = match a.names.lookup(in PARAM_INDEX_SELECTOR_NAME) {
         Option::Some(symbol) => symbol.id(),
         Option::None => none(),
@@ -81,7 +89,6 @@ const ASSIGN: u8 = 12;
 const CLOSURE: u8 = 15;
 const RETURN: u8 = 21;
 const BIND: u8 = 2;
-const COPY: u8 = 0;
 const DEPTH_LIMIT: u64 = 32;
 // The compiler's checked field-schema budget (out_tree::Limits).
 const MAX_LAYOUT_NODES: u64 = 4096;
@@ -115,6 +122,7 @@ fn slice_type(in a: Ast, ty: u32) -> bool {
 
 struct Layout {
     slice: bool,
+    local: bool,
     params: u32,
     start: u32,
     end: u32,
@@ -203,6 +211,7 @@ fn layout(
 // function must be the base of an approved write. This also excludes
 // reads buried inside RHS expressions, closures or a loop back-edge.
 struct Writes {
+    equalities: ChunkSeq[u32],
     initialized: ChunkSeq[u8],
     approved: ChunkSeq[u32],
     duplicate: u32,
@@ -211,6 +220,18 @@ struct Writes {
 }
 
 fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Option[u64] {
+    access_leaves(in a, in tree, expr, inout writes, true)
+}
+
+// Before a local is complete, only an explicitly shared argument can
+// borrow an already initialized sibling. An out parameter stays write-only.
+fn access_leaves(
+    in a: Ast,
+    in tree: Layout,
+    expr: u32,
+    inout writes: Writes,
+    write: bool
+) -> Option[u64] {
     let mut root = expr;
     let mut fields = ChunkSeq::new[u32]();
     loop {
@@ -246,9 +267,18 @@ fn initialize(in a: Ast, in tree: Layout, expr: u32, inout writes: Writes) -> Op
         }
         node = next;
     }
-    writes.approved.push(root);
     let start = tree.first.try_get(node)?;
     let end = tree.limit.try_get(node)?;
+    if !write {
+        for i in start..end {
+            if writes.initialized.try_get(i)? != 1 {
+                return Option::Some(0);
+            }
+        }
+        writes.approved.push(root);
+        return Option::Some(0);
+    }
+    writes.approved.push(root);
     for i in start..end {
         if writes.initialized.try_get(i)? != 0 {
             writes.duplicate = expr;
@@ -267,7 +297,35 @@ const INDEX: u8 = 8;
 const HALF_OPEN: Str = "..";
 const LENGTH: Str = "len";
 
-fn same_cut(in a: Ast, in tree: Layout, left: ExprNode, right: ExprNode) -> bool {
+const CUT_EQUAL: Str = "==";
+const CUT_UNEQUAL: Str = "!=";
+
+// An inequality suffices for separated loans but cannot discharge an out
+// obligation. Require exact equality at the two ends of a partition.
+fn same_cut(
+    in a: Ast,
+    in tree: Layout,
+    in writes: Writes,
+    left: ExprNode,
+    right: ExprNode
+) -> bool {
+    if identical_cut(in a, in tree, left, right) {
+        return true;
+    }
+    for id in writes.equalities {
+        let test = expr_at(in a, id);
+        let x = expr_at(in a, test.b);
+        let y = expr_at(in a, test.c);
+        if (identical_cut(in a, in tree, left, x) && identical_cut(in a, in tree, right, y))
+            || (identical_cut(in a, in tree, left, y) && identical_cut(in a, in tree, right, x))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn identical_cut(in a: Ast, in tree: Layout, left: ExprNode, right: ExprNode) -> bool {
     if left.kind != right.kind {
         return false;
     }
@@ -285,13 +343,28 @@ fn same_cut(in a: Ast, in tree: Layout, left: ExprNode, right: ExprNode) -> bool
     if left.kind != EX_NAME || left.a != right.a {
         return false;
     }
-    // Neither child can redefine the cut or change it after lending.
+    // The cut is a shared parameter or a single immutable local declared
+    // before both ranges. Reject shadowing, including inside either child.
+    let mut local = none();
     for i in 0..a.pats.len() {
         if let Option::Some(p) = a.pats.at(i) {
             if p.kind == BIND && p.a == left.a && p.start >= tree.start && p.end <= tree.end {
-                return false;
+                if local != none() || p.end > left.start || p.end > right.start {
+                    return false;
+                }
+                local = n32(i);
             }
         }
+    }
+    if local != none() {
+        for i in 0..a.stmts.len() {
+            if let Option::Some(stmt) = a.stmts.at(i) {
+                if stmt.kind == LET && stmt.pat == local {
+                    return !stmt.mutable;
+                }
+            }
+        }
+        return false;
     }
     for k in 0..list_len(in a, tree.params) {
         let id = idx_from_raw[ParamNode](list_at(in a, tree.params, k));
@@ -336,34 +409,43 @@ fn forward_slice(
     if state.written != 0 || range.kind != EX_BINARY || !named(in a, range.a, HALF_OPEN) {
         return Option::None;
     }
+    let lower = expr_at(in a, range.b);
+    let upper = expr_at(in a, range.c);
+    if lower.kind == EX_LITERAL
+        && upper.kind == EX_LITERAL
+        && lit_at(in a, lower.a).bits > lit_at(in a, upper.a).bits
+    {
+        return Option::None;
+    }
     let mut result = state;
-    let mut lo = expr_at(in a, range.b);
-    let mut hi = expr_at(in a, range.c);
+    let mut lo = range.b;
+    let mut hi = range.c;
     if state.pending != none() {
-        let first = expr_at(in a, state.pending);
-        if same_cut(in a, in tree, expr_at(in a, first.c), lo) {
-            lo = expr_at(in a, first.b);
-        } else if same_cut(in a, in tree, hi, expr_at(in a, first.b)) {
-            hi = expr_at(in a, first.c);
+        if same_cut(in a, in tree, in writes, expr_at(in a, state.upper), lower) {
+            lo = state.pending;
+        } else if same_cut(in a, in tree, in writes, upper, expr_at(in a, state.pending)) {
+            hi = state.upper;
         } else {
             return Option::None;
         }
-    } else if !covers_slice(in a, in tree, lo, hi) {
+    }
+    let end = expr_at(in a, hi);
+    if !covers_slice(in a, in tree, expr_at(in a, lo), end) {
         writes.approved.push(place.a);
-        result.pending = place.b;
+        result.pending = lo;
+        result.upper = hi;
         return Option::Some(result);
     }
-    if !covers_slice(in a, in tree, lo, hi) {
-        return Option::None;
-    }
-    writes.approved.push(expr_at(in a, hi.a).a);
+    writes.approved.push(expr_at(in a, end.a).a);
     result.written = initialize(in a, in tree, place.a, inout writes)?;
     result.pending = none();
+    result.upper = none();
     Option::Some(result)
 }
 
 copy struct Flow {
     pending: u32,
+    upper: u32,
     written: u64,
     live: bool
 }
@@ -519,7 +601,17 @@ fn walk(
             };
             writes.initialized.clear();
             writes.initialized.extend(in before.as_slice());
+            let mark = writes.equalities.len();
+            if e.kind == EX_IF {
+                let test = expr_at(in a, e.a);
+                if test.kind == EX_BINARY
+                    && named(in a, test.a, if k == 0 { CUT_EQUAL } else { CUT_UNEQUAL })
+                {
+                    writes.equalities.push(e.a);
+                }
+            }
             let exit = walk(in a, in tree, arm, incoming, inout writes, next)?;
+            writes.equalities.truncate(mark);
             if !exit.live {
                 continue;
             }
@@ -527,6 +619,7 @@ fn walk(
                 result = exit;
                 joined.extend(in writes.initialized.as_slice());
             } else if result.pending != exit.pending
+                || result.upper != exit.upper
                 || !same_leaves(in joined.as_slice(), in writes.initialized.as_slice())
             {
                 return Option::None;
@@ -565,6 +658,12 @@ fn walk(
         for i in 0..list_len(in a, e.c) {
             let arg = a.args.get(idx_from_raw[ArgNode](list_at(in a, e.c, i)))?;
             if arg.pass != TyPass::Out {
+                if tree.local
+                    && arg.pass == TyPass::In
+                    && expr_at(in a, arg.expr).kind == EX_FIELD
+                {
+                    let _ = access_leaves(in a, in tree, arg.expr, inout writes, false)?;
+                }
                 result = walk(in a, in tree, arg.expr, result, inout writes, next)?;
                 if !result.live {
                     return Option::Some(result);
@@ -681,6 +780,7 @@ fn unexpected(in a: Ast, param: u32, body: ExprNode, in writes: Writes) -> Optio
 fn empty_layout() -> Layout {
     Layout {
         slice: false,
+        local: false,
         params: none(),
         start: 0,
         end: 0,
@@ -697,6 +797,7 @@ fn writes_new(full: u64) -> Writes {
     let mut initialized = ChunkSeq::new[u8]();
     initialized.resize(full, 0);
     Writes {
+        equalities: ChunkSeq::new[u32](),
         initialized,
         approved: ChunkSeq::new[u32](),
         duplicate: none(),
@@ -714,6 +815,7 @@ const LET: u8 = 1;
 fn local_destinations(
     in a: Ast,
     id: u32,
+    marker: u32,
     inout storage: ChunkSeq[u32],
     inout proven: ChunkSeq[u32]
 ) -> Option[Destinations] {
@@ -733,7 +835,9 @@ fn local_destinations(
                 continue;
             }
             let value = expr_at(in a, stmt.value);
-            if value.kind != EX_NAME || value.a != id {
+            if !(value.kind == EX_NAME && value.a == id)
+                && !(value.kind == EX_UNARY && value.a == marker)
+            {
                 continue;
             }
             let pat = pat_at(in a, stmt.pat);
@@ -741,12 +845,13 @@ fn local_destinations(
                 return Option::Some(Destinations::OutAccess(stmt.value, false));
             }
             let mut tree = empty_layout();
+            tree.local = true;
             let full = match layout(in a, pat.a, stmt.ty, none(), 0, inout tree) {
                 Option::Some(n) => n,
                 Option::None => return Option::Some(Destinations::OutUnsupported),
             };
             let mut writes = writes_new(full);
-            let mut state = Flow { pending: none(), written: 0, live: true };
+            let mut state = Flow { pending: none(), upper: none(), written: 0, live: true };
             let mut span = block;
             span.start = value.end;
             for j in wrapping_add(si, 1)..wrapping_add(n, 1) {
@@ -801,21 +906,6 @@ fn local_destinations(
     Option::None
 }
 
-fn needs_storage(in a: Ast, ty: u32) -> bool {
-    let name = type_name(in a, ty);
-    for i in 0..a.adts.len() {
-        if let Option::Some(adt) = a.adts.at(i) {
-            if adt.name == name {
-                return adt.mode != COPY;
-            }
-        }
-    }
-    let mut names = names_new();
-    let known = known_new(inout names);
-    let text = name_text(in a, name);
-    !known.is_scalar(names.lookup(in text.as_bytes()))
-}
-
 fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
     let mut root = id;
     while expr_at(in a, root).kind == EX_FIELD {
@@ -835,14 +925,14 @@ fn proven_destination(in a: Ast, id: u32, in proven: ChunkSeq[u32]) -> bool {
 pub struct DestinationFormals {
     names: ChunkSeq[String],
     slots: ChunkSeq[u64],
-    owned: ChunkSeq[bool]
+    needs_storage: ChunkSeq[bool]
 }
 
 pub fn destination_formals() -> DestinationFormals {
     DestinationFormals {
         names: ChunkSeq::new[String](),
         slots: ChunkSeq::new[u64](),
-        owned: ChunkSeq::new[bool]()
+        needs_storage: ChunkSeq::new[bool]()
     }
 }
 
@@ -855,12 +945,38 @@ pub fn collect_destinations(in a: Ast, inout formals: DestinationFormals) {
                     if p.pass == TyPass::Out {
                         formals.names.push(name_text(in a, f.name));
                         formals.slots.push(k);
-                        formals.owned.push(!slice_type(in a, p.ty) && needs_storage(in a, p.ty));
+                        formals.needs_storage.push(!slice_type(in a, p.ty));
                     }
                 }
             }
         }
     }
+}
+
+// Package names have been resolved, but lexical names stay local. A
+// function parameter in another module cannot refer to an out callee
+// merely because it has the same spelling as its short name.
+fn local_callable(in a: Ast, name: ExprNode) -> bool {
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            if f.body == none() {
+                continue;
+            }
+            let body = expr_at(in a, f.body);
+            if name.start < body.start || name.end > body.end {
+                continue;
+            }
+            for j in 0..list_len(in a, f.params) {
+                let key = idx_from_raw[ParamNode](list_at(in a, f.params, j));
+                if let Option::Some(p) = a.params.get(key) {
+                    if p.name == name.a {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 fn calls_match(
@@ -889,7 +1005,7 @@ fn calls_match(
         let call = expr_at(in a, n32(i));
         if call.kind == EX_NAME {
             for name in names {
-                if name == call.a {
+                if name == call.a && !local_callable(in a, call) {
                     references = wrapping_add(references, 1);
                     break;
                 }
@@ -904,7 +1020,7 @@ fn calls_match(
         }
         let mut matched = false;
         for k in 0..names.len() {
-            if names.try_get(k) != Option::Some(target.a) {
+            if names.try_get(k) != Option::Some(target.a) || local_callable(in a, target) {
                 continue;
             }
             let slot = formals.slots.try_get(k).unwrap_or(list_len(in a, call.c));
@@ -915,7 +1031,7 @@ fn calls_match(
             match a.args.get(id) {
                 Option::Some(arg) => {
                     if arg.pass != TyPass::Out
-                        || (formals.owned.try_get(k).unwrap_or(true)
+                        || (formals.needs_storage.try_get(k).unwrap_or(true)
                             && !proven_destination(in a, arg.expr, in proven))
                     {
                         return false;
@@ -1019,10 +1135,19 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     }
     let mut storage = ChunkSeq::new[u32]();
     let mut proven = ChunkSeq::new[u32]();
-    if let Option::Some(sym) = a.names.lookup(in UNINIT) {
+    let explicit = match a.names.lookup(in UNINIT) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
+    let implicit = match a.names.lookup(in OUT_STORAGE) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    };
+    if explicit != none() || implicit != none() {
         if let Option::Some(problem) = local_destinations(
             in a,
-            sym.id(),
+            explicit,
+            implicit,
             inout storage,
             inout proven
         ) {
@@ -1053,7 +1178,7 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
                         Option::None => return Destinations::OutUnsupported,
                     };
                     let mut writes = writes_new(full);
-                    let entry = Flow { pending: none(), written: 0, live: true };
+                    let entry = Flow { pending: none(), upper: none(), written: 0, live: true };
                     let body = expr_at(in a, f.body);
                     tree.params = f.params;
                     tree.start = body.start;
@@ -1102,6 +1227,8 @@ pub fn destinations_with_formals(in a: Ast, in formals: DestinationFormals) -> D
     }
     for site in storage {
         let mut value = expr_at(in a, site);
+        value.kind = EX_NAME;
+        value.b = none();
         value.a = lowered.names.intern(in OUT_STORAGE).id();
         lowered.exprs.set(idx_from_raw[ExprNode](site), value);
     }

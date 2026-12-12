@@ -142,6 +142,22 @@ pub fn main()->u64{
     let (x,y)=par {meet(in a,in b)} and {meet(in b,in a)};
     wrapping_add(x,y)
 }"#;
+    const EFFECT_HANDSHAKE: &str = r#"use @vesper-std/core::pulse::{par};
+linear effect Read {fn answer()->u64;}
+fn meet(in mine:Atomic[u64],in other:Atomic[u64])->u64 eff [Read] {
+    mine.store(Read::answer(),MemoryOrder::Release);
+    let mut spins=10000000u64;
+    while spins>0 && other.load(MemoryOrder::Acquire)==0 {spins=wrapping_sub(spins,1);};
+    other.load(MemoryOrder::Acquire)
+}
+pub fn main()->u64{
+    let a:Atomic[u64]=Atomic::new(0);let b:Atomic[u64]=Atomic::new(0);
+    let half=21u64;
+    handle Read in {
+    let (x,y)=par {meet(in a,in b)} and {meet(in b,in a)};
+    wrapping_add(x,y)
+    } with {return value=>value,answer(resume)=>resume(half),}
+}"#;
     let fixture = Fixture::new(HANDSHAKE);
     let package = fixture.dir.join("program");
     fs::create_dir_all(package.join("src")).unwrap();
@@ -162,19 +178,69 @@ pub fn main()->u64{
     // On the serial control schedule only one child observes its peer's
     // store. With overlap both must observe it before the bounded wait ends.
     for (workers, expected) in [("1", "21\n"), ("2", "42\n")] {
-        let result = run(HANDSHAKE, "jit", workers);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(result.stdout, expected.as_bytes(), "workers={workers}");
+        for source in [HANDSHAKE, EFFECT_HANDSHAKE] {
+            let result = run(source, "jit", workers);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                result.stdout,
+                expected.as_bytes(),
+                "{source}, workers={workers}"
+            );
+        }
     }
     let branch = CHANNEL.replace(
         "close sink ch;",
         "if n==42 {close sink ch;} else {close sink ch;};",
     );
     for source in [
+        r#"use @vesper-std/core::pulse::{within, Clock, Cancel};
+fn after_checkpoint() -> u64 eff [Fail[u64]] {
+    Fail::raise(99u64);
+    0u64
+}
+fn nested(outer: u64, middle: u64, inner: u64) -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within outer.ms() {
+                within middle.ms() {
+                    within inner.ms() {
+                        Cancel::check();
+                        after_checkpoint()
+                    } on_timeout { 3u64 }
+                } on_timeout { 7u64 }
+            } on_timeout { 42u64 }
+        } with {
+            return (v, tick) => v,
+            now(tick, resume) => resume(tick, wrapping_add(tick, 1)),
+        }
+    } with { return v => v, raise(e, _) => e, }
+}
+fn two() -> u64 {
+    handle Fail[u64] in {
+        handle Clock state tick = 0 in {
+            within 20.ms() { within 1.ms() {Cancel::check();after_checkpoint()} on_timeout { 7u64 } } on_timeout { 42u64 }
+        } with {return (v, tick) => v, now(tick, resume) => resume(tick, wrapping_add(tick, 1)),}
+    } with { return v => v, raise(e, _) => e, }
+}
+pub fn main() -> u64 {
+    if two() == 7 && nested(20, 2, 20) == 7 && nested(3, 2, 1) == 42 && nested(20, 20, 1) == 3
+        && nested(20, 0, 20) == 7 && nested(0, 20, 20) == 42 && nested(20, 20, 20) == 99
+    { 42 } else { 0 }
+}"#,
+        r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#,
+        r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;p.right=42;put(out p.left, in p.right); p.left}"#,
+        r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64;f(out s);s}"#,
         REGISTER,
         &branch,
         r#"use @vesper-std/core::pulse::{par};
@@ -354,6 +420,26 @@ fn put(out p:Slice[u64], n:u64){p.fill(n);p.fill(n);}
 pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
 let (_,_) = par {put(out s[0..1],19)} and {put(out s[1..2],23)};
 wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),"E1595"),
+        (r#"use @vesper-std/core::pulse::{Clock,Cancel,Pulse};
+sugar hidden:expr emits eff [Clock] {
+    rule(hidden $body:block)=>{Pulse::timed(|| {
+        handle Cancel in { let v=$body; Cancel::check(); v }
+        with {return v=>v, check(resume)=>resume(()),}
+    })}
+}
+pub fn main()->u64{handle Clock state tick=0 in {
+hidden {42u64}
+} with {return (v,tick)=>v, now(tick,resume)=>resume(tick,wrapping_add(tick,1)),}}"#.to_owned(),"E0144"),
+        (r#"use @vesper-std/core::pulse::{par};
+fn put(out p:Slice[u64], n:u64){p.fill(n);}
+fn split(out s:Slice[u64], in pivot:u64) {let mut mid=pivot;let (_,_) = par {put(out s[0..mid],19)} and {put(out s[mid..s.len()],23)};}
+pub fn main()->u64 {let mut s=ChunkSeq::new[u64]();s.push(0);s.push(0);
+split(out s[0..2],1);
+wrapping_add(s.try_get(0).unwrap_or(0),s.try_get(1).unwrap_or(0))}"#.to_owned(),"E1595"),
+        (r#"copy struct Pair { left: u64, right:u64 }
+fn put(out dst:u64, in v:u64) { dst=v; }
+pub fn main()->u64 {let mut p:Pair=uninit;put(out p.left, in p.right);p.right=42; p.left}"#.to_owned(),"E1595"),
+        (r#"fn f(out x:u64){x=42;} pub fn main()->u64{let mut s:u64=2;f(out s);s}"#.to_owned(),"E1595"),
         (r#"use @vesper-std/core::pulse::{within,Clock,Cancel};
 linear effect Trace {fn trace()->u64;}
 pub fn main()->u64{handle Clock state tick=0 in {

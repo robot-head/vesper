@@ -4,7 +4,7 @@
 use @vesper/ast::{ArgNode, Ast, ExprNode, FnNode, ItemNode, expr_at, list_at, list_len, none};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-data::input::{Ctx};
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, PULSE_CANCEL};
 use @vesper/check-data::types::{EffNode, TyKind, TyMode, TyPass, Types, default_type};
 use self::codegen_policy::{CodegenBounds, permits_codegen_row};
 use @vesper/check-core-typing::ints::{Lit as IntLit, fits, int_bits, int_unsigned};
@@ -747,13 +747,34 @@ pub fn effect_failure(
     site: PolicySpan,
     actual: u32
 ) -> u64 {
+    scoped_effect_failure(in names, in types, in src, site, actual, Option::None)
+}
+
+pub fn scoped_effect_failure(
+    in names: Names,
+    in types: Types,
+    in src: PolicyInputs,
+    site: PolicySpan,
+    actual: u32,
+    timer: Option[PolicySpan]
+) -> u64 {
     for i in 0..src.policies.regions.len() {
         match src.policies.regions.try_get(i) {
             Option::Some(region) => {
                 if contains(region.span, site) && !caller_supplied(in src.policies, region, site) {
                     match src.rows.try_get(i) {
                         Option::Some(declared) => {
-                            if !permits_effects(in names, in types, declared, actual) {
+                            let local = match timer {
+                                Option::Some(scope) => contains(region.span, scope),
+                                Option::None => false,
+                            };
+                            if !permits_scoped_effects(
+                                in names,
+                                in types,
+                                declared,
+                                actual,
+                                local
+                            ) {
                                 return policy_fault(PolicyFailureKind::Effect, i);
                             }
                         },
@@ -1116,7 +1137,12 @@ pub fn primitive_failure(
             continue;
         }
         if call.kind == IR_CLOSURE {
-            if caller_block_closure(inout ctx, in a, in src, site, eid, in checked_calls) {
+            // The type checker also records timer callbacks with an
+            // explicit lexical handler. Their authored operations are
+            // checked individually, including the clock and recovery.
+            if checked_calls.try_get(eid).unwrap_or(false)
+                || caller_block_closure(inout ctx, in a, in src, site, eid, in checked_calls)
+            {
                 continue;
             }
             return unresolved_operation(in src, site);
@@ -1434,6 +1460,16 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
 // with the enclosing function's permissions. Caller holes are handled by
 // the region lookup before any call to this predicate.
 pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u32) -> bool {
+    permits_scoped_effects(in names, in types, allowed, actual, false)
+}
+
+fn permits_scoped_effects(
+    in names: Names,
+    in types: Types,
+    allowed: u32,
+    actual: u32,
+    timer: bool
+) -> bool {
     if widen_u64(allowed) >= types.rows.len() || widen_u64(actual) >= types.rows.len() {
         return false;
     }
@@ -1444,7 +1480,7 @@ pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u
     }
     for i in 0..widen_u64(b.n) {
         let got = types.effect_at(wrapping_add(widen_u64(b.a), i));
-        let mut found = false;
+        let mut found = timer && got.n == 0 && names.spells(got.name, in PULSE_CANCEL.as_bytes());
         for k in 0..widen_u64(a.n) {
             let cap = types.effect_at(wrapping_add(widen_u64(a.a), k));
             if same_effect(in names, in types, cap, got) {

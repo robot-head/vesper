@@ -312,7 +312,7 @@ impl Tally {
 #[test]
 fn complete_out_destinations_match_rust() {
     for source in [
-        "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t=T{x:0,y:0}; init(out t); t.x}",
+        "copy struct T {x:u64,y:u64} fn init(out r:T) {r.x=1;r.y=2;} fn main() -> u64 {let mut t:T=uninit; init(out t); t.x}",
         "copy struct T {x:u64,y:u64} copy struct U {t:T} fn init(out u:U,b:bool) {if b {u.t.x=1;} else {u.t.x=2;} u.t.y=3;}",
         "fn init(out x:u64) {x=2;} fn forward(out y:u64) {init(out y);}",
     ] {
@@ -399,6 +399,41 @@ fn region_rewinds_match_rust() {
     let source = std::fs::read_to_string(repo().join(REWIND_FIXTURES[0])).unwrap();
     let diagnostics = rust(&source).unwrap();
     assert!(diagnostics.iter().any(|d| d.code == "E0796"));
+}
+
+#[test]
+fn boxed_stream_item_is_the_trait_argument() {
+    const SOURCE: &str = r#"affine struct Source { ready: bool }
+trait Stream[T] { fn next(inout self) -> Option[T]; }
+impl Stream[i64] for Source {
+    fn next(inout self) -> Option[i64] {
+        if !self.ready { return Option::None; }
+        self.ready = false;
+        Option::Some(42)
+    }
+}
+fn main() -> i64 {
+    let source: Box[dyn Stream[i64]] = Box::new(Source { ready: true });
+    let mut total = 0;
+    for item in source { total = wrapping_add(total, item); }
+    total
+}"#;
+    for source in [SOURCE.to_owned(), SOURCE.replace("i64", "u64")] {
+        let diagnostics = rust(&source).unwrap();
+        assert!(diagnostics.is_empty());
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
+    for source in [
+        SOURCE.replace("dyn Stream[i64]", "dyn Stream[bool]"),
+        SOURCE
+            .replace("main() -> i64", "main() -> u64")
+            .replace("total = 0;", "total = 0u64;"),
+    ] {
+        let diagnostics = rust(&source).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "E0200");
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)));
+    }
 }
 
 #[test]

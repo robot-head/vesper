@@ -708,6 +708,9 @@ pub struct Ck {
     field_base_types: ChunkSeq[u32],
     // Mutable places and calls that do not borrow, tracked separately.
     frozen_facts: ChunkSeq[u8],
+    // The checker diagnoses an unknown selector without entering its
+    // body. Later ownership passes must honor that same lexical boundary.
+    rejected_clauses: ChunkSeq[u32],
     // expression id -> the binder start of the binding a name or place root
     // resolves to (`NONE64`: unresolved)
     ex_sites: ChunkSeq[u64],
@@ -934,6 +937,7 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         ex_types: ChunkSeq::new[u32](),
         field_base_types: ChunkSeq::new[u32](),
         frozen_facts: ChunkSeq::new[u8](),
+        rejected_clauses: ChunkSeq::new[u32](),
         ex_sites: ChunkSeq::new[u64](),
         region_ops: ChunkSeq::new[u64](),
         shared_view_args: ChunkSeq::new[bool](),
@@ -3138,6 +3142,17 @@ fn probe_update(
     found
 }
 
+// `fip::active` for the constructed ADT: the built-in `Box[T]` prelude (no
+// source span, one generic, one variant), not a user struct of that name.
+fn is_prelude_box(inout ck: Ck, adt: Adt) -> bool {
+    if !adt.span_zero || adt.is_enum || adt.gn != 1 || adt.vn != 1 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(adt.name, inout text);
+    text_is(in text, BOX_HEAD)
+}
+
 // `Checker::construct`.
 fn construct(
     inout ck: Ck,
@@ -3165,6 +3180,14 @@ fn construct(
     }
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     let variant = ck.ctx.world.variant(ctor & 4294967295);
+    if is_prelude_box(inout ck, adt) {
+        error(
+            inout ck,
+            "E0800 Box[T] must be constructed with Box::new or Box::new_in_caller",
+            start,
+            end
+        );
+    }
     let generics = generic_names(in ck, adt);
     // A struct update's base is the last field; the others are replacements.
     let base = update_base(in ck, in fields, in values);
@@ -6440,6 +6463,15 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     }
     let mut f = inherent_index(inout ck, ty, method);
     let mut inherent = true;
+    let mut application = NONE32;
+    if f == NONE32 && pass == P_INOUT {
+        f = boxed_stub(inout ck, ty, method);
+        if f != NONE32 {
+            let object = boxed_object(in ck, ty);
+            application = item(in ck.ctx.types, w(ck.ctx.types.node(object).a));
+            inherent = false;
+        }
+    }
     if f == NONE32 {
         // A sequence, slice or array is iterated before any stream is looked for.
         if is_seq(in ck, ty) || is_slice(in ck, ty) || array_element(in ck, ty) != NONE32 {
@@ -6480,6 +6512,17 @@ fn stream_method(inout ck: Ck, ty: u32, method: u32, pass: u8, loop_start: u64, 
     let mut vars = vars_new();
     let known = ck.ctx.world.k;
     infer(inout ck.ctx.types, known, param.ty, ty, in generics, inout vars);
+    if application != NONE32 {
+        // The stub takes Self followed by the object's trait arguments.
+        // Fix them before substituting the item type, as for a direct call.
+        let tr = ck.ctx.types.node(application);
+        if generics.len() != inc(w(tr.n)) {
+            return NONE32;
+        }
+        for i in 0..w(tr.n) {
+            vars.set(u32_at(in generics, inc(i)), item(in ck.ctx.types, add(w(tr.a), i)));
+        }
+    }
     for i in 0..generics.len() {
         if vars.get(u32_at(in generics, i)) == NONE32 {
             return NONE32;
