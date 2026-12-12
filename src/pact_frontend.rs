@@ -130,7 +130,10 @@ pub(crate) fn check_source_module(
     retained: Option<&mut Option<crate::ir::Program>>,
 ) -> Checked {
     // Call-site region arguments become region-specialized clones first.
-    match crate::regions::generics::specialize(module) {
+    match crate::regions::generics::specialize(module).and_then(|regions| match regions {
+        Some(_) => Ok(regions),
+        None => crate::vector::profiles::specialize(module),
+    }) {
         Ok(Some(specialized)) => {
             let mut checked = check_source_module(&specialized.module, retained);
             specialized.relocate(&mut checked.diagnostics);
@@ -189,6 +192,27 @@ fn check_prepared_package(
     identity: &PackageIdentity,
     options: &FrontendOptions,
 ) -> FrontendChecked {
+    match crate::vector::profiles::specialize(module) {
+        Ok(Some(specialized)) => {
+            let mut out = check_prepared_package(&specialized.module, identity, options);
+            specialized.relocate(&mut out.checked.diagnostics);
+            return out;
+        }
+        Ok(None) => {}
+        Err(diagnostics) => {
+            return FrontendChecked {
+                checked: Checked {
+                    world: World::default(),
+                    diagnostics,
+                    expression_types: TypeMap::new(),
+                },
+                bindings: BindingsDto::empty(identity.clone()),
+                session: None,
+                revision: None,
+                evidence: vec![],
+            };
+        }
+    }
     if !crate::dyn_fn::uses_fn_objects(module) {
         return check_lowered_package(module, identity, options);
     }

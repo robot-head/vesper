@@ -803,9 +803,24 @@ pub fn is_call(op: u64) -> bool {
     op == CALL || op == CALL_VOID || op == CALL_PAIR || op == CALL_FLOAT || op == CALL_FLOAT32
 }
 
-fn has_call(in words: Slice[u64], count: u64) -> bool {
+// Win64 call saves cover scalar values only. A vector whose final use
+// precedes a call has already been consumed or stored in its frame slot.
+fn vector_live_across_call(
+    in words: Slice[u64],
+    in reads: ChunkSeq[u64],
+    arguments: u64,
+    count: u64
+) -> bool {
+    let mut last = NEVER_READ;
     for index in 0..count {
-        if is_call(read_record(in words, index).op) {
+        let op = read_record(in words, index).op;
+        let value = wrapping_add(arguments, index);
+        if is_vector_result(op) {
+            let end = last_read(in reads, value);
+            if end > last {
+                last = end;
+            }
+        } else if is_call(op) && last > value {
             return true;
         }
     }
@@ -3940,12 +3955,10 @@ fn encode_block_pass(
         Option::Some(last) => last,
         Option::None => return ChunkSeq::new[u8](),
     };
-    // Vectors in a Win64 frame are checked without calls only: a call would
-    // need the volatile vector registers saved around it.
     if windows_abi
         && (paired
             || (!windows_frames && frame.slots.len() != 0)
-            || (frame.vectors && has_call(in words, count)))
+            || (frame.vectors && vector_live_across_call(in words, in reads, arguments, count)))
     {
         return ChunkSeq::new[u8]();
     }
