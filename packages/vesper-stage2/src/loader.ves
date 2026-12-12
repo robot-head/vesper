@@ -3474,6 +3474,18 @@ pub fn encode_discovered_graph_profile(
     traits: bool,
     workers: bool
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut detail = ChunkSeq::new[u8]();
+    encode_checked_graph(in graph, in os, in root_extra, traits, workers, inout detail)
+}
+
+pub fn encode_checked_graph(
+    in graph: PackageGraph,
+    in os: Slice[u8],
+    in root_extra: Slice[u8],
+    traits: bool,
+    workers: bool,
+    inout detail: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let generated = ChunkSeq::new[GeneratedModule]();
     let mut indices = ChunkSeq::new[u64]();
     let mut share = false;
@@ -3486,7 +3498,8 @@ pub fn encode_discovered_graph_profile(
         inout indices,
         in "".as_bytes(),
         workers,
-        inout share
+        inout share,
+        inout detail
     )
 }
 
@@ -3501,6 +3514,7 @@ pub fn encode_discovered_graph_generated(
     inout indices: ChunkSeq[u64]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut share = false;
+    let mut detail = ChunkSeq::new[u8]();
     encode_graph(
         in graph,
         in os,
@@ -3510,7 +3524,8 @@ pub fn encode_discovered_graph_generated(
         inout indices,
         in "".as_bytes(),
         false,
-        inout share
+        inout share,
+        inout detail
     )
 }
 
@@ -3526,6 +3541,7 @@ pub fn encode_library_export_graph(
     let mut indices = ChunkSeq::new[u64]();
     // A library's front reads each package's sources for the target's OS, as
     // `vesper build --lib` does (`src-<os>` over `src`).
+    let mut detail = ChunkSeq::new[u8]();
     encode_graph(
         in graph,
         in native_os,
@@ -3535,9 +3551,12 @@ pub fn encode_library_export_graph(
         inout indices,
         in native_os,
         false,
-        inout share
+        inout share,
+        inout detail
     )
 }
+
+const CONTRACT_FAILURE: Str = "source verification failed in ";
 
 fn encode_graph(
     in graph: PackageGraph,
@@ -3548,7 +3567,8 @@ fn encode_graph(
     inout indices: ChunkSeq[u64],
     in native_os: Slice[u8],
     workers: bool,
-    inout share: bool
+    inout share: bool,
+    inout detail: ChunkSeq[u8]
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut files = ChunkSeq::new[FileEntry]();
     let mut mods = ChunkSeq::new[ModEntry]();
@@ -3592,6 +3612,8 @@ fn encode_graph(
                 if pi == 0 && root_extra.len() != 0 {
                     // Generated ABI wrappers are outside the user's proof module.
                     if !prepare_contracts(inout t) {
+                        detail.extend(in CONTRACT_FAILURE.as_bytes());
+                        detail.extend(in lib_p.as_slice());
                         return Option::None;
                     }
                     t.push(ROOT_EXTRA_BREAK);
@@ -3646,6 +3668,10 @@ fn encode_graph(
         }
         match mods.try_get_mut(scan_idx) {
             Option::Some(m) => if !prepare_contracts(inout m.text) {
+                detail.extend(in CONTRACT_FAILURE.as_bytes());
+                if let Option::Some(file) = files.try_get(m.file) {
+                    detail.extend(in file.display.as_slice());
+                }
                 return Option::None;
             },
             Option::None => return Option::None,
@@ -3899,22 +3925,69 @@ fn module_mentions(
     }
 }
 
+// Introduce a helper type through an ordinary private import. Rendering
+// the import after the expanded source preserves every byte offset in the
+// policy and source maps. The ordinary resolver checks dependency edges,
+// visibility and ambiguous imports. Never change an existing caller name.
+fn import_helper_type(
+    in pkgs: ChunkSeq[PkgNode],
+    in mods: ChunkSeq[ModEntry],
+    author: u64,
+    in word: Slice[u8],
+    inout extra: ChunkSeq[u8]
+) -> bool {
+    if word.len() == 0
+        || byte_at(in word, 0) < ASCII_UPPER_A
+        || byte_at(in word, 0) > ASCII_UPPER_Z
+    {
+        return false;
+    }
+    let mut path = ChunkSeq::new[u8]();
+    if let Option::Some(entry) = mods.try_get(author) {
+        if let Option::Some(pkg) = pkgs.try_get(entry.pkg) {
+            path.extend(in "\nuse ".as_bytes());
+            path.extend(in pkg.name.as_slice());
+            for i in 0..entry.segs.len() {
+                if let Option::Some(part) = entry.segs.try_get(i) {
+                    path.extend(in "::".as_bytes());
+                    path.extend(in part.as_slice());
+                }
+            }
+            path.extend(in "::".as_bytes());
+            path.extend(in word);
+            path.extend(in ";\n".as_bytes());
+        }
+    }
+    if path.len() == 0 {
+        return false;
+    }
+    for start in 0..extra.len() {
+        let end = wrapping_add(start, path.len());
+        if end <= extra.len() && extra[start..end].eq(in path.as_slice()) {
+            return true;
+        }
+    }
+    extra.extend(in path.as_slice());
+    true
+}
+
 // Module `module`'s text and mappings after sugar expansion with `plan`:
 // the bootstrap path, else the full expander (a call that is not a tagged
 // literal, or a rule with a repetition or a `block` or `pat` fragment), as
 // the Rust loader runs it. `Option::None` when neither expands it as the
-// Rust loader would: the full expander's text carries no definition-site
-// scope, so a free name of an imported template that the author or the
-// caller module may bind (the Rust loader resolves it at the author, or
-// reports it) declines the graph.
+// Rust loader would. A definition-site type can be imported if the caller
+// never mentions it. A shadowing caller or a free value needs full scope
+// resolution and still declines the graph.
 fn expand_graph_module(
     module: u64,
+    in pkgs: ChunkSeq[PkgNode],
     in plan: Imports,
     in mods: ChunkSeq[ModEntry],
     in bindings: ChunkSeq[PackageSugarBinding],
     in catalogue: ChunkSeq[PackageSugarDefinition],
     in spans: ChunkSeq[BootstrapDeclarationRange],
-    inout sugar_policy_words: ChunkSeq[u64]
+    inout sugar_policy_words: ChunkSeq[u64],
+    inout extra: ChunkSeq[u8]
 ) -> Option[BootstrapSugarOutput] {
     let expanded = match mods.try_get(module) {
         Option::Some(source) => {
@@ -3947,8 +4020,11 @@ fn expand_graph_module(
             },
             Option::None => return Option::None,
         };
-        if module_mentions(in mods, module, in word.as_slice(), in spans)
-            || module_mentions(in mods, author, in word.as_slice(), in spans)
+        if module_mentions(in mods, module, in word.as_slice(), in spans) {
+            return Option::None;
+        }
+        if module_mentions(in mods, author, in word.as_slice(), in spans)
+            && !import_helper_type(in pkgs, in mods, author, in word.as_slice(), inout extra)
         {
             return Option::None;
         }
@@ -4527,14 +4603,17 @@ fn prepare_sugar_graph_in_scratch(
                         Option::Some(plan) => plan,
                         Option::None => return Option::None,
                     };
+                    let mut extra = ChunkSeq::new[u8]();
                     let expanded = match expand_graph_module(
                         module,
+                        in pkgs,
                         in plan,
                         in mods,
                         in bindings,
                         in catalogue,
                         in declaration_spans,
-                        inout sugar_policy_words
+                        inout sugar_policy_words,
+                        inout extra
                     ) {
                         Option::Some(expanded) => expanded,
                         Option::None => return Option::None,
@@ -4553,6 +4632,7 @@ fn prepare_sugar_graph_in_scratch(
                             let tail = wrapping_sub(source.text.len(), source.rust_len);
                             source.text = expanded.source;
                             source.rust_len = wrapping_sub(source.text.len(), tail);
+                            source.text.extend(in extra.as_slice());
                         },
                         Option::None => return Option::None,
                     }

@@ -80,10 +80,10 @@ use @vesper/check-world::{
 use @vesper-std/arena::{idx_from_raw};
 use self::adt_bounds::{maybe_exceeds_bounds};
 use self::clock_quotient::{check_clock_quotient};
-use self::gate_diagnostic::{GateDiagnostic, gate_code, gate_message};
+use self::gate_diagnostic::{GateDiagnostic, GateReason, gate_code, gate_message};
 use self::ghost::{check_ghost};
 use self::modes_4axis::{check_modes_4axis};
-use self::out_dest::{check_out_dest};
+use self::out_dest::{Destinations, check_out_dest, destinations};
 use self::refinements::{check_refinements};
 use self::resource_grades::{check_resource_grades};
 use self::bounds::{FunctionBoundFailure, function_bound_failures, has_local_pact_declarations};
@@ -3396,6 +3396,92 @@ fn checked_core(
     inout d: Diags
 ) -> ChunkSeq[u8] {
     let mut gate: Option[GateDiagnostic] = Option::None;
+    match destinations(in a) {
+        Destinations::OutChecked(lowered) => {
+            return checked_core(in source, in lowered, standalone, builtin_from, scan_len, inout d);
+        },
+        Destinations::OutAccess(place, duplicate) => {
+            let e = expr_at(in a, place);
+            let start = widen_u64(e.start);
+            let end = widen_u64(e.end);
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "out destination '".as_bytes());
+            let bytes = source.as_bytes();
+            message.extend(in bytes[start..end]);
+            if duplicate {
+                message.extend(in "' is already initialized".as_bytes());
+            } else {
+                message.extend(in "' is write-only".as_bytes());
+            }
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                start,
+                end
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutUnwind(name, site) => {
+            let e = expr_at(in a, site);
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "unwinding would discard a linear field of '".as_bytes());
+            message.extend(in name_text(in a, name).as_bytes());
+            message.extend(in "'".as_bytes());
+            let row = new_diag(
+                inout d,
+                in ABORT_CODE.as_bytes(),
+                in message.as_slice(),
+                widen_u64(e.start),
+                widen_u64(e.end)
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutShadow(name, start, end) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "cannot shadow out destination '".as_bytes());
+            message.extend(in name_text(in a, name).as_bytes());
+            message.extend(in "'".as_bytes());
+            let row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                widen_u64(start),
+                widen_u64(end)
+            );
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        Destinations::OutIncomplete(param, start, end) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "out destination '".as_bytes());
+            message.extend(in name_text(in a, param.name).as_bytes());
+            message.extend(in "' is not fully initialized at return".as_bytes());
+            let mut row = new_diag(
+                inout d,
+                in gate_code(GateReason::OutDestUnavailable).as_bytes(),
+                in message.as_slice(),
+                widen_u64(start),
+                widen_u64(end)
+            );
+            let (first, last) = add_text(
+                inout d,
+                in "write-only destination declared here".as_bytes()
+            );
+            d.rels.push(Rel {
+                start: widen_u64(param.start),
+                end: widen_u64(param.end),
+                a: first,
+                b: last
+            });
+            row.rel_n = 1;
+            d.rows.push(row);
+            return ChunkSeq::new[u8]();
+        },
+        _ => {},
+    }
     if check_out_dest(in a, inout gate)
         || check_ghost(in a, inout gate)
         || check_modes_4axis(in a, inout gate)

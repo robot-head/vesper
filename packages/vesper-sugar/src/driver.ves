@@ -169,13 +169,13 @@ fn ends_with_semi(in bytes: ChunkSeq[u8], start: u64, end: u64) -> bool {
 // A `Diagnostic`: code, message, span and related labels.
 pub struct Dg {
     failed: bool,
-    code: ChunkSeq[u8],
-    msg: ChunkSeq[u8],
-    span_start: u64,
-    span_end: u64,
+    pub code: ChunkSeq[u8],
+    pub msg: ChunkSeq[u8],
+    pub span_start: u64,
+    pub span_end: u64,
     // Related labels as rows (start, end, message first, message length).
-    labels: ChunkSeq[u64],
-    label_text: ChunkSeq[u8]
+    pub labels: ChunkSeq[u64],
+    pub label_text: ChunkSeq[u8]
 }
 
 fn dg_ok() -> Dg {
@@ -721,7 +721,7 @@ fn bootstrap_intrinsic_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bo
 }
 
 fn bootstrap_reserved_name(in source: ChunkSeq[u8], start: u64, end: u64) -> bool {
-    bootstrap_word_in(in source, start, end, in "Option None Some")
+    bootstrap_word_in(in source, start, end, in "Option None Some Box")
         || bootstrap_intrinsic_name(in source, start, end)
 }
 
@@ -1566,6 +1566,20 @@ fn nmaps(in state: St) -> u64 {
     state.maps.len() / MAP_WORDS
 }
 
+pub fn mapping_count(in maps: ChunkSeq[u64]) -> u64 {
+    maps.len() / MAP_WORDS
+}
+
+pub fn mapping(in maps: ChunkSeq[u64], row: u64) -> (u64, u64, u64, u64, bool) {
+    (
+        map_word(in maps, row, MAP_EXPANDED_START),
+        map_word(in maps, row, MAP_EXPANDED_END),
+        map_word(in maps, row, MAP_ORIGINAL_START),
+        map_word(in maps, row, MAP_ORIGINAL_END),
+        map_word(in maps, row, MAP_COPIED) != 0
+    )
+}
+
 fn mp(in state: St, row: u64, field: u64) -> u64 {
     map_word(in state.maps, row, field)
 }
@@ -1641,28 +1655,43 @@ fn original_span(in state: St, start: u64, end: u64) -> (u64, u64) {
     original_span_words(in state.maps, start, end)
 }
 
+// Rows are sorted in expanded byte order, even when a template rearranges
+// the original source. Find both ends without rescanning preceding rows.
+fn partition_maps(in maps: ChunkSeq[u64], offset: u64, start_bound: bool) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = mapping_count(in maps);
+    loop {
+        if lo >= hi {
+            return lo;
+        }
+        let mid = add(lo, sub(hi, lo) / 2);
+        let before = if start_bound {
+            map_word(in maps, mid, MAP_EXPANDED_END) <= offset
+        } else {
+            map_word(in maps, mid, MAP_EXPANDED_START) < offset
+        };
+        if before {
+            lo = inc(mid);
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+pub fn first_mapping(in maps: ChunkSeq[u64], start: u64) -> u64 {
+    partition_maps(in maps, start, true)
+}
+
 // Project an expanded range through the mappings returned by expand_module.
 pub fn original_span_words(in maps: ChunkSeq[u64], start: u64, end: u64) -> (u64, u64) {
-    let n = maps.len() / MAP_WORDS;
-    let mut first_map: u64 = 0;
-    loop {
-        if first_map >= n || map_word(in maps, first_map, MAP_EXPANDED_END) > start {
-            break;
-        }
-        first_map = inc(first_map);
-    }
+    let n = mapping_count(in maps);
+    let first_map = first_mapping(in maps, start);
     if first_map < n {
         let (first_start, first_end) = project(in maps, first_map, start, start);
         if start == end {
             return (first_start, first_end);
         }
-        let mut end_map: u64 = 0;
-        loop {
-            if end_map >= n || map_word(in maps, end_map, MAP_EXPANDED_START) >= end {
-                break;
-            }
-            end_map = inc(end_map);
-        }
+        let end_map = partition_maps(in maps, end, false);
         let last = if end_map == 0 { 0 } else { sub(end_map, 1) };
         let (last_start, last_end) = project(in maps, last, end, end);
         let lo = if first_start < last_start {
@@ -2534,6 +2563,87 @@ pub struct Ex {
     changed: bool,
     state: St,
     registry: Reg
+}
+
+// These ranges are in the sugar output, before the quotation pass.
+// Call and rule sites already address the original source document.
+pub copy struct ForgeRange {
+    start: u64,
+    end: u64,
+    pass: u64
+}
+
+pub struct ForgeRegion {
+    span: ForgeRange,
+    holes: ChunkSeq[ForgeRange],
+    places: ChunkSeq[ForgeRange],
+    emits: ChunkSeq[u8],
+    call: ForgeRange,
+    rule: ForgeRange
+}
+
+const REGION_PLACE_START: u64 = 4;
+const REGION_PLACE_COUNT: u64 = 5;
+const REGION_DEFINITION: u64 = 6;
+const PLACE_STRIDE: u64 = 3;
+const PLACE_PASS: u64 = 2;
+const EMITS_START: u64 = 7;
+const EMITS_LENGTH: u64 = 8;
+
+fn forge_regions(in state: St, in registry: Reg) -> ChunkSeq[ForgeRegion] {
+    let mut regions = ChunkSeq::new[ForgeRegion]();
+    for i in 0..nregs(in state) {
+        let (start, end, first, count) = reverse_region_bounds(in state, i);
+        let (cs, ce, rs, re, _) = reverse_region(in state, i);
+        let mut holes = ChunkSeq::new[ForgeRange]();
+        for j in first..add(first, count) {
+            let (lo, hi) = reverse_hole(in state, j);
+            holes.push(ForgeRange { start: lo, end: hi, pass: NONE });
+        }
+        let mut places = ChunkSeq::new[ForgeRange]();
+        let base = rg(in state, i, REGION_PLACE_START);
+        for j in base..add(base, rg(in state, i, REGION_PLACE_COUNT)) {
+            let at = wrapping_mul(j, PLACE_STRIDE);
+            places.push(ForgeRange {
+                start: w64(in state.places, at),
+                end: w64(in state.places, inc(at)),
+                pass: w64(in state.places, add(at, PLACE_PASS))
+            });
+        }
+        let def = rg(in state, i, REGION_DEFINITION);
+        let offset = df(in registry, def, EMITS_START);
+        let emits = if offset == NONE {
+            ChunkSeq::new[u8]()
+        } else {
+            pool_text(in registry, offset, df(in registry, def, EMITS_LENGTH))
+        };
+        regions.push(ForgeRegion {
+            span: ForgeRange { start, end, pass: NONE },
+            holes,
+            places,
+            emits,
+            call: ForgeRange { start: cs, end: ce, pass: NONE },
+            rule: ForgeRange { start: rs, end: re, pass: NONE }
+        });
+    }
+    regions
+}
+
+// Standalone Forge input. Keep mappings through the second (Expr macro)
+// expansion. A module with no declarations keeps its original bytes.
+pub fn expand_for_forge(
+    in source: ChunkSeq[u8]
+) -> Result[Option[(ChunkSeq[u8], ChunkSeq[u64], ChunkSeq[ForgeRegion])], Dg] {
+    let imports = imports_none();
+    let x = expand(in source, in imports, false);
+    if x.diag.failed {
+        return Result::Err(x.diag);
+    }
+    if !x.changed {
+        return Result::Ok(Option::None);
+    }
+    let regions = forge_regions(in x.state, in x.registry);
+    Result::Ok(Option::Some((x.state.src, x.state.maps, regions)))
 }
 
 fn ex_err(sink outcome: Dg, sink state: St, sink registry: Reg) -> Ex {
@@ -4937,7 +5047,7 @@ pub fn expand_bootstrap_module(
 // Words an imported template may use outside its holes that never name a
 // module's own item: contextual keywords and the prelude every module sees
 // alike. Any other free name is reported to the caller of `expand_module`.
-const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
+const SHARED_FREE_NAMES: Str = "mut loop break continue for while as where test use model Box Option Some None Result Ok Err Never Str ChunkSeq Slice bool u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 _";
 // The prefix of the arithmetic intrinsics every module sees.
 const SHARED_INTRINSIC_PREFIX: Str = "wrapping_";
 // Words per `ModuleSugarOutput::free` row: import, start, end.
