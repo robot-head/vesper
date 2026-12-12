@@ -205,12 +205,14 @@ impl<T> Drop for IoDriver<T> {
         }
         // The Vesper driver owns the actual kernel buffers and keeps any
         // whose original requests are still outstanding on close.
-        if port::uring_close(self.inner.get_mut()) != 0 {
-            // The ring could not establish quiescence. Quarantine the owners
-            // too: dropping a parked continuation can run its cancellation
-            // edge and recycle the stack. The closed ring cannot be polled
-            // again, so this last-resort path deliberately leaks the slab.
-            std::mem::forget(std::mem::replace(&mut self.slab, RequestSlab::new()));
+        let inner = self.inner.get_mut();
+        let kept = port::uring_close(inner);
+        if kept != 0 {
+            // Close makes one last drain attempt. Its remaining request
+            // table lives in the driver handle, independent of the mappings.
+            let pending = inner.as_ref().requests();
+            self.slab
+                .quarantine_pending(kept, pending.iter().map(|r| r.token));
         }
     }
 }

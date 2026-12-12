@@ -29,7 +29,11 @@ eventfd again so an outside loop can flush remaining work. A cancellation
 acknowledgement and a completion with `IORING_CQE_F_MORE` both leave the
 original request, buffer and parked owner quarantined. The original
 request's terminal completion releases them. If a driver cannot establish
-quiescence at close it deliberately retains outstanding owners. Native
+quiescence at close it deliberately retains outstanding owners. The final
+Vesper drain can complete additional requests after Rust's last poll.
+Rust checks the remaining tokens before dropping those completed owners.
+If the count or tokens disagree with the Rust table, it keeps the
+remaining owners to prevent premature stack reuse. Native
 reads use driver-owned storage and copy back on completion.
 
 Each Vesper ring attempts to register one 16 KiB iovec. Four independent
@@ -55,11 +59,19 @@ poll retained ownership through a successful nonterminal CQE. A split
 submission gave the kernel one of two outstanding reads before shutdown.
 Both owners returned once. A late cancellation returned ENOENT after the
 read completed, preserving the read result. Fifteen focused ring tests
-passed in the guest. For the alignment check, the guest mounted a
+passed in the guest. Two additional unit tests simulate a partial close
+and inconsistent tokens. They verify that owners drained during close
+are dropped once and that duplicate, absent or miscounted tokens cannot
+authorize releasing the remaining owners.
+
+For the alignment check, the guest mounted a
 virtio block image with the ext4 driver. Five simultaneous `O_DIRECT`
 reads returned the expected 4 KiB from each of four registered slots
-and one fallback allocation. The pool suite also passed with a 1,024
-descriptor limit on the outer host. The registered-buffer implementation matched
+and one fallback allocation. All eight long-lived pool tests passed in
+the guest. On both io_uring and epoll, eight workers resumed 2,048
+fibers exactly 43,008 times. Two pinned workers reported distinct cores.
+The pool suite also passed with a 1,024 descriptor limit on the outer
+host. The registered-buffer implementation matched
 the Rust reference on all 40,000 steps of
 `port_matches_the_rust_io_uring_driver` in the same guest kernel.
 Ledger fixtures independently force both acknowledgement orders.
