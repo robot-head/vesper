@@ -36,7 +36,16 @@ impl Drop for Temp {
 
 const NAMESPACE: &str = "Vesper.StrataRegions";
 const STANDARD_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
-const KEY_THEOREMS: [&str; 32] = [
+const KEY_THEOREMS: [&str; 41] = [
+    "report_iff_free",
+    "reads_covered",
+    "aliases_produce",
+    "aliases_report",
+    "flow_scan_eq",
+    "run_flow_projects",
+    "flow_covers",
+    "flow_reachable_covered",
+    "flow_rewind_safe",
     "plain_empty",
     "classify_sound",
     "classify_bindings_sound",
@@ -129,6 +138,97 @@ fn lean_model_has_no_escape_hatches() {
             "missing theorem {theorem}"
         );
     }
+}
+
+/// Check the compiler's answer against the kernel-reduced scan, including
+/// both possible ages of the same alias. The fixture identifiers in Lean
+/// are keep = 0, x = 1, y = 2 and i = 3. Only reads of those names can
+/// carry handles across the rewind.
+#[test]
+fn continuation_scan_matches_checker() {
+    let Some(lean) = std::env::var_os("VESPER_LEAN") else {
+        eprintln!("set VESPER_LEAN to compare continuation verdicts");
+        return;
+    };
+    let temp = Temp::new();
+    let mut proof = std::fs::read_to_string(model()).unwrap();
+    proof.push_str(&format!("\nopen {NAMESPACE}\n"));
+    let mut case = 0;
+    for (tail, uses) in [
+        ("r.get(x)", "(.name 1)"),
+        ("r.get(y)", "(.name 2)"),
+        ("r.get(keep)", "(.name 0)"),
+        (
+            "let x = keep; r.get(x)",
+            "(.both (.name 0) (.scope [1] (.name 1)))",
+        ),
+        (
+            "let x = y; r.get(x)",
+            "(.both (.name 2) (.scope [1] (.name 1)))",
+        ),
+        (
+            "let (x, y) = (keep, x); r.get(y)",
+            "(.both (.both (.name 0) (.name 1)) (.scope [1,2] (.name 2)))",
+        ),
+        (
+            "if true { r.get(keep) } else { r.get(x) }",
+            "(.choice (.name 0) (.name 1))",
+        ),
+        (
+            "if true { let y = keep; r.get(y) } else { r.get(keep) }",
+            "(.choice (.both (.name 0) (.scope [2] (.name 2))) (.name 0))",
+        ),
+        ("let f = || r.get(y); f()", "(.scope [] (.name 2))"),
+        ("let f = |x: i64| x; f(42)", "(.scope [1] (.name 1))"),
+        (
+            "for i in 0..1 { let _ = r.get(y); } 42",
+            "(.loop (.scope [3] (.name 2)))",
+        ),
+        (
+            "for y in 0..1 { let _ = y; } 42",
+            "(.loop (.scope [2] (.name 2)))",
+        ),
+    ] {
+        for (binding, id) in [("keep", 0), ("x", 1)] {
+            let program = format!(
+                "fn main() -> i64 {{ region r {{ let keep = r.box(7); let m = r.checkpoint(); \
+                 let x = r.ref(42); let y = {binding}; r.rewind(sink m); {tail} }} }}"
+            );
+            let path = temp.0.join(format!("continuation{case}.ves"));
+            std::fs::write(&path, &program).unwrap();
+            let out = support::vesper()
+                .arg("check")
+                .arg(&path)
+                .arg("--json")
+                .output()
+                .unwrap();
+            let rows: Vec<serde_json::Value> =
+                serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                    panic!("{program}: {e}: {}", String::from_utf8_lossy(&out.stderr))
+                });
+            let accepted = out.status.success();
+            assert_eq!(accepted, rows.is_empty(), "{program}: {rows:?}");
+            assert!(
+                rows.iter().all(|row| row["code"] == "E0796"),
+                "{program}: {rows:?}"
+            );
+            proof.push_str(&format!(
+                "-- {program}\nexample : Flow.scan (fun _ => false) \
+                 (.stmt .allocate [(1, .branded)] (.stmt .skip [(2, .alias {id})] \
+                 (.rewind {uses} .empty .empty .empty))) = {accepted} := rfl\n"
+            ));
+            case += 1;
+        }
+    }
+    let audit = temp.0.join("ContinuationAudit.lean");
+    std::fs::write(&audit, proof).unwrap();
+    let out = Command::new(lean).arg(audit).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// With `VESPER_LEAN` set (as in CI), compile the model with the pinned
