@@ -600,21 +600,33 @@ fn move_front_to_perm(
     if m_front == 0 || front_perm >= m_front {
         return (ir_ast0, names0, types0, world0, sugar0, objects, 0, false);
     }
+    // Measure a self-contained copy before touching the reserved space.
+    // Large CLI graphs exceed the reservation. Once the copy exists, the
+    // assembly scratch below it is also available for the compacted tables.
+    // Never overwrite the source of a clone or reset into a live table.
+    let top = stage2_heap_mark();
+    let ir_t = ir_ast0.deep_clone_in_heap();
+    let names_t = names0.deep_clone_in_heap();
+    let types_t = types0.deep_clone_in_heap();
+    let world_t = world0.deep_clone_in_heap();
+    let sugar_t = copy_inputs(in sugar0);
+    let objects_t = copy_dyn_out(in objects);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < m_front || need >= wrapping_sub(top, front_perm) {
+        stage2_heap_reset(top);
+        return (ir_ast0, names0, types0, world0, sugar0, objects, need, false);
+    }
     let s_front = stage2_heap_swap(front_perm);
-    let ir_c = ir_ast0.deep_clone_in_heap();
-    let names_c = names0.deep_clone_in_heap();
-    let types_c = types0.deep_clone_in_heap();
-    let world_c = world0.deep_clone_in_heap();
-    let sugar_c = copy_inputs(in sugar0);
-    let objects_c = copy_dyn_out(in objects);
+    let ir_c = ir_t.deep_clone_in_heap();
+    let names_c = names_t.deep_clone_in_heap();
+    let types_c = types_t.deep_clone_in_heap();
+    let world_c = world_t.deep_clone_in_heap();
+    let sugar_c = copy_inputs(in sugar_t);
+    let objects_c = copy_dyn_out(in objects_t);
     let front_after = stage2_heap_mark();
     let _ = stage2_heap_swap(s_front);
     let used = wrapping_sub(front_after, front_perm);
-    if front_after < m_front {
-        (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
-    } else {
-        (ir_ast0, names0, types0, world0, sugar0, objects, used, false)
-    }
+    (ir_c, names_c, types_c, world_c, sugar_c, objects_c, used, true)
 }
 
 // The front end's permanent region (`stage2_lower_entry`,
@@ -2169,7 +2181,14 @@ fn stage2_lower_entry_impl(
         stage_log.extend(in " MiB\n".as_bytes());
     }
     if front_ok {
-        stage2_heap_reset(m_front);
+        let live_end = wrapping_add(front_perm, front_used);
+        stage2_heap_reset(
+            if live_end > m_front {
+                live_end
+            } else {
+                m_front
+            }
+        );
         write_stage(want_syms, in out_wasm, in "typecheck_ast (front_reset=ok)", inout stage_log);
     } else if m_front != 0 {
         write_stage(
