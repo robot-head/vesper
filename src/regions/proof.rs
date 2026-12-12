@@ -4,7 +4,9 @@ use super::{
     Cut, INSERT_OPERATION, REGION_EFFECT, SET_OPERATION, is_handle_name, pattern_binds,
     payload_parts, row_label, ty_of, visit_expr,
 };
-use crate::ast::{Effect, Effects, Expr, ExprKind, Pass, Pattern, PatternKind, Statement, Type};
+use crate::ast::{
+    Effect, Effects, Expr, ExprKind, Module, Pass, Pattern, PatternKind, Span, Statement, Type,
+};
 use crate::check::{World, free_names};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,18 +19,35 @@ type Entry<'a> = (Option<&'a Pattern>, &'a Expr);
 thread_local! {
     // Capture the environment after moving the mark. A rejected rewind
     // need not leave a typed body in the final world.
-    static OWNER_SCANS: RefCell<Option<Vec<(String, bool)>>> = const { RefCell::new(None) };
+    static OWNER_SCANS: RefCell<Option<OwnerLog>> = const { RefCell::new(None) };
+}
+
+// A module has one namespace for the owner scan, checkpoint resolution
+// and expression types. Two modules can share a span and a lexical label.
+#[derive(Default)]
+struct OwnerLog {
+    shapes: Shapes,
+    tables: Vec<OwnerTable>,
+}
+
+struct OwnerTable {
+    span: Span,
+    cap: usize,
+    rows: String,
+    rejected: bool,
 }
 
 pub(crate) fn record_owners<'a>(
+    span: &Span,
     cap: &str,
     bindings: impl Iterator<Item = (&'a str, &'a Type, &'a [Vec<String>])>,
     linear: impl Fn(&Type) -> bool,
     rejected: bool,
 ) {
     OWNER_SCANS.with_borrow_mut(|scans| {
-        let Some(scans) = scans else { return };
-        let mut shapes = Shapes::default();
+        let Some(OwnerLog { shapes, tables }) = scans else {
+            return;
+        };
         let id = shapes.label(cap);
         let mut rows = Vec::new();
         for (name, ty, moved) in bindings {
@@ -40,13 +59,20 @@ pub(crate) fn record_owners<'a>(
                 .collect();
             rows.push(format!("⟨{name}, {ty}, {paths:?}⟩"));
         }
-        scans.push((format!("stageLive {id} [] [{}]", rows.join(", ")), rejected));
+        tables.push(OwnerTable {
+            span: span.clone(),
+            cap: id,
+            rows: format!("[{}]", rows.join(", ")),
+            rejected,
+        });
     });
 }
 
 struct Scan {
     code: String,
     result: Option<bool>,
+    owner_rows: String,
+    live: bool,
 }
 
 #[derive(Default)]
@@ -385,7 +411,13 @@ impl Shapes {
         format!("⟨{pattern}, {rhs}, {tree}, {checkpoint}, {close}⟩")
     }
 
-    fn audit_block(&mut self, world: &World, block: &Expr, scans: &mut Vec<Scan>) {
+    fn audit_block(
+        &mut self,
+        world: &World,
+        block: &Expr,
+        tables: &[OwnerTable],
+        scans: &mut Vec<Scan>,
+    ) {
         let ExprKind::Block { statements, tail } = &block.kind else {
             return;
         };
@@ -428,12 +460,19 @@ impl Shapes {
                 later.push(format!("({uses}, {names:?})"));
             }
             let name = self.label(mark);
-            let code = format!(
-                "sourceVerdicts {name} [{}] [{}]",
-                prior.join(", "),
-                later.join(", ")
-            );
-            scans.push(Scan { code, result });
+            let code = format!("{name} [{}] [{}]", prior.join(", "), later.join(", "));
+            let cap = self.label(ty_of(world, arg).and_then(super::watermark_label).unwrap());
+            let owner = tables
+                .iter()
+                .rev()
+                .find(|t| t.span == e.span && t.cap == cap)
+                .expect("typed rewind missing its owner table for this region");
+            scans.push(Scan {
+                code,
+                result,
+                owner_rows: owner.rows.clone(),
+                live: owner.rejected,
+            });
         }
         assert!(proven.is_empty());
     }
@@ -451,7 +490,7 @@ fn checked_type_trees_agree_with_lean() {
     let mut locations = BTreeSet::new();
     let mut scans = Vec::new();
     let mut count = 0;
-    OWNER_SCANS.set(Some(Vec::new()));
+    let mut owners = Vec::new();
     for entry in std::fs::read_dir("tests/regions").unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "ves") {
@@ -459,8 +498,7 @@ fn checked_type_trees_agree_with_lean() {
         }
         let parsed = crate::parser::parse(&std::fs::read_to_string(&path).unwrap());
         assert!(parsed.diagnostics.is_empty(), "{path:?}");
-        let world = crate::check::check(&parsed.module).world;
-        audit_intervals(&world, &mut scans);
+        let world = audit_intervals(&parsed.module, &mut scans, &mut owners);
         let mut shapes = Shapes::default();
         let types: Vec<_> = world.types.values().map(|ty| (ty, shapes.ty(ty))).collect();
         let labels = shapes.labels.clone();
@@ -510,16 +548,6 @@ fn checked_type_trees_agree_with_lean() {
     );
     let mut audit = std::fs::read_to_string("lean/StrataRegions.lean").unwrap();
     audit.push_str("\nopen Vesper.StrataRegions\n");
-    let owners = OWNER_SCANS.take().unwrap();
-    let rejected = owners.iter().filter(|(_, rejected)| *rejected).count();
-    assert!(rejected > 0 && rejected < owners.len());
-    eprintln!(
-        "auditing {} owner tables ({rejected} with E0795)",
-        owners.len()
-    );
-    for (scan, rejected) in owners {
-        writeln!(audit, "example : {scan} = {rejected} := rfl").unwrap();
-    }
     for (tree, id, branded, mutable) in cases {
         writeln!(audit, "example : (let t : CapShape := {tree}; (t.branded {id}, t.mutableAt {id})) = ({branded}, {mutable}) := rfl").unwrap();
     }
@@ -562,7 +590,26 @@ fn checked_type_trees_agree_with_lean() {
             "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
         ));
         assert!(parsed.diagnostics.is_empty(), "{body}");
-        audit_intervals(&crate::check::check(&parsed.module).world, &mut scans);
+        audit_intervals(&parsed.module, &mut scans, &mut owners);
+    }
+    let rejected = owners.iter().filter(|table| table.rejected).count();
+    assert!(rejected > 0 && rejected < owners.len());
+    eprintln!(
+        "auditing {} owner tables ({rejected} with E0795)",
+        owners.len()
+    );
+    for OwnerTable {
+        cap,
+        rows,
+        rejected,
+        ..
+    } in owners
+    {
+        writeln!(
+            audit,
+            "example : stageLive {cap} [] {rows} = {rejected} := rfl"
+        )
+        .unwrap();
     }
     let accepted = scans.iter().filter(|s| s.result == Some(true)).count();
     let missing = scans.iter().filter(|s| s.result.is_none()).count();
@@ -571,10 +618,30 @@ fn checked_type_trees_agree_with_lean() {
         "auditing {} rewind sites ({accepted} accepted, {missing} without a direct mark)",
         scans.len()
     );
-    for Scan { code, result } in scans {
+    let joined = scans.len();
+    let mut linear_only = 0;
+    for Scan {
+        code,
+        result,
+        owner_rows,
+        live,
+    } in scans
+    {
         let expected = result.map_or_else(|| "none".to_owned(), |ok| format!("some ({ok}, {ok})"));
-        writeln!(audit, "example : {code} = {expected} := rfl").unwrap();
+        writeln!(audit, "example : sourceVerdicts {code} = {expected} := rfl").unwrap();
+        if live && result == Some(true) {
+            linear_only += 1;
+        }
+        let verdict =
+            result.map_or_else(|| "none".to_owned(), |ok| format!("some {}", ok && !live));
+        writeln!(
+            audit,
+            "example : decideRewind {code} {owner_rows} = {verdict} := rfl"
+        )
+        .unwrap();
     }
+    eprintln!("auditing {joined} combined decisions ({linear_only} rejected by ownership alone)");
+    assert!(linear_only > 0);
     let mut child = Command::new(lean)
         .arg("--stdin")
         .stdin(Stdio::piped())
@@ -589,9 +656,15 @@ fn checked_type_trees_agree_with_lean() {
     assert!(child.wait().unwrap().success());
 }
 
-fn audit_intervals(world: &World, scans: &mut Vec<Scan>) {
-    let mut shapes = Shapes::default();
+fn audit_intervals(module: &Module, scans: &mut Vec<Scan>, owners: &mut Vec<OwnerTable>) -> World {
+    OWNER_SCANS.set(Some(OwnerLog::default()));
+    let world = crate::check::check(module).world;
+    let OwnerLog { mut shapes, tables } = OWNER_SCANS.take().unwrap();
     for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
-        visit_expr(body, &mut |node| shapes.audit_block(world, node, scans));
+        visit_expr(body, &mut |node| {
+            shapes.audit_block(&world, node, &tables, scans)
+        });
     }
+    owners.extend(tables);
+    world
 }
