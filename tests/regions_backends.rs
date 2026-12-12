@@ -147,6 +147,7 @@ fn main() -> i64 {
     ("churn", include_str!("regions/churn.ves"), "42"),
     ("weighted", include_str!("regions/weighted.ves"), "42"),
     ("repeated", include_str!("regions/repeated.ves"), "42"),
+    ("balanced", include_str!("regions/balanced.ves"), "42"),
     ("identity", include_str!("regions/identity.ves"), "42"),
     (
         "generic_copy",

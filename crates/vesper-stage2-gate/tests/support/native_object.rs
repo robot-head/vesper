@@ -2243,6 +2243,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         ("regions/churn.ves", 42),
         ("regions/weighted.ves", 42),
         ("regions/repeated.ves", 42),
+        ("regions/balanced.ves", 42),
         ("regions/loop_bound.ves", REGION_FAULT_STATUS),
         ("regions/identity.ves", 42),
         ("regions/stale_key.ves", REGION_FAULT_STATUS),
@@ -2382,6 +2383,26 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert_ne!(limited, weighted);
     std::fs::write(package.join("src/lib.ves"), limited).unwrap();
     assert_ne!(compile("main"), 0, "overcommitted a forwarded region");
+    // Replaying a loop requires both a sufficient peak bound and the
+    // original allocation stack on the back edge. A commit keeps xs.
+    let balanced = std::fs::read_to_string(repo().join("tests/regions/balanced.ves")).unwrap();
+    let short = balanced.replace("region r(48)", "region r(47)");
+    assert_ne!(short, balanced);
+    std::fs::write(package.join("src/lib.ves"), short).unwrap();
+    assert_ne!(
+        compile("main"),
+        0,
+        "overcommitted the loop's temporary slice"
+    );
+    let roomy = balanced.replace("region r(48)", "region r(512)");
+    let retained = roomy.replace("r.rewind(sink mark)", "r.commit(sink mark)");
+    assert_ne!(retained, roomy);
+    std::fs::write(package.join("src/lib.ves"), retained).unwrap();
+    assert_ne!(
+        compile("main"),
+        0,
+        "reused the committed slice on the back edge"
+    );
     // A repeated charge needs the whole bound. The default bound cannot
     // fit in the stack frame, including when the callee does the charging.
     for charge in ["r.box(7u64)", "store[r: Region](7u64)"] {
