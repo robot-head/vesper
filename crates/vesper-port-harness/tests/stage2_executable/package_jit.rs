@@ -21,6 +21,8 @@ pub(super) fn check(exe: &Path, compiler: &Path) {
     let wide_constants = fixtures().join("wide_surface");
     let float_views = fixtures().join("float_views");
     let aggregate_views = fixtures().join("replace_aggregate");
+    let narrow = fixtures().join("aggregate_text");
+    let unit = fixtures().join("unit");
     let mut cases = vec![
         (&scalars, "main", "-38\n"),
         (&scalars, "maximum", "18446744073709551615\n"),
@@ -39,13 +41,15 @@ pub(super) fn check(exe: &Path, compiler: &Path) {
         (&wide_constants, "main", "42\n"),
     ];
     // The published Stage 2 native JIT refuses these definitions. Its
-    // replacement must preserve mutable element aliases and dispatch
-    // boxed trait methods as Rust does.
+    // replacement must preserve mutable element aliases, dispatch boxed
+    // trait methods and display narrow and Unit results as Rust does.
     if Backend::from_environment().unwrap() == Backend::Sh7 {
         cases.extend([
             (&float_views, "main", "42\n"),
             (&aggregate_views, "main", "42\n"),
             (&boxed, "main", "42\n"),
+            (&narrow, "main", "42\n"),
+            (&unit, "main", "()\n"),
         ]);
     }
     for flags in OPTIMIZER_FLAGS {

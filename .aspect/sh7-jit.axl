@@ -45,16 +45,19 @@ def _candidate(ctx, root, binary):
 def _answer(ctx, root, runner, argv):
     binary = runner[0]
     output = command(ctx, binary, runner[1:] + argv, root, {"VESPER_BUILD_UI": "simple"}).stdout("piped").stderr("piped").spawn().wait_with_output()
-    code = exit_code(output.status)
-    if code not in [_OK, _ERROR]:
-        fail("%s %s exited %d: %s" % (binary, argv, code, output.stderr))
-    if code == _OK and (not output.stdout or output.stderr):
-        fail("missing JIT value or unexpected diagnostic from %s %s: %s" % (binary, argv, output.stderr))
-    if code == _ERROR and not output.stderr:
-        fail("missing JIT diagnostic from %s %s" % (binary, argv))
-    return (code, output.stdout, output.stderr)
+    return (exit_code(output.status), output.stdout, output.stderr)
+
+def _valid_answer(answer):
+    code, stdout, stderr = answer
+    if code == _OK:
+        return bool(stdout.strip()) and not stderr
+    return code == _ERROR and bool(stderr.strip())
 
 def _compare(candidate, published, rust, invalid):
+    # Report a crash or a missing answer on any side as a failing case.
+    # Still run the rest of the corpus to expose independent differences.
+    if not all([_valid_answer(answer) for answer in [candidate, published, rust]]):
+        return False
     # Existing values must agree with both references. A newly supported
     # program must produce Rust's value. A front-end refusal is never a
     # diagnostic. If the published CLI refused, require Rust's answer.
@@ -158,6 +161,13 @@ def _test(ctx: TaskContext) -> int:
         _compare(diagnostic, declined, (_ERROR, "", "wrong"), True),
     ]):
         fail("accepted a JIT discrepancy")
+    for broken in [(_OK, "", ""), (_OK, "42\n", "error"), (_ERROR, "", ""), (139, "", "")]:
+        if any([
+            _compare(broken, broken, broken, False),
+            _compare(value, broken, value, False),
+            _compare(diagnostic, diagnostic, broken, True),
+        ]):
+            fail("accepted a missing answer or crashed reference")
     return 0
 
 test_sh7_jit = task(
