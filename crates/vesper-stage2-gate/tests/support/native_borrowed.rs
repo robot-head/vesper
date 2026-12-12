@@ -14,6 +14,7 @@ const ENTRIES: &[&str] = &[
     "literal_text_indices",
     "mark_bytes",
     "fixed_mask",
+    "profile_pair",
     "fixed_lanes",
     "fused_lanes",
     "text_lanes",
@@ -43,6 +44,14 @@ fn mark[P: IsaProfile](inout data: Slice[u8], n: u64, needle: u8) -> u64 eff [Is
 }
 pub fn mark_bytes(inout data: Slice[u8], n: u64, needle: u8) -> u64 {
     if Isa::supported[Baseline128]() { mark[Baseline128](inout data, n, needle) } else { 0 }
+}
+pub fn profile_pair() -> u64 {
+    if Isa::supported[Baseline128]() {
+        let pair: (VVec[Baseline128, u8], VMask[Baseline128, u8]) =
+            (VVec::splat[Baseline128, u8](1), Baseline128::active_mask[u8](0, 7));
+        let (v, mask) = pair;
+        wrapping_add(widen_u64(VVec::reduce_add(v)), VMask::count_ones(mask))
+    } else { 0 }
 }
 pub fn fixed_mask(start: u64, end: u64) -> u64 {
     if Isa::supported[Baseline128]() {
@@ -248,6 +257,7 @@ extern uint64_t mark_bytes(struct Slice *, uint64_t, uint8_t);
 extern uint64_t fixed_lanes(uint64_t);
 extern uint64_t fused_lanes(void);
 extern uint64_t fixed_mask(uint64_t, uint64_t);
+extern uint64_t profile_pair(void);
 extern uint64_t text_lanes(uint64_t);
 extern uint64_t checked_str(struct OptionByte *, const struct Header *, uint64_t);
 extern uint64_t checked_slice(struct OptionByte *, const struct Slice *, uint64_t);
@@ -259,6 +269,7 @@ extern uint64_t literal_text_indices(const struct Header *);
 int main(void) {
     // The shift wraps modulo 32. The sum before shifting is 8 + 8 + 7 + 9.
     assert(fixed_lanes(33) == 64);
+    assert(profile_pair() == 23);
     // (1 + 2^-12)^2 - (1 + 2^-11) is positive only with a single rounding.
     assert(fused_lanes() == 4);
     enum { BYTE_COUNT = UCHAR_MAX + 1, PAGES = 2 };

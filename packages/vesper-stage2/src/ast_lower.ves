@@ -51,7 +51,8 @@ const PATTERN_FIELD_WORDS: u64 = 2;
 const COPY_FIELD_FLOOR: u8 = 1;
 const CONSTRUCTOR_VARIANT_MASK: u64 = 4294967295;
 const REST_FIELD_WORK_LIMIT: u64 = 1048576;
-const REST_TYPE_DEPTH_LIMIT: u64 = 128;
+const TYPE_DEPTH_LIMIT: u64 = 128;
+const PROFILE_TYPE_WORK_LIMIT: u64 = 1048576;
 
 const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
@@ -108,7 +109,7 @@ fn rest_type_copy(
     depth: u64,
     inout remaining: u64
 ) -> bool {
-    if remaining == 0 || depth == REST_TYPE_DEPTH_LIMIT {
+    if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
         return false;
     }
     remaining = wrapping_sub(remaining, 1);
@@ -396,17 +397,59 @@ fn profile_lanes(inout lc: LowerCtx, profile: u32, elem: u32) -> u32 {
 }
 
 fn profile_type(inout lc: LowerCtx, ty: u32) -> u32 {
-    if lc.types.kind(ty) != TyKind::Named {
+    let mut remaining = PROFILE_TYPE_WORK_LIMIT;
+    lower_profile_type(inout lc, ty, 0, inout remaining)
+}
+
+// An annotation can contain vectors inside tuples, type arguments or
+// function signatures. Rebuild only paths whose representation changes.
+fn lower_profile_type(inout lc: LowerCtx, ty: u32, depth: u64, inout remaining: u64) -> u32 {
+    if remaining == 0 || depth == TYPE_DEPTH_LIMIT {
+        lc.traits.invalid_profile = true;
         return ty;
     }
-    let sym = lc.types.name(ty);
-    let kind = if name_eq(in lc.names, sym, in "VVec") {
-        lc.world.k.vec
-    } else if name_eq(in lc.names, sym, in "VMask") {
-        lc.world.k.mask
-    } else {
+    remaining = wrapping_sub(remaining, 1);
+    let node = lc.types.node(ty);
+    if node.kind == TyKind::Named {
+        if name_eq(in lc.names, node.name, in "VVec") {
+            let kind = lc.world.k.vec;
+            return profile_shape_type(inout lc, ty, kind);
+        }
+        if name_eq(in lc.names, node.name, in "VMask") {
+            let kind = lc.world.k.mask;
+            return profile_shape_type(inout lc, ty, kind);
+        }
+    } else if node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
         return ty;
+    }
+    if node.n == 0 && node.kind != TyKind::Fn {
+        return ty;
+    }
+    let next = wrapping_add(depth, 1);
+    let mut args = ChunkSeq::new[u32]();
+    let mut passes = ChunkSeq::new[u8]();
+    let mut changed = false;
+    for i in 0..w(node.n) {
+        let arg = lc.types.arg(ty, i);
+        let lowered = lower_profile_type(inout lc, arg, next, inout remaining);
+        changed = changed || arg != lowered;
+        args.push(lowered);
+        if node.kind == TyKind::Fn {
+            passes.push(lc.types.param_pass(ty, i));
+        }
+    }
+    let result = if node.kind == TyKind::Fn {
+        lower_profile_type(inout lc, node.r, next, inout remaining)
+    } else {
+        node.r
     };
+    if !changed && result == node.r {
+        return ty;
+    }
+    lc.types.mk_with(node.kind, node.mode, node.name, in args, in passes, result, node.r2, node.lit)
+}
+
+fn profile_shape_type(inout lc: LowerCtx, ty: u32, kind: u32) -> u32 {
     if lc.types.arity(ty) != VECTOR_SHAPE_ARGS || lc.types.arity(lc.types.arg(ty, 0)) != 0 {
         lc.traits.invalid_profile = true;
         return ty;
