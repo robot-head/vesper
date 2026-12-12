@@ -23,6 +23,15 @@ _PROGRESS_EFFECT = "Ffi[CodegenProgress]"
 _JIT_HOST_EFFECT = "Ffi[RunHost]"
 _C_ABI_ROOTS = ["packages/vesper-cranelift/", "crates/vesper-cranelift-sys/", "crates/vesper-cranelift-component/"]
 _C_ABI_SYMBOLS = ["vcl_", "vesper_cranelift_sys", "vesper:cranelift", "cranelift.vsys"]
+_STAGE2 = "packages/vesper-stage2/src/"
+_WASM = "packages/vesper-wasm-backend/src/"
+_WIT = "packages/vesper-wit-component/src/"
+_REFERENCE_BINDINGS = [
+    _STAGE2 + "vcl_decls.ves",
+    _WASM + "vcl.ves",
+    _WASM + "vcl_host.ves",
+    _WIT + "vcl.ves",
+]
 # Only Rust's hook protocol passes a loaned call as an integer. Native
 # lowering consumes the word-oriented emitters in these same modules.
 _LOAN_PACKAGES = ["packages/vesper-codegen-", "packages/vesper-ffi-lowering/emit/"]
@@ -40,8 +49,76 @@ def _between(source, start, end, replacement):
 
 def _required(source, old, new, count = 1):
     if len(source.split(old)) != count + 1:
-        fail("SH7 verifier boundary moved: " + old)
+        fail("SH7 source boundary moved: " + old)
     return source.replace(old, new)
+
+# Keep the independent reference's system declarations, lowering tables and
+# WIT adapter out of every generation of the candidate, including the CLI.
+# Never renumber the other host interfaces or discard an unknown import.
+def _omit(source, start, end):
+    return _between(source, start, end, end)
+
+def _without_reference_bindings(path, source):
+    if path in [_STAGE2 + "collect.ves", _STAGE2 + "linear.ves"]:
+        source = _required(source, "use self::vcl_decls::{vcl_decl, vcl_decl_count};\n", "")
+    if path == _STAGE2 + "collect.ves":
+        source = _omit(source, "// A `vcl_decls.ves", "// `ParamInfo.pass`")
+        source = _omit(source, "const PASS_SINK:", "// The `StdFs` wire struct")
+        source = _omit(source, "fn row_byte(", "// Declares `wire struct FsMeta")
+        source = _omit(source, "    // Only a program that names the library declares it", "    let aliases = collect_aliases(")
+    elif path == _STAGE2 + "linear.ves":
+        source = _omit(source, "// The vcl rows:", "const OPTION:")
+        source = _omit(source, "const OPTION_OPEN:", "const POLL_FAILURE_OPERATION:")
+        source = _omit(source, "const UNIT_TYPE:", "// A binding's ownership state.")
+        source = _omit(source, "// The `linear extern type`s of `cranelift.vsys", "fn has_name(")
+        source = _required(source, "    // The `.vsys` handle types (`cranelift_handles`).\n", "")
+        # Share the library's region, generator and propagation checks.
+        # Only the built-in foreign handle list was specific to VCL.
+        source = _between(source, "    let handles = cranelift_handles(", "\n}", "    check_region_linear(in a, inout c)\n}")
+        source = _omit(source, "// The library path needs the region ownership rules,", "pub fn check_region_linear(")
+        source = _required(source, "a Cranelift handle, a region handle", "a region handle")
+    elif path == _STAGE2 + "ast_lower.ves":
+        source = _required(source, '            || lc.names.has_prefix(nm0, in "Cranelift::".as_bytes())\n', "")
+    elif path == _WASM + "host.ves":
+        source = _required(source, "use self::vcl_host::{vcl_imports};\n", "")
+        source = _omit(source, "// `Ffi[Cranelift]`:", "pub const HOST_BLAKE3:")
+        source = _omit(source, "    // `Ffi[Cranelift]`,", "    i_args: u32,")
+        source = _omit(source, "        vcl: false,", "        i_args: NONE32,")
+        source = _omit(source, "                if code == HOST_VCL {", "            },\n")
+        source = _required(source, " && !host.vcl", "")
+        source = _omit(source, "    if host.vcl {\n        host.i_vcl", "    if host.env {")
+        source = _between(source, "    if host.vcl {", "    } else if host.env && host.fs {", "    if host.env && host.fs {")
+        source = _required(source, " || host.vcl", "")
+        source = _required(source, ", such as a Cranelift object", "")
+    elif path == _WASM + "plan.ves":
+        source = _required(source, "HOST_VCL, ", "")
+        source = _omit(source, "    // `Ffi[Cranelift]`", "    eq: u32,")
+        source = _omit(source, "        ffi_cranelift:", "        eq: n.intern(")
+        source = _omit(source, "        // Cranelift calls are imports", "        if effect.name == ctx.syms.ffi_env")
+        source = _required(source, "            || effect.name == ctx.syms.ffi_cranelift\n", "")
+        source = _omit(source, "            } else if effect.name == ctx.syms.ffi_cranelift", "            } else if effect.name == ctx.syms.ffi_blake3")
+    elif path == _WASM + "tables.ves":
+        source = _required(source, "HOST_VCL, ", "")
+        source = _required(source, " and Cranelift's imports", "")
+        source = _omit(source, "        } else if name == self.ctx.syms.ffi_cranelift", "        } else if name == self.ctx.syms.ffi_blake3")
+    elif path == _WASM + "lower.ves":
+        source = _omit(source, "        if ename != NONE32 && ename == self.ctx.syms.ffi_cranelift", "        if ename == NONE32")
+    elif path == _WIT + "host.ves":
+        source = _omit(source, "use self::vcl::", "const NONE32:")
+        source = _omit(source, "const H_VCL:", "const H_STDERR:")
+        source = _omit(source, "// The Cranelift shim", "const IF_STDERR:")
+        source = _omit(source, "    } else if host == H_VCL", "    } else if host == H_STDERR")
+        source = _omit(source, '    } else if eq(in name, in "vesper:cranelift/', "    } else if eq(in name, in RECEIPT_INTERFACE")
+        for end in ["    } else if iface == IF_STDERR", "    } else if iface == IF_RECEIPT", "    }\n    L_NONE"]:
+            source = _omit(source, "    } else if iface == IF_VCL", end)
+        source = _omit(source, "// How many functions a core module must import", "// A core function type:")
+    elif path == _WIT + "comp.ves":
+        # Only the full VCL interface required an exact import count.
+        source = _required(source, "iface_imports_needed, ", "")
+        source = _omit(source, "    for iface in 0..if_count() {\n        let need = iface_imports_needed", "    let mut producer_section =")
+    if "vcl" in source.lower() or "cranelift" in source.lower():
+        fail("unexpected reference binding in SH7 compiler source " + path)
+    return source
 
 def _verified_stage2(source):
     # assemble_native_front already retains the package graph across its
@@ -277,6 +354,8 @@ def _candidate(path, source, owned_batch):
         return manifest
     if path == "packages/vesper-stage2/src/lib.ves":
         source = _verified_stage2(source)
+    if path.startswith(_STAGE2) or path.startswith(_WASM) or path.startswith(_WIT):
+        source = _without_reference_bindings(path, source)
     if path == "packages/vesper-export-build/src/calls_input.ves":
         source = _verified_calls(source)
     if path == "packages/vesper-export-build/src/request_isa.ves":
@@ -361,7 +440,7 @@ def _stage(ctx, root, out):
     sources = []
     paths = capture(ctx, "git", ["ls-files", "--cached", "--others", "--exclude-standard", "--", "packages/", "crates/"], root).splitlines()
     for path in paths:
-        if any([path.startswith(prefix) for prefix in _C_ABI_ROOTS]) or path in [
+        if any([path.startswith(prefix) for prefix in _C_ABI_ROOTS]) or path in _REFERENCE_BINDINGS or path in [
             "packages/vesper-native-lib/src/jit.ves",
             # The reference-only numeric_request hook passes loaned words.
             "packages/vesper-codegen-numeric/src/tiled_ops.ves",
@@ -434,6 +513,7 @@ def _self_host(ctx, root, out, runtime):
         compiler = _compile(ctx, root, out, runtime, compiler, "vesper-stage2", name, _WIDE_HEAP)
     stage2 = out + "/stage2-b.wasm"
     check(ctx, "cmp", [stage2, compiler], root)
+    check(ctx, ctx.std.env.current_exe(), ["ci", "check-wide-views", "--", stage2], root)
     return stage2
 
 def _build(ctx: TaskContext) -> int:
@@ -442,9 +522,9 @@ def _build(ctx: TaskContext) -> int:
     out = root + "/" + (_OUT + "-check" if mode == ["stage-check"] else _OUT)
     if mode not in [[], ["stage"], ["stage-check"], ["self"], ["port"], ["exe"], ["cli"], ["native"]]:
         ctx.std.process.exit(2, "usage: aspect bootstrap sh7 -- [stage|stage-check|self|port|exe|cli|native]")
-    for required in ["packages/vesper-cranelift-native/src/api.ves", _CLI + "jit.ves"]:
+    for required in ["packages/vesper-cranelift-native/src/api.ves", _CLI + "jit.ves", ".aspect/wasm-wide-views.axl"]:
         if not ctx.std.fs.exists(root + "/" + required):
-            ctx.std.process.exit(1, "SH7 needs the provider and checked package evaluator. Missing " + required)
+            ctx.std.process.exit(1, "SH7 needs the provider, checked evaluator and memory64 views. Missing " + required)
     for directory in ["packages", "crates"]:
         generated = out + "/" + directory
         if ctx.std.fs.exists(generated):

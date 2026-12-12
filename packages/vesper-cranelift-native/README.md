@@ -8,7 +8,9 @@ The shipped compiler still uses the reference path. The switch requires both the
 
 Run `aspect bootstrap sh7` in a checkout with the pinned Stage 2 seed, the receipt checker component and `wac` on PATH. The `WAC` variable can select an installed executable. The task stages sources in `target/sh7`, builds three generations of Stage 2, checks that B and C are byte-identical, then uses B to build both builders and the WASI CLI. The CLI's only composition input is the receipt checker.
 
-The staging task rewrites imports, effects, loaned builder hooks, batching and publication in a private copy so that the independent reference remains buildable. Inspect the copy with `aspect bootstrap sh7 -- stage`. A fresh staging run replaces the packages and crates in that directory. Keep the staged tree and the generated components together during testing. Use `stage-check` for a second source snapshot in `target/sh7-check`.
+The staging task rewrites imports, effects, loaned builder hooks, batching and publication in a private copy so that the independent reference remains buildable. It excludes the VCL system declarations, Wasm host calls and WIT bindings. The receipt checker uses shared ABI staging. Inspect the copy with `aspect bootstrap sh7 -- stage`. A fresh staging run replaces the packages and crates in that directory. Keep the staged tree and the generated components together during testing. Use `stage-check` for a second source snapshot in `target/sh7-check`.
+
+The self-host check also uses generation B to compile a memory64 test that reads unaligned slices across the inline length limit. Replay it with `aspect ci check-wide-views -- target/sh7/stage2-b.wasm`. Compiler-sized checkpoints can exceed one GiB during bounds hoisting.
 
 To debug one product, pass `self`, `port`, `exe` or `cli` after `--`. The single-product commands use generation A. They do not qualify the fixed point. Wasmtime is the default runtime. A serial Wasmi host can execute the supported uncomposed commands, but cannot execute the composed CLI.
 
