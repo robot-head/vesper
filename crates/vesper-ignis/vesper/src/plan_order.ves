@@ -339,23 +339,29 @@ fn get_queue(in g: Graph, q: u64) -> QueueKind {
 
 // The hazard between use `a` of pass `i` and use `b` of a later pass `j`
 // on the same resource, pushed onto `out` unless there is none.
+const EDGE_RAW: u32 = 0;
+const EDGE_WAR: u32 = 1;
+const EDGE_WAW: u32 = 2;
+const EDGE_LAYOUT: u32 = 3;
+const EDGE_ELIDED: u32 = 5;
+
 fn push_hazard(inout r#out: ChunkSeq[Edge], i: u64, j: u64, a: Use, b: Use) {
     let aw = access_is_write(a.access);
     let bw = access_is_write(b.access);
     let buffer_writers = a.bytes && aw && bw;
     if buffer_writers || uses_overlap(a, b) {
         let kind: u32 = if aw && bw {
-            2
+            EDGE_WAW
         } else if aw {
-            0
+            EDGE_RAW
         } else if bw {
-            1
+            EDGE_WAR
         } else if a.bytes || (a.has_layout && b.has_layout && a.layout == b.layout) {
-            5
+            EDGE_ELIDED
         } else {
-            3
+            EDGE_LAYOUT
         };
-        if kind != 5 {
+        if kind != EDGE_ELIDED {
             r#out.push(Edge {
                 before: wrapping_u32(i),
                 after: wrapping_u32(j),
@@ -365,6 +371,79 @@ fn push_hazard(inout r#out: ChunkSeq[Edge], i: u64, j: u64, a: Use, b: Use) {
             });
         }
     }
+}
+
+fn hazard_fixture(buffer: bool, write: bool, offset: u32, generic: bool) -> Use {
+    Use {
+        resource: 0,
+        bytes: buffer,
+        start: widen_u64(offset),
+        end: wrapping_add(widen_u64(offset), 1),
+        range: SubresourceRange {
+            first_mip: offset,
+            mip_count: 1,
+            first_slice: 0,
+            slice_count: 1,
+            first_plane: 0,
+            plane_count: 1
+        },
+        access: if write {
+            ACCESS_UNORDERED_ACCESS
+        } else {
+            ACCESS_SHADER_RESOURCE
+        },
+        sync: SYNC_COMPUTE_SHADING,
+        has_layout: !buffer,
+        layout: if write {
+            Layout::UnorderedAccess
+        } else if generic {
+            Layout::GenericRead
+        } else {
+            Layout::ShaderResource
+        }
+    }
+}
+
+// @case pairwise_uav_hazards()
+fn pairwise_uav_hazards() -> bool {
+    let mut bits: u32 = 0;
+    let buffer_bit: u32 = 1;
+    let producer_write: u32 = 2;
+    let consumer_write: u32 = 4;
+    let disjoint_bit: u32 = 8;
+    let layout_bit: u32 = 16;
+    while bits < layout_bit + layout_bit {
+        let buffer = (bits & buffer_bit) != 0;
+        let aw = (bits & producer_write) != 0;
+        let bw = (bits & consumer_write) != 0;
+        let disjoint = (bits & disjoint_bit) != 0;
+        let generic = (bits & layout_bit) != 0;
+        let a = hazard_fixture(buffer, aw, 0, false);
+        let b = hazard_fixture(buffer, bw, if disjoint { 1 } else { 0 }, generic);
+        let mut edges = ChunkSeq::new[Edge]();
+        push_hazard(inout edges, 0, 1, a, b);
+        // D3D12 orders buffer writers even for disjoint byte intervals.
+        let required = (buffer && aw && bw) || (!disjoint && (aw || bw || (!buffer && generic)));
+        if required {
+            let expected = if !aw && !bw {
+                EDGE_LAYOUT
+            } else if !bw {
+                EDGE_RAW
+            } else if !aw {
+                EDGE_WAR
+            } else {
+                EDGE_WAW
+            };
+            let edge = Edge { before: 0, after: 1, kind: expected, has_resource: 1, resource: 0 };
+            if edges.len() != 1 || edges.try_get(0) != Option::Some(edge) {
+                return false;
+            }
+        } else if edges.len() != 0 {
+            return false;
+        }
+        bits = wrapping_add(bits, 1);
+    }
+    true
 }
 
 // Sorts a short run of edges in place and drops duplicates (insertion
