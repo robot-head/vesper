@@ -17,7 +17,7 @@ const REGION_FAULT_STATUS: i32 = 70;
 
 /// Accepted programs and the value of `main` (below 256, so that an
 /// executable's exit status carries it).
-const PROGRAMS: [(&str, &str, &str); 21] = [
+const PROGRAMS: &[(&str, &str, &str)] = &[
     (
         "aggregates",
         include_str!("fixtures/regions/aggregates.ves"),
@@ -323,7 +323,7 @@ fn evaluator_jit_and_executables_agree() {
     if !link {
         eprintln!("no Unix C compiler driver: executables skipped");
     }
-    for (name, source, expected) in PROGRAMS {
+    for &(name, source, expected) in PROGRAMS {
         let world = accepted(name, source);
         let mut runtime = Runtime::new(&world);
         let evaluated = runtime
