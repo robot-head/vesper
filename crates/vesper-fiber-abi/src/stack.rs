@@ -111,6 +111,10 @@ impl FiberStack {
                 "fixed stack reservation overflows the address space",
             ));
         }
+        crate::fiber::stack_slab::release_overlapping(
+            reservation_base,
+            reservation_base + mapping_len,
+        );
         #[cfg(target_os = "linux")]
         let flags = MAP_FLAGS | libc::MAP_FIXED_NOREPLACE;
         #[cfg(target_os = "macos")]
