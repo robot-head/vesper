@@ -57,6 +57,24 @@ LOOM_CRATES = {
             name = "port_package",
             directory = "vesper",
         ),
+        struct(
+            name = "kitchen-sink_package",
+            directory = "vesper/examples/kitchen-sink",
+            deps = [
+                "//crates/vesper-aura:port_package",
+                "//crates/vesper-aura:winui-probe_package",
+            ],
+        ),
+        struct(
+            name = "winui-probe_package",
+            directory = "vesper/winui-probe",
+            deps = ["//crates/vesper-aura:port_package"],
+            vsys = [
+                "com-windows.vsys",
+                "package-graph-windows.vsys",
+                "winrt-windows.vsys",
+            ],
+        ),
     ],
     "crates/vesper-beacon-arrow": [
         struct(
@@ -83,6 +101,10 @@ LOOM_CRATES = {
                 "perf-macos.vsys",
                 "perf-windows.vsys",
             ],
+        ),
+        struct(
+            name = "alloc_package",
+            directory = "vesper/alloc",
         ),
     ],
     "crates/vesper-bench": [
@@ -549,6 +571,13 @@ LOOM_CRATES = {
                 "//packages/vesper-std/fs:package",
                 "//packages/vesper-std/process:package",
             ],
+        ),
+    ],
+    "crates/vesper-tempest": [
+        struct(
+            name = "port_package",
+            directory = "vesper",
+            deps = ["//packages/vesper-tempest:package"],
         ),
     ],
     "crates/vesper-tensor": [

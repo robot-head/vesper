@@ -12,35 +12,54 @@ exports_files([
     "Cargo.toml",
 ])
 
-# The tools written in Vesper (#6647): packages/vesper-tool-<name>, built by
+# The tools written in Vesper (#6647), built by
 # the shipped compiler's `vesper build` (tools/bazel/vesper_tool.bzl) on every
-# platform, as `vesper-<name>.exe` on Windows. Each replaces the Rust
-# `vesper-<name>` below, except the tools in `_RUST_ON_WINDOWS`. Each has a
-# differential test against its Rust twin
-# (crates/vesper-tools/tests/vesper_tools.rs); the Rust binaries stay in
-# crates/vesper-tools for it until the differentials retire with the Rust
-# compiler.
+# platform, as `vesper-<name>.exe` on Windows. Each replaced the Rust
+# `vesper-<name>` (all deleted, #6970, #7073) and is checked against the
+# recorded answers of that twin (crates/vesper-tools/tests/vesper_tools.rs,
+# goldens/). `attest` and `publish` link the crypto library (the attestation
+# gate); `top` and `publish` ask the shipped compiler (`vesper tool-facts`).
+# attest, publish and top were linked as Windows executables with the xwin
+# cross toolchain and run under Wine (#7073).
+# Anvil also serves as the Stage 2 test command's integration runner.
+vesper_tool(
+    name = "shipped_tool_anvil",
+    compiler = ":vesper_shipped_compiler",
+    package = "//packages/vesper-anvil/runner:package",
+    tool = "vesper-anvil",
+)
+
 _VESPER_TOOLS = [
+    "attest",
     "audit",
     "cas",
     "grammar",
+    "highlight",
     "json",
+    "proof",
+    "publish",
     "replay",
     "resolve",
     "sbom",
     "semver",
+    "shot",
+    "simd",
     "tee",
+    "top",
     "traceparent",
 ]
 
-# The tools whose Vesper package has no Windows source yet: they keep the Rust
-# binary there.
-_RUST_ON_WINDOWS = []
+# The native libraries a tool's package links (`vesper build --link-search`).
+_TOOL_LINK_LIBRARIES = {
+    "attest": ["//crates/vesper-crypto-sys:vesper-crypto-sys-static"],
+    "publish": ["//crates/vesper-crypto-sys:vesper-crypto-sys-static"],
+}
 
 [
     vesper_tool(
         name = "vesper_tool_" + tool,
         compiler = ":vesper_shipped_compiler",
+        link_libraries = _TOOL_LINK_LIBRARIES.get(tool, []),
         package = "//packages/vesper-tool-%s:package" % tool,
         tool = "vesper-" + tool,
     )
@@ -53,42 +72,32 @@ _RUST_ON_WINDOWS = []
         actual = ":vesper_tool_" + tool,
     )
     for tool in _VESPER_TOOLS
-    if tool not in _RUST_ON_WINDOWS
-]
-
-[
-    alias(
-        name = "shipped_tool_" + tool,
-        actual = select({
-            "@platforms//os:windows": "//crates/vesper-tools:bin/vesper-" + tool,
-            "//conditions:default": ":vesper_tool_" + tool,
-        }),
-    )
-    for tool in _RUST_ON_WINDOWS
 ]
 
 # The `vesper-<tool>` binaries (crates/vesper-tools, self-hosting SH0 lane 2).
 _TOOLS = [
-    "//crates/vesper-tools:bin/vesper-attest",
+    ":shipped_tool_anvil",
+    ":shipped_tool_attest",
     ":shipped_tool_audit",
     "//crates/vesper-tools:bin/vesper-bench",
     ":shipped_tool_cas",
     "//crates/vesper-tools:bin/vesper-fuzz",
     ":shipped_tool_grammar",
-    "//crates/vesper-tools:bin/vesper-highlight",
+    ":shipped_tool_highlight",
     ":shipped_tool_json",
     "//crates/vesper-tools:bin/vesper-migrate",
-    "//crates/vesper-tools:bin/vesper-publish",
+    ":shipped_tool_proof",
+    ":shipped_tool_publish",
     "//crates/vesper-tools:bin/vesper-refute",
     ":shipped_tool_replay",
     ":shipped_tool_resolve",
     ":shipped_tool_sbom",
     "//crates/vesper-loom-sandbox:bin/vesper-script-sandbox",
-    "//crates/vesper-tools:bin/vesper-shot",
     ":shipped_tool_semver",
-    "//crates/vesper-tools:bin/vesper-simd",
+    ":shipped_tool_shot",
+    ":shipped_tool_simd",
     ":shipped_tool_tee",
-    "//crates/vesper-tools:bin/vesper-top",
+    ":shipped_tool_top",
     ":shipped_tool_traceparent",
 ]
 
@@ -125,11 +134,14 @@ copy_file(
     is_executable = True,
 )
 
-copy_file(
+# The Windows GUI-subsystem launcher, written in Vesper (#7036): its
+# manifest's `windows_subsystem = "windows"` links it without a console, and it
+# sits beside `shipped/vesper.exe`, which it starts.
+vesper_tool(
     name = "vesperw_shipped_windows",
-    src = ":bin/vesperw",
-    out = "shipped/vesperw.exe",
-    is_executable = True,
+    compiler = ":vesper_shipped_compiler",
+    package = "//packages/vesper-vesperw:package",
+    tool = "vesperw",
 )
 
 filegroup(
@@ -378,6 +390,27 @@ stage2_port_builder(
     visibility = ["//visibility:public"],
 )
 
+# The same builder as a threaded core module (#6984, slice 4d of #6872): Stage 2
+# writes the module that imports its shared memory (`VESPER_STAGE2_THREADS`)
+# instead of a component, and crates/vesper-stage2-runner runs it and serves
+# `vesper:cranelift/vcl` itself, so no Cranelift component is composed in. Its
+# memory is shared and, with the same 8 GiB heap as `port_builder`, 64-bit
+# (#6991), so it builds the `hybrid_driver` and cli objects too.
+# Three workers beside the main thread fill the 4 CPUs of a cloud container; the
+# runner starts at most as many as it is told to (`--max-threads`).
+STAGE2_PORT_BUILDER_THREADS = 3
+
+stage2_port_builder(
+    name = "port_builder_threaded",
+    out = "vesper-port-builder-threaded.wasm",
+    compiler = ":stage2_compiler",
+    heap_pages = STAGE2_PORT_BUILDER_HEAP_PAGES,
+    package = "//packages/vesper-port-builder:package",
+    tags = ["manual"],
+    threads = STAGE2_PORT_BUILDER_THREADS,
+    visibility = ["//visibility:public"],
+)
+
 # The Stage 2 exe builder (#2752): @vesper/exe-builder (`vesper build`'s object
 # for a package's `main`) built and composed the same way.
 # crates/vesper-port-harness/tests/stage2_executable.rs links its objects and
@@ -396,6 +429,9 @@ stage2_port_builder(
 
 # The Rust-free `vesper` (packages/vesper-cli, #2831) built for wasm32-wasip2
 # the same way, so its `build` (#2918) runs under the pinned wasmtime CLI.
+# Its `check` of a compiler package holds the package's whole graph (15 MB of
+# source and more) and needs more than the default 4 GiB heap: that heap traps
+# on the grow, so it gets the 64-bit heap too (#7259).
 # crates/vesper-port-harness/tests/stage2_executable.rs builds the fixtures
 # with it: WASI starts no linker, so the test links the objects it writes.
 stage2_port_builder(
@@ -403,6 +439,7 @@ stage2_port_builder(
     out = "vesper-cli.wasm",
     compiler = ":stage2_compiler",
     cranelift = "//crates/vesper-cranelift-component:component",
+    heap_pages = STAGE2_WIDE_HEAP_PAGES,
     package = "//packages/vesper-cli:package",
     receipt_checker = "//tools/receipt-component:receipt_checker_component",
     visibility = ["//visibility:public"],

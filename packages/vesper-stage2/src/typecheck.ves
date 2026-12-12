@@ -26,7 +26,8 @@ use @vesper/check-core-typing::relations::{
 };
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::names::{
-    Names, STRUCT_BASE, function_region_name, names_new, region_identity, region_identity_lookup
+    OUT_STORAGE, Names, STRUCT_BASE, function_region_name, names_new, region_identity,
+    region_identity_lookup
 };
 use @vesper/check-data::types::{
     EffNode, TyKind, TyMode, TyPass, Types, Vars, types_new, default_type, substitute,
@@ -47,7 +48,7 @@ use @vesper/place-ir-lower::ast::{
 };
 use @vesper/place-ir-lower::ops::{
     INTO_STREAM, INVALID_STREAM_DISPATCH, STREAM_NEXT, is_stream_poll_stub, stream_object,
-    stream_object_poll_result, OwnedStream, StreamTarget, generator_copy_arguments,
+    stream_object_poll_result, OwnedStream, StreamTarget, generator_arguments_match_bounds,
     generator_cursor, has_stream_dispatch, owned_stream, owned_stream_targets, resolve_seq_call,
     resolve_tiled, seq_element_pass, stream_effects_available, stream_method, stream_target
 };
@@ -71,8 +72,8 @@ use self::traits::{
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
     caller_supplied, codegen_effect_denied, has_codegen_policy_at, captured_value_fault, contains,
-    diagnose_policy_fault, effect_failure, empty_inputs, failure_row, has_policy_at,
-    primitive_failure, resolved_place_failure, resolved_span
+    diagnose_policy_fault, scoped_effect_failure, empty_inputs, failure_row, has_policy_at,
+    primitive_failure, resolved_place_failure, resolved_span, unhandled_child
 };
 
 pub const NONE32: u32 = 4294967295;
@@ -188,7 +189,11 @@ enum ProjectionError: _ {
     PlaceRequired = 3,
     Overlapping = 4,
     InvalidPath = 5,
-    DuplicatePath = 6
+    DuplicatePath = 6,
+    LinearTemporary = 7,
+    SequenceCopy = 8,
+    BorrowedGeneratorCapture = 9,
+    AffineGeneratorOwner = 10
 }
 
 copy struct ProjectionFault {
@@ -220,6 +225,8 @@ pub struct Tc {
     sugar_checked_calls: ChunkSeq[bool],
     sugar_ambient_row: u32,
     sugar_handler_row: u32,
+    pulse_child: Option[PolicySpan],
+    timer_scope: Option[PolicySpan],
     region_active: bool,
     // Internal row mapping source labels to the symbols of their capability identities.
     region_aliases: u32,
@@ -240,6 +247,7 @@ pub struct Tc {
     callable_fault: Option[Ex],
     projection_fault: Option[ProjectionFault],
     projection_child: u64,
+    sequence_match_subject: u64,
     projected_methods: ChunkSeq[bool],
     sugar_generic_start: u64,
     sugar_generic_count: u64,
@@ -309,6 +317,8 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        pulse_child: Option::None,
+        timer_scope: Option::None,
         region_active: false,
         region_aliases: empty_row,
         region_closure: false,
@@ -328,6 +338,7 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
+        sequence_match_subject: NONE64,
         projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -1469,6 +1480,21 @@ fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
         && !inherited_detfloat
         && (ordinary_signature || !inferred_copy_body(in tc, in a, e))
     {
+        // Preserve the checked result of a callback that supplies the
+        // callee's type argument. Returning the original hole here loses
+        // the substitution before infer sees the actual argument.
+        if ordinary_signature && tc.types.kind(signature.r) == TyKind::Infer {
+            return tc.types.mk_with(
+                TyKind::Fn,
+                signature.mode,
+                0,
+                in params,
+                in passes,
+                result,
+                signature.r2,
+                0
+            );
+        }
         return expected;
     }
     if !branded && !compatible(in tc.types, tc.world.k, result, body) {
@@ -1963,8 +1989,25 @@ fn check_sugar_call_row(inout tc: Tc, e: Ex, actual: u32) {
         Option::Some(site) => site,
         Option::None => return,
     };
-    let denied = effect_failure(in tc.names, in tc.types, in tc.sugar, site, actual);
+    let denied = scoped_effect_failure(
+        in tc.names,
+        in tc.types,
+        in tc.sugar,
+        site,
+        actual,
+        tc.timer_scope
+    );
     note_sugar_violation(inout tc, denied);
+    if let Option::Some(scope) = tc.pulse_child {
+        check_child_effects(inout tc, scope, actual);
+    }
+}
+
+fn check_child_effects(inout tc: Tc, scope: PolicySpan, actual: u32) {
+    if !stream_effects_available(in tc.types, actual, tc.sugar_ambient_row, tc.sugar_handler_row) {
+        let fault = unhandled_child(in tc.sugar, scope);
+        note_sugar_violation(inout tc, fault);
+    }
 }
 
 fn check_stream_row(inout tc: Tc, e: Ex, effects: u32) {
@@ -3086,6 +3129,136 @@ pub fn record_stream_argument(inout tc: Tc, formal: u32, actual: u32, at: Ex) {
         .push(BoxCo { caller: tc.cur_fn, self_ty: actual, object: formal, site: at.s0 });
 }
 
+use self::linear::{scope_declaration};
+use @vesper/check-data::names::{PULSE_SCOPE, PULSE_ARMS, PULSE_TIMEOUT, PULSE_TIMER, PULSE_CANCEL};
+
+const TIMEOUT_ARGS: u64 = 2;
+const TIMEOUT_TASK: u64 = 1;
+
+fn checkpoint_body(in tc: Tc, in a: Ast, id: u64) -> Option[Ex] {
+    let block = a.ex(id);
+    if block.kind != X_BLOCK || block.b == NONE64 {
+        return Option::None;
+    }
+    let handler = a.ex(block.b);
+    if handler.kind != X_HANDLE {
+        return Option::None;
+    }
+    let head = a.hds.try_get(handler.a)?;
+    if !tc.names.spells(head.eff_name, in PULSE_CANCEL.as_bytes()) {
+        return Option::None;
+    }
+    Option::Some(a.ex(head.body))
+}
+
+// The timer binds Cancel inside both the library boundary and the
+// lexical wrapper around the supplied body. Its fixed Clock and open
+// child row still require their ordinary checks.
+fn timer_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> Option[PolicySpan] {
+    if tc.sugar.policies.regions.len() == 0
+        || e.n != 1
+        || e.m != 0
+        || f.param_count != 1
+        || !f.has_body
+        || !tc.names.spells(f.name, in PULSE_TIMER.as_bytes())
+        || checkpoint_body(in tc, in a, f.body).is_none()
+    {
+        return Option::None;
+    }
+    let child = a.ex(call_arg_expr(in a, e, 0));
+    if child.kind != X_CLOSURE || child.n != 0 || child.m != 0 || child.c == NONE64 {
+        return Option::None;
+    }
+    let handled = checkpoint_body(in tc, in a, child.c)?;
+    let body = sugar_operation_span(inout tc, handled)?;
+    let call = sugar_operation_span(inout tc, e)?;
+    for r in tc.sugar.policies.regions {
+        if contains(r.span, call)
+            && !caller_supplied(in tc.sugar.policies, r, call)
+            && r.author_module == (a.ex(f.body).s0 >> 32)
+        {
+            for i in r.first_hole..wrapping_add(r.first_hole, r.hole_count) {
+                if let Option::Some(hole) = tc.sugar.policies.holes.try_get(i) {
+                    if contains(body, hole) {
+                        return Option::Some(call);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn append_fixed_effects(
+    in types: Types,
+    id: u32,
+    inout effects: ChunkSeq[EffNode],
+    inout params: ChunkSeq[u32]
+) {
+    let row = types.row(id);
+    for i in 0..w(row.n) {
+        let cap = types.effect_at(wrapping_add(w(row.a), i));
+        let start = n32(params.len());
+        push_effect_args(in types, cap, inout params);
+        effects.push(EffNode { label: cap.label, name: cap.name, a: start, n: cap.n });
+    }
+}
+
+// Only fixed operations in the callback signature are handled locally.
+// Its open tail must still resolve to an enclosing handler or ambient row.
+fn child_handlers(inout tc: Tc, task: u32) -> u32 {
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut params = ChunkSeq::new[u32]();
+    let task_row = tc.types.node(task).r2;
+    append_fixed_effects(in tc.types, tc.sugar_handler_row, inout effects, inout params);
+    append_fixed_effects(in tc.types, task_row, inout effects, inout params);
+    tc.types.mk_row(in effects, in params, 0)
+}
+
+// A supplied child contributes its own inferred row. Fixed effects of
+// the scope (Clock for timeout) still belong to the introducing rule.
+fn supplied_scope(inout tc: Tc, in a: Ast, f: FnR, e: Ex) -> bool {
+    if e.m != 0 || e.n != f.param_count {
+        return false;
+    }
+    let declared = tc.types.row(f.effects);
+    let first = if e.n == PULSE_ARMS
+        && declared.n == 0
+        && tc.names.spells(f.name, in PULSE_SCOPE.as_bytes())
+        && scope_declaration(in a, f)
+    {
+        0
+    } else if e.n == TIMEOUT_ARGS
+        && declared.tail != 0
+        && tc.names.spells(f.name, in PULSE_TIMEOUT.as_bytes())
+        && a.param(f.param_start).ty == tc.u64_ty
+    {
+        let task = tc.types.node(a.param(wrapping_add(f.param_start, TIMEOUT_TASK)).ty);
+        if task.kind != TyKind::Fn || tc.types.row(task.r2).tail != declared.tail {
+            return false;
+        }
+        TIMEOUT_TASK
+    } else {
+        return false;
+    };
+    for j in first..e.n {
+        let child = a.ex(call_arg_expr(in a, e, j));
+        if child.kind != X_CLOSURE || child.n != 0 || child.m != 0 || child.c == NONE64 {
+            return false;
+        }
+        let block = a.ex(child.c);
+        if block.kind != X_BLOCK
+            || block.s0 < e.s0
+            || block.s1 > e.s1
+            || sugar_operation_span(inout tc, block).is_none()
+            || sugar_applies(inout tc, block)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn check_fn_call(
     inout tc: Tc,
     in a: Ast,
@@ -3170,6 +3343,9 @@ fn check_fn_call(
     if e.m == 0 && tc.types.kind(expected) != TyKind::Infer {
         infer(inout tc.types, tc.world.k, f.result, expected, in gnames, inout vars);
     }
+    let timer = timer_scope(inout tc, in a, f, e);
+    let supplied = timer.is_some()
+        || (tc.sugar.policies.regions.len() != 0 && supplied_scope(inout tc, in a, f, e));
     let has_recv = receiver_ty != NONE32;
     let mut p_off: u64 = 0;
     if has_recv && f.param_count > 0 {
@@ -3191,9 +3367,14 @@ fn check_fn_call(
             match a.pms.try_get(wrapping_add(f.param_start, pi)) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
-                    if e.m == 0 && a.ex(av).kind == X_STRUCT {
+                    let argument = a.ex(av);
+                    if e.m == 0
+                        && (argument.kind == X_STRUCT
+                            || (argument.kind == X_CLOSURE && argument.n == 0))
+                    {
                         // A callee's unbound parameters are holes in the
-                        // constructor hint. Its fields supply the call's types.
+                        // contextual type. Constructor fields or the return
+                        // of a nullary callback supply the missing types.
                         let mut hint = vars_new();
                         for gi in 0..gnames.len() {
                             let name = u32_at(in gnames, gi);
@@ -3203,7 +3384,21 @@ fn check_fn_call(
                         pt = substitute(inout tc.types, pm.ty, in hint);
                     }
                     check_argument_projection(inout tc, in a, e, ai, pm);
+                    let parent = tc.pulse_child;
+                    let previous_timer = tc.timer_scope;
+                    if timer.is_some() {
+                        tc.timer_scope = timer;
+                        certify_sugar_call(inout tc, av);
+                    }
+                    let handlers = tc.sugar_handler_row;
+                    if supplied && argument.kind == X_CLOSURE {
+                        tc.pulse_child = sugar_operation_span(inout tc, e);
+                        tc.sugar_handler_row = child_handlers(inout tc, pm.ty);
+                    }
                     let at = check_projected_argument(inout tc, in a, av, pt, pm);
+                    tc.pulse_child = parent;
+                    tc.timer_scope = previous_timer;
+                    tc.sugar_handler_row = handlers;
                     check_argument_mode(inout tc, in a, e, ai, pm.pass, at);
                     if check_projections {
                         arg_types.push(at);
@@ -3276,7 +3471,32 @@ fn check_fn_call(
     if check_stream_effects || check_sugar_effects {
         let call_row = substitute_row(inout tc.types, f.effects, in vars);
         if check_sugar_effects {
-            check_sugar_call_row(inout tc, e, call_row);
+            if supplied {
+                let declared = tc.types.row(f.effects);
+                if declared.n != 0 {
+                    let mut fixed = ChunkSeq::new[EffNode]();
+                    let mut params = ChunkSeq::new[u32]();
+                    append_fixed_effects(in tc.types, f.effects, inout fixed, inout params);
+                    let row = tc.types.mk_row(in fixed, in params, 0);
+                    let actual = substitute_row(inout tc.types, row, in vars);
+                    check_sugar_call_row(inout tc, e, actual);
+                    if let Option::Some(scope) = sugar_operation_span(inout tc, e) {
+                        check_child_effects(inout tc, scope, actual);
+                    }
+                }
+                if codegen_effect_denied(
+                    in tc.sugar,
+                    in tc.names,
+                    in tc.types,
+                    e.s0,
+                    e.s1,
+                    call_row
+                ) {
+                    note_sugar_violation(inout tc, CODEGEN_EFFECT_DENIED);
+                }
+            } else {
+                check_sugar_call_row(inout tc, e, call_row);
+            }
         }
         if check_stream_effects {
             require_stream_call_effects(inout tc, e, call_row);
@@ -3633,38 +3853,6 @@ fn is_join(in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
         Option::Some(e) => e.kind == X_IF || e.kind == X_MATCH || e.kind == X_BLOCK,
         Option::None => false,
-    }
-}
-
-// The type two `break` values of one loop share: `Result[Infer, E]` and
-// `Result[(), Infer]` join as `Result[(), E]`, as Rust's inference settles them.
-fn merge_break_types(inout tc: Tc, first: u32, second: u32) -> u32 {
-    if tc.types.kind(first) != TyKind::Named
-        || tc.types.kind(second) != TyKind::Named
-        || tc.types.name(first) != tc.types.name(second)
-    {
-        return first;
-    }
-    let count = tc.types.arity(first);
-    if count == 0 || count != tc.types.arity(second) {
-        return first;
-    }
-    let mut args = ChunkSeq::new[u32]();
-    let mut changed = false;
-    for i in 0..count {
-        let left = tc.types.arg(first, i);
-        let right = tc.types.arg(second, i);
-        if tc.types.kind(left) == TyKind::Infer && tc.types.kind(right) != TyKind::Infer {
-            args.push(right);
-            changed = true;
-        } else {
-            args.push(left);
-        }
-    }
-    if changed {
-        tc.types.named(tc.types.name(first), in args)
-    } else {
-        first
     }
 }
 
@@ -4442,6 +4630,57 @@ fn total_named_builtin(in tc: Tc, name: u32, conv: u32, argc: u64) -> bool {
         || is_op(in tc, name, in "bit_shr")
 }
 
+fn check_generator_frame_field(
+    inout tc: Tc,
+    in a: Ast,
+    frame_expr: u64,
+    field: u64,
+    ty: u32,
+    affine: bool
+) {
+    if tc.projection_fault.is_some() {
+        return;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    if affine
+        && ty != NONE32
+        && tc.types.kind(ty) != TyKind::Infer
+        && mode_of(inout tc.types, in tc.names, in tc.world, ty, in bounds) == TyMode::Linear
+    {
+        projection_fault(inout tc, a.ex(field), ProjectionError::AffineGeneratorOwner);
+        return;
+    }
+    let index = a.fn_index(tc.cur_fn);
+    if index == NONE64 {
+        return;
+    }
+    let function = a.function(index);
+    if function.body != frame_expr {
+        return;
+    }
+    let mut value = a.ex(field);
+    if value.kind == X_CALL && value.n == 1 {
+        let callee = a.ex(value.a);
+        if callee.kind == X_NAME && is_op(in tc, n32(callee.a), in "Option::Some") {
+            value = a.ex(call_arg_expr(in a, value, 0));
+        }
+    }
+    if value.kind != X_NAME {
+        return;
+    }
+    for i in 0..function.param_count {
+        let param = a.param(wrapping_add(function.param_start, i));
+        if param.name == n32(value.a)
+            && param.pass == TyPass::In
+            && mode_of(inout tc.types, in tc.names, in tc.world, param.ty, in bounds)
+                != TyMode::Copy
+        {
+            projection_fault(inout tc, value, ProjectionError::BorrowedGeneratorCapture);
+            return;
+        }
+    }
+}
+
 // Where the syntax consumes a value, a captured Copy value is a read
 // and a non-Copy value is a sink. The call/sequence paths separately
 // choose their resolved borrow modes and must not use this wrapper.
@@ -4666,7 +4905,13 @@ pub fn check_expr(inout tc: Tc, in a: Ast, eid: u64, expected: u32) -> u32 {
         && generator_cursor(in tc.names, in tc.world, tc.types.name(ty))
     {
         let bounds = stream_mode_bounds(in tc, in a);
-        if !generator_copy_arguments(inout tc.types, in tc.names, in tc.world, ty, in bounds) {
+        if !generator_arguments_match_bounds(
+            inout tc.types,
+            in tc.names,
+            in tc.world,
+            ty,
+            in bounds
+        ) {
             note_callable_fault(inout tc, e);
         }
     }
@@ -4714,7 +4959,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
     } else if e.kind == X_NAME {
         let nm = n32(e.a);
         let lv = lookup_var(in tc, nm);
-        if lv != NONE32 {
+        if tc.names.spells(nm, in OUT_STORAGE.as_bytes()) {
+            expected
+        } else if lv != NONE32 {
             let pid = open_pid(in tc, nm);
             let goal = is_int_ty(in tc, expected);
             if tc.lit_probe && pid != NONE64 && is_int_ty(in tc, lv) {
@@ -4786,6 +5033,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let nm = n32(e.a);
         let dt = default_type(inout tc.types, expected);
         let (adt, vi, initial) = ctor_info(inout tc, nm, dt);
+        let generator = adt != NONE32 && generator_cursor(in tc.names, in tc.world, nm);
+        let affine_generator = generator && tc.world.adt(adt).mode == TyMode::Affine;
         let mut vars = initial;
         let mut generics = ChunkSeq::new[u32]();
         if adt != NONE32 {
@@ -4818,6 +5067,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 }
             }
             let actual = check_owned_expr(inout tc, in a, sub, fty);
+            if generator {
+                check_generator_frame_field(inout tc, in a, eid, sub, fty, affine_generator);
+            }
             if declared != NONE32 && generics.len() != 0 {
                 infer(inout tc.types, tc.world.k, declared, actual, in generics, inout vars);
             }
@@ -4843,6 +5095,17 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             tc.passing_mode_fault = Option::Some((e, PassingFault::Receiver));
         }
         let bt = check_projection_prefix(inout tc, in a, e.a, tc.infer_ty);
+        if tc.projection_fault.is_none() {
+            let mut fields = ChunkSeq::new[u32]();
+            if sequence_place(in a, e.a, false, inout fields) == NONE32 {
+                let bounds = stream_mode_bounds(in tc, in a);
+                if mode_of(inout tc.types, in tc.names, in tc.world, bt, in bounds)
+                    == TyMode::Linear
+                {
+                    projection_fault(inout tc, e, ProjectionError::LinearTemporary);
+                }
+            }
+        }
         let ft = field_step(inout tc.types, inout tc.names, in tc.world, bt, n32(e.b), false);
         if ft == NONE32 { expected } else { ft }
     } else if e.kind == X_INDEX {
@@ -5260,7 +5523,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             });
             return tc.infer_ty;
         }
+        let previous_subject = tc.sequence_match_subject;
+        tc.sequence_match_subject = e.a;
         let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        tc.sequence_match_subject = previous_subject;
         if tc.sugar.policies.regions.len() != 0 {
             let borrowed = borrowed_match_place(in tc, in a, e.a);
             check_value_place(inout tc, in a, e.a, vt, !borrowed);
@@ -5510,8 +5776,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if tc.loop_value == NONE32 || (!lit && tc.loop_value_lit) {
                     tc.loop_value = vt;
                     tc.loop_value_lit = lit;
-                } else if tc.rust_literals {
-                    tc.loop_value = merge_break_types(inout tc, tc.loop_value, vt);
+                } else {
+                    // As for if and match, different exits can supply
+                    // complementary type arguments. The loop local needs
+                    // the joined type before either backend lays it out.
+                    tc.loop_value = join_named_arms(inout tc, tc.loop_value, vt);
                 }
             }
             // The loop's `break` values take its result's literal kinds.
@@ -5684,6 +5953,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if ce.kind == X_NAME {
                     let cname = n32(ce.a);
                     if let Option::Some(ty) = check_box_call(inout tc, in a, ce, e, expected) {
+                        // check_box_call resolves the builtin, excludes a
+                        // shadowing callable and checks its owned argument.
+                        certify_sugar_call(inout tc, eid);
                         return ty;
                     }
                     if tc.region_active && tc.names.has_prefix(cname, in "Region::".as_bytes()) {
@@ -5742,7 +6014,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         }
                     }
                     let authored = sugar_applies(inout tc, e);
-                    let fn_opt = if authored && lookup_var(in tc, cname) != NONE32 {
+                    // A lexical callable shadows a package function in
+                    // caller code and in the output of a template alike.
+                    let fn_opt = if lookup_var(in tc, cname) != NONE32 {
                         Option::None
                     } else {
                         match find_fn(in a, cname) {
@@ -5879,6 +6153,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         if operand_ty != NONE32 {
                                             pt = operand_ty;
                                         }
+                                    }
+                                    // The new value of `replace` has the place's type.
+                                    if replace && ai == REPLACE_VALUE_ARG {
+                                        pt = arg0_ty;
                                     }
                                     // A capacity is a `u64` (`SeqOp::WithCapacity`).
                                     if is_op(in tc, cname, in "ChunkSeq::with_capacity")
@@ -6034,6 +6312,20 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     let bt = check_projection_prefix(inout tc, in a, ce.a, tc.infer_ty);
                     let mname = n32(ce.b);
                     let tname = tc.types.name(bt);
+                    if eid != tc.sequence_match_subject
+                        && (tname == tc.world.k.chunk_seq || tname == tc.world.k.slice)
+                        && tc.types.arity(bt) == 1
+                        && is_op(in tc, mname, in "try_get")
+                    {
+                        let item = tc.types.arg(bt, 0);
+                        let bounds = stream_mode_bounds(in tc, in a);
+                        if tc.types.kind(item) != TyKind::Infer
+                            && mode_of(inout tc.types, in tc.names, in tc.world, item, in bounds)
+                                != TyMode::Copy
+                        {
+                            projection_fault(inout tc, e, ProjectionError::SequenceCopy);
+                        }
+                    }
                     if e.n == 0
                         && e.m == 0
                         && is_op(in tc, mname, in "to_bits")
@@ -6837,6 +7129,8 @@ fn dummy_tc(k: Known) -> Tc {
         sugar_checked_calls: ChunkSeq::new[bool](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        pulse_child: Option::None,
+        timer_scope: Option::None,
         region_active: false,
         region_aliases: empty_row,
         region_closure: false,
@@ -6856,6 +7150,7 @@ fn dummy_tc(k: Known) -> Tc {
         callable_fault: Option::None,
         projection_fault: Option::None,
         projection_child: NONE64,
+        sequence_match_subject: NONE64,
         projected_methods: ChunkSeq::new[bool](),
         sugar_generic_start: 0,
         sugar_generic_count: 0,
@@ -7070,6 +7365,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        pulse_child: tc_pulse_child,
+        timer_scope: tc_timer_scope,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
@@ -7089,6 +7386,7 @@ fn copy_checked_rows(
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
+        sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -7189,6 +7487,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        pulse_child: tc_pulse_child,
+        timer_scope: tc_timer_scope,
         region_active: tc_region_active,
         region_aliases: tc_region_aliases,
         region_closure: tc_region_closure,
@@ -7208,6 +7508,7 @@ fn copy_checked_rows(
         callable_fault: tc_callable_fault,
         projection_fault: tc_projection_fault,
         projection_child: tc_projection_child,
+        sequence_match_subject: tc_sequence_match_subject,
         projected_methods: tc_projected_methods,
         sugar_generic_start: tc_sugar_generic_start,
         sugar_generic_count: tc_sugar_generic_count,
@@ -7571,6 +7872,14 @@ pub fn typecheck_ast_traits(
             "E0300 invalid projected parameter field at "
         } else if fault.kind == ProjectionError::DuplicatePath {
             "E0301 overlapping projected parameter fields at "
+        } else if fault.kind == ProjectionError::LinearTemporary {
+            "E0306 destructure a temporary linear aggregate before projecting its fields at "
+        } else if fault.kind == ProjectionError::SequenceCopy {
+            "E1522 cannot copy a non-copy element out of a sequence at "
+        } else if fault.kind == ProjectionError::BorrowedGeneratorCapture {
+            "E0320 a generator cannot capture a shared borrow of a non-copy parameter at "
+        } else if fault.kind == ProjectionError::AffineGeneratorOwner {
+            "E0321 an affine generator cannot own a linear value across suspension at "
         } else {
             "E0304 place is outside the declared parameter projections at "
         };

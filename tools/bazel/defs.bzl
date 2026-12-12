@@ -286,6 +286,7 @@ def vesper_crate(
         test_data = None,
         integration_compile_data = None,
         test_data_by_target = {},
+        tests_without_dev_deps = [],
         extra_compile_data = [],
         extra_files = [],
         extra_integration_compile_data = [],
@@ -324,6 +325,8 @@ def vesper_crate(
         by integration tests, such as another package's embedded fixtures.
       test_data_by_target: target name to complete runtime data labels; overrides
         test_data and extra_test_data for that target.
+      tests_without_dev_deps: integration tests that need only the crate's
+        normal dependencies and can run before port-backed test tools build.
       test_env_by_target: target name to extra run-time environment for that
         test alone, such as the sampling steps of a slow differential.
       test_env_inherit: target name to client environment variables it needs.
@@ -458,7 +461,7 @@ def vesper_crate(
     # name from `aliases`. It is keyed by label, so such an alias would make a
     # dev-dependency a dependency of the library: a port-backed
     # dev-dependency of the root package (vesper-nexus links the simpulse
-    # port) would then need `//:bin/vesper` to build `//:vesper`, a cycle.
+    # port) would then need the Rust compiler to build `//:vesper`, a cycle.
     shipped = dict(common, aliases = _without_dev_only(aliases, crate_data))
 
     def execution_tags(label):
@@ -622,17 +625,22 @@ def vesper_crate(
     for t in tests:
         if not _enabled(t, crate_data):
             continue
+        label = "test/" + t["name"]
+        # A label in aliases also creates a configured dependency. Use
+        # the same filtered alias map as the library for these tests.
+        needs_dev = label not in tests_without_dev_deps
+        test_attrs = common if needs_dev else shipped
         wrapped_test(
-            "test/" + t["name"],
-            path_binaries = test_path_binaries.get("test/" + t["name"], bin_labels + extra_test_path_binaries),
+            label,
+            path_binaries = test_path_binaries.get(label, bin_labels + extra_test_path_binaries),
             crate_name = t["name"].replace("-", "_"),
             srcs = test_srcs + [t["src"]],
             crate_root = t["src"],
             edition = t["edition"],
             compile_data = integration_files + extra_integration_compile_data,
-            deps = normal_and_dev + build_deps + lib_dep,
+            deps = (normal_and_dev if needs_dev else normal) + build_deps + lib_dep,
             rustc_env = dict(integration_rustc_env, **bin_env),
-            **common
+            **test_attrs
         )
 
     # Examples may embed fixtures beside nested main.rs entrypoints. Explicit

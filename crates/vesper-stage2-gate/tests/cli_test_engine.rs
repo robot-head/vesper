@@ -88,6 +88,23 @@ test {
 "#,
         "wide.ves:11:5: PASS test_widen (ok) [evaluator]\nwide.ves:16:5: PASS test_ident (ok) [evaluator]\ntests: 2 passed, 0 failed (0 file error(s))\n",
     ),
+    // #6934: the annotated local retains its unsigned kind at run time.
+    (
+        "tuple_local.ves",
+        r#"fn pair() -> (u64, u64) {
+    let a: u64 = 21;
+    (a, 3)
+}
+test {
+    @test
+    fn returned_pair() -> bool {
+        let p: (u64, u64) = (21, 3);
+        pair() == (21, 3) && pair() == (21u64, 3u64) && pair() == p && pair() != (20, 3)
+    }
+}
+"#,
+        "tuple_local.ves:6:5: PASS returned_pair (ok) [evaluator]\ntests: 1 passed, 0 failed (0 file error(s))\n",
+    ),
     // A tuple literal beside a typed tuple takes its element types: the
     // shipped compiler compared `(u8, u8)` with `(i64, i64)` and said false.
     (
@@ -213,6 +230,17 @@ fn test_passing() -> bool {
     (
         "number.ves",
         "fn test_value() -> i64 { wrapping_add(40, 2) }\n",
+    ),
+    (
+        // Bounded generics: the module the checker typed after pass 2 runs.
+        "bounded.ves",
+        "trait Shape {\n    fn area(in self) -> i64;\n}\n\nstruct Sq {\n    s: i64,\n}\n\nstruct Rc {\n    w: i64,\n    h: i64,\n}\n\nimpl Shape for Sq {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.s, self.s)\n    }\n}\n\nimpl Shape for Rc {\n    fn area(in self) -> i64 {\n        wrapping_mul(self.w, self.h)\n    }\n}\n\nfn total[T: Shape](in a: T, in b: T) -> i64 {\n    wrapping_add(a.area(), b.area())\n}\n\nfn main() -> i64 {\n    wrapping_add(total(in Sq { s: 2 }, in Sq { s: 3 }), total(in Rc { w: 2, h: 5 }, in Rc { w: 1, h: 1 }))\n}\n\ntest {\n    @test\n    fn test_bounded_total() -> bool {\n        main() == 24\n    }\n\n    @test\n    fn test_bounded_wrong() -> bool {\n        main() == 25\n    }\n}\n",
+    ),
+    (
+        // A `Box` world runs on its unoptimized IR (the optimizer's `@fip`
+        // facts come from the session).
+        "boxed.ves",
+        "struct N {\n    v: i64,\n}\n\nfn make(v: i64) -> Box[N] {\n    Box::new(N { v: v })\n}\n\nfn open(sink b: Box[N]) -> i64 {\n    match b {\n        Box(n) => n.v,\n    }\n}\n\nfn main() -> i64 {\n    wrapping_add(open(sink make(40)), open(sink make(2)))\n}\n\ntest {\n    @test\n    fn test_box_sum() -> bool {\n        main() == 42\n    }\n\n    @test\n    fn test_box_wrong() -> bool {\n        main() == 41\n    }\n}\n",
     ),
     (
         "block.ves",
@@ -476,10 +504,10 @@ fn cli_test_engine_answers_as_recorded() {
         let show_only = std::env::var_os(SHOW_ENV).is_some();
         let repo = repo();
         let dir = fresh("cli-test-engine");
-        let b = stage_a(&dir).next_wide(&dir, "stage2_b.wasm", "stage B (built by A)");
+        let b = stage_a(&dir).next(&dir, "stage2_b.wasm", "stage B (built by A)");
         let out = dir.join("vesper-cli.wasm");
         let bytes = b
-            .build(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
+            .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
 

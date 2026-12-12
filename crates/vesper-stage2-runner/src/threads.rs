@@ -8,7 +8,7 @@
 //! idempotent (or use none) and use passive data segments for the shared
 //! memories, because every thread instantiates it again.
 
-use crate::ctl::{CTL_SHUTDOWN, WASM_PAGE_BYTES};
+use crate::ctl::{CTL_EPOCH, CTL_POOL_STOP, CTL_SHUTDOWN, WASM_PAGE_BYTES};
 use crate::shared::{
     ABORT_NUDGE_MS, DECOMMIT_IMPORT, DEFAULT_MAX_THREADS, ENV_MODULE, EPOCH_TRAP_TICKS,
     FIRST_WORKER_TID, MEM_SINGLE, MEM_SLABS, MEM_WORLD, POOL_STOP_EXPORT, SHUTDOWN_GRACE_MS,
@@ -28,6 +28,8 @@ pub struct HostState {
     pub rt_opt: Option<Arc<Runtime>>,
     pub tid: i32,
     pub wasi: Arc<WasiHost>,
+    /// The instance's exported memory, once looked up.
+    pub memory: std::cell::OnceCell<Extern>,
 }
 
 impl HostState {
@@ -60,6 +62,12 @@ pub struct RunOptions {
     pub memory_reservation: Option<u64>,
     /// The wasm stack of each thread, in bytes, when set.
     pub max_wasm_stack: Option<usize>,
+    /// Whether a module that spawns threads is compiled with epoch checks,
+    /// which is how a trap stops the threads still running. The checks cost
+    /// about a fifth of a compiler's speed (ebpf's port build: 31.4 s with
+    /// them, 26.7 s without), so a trusted build may turn them off: after a
+    /// trap the other threads then end only when their current job does.
+    pub epoch_interrupts: bool,
 }
 
 impl Default for RunOptions {
@@ -73,6 +81,7 @@ impl Default for RunOptions {
             max_threads: DEFAULT_MAX_THREADS,
             memory_reservation: None,
             max_wasm_stack: None,
+            epoch_interrupts: true,
         }
     }
 }
@@ -91,14 +100,17 @@ pub struct RunReport {
 
 /// The engine every run uses: threads, shared memory, multi-memory and the
 /// epoch interrupt the trap protocol needs.
-pub fn build_engine(opts: &RunOptions) -> wasmtime::Result<Engine> {
+pub fn build_engine(opts: &RunOptions, threaded: bool) -> wasmtime::Result<Engine> {
     let mut cfg = Config::new();
     cfg.wasm_threads(true);
     cfg.shared_memory(true);
     cfg.wasm_multi_memory(true);
     cfg.wasm_tail_call(true);
     cfg.wasm_gc(true);
-    cfg.epoch_interruption(true);
+    // The epoch interrupt is the trap protocol's stop for running threads: a
+    // module that never spawns one needs no epoch checks, which cost speed in
+    // every loop and call.
+    cfg.epoch_interruption(threaded);
     cfg.parallel_compilation(true);
     if let Some(bytes) = opts.memory_reservation {
         cfg.memory_reservation(bytes);
@@ -112,7 +124,8 @@ pub fn build_engine(opts: &RunOptions) -> wasmtime::Result<Engine> {
 /// Runs `module_bytes` (a core module, or text) to completion.
 pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> {
     let started = Instant::now();
-    let engine = build_engine(opts).map_err(|e| format!("engine: {e:?}"))?;
+    let threaded = spawns_threads(module_bytes) && opts.epoch_interrupts;
+    let engine = build_engine(opts, threaded).map_err(|e| format!("engine: {e:?}"))?;
     let module = Module::new(&engine, module_bytes).map_err(|e| format!("module: {e:?}"))?;
     let mem_world = match shared_memory_for(&engine, &module, MEM_WORLD) {
         Ok(None) => shared_memory_for(&engine, &module, MEM_SINGLE),
@@ -126,6 +139,7 @@ pub fn run(module_bytes: &[u8], opts: &RunOptions) -> Result<RunReport, String> 
         mem_world: mem_world.clone(),
         mem_slabs: mem_slabs.clone(),
         protected_world_bytes: AtomicU32::new(0),
+        threaded,
         max_threads: opts.max_threads,
         next_tid: AtomicI32::new(FIRST_WORKER_TID),
         aborted: AtomicBool::new(false),
@@ -182,12 +196,15 @@ fn build_linker(
 ) -> wasmtime::Result<Linker<HostState>> {
     let mut linker = Linker::<HostState>::new(engine);
     crate::wasi::add_to_linker(&mut linker)?;
+    #[cfg(feature = "vcl-host")]
+    crate::vcl::add_to_linker(&mut linker)?;
     let mut scratch = Store::new(
         engine,
         HostState {
             rt_opt: None,
             tid: -1,
             wasi: wasi.clone(),
+            memory: Default::default(),
         },
     );
     for (name, mem) in [
@@ -240,9 +257,12 @@ fn run_thread(rt: &Arc<Runtime>, tid: i32, entry: Entry<'_>) -> Result<i64, Stri
                 rt_opt: Some(rt.clone()),
                 tid,
                 wasi: rt.wasi.clone(),
+                memory: Default::default(),
             },
         );
-        store.set_epoch_deadline(EPOCH_TRAP_TICKS);
+        if shared.threaded {
+            store.set_epoch_deadline(EPOCH_TRAP_TICKS);
+        }
         let instance = rt.linker.instantiate(&mut store, &shared.module)?;
         match entry {
             Entry::Main(name) => {
@@ -298,6 +318,10 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
     let spawned = std::thread::Builder::new()
         .stack_size(THREAD_STACK_BYTES)
         .spawn(move || {
+            // The builders a worker edits are parked by thread 0's next
+            // `vcl_builder_new`, not by a list of this thread's.
+            #[cfg(feature = "vcl-host")]
+            vesper_cranelift_sys::mark_worker_thread();
             let _ = run_thread(&rt2, tid, Entry::Worker { start_arg });
         });
     match spawned {
@@ -317,6 +341,16 @@ fn spawn_worker(rt: &Arc<Runtime>, start_arg: i32) -> i32 {
 fn shutdown_workers(shared: &Arc<SharedEnv>) {
     if let Some(flag) = shared.ctl_word(CTL_SHUTDOWN) {
         flag.store(1, Ordering::SeqCst);
+    }
+    // What the wasm backend's `vesper_pool_stop` does, for a run whose thread 0
+    // trapped before it could call it: the pool's workers wait on the epoch
+    // word and leave only when it changes with the stop word set. Without
+    // epoch checks nothing else would ever stop them.
+    if let Some(stop) = shared.ctl_word(CTL_POOL_STOP) {
+        stop.store(1, Ordering::SeqCst);
+    }
+    if let Some(epoch) = shared.ctl_word(CTL_EPOCH) {
+        epoch.fetch_add(1, Ordering::SeqCst);
     }
     shared.wake_all();
     let deadline = Instant::now() + Duration::from_millis(SHUTDOWN_GRACE_MS);
@@ -369,3 +403,23 @@ pub fn current_rss_kib() -> u64 {
 
 /// One wasm page, for tests that size memories.
 pub const PAGE: usize = WASM_PAGE_BYTES;
+
+/// Whether the module imports `wasi.thread-spawn`. Text modules are taken to
+/// be threaded (the scan reads the binary format).
+pub fn spawns_threads(module: &[u8]) -> bool {
+    for payload in wasmparser::Parser::new(0).parse_all(module) {
+        match payload {
+            Ok(wasmparser::Payload::ImportSection(imports)) => {
+                for import in imports.into_imports().flatten() {
+                    if import.module == THREAD_SPAWN_MODULE && import.name == THREAD_SPAWN_IMPORT {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}

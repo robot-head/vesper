@@ -21,10 +21,14 @@ core module (`VESPER_STAGE2_CORE=1`) and runs it itself.
 With `VESPER_STAGE2_RUNNER_FULL=1` it builds `@vesper/stage2` itself both
 ways: identical.
 
-The seed does not import `vesper:cranelift/vcl`. The port and exe builders do:
-they are composed with the Cranelift component today. Serving those imports
-natively (the frozen-ISA path of `vesper-cranelift-sys`) is not in this crate
-yet.
+The seed can run without Vesper's native code generator. Build the runner
+with `cargo build --locked -p vesper-stage2-runner --no-default-features`
+to omit the `vesper-cranelift-sys` dependency and reject any builder that
+still imports `vesper:cranelift/vcl`. The default `vcl-host` feature serves
+these imports for the reference port and executable builders. Both builds
+still use Wasmtime's own Cranelift backend to execute Wasm. The separate
+[`vesper-stage2-serial`](../vesper-stage2-serial/) interpreter runs the seed
+and serial builders without either Cranelift dependency.
 
 ## Threads
 
@@ -48,6 +52,13 @@ yet.
   repeats the wake-up until thread 0 returns, so a notify that lands just
   before thread 0 parks is not lost. Guest code that parks on any other
   address must use a finite timeout.
+- The epoch checks that make the stop possible cost about a fifth of the
+  module's speed (the ebpf port build: 31.4 s with them, 26.7 s without), so
+  `--no-epoch-interrupts` (`RunOptions::epoch_interrupts = false`) compiles
+  the module without them. A trap then still wakes thread 0 and fails the run,
+  but threads that are running Wasm stop only when their current job returns. The
+  host also sets the pool's stop word and bumps the epoch word at shutdown, as
+  `vesper_pool_stop` does, so parked pool workers leave after a trap too.
 - When thread 0 returns, the host sets `CTL_SHUTDOWN`, wakes the futex words
   and waits `SHUTDOWN_GRACE_MS` for workers to return before interrupting them.
 
@@ -55,3 +66,60 @@ yet.
 vesper-stage2-runner --report --dir "$PWD=." --dir /tmp/out=/out \
   bootstrap/stage2-seed/stage2.wasm packages/vesper-stage2 /out/stage2.wasm main
 ```
+
+## Builders on the runner: the `vcl` imports (#6969)
+
+A port builder, exe builder or `vesper` itself imports the Cranelift
+interface `vesper:cranelift/vcl@0.1.0` (143 functions). Under `wasmtime run`
+it is composed with the Cranelift wasm component (`wac plug`); on the runner
+the imports are served by the native shim (`vesper-cranelift-sys`), so
+Cranelift runs as native code outside the guest's memory.
+
+`build.rs` generates the host functions from
+`packages/vesper-cranelift/cranelift.vsys`, the file the Vesper side is
+generated from, so a new function cannot be forgotten
+(`every_vcl_function_has_an_import` checks the list against the WIT). The
+mapping is the component's: a handle is a 64-bit address (0 is none); a `u8`
+slice is a pointer and length into guest memory, passed to the shim without a
+copy; any other slice is a list of 64-bit words; a mutable slice comes back
+through the return area (the scalar first, then a pointer/length pair per
+slice); `vcl_object_publish` returns an id that `take_published` redeems.
+
+Run a builder:
+
+```sh
+vesper-stage2-runner --report --memory-reservation 17179869184 \
+  --env VESPER_STAGE2_HEAP_PAGES=131072 --dir "$OUT=/w" \
+  port-builder.wasm port-builder /w/in aegis x86_64-unknown-linux-gnu \
+  /w/aegis.o /w/aegis.iface /w/aegis.binding /w/vesper_aegis.status
+```
+
+`tests/builder.rs` does this for `vesper-aegis` and compares with the
+component path (needs `VESPER_PORT_BUILDER`, `VESPER_PORT_BUILDER_COMPOSED`
+and a `wasmtime` on the PATH or `VESPER_WASMTIME`; skipped otherwise). Under
+Bazel its `test/builder` target (tag `stage2_builder`) runs the threaded
+builder of `//:port_builder_threaded` against `//:port_builder` (#7080).
+
+Epoch interruption (needed so a trap in one thread stops the others) costs
+about 20% of single-threaded speed, so the engine enables it only for modules
+that import `wasi.thread-spawn`.
+
+## Building a module that uses the threads
+
+A program asks for the threaded output at build time (#6984):
+
+- Stage 2: `VESPER_STAGE2_THREADS=N` writes a core module with `N` workers
+  beside the main thread (`Facts::threads` of `@vesper/wasm-backend`). It
+  imports its shared memory, so no component wraps it: the output is the
+  bare core module, as with `VESPER_STAGE2_CORE`. Up to 65536 pages the
+  memory is a 32-bit shared one. Above that (the 8 GiB heap of `hybrid_driver`
+  and the cli) it is a shared memory64, and the canonical ABI window each
+  thread needs is a 32-bit memory of the instance itself, mirrored to and from
+  the heap around every host call (#6991).
+- The Rust-free `vesper build --target wasm32-wasip2`: `VESPER_WASM_THREADS=N`
+  writes the same core module to `-o`.
+- Bazel: `stage2_port_builder(threads = N)` builds the Stage 2 output with no
+  Cranelift component composed in (`//:port_builder_threaded`).
+
+The runner serves such a module's imports itself; pass `--max-threads` at
+least `N`. A program with no `parallel_for` starts no worker.

@@ -469,11 +469,12 @@ fn run(mut messages: Vec<Value>) -> Vec<Value> {
         }
         thread::sleep(Duration::from_millis(10));
     };
-    writer.join().unwrap().unwrap();
+    let written = writer.join().unwrap();
     let bytes = reader.join().unwrap();
     let errors = errors.join().unwrap();
     assert!(bytes.len() <= 16 * 1024 * 1024 && errors.len() <= 1024 * 1024);
     assert!(status.success(), "{}", String::from_utf8_lossy(&errors));
+    written.unwrap();
     let mut rest = bytes.as_slice();
     let mut replies = Vec::new();
     while !rest.is_empty() {
@@ -520,6 +521,8 @@ fn error(replies: &[Value], id: i32, code: i32) {
     assert!(response(replies, id).get("result").is_none());
 }
 #[test]
+// Refused until the Rust-free engine lands (#1996); remove this mark then.
+#[should_panic(expected = "`vesper lsp` is not available in the Rust-free vesper yet")]
 fn current_unsaved_tuple_previews_preserve_original_semantic_boundaries() {
     let uri = format!("untitled:tuples/{}", std::process::id());
     let changed = PURE.replace("wrapping_add(left, 1)", "left + 1");

@@ -6,21 +6,10 @@ pub(crate) fn lower_name(text: &str) -> &str {
     text.strip_prefix("r#").unwrap_or(text)
 }
 
-// Keep the decoder's table in declaration order, which is also the
-// discriminant layout used by the Vesper front end.
-macro_rules! token_kinds {
-    ($($(#[$attr:meta])* $kind:ident,)*) => {
-        #[derive(Logos, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        #[repr(u16)]
-        pub enum TokenKind {
-            $($(#[$attr])* $kind,)*
-        }
-
-        const WIRE_KINDS: &[TokenKind] = &[$(TokenKind::$kind),*];
-    };
-}
-
-token_kinds! {
+// The discriminant order is shared with the Vesper front end.
+#[derive(Logos, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum TokenKind {
     #[regex(r"[ \t\r\n\x0C]+")]
     Whitespace,
     #[regex(r"//[^\n]*")]
@@ -238,6 +227,10 @@ token_kinds! {
     RequireSome,
     #[token("out")]
     Out,
+    /// Reserved for the Vesper specification lexer.
+    SpecHash,
+    #[token("~>")]
+    StrongUpdate,
 }
 
 fn raw_string(lex: &mut logos::Lexer<TokenKind>) -> bool {
@@ -296,10 +289,6 @@ fn block_comment(lex: &mut logos::Lexer<TokenKind>) -> bool {
     false
 }
 impl TokenKind {
-    pub(crate) fn from_wire(code: u8) -> Option<Self> {
-        WIRE_KINDS.get(usize::from(code)).copied()
-    }
-
     pub fn trivia(self) -> bool {
         matches!(
             self,
