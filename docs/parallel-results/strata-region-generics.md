@@ -1,7 +1,7 @@
 # Source regions and allocator validation
 
 This branch carries the work through `9acf1fcf9` onto `6a091156d`,
-includes `main` through `a1b185afa` and
+includes `main` through `365bdc78a` and
 tracks [#7354](https://github.com/robot-head/vesper/issues/7354),
 [#588](https://github.com/robot-head/vesper/issues/588),
 [#610](https://github.com/robot-head/vesper/issues/610) and SYS-02.
@@ -1009,3 +1009,38 @@ the original and guard addresses. Native execution remains pending on
   Vesper formatting, Bazel package sync and the repository automation
   policy were checked locally. Full workspace and platform validation
   remain outstanding.
+
+## Verification after merging main at `a6fa49943`
+
+The merge keeps the active #7002 row-label example in `converted_regions`
+and the new closure, linear temporary and floating-point cases from
+`main` in `converted_stage2_gaps`. The same focused commands above
+passed 56 region tests, 21 source contracts and 188 library tests,
+including the 51 cut comparisons and 46 blocks. Adding
+`--test converted_stage2_gaps` to the CLI and Lean command passed 51
+tests with none ignored. All four region diagnostic tests passed in
+999.48 seconds. The Wasm region gate passed in 167.20 seconds.
+`aspect ci qualify-cranelift-replacements` passed in 4 minutes 38 seconds
+with 164/164 objects on each target and 9,600 AArch64 comparisons.
+
+The full fixed-point check with `WASMTIME_BIN=/tmp/wasmtime/wasmtime`
+passed both Wasmtime paths and package comparisons in 1,479.38 seconds.
+Stage A measured 18,775,603 bytes. B and C each measured 19,257,190
+bytes with SHA-256
+`c4608ea97f8baab8f2ff09f21860a1793c07d92dfe6971fb72f27de267ab17c5`.
+The package I/O suite ran in 527.07 seconds with 71 passes and the
+same 16 generator failures as the earlier controls.
+
+The full `cli_test_engine` gate passed in 820.29 seconds with 1,837
+answers, zero differences and 728 declines. The full `cli_front` gate
+passed in 1,263.83 seconds with 21,627 answers, zero differences and
+908 declines over 1,108 sources. All three CLI builds had SHA-256
+`cc4148589cf9abbb8e4f38fdad48fe576757f53242638ebc41ce688c84788688`.
+Linking the same two components as above into the rebuilt test-engine
+CLI reproduced all 68 region checks, the eleven additional E0401 cases
+and all 33 embedded test files. In both CLIs, `run` returned 42 for
+the lent closure, 15 for the floating-point case and 1 for the renamed
+row label. `check --json` reported E0302 at 86..95 on the borrowed
+linear temporary. The fresh Stage 2 lint counts remained 18 complete,
+86 partial, eight expected rejections and three unsupported tuple inputs.
+The native Windows checks still await automatic CI.
