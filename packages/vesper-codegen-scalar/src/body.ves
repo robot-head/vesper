@@ -70,7 +70,7 @@ use super::refusals::{
 };
 use super::handlers::{
     CLOSURE_TARGET, CallSlots, HANDLER_BASE, HANDLER_HOME, bound_once, closure_graph_of, inner_env,
-    site_target, static_function_in
+    site_captures, site_target, static_function_in
 };
 use super::splits::{INST_SPLIT_COPY, INST_SPLIT_LOAD, INST_SPLIT_READ, LANE_SPLIT};
 use @vesper/check-layout::{L_PRODUCT, layout_of};
@@ -87,6 +87,14 @@ pub const LANE_PRODUCT: u64 = 5;
 // `aggregates::scalar_enums`): its own register holds a word the walk
 // never reads; its words are values of their own.
 pub const LANE_WORDS: u64 = 6;
+
+// The workers prelude's scheduler (src/atomics.rs `PARALLEL_FOR`).
+const PARALLEL_FOR: Str = "parallel_for";
+const PARALLEL_FOR_LEN: u64 = 12;
+// The byte after the name where a generic instance's spelling goes on: `<` in
+// the Rust walk's, `$` in Stage 2's.
+const INSTANCE_OPEN: u8 = 60;
+const INSTANCE_MARK: u8 = 36;
 
 // `ffi_lowering::EFFECT_PREFIX`: a `.vsys` library's effect is `Ffi$Lib`.
 const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
@@ -231,6 +239,11 @@ pub const INST_EXIT_WORDS: u64 = 125;
 // target): the word count, then each field word's offset after the tag
 // (`Codegen::enum_words`).
 pub const INST_EXIT_MEMORY: u64 = 126;
+// The first word of every exit instruction: the exit leaves the enclosing
+// native function (a handled graph's `return`), or the graph it is in (a
+// function's own `return`, which a nested graph sends to its join).
+pub const EXIT_ENCLOSING: u64 = 0;
+pub const EXIT_OWN: u64 = 1;
 // `==` or `!=` of two structs or enums kept in memory (#3033,
 // `emit_equal`): `EQ_NEGATED` for `!=` (else 0), the operands' size,
 // then the type's shape (`body_equal_shape`).
@@ -313,6 +326,8 @@ const SEQ_RESIZE: u64 = 38;
 // whether the source is a sequence, then a field receiver's offset count
 // and offsets from that local (none for the local itself).
 const SEQ_EXTEND: u64 = 39;
+// The reverse copy also needs the element descriptor after its stride.
+const SEQ_EXTEND_REVERSED: u64 = 79;
 // `seq_elem_desc`'s flag bits and the shift of its integer bit count.
 // `seq_elem_desc`'s aggregate flag: the element is a struct or enum whose
 // size (not a scalar type code) follows.
@@ -386,6 +401,30 @@ const FILL_LABEL: Str = "Fill";
 const SEQ_FILL_RANGE: u64 = 72;
 // `Vec::load`, `Vec::store` and their masked forms (`SeqOp::Vector`, #5108).
 pub const SEQ_VECTOR: u64 = 76;
+// `try_atomic_load`, `try_atomic_load_u32` and `try_atomic_load_u64` of a
+// slice or sequence (`SeqOp::AtomicLoad`, `atomic_seq_target`): the form,
+// whether the receiver is a `ChunkSeq`, the access width in bytes (0 for an
+// element-typed access), its bits and whether the element is signed, the
+// element's stride, then the `Option` words of the result.
+const SEQ_ATOMIC_LOAD: u64 = 77;
+// `try_atomic_store` and its `_u32` and `_u64` forms (`SeqOp::AtomicStore`):
+// `SEQ_ATOMIC_LOAD`'s words without the sign, and no `Option` (the result is
+// whether the store happened).
+const SEQ_ATOMIC_STORE: u64 = 78;
+const ATOMIC_LOAD_LABEL: Str = "AtomicLoad { width: ";
+const ATOMIC_STORE_LABEL: Str = "AtomicStore { width: ";
+const ATOMIC_ELEMENT_LABEL: Str = "None }";
+const ATOMIC_QUARTER_LABEL: Str = "Some(4) }";
+const ATOMIC_WORD_LABEL: Str = "Some(8) }";
+// The operands of an atomic load (the receiver, the index and the memory
+// order) and of an atomic store (the same with the value before the order).
+const ATOMIC_LOAD_OPERANDS: u64 = 3;
+const ATOMIC_STORE_OPERANDS: u64 = 4;
+// The width word of an access typed by the sequence's elements.
+const ATOMIC_ELEMENT_WIDTH: u64 = 0;
+// The labels `body_atomic_width` tells apart: `None`, `Some(4)`, `Some(8)`.
+const ATOMIC_WIDTH_FORMS: u64 = 3;
+const BITS_PER_BYTE: u64 = 8;
 const FILL_RANGE_LABEL: Str = "FillRange { total: false }";
 const TRY_FILL_RANGE_LABEL: Str = "FillRange { total: true }";
 // `fill`'s range operands: the receiver, `lo`, `hi` and the value.
@@ -473,6 +512,7 @@ const REPLACE_LABEL: Str = "Replace";
 const REPLACE_OPERANDS: u64 = 2;
 const STR_CLEAR_LABEL: Str = "Str(Clear)";
 const EXTEND_LOWER_LABEL: Str = "ExtendAsciiLowercase";
+const EXTEND_REVERSED_LABEL: Str = "ExtendReversed";
 const SUB_SLICE_OPERANDS: u64 = 3;
 // `SeqOp::BoundsGuard` (#2653), after its sequence-ness flag:
 // `guard_form`'s fields, then whether an earlier guard's verdict is its
@@ -1970,10 +2010,15 @@ impl Gen {
         if !ch.plain || n != ch.params.len() || self.nested_depth >= INLINE_CALL_DEPTH {
             return false;
         }
-        if !self.body_scalar_type(ch.result) {
+        // A function that returns a closure has its tag for a result
+        // (#6716): its graph's function values are tags.
+        let result_def = default_type(inout self.ctx.types, ch.result);
+        let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
+        if !returns_function && !self.body_scalar_type(ch.result) {
             return false;
         }
-        let mut has_function = false;
+        let mut has_function = returns_function;
+        let worker = worker_loop_name(in self.ctx.names, f.name);
         // Each parameter is a scalar taken `in`, a slice lent `inout` or a
         // function value, and its argument is passed alike.
         for k in 0..n {
@@ -1981,10 +2026,13 @@ impl Gen {
             let pass = self.program.op(at);
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
-            let scalar_in = pass == PASS_IN
-                && param_pass == PASS_IN
-                && self.body_scalar_type(param_ty);
             let param_def = default_type(inout self.ctx.types, param_ty);
+            // The data a worker loop hands on stays in the caller's storage
+            // and is passed by address (#7144).
+            let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+                && param_pass == pass
+                && (self.body_scalar_type(param_ty)
+                    || (worker && pass == PASS_IN && self.body_lane(param_ty) == LANE_PRODUCT));
             let slice_inout = pass == PASS_INOUT
                 && param_pass == PASS_INOUT
                 && self.body_is_slice(param_def);
@@ -1993,11 +2041,12 @@ impl Gen {
                 && self.body_is_slice(param_def);
             // A function value taken `in` that the call names statically is
             // bound to its tag.
-            let function_in = pass == PASS_IN
-                && param_pass == PASS_IN
+            let function_in = (pass == PASS_IN || pass == PASS_SINK)
+                && param_pass == pass
                 && self.ctx.types.node(param_def).kind == TyKind::Fn
                 && static_function_in(
                     in self.program,
+                    in self.inline_by_name,
                     self.fi,
                     in self.fn_env,
                     self.program.op(inc(at))
@@ -2022,7 +2071,14 @@ impl Gen {
         }
         // The callee's graph sees the functions its call binds to its
         // parameters (`inner_env`), and its function values are tags.
-        let mut inner = inner_env(in self.program, self.fi, in self.fn_env, self.site_inst, fi);
+        let mut inner = inner_env(
+            in self.program,
+            in self.inline_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst,
+            fi
+        );
         let outer_lane = self.fn_lane;
         self.fn_lane = outer_lane || has_function;
         swap(inout inner, inout self.fn_env);
@@ -2068,10 +2124,14 @@ impl Gen {
             } else {
                 self.body_local(in h, outer)
             };
-            if local == NONE64
-                || self.split_of(local) != NONE64
-                || !self.body_scalar_type(n32(u64_at(in h.lty, local)))
-            {
+            if local == NONE64 || self.split_of(local) != NONE64 {
+                return false;
+            }
+            // A capture may be a function value, its tag (#6716).
+            let local_ty = n32(u64_at(in h.lty, local));
+            let local_def = default_type(inout self.ctx.types, local_ty);
+            let tag = self.ctx.types.node(local_def).kind == TyKind::Fn;
+            if !tag && !self.body_scalar_type(local_ty) {
                 return false;
             }
             extra.push(local);
@@ -2105,8 +2165,12 @@ impl Gen {
         if !ch.plain || n > ch.params.len() || !self.body_scalar_type(ch.result) {
             return false;
         }
+        let captured = wrapping_sub(ch.params.len(), n);
         for k in 0..ch.params.len() {
-            if !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
+            // A capture may be a function value, its tag (#6716).
+            let param_def = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
+            let tag = k < captured && self.ctx.types.node(param_def).kind == TyKind::Fn;
+            if !tag && !self.body_scalar_type(n32(u64_at(in ch.pty, k))) {
                 return false;
             }
         }
@@ -2119,7 +2183,6 @@ impl Gen {
                 }
             }
         }
-        let captured = wrapping_sub(ch.params.len(), n);
         for k in 0..n {
             let at = add(add(i.a, CALL_ARGS), wrapping_mul(k, CALL_ARG_WORDS));
             if self.program.op(at) != PASS_IN || u64_at(in ch.ppass, add(captured, k)) != PASS_IN {
@@ -2137,10 +2200,17 @@ impl Gen {
         for k in 0..ch.params.len() {
             extra.push(u64_at(in ch.params, k));
         }
-        // The closure's graph binds no functions of the graph that calls it
-        // (`native::graph_calls`'s empty environment).
+        // The closure's graph binds the functions its captures were bound to
+        // (`native::graph_calls`'s capture environment).
         let base = self.handle_base;
-        let mut inner: ChunkSeq[u64] = ChunkSeq::new[u64]();
+        let mut inner = site_captures(
+            in self.program,
+            in self.ctx.names,
+            in self.inline_by_name,
+            self.fi,
+            in self.fn_env,
+            self.site_inst
+        );
         swap(inout inner, inout self.fn_env);
         let planned = self.body_nested(fi, base, in h, inout builtin_calls, inout extra);
         swap(inout inner, inout self.fn_env);
@@ -2174,7 +2244,14 @@ impl Gen {
         // A local bound once to a function reads as the local (its home's
         // word), not as the function's name (#6716).
         bound_once(in self.program, self.program.function(self.fi), self.program.op(i.a)) == NONE64
-            && static_function_in(in self.program, self.fi, in none, widen_u64(i.dest)) != 0
+            && static_function_in(
+                in self.program,
+                in self.inline_by_name,
+                self.fi,
+                in none,
+                widen_u64(i.dest)
+            )
+                != 0
     }
 
     // The function index of the graph a call to `name` inlines (#5717), or
@@ -2190,11 +2267,16 @@ impl Gen {
         inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
-    fn body_header_effects(inout self, effects: u32, inout fails: ChunkSeq[u64]) -> (bool, u64) {
+    fn body_header_effects(
+        inout self,
+        effects: u32,
+        tail_ok: bool,
+        inout fails: ChunkSeq[u64]
+    ) -> (bool, u64) {
         let mut plain = true;
         let mut captures: u64 = 0;
         let row = self.ctx.types.row(self.ctx.types.node(effects).r2);
-        if row.tail != 0 {
+        if row.tail != 0 && !tail_ok {
             return (false, 0);
         }
         for k in 0..widen_u64(row.n) {
@@ -2243,7 +2325,8 @@ impl Gen {
         }
         let result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let (eff_plain, _) = self.body_header_effects(effects, inout fails);
+        let tail_ok = worker_loop_name(in self.ctx.names, f.name);
+        let (eff_plain, _) = self.body_header_effects(effects, tail_ok, inout fails);
         let mut plain = eff_plain;
         i = add(i, 2);
         let nb = self.program.op(i);
@@ -2283,7 +2366,8 @@ impl Gen {
         }
         h.result = n32(self.program.op(i));
         let effects = n32(self.program.op(inc(i)));
-        let (eff_plain, eff_captures) = self.body_header_effects(effects, inout h.fails);
+        let tail_ok = worker_loop_name(in self.ctx.names, f.name);
+        let (eff_plain, eff_captures) = self.body_header_effects(effects, tail_ok, inout h.fails);
         h.plain = eff_plain;
         h.captures = eff_captures;
         i = add(i, 2);
@@ -3611,9 +3695,7 @@ impl Gen {
             in self.ctx.world,
             d
         );
-        let ok = l != NONE32
-            && self.layouts.node(l).kind == L_ENUM
-            && !type_needs_drop(inout self.ctx, t);
+        let ok = l != NONE32 && self.layouts.node(l).kind == L_ENUM;
         self.layouts.reset(mark);
         ok
     }
@@ -4960,6 +5042,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT_SRET;
+                extra.push(EXIT_ENCLOSING);
                 extra.push(self.body_product_size(self.exit_result));
                 let mut shape: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 if self.body_enum_shape(self.exit_result, inout shape) {
@@ -4975,6 +5058,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT;
+                extra.push(EXIT_ENCLOSING);
                 extra.push(default_lane);
             }
         } else if i.op == Op::Exit {
@@ -5000,6 +5084,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT_MEMORY;
+                extra.push(EXIT_OWN);
                 extra.push(returned);
                 extra.extend(in offsets.as_slice());
             } else if returned != 0 || kept != 0 {
@@ -5007,6 +5092,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT_WORDS;
+                extra.push(EXIT_OWN);
                 extra.push(kept);
                 for k in 0..kept {
                     let word = self.body_word(in h, v, k);
@@ -5020,6 +5106,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT_SRET;
+                extra.push(EXIT_OWN);
                 extra.push(self.body_product_size(h.result));
                 // An enum result's shape, as `TERM_RETURN_SRET` carries it:
                 // a frame that returns the words has no result pointer.
@@ -5035,6 +5122,7 @@ impl Gen {
                     return false;
                 }
                 kind = INST_EXIT;
+                extra.push(EXIT_OWN);
                 extra.push(d);
             }
         } else if i.op == Op::Unary {
@@ -5604,11 +5692,17 @@ impl Gen {
             if self.foreign.row(n32(self.program.op(i.a))) != NONE64 {
                 // A foreign (`.vsys`) operation (#2751).
                 kind = INST_FOREIGN;
-                if !self.body_foreign(in h, i, inout ops, inout extra) {
+                if !self.body_foreign(in h, i, call, inout builtin_calls, inout ops, inout extra) {
                     return false;
                 }
-                // Emitted with no callee word, as a builtin is.
-                builtin_calls.push(call);
+            } else if self.ctx
+                .names
+                .has_prefix(n32(self.program.op(i.a)), in FOREIGN_EFFECT_PREFIX.as_bytes())
+            {
+                // A foreign operation the plan does not cover (no facts row)
+                // stays on the walk, even where its callee word names a
+                // trampoline target (#7069).
+                return false;
             } else {
                 let mut bops: ChunkSeq[u64] = ChunkSeq::new[u64]();
                 if self.body_call_builtin(
@@ -6040,6 +6134,23 @@ impl Gen {
                     }
                 }
             }
+        }
+        let atomic_load = self.ctx.names.has_prefix(label, in ATOMIC_LOAD_LABEL.as_bytes());
+        let atomic_store = self.ctx.names.has_prefix(label, in ATOMIC_STORE_LABEL.as_bytes());
+        if (slice || chunk)
+            && ((atomic_load && n == ATOMIC_LOAD_OPERANDS)
+                || (atomic_store && n == ATOMIC_STORE_OPERANDS))
+        {
+            return self.body_seq_atomic(
+                in h,
+                i,
+                label,
+                kept,
+                chunk,
+                receiver,
+                atomic_store,
+                inout extra
+            );
         }
         if n == SUB_SLICE_OPERANDS
             && text
@@ -6506,7 +6617,7 @@ impl Gen {
             extra.extend(in steps.as_slice());
             return true;
         }
-        let swap_struct = !text && !slice && !chunk && self.body_lane(receiver) == LANE_PRODUCT;
+        let swap_struct = !slice && !chunk && self.body_lane(receiver) == LANE_PRODUCT;
         if n == SWAP_OPERANDS
             && (chunk || swap_struct)
             && self.ctx.names.spells(label, in SWAP_LABEL.as_bytes())
@@ -6691,8 +6802,9 @@ impl Gen {
             extra.extend(in steps.as_slice());
             return true;
         }
-        if chunk && n == 2 && label == ops_s.seq_extend {
-            let (word_stride, _) = self.body_elem(receiver);
+        let reversed = self.ctx.names.spells(label, in EXTEND_REVERSED_LABEL.as_bytes());
+        if chunk && n == 2 && (label == ops_s.seq_extend || reversed) {
+            let (word_stride, lane) = self.body_elem(receiver);
             let mut stride = word_stride;
             if stride == 0 {
                 // A struct or enum element with nothing to drop: the
@@ -6719,8 +6831,25 @@ impl Gen {
             if stride == 0 || l == NONE64 || !(from_seq || from_slice) {
                 return false;
             }
-            extra.push(SEQ_EXTEND);
+            extra.push(
+                if reversed {
+                    SEQ_EXTEND_REVERSED
+                } else {
+                    SEQ_EXTEND
+                }
+            );
             extra.push(stride);
+            if reversed {
+                if word_stride == 0 {
+                    extra.push(ELEM_AGGREGATE);
+                    extra.push(stride);
+                } else {
+                    let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+                    let (flags, ty) = self.body_elem_desc(elem, stride, lane);
+                    extra.push(flags);
+                    extra.push(ty);
+                }
+            }
             extra.push(l);
             extra.push(if from_seq { 1 } else { 0 });
             extra.push(steps.len());
@@ -6952,6 +7081,102 @@ impl Gen {
         }
         let ops_s = self.ops;
         self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+    }
+
+    // The width word of `atomic_seq_target`'s access spelled by `label`
+    // (`AtomicLoad { width: .. }` or `AtomicStore { width: .. }`):
+    // `ATOMIC_ELEMENT_WIDTH` for `None`, else its bytes. `NONE64` for
+    // another label.
+    fn body_atomic_width(in self, label: u32, store: bool) -> u64 {
+        let head = if store {
+            ATOMIC_STORE_LABEL
+        } else {
+            ATOMIC_LOAD_LABEL
+        };
+        for form in 0..ATOMIC_WIDTH_FORMS {
+            let tail = if form == 0 {
+                ATOMIC_ELEMENT_LABEL
+            } else if form == 1 {
+                ATOMIC_QUARTER_LABEL
+            } else {
+                ATOMIC_WORD_LABEL
+            };
+            let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            text.extend(in head.as_bytes());
+            text.extend(in tail.as_bytes());
+            if self.ctx.names.spells(label, in text.as_slice()) {
+                return if form == 0 {
+                    ATOMIC_ELEMENT_WIDTH
+                } else if form == 1 {
+                    WIDE_QUARTER
+                } else {
+                    WIDE_WORD
+                };
+            }
+        }
+        NONE64
+    }
+
+    // `byte_seq_op`'s atomic access of a slice or sequence (`SeqOp::AtomicLoad`
+    // and `AtomicStore`, `atomic_seq_target`): `SEQ_ATOMIC_LOAD` or
+    // `SEQ_ATOMIC_STORE`, its receiver kind, width, bits (and sign for a
+    // load) and stride, then a load's `Option` words. A fixed-width access
+    // addresses bytes; an element-typed one addresses a single-word integer
+    // element.
+    fn body_seq_atomic(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        label: u32,
+        kept: u64,
+        chunk: bool,
+        receiver: u32,
+        store: bool,
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let width = self.body_atomic_width(label, store);
+        if width == NONE64 || (store && kept != 0) {
+            return false;
+        }
+        let k = self.ctx.world.k;
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        let mut bits = wrapping_mul(width, BITS_PER_BYTE);
+        let mut signed: u64 = 0;
+        let mut stride = STRIDE_BYTE;
+        let mut payload = if width == WIDE_QUARTER {
+            k.u32_
+        } else {
+            k.u64_
+        };
+        if width == ATOMIC_ELEMENT_WIDTH {
+            let kind = self.kind_of(elem);
+            let (elem_stride, _) = self.body_elem(receiver);
+            if kind == 0 || kind_bits(kind) == WIDE_BITS || elem_stride == 0 {
+                return false;
+            }
+            bits = kind_bits(kind);
+            signed = if kind_unsigned(kind) { 0 } else { 1 };
+            stride = elem_stride;
+            payload = self.ctx.types.node(elem).name;
+        }
+        extra.push(
+            if store {
+                SEQ_ATOMIC_STORE
+            } else {
+                SEQ_ATOMIC_LOAD
+            }
+        );
+        extra.push(if chunk { 1 } else { 0 });
+        extra.push(width);
+        extra.push(bits);
+        if !store {
+            extra.push(signed);
+        }
+        extra.push(stride);
+        if store {
+            return true;
+        }
+        self.body_option(in h, i, payload, inout extra)
     }
 
     // An `Op::Seq` refusal's detail (refusals.ves `SEQ_WHY_*`): its
@@ -8467,6 +8692,7 @@ impl Gen {
                 if pool.label == self.ops.seq_push
                     || pool.label == self.ops.seq_resize
                     || pool.label == self.ops.seq_extend
+                    || self.ctx.names.spells(pool.label, in EXTEND_REVERSED_LABEL.as_bytes())
                     || pool.label == self.ops.seq_reserve
                     || pool.label == self.ops.seq_str_reserve
                     || pool.label == self.ops.seq_with_capacity
@@ -9586,7 +9812,7 @@ impl Gen {
         let inst = self.program.inst(x);
         self.site_inst = x;
         self.site_target = if inst.op == Op::Indirect {
-            site_target(in self.program, self.fi, in self.fn_env, x)
+            site_target(in self.program, in self.inline_by_name, self.fi, in self.fn_env, x)
         } else {
             0
         };
@@ -10118,10 +10344,25 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
     fails && cap_args
 }
 
+// Whether `sym` names the workers prelude's `parallel_for` (src/atomics.rs
+// `is_worker_loop`) or an instance of it (`parallel_for<..>` as the Rust
+// walk names one, `parallel_for$mono$..` as Stage 2 does): an object
+// compiles its sequential loop, expanded in the caller like a function of a
+// row variable that takes a function value (#7144).
+fn worker_loop_name(in names: Names, sym: u32) -> bool {
+    if !names.has_prefix(sym, in PARALLEL_FOR.as_bytes()) {
+        return false;
+    }
+    let size = names.size(sym);
+    let at = PARALLEL_FOR_LEN;
+    size == at || names.byte(sym, at) == INSTANCE_OPEN || names.byte(sym, at) == INSTANCE_MARK
+}
+
 // Whether function `f` is `native::inline_function_param`'s: a function with
 // an empty effect row that takes a function value and does not return one
-// (#5717). A generic one is read at an instance (every type substituted, no
-// bounds), as the walk inlines it.
+// (#5717), or that returns a closure (#6716). A generic one is read at an instance (every type substituted, no
+// bounds), as the walk inlines it. The workers prelude's `parallel_for` has a
+// row variable and counts too (`worker_loop_name`, #7144).
 fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool {
     let mut i = f.ha;
     let np = program.op(i);
@@ -10136,13 +10377,17 @@ fn inline_function_param(in program: Program, inout ctx: Ctx, f: FnRow) -> bool 
         // type, span start, span end
         i = add(i, 3);
     }
-    if !takes_function {
+    let result = n32(program.op(i));
+    // A function that returns a closure is expanded too (#6716).
+    let returns_function = ctx.types.node(result).kind == TyKind::Fn;
+    if !takes_function && !returns_function {
         return false;
     }
-    let result = n32(program.op(i));
     let effects = n32(program.op(inc(i)));
     let row = ctx.types.row(ctx.types.node(effects).r2);
-    row.n == 0 && row.tail == 0 && !contains_function(inout ctx.types, in ctx.world, result)
+    row.n == 0
+        && (row.tail == 0 || worker_loop_name(in ctx.names, f.name))
+        && (returns_function || !contains_function(inout ctx.types, in ctx.world, result))
 }
 
 // `Gen::fn_by_name`: each function's index + 1 by its name, 0 when absent.
@@ -10171,7 +10416,48 @@ pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u6
             grow_set(inout rows, widen_u64(f.name), inc(fi));
         }
     }
+    // Each closure graph's captured parameter count + 1, by its name (#6716):
+    // the type of its literal counts the parameters the closure takes itself,
+    // the rest are captures. No function is called by such a name.
+    for fi in 0..program.fn_count() {
+        let f = program.function(fi);
+        for bi in 0..f.bc {
+            let row = program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                let x = add(row.i0, ii);
+                let i = program.inst(x);
+                if i.op != Op::Closure {
+                    continue;
+                }
+                let g = closure_graph_of(in program, in ctx.names, x);
+                if g >= program.fn_count() {
+                    continue;
+                }
+                let params = program.op(program.function(g).ha);
+                let ty = default_type(inout ctx.types, i.ty);
+                let node = ctx.types.node(ty);
+                if node.kind == TyKind::Fn && widen_u64(node.n) <= params {
+                    grow_set(
+                        inout rows,
+                        widen_u64(program.function(g).name),
+                        inc(wrapping_sub(params, widen_u64(node.n)))
+                    );
+                }
+            }
+        }
+    }
     rows
+}
+
+// The number of parameters of the closure graph named `name` that are its
+// captures, or NONE64, by an `inline_rows` table.
+pub fn closure_captured_in(in rows: ChunkSeq[u64], name: u32) -> u64 {
+    let found = at(in rows, widen_u64(name));
+    if found == 0 {
+        NONE64
+    } else {
+        wrapping_sub(found, 1)
+    }
 }
 
 // The function index of the graph a call to `name` inlines (#5717), or

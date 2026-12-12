@@ -25,6 +25,10 @@ pub const SEED: &str = "bootstrap/stage2-seed/stage2.wasm";
 const LFS_POINTER: &[u8] = b"version https://git-lfs";
 /// The package Stage 2 is built from, relative to the repository.
 pub const STAGE2_PACKAGE: &str = "packages/vesper-stage2";
+
+/// The `wasmtime` CLI version `tools/bazel/wasmtime.bzl` pins (`wasmtime = "51"`
+/// in Cargo.toml); the gate refuses any other hermetic or `WASMTIME_BIN` CLI.
+pub const PINNED_WASMTIME_VERSION: &str = "51.0.1";
 /// Wasmtime fuel of a run that sets none.
 const DEFAULT_FUEL: u64 = 200_000_000;
 /// The stack of the thread a Stage 2 build runs on.
@@ -308,6 +312,33 @@ pub fn run_stage2_wasmtime_cli(
     pkg_dir: &str,
     out_wasm: &Path,
 ) {
+    run_stage2_wasmtime_cli_with_heap(
+        cli,
+        stage2_artifact,
+        allow_precompiled,
+        workspace_dir,
+        out_dir,
+        pkg_dir,
+        out_wasm,
+        None,
+    );
+}
+
+/// [`run_stage2_wasmtime_cli`], giving the built program a heap of
+/// `heap_pages` Wasm pages (`VESPER_STAGE2_HEAP_PAGES`). A compiler's heap is
+/// fixed when it is built, so the CLI fixed point builds Stage 2 with the
+/// [`WIDE_HEAP_PAGES`] that [`Compiler::next`] gives each stage of the chain.
+#[allow(clippy::too_many_arguments)]
+pub fn run_stage2_wasmtime_cli_with_heap(
+    cli: &Path,
+    stage2_artifact: &Path,
+    allow_precompiled: bool,
+    workspace_dir: &Path,
+    out_dir: &Path,
+    pkg_dir: &str,
+    out_wasm: &Path,
+    heap_pages: Option<&str>,
+) {
     let ver = std::process::Command::new(cli)
         .arg("--version")
         .output()
@@ -324,8 +355,8 @@ pub fn run_stage2_wasmtime_cli(
     );
     if std::env::var_os("TEST_SRCDIR").is_some() || std::env::var_os("WASMTIME_BIN").is_some() {
         assert!(
-            ver_str.contains("50.0.1"),
-            "expected pinned wasmtime 50.0.1 CLI, got: {ver_str}"
+            ver_str.contains(PINNED_WASMTIME_VERSION),
+            "expected pinned wasmtime {PINNED_WASMTIME_VERSION} CLI, got: {ver_str}"
         );
     }
 
@@ -346,6 +377,12 @@ pub fn run_stage2_wasmtime_cli(
         .arg("--dir")
         .arg(format!("{}::/out", out_dir.display()))
         .args(["--env", "VESPER_STAGE2_SYMS=1"])
+        .args(
+            heap_pages
+                .map(|pages| ["--env".to_string(), format!("{HEAP_PAGES_ENV}={pages}")])
+                .into_iter()
+                .flatten(),
+        )
         .args(["--argv0", "stage2"])
         .arg(stage2_artifact)
         .args([pkg_dir, &format!("/out/{out_name}"), "main"])
@@ -580,6 +617,19 @@ impl Compiler {
         self.build_as(dir, args, out, Output::Core)
     }
 
+    /// Like `build`, giving the built program a 64-bit heap of
+    /// [`WIDE_HEAP_PAGES`] pages, as `//:cli_wasm` has. A program on the
+    /// default heap traps on a 4 GiB grow, which `check packages/<x>` over a
+    /// large compiler package needs.
+    pub fn build_wide(
+        &self,
+        dir: &Path,
+        args: &[&'static str],
+        out: &Path,
+    ) -> Result<Vec<u8>, String> {
+        self.build_with_heap(dir, args, out, Output::Component, Some(WIDE_HEAP_PAGES))
+    }
+
     fn build_as(
         &self,
         dir: &Path,
@@ -644,11 +694,12 @@ impl Compiler {
         Ok(bytes)
     }
 
-    /// Like `next`, with the next compiler's heap widened to
-    /// [`WIDE_HEAP_PAGES`] pages: a build of `@vesper/cli` needs more than
-    /// 4 GiB of its compiler's heap (Bazel's `//:stage2_compiler` has the
-    /// same heap).
-    pub fn next_wide(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
+    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
+    /// next compiler of the chain, with a heap of [`WIDE_HEAP_PAGES`] pages
+    /// (Bazel's `//:stage2_compiler` has the same heap). A compiler's heap is
+    /// fixed when it is built: a 4 GiB compiler cannot build today's sources
+    /// once they outgrow 4 GiB, nor `@vesper/cli` (#7082).
+    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
         let out = dir.join(name);
         let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
         let bytes = self
@@ -659,17 +710,6 @@ impl Compiler {
                 Output::Component,
                 Some(WIDE_HEAP_PAGES),
             )
-            .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
-        Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
-    }
-
-    /// `@vesper/stage2` built by this compiler into `<dir>/<name>`, as the
-    /// next compiler of the chain.
-    pub fn next(&self, dir: &Path, name: &'static str, label: &str) -> Compiler {
-        let out = dir.join(name);
-        let guest: &'static str = Box::leak(format!("/out/{name}").into_boxed_str());
-        let bytes = self
-            .build(dir, &[STAGE2_PACKAGE, guest], &out)
             .unwrap_or_else(|e| panic!("{} building @vesper/stage2:\n{e}", self.label));
         Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
     }
@@ -714,6 +754,22 @@ pub fn seed() -> Compiler {
 /// Stage A: today's Stage 2 built by the committed seed.
 pub fn stage_a(dir: &Path) -> Compiler {
     seed().next(dir, "stage2_a.wasm", "stage A (built by the seed)")
+}
+
+/// Stage A with the default heap (just under 4 GiB), built by the committed
+/// seed into `<dir>/stage2_a_narrow.wasm`. [`Compiler::next`] gives every
+/// stage of the chain the wide heap, which the frozen C runner `vwasm`
+/// (bootstrap/seed) cannot load: it reports "multiple memories are not
+/// supported".
+pub fn narrow_stage_a(dir: &Path) -> Compiler {
+    const NAME: &str = "stage2_a_narrow.wasm";
+    let out = dir.join(NAME);
+    let guest: &'static str = Box::leak(format!("/out/{NAME}").into_boxed_str());
+    let label = "stage A, default heap (built by the seed)";
+    let bytes = seed()
+        .build(dir, &[STAGE2_PACKAGE, guest], &out)
+        .unwrap_or_else(|e| panic!("{label} building @vesper/stage2:\n{e}"));
+    Compiler::new(label, bytes, Some(sidecar_path(&out, ".syms")))
 }
 
 /// Builds the chain in `dir`; with a stale seed, checks B == C.

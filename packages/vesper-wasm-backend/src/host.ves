@@ -75,7 +75,6 @@ const OP_I64_MUL: u8 = 126;
 const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_SHL: u8 = 134;
-const OP_I64_SHR_U: u8 = 136;
 const OP_I32_WRAP_I64: u8 = 167;
 const OP_I64_EXTEND_I32_U: u8 = 173;
 
@@ -102,7 +101,7 @@ const STDOUT_CHUNK_BYTES: i64 = 4096;
 const STREAM_RESULT_BYTES: i64 = 16;
 // The canonical ABI's return area: the largest result a WASI call here
 // returns through memory.
-const RET_AREA_BYTES: u64 = 112;
+pub const RET_AREA_BYTES: u64 = 112;
 const STR_HEADER_BYTES: i64 = 8;
 const OP_I32_LOAD8_U: u8 = 45;
 const OP_UNREACHABLE: u8 = 0;
@@ -435,6 +434,18 @@ pub struct Host {
     abi_top: u32,
     abi_base: u64,
     abi_end: u64,
+    // A threaded wide heap gives every thread its own window, so these three
+    // per-instance globals hold what is a constant elsewhere: the first mirrored
+    // address, the address `abi_reset_code` returns to and the window's end
+    // (all NONE32 when the module is not threaded).
+    abi_lo_global: u32,
+    abi_base_global: u32,
+    abi_end_global: u32,
+    // A threaded heap gives every thread its own return area too (a host call
+    // writes its result there, so a shared one would race): the per-instance
+    // global holding its address, which starts as `ret_area` (NONE32 when the
+    // module is not threaded).
+    ret_global: u32,
 }
 
 // The most one `descriptor.read` or `descriptor.write` call moves. The
@@ -465,16 +476,38 @@ const ABI_WINDOW_BYTES: u64 = 1073741824;
 const DATA_START: u64 = 16;
 const ABI_ALIGN_BYTES: i64 = 8;
 const ABI_ALIGN_MASK: i64 = 7;
+// A threaded wide heap's workers each get a window of their own after the main
+// thread's (`abi_window`): staged slices and results only, 64 MiB each.
+pub const WORKER_ABI_WINDOW_BYTES: u64 = 67108864;
+// `module::THREADED_DATA_START`: where a threaded module's static data starts.
+const THREADED_DATA_START: u64 = 4096;
 
 // On a wide heap, reserve the window after the host's static areas: it and
 // they are what memory 1 mirrors around a host call.
 fn abi_window(inout host: Host, inout builder: Builder, wide: bool) {
+    let workers = builder.worker_count();
+    if workers != 0 {
+        host.ret_global = builder.global(wrapping_i64(host.ret_area));
+    }
     if !wide {
         return;
     }
-    host.abi_base = builder.reserve_gap(ABI_WINDOW_BYTES);
+    host.abi_base = builder.reserve_gap(wrapping_add(
+        ABI_WINDOW_BYTES,
+        wrapping_mul(workers, WORKER_ABI_WINDOW_BYTES)
+    ));
     host.abi_end = wrapping_add(host.abi_base, ABI_WINDOW_BYTES);
     host.abi_top = builder.global(wrapping_i64(host.abi_base));
+    if workers != 0 {
+        host.abi_lo_global = builder.global(wrapping_i64(THREADED_DATA_START));
+        host.abi_base_global = builder.global(wrapping_i64(host.abi_base));
+        host.abi_end_global = builder.global(wrapping_i64(host.abi_end));
+    }
+}
+
+// Whether the windows are per thread (`abi_lo_global` and its two).
+pub fn abi_per_thread(in host: Host) -> bool {
+    host.abi_lo_global != NONE32
 }
 
 pub fn abi_wide(in host: Host) -> bool {
@@ -531,6 +564,10 @@ pub fn host_none() -> Host {
         abi_top: NONE32,
         abi_base: 0,
         abi_end: 0,
+        abi_lo_global: NONE32,
+        abi_base_global: NONE32,
+        abi_end_global: NONE32,
+        ret_global: NONE32,
     }
 }
 
@@ -989,30 +1026,54 @@ pub fn active(in host: Host) -> bool {
 pub fn abi_call(inout code: Code, in host: Host, func: u32, saved: u32) {
     code.global_get(host.abi_top);
     code.set(saved);
-    code.i32_const(wrapping_i64(DATA_START));
-    code.u64_const(DATA_START);
+    window_lo32(inout code, in host);
+    window_lo(inout code, in host);
     window_span(inout code, in host);
     code.memory_copy_between(ABI_MEMORY, HEAP_MEMORY);
     code.call(func);
-    code.u64_const(DATA_START);
-    code.i32_const(wrapping_i64(DATA_START));
+    window_lo(inout code, in host);
+    window_lo32(inout code, in host);
     window_span(inout code, in host);
     code.memory_copy_between(HEAP_MEMORY, ABI_MEMORY);
     code.get(saved);
     code.global_set(host.abi_top);
 }
 
+// The first mirrored address as an `i64`: `DATA_START`, or in a threaded module
+// the instance's own (`abi_lo_global`).
+fn window_lo(inout code: Code, in host: Host) {
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_lo_global);
+    } else {
+        code.u64_const(DATA_START);
+    }
+}
+
+// The same address as the `i32` the canonical ABI's memory takes.
+fn window_lo32(inout code: Code, in host: Host) {
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_lo_global);
+        code.op(OP_I32_WRAP_I64);
+    } else {
+        code.i32_const(wrapping_i64(DATA_START));
+    }
+}
+
 // The mirrored span's length, as `memory.copy` between the two memories
 // takes it (`i32`).
 fn window_span(inout code: Code, in host: Host) {
     code.global_get(host.abi_top);
-    code.u64_const(DATA_START);
+    window_lo(inout code, in host);
     code.op(OP_I64_SUB);
     code.op(OP_I32_WRAP_I64);
 }
 
 pub fn abi_reset_code(inout code: Code, in host: Host) {
-    code.u64_const(host.abi_base);
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_base_global);
+    } else {
+        code.u64_const(host.abi_base);
+    }
     code.global_set(host.abi_top);
 }
 
@@ -1029,7 +1090,11 @@ pub fn abi_stage(inout code: Code, in host: Host, src: u32, n: u32, dst: u32) {
     code.op(OP_I64_ADD);
     code.global_set(host.abi_top);
     code.global_get(host.abi_top);
-    code.u64_const(host.abi_end);
+    if abi_per_thread(in host) {
+        code.global_get(host.abi_end_global);
+    } else {
+        code.u64_const(host.abi_end);
+    }
     code.op(OP_I64_GT_U);
     code.open(OP_IF);
     code.op(OP_UNREACHABLE);
@@ -1277,16 +1342,12 @@ impl A {
 
     // local x = view's address / length
     fn view_addr(inout self, view: u32, dest: u32) {
-        self.code.get(view);
-        self.code.u64_const(self.code.view_addr_mask());
-        self.code.op(OP_I64_AND);
+        self.code.view_base(view);
         self.code.set(dest);
     }
 
     fn view_len(inout self, view: u32, dest: u32) {
-        self.code.get(view);
-        self.code.i64_const(self.code.view_shift());
-        self.code.op(OP_I64_SHR_U);
+        self.code.view_count(view);
         self.code.set(dest);
     }
 
@@ -1885,9 +1946,7 @@ fn emit_slot(inout asm: A, in host: Host) {
 fn emit_copyout(inout asm: A) {
     let dest_addr = asm.loc();
     asm.get(1);
-    asm.get(2);
-    asm.vshift();
-    asm.op(OP_I64_SHR_U);
+    asm.code.view_count(2);
     asm.op(OP_I64_LE_U);
     asm.open(OP_IF);
     asm.view_addr(2, dest_addr);
@@ -2109,9 +2168,7 @@ fn emit_env(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64
         asm.ld(1, 0);
         asm.set(view);
         asm.get(total);
-        asm.get(view);
-        asm.vshift();
-        asm.op(OP_I64_SHR_U);
+        asm.code.view_count(view);
         asm.op(OP_I64_LE_U);
         asm.open(OP_IF);
         asm.view_addr(view, dest);
@@ -2827,9 +2884,7 @@ fn emit_fs(inout builder: Builder, inout host: Host, inout asm: A, op_code: u64)
     asm.ld(1, 0);
     asm.set(view);
     asm.get(name_len);
-    asm.get(view);
-    asm.vshift();
-    asm.op(OP_I64_SHR_U);
+    asm.code.view_count(view);
     asm.op(OP_I64_LE_U);
     asm.open(OP_IF);
     asm.view_addr(view, name_dst);

@@ -10,6 +10,11 @@ const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 /// 23 billion since the checker runs over packages that name `Telemetrable`
 /// (#6730).
 const COMMAND_FUEL: u64 = 40_000_000_000;
+/// The build UI variable and the mode that prints plain diagnostics: the
+/// recorded answers are plain stderr, as a run with redirected stderr gives
+/// when it asks for no visualizer.
+const BUILD_UI_VARIABLE: &str = "VESPER_BUILD_UI";
+const PLAIN_BUILD_UI: &str = "simple";
 
 /// What one run of the program answered.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,12 +29,28 @@ impl PreparedComponent {
     /// `.` and `/` preopened as itself, so relative and absolute paths both
     /// resolve as they do for a native process.
     pub fn answer(&self, args: &[String], cwd: &std::path::Path) -> Result<Answer, String> {
+        self.answer_with_env(args, cwd, &[])
+    }
+
+    /// `answer` with the environment variables `env` set (name, value).
+    pub fn answer_with_env(
+        &self,
+        args: &[String],
+        cwd: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> Result<Answer, String> {
         use wasmtime::component::Val;
         use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
         let stdout = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let stderr = MemoryOutputPipe::new(MAX_STREAM_BYTES);
         let mut b = wasmtime_wasi::WasiCtxBuilder::new();
         b.args(args);
+        if !env.iter().any(|(name, _)| *name == BUILD_UI_VARIABLE) {
+            b.env(BUILD_UI_VARIABLE, PLAIN_BUILD_UI);
+        }
+        for (name, value) in env {
+            b.env(name, value);
+        }
         b.stdout(stdout.clone());
         b.stderr(stderr.clone());
         for (host, guest) in [(cwd.to_path_buf(), "."), (PathBuf::from("/"), "/")] {

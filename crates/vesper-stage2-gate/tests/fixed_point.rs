@@ -70,7 +70,7 @@ fn stage2_self_compilation_fixed_point() {
                     precompile_stage2_wasmtime_cli(cli, &last_path, &cwasm);
                 }
                 let out = dir.join(name);
-                run_stage2_wasmtime_cli(
+                run_stage2_wasmtime_cli_with_heap(
                     cli,
                     &artifact,
                     precompiled,
@@ -78,6 +78,7 @@ fn stage2_self_compilation_fixed_point() {
                     &dir,
                     STAGE2_PACKAGE,
                     &out,
+                    Some(WIDE_HEAP_PAGES),
                 );
                 let got = std::fs::read(&out).expect("read the CLI's stage 3");
                 assert!(
@@ -106,7 +107,7 @@ fn stage2_native_objects() {
     with_large_stack(|| {
         let dir = fresh("native-objects");
         // The native compiler package exceeds the normal bootstrap heap.
-        let wide = seed().next_wide(&dir, "stage2_wide.wasm", "wide Stage 2 (built by the seed)");
+        let wide = seed().next(&dir, "stage2_wide.wasm", "wide Stage 2 (built by the seed)");
         let native = native_object::check_stage2_native_object(&wide, &dir);
         native_corpus::check_native_corpus(&native, &dir);
         native_hosted_storage::check_hosted_fixtures(&native, &dir);

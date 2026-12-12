@@ -19,7 +19,7 @@ use self::budget::{Verdict, diagnostics_verdict};
 
 // `AnalysisLimits::default()`'s diagnostic budgets and the sizes of the
 // records they charge (`size_of::<Diagnostic>()`, `size_of::<DiagnosticLabel>()`).
-const MAX_DIAGNOSTICS: u64 = 64;
+pub const MAX_DIAGNOSTICS: u64 = 64;
 const MAX_DIAGNOSTIC_BYTES: u64 = 65536;
 const DIAGNOSTIC_RECORD_BYTES: u64 = 112;
 const LABEL_RECORD_BYTES: u64 = 40;
@@ -93,6 +93,15 @@ fn copy_text(inout r#out: ChunkSeq[u8], in b: Slice[u8], inout r: Reader) {
     r.pos = wrapping_add(at, len);
 }
 
+// Whether `text` is a syntax-damaged document the Lens view can repair: one
+// the editor guards let through to the parser, which then fails.
+pub fn parse_damaged(in text: Str) -> bool {
+    if text.as_bytes().len() > DOCUMENT_BOUND_BYTES {
+        return false;
+    }
+    lexical_trip(in text, editor_limits()) == 0 && parse_failed(in text)
+}
+
 // Whether `lowered`'s front end found a lexical or parse error.
 fn parse_failed(in text: Str) -> bool {
     let lowered = lower_source(in text);
@@ -101,7 +110,7 @@ fn parse_failed(in text: Str) -> bool {
 
 // The input of `diagnostics_verdict`: the budgets, the source and the
 // diagnostics' fields (which begin with their count).
-fn budget_input(in text: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
+pub fn budget_input(in text: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
     let mut input = ChunkSeq::new[u8]();
     put_word(inout input, MAX_DIAGNOSTICS);
     put_word(inout input, MAX_DIAGNOSTIC_BYTES);
@@ -204,6 +213,52 @@ fn source_hex(in text: Slice[u8]) -> String {
     hex
 }
 
+// How the session finds a document: it cannot answer for it, the checker
+// finds no diagnostics ("checked") or the checker rejects it with diagnostics
+// the aggregate budgets let through ("semantic").
+pub enum Standing: _ {
+    StUnknown = 0,
+    StChecked = 1,
+    StRejected = 2
+}
+
+// `Session::snapshot`'s analysis of `text`: its `Standing`, and for a
+// rejected document the diagnostics' count and fields (which begin with
+// their count). The guards and budgets are the ones `publish_diagnostics`
+// applies, so a document that publishes is one this knows.
+pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u64 {
+    if text.as_bytes().len() > DOCUMENT_BOUND_BYTES {
+        return Standing::StUnknown;
+    }
+    let bytes = text.as_bytes();
+    let guard = lexical_trip(in text, editor_limits());
+    if guard != 0 {
+        return Standing::StUnknown;
+    }
+    if parse_failed(in text) {
+        return Standing::StUnknown;
+    }
+    let ast_guard = ast_trip(in text, editor_limits());
+    if ast_guard != 0 {
+        return Standing::StUnknown;
+    }
+    match checked_all(in text) {
+        CheckedFields::Declined(_) => Standing::StUnknown,
+        CheckedFields::Fields(n, f) => {
+            if n == 0 {
+                return Standing::StChecked;
+            }
+            let budget = budget_input(in bytes, n, in f.as_slice());
+            if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
+                return Standing::StUnknown;
+            }
+            count = n;
+            fields = f;
+            Standing::StRejected
+        },
+    }
+}
+
 // `Session::diagnostics`' params for the document `uri` (at `version`, with
 // `text`) when the Vesper session answers it, and whether it did. `flags` are
 // the client's `Publication` capabilities.
@@ -214,46 +269,30 @@ pub fn publish_diagnostics(
     flags: u64,
     inout params: ChunkSeq[u8]
 ) -> bool {
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze(in text, inout count, inout fields);
+    if standing == Standing::StUnknown {
+        return false;
+    }
     let bytes = text.as_bytes();
-    if bytes.len() > DOCUMENT_BOUND_BYTES {
-        return false;
-    }
-    if lexical_trip(in text, editor_limits()) != 0 {
-        return false;
-    }
-    if parse_failed(in text) {
-        return false;
-    }
-    if ast_trip(in text, editor_limits()) != 0 {
-        return false;
-    }
     let hex = source_hex(in bytes);
-    match checked_all(in text) {
-        CheckedFields::Declined(_) => false,
-        CheckedFields::Fields(count, fields) => {
-            if count == 0 {
-                checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
-                return true;
-            }
-            let budget = budget_input(in bytes, count, in fields.as_slice());
-            if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
-                return false;
-            }
-            let input = payload_input(
-                in uri.as_bytes(),
-                in bytes,
-                flags,
-                count,
-                in fields.as_slice()
-            );
-            publish_params(
-                inout params,
-                in input.as_slice(),
-                in text,
-                in uri.as_bytes(),
-                version,
-                in hex.as_bytes()
-            )
-        },
+    if standing == Standing::StChecked {
+        checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
+        return true;
     }
+    let input = payload_input(in uri.as_bytes(), in bytes, flags, count, in fields.as_slice());
+    publish_params(
+        inout params,
+        in input.as_slice(),
+        in text,
+        in uri.as_bytes(),
+        version,
+        in hex.as_bytes()
+    )
+}
+
+// The hex digest of `text`, for the `source_blake3` of analysis errors.
+pub fn source_digest_hex(in text: Slice[u8]) -> String {
+    source_hex(in text)
 }

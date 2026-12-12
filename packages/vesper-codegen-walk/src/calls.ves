@@ -30,7 +30,7 @@ use @vesper/check-data::world::{World};
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
 use @vesper/check-layout::{L_PRODUCT, L_SCALAR, Layouts, layout_of, layouts_new};
 use @vesper/place-ir::{FnRow, Program, read_program_sized};
-use @vesper/place-ir::codes::{Op, Pat};
+use @vesper/place-ir::codes::{Op, Pat, Term};
 use @vesper/codegen-calls::data::{Calls, FnInfo, ParamInfo, VarsRow, read_calls};
 use @vesper/codegen-calls::instances::{
     Conc, boxed_object, is_object, vtable, Found, IVars, Syms, capability_only, concrete,
@@ -43,6 +43,8 @@ use @vesper/codegen-calls::abi::{
 use self::frame::{enum_words};
 
 const NONE32: u32 = 4294967295;
+// `ffi_lowering::EFFECT_PREFIX`: a `.vsys` library's effect is `Ffi$Lib`.
+const FOREIGN_EFFECT_PREFIX: Str = "Ffi$";
 // `enum_words` for a type with no enum shape.
 const NONE64: u64 = 18446744073709551615;
 // `codegen_swap::body::NO_CALLEE`: a call the walk does not make directly.
@@ -56,6 +58,9 @@ pub const SRET_CALL: u64 = 34359738368;
 // `codegen_swap::body::INLINE_CALL` (#5108): a callee the Rust walk expands
 // in its caller, named by its call instruction.
 pub const INLINE_CALL: u64 = 17592186044416;
+// `codegen_swap::body::TRAMPOLINE_CALL`: a foreign call's callee word naming
+// the function whose C-ABI trampoline it hands C (#7069).
+pub const TRAMPOLINE_CALL: u64 = 35184372088832;
 // `codegen_swap::body::ZEROED_CALL`: with `SRET_CALL`, a result that is not
 // plain data, whose fresh storage is zeroed (#2962).
 pub const ZEROED_CALL: u64 = 68719476736;
@@ -173,7 +178,7 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 }
 
 // The callee names whose calls other lowerings intercept: the pinned
-// address, `mul_wide`, `parallel_for`, the bit builtins, the constant
+// address, `mul_wide`, the bit builtins, the constant
 // tables (`arrays::table_function`) and the `Atomic::<op>` methods of the
 // atomic prelude (`atomics::intercepted`). The call words have no
 // prelude flag, so an `Atomic::<op>` of any world is refused, which leaves
@@ -181,7 +186,6 @@ fn bit_builtin(in names: Names, k: Syms, sym: u32) -> bool {
 fn intercepted(in names: Names, k: Syms, b: Builtins, sym: u32) -> bool {
     sym == b.pinned_address
         || sym == b.mul_wide
-        || sym == b.parallel_for
         || bit_builtin(in names, k, sym)
         || names.has_prefix(sym, in TABLE_PREFIX.as_bytes())
         || atomic_method(in names, sym)
@@ -565,7 +569,14 @@ fn bound_once(in p: Program, f: FnRow, name: u64) -> u64 {
 // `native::static_function` of a function with no bound parameters: the
 // name + 1 of the top-level, generic-free function that value `v` of
 // graph `f` reads whole (a name no local or parameter shadows), else 0.
-fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u64) -> u64 {
+fn static_function(
+    in d: Calls,
+    in p: Program,
+    in t: Types,
+    f: FnRow,
+    in locals: Locals,
+    v: u64
+) -> u64 {
     for bi in f.b0..add(f.b0, f.bc) {
         let block = p.block(bi);
         for ii in block.i0..add(block.i0, block.ic) {
@@ -576,6 +587,11 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
             if inst.op == Op::Closure {
                 return add(CLOSURE_TARGET, inc(ii));
             }
+            // The closure a call of a function that returns one yields
+            // (#6716): what that function's graph returns.
+            if inst.op == Op::Call {
+                return returned_function(in d, in p, in t, inst.a);
+            }
             if inst.op != Op::Read || p.path(p.op(inc(inst.a))).n != 0 {
                 return 0;
             }
@@ -584,7 +600,7 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
             // (#6716): the value its one `let` binds.
             let once = bound_once(in p, f, widen_u64(root));
             if once != NONE64 {
-                return static_function(in d, in p, f, in locals, once);
+                return static_function(in d, in p, in t, f, in locals, once);
             }
             let source = d.function(root);
             if source == NONE32
@@ -600,14 +616,68 @@ fn static_function(in d: Calls, in p: Program, f: FnRow, in locals: Locals, v: u
     0
 }
 
+// The closure target of the value the generic-free, effect-free callee of
+// the call at operands `a` returns when it returns a function, whose graph
+// has one `return` of a closure literal or a named function: `static_function`
+// of that graph (#6716), else 0. A callee that takes a function value is not
+// followed (its result may be a parameter).
+fn returned_function(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
+    let name = n32(p.op(a));
+    let source = d.function(name);
+    if source == NONE32 {
+        return 0;
+    }
+    let info = d.fn_info(source);
+    let row = t.row(info.row);
+    if w(info.generic_count) != 0
+        || row.n != 0
+        || row.tail != 0
+        || t.node(info.result).kind != TyKind::Fn
+    {
+        return 0;
+    }
+    let nargs = p.op(inc(a));
+    let types_at = add(add(a, CALL_ARGS_AT), wrapping_mul(nargs, ARG_WORDS));
+    if p.op(add(inc(types_at), p.op(types_at))) != 0 {
+        return 0;
+    }
+    for j in 0..w(info.param_count) {
+        if t.node(d.param(add(w(info.param_start), j)).ty).kind == TyKind::Fn {
+            return 0;
+        }
+    }
+    for fi in 0..p.fn_count() {
+        let g = p.function(fi);
+        if g.name != name {
+            continue;
+        }
+        let none = header_locals(in p, g);
+        let mut returned = NONE64;
+        for bi in g.b0..add(g.b0, g.bc) {
+            let block = p.block(bi);
+            if block.term == Term::Return {
+                if returned != NONE64 {
+                    return 0;
+                }
+                returned = p.op(block.ta);
+            }
+        }
+        if returned == NONE64 {
+            return 0;
+        }
+        return static_function(in d, in p, in t, g, in none, returned);
+    }
+    0
+}
+
 // The mask of the arguments of the call at operands `a` of graph `f` that
 // statically are functions (`CallSite::bound`).
-fn bound_args(in d: Calls, in p: Program, f: FnRow, in locals: Locals, a: u64) -> u64 {
+fn bound_args(in d: Calls, in p: Program, in t: Types, f: FnRow, in locals: Locals, a: u64) -> u64 {
     let mut mask: u64 = 0;
     let nargs = p.op(inc(a));
     for j in 0..nargs {
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
-        if j < BOUND_BITS && static_function(in d, in p, f, in locals, p.op(inc(at))) != 0 {
+        if j < BOUND_BITS && static_function(in d, in p, in t, f, in locals, p.op(inc(at))) != 0 {
             mask = mask | wrapping_shl_u64(1, n32(j));
         }
     }
@@ -631,21 +701,30 @@ fn inline_call_word(
     in p: Program,
     a: u64,
     in locals: Locals,
-    bound: u64
+    bound: u64,
+    worker_loop: bool
 ) -> u64 {
     if !specialized(inout t, in names, in wd, k, in f) {
         return NO_CALLEE;
     }
-    if !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result) {
+    // A function that returns a closure has its tag for a result (#6716).
+    if t.node(f.result).kind != TyKind::Fn
+        && !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, f.result)
+    {
         return NO_CALLEE;
     }
     for j in 0..f.params.len() {
         let param = f.param(j);
         let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
         let pass = p.op(at);
-        let scalar_in = pass == PASS_IN
-            && widen_u64(param.pass) == PASS_IN
+        let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+            && widen_u64(param.pass) == pass
             && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty);
+        // The data a worker loop hands on stays in the caller's storage and
+        // is passed by address (#7144).
+        let worker_data = worker_loop
+            && pass == PASS_IN
+            && in_aggregate(inout ls, inout t, inout names, in wd, k, b, param);
         let root = p.op(add(at, ARG_ROOT));
         let lent_slice = pass == PASS_INOUT
             && widen_u64(param.pass) == PASS_INOUT
@@ -656,11 +735,11 @@ fn inline_call_word(
             && slice_type(in t, b, param.ty);
         // A function value taken `in` that the caller names statically is
         // bound to its tag (#5717).
-        let function_in = pass == PASS_IN
-            && widen_u64(param.pass) == PASS_IN
+        let function_in = (pass == PASS_IN || pass == PASS_SINK)
+            && widen_u64(param.pass) == pass
             && t.node(param.ty).kind == TyKind::Fn
             && is_bound(bound, j);
-        if !scalar_in && !lent_slice && !viewed_slice && !function_in {
+        if !scalar_in && !worker_data && !lent_slice && !viewed_slice && !function_in {
             return NO_CALLEE;
         }
     }
@@ -784,7 +863,11 @@ fn closure_call_word(
         i = add(add(i, HEADER_PARAM_FIXED_HEAD), nproj);
         let ty = substitute(inout t, n32(p.op(i)), in subst);
         i = add(i, HEADER_PARAM_TAIL);
-        if !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty) {
+        // A capture may be a function value: its tag is a word (#6716).
+        let tag_capture = j < captured && t.node(ty).kind == TyKind::Fn;
+        if !tag_capture
+            && !closure_scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, ty)
+        {
             return NO_CALLEE;
         }
         if j >= captured {
@@ -897,10 +980,16 @@ fn plain_call(
             callee
         );
     }
-    let inline_row = inline_expanded(inout t, in names, in wd, k, in f);
+    // An object compiles the workers prelude's `parallel_for` as its
+    // sequential loop, expanded in the caller like a function of a row
+    // variable that takes a function value (#7144); only the JIT hands it to
+    // the pool, and Stage 2 has no JIT.
+    let worker_loop = callee == b.parallel_for && row.tail != 0;
+    let inline_row = inline_expanded(inout t, in names, in wd, k, in f) || worker_loop;
     if capability != 0
         || (!capability_only(in t, in names, k, info.row) && !fails && !inline_row)
-        || row.tail != 0
+        || (row.tail != 0 && !worker_loop)
+        || (callee == b.parallel_for && !worker_loop)
         || intercepted(in names, k, b, callee)
         || d.is_stub(callee)
         || nargs != w(info.param_count)
@@ -922,7 +1011,8 @@ fn plain_call(
             in p,
             a,
             in locals,
-            bound
+            bound,
+            worker_loop
         );
     }
     // The callee may borrow scalar locals `inout` (#2563): each such
@@ -1256,6 +1346,51 @@ fn plain_words(in ls: Layouts, in t: Types, in wd: World, l: u32) -> bool {
     true
 }
 
+// `Codegen::foreign_callback_word`: the word of a call of a foreign
+// (`.vsys`) operation that hands C one statically bound function, its
+// instance with `TRAMPOLINE_CALL`. A closure, a second bound function or a
+// function that has no instance leaves the call to the walk (`NO_CALLEE`).
+fn trampoline_word(
+    inout t: Types,
+    inout names: Names,
+    in d: Calls,
+    in p: Program,
+    in task: Task,
+    f: FnRow,
+    in locals: Locals,
+    a: u64,
+    bound: u64
+) -> u64 {
+    if !names.has_prefix(n32(p.op(a)), in FOREIGN_EFFECT_PREFIX.as_bytes()) {
+        return NO_CALLEE;
+    }
+    let nargs = p.op(inc(a));
+    let mut target: u64 = 0;
+    for j in 0..nargs {
+        if !is_bound(bound, j) {
+            continue;
+        }
+        if target != 0 {
+            return NO_CALLEE;
+        }
+        let at = add(add(a, CALL_ARGS_AT), wrapping_mul(j, ARG_WORDS));
+        target = static_function(in d, in p, in t, f, in locals, p.op(inc(at)));
+        if target == 0 || target >= CLOSURE_TARGET {
+            return NO_CALLEE;
+        }
+    }
+    if target == 0 {
+        return NO_CALLEE;
+    }
+    let none = ivars_new();
+    let key = instance_key(inout names, in t, n32(wrapping_sub(target, 1)), in none);
+    let i = task.instance(key);
+    if i == NO_CALLEE {
+        return NO_CALLEE;
+    }
+    i | TRAMPOLINE_CALL
+}
+
 // The call words of program function `fi`'s graph, appended to `o` after
 // their count.
 fn graph_calls(
@@ -1285,6 +1420,23 @@ fn graph_calls(
             if inst.op != Op::Call {
                 continue;
             }
+            let bound = bound_args(in d, in p, in t, f, in locals, inst.a);
+            let tramp = trampoline_word(
+                inout t,
+                inout names,
+                in d,
+                in p,
+                in task,
+                f,
+                in locals,
+                inst.a,
+                bound
+            );
+            if tramp != NO_CALLEE {
+                o.push(tramp);
+                n = inc(n);
+                continue;
+            }
             o.push(plain_call(
                 inout ls,
                 inout t,
@@ -1301,7 +1453,7 @@ fn graph_calls(
                 inst.s1,
                 inst.a,
                 NO_TARGET,
-                bound_args(in d, in p, f, in locals, inst.a)
+                bound
             ));
             n = inc(n);
         }
@@ -1570,8 +1722,9 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
             let vars = task.found.vars_of(x);
             let f = concrete(inout c.types, inout c.names, in d, x.name, in vars);
             let mut abi = default_abi();
-            if spec.optimize && !is_root(in task.roots, x.key) {
-                if !internal(
+            if spec.optimize
+                && !is_root(in task.roots, x.key)
+                && !internal(
                     inout ls,
                     inout c.types,
                     inout c.names,
@@ -1581,10 +1734,10 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
                     in f,
                     inout abi,
                     inout errs
-                ) {
-                    ok = false;
-                    break;
-                }
+                )
+            {
+                ok = false;
+                break;
             }
             task.abis.push(abi);
             if w(x.key) >= task.by_key.len() {

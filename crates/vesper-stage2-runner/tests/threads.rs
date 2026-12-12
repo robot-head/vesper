@@ -3,7 +3,9 @@
 //! (slice 3 of #6872) emits modules for it.
 use std::sync::mpsc;
 use std::time::Duration;
-use vesper_stage2_runner::ctl::{CTL_ACTIVE_WORKERS, CTL_EPOCH, WASM_PAGE_BYTES};
+use vesper_stage2_runner::ctl::{
+    CTL_ACTIVE_WORKERS, CTL_EPOCH, CTL_POOL_STOP, CTL_TRAP_FLAG, WASM_PAGE_BYTES,
+};
 use vesper_stage2_runner::{RunOptions, run};
 use wasm_encoder::{
     BlockType, CodeSection, EntityType, ExportKind, ExportSection, Function, FunctionSection,
@@ -31,6 +33,36 @@ const SCRATCH: u32 = 2;
 const THREAD_SPAWN: u32 = 0;
 const DECOMMIT: u32 = 1;
 
+/// A builder must fail to link even an unused VCL import in a shim-free run.
+#[test]
+fn only_the_reference_host_resolves_vcl_imports() {
+    const VCL: &str = "vesper:cranelift/vcl@0.1.0";
+    const NEW_DATA: &str = "vcl-data-new";
+    let mut types = TypeSection::new();
+    types.ty().function([], [ValType::I64]);
+    let mut imports = ImportSection::new();
+    imports.import(VCL, NEW_DATA, EntityType::Function(0));
+    let mut funcs = FunctionSection::new();
+    funcs.function(0);
+    let mut exports = ExportSection::new();
+    exports.export("run", ExportKind::Func, 1);
+    let mut code = CodeSection::new();
+    let mut entry = Function::new([]);
+    entry.instruction(&Instruction::I64Const(0));
+    entry.instruction(&Instruction::End);
+    code.function(&entry);
+    let mut module = Module::new();
+    module.section(&types).section(&imports).section(&funcs);
+    module.section(&exports).section(&code);
+    let result = run_with_timeout(module.finish(), options());
+    if cfg!(feature = "vcl-host") {
+        assert_eq!(result.unwrap().exit, 0);
+    } else {
+        let err = result.unwrap_err();
+        assert!(err.contains(VCL) && err.contains(NEW_DATA), "{err}");
+    }
+}
+
 fn mem(memory_index: u32) -> MemArg {
     MemArg {
         offset: 0,
@@ -48,6 +80,9 @@ enum Worker {
     Trap,
     /// Park on the job futex forever, as an idle pool worker does.
     ParkOnEpoch,
+    /// Serve the epoch word as the wasm backend's pool workers do: wait for it
+    /// to change, and return when it has with the stop word set.
+    PoolLike,
 }
 
 /// What thread 0 does.
@@ -57,6 +92,8 @@ enum Main {
     WaitBarrier,
     /// Spawn the workers and return at once.
     SpawnThenReturn,
+    /// Spawn the workers and trap.
+    SpawnThenTrap,
     /// Write a mark to the slab memory, decommit its page, read it back.
     Decommit,
 }
@@ -137,10 +174,19 @@ fn run_function(main: Main) -> Function {
         f.instruction(&Instruction::Call(THREAD_SPAWN));
         f.instruction(&Instruction::Drop);
     }
+    if matches!(main, Main::SpawnThenTrap) {
+        f.instruction(&Instruction::Unreachable);
+    }
     if matches!(main, Main::WaitBarrier) {
-        // while (active != 0) wait32(active, seen, forever)
+        // while (active != 0) { if trap flag { unreachable }; wait32(active, seen, forever) }
+        // (the wasm backend's pool code polls the flag the same way)
         f.instruction(&Instruction::Block(BlockType::Empty));
         f.instruction(&Instruction::Loop(BlockType::Empty));
+        f.instruction(&Instruction::I32Const(CTL_TRAP_FLAG as i32));
+        f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
+        f.instruction(&Instruction::If(BlockType::Empty));
+        f.instruction(&Instruction::Unreachable);
+        f.instruction(&Instruction::End);
         f.instruction(&Instruction::I32Const(CTL_ACTIVE_WORKERS as i32));
         f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
         f.instruction(&Instruction::LocalSet(0));
@@ -169,7 +215,8 @@ fn run_function(main: Main) -> Function {
 }
 
 fn start_function(worker: Worker) -> Function {
-    let mut f = Function::new([]);
+    // Locals 2 and 3: the epoch last served and the epoch just read.
+    let mut f = Function::new([(2, ValType::I32)]);
     // scratch[0] = tid
     f.instruction(&Instruction::I32Const(0));
     f.instruction(&Instruction::LocalGet(0));
@@ -190,6 +237,29 @@ fn start_function(worker: Worker) -> Function {
             f.instruction(&Instruction::I64Const(-1));
             f.instruction(&Instruction::MemoryAtomicWait32(mem(WORLD)));
             f.instruction(&Instruction::Drop);
+        }
+        Worker::PoolLike => {
+            f.instruction(&Instruction::Block(BlockType::Empty));
+            f.instruction(&Instruction::Loop(BlockType::Empty));
+            f.instruction(&Instruction::I32Const(CTL_EPOCH as i32));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I64Const(-1));
+            f.instruction(&Instruction::MemoryAtomicWait32(mem(WORLD)));
+            f.instruction(&Instruction::Drop);
+            f.instruction(&Instruction::I32Const(CTL_EPOCH as i32));
+            f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
+            f.instruction(&Instruction::LocalTee(3));
+            f.instruction(&Instruction::LocalGet(2));
+            f.instruction(&Instruction::I32Eq);
+            f.instruction(&Instruction::BrIf(0));
+            f.instruction(&Instruction::LocalGet(3));
+            f.instruction(&Instruction::LocalSet(2));
+            f.instruction(&Instruction::I32Const(CTL_POOL_STOP as i32));
+            f.instruction(&Instruction::I32AtomicLoad(mem(WORLD)));
+            f.instruction(&Instruction::BrIf(1));
+            f.instruction(&Instruction::Br(0));
+            f.instruction(&Instruction::End);
+            f.instruction(&Instruction::End);
         }
         Worker::Barrier => {
             f.instruction(&Instruction::I32Const(CTL_ACTIVE_WORKERS as i32));
@@ -232,6 +302,40 @@ fn workers_share_the_world_memory_and_keep_their_own_scratch() {
     // Each worker added its tid; thread 0's own scratch memory stayed zero.
     assert_eq!(r.exit, i64::from(TID_SUM));
     assert_eq!(r.threads_started, WORKERS);
+}
+
+#[test]
+fn workers_run_in_a_module_compiled_without_epoch_checks() {
+    let opts = RunOptions {
+        epoch_interrupts: false,
+        ..options()
+    };
+    let r = run_with_timeout(module(Worker::Barrier, Main::WaitBarrier), opts).unwrap();
+    assert_eq!(r.exit, i64::from(TID_SUM));
+    assert_eq!(r.threads_started, WORKERS);
+}
+
+#[test]
+fn a_worker_trap_still_fails_the_run_without_epoch_checks() {
+    let opts = RunOptions {
+        epoch_interrupts: false,
+        ..options()
+    };
+    let e = run_with_timeout(module(Worker::Trap, Main::WaitBarrier), opts).unwrap_err();
+    assert!(e.contains("unreachable"), "{e}");
+}
+
+#[test]
+fn a_trap_in_thread_zero_stops_pool_workers_without_epoch_checks() {
+    // The workers wait on the epoch word like the backend's pool and leave
+    // only when it changes with the stop word set, which `vesper_pool_stop`
+    // does and a trapped thread 0 never reaches.
+    let opts = RunOptions {
+        epoch_interrupts: false,
+        ..options()
+    };
+    let e = run_with_timeout(module(Worker::PoolLike, Main::SpawnThenTrap), opts).unwrap_err();
+    assert!(e.contains("unreachable"), "{e}");
 }
 
 #[test]
@@ -286,7 +390,7 @@ fn decommit_zeroes_pages_and_returns_them() {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
     use vesper_stage2_runner::shared::{DECOMMIT_SLABS, SharedEnv};
     const FILL_PAGES: usize = 1024; // 64 MiB
-    let engine = vesper_stage2_runner::threads::build_engine(&options()).unwrap();
+    let engine = vesper_stage2_runner::threads::build_engine(&options(), true).unwrap();
     let slabs = wasmtime::SharedMemory::new(
         &engine,
         wasmtime::MemoryType::shared(FILL_PAGES as u32, FILL_PAGES as u32 * 2).unwrap(),
@@ -298,6 +402,7 @@ fn decommit_zeroes_pages_and_returns_them() {
         mem_world: None,
         mem_slabs: Some(slabs.clone()),
         protected_world_bytes: AtomicU32::new(0),
+        threaded: true,
         max_threads: 0,
         next_tid: AtomicI32::new(1),
         aborted: AtomicBool::new(false),

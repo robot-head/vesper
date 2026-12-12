@@ -122,6 +122,18 @@ const R_EXPANSION: u64 = 20;
 const R_EXPANSION_DEPTH: u64 = 21;
 const R_RECURSIVE: u64 = 22;
 
+// Only unsupported guards conclusively refuse a snapshot. A resource
+// failure can still pass the language server's larger Lens profile.
+pub fn unsupported_trip(code: u64) -> bool {
+    code == R_GENERIC_VALUE
+        || code == R_GENERIC_METHOD
+        || code == R_CLOSURE
+        || code == R_CONFORMANCE
+        || code == R_RECURSIVE
+        || code == R_TUPLE_UNCERTAIN
+        || code == R_TUPLE_OPAQUE
+}
+
 // The `reason` text of a code, as Rust words it.
 pub fn trip_message(code: u64) -> Str {
     match code {
@@ -227,10 +239,8 @@ fn preflight(in t: Tokens, in limits: GuardLimits) -> u64 {
             if depth > max_nesting {
                 return R_NESTING;
             }
-        } else if closes(k) {
-            if depth > 0 {
-                depth = wrapping_sub(depth, 1);
-            }
+        } else if closes(k) && depth > 0 {
+            depth = wrapping_sub(depth, 1);
         }
         if k == k_if() {
             conditionals = wrapping_add(conditionals, 1);
@@ -313,8 +323,9 @@ pub fn lexical_trip(in text: Str, in limits: GuardLimits) -> u64 {
 // ------------------------------------------------------- printed types
 
 // The printed byte length of a type (`Display of Type`), cut off at one past
-// `cap`; `PRINT_UNKNOWN` for a row type (printed through `Debug` of its
-// effects).
+// `cap`; `PRINT_UNKNOWN` for a literal type no source writes. A row type is
+// printed as `eff ` and the `Debug` of its effects, whose derived layout the
+// `DEBUG_*` lengths below add up.
 const PRINT_UNKNOWN: u64 = 18446744073709551615;
 const PRINT_DYN: Str = "dyn";
 const PRINT_DYN_PREFIX_BYTES: u64 = 4;
@@ -323,6 +334,43 @@ const PRINT_SEPARATOR_BYTES: u64 = 2;
 const PRINT_FN_OPEN_BYTES: u64 = 3;
 const PRINT_FN_CLOSE_BYTES: u64 = 5;
 const PRINT_INFER_BYTES: u64 = 1;
+const PRINT_ROW_PREFIX_BYTES: u64 = 4;
+
+// The derived `Debug` text around the parts of `Effects`, `Effect` and
+// `Type` (`Effects { instances: [..], tail: None }` and so on).
+const DEBUG_EFFECTS_OPEN_BYTES: u64 = 22;
+const DEBUG_EFFECTS_MID_BYTES: u64 = 9;
+const DEBUG_EFFECTS_CLOSE_BYTES: u64 = 2;
+const DEBUG_NONE_BYTES: u64 = 4;
+const DEBUG_SOME_BYTES: u64 = 8;
+const DEBUG_EFFECT_OPEN_BYTES: u64 = 16;
+const DEBUG_EFFECT_NAME_BYTES: u64 = 9;
+const DEBUG_EFFECT_ARGS_BYTES: u64 = 10;
+const DEBUG_EFFECT_CLOSE_BYTES: u64 = 3;
+const DEBUG_NAMED_OPEN_BYTES: u64 = 7;
+const DEBUG_NAMED_MID_BYTES: u64 = 4;
+const DEBUG_TUPLE_OPEN_BYTES: u64 = 7;
+const DEBUG_LIST_CLOSE_BYTES: u64 = 2;
+const DEBUG_INFER_BYTES: u64 = 5;
+const DEBUG_ROW_OPEN_BYTES: u64 = 4;
+const DEBUG_ROW_CLOSE_BYTES: u64 = 1;
+const DEBUG_FUNCTION_OPEN_BYTES: u64 = 20;
+const DEBUG_PARAM_WRAP_BYTES: u64 = 4;
+const DEBUG_FUNCTION_RESULT_BYTES: u64 = 11;
+const DEBUG_FUNCTION_EFFECTS_BYTES: u64 = 11;
+const DEBUG_FUNCTION_MODE_BYTES: u64 = 8;
+const DEBUG_FUNCTION_CLOSE_BYTES: u64 = 2;
+const DEBUG_PASS_IN_BYTES: u64 = 2;
+const DEBUG_PASS_INOUT_BYTES: u64 = 5;
+const DEBUG_PASS_SINK_BYTES: u64 = 4;
+const DEBUG_MODE_COPY_BYTES: u64 = 4;
+const DEBUG_MODE_AFFINE_BYTES: u64 = 6;
+const DEBUG_MODE_LINEAR_BYTES: u64 = 6;
+const MODE_COPY_WORD: u32 = 0;
+const MODE_AFFINE_WORD: u32 = 1;
+const MODE_LINEAR_WORD: u32 = 2;
+const PASS_IN_WORD: u32 = 0;
+const PASS_INOUT_WORD: u32 = 1;
 
 fn symbol_bytes(in ast: Ast, sym: u32, inout scratch: String) -> u64 {
     scratch.clear();
@@ -381,6 +429,148 @@ fn print_list(
     total
 }
 
+// The length of the derived `Debug` of the effects `effects`, or PRINT_UNKNOWN.
+fn debug_effects_len(in ast: Ast, effects: u32, inout scratch: String) -> u64 {
+    let node = effects_at(in ast, effects);
+    let mut total = wrapping_add(DEBUG_EFFECTS_OPEN_BYTES, DEBUG_EFFECTS_MID_BYTES);
+    total = wrapping_add(total, DEBUG_EFFECTS_CLOSE_BYTES);
+    for i in 0..list_len(in ast, node.instances) {
+        let eff = effect_at(in ast, list_at(in ast, node.instances, i));
+        if i != 0 {
+            total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+        }
+        total = wrapping_add(total, DEBUG_EFFECT_OPEN_BYTES);
+        if eff.label == none() {
+            total = wrapping_add(total, DEBUG_NONE_BYTES);
+        } else {
+            total = wrapping_add(
+                wrapping_add(total, DEBUG_SOME_BYTES),
+                symbol_bytes(in ast, eff.label, inout scratch)
+            );
+        }
+        total = wrapping_add(
+            wrapping_add(total, DEBUG_EFFECT_NAME_BYTES),
+            symbol_bytes(in ast, eff.name, inout scratch)
+        );
+        total = wrapping_add(total, DEBUG_EFFECT_ARGS_BYTES);
+        for j in 0..list_len(in ast, eff.args) {
+            let arg = debug_type_len(in ast, list_at(in ast, eff.args, j), inout scratch);
+            if arg == PRINT_UNKNOWN {
+                return PRINT_UNKNOWN;
+            }
+            if j != 0 {
+                total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+            }
+            total = wrapping_add(total, arg);
+        }
+        total = wrapping_add(total, DEBUG_EFFECT_CLOSE_BYTES);
+    }
+    if node.tail == none() {
+        total = wrapping_add(total, DEBUG_NONE_BYTES);
+    } else {
+        total = wrapping_add(
+            wrapping_add(total, DEBUG_SOME_BYTES),
+            symbol_bytes(in ast, node.tail, inout scratch)
+        );
+    }
+    total
+}
+
+// The length of the derived `Debug` of the type `type_id`, or PRINT_UNKNOWN.
+fn debug_type_len(in ast: Ast, type_id: u32, inout scratch: String) -> u64 {
+    let node = type_at(in ast, type_id);
+    if node.kind == TYPE_NAMED || node.kind == TYPE_TUPLE {
+        let list = if node.kind == TYPE_NAMED {
+            node.b
+        } else {
+            node.a
+        };
+        let mut total = DEBUG_LIST_CLOSE_BYTES;
+        if node.kind == TYPE_NAMED {
+            total = wrapping_add(
+                total,
+                wrapping_add(DEBUG_NAMED_OPEN_BYTES, DEBUG_NAMED_MID_BYTES)
+            );
+            total = wrapping_add(total, symbol_bytes(in ast, node.a, inout scratch));
+        } else {
+            total = wrapping_add(total, DEBUG_TUPLE_OPEN_BYTES);
+        }
+        for i in 0..list_len(in ast, list) {
+            let item = debug_type_len(in ast, list_at(in ast, list, i), inout scratch);
+            if item == PRINT_UNKNOWN {
+                return PRINT_UNKNOWN;
+            }
+            if i != 0 {
+                total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+            }
+            total = wrapping_add(total, item);
+        }
+        return total;
+    }
+    if node.kind == TYPE_INFER {
+        return DEBUG_INFER_BYTES;
+    }
+    if node.kind == TYPE_ROW {
+        let effects = debug_effects_len(in ast, node.a, inout scratch);
+        if effects == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        return wrapping_add(wrapping_add(DEBUG_ROW_OPEN_BYTES, effects), DEBUG_ROW_CLOSE_BYTES);
+    }
+    if node.kind == TYPE_FUNCTION {
+        let mut total = wrapping_add(DEBUG_FUNCTION_OPEN_BYTES, DEBUG_FUNCTION_RESULT_BYTES);
+        total = wrapping_add(
+            total,
+            wrapping_add(DEBUG_FUNCTION_EFFECTS_BYTES, DEBUG_FUNCTION_MODE_BYTES)
+        );
+        total = wrapping_add(total, DEBUG_FUNCTION_CLOSE_BYTES);
+        let pairs = list_len(in ast, node.a) / PAIR_WORDS;
+        for i in 0..pairs {
+            let at = wrapping_mul(i, PAIR_WORDS);
+            let pass = list_at(in ast, node.a, at);
+            let param = debug_type_len(
+                in ast,
+                list_at(in ast, node.a, wrapping_add(at, 1)),
+                inout scratch
+            );
+            if param == PRINT_UNKNOWN {
+                return PRINT_UNKNOWN;
+            }
+            if i != 0 {
+                total = wrapping_add(total, PRINT_SEPARATOR_BYTES);
+            }
+            let pass_bytes = if pass == PASS_IN_WORD {
+                DEBUG_PASS_IN_BYTES
+            } else if pass == PASS_INOUT_WORD {
+                DEBUG_PASS_INOUT_BYTES
+            } else {
+                DEBUG_PASS_SINK_BYTES
+            };
+            total = wrapping_add(
+                total,
+                wrapping_add(DEBUG_PARAM_WRAP_BYTES, wrapping_add(pass_bytes, param))
+            );
+        }
+        let result = debug_type_len(in ast, node.b, inout scratch);
+        let effects = debug_effects_len(in ast, node.c, inout scratch);
+        if result == PRINT_UNKNOWN || effects == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(total, wrapping_add(result, effects));
+        let mode_bytes = if node.d == MODE_COPY_WORD {
+            DEBUG_MODE_COPY_BYTES
+        } else if node.d == MODE_AFFINE_WORD {
+            DEBUG_MODE_AFFINE_BYTES
+        } else if node.d == MODE_LINEAR_WORD {
+            DEBUG_MODE_LINEAR_BYTES
+        } else {
+            return PRINT_UNKNOWN;
+        };
+        return wrapping_add(total, mode_bytes);
+    }
+    PRINT_UNKNOWN
+}
+
 fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 {
     let node = type_at(in ast, type_id);
     let over = wrapping_add(cap, 1);
@@ -422,8 +612,14 @@ fn print_len(in ast: Ast, type_id: u32, cap: u64, inout scratch: String) -> u64 
         );
     } else if node.kind == TYPE_INFER {
         total = PRINT_INFER_BYTES;
+    } else if node.kind == TYPE_ROW {
+        let effects = debug_effects_len(in ast, node.a, inout scratch);
+        if effects == PRINT_UNKNOWN {
+            return PRINT_UNKNOWN;
+        }
+        total = wrapping_add(PRINT_ROW_PREFIX_BYTES, effects);
     } else {
-        // A row, or an integer literal type that no source writes.
+        // An integer literal type that no source writes.
         return PRINT_UNKNOWN;
     }
     if total > cap {
@@ -722,10 +918,11 @@ fn visit_function(in ast: Ast, inout g: Guard, id: u32, next: u64, limits: Guard
     // A function returning an arrow may end in a closure.
     if type_at(in ast, f.result).kind == TYPE_FUNCTION && f.body != none() {
         let body = expr_at(in ast, f.body);
-        if body.kind == EXPR_BLOCK && body.b != none() {
-            if expr_at(in ast, body.b).kind == EXPR_CLOSURE {
-                allow_closure(inout g, in ast, body.b);
-            }
+        if body.kind == EXPR_BLOCK
+            && body.b != none()
+            && expr_at(in ast, body.b).kind == EXPR_CLOSURE
+        {
+            allow_closure(inout g, in ast, body.b);
         }
     }
     for i in 0..params {
@@ -1231,6 +1428,12 @@ fn growth_limits(limits: GuardLimits) -> GrowthLimits {
 // and then `surface_expansion`.
 pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
     let mut lowered = lower_source(in text);
+    ast_trip_of(inout lowered.ast, in limits)
+}
+
+// Use a module already parsed from the guarded source. Inventory and
+// growth analysis intern constructor names, preserving all existing IDs.
+pub fn ast_trip_of(inout a: Ast, in limits: GuardLimits) -> u64 {
     let mut g = Guard {
         todo: ChunkSeq::new[u64](),
         values: ChunkSeq::new[u8](),
@@ -1241,21 +1444,21 @@ pub fn ast_trip(in text: Str, in limits: GuardLimits) -> u64 {
         scratch: String::new()
     };
     // `editor_ast_guard` counts the items before anything else.
-    if lowered.ast.m_items.len() > limits.ast_nodes {
+    if a.m_items.len() > limits.ast_nodes {
         return R_NODES;
     }
-    let inventoried = inventory(inout g, inout lowered.ast);
+    let inventoried = inventory(inout g, inout a);
     if inventoried != 0 {
         return inventoried;
     }
-    let gated = gate(in lowered.ast, inout g, limits);
+    let gated = gate(in a, inout g, limits);
     if gated == GROWTH_PENDING {
-        let admitted = admit(inout lowered.ast, growth_limits(limits));
+        let admitted = admit(inout a, growth_limits(limits));
         if admitted != 0 {
             return admitted;
         }
     } else if gated != 0 {
         return gated;
     }
-    surface_expansion(in lowered.ast, limits.type_nodes, lowered.ast.names.len())
+    surface_expansion(in a, limits.type_nodes, a.names.len())
 }
