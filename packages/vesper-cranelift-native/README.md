@@ -22,15 +22,16 @@ Set these variables to absolute paths before running `aspect ci flip-gate -- sh7
 | `VESPER_EXE_BUILDER` | `target/sh7/vesper-exe-builder.wasm` |
 | `VESPER_STAGE2_CLI` | `target/sh7/vesper-cli.wasm` |
 | `VESPER_PORT_COMPILER` | Independent reference compiler |
+| `VESPER_PUBLISHED_STAGE2` | Published native Stage 2 CLI for three-way package JIT comparisons |
 | `VESPER_SCRIPT_SANDBOX_HOST` | Script sandbox host |
 | `VESPER_LEAN` | Lean 4.35.0 |
 | `WASMTIME_BIN` | Pinned Wasmtime executable |
 
-The native CLI comparison runs before port acceptance. It publishes the executable under `target/flip-gate` only after the comparisons pass. Inspect `target/flip-gate/sh7-coverage.tsv` for per-library reasons. An interrupted report is incomplete. The exact test requires the complete Stage 2 list and rejects sharding, skipping, precompiled builders and fallback.
+The native CLI comparison runs before port acceptance. It publishes the executable under `target/flip-gate` only after the comparisons pass. On Linux, keep symbols in both the compiler and its generated Fibonacci executable for the artifact audit before timing. Inspect `target/flip-gate/sh7-coverage.tsv` for per-library reasons. An interrupted report is incomplete. The exact test requires the complete Stage 2 list and rejects sharding, skipping, precompiled builders and fallback.
 
 For a direct build of the native executable, run `aspect bootstrap sh7 -- native` after building the executable component. The task stages current sources, runs the production phased emitter and host linker, and invokes `target/sh7/vesper --version`. Set `VESPER_EXE_BUILDER` to select a different raw SH7 executable component. This diagnostic build does not publish a gate result.
 
-For the package JIT corpus run `aspect ci sh7-jit -- CANDIDATE PUBLISHED_STAGE2 RUST_REFERENCE`. The candidate can be the native executable or the raw WASI component. The command compares entry values and rejected inputs across optimizer settings. The new implementation evaluates checked IR in process.
+For the package JIT corpus run `aspect ci sh7-jit -- CANDIDATE PUBLISHED_STAGE2 RUST_REFERENCE`. The candidate can be the native executable or the raw WASI component. The full gate requires both. The command compares entry values and rejected inputs across optimizer settings. The new implementation evaluates checked IR in process. It uses `@vesper/run-host` for checked foreign calls on supported native hosts. The WASI and Windows implementations decline native library calls. Those refusals count as differences when the reference supports a call.
 
 ## Release checks
 
