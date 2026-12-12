@@ -138,22 +138,30 @@ impl Shapes {
         sites
     }
 
-    // Keep alias names and the actual type of every non-alias in the
-    // exported pattern. Lean decides which names become young.
-    fn components(&mut self, world: &World, pat: &Pattern, e: &Expr, out: &mut Vec<String>) {
-        if let (PatternKind::Tuple(ps), ExprKind::Tuple(vs)) = (&pat.kind, &e.kind) {
-            assert_eq!(ps.len(), vs.len());
-            for (p, v) in ps.iter().zip(vs) {
-                self.components(world, p, v, out);
-            }
-            return;
+    // Export each side independently. The kernel decides when to
+    // split the tuple and when to use the initializer's whole origin.
+    fn binder(&mut self, pat: &Pattern) -> String {
+        if let PatternKind::Tuple(ps) = &pat.kind {
+            return ps.iter().rev().fold("(.group [])".to_owned(), |tail, p| {
+                format!("(.tuple {} {tail})", self.binder(p))
+            });
         }
-        let source = match &e.kind {
-            ExprKind::Name(n) => format!(".name {}", self.label(n)),
-            _ => format!(".value {}", self.expression(world, e)),
-        };
-        for name in pattern_binds(pat) {
-            out.push(format!("({}, {source})", self.label(&name)));
+        let names: Vec<_> = pattern_binds(pat).iter().map(|n| self.label(n)).collect();
+        format!("(.group {names:?})")
+    }
+
+    fn initializer(&mut self, world: &World, e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Name(n) => format!("(.atom (.name {}))", self.label(n)),
+            ExprKind::Tuple(vs) => {
+                let whole = self.expression(world, e);
+                vs.iter()
+                    .rev()
+                    .fold("(.atom (.value .empty))".to_owned(), |tail, v| {
+                        format!("(.tuple {whole} {} {tail})", self.initializer(world, v))
+                    })
+            }
+            _ => format!("(.atom (.value {}))", self.expression(world, e)),
         }
     }
 
@@ -179,13 +187,19 @@ impl Shapes {
             let tree = sites.into_iter().fold(".pure".to_owned(), |acc, site| {
                 format!("(.seq (.write ({site})) {acc})")
             });
-            let mut binds = Vec::new();
-            if let Some(pat) = pat {
-                self.components(world, pat, e, &mut binds);
-            }
+            let binds = pat.map_or_else(
+                || "[]".to_owned(),
+                |p| {
+                    format!(
+                        "(components {} {})",
+                        self.binder(p),
+                        self.initializer(world, e)
+                    )
+                },
+            );
             // Project onto one checkpoint. The proof also permits other
             // active marks to come and go at each statement.
-            block = format!("(.stmt [0] {tree} [{}] {block})", binds.join(", "));
+            block = format!("(.stmt [0] {tree} {binds} {block})");
         }
         block
     }
@@ -298,8 +312,12 @@ fn checked_type_trees_agree_with_lean() {
     for (sites, id, observed) in decisions {
         writeln!(audit, "example : ([{sites}] : List WriteSite).any (WriteSite.observe {id}) = {observed} := rfl").unwrap();
     }
-    for body in include_str!("../../tests/regions/rewind_cases.txt").lines().chain([
+    let cases = std::fs::read_to_string("tests/regions/rewind_cases.txt").unwrap();
+    for body in cases.lines().chain([
         "let x = r.ref(1); r.rewind(sink m); let x = keep; r.get(x)",
+        "let pair = (keep, r.box(2)); let (_, y) = pair; r.rewind(sink m); r.get(y)",
+        "let pair = (keep, r.box(2)); let (x, _) = pair; r.rewind(sink m); let x = keep; r.get(x)",
+        "let pair = (keep, r.box(2)); let (x, x) = pair; r.rewind(sink m); r.get(x)",
         "let x = r.ref(1); r.rewind(sink m); let x = r.get(x); x",
         "let n = r.checkpoint(); let x = r.box(2); r.rewind(sink n); r.rewind(sink m); r.get(keep)",
         "let (x, y) = (keep, r.ref(1)); r.rewind(sink m); r.get(x)",
