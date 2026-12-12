@@ -21,6 +21,7 @@ use @vesper/check-core-typing::exprs::{
 };
 use @vesper/check-core-typing::methods::{
     conversion_of,
+    inherent_index,
     is_conversion,
     is_method,
     is_seq_or_slice,
@@ -1052,7 +1053,7 @@ fn abort_report(inout ck: Ck, inout st: Proof, start: u64, end: u64, effect: u32
             if find(in st, b.name) != i {
                 continue;
             }
-            if b.lin == LIN_UNKNOWN || b.start == st.scope {
+            if b.lin == LIN_UNKNOWN {
                 st.ok = false;
                 return;
             }
@@ -1670,6 +1671,64 @@ fn abort_effect(in ck: Ck, f: u32, is_op: bool) -> u32 {
         found = name;
     }
     found
+}
+
+const FOR_PREFIX: Str = "$for";
+const SEQUENCE_SUFFIX: Str = "_seq";
+const POLL_METHOD: Str = "next";
+
+fn push_loop_index(inout name: ChunkSeq[u8], index: u64) {
+    if index >= DECIMAL {
+        push_loop_index(inout name, index / DECIMAL);
+    }
+    name.push(wrapping_u8(wrapping_add(widen_u64(DIGIT_ZERO), index % DECIMAL)));
+}
+
+// A generated drain polls its owned source before entering the loop
+// body. The for-sequence rewrite allocates the hidden binding one past
+// the checked world's last span. Other rewrites can advance that cursor.
+fn drain_checkpoint(inout ck: Ck, inout st: Proof, ex: Ex, ty: u32) {
+    let next = ck.ctx.names.intern(in POLL_METHOD.as_bytes());
+    let method = inherent_index(inout ck, ty, next);
+    let effect = abort_effect(in ck, method, false);
+    if effect == NONE32 {
+        return;
+    }
+    if ck.stream_iters.len() != 1 {
+        st.ok = false;
+        return;
+    }
+    let mut last = ex.end;
+    for i in 0..ck.exs.len() {
+        let end = ck.ex_end(wrapping_u32(i));
+        if end > last {
+            last = end;
+        }
+    }
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            if f.end > last {
+                last = f.end;
+            }
+        }
+    }
+    let site = wrapping_add(last, 1);
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in FOR_PREFIX.as_bytes());
+    push_loop_index(inout name, site);
+    name.extend(in SEQUENCE_SUFFIX.as_bytes());
+    let hidden = ck.ctx.names.intern(in name.as_slice());
+    st.unwinds.push(FailUnwind {
+        kind: FINDING_ABORT,
+        effect,
+        use_start: 0,
+        use_end: 0,
+        start: ex.start,
+        end: ck.ex(ex.x).start,
+        name: hidden,
+        binding_start: site,
+        binding_end: wrapping_add(site, 1)
+    });
 }
 
 fn walk_kids(inout ck: Ck, inout st: Proof, ex: Ex) {
@@ -2884,6 +2943,12 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         }
         if !text {
             walk(inout ck, inout st, ex.x, range || stream || literal);
+        }
+        if stream && ex.start == st.scope && iter.start == st.scope {
+            let ty = ex_type(in ck, ex.x);
+            if lin_of(inout ck, st.scope, ty) == LIN_YES {
+                drain_checkpoint(inout ck, inout st, ex, ty);
+            }
         }
         loop_body(inout ck, inout st, ex, ex.z, ex.y, stream);
     } else if k == E_TRY {
