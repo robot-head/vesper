@@ -4,6 +4,7 @@
 // lines and the JSON reports are here. The formatter is @vesper/fmt
 // (`fmt_commands::format_text` with `cli_limits()`).
 use @vesper/driver::{Args, args_count, eq};
+use @vesper-std/bytes::push_u64_le;
 use @vesper-std/env::{os, os_windows};
 use @vesper-std/fs::{
     IoError, error_text, symlink_metadata, symlink_metadata_path, kind_dir, kind_file, Opened,
@@ -179,7 +180,7 @@ fn file_report(
 }
 
 // `fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())`; `path` is UTF-8.
-fn is_dir(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+pub fn is_dir(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let text = match String::from_utf8(in path) {
         Option::Some(decoded) => decoded,
         Option::None => return false,
@@ -377,11 +378,12 @@ fn skipped_dir(in name: Slice[u8]) -> bool {
 // listed lossily, so the Rust CLI, which keeps the `OsString`, must run.
 fn walk(
     in root: Slice[u8],
+    windows: bool,
+    in boundary: Slice[u8],
     inout files: Paths,
     inout visited: u64,
     inout err: ChunkSeq[u8]
-) -> u32 eff [Ffi[StdFs], Ffi[StdEnv]] {
-    let windows = os() == os_windows();
+) -> u32 eff [Ffi[StdFs]] {
     let mut pending = paths_new();
     paths_push(inout pending, in root);
     loop {
@@ -412,6 +414,22 @@ fn walk(
         }
         let count = entry_count(in entries);
         visited = wrapping_add(visited, count);
+        // Directory lint stops at nested package boundaries. Examine
+        // the listing before accepting any file from this directory.
+        if boundary.len() != 0 && !dir.as_slice().eq(in root) {
+            let mut nested = false;
+            for i in 0..count {
+                let lo = entry_start(in entries, i);
+                let hi = entry_end(in entries, i);
+                if same(in entries.bytes[lo..hi], in boundary) {
+                    nested = true;
+                    break;
+                }
+            }
+            if nested {
+                continue;
+            }
+        }
         let order = sorted_order(in entries);
         let mut subdirs = paths_new();
         for k in 0..count {
@@ -441,6 +459,39 @@ fn walk(
         }
     }
     walk_ok()
+}
+
+// Encode the same count and length-prefixed paths as the graph loader.
+pub fn lint_directory_paths(
+    in root: Slice[u8],
+    windows: bool,
+    in manifest_name: Slice[u8],
+    inout encoded: ChunkSeq[u8],
+    capacity: u64
+) -> bool eff [Ffi[StdFs]] {
+    let mut files = paths_new();
+    let mut visited: u64 = 0;
+    let mut error = ChunkSeq::new[u8]();
+    if walk(in root, windows, in manifest_name, inout files, inout visited, inout error)
+        != walk_ok()
+    {
+        return false;
+    }
+    let count = files.ends.len();
+    push_u64_le(inout encoded, count);
+    let word_bytes = encoded.len();
+    if wrapping_add(wrapping_mul(wrapping_add(count, 1), word_bytes), files.bytes.len())
+        > capacity
+    {
+        return false;
+    }
+    for i in 0..count {
+        let start = paths_start(in files, i);
+        let end = span_at(in files.ends.as_slice(), i);
+        push_u64_le(inout encoded, wrapping_sub(end, start));
+        encoded.extend(in files.bytes[start..end]);
+    }
+    true
 }
 
 fn walk_ok() -> u32 {
@@ -530,6 +581,19 @@ const FMT_LIMIT_TOKENS: u64 = 262144;
 const FMT_LIMIT_NODES: u64 = 4000000;
 const FMT_LIMIT_DEPTH: u64 = 24;
 const FMT_LIMIT_WORK: u64 = 2147483648;
+
+// The formatter verifies token conservation and idempotence internally.
+pub fn lint_candidate_formats(in bytes: Slice[u8], max_bytes: u64) -> bool {
+    if bytes.len() > max_bytes {
+        return false;
+    }
+    let text = match String::from_utf8(in bytes) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let run = fmt_run(in text.as_str(), FormatMode::Standard);
+    run.ok && run.output.len() <= max_bytes
+}
 
 // `recovery_edits`' words per edit: start, end and replacement length.
 const RECOVERY_EDIT_WORDS: u64 = 3;
@@ -951,7 +1015,14 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Fail[PrintFai
         let path = paths_get(in paths, i);
         if is_dir(in path.as_slice()) {
             let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let walked = walk(in path.as_slice(), inout files, inout visited, inout err);
+            let walked = walk(
+                in path.as_slice(),
+                os() == os_windows(),
+                in "".as_bytes(),
+                inout files,
+                inout visited,
+                inout err
+            );
             if walked == walk_delegate() {
                 return delegate();
             }

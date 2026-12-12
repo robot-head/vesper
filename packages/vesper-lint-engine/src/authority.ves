@@ -1,11 +1,15 @@
-// L0401 for a closed, checked package with only literal and block expressions.
-// This very small subset admits no calls, effect operations, dynamic dispatch,
-// foreign operations, or generated computation. Do not infer a transitive
-// effect closure merely from missing names in a general checked AST.
-use @vesper/ast::{Ast, ExprNode, expr_at, EX_BLOCK, EX_LITERAL};
+// L0401 consumes the checker's merged module, including dependency bodies.
+use @vesper/ast::{Ast, TYPE_NAMED, list_at, list_len, type_at, none};
+use @vesper/check-lower-input::{lint_name_bytes};
+use @vesper/check-lower-input::lint_surface::{lint_effect_node};
 use @vesper-std/toml::{Doc, parse};
 
 pub const UNUSED_AUTHORITY: u64 = 401;
+
+const NO_CAPABILITY: u8 = 0;
+const FS_CAPABILITY: u8 = 1;
+const NET_CAPABILITY: u8 = 2;
+const ENV_CAPABILITY: u8 = 3;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -16,9 +20,8 @@ fn unavailable() -> AuthorityAudit {
     AuthorityAudit { complete: false, unused: ChunkSeq::new[ChunkSeq[u8]]() }
 }
 
-// Refuse any manifest with edges, target selection, generated/test sources
-// or foreign inputs. Do not infer that an absent effect in one build is
-// absent from a configured package's whole dependency closure.
+// Normal dependency edges are resolved by package assembly. Configurations
+// with alternative roots need evidence for those other roots as well.
 fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     let fields = match doc.table_fields(id) {
         Option::Some(fields) => fields,
@@ -29,7 +32,10 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
             Option::Some(field) => {
                 let name = field.name.as_slice();
                 if top {
-                    if !name.eq(in "package".as_bytes()) && !name.eq(in "lints".as_bytes()) {
+                    if !name.eq(in "package".as_bytes())
+                        && !name.eq(in "lints".as_bytes())
+                        && !name.eq(in "dependencies".as_bytes())
+                    {
                         return false;
                     }
                 } else if !name.eq(in "name".as_bytes())
@@ -47,22 +53,131 @@ fn simple_table(in doc: Doc, id: u32, top: bool) -> bool {
     true
 }
 
-fn host_capability(in name: Slice[u8]) -> bool {
-    name.eq(in "Fs".as_bytes()) || name.eq(in "Net".as_bytes()) || name.eq(in "Env".as_bytes())
+pub fn capability_name(code: u8) -> Str {
+    match code {
+        FS_CAPABILITY => "Fs",
+        NET_CAPABILITY => "Net",
+        ENV_CAPABILITY => "Env",
+        _ => "",
+    }
+}
+
+const QUALIFIER_SEPARATOR: Str = "__";
+const MIN_QUALIFIER_BYTES: u64 = 5;
+const UNDERSCORE: u8 = 95;
+
+// Package assembly escapes underscores within components and separates
+// scope, package, optional modules and item with two literal underscores.
+fn effect_item(in name: Slice[u8], in item: Str) -> bool {
+    let suffix = item.as_bytes();
+    if name.len() <= suffix.len() {
+        return name.eq(in suffix);
+    }
+    let at = wrapping_sub(name.len(), suffix.len());
+    let separator = QUALIFIER_SEPARATOR.as_bytes();
+    if at < MIN_QUALIFIER_BYTES
+        || !name[at..name.len()].eq(in suffix)
+        || !name[wrapping_sub(at, separator.len())..at].eq(in separator)
+    {
+        return false;
+    }
+    for i in 1..wrapping_sub(at, wrapping_add(separator.len(), 1)) {
+        if name.try_get(i) == Option::Some(UNDERSCORE)
+            && name.try_get(wrapping_sub(i, 1)) == Option::Some(UNDERSCORE)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn effect_capability(in name: Slice[u8]) -> u8 {
+    if effect_item(in name, in "Fs") {
+        FS_CAPABILITY
+    } else if effect_item(in name, in "Net") {
+        NET_CAPABILITY
+    } else if effect_item(in name, in "Env") {
+        ENV_CAPABILITY
+    } else {
+        NO_CAPABILITY
+    }
+}
+
+fn host_capability(in name: Slice[u8]) -> u8 {
+    if name.eq(in capability_name(FS_CAPABILITY).as_bytes()) {
+        FS_CAPABILITY
+    } else if name.eq(in capability_name(NET_CAPABILITY).as_bytes()) {
+        NET_CAPABILITY
+    } else if name.eq(in capability_name(ENV_CAPABILITY).as_bytes()) {
+        ENV_CAPABILITY
+    } else {
+        NO_CAPABILITY
+    }
+}
+
+// An unused entry contributes one byte to caller-owned storage. Its
+// capacity may be based on the manifest length, since every entry must be
+// spelled in the manifest.
+pub fn collect_authority(
+    in manifest: Slice[u8],
+    in checked: Ast,
+    inout unused: ChunkSeq[u8]
+) -> bool {
+    let audit = audit_authority(in manifest, in checked);
+    if audit.complete {
+        for i in 0..audit.unused.len() {
+            if let Option::Some(name) = audit.unused.try_get(i) {
+                unused.push(host_capability(in name.as_slice()));
+            }
+        }
+    }
+    audit.complete
+}
+
+// Every function is a root for package authority, including private callbacks.
+// The union over all roots of their transitive rows equals the union of the
+// local rows over this closed graph, including recursive components. Effect
+// nodes also cover handlers, function types, and concrete row substitutions.
+// A plain type, variable or import named Fs is not a capability reference.
+fn authority_closure(in checked: Ast) -> Option[ChunkSeq[bool]] {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(wrapping_add(widen_u64(ENV_CAPABILITY), 1), false);
+    for i in 0..checked.effect_nodes.len() {
+        let effect = lint_effect_node(in checked, wrapping_u32(i));
+        if effect.name == none() {
+            return Option::None;
+        }
+        let name = lint_name_bytes(in checked, effect.name);
+        let mut code = effect_capability(in name.as_slice());
+        if name.as_slice().eq(in "Ffi".as_bytes()) {
+            if list_len(in checked, effect.args) != 1 {
+                return Option::None;
+            }
+            let arg = type_at(in checked, list_at(in checked, effect.args, 0));
+            if arg.kind != TYPE_NAMED {
+                return Option::None;
+            }
+            let host = lint_name_bytes(in checked, arg.a);
+            if effect_item(in host.as_slice(), in "StdFs") {
+                code = FS_CAPABILITY;
+            } else if effect_item(in host.as_slice(), in "StdNet") {
+                code = NET_CAPABILITY;
+            } else if effect_item(in host.as_slice(), in "StdEnv") {
+                code = ENV_CAPABILITY;
+            } else {
+                return Option::None;
+            }
+        }
+        if code != NO_CAPABILITY {
+            let _ = used.try_set(widen_u64(code), true);
+        }
+    }
+    Option::Some(used)
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
     if manifest.len() == 0 {
         return unavailable();
-    }
-    // Exhaustively admit only a self-contained constant-expression package.
-    // AST arenas include nested expressions: encountering any unmodelled
-    // node must decline the audit, not assume it has no host effects.
-    for i in 0..checked.exprs.len() {
-        let e: ExprNode = expr_at(in checked, wrapping_u32(i));
-        if e.kind != EX_LITERAL && e.kind != EX_BLOCK {
-            return unavailable();
-        }
     }
     let doc = parse(in manifest);
     let root = match doc.root_id() {
@@ -84,6 +199,10 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
         },
         Option::None => return AuthorityAudit { complete: true, unused },
     };
+    let used = match authority_closure(in checked) {
+        Option::Some(used) => used,
+        Option::None => return unavailable(),
+    };
     for i in 0..values.len() {
         let id = match values.try_get(i) {
             Option::Some(id) => id,
@@ -93,9 +212,8 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
             Option::Some(value) => value,
             Option::None => return unavailable(),
         };
-        if host_capability(in value.as_slice())
-            && checked.names.lookup_view(in value.as_slice()) == Option::None
-        {
+        let code = host_capability(in value.as_slice());
+        if code != NO_CAPABILITY && !used.try_get(widen_u64(code)).unwrap_or(true) {
             unused.push(sink value);
         }
     }
@@ -105,22 +223,41 @@ pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudi
 test {
     use @vesper/ast::{ast_new};
 
+    fn test_audit_qualified_authority() -> bool {
+        effect_capability(in "test__storage__Fs".as_bytes()) == FS_CAPABILITY
+            && effect_capability(in "test__storage__NotFs".as_bytes()) == NO_CAPABILITY
+            && effect_capability(in "local__Fs".as_bytes()) == NO_CAPABILITY
+            && host_capability(in "test__storage__Fs".as_bytes()) == NO_CAPABILITY
+    }
+
     fn test_audit_keeps_referenced_capabilities() -> bool {
-        let mut ast = ast_new();
-        let _ = ast.names.intern(in "Fs");
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Fs { fn read() -> u64; } fn leaf() -> u64 eff [Fs] { Fs::read() } fn caller() -> u64 eff [Fs] { leaf() }"
+        );
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs', 'Net']\n";
-        let audit = audit_authority(in manifest.as_bytes(), in ast);
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
         audit.complete && audit.unused.len() == 1 && match audit.unused.try_get(0) {
             Option::Some(name) => name.as_slice().eq(in "Net".as_bytes()),
             Option::None => false,
         }
     }
 
-    fn test_audit_refuses_unmodelled_calls() -> bool {
-        let lowered = @vesper/ast::lower::lower_source(in "fn f() { foo(); }");
+    fn test_audit_recursive_dependency_and_name_collision() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "copy struct Fs {} fn f(x: bool) -> bool { if x { f(false) } else { x } }"
+        );
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n[dependencies]\nhelper = '1'\n";
+        let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
+        audit.complete && audit.unused.len() == 1
+    }
+
+    fn test_audit_call_free_package() -> bool {
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn choose(flag: bool, a: u64, b: u64) -> (u64, u64) { if flag { (a, b) } else { (b, a) } }"
+        );
         let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
         let audit = audit_authority(in manifest.as_bytes(), in lowered.ast);
-        !audit.complete && audit.unused.len() == 0
+        audit.complete && audit.unused.len() == 1
     }
 
     fn test_audit_refuses_target_specific_manifests() -> bool {
