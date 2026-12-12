@@ -505,6 +505,21 @@ open Vesper
 -- rejected graph, and any planning fault all fail the safety predicate.
 def planFuel : Nat := 2048
 
+-- Check the dependency list itself as well as the commands. A plan with
+-- a coincidentally correct execution order but missing edges must fail.
+def exactEdge (texture first last gap : Bool) (deps : Array DepRec) : Bool :=
+  match deps.toList with
+  | [] => !first && !last
+  | [d] =>
+    d.before == 0 && d.after == (if gap then 2 else 1) && d.has_resource &&
+    d.resource == 0 && d.texture == texture &&
+    match d.kind with
+    | .ReadAfterWrite => first && !last
+    | .WriteAfterRead => !first && last
+    | .WriteAfterWrite => first && last
+    | _ => false
+  | _ => false
+
 noncomputable def sound (bits : Nat) : Bool :=
   match «matrix_plan$fuel» (m := Option) planFuel bits.toUInt32 with
   | some (some p) =>
@@ -528,7 +543,7 @@ noncomputable def sound (bits : Nat) : Bool :=
           b.sync_before b.sync_after b.access_before b.access_after
           (layout_raw b.layout_before) (layout_raw b.layout_after)
       p.cycle.isEmpty && p.order == (if gap then #[0,1,2] else #[0,1]) &&
-        counts && commands && guards
+        exactEdge texture first last gap p.deps && counts && commands && guards
     | _ => false
   | _ => false
 
@@ -620,6 +635,79 @@ theorem all_features : (List.range 64).all verified = true := by
 theorem preserves_hazards (bits : Nat) (h : bits < 64) :
     sound bits = true ∧ allTargets bits = true :=
   Bool.and_eq_true_iff.mp (List.all_eq_true.mp all_features bits (List.mem_range.mpr h))
+
+-- Two disjoint mip producers, a buffer written by the first producer,
+-- and a consumer of the whole texture and buffer. Check all three RAW
+-- edges, coalescing across mips and the two entries of a mixed batch.
+noncomputable def joinedGraph : Option Graph := do
+  let g := (graph_add_queue graph_new .Direct).2
+  let g := (graph_add_texture g 2 1 1 .UnorderedAccess false .Undefined).2
+  let g := (graph_add_buffer g 1).2
+  let mip := matrix_access true true
+  let second := { mip with range := { mip.range with first_mip := 1 } }
+  let both := { matrix_access true false with range := { mip.range with mip_count := 2 } }
+  let write := { matrix_access false true with resource := 1 }
+  let read := { matrix_access false false with resource := 1 }
+  let (.Added 0, g) ← «graph_add_pass$fuel» planFuel g 0 #[mip,write] | none
+  let (.Added 1, g) ← «graph_add_pass$fuel» planFuel g 0 #[second] | none
+  let (.Added 2, g) ← «graph_add_pass$fuel» planFuel g 0 #[both,read] | none
+  return g
+
+def joinedEdges (ds : Array DepRec) : Bool :=
+  let edge := fun (before resource : UInt32) => ds.any fun d =>
+    d.before == before && d.after == 2 && d.has_resource && d.resource == resource &&
+    d.texture == (resource == 0) && (match d.kind with | .ReadAfterWrite => true | _ => false)
+  ds.size == 3 && edge 0 0 && edge 0 1 && edge 1 0
+
+def executeTag : UInt32 := 2
+def batchCommands (cmds : Array CmdRec) : Bool :=
+  cmds.size == 4 && cmds.toList.zipIdx.all fun (c, i) =>
+    c.queue == 0 &&
+    if i == 2 then c.tag == barrierTag && c.a == 0 && c.b == 2
+    else c.tag == executeTag && c.a == (min i 2).toUInt64 && c.b == 0
+
+def batchBarriers (bs : Array BarrierRec) : Bool :=
+  bs.size == 2 && bs.toList.zipIdx.all fun (b, i) =>
+    let tex := i == 0
+    let r := b.subresources
+    b.resource == i.toUInt32 && r.first_mip == 0 && r.mip_count == (if tex then 2 else 1) &&
+    r.first_slice == 0 && r.slice_count == 1 && r.first_plane == 0 && r.plane_count == 1 &&
+    cert_barrier tex true false false false false 0 b.texture 0 b.sync_before b.sync_after
+      b.access_before b.access_after (layout_raw b.layout_before) (layout_raw b.layout_after)
+
+noncomputable def batchTarget (p : PlanOut) (target : GpuApiTarget) : Bool :=
+  let keys := p.barriers.map fun b => KeyedBarrier.mk 0 b
+  match «lower_plan$fuel» (m := Option) planFuel target #[.Direct] p.cmds keys with
+  | none => false
+  | some result =>
+    result.cmds.size == p.cmds.size && result.natives.size == 2 &&
+    (result.cmds.toList.zipIdx.all fun (cmd, i) =>
+      cmd.source == i.toUInt64 && cmd.stream == 0 &&
+      if i == 2 then cmd.tag == barrierTag && cmd.start == 0 && cmd.count == 2
+      else cmd.tag == executeTag && cmd.count == 0) &&
+    (result.natives.toList.zipIdx.all fun (n, i) =>
+      n.source == i.toUInt64 && p.barriers[i]?.any fun b => nativeOk target b n.native)
+
+noncomputable def joinedSafe : Bool := (do
+  let g ← joinedGraph
+  let p ← «graph_plan$fuel» planFuel g false
+  let .None := p.fault | none
+  return p.cycle.isEmpty && p.order == #[0,1,2] && joinedEdges p.deps &&
+    batchCommands p.cmds && batchBarriers p.barriers && batchTarget p .D3D12Agility1620 &&
+    batchTarget p .Vulkan14 && batchTarget p .Metal4 : Option Bool).getD false
+
+-- A backwards explicit dependency conflicts with the resource edges.
+-- No backend may see even the otherwise schedulable prefix of the DAG.
+noncomputable def rejectsCycle : Bool := (do
+  let g ← joinedGraph
+  let (.Added, g) ← «graph_add_dependency$fuel» planFuel g 2 0 | none
+  let p ← «graph_plan$fuel» planFuel g true
+  let .Cycle := p.fault | none
+  return !p.cycle.isEmpty && p.order.isEmpty && p.cmds.isEmpty && p.barriers.isEmpty
+    : Option Bool).getD false
+
+theorem joined_hazards : joinedSafe = true := by decide +kernel
+theorem cyclic_rejection : rejectsCycle = true := by decide +kernel
 end IgnisCompiler
 "#;
 
