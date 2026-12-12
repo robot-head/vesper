@@ -52,6 +52,7 @@ const DECLINED_TAG: u8 = b'X';
 /// `checked_fields`' decline for a clean front end: the post-checks are
 /// left to `post_checks_from_source`.
 const REASON_CLEAN: &str = "post-checks";
+const REASON_CONTRACTS: &str = "source-contracts";
 
 /// `checked_fields`' decline for a type `valid_type` rejects.
 const REASON_UNKNOWN_TYPE: &str = "type-validity";
@@ -372,6 +373,46 @@ const REWIND_FIXTURES: [&str; 3] = [
     "tests/fixtures/regions/accounting.ves",
     "tests/fixtures/regions/fault_stale.ves",
 ];
+
+#[test]
+fn output_rewinds_report_only_proven_rejections() {
+    let output = include_str!("regions/reject_out.ves");
+    let expected = rust(output).unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].code, "E0796");
+    assert_eq!(all(output), Ok(hybrid_fields(&expected)));
+
+    // No young write when the output precedes the mark. RegionRef as
+    // an output is outside the source contract verifier's domain.
+    let before = output.replace(
+        "let mark = r.checkpoint();\n        fill[r: Region](out value);",
+        "fill[r: Region](out value);\n        let mark = r.checkpoint();",
+    );
+    assert_ne!(before, output);
+    assert!(rust(&before).unwrap().iter().any(|d| d.code == "E1595"));
+    assert_eq!(all(&before), Err(REASON_CONTRACTS.into()));
+
+    // An otherwise valid scalar destination cannot manufacture a
+    // rewind rejection or bypass the missing-initialization rule.
+    let scalar = "fn fill(out dst: u64) { dst = 42u64; }
+        fn main() -> u64 { region r {
+            let mut value: u64;
+            let mark = r.checkpoint();
+            fill(out value);
+            r.rewind(sink mark);
+            value
+        } }";
+    assert!(rust(scalar).unwrap().is_empty());
+    match all(scalar) {
+        Ok(fields) => assert_eq!(fields, hybrid_fields(&[])),
+        Err(reason) => assert_eq!(reason, REASON_CONTRACTS),
+    }
+    let missing = scalar.replace("dst = 42u64;", "");
+    let diagnostics = rust(&missing).unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, "E1595");
+    assert_eq!(all(&missing), Ok(hybrid_fields(&diagnostics)));
+}
 
 #[test]
 fn region_rewinds_match_rust() {

@@ -67,12 +67,13 @@ use @vesper/check-data::util::{copy_seq, push_decimal};
 use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
+use @vesper/check-diagnostics::out_dest::{output_probe};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
     checked_markers_deferred, checked_markers_deferred_of, checked_fields_of_deferred,
     injected_answers, names_beacon_types, option_try_module, source_params,
     struct_update_lowering_module, telemetry_injected_module, use_spans, view_args_lowering_module,
-    USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
+    USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE, REASON_CONTRACTS
 };
 use @vesper/check-diagnostics::linear::{
     FailUnwind, linear_proof, HandlerMoves, handler_moves_find, handler_moves_names,
@@ -2029,6 +2030,31 @@ pub fn checked_complete_of(in source: Str, in a: Ast) -> CheckedFields {
     with_member_rows(in a, sink fields)
 }
 
+// A source contract may be outside the finite verifier's domain. Even
+// then a typed write through an output can invalidate a rewind. Only
+// return a rejection. An empty scan cannot certify the original contract.
+fn output_rejection(in source: Str, in a: Ast) -> Option[CheckedFields] {
+    let probe = output_probe(in a)?;
+    let mut code = PRODUCED;
+    let mut typed = typed_of(in source, in probe, inout code)?;
+    let mut low = lowered_world(inout typed, false, false, inout code)?;
+    record_region_spans(in probe, 0, inout low.ast.region_spans);
+    let rows = rewind_rows(inout low)?;
+    if rows.len() == 0 {
+        return Option::None;
+    }
+    let mut post = post_new();
+    post.add_diags(in rows);
+    let (count, bytes) = post.fields();
+    Option::Some(CheckedFields::Fields(count, bytes))
+}
+
+fn probe_output(in source: Str, in reason: ChunkSeq[u8]) -> bool {
+    reason.len() == REASON_CONTRACTS.len()
+        && starts_with_at(in reason.as_slice(), 0, in REASON_CONTRACTS.as_bytes())
+        && mentions_any(in source, REWIND_WORDS)
+}
+
 // `check::check(source).diagnostics`: the front end's rows, with the world
 // checks' rows after errors, or for a clean front end the post-checks over
 // the module the front end typed (the pass 2 module of a bounded program,
@@ -2043,6 +2069,17 @@ pub fn checked_all(in source: Str) -> CheckedFields {
         found
     };
     let fields = match deferred {
+        DeferredFields::Complete(CheckedFields::Declined(reason)) => {
+            if probe_output(in source, in reason) {
+                let a = lower_source(in source).ast;
+                match output_rejection(in source, in a) {
+                    Option::Some(rejected) => rejected,
+                    Option::None => CheckedFields::Declined(reason),
+                }
+            } else {
+                CheckedFields::Declined(reason)
+            }
+        },
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             let a = lower_source(in source).ast;
@@ -2067,6 +2104,16 @@ pub fn checked_all_of(in source: Str, in a: Ast) -> CheckedFields {
         found
     };
     let fields = match deferred {
+        DeferredFields::Complete(CheckedFields::Declined(reason)) => {
+            if probe_output(in source, in reason) {
+                match output_rejection(in source, in a) {
+                    Option::Some(rejected) => rejected,
+                    Option::None => CheckedFields::Declined(reason),
+                }
+            } else {
+                CheckedFields::Declined(reason)
+            }
+        },
         DeferredFields::Complete(fields) => fields,
         DeferredFields::WorldPending(count, bytes, why) => {
             world_after(in source, in a, count, sink bytes, sink why)
