@@ -1463,7 +1463,10 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
     assert_ne!(compile("decline_ambient_capacity"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_region_stale"), 0);
-    assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
+    assert!(
+        read_stage2_sidecar_notes(&object)
+            .contains("E0796: region box 'b' is used after a rewind discarded its allocation")
+    );
     assert_ne!(compile("decline_explicit_handler_label"), 0);
     assert!(read_stage2_sidecar_notes(&object).contains("unsupported x86-64 ELF entry"));
     assert_ne!(compile("decline_consttime_divide"), 0);
@@ -2184,7 +2187,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
         assert_ne!(compile("main"), 0);
         assert!(read_stage2_sidecar_notes(&object).contains("E0303"));
     }
-    for (fixture, expected, edit) in [
+    let fixtures = [
         ("contextual_names.ves", 17, None),
         ("contextual_eff.ves", 120, None),
         ("regions/nested_functions.ves", 32, None),
@@ -2220,8 +2223,31 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
             139,
             Some(("let late = s.get(8);", "let late = s.get(4);")),
         ),
-    ] {
-        let path = repo().join("tests/fixtures").join(fixture);
+    ];
+    let regions = [
+        ("slots.ves", 42),
+        ("cycle.ves", 42),
+        ("storage.ves", 42),
+        ("unique.ves", 42),
+        ("partial.ves", 42),
+        ("stale_key.ves", REGION_FAULT_STATUS),
+    ];
+    for (path, expected, edit) in fixtures
+        .into_iter()
+        .map(|(name, value, edit)| {
+            (
+                repo().join("tests/fixtures").join(name),
+                i32::from(value),
+                edit,
+            )
+        })
+        .chain(
+            regions
+                .into_iter()
+                .map(|(name, value)| (repo().join("tests/regions").join(name), value, None)),
+        )
+    {
+        let fixture = path.display().to_string();
         let dest = package.join("src/lib.ves");
         if let Some((from, to)) = edit {
             let source = std::fs::read_to_string(path).unwrap();
@@ -2253,7 +2279,7 @@ pub fn check_stage2_native_object(stage2: &Compiler, dir: &Path) -> Compiler {
                 .status()
                 .unwrap()
                 .code(),
-            Some(i32::from(expected)),
+            Some(expected),
             "{fixture}"
         );
     }

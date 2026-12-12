@@ -23,7 +23,11 @@ use self::call_graph::{
 };
 use self::memory::{load_product, product_cells, store_fields};
 use self::failure::{defer_region_failure, fail_only};
-use self::native::{Function, HOME_SLOT, handler_call, sysv_signature};
+use self::native::{Function, HOME_SLOT, handler_call, sysv_signature, declared_value_type};
+use self::region_collections::{
+    collection_bytes, indexed_operation, collection_store, collection_access, reference_address,
+    collection_value
+};
 use self::region_timeline::{RegionChange, prove_region_timeline};
 
 const REGION_MARKER: Str = "$region";
@@ -39,6 +43,17 @@ const BOX_PAYLOAD_TYPE: u64 = 1;
 
 const REGION_METHOD_PREFIX: Str = "Region::";
 const REGION_BOX: Str = "Region::box";
+const REGION_REF: Str = "Region::ref";
+const REGION_SLICE: Str = "Region::slice";
+const REGION_SLOTS: Str = "Region::slots";
+const REGION_LEN: Str = "Region::len";
+const REGION_AT: Str = "Region::at";
+const REGION_KEY: Str = "Region::key";
+const REGION_LOOKUP: Str = "Region::lookup";
+const REGION_REMOVE: Str = "Region::remove";
+const REGION_INSERT: Str = "Region::insert";
+const INDEXED_ARGUMENTS: u64 = 2;
+const INSERT_ARGUMENTS: u64 = 3;
 const REGION_GET: Str = "Region::get";
 const REGION_SET: Str = "Region::set";
 const REGION_USED: Str = "Region::used";
@@ -50,7 +65,7 @@ const SET_ARGUMENTS: u64 = 2;
 pub const REGION_WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
 pub const REGION_USED_OFFSET: u64 = 0;
 // Leave room for the ordinary frame and spills of the lifted function.
-const MAX_LEXICAL_STORAGE_BYTES: u64 = 2048;
+pub const MAX_LEXICAL_STORAGE_BYTES: u64 = 2048;
 pub const MAX_REGION_CHARGE: u64 = MAX_LEXICAL_STORAGE_BYTES - REGION_WORD_BYTES;
 
 pub copy struct RegionScope {
@@ -60,6 +75,12 @@ pub copy struct RegionScope {
     brand: u32,
     borrowed_brand: u32,
     fail_ty: u32,
+}
+
+// A lexical region has positive capacity. For a callee with two ambient
+// capabilities, both words in the frame are pointers into the owners.
+pub fn borrows_pair(scope: RegionScope) -> bool {
+    scope.capacity == 0 && scope.borrowed != 0 && scope.capability != 0
 }
 
 pub fn region_scope_binding(capability: u32, capacity: u64) -> RegionScope {
@@ -84,6 +105,12 @@ pub enum RegionOp: _ {
     Commit = 7,
     Take = 8,
     Unsupported = 9,
+    Len = 10,
+    At = 11,
+    Key = 12,
+    Lookup = 13,
+    Remove = 14,
+    Insert = 15,
 }
 
 pub copy struct RegionSlot {
@@ -213,8 +240,30 @@ pub fn region_call(in low: L, inst: InstRow, scope: RegionScope) -> u8 {
     if !low.ctx.names.has_prefix(name, in REGION_METHOD_PREFIX.as_bytes()) {
         return RegionOp::Other;
     }
-    let (op, count) = if low.ctx.names.spells(name, in REGION_BOX.as_bytes()) {
+    let (op, count) = if low.ctx.names.spells(name, in REGION_BOX.as_bytes())
+        || low.ctx.names.spells(name, in REGION_REF.as_bytes())
+    {
         (RegionOp::Box, 1)
+    } else if low.ctx.names.spells(name, in REGION_SLICE.as_bytes())
+        || low.ctx.names.spells(name, in REGION_SLOTS.as_bytes())
+    {
+        let elements = low.program.op(add(inst.a, CALL_COUNT));
+        if elements == 0 || elements > MAX_REGION_CHARGE / REGION_WORD_BYTES {
+            return RegionOp::Unsupported;
+        }
+        (RegionOp::Box, elements)
+    } else if low.ctx.names.spells(name, in REGION_LEN.as_bytes()) {
+        (RegionOp::Len, 1)
+    } else if low.ctx.names.spells(name, in REGION_AT.as_bytes()) {
+        (RegionOp::At, INDEXED_ARGUMENTS)
+    } else if low.ctx.names.spells(name, in REGION_KEY.as_bytes()) {
+        (RegionOp::Key, INDEXED_ARGUMENTS)
+    } else if low.ctx.names.spells(name, in REGION_LOOKUP.as_bytes()) {
+        (RegionOp::Lookup, INDEXED_ARGUMENTS)
+    } else if low.ctx.names.spells(name, in REGION_REMOVE.as_bytes()) {
+        (RegionOp::Remove, INDEXED_ARGUMENTS)
+    } else if low.ctx.names.spells(name, in REGION_INSERT.as_bytes()) {
+        (RegionOp::Insert, INSERT_ARGUMENTS)
     } else if low.ctx.names.spells(name, in REGION_GET.as_bytes()) {
         (RegionOp::Get, 1)
     } else if low.ctx.names.spells(name, in REGION_SET.as_bytes()) {
@@ -234,7 +283,7 @@ pub fn region_call(in low: L, inst: InstRow, scope: RegionScope) -> u8 {
     };
     let type_count = add(CALL_ARGUMENTS, wrapping_mul(count, ARGUMENT_WORDS));
     let capability = add(inst.a, inc(type_count));
-    let receiver = region_receiver(in low, inst);
+    let receiver = region_receiver(in low, inst, scope);
     if inst.n != inc(inc(type_count))
         || low.program.op(add(inst.a, CALL_COUNT)) != count
         || low.program.op(add(inst.a, type_count)) != 0
@@ -247,8 +296,17 @@ pub fn region_call(in low: L, inst: InstRow, scope: RegionScope) -> u8 {
     op
 }
 
-pub fn region_receiver(in low: L, inst: InstRow) -> u32 {
-    n32(low.program.op(wrapping_sub(add(inst.a, inst.n), 1)))
+pub fn region_receiver(in low: L, inst: InstRow, scope: RegionScope) -> u32 {
+    // A dereference carries the normalized brand of its operand. An
+    // explicit method call carries the lexical label.
+    let label = n32(low.program.op(wrapping_sub(add(inst.a, inst.n), 1)));
+    if label != 0 && label == scope.brand {
+        scope.capability
+    } else if label != 0 && label == scope.borrowed_brand {
+        scope.borrowed
+    } else {
+        label
+    }
 }
 
 pub fn scoped_call_arity(in low: L, inst: InstRow, scope: RegionScope) -> u64 {
@@ -266,10 +324,17 @@ pub fn box_payload(in low: L, ty: u32) -> u32 {
     low.ctx.types.arg(ty, BOX_PAYLOAD_TYPE)
 }
 
-pub fn box_bytes(in low: L, ty: u32) -> u64 {
+pub fn allocation_bytes(in low: L, inst: InstRow) -> u64 {
+    let ty = inst.ty;
     let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Named
+        && low.ctx.world.k.region_collection(node.name)
+        && node.n == REGION_BOX_TYPE_ARGUMENTS
+    {
+        return collection_bytes(in low, inst);
+    }
     if node.kind != TyKind::Named
-        || node.name != low.ctx.world.k.region_box
+        || !low.ctx.world.k.region_pointer(node.name)
         || node.n != REGION_BOX_TYPE_ARGUMENTS
     {
         return 0;
@@ -350,9 +415,15 @@ pub fn region_plan(
         if region_usage(in low, row, borrowed, in rows).is_none() {
             return Option::None;
         }
-        if scope.capability == 0 {
+        if scope.capability == 0 || borrows_pair(scope) {
             let mut plan = RegionPlan::empty();
             plan.scope = scope;
+            if borrows_pair(scope) {
+                if region_usage(in low, row, scope, in rows).is_none() {
+                    return Option::None;
+                }
+                plan.shared = true;
+            }
             return Option::Some(plan);
         }
     }
@@ -388,7 +459,7 @@ pub fn region_plan(
             if op == RegionOp::Unsupported {
                 return Option::None;
             }
-            if op != RegionOp::Other && region_receiver(in low, inst) == scope.borrowed {
+            if op != RegionOp::Other && region_receiver(in low, inst, scope) == scope.borrowed {
                 continue;
             }
             timeline = timeline
@@ -397,7 +468,7 @@ pub fn region_plan(
                 || op == RegionOp::Commit
                 || op == RegionOp::Take;
             if op == RegionOp::Box {
-                let bytes = box_bytes(in low, inst.ty);
+                let bytes = allocation_bytes(in low, inst);
                 let end = add(plan.bytes, bytes);
                 if bytes == 0 || end > MAX_LEXICAL_STORAGE_BYTES {
                     return Option::None;
@@ -568,6 +639,9 @@ impl Function {
             return self.load_cell(add(self.region_home, self.region.bytes), ScalarKind::U64);
         }
         if self.region.shared && label == self.region.scope.capability {
+            if borrows_pair(self.region.scope) {
+                return self.load_cell(add(self.region_home, REGION_WORD_BYTES), ScalarKind::U64);
+            }
             return self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0);
         }
         NO_VALUE
@@ -584,9 +658,16 @@ impl Function {
         }
     }
 
-    pub fn lower_region_call(inout self, in low: L, inst: InstRow, block: u64) -> u64 {
+    pub fn lower_region_call(
+        inout self,
+        in low: L,
+        row: FnRow,
+        inst: InstRow,
+        block: u64,
+        inout graph: CallGraph
+    ) -> u64 {
         let op = region_call(in low, inst, self.region.scope);
-        let receiver = region_receiver(in low, inst);
+        let receiver = region_receiver(in low, inst, self.region.scope);
         let shared = receiver == self.region.scope.borrowed || self.region.shared;
         let used_home = add(self.region_home, REGION_USED_OFFSET);
         if op == RegionOp::Used {
@@ -606,6 +687,23 @@ impl Function {
             self.arguments,
             low.program.op(add(call_argument(inst.a, 0), ARGUMENT_VALUE))
         );
+        if indexed_operation(op)
+            || (op == RegionOp::Box
+                && low.ctx.world.k.region_collection(low.ctx.types.name(inst.ty)))
+        {
+            let base = if shared {
+                self.region_context(receiver)
+            } else {
+                self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0)
+            };
+            if base == NO_VALUE {
+                return NO_VALUE;
+            }
+            if op == RegionOp::Box {
+                return collection_store(in low, inst, block, base, shared, inout self);
+            }
+            return collection_access(in low, inst, block, op, base, inout self, inout graph);
+        }
         if op == RegionOp::Box {
             if shared {
                 return self.allocate_shared(in low, inst, first, receiver, block);
@@ -635,7 +733,11 @@ impl Function {
             self.store_cell(after, used_home, ScalarKind::U64);
             return address;
         }
-        if op == RegionOp::Take || op == RegionOp::Commit || op == RegionOp::Rewind {
+        if op == RegionOp::Take && shared {
+            // The usage proof excludes observation of the high-water
+            // cursor and reserves all sites. Ownership consumes the
+            // product, but no address in this activation is reused.
+        } else if op == RegionOp::Take || op == RegionOp::Commit || op == RegionOp::Rewind {
             let after = match self.region.used_after(inst) {
                 Option::Some(used) => self.record(CONSTANT, used, 0, 0),
                 Option::None => return NO_VALUE,
@@ -647,9 +749,28 @@ impl Function {
         } else if op != RegionOp::Get && op != RegionOp::Set {
             return NO_VALUE;
         }
-        let address = self.read(first, block);
+        let mut address = self.read(first, block);
         if address == NO_VALUE {
             return NO_VALUE;
+        }
+        let operand = wrapping_sub(first, self.arguments);
+        let ty = match declared_value_type(in low, row, self.arguments, operand) {
+            Option::Some(ty) => ty,
+            Option::None => return NO_VALUE,
+        };
+        let sym = low.ctx.types.name(ty);
+        if op == RegionOp::Take && low.ctx.world.k.region_collection(sym) {
+            address = collection_value(address, inout self);
+        } else if sym == low.ctx.world.k.region_ref {
+            let base = if shared {
+                self.region_context(receiver)
+            } else {
+                self.record(STACK_ADDRESS, HOME_SLOT, self.region_home, 0)
+            };
+            if base == NO_VALUE {
+                return NO_VALUE;
+            }
+            address = reference_address(address, base, inout self, inout graph);
         }
         if op == RegionOp::Set {
             let source = add(
@@ -690,7 +811,7 @@ impl Function {
         label: u32,
         block: u64
     ) -> u64 {
-        let size = box_bytes(in low, inst.ty);
+        let size = allocation_bytes(in low, inst);
         let mut fields = ChunkSeq::new[u64]();
         if size == 0
             || !product_cells(in low, first, in self, inout fields)
