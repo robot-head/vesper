@@ -114,10 +114,22 @@ the root summary for simultaneous source bindings from typed values.
 `typed_interval_safe` gives the rewind guarantee for a live checkpoint.
 `CapShape` traverses payloads, products, parameters, results and latent
 effect arguments. Its two predicates must agree with the Rust classifiers
-on the types assigned by the checker in the source fixtures. These
-comparisons are finite. Verification of the translation from both
-executable ASTs to the formal model, including the classification of
-writes, remains open.
+on the types assigned by the checker in the source fixtures. The model
+also classifies writes through
+assignments, handler state, closure captures and calls. `observed_store`
+establishes that publishing an edge into the region through any of the
+modeled channels triggers a write observation. `checked_reachable_covered`
+and `checked_block_preserves` combine the binding and publication proofs.
+
+`visitors_agree` relates Rust's running set of writes to Stage 2's second
+pass over the interval. Both check the reads of each later initializer
+before removing names shadowed by its pattern. `lexical_rewind_safe`
+applies the preservation theorem if either visitor accepts. These
+theorems quantify over the Lean syntax and its execution rules. The
+source audit projects actual checked blocks into both scans, including
+the initializer types, source aliases, names, writes and the suffix
+after each rewind. The comparisons are finite. Verification of the
+translation from both executable ASTs to these rules remains open.
 
 The evaluator and JIT register linear byte allocations and detect outstanding
 obligations on rewind, close and abandoned execution. Native lowering
@@ -142,6 +154,13 @@ Both compilers also track regions inside a function's effect arguments.
 [An escaping latent brand](../../tests/regions/reject_effect_brand.ves)
 now gives E0791.
 
+Core typing defers rewinds that may retain linear storage to the ownership
+walk. It checks the enclosing function's mode bounds and remembers the
+types of live bindings, including nested products. A move of the whole
+collection discharges its obligation. A [live nested
+arena](../../tests/regions/reject_live.ves) yields E0795. Checked lowering
+requires a successful ownership proof for each deferred site.
+
 The evaluator, JIT, Wasm component and Linux native executable returned 42
 for [storage](../../tests/regions/storage.ves), [unique](../../tests/regions/unique.ves),
 [slots](../../tests/regions/slots.ves), [cycle](../../tests/regions/cycle.ves),
@@ -150,8 +169,11 @@ for [storage](../../tests/regions/storage.ves), [unique](../../tests/regions/uni
 [nested aggregates](../../tests/regions/nested.ves),
 [closure reads](../../tests/regions/captured.ves),
 [generic copy payloads](../../tests/regions/generic_copy.ves),
-[explicit type arguments](../../tests/regions/explicit.ves) and
-[sequence growth](../../tests/regions/growth.ves).
+[explicit type arguments](../../tests/regions/explicit.ves),
+[sequence growth](../../tests/regions/growth.ves) and
+[consuming both sides of a checkpoint](../../tests/regions/consumed.ves).
+Rewind restores the saved cursor exactly. It cannot reclaim an older slot
+just because taking newer elements exposed it at the end of the region.
 Both evaluators consult the enclosing Place IR function's mode bounds
 before grouping unique products or recording linear obligations. This
 distinction matters even when the layout comes from the runtime value.
@@ -204,12 +226,38 @@ All five runs passed both suites with zero differences. The last two runs
 used identical allocator code. Pausing the concurrent compiler checks
 for the last run gave intervals of 1.08–1.21×, 1.54–2.88× and 2.36–4.80×.
 Vector push was below the 1.50× reference. Values and bytes remain slower.
-The host was shared, so small differences between runs are inconclusive.
+A sixth run with the shared lookup below,
+`aspect ci flip-gate -- vesper-alloc --json /tmp/alloc-ranges.json`,
+passed both suites with 0 differences on 5,380 cases. It measured
+1.28× [1.06, 1.38] for vector push, 2.18× [1.93, 2.33] for values
+and 2.78× [2.70, 2.99] for bytes. The host was shared, so small
+differences between runs are inconclusive.
 An additional experiment omitted reads of unused element counts. It
 passed the gate (`/tmp/alloc-views.json`) but gave 1.27×, 2.32× and
 3.46×. Five paired repeats on CPU 3 gave median candidate/current
 ratios of 1.023 for values and 1.014 for bytes. The experiment was
 discarded.
+
+The common read path returns a two-word range after the same slot,
+generation, kind and liveness checks. A null address requests the full
+fault from the existing lookup. The backing only supplies non-null
+addresses. Previously the host decoded a tagged result containing five
+fields on every byte read, including element capacity and flags. Separate
+value and byte lookups and a shared range lookup both matched the seed
+on 5,380 cases. Repeating the paired measurements against the previous
+port gave the following median ratios.
+
+| Candidate / previous port | Values | Bytes |
+| --- | ---: | ---: |
+| Separate lookups | 1.006 | 0.819 |
+| Shared range | 1.004 | 0.824 |
+
+The shared implementation keeps one new ABI entry. To reproduce,
+build `region_abba` with `RUSTFLAGS="-C target-cpu=native" cargo +1.100.0 build --locked --release -p vesper-alloc --example region_abba`
+at `66bc29ceb` and with the change. Save the binaries as `previous` and
+`candidate`. Run `taskset --cpu-list 3 ./candidate driver ./previous ./candidate bytes`
+and the same command for `values`. Alternate argument order over five
+runs and orient all 45 paired observations as candidate over previous.
 
 The vector fast path avoids a tagged growth request for one element.
 Rewind skips destructor-free suffixes when no linear obligations remain.
@@ -246,21 +294,22 @@ the original and guard addresses. Native execution remains pending on
 - `cargo +1.100.0 test --locked -p vesper --test regions --test regions_backends`
   passed 56 tests, including evaluator, JIT and executable comparisons.
 - `VESPER_LEAN=/tmp/lean-4.35.0-linux/bin/lean cargo +1.100.0 test --locked -p vesper --lib regions::proof::checked_type_trees_agree_with_lean -- --exact --nocapture`
-  passed for 1,582 checked type and label pairs with 155 distinct
-  reductions. The CLI audit checks 64 theorem dependencies against
-  the permitted standard axioms.
+  passed for 1,638 checked type and label pairs with 156 distinct
+  reductions, 186 distinct write decisions and 25 lexical intervals
+  (seven accepted, eighteen rejected). The CLI audit checks 81 theorem
+  dependencies against the permitted standard axioms.
 - With `VESPER` set to the absolute path of `target/debug/vesper` and
-  `VESPER_LEAN` set as above, the following passed 36 tests.
+  `VESPER_LEAN` set as above, the following passed all 47 tests.
 
   ```text
-  cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_regions --test converted_regions_backends --test regions_backends -- --skip deref_linear_payload --skip escape_watermark --skip capability_after_block --skip result_names_unreceived_region --skip tuple_result_names_region --skip get_linear_payload --skip affine_box_alias --skip rewind_with_linear_payload --skip region_effect_handled --skip unknown_region_operation --skip region_operation_arity
+  cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_regions --test converted_regions_backends --test regions_backends
   ```
 
-  The eleven skipped tests explicitly expect the Rust-free CLI to
-  decline with #2922. Running the 36 sources from `converted_regions`
-  directly with Stage 2 gave 25 expected results and those eleven
-  declines. Seven generic cases can now require precise answers.
-  The eight sources in `converted_regions_backends` also passed.
+  All 36 sources in `converted_regions` passed with the rebuilt Rust-free
+  CLI too. None needs an expected decline for #2922. In a separate
+  comparison, `vesper check <file> --json` matched Rust on 41 sources.
+  The encoded checker fields also matched byte for byte in two Wasm
+  batches of 23 and 18 sources. The single batch exhausted host memory.
 - `cargo +1.100.0 test --locked -p vesper-alloc --no-default-features --test implementation --test region --test arenas --test sharded --test zero_alloc`
   passed with the Vesper implementation selected.
 - `cargo +nightly miri test --locked -p vesper-alloc-seed --test sharded concurrent_senders_race_with_detach_and_recycle`
@@ -269,7 +318,7 @@ the original and guard addresses. Native execution remains pending on
 - `aspect crate alloc check` passed and detected the deliberately divergent
   placement, watermark and vector builds.
 - `cargo +1.100.0 test --locked -p vesper --test self_host_run region_payloads_match_rust -- --exact --nocapture`
-  passed all 84 comparisons of the Rust and Vesper evaluators on 14
+  passed all 90 comparisons of the Rust and Vesper evaluators on 15
   programs with six optimizer and fuel configurations, with no declines.
   Concurrent JIT and CLI builds exceeded the host memory limit. The
   evaluator test uses the smaller Place IR harness and the separate
@@ -279,16 +328,19 @@ the original and guard addresses. Native execution remains pending on
   field data. The self-hosted checks `region_rewinds_match_rust` and
   `ownership_programs_certify` also passed.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test seed_runner stage2_preserves_region_runtime_across_reclamation_and_copy_reads -- --exact --nocapture`
-  passed with eleven valid programs, [rewind
+  passed with twelve valid programs, fourteen [rewind
   rejections](../../tests/regions/rewind_cases.txt), three extra E0796
   cases for sequence growth, publication and state, malformed `NodeId`
-  arity (E0797), a cross-brand argument (E0792), two E0799 rejections and
-  two stale handle traps. The latest two duplicate-name cases and a third
-  trap were added to the suite after this run. The eleven examples passed Stage 2
-  `vesper check <file> --json`, `vesper run <file>` and `vesper jit <file>`.
-  Running `vesper build <file> --target wasm32-wasip2 -o <out.wasm>`
-  and `wasmtime run --invoke 'main()' <out.wasm>` also reproduced all
-  eleven results and all three traps.
+  arity (E0797), a cross-brand argument (E0792), a live nested payload
+  (E0795), a latent brand (E0791), two E0799 rejections and three
+  stale handle traps. The new consuming example initially
+  returned a signed 42 to the unsigned Wasm gate. It now uses the same
+  unsigned result type as the other fixtures. All twelve examples passed
+  Stage 2 `vesper check <file> --json`, `vesper run <file>` and
+  `vesper jit <file>`. Running
+  `vesper build <file> --target wasm32-wasip2 -o <out.wasm>`
+  and `wasmtime run --invoke 'main()' <out.wasm>` reproduced all
+  twelve results and all three traps.
 - `WASMTIME_BIN=/tmp/wasmtime/wasmtime cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_native_objects -- --exact --nocapture`
   passed. The native corpus compiled 164/164 objects per target on
   x86-64 and arm64 Linux, x86-64 and arm64 macOS and x86-64 Windows MSVC.
@@ -297,7 +349,7 @@ the original and guard addresses. Native execution remains pending on
   eleven successes and three traps, including all 9,600 AArch64
   comparisons under QEMU. This required `binutils-aarch64-linux-gnu`
   and `qemu-user` in addition to Wasmtime.
-- The expanded Stage 2 CLI runs caught two failures. The `generic.ves`
+- The expanded Stage 2 CLI runs caught several failures. The `generic.ves`
   evaluator case now passes `vesper test tests/vesper/regions_backends/generic.ves --no-cache --json`.
   The recording for `fault_stale.ves` included progress output. Running
   `VESPER_BUILD_UI=simple vesper build tests/fixtures/regions/fault_stale.ves --target wasm32-wasip2 -o out.wasm`
@@ -306,21 +358,24 @@ the original and guard addresses. Native execution remains pending on
   output of `vesper migrate --call-modes <file> --write` came from the
   sink marker. Both CLIs report E0796 and leave the unmarked input
   byte-for-byte unchanged. The recording now reflects that result.
+  Thirteen `tool-facts` recordings also changed. The two CLIs matched
+  byte for byte on `publish`, `chroma` and `shot` for all 18 affected
+  region and verified-codegen inputs before updating the snapshots.
   Full reruns are pending.
 - `cargo +1.100.0 test --locked -p vesper-stage2-gate --test fixed_point stage2_self_compilation_fixed_point -- --exact --nocapture`
-  reproduced the same 18,670,312-byte B and C compilers after the
-  evaluator changes. Both raw and precompiled Wasmtime reproduced the
-  compiler. The package comparison spanned changes to compiler sources
-  and failed on two packages. Another run picked up a discarded allocator
-  experiment between B and C. A clean rerun with stable inputs is pending.
+  passed in 2,253 seconds on stable inputs at `186745bd2`. Both raw
+  and precompiled Wasmtime reproduced the 18,697,356-byte compiler,
+  including the package comparisons. Earlier attempts spanned source
+  edits. The ownership changes came after this successful run.
 - `vesper check crates/vesper-alloc/vesper` passed. Splitting the allocator
   into eleven modules cleared the token and recursion limits. Stage 2
-  `vesper lint <file> --json` reported ten checked and 64 partial results
+  `vesper lint <file> --json` reported eleven checked and 66 partial results
   without findings across the positive inputs. Eight intentional
   rejection cases produced E0402, E0791, E0792, E0796 or E0799.
-  The linter declines inferred composite tuples in the ninth negative
-  fixture `reject_tuple_generic.ves`. Both CLIs report E0796 once at
-  bytes 117..125 with a related span of 95..111. Partial results
+  The linter declines inferred composite tuples in two negative
+  fixtures. Both CLIs report E0796 at bytes 117..125 with a related
+  span of 95..111 for `reject_tuple_generic.ves` and E0795 at bytes
+  168..187 with a related span of 79..83 for `reject_live.ves`. Partial results
   include syntax-only lint for the allocator. No lint exclusion was added.
 - Focused strict Clippy on Linux and the Windows cross-target, Rust and
   Vesper formatting, Bazel package sync and the repository automation
