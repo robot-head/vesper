@@ -15,7 +15,7 @@ use self::codes::{
     Trap, TyCode, Un
 };
 use self::func::{AbiParam, Func, NONE, n32, w};
-use self::isa::{Config, config};
+use self::isa::{Config, config, missing_binary_format};
 use self::machine_cfg::{TARGET_X86, TARGET_PSHUFB};
 use self::module::{Module as NativeModule, binds_locally, copy_module, module_new_target};
 use self::bare::{BareTarget};
@@ -381,6 +381,7 @@ pub fn compact_module(in m: Module, checkpoint: u64) -> Module {
 
 const DEFAULT_NAME: Str = "vesper";
 const NEW_ERROR: Str = "SH7 could not construct the target or serialize the object";
+const UNKNOWN_FORMAT: Str = "Backend error: binary format is unknown";
 
 pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8]) -> Option[Module] {
     let cfg = match config(in triple, in flags) {
@@ -407,6 +408,16 @@ pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8])
         },
         Option::None => Option::None,
     }
+}
+
+// Reconstruct the target diagnostic without mutable last-error state.
+pub fn module_new_error(in triple: Slice[u8]) -> ChunkSeq[u8] {
+    if !missing_binary_format(in triple) {
+        return new_error_text();
+    }
+    let mut reason = ChunkSeq::new[u8]();
+    reason.extend(in UNKNOWN_FORMAT.as_bytes());
+    reason
 }
 
 // No thread-local state crosses failed construction or a consumed module.
@@ -1928,6 +1939,52 @@ test {
     const ELF_FLAGS: u64 = 48;
     const RISCV_LP64D: u32 = 4;
     const RV64_LINUX: Str = "riscv64gc-unknown-linux-gnu";
+
+    // An explicit ELF request is distinct from building a bare image. A
+    // call that reverses two results needs both integer return registers.
+    fn explicit_elf_pair(in target: Str, machine: u16, flags: u32) -> bool {
+        let mut m = match module_new(
+            in target.as_bytes(),
+            in TEST_FLAGS.as_bytes(),
+            in "pair".as_bytes()
+        ) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
+        let sig = sig_new(inout m, call_conv_default());
+        sig_return(inout m, sig, ty_i64());
+        sig_return(inout m, sig, ty_i64());
+        let callee = declare_function(inout m, in "source".as_bytes(), linkage_import(), sig);
+        let func = declare_function(inout m, in "swap".as_bytes(), linkage_export(), sig);
+        let mut b = match builder_new(in m, sig) {
+            Option::Some(body) => body,
+            Option::None => return false,
+        };
+        let entry = create_block(inout b);
+        switch_to_block(inout b, entry);
+        let f = import_function(inout b, inout m, callee);
+        let args = ChunkSeq::new[u32]();
+        let _ = ins_call(inout b, f, in args.as_slice());
+        let first = inst_result(inout b, 0);
+        let second = inst_result(inout b, 1);
+        let results = vals2(second, first);
+        ins_return(inout b, in results.as_slice());
+        seal_all_blocks(inout b);
+        if !define_function(inout m, func, sink b) {
+            return false;
+        }
+        match module_finish(sink m) {
+            Option::Some(o) =>
+                o.bytes.try_read_u16_le(ELF_MACHINE) == Option::Some(machine)
+                    && o.bytes.try_read_u32_le(ELF_FLAGS) == Option::Some(flags),
+            Option::None => false,
+        }
+    }
+
+    fn test_native_explicit_elf_return_pair() -> bool {
+        explicit_elf_pair(in "riscv64imac-unknown-none-elf", EM_RISCV, RISCV_LP64D)
+            && explicit_elf_pair(in "aarch64-unknown-none-elf", EM_AARCH64, 0)
+    }
 
     fn test_native_rv64gc_linux_function_address() -> bool {
         let mut m = match module_new(
