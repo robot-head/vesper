@@ -1,15 +1,17 @@
 //! Check the model against the types the source checker actually assigned.
 //! Intern labels, including generated ones, without assuming their spelling.
 use super::{
-    Cut, INSERT_OPERATION, REGION_EFFECT, SET_OPERATION, is_handle_name, payload_parts, row_label,
-    ty_of, visit_expr,
+    Cut, INSERT_OPERATION, REGION_EFFECT, SET_OPERATION, is_handle_name, pattern_binds,
+    payload_parts, row_label, ty_of, visit_expr,
 };
-use crate::ast::{Effect, Effects, Expr, ExprKind, Pass, Type};
+use crate::ast::{Effect, Effects, Expr, ExprKind, Pass, Pattern, PatternKind, Statement, Type};
 use crate::check::{World, free_names};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+
+type Entry<'a> = (Option<&'a Pattern>, &'a Expr);
 
 #[derive(Default)]
 struct Shapes {
@@ -135,6 +137,99 @@ impl Shapes {
         }
         sites
     }
+
+    // Keep alias names and the actual type of every non-alias in the
+    // exported pattern. Lean decides which names become young.
+    fn components(&mut self, world: &World, pat: &Pattern, e: &Expr, out: &mut Vec<String>) {
+        if let (PatternKind::Tuple(ps), ExprKind::Tuple(vs)) = (&pat.kind, &e.kind) {
+            assert_eq!(ps.len(), vs.len());
+            for (p, v) in ps.iter().zip(vs) {
+                self.components(world, p, v, out);
+            }
+            return;
+        }
+        let source = match &e.kind {
+            ExprKind::Name(n) => format!(".name {}", self.label(n)),
+            _ => format!(".value {}", self.expression(world, e)),
+        };
+        for name in pattern_binds(pat) {
+            out.push(format!("({}, {source})", self.label(&name)));
+        }
+    }
+
+    fn interval(&mut self, world: &World, before: &[Entry<'_>], after: &[Entry<'_>]) -> String {
+        let mut suffix = Vec::new();
+        for &(pat, e) in after {
+            let uses = free_names(e)
+                .into_iter()
+                .fold(".empty".to_owned(), |acc, n| {
+                    format!("(.both (.name {}) {acc})", self.label(&n))
+                });
+            let names: Vec<_> = pat
+                .into_iter()
+                .flat_map(pattern_binds)
+                .map(|n| self.label(&n))
+                .collect();
+            suffix.push(format!("({uses}, {names:?})"));
+        }
+        let mut block = format!("(.rewind [] [{}] [] [])", suffix.join(", "));
+        for &(pat, e) in before.iter().rev() {
+            let mut sites = Vec::new();
+            visit_expr(e, &mut |node| sites.extend(self.sites(world, node)));
+            let tree = sites.into_iter().fold(".pure".to_owned(), |acc, site| {
+                format!("(.seq (.write ({site})) {acc})")
+            });
+            let mut binds = Vec::new();
+            if let Some(pat) = pat {
+                self.components(world, pat, e, &mut binds);
+            }
+            // Project onto one checkpoint. The proof also permits other
+            // active marks to come and go at each statement.
+            block = format!("(.stmt [0] {tree} [{}] {block})", binds.join(", "));
+        }
+        block
+    }
+
+    fn audit_block(&mut self, world: &World, block: &Expr, scans: &mut Vec<(String, usize, bool)>) {
+        let ExprKind::Block { statements, tail } = &block.kind else {
+            return;
+        };
+        let entries: Vec<Entry<'_>> = statements
+            .iter()
+            .map(|s| match s {
+                Statement::Let { pat, value, .. } => (Some(pat), value),
+                Statement::Expr(e) => (None, e),
+            })
+            .chain(tail.as_deref().map(|e| (None, e)))
+            .collect();
+        let mut proven = BTreeSet::new();
+        let mut rows = vec![];
+        super::rewind_flow(world, statements, tail.as_deref(), &mut proven, &mut rows);
+        for (i, &(_, e)) in entries.iter().enumerate() {
+            if !proven.remove(&e.span.start) {
+                continue;
+            }
+            let (op, arg) = super::mark_operation(world, e).unwrap();
+            assert_eq!(op, super::REWIND_OPERATION);
+            let ExprKind::Name(mark) = &arg.kind else {
+                panic!("indirect mark certified")
+            };
+            let start = entries[..i]
+                .iter()
+                .rposition(|(pat, _)| pat.is_some_and(|p| pattern_binds(p).contains(mark)))
+                .expect("certified rewind has a lexical binder");
+            let (_, init) = entries[start];
+            let cap = self.label(super::watermark_label(ty_of(world, init).unwrap()).unwrap());
+            assert!(matches!(&init.kind, ExprKind::Call { callee, .. }
+                if matches!(&callee.kind, ExprKind::Field(_, op) if op == super::CHECKPOINT_OPERATION)));
+            let accepted = !rows
+                .iter()
+                .any(|d| d.related.iter().any(|r| r.span == e.span));
+            let syntax = self.interval(world, &entries[start + 1..i], &entries[i + 1..]);
+            scans.push((syntax, cap, accepted));
+        }
+        assert!(proven.is_empty());
+    }
 }
 
 #[test]
@@ -145,6 +240,7 @@ fn checked_type_trees_agree_with_lean() {
     };
     let mut cases = BTreeSet::new();
     let mut decisions = BTreeSet::new();
+    let mut scans = Vec::new();
     let mut count = 0;
     for entry in std::fs::read_dir("tests/regions").unwrap() {
         let path = entry.unwrap().path();
@@ -154,6 +250,7 @@ fn checked_type_trees_agree_with_lean() {
         let parsed = crate::parser::parse(&std::fs::read_to_string(&path).unwrap());
         assert!(parsed.diagnostics.is_empty(), "{path:?}");
         let world = crate::check::check(&parsed.module).world;
+        audit_intervals(&world, &mut scans);
         let mut shapes = Shapes::default();
         let types: Vec<_> = world.types.values().map(|ty| (ty, shapes.ty(ty))).collect();
         for (label, id) in shapes.labels.clone() {
@@ -201,6 +298,27 @@ fn checked_type_trees_agree_with_lean() {
     for (sites, id, observed) in decisions {
         writeln!(audit, "example : ([{sites}] : List WriteSite).any (WriteSite.observe {id}) = {observed} := rfl").unwrap();
     }
+    for body in include_str!("../../tests/regions/rewind_cases.txt").lines().chain([
+        "let x = r.ref(1); r.rewind(sink m); let x = keep; r.get(x)",
+        "let x = r.ref(1); r.rewind(sink m); let x = r.get(x); x",
+        "let n = r.checkpoint(); let x = r.box(2); r.rewind(sink n); r.rewind(sink m); r.get(keep)",
+        "let (x, y) = (keep, r.ref(1)); r.rewind(sink m); r.get(x)",
+    ]) {
+        let parsed = crate::parser::parse(&format!(
+            "fn main() -> i64 {{ region r {{ let keep = r.box(1); let outer = r.box(keep); let m = r.checkpoint(); {body} }} }}"
+        ));
+        assert!(parsed.diagnostics.is_empty(), "{body}");
+        audit_intervals(&crate::check::check(&parsed.module).world, &mut scans);
+    }
+    let accepted = scans.iter().filter(|(_, _, ok)| *ok).count();
+    assert!(accepted > 0 && accepted < scans.len());
+    eprintln!(
+        "auditing {} lexical intervals ({accepted} accepted)",
+        scans.len()
+    );
+    for (block, cap, ok) in scans {
+        writeln!(audit, "example : (let p : Lexical := {block}; (p.visit {cap} (fun _ => false) false, p.twoPass (fun _ => {cap}) 0 [])) = ({ok}, {ok}) := rfl").unwrap();
+    }
     let mut child = Command::new(lean)
         .arg("--stdin")
         .stdin(Stdio::piped())
@@ -213,4 +331,11 @@ fn checked_type_trees_agree_with_lean() {
         .write_all(audit.as_bytes())
         .unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+fn audit_intervals(world: &World, scans: &mut Vec<(String, usize, bool)>) {
+    let mut shapes = Shapes::default();
+    for body in world.functions.values().filter_map(|f| f.body.as_ref()) {
+        visit_expr(body, &mut |node| shapes.audit_block(world, node, scans));
+    }
 }
