@@ -598,7 +598,11 @@ impl Reader<'_> {
                 id.to_owned()
             };
             unique(&mut names, &id)?;
-            let t = match self.resolve(param)? {
+            // A typedef can supply the array bound even when the parameter
+            // itself has no brackets. Record decay before erasing its extent.
+            let resolved = self.resolve(param)?;
+            decay.push(matches!(resolved, CType::Array { .. }));
+            let t = match resolved {
                 CType::Array {
                     elem, elem_const, ..
                 } => CType::Pointer {
@@ -609,7 +613,6 @@ impl Reader<'_> {
                 t => t,
             };
             args.push((id, t));
-            decay.push(param.array);
         }
         let nonnull = if d.nonnull_all {
             NonnullAttr::All
