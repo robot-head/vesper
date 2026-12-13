@@ -1,7 +1,13 @@
 // @vesper/stage2: pure-Vesper Stage 2 compiler driver (#1397).
 
 use @vesper/ast::{Ast, ast_clone_in_heap, ast_new};
+use @vesper/ast::contracts::{
+    elaborate as elaborate_contracts, has_contracts, problem_code, problem_message
+};
 use @vesper/ast::lower::{lower_source};
+use @vesper/ast::region_calls::{
+    region_argument_message, passes_region_argument, specialize_regions
+};
 use @vesper/ast::generators::{
     GENERATOR_PUSH_MESSAGE, GeneratorOracle, GeneratorShell, drop_push_shells, generator_shells,
     import_push_shells, inline_push_proxies, lower_deferred_generators
@@ -16,8 +22,8 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{World, set_by_symbol};
 use @vesper/check-lower-input::{
-    OptimizerTypes, TensorModule, optimizer_rows, tensor_module_of, lower_package_destinations,
-    package_destinations, record_package_destinations
+    OptimizerTypes, TensorModule, lower_fission, optimizer_rows, tensor_module_of,
+    lower_package_destinations, package_destinations, record_package_destinations
 };
 use @vesper/optimize::{optimize_checked};
 use @vesper/place-ir::{Program};
@@ -25,7 +31,7 @@ use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
     assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
-    assembly_parse_errors
+    assembly_module_count, assembly_parse_errors
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -59,18 +65,20 @@ use self::handler_rows::{infer_handler_rows};
 use self::tables::{ConstantAccess, lower_constants, lower_table_reads, restore_seq_eq};
 pub use self::ffi::{
     ForeignSource, called_libraries, foreign_gate_plan, foreign_source, foreign_target_refusal,
-    put_foreign_facts
+    put_foreign_facts, same_foreign_sources
 };
-pub use self::handler_facts::{put_handler_facts};
+pub use self::handler_facts::{put_handler_facts, put_replay_handler_facts};
 use self::ffi::{
     Foreign, add_foreign_decls, close_foreign_ops, define_foreign_consts, foreign_is_empty,
-    foreign_none, foreign_read, rename_foreign_calls
+    foreign_none, foreign_read, foreign_replay_supported, rename_foreign_calls
 };
 use self::loader::{
     PackageGraph, copy_package_graph, discover_package_graph, encode_discovered_graph_generated,
     encode_checked_graph, encode_library_export_graph
 };
-pub use self::loader::{GeneratedModule};
+pub use self::loader::{
+    GeneratedModule, ModuleOverlay, lint_override_dir, lint_override_fragment, load_lint_overlay
+};
 use self::codegen_policy::{permits_codegen_annotations, resolve_codegen_bounds};
 use self::sugar_policy::{
     GeneratedPolicy, PolicyFailure, PolicyFailureKind, PolicyInputs, copy_inputs, empty_inputs,
@@ -78,8 +86,8 @@ use self::sugar_policy::{
 };
 use self::typecheck::{typecheck_ast, typecheck_ast_traits};
 use self::linear::{
-    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear, scope_blocks,
-    write_linear_fault
+    LinearCode, check_generator_sequence_loans, check_linear, check_region_linear,
+    expose_tail_resumptions, scope_blocks, write_linear_fault
 };
 pub use self::memory_profile::{profile_heap, profile_peak_sites};
 use self::region_flow::{builtin_region, check_region_rewinds};
@@ -87,6 +95,7 @@ use self::region_signatures::{check_region_signatures};
 
 const X_CLOSURE: u8 = 21;
 const INVALID_TYPE_ALIAS: Str = "E0221 invalid, cyclic, or incorrectly applied type alias";
+const INVALID_PROFILE: Str = "E1401 profile vectors require a supported fixed profile and lane type, [Sve2, u8] or [Rvv1, u8]";
 // A builtin sequence has no user conformance to a bound's trait; Rust reports
 // that as a type error (E0200) at the instantiation, not E0608.
 const CHUNK_SEQ_NAME: Str = "ChunkSeq";
@@ -178,7 +187,7 @@ pub fn stage2_collect_dir(in root_dir: Str) -> (u64, u64, u64, u64) eff [Ffi[Std
         },
     };
     let mut a = assembly_begin_bytes(in encoded.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -439,7 +448,7 @@ const LOAD_KEEP_SLACK: u64 = 65536;
 // reset to the copy's end, so only the graph outlives the load. Under a
 // host without Stage 2's heap, or when the graph does not fit the hole, the
 // graph is returned where the loader left it.
-fn load_graph_compact(
+pub fn load_graph_compact(
     in root_dir: Slice[u8],
     in os: Slice[u8],
     traits: bool,
@@ -460,6 +469,24 @@ fn load_graph_compact(
 
 // No source appended to the root module.
 const NO_ROOT_EXTRA: Str = "";
+
+// Share discovery with the build's target-specific foreign input reader.
+pub fn load_lint_graph_compact(
+    in root: Slice[u8],
+    in os: Slice[u8],
+    in discovered: Option[PackageGraph]
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut detail = ChunkSeq::new[u8]();
+    load_graph_compact_with(
+        in root,
+        in os,
+        in NO_ROOT_EXTRA.as_bytes(),
+        true,
+        false,
+        in discovered,
+        inout detail
+    )
+}
 
 fn graph_bytes(
     in root_dir: Slice[u8],
@@ -533,6 +560,27 @@ pub fn load_library_export_graph(
     let scratch = stage2_heap_mark();
     let encoded = encode_library_export_graph(in graph, in native_os, inout share)?;
     keep_encoded_graph(sink encoded, scratch)
+}
+
+// Once the compiler index is retained outside the lowering arena, only
+// the exact replay bytes need to survive. Reuse the dead prefix if the
+// entire destination fits before the first byte of the witness. Never
+// truncate, or reclaim an arena that could still own part of the result.
+pub fn keep_lint_witness(sink witness: ChunkSeq[u8], scratch: u64, start: u64) -> ChunkSeq[u8] {
+    if scratch == 0 || start <= scratch {
+        return witness;
+    }
+    let room = start -% scratch;
+    if room < LOAD_KEEP_SLACK || witness.len() > room -% LOAD_KEEP_SLACK {
+        return witness;
+    }
+    let saved = stage2_heap_swap(scratch);
+    let mut copy = ChunkSeq::with_capacity[u8](witness.len());
+    copy.extend(in witness.as_slice());
+    let end = stage2_heap_mark();
+    let _ = stage2_heap_swap(saved);
+    stage2_heap_reset(end);
+    copy
 }
 
 fn keep_encoded_graph(sink encoded: ChunkSeq[u8], scratch: u64) -> Option[ChunkSeq[u8]] {
@@ -1066,6 +1114,65 @@ pub fn assemble_library_front(in encoded: Slice[u8], retain: bool) -> LibraryFro
     assemble_native_front(in encoded, retain, sink foreign_none(), in NO_TENSOR_SOURCE.as_bytes())
 }
 
+// Both lint passes use the same descriptor source, either native build
+// inputs (including the handler tier), or the direct Bridge session.
+pub fn assemble_foreign_library_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool
+) -> Option[LibraryFront] {
+    assemble_descriptor_front(in encoded, in sources, in texts, replay, true)
+}
+
+// Lint keeps the exact encoded input in CompilerGraph and reassembles
+// overlays from that input. It never runs the optimizer's second assembly.
+pub fn assemble_lint_library_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool
+) -> Option[LibraryFront] {
+    assemble_descriptor_front(in encoded, in sources, in texts, replay, false)
+}
+
+fn assemble_descriptor_front(
+    in encoded: Slice[u8],
+    in sources: ChunkSeq[ForeignSource],
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    replay: bool,
+    keep_encoded: bool
+) -> Option[LibraryFront] {
+    if texts.len() == 0 && sources.len() == 0 {
+        return Option::Some(assemble_front(
+            in encoded,
+            false,
+            sink foreign_none(),
+            in NO_TENSOR_SOURCE.as_bytes(),
+            keep_encoded
+        ));
+    }
+    let foreign = if sources.len() != 0 {
+        foreign_read(in sources)?
+    } else {
+        let mut direct = ChunkSeq::new[ForeignSource]();
+        for text in texts.as_slice() {
+            direct.push(foreign_source(@vesper/ffi-lowering::H_DIRECT, in text));
+        }
+        foreign_read(in direct)?
+    };
+    if replay && !foreign_replay_supported(in foreign, in sources) {
+        return Option::None;
+    }
+    Option::Some(assemble_front(
+        in encoded,
+        false,
+        sink foreign,
+        in NO_TENSOR_SOURCE.as_bytes(),
+        keep_encoded
+    ))
+}
+
 // The front of a library whose root module `tensor_source` writes tensor types.
 pub fn assemble_tensor_library_front(
     in encoded: Slice[u8],
@@ -1107,6 +1214,16 @@ fn assemble_native_front(
     sink foreign: Foreign,
     in tensor_source: Slice[u8]
 ) -> LibraryFront {
+    assemble_front(in encoded, retain, sink foreign, in tensor_source, true)
+}
+
+fn assemble_front(
+    in encoded: Slice[u8],
+    retain: bool,
+    sink foreign: Foreign,
+    in tensor_source: Slice[u8],
+    keep_encoded: bool
+) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
     // is done, and everything after it is freed (#2931): assembling a
     // compiler-sized package allocates more than a GiB that is dead once
@@ -1114,8 +1231,13 @@ fn assemble_native_front(
     // The graph's bytes are copied below that region's mark, so a lowering
     // that resets the heap to the mark (the first one of
     // `optimize_library_front`) keeps them.
-    let mut kept: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](encoded.len());
-    kept.extend(in encoded);
+    let kept = if keep_encoded {
+        let mut bytes = ChunkSeq::with_capacity[u8](encoded.len());
+        bytes.extend(in encoded);
+        bytes
+    } else {
+        ChunkSeq::new[u8]()
+    };
     // The tensor source is kept the same way: the front outlives that reset.
     let mut source: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](tensor_source.len());
     source.extend(in tensor_source);
@@ -1127,7 +1249,7 @@ fn assemble_native_front(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded, in tensor_source);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded) {
             Option::Some(m) => {
@@ -1276,7 +1398,7 @@ fn optimize_library_front_with(
         stage2_heap_mark()
     };
     let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
             Option::Some(m) => {
@@ -1381,6 +1503,22 @@ fn has_declarations(in front: LibraryFront) -> bool {
     }
 }
 
+fn check_contracts(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get_mut(i) {
+            if has_contracts(in m.ast) {
+                if let Option::Some(problem) = elaborate_contracts(inout m.ast) {
+                    err.extend(in problem_code(problem.reason).as_bytes());
+                    err.extend(in " ".as_bytes());
+                    err.extend(in problem_message(problem.reason).as_bytes());
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn lower_assembled_dir(
     sink front: LibraryFront,
     in generated: ChunkSeq[GeneratedModule],
@@ -1426,6 +1564,9 @@ fn lower_assembled_dir(
     };
     profile_heap(profile, in "collect_and_elaborate_traits");
     let mut mods = mods;
+    if !check_contracts(inout mods, inout err) {
+        return (Option::None, err);
+    }
     let prepared = match declarations {
         Option::Some(p) =>
             plain_traits_front(sink p, in mods, inout foreign, in "", profile, inout err),
@@ -1483,6 +1624,9 @@ fn lower_assembled_dir(
     ) {
         return (Option::None, err);
     }
+    // The IR now owns its nodes and span information. Release the
+    // source ASTs on native hosts before allocating the checked world.
+    mods.clear();
     let meta = assembly_metadata(sink a);
     if meta.diagnostics.len() > 0 {
         err.extend(in meta.diagnostics.as_slice());
@@ -1563,7 +1707,12 @@ fn lower_assembled_dir(
         return (Option::None, err);
     }
     if check_only {
-        let low = l_new(sink c, sink ir_ast);
+        // Diagnose stale reads before the AST optimizer can eliminate them.
+        let mut low = l_new(sink c, sink ir_ast);
+        check_region_rewinds(inout low, inout err);
+        if err.len() != 0 {
+            return (Option::None, err);
+        }
         let checked = Lowered {
             low: low,
             call_rows: call_rows,
@@ -1582,6 +1731,7 @@ fn lower_assembled_dir(
     // An unoptimized library keeps `Op::Handle`, as Rust's IR does until its
     // inliner expands the handler.
     low.native_scalar_handlers = scalar_handlers;
+    low.native_scalar_regions = !rust_shape;
     low.native_effect_row_limit = top_fns;
     check_region_rewinds(inout low, inout err);
     if err.len() != 0 {
@@ -1589,7 +1739,7 @@ fn lower_assembled_dir(
     }
     profile_heap(profile, in "lower_place_ir");
     lower_all(inout low);
-    rows_of_nested(inout low, top_fns);
+    normalize_effect_rows(inout low, top_fns);
     let lowered = Lowered {
         low: low,
         call_rows: call_rows,
@@ -1600,11 +1750,11 @@ fn lower_assembled_dir(
     (Option::Some(lowered), ChunkSeq::new[u8]())
 }
 
-// Stage 2's function rows hold a row id, which the calls input writes as
-// a Row type; the lowering gives the closures and handler functions it
-// adds (from index `top_fns` on) their row's type: take its row.
-fn rows_of_nested(inout low: L, top_fns: u64) {
-    for fi in top_fns..low.ast.fns.len() {
+// The calls encoder expects row ids. Stage 2's package lowerer gives
+// only nested functions a Row type. The standalone checker gives every
+// function a Row type, so its callers pass first = 0.
+pub fn normalize_effect_rows(inout low: L, first: u64) {
+    for fi in first..low.ast.fns.len() {
         match low.ast.fns.try_get(fi) {
             Option::Some(f) => {
                 if low.ctx.types.kind(f.effects) == TyKind::Row {
@@ -1630,6 +1780,20 @@ fn prepare_modules(
     prelude: Option[u32],
     inout err: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdFs]] {
+    // A failing specialization leaves its original module intact. Check
+    // it before constructing an IR that would lose the call-site labels.
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if passes_region_argument(in module.ast) {
+                if let Option::Some(error) = specialize_regions(inout module.ast) {
+                    let (message, _) = region_argument_message(in module.ast, error);
+                    err.extend(in "E0799: ".as_bytes());
+                    err.extend(in message.as_slice());
+                    return false;
+                }
+            }
+        }
+    }
     let mut formals = package_destinations();
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get(i) {
@@ -1639,6 +1803,13 @@ fn prepare_modules(
     for i in 0..mods.len() {
         if let Option::Some(module) = mods.try_get_mut(i) {
             if !lower_package_destinations(inout module.ast, in formals, inout err) {
+                return false;
+            }
+        }
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(module) = mods.try_get_mut(i) {
+            if !lower_fission(inout module.ast, inout err) {
                 return false;
             }
         }
@@ -1784,7 +1955,9 @@ fn front_with_traits(
     if err.len() != 0 {
         return Option::None;
     }
-    let mut instances = first.tr.traits.len() != 0 || first.tr.confs.len() != 0;
+    let mut instances = first.tr.traits.len() != 0
+        || first.tr.confs.len() != 0
+        || first.tr.isa_params.len() != 0;
     if specialize_generics {
         for i in 0..first.fns.len() {
             if let Option::Some(f) = first.fns.try_get(i) {
@@ -1807,6 +1980,60 @@ fn front_with_traits(
             inout err
         );
     }
+    let (names, types, plan, dyn_objects) = plan_program_traits(
+        sink first,
+        in mods,
+        inout foreign,
+        profile,
+        rust_shape,
+        inout err
+    )?;
+    profile_heap(profile, in "compact_first_pass");
+    let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
+        scratch,
+        sink names,
+        sink types,
+        sink plan,
+        sink dyn_objects
+    );
+    profile_heap(profile, in "collect_second_pass");
+    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
+    record_native_prelude(inout second, prelude);
+    add_foreign_decls(inout second, inout foreign);
+    profile_heap(profile, in "build_second_ir_ast");
+    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
+        sink second,
+        in mods,
+        in entry_name,
+        profile
+    );
+    if invalid_alias {
+        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
+    if tr.invalid_profile {
+        err.extend(in INVALID_PROFILE.as_bytes());
+        return Option::None;
+    }
+    Option::Some((ir, n, t, wd, dyn_k))
+}
+
+// Only the names, types, plan and dynamic metadata cross the pass
+// boundary. Give the first IR, checked world, trait and call tables a
+// distinct native owner scope, just as keep_first_pass compacts the
+// bump heap before building the second IR.
+fn plan_program_traits(
+    sink collected: CollectedProgram,
+    in mods: ChunkSeq[AssembledModule],
+    inout foreign: Foreign,
+    profile: bool,
+    rust_shape: bool,
+    inout err: ChunkSeq[u8]
+) -> Option[(Names, Types, MonoPlan, DynOut)] eff [Ffi[StdFs]] {
+    let mut first = collected;
+    // Instance discovery must resolve the same foreign signatures as the
+    // final pass, including the payload types of validated results.
+    add_foreign_decls(inout first, inout foreign);
     let (ir1, names1, types1, world1, tr1, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
@@ -1817,6 +2044,14 @@ fn front_with_traits(
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
         return Option::None;
     }
+    if tr1.invalid_profile {
+        err.extend(in INVALID_PROFILE.as_bytes());
+        return Option::None;
+    }
+    let mut ir1 = ir1;
+    let mut names1 = names1;
+    rename_foreign_calls(inout ir1, inout names1, in foreign);
+    define_foreign_consts(inout ir1, inout names1, in foreign);
     profile_heap(profile, in "typecheck_first_pass");
     let (names2, types2, world2, _rows, _pairs, _bad, calls, tr2) = typecheck_ast_traits(
         in ir1,
@@ -1861,30 +2096,7 @@ fn front_with_traits(
         },
     };
     let dyn_objects = dyn_out(in plan, in tr2, inout names);
-    profile_heap(profile, in "compact_first_pass");
-    let (names_k, types_k, plan_k, dyn_k) = keep_first_pass(
-        scratch,
-        sink names,
-        sink types,
-        sink plan,
-        sink dyn_objects
-    );
-    profile_heap(profile, in "collect_second_pass");
-    let mut second = collect_program_traits(in mods, sink names_k, sink types_k, sink plan_k);
-    record_native_prelude(inout second, prelude);
-    add_foreign_decls(inout second, inout foreign);
-    profile_heap(profile, in "build_second_ir_ast");
-    let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
-        sink second,
-        in mods,
-        in entry_name,
-        profile
-    );
-    if invalid_alias {
-        err.extend(in INVALID_TYPE_ALIAS.as_bytes());
-        return Option::None;
-    }
-    Option::Some((ir, n, t, wd, dyn_k))
+    Option::Some((names, types, plan, dyn_objects))
 }
 
 fn plain_traits_front(
@@ -1914,7 +2126,7 @@ fn lower_plain_traits(
 ) -> Option[(IrAst, Names, Types, World, DynOut)] eff [Ffi[StdFs]] {
     let mut first = collected;
     add_foreign_decls(inout first, inout foreign);
-    let (ir, n, t, wd, _tr, invalid_alias) = build_ir_ast_traits(
+    let (ir, n, t, wd, tr, invalid_alias) = build_ir_ast_traits(
         sink first,
         in mods,
         in entry_name,
@@ -1922,6 +2134,10 @@ fn lower_plain_traits(
     );
     if invalid_alias {
         err.extend(in INVALID_TYPE_ALIAS.as_bytes());
+        return Option::None;
+    }
+    if tr.invalid_profile {
+        err.extend(in INVALID_PROFILE.as_bytes());
         return Option::None;
     }
     Option::Some((ir, n, t, wd, dyn_out_new()))
@@ -2134,7 +2350,7 @@ fn stage2_lower_entry_impl(
     let m_front = front_perm_end;
     let mut a = assembly_begin_bytes(in encoded.as_slice());
     write_stage(want_syms, in out_wasm, in "assemble_next", inout stage_log);
-    let mut mods = ChunkSeq::new[AssembledModule]();
+    let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     let mut prelude: Option[u32] = Option::None;
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
@@ -2170,7 +2386,9 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "collect_program", inout stage_log);
     let mut detail = ChunkSeq::new[u8]();
-    if !prepare_modules(inout mods, prelude, inout detail) {
+    if !check_contracts(inout mods, inout detail)
+        || !prepare_modules(inout mods, prelude, inout detail)
+    {
         build_failure(in out_wasm, inout stage_log, in "typecheck", in detail.as_slice());
         fault = (FRONTEND_FAILED, detail.len());
         return Option::None;
@@ -2324,6 +2542,7 @@ fn stage2_lower_entry_impl(
     };
     write_stage(want_syms, in out_wasm, in "linearity", inout stage_log);
     scope_blocks(inout ir_ast, in c);
+    expose_tail_resumptions(inout ir_ast, in c.types);
     let linear_fault = check_linear(in ir_ast, inout c);
     if linear_fault.code != LinearCode::None {
         let mut detail = ChunkSeq::new[u8]();
@@ -2346,6 +2565,7 @@ fn stage2_lower_entry_impl(
     let mut low = l_new(sink c, sink ir_ast);
     low.explicit_match_fallthrough = native;
     low.native_scalar_handlers = native;
+    low.native_scalar_regions = native;
     low.native_effect_row_limit = top_fns;
     let mut detail = ChunkSeq::new[u8]();
     check_region_rewinds(inout low, inout detail);
@@ -2355,7 +2575,7 @@ fn stage2_lower_entry_impl(
         return Option::None;
     }
     lower_all(inout low);
-    rows_of_nested(inout low, top_fns);
+    normalize_effect_rows(inout low, top_fns);
     if !verify_reuse(inout low) {
         let message = "@fip allocation has no compatible consumed Box on every incoming path";
         write_err_header(in out_wasm, in "fip", in message.as_bytes());

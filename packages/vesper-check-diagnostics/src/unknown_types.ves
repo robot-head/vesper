@@ -19,7 +19,9 @@ use @vesper/ast::{
     TYPE_NAMED, TYPE_ROW, TYPE_TUPLE, expr_at, list_at, list_len, none
 };
 use @vesper/check-collect::{name_is, name_text};
-use @vesper/check-core-typing::exprs::{Ck, effect_decl, is_capability_effect};
+use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
+use @vesper/check-core-typing::methods::{is_str};
+use @vesper/check-core-typing::str_results::{str_results};
 use @vesper/check-core-typing::regions::{region_declared};
 use @vesper/check-data::world::{constructor};
 use @vesper-std/arena::{idx_from_raw};
@@ -80,6 +82,9 @@ pub const VECTOR_BAD_LANE: u8 = 2;
 pub const VECTOR_BAD_SHAPE: u8 = 3;
 const VECTOR_LANE_ARG: u64 = 0;
 const VECTOR_COUNT_ARG: u64 = 1;
+const PROFILE_LANE_ARG: u64 = 1;
+const PROFILE_VECTOR_TYPE: Str = "VVec";
+const PROFILE_MASK_TYPE: Str = "VMask";
 // `Shape::new`: a vector is 128, 256 or 512 bits; a lane count is a `u16`.
 pub const VECTOR_BITS_128: u64 = 128;
 pub const VECTOR_BITS_256: u64 = 256;
@@ -301,11 +306,39 @@ fn lane_bits(in a: Ast, sym: u32) -> u64 {
     }
 }
 
+pub fn profile_spelling(in a: Ast, name: u32) -> bool {
+    name_is(in a, name, PROFILE_VECTOR_TYPE) || name_is(in a, name, PROFILE_MASK_TYPE)
+}
+
 // The `VECTOR_*` status of the AST type `t`.
 pub fn vector_status(in a: Ast, t: u32) -> u8 {
     let n = type_at(in a, t);
     if n.kind != TYPE_NAMED || n.a == none() {
         return VECTOR_NONE;
+    }
+    if profile_spelling(in a, n.a) {
+        if list_len(in a, n.b) != SHAPE_ARGS {
+            return VECTOR_BAD_SHAPE;
+        }
+        let p = type_at(in a, list_at(in a, n.b, 0));
+        let lane = type_at(in a, list_at(in a, n.b, PROFILE_LANE_ARG));
+        if p.kind == TYPE_NAMED
+            && p.a != none()
+            && list_len(in a, p.b) == 0
+            && (name_is(in a, p.a, PROFILE_BASELINE128)
+                || name_is(in a, p.a, PROFILE_AVX2)
+                || name_is(in a, p.a, PROFILE_AVX512)
+                || ((name_is(in a, p.a, PROFILE_SVE2) || name_is(in a, p.a, PROFILE_RVV1))
+                    && lane.a != none()
+                    && name_is(in a, lane.a, LANE_U8)))
+            && lane.kind == TYPE_NAMED
+            && lane.a != none()
+            && list_len(in a, lane.b) == 0
+            && lane_bits(in a, lane.a) != 0
+        {
+            return VECTOR_VALID;
+        }
+        return VECTOR_BAD_SHAPE;
     }
     if !name_is(in a, n.a, VECTOR_TYPE) && !name_is(in a, n.a, MASK_TYPE) {
         return VECTOR_NONE;
@@ -564,8 +597,8 @@ pub fn type_names(
             }
             return type_names(in a, in ck, element, generics, inout found);
         }
-        if known == k.region_box || known == k.watermark {
-            return handle_names(in a, in ck, n, known == k.region_box, generics, inout found);
+        if k.region_handle(known) {
+            return handle_names(in a, in ck, n, k.region_storage(known), generics, inout found);
         }
         // `dyn`, `TiledSeq`, `Box` and `Region` have rules of their own.
         if known == k.dyn_ || known == k.tiled_seq || known == k.box_ || known == k.region {
@@ -970,7 +1003,10 @@ fn constructor_uses(inout ck: Ck, sym: u32) -> u64 {
 // The spelling of a finding that must appear nowhere else in the source, or
 // `none()`.
 fn counted_name(f: TypeFinding) -> u32 {
-    if f.kind == FINDING_UNKNOWN || f.kind == FINDING_UNKNOWN_EFFECT {
+    if f.kind == FINDING_UNKNOWN
+        || f.kind == FINDING_UNKNOWN_EFFECT
+        || f.kind == FINDING_REGION_ARITY
+    {
         f.name
     } else if f.kind == FINDING_REGION_LABEL {
         f.other
@@ -1031,7 +1067,7 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
                 count: 0
             });
         // The spelling that must appear nowhere else: the unknown type, or
-        // the label of a handle. An arity error counts no name.
+        // the label of a handle, or the handle name for an arity error.
         let sym = counted_name(finding);
         if finding.kind == FINDING_UNREAD {
             let unread = name_text(in a, finding.name);
@@ -1061,8 +1097,11 @@ pub fn unknown_names(in source: Str, in a: Ast, inout ck: Ck) -> Option[ChunkSeq
         if first >= DIGIT_ZERO && first <= DIGIT_NINE {
             return Option::None;
         }
-        // Each visit is one occurrence the source spells.
-        if type_uses_outside(in a, in bytes, in text.as_bytes(), sym) != visits {
+        // Region labels in types are row variables. As in the scope
+        // check, only bracketed occurrences can name one. The same
+        // spelling may introduce a lexical region in the function body.
+        let row = finding.kind == FINDING_REGION_LABEL;
+        if type_uses_outside(in a, in bytes, in text.as_bytes(), sym, row) != visits {
             return Option::None;
         }
         // Interned: a label the checker never met is still the name the
@@ -1124,4 +1163,41 @@ pub fn slice_placement_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
         }
     }
     word_count(in source.as_bytes(), in SLICE_WORD.as_bytes()) == placed
+}
+
+// A plain Str result is legal when the body returns only static text.
+// Require every use to be such a result in both the source and the AST.
+// Other placements still need the full E1530 world check.
+pub fn static_results_sound(in source: Str, in a: Ast, in ck: Ck) -> bool {
+    let mut placed = 0;
+    for i in 0..a.fns.len() {
+        let f = fn_node(in a, wrapping_u32(i));
+        let n = type_at(in a, f.result);
+        if n.kind != TYPE_NAMED || ck_name(in a, in ck, n.a) != ck.ctx.world.k.str_ {
+            continue;
+        }
+        if list_len(in a, n.b) != 0 || is_effect_op(in a, i) {
+            return false;
+        }
+        let idx = fn_index(in ck, ck_name(in a, in ck, f.name));
+        if idx == NONE32 || ck.fsig(idx).effect != NONE32 || !is_str(in ck, ck.fsig(idx).result) {
+            return false;
+        }
+        placed = placed +% 1;
+    }
+    if placed == 0 || word_count(in source.as_bytes(), in "Str".as_bytes()) != placed {
+        return false;
+    }
+    let mut declared = 0;
+    for i in 0..a.types.len() {
+        let n = type_at(in a, wrapping_u32(i));
+        if n.kind == TYPE_NAMED && ck_name(in a, in ck, n.a) == ck.ctx.world.k.str_ {
+            declared = declared +% 1;
+        }
+    }
+    if declared != placed {
+        return false;
+    }
+    let results = str_results(in ck);
+    !results.unknown && results.rows.len() == 0
 }

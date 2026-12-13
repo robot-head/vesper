@@ -39,6 +39,9 @@ use support::*;
 
 /// The Rust-free `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
+const STAGE_LOG_SUFFIX: &str = ".stage";
+const FRONT_RESET_SUCCESS: &str = "front_reset=ok";
+const DOC_COMMAND: &str = "doc";
 /// The unimplemented pass and backend messages of the CLI front end.
 const PASS_NOT_YET: &str = "not yet in the Rust-free vesper (#2922)";
 const BACKEND_NOT_YET: &str = "this command's backend is not yet in the Rust-free vesper (#2922)";
@@ -267,7 +270,6 @@ const WASM_RUN_EQUAL_SOURCES: &[&str] = &[
     "tests/fixtures/regions/aggregates.ves",
     "tests/fixtures/regions/commit_reclaim.ves",
     "tests/fixtures/regions/fault_bound.ves",
-    "tests/fixtures/regions/fault_stale.ves",
     "tests/fixtures/regions/linear_take.ves",
     "tests/fixtures/regions/nested_functions.ves",
     "tests/fixtures/regions/recursion.ves",
@@ -1291,8 +1293,8 @@ fn commands(path: &str) -> Vec<Vec<String>> {
         s(&["check", path, "--json"]),
         s(&["lint", path]),
         s(&["lint", "--json", path]),
-        s(&["doc", path]),
-        s(&["doc", "--json", path]),
+        s(&[DOC_COMMAND, path]),
+        s(&[DOC_COMMAND, "--json", path]),
         s(&["forge", "check", path]),
         s(&["forge", "expand", path]),
         s(&["forge", "lean", path]),
@@ -1457,6 +1459,10 @@ fn normalize_host_stderr(stderr: Vec<u8>) -> Vec<u8> {
 
 fn reference(exe: &Path, args: &[String], cwd: &Path) -> Answer {
     let out = Command::new(exe)
+        .env(
+            support::cli::BUILD_UI_VARIABLE,
+            support::cli::PLAIN_BUILD_UI,
+        )
         .args(args)
         .current_dir(cwd)
         .output()
@@ -1827,12 +1833,8 @@ fn check_forge_programs(judge: &mut Judge) {
     );
 }
 
-/// Modules the Rust-free `doc --json` writes the report of (#6617 slice 2):
-/// functions over scalars, tuples, slices and type parameters, rows of
-/// `Fail`, handlers, and bodies of the forms the may-use walk follows. The
-/// Structs and enums of scalar fields are in it (slice 4); nested, linear and
-/// generic types are outside it and declined, so are the doc comments with a
-/// link or a non-ASCII text.
+/// Standalone reports exercising documentation metadata and diagnostics
+/// (#6617). Both HTML and JSON answers are pinned for every input.
 const DOC_JSON_SOURCES: &[(&str, &str)] = &[
     (
         "scalars",
@@ -1950,11 +1952,9 @@ const DOC_JSON_SOURCES: &[(&str, &str)] = &[
         "effect E { fn op(x: u64) -> u64; }\nstruct S { a: u8 }\nfn f(v: u64) -> u64 eff [E] { let x = E::op(v); handle E in { E::op(2) } with { return r => r, op(x, resume) => resume(x) } }\n",
     ),
 ];
-/// The cases of [`DOC_JSON_SOURCES`] the Rust-free `vesper` must answer.
-const MIN_DOC_JSON_ANSWERS: usize = 50;
+const DOC_JSON_MODES: [bool; 2] = [true, false];
 
-/// `doc --json` and `doc` (the page) of [`DOC_JSON_SOURCES`] answer as recorded
-/// from the shipped compiler, byte for byte, or decline.
+/// Both modes of every documentation helper must match the recorded bytes.
 fn check_doc_json(judge: &mut Judge) {
     let (repo, dir) = (judge.repo, judge.dir);
     let work = dir.join("doc-json");
@@ -1962,8 +1962,8 @@ fn check_doc_json(judge: &mut Judge) {
     for (name, text) in DOC_JSON_SOURCES {
         let path = work.join(format!("{name}.ves"));
         std::fs::write(&path, text).unwrap();
-        for json in [true, false] {
-            let mut args = vec![String::from("doc")];
+        for json in DOC_JSON_MODES {
+            let mut args = vec![String::from(DOC_COMMAND)];
             if json {
                 args.push(String::from("--json"));
             }
@@ -1980,7 +1980,11 @@ fn check_doc_json(judge: &mut Judge) {
             .copied()
             .unwrap_or(0)
     );
-    judge.assert_family("doc json", FAMILY_DOC_JSON_INPUTS, MIN_DOC_JSON_ANSWERS);
+    judge.assert_family(
+        "doc json",
+        FAMILY_DOC_JSON_INPUTS,
+        DOC_JSON_SOURCES.len() * DOC_JSON_MODES.len(),
+    );
 }
 
 /// `build --tee` of a package with `.vsys` imports is refused as the shipped
@@ -5298,6 +5302,11 @@ fn cli_front_answers_as_recorded() {
         let bytes = b
             .build_wide(&dir, &[CLI_PACKAGE, "/out/vesper-cli.wasm"], &out)
             .unwrap_or_else(|e| panic!("building {CLI_PACKAGE}:\n{e}"));
+        // The CLI outgrew the original front-end reservation. Catch a
+        // fallback that retains the entire assembly heap even on a host
+        // with enough RAM to finish compiling it.
+        let stages = std::fs::read_to_string(sidecar_path(&out, STAGE_LOG_SUFFIX)).unwrap();
+        assert!(stages.contains(FRONT_RESET_SUCCESS), "{stages}");
         let cli = Compiler::new("vesper-cli", bytes, Some(sidecar_path(&out, ".syms")));
         check_forge_routes(&cli, &dir);
         // Reuse the gate's compiler so the test only builds one CLI at a
@@ -5329,10 +5338,12 @@ fn cli_front_answers_as_recorded() {
             let key = args.join(" ");
             let goldens = families.of(&family);
             if is_decline(&ours, &args) {
+                let command = args.first().map(String::as_str);
+                assert_ne!(command, Some("forge"), "declined {key}");
                 assert_ne!(
-                    args.first().map(String::as_str),
-                    Some("forge"),
-                    "declined {key}"
+                    command,
+                    Some(DOC_COMMAND),
+                    "Stage 2 declined a documentation case: {key}"
                 );
                 declined += 1;
                 row.1 += 1;

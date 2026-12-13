@@ -229,6 +229,7 @@ pub(crate) fn pass_text(p: Pass) -> &'static str {
         Pass::In => IN_KEYWORD,
         Pass::Inout => INOUT_KEYWORD,
         Pass::Sink => SINK_KEYWORD,
+        Pass::Escrow => "escrow",
         Pass::Out => "out",
     }
 }
@@ -1102,7 +1103,7 @@ pub fn search(query: &TextQuery, index: &SearchIndex) -> Vec<TextHit> {
 
 /// The page script: a line-for-line port of [`parse_text_query`] and
 /// [`search`] over the embedded index.
-pub const SEARCH_JS: &str = include_str!("search.js");
+pub const SEARCH_JS: &str = include_str!("../../../packages/vesper-doc/data/search.js");
 
 /// A self-contained search page. The index is embedded as JSON (no fetch, no
 /// network, works from `file://`); results link to `index_href#item-NAME`.
