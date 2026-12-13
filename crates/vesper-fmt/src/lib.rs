@@ -714,6 +714,9 @@ impl Line {
         let Some(weakest) = breaks.iter().map(|&(_, level)| level).min() else {
             return document.push(Doc::Concat(self.docs[start..end].to_vec()));
         };
+        // A head's `{` breaks with its arm's body, so that body stays in the
+        // arm's group.
+        let arm = trail.is_none();
         let mut segments = Vec::new();
         let mut operand = start;
         let mut child_breaks = 0;
@@ -730,14 +733,14 @@ impl Line {
                     &breaks[child_breaks..index],
                     None,
                 )?;
-                segments.push(layout_continuation(document, lead, rhs, weakest)?);
+                segments.push(layout_continuation(document, lead, rhs, weakest, arm)?);
             }
             lead = Some(self.docs[offset]);
             operand = offset + 1;
             child_breaks = index + 1;
         }
         let rhs = self.layout(document, operand, end, &breaks[child_breaks..], None)?;
-        segments.push(layout_continuation(document, lead, rhs, weakest)?);
+        segments.push(layout_continuation(document, lead, rhs, weakest, arm)?);
         segments.extend(trail);
         let concat = document.push(Doc::Concat(segments))?;
         document.push(Doc::Group(concat))
@@ -798,8 +801,9 @@ impl Chain {
         // holds a line break.
         let alone = match (chain.width, before_last) {
             (Some(w), Some(b)) => Some(
+                // The step's `.` follows the indent.
                 indent
-                    .checked_add(5)
+                    .checked_add(INDENT_WIDTH + 1)
                     .and_then(|i| i.checked_add(w - b))
                     .ok_or(Error::Overflow)?,
             ),
@@ -832,13 +836,22 @@ fn layout_continuation(
     lead: Option<DocId>,
     content: DocId,
     level: u8,
+    arm: bool,
 ) -> Result<DocId, Error> {
     if let Some(lead) = lead {
         let continuation = document.push(Doc::Concat(vec![lead, content]))?;
         if level == OR_PATTERN_PRECEDENCE {
+            // A pattern that breaks puts each alternative on its own line.
+            Ok(continuation)
+        } else if level == OR_LITERAL_PRECEDENCE {
             document.push(Doc::Group(continuation))
+        } else if level == ARM_BODY_PRECEDENCE && arm {
+            // An arm's body follows its `=>` whenever it fits there, also
+            // after a pattern that took more than one line (`| C => true,`).
+            let nest = document.push(Doc::Nest(INDENT_WIDTH, continuation))?;
+            document.push(Doc::Group(nest))
         } else {
-            document.push(Doc::Nest(4, continuation))
+            document.push(Doc::Nest(INDENT_WIDTH, continuation))
         }
     } else {
         Ok(content)
@@ -868,7 +881,12 @@ fn is_binary_operator(kind: K) -> bool {
 /// closure.
 const PIPE_PRECEDENCE: u8 = 6;
 const ARM_BODY_PRECEDENCE: u8 = 1;
+/// The columns a block, a delimited list or a continuation line indents by.
+const INDENT_WIDTH: usize = 4;
 const OR_PATTERN_PRECEDENCE: u8 = 13;
+/// The break level of a `|` between two literal alternatives (`103 | 104`),
+/// which fill their lines like a table instead of taking a line each.
+const OR_LITERAL_PRECEDENCE: u8 = 14;
 fn infix_precedence(kind: K) -> Option<u8> {
     Some(match kind {
         K::Or | K::Coalesce | K::RequireSome => 2,
@@ -1138,6 +1156,55 @@ fn grouping_paren(atoms: &[Piece<'_>], open: usize) -> bool {
     }
     false
 }
+fn is_literal(kind: K) -> bool {
+    matches!(
+        kind,
+        K::Int
+            | K::Float
+            | K::String
+            | K::Character
+            | K::Byte
+            | K::ByteString
+            | K::SuffixedInt
+            | K::SuffixedFloat
+            | K::True
+            | K::False
+    )
+}
+/// Whether the pattern `|` at `pipe` joins two alternatives that are each one
+/// literal, perhaps negated (`-1 | 0x7538`).
+fn literal_alternatives(atoms: &[Piece<'_>], pipe: usize) -> bool {
+    let kind = |at: usize| atoms.get(at).map(|a| (a.kind, a.pattern));
+    let bounds = |found: Option<(K, bool)>, open: K, close: K| {
+        found.is_none_or(|(k, pattern)| {
+            !pattern || matches!(k, K::Pipe | K::Comma) || k == open || k == close
+        })
+    };
+    // The alternative after the `|`.
+    let mut next = pipe + 1;
+    if kind(next).is_some_and(|(k, _)| k == K::Minus) {
+        next += 1;
+    }
+    if !kind(next).is_some_and(|(k, _)| is_literal(k))
+        || !bounds(kind(next + 1), K::RParen, K::RBracket)
+    {
+        return false;
+    }
+    // The alternative before it.
+    let Some(mut before) = pipe.checked_sub(2) else {
+        return false;
+    };
+    if !kind(before + 1).is_some_and(|(k, _)| is_literal(k)) {
+        return false;
+    }
+    if kind(before).is_some_and(|(k, _)| k == K::Minus) {
+        match before.checked_sub(1) {
+            Some(b) => before = b,
+            None => return true,
+        }
+    }
+    bounds(kind(before), K::LParen, K::LBracket)
+}
 /// Where a match arm's body that can stay on the `=>` line ends: the index of
 /// its closing delimiter and the number of `?` after it, when the body is one struct literal, call, method
 /// call, tuple or array (`Row { .. }`, `Some(f(x))`, `out.push(r)`, `(a, b)`,
@@ -1228,7 +1295,7 @@ fn hug_arm_body(
     // The body and its arm's comma on a line of their own.
     let comma = usize::from(next.is_some_and(|a| a.kind == K::Comma));
     let alone = indent
-        .checked_add(4)
+        .checked_add(INDENT_WIDTH)
         .and_then(|column| sum(offset + 1, line.docs.len(), column.checked_add(comma)?));
     if alone.is_some_and(|w| w <= DEFAULT_LINE_WIDTH) {
         return Ok(());
@@ -1722,6 +1789,8 @@ fn sequence<'a>(
             if or_pattern {
                 if matches!(spacing, Gap::Hard) {
                     spacing
+                } else if literal_alternatives(atoms, *pos) {
+                    Gap::Operator(OR_LITERAL_PRECEDENCE)
                 } else {
                     Gap::Operator(OR_PATTERN_PRECEDENCE)
                 }
@@ -1770,10 +1839,9 @@ fn sequence<'a>(
                 line_start = indent;
                 // A multi-line item is followed by one blank line, before the
                 // comments that lead the next item.
-                let after_item = items
-                    && previous_lines
-                    && current.in_item
-                    && !(current.kind == K::Comment && current.same_line);
+                // A comment after the item's `}` on its line moves to a
+                // line of its own too, so it is no exception.
+                let after_item = items && previous_lines && current.in_item;
                 item_fn = false;
                 // Keep at most one blank line where the source had one or more
                 // between two items; the bare newline leaves no indentation.
@@ -1918,7 +1986,7 @@ fn sequence<'a>(
             let inner_indent = if tagged == Tagged::Hug || overflow.is_some() || grouping {
                 indent
             } else {
-                indent.checked_add(4).ok_or(Error::Overflow)?
+                indent.checked_add(INDENT_WIDTH).ok_or(Error::Overflow)?
             };
             let inner = sequence(
                 atoms,
@@ -1981,7 +2049,7 @@ fn sequence<'a>(
                 let nest = if tagged == Tagged::Hug {
                     content
                 } else {
-                    document.push(Doc::Nest(4, content))?
+                    document.push(Doc::Nest(INDENT_WIDTH, content))?
                 };
                 let trail = document.push(if soft_block || hugged && !last_is_line_comment {
                     Doc::SoftLineOrSpace
