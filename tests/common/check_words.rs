@@ -787,8 +787,13 @@ const FLAG_VIEW_IN: u64 = 32;
 /// Instruction flag: an element view `try_get_mut` whose match binds `inout`
 /// (`F_VIEW_INOUT`).
 const FLAG_VIEW_INOUT: u64 = 64;
+const FLAG_PULSE_LEFT: u64 = 128;
+const FLAG_PULSE_RIGHT: u64 = 256;
 
 fn program_encodable(w: &World, p: &vesper::ir::Program) -> bool {
+    // Ownership only needs the Copy mode of named wide scalars. Keep
+    // refusing literal magnitudes that do not fit the wire format.
+    let encodable = |t: &Type| encodable_with(t, true);
     // Element view matches (#1173) travel as instruction flags
     // ([`FLAG_VIEW_IN`], [`FLAG_VIEW_INOUT`]).
     // Projected loans with per-leaf modes need a mode for each encoded path.
@@ -840,7 +845,7 @@ pub fn ir_input(w: &World, program: &vesper::ir::Program) -> Option<Vec<u8>> {
 /// measurement (tests/self_host_swap_inputs.rs); the IR check's answer is
 /// the same.
 pub fn ir_input_full(w: &World, program: &vesper::ir::Program) -> Option<Vec<u8>> {
-    if !program_encodable(w, program) || !w.types.values().all(encodable) {
+    if !program_encodable(w, program) || !w.types.values().all(|t| encodable_with(t, true)) {
         return None;
     }
     let mut e = Enc::default();
@@ -886,6 +891,10 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
     body.extend(nonlinear);
     body.push(program.functions.len() as u64);
     for f in program.functions.values() {
+        let pulse = w
+            .functions
+            .get(&f.name)
+            .and_then(vesper::ir_check::checked_pulse_sites);
         body.push(f.params.len() as u64);
         // A lent closure's body (§4.2, #1242) borrows its captures `in`.
         let lent = w.lent_closures.get(&f.name);
@@ -935,6 +944,14 @@ fn ir_body(e: &mut Enc, w: &World, program: &vesper::ir::Program) -> Vec<u64> {
             for i in &b.instructions {
                 let span = (i.span.start, i.span.end);
                 let mut flags = 0u64;
+                if let Some((left, right)) = pulse {
+                    if &i.span == left {
+                        flags |= FLAG_PULSE_LEFT;
+                    }
+                    if &i.span == right {
+                        flags |= FLAG_PULSE_RIGHT;
+                    }
+                }
                 if i.fallible || w.partial_ops.contains(&span) || w.overflow_ops.contains(&span) {
                     flags |= 1;
                 }
@@ -1224,7 +1241,7 @@ impl WorldLog {
 
     /// Whether every field type of ADT `name` can be encoded, `i128` and
     /// `u128` included (memoized with its record). An IR part also passes
-    /// `program_encodable`, which refuses wide fields.
+    /// `program_encodable`, which also checks the parameters and instructions.
     fn adt_record(&mut self, w: &World, name: &str) -> bool {
         if let Some(r) = self.adts.get(name) {
             return r.is_some();
@@ -1355,8 +1372,7 @@ impl WorldLog {
             // swap interned since go first.
             return self.part(w, cur, Adts::Only(&BTreeSet::new()), false, |_| vec![i]);
         }
-        // Layout answers for `i128`/`u128` too (#1329); the IR check's
-        // parts stay narrow through `program_encodable`.
+        // Layout answers for `i128`/`u128` too (#1329).
         if !encodable_with(ty, true) {
             return None;
         }
