@@ -80,23 +80,37 @@ theme.onclick = () => {
 const menu = one('.menu');
 const topics = one('#topics');
 const mobile = matchMedia('(max-width: 880px)');
+function revealCurrent(container) {
+  const active = container.querySelector('[aria-current]');
+  if (!active || !active.offsetHeight) return;
+  const top = active.offsetTop - container.scrollTop;
+  if (top < 0 || top + active.offsetHeight > container.clientHeight) {
+    container.scrollTop = active.offsetTop - container.clientHeight / 2;
+  }
+}
 function toggleMenu(open) {
   topics.classList.toggle('open', open);
+  if (open) revealCurrent(topics);
   menu.setAttribute('aria-expanded', open);
   menu.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
   menu.replaceChildren(icon(open ? 'close' : 'menu'));
   one('main').inert = one('.rail').inert = open;
 }
 menu.onclick = () => toggleMenu(!topics.classList.contains('open'));
-mobile.onchange = () => toggleMenu(false);
+mobile.onchange = () => {
+  toggleMenu(false);
+  revealCurrent(topics);
+};
+revealCurrent(topics);
 document.addEventListener('click', event => {
   const path = event.composedPath();
   if (topics.classList.contains('open') && !path.includes(topics) && !path.includes(menu)) toggleMenu(false);
 });
 
+const rail = one('.rail');
 const headings = [one('#main'), ...all('article h2[id]:not(#overview)')];
 const outline = headings.map((heading, index) => {
-  const label = index ? heading.textContent.split('. ')[0] : 'Overview';
+  const label = index ? heading.textContent.replace(/^(Part [IVX]+)\. .*/, '$1') : 'Overview';
   const link = element('a', '', label);
   link.href = '#' + heading.id;
   one('.outline').append(link);
@@ -109,19 +123,18 @@ function updateOutline() {
   const anchor = headings.findIndex(h => '#' + h.id === location.hash && h.getBoundingClientRect().top >= header);
   const lastVisible = anchor >= 0 ? anchor : headings.length - 1;
   const position = bottom && window.scrollY ? lastVisible : Math.max(0, current);
-  for (const [i, link] of outline.entries()) {
-    if (i === position) link.setAttribute('aria-current', 'location');
-    else link.removeAttribute('aria-current');
-  }
+  if (outline[position].hasAttribute('aria-current')) return;
+  rail.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  outline[position].setAttribute('aria-current', 'location');
+  revealCurrent(rail);
 }
 window.addEventListener('scroll', updateOutline, { passive: true });
 window.addEventListener('hashchange', updateOutline);
-window.addEventListener('resize', updateOutline);
+window.addEventListener('resize', () => {
+  updateOutline();
+  revealCurrent(rail);
+});
 updateOutline();
-const active = topics.querySelector('[aria-current]');
-if (active && active.offsetTop + active.offsetHeight > topics.clientHeight) {
-  topics.scrollTop = active.offsetTop - topics.clientHeight / 2;
-}
 
 const search = one('#search');
 const input = search.querySelector('input');

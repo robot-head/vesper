@@ -23,11 +23,17 @@ The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML s
 ## Write a page
 
 - Edit [index.html](index.html) for the introduction, shared layout, and sidebar order. Each sidebar link corresponds to an HTML fragment under [pages](pages/) except the introduction. Examples and Playground use the same layout and appear in the top navigation.
-- Start a fragment with one `h1` and a `p` with class `lead`. Give each `h2` a unique, stable `id` for the page outline and search results. Write links relative to the site root without a leading slash.
+- Start a guide with one `h1` and a `p` with class `lead`. Give each `h2` a unique, stable `id` for the page outline and search results. Write links relative to the published page without a leading slash.
 - Wrap listings in `<pre><code>…</code></pre>`. Add `data-file="name.ves"` to the `pre` for a named Vesper listing. Add `data-output="42"` for a runnable example whose expected value is 42. Escape HTML characters in the code.
 - Add moves to [redirects.txt](redirects.txt) with the old path and destination separated by a space. Keep fragments on the destination where appropriate.
 
-The tests check example output, browser compiler regressions, documentation links, search targets, specification coverage, and the sitemap. The language and library specification lives in [docs/manuscript](../docs/manuscript/) and requires owner review for changes.
+## Maintain the chapter pages
+
+Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). The build takes each title and chapter body from the same Typst export as `docs/reference.html`. It promotes section headings for the page outline and indexes the text of each section once. Cross-references to later chapters and appendices open the full edition.
+
+Edit the [chapter introductions](pages/docs/) to help readers find a rule or follow an example. Start each introduction with a `p` of class `lead` and link to every numbered section. Use the original labels from [content.typ](../docs/manuscript/content.typ). For example, section 6.5 uses `#ch-fission-5`. Links from a chapter to a guide use a relative path such as `../effects.html`.
+
+The tests compare each chapter with the full edition and check introduction links, search targets, the sitemap, runnable examples, and browser compiler regressions. The language and library specification lives in [docs/manuscript](../docs/manuscript/) and requires owner review for changes.
 
 ## Assets
 

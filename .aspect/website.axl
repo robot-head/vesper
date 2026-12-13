@@ -4,7 +4,14 @@ load("./lib/process.axl", "capture", "check", "root_path")
 
 _DOMAIN = "https://vesper-lang.org/"
 _HOME = "index.html"
-_REFERENCE = "docs/reference.html"
+_DOCS = "docs/"
+_REFERENCE_FILE = "reference.html"
+_REFERENCE = _DOCS + _REFERENCE_FILE
+_CHAPTER_PREFIX = _DOCS + "chapter-"
+_PART_HEADING = '<h2 id="'
+_CHAPTER_HEADING = '<h3 id="'
+_SECTION_HEADING = '<h4 id="'
+_LOCAL_LINK = '<a href="#'
 _STAGE2 = "target/vesper-tour-stage2.wasm"
 _ASSETS = ["site.css", "site.js", "theme.js", "tour-worker.js", "tour-wasm.js", "vesper.webp", "favicon.svg", "vesper-specification.pdf", "robots.txt", "CNAME"]
 _EXAMPLES = ["transaction.ves", "checked_math.ves", "projections.ves"]
@@ -35,7 +42,8 @@ def _pager(nav, page):
         if current + offset >= 0 and current + offset < len(order):
             url = order[current + offset]
             title = nav.get(url) or url.removesuffix(".html").capitalize()
-            links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, url, title))
+            target = "../" + url if page.startswith(_DOCS) else url
+            links.append('<a rel="%s" data-icon="%s" href="%s">%s</a>' % (rel, icon, target, title))
     return "".join(links)
 
 def _page(template, nav, page, article, extra_style = ""):
@@ -48,36 +56,93 @@ def _page(template, nav, page, article, extra_style = ""):
         old_description = _between(before, 'name="description" content="', '"')
         before = before.replace(old_description, description).replace(_DOMAIN, _DOMAIN + page)
         before = before.replace(_CURRENT, "")
-        active = page if page in _TOP_LEVEL else _HOME
-        before = before.replace('<a href="%s">' % active, '<a href="%s"%s>' % (active, _CURRENT), 1)
+        if page not in _TOP_LEVEL:
+            before = before.replace('<a href="%s">' % _HOME, '<a href="%s"%s>' % (_HOME, _CURRENT), 1)
         topic = "specification.html" if page == _REFERENCE else page
-        link = '<a href="%s" data-icon=' % topic
-        before = before.replace(link, '<a href="%s"%s data-icon=' % (topic, _CURRENT))
+        link = '<a href="%s"' % topic
+        before = before.replace(link, link + _CURRENT)
         after = after.replace("website/index.html", "website/pages/" + page)
 
-    if page == _REFERENCE:
+    if page.startswith(_DOCS):
         # Only the template's local resources need a parent-directory prefix.
         for attr in ['href="', 'src="']:
             before = before.replace(attr, attr + "../").replace(attr + "../https:", attr + "https:").replace(attr + "../#", attr + "#")
         before = before.replace("</head>", extra_style + "</head>")
-        after = after.replace("edit/main/website/pages/" + page, "blob/main/docs/manuscript/content.typ").replace("Edit this page", "View source")
-        return before + '<article class="spec">' + article + "</article>" + after
+        if page == _REFERENCE:
+            after = after.replace("edit/main/website/pages/" + page, "blob/main/docs/manuscript/content.typ").replace("Edit this page", "View source")
+        else:
+            after = after.replace("Edit this page", "Edit the introduction")
 
     pager = '<nav class="pager" aria-label="Page navigation">'
     after = after.replace(pager, pager + _pager(nav, page))
-    return before + "<article>" + article + "</article>" + after
+    opening = '<article class="spec">' if page.startswith(_DOCS) else "<article>"
+    return before + opening + article + "</article>" + after
 
 def _topics(page, article):
     sections = article.split('<h2 id="')
     title = _between(article, "<h1>", "</h1>")
-    entries = [{"title": title, "section": "Vesper documentation", "text": _plain(sections[0]), "url": page}]
+    category = "Vesper documentation"
+    if page.startswith(_CHAPTER_PREFIX):
+        # A search for "Chapter 4" should rank the chapter above section 3.4.
+        title = "Chapter " + title
+        category = "Draft specification"
+    entries = [{"title": title, "section": category, "text": _plain(sections[0]), "url": page}]
     for section in sections[1:]:
         anchor, _, content = section.partition('">')
         heading, _, body = content.partition("</h2>")
         entries.append({"title": _plain(heading), "section": title, "text": _plain(body), "url": page + "#" + anchor})
     return entries
 
-def _reference(ctx, root, topics):
+def _chapter_article(chapter, guide, destinations):
+    anchor, title, body = chapter
+    # Promote the section headings, preserving Typst's IDs and inline markup.
+    for old, new in [("h4", "h2"), ("h5", "h3"), ("h6", "h4")]:
+        body = body.replace("<" + old, "<" + new).replace("</" + old + ">", "</" + new + ">")
+
+    # Keep local jumps on this page and leave SVG glyph references alone.
+    links = body.split(_LOCAL_LINK)
+    for i in range(1, len(links)):
+        target = links[i].partition('"')[0]
+        page = destinations.get(target, _REFERENCE_FILE)
+        prefix = "" if page == destinations[anchor] else page
+        links[i] = '<a href="' + prefix + "#" + links[i]
+    return """<header id="%s">
+<div class="chapter-source"><a href="../specification.html">Draft specification</a> · <a href="%s#%s">Full text</a> · <a href="../vesper-specification.pdf">PDF</a></div>
+<h1>%s</h1>
+%s</header>
+<div class="chapter-body">%s</div>""" % (anchor, _REFERENCE_FILE, anchor, title, guide, "".join(links))
+
+def _chapters(body, nav, topics):
+    # The printed numbers and label suffixes diverge after Chapter 5.
+    pages = {int(page.removeprefix(_CHAPTER_PREFIX).removesuffix(".html")): page for page in nav if page.startswith(_CHAPTER_PREFIX)}
+    chapters = {}
+    destinations = {}
+    for chapter in body.split(_CHAPTER_HEADING)[1:]:
+        anchor, _, content = chapter.partition('">')
+        heading, _, text = content.partition("</h3>")
+        title = _plain(heading)
+        number = title.partition(". ")[0]
+        if number.isdigit() and int(number) in pages:
+            page = pages[int(number)]
+            # A part introduction falls between the last chapter and the next h3.
+            text = text.partition(_PART_HEADING)[0]
+            chapters[page] = (anchor, heading, text)
+            filename = page.removeprefix(_DOCS)
+            destinations[anchor] = filename
+            for label in text.split(' id="')[1:]:
+                destinations[label.partition('"')[0]] = filename
+            continue
+        # Standalone chapters use the normal full-text guide index instead.
+        topics.append({"title": title, "section": "Specification", "url": _REFERENCE + "#" + anchor, "text": ""})
+        for section in content.split(_SECTION_HEADING)[1:]:
+            section_id, _, heading = section.partition('">')
+            topics.append({"title": _plain(heading.partition("</h4>")[0]), "section": title, "url": _REFERENCE + "#" + section_id, "text": ""})
+    for page in pages.values():
+        if page not in chapters:
+            fail("No matching manuscript chapter for %s" % page)
+    return chapters, destinations
+
+def _reference(ctx, root):
     typst = ctx.std.env.var("TYPST_BIN") or "typst"
     html = capture(ctx, typst, ["compile", "--format", "html", "--features", "html", "--ignore-system-fonts", "--root", ".", "docs/manuscript/web.typ", "-"], root)
     body = _between(html, "<body>", "</body>")
@@ -89,14 +154,6 @@ def _reference(ctx, root, topics):
             frame = frame.replace(marker, marker + "frame-%d-" % i)
         frames[i] = frame + "</svg>" + tail
     body = "<svg".join(frames)
-    chapters = body.split('<h3 id="')[1:]
-    for chapter in chapters:
-        anchor, _, content = chapter.partition('">')
-        title = _plain(content.partition("</h3>")[0])
-        topics.append({"title": title, "section": "Specification", "url": _REFERENCE + "#" + anchor, "text": ""})
-        for section in content.split('<h4 id="')[1:]:
-            section_id, _, heading = section.partition('">')
-            topics.append({"title": _plain(heading.partition("</h4>")[0]), "section": title, "url": _REFERENCE + "#" + section_id, "text": ""})
     intro = """<h1>Vesper language and platform specification</h1>
 <p class="lead">This draft covers the language and libraries, including proposed features. See the <a href="../specification.html">reading guide</a> or <a href="../vesper-specification.pdf">download the PDF</a>.</p>"""
     return intro + body, "<style>" + _between(html, "<style>", "</style>") + "</style>"
@@ -121,7 +178,8 @@ def _build(ctx: TaskContext) -> int:
     template = fs.read_to_string(site + "/" + _HOME)
     nav = _navigation(template)
     topics = []
-    reference, style = _reference(ctx, root, topics)
+    reference, style = _reference(ctx, root)
+    chapters, destinations = _chapters(reference, nav, topics)
 
     out = site + "/dist"
     if fs.exists(out):
@@ -141,7 +199,9 @@ def _build(ctx: TaskContext) -> int:
     guides = []
     for page in pages:
         article = _between(template, "<article>", "</article>") if page == _HOME else fs.read_to_string(site + "/pages/" + page)
-        fs.write(out + "/" + page, _page(template, nav, page, article))
+        if page in chapters:
+            article = _chapter_article(chapters[page], article, destinations)
+        fs.write(out + "/" + page, _page(template, nav, page, article, style if page in chapters else ""))
         guides.extend(_topics(page, article))
     fs.write(out + "/" + _REFERENCE, _page(template, nav, _REFERENCE, reference, style))
     fs.write(out + "/search.json", json.encode(guides + topics))
