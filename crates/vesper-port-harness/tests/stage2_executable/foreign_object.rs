@@ -196,9 +196,13 @@ fn sh7_compares_relocations_and_external_symbols_across_code_layouts() {
 #[test]
 fn sh7_requires_a_target_specific_main_definition() {
     let object = fixture("main", 8, None);
-    require_function(X86_LINUX, &object, "main").unwrap();
-    assert!(require_function(ARM_LINUX, &object, "main").is_err());
-    assert!(require_function(X86_MAC, &object, "main").is_err());
+    for target in HOSTED_TARGETS {
+        assert_eq!(
+            require_function(target, &object, "main").is_ok(),
+            target == X86_LINUX,
+            "{target}"
+        );
+    }
     let import = fixture("other", 8, Some("main"));
     assert!(require_function(X86_LINUX, &import, "main").is_err());
 }

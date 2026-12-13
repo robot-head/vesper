@@ -1,8 +1,8 @@
 //! `!?` constructs a Result from the Option payload. Inlining can hide a
 //! mistaken load through that scalar payload, so link and run every mode.
 use super::{
-    Backend, EMIT_OBJECT, OPTIMIZER_FLAGS, TRIPLE, checked, compare_emitted_main, compilers,
-    fixtures, run,
+    Backend, EMIT_OBJECT, OPTIMIZER_FLAGS, OUTPUT_FLAG, TRIPLE, checked, compare_emitted_main,
+    compilers, fixtures, run,
 };
 use std::{path::Path, process::Command};
 
@@ -20,7 +20,7 @@ pub(super) fn compare_objects(candidate: &Path, reference: &Path) -> usize {
                     .args(["emit", "--emit", EMIT_OBJECT, "--target", TRIPLE])
                     .args(*flags)
                     .arg(&package)
-                    .arg("-o")
+                    .arg(OUTPUT_FLAG)
                     .arg(&object),
             )
             .unwrap();
@@ -33,7 +33,8 @@ pub(super) fn compare_objects(candidate: &Path, reference: &Path) -> usize {
         compared += 1;
     }
     assert!(compared > 0);
-    compared
+    build_unoptimized(candidate, reference);
+    compared + 1
 }
 
 #[test]
@@ -42,6 +43,10 @@ fn sh7_unoptimized_option_payload() {
         return;
     }
     let (candidate, reference) = compilers::qualified_compilers();
+    build_unoptimized(candidate, reference);
+}
+
+fn build_unoptimized(candidate: &Path, reference: &Path) {
     let scratch = tempfile::tempdir().unwrap();
     let package = fixtures().join(PACKAGE);
     // The Some branch contributes 20 without evaluating the fallback. The
@@ -53,7 +58,7 @@ fn sh7_unoptimized_option_payload() {
             Command::new(compiler)
                 .args(["build", "--no-opt", "--target", TRIPLE])
                 .arg(&package)
-                .arg("-o")
+                .arg(OUTPUT_FLAG)
                 .arg(&exe),
         )
         .unwrap();
