@@ -10,9 +10,14 @@ import { evaluate } from '../tour-wasm.js';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
 const wasm = resolve(dist, 'vesper-tour.wasm');
+const referenceFile = 'docs/reference.html';
+const glossaryFile = 'glossary.html';
 const chapterPageCount = 12;
+const chapterSectionCount = 68;
 const chapterNumberWidth = 2;
 const chapterFile = number => `docs/chapter-${String(number).padStart(chapterNumberWidth, '0')}.html`;
+const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
+const topicByUrl = new Map(topics.map(topic => [topic.url, topic]));
 const pages = new Map();
 for (const file of await readdir(dist, { recursive: true })) {
   if (!file.endsWith('.html')) continue;
@@ -80,8 +85,10 @@ test('all links, assets and section targets resolve', async () => {
     for (const [, url] of source.matchAll(/(?:href|src)="([^"]+)"/g)) await validate(file, url);
     for (const [, target] of source.matchAll(/aria-controls="([^"]+)"/g)) assert(ids.has(target));
   }
-  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
-  for (const { url } of topics) await validate('index.html', url);
+  for (const { url, sourceUrl } of topics) {
+    await validate('index.html', url);
+    if (sourceUrl) await validate('index.html', sourceUrl);
+  }
   const sitemap = await readFile(resolve(dist, 'sitemap.xml'), 'utf8');
   for (const [file, { source }] of pages) {
     if (source.includes('http-equiv="refresh"')) continue;
@@ -95,53 +102,174 @@ test('all links, assets and section targets resolve', async () => {
 
 test('the HTML and PDF specifications are available', async () => {
   const manuscript = await readFile(resolve(root, '../docs/manuscript/content.typ'), 'utf8');
-  const reference = pages.get('docs/reference.html');
+  const reference = pages.get(referenceFile);
   const listings = manuscript.match(/^```[^\r\n]*\r?$/gm).length / 2;
   assert.equal(reference.source.match(/<pre\b/g).length, listings);
   assert.equal(reference.source.match(/class="infer-rule"/g).length, manuscript.match(/^#_infer\(/gm).length);
   assert(reference.source.includes('<table>') && reference.source.includes('<math>'));
-  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
+  let guideSections = 0;
   for (const [, heading, id] of manuscript.matchAll(/^=== (.+)\r?\n<([\w:-]+)>/gm)) {
     assert(reference.ids.has(id), id);
     const chapter = heading.split('.')[0];
     const dedicated = Number(chapter) <= chapterPageCount;
-    const file = dedicated ? chapterFile(chapter) : 'docs/reference.html';
+    const file = dedicated ? chapterFile(chapter) : referenceFile;
     const results = topics.filter(t => t.url.endsWith('#' + id));
     assert.deepEqual(results.map(t => t.url), [file + '#' + id], id);
-    if (dedicated) {
-      const intro = pages.get(file).source.split('<div class="chapter-body">')[0];
-      assert(intro.includes(`href="#${id}"`), `Missing introduction link to ${id} in ${file}`);
-      assert(results[0].text.trim(), `Missing search text for ${id}`);
-    }
+    if (dedicated) guideSections++;
   }
-  assert(topics.some(t => t.url === 'docs/chapter-06.html#ch-fission-5' && t.text.includes('RdmaWindowTicket')));
+  assert.equal(guideSections, chapterSectionCount);
+  const example = topicByUrl.get('docs/chapter-06.html#ch-fission-5');
+  const sourceIdentifier = 'RdmaWindowTicket';
+  assert(example?.source?.includes(sourceIdentifier), 'Search must include identifiers from the specification');
+  assert(!example.text.includes(sourceIdentifier), 'Keep the guide and the specification separate in search');
   const pdf = await readFile(resolve(dist, 'vesper-specification.pdf'));
   assert(pdf.subarray(0, 5).equals(Buffer.from('%PDF-')));
 });
 
-test('chapter pages preserve the complete text, examples and rules from the HTML specification', async () => {
-  const reference = pages.get('docs/reference.html').source;
+// Compare the rendered markup exactly, except for the guide's added links and
+// heading levels. Keep the original links, listings, MathML and SVG intact.
+function originalMarkup(html) {
+  const headingLevels = { h4: 'h5', h5: 'h6' };
+  return html.replace(/<a class="term" href="[^"]+">(.*?)<\/a>/gs, '$1')
+    .replace(/<figure class="infer-rule" id="rule-[\w-]+">/g, '<figure class="infer-rule">')
+    .replace(/<a href="(?:chapter-\d+|reference)\.html#/g, '<a href="#')
+    .replace(/(<\/?)(h[45])\b/g, (_, tag, level) => tag + headingLevels[level]);
+}
+
+function searchText(html) {
+  return html.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim()
+    .replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&#124;', '|');
+}
+
+// A failed equality assertion on a chapter can otherwise print thousands of lines.
+function compareContent(actual, expected, location) {
+  assert(actual, `Missing content at ${location}`);
+  if (actual === expected) return;
+  let offset = 0;
+  while (actual[offset] === expected[offset]) offset++;
+  const excerptLength = 60;
+  const excerpt = text => JSON.stringify(text.slice(offset, offset + excerptLength));
+  assert.fail(`${location} differs at offset ${offset}. Expected ${excerpt(expected)}, got ${excerpt(actual)}`);
+}
+
+test('each chapter and section pairs an indexed guide with its complete specification', () => {
+  const reference = pages.get(referenceFile).source;
   const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];
-  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
-  const chapters = reference.matchAll(/<h3 id="([^"]+)">([\s\S]*?)<\/h3>([\s\S]*?)(?=<h[23]\b)/g);
-  const headings = { h4: 'h2', h5: 'h3', h6: 'h4' };
+  const chapters = reference.matchAll(/<h3 id="[^"]+">.*?(?=<h[23]\b)/gs);
   for (let number = 1; number <= chapterPageCount; number++) {
     const file = chapterFile(number);
-    const [, id, title, original] = chapters.next().value;
+    const chapter = chapters.next().value?.[0];
+    assert(chapter && pages.has(file), `Missing chapter ${number}`);
     const { source, ids } = pages.get(file);
-    assert(ids.has(id) && title.startsWith(number + '. ') && source.includes(`<h1>${title}</h1>`), file);
-    assert.equal(topics.find(t => t.url === file)?.title, 'Chapter ' + title, file);
     assert(source.includes(`href="../${file}" aria-current="page"`), file);
     assert(guide.includes(`href="${file}"`), file);
-    const body = source.match(/<div class="chapter-body">([\s\S]*?)<\/div>\s*<\/article>/)?.[1];
-    assert(body, file);
-    const expected = original.replace(/(<\/?)(h[456])\b/g, (_, tag, level) => tag + headings[level]);
-    const actual = body.replace(/<a href="(?:chapter-\d+|reference)\.html#/g, '<a href="#');
-    assert.equal(actual, expected, file);
+    const article = source.match(/<article class="spec">(.*?)<\/article>/s)?.[1];
+    assert(article, file);
+    const lessons = article.split(/(?=<h2 id=")/);
+    const sections = [...chapter.matchAll(/<h[34] id="([^"]+)">(.*?)<\/h[34]>(.*?)(?=<h4 id="|$)/gs)];
+    assert.equal(lessons.length, sections.length, `Section count in ${file}`);
+    for (const [index, [, id, title, body]] of sections.entries()) {
+      const url = index ? `${file}#${id}` : file;
+      const lesson = lessons[index];
+      const note = lesson.match(/<details class="source-note" id="([^"]+)"><summary>[^<]+<\/summary><div class="source-text">(.*)<\/div><\/details>\s*$/s);
+      assert(note, `Missing expandable specification at ${url}`);
+      assert.equal(note[1], 'spec-' + id, url);
+      compareContent(originalMarkup(note[2]), `<h3>${title}</h3>${body}`, url);
+
+      const explanation = lesson.slice(0, note.index);
+      const heading = explanation.match(/<h[12](?: id="([^"]+)")?>([^<]+)<\/h[12]>/);
+      assert(heading && ids.has(id), `Missing guide heading at ${url}`);
+      if (index) assert.equal(heading[1], id, url);
+      assert(heading[2].startsWith(title.split(' ')[0] + ' '), `Wrong section number at ${url}`);
+      assert.notEqual(heading[2], searchText(title), `Use a reader-facing heading at ${url}`);
+      const prose = explanation.slice(heading.index + heading[0].length);
+      const paragraphs = [...prose.matchAll(/<(p|li)\b[^>]*>(.*?)<\/\1>/gs)].filter(([, , text]) => searchText(text));
+      assert(paragraphs.length, `Missing explanation at ${url}`);
+      if (index) assert(paragraphs.length > 1 && prose.includes('<a '), `Missing supporting text or links at ${url}`);
+
+      const topic = topicByUrl.get(url);
+      assert.equal(topic?.title, (index ? '' : 'Chapter ') + heading[2], url);
+      compareContent(topic.text, searchText(index ? prose : explanation), `Guide index for ${url}`);
+      assert.equal(topic.sourceUrl, file + '#' + note[1], url);
+      compareContent(topic.source, searchText(note[2]), `Specification index for ${url}`);
+    }
   }
   const fission = pages.get(chapterFile(6)).source;
   assert(fission.includes('href="chapter-08.html#ch-7-5"'));
   assert(fission.includes('href="reference.html#ch-34-2"'));
+});
+
+test('every named rule links its explanation and formula in both directions', () => {
+  const guide = 'rules.html';
+  const { source } = pages.get(guide);
+  const ruleNames = new Set();
+  for (let number = 1; number <= chapterPageCount; number++) {
+    const file = chapterFile(number);
+    const formulas = pages.get(file).source.matchAll(/<figure class="infer-rule" id="([^"]+)"><figcaption><a class="term" href="([^"]+)">(\[[\w-]+\])<\/a><\/figcaption>/g);
+    for (const [, id, back, name] of formulas) {
+      assert(!ruleNames.has(name), name);
+      ruleNames.add(name);
+      const formula = file + '#' + id;
+      const explanation = guide + '#' + id;
+      assert.equal(back, '../' + explanation);
+      assert.equal(topicByUrl.get(formula)?.title, name);
+      const topic = topicByUrl.get(explanation);
+      assert.equal(topic?.title, name);
+      assert(topic.text.replace(name, '').trim(), 'Missing explanation of ' + name);
+      assert(source.includes('<li id="' + id + '"><a class="term" href="' + formula + '"><code>' + name + '</code></a>'), formula);
+    }
+  }
+  assert.equal(ruleNames.size, source.match(/<li id="rule-/g).length);
+});
+
+test('glossary definitions are searchable and linked from prose without nesting links', async () => {
+  const glossary = pages.get(glossaryFile)?.source;
+  assert(glossary, 'Missing glossary');
+  const codeLinks = JSON.parse(await readFile(resolve(dist, 'definitions.json'), 'utf8'));
+  const terms = new Map();
+  const definitions = glossary.matchAll(/<dt id="([^"]+)"([^>]*)>([^<]+)<\/dt>\s*<dd>(.*?)<\/dd>/gs);
+  for (const [, id, attributes, title, definition] of definitions) {
+    const url = glossaryFile + '#' + id;
+    const topic = topicByUrl.get(url);
+    assert.equal(topic?.title, title, url);
+    compareContent(topic.text, searchText(definition), url);
+    for (const [, names] of attributes.matchAll(/data-(?:also|code)="([^"]+)"/g)) {
+      for (const name of names.split('|')) {
+        assert(topic.aliases?.includes(searchText(name)), `Missing search alias ${name} at ${url}`);
+      }
+    }
+    for (const name of attributes.match(/data-code="([^"]+)"/)?.[1].split('|') || []) {
+      assert.equal(codeLinks[searchText(name)], id, name);
+    }
+    terms.set(id, new Set(topic.aliases.map(alias => alias.toLowerCase())));
+  }
+  assert(terms.size > 0, 'Missing glossary definitions');
+  assert.equal(terms.size, glossary.match(/<dt\b/g).length, 'Every glossary entry needs a definition');
+  const missing = new Set();
+  for (const [file, { source }] of pages) {
+    if (file === referenceFile) continue;
+    const prose = source.replace(/<pre\b[^>]*>.*?<\/pre>/gs, '');
+    for (const [, id, label] of prose.matchAll(/<a class="term" href="(?:\.\.\/)?glossary\.html#([^"]+)">(.*?)<\/a>/gs)) {
+      const term = searchText(label);
+      assert(terms.get(id)?.has(term.toLowerCase()), `Wrong definition #${id} for ${term} in ${file}`);
+    }
+    let link;
+    for (const [tag, code] of prose.matchAll(/<\/?a\b[^>]*>|<code\b[^>]*>(.*?)<\/code>/gs)) {
+      if (tag === '</a>') {
+        assert(link, `Unexpected closing link in ${file}`);
+        link = undefined;
+      } else if (code !== undefined) {
+        if (!link && !/^-?\d+$/.test(code)) missing.add(`${file} — ${code}`);
+      } else {
+        assert(!link, `Nested links in ${file}: ${link} and ${tag}`);
+        link = tag.match(/href="([^"]+)"/)?.[1];
+        assert(link, `Missing link target in ${file}`);
+      }
+    }
+    assert(!link, `Unclosed link in ${file}: ${link}`);
+  }
+  const exampleLimit = 10;
+  assert(!missing.size, `${missing.size} unlinked identifiers\n${[...missing].slice(0, exampleLimit).join('\n')}`);
 });
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));

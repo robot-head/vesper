@@ -29,11 +29,15 @@ The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML s
 
 ## Maintain the chapter pages
 
-Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). The build takes each title and chapter body from the same Typst export as `docs/reference.html`. It promotes section headings for the page outline and indexes the text of each section once. Cross-references to later chapters and appendices open the full edition.
+Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). Each section starts with an explanation and a practical example. A disclosure below it contains the original text, rules, tables and code from the same Typst export as `docs/reference.html`. Search favors definitions and guides. A match found only in the specification opens the relevant disclosure.
 
-Edit the [chapter introductions](pages/docs/) to help readers find a rule or follow an example. Start each introduction with a `p` of class `lead` and link to every numbered section. Use the original labels from [content.typ](../docs/manuscript/content.typ). For example, section 6.5 uses `#ch-fission-5`. Links from a chapter to a guide use a relative path such as `../effects.html`.
+Start each [chapter guide](pages/docs/) with a numbered `h1` and a `p` of class `lead`. Give every numbered section an `h2` with its original label from [content.typ](../docs/manuscript/content.typ), in order. The build supplies section numbers. For example, link to `chapter-06.html#ch-fission-5` for the explanation in section 6.5. A citation to `reference.html#ch-fission-5` in a chapter opens the corresponding specification text in place. Later chapters and appendices open in the full edition.
 
-The tests compare each chapter with the full edition and check introduction links, search targets, the sitemap, runnable examples, and browser compiler regressions. The language and library specification lives in [docs/manuscript](../docs/manuscript/) and requires owner review for changes.
+Use `code` for identifiers. Link example names to their definitions. For recurring concepts, add a `dt` with a unique ID and a plain title to the [glossary](pages/glossary.html), followed by a `dd` explaining the term. Use `data-also` for alternative phrases or plurals and `data-code` for exact code spellings. Separate entries with `|`. The [linker](../.aspect/lib/website-links.axl) prefers longer phrases and preserves explicit links. The site also uses these names to link tokens in code examples.
+
+Explain each named inference rule in [Reading the rules](pages/rules.html). Use the name in brackets inside `code` and give the list item an ID such as `rule-T-Let`. The build links the name to its formula and the caption back to its explanation.
+
+The tests compare each chapter with the full edition and check glossary entries, identifier links, search targets, the sitemap, runnable examples and browser compiler regressions. The language and library specification lives in [docs/manuscript](../docs/manuscript/) and requires owner review for changes.
 
 ## Assets
 
