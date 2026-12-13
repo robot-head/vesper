@@ -40,6 +40,13 @@ const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
 const NO_LOAN_PASS: u8 = 255;
+
+enum JoinStep: _ {
+    Advance = 0,
+    Insert = 1,
+    Keep = 2,
+    Update = 3,
+}
 const TERM_RETURN: u8 = 0;
 const TERM_JUMP: u8 = 1;
 const TERM_BRANCH: u8 = 2;
@@ -256,6 +263,10 @@ const F_NEVER: u64 = 16;
 // the match binds it `in` (or `inout` for `try_get_mut`).
 const F_VIEW_IN: u64 = 32;
 const F_VIEW_INOUT: u64 = 64;
+// Supplied together only for a structurally verified Pulse::scope whose
+// caller has checked the joint row. Standalone callers without proof set neither.
+const F_PULSE_LEFT: u64 = 128;
+const F_PULSE_RIGHT: u64 = 256;
 
 pub copy struct Inst {
     dest: u32,
@@ -1129,22 +1140,25 @@ impl State {
         self.values.try_get(i).unwrap_or(NOVAL)
     }
 
-    // Scalar queries release the temporary record on the Stage 2 heap.
-    fn value_id(in self, i: u64) -> u32 {
-        self.val_at(i).id
-    }
-
     fn has_loan(in self, i: u64) -> bool {
         let val = self.val_at(i);
         val.loan_pass != NO_LOAN_PASS && !val.consumed
     }
 
-    fn same_consumption(in self, i: u64, in other: State, j: u64) -> bool {
+    // Return a scalar so temporary ValS records die at each comparison.
+    fn join_step(in self, i: u64, in other: State, j: u64) -> u8 {
         let val = self.val_at(i);
-        // A consumed value must lose any remaining loan at the join.
-        val.consumed == other.val_at(j).consumed
-            && (!val.consumed
-                || (val.loan_pass == NO_LOAN_PASS && val.loan_start == 0 && val.loan_count == 0))
+        let incoming = other.val_at(j);
+        if val.id < incoming.id {
+            return JoinStep::Advance;
+        }
+        if val.id > incoming.id {
+            return JoinStep::Insert;
+        }
+        if val.consumed == incoming.consumed && (!val.consumed || val.loan_pass == NO_LOAN_PASS) {
+            return JoinStep::Keep;
+        }
+        JoinStep::Update
     }
 
     // Index of the slot with `rank`, or the insertion point with bit 63.
@@ -1326,56 +1340,6 @@ impl State {
         self.moved.extend(in other.moved.as_slice());
         self.values.extend(in other.values.as_slice());
         self.loans.extend(in other.loans.as_slice());
-    }
-
-    // `State == State` (loans by content).
-    pub fn same(in self, in other: State) -> bool {
-        if self.slots.len() != other.slots.len()
-            || self.moved.len() != other.moved.len()
-            || self.values.len() != other.values.len()
-        {
-            return false;
-        }
-        for i in 0..self.slots.len() {
-            let slot = self.slot_at(i);
-            let other_slot = other.slot_at(i);
-            if slot.rank != other_slot.rank
-                || slot.ty != other_slot.ty
-                || slot.pass != other_slot.pass
-            {
-                return false;
-            }
-        }
-        for i in 0..self.moved.len() {
-            if u64_at(in self.moved, i) != u64_at(in other.moved, i) {
-                return false;
-            }
-        }
-        for i in 0..self.values.len() {
-            let val = self.val_at(i);
-            let other_val = other.val_at(i);
-            if val.id != other_val.id
-                || val.ty != other_val.ty
-                || val.owned != other_val.owned
-                || val.consumed != other_val.consumed
-                || val.loan_pass != other_val.loan_pass
-            {
-                return false;
-            }
-            if val.loan_pass != NO_LOAN_PASS {
-                if val.loan_count != other_val.loan_count {
-                    return false;
-                }
-                for j in 0..w(val.loan_count) {
-                    let left = self.loan(add(w(val.loan_start), j));
-                    let right = other.loan(add(w(other_val.loan_start), j));
-                    if left.location != right.location || left.pass != right.pass {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
     }
 }
 
@@ -1606,6 +1570,8 @@ pub struct Flow {
     views_in: ChunkSeq[u32],
     views_inout: ChunkSeq[u32],
     origins: Origins,
+    pulse_left: Option[(u64, u64)],
+    pulse_right: Option[(u64, u64)],
     // local consume witnesses: id -> span, cleared per block
     has_witness: ChunkSeq[u8],
     witness_s0: ChunkSeq[u64],
@@ -1629,6 +1595,8 @@ pub fn flow_new() -> Flow {
         views_in: ChunkSeq::new[u32](),
         views_inout: ChunkSeq::new[u32](),
         origins: origins_new(),
+        pulse_left: Option::None,
+        pulse_right: Option::None,
         has_witness: ChunkSeq::new[u8](),
         witness_s0: ChunkSeq::new[u64](),
         witness_s1: ChunkSeq::new[u64](),
@@ -2317,6 +2285,20 @@ impl Flow {
     }
 
     // `Flow::frame` (end = false) and `Flow::end` (end = true).
+    fn paired_child(in self, id: u32, s0: u64, s1: u64) -> bool {
+        let Option::Some((r0, r1)) = self.pulse_right else {
+            return false;
+        };
+        let Option::Some((l0, l1)) = self.pulse_left else {
+            return false;
+        };
+        s0 == r0
+            && s1 == r1
+            && self.origins.has_value(id)
+            && u64_at(in self.origins.value_s0, w(id)) == l0
+            && u64_at(in self.origins.value_s1, w(id)) == l1
+    }
+
     fn frame(
         inout self,
         in state: State,
@@ -2378,7 +2360,7 @@ impl Flow {
                         NOCAUSE,
                         "Each owned linear temporary must be consumed on every returning path."
                     );
-                } else {
+                } else if !self.paired_child(val.id, s0, s1) {
                     self.say_id("abortable effect may abandon linear temporary ", val.id, "");
                     self.caused(
                         s0,
@@ -2853,7 +2835,10 @@ impl Flow {
         });
     }
 
-    // `out = merge(out, incoming)`: `out` holds a clone of the old state.
+    // Report changes while joining. Slots and moved paths only grow.
+    // Existing values retain type and ownership, and only consumption
+    // or dropping a live loan can change them. Still visit every edge
+    // for diagnostics even when the destination is already consumed.
     fn merge(
         inout self,
         inout r#out: State,
@@ -2863,11 +2848,18 @@ impl Flow {
         in world: World,
         s0: u64,
         s1: u64
-    ) {
+    ) -> bool {
+        let slots = r#out.slots.len();
+        let moved = r#out.moved.len();
+        // Both slot sets and the moved paths are in rank order.
+        let mut slot_index: u64 = 0;
+        let mut path_index: u64 = 0;
         for i in 0..incoming.slots.len() {
             let slot = incoming.slot_at(i);
-            let slot_index = r#out.find_slot(slot.rank);
-            if slot_index < 9223372036854775808 {
+            while slot_index < r#out.slots.len() && r#out.slot_at(slot_index).rank < slot.rank {
+                slot_index = inc(slot_index);
+            }
+            if slot_index < r#out.slots.len() && r#out.slot_at(slot_index).rank == slot.rank {
                 let old_slot = r#out.slot_at(slot_index);
                 let old_live = self.live_linear_slot(
                     in r#out,
@@ -2898,10 +2890,6 @@ impl Flow {
                         "Ownership of a linear place must agree on the incoming control-flow edges."
                     );
                 }
-                let (lo, hi) = incoming.moved_range(slot.rank);
-                for j in lo..hi {
-                    r#out.moved_insert(slot.rank, place_path(u64_at(in incoming.moved, j)));
-                }
             } else {
                 if self.live_linear_slot(in incoming, inout types, in names, in world, slot) {
                     self.say_name(
@@ -2919,10 +2907,17 @@ impl Flow {
                     );
                 }
                 r#out.put_slot(slot);
-                let (lo, hi) = incoming.moved_range(slot.rank);
-                for j in lo..hi {
-                    r#out.moved_insert(slot.rank, place_path(u64_at(in incoming.moved, j)));
+            }
+            slot_index = inc(slot_index);
+            while path_index < incoming.moved.len() {
+                let path = u64_at(in incoming.moved, path_index);
+                if place_root(path) > slot.rank {
+                    break;
                 }
+                if place_root(path) == slot.rank {
+                    r#out.moved_insert(slot.rank, place_path(path));
+                }
+                path_index = inc(path_index);
             }
         }
         // Merge the two sorted sets in one pass. Inserting each missing
@@ -2931,24 +2926,31 @@ impl Flow {
         self.merged_values.truncate(0);
         let mut cursor: u64 = 0;
         let mut kept: u64 = 0;
+        let mut changed = slots != r#out.slots.len() || moved != r#out.moved.len();
         for i in 0..incoming.values.len() {
-            let id = incoming.value_id(i);
-            while cursor < r#out.values.len() && r#out.value_id(cursor) < id {
+            let mut step: u8 = JoinStep::Insert;
+            while cursor < r#out.values.len() {
+                step = r#out.join_step(cursor, in incoming, i);
+                if step != JoinStep::Advance {
+                    break;
+                }
                 cursor = inc(cursor);
             }
-            let present = cursor < r#out.values.len() && r#out.value_id(cursor) == id;
-            if present && r#out.same_consumption(cursor, in incoming, i) {
+            if step == JoinStep::Keep {
                 cursor = inc(cursor);
                 continue;
             }
             self.merged_values.extend(in r#out.values[kept..cursor]);
             let val = incoming.val_at(i);
-            if present {
+            if step == JoinStep::Update {
                 let old_val = r#out.val_at(cursor);
+                if !old_val.consumed || old_val.loan_pass != NO_LOAN_PASS {
+                    changed = true;
+                }
                 cursor = inc(cursor);
-                if self.mode(inout types, in names, in world, old_val.ty) == TyMode::Linear
-                    && old_val.owned
+                if old_val.owned
                     && old_val.consumed != val.consumed
+                    && self.mode(inout types, in names, in world, old_val.ty) == TyMode::Linear
                 {
                     self.say_id(
                         "linear temporary ",
@@ -2978,6 +2980,7 @@ impl Flow {
                     self.merged_values.push(old_val);
                 }
             } else {
+                changed = true;
                 let loan_start = n32(r#out.loans.len());
                 if val.loan_pass != NO_LOAN_PASS {
                     for j in 0..w(val.loan_count) {
@@ -2997,15 +3000,18 @@ impl Flow {
             kept = cursor;
         }
         if self.merged_values.len() == 0 {
-            return;
+            return changed;
         }
         self.merged_values.extend(in r#out.values[kept..r#out.values.len()]);
         r#out.values.truncate(0);
         r#out.values.extend(in self.merged_values.as_slice());
+        changed
     }
 
     fn origins_build(inout self, in names: Names, in program: Program, func: FnRow) {
         self.origins.clear();
+        self.pulse_left = Option::None;
+        self.pulse_right = Option::None;
         let mut work = MAX_CAUSE_WORK;
         let mut text = MAX_CAUSE_TEXT;
         // Rust's `try_build` charges one unit of work per parameter, block,
@@ -3045,6 +3051,12 @@ impl Flow {
                 }
                 let inst = program.inst(add(w(block.inst_start), ii));
                 self.origins.value(inst.dest, true, inst.s0, inst.s1);
+                if (inst.flags & F_PULSE_LEFT) != 0 {
+                    self.pulse_left = Option::Some((inst.s0, inst.s1));
+                }
+                if (inst.flags & F_PULSE_RIGHT) != 0 {
+                    self.pulse_right = Option::Some((inst.s0, inst.s1));
+                }
                 if inst.op == OP_BIND {
                     pending.clear();
                     pending.push(program.op(inc(w(inst.operand_start))));
@@ -3111,8 +3123,7 @@ impl Flow {
         inout pool: Pool,
         inout state: State,
         inout edge: State,
-        inout next: State,
-        inout old: State
+        inout next: State
     ) {
         if func.block_count == 0 {
             return;
@@ -3285,10 +3296,8 @@ impl Flow {
                 }
                 let had = pool.has(w(target));
                 if had {
-                    pool.load(w(target), inout old);
-                    next.copy_from(in old);
-                    self.merge(inout next, in edge, inout types, in names, in world, s0, s1);
-                    if !next.same(in old) {
+                    pool.load(w(target), inout next);
+                    if self.merge(inout next, in edge, inout types, in names, in world, s0, s1) {
                         pool.store(w(target), in next);
                         if u8_at(in queued, w(target)) == 0 {
                             queue.push(target);
@@ -3328,8 +3337,7 @@ pub fn validate_digest(
     inout pool: Pool,
     inout state: State,
     inout edge: State,
-    inout next: State,
-    inout old: State
+    inout next: State
 ) -> u64 {
     flow.diags.clear();
     evidence(in program, inout flow.diags);
@@ -3359,8 +3367,7 @@ pub fn validate_digest(
             inout pool,
             inout state,
             inout edge,
-            inout next,
-            inout old
+            inout next
         );
     }
     let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -3405,8 +3412,7 @@ pub fn validate_into(
     inout pool: Pool,
     inout state: State,
     inout edge: State,
-    inout next: State,
-    inout old: State
+    inout next: State
 ) -> ChunkSeq[u64] {
     flow.diags.clear();
     evidence(in program, inout flow.diags);
@@ -3436,8 +3442,7 @@ pub fn validate_into(
             inout pool,
             inout state,
             inout edge,
-            inout next,
-            inout old
+            inout next
         );
     }
     kept_rows(in flow.diags)
@@ -3573,7 +3578,6 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
     let mut state = state_new();
     let mut edge = state_new();
     let mut next = state_new();
-    let mut old = state_new();
     let mut fi = first;
     while fi < program.fns.len() {
         if let Option::Some(func) = program.fns.try_get(fi) {
@@ -3586,8 +3590,7 @@ fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (
                 inout pool,
                 inout state,
                 inout edge,
-                inout next,
-                inout old
+                inout next
             );
         }
         fi = inc(fi);
@@ -3647,7 +3650,6 @@ pub fn ir_check_task(inout reader: Reader, in input: Slice[u8], inout ctx: Ctx) 
     let mut state = state_new();
     let mut edge = state_new();
     let mut next = state_new();
-    let mut old = state_new();
     let kept = validate_into(
         inout ctx.types,
         inout ctx.names,
@@ -3657,8 +3659,7 @@ pub fn ir_check_task(inout reader: Reader, in input: Slice[u8], inout ctx: Ctx) 
         inout pool,
         inout state,
         inout edge,
-        inout next,
-        inout old
+        inout next
     );
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     put_diags(in flow.diags, in kept, inout r#out);
@@ -3725,7 +3726,6 @@ pub fn check_ir_text(in input: Str) -> ChunkSeq[u64] {
     let mut state = state_new();
     let mut edge = state_new();
     let mut next = state_new();
-    let mut old = state_new();
     let kept = validate_into(
         inout ctx.types,
         inout ctx.names,
@@ -3735,8 +3735,7 @@ pub fn check_ir_text(in input: Str) -> ChunkSeq[u64] {
         inout pool,
         inout state,
         inout edge,
-        inout next,
-        inout old
+        inout next
     );
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..kept.len() {
