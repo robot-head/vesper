@@ -245,6 +245,18 @@ function button(name, label, text) {
 
 const tokenPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b\d+\b)|(?<name>\b[a-z_]\w*\b)/g;
 const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait']]);
+function appendTokens(parent, text, link) {
+  let cursor = 0;
+  for (const token of text.matchAll(tokenPattern)) {
+    const kind = Object.keys(token.groups).find(key => token.groups[key]);
+    const span = element('span', kind, token[0]);
+    link?.(span, token, kind);
+    parent.append(text.slice(cursor, token.index), span);
+    cursor = token.index + token[0].length;
+  }
+  parent.append(text.slice(cursor));
+}
+
 function highlight(code, definitions, symbols, listing) {
   const source = code.textContent;
   const locals = new Map();
@@ -252,10 +264,9 @@ function highlight(code, definitions, symbols, listing) {
   const glossary = new URL('glossary.html', siteRoot);
   // Track names in the small teaching examples. Copied and executed code
   // always comes from the original source, independent of these links.
-  function linkedToken(token, kind, lineNumber) {
+  function linkToken(span, token, kind, lineNumber) {
     const name = token[0];
-    const span = element('span', kind, name);
-    if (!definitions || ['number', 'string', 'comment'].includes(kind)) return span;
+    if (!definitions || ['number', 'string', 'comment'].includes(kind)) return;
     const before = token.input.slice(0, token.index);
     const after = token.input.slice(token.index + name.length);
     const previous = before.match(/(\w+)\s+$/)?.[1];
@@ -283,22 +294,51 @@ function highlight(code, definitions, symbols, listing) {
       link.href = '#' + panel.id.replace(/^spec-/, '');
     }
     span.replaceChildren(link);
-    return span;
   }
   code.replaceChildren();
   source.split('\n').forEach((text, index) => {
     const line = element('span', panel ? '' : 'line');
     if (panel && index) code.append('\n');
     line.dataset.number = index + 1;
-    let cursor = 0;
-    for (const token of text.matchAll(tokenPattern)) {
-      const kind = Object.keys(token.groups).find(key => token.groups[key]);
-      line.append(text.slice(cursor, token.index), linkedToken(token, kind, index));
-      cursor = token.index + token[0].length;
-    }
-    line.append(text.slice(cursor));
+    appendTokens(line, text, (span, token, kind) => linkToken(span, token, kind, index));
     code.append(line);
   });
+}
+
+// Keep the native textarea in charge of typing, selection, undo and clipboard
+// operations. Only the layer underneath it needs to change for syntax colors.
+function createEditorView(editor) {
+  const view = element('div', 'editor-view');
+  const colors = element('div', 'editor-colors');
+  colors.setAttribute('aria-hidden', 'true');
+  colors.inert = true;
+  view.append(colors, editor);
+
+  function syncScroll() {
+    colors.scrollTop = editor.scrollTop;
+    colors.scrollLeft = editor.scrollLeft;
+  }
+  editor.addEventListener('scroll', syncScroll);
+  // The text area can gain or lose a scrollbar as the reader types or resizes it.
+  new ResizeObserver(() => {
+    colors.style.width = editor.clientWidth + 'px';
+    colors.style.height = editor.clientHeight + 'px';
+    syncScroll();
+  }).observe(editor);
+
+  function paint() {
+    const source = editor.value;
+    const fragment = document.createDocumentFragment();
+    source.split('\n').forEach((text, index) => {
+      if (index) fragment.append('\n');
+      appendTokens(fragment, text);
+    });
+    // Give the last empty row the same height as the textarea's caret row.
+    if (source.endsWith('\n')) fragment.append('\u200b');
+    colors.replaceChildren(fragment);
+    syncScroll();
+  }
+  return { view, paint, clear: () => colors.replaceChildren() };
 }
 
 const redraw = new WeakMap();
@@ -359,11 +399,15 @@ function wireExample(pre) {
   block.append(pre);
   if (editable) {
     editor.spellcheck = false;
+    editor.autocapitalize = 'off';
+    editor.setAttribute('autocorrect', 'off');
     editor.setAttribute('aria-label', interactive ? 'Edit ' + file : 'Vesper source code');
     editor.value = original;
-    editor.hidden = interactive;
+    const { view, paint, clear } = createEditorView(editor);
+    view.hidden = interactive;
     pre.hidden = !interactive;
-    block.append(editor);
+    block.append(view);
+    if (!view.hidden) paint();
     const reset = button('reset', 'Reset example');
     const refresh = () => {
       const code = pre.querySelector('code');
@@ -374,12 +418,13 @@ function wireExample(pre) {
       revision++;
       result.hidden = true;
       reset.hidden = interactive && source() === original;
+      if (!view.hidden) paint();
     };
     editor.oninput = changed;
     reset.onclick = () => {
       editor.value = original;
       changed();
-      if (editor.hidden) refresh();
+      if (view.hidden) refresh();
       else editor.focus();
     };
     if (interactive) {
@@ -388,16 +433,20 @@ function wireExample(pre) {
       reset.hidden = true;
       const edit = button('edit', 'Edit ' + file, 'Edit');
       edit.onclick = () => {
-        const editing = editor.hidden;
-        editor.hidden = !editing;
+        const editing = view.hidden;
+        view.hidden = !editing;
         pre.hidden = editing;
         edit.replaceChildren(icon(editing ? 'check' : 'edit'), editing ? 'Done' : 'Edit');
         edit.title = editing ? 'Done editing ' + file : 'Edit ' + file;
         edit.setAttribute('aria-label', edit.title);
         if (editing) {
           editor.rows = Math.max(minEditorRows, Math.min(maxEditorRows, source().split('\n').length));
+          paint();
           editor.focus({ preventScroll: true });
-        } else refresh();
+        } else {
+          clear();
+          refresh();
+        }
       };
       controls.append(edit);
     }
@@ -437,7 +486,7 @@ function wireExample(pre) {
       copy.classList.add('copied');
       status.textContent = 'Code copied';
     } catch {
-      if (editable && !editor.hidden) editor.select();
+      if (editable && pre.hidden) editor.select();
       else window.getSelection().selectAllChildren(pre);
       status.textContent = 'Code selected. Use your keyboard to copy.';
     }
