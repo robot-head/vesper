@@ -29,7 +29,9 @@ The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML s
 
 ## Maintain the chapter pages
 
-Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). Each section starts with an explanation and a practical example. A disclosure below it contains the original text, rules, tables and code from the same Typst export as `docs/reference.html`. Search favors definitions and guides. A match found only in the specification opens the relevant disclosure.
+Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). Each section starts with an explanation and a practical example. Expand it to read the rules, tables and code from the same web edition as `docs/reference.html`. Search favors definitions and guides. A match found only in the specification opens the relevant section.
+
+Describe features in the present tense. The [web edition wording](reference-wording.json) maps individual passages in the Typst export to their website wording before the build creates chapter pages and the search index. Keep the markup and inline code intact. In program listings, only matching line comments can change. Preserve proof assumptions, limits of the models and the distinction between performance budgets and measurements. The PDF retains the manuscript wording.
 
 Start each [chapter guide](pages/docs/) with a numbered `h1` and a `p` of class `lead`. Give every numbered section an `h2` with its original label from [content.typ](../docs/manuscript/content.typ), in order. The build supplies section numbers. For example, link to `chapter-06.html#ch-fission-5` for the explanation in section 6.5. A citation to `reference.html#ch-fission-5` in a chapter opens the corresponding specification text in place. Later chapters and appendices open in the full edition.
 
