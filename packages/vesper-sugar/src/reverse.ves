@@ -3093,8 +3093,9 @@ fn possible_head(in rule: Rule, head: u8) -> bool {
     true
 }
 
-// Capture matching cannot change literal token kinds before its first
-// hole. Helper aliases can replace a whole qualified path, and an expression
+// Literal tokens and named captures each consume one token, including
+// repeated uses. Stop at the first variable-width capture. Helper aliases
+// can replace a whole qualified path, and an expression
 // can be wrapped in parentheses or a block of memoizing let bindings. Leave
 // these cases to the full matcher, including all hygienic name checks.
 fn literal_head_possible(
@@ -3117,19 +3118,38 @@ fn literal_head_possible(
     {
         return true;
     }
-    for i in 0..len(in rule.tt) {
+    let mut at: u64 = 0;
+    let mut token = first;
+    while at < len(in rule.tt) {
         if !spend(inout work, 1) {
             return false;
         }
-        let expected = kind(in rule.tt, i);
+        let expected = kind(in rule.tt, at);
         if expected == k_dollar() {
-            return true;
+            if rule.unwind_scope {
+                return true;
+            }
+            if !spend(inout work, rule.holes.len()) {
+                return false;
+            }
+            let slot = find_hole(in rule, inc(at), false);
+            let sort = hole_at(in rule.holes, slot).sort;
+            if !named_hole(sort) {
+                return true;
+            }
+            if token >= stop || !named_capture(sort, kind(in tokens, token)) {
+                return false;
+            }
+            at = add(at, 2);
+        } else {
+            if token >= stop || kind(in tokens, token) != expected {
+                return false;
+            }
+            at = inc(at);
         }
-        if add(first, i) >= stop || kind(in tokens, add(first, i)) != expected {
-            return false;
-        }
+        token = inc(token);
     }
-    true
+    token == stop
 }
 
 fn scan_with_imports(
@@ -4529,6 +4549,40 @@ test {
                 ),
             Option::None => false,
         }
+    }
+
+    fn accepts_head(in rule: Rule, in text: Str) -> bool {
+        let input = source(in text);
+        let tokens = match reverse_tokens(in input) {
+            Option::Some(tokens) => tokens,
+            Option::None => return false,
+        };
+        let mut work = DEFAULT_REVERSE_WORK;
+        literal_head_possible(in rule, in tokens, 0, len(in tokens), inout work)
+    }
+
+    fn test_named_capture_prefixes_reject_only_impossible_sites() -> bool {
+        let code = source(
+            in "sugar twice: expr { rule (twice($f:ident, $x:expr)) => { $f($f($x)) } }"
+        );
+        let cst = match parse_bootstrap(in code, false) {
+            Option::Some(cst) => cst,
+            Option::None => return false,
+        };
+        let mut rules = ChunkSeq::new[Rule]();
+        let mut nodes = ChunkSeq::new[u64]();
+        let mut work = DEFAULT_REVERSE_WORK;
+        collect_local_rules(in code, in cst, inout rules, inout nodes, true, inout work);
+        let rule = match rules.pop() {
+            Option::Some(r) => r,
+            Option::None => return false,
+        };
+        accepts_head(in rule, in "call(call(first + second))")
+            && accepts_head(in rule, in "(call(call(first)))")
+            && !accepts_head(in rule, in "call.field(first)")
+            && !accepts_head(in rule, in "call(call.field(first))")
+            && !accepts_head(in rule, in "call(1)")
+            && !accepts_head(in rule, in "call")
     }
 
     fn test_checked_candidate_inverts_two_pipeline_sequences() -> bool {

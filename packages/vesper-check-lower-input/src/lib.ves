@@ -70,7 +70,7 @@ use @vesper/check-collect::trace::{trace_prelude};
 use @vesper/check-diagnostics::{
     CheckedFields, DeferredFields, InjectedModule, checked_fields_deferred,
     checked_markers_deferred, checked_markers_for_graph, checked_fields_of_deferred,
-    injected_answers, names_beacon_types, option_try_module, source_params,
+    injected_answers, names_beacon_types, option_try_module, recheck_pact_bodies, source_params,
     struct_update_lowering_module, telemetry_injected_module, use_spans, view_args_lowering_module,
     USE_HELP, USE_MESSAGE, USE_OUTSIDE_PACKAGE
 };
@@ -249,10 +249,12 @@ pub fn lower_input_words(in source: Str) -> ChunkSeq[u64] {
     lower_input(in source).words
 }
 
-// Element views need evaluator site metadata that the pure run input omits.
+// The pure run input has no evaluator site table. Refuse every recorded
+// view, including checked indexes, and any unresolved lookup the lowerer
+// cannot prove to be a copy.
 pub fn run_lower_input_words_of(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let input = lower_input_of(in source, in a);
-    if input.element_views {
+    if input.element_views || input.views.len() != 0 {
         return status(DECLINED_ELEMENT_VIEW);
     }
     input.words
@@ -276,13 +278,24 @@ pub fn run_lower_input_pass_two_of(in source: Str, in a: Ast) -> Option[PassTwoR
     if !m.second {
         return Option::None;
     }
+    let words = run_lower_input_words_pact(in m)?;
+    Option::Some(PassTwoRun { text: m.text, words })
+}
+
+// The checked Pact module carries its elaborated calls and their source
+// offsets. Lower those calls after optimization using the same injected
+// answers as the front end. Unresolved dispatch cannot be interpreted.
+pub fn run_lower_input_words_pact(in m: InjectedModule) -> Option[ChunkSeq[u64]] {
+    if !m.second && !m.plain {
+        return Option::None;
+    }
     let mut code = PRODUCED;
     let mut t = typed_injected(in m, inout code)?;
     let input = lower_typed(inout t);
-    if input.element_views {
+    if input.element_views || input.views.len() != 0 {
         return Option::None;
     }
-    Option::Some(PassTwoRun { text: m.text, words: input.words })
+    Option::Some(input.words)
 }
 
 // The input of the driver's `vesper emit --emit ir` (`emit_ir_json` of
@@ -353,6 +366,30 @@ pub fn pact_with_module(sink m: InjectedModule, sink module: Ast) -> InjectedMod
     let mut r = m;
     r.module = module;
     r
+}
+
+// Keep the optimized input and its checked Pact context together. The
+// optimizer runs on elaborated bodies, so checking the rewritten module
+// as an ordinary source graph would run elaboration a second time.
+pub fn recheck_pact_run(
+    in first: InjectedModule,
+    in optimized: Ast,
+    source_len: u64
+) -> Option[InjectedModule] {
+    let checked = recheck_pact_bodies(in first, in optimized, source_len)?;
+    let mut code = PRODUCED;
+    let typed = typed_injected(in checked, inout code)?;
+    let fields = post_checks_typed(
+        in checked.text.as_str(),
+        in checked.module,
+        in checked.original,
+        sink typed,
+        checked.injected
+    );
+    match with_member_rows(in checked.module, sink fields) {
+        CheckedFields::Fields(0, _) => Option::Some(checked),
+        _ => Option::None,
+    }
 }
 
 // The typed world of an elaborated module read for a lowering: every body is
@@ -1527,6 +1564,21 @@ fn mentions_vector(in source: Str) -> bool {
 }
 
 test {
+    fn run_input_status(in source: Str) -> u64 {
+        let parsed = lower_source(in source);
+        let words = run_lower_input_words_of(in source, in parsed.ast);
+        words.try_get(0).unwrap_or(0)
+    }
+
+    fn test_run_value_lookup_preserves_real_element_view_refusals() -> bool {
+        let copied = "copy struct Point { x: u64 } fn sample(in points: Slice[Point]) -> u64 { match points.try_get(0) { Option::Some(p) => p.x, Option::None => 0, } } pub fn main() -> i32 { 0 }";
+        let shared = "affine struct Point { x: u64 } fn sample(in points: Slice[Point]) -> u64 { match points.try_get(0) { Option::Some(p) => p.x, Option::None => 0, } } pub fn main() -> i32 { 0 }";
+        let mutable = "copy struct Point { x: u64 } fn sample(inout points: ChunkSeq[Point]) -> u64 { match points.try_get_mut(0) { Option::Some(p) => p.x, Option::None => 0, } } pub fn main() -> i32 { 0 }";
+        run_input_status(in copied) == PRODUCED
+            && run_input_status(in shared) == DECLINED_ELEMENT_VIEW
+            && run_input_status(in mutable) == DECLINED_ELEMENT_VIEW
+    }
+
     fn test_isa_detection_matches_whole_identifiers_only() -> bool {
         !mentions_vector(in "fn f() -> Str { \"Vec\" } // Isa Mask Baseline128")
             && !mentions_vector(in "struct Vector { x: u64 }")

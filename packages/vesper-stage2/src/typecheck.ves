@@ -67,7 +67,7 @@ use self::traits::{
     BoxCo, GenCall, TraitCall, TraitCallSite, TraitCalls, TraitInfo, boxed_trait, bound_method,
     bound_stream_signature, conf_fn, fn_of as find_fn, is_object, mentions_generic, needs_instance,
     select_conf, select_conf_application, split_last_colon, stub_of, stub_trait, trait_calls_new,
-    trait_index, trait_info_new, captured_argument, prepare_row_captures
+    trait_index, trait_info_new, captured_argument, prepare_row_captures, has_bound_method
 };
 use self::sugar_policy::{
     CODEGEN_EFFECT_DENIED, POLICY_BAD_METADATA, POLICY_OK, PolicyFailure, PolicyInputs, PolicySpan,
@@ -2013,14 +2013,7 @@ fn has_stream_call_bound(in tc: Tc) -> bool {
     if next == NONE32 {
         return false;
     }
-    for i in 0..tc.tr.bounds.len() {
-        if let Option::Some(bound) = tc.tr.bounds.try_get(i) {
-            if bound.owner == tc.cur_fn && stub_of(in tc.tr, bound.trait_name, next) != NONE32 {
-                return true;
-            }
-        }
-    }
-    false
+    has_bound_method(in tc.tr, tc.cur_fn, next)
 }
 
 fn require_stream_call_effects(inout tc: Tc, at: Ex, effects: u32) {
@@ -2329,15 +2322,16 @@ fn note_callable_fault(inout tc: Tc, site: Ex) {
     }
 }
 
-fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
+fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex, shadowed: bool) -> u32 {
     let signature = tc.types.node(callable);
     let indexed = a.ex(e.a).kind == X_INDEX;
     if indexed {
         observe_region_call(inout tc, signature.r2, true);
         check_region_call_row(inout tc, signature.r2, e);
-        if e.n != w(signature.n) {
-            note_callable_fault(inout tc, e);
-        }
+    }
+    let check_signature = indexed || shadowed;
+    if check_signature && e.n != w(signature.n) {
+        note_callable_fault(inout tc, e);
     }
     let _ct = check_expr(inout tc, in a, e.a, callable);
     for i in 0..e.n {
@@ -2349,7 +2343,7 @@ fn check_value_call(inout tc: Tc, in a: Ast, callable: u32, e: Ex) -> u32 {
         };
         let mut actual = check_expr(inout tc, in a, arg, want);
         if i < w(signature.n) {
-            if indexed {
+            if check_signature {
                 actual = contextual_callable_type(inout tc, in a, arg, want, actual);
                 if !compatible(in tc.types, tc.world.k, want, actual) {
                     note_callable_fault(inout tc, a.ex(arg));
@@ -5886,7 +5880,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                         }
                     }
                     let authored = sugar_applies(inout tc, e);
-                    let fn_opt = if authored && lookup_var(in tc, cname) != NONE32 {
+                    let local = lookup_var(in tc, cname);
+                    let local_fn = local != NONE32 && tc.types.kind(local) == TyKind::Fn;
+                    // Resolve lexical callable values before global declarations.
+                    let fn_opt = if local_fn || (authored && local != NONE32) {
                         Option::None
                     } else {
                         match find_fn(in a, cname) {
@@ -5903,6 +5900,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                         && qf != tc.world.k.chunk_seq
                                         && qf != tc.world.k.string
                                         && qf != tc.world.k.tiled_seq
+                                        && find_effect_method(in a, qf, sf).is_none()
                                     {
                                         find_fn(in a, sf)
                                     } else {
@@ -5918,9 +5916,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             return check_fn_call(inout tc, in a, f, NONE32, e, ce, expected);
                         },
                         Option::None => {
-                            let local = lookup_var(in tc, cname);
-                            if local != NONE32 && tc.types.kind(local) == TyKind::Fn {
-                                return check_value_call(inout tc, in a, local, e);
+                            if local_fn {
+                                let shadowed = find_fn(in a, cname).is_some();
+                                return check_value_call(inout tc, in a, local, e, shadowed);
                             }
                             if math_op(in tc.names, cname) != FloatMath::None {
                                 return check_math_call(inout tc, in a, e, ce, expected);
@@ -6427,7 +6425,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             let row = tc.types.node(callable).r2;
                             check_sugar_call_row(inout tc, e, row);
                         }
-                        return check_value_call(inout tc, in a, callable, e);
+                        return check_value_call(inout tc, in a, callable, e, false);
                     }
                     if sugar_applies(inout tc, e) {
                         note_sugar_violation(inout tc, POLICY_BAD_METADATA);
@@ -7511,16 +7509,23 @@ pub fn typecheck_ast_traits(
     tc.lit_never.reserve(max_lit);
     let mut max_names = wrapping_add(tc.names.len(), TYPECHECK_NAMES_GROWTH);
     let mut max_text = wrapping_add(tc.names.text_len(), TYPECHECK_NAME_BYTES_GROWTH);
-    tc.names.reserve_names(max_names, max_text);
+    let has_heap = stage2_heap_mark() != 0;
+    if has_heap {
+        tc.names.reserve_names(max_names, max_text);
+    }
     let mut max_nodes = wrapping_add(tc.types.nodes.len(), TYPECHECK_TYPES_GROWTH);
     let mut max_items = wrapping_add(tc.types.items_len(), TYPECHECK_TYPE_ITEMS_GROWTH);
     let mut max_rows = wrapping_add(tc.types.rows.len(), TYPECHECK_EFFECT_ROWS_GROWTH);
     let mut max_effs = wrapping_add(tc.types.effs_len(), TYPECHECK_EFFECTS_GROWTH);
-    tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
+    if has_heap {
+        tc.types.reserve_types(max_nodes, max_items, max_rows, max_effs);
+    }
     let n_env = tc.env.len();
     let n_marks = tc.marks.len();
     let mut tc_perm_buf = ChunkSeq::new[u8]();
-    tc_perm_buf.reserve(TYPECHECK_ROW_SLAB_BYTES);
+    if has_heap {
+        tc_perm_buf.reserve(TYPECHECK_ROW_SLAB_BYTES);
+    }
     let mut tc_perm_end = stage2_heap_mark();
     let mut tc_perm = wrapping_sub(tc_perm_end, TYPECHECK_ROW_SLAB_BYTES);
     let mut m = tc_perm_end;
@@ -7585,6 +7590,11 @@ pub fn typecheck_ast_traits(
             break;
         }
         tc.scratch1.clear();
+        // The row slab and capacity checks only protect tables that
+        // survive a heap rewind. Native tables grow on demand.
+        if !has_heap {
+            continue;
+        }
         if tc.names.mask_val() == n_mask
             && tc.names.len() < max_names
             && tc.names.text_len() < max_text
@@ -8024,6 +8034,37 @@ test {
 
     fn finish(inout value: u64) {
         value = 1;
+    }
+
+    fn identity_word(value: u64) -> u64 {
+        value
+    }
+
+    fn apply_finish(finish: fn(u64) -> u64, value: u64) -> u64 {
+        finish(value)
+    }
+
+    fn test_callback_shadows_mutating_helper() -> bool {
+        apply_finish(identity_word, 7) == 7
+    }
+
+    fn raise(inout value: u64) {
+        value = 1;
+    }
+
+    fn test_qualified_effect_shadows_unrelated_helper() -> bool {
+        let mut value = 0u64;
+        raise(inout value);
+        let answer = handle Fail[u64] in {
+            if value == 1 {
+                Fail::raise(7u64);
+            }
+            0u64
+        } with {
+            return ok => ok,
+            raise(error, _) => error,
+        };
+        value == 1 && answer == 7
     }
 
     fn consume_empty(sink empty: ChunkSeq[u64]) -> bool {
