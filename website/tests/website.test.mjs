@@ -152,6 +152,26 @@ function compareContent(actual, expected, location) {
   assert.fail(`${location} differs at offset ${offset}. Expected ${excerpt(expected)}, got ${excerpt(actual)}`);
 }
 
+test('the web edition describes language features directly and preserves code in editorial changes', async () => {
+  const wording = JSON.parse(await readFile(resolve(root, 'reference-wording.json'), 'utf8'));
+  const markup = text => text.match(/<code>.*?<\/code>|<[^>]*>/gs) || [];
+  for (const [before, after] of Object.entries(wording)) {
+    assert.deepEqual(markup(after), markup(before), before);
+    assert(!before.includes('<math') && !before.includes('<pre'), before);
+    if (before.startsWith('// ')) assert(after.startsWith('// ') && !/[\r\n]/.test(after), before);
+  }
+  const status = /\b(?:proposed|proposes|proposals?|unimplemented|future work|not yet implemented|design draft)\b/i;
+  for (const [file, { source }] of pages) {
+    const prose = source.replace(/<[^>]*>/g, ' ');
+    const match = status.exec(prose);
+    assert(!match, 'Unexpected status language in ' + file + ' near ' + match?.[0]);
+  }
+  for (const topic of topics) {
+    const match = status.exec([topic.section, topic.title, topic.text, topic.source].join(' '));
+    assert(!match, 'Unexpected status language in search entry ' + topic.url);
+  }
+});
+
 test('each chapter and section pairs an indexed guide with its complete specification', () => {
   const reference = pages.get(referenceFile).source;
   const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];
