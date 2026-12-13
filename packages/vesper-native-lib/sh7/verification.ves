@@ -3,7 +3,7 @@
 // with the actual declarations, never with a frontend table index.
 use @vesper/backend-checks::{render_report, render_verified};
 use @vesper/backend-checks::input::{Cx, FDW, LAYOUT_AGGREGATE};
-use @vesper/backend-checks::util::{put, putn, puts};
+use @vesper/backend-checks::util::{g, put, put_at, putn, puts, set_insert};
 use @vesper/backend-checks::verify::{run};
 use @vesper/backend-checks-input::build::{Emitted, begin, emit};
 use @vesper/backend-checks-input::source_wire::{restore};
@@ -20,7 +20,7 @@ use @vesper/cranelift-native::api::{
 use @vesper/cranelift-native::func::{Func, NameKind};
 use @vesper/cranelift-native::machine::{FUNCTION_NAMESPACE};
 use @vesper/place-ir::{read_program_sized};
-use self::{at64};
+use self::{Reader as RequestReader, at64};
 use self::declare::{Declared};
 
 // The bit after the existing source-locations bit. A set bit requires
@@ -39,6 +39,70 @@ pub struct Audit {
     rows: ChunkSeq[Emitted],
 }
 
+// The inliner records actual copies by caller graph. Intern those spellings
+// once, before looking up any instances. A zero offset means no entry.
+struct Copies {
+    by_name: ChunkSeq[u64],
+    lists: ChunkSeq[u64],
+}
+
+fn read_copies(inout ctx: Cx, in bytes: Slice[u8]) -> Option[Copies] {
+    let mut by_name = ChunkSeq::new[u64]();
+    let mut lists = ChunkSeq::new[u64]();
+    if bytes.len() == 0 {
+        return Option::Some(Copies { by_name: by_name, lists: lists });
+    }
+    let mut r = RequestReader { pos: 0, bad: false };
+    let count = r.word(in bytes);
+    for i in 0..count {
+        let (start, end) = r.span(in bytes);
+        let n = r.word(in bytes);
+        if r.bad || start == end || n == 0 {
+            return Option::None;
+        }
+        let caller = w(ctx.names.intern(in bytes[start..end]));
+        if g(in by_name, caller) != 0 {
+            return Option::None;
+        }
+        let mut members = ChunkSeq::new[u64]();
+        for j in 0..n {
+            let (first, last) = r.span(in bytes);
+            if r.bad || first == last {
+                return Option::None;
+            }
+            let member = w(ctx.names.intern(in bytes[first..last]));
+            set_insert(in ctx.names, inout members, member);
+        }
+        if members.len() != n {
+            return Option::None;
+        }
+        lists.push(n);
+        put_at(inout by_name, caller, lists.len());
+        lists.extend(in members.as_slice());
+    }
+    if r.bad || r.pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(Copies { by_name: by_name, lists: lists })
+}
+
+// As in native.rs with_provenance, an instance-specific graph takes
+// precedence over the unspecialized source graph.
+fn inlined_members(in copies: Copies, key: u64, source: u64) -> ChunkSeq[u64] {
+    let instance = g(in copies.by_name, key);
+    let start = if instance != 0 {
+        instance
+    } else {
+        g(in copies.by_name, source)
+    };
+    let mut members = ChunkSeq::new[u64]();
+    if start != 0 {
+        let count = g(in copies.lists, wrapping_sub(start, 1));
+        members.extend(in copies.lists[start..add(start, count)]);
+    }
+    members
+}
+
 // Executable entry tasks use one root. The calls wire carries the
 // substitutions, including specialized function arguments and the target
 // world for ABI layouts, but no verifier-specific indices.
@@ -46,17 +110,19 @@ pub fn prepare_audit(
     in m: Module,
     in d: Declared,
     in input: Slice[u8],
-    in section: Slice[u8]
+    in section: Slice[u8],
+    in provenance: Slice[u8]
 ) -> Option[Audit] {
     let mut ctx = begin(m.raw.target, "", "", 0, true);
     if !restore(inout ctx, in section) || ctx.isa_err || d.key_at.len() != d.ids.len() {
         return Option::None;
     }
-    // Attestations about source functions that were inlined must also be
-    // applied to the caller. Decline until the inline pass exports that map.
-    if d.optimize && ctx.policy.rt_effects.len() != 0 {
+    // A precomputed walk without provenance cannot attest to the effects
+    // of copied bodies. An observed empty map contains its count word.
+    if d.optimize && ctx.policy.rt_effects.len() != 0 && provenance.len() == 0 {
         return Option::None;
     }
+    let copies = read_copies(inout ctx, in provenance)?;
     let mut r = Reader { pos: 0 };
     let mut c = read_ctx(inout r, in input);
     let p = read_program_sized(inout r, in input, in c);
@@ -164,7 +230,7 @@ pub fn prepare_audit(
             symbol: w(ctx.names.intern(in symbol.as_slice())),
             id: id,
             optimized: d.optimize,
-            inlined: ChunkSeq::new[u64](),
+            inlined: inlined_members(in copies, key, source),
             callees: ChunkSeq::new[u64](),
             bound: bound,
             instance_error: Option::None,
