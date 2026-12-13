@@ -160,21 +160,23 @@ def _verified_calls(source):
     # Only executable object requests carry explicit policy. All callers,
     # including those passing an already lowered program, still capture the
     # capability rows even with no requested verifier.
-    source = _required(source, "fn calls_input_of(", "fn calls_input_of(requested: u64, in policy: Slice[u8],")
-    source = _required(source, "    calls_input_of(\n", '    calls_input_of(0, in "".as_bytes(),\n', 5)
+    # For a single input file, root_dir is a temporary package. Diagnostics
+    # must refer to the path supplied by the user, even after package cleanup.
+    source = _required(source, "fn calls_input_of(", "fn calls_input_of(in verifier_path: Slice[u8], requested: u64, in policy: Slice[u8],")
+    source = _required(source, "    calls_input_of(\n", '    calls_input_of(in root_dir, 0, in "".as_bytes(),\n', 5)
     source = _required(source, "    // An object build: unoptimized, Rust emits", """    stage2_verified_entry_calls_input(
-        in root_dir, in os, in triple, in entry, optimize, profile, 0, in "".as_bytes()
+        in root_dir, in os, in triple, in entry, optimize, profile, in root_dir, 0, in "".as_bytes()
     )
 }
 
 pub fn stage2_verified_entry_calls_input(
     in root_dir: Slice[u8], in os: Slice[u8], in triple: Slice[u8], in entry: Slice[u8],
-    optimize: bool, profile: bool, requested: u64, in policy: Slice[u8]
+    optimize: bool, profile: bool, in verifier_path: Slice[u8], requested: u64, in policy: Slice[u8]
 ) -> CallsInput eff [Ffi[StdFs]] {
     // An object build: unoptimized, Rust emits""")
-    source = _required(source, 'calls_input_of(0, in "".as_bytes(),\n        in root_dir,\n        in os,\n        in triple,', 'calls_input_of(requested, in policy,\n        in root_dir,\n        in os,\n        in triple,')
+    source = _required(source, 'calls_input_of(in root_dir, 0, in "".as_bytes(),\n        in root_dir,\n        in os,\n        in triple,', 'calls_input_of(in verifier_path, requested, in policy,\n        in root_dir,\n        in os,\n        in triple,')
     source = _required(source, "fn calls_input_from_lowered(", "fn calls_input_from_lowered(\n    in verifier_path: Slice[u8], requested: u64, in policy: Slice[u8],")
-    source = _required(source, "let mut input = calls_input_from_lowered(", "let mut input = calls_input_from_lowered(\n        in root_dir, requested, in policy,")
+    source = _required(source, "let mut input = calls_input_from_lowered(", "let mut input = calls_input_from_lowered(\n        in verifier_path, requested, in policy,")
     source = _required(source, "calls_input_from_lowered(inout program,", 'calls_input_from_lowered(in "".as_bytes(), 0, in "".as_bytes(), inout program,', 2)
     return _required(source, "let verified = needs_verifiers(in lw, det_float);", """let verified = requested != 0 || policy.len() != 0 || needs_verifiers(in lw, det_float);
     let source_section = if verified && !library {
@@ -213,11 +215,11 @@ def _verified_object(source):
 def _verified_emit(source):
     # Keep build's main-only and C ABI restrictions. Emit uses the selected
     # entry and passes the policy bytes to the same checked module lowering.
-    source = "use super::verified_emit::{POLICY_INPUT_ERROR, park_emit_request};\n" + source
+    source = "use super::verified_emit::{park_emit_request};\n" + source
     source = _required(source, "park_request_clif, park_request_emit, ", "")
     source = _between(source, "    let reason = if clif {", "    let plan_path = beside(", """    let reason = match park_emit_request(in o, in root, in triple, in request_path, clif) {
-        Option::Some(reason) => reason,
-        Option::None => return error(in POLICY_INPUT_ERROR.as_bytes()),
+        Result::Ok(reason) => reason,
+        Result::Err(problem) => return error(in problem.as_slice()),
     };
     let plan_path = beside(""")
     source = _omit(source, "        if !is(in o, slot_entry(), in BUILD_ENTRY) {", "        return emit_native_from_root(")
@@ -235,6 +237,7 @@ def _verified_log(source):
 def _verified_native(source):
     source = """use self::coverage::{Plan, emit_definition, start_coverage};
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
+use @vesper/library-ir::{library_walk_selected_observed};
 """ + source
     source = _required(source, "pub copy struct BuildStats {", "pub struct BuildStats {\n    pub coverage_arity: Option[u64],\n    pub instrument: bool,\n    pub probes: ChunkSeq[Plan],\n    pub verdict: ChunkSeq[u8],\n    pub finding_count: u64,")
     source = _required(source, "reporting: false,", "coverage_arity: Option::None,\n        instrument: false,\n        probes: ChunkSeq::new[Plan](),\n        verdict: ChunkSeq::new[u8](),\n        finding_count: 0,\n        reporting: false,")
@@ -259,6 +262,26 @@ use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
         return malformed();
     }""")
     source = _required(source, "d.keep_keys = keep;", "d.keep_keys = keep || verified || stats.coverage_arity != Option::None;")
+    # Observe the actual inliner in the one-shot executable walk. Separate
+    # walk files carry no report and cannot attest to inlined effects.
+    source = _required(source, """    let (status, walk, rest) = library_walk_selected(
+        in req[calls_start..calls_end],
+        d.optimize,
+        Walk::All,
+        in d.walk_graphs.as_slice()
+    );""", """    let mut provenance = ChunkSeq::new[u8]();
+    let (status, walk, rest) = library_walk_selected_observed(
+        in req[calls_start..calls_end],
+        d.optimize,
+        Walk::All,
+        in d.walk_graphs.as_slice(),
+        verified,
+        inout provenance
+    );""")
+    source = _required(source, "in d: Declared,\n    in walk: Slice[u8],", "in d: Declared,\n    in provenance: Slice[u8],\n    in walk: Slice[u8],", 2)
+    source = _required(source, "in d,\n            in walk_in[walk_start..walk_end],", "in d,\n            in NO_WALK.as_bytes(),\n            in walk_in[walk_start..walk_end],")
+    source = _required(source, "in d,\n        in walk.as_slice(),", "in d,\n        in provenance.as_slice(),\n        in walk.as_slice(),")
+    source = _required(source, "in d,\n        in walk,", "in d,\n        in provenance,\n        in walk,")
     source = _required(source, "let mut log = clif_log_new(keep);", """let mut log = clif_log_new(keep);
     let checking = executable && r.pos < req.len();
     match stats.coverage_arity {
@@ -274,7 +297,7 @@ use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
         if r.bad || last != req.len() {
             return malformed();
         }
-        match prepare_audit(in m, in d, in calls, in req[first..last]) {
+        match prepare_audit(in m, in d, in calls, in req[first..last], in provenance) {
             Option::Some(audit) => log.audits.push(sink audit),
             Option::None => return malformed(),
         }
