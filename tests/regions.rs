@@ -830,3 +830,33 @@ fn main() -> i64 { region a { bad[a: Region](1) } }";
     assert_eq!(found.len(), 1, "{diagnostics:#?}");
     assert_eq!(&source[found[0].span.clone()], "x");
 }
+
+#[test]
+fn subslice_and_packed_byte_slice_work() {
+    assert_eq!(both(include_str!("regions/subslice.ves")), "42");
+}
+
+#[test]
+fn subslice_rejects_invalid_receivers_and_linear_payloads() {
+    rejects(
+        "fn main() -> u64 { region r { let s = r.slots(1u64, 2u64); r.len(r.subslice(s, 0u64, 1u64)) } }",
+        "E0798",
+    );
+    rejects(
+        "fn main() -> u64 { region a { let s = a.slice(1u64, 2u64); region b { r_len(b.subslice(s, 0u64, 1u64)) } } }
+         fn r_len[r: Region](s: RegionSlice[r, u64]) -> u64 { r.len(s) }",
+        "E0792",
+    );
+    rejects(
+        "linear struct Ticket { id: u64 }
+         fn main() -> u64 {
+             region r {
+                 let s = r.slice(Ticket { id: 1 }, Ticket { id: 2 });
+                 let _ = r.subslice(s, 0u64, 1u64);
+                 let (Ticket { id: a }, Ticket { id: b }) = r.take(sink s);
+                 a +% b
+             }
+         }",
+        "E0793",
+    );
+}

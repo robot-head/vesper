@@ -121,6 +121,7 @@ pub(crate) const KEY_OPERATION: &str = "key";
 pub(crate) const LOOKUP_OPERATION: &str = "lookup";
 pub(crate) const REMOVE_OPERATION: &str = "remove";
 pub(crate) const INSERT_OPERATION: &str = "insert";
+pub(crate) const SUBSLICE_OPERATION: &str = "subslice";
 pub(crate) const RUNTIME_SYMBOLS: usize = 12;
 pub(crate) const OPEN_SYMBOL: &str = "vesper_region_open";
 pub(crate) const CLOSE_SYMBOL: &str = "vesper_region_close";
@@ -137,14 +138,34 @@ pub(crate) const USED_SYMBOL: &str = "vesper_region_used";
 /// Collection handles name a word table: length, then checked child handles.
 pub(crate) const LENGTH_WORD: u64 = 0;
 pub(crate) const FIRST_ELEMENT: u64 = 1;
+/// Slice descriptor layout: `[len, offset, backing_handle]`.
+pub(crate) const SLICE_OFFSET_WORD: u64 = 1;
+pub(crate) const SLICE_BACKING_WORD: u64 = 2;
+pub(crate) const SLICE_DESC_WORDS: usize = 3;
+pub(crate) const SLICE_DESC_BYTES: usize = SLICE_DESC_WORDS * store::SLOT_ALIGN;
+/// Packed byte reference descriptor layout: `[backing_handle, byte_index]`.
+pub(crate) const BYTE_REF_BACKING_WORD: u64 = 0;
+pub(crate) const BYTE_REF_INDEX_WORD: u64 = 1;
+pub(crate) const BYTE_REF_DESC_WORDS: usize = 2;
+pub(crate) const BYTE_REF_DESC_BYTES: usize = BYTE_REF_DESC_WORDS * store::SLOT_ALIGN;
+pub(crate) const BYTE_BITS: u64 = 8;
+pub(crate) const BYTE_MASK: u64 = 0xff;
+pub(crate) const PACKED_BYTE_TYPE: &str = "u8";
 /// The sign bit is never set in a live handle. Removing an element rotates
 /// its generation and reserves that handle in the table until insertion.
 pub(crate) const VACANT: u64 = 1 << (u64::BITS - 1);
+/// Sign-bit tag distinguishing a packed-byte `RegionRef[r, u8]` descriptor
+/// handle from a plain boxed `RegionRef[r, u8]` handle.
+pub(crate) const PACKED_BYTE_REF: u64 = VACANT;
 pub(crate) const INDEX_BITS: i64 = 21;
 pub(crate) const INDEX_MASK: u64 = (1 << INDEX_BITS) - 1;
 pub(crate) const INVALID_HANDLE: u64 = u64::MAX;
 pub(crate) fn table_size(len: usize) -> usize {
     (len + FIRST_ELEMENT as usize) * store::SLOT_ALIGN
+}
+
+pub(crate) fn is_packed_byte_type(ty: &Type) -> bool {
+    ty.name() == PACKED_BYTE_TYPE
 }
 
 pub(crate) fn collection(name: &str) -> bool {
@@ -167,7 +188,7 @@ pub const DEFAULT_CAPACITY: usize = 1 << 20;
 pub(crate) const TAKE_OPERATION: &str = "take";
 
 /// Region operations, in declaration order.
-pub const OPERATIONS: [&str; 17] = [
+pub const OPERATIONS: [&str; 18] = [
     BOX_OPERATION,
     GET_OPERATION,
     SET_OPERATION,
@@ -185,6 +206,7 @@ pub const OPERATIONS: [&str; 17] = [
     LOOKUP_OPERATION,
     REMOVE_OPERATION,
     INSERT_OPERATION,
+    SUBSLICE_OPERATION,
 ];
 
 /// Declaration of the built-in effect, added to a module's World when the
