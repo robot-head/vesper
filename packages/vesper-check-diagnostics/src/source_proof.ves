@@ -137,6 +137,9 @@ struct Prover {
     fuel: u64,
     proofs: u64,
     declined: bool,
+    // A parameter with a postcondition has been written, so an abort now
+    // leaves the caller a state that postcondition must cover.
+    dirty: bool,
     failure: Option[Decision],
     result: Shape,
     result_pred: Pred,
@@ -509,11 +512,33 @@ fn apply(inout p: Prover, op: Op, l: Val, r: Val, guard: u64) -> Val {
         Option::Some(t) => t,
         Option::None => return unknown(),
     };
-    if !assume_under(inout p.ctx, guard, result.defined) {
+    if !assume_defined(inout p, guard, result.defined) {
         return unknown();
     }
     let plain = term(result.kind, sink result.bits, truth(in p.ctx));
     intern(inout p, in plain)
+}
+
+// Checked arithmetic is assumed defined on the path that continues. The paths
+// that abort are only dropped while no written parameter owes the caller a
+// postcondition, as Rust checks those before every fallible instruction.
+fn assume_defined(inout p: Prover, reach: u64, defined: u64) -> bool {
+    if p.dirty && defined != truth(in p.ctx) {
+        p.declined = true;
+        return false;
+    }
+    assume_under(inout p.ctx, reach, defined)
+}
+
+fn post_slot(in p: Prover, slot: u64) -> bool {
+    for i in 0..p.posts.len() {
+        if let Option::Some(post) = p.posts.try_get(i) {
+            if post.slot == slot {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn literal_value(in a: Ast, e: ExprNode) -> Val {
@@ -655,7 +680,7 @@ fn unary_value(
     };
     match result {
         Option::Some(t) => {
-            if !assume_under(inout p.ctx, fr.reach, t.defined) {
+            if !assume_defined(inout p, fr.reach, t.defined) {
                 return unknown();
             }
             let plain = term(t.kind, sink t.bits, truth(in p.ctx));
@@ -740,7 +765,16 @@ fn short_circuit(
         Option::None => return unknown(),
     };
     let right = evaluate(in a, inout p, inout fr, in entry, e.c, flag, depth);
-    fr.reach = outer;
+    // The paths that skipped the operand go on, and those that returned
+    // inside it do not.
+    let skipped = match lit_and(inout p.ctx, outer, opposite(guard)) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
+    fr.reach = match lit_or(inout p.ctx, skipped, fr.reach) {
+        Option::Some(v) => v,
+        Option::None => return unknown(),
+    };
     // The right operand only runs where the guard holds, so what it
     // assigned is chosen by the guard.
     if p.declined || fr.locals.len() != before_locals.len() {
@@ -796,6 +830,11 @@ fn assign_value(
         return unknown();
     }
     value = fit(inout p, value, s);
+    // The right side runs first, so the target is read after it.
+    let target_now = match fr.locals.try_get(index) {
+        Option::Some(l) => l,
+        Option::None => return unknown(),
+    };
     if named(in a, e.a, in SET) {
         if !same_shape(shape_of(value), s) {
             return unknown();
@@ -805,7 +844,7 @@ fn assign_value(
             Option::Some(v) => v,
             Option::None => return unknown(),
         };
-        value = apply(inout p, op, current.val, value, fr.reach);
+        value = apply(inout p, op, target_now.val, value, fr.reach);
         if !same_shape(shape_of(value), s) {
             return unknown();
         }
@@ -813,6 +852,9 @@ fn assign_value(
     let updated = Local { name: current.name, val: value };
     if !fr.locals.try_set(index, updated) {
         return unknown();
+    }
+    if post_slot(in p, index) {
+        p.dirty = true;
     }
     unit()
 }
@@ -1239,12 +1281,18 @@ fn call_value(
     }
     let count = list_len(in a, e.c);
     let mut target: Option[FnNode] = Option::None;
+    let mut matches = 0u64;
     for i in 0..a.fns.len() {
         if let Option::Some(f) = a.fns.at(i) {
             if f.name == callee.a {
                 target = Option::Some(f);
+                matches = wrapping_add(matches, 1);
             }
         }
+    }
+    // A method may share the name of a top-level function.
+    if matches > 1 {
+        return unknown();
     }
     let f = match target {
         Option::Some(v) => v,
@@ -1343,6 +1391,9 @@ fn call_value(
         let updated = Local { name: place.a, val: renewed };
         if !fr.locals.try_set(index, updated) {
             return unknown();
+        }
+        if post_slot(in p, index) {
+            p.dirty = true;
         }
     }
     if unit_type(in a, f.result) {
@@ -1504,6 +1555,7 @@ fn verify_function(in a: Ast, f: FnNode) -> Decision {
         fuel: WORK_LIMIT,
         proofs: 0,
         declined: false,
+        dirty: false,
         failure: Option::None,
         result: result_shape,
         result_pred: no_pred,
