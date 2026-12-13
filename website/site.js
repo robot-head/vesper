@@ -129,12 +129,21 @@ function updateOutline() {
   revealCurrent(rail);
 }
 window.addEventListener('scroll', updateOutline, { passive: true });
-window.addEventListener('hashchange', updateOutline);
+function revealTarget() {
+  const target = document.getElementById(location.hash.slice(1));
+  const panel = target?.closest('details.source-note');
+  if (panel && !panel.open) {
+    panel.open = true;
+    target.scrollIntoView({ block: 'start' });
+  }
+  updateOutline();
+}
+window.addEventListener('hashchange', revealTarget);
 window.addEventListener('resize', () => {
   updateOutline();
   revealCurrent(rail);
 });
-updateOutline();
+revealTarget();
 
 const search = one('#search');
 const input = search.querySelector('input');
@@ -143,14 +152,24 @@ let index;
 const resultLimit = 12;
 const titleMatchWeight = 4;
 const prefixMatchWeight = 8;
+const definitionWeight = prefixMatchWeight + titleMatchWeight;
+const sourceOnlyWeight = 0.5;
 function showMatches() {
   const query = input.value.trim().toLowerCase();
   const words = query.split(/\s+/);
   const found = index.map(item => {
     const title = item.title.toLowerCase();
-    const text = (item.section + ' ' + item.text).toLowerCase();
+    const aliases = item.aliases?.map(name => name.toLowerCase()) || [];
+    const text = [item.section, item.text, ...aliases].join(' ').toLowerCase();
+    if (aliases.includes(query)) return { ...item, score: definitionWeight + words.length };
     const score = words.reduce((sum, word) => sum + (title.includes(word) ? titleMatchWeight :
       text.includes(word) ? 1 : -Infinity), title.startsWith(query) ? prefixMatchWeight : 0);
+    if (score < 0 && item.source) {
+      const source = item.source.toLowerCase();
+      if (words.every(word => title.includes(word) || text.includes(word) || source.includes(word))) {
+        return { ...item, section: 'Specification · ' + item.section, score: sourceOnlyWeight, url: item.sourceUrl };
+      }
+    }
     return { ...item, score };
   }).filter(item => item.score > 0 && (query || !item.url.includes('#')))
     .sort((a, b) => b.score - a.score).slice(0, resultLimit);
@@ -222,21 +241,81 @@ function button(name, label, text) {
   return btn;
 }
 
-const tokenPattern = /(?<comment>\/\/.*)|(?<string>"[^"]*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b\w+(?=\())|(?<number>\b\d+\b)/g;
-function highlight(code, source) {
+const tokenPattern = /(?<comment>\/\/.*)|(?<string>"(?:\\.|[^"\\])*")|(?<keyword>\b(?:pub|fn|let|mut|if|else|match|for|while|in|inout|out|sink|return|impl|struct|enum|use|eff|effect|handle|with|linear|affine|copy|true|false|test)\b)|(?<type>\b(?:[ui]\d+|bool|[A-Z]\w*)\b)|(?<function>\b[a-z_]\w*(?=\())|(?<number>\b\d+\b)|(?<name>\b[a-z_]\w*\b)/g;
+const declarations = new Map([['fn', 'function'], ['struct', 'struct'], ['enum', 'enum'], ['effect', 'effect'], ['trait', 'trait']]);
+function highlight(code, definitions, symbols, listing) {
+  const source = code.textContent;
+  const locals = new Map();
+  const panel = code.closest('.source-note');
+  const glossary = new URL('glossary.html', siteRoot);
+  // Track names in the small teaching examples. Copied and executed code
+  // always comes from the original source, independent of these links.
+  function linkedToken(token, kind, lineNumber) {
+    const name = token[0];
+    const span = element('span', kind, name);
+    if (!definitions || ['number', 'string', 'comment'].includes(kind)) return span;
+    const before = token.input.slice(0, token.index);
+    const after = token.input.slice(token.index + name.length);
+    const previous = before.match(/(\w+)\s+$/)?.[1];
+    const declaration = declarations.get(previous);
+    const parameter = /\bfn\s+\w+\([^)]*$/.test(before) && /^(?:\.\{[^}]+\})?\s*:(?!:)/.test(after);
+    const binding = /\b(?:let(?:\s+mut)?|for)\s+$/.test(before) && kind === 'name' && name !== 'mut';
+    const local = parameter || binding;
+    const field = !panel && !before.trim() && kind === 'name' && /^\s*:(?!:)/.test(after);
+    if (declaration) locals.clear();
+    const reference = locals.get(name) || symbols.get(name);
+    const meaning = parameter ? 'parameter' : binding ? 'binding' : field ? 'struct' : definitions.get(name) || declaration;
+    const link = element('a', 'symbol', name);
+    if (declaration || local || field || (!panel && !reference && !meaning)) {
+      // A field, enum case or pattern binding can also introduce a name.
+      const role = kind === 'type' ? 'enum' : kind === 'function' ? 'function' : 'binding';
+      link.id = 'listing-' + listing + '-' + lineNumber + '-' + token.index;
+      const scope = local || (!field && !declaration && kind === 'name') ? locals : symbols;
+      scope.set(name, '#' + link.id);
+      link.href = glossary + '#' + (meaning || role);
+    } else if (reference) {
+      link.href = reference;
+    } else if (meaning) {
+      link.href = glossary + '#' + meaning;
+    } else {
+      link.href = '#' + panel.id.replace(/^spec-/, '');
+    }
+    span.replaceChildren(link);
+    return span;
+  }
   code.replaceChildren();
   source.split('\n').forEach((text, index) => {
-    const line = element('span', 'line');
+    const line = element('span', panel ? '' : 'line');
+    if (panel && index) code.append('\n');
     line.dataset.number = index + 1;
     let cursor = 0;
     for (const token of text.matchAll(tokenPattern)) {
       const kind = Object.keys(token.groups).find(key => token.groups[key]);
-      line.append(text.slice(cursor, token.index), element('span', kind, token[0]));
+      line.append(text.slice(cursor, token.index), linkedToken(token, kind, index));
       cursor = token.index + token[0].length;
     }
     line.append(text.slice(cursor));
     code.append(line);
   });
+}
+
+async function linkListings() {
+  const listings = all('pre[data-file$=".ves"] code, .source-note pre code:is([data-lang="rust"], [data-lang="vesper"])');
+  if (!listings.length) return;
+  let definitions;
+  try {
+    const response = await fetch(new URL('definitions.json', siteRoot));
+    if (response.ok) definitions = new Map(Object.entries(await response.json()));
+  } catch {
+    // Offline copies can still highlight and run the examples.
+  }
+  const files = new Map();
+  listings.forEach((code, index) => {
+    const file = code.parentElement.dataset.file || code;
+    if (!files.has(file)) files.set(file, new Map());
+    highlight(code, definitions, files.get(file), index);
+  });
+  revealTarget();
 }
 
 const workerTimeout = 30000;
@@ -252,7 +331,6 @@ function wireExample(pre) {
     label.prepend(icon('code'));
     controls.append(label);
     block.append(controls);
-    if (file.endsWith('.ves')) highlight(pre.querySelector('code'), original);
   }
   const editable = pre.hasAttribute('data-editable');
   const editor = element('textarea', 'editor');
@@ -316,3 +394,4 @@ function wireExample(pre) {
   };
 }
 for (const pre of all('article:not(.spec) > pre')) wireExample(pre);
+linkListings();
