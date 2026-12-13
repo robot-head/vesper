@@ -1,0 +1,128 @@
+// Native Pulse/Source session executable helpers for @vesper/native-lib.
+// Mirrors `src/native_session/executable.rs` (`define_main`, target checks,
+// and `SessionOutputs` JSON descriptor encoding).
+use @vesper/cranelift::{
+    FuncId, LINK_EXPORT, LINK_IMPORT, Module, SigId, append_block_params_for_function_params,
+    builder_finalize, builder_free, builder_new, call_result, create_block, declare_function,
+    define_function, import_data, import_function, ins_call, ins_func_addr, ins_iconst,
+    ins_return1, ins_symbol_value, intern_readonly_data, is_invalid_data, is_invalid_func,
+    module_error_text, module_pointer_type, seal_all_blocks, sig_add_param, sig_add_return,
+    sig_free, sig_new, switch_to_block, ty_i32
+};
+
+const TARGET_LINUX_X64: Str = "x86_64-unknown-linux-gnu";
+const TARGET_LINUX_ARM64: Str = "aarch64-unknown-linux-gnu";
+const TARGET_MACOS_ARM64: Str = "aarch64-apple-darwin";
+const TARGET_WINDOWS_MSVC: Str = "x86_64-pc-windows-msvc";
+
+const UNSUPPORTED_TARGET_PREFIX: Str = "unsupported Pulse executable target ";
+const SESSION_RUN_SYMBOL: Str = "vesper_pulse_run_v2";
+const TYPED_RUN_SYMBOL: Str = "vesper_pulse_run_typed_v2";
+const MAIN_SYMBOL: Str = "main";
+const WORD_BYTES: u64 = 8;
+
+fn bytes_eq(in a: Slice[u8], in b: Str) -> bool {
+    let bb = b.as_bytes();
+    if a.len() != bb.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i).unwrap_or(0) != bb.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_supported_session_target(in triple: Slice[u8]) -> bool {
+    bytes_eq(in triple, in TARGET_LINUX_X64)
+        || bytes_eq(in triple, in TARGET_LINUX_ARM64)
+        || bytes_eq(in triple, in TARGET_MACOS_ARM64)
+        || bytes_eq(in triple, in TARGET_WINDOWS_MSVC)
+}
+
+pub fn unsupported_session_target_error(in triple: Slice[u8]) -> ChunkSeq[u8] {
+    let mut err = ChunkSeq::new[u8]();
+    err.extend(in UNSUPPORTED_TARGET_PREFIX.as_bytes());
+    err.extend(in triple);
+    err
+}
+
+// Emit C `main() -> i32` calling `vesper_pulse_run_v2` or
+// `vesper_pulse_run_typed_v2` with the compiled session entry function.
+pub fn define_session_main(
+    inout m: Module,
+    entry_id: FuncId,
+    frame_bytes: u32,
+    effects_count: u32,
+    has_reads: bool,
+    in descriptor: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let ptr = module_pointer_type(in m);
+    let i32_ty = ty_i32();
+    let has_desc = descriptor.len() != 0;
+    let mut run_sig: SigId = sig_new(in m);
+    sig_add_param(inout run_sig, ptr);
+    sig_add_param(inout run_sig, i32_ty);
+    sig_add_param(inout run_sig, i32_ty);
+    sig_add_param(inout run_sig, i32_ty);
+    let mut desc_id = intern_readonly_data(inout m, in descriptor, WORD_BYTES);
+    if has_desc {
+        if is_invalid_data(desc_id) {
+            sig_free(sink run_sig);
+            return module_error_text(in m);
+        }
+        sig_add_param(inout run_sig, ptr);
+        sig_add_param(inout run_sig, i32_ty);
+    }
+    sig_add_return(inout run_sig, i32_ty);
+    let run_sym = if has_desc {
+        TYPED_RUN_SYMBOL
+    } else {
+        SESSION_RUN_SYMBOL
+    };
+    let run_id = declare_function(inout m, in run_sym.as_bytes(), LINK_IMPORT, in run_sig);
+    sig_free(sink run_sig);
+    if is_invalid_func(run_id) {
+        return module_error_text(in m);
+    }
+    let mut main_sig: SigId = sig_new(in m);
+    sig_add_return(inout main_sig, i32_ty);
+    let main_id = declare_function(inout m, in MAIN_SYMBOL.as_bytes(), LINK_EXPORT, in main_sig);
+    if is_invalid_func(main_id) {
+        sig_free(sink main_sig);
+        return module_error_text(in m);
+    }
+    let mut b = builder_new(in m, in main_sig);
+    sig_free(sink main_sig);
+    let block = create_block(inout b);
+    append_block_params_for_function_params(inout b, block);
+    switch_to_block(inout b, block);
+    let run_ref = import_function(inout b, in m, run_id);
+    let entry_ref = import_function(inout b, in m, entry_id);
+    let entry_addr = ins_func_addr(inout b, ptr, entry_ref);
+    let bytes_val = ins_iconst(inout b, i32_ty, widen_i64(frame_bytes));
+    let effects_val = ins_iconst(inout b, i32_ty, widen_i64(effects_count));
+    let reads_val = ins_iconst(inout b, i32_ty, if has_reads { 1 } else { 0 });
+    let mut args = ChunkSeq::new[u64]();
+    args.push(entry_addr);
+    args.push(bytes_val);
+    args.push(effects_val);
+    args.push(reads_val);
+    if has_desc {
+        let gv = import_data(inout b, in m, desc_id);
+        args.push(ins_symbol_value(inout b, ptr, gv));
+        args.push(ins_iconst(inout b, i32_ty, wrapping_i64(descriptor.len())));
+    }
+    let call = ins_call(inout b, run_ref, in args.as_slice());
+    let status = call_result(in b, call, 0);
+    ins_return1(inout b, status);
+    seal_all_blocks(inout b);
+    builder_finalize(inout b);
+    let ok = define_function(inout m, main_id, inout b);
+    builder_free(sink b);
+    if !ok {
+        return module_error_text(in m);
+    }
+    ChunkSeq::new[u8]()
+}
