@@ -51,3 +51,22 @@ fn package_constant_reads_keep_their_names_until_resolution() {
     };
     assert_eq!(tail.kind, ExprKind::Name("VALUE".into()));
 }
+
+#[test]
+fn verify_std_set_and_map_parse_with_ghost_decls_and_axioms() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    for rel in [
+        "packages/vesper-std/verify/src/set.ves",
+        "packages/vesper-std/verify/src/map.ves",
+    ] {
+        let source = std::fs::read_to_string(repo_root.join(rel))
+            .unwrap_or_else(|err| panic!("failed to read {rel}: {err}"));
+        let parsed = vesper_syntax::parser::parse(&source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{rel} parse diagnostics: {:?}",
+            parsed.diagnostics
+        );
+    }
+}
