@@ -63,6 +63,7 @@ use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
 use @vesper/export-build::{DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse};
+use @vesper/stage2::loader::{discovered_vsys_paths};
 use @vesper/export-build::request_isa::{
     feature_flags, host_triple_of, request_for_host_cpu, request_with_flags
 };
@@ -1772,6 +1773,16 @@ pub fn build_single(
     status
 }
 
+fn package_has_vsys_imports(in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let mark = stage2_heap_mark();
+    let has_vsys = match discover_package_graph(in root) {
+        Option::Some(graph) => discovered_vsys_paths(in graph).len() != 0,
+        Option::None => false,
+    };
+    reset_heap(mark);
+    has_vsys
+}
+
 // The executable of the package at `root` for the parsed options `o`
 // (`schema`: it has schema codegen steps; `package`: it is the package the
 // user named, not the one module of a source file). The exit status.
@@ -1831,6 +1842,11 @@ fn build_executable(
     if schema && !optimized {
         return not_yet_str(in NOT_YET_NO_OPT);
     }
+    // `--tee` of a package: the Rust CLI refuses it before any check when the
+    // package has `.vsys` imports (`vsys_commands::run`).
+    if o.tee && package && package_has_vsys_imports(in root) {
+        return error(in VSYS_EXCLUSIVE.as_bytes());
+    }
     if optimized {
         build_progress(inout ui, Event::BuildVizOptimize);
     } else {
@@ -1841,15 +1857,6 @@ fn build_executable(
     } else {
         park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
     };
-    // `--tee` of a package: the Rust CLI refuses it before any check when the
-    // package has `.vsys` imports, which only the link plan (parked with the
-    // request) tells here, so a build that stops before the request is not
-    // answered.
-    let tee_package = o.tee && package;
-    if tee_package && reason != OBJECT_BUILT {
-        remove_quietly(in object.as_slice());
-        return not_yet_str(in NOT_YET_TEE_PACKAGE);
-    }
     if reason == STEP_IO {
         let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
         m.extend(in object.as_slice());
