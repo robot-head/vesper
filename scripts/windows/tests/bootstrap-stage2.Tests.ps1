@@ -66,6 +66,14 @@ BeforeAll {
         }
     }
 
+    # Moves the default work directory, which is under the checkout, into this
+    # test's own directory, so a run never touches real bootstrap outputs.
+    function Set-DefaultWork {
+        $work = Join-Path $script:Here 'default-work'
+        $Fake.Paths[(Join-Path $script:Root 'target/bootstrap-stage2')] = $work
+        return $work
+    }
+
     function Invoke-Stage2Script([string[]]$Arguments) {
         return Invoke-ScriptUnderTest $script:Script -Arguments $Arguments
     }
@@ -471,16 +479,15 @@ Describe 'bootstrap-stage2.ps1' {
 
     Context 'core and exe-builder-core' {
         It 'builds stage A from the seed, and the core module with it' {
+            $work = Set-DefaultWork
             $result = Invoke-Stage2Script @('core', 'packages/demo', 'out/demo.wasm')
             $result.ExitCode | Should -Be 0
             $result.Output | Should -Be @((Join-Path $script:Here 'out/demo.wasm'))
-            $work = Join-Path $script:Root 'target/bootstrap-stage2'
             $stageA = Join-Path $work 'stage2_a.wasm'
             $runs = Get-RunCall
             $runs.Count | Should -Be 2
             $runs[0].Arguments | Should -Be (Get-RunArgument (Join-Path $script:Root 'bootstrap/stage2-seed/stage2.wasm') 'packages/vesper-stage2' $stageA)
             $runs[1].Arguments | Should -Be (Get-RunArgument $stageA 'packages/demo' 'out/demo.wasm' -Options @('--env', 'VESPER_STAGE2_CORE=1'))
-            Remove-Item -LiteralPath $work -Recurse
         }
 
         It 'uses the given work directory and symbols for core' {
@@ -521,11 +528,10 @@ Describe 'bootstrap-stage2.ps1' {
         }
 
         It 'uses the default work directory for the exe builder' {
+            $work = Set-DefaultWork
             $result = Invoke-Stage2Script @('exe-builder-core', 'out/builder.wasm')
             $result.ExitCode | Should -Be 0
-            $work = Join-Path $script:Root 'target/bootstrap-stage2'
             (Get-RunCall)[1].Arguments[-4] | Should -BeExactly (Join-Path $work 'stage2_a.wasm')
-            Remove-Item -LiteralPath $work -Recurse
         }
 
         It 'checks the version before the exe builder builds anything' {
@@ -574,12 +580,11 @@ Describe 'bootstrap-stage2.ps1' {
         }
 
         It 'uses the default work directory' {
+            $work = Set-DefaultWork
             $result = Invoke-Stage2Script @('verify', 'stage2.wasm')
             $result.ExitCode | Should -Be 0
-            $work = Join-Path $script:Root 'target/bootstrap-stage2'
             (Get-RunCall)[0].Arguments[-2] | Should -BeExactly '/out/stage3.wasm'
             (Get-RunCall)[0].Arguments[4] | Should -BeExactly "${work}::/out"
-            Remove-Item -LiteralPath $work -Recurse
         }
 
         It 'stops at a mismatch' {
