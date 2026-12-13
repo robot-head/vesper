@@ -100,6 +100,7 @@ fn struct_literals_stay_on_one_line_when_they_fit() {
     x: u64,
     y: u64
 }
+
 fn f(a: u64) -> P {
     let p = P { x: 1, y: P { x: 2, y: 3 }.x };
     match p {
@@ -484,7 +485,7 @@ fn keeps_line_comments_with_the_statement_or_field_they_follow() {
         verify(
             "fn f(){let x=1;// inline\r\n// standalone\r\ng(x);}\ncopy struct Row{x:i64,// field\ny:i64}"
         ),
-        "fn f() {\n    let x = 1; // inline\r\n    // standalone\r\n    g(x);\n}\ncopy struct Row {\n    x: i64, // field\n    y: i64\n}\n"
+        "fn f() {\n    let x = 1; // inline\r\n    // standalone\r\n    g(x);\n}\n\ncopy struct Row {\n    x: i64, // field\n    y: i64\n}\n"
     );
 }
 
@@ -535,7 +536,7 @@ fn one_blank_line_between_items_and_statements_is_kept() {
     );
     assert_eq!(
         output,
-        "fn a() -> u64 {\n    let x = 1;\n\n    x\n}\n\nfn b() -> u64 {\n    2\n}\n// next\nfn c() -> u64 {\n    3\n}\n"
+        "fn a() -> u64 {\n    let x = 1;\n\n    x\n}\n\nfn b() -> u64 {\n    2\n}\n\n// next\nfn c() -> u64 {\n    3\n}\n"
     );
     // A blank line right inside a block is not kept, and none has trailing spaces.
     assert_eq!(
@@ -656,6 +657,10 @@ fn formatting_work_grows_linearly_with_the_file() {
 fn many_methods_in_one_block_are_not_a_depth_error() {
     let mut source = String::from("impl Wheel {\n");
     for i in 0..64 {
+        // A multi-line method is followed by a blank line.
+        if i > 0 {
+            source.push('\n');
+        }
         source.push_str(&format!(
             "    pub fn tick_{i}(inout self: Wheel, in now: u64) -> u64 {{\n        now\n    }}\n"
         ));
@@ -1097,6 +1102,7 @@ fn a_calls_one_argument_stays_on_its_line_and_breaks_inside_like_rustfmt() {
         right: second_long_field_value_name_here
     }))
 }
+
 fn g() -> u64 {
     wrap(Pair { left: a, right: b })
 }
@@ -1326,5 +1332,114 @@ fn linear_generator_with_test_block_uses_generator_syntax() {
     assert_eq!(
         format_source(&output, Limits::default()).unwrap().output,
         output
+    );
+}
+
+#[test]
+fn a_match_arms_body_stays_on_the_arrow_line_when_it_cannot_fit_alone_like_rustfmt() {
+    let source = "fn f(x: Kind) -> Row { match x { Kind::Zero => Row { first_field_name: x, \
+second_field_name: x, third_field_name: x, fourth_field_name: x }, Kind::One | Kind::Two => \
+rows.push(Row { first_field_name: x, second_field_name: x, third_field_name: x, fourth: x }), \
+Kind::Three => Some(compute_the_value(first_argument_value, second_argument_value, \
+third_argument_value)?)?, Kind::Four => Row { first_field_name: x, second_field_name: x, \
+third_field_name: x }, _ => Row::empty() } }";
+    assert_eq!(
+        verify(source),
+        "fn f(x: Kind) -> Row {
+    match x {
+        Kind::Zero => Row {
+            first_field_name: x,
+            second_field_name: x,
+            third_field_name: x,
+            fourth_field_name: x
+        },
+        Kind::One | Kind::Two => rows.push(Row {
+            first_field_name: x,
+            second_field_name: x,
+            third_field_name: x,
+            fourth: x
+        }),
+        Kind::Three => Some(
+            compute_the_value(first_argument_value, second_argument_value, third_argument_value)?
+        )?,
+        Kind::Four => Row { first_field_name: x, second_field_name: x, third_field_name: x },
+        _ => Row::empty()
+    }
+}
+"
+    );
+}
+
+#[test]
+fn a_block_after_a_lists_comma_starts_its_line_without_a_space() {
+    let source = "fn f(x: u64) -> u64 { combine(first_long_argument_value_name, \
+second_long_argument_value_name, { let y = x; y }, { x }) }";
+    assert_eq!(
+        verify(source),
+        "fn f(x: u64) -> u64 {
+    combine(
+        first_long_argument_value_name,
+        second_long_argument_value_name,
+        {
+            let y = x;
+            y
+        },
+        {
+            x
+        }
+    )
+}
+"
+    );
+}
+
+#[test]
+fn a_multi_line_item_is_followed_by_a_blank_line() {
+    let source = "struct A { x: u64 }
+struct B {}
+fn one() -> u64 { if true { 1 } else { 2 } }
+// leads two
+fn two() -> u64 {
+    let x = 1;
+    if x == 1 {
+        return 2;
+    }
+    x
+}
+impl A { fn get(self) -> u64 { self.x } fn set(inout self, x: u64) { self.x = x; } }
+fn three() {}
+";
+    assert_eq!(
+        verify(source),
+        "struct A {
+    x: u64
+}
+
+struct B {}
+fn one() -> u64 {
+    if true { 1 } else { 2 }
+}
+
+// leads two
+fn two() -> u64 {
+    let x = 1;
+    if x == 1 {
+        return 2;
+    }
+    x
+}
+
+impl A {
+    fn get(self) -> u64 {
+        self.x
+    }
+
+    fn set(inout self, x: u64) {
+        self.x = x;
+    }
+}
+
+fn three() {}
+"
     );
 }
