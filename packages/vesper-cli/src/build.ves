@@ -730,8 +730,12 @@ const PULSE_MISSING_SUFFIX: Str = " (build vesper-pulse-rt or set VESPER_PULSE_R
 const PULSE_MISSING_SYM_PREFIX: Str = "missing Pulse runtime symbol ";
 const PULSE_MISSING_SYM_SEP: Str = ": ";
 const PULSE_LINK_FAILED_PREFIX: Str = "linking Pulse session failed: ";
-const SLASH_BYTE: u8 = 47;
-const BACKSLASH_BYTE: u8 = 92;
+const WIN_SYS_CFGMGR32: Str = "cfgmgr32.lib";
+const WIN_SYS_KERNEL32: Str = "kernel32.lib";
+const WIN_SYS_USER32: Str = "user32.lib";
+const WIN_SYS_MSVCRT: Str = "msvcrt.lib";
+const WIN_SYS_UCRT: Str = "ucrt.lib";
+const WIN_SYS_VCRUNTIME: Str = "vcruntime.lib";
 
 fn is_pulse_session(in plan: Slice[u8]) -> bool {
     let mut at: u64 = 0;
@@ -789,12 +793,12 @@ fn pulse_runtime_path(windows_host: bool) -> ChunkSeq[u8] eff [Ffi[StdEnv]] {
             dir_end = wrapping_add(i, 1);
         }
     }
-    let mut out = ChunkSeq::new[u8]();
+    let mut r#out = ChunkSeq::new[u8]();
     if dir_end != 0 {
-        out.extend(in exe[0..dir_end]);
+        r#out.extend(in exe[0..dir_end]);
     }
-    out.extend(in name.as_bytes());
-    out
+    r#out.extend(in name.as_bytes());
+    r#out
 }
 
 fn missing_pulse_runtime_error(in runtime: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
@@ -873,6 +877,73 @@ fn link_pulse_session(
     }
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path);
+    stdio(inout command, stdout_stream(), capture());
+    stdio(inout command, stderr_stream(), capture());
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return pulse_link_error(in error_text(e).as_bytes()),
+    };
+    let waited = wait(inout child);
+    let diag = child_stderr(in child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => {
+            if success(status) {
+                EXIT_OK
+            } else {
+                pulse_link_error(in diag.as_slice())
+            }
+        },
+        Result::Err(e) => pulse_link_error(in error_text(e).as_bytes()),
+    }
+}
+
+fn link_pulse_session_windows(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in path: Slice[u8],
+    in runtime: Slice[u8],
+    windows_host: bool,
+    subsystem: u8
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let mut program = windows_linker(in linker, windows_host);
+    let lib_set = has_lib_env();
+    let need_msvc = windows_host && (!lib_set || program.len() == 0);
+    let tools = find_msvc_if(need_msvc);
+    if program.len() == 0 {
+        if tools.found {
+            program.extend(in tools.link.as_slice());
+        } else {
+            program.extend(in MSVC_LINKER.as_bytes());
+        }
+    }
+    let flavor = windows_linker_flavor(in program.as_slice());
+    let arguments = windows_link_args_subsystem_nul(flavor, subsystem, in path, in object);
+    let all = arguments.as_slice();
+    let mut command: ProcCommand = command_path(in program.as_slice());
+    let mut start: u64 = 0;
+    for i in 0..wrapping_add(all.len(), 1) {
+        if i == all.len() || byte_of(in all, i) == NUL {
+            arg_bytes(inout command, in all[start..i]);
+            start = wrapping_add(i, 1);
+        }
+    }
+    if tools.found && !lib_set {
+        apply_library_environment(inout command, in tools);
+    }
+    arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USER32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_MSVCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_UCRT.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_VCRUNTIME.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_NTDLL.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_USERENV.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_WS2_32.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
+    arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
+    arg_bytes(inout command, in runtime);
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
     let mut child = match spawn(sink command) {
@@ -2101,19 +2172,30 @@ fn build_executable(
     // Child linkers can write directly to the terminal.
     park_build_frame(inout ui);
     let linked = if pulse_session {
-        let runtime = pulse_runtime_path(windows_host);
+        let runtime = pulse_runtime_path(windows_target);
         if !is_file_path(in runtime.as_slice()) {
             remove_quietly(in plan_path.as_slice());
             remove_quietly(in object.as_slice());
             return missing_pulse_runtime_error(in runtime.as_slice());
         }
-        link_pulse_session(
-            in linker.as_slice(),
-            in object.as_slice(),
-            in path.as_slice(),
-            in runtime.as_slice(),
-            mode
-        )
+        if windows_target {
+            link_pulse_session_windows(
+                in linker.as_slice(),
+                in object.as_slice(),
+                in path.as_slice(),
+                in runtime.as_slice(),
+                windows_host,
+                subsystem
+            )
+        } else {
+            link_pulse_session(
+                in linker.as_slice(),
+                in object.as_slice(),
+                in path.as_slice(),
+                in runtime.as_slice(),
+                mode
+            )
+        }
     } else if windows_target {
         link_windows(
             in linker.as_slice(),
