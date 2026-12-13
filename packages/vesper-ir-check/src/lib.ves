@@ -18,7 +18,10 @@
 //   (tests/hybrid_ir_check.rs).
 
 use @vesper/check-data::pack_text;
-use @vesper/check-data::util::{add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w};
+use @vesper/check-data::util::{
+    add, fold, inc, inc32, n32, push_decimal, u32_at, u64_at, u8_at, w, copy_seq, stage2_heap_mark,
+    stage2_heap_reset
+};
 use @vesper/check-data::names::{Names, OUT_INITIALIZE};
 use @vesper/check-data::types::{
     Types, default_type, substitute, vars_new, zero_slots, TyKind, TyMode, TyPass
@@ -36,6 +39,7 @@ const MIN_DATAFLOW_VISITS: u64 = 32;
 const NO_ADT: u32 = 4294967295;
 // A `Flow::modes` entry not yet asked (modes are 0 to 2).
 const MODE_UNKNOWN: u8 = 255;
+const NO_LOAN_PASS: u8 = 255;
 const TERM_RETURN: u8 = 0;
 const TERM_JUMP: u8 = 1;
 const TERM_BRANCH: u8 = 2;
@@ -208,6 +212,24 @@ fn place_path(place: u64) -> u32 {
 
 const OP_NONE: u8 = 0;
 const OP_READ: u8 = 1;
+// The top bit of a read's projection count adds a permission word before
+// each path. Older producers supply one permission for the entire read.
+pub const MIXED_PROJECTIONS: u64 = 9223372036854775808;
+const PATH_RADIX: u64 = 4294967296;
+// A permission and a path length precede each projected path.
+const IR_WORD_BYTES: u64 = 8;
+const PROJECTED_HEADER_BYTES: u64 = 2 * IR_WORD_BYTES;
+
+// Keep the path ID in the low word. The high word is zero for a uniform
+// read and mode + 1 for an explicitly projected one.
+fn read_mode(operand: u64, uniform: u8) -> u8 {
+    let mode = operand / PATH_RADIX;
+    if mode == 0 {
+        uniform
+    } else {
+        wrapping_u8(wrapping_sub(mode, 1))
+    }
+}
 const OP_BIND: u8 = 2;
 const OP_WRITE: u8 = 3;
 const WRITE_MODE_OFFSET: u64 = 3;
@@ -290,6 +312,7 @@ pub copy struct FnRow {
 }
 
 pub struct Program {
+    invalid_projection: bool,
     fns: ChunkSeq[FnRow],
     params: ChunkSeq[ParamRow],
     blocks: ChunkSeq[Blk],
@@ -479,7 +502,22 @@ fn read_op(
         let pass = reader.word(in bytes);
         let is_fn = reader.word(in bytes);
         let base = read_path(inout reader, in bytes, in name_map, inout program.paths, 0);
-        let path_count = reader.word(in bytes);
+        let count = reader.word(in bytes);
+        let projected = (count & MIXED_PROJECTIONS) != 0;
+        let path_count = if projected {
+            wrapping_sub(count, MIXED_PROJECTIONS)
+        } else {
+            count
+        };
+        if projected
+            && (pass != widen_u64(TyPass::Inout)
+                || path_count == 0
+                || reader.pos > bytes.len()
+                || path_count > wrapping_sub(bytes.len(), reader.pos) / PROJECTED_HEADER_BYTES)
+        {
+            program.invalid_projection = true;
+            return;
+        }
         program.operands.push(w(root));
         program.operands.push(pass);
         program.operands.push(is_fn);
@@ -488,7 +526,18 @@ fn read_op(
             program.operands.push(w(base));
         } else {
             program.operands.push(path_count);
+            let mut exclusive = false;
             for i in 0..path_count {
+                let mut permission: u64 = 0;
+                if projected {
+                    let mode = reader.word(in bytes);
+                    if mode == widen_u64(TyPass::Inout) {
+                        exclusive = true;
+                    } else if mode != widen_u64(TyPass::In) {
+                        program.invalid_projection = true;
+                    }
+                    permission = wrapping_mul(inc(mode), PATH_RADIX);
+                }
                 let path = read_path(
                     inout reader,
                     in bytes,
@@ -496,7 +545,13 @@ fn read_op(
                     inout program.paths,
                     base
                 );
-                program.operands.push(w(path));
+                if projected && (path == base || reader.pos > bytes.len()) {
+                    program.invalid_projection = true;
+                }
+                program.operands.push(permission | w(path));
+            }
+            if projected && !exclusive {
+                program.invalid_projection = true;
             }
         }
     } else if op == OP_BIND {
@@ -550,6 +605,7 @@ pub fn read_program(
     in type_map: ChunkSeq[u32]
 ) -> Program {
     let mut program = Program {
+        invalid_projection: false,
         fns: ChunkSeq::new[FnRow](),
         params: ChunkSeq::new[ParamRow](),
         blocks: ChunkSeq::new[Blk](),
@@ -838,6 +894,9 @@ fn define_token(inout sparse: ChunkSeq[u32], inout prefix: u64, token: u32) -> b
 }
 
 pub fn evidence(in program: Program, inout diags: Diags) {
+    if program.invalid_projection {
+        e0411(inout diags, "invalid projected loan permissions", 0, 0);
+    }
     let mut successors: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut defs: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut matched: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1004,12 +1063,18 @@ pub copy struct SlotS {
     pass: u8,
 }
 
+pub copy struct Loan {
+    location: u64,
+    pass: u8,
+}
+
 pub copy struct ValS {
     id: u32,
     ty: u32,
     owned: bool,
     consumed: bool,
-    // loan pass, or 255 for no loan; places loans[loan_start..+loan_count]
+    // Strongest permission, or 255 for no loan. Each path carries its
+    // actual permission through merges and two-phase activation.
     loan_pass: u8,
     loan_start: u32,
     loan_count: u32,
@@ -1021,7 +1086,7 @@ pub struct State {
     slots: ChunkSeq[SlotS],
     moved: ChunkSeq[u64],
     values: ChunkSeq[ValS],
-    loans: ChunkSeq[u64],
+    loans: ChunkSeq[Loan],
 }
 
 pub fn state_new() -> State {
@@ -1029,7 +1094,7 @@ pub fn state_new() -> State {
         slots: ChunkSeq::new[SlotS](),
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
-        loans: ChunkSeq::new[u64]()
+        loans: ChunkSeq::new[Loan]()
     }
 }
 
@@ -1039,7 +1104,7 @@ const NOVAL: ValS = ValS {
     ty: 0,
     owned: false,
     consumed: false,
-    loan_pass: 255,
+    loan_pass: NO_LOAN_PASS,
     loan_start: 0,
     loan_count: 0
 };
@@ -1062,6 +1127,24 @@ impl State {
 
     pub fn val_at(in self, i: u64) -> ValS {
         self.values.try_get(i).unwrap_or(NOVAL)
+    }
+
+    // Scalar queries release the temporary record on the Stage 2 heap.
+    fn value_id(in self, i: u64) -> u32 {
+        self.val_at(i).id
+    }
+
+    fn has_loan(in self, i: u64) -> bool {
+        let val = self.val_at(i);
+        val.loan_pass != NO_LOAN_PASS && !val.consumed
+    }
+
+    fn same_consumption(in self, i: u64, in other: State, j: u64) -> bool {
+        let val = self.val_at(i);
+        // A consumed value must lose any remaining loan at the join.
+        val.consumed == other.val_at(j).consumed
+            && (!val.consumed
+                || (val.loan_pass == NO_LOAN_PASS && val.loan_start == 0 && val.loan_count == 0))
     }
 
     // Index of the slot with `rank`, or the insertion point with bit 63.
@@ -1233,8 +1316,8 @@ impl State {
         false
     }
 
-    pub fn loan(in self, i: u64) -> u64 {
-        u64_at(in self.loans, i)
+    pub fn loan(in self, i: u64) -> Loan {
+        self.loans.try_get(i).unwrap_or(Loan { location: 0, pass: TyPass::Inout })
     }
 
     pub fn copy_from(inout self, in other: State) {
@@ -1279,14 +1362,14 @@ impl State {
             {
                 return false;
             }
-            if val.loan_pass != 255 {
+            if val.loan_pass != NO_LOAN_PASS {
                 if val.loan_count != other_val.loan_count {
                     return false;
                 }
                 for j in 0..w(val.loan_count) {
-                    if self.loan(add(w(val.loan_start), j))
-                        != other.loan(add(w(other_val.loan_start), j))
-                    {
+                    let left = self.loan(add(w(val.loan_start), j));
+                    let right = other.loan(add(w(other_val.loan_start), j));
+                    if left.location != right.location || left.pass != right.pass {
                         return false;
                     }
                 }
@@ -1312,7 +1395,7 @@ pub struct Pool {
     slots: ChunkSeq[SlotS],
     moved: ChunkSeq[u64],
     values: ChunkSeq[ValS],
-    loans: ChunkSeq[u64],
+    loans: ChunkSeq[Loan],
     // per block: 0 = no state yet, else index + 1 into `stored`
     stored_index: ChunkSeq[u32],
     stored: ChunkSeq[Stored],
@@ -1323,7 +1406,7 @@ pub fn pool_new() -> Pool {
         slots: ChunkSeq::new[SlotS](),
         moved: ChunkSeq::new[u64](),
         values: ChunkSeq::new[ValS](),
-        loans: ChunkSeq::new[u64](),
+        loans: ChunkSeq::new[Loan](),
         stored_index: ChunkSeq::new[u32](),
         stored: ChunkSeq::new[Stored]()
     }
@@ -1509,6 +1592,8 @@ impl Origins {
 // ----- Flow -------------------------------------------------------------------
 
 pub struct Flow {
+    // Reused at CFG joins. Each predecessor's values are sorted by id.
+    merged_values: ChunkSeq[ValS],
     bounds: Bounds,
     external: ChunkSeq[u32],
     reservable: ChunkSeq[u32],
@@ -1535,6 +1620,7 @@ pub struct Flow {
 
 pub fn flow_new() -> Flow {
     Flow {
+        merged_values: ChunkSeq::new[ValS](),
         bounds: bounds_new(),
         external: ChunkSeq::new[u32](),
         reservable: ChunkSeq::new[u32](),
@@ -1836,7 +1922,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: 255,
+                loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
                 loan_count: 0
             }
@@ -1856,7 +1942,7 @@ impl Flow {
                 ty: val.ty,
                 owned: val.owned,
                 consumed: true,
-                loan_pass: 255,
+                loan_pass: NO_LOAN_PASS,
                 loan_start: 0,
                 loan_count: 0
             }
@@ -1935,15 +2021,18 @@ impl Flow {
         let exclusive = pass == TyPass::Inout
             || (pass == TyPass::Sink && place_mode != TyMode::Copy);
         for vi in 0.. state.values.len() {
+            if !state.has_loan(vi) {
+                continue;
+            }
             let val = state.val_at(vi);
-            if val.loan_pass != 255
-                && !val.consumed
-                && (exclusive || (val.loan_pass == TyPass::Inout && !self.reserved(val.id)))
-            {
+            if exclusive || (val.loan_pass == TyPass::Inout && !self.reserved(val.id)) {
                 let mut hit = false;
                 for j in 0..w(val.loan_count) {
                     let loan = state.loan(add(w(val.loan_start), j));
-                    if place_root(loan) == root && program.paths.overlaps(path, place_path(loan)) {
+                    if (exclusive || loan.pass == TyPass::Inout)
+                        && place_root(loan.location) == root
+                        && program.paths.overlaps(path, place_path(loan.location))
+                    {
                         hit = true;
                     }
                 }
@@ -1957,7 +2046,7 @@ impl Flow {
                         if j > 0 {
                             self.message.extend(in ", ".as_bytes());
                         }
-                        let loan = state.loan(add(w(val.loan_start), j));
+                        let loan = state.loan(add(w(val.loan_start), j)).location;
                         names.write(place_root(loan), inout self.message);
                         program.paths.write(in names, place_path(loan), inout self.message);
                     }
@@ -2038,7 +2127,7 @@ impl Flow {
                     continue;
                 }
                 let arg_val = state.val_at(arg_index);
-                if arg_val.loan_pass != TyPass::In || arg_val.consumed {
+                if arg_id == inout_id || arg_val.loan_count == 0 || arg_val.consumed {
                     continue;
                 }
                 if arg_pass != TyPass::Inout && is_scalar_type(in types, known, arg_val.ty) {
@@ -2047,26 +2136,40 @@ impl Flow {
                 let mut found: u64 = 18446744073709551615;
                 for qi in 0..w(arg_val.loan_count) {
                     let arg_loan = state.loan(add(w(arg_val.loan_start), qi));
+                    if arg_loan.pass != TyPass::In {
+                        continue;
+                    }
                     for pi in 0..w(inout_val.loan_count) {
                         let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
                         if found == 18446744073709551615
-                            && place_root(inout_loan) == place_root(arg_loan)
-                            && program.paths.overlaps(place_path(inout_loan), place_path(arg_loan))
+                            && inout_loan.pass == TyPass::Inout
+                            && place_root(inout_loan.location) == place_root(arg_loan.location)
+                            && program.paths.overlaps(
+                                place_path(inout_loan.location),
+                                place_path(arg_loan.location)
+                            )
                         {
-                            found = arg_loan;
+                            found = arg_loan.location;
                         }
                     }
                 }
                 if found != 18446744073709551615 {
                     self.message.clear();
                     self.message.extend(in "IR call activates inout loan '".as_bytes());
+                    let mut written = false;
                     for pi in 0..w(inout_val.loan_count) {
-                        if pi > 0 {
+                        let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
+                        if inout_loan.pass != TyPass::Inout {
+                            continue;
+                        }
+                        if written {
                             self.message.extend(in ", ".as_bytes());
                         }
-                        let inout_loan = state.loan(add(w(inout_val.loan_start), pi));
-                        names.write(place_root(inout_loan), inout self.message);
-                        program.paths.write(in names, place_path(inout_loan), inout self.message);
+                        written = true;
+                        names.write(place_root(inout_loan.location), inout self.message);
+                        program
+                            .paths
+                            .write(in names, place_path(inout_loan.location), inout self.message);
                     }
                     self.message.extend(in "' while its argument loan '".as_bytes());
                     names.write(place_root(found), inout self.message);
@@ -2345,7 +2448,7 @@ impl Flow {
         let s0 = inst.s0;
         let s1 = inst.s1;
         let mut owned = true;
-        let mut loan_pass: u8 = 255;
+        let mut loan_pass: u8 = NO_LOAN_PASS;
         let mut loan_from: u64 = 0;
         let mut loan_count: u64 = 0;
         if inst.op == OP_READ {
@@ -2384,7 +2487,8 @@ impl Flow {
             }
             if state.find_slot(program.rank_of(root)) < 9223372036854775808 || !is_fn {
                 for j in 0..path_count {
-                    let path = n32(program.op(add(add(operand_start, 4), j)));
+                    let operand = program.op(add(add(operand_start, 4), j));
+                    let path = n32(operand);
                     self.access(
                         inout state,
                         inout types,
@@ -2392,7 +2496,7 @@ impl Flow {
                         in world,
                         in program,
                         place(root, path),
-                        pass,
+                        read_mode(operand, pass),
                         s0,
                         s1
                     );
@@ -2525,7 +2629,7 @@ impl Flow {
                                 ty: val.ty,
                                 owned: val.owned,
                                 consumed: true,
-                                loan_pass: 255,
+                                loan_pass: NO_LOAN_PASS,
                                 loan_start: 0,
                                 loan_count: 0
                             }
@@ -2645,7 +2749,7 @@ impl Flow {
                         ty: val.ty,
                         owned: val.owned,
                         consumed: true,
-                        loan_pass: 255,
+                        loan_pass: NO_LOAN_PASS,
                         loan_start: 0,
                         loan_count: 0
                     }
@@ -2729,12 +2833,13 @@ impl Flow {
             inst.ty
         };
         let loan_start = n32(state.loans.len());
-        if loan_pass != 255 {
+        if loan_pass != NO_LOAN_PASS {
             for j in 0..loan_count {
-                state.loans.push(place(
-                    n32(program.op(operand_start)),
-                    n32(program.op(add(loan_from, j)))
-                ));
+                let operand = program.op(add(loan_from, j));
+                state.loans.push(Loan {
+                    location: place(n32(program.op(operand_start)), n32(operand)),
+                    pass: read_mode(operand, loan_pass)
+                });
             }
         }
         state.put_val(ValS {
@@ -2820,11 +2925,27 @@ impl Flow {
                 }
             }
         }
+        // Merge the two sorted sets in one pass. Inserting each missing
+        // value shifts the entire suffix and retains every shifted ValS
+        // on the Stage 2 heap. Walk incoming ids in diagnostic order.
+        self.merged_values.truncate(0);
+        let mut cursor: u64 = 0;
+        let mut kept: u64 = 0;
         for i in 0..incoming.values.len() {
+            let id = incoming.value_id(i);
+            while cursor < r#out.values.len() && r#out.value_id(cursor) < id {
+                cursor = inc(cursor);
+            }
+            let present = cursor < r#out.values.len() && r#out.value_id(cursor) == id;
+            if present && r#out.same_consumption(cursor, in incoming, i) {
+                cursor = inc(cursor);
+                continue;
+            }
+            self.merged_values.extend(in r#out.values[kept..cursor]);
             let val = incoming.val_at(i);
-            let val_index = r#out.find_val(val.id);
-            if val_index < 9223372036854775808 {
-                let old_val = r#out.val_at(val_index);
+            if present {
+                let old_val = r#out.val_at(cursor);
+                cursor = inc(cursor);
                 if self.mode(inout types, in names, in world, old_val.ty) == TyMode::Linear
                     && old_val.owned
                     && old_val.consumed != val.consumed
@@ -2844,27 +2965,26 @@ impl Flow {
                 }
                 let consumed = old_val.consumed || val.consumed;
                 if consumed {
-                    r#out.set_val_at(
-                        val_index,
-                        ValS {
-                            id: old_val.id,
-                            ty: old_val.ty,
-                            owned: old_val.owned,
-                            consumed: true,
-                            loan_pass: 255,
-                            loan_start: 0,
-                            loan_count: 0
-                        }
-                    );
+                    self.merged_values.push(ValS {
+                        id: old_val.id,
+                        ty: old_val.ty,
+                        owned: old_val.owned,
+                        consumed: true,
+                        loan_pass: NO_LOAN_PASS,
+                        loan_start: 0,
+                        loan_count: 0
+                    });
+                } else {
+                    self.merged_values.push(old_val);
                 }
             } else {
                 let loan_start = n32(r#out.loans.len());
-                if val.loan_pass != 255 {
+                if val.loan_pass != NO_LOAN_PASS {
                     for j in 0..w(val.loan_count) {
                         r#out.loans.push(incoming.loan(add(w(val.loan_start), j)));
                     }
                 }
-                r#out.put_val(ValS {
+                self.merged_values.push(ValS {
                     id: val.id,
                     ty: val.ty,
                     owned: val.owned,
@@ -2874,7 +2994,14 @@ impl Flow {
                     loan_count: val.loan_count
                 });
             }
+            kept = cursor;
         }
+        if self.merged_values.len() == 0 {
+            return;
+        }
+        self.merged_values.extend(in r#out.values[kept..r#out.values.len()]);
+        r#out.values.truncate(0);
+        r#out.values.extend(in self.merged_values.as_slice());
     }
 
     fn origins_build(inout self, in names: Names, in program: Program, func: FnRow) {
@@ -3150,7 +3277,7 @@ impl Flow {
                             ty: param_type(in program, func, param),
                             owned: true,
                             consumed: false,
-                            loan_pass: 255,
+                            loan_pass: NO_LOAN_PASS,
                             loan_start: 0,
                             loan_count: 0
                         });
@@ -3313,12 +3440,16 @@ pub fn validate_into(
             inout old
         );
     }
+    kept_rows(in flow.diags)
+}
+
+fn kept_rows(in diags: Diags) -> ChunkSeq[u64] {
     let mut seen: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut kept: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..flow.diags.len() {
-        let row = flow.diags.row(i);
-        let row_key = flow.diags.fold_range(
-            flow.diags.fold_range(
+    for i in 0..diags.len() {
+        let row = diags.row(i);
+        let row_key = diags.fold_range(
+            diags.fold_range(
                 fold(fold(14695981039346656037, row.start), row.stop),
                 row.code_a,
                 row.msg_a
@@ -3328,7 +3459,7 @@ pub fn validate_into(
         );
         let mut dup = false;
         for j in 0..seen.len() {
-            if u64_at(in seen, j) == row_key && same_key(in flow.diags, u64_at(in kept, j), i) {
+            if u64_at(in seen, j) == row_key && same_key(in diags, u64_at(in kept, j), i) {
                 dup = true;
             }
         }
@@ -3421,6 +3552,83 @@ fn put_diags(in diags: Diags, in kept: ChunkSeq[u64], inout r#out: ChunkSeq[u64]
             put_range(inout r#out, in diags.text, label.a, label.b);
         }
     }
+}
+
+// The standalone checker discards its context after this task. A function's
+// flow uses the decoded program and world, never another function's scratch
+// states. Keep evidence and diagnostics in program order across batches.
+const FLOW_SCRATCH_BYTES: u64 = 1073741824;
+
+fn copy_diags(in rows: Diags) -> Diags {
+    Diags { text: copy_seq(in rows.text), rows: copy_seq(in rows.rows), rel: copy_seq(in rows.rel) }
+}
+
+fn flow_batch(in ctx: Ctx, in program: Program, first: u64, in rows: Diags) -> (u64, Diags) {
+    let base = stage2_heap_mark();
+    let mut types = ctx.types.deep_clone_in_heap();
+    let mut names = ctx.names.deep_clone_in_heap();
+    let mut flow = flow_new();
+    flow.diags = copy_diags(in rows);
+    let mut pool = pool_new();
+    let mut state = state_new();
+    let mut edge = state_new();
+    let mut next = state_new();
+    let mut old = state_new();
+    let mut fi = first;
+    while fi < program.fns.len() {
+        if let Option::Some(func) = program.fns.try_get(fi) {
+            flow.function(
+                inout types,
+                inout names,
+                in ctx.world,
+                in program,
+                func,
+                inout pool,
+                inout state,
+                inout edge,
+                inout next,
+                inout old
+            );
+        }
+        fi = inc(fi);
+        if wrapping_sub(stage2_heap_mark(), base) >= FLOW_SCRATCH_BYTES {
+            break;
+        }
+    }
+    // As with the checker handoff, only reset if the two copies cannot
+    // overlap. No part of the returned rows points into the flow state.
+    let top = stage2_heap_mark();
+    let high = copy_diags(in flow.diags);
+    let need = wrapping_sub(stage2_heap_mark(), top);
+    if top < base || need > wrapping_sub(top, base) {
+        return (fi, high);
+    }
+    stage2_heap_reset(base);
+    let kept = copy_diags(in high);
+    (fi, kept)
+}
+
+pub fn standalone_ir_check(
+    inout reader: Reader,
+    in input: Slice[u8],
+    inout ctx: Ctx
+) -> ChunkSeq[u64] {
+    if stage2_heap_mark() == 0 {
+        return ir_check_task(inout reader, in input, inout ctx);
+    }
+    let program = read_program(inout reader, in input, in ctx.names, in ctx.nmap, in ctx.tmap);
+    let mut rows = diags_new();
+    evidence(in program, inout rows);
+    let mut first: u64 = 0;
+    while first < program.fns.len() {
+        let (end, found) = flow_batch(in ctx, in program, first, in rows);
+        rows = found;
+        first = end;
+    }
+    let kept = kept_rows(in rows);
+    let mut r#out = ChunkSeq::new[u64]();
+    put_diags(in rows, in kept, inout r#out);
+    r#out
 }
 
 // The hybrid task: the world and the program; the diagnostics as words.

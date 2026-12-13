@@ -24,13 +24,24 @@ bazel run @rules_rust//:rustfmt                   # reformat every Rust target
 ```
 
 `//:vesper_shipped` is the Rust-free `@vesper/cli` that Stage 2 builds
-(`//:vesper_shipped_stage2`, about 48 minutes and 15 GiB). `--config=shipped_hybrid`
-makes it the hybrid, the reference until E6, for every target that depends on it:
+(`//:vesper_shipped_stage2`, about an hour and 15 GiB). The default build
+uses the Cranelift component and static library until SH7 passes qualification.
+With Aspect on PATH, use the same targets to build and test the Vesper backend.
 
 ```sh
-bazel build --config=shipped_hybrid //:vesper_shipped
-bazel test --config=shipped_hybrid //crates/vesper-cli-tests/...
+bazel build --config=sh7-compiler //:vesper_shipped_compiler
+bazel build --config=sh7-compiler //:port_builder //:exe_builder //:cli_wasm
+bazel test --config=sh7-compiler //crates/vesper-cli-tests/...
+aspect ci check-sh7-compiler
 ```
+
+The configuration stages the compiler sources from the working tree in
+`@vesper_sh7` and resolves the transformed Loom manifests and Stage 2 overrides.
+Each action receives its package inputs. The raw builders run under the pinned
+Wasmtime CLI. Only the WASI command needs the receipt checker composed into it.
+The native executable has no Cranelift archive on its link line. Port actions
+fail if the raw builder declines. The graph check verifies this selection
+separately from the workspace dependency audit and the behavioral flip gate.
 
 The checklist of what the default switch changes is
 [e5-flip-checklist.md](maintenance/e5-flip-checklist.md).
@@ -45,6 +56,31 @@ same. Bazel first asks you to accept the
 Tests that run Lean use `VESPER_LEAN` when it is set; give it the real binary
 (`VESPER_LEAN=$(elan which lean) bazel test //...`), because Bazel runs tests
 with a temporary `HOME` where the elan proxy cannot find its toolchains.
+
+### Profiling the standalone semantic checker
+
+On Linux with GNU `nm` and `cmp`, run
+`aspect bootstrap check-profile -- packages/vesper-native-lib 420`.
+The package and sampling deadline in seconds are optional and default to
+the values shown. The task builds `//:cli_wasm` and verifies that the
+compiler's symbol map belongs to a byte-identical CLI core. This setup
+time is outside the sampling deadline. Increase the deadline to 2400
+seconds to capture later passes and the final checker result on large graphs.
+
+The task writes the check's JSON to stdout and a summary to stderr.
+It enables `VESPER_DECLINE_WHY` so a checker decline includes the reason.
+Each ten-second window shows the innermost function common to all samples,
+the most frequent leaf functions (self), and the most frequent functions
+on some stacks (inclusive). Inclusive counts overlap. Recursive calls
+count once per sample. Unmapped leaves include host calls and code outside
+the CLI core. A sampling timeout returns 124 and leaves the semantic
+result unknown. A completed check returns the check's exit code.
+
+Run `aspect acceptance test-native-lib-check` for a pass/fail regression
+test. It requires the standalone CLI to exit successfully with an empty
+diagnostic array within the default 420-second guest budget. Build time is
+excluded. For ownership call and move declines, the profiler includes the
+enclosing function, byte range in the joined source and expression text.
 
 ## How targets are derived from Cargo
 

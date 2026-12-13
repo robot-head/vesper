@@ -50,6 +50,7 @@ const FIXTURES: &[(&str, bool)] = &[
     ("checked_wide", true),
     ("checked_unsigned_product", true),
     ("mul_wide", true),
+    ("checked_negation", true),
     ("checked_wide_negation", true),
     ("mixed_enum_words", true),
     ("truncate_owned", true),
@@ -111,6 +112,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
 /// CPU features, so objects do not depend on the machine).
 const TRIPLE: &str = "x86_64-unknown-linux-gnu";
 const BATCH_FIXTURE: &str = "vsys_blake3";
+const BOX_EXIT_FIXTURE: &str = "box_fail_exit";
 // Stage 2 specializes this scalar handler before native emission. Qualify
 // its linked result against the Rust compiler's general handler lowering.
 const STATEFUL_FIXTURE: &str = "stateful_handlers";
@@ -248,8 +250,8 @@ fn inline_checkpoint_preserves_words_across_chunk_boundaries() {
     let apply = |input: &[u8], status: &str| {
         std::fs::write(&path, input).unwrap();
         checked(
-            Command::new(stage2::wasmtime())
-                .arg("run")
+            stage2::builder_command(&stage2::builder_host().unwrap(), backend)
+                .unwrap()
                 .arg("--dir")
                 .arg(format!("{}::.", scratch.path().display()))
                 .args(["--argv0", "exe-builder"])
@@ -388,6 +390,29 @@ fn compare(
         }
     }
     let (ours, theirs) = (outcome(&stage2_exe)?, outcome(&rust_exe)?);
+    if name == BOX_EXIT_FIXTURE {
+        // A missing exceptional drop does not affect the ordinary return
+        // code. Count and check the actual allocation lifetimes as well.
+        let counted = dir.join("counted");
+        checked(
+            Command::new(LINKER)
+                .arg(&object)
+                .arg(package.join("count.c"))
+                .arg("-Wl,--wrap=main,--wrap=calloc,--wrap=free")
+                .arg("-o")
+                .arg(&counted),
+        )?;
+        let run = run(&mut Command::new(&counted))?;
+        if run.status.code().is_none() || (run.status.code(), &run.stdout) != (theirs.0, &theirs.1)
+        {
+            return Err(format!(
+                "exceptional box cleanup failed ({}): {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+        eprint!("{}", String::from_utf8_lossy(&run.stderr));
+    }
     if ours.0.is_none()
         || theirs.0.is_none()
         || (defined_status && ours.0 != theirs.0)
@@ -409,9 +434,10 @@ fn stage2_executables_match_rust() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let scratch = std::env::temp_dir().join(format!("vesper-stage2-exe-{}", std::process::id()));
     let mut failures = Vec::new();
+    let check_boxes = Backend::from_environment().unwrap() == Backend::Sh7;
     let fixtures = FIXTURES
         .iter()
         .map(|&(name, status)| (name, (status, true)))
@@ -420,7 +446,8 @@ fn stage2_executables_match_rust() {
                 .iter()
                 .map(|&(name, status)| (name, (status, false))),
         )
-        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))));
+        .chain(std::iter::once((STATEFUL_FIXTURE, (true, false))))
+        .chain(check_boxes.then_some((BOX_EXIT_FIXTURE, (true, false))));
     let mut compared = 0;
     for (name, checks) in fixtures {
         match compare(&builder, &wasmtime, &compiler, name, checks, &scratch) {
@@ -436,7 +463,7 @@ fn stage2_executables_match_rust() {
         failures.is_empty(),
         "{} of {} fixtures differ:\n{}",
         failures.len(),
-        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1,
+        FIXTURES.len() + FOREIGN_FIXTURES.len() + 1 + usize::from(check_boxes),
         failures.join("\n")
     );
     assert!(compared > 0);
@@ -900,7 +927,7 @@ fn stage2_cross_target_vsys_builds_match_rust() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     let runners = cross_runner::configured().expect("cross-target execution tools");
     let scratch =
         std::env::temp_dir().join(format!("vesper-stage2-cross-vsys-{}", std::process::id()));
@@ -1808,7 +1835,7 @@ fn stage2_builds_the_rust_free_vesper() {
     let Some((builder, compiler)) = qualification_inputs() else {
         return;
     };
-    let wasmtime = stage2::wasmtime();
+    let wasmtime = stage2::builder_host().unwrap();
     // The fixtures sit two levels below the crate.
     let sh7 = Backend::from_environment().unwrap() == Backend::Sh7;
     let root = fixtures().join("../..");
@@ -2133,9 +2160,10 @@ fn rust_free_run_matches_reference() {
 
 /// `main`s whose shape only `build` checks (no arguments, an integer or Unit
 /// result): `emit --emit object|clif` compiles them all (#6666).
-const EMIT_MAINS: [(&str, &str); 3] = [
+const EMIT_MAINS: [(&str, &str); 4] = [
     ("float", "fn main() -> f64 { 7.5 % 2.0 }\n"),
     ("argument", "fn main(x: i64) -> i64 { x }\n"),
+    ("tuple", "fn main() -> (i64, i64) { (1, 2) }\n"),
     (INTEGER_MAIN, "fn main() -> i64 { 3 }\n"),
 ];
 const EMIT_OBJECT: &str = "object";
