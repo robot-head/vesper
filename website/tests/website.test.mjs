@@ -5,7 +5,8 @@ import { posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkTourWasm } from './check-tour-wasm.mjs';
 import { compareTour } from './compare-tour.mjs';
-import { evaluate } from '../tour-wasm.js';
+import { createInterpreter, evaluate } from '../tour-wasm.js';
+import { createRunner } from '../tour-client.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
@@ -26,30 +27,84 @@ for (const file of await readdir(dist, { recursive: true })) {
   pages.set(file.replaceAll('\\', '/'), { source, ids: new Set(ids), idCount: ids.length });
 }
 
-function listings(file) {
-  const { source } = pages.get(file);
+function listings(file, source = pages.get(file).source) {
   const blocks = source.matchAll(/<pre ([^>]*data-file="[^"]+\.ves"[^>]*)><code>([\s\S]*?)<\/code><\/pre>/g);
   return [...blocks].map(([, attrs, code]) => ({
+    name: attrs.match(/data-file="([^"]+)"/)[1],
     expected: attrs.match(/data-output="([^"]+)"/)?.[1],
     program: code.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&'),
   }));
 }
 
-test('all runnable listings give their documented answer', async () => {
-  const compiler = await WebAssembly.compile(await readFile(wasm));
+test('all runnable listings give their documented answer with one compilation', async () => {
+  let compilations = 0;
+  const run = createInterpreter(async () => {
+    compilations++;
+    return WebAssembly.compile(await readFile(wasm));
+  });
   let examples = 0;
   const failed = [];
   for (const file of pages.keys()) {
-    for (const { expected, program } of listings(file)) {
+    // The full reference embeds exact copies, compared by section below.
+    if (file === referenceFile) continue;
+    for (const { name, expected, program } of listings(file)) {
       if (expected === undefined) continue;
-      const actual = evaluate(new WebAssembly.Instance(compiler).exports, { source: program, mode: 'run' });
-      if (!actual.ok || actual.output !== expected) failed.push({ file, expected, actual });
+      const actual = await run({ source: program, mode: 'run' });
+      if (!actual.ok || actual.output !== expected) failed.push({ file, name, expected, actual: actual.output });
       examples++;
     }
   }
   assert.deepEqual(failed, []);
   assert(examples > 0);
+  assert.equal(compilations, 1);
   assert.deepEqual(listings('index.html'), listings('playground.html'));
+});
+
+test('examples queue on one lazy connection and ignore stale replies', async () => {
+  const requests = [];
+  const connections = [];
+  class SharedWorker {
+    constructor(url) {
+      connections.push(url.pathname);
+      this.port = {
+        postMessage: request => {
+          requests.push(request);
+          queueMicrotask(() => {
+            const { id, source } = request;
+            this.port.onmessage({ data: { id: id - 1, output: 'stale' } });
+            this.port.onmessage({ data: { id, output: source } });
+          });
+        },
+      };
+    }
+  }
+  const run = createRunner({ SharedWorker });
+  assert.equal(connections.length, 0);
+  const answers = await Promise.all([run('first'), run('second')]);
+  assert.equal(connections.length, 1);
+  assert.match(connections[0], /\/tour-worker\.js$/);
+  assert.deepEqual(answers.map(r => r.output), ['first', 'second']);
+  assert.deepEqual(requests.map(r => r.mode), ['run', 'run']);
+  assert.notEqual(requests[0].id, requests[1].id);
+});
+
+test('a timed-out worker is replaced and queued examples reuse the replacement', async () => {
+  let started = 0;
+  let stopped = 0;
+  class Worker {
+    constructor() { started++; }
+    terminate() { stopped++; }
+    postMessage({ id, source }) {
+      if (source !== 'timeout') this.onmessage({ data: { id, ok: true, output: source } });
+    }
+  }
+  const shortTimeoutMs = 10;
+  const run = createRunner({ Worker }, shortTimeoutMs);
+  const [failed, second, third] = await Promise.all([run('timeout'), run('second'), run('third')]);
+  assert.match(failed.output, /timed out/);
+  assert.deepEqual([second.output, third.output], ['second', 'third']);
+  assert.equal(started, 2);
+  assert.equal(stopped, 1);
 });
 
 test('the quickstart and testing guide have working unit tests', async () => {
@@ -104,7 +159,7 @@ test('the HTML and PDF specifications are available', async () => {
   const manuscript = await readFile(resolve(root, '../docs/manuscript/content.typ'), 'utf8');
   const reference = pages.get(referenceFile);
   const listings = manuscript.match(/^```[^\r\n]*\r?$/gm).length / 2;
-  assert.equal(reference.source.match(/<pre\b/g).length, listings);
+  assert.equal(manuscriptOnly(reference.source).match(/<pre\b/g).length, listings);
   assert.equal(reference.source.match(/class="infer-rule"/g).length, manuscript.match(/^#_infer\(/gm).length);
   assert(reference.source.includes('<table>') && reference.source.includes('<math>'));
   let guideSections = 0;
@@ -124,6 +179,37 @@ test('the HTML and PDF specifications are available', async () => {
   assert(!example.text.includes(sourceIdentifier), 'Keep the guide and the specification separate in search');
   const pdf = await readFile(resolve(dist, 'vesper-specification.pdf'));
   assert(pdf.subarray(0, 5).equals(Buffer.from('%PDF-')));
+});
+
+const practicePanel = /<details class="practice"><summary>Try the example<\/summary>(.*?)<\/details>/gs;
+const manuscriptOnly = html => html.replace(practicePanel, '');
+
+test('each numbered subsection has the same editable example in its guide and the reference', () => {
+  const reference = pages.get(referenceFile).source;
+  const exercises = new Map();
+  for (const [, id, body] of reference.matchAll(/<h4 id="([^"]+)">.*?<\/h4>(.*?)(?=<h[234] |$)/gs)) {
+    const panels = [...body.matchAll(practicePanel)];
+    if (panels.length) {
+      assert.equal(panels.length, 1, id);
+      exercises.set(id, panels[0][1]);
+    }
+  }
+  const names = new Set();
+  for (let n = 1; n <= chapterPageCount; n++) {
+    const file = chapterFile(n);
+    for (const [, id, body] of pages.get(file).source.matchAll(/<h2 id="([^"]+)">.*?<\/h2>(.*?)<details class="source-note"/gs)) {
+      const example = exercises.get(id);
+      assert(example && body.includes(example), file + '#' + id);
+      const programs = listings(file, body);
+      assert.equal(programs.length, 1, id);
+      const [{ name, expected }] = programs;
+      assert(expected && example.includes(' data-editable '), id);
+      assert(!names.has(name), name);
+      names.add(name);
+    }
+  }
+  assert.equal(names.size, chapterSectionCount);
+  assert.equal(exercises.size, chapterSectionCount);
 });
 
 // Compare the rendered markup exactly, except for the guide's added links and
@@ -173,7 +259,7 @@ test('the web edition describes language features directly and preserves code in
 });
 
 test('each chapter and section pairs an indexed guide with its complete specification', () => {
-  const reference = pages.get(referenceFile).source;
+  const reference = manuscriptOnly(pages.get(referenceFile).source);
   const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];
   const chapters = reference.matchAll(/<h3 id="[^"]+">.*?(?=<h[23]\b)/gs);
   for (let number = 1; number <= chapterPageCount; number++) {

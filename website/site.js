@@ -1,3 +1,5 @@
+import { createRunner } from './tour-client.js';
+
 const paths = {
   menu: 'M3 6h18M3 12h18M3 18h18',
   close: 'm5 5 14 14M19 5 5 19',
@@ -51,7 +53,7 @@ function icon(name) {
 }
 
 const one = selector => document.querySelector(selector);
-const siteRoot = new URL('.', document.currentScript.src);
+const siteRoot = new URL('.', import.meta.url);
 const all = selector => [...document.querySelectorAll(selector)];
 const element = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -299,6 +301,7 @@ function highlight(code, definitions, symbols, listing) {
   });
 }
 
+const redraw = new WeakMap();
 async function linkListings() {
   const listings = all('pre[data-file$=".ves"] code, .source-note pre code:is([data-lang="rust"], [data-lang="vesper"])');
   if (!listings.length) return;
@@ -311,18 +314,34 @@ async function linkListings() {
   }
   const files = new Map();
   listings.forEach((code, index) => {
+    const practice = code.closest('.practice');
     const file = code.parentElement.dataset.file || code;
-    if (!files.has(file)) files.set(file, new Map());
-    highlight(code, definitions, files.get(file), index);
+    function prepare() {
+      if (practice) wireExample(code.parentElement);
+      if (!files.has(file)) files.set(file, new Map());
+      // A user can rename or remove a binding between edits.
+      const editable = code.parentElement.hasAttribute('data-editable');
+      const render = () => highlight(code, definitions, editable ? new Map() : files.get(file), index);
+      if (editable) redraw.set(code, render);
+      render();
+    }
+    // The full reference contains every exercise. Build only the editors
+    // readers actually open, leaving plain source available without JS.
+    if (practice && !practice.open) practice.addEventListener('toggle', prepare, { once: true });
+    else prepare();
   });
   revealTarget();
 }
 
-const workerTimeout = 30000;
+const runProgram = createRunner();
 const feedbackDuration = 1800;
+const minEditorRows = 4;
+const maxEditorRows = 24;
 function wireExample(pre) {
   const { file, output: expected } = pre.dataset;
   const original = pre.textContent;
+  const editable = pre.hasAttribute('data-editable');
+  const interactive = editable && Boolean(pre.closest('.spec'));
   const block = element('div', file ? 'example' : 'example terminal');
   pre.replaceWith(block);
   const controls = file ? element('div', 'example-bar') : block;
@@ -332,44 +351,80 @@ function wireExample(pre) {
     controls.append(label);
     block.append(controls);
   }
-  const editable = pre.hasAttribute('data-editable');
   const editor = element('textarea', 'editor');
   const source = () => editable ? editor.value : original;
   const result = element('output');
+  let revision = 0;
   result.hidden = true;
+  block.append(pre);
   if (editable) {
     editor.spellcheck = false;
-    editor.setAttribute('aria-label', 'Vesper source code');
+    editor.setAttribute('aria-label', interactive ? 'Edit ' + file : 'Vesper source code');
     editor.value = original;
-    editor.oninput = () => { result.hidden = true; };
+    editor.hidden = interactive;
+    pre.hidden = !interactive;
+    block.append(editor);
     const reset = button('reset', 'Reset example');
-    reset.onclick = () => { editor.value = original; result.hidden = true; editor.focus(); };
+    const refresh = () => {
+      const code = pre.querySelector('code');
+      code.textContent = source();
+      redraw.get(code)?.();
+    };
+    const changed = () => {
+      revision++;
+      result.hidden = true;
+      reset.hidden = interactive && source() === original;
+    };
+    editor.oninput = changed;
+    reset.onclick = () => {
+      editor.value = original;
+      changed();
+      if (editor.hidden) refresh();
+      else editor.focus();
+    };
+    if (interactive) {
+      block.classList.add('interactive');
+      editor.wrap = 'off';
+      reset.hidden = true;
+      const edit = button('edit', 'Edit ' + file, 'Edit');
+      edit.onclick = () => {
+        const editing = editor.hidden;
+        editor.hidden = !editing;
+        pre.hidden = editing;
+        edit.replaceChildren(icon(editing ? 'check' : 'edit'), editing ? 'Done' : 'Edit');
+        edit.title = editing ? 'Done editing ' + file : 'Edit ' + file;
+        edit.setAttribute('aria-label', edit.title);
+        if (editing) {
+          editor.rows = Math.max(minEditorRows, Math.min(maxEditorRows, source().split('\n').length));
+          editor.focus({ preventScroll: true });
+        } else refresh();
+      };
+      controls.append(edit);
+    }
     controls.append(reset);
   }
-  block.append(editable ? editor : pre, result);
+  block.append(result);
   if (expected !== undefined) {
     const run = button('play', 'Run ' + file, 'Run');
     run.className = 'run';
     controls.append(run);
-    run.onclick = () => {
-      const worker = new Worker(new URL('tour-worker.js', siteRoot), { type: 'module' });
-      const code = source();
+    editor.onkeydown = event => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        run.click();
+      }
+    };
+    run.onclick = async () => {
+      const submitted = revision;
       result.hidden = false;
       result.classList.remove('error');
       result.textContent = 'Running…';
       run.disabled = true;
-      const finish = (ok, message) => {
-        clearTimeout(timer);
-        worker.terminate();
-        result.hidden = source() !== code;
-        result.classList.toggle('error', !ok);
-        result.textContent = message;
-        run.disabled = false;
-      };
-      const timer = setTimeout(() => finish(false, 'Execution timed out. Try a smaller program.'), workerTimeout);
-      worker.onerror = () => finish(false, 'Could not load the compiler. Try running the file locally.');
-      worker.onmessage = ({ data }) => finish(data.ok, data.output);
-      worker.postMessage({ source: code, mode: 'run' });
+      const { ok, output } = await runProgram(source());
+      run.disabled = false;
+      if (submitted !== revision) return;
+      result.classList.toggle('error', !ok);
+      result.textContent = output;
     };
   }
   const copy = button('copy', 'Copy code');
@@ -382,7 +437,7 @@ function wireExample(pre) {
       copy.classList.add('copied');
       status.textContent = 'Code copied';
     } catch {
-      if (editable) editor.select();
+      if (editable && !editor.hidden) editor.select();
       else window.getSelection().selectAllChildren(pre);
       status.textContent = 'Code selected. Use your keyboard to copy.';
     }
@@ -393,5 +448,5 @@ function wireExample(pre) {
     }, feedbackDuration);
   };
 }
-for (const pre of all('article:not(.spec) > pre')) wireExample(pre);
+for (const pre of all('article:not(.spec) > pre, article.spec > pre[data-editable]')) wireExample(pre);
 linkListings();
