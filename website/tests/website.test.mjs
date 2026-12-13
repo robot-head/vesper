@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { checkTourWasm } from './check-tour-wasm.mjs';
 import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
-import { createRunner } from '../tour-client.js';
+import { createRunner, formatMode } from '../tour-client.js';
+import { bindFormatting, formattedOffset } from '../editor-format.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
@@ -60,6 +61,85 @@ test('all runnable listings give their documented answer with one compilation', 
   assert.deepEqual(listings('index.html'), listings('playground.html'));
 });
 
+test('every editable example keeps its result after Vesper formatting', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  const exercises = listings(referenceFile).filter(item => item.expected !== undefined);
+  assert.equal(exercises.length, chapterSectionCount);
+  const failed = [];
+  for (const { name, program, expected } of [...exercises, ...listings('playground.html')]) {
+    const formatted = await interpret({ source: program, mode: formatMode });
+    if (!formatted.ok) {
+      failed.push({ name, error: formatted.output });
+      continue;
+    }
+    const result = await interpret({ source: formatted.output, mode: 'run' });
+    if (!result.ok || result.output !== expected) failed.push({ name, expected, actual: result.output, code: formatted.output });
+  }
+  assert.deepEqual(failed, []);
+});
+
+test('formatting keeps the caret after a typed token and a selection around its original text', () => {
+  const source = '// 🌊\nfn main()->i64{42}';
+  const formatted = '// 🌊\nfn main() -> i64 {\n    42\n}\n';
+  const start = source.indexOf('42');
+  const end = source.indexOf('}');
+  assert.equal(formattedOffset(source, formatted, end), formatted.indexOf('42') + '42'.length);
+  assert.equal(formatted.slice(formattedOffset(source, formatted, start, true),
+    formattedOffset(source, formatted, end)), '42');
+  assert.equal(formattedOffset(source, formatted, source.length), formatted.trimEnd().length);
+});
+
+test('typing coalesces requests and stale formatting never replaces newer code', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const editor = { addEventListener() {}, focus() {} };
+  const automatic = {};
+  const format = {};
+  const status = {};
+  const jobs = [];
+  const request = (source, mode, stale) => new Promise(resolve => jobs.push({ source, mode, stale, resolve }));
+  const cancel = bindFormatting({ editor, automatic, format, status, request, changed() {}, file: 'demo.ves' });
+  const type = (value, inputType = 'insertText') => {
+    editor.value = value;
+    editor.oninput({ inputType });
+  };
+  assert(automatic.checked);
+  type('fn main(');
+  type('fn main(){}');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].source, editor.value);
+  assert.equal(jobs[0].mode, formatMode);
+  type('fn main(){42}');
+  assert(jobs[0].stale());
+  jobs[0].resolve({ ok: true, output: 'fn main() {}\n' });
+  await Promise.resolve();
+  assert.equal(editor.value, 'fn main(){42}');
+  automatic.checked = false;
+  automatic.onchange();
+  type('fn main(');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 1);
+  const manual = format.onclick();
+  jobs[1].resolve({ ok: false, output: 'Syntax { offset: 8 }' });
+  await manual;
+  assert.match(status.textContent, /syntax/i);
+  assert.equal(editor.value, 'fn main(');
+  automatic.checked = true;
+  automatic.onchange();
+  cancel();
+  const prefix = 'fn main() {\n    ';
+  type(prefix + '\n}', 'insertLineBreak');
+  editor.selectionStart = editor.selectionEnd = prefix.length;
+  t.mock.timers.runAll();
+  editor.oncompositionstart();
+  type('fn');
+  t.mock.timers.runAll();
+  editor.oncompositionend();
+  type('fn main(', 'historyUndo');
+  t.mock.timers.runAll();
+  assert.equal(jobs.length, 2);
+});
+
 test('examples queue on one lazy connection and ignore stale replies', async () => {
   const requests = [];
   const connections = [];
@@ -86,6 +166,49 @@ test('examples queue on one lazy connection and ignore stale replies', async () 
   assert.deepEqual(answers.map(r => r.output), ['first', 'second']);
   assert.deepEqual(requests.map(r => r.mode), ['run', 'run']);
   assert.notEqual(requests[0].id, requests[1].id);
+});
+
+test('format and run share a lazy queue that skips obsolete edits before dispatch', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
+  const requests = [];
+  let connections = 0;
+  let edited = false;
+  class SharedWorker {
+    constructor() {
+      connections++;
+      this.port = {
+        postMessage: async ({ id, source, mode }) => {
+          requests.push({ source, mode });
+          const reply = await interpret({ source, mode });
+          edited = true;
+          this.port.onmessage({ data: { id, ...reply } });
+        },
+      };
+    }
+  }
+  const run = createRunner({ SharedWorker });
+  const original = 'fn main()->i64{7}';
+  const updated = 'fn main()->i64{42}';
+  assert.equal(await run(original, formatMode, () => true), undefined);
+  assert.equal(connections, 0);
+
+  const [first, skipped, formatted] = await Promise.all([
+    run(original),
+    run(original, formatMode, () => edited),
+    run(updated, formatMode, () => false),
+  ]);
+  assert.equal(first.output, '7');
+  assert.equal(skipped, undefined);
+  assert.equal(formatted.ok, true, formatted.output);
+  assert.equal(formatted.output, 'fn main() -> i64 {\n    42\n}\n');
+  const final = await run(formatted.output);
+  assert.equal(final.output, '42');
+  assert.equal(connections, 1);
+  assert.deepEqual(requests, [
+    { source: original, mode: 'run' },
+    { source: updated, mode: 'format' },
+    { source: formatted.output, mode: 'run' },
+  ]);
 });
 
 test('a timed-out worker is replaced and queued examples reuse the replacement', async () => {

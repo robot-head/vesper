@@ -1,11 +1,13 @@
 const workerURL = new URL('./tour-worker.js', import.meta.url);
 const workerOptions = { type: 'module' };
-const runTimeoutMs = 30000;
+const requestTimeoutMs = 30000;
+const runMode = 'run';
+export const formatMode = 'format';
 const unavailable = 'Could not load the compiler. Try running the file locally.';
 
 // One connection per document. SharedWorker also lets different chapters in
-// separate tabs use the same compiled interpreter. Start it only on first Run.
-export function createRunner({ SharedWorker, Worker } = globalThis, timeout = runTimeoutMs) {
+// separate tabs use the same compiled interpreter. Connect on the first job.
+export function createRunner({ SharedWorker, Worker } = globalThis, timeout = requestTimeoutMs) {
   let shared = Boolean(SharedWorker);
   let worker;
   let serial = 0;
@@ -23,7 +25,7 @@ export function createRunner({ SharedWorker, Worker } = globalThis, timeout = ru
     return new Worker(workerURL, workerOptions);
   }
 
-  function execute(source) {
+  function execute(source, mode) {
     return new Promise(resolve => {
       const id = ++serial;
       const timer = setTimeout(() => fail('Execution timed out. Try a smaller program.'), timeout);
@@ -53,16 +55,22 @@ export function createRunner({ SharedWorker, Worker } = globalThis, timeout = ru
         port.onmessage = ({ data }) => {
           if (data.id === id) finish(data);
         };
-        port.postMessage({ source, mode: 'run', id });
+        port.postMessage({ source, mode, id });
       } catch {
         fail(unavailable);
       }
     });
   }
 
-  // A waiting example gets its full time budget once the previous run ends.
-  return source => {
-    queue = queue.then(() => execute(source));
-    return queue;
+  // Edits can make a queued format obsolete while the worker is busy.
+  // Check at dispatch, before opening a connection or starting the timeout.
+  return (source, mode = runMode, shouldSkip) => {
+    const result = queue.then(() => {
+      if (mode === formatMode && shouldSkip?.()) return undefined;
+      return execute(source, mode);
+    });
+    // A failing callback belongs to this request and mustn't block later jobs.
+    queue = result.catch(() => undefined);
+    return result;
   };
 }
