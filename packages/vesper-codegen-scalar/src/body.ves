@@ -748,6 +748,30 @@ pub const INST_MUL_WIDE: u64 = 149;
 // An explicit return to the current nested graph's own continuation.
 // INST_EXIT still exits the enclosing function across a handler.
 pub const INST_EXIT_JOIN: u64 = 155;
+// A Pulse/Source session park operation (`Pulse::pause`, `Pulse::read`,
+// `Source::read`). Extra words: 16-word `SessionOpSpec` payload; optional
+// operand 0 is the `inout` buffer pointer when `has_buffer` is 1.
+pub const INST_SESSION_PARK: u64 = 156;
+
+pub copy struct SessionOpSpec {
+    op_sym: u32,
+    depth: u64,
+    op_tag: u64,
+    has_buffer: bool,
+    buf_len: u64,
+    staging_offset: u64,
+    result_size: u64,
+    val_tag: u64,
+    has_val_field: bool,
+    val_field_off: u64,
+    val_field_kind: u64,
+    err_tag: u64,
+    err_field_off: u64,
+    err_field_kind: u64,
+    cancel_is_ctor: bool,
+    cancel_tag: u64,
+    cancel_code: u64,
+}
 // `mul_wide`'s two word arguments, and its `(low, high)` result in bytes.
 const MUL_WIDE_ARGS: u64 = 2;
 const MUL_WIDE_RESULT_BYTES: u64 = 16;
@@ -2511,6 +2535,89 @@ impl Gen {
         inline_site_in(in self.program, in self.inline_by_name, x)
     }
 
+    fn is_session_effect(in self, eff_name: u32) -> bool {
+        if !self.session_active {
+            return false;
+        }
+        for k in 0..self.session_effects.len() {
+            match self.session_effects.try_get(k) {
+                Option::Some(name) => {
+                    if name == eff_name {
+                        return true;
+                    }
+                }
+                Option::None => break,
+            }
+        }
+        false
+    }
+
+    fn session_op_index(in self, sym: u32) -> u64 {
+        if !self.session_active {
+            return NONE64;
+        }
+        for k in 0..self.session_ops.len() {
+            match self.session_ops.try_get(k) {
+                Option::Some(sop) => {
+                    if sop.op_sym == sym {
+                        return k;
+                    }
+                }
+                Option::None => break,
+            }
+        }
+        NONE64
+    }
+
+    fn body_session_park(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        sop_i: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64]
+    ) -> bool {
+        let sop = match self.session_ops.try_get(sop_i) {
+            Option::Some(s) => s,
+            Option::None => return false,
+        };
+        let nargs = self.program.op(inc(i.a));
+        if sop.has_buffer {
+            if nargs != 1 {
+                return false;
+            }
+            let base = add(i.a, CALL_ARGS);
+            if self.program.op(base) != PASS_INOUT {
+                return false;
+            }
+            if !self.body_operand(in h, inc(base), inout ops) {
+                return false;
+            }
+        } else if nargs != 0 {
+            return false;
+        }
+        builtin_calls.push(call);
+        extra.push(sop.depth);
+        extra.push(sop.op_tag);
+        extra.push(if sop.has_buffer { 1 } else { 0 });
+        extra.push(sop.buf_len);
+        extra.push(sop.staging_offset);
+        extra.push(sop.result_size);
+        extra.push(sop.val_tag);
+        extra.push(if sop.has_val_field { 1 } else { 0 });
+        extra.push(sop.val_field_off);
+        extra.push(sop.val_field_kind);
+        extra.push(sop.err_tag);
+        extra.push(sop.err_field_off);
+        extra.push(sop.err_field_kind);
+        extra.push(if sop.cancel_is_ctor { 1 } else { 0 });
+        extra.push(sop.cancel_tag);
+        extra.push(sop.cancel_code);
+        true
+    }
+
     fn body_header_effects(
         inout self,
         effects: u32,
@@ -2547,6 +2654,9 @@ impl Gen {
             } else if eff.n == 0 && self.effect_in_scope(eff_name) {
                 // An effect a handler in scope takes (#6683): its operations
                 // are performed at the handler (`INST_PERFORM`).
+            } else if eff.n == 0 && self.is_session_effect(eff_name) {
+                // A bound Pulse/Source session effect: its operations park
+                // the fiber (`INST_SESSION_PARK`).
             } else if eff_name != ops_s.const_time
                 && eff_name != ops_s.realtime
                 && eff_name != ops_s.det_float
@@ -5902,6 +6012,20 @@ impl Gen {
                 call,
                 depth,
                 index,
+                inout builtin_calls,
+                inout ops,
+                inout extra
+            ) {
+                return false;
+            }
+        } else if i.op == Op::Call && self.session_op_index(n32(self.program.op(i.a))) != NONE64 {
+            kind = INST_SESSION_PARK;
+            let sop_i = self.session_op_index(n32(self.program.op(i.a)));
+            if !self.body_session_park(
+                in h,
+                i,
+                call,
+                sop_i,
                 inout builtin_calls,
                 inout ops,
                 inout extra

@@ -46,6 +46,9 @@ const WORLD_ELEMENT_VIEWS: u64 = 4;
 // With `WORLD_ELEMENT_VIEWS`, the views' spans follow the flags word
 // (@vesper/codegen-calls data.ves `WORLD_VIEW_SPANS`).
 const WORLD_VIEW_SPANS: u64 = 8;
+// Effect declarations follow the view spans (@vesper/codegen-calls data.ves
+// `WORLD_EFFECT_DECLS`).
+const WORLD_EFFECT_DECLS: u64 = 16;
 // One element view span record (@vesper/codegen-calls `VIEW_SPAN_WORDS`):
 // its start, then its end.
 const VIEW_SPAN_WORDS: u64 = 2;
@@ -910,6 +913,41 @@ const TASK_EMIT: u64 = 16;
 // A task's words: its entry symbol and its flags.
 const TASK_WORDS: u64 = 2;
 
+fn put_effect_decls(in lw: Lowered, inout o: ChunkSeq[u64]) -> bool {
+    o.push(lw.low.ast.effs.len());
+    for ei in 0..lw.low.ast.effs.len() {
+        let ef = match lw.low.ast.effs.try_get(ei) {
+            Option::Some(ef) => ef,
+            Option::None => return false,
+        };
+        o.push(widen_u64(ef.name));
+        o.push(if ef.linear { 1 } else { 0 });
+        o.push(ef.generic_count);
+        o.push(ef.op_count);
+        for oi in 0..ef.op_count {
+            let op = match lw.low.ast.eops.try_get(wrapping_add(ef.op_start, oi)) {
+                Option::Some(op) => op,
+                Option::None => return false,
+            };
+            o.push(widen_u64(op.name));
+            // Stage 2 effect operations are non-generic.
+            o.push(0);
+            o.push(op.param_count);
+            for pi in 0..op.param_count {
+                let pm = match lw.low.ast.pms.try_get(wrapping_add(op.param_start, pi)) {
+                    Option::Some(pm) => pm,
+                    Option::None => return false,
+                };
+                o.push(widen_u64(pm.name));
+                o.push(widen_u64(pm.pass));
+                o.push(widen_u64(pm.ty));
+            }
+            o.push(widen_u64(op.result));
+        }
+    }
+    true
+}
+
 fn put_section(
     in lw: Lowered,
     in effect_types: ChunkSeq[u32],
@@ -920,13 +958,25 @@ fn put_section(
     inout o: ChunkSeq[u64]
 ) -> bool {
     // world flags: no trace effects or denormal constants; element views
-    // as `element_view_spans` finds them, then their spans
-    if views.len() == 0 {
-        o.push(0);
-    } else {
-        o.push(WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS);
+    // as `element_view_spans` finds them, then their spans, then optional
+    // effect declarations for native session planning.
+    let emit_effs = !library && lw.low.ast.effs.len() != 0;
+    let mut world_flags: u64 = 0;
+    if views.len() != 0 {
+        world_flags = world_flags | WORLD_ELEMENT_VIEWS | WORLD_VIEW_SPANS;
+    }
+    if emit_effs {
+        world_flags = world_flags | WORLD_EFFECT_DECLS;
+    }
+    o.push(world_flags);
+    if views.len() != 0 {
         o.push(views.len() / VIEW_SPAN_WORDS);
         o.extend(in views.as_slice());
+    }
+    if emit_effs {
+        if !put_effect_decls(in lw, inout o) {
+            return false;
+        }
     }
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
     o.push(lw.low.ast.fns.len());
