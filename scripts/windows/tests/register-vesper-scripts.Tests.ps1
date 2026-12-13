@@ -67,22 +67,24 @@ Describe 'register-vesper-scripts.ps1' {
         (Get-FakeCall Set-Item).Count | Should -Be 3
     }
 
-    It 'starts from the machine PATHEXT when the user has none' {
-        $Fake.PathExt.User = ''
+    It 'writes <Written> to the user PATHEXT when it holds <User>' -ForEach @(
+        @{ User = ''; Read = @('User', 'Machine'); Written = '.COM;.EXE;.BAT;.CMD;.VES' }
+        @{ User = $null; Read = @('User', 'Machine'); Written = '.COM;.EXE;.BAT;.CMD;.VES' }
+        @{ User = ';.COM;;.EXE;'; Read = @('User'); Written = '.COM;.EXE;.VES' }
+    ) {
+        $Fake.PathExt.User = $User
         $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = (New-Compiler) }
         $result.Failure | Should -BeNullOrEmpty
-        (Get-FakeCall Get-PathExtension).Arguments | Should -Be @('User', 'Machine')
-        (Get-FakeCall Set-UserPathExtension).Arguments | Should -Be @('.COM;.EXE;.BAT;.CMD;.VES')
+        (Get-FakeCall Get-PathExtension).Arguments | Should -Be $Read
+        (Get-FakeCall Set-UserPathExtension).Arguments | Should -Be @($Written)
     }
 
-    It 'drops empty PATHEXT entries' {
-        $Fake.PathExt.User = ';.COM;;.EXE;'
-        Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = (New-Compiler) } | Out-Null
-        (Get-FakeCall Set-UserPathExtension).Arguments | Should -Be @('.COM;.EXE;.VES')
-    }
-
-    It 'leaves a PATHEXT that already lists .ves in any case' {
-        $Fake.PathExt.User = '.COM;.Ves;.EXE'
+    It 'leaves a user PATHEXT that already lists .ves as <User>' -ForEach @(
+        @{ User = '.COM;.Ves;.EXE' }
+        @{ User = '.VES' }
+        @{ User = '.COM;.ves' }
+    ) {
+        $Fake.PathExt.User = $User
         $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = (New-Compiler) }
         $result.Failure | Should -BeNullOrEmpty
         Get-FakeCall Set-UserPathExtension | Should -BeNullOrEmpty
@@ -96,17 +98,20 @@ Describe 'register-vesper-scripts.ps1' {
         $global:VesperFakeCalls.Name | Should -Not -Contain 'Set-UserPathExtension'
     }
 
-    It 'refuses a file with another name' {
-        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = (New-Compiler 'vesperw.exe') }
+    It 'refuses <Case>' -ForEach @(
+        @{ Case = 'a file with another name'; Name = 'vesperw.exe'; Directory = $false }
+        @{ Case = 'a directory named vesper.exe'; Name = 'vesper.exe'; Directory = $true }
+    ) {
+        $path = if ($Directory) {
+            $folder = [IO.Path]::Combine($TestDrive, [guid]::NewGuid().ToString(), $Name)
+            [void][IO.Directory]::CreateDirectory($folder)
+            $folder
+        } else {
+            New-Compiler $Name
+        }
+        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = $path }
         $result.Failure.Message | Should -BeExactly 'VesperPath must name an installed vesper.exe.'
         $global:VesperFakeCalls.Name | Should -Not -Contain 'Test-Path'
-    }
-
-    It 'refuses a directory named vesper.exe' {
-        $directory = Join-Path $TestDrive 'vesper.exe'
-        [void][IO.Directory]::CreateDirectory($directory)
-        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ VesperPath = $directory }
-        $result.Failure.Message | Should -BeExactly 'VesperPath must name an installed vesper.exe.'
     }
 
     It 'stops at the first error a command reports' {

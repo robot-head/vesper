@@ -107,20 +107,18 @@ Describe 'run-tests.ps1' {
         Get-FakeCall Invoke-PSMutation | Should -BeNullOrEmpty
     }
 
-    It 'fails without the mutation run when a test fails' {
-        $Fake.Result = 'Failed'
-        $Fake.Failed = 2
+    It 'fails without the mutation run when Pester reports <Result>' -ForEach @(
+        @{ Result = 'Failed'; Failed = 2 }
+        @{ Result = 'passed'; Failed = 0 }
+        @{ Result = 'NotRun'; Failed = 0 }
+    ) {
+        $Fake.Result = $Result
+        $Fake.Failed = $Failed
         $result = Invoke-ScriptUnderTest $script:Script
         $result.ExitCode | Should -Be 1
-        $result.Errors | Should -BeExactly ('PowerShell tests did not pass: 2 failed' + [Environment]::NewLine)
+        $result.Errors | Should -BeExactly ("PowerShell tests did not pass: $Failed failed" + [Environment]::NewLine)
         Get-FakeCall Invoke-PSMutation | Should -BeNullOrEmpty
         Get-Line Import-Module | Should -Be @('-Name Pester -RequiredVersion 5.7.1')
-    }
-
-    It 'takes only an exact Passed as passing' {
-        $Fake.Result = 'passed'
-        $result = Invoke-ScriptUnderTest $script:Script
-        $result.ExitCode | Should -Be 1
     }
 
     It 'skips the mutation run when asked' {
@@ -130,10 +128,14 @@ Describe 'run-tests.ps1' {
         Get-Line Import-Module | Should -Be @('-Name Pester -RequiredVersion 5.7.1')
     }
 
-    It 'fails with the mutation run' {
-        $Fake.Mutation = 1
+    It 'exits with the mutation run''s status <Status>' -ForEach @(
+        @{ Status = 0 }
+        @{ Status = 1 }
+        @{ Status = 3 }
+    ) {
+        $Fake.Mutation = $Status
         $result = Invoke-ScriptUnderTest $script:Script
-        $result.ExitCode | Should -Be 1
+        $result.ExitCode | Should -Be $Status
     }
 
     It 'stops at the first error a command reports' {

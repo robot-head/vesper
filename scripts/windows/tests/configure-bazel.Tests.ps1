@@ -22,17 +22,14 @@ Describe 'configure-bazel.ps1' {
         }
     }
 
-    It 'uses the GitHub Actions disk cache without a BuildBuddy key' {
+    It 'uses the GitHub Actions disk cache when the BuildBuddy key is <Case>' -ForEach @(
+        @{ Case = 'unset'; Key = $null; Previous = $null }
+        @{ Case = 'empty'; Key = ''; Previous = "stale`n" }
+    ) {
+        if ($null -ne $Previous) { [IO.File]::WriteAllText($script:Bazelrc, $Previous) }
+        $env:BUILDBUDDY_API_KEY = $Key
         $result = Invoke-ScriptUnderTest $script:Script
         $result.Failure | Should -BeNullOrEmpty
-        $result.Output | Should -Be @('BuildBuddy: no API key, using the GitHub Actions disk cache')
-        [IO.File]::ReadAllText($script:Bazelrc) | Should -BeExactly $script:Baseline
-    }
-
-    It 'treats an empty key as no key' {
-        [IO.File]::WriteAllText($script:Bazelrc, "stale`n")
-        $env:BUILDBUDDY_API_KEY = ''
-        $result = Invoke-ScriptUnderTest $script:Script
         $result.Output | Should -Be @('BuildBuddy: no API key, using the GitHub Actions disk cache')
         [IO.File]::ReadAllText($script:Bazelrc) | Should -BeExactly $script:Baseline
     }
