@@ -38,7 +38,8 @@ pub struct EquivocationProof {
 pub struct QuorumRegistry {
     pub operators: ChunkSeq[Operator],
     pub receipts: ChunkSeq[Receipt],
-    pub equivocations: ChunkSeq[EquivocationProof]
+    pub equivocations: ChunkSeq[EquivocationProof],
+    pub equivocation_overflow: bool
 }
 
 pub enum RegisterError {
@@ -80,6 +81,11 @@ pub enum QuorumDecision {
     },
     Equivocated {
         equivocation_count: u64,
+        threshold: u64,
+        active_groups: u64
+    },
+    SplitQuorum {
+        conflicting_digests: u64,
         threshold: u64,
         active_groups: u64
     },
@@ -159,7 +165,11 @@ fn op_active(in reg: QuorumRegistry, in operator_id: String) -> bool {
     false
 }
 
-fn group_equivocated(in reg: QuorumRegistry, in derivation_id: Str, in group: String) -> bool {
+fn group_equivocated_recorded(
+    in reg: QuorumRegistry,
+    in derivation_id: Str,
+    in group: String
+) -> bool {
     for i in 0..reg.equivocations.len() {
         if let Option::Some(eq) = reg.equivocations.try_get(i) {
             if eq_s(in eq.derivation_id, in derivation_id)
@@ -172,11 +182,19 @@ fn group_equivocated(in reg: QuorumRegistry, in derivation_id: Str, in group: St
     false
 }
 
+fn group_equivocated(in reg: QuorumRegistry, in derivation_id: Str, in group: String) -> bool {
+    if reg.equivocation_overflow {
+        return true;
+    }
+    group_equivocated_recorded(in reg, in derivation_id, in group)
+}
+
 pub fn new_registry() -> QuorumRegistry {
     QuorumRegistry {
         operators: ChunkSeq::new[Operator](),
         receipts: ChunkSeq::new[Receipt](),
-        equivocations: ChunkSeq::new[EquivocationProof]()
+        equivocations: ChunkSeq::new[EquivocationProof](),
+        equivocation_overflow: false
     }
 }
 
@@ -362,9 +380,14 @@ pub fn submit_receipt(
                 return ReceiptOutcome::DuplicateIgnored;
             },
             ReceiptCheck::Equivocation(proof) => {
-                if reg.equivocations.len() < MAX_EQUIVOCATIONS {
-                    reg.equivocations.push(sink proof);
+                if group_equivocated_recorded(in reg, in derivation_id, in op_group) {
+                    return ReceiptOutcome::EquivocationDetected;
                 }
+                if reg.equivocations.len() >= MAX_EQUIVOCATIONS {
+                    reg.equivocation_overflow = true;
+                    return ReceiptOutcome::CapacityExceeded;
+                }
+                reg.equivocations.push(sink proof);
                 return ReceiptOutcome::EquivocationDetected;
             },
         }
@@ -383,6 +406,9 @@ pub fn submit_receipt(
 }
 
 pub fn has_equivocation(in reg: QuorumRegistry, in derivation_id: Str) -> bool {
+    if reg.equivocation_overflow {
+        return true;
+    }
     for i in 0..reg.equivocations.len() {
         if let Option::Some(eq) = reg.equivocations.try_get(i) {
             if eq_s(in eq.derivation_id, in derivation_id) {
@@ -445,6 +471,7 @@ pub fn evaluate_quorum(
     }
     let mut best_digest = String::new();
     let mut best_count: u64 = 0;
+    let mut reached_digests: u64 = 0;
     for di in 0..digests.len() {
         if let Option::Some(cand) = digests.try_get(di) {
             let mut agreeing = ChunkSeq::new[String]();
@@ -464,11 +491,22 @@ pub fn evaluate_quorum(
                     }
                 }
             }
-            if agreeing.len() > best_count {
-                best_count = agreeing.len();
+            let count = agreeing.len();
+            if count >= threshold {
+                reached_digests = wrapping_add(reached_digests, 1);
+            }
+            if count > best_count {
+                best_count = count;
                 best_digest = dup_str(in cand);
             }
         }
+    }
+    if reached_digests > 1 {
+        return QuorumDecision::SplitQuorum {
+            conflicting_digests: reached_digests,
+            threshold: threshold,
+            active_groups: active_groups
+        };
     }
     if best_count >= threshold {
         return QuorumDecision::Reached {
@@ -479,7 +517,7 @@ pub fn evaluate_quorum(
         };
     }
     let eqs = equivocations_for(in reg, in derivation_id);
-    if eqs.len() > 0 {
+    if eqs.len() > 0 || reg.equivocation_overflow {
         return QuorumDecision::Equivocated {
             equivocation_count: eqs.len(),
             threshold: threshold,
@@ -496,9 +534,14 @@ pub fn evaluate_quorum(
 
 const TEST_THRESHOLD_TWO: u64 = 2;
 const TEST_THRESHOLD_THREE: u64 = 3;
+const TEST_ACTIVE_THREE: u64 = 3;
+const TEST_ACTIVE_FOUR: u64 = 4;
+const TEST_CONFLICTING_TWO: u64 = 2;
+const TEST_FLOOD_COUNT: u64 = 140;
 const TEST_TIMESTAMP_1: u64 = 1700000001;
 const TEST_TIMESTAMP_2: u64 = 1700000002;
 const TEST_TIMESTAMP_3: u64 = 1700000003;
+const TEST_TIMESTAMP_4: u64 = 1700000004;
 
 test {
     fn test_register_and_revoke_operators() -> bool {
