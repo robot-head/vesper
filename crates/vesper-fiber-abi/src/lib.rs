@@ -27,6 +27,7 @@
 //! The park/resume prototype lives in `vesper-fiber-codegen`.
 pub mod abi;
 pub mod data;
+pub mod escrow;
 pub mod evidence;
 
 #[cfg(all(vesper_direct_fibers, windows))]
@@ -35,6 +36,8 @@ pub mod fault;
 pub mod fiber;
 #[cfg(vesper_direct_fibers)]
 pub mod fpenv;
+#[cfg(vesper_direct_fibers)]
+pub mod handlers;
 #[cfg(vesper_direct_fibers)]
 pub mod image;
 #[cfg(vesper_direct_fibers)]
