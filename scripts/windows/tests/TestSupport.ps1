@@ -159,7 +159,7 @@ function New-FailingExecutable {
     [void][IO.Directory]::CreateDirectory($Directory)
     $link = Join-Path $Directory $Name
     if ($IsWindows) {
-        $link += '.exe'
+        if (!$link.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $link += '.exe' }
         New-Item -ItemType HardLink -Path $link -Target $pwsh | Out-Null
     } else {
         New-Item -ItemType SymbolicLink -Path $link -Target $pwsh | Out-Null
