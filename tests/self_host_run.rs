@@ -271,6 +271,17 @@ const PROGRAMS: &[(&str, &str)] = &[
          fn main() -> Option[(u64, u64, u8, u64)] { if Isa::supported[Baseline128]() { Some(handle Fail[RuntimeError] in { kernel() } with { return x => x, raise(e, k) => (0, 0, 0, 0), }) } else { None } }",
     ),
     (
+        "profile_predicated_slices",
+        "fn kernel[P: IsaProfile]() -> (u32, u32) eff [Isa[P]] { \
+         let mut s = ChunkSeq::new[u32](); s.push(1); s.push(2); s.push(1); \
+         let active = P::active_mask[u32](0, s.len()); \
+         let v = VVec::load_masked(in s, 0, active, 9); \
+         let m = VVec::eq(v, VVec::splat[P, u32](1)); \
+         VVec::store_masked(inout s, 0, m, VVec::splat[P, u32](7)); \
+         (VVec::reduce_add(v), VVec::reduce_add(VVec::load_masked(in s, 0, active, 0))) } \
+         fn main() -> (u32, u32) { if Isa::supported[Baseline128]() { kernel[Baseline128]() } else { (0, 0) } }",
+    ),
+    (
         // Lane `sqrt` and `mul_add` on random bit patterns and near-cancelling sums.
         "vector_softfloat",
         "fn step(sink s: u64) -> u64 { \
@@ -1209,9 +1220,7 @@ fn main() -> u64 {
 /// Whether the driver's `run` entry checks accept `main`
 /// (`run_entry_*` in packages/vesper-driver-passes/src/lib.ves).
 fn runnable(world: &World) -> bool {
-    world.functions.get("main").is_some_and(|f| {
-        f.params.is_empty() && f.effects.instances.is_empty() && f.effects.tail.is_none()
-    })
+    world.functions.get("main").is_some_and(runnable_signature)
 }
 
 /// The worlds of [`PROGRAMS`] that check and are runnable, by name.
@@ -1291,7 +1300,7 @@ fn foreign_programs() -> Vec<(String, World)> {
 /// Claude cloud session (#3050).
 fn for_each_case(mut f: impl FnMut(&str, &World)) {
     if std::env::var_os(PROGRAMS_ONLY_ENV).is_none() {
-        for_each_corpus_case(|_, c| {
+        for_each_runnable_case(|c| {
             if runnable(&c.world) {
                 f(&c.name, &c.world);
             }
@@ -1344,8 +1353,78 @@ fn vesper_answer(world: &World, optimize: bool, fuel: u64) -> Answer {
     decode(&entry().words(&input))
 }
 
+// These programs must run even if the broader corpus allows a decline.
+#[test]
+fn region_payloads_match_rust() {
+    for (name, source) in [
+        ("slots", include_str!("regions/slots.ves")),
+        ("cycle", include_str!("regions/cycle.ves")),
+        ("unique", include_str!("regions/unique.ves")),
+        ("storage", include_str!("regions/storage.ves")),
+        ("partial", include_str!("regions/partial.ves")),
+        ("first", include_str!("regions/first.ves")),
+        ("nested", include_str!("regions/nested.ves")),
+        ("captured", include_str!("regions/captured.ves")),
+        ("generic_copy", include_str!("regions/generic_copy.ves")),
+        ("explicit", include_str!("regions/explicit.ves")),
+        ("growth", include_str!("regions/growth.ves")),
+        ("consumed", include_str!("regions/consumed.ves")),
+        ("nested_take", include_str!("regions/nested_take.ves")),
+        ("reuse", include_str!("regions/reuse.ves")),
+        ("wide", include_str!("regions/wide.ves")),
+        ("churn", include_str!("regions/churn.ves")),
+        ("weighted", include_str!("regions/weighted.ves")),
+        ("repeated", include_str!("regions/repeated.ves")),
+        ("balanced", include_str!("regions/balanced.ves")),
+        ("loop_bound", include_str!("regions/loop_bound.ves")),
+        ("identity", include_str!("regions/identity.ves")),
+        (
+            "lexical_evidence",
+            include_str!("vesper/regions/lexical_evidence.ves"),
+        ),
+        (
+            "closure_region_annotation",
+            include_str!("vesper/regions/closure_region_annotation.ves"),
+        ),
+        ("stale_key", include_str!("regions/stale_key.ves")),
+        ("stale_growth", include_str!("regions/stale_growth.ves")),
+        ("stale_capture", include_str!("regions/stale_capture.ves")),
+    ] {
+        let parsed = vesper::parser::parse(source);
+        assert!(
+            parsed.diagnostics.is_empty(),
+            "{name}: {:?}",
+            parsed.diagnostics
+        );
+        let checked = vesper::check::check(&parsed.module);
+        assert!(
+            checked.diagnostics.is_empty(),
+            "{name}: {:?}",
+            checked.diagnostics
+        );
+        for &(optimize, fuel) in CONFIGS {
+            assert_eq!(
+                vesper_answer(&checked.world, optimize, fuel),
+                rust_answer(&checked.world, optimize, fuel),
+                "{name} (optimize {optimize}, fuel {fuel})"
+            );
+        }
+    }
+}
+
 #[test]
 fn run_matches_rust() {
+    // Lowering and evaluation recurse through the same deep expressions
+    // as the corpus loader. A debug build can exhaust libtest's stack.
+    std::thread::Builder::new()
+        .stack_size(LOAD_STACK_BYTES)
+        .spawn(compare_runs)
+        .expect("spawn evaluator differential")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn compare_runs() {
     let mut ran = 0usize;
     let mut declined: BTreeMap<String, usize> = BTreeMap::new();
     // One full reason per kind, so the report names an example.

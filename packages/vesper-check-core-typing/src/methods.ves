@@ -10,14 +10,14 @@
 // never raises.
 
 use @vesper/check-data::util::{add, n32, u32_at, w};
-use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT};
+use @vesper/check-data::names::{CHECKED_INDEX, CHECKED_INDEX_MUT, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{default_type, substitute, vars_new, TyKind, TyMode};
 use self::exprs::{
     Arg, Ck, Ex, actual_arg, mode, note, binding, expect_type, expr, expr_expected, field_path,
     fn_index, fn_generics, is_named, lookup, named, place_of, record, constrain_literals,
     literal_unconstrained, trait_call_index, trait_method, join, TRAIT_REPORTED, integer,
     mark_shared_view_operand, note_place_marker, previous_pass_type, E_BYTE_STRING,
-    drop_unchecked_expr, ctor_of, element_chain, expr_lent
+    drop_unchecked_expr, ctor_of, element_chain, expr_lent, call_type_argument
 };
 use self::report::{error, fail, widening_error};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
@@ -450,7 +450,7 @@ pub fn is_method(in ck: Ck, method: u32, in name: Str) -> bool {
 
 // `strings::resolve`.
 fn resolve(in ck: Ck, method: u32, receiver_ty: u32) -> u8 {
-    let op = if is_method(in ck, method, "len") {
+    let op = if is_method(in ck, method, "len") || is_method(in ck, method, SEQUENCE_IS_EMPTY) {
         OP_LEN
     } else if is_method(in ck, method, "byte_at") {
         OP_BYTE_AT
@@ -527,6 +527,11 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         return typed_as(hole);
     }
     if !is_text(in ck, base_ty) {
+        return unhandled();
+    }
+    if is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
+        && inherent_index(inout ck, base_ty, callee.y) != NONE32
+    {
         return unhandled();
     }
     let op = resolve(in ck, callee.y, base_ty);
@@ -613,7 +618,9 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if op == OP_BYTE_AT {
         mark_partial(inout ck.facts, ex.start, ex.end);
     }
-    let result = if op == OP_LEN {
+    let result = if op == OP_LEN && is_method(in ck, callee.y, SEQUENCE_IS_EMPTY) {
+        named(inout ck, known.bool_)
+    } else if op == OP_LEN {
         named(inout ck, known.u64_)
     } else if op == OP_BYTE_AT {
         named(inout ck, known.u8_)
@@ -820,7 +827,7 @@ fn is_checked_index_mut(in ck: Ck, method: u32) -> bool {
 // `seq::resolve` for a `ChunkSeq` (`seq`) or `Slice` receiver, then
 // `SeqOp::with_arity`.
 fn seq_resolve(in ck: Ck, method: u32, seq: bool, operands: u32) -> SeqOp {
-    let op = if is_method(in ck, method, "len") {
+    let op = if is_method(in ck, method, "len") || is_method(in ck, method, SEQUENCE_IS_EMPTY) {
         seq_op(SEQ_LEN, false)
     } else if is_method(in ck, method, "get") {
         seq_op(SEQ_GET, false)
@@ -1231,6 +1238,11 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         ck.skip = true;
         return typed_as(hole);
     }
+    if is_method(in ck, callee.y, SEQUENCE_IS_EMPTY)
+        && inherent_index(inout ck, base_ty, callee.y) != NONE32
+    {
+        return unhandled();
+    }
     let seq = is_seq(in ck, base_ty);
     let op = seq_resolve(in ck, callee.y, seq, ex.n);
     // The scrutinee of an element view `match` borrows its element in
@@ -1402,7 +1414,9 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             || c == SEQ_MAKE_ASCII_LOWERCASE
             || c == SEQ_FILL_RANGE
             || c == SEQ_EXTEND_FROM_WITHIN);
-    let result = if c == SEQ_LEN || c == SEQ_SUM_BE16 {
+    let result = if c == SEQ_LEN && is_method(in ck, callee.y, SEQUENCE_IS_EMPTY) {
+        named(inout ck, known.bool_)
+    } else if c == SEQ_LEN || c == SEQ_SUM_BE16 {
         u64_ty
     } else if c == SEQ_POP || c == SEQ_TRY_GET || c == SEQ_LAST {
         option_of(inout ck, elem_ty)
@@ -1691,7 +1705,7 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
         }
     }
     let elem_ty = if ex.m == 1 {
-        let targ = u32_at(in ck.targs, w(ex.b));
+        let targ = call_type_argument(inout ck, ex, 0);
         note(inout ck, targ);
         targ
     } else if ex.m == 0 && is_seq(in ck, expected) {
