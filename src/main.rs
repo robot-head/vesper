@@ -30,6 +30,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
 };
+use vesper::check::fission::admission::{Admission, POOL_OPTION};
 use vesper::{
     ast::Diagnostic, check, lean, lsp, native, optimize, parser, proof_commands, runtime::Runtime,
 };
@@ -205,8 +206,9 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         }
         return doctest_commands::run(args);
     }
-    if command == "doc" {
-        return doc_commands::run(args.collect());
+    if command == "doc" || command == "proof-audit" && doc_commands::publishes_evidence(&raw_args) {
+        let status = doc_commands::run(&raw_args)?;
+        process::exit(tool_commands::exit_code(status));
     }
     if command == "proof-audit" {
         return proof_commands::run(args.collect());
@@ -233,6 +235,7 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
     let mut entry = "main".to_string();
     let mut include_tests = false;
     let mut fuel = DEFAULT_FUEL;
+    let mut escrow_pool = None;
     let mut json = false;
     let mut build_ui = None;
     let mut simple_build_ui = false;
@@ -267,6 +270,14 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
             continue;
         }
         match a.as_str() {
+            POOL_OPTION if command == "check" => {
+                let mut number = || {
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("--escrow-pool requires <max-concurrent-fibers> <capacity-bytes>")
+                };
+                escrow_pool = Some((number()?, number()?));
+            }
             "-o" => output = Some(PathBuf::from(args.next().ok_or("-o requires a path")?)),
             "--emit" => format = args.next().ok_or("--emit requires a format")?,
             "--entry" => entry = args.next().ok_or("--entry requires a name")?,
@@ -616,7 +627,11 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         }
         Ok(())
     };
-    let check_cache = if command == "check" && loaded.is_some() && !lib.enabled && !lib.any_option()
+    let check_cache = if command == "check"
+        && escrow_pool.is_none()
+        && loaded.is_some()
+        && !lib.enabled
+        && !lib.any_option()
     {
         script_commands::PackageCheck::open(&module, target.as_deref(), target_features.as_deref())
     } else {
@@ -730,6 +745,9 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
         "checked functions",
     );
     if command == "check" {
+        if let Some((fibers, capacity)) = escrow_pool {
+            Admission::for_worker(&checked.world, &entry, fibers, capacity)?;
+        }
         if let Some(cache) = check_cache {
             cache.record();
         }
@@ -788,7 +806,12 @@ fn cli_with_build_ui(ui: &mut BuildUi) -> Result<(), String> {
             if !f.params.is_empty() {
                 return Err("entry function must take no arguments".into());
             }
-            if !f.effects.instances.is_empty() || f.effects.tail.is_some() {
+            if f.effects
+                .instances
+                .iter()
+                .any(|e| !check::fission::is_grade(e))
+                || f.effects.tail.is_some()
+            {
                 return Err("entry must handle all effects".into());
             }
             let mut runtime = Runtime::new(&checked.world);
@@ -1130,8 +1153,32 @@ fn link_native_executable(
         &format!("objects via {driver}"),
     );
     ui.park();
+    command.args(objects);
+    #[cfg(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(windows, target_arch = "x86_64")
+    ))]
+    if let Some(archive) = vesper::native_handlers::runtime_archive() {
+        use object::{Object, ObjectSymbol};
+        let needs_runtime = objects.iter().any(|file| {
+            fs::read(file).is_ok_and(|bytes| {
+                object::File::parse(&*bytes).is_ok_and(|object| {
+                    object.symbols().any(|symbol| {
+                        symbol.is_undefined()
+                            && symbol.name() == Ok(vesper::native_handlers::runtime::RUN)
+                    })
+                })
+            })
+        });
+        if needs_runtime {
+            command.arg(archive).args(["-ldl", "-lpthread"]);
+        }
+    }
     let status = command
-        .args(objects)
         .arg("-o")
         .arg(path)
         .arg("-lm")
