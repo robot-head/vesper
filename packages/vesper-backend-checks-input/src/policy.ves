@@ -1,0 +1,349 @@
+// Read NativeVerifierPolicy (src/native_verifiers.rs) directly into the
+// tables consumed by @vesper/backend-checks. The JSON reader retains all
+// object members, including duplicate and escaped field names.
+use @vesper/backend-checks::input::{Cx, Policy, policy_new};
+use @vesper/backend-checks::util::{U32_MAX, find_row, g, insert_row, sorted_slot, st};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/json-doc::json::{
+    ARRAY, BOOL, Doc, NONE, NULL, OBJECT, STRING, entries, entry_key, entry_value, failed, is_true,
+    item, items, kind, parse, put_str_of, root, str_is, u64_value, unique_field
+};
+
+const SCHEMA: Str = "vesper.native-verifiers/1";
+const ROOTS: Str = "roots";
+const EFFECTS: Str = "effects";
+const PAIRWISE: Str = "pairwise";
+const SEQUENTIAL: Str = "sequential";
+
+// Every struct field must occur at most once. Counting only recognised,
+// unique fields makes closed() reject both duplicates and unknown fields.
+fn member(in doc: Doc, node: u64, in key: Str, inout seen: u64) -> u64 {
+    let id = unique_field(in doc, node, in key);
+    if id != NONE {
+        seen = wrapping_add(seen, 1);
+    }
+    id
+}
+
+fn closed(in doc: Doc, node: u64, seen: u64) -> bool {
+    kind(in doc, node) == OBJECT && seen == entries(in doc, node)
+}
+
+fn symbol(in doc: Doc, node: u64, inout names: Names) -> u64 {
+    let mut text = ChunkSeq::new[u8]();
+    put_str_of(inout text, in doc, node);
+    widen_u64(names.intern(in text.as_slice()))
+}
+
+// Missing Vec fields default to an empty list. Null is only permitted
+// for Option fields, handled by their callers.
+fn strings(in doc: Doc, node: u64, inout names: Names, inout dst: ChunkSeq[u64]) -> bool {
+    if node == NONE {
+        return true;
+    }
+    if kind(in doc, node) != ARRAY {
+        return false;
+    }
+    for i in 0..items(in doc, node) {
+        let value = item(in doc, node, i);
+        if kind(in doc, value) != STRING {
+            return false;
+        }
+        dst.push(symbol(in doc, value, inout names));
+    }
+    true
+}
+
+fn list(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64]
+) -> bool {
+    row.push(pool.len());
+    row.push(items(in doc, node));
+    strings(in doc, node, inout names, inout pool)
+}
+
+fn constant_time(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64]
+) -> bool {
+    let mut seen: u64 = 0;
+    let secret = member(in doc, node, "secret", inout seen);
+    let declassify = member(in doc, node, "declassify", inout seen);
+    let trusted = member(in doc, node, "constant_time_callees", inout seen);
+    closed(in doc, node, seen)
+        && list(in doc, secret, inout names, inout pool, inout row)
+        && list(in doc, declassify, inout names, inout pool, inout row)
+        && list(in doc, trusted, inout names, inout pool, inout row)
+}
+
+fn realtime_symbol(
+    in doc: Doc,
+    node: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout row: ChunkSeq[u64]
+) -> bool {
+    let mut seen: u64 = 0;
+    let effects = member(in doc, node, in EFFECTS, inout seen);
+    let frame = member(in doc, node, "frame_bytes", inout seen);
+    if !closed(in doc, node, seen) || !list(in doc, effects, inout names, inout pool, inout row) {
+        return false;
+    }
+    if frame == NONE {
+        row.push(0);
+    } else {
+        match u64_value(in doc, frame) {
+            Option::Some(bytes) => row.push(bytes),
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+enum Table: _ {
+    StackBytes,
+    LoopBounds,
+    RealtimeRoots,
+    Symbols,
+    Effects,
+    ConstTime
+}
+
+// Like serde's BTreeMap, validate every value, store rows in key order
+// and keep the last value if a map key repeats. Structs use closed().
+fn store(in names: Names, inout rows: ChunkSeq[u64], in row: ChunkSeq[u64]) {
+    let width = row.len();
+    let key = g(in row, 0);
+    let old = find_row(in rows, width, key);
+    if old == NONE {
+        let at = sorted_slot(in names, in rows, width, key);
+        insert_row(inout rows, width, at, in row);
+    } else {
+        let base = wrapping_mul(old, width);
+        for i in 0..width {
+            st(inout rows, wrapping_add(base, i), g(in row, i));
+        }
+    }
+}
+
+fn table(
+    in doc: Doc,
+    node: u64,
+    shape: u64,
+    inout names: Names,
+    inout pool: ChunkSeq[u64],
+    inout rows: ChunkSeq[u64]
+) -> bool {
+    if node == NONE {
+        return true;
+    }
+    if kind(in doc, node) != OBJECT {
+        return false;
+    }
+    for i in 0..entries(in doc, node) {
+        let mut row = ChunkSeq::new[u64]();
+        row.push(symbol(in doc, entry_key(in doc, node, i), inout names));
+        let value = entry_value(in doc, node, i);
+        if shape == Table::StackBytes || shape == Table::LoopBounds {
+            let n = match u64_value(in doc, value) {
+                Option::Some(n) => n,
+                Option::None => return false,
+            };
+            if shape == Table::StackBytes && n > U32_MAX {
+                return false;
+            }
+            row.push(n);
+        } else if shape == Table::RealtimeRoots {
+            let has_budget = kind(in doc, value) != NULL;
+            let budget = u64_value(in doc, value);
+            if has_budget && budget == Option::None {
+                return false;
+            }
+            row.push(if has_budget { 1 } else { 0 });
+            row.push(budget.unwrap_or(0));
+        } else if shape == Table::Symbols {
+            if !realtime_symbol(in doc, value, inout names, inout pool, inout row) {
+                return false;
+            }
+        } else if shape == Table::Effects {
+            if !list(in doc, value, inout names, inout pool, inout row) {
+                return false;
+            }
+        } else if shape == Table::ConstTime {
+            if !constant_time(in doc, value, inout names, inout pool, inout row) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        store(in names, inout rows, in row);
+    }
+    true
+}
+
+fn stack(in doc: Doc, node: u64, inout names: Names, inout p: Policy) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen: u64 = 0;
+    let roots = member(in doc, node, in ROOTS, inout seen);
+    let bounds = member(in doc, node, "external_bounds", inout seen);
+    closed(in doc, node, seen)
+        && table(
+            in doc,
+            roots,
+            Table::StackBytes,
+            inout names,
+            inout p.list_pool,
+            inout p.stack_roots
+        )
+        && table(
+            in doc,
+            bounds,
+            Table::StackBytes,
+            inout names,
+            inout p.list_pool,
+            inout p.stack_ext_bounds
+        )
+}
+
+fn realtime(in doc: Doc, node: u64, inout names: Names, inout p: Policy) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen: u64 = 0;
+    let roots = member(in doc, node, in ROOTS, inout seen);
+    let allowed = member(in doc, node, "allowed_effects", inout seen);
+    let symbols = member(in doc, node, "symbols", inout seen);
+    let effects = member(in doc, node, in EFFECTS, inout seen);
+    let loops = member(in doc, node, "loop_bounds", inout seen);
+    let reject = member(in doc, node, "reject_unbounded_loops", inout seen);
+    let limit = member(in doc, node, "max_loop_iterations", inout seen);
+    if !closed(in doc, node, seen) {
+        return false;
+    }
+    if reject != NONE {
+        if kind(in doc, reject) != BOOL {
+            return false;
+        }
+        p.rt_reject_unbounded = is_true(in doc, reject);
+    }
+    if kind(in doc, limit) != NULL {
+        p.rt_max_iters = match u64_value(in doc, limit) {
+            Option::Some(n) => n,
+            Option::None => return false,
+        };
+        p.rt_has_max_iters = true;
+    }
+    p.rt_has_allowed = kind(in doc, allowed) != NULL;
+    (!p.rt_has_allowed || strings(in doc, allowed, inout names, inout p.rt_allowed))
+        && table(
+            in doc,
+            roots,
+            Table::RealtimeRoots,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_roots
+        )
+        && table(
+            in doc,
+            symbols,
+            Table::Symbols,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_symbols
+        )
+        && table(
+            in doc,
+            effects,
+            Table::Effects,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_effects
+        )
+        && table(
+            in doc,
+            loops,
+            Table::LoopBounds,
+            inout names,
+            inout p.list_pool,
+            inout p.rt_loop_bounds
+        )
+}
+
+fn det_float(in doc: Doc, node: u64, inout names: Names, inout p: Policy) -> bool {
+    if node == NONE {
+        return true;
+    }
+    let mut seen: u64 = 0;
+    let functions = member(in doc, node, "functions", inout seen);
+    let fma = member(in doc, node, "allow_fma", inout seen);
+    let calls = member(in doc, node, "allowed_float_calls", inout seen);
+    let order = member(in doc, node, "reduction_order", inout seen);
+    if !closed(in doc, node, seen) || (fma != NONE && kind(in doc, fma) != BOOL) {
+        return false;
+    }
+    p.df_allow_fma = is_true(in doc, fma);
+    if kind(in doc, order) != NULL {
+        if !str_is(in doc, order, in PAIRWISE.as_bytes())
+            && !str_is(in doc, order, in SEQUENTIAL.as_bytes())
+        {
+            return false;
+        }
+        p.df_reduction_order = symbol(in doc, order, inout names);
+        p.df_has_reduction = true;
+    }
+    p.df_has_functions = kind(in doc, functions) != NULL;
+    (!p.df_has_functions || strings(in doc, functions, inout names, inout p.df_functions))
+        && strings(in doc, calls, inout names, inout p.df_allowed_calls)
+}
+
+fn decode(in text: Slice[u8], inout names: Names, inout p: Policy) -> bool {
+    if String::from_utf8(in text) == Option::None {
+        return false;
+    }
+    let doc = parse(in text);
+    if failed(in doc) {
+        return false;
+    }
+    let node = root(in doc);
+    let mut seen: u64 = 0;
+    let schema = member(in doc, node, "schema", inout seen);
+    let ct = member(in doc, node, "const_time", inout seen);
+    let stack_id = member(in doc, node, "stack", inout seen);
+    let rt = member(in doc, node, "realtime", inout seen);
+    let df = member(in doc, node, "det_float", inout seen);
+    if !closed(in doc, node, seen) || !str_is(in doc, schema, in SCHEMA.as_bytes()) {
+        return false;
+    }
+    table(in doc, ct, Table::ConstTime, inout names, inout p.list_pool, inout p.const_time)
+        && stack(in doc, stack_id, inout names, inout p)
+        && realtime(in doc, rt, inout names, inout p)
+        && det_float(in doc, df, inout names, inout p)
+}
+
+// Report malformed policy files at the command boundary, before building
+// a native request. Emission checks the transmitted bytes independently.
+pub fn valid_policy(in text: Slice[u8]) -> bool {
+    let mut names = names_new();
+    let mut p = policy_new();
+    decode(in text, inout names, inout p)
+}
+
+// Install only a fully validated policy. Run before deriving capability
+// policies so explicit entries take precedence over the source defaults.
+pub fn apply_policy(inout ctx: Cx, in text: Slice[u8]) -> bool {
+    let mut p = policy_new();
+    if !decode(in text, inout ctx.names, inout p) {
+        return false;
+    }
+    ctx.policy = p;
+    true
+}

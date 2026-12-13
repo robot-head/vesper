@@ -18,6 +18,7 @@ _STAGED_MODULES = [
     "packages/vesper-cli/sh7/fuzz_batch.ves",
     "packages/vesper-cli/sh7/fuzz_emit.ves",
     "packages/vesper-cli/sh7/fuzz_native.ves",
+    "packages/vesper-cli/sh7/verified_emit.ves",
     "packages/vesper-export-build/sh7/verifier_source.ves",
     "packages/vesper-native-lib/sh7/verification.ves",
     "packages/vesper-native-lib/sh7/coverage.ves",
@@ -156,12 +157,28 @@ def _verified_calls(source):
     source = _required(source, "    verified: bool,", "    verified: bool,\n    verifier_source: ChunkSeq[u8],")
     source = _required(source, "verified: false,", "verified: false, verifier_source: ChunkSeq::new[u8](),", 5)
     source = _required(source, "verified: verified,", "verified: verified, verifier_source: source_section,")
-    source = _required(source, "fn calls_input_from_lowered(", "fn calls_input_from_lowered(\n    in verifier_path: Slice[u8],")
-    source = _required(source, "let mut input = calls_input_from_lowered(", "let mut input = calls_input_from_lowered(\n        in root_dir,")
-    source = _required(source, "calls_input_from_lowered(inout program,", 'calls_input_from_lowered(in "".as_bytes(), inout program,', 2)
-    return _required(source, "let verified = needs_verifiers(in lw, det_float);", """let verified = needs_verifiers(in lw, det_float);
+    # Only executable object requests carry explicit policy. All callers,
+    # including those passing an already lowered program, still capture the
+    # capability rows even with no requested verifier.
+    source = _required(source, "fn calls_input_of(", "fn calls_input_of(requested: u64, in policy: Slice[u8],")
+    source = _required(source, "    calls_input_of(\n", '    calls_input_of(0, in "".as_bytes(),\n', 5)
+    source = _required(source, "    // An object build: unoptimized, Rust emits", """    stage2_verified_entry_calls_input(
+        in root_dir, in os, in triple, in entry, optimize, profile, 0, in "".as_bytes()
+    )
+}
+
+pub fn stage2_verified_entry_calls_input(
+    in root_dir: Slice[u8], in os: Slice[u8], in triple: Slice[u8], in entry: Slice[u8],
+    optimize: bool, profile: bool, requested: u64, in policy: Slice[u8]
+) -> CallsInput eff [Ffi[StdFs]] {
+    // An object build: unoptimized, Rust emits""")
+    source = _required(source, 'calls_input_of(0, in "".as_bytes(),\n        in root_dir,\n        in os,\n        in triple,', 'calls_input_of(requested, in policy,\n        in root_dir,\n        in os,\n        in triple,')
+    source = _required(source, "fn calls_input_from_lowered(", "fn calls_input_from_lowered(\n    in verifier_path: Slice[u8], requested: u64, in policy: Slice[u8],")
+    source = _required(source, "let mut input = calls_input_from_lowered(", "let mut input = calls_input_from_lowered(\n        in root_dir, requested, in policy,")
+    source = _required(source, "calls_input_from_lowered(inout program,", 'calls_input_from_lowered(in "".as_bytes(), 0, in "".as_bytes(), inout program,', 2)
+    return _required(source, "let verified = needs_verifiers(in lw, det_float);", """let verified = requested != 0 || policy.len() != 0 || needs_verifiers(in lw, det_float);
     let source_section = if verified && !library {
-        verifier_source(inout lw, det_float, in verifier_path)
+        verifier_source(inout lw, det_float, in verifier_path, requested, in policy)
     } else {
         ChunkSeq::new[u8]()
     };""")
@@ -182,12 +199,31 @@ def _verified_object(source):
         if made && stats.verdict.len() != 0 {
             write_stderr(in stats.verdict.as_slice());
         }""")
+    for data in ["bytes", "text"]:
+        indent = "                    " if data == "bytes" else "                "
+        reason = "reason: OBJECT_FAILED,\n" + indent + "error: " + data + ","
+        source = _required(source, reason, reason.replace("OBJECT_FAILED", "if stats.finding_count != 0 { OBJECT_FINDINGS } else { OBJECT_FAILED }"))
     source = _required(source, "put_word(inout q, SOURCE_LOCATIONS);", """let options = if calls.verified { SOURCE_LOCATIONS | VERIFY_SOURCE } else { SOURCE_LOCATIONS };
     put_word(inout q, options);""")
     return _required(source, "put_calls_wire(inout q, in calls);", """put_calls_wire(inout q, in calls);
     if calls.verified {
         put_bytes(inout q, in calls.verifier_source.as_slice());
     }""")
+
+def _verified_emit(source):
+    # Keep build's main-only and C ABI restrictions. Emit uses the selected
+    # entry and passes the policy bytes to the same checked module lowering.
+    source = "use super::verified_emit::{POLICY_INPUT_ERROR, park_emit_request};\n" + source
+    source = _required(source, "park_request_clif, park_request_emit, ", "")
+    source = _between(source, "    let reason = if clif {", "    let plan_path = beside(", """    let reason = match park_emit_request(in o, in root, in triple, in request_path, clif) {
+        Option::Some(reason) => reason,
+        Option::None => return error(in POLICY_INPUT_ERROR.as_bytes()),
+    };
+    let plan_path = beside(""")
+    source = _omit(source, "        if !is(in o, slot_entry(), in BUILD_ENTRY) {", "        return emit_native_from_root(")
+    source = _required(source, "if !is(in o, slot_entry(), in BUILD_ENTRY)", "if building && !is(in o, slot_entry(), in BUILD_ENTRY)")
+    return _required(source, "let main = function(in world, in BUILD_ENTRY.as_bytes());", """let requested = value(in o, slot_entry());
+    let main = function(in world, in requested.as_slice());""")
 
 def _verified_log(source):
     # The definition log lives through immediate and deferred batches.
@@ -200,8 +236,8 @@ def _verified_native(source):
     source = """use self::coverage::{Plan, emit_definition, start_coverage};
 use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
 """ + source
-    source = _required(source, "pub copy struct BuildStats {", "pub struct BuildStats {\n    pub coverage_arity: Option[u64],\n    pub instrument: bool,\n    pub probes: ChunkSeq[Plan],\n    pub verdict: ChunkSeq[u8],")
-    source = _required(source, "reporting: false,", "coverage_arity: Option::None,\n        instrument: false,\n        probes: ChunkSeq::new[Plan](),\n        verdict: ChunkSeq::new[u8](),\n        reporting: false,")
+    source = _required(source, "pub copy struct BuildStats {", "pub struct BuildStats {\n    pub coverage_arity: Option[u64],\n    pub instrument: bool,\n    pub probes: ChunkSeq[Plan],\n    pub verdict: ChunkSeq[u8],\n    pub finding_count: u64,")
+    source = _required(source, "reporting: false,", "coverage_arity: Option::None,\n        instrument: false,\n        probes: ChunkSeq::new[Plan](),\n        verdict: ChunkSeq::new[u8](),\n        finding_count: 0,\n        reporting: false,")
     source = _between(source, "pub fn executable_clif_text_or_error(", "    if ok { (true, clif) } else { (false, reply) }", """pub fn executable_clif_text_or_error(
     in req: Slice[u8], split_sections: bool, inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
@@ -245,7 +281,8 @@ use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
     }""")
     source = _required(source, "define_with_cold_helpers(inout m, func, sink b)", "emit_definition(inout m, func, sink b, inout log.audits, inout stats.probes, in d, index)", 2)
     return _required(source, "(true, ChunkSeq::new[u8](), clif_log_text(sink log))", """if checking {
-        let problem = finish_audit(inout log.audits, count, inout stats.verdict);
+        let definitions = wrapping_add(count, stats.outlined_helpers);
+        let problem = finish_audit(inout log.audits, definitions, inout stats.finding_count, inout stats.verdict);
         if problem.len() != 0 {
             return failure(sink problem);
         }
@@ -423,7 +460,8 @@ def _candidate(path, source, owned_batch):
         source = _verified_object(source)
     elif path == _CLI + "front.ves":
         if "use super::jit::{jit_package};" not in source:
-            source = "use super::jit::{jit_package};\n" + source.replace(", jit_package, object_from_request,", ", object_from_request,")
+            source = "use super::jit::{jit_package};\n" + _required(source, ", jit_package,", ",")
+        source = _verified_emit(source)
         source = source.replace("Ffi[HybridDriver], Ffi[Cranelift]]", "Ffi[HybridDriver], Ffi[CodegenProgress]]")
         source = source.replace("emit_host_triple, host_triple,", "emit_host_triple,")
         source = source.replace("let triple = host_triple();", "let triple = emit_host_triple();")
@@ -436,6 +474,7 @@ def _candidate(path, source, owned_batch):
     elif path == _CLI + "main.ves":
         source = _required(source, "Ffi[Cranelift],", _JIT_HOST_EFFECT + ",", 2)
     elif path == _CLI + "build.ves":
+        source = _required(source, "if untee_exclusive(in o) {", "if (image && untee_exclusive(in o)) || has(in o, slot_codegen()) {")
         source = source.replace("use @vesper/cli-progress::{observe_codegen, stop_observing_codegen};", "")
         source = source.replace("            observe_codegen();\n", "").replace("        stop_observing_codegen();\n", "")
         start = "let progress = begin_codegen_progress(inout ui);"

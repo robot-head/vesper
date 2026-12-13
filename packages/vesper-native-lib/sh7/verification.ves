@@ -2,7 +2,8 @@
 // facts by spelling, then match the concrete instances of this compilation
 // with the actual declarations, never with a frontend table index.
 use @vesper/backend-checks::{render_report, render_verified};
-use @vesper/backend-checks::input::{Cx, LAYOUT_AGGREGATE};
+use @vesper/backend-checks::input::{Cx, FDW, LAYOUT_AGGREGATE};
+use @vesper/backend-checks::util::{put, putn, puts};
 use @vesper/backend-checks::verify::{run};
 use @vesper/backend-checks-input::build::{Emitted, begin, emit};
 use @vesper/backend-checks-input::source_wire::{restore};
@@ -28,6 +29,10 @@ pub const VERIFY_SOURCE: u64 = 2;
 const FN_BINDING: Str = "$fn:";
 const INCOMPLETE: Str = "missing or incomplete native verification inputs";
 const UNAVAILABLE: Str = "cannot verify this native definition";
+const COLD_SUFFIX: Str = "::cold#";
+// An outlined helper has no concrete source signature. An explicit
+// constant-time policy naming the helper must decline as in instance().
+const NO_SOURCE_INSTANCE: Str = "unknown function ''";
 
 pub struct Audit {
     ctx: Cx,
@@ -45,6 +50,11 @@ pub fn prepare_audit(
 ) -> Option[Audit] {
     let mut ctx = begin(m.raw.target, "", "", 0, true);
     if !restore(inout ctx, in section) || ctx.isa_err || d.key_at.len() != d.ids.len() {
+        return Option::None;
+    }
+    // Attestations about source functions that were inlined must also be
+    // applied to the caller. Decline until the inline pass exports that map.
+    if d.optimize && ctx.policy.rt_effects.len() != 0 {
         return Option::None;
     }
     let mut r = Reader { pos: 0 };
@@ -148,9 +158,6 @@ pub fn prepare_audit(
         }
         let key = w(ctx.names.intern_from(in c.names, inst.key));
         let source = w(ctx.names.intern_from(in c.names, inst.name));
-        // The capability-only policy adds Realtime to its roots. External
-        // policies with effects on inlined calls require inline provenance
-        // and are not accepted by this entry point.
         rows.push(Emitted {
             key: key,
             source: source,
@@ -173,14 +180,7 @@ pub fn prepare_audit(
     Option::Some(Audit { ctx: ctx, rows: rows })
 }
 
-fn record(inout audit: Audit, in m: Module, id: u32, in f: Func) -> bool {
-    let mut row = match audit.rows.pop() {
-        Option::Some(row) => row,
-        Option::None => return false,
-    };
-    if row.id != id {
-        return false;
-    }
+fn record_body(inout ctx: Cx, inout row: Emitted, in m: Module, in f: Func) -> bool {
     for ext in f.ext_funcs.as_slice() {
         if ext.kind == NameKind::User && ext.ns == FUNCTION_NAMESPACE {
             let name = m.raw.symbol_name(ext.index, true);
@@ -188,10 +188,67 @@ fn record(inout audit: Audit, in m: Module, id: u32, in f: Func) -> bool {
                 return false;
             }
             row.callees.push(w(ext.index));
-            row.callees.push(w(audit.ctx.names.intern(in name.as_slice())));
+            row.callees.push(w(ctx.names.intern(in name.as_slice())));
         }
     }
-    emit(inout audit.ctx, in row, in f, m.raw.target, in m.raw.decls)
+    emit(inout ctx, in row, in f, m.raw.target, in m.raw.decls)
+}
+
+fn record_helper(inout ctx: Cx, in parent: Emitted, in m: Module, in f: Func) -> bool {
+    let symbol = m.raw.symbol_name(f.name_index, true);
+    if f.name_ns != FUNCTION_NAMESPACE || symbol.len() == 0 {
+        return false;
+    }
+    let mut key = ChunkSeq::new[u8]();
+    puts(inout key, in ctx.names, parent.key);
+    put(inout key, COLD_SUFFIX);
+    putn(inout key, f.cold_index);
+    let mut row = Emitted {
+        key: w(ctx.names.intern(in key.as_slice())),
+        source: w(ctx.names.intern(in "".as_bytes())),
+        symbol: w(ctx.names.intern(in symbol.as_slice())),
+        id: f.name_index,
+        optimized: parent.optimized,
+        inlined: ChunkSeq::new[u64](),
+        callees: ChunkSeq::new[u64](),
+        bound: ChunkSeq::new[u64](),
+        instance_error: Option::Some(w(ctx.names.intern(in NO_SOURCE_INSTANCE.as_bytes()))),
+        sret: 0,
+        sret_message: 0,
+        params: ChunkSeq::new[u64]()
+    };
+    row.bound.extend(in parent.bound.as_slice());
+    record_body(inout ctx, inout row, in m, in f)
+}
+
+fn record(inout audit: Audit, in m: Module, id: u32, inout b: Builder) -> bool {
+    let mut row = match audit.rows.pop() {
+        Option::Some(row) => row,
+        Option::None => return false,
+    };
+    if row.id != id || !record_body(inout audit.ctx, inout row, in m, in b.raw.f) {
+        return false;
+    }
+    // The builder stores helpers in reverse order. Inspect them in the
+    // same order as define_with_cold_helpers, then restore each definition.
+    let mut saved = ChunkSeq::new[Func]();
+    let mut ok = true;
+    loop {
+        match b.helpers.pop() {
+            Option::Some(f) => {
+                ok = ok && record_helper(inout audit.ctx, in row, in m, in f);
+                saved.push(sink f);
+            },
+            Option::None => break,
+        }
+    }
+    loop {
+        match saved.pop() {
+            Option::Some(f) => b.helpers.push(sink f),
+            Option::None => break,
+        }
+    }
+    ok
 }
 
 pub fn checked_definition(
@@ -204,9 +261,7 @@ pub fn checked_definition(
     match audits.pop() {
         Option::Some(row) => {
             let mut audit = row;
-            let ok = b.helpers.len() == 0
-                && builder_finalize(inout b)
-                && record(inout audit, in m, func.id, in b.raw.f);
+            let ok = builder_finalize(inout b) && record(inout audit, in m, func.id, inout b);
             audits.push(sink audit);
             if !ok {
                 m.raw.fail(UNAVAILABLE);
@@ -223,8 +278,10 @@ pub fn checked_definition(
 pub fn finish_audit(
     inout audits: ChunkSeq[Audit],
     count: u64,
+    inout finding_count: u64,
     inout verdict: ChunkSeq[u8]
 ) -> ChunkSeq[u8] {
+    finding_count = 0;
     let mut problem = ChunkSeq::new[u8]();
     match audits.pop() {
         Option::Some(row) => {
@@ -249,6 +306,14 @@ pub fn finish_audit(
                 render_report(in audit.ctx, inout problem);
                 if problem.len() == 0 {
                     problem.extend(in INCOMPLETE.as_bytes());
+                } else if audit.ctx.requested != 0 {
+                    // Explicit --verify is a CLI report, including its
+                    // summary. Implicit capability checks also serve the
+                    // JIT and the builder's existing raw findings protocol.
+                    finding_count = audit.ctx.report.findings.len() / FDW;
+                    put(inout problem, "vesper: ");
+                    putn(inout problem, finding_count);
+                    put(inout problem, " native verifier finding(s)\n");
                 }
             } else {
                 render_verified(in audit.ctx, inout verdict);

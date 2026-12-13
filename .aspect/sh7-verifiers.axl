@@ -17,6 +17,11 @@ _STATUS = "object 0"
 _REFUSED = "object 2"
 _PARKED = "object 7"
 _MALFORMED = "malformed native-lib request"
+_ENTRY_PACKAGE = "tests/fixtures/packages/jit_scalars"
+_ENTRY_NAME = "maximum"
+_POLICY_SCHEMA = "vesper.native-verifiers/1"
+_POLICY_ERROR = "verifier policy"
+_REJECTION = 1
 _VERIFIED = "verified "
 _FINDING = "error["
 _CLI_PREFIX = "vesper: "
@@ -168,7 +173,35 @@ def _check_case(ctx, root, scratch, runtime, builder, reference, target, path):
             _missing_section(ctx, directory, runtime, builder, target)
     return ""
 
-def qualify_verifiers(ctx, root, builder, reference):
+def _verified_entry(ctx, root, scratch, target, reference, candidate):
+    # Exercise explicit verification of a non-main entry with no capability
+    # annotations. The normal builder fixtures request checks implicitly.
+    policy = scratch + "/policy.json"
+    invalid = scratch + "/invalid.json"
+    section = {"roots": {_ENTRY_NAME: None}}
+    ctx.std.fs.write(policy, json.encode({"schema": _POLICY_SCHEMA, "realtime": section}))
+    section["unexpected"] = True
+    ctx.std.fs.write(invalid, json.encode({"schema": _POLICY_SCHEMA, "realtime": section}))
+    reports = []
+    for name, binary in [("reference", reference), ("candidate", candidate)]:
+        path = scratch + "/" + name + ".o"
+        bad = scratch + "/" + name + "-invalid.o"
+        args = ["emit", _ENTRY_PACKAGE, "--emit", "object", "--entry", _ENTRY_NAME, "--target", target, "--verify-realtime", "--verify-policy"]
+        code, out, report = _run(ctx, root, binary, args + [policy, "-o", path])
+        if code != 0 or out or not report.startswith(_VERIFIED) or not ctx.std.fs.exists(path) or not ctx.std.fs.metadata(path).size:
+            fail(name + " failed to verify and emit the named entry: " + out + report)
+        symbols = capture(ctx, "nm", ["-g", path], root).splitlines()
+        if not any([line.endswith(" T " + _ENTRY_NAME) or line.endswith(" T _" + _ENTRY_NAME) for line in symbols]):
+            fail(name + " emitted an object without the selected entry")
+        reports.append(report)
+        code, out, err = _run(ctx, root, binary, args + [invalid, "-o", bad])
+        if code != _REJECTION or out or _POLICY_ERROR not in err or ctx.std.fs.exists(bad):
+            fail(name + " failed the invalid-policy control: " + out + err)
+    if reports[0] != reports[1]:
+        fail("named-entry verifier reports differ: " + str(reports))
+    ctx.std.io.stdout.write("Named entry verified and exported. Unknown policy field rejected before emission.\n")
+
+def qualify_verifiers(ctx, root, builder, reference, candidate):
     runtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which-host"], root).strip()
     target = capture(ctx, "rustc", ["--print", "host-tuple"], root).strip()
     scratch = scratch_dir(ctx, "vesper-sh7-verifiers-")
@@ -182,5 +215,6 @@ def qualify_verifiers(ctx, root, builder, reference):
             ctx.std.io.stdout.write(path + " passed\n")
     if failures:
         ctx.std.process.exit(1, "\n".join(failures))
-    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % len(cases))
+    _verified_entry(ctx, root, scratch, target, root_path(root, reference), candidate)
+    ctx.std.io.stdout.write("flip-gate differential differences=0 cases=%d\n" % (len(cases) + 1))
     return 0
