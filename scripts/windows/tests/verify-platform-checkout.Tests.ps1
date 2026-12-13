@@ -1,3 +1,9 @@
+# The commits are needed when the data-driven tests are discovered.
+BeforeDiscovery {
+    $Expected = '0123456789abcdef0123456789abcdef01234567'
+    $Other = 'fedcba9876543210fedcba9876543210fedcba98'
+}
+
 BeforeAll {
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
     $script:Script = Get-ScriptUnderTest 'verify-platform-checkout.ps1'
@@ -46,31 +52,26 @@ Describe 'verify-platform-checkout.ps1' {
         (Get-FakeCall git).Arguments | Should -Be @('-C', (Join-Path $WindowsScripts '../..'), 'rev-parse', 'HEAD')
     }
 
-    It 'exits with the status of a failed git command' {
-        $Fake.Head = 'fatal: not a git repository'
-        Add-FakeTool git { $Fake.Head } -ExitCode 1
+    It 'exits with status <Status> when git fails and prints <Case>' -ForEach @(
+        @{ Case = 'an error'; Status = 1; Head = 'fatal: not a git repository' }
+        @{ Case = 'the expected commit'; Status = 128; Head = $Expected }
+    ) {
+        $Fake.Head = $Head
+        Add-FakeTool git { $Fake.Head } -ExitCode $Status
         $result = Invoke-ScriptUnderTest $script:Script
-        $result.ExitCode | Should -Be 1
+        $result.ExitCode | Should -Be $Status
         $result.Errors | Should -BeNullOrEmpty
     }
 
-    It 'exits with the status of a failed git command whatever it printed' {
-        Add-FakeTool git { $Fake.Head } -ExitCode 128
-        (Invoke-ScriptUnderTest $script:Script).ExitCode | Should -Be 128
-    }
-
-    It 'refuses a different commit' {
-        $Fake.Head = $script:Other
+    It 'refuses <Case>' -ForEach @(
+        @{ Case = 'a different commit'; Head = $Other }
+        @{ Case = 'the expected commit in upper case'; Head = $Expected.ToUpperInvariant() }
+    ) {
+        $Fake.Head = $Head
         Add-FakeTool git { $Fake.Head }
         $result = Invoke-ScriptUnderTest $script:Script
         $result.ExitCode | Should -Be 2
-        $result.Errors | Should -BeExactly ("expected checkout $script:Expected, found $script:Other" + [Environment]::NewLine)
-    }
-
-    It 'compares commits case-sensitively' {
-        $Fake.Head = $script:Expected.ToUpperInvariant()
-        Add-FakeTool git { $Fake.Head }
-        (Invoke-ScriptUnderTest $script:Script).ExitCode | Should -Be 2
+        $result.Errors | Should -BeExactly ("expected checkout $script:Expected, found $Head" + [Environment]::NewLine)
     }
 
     It 'stops at the first error a command reports' {

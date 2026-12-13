@@ -89,6 +89,27 @@ Describe 'test-native-executables.ps1' {
         $env:VESPER_BUILD_UI | Should -Be 'fancy'
     }
 
+    It 'reports a case that <Case>' -ForEach @(
+        @{ Case = 'exits with its expected status'; Line = 'hello:7'; Build = 0; Exit = 7; Output = @('hello: host exit 7'); Errors = $null }
+        @{ Case = 'fails to build'; Line = 'hello:0'; Build = 3; Exit = 0; Output = @(); Errors = 'hello: build failed with exit code 3' }
+        @{ Case = 'exits with another status'; Line = 'hello:7'; Build = 0; Exit = 6; Output = @(); Errors = 'hello: expected 7, got 6' }
+        @{ Case = 'exits with zero for a nonzero status'; Line = 'hello:7'; Build = 0; Exit = 0; Output = @(); Errors = 'hello: expected 7, got 0' }
+    ) {
+        $env:PLATFORM_WORKSPACE = New-Workspace "$Line`n"
+        $null = Add-Compiler
+        $Fake.BuildExit.hello = $Build
+        Add-FakeTool 'program:hello' -ExitCode $Exit
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Output | Should -Be $Output
+        if ($Errors) {
+            $result.Errors | Should -BeExactly ($Errors + [Environment]::NewLine)
+            $result.Failure.Message | Should -BeExactly '1 of 1 native example cases failed'
+        } else {
+            $result.Errors | Should -BeNullOrEmpty
+            $result.Failure | Should -BeNullOrEmpty
+        }
+    }
+
     It 'reads the cases beside the script when the workspace has none' {
         $env:PLATFORM_WORKSPACE = New-Workspace $null
         $cases = @(Get-Content -LiteralPath (Join-Path $script:ToolRoot 'scripts/native-example-cases.txt') | Where-Object { $_ })
@@ -107,8 +128,11 @@ Describe 'test-native-executables.ps1' {
         $result.Failure | Should -Not -BeNullOrEmpty
     }
 
-    It 'needs at least one case' {
-        $env:PLATFORM_WORKSPACE = New-Workspace "`n`n"
+    It 'needs at least one case in <Case>' -ForEach @(
+        @{ Case = 'an empty list'; Cases = '' }
+        @{ Case = 'a list of blank lines'; Cases = "`n`n" }
+    ) {
+        $env:PLATFORM_WORKSPACE = New-Workspace $Cases
         $compiler = Add-Compiler
         $result = Invoke-ScriptUnderTest $script:Script
         $result.Failure.Message | Should -BeExactly 'No native example cases.'

@@ -180,26 +180,22 @@ Describe 'bootstrap-stage2.ps1' {
             $env:WASMTIME_BIN = $null
         }
 
-        It 'takes WASMTIME_BIN before WASMTIME' {
-            $env:WASMTIME_BIN = Add-Wasmtime 'first'
-            $env:WASMTIME = Add-Wasmtime 'second'
-            $result = Invoke-Stage2Script @('which')
-            $result.Output | Should -Be @('first')
-            Get-FakeCall Get-Command | Should -BeNullOrEmpty
-        }
-
-        It 'takes WASMTIME' {
-            $env:WASMTIME = Add-Wasmtime 'second'
-            $result = Invoke-Stage2Script @('which')
-            $result.Output | Should -Be @('second')
-        }
-
-        It 'takes the first wasmtime on PATH' {
-            $Fake.Commands.wasmtime = @([pscustomobject]@{ Source = 'wasmtime-under-test' }, [pscustomobject]@{ Source = 'other' })
+        It 'takes <Expected> from <Source>' -ForEach @(
+            @{ Source = 'WASMTIME_BIN before WASMTIME'; Bin = 'first'; Plain = 'second'; Path = @(); Expected = 'first' }
+            @{ Source = 'WASMTIME'; Bin = $null; Plain = 'second'; Path = @(); Expected = 'second' }
+            @{ Source = 'the first wasmtime on PATH'; Bin = $null; Plain = $null; Path = @('wasmtime-under-test', 'other'); Expected = 'wasmtime-under-test' }
+        ) {
+            if ($Bin) { $env:WASMTIME_BIN = Add-Wasmtime $Bin }
+            if ($Plain) { $env:WASMTIME = Add-Wasmtime $Plain }
+            $Fake.Commands.wasmtime = @($Path | ForEach-Object { [pscustomobject]@{ Source = $_ } })
             $result = Invoke-Stage2Script @('which')
             $result.ExitCode | Should -Be 0
-            $result.Output | Should -Be @('wasmtime-under-test')
-            (Get-FakeCall Get-Command).Arguments | Should -Be @('wasmtime', '-CommandType', 'Application', '-ErrorAction', 'SilentlyContinue')
+            $result.Output | Should -Be @($Expected)
+            if ($Path) {
+                (Get-FakeCall Get-Command).Arguments | Should -Be @('wasmtime', '-CommandType', 'Application', '-ErrorAction', 'SilentlyContinue')
+            } else {
+                Get-FakeCall Get-Command | Should -BeNullOrEmpty
+            }
         }
 
         It 'builds Wasmtime with <Tool>' -ForEach @(
@@ -304,11 +300,19 @@ Describe 'bootstrap-stage2.ps1' {
             (Get-FakeCall 'wasmtime-under-test').Arguments | Should -Be @('--version')
         }
 
-        It 'stops with the status of a failed --version' {
+        It 'checks the version before <Mode> does anything' -ForEach @(
+            @{ Mode = 'which'; Arguments = @('which') }
+            @{ Mode = 'precompile'; Arguments = @('precompile', 'stage2.wasm') }
+            @{ Mode = 'core'; Arguments = @('core', 'packages/demo', 'out/demo.wasm', 'work') }
+            @{ Mode = 'exe-builder-core'; Arguments = @('exe-builder-core', 'out/builder.wasm', 'work') }
+            @{ Mode = 'verify'; Arguments = @('verify', 'stage2.wasm', 'work') }
+        ) {
             $Fake.VersionExit = 5
-            $result = Invoke-Stage2Script @('which')
+            $result = Invoke-Stage2Script $Arguments
             $result.ExitCode | Should -Be 5
             $result.Output | Should -BeNullOrEmpty
+            (Get-FakeCall 'wasmtime-under-test').Arguments | Should -Be @('--version')
+            Test-Path -LiteralPath (Join-Path $script:Here 'work') | Should -BeFalse
         }
 
         It 'refuses <Reported>' -ForEach @(
@@ -396,13 +400,6 @@ Describe 'bootstrap-stage2.ps1' {
             $result = Invoke-Stage2Script @('precompile', 'stage2.wasm', 'deep/new/stage2.cwasm')
             $result.ExitCode | Should -Be 0
             Test-Path -LiteralPath (Join-Path $script:Here 'deep/new/stage2.cwasm') | Should -BeTrue
-        }
-
-        It 'checks the version first' {
-            $Fake.VersionExit = 9
-            $result = Invoke-Stage2Script @('precompile', 'stage2.wasm')
-            $result.ExitCode | Should -Be 9
-            @(Get-FakeCall 'wasmtime-under-test').Count | Should -Be 1
         }
     }
 
@@ -500,13 +497,6 @@ Describe 'bootstrap-stage2.ps1' {
             (Get-RunCall)[1].Arguments | Should -Be (Get-RunArgument $stageA 'packages/demo' 'out/demo.wasm' -Symbols 'syms' -Options @('--env', 'VESPER_STAGE2_CORE=1'))
         }
 
-        It 'checks the version before core builds anything' {
-            $Fake.VersionExit = 9
-            $result = Invoke-Stage2Script @('core', 'packages/demo', 'out/demo.wasm', 'work')
-            $result.ExitCode | Should -Be 9
-            Get-RunCall | Should -BeNullOrEmpty
-        }
-
         It 'stops core when stage A fails' {
             $Fake.Runs['stage2_a.wasm'] = @{ Exit = 6 }
             $result = Invoke-Stage2Script @('core', 'packages/demo', 'out/demo.wasm', 'work')
@@ -533,13 +523,6 @@ Describe 'bootstrap-stage2.ps1' {
             $result = Invoke-Stage2Script @('exe-builder-core', 'out/builder.wasm')
             $result.ExitCode | Should -Be 0
             (Get-RunCall)[1].Arguments[-4] | Should -BeExactly (Join-Path $work 'stage2_a.wasm')
-        }
-
-        It 'checks the version before the exe builder builds anything' {
-            $Fake.VersionExit = 9
-            $result = Invoke-Stage2Script @('exe-builder-core', 'out/builder.wasm', 'work')
-            $result.ExitCode | Should -Be 9
-            Get-RunCall | Should -BeNullOrEmpty
         }
     }
 
@@ -595,13 +578,6 @@ Describe 'bootstrap-stage2.ps1' {
             $stage3 = Join-Path $script:Here 'work/stage3.wasm'
             $result.Errors | Should -BeExactly ("stage2 fixed-point mismatch: stage2.wasm differs from $stage3" + [Environment]::NewLine)
             $result.Output | Should -Be @("== Using $script:Pinned (wasmtime-under-test)")
-        }
-
-        It 'checks the version before verifying' {
-            $Fake.VersionExit = 9
-            $result = Invoke-Stage2Script @('verify', 'stage2.wasm', 'work')
-            $result.ExitCode | Should -Be 9
-            $result.Output | Should -BeNullOrEmpty
         }
     }
 }

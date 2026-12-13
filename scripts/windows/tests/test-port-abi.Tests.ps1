@@ -187,7 +187,14 @@ Describe 'test-port-abi.ps1' {
         $result.Output | Should -Be @($Log -join "`n")
     }
 
-    It 'runs only the groups that name a selected crate' {
+    It 'runs <Expected> for the crates <Crates>' -ForEach @(
+        @{ Crates = "beta  gamma`tdelta"; Expected = @('alpha', 'delta') }
+        @{ Crates = 'Gamma'; Expected = @('Gamma') }
+        @{ Crates = 'nothing'; Expected = @() }
+        @{ Crates = 'beta all'; Expected = @('alpha', 'Gamma', 'delta', 'all') }
+        @{ Crates = 'ALL'; Expected = @('alpha', 'Gamma', 'delta', 'all') }
+        @{ Crates = ''; Expected = @('alpha', 'Gamma', 'delta', 'all') }
+    ) {
         $env:PLATFORM_WORKSPACE = New-Workspace @(
             @{ crates = @('alpha', 'beta'); checks = @(@{ args = @('-p', 'alpha') }) }
             @{ crates = @('Gamma'); checks = @(@{ args = @('-p', 'Gamma') }) }
@@ -195,22 +202,10 @@ Describe 'test-port-abi.ps1' {
             @{ crates = @('all'); checks = @(@{ args = @('-p', 'all') }) }
         )
         $env:VESPER_PORT_COMPILER = 'given'
-        $env:VESPER_PORT_HARNESS_CRATES = "beta  gamma`tdelta"
+        $env:VESPER_PORT_HARNESS_CRATES = $Crates
         $result = Invoke-ScriptUnderTest $script:Script
         $result.Failure | Should -BeNullOrEmpty
-        Get-CargoArgument | Should -Be @('test --locked -p alpha', 'test --locked -p delta')
-    }
-
-    It 'runs every group when all are selected' {
-        $env:PLATFORM_WORKSPACE = New-Workspace @(
-            @{ crates = @('alpha'); checks = @(@{ args = @('-p', 'alpha') }) }
-            @{ crates = @('beta'); checks = @(@{ args = @('-p', 'beta') }) }
-        )
-        $env:VESPER_PORT_COMPILER = 'given'
-        $env:VESPER_PORT_HARNESS_CRATES = 'beta all'
-        $result = Invoke-ScriptUnderTest $script:Script
-        $result.Failure | Should -BeNullOrEmpty
-        Get-CargoArgument | Should -Be @('test --locked -p alpha', 'test --locked -p beta')
+        Get-CargoArgument | Should -Be @($Expected | ForEach-Object { "test --locked -p $_" })
     }
 
     It 'reads the plan beside the script when the workspace has none' {

@@ -140,34 +140,28 @@ Describe 'test-vesperw.ps1' {
         $Fake.Started | Should -BeNullOrEmpty
     }
 
-    It 'needs a GUI launcher' {
-        $compiler = Add-Compiler
-        $Fake.LauncherSubsystem = $script:ConsoleSubsystem
+    # Subsystem 2 is a GUI program and 3 a console one.
+    It 'needs <Case>' -ForEach @(
+        @{ Case = 'a GUI launcher'; Compiler = 3; Launcher = 3; Started = $true; Message = 'vesperw.exe has PE subsystem 3, expected 2 (GUI)' }
+        @{ Case = 'a console compiler'; Compiler = 2; Launcher = 2; Started = $false; Message = 'vesper.exe has PE subsystem 2, expected 3 (console)' }
+    ) {
+        $compiler = Add-Compiler $Compiler
+        $Fake.LauncherSubsystem = $Launcher
         $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ Vesper = $compiler }
-        $result.Failure.Message | Should -BeExactly 'vesperw.exe has PE subsystem 3, expected 2 (GUI)'
+        $result.Failure.Message | Should -BeExactly $Message
+        if (!$Started) { $Fake.Started | Should -BeNullOrEmpty }
     }
 
-    It 'needs a console compiler' {
-        $compiler = Add-Compiler $script:GuiSubsystem
-        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ Vesper = $compiler }
-        $result.Failure.Message | Should -BeExactly 'vesper.exe has PE subsystem 2, expected 3 (console)'
-        $Fake.Started | Should -BeNullOrEmpty
-    }
-
-    It 'needs the same exit status' {
+    It 'needs the same <Case> from both programs' -ForEach @(
+        @{ Case = 'exit status'; Run = 'vesperw.exe no-such-command'; Field = 'Code'; Value = 0; Message = 'vesperw.exe no-such-command ended with 0, vesper.exe with 2'; Output = @('vesperw.exe --version : exit 0, same output as vesper.exe') }
+        @{ Case = 'output'; Run = 'vesperw.exe --version'; Field = 'Output'; Value = "vesperw`n"; Message = "vesperw.exe --version printed 'vesperw`n', vesper.exe 'vesper 1.0`n'"; Output = @() }
+    ) {
         $compiler = Add-Compiler
-        $Fake.Runs['vesperw.exe no-such-command'].Code = 0
+        $Fake.Runs[$Run][$Field] = $Value
         $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ Vesper = $compiler }
-        $result.Failure.Message | Should -BeExactly 'vesperw.exe no-such-command ended with 0, vesper.exe with 2'
-        $result.Output | Should -Be @('vesperw.exe --version : exit 0, same output as vesper.exe')
+        $result.Failure.Message | Should -BeExactly $Message
+        $result.Output | Should -Be $Output
         Test-Path -LiteralPath $Fake.Work | Should -BeFalse
-    }
-
-    It 'needs the same output' {
-        $compiler = Add-Compiler
-        $Fake.Runs['vesperw.exe --version'].Output = "vesperw`n"
-        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ Vesper = $compiler }
-        $result.Failure.Message | Should -BeExactly "vesperw.exe --version printed 'vesperw`n', vesper.exe 'vesper 1.0`n'"
     }
 
     It 'stops when the compiler is missing' {
