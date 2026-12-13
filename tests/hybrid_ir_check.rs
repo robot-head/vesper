@@ -224,11 +224,14 @@ fn differential_cases(optimized: bool, step: usize) -> (usize, usize, usize) {
          {rust_only} left to Rust, {:.1} s)",
         start.elapsed().as_secs_f64()
     );
+    if step == 1 {
+        assert_eq!(rust_only, 0, "full IR comparison requires every program");
+    }
     // The share of cases left to Rust must stay under 1 in `floor`. Under
     // Bazel's sampling (CHECK_HARNESS_STRIDE, #1381) the unoptimized slice
     // compares only a dozen cases, so one more world left to Rust moves the
     // share by 8 points. The wire format can now carry named wide
-    // scalars but still refuses unrepresentable literals and per-leaf loans.
+    // scalars but still refuses unrepresentable literals.
     let floor = if cases < SMALL_SLICE_CASES {
         FLOOR_SMALL_SLICE
     } else if cases < SAMPLED_CASES {
@@ -411,69 +414,70 @@ fn ir_check_origin_limits_match_rust() {
     use vesper::ir::Op;
     const ORIGIN_MUTANTS: usize = 2;
     const DEFAULT_ORIGIN_STEP: usize = 10;
-    let results = stream_ir(
-        step(DEFAULT_ORIGIN_STEP),
-        ORIGIN_MUTANTS,
-        |next, mutants| {
-            let words = package().entry("check_ir_words", true);
-            let long = |n: &str| format!("{n}_{}", "x".repeat(1100));
-            let (mut bad, mut diags, mut unlabeled) = (0, 0, 0);
+    let step = step(DEFAULT_ORIGIN_STEP);
+    let results = stream_ir(step, ORIGIN_MUTANTS, |next, mutants| {
+        let words = package().entry("check_ir_words", true);
+        let long = |n: &str| format!("{n}_{}", "x".repeat(1100));
+        let (mut bad, mut diags, mut unlabeled, mut compared) = (0, 0, 0, 0);
 
-            while let Some(world) = next() {
-                for c in variants(&world, mutants) {
-                    let mut program = c.program;
-                    for f in program.functions.values_mut() {
-                        let names: std::collections::BTreeSet<String> =
-                            f.params.iter().map(|p| p.name.clone()).collect();
-                        for p in &mut f.params {
-                            p.name = long(&p.name);
-                        }
-                        for b in &mut f.blocks {
-                            for i in &mut b.instructions {
-                                match &mut i.op {
-                                    Op::Read { root, .. } if names.contains(root.as_str()) => {
-                                        *root = long(root)
-                                    }
-                                    Op::Write { place, .. } => {
-                                        let (root, rest) = place
-                                            .split_once('.')
-                                            .map_or((place.as_str(), ""), |(a, b)| (a, b));
-                                        if names.contains(root) {
-                                            let renamed = long(root);
-                                            *place = if rest.is_empty() {
-                                                renamed
-                                            } else {
-                                                format!("{renamed}.{rest}")
-                                            };
-                                        }
-                                    }
-                                    _ => {}
+        while let Some(world) = next() {
+            for c in variants(&world, mutants) {
+                let mut program = c.program;
+                for f in program.functions.values_mut() {
+                    let names: std::collections::BTreeSet<String> =
+                        f.params.iter().map(|p| p.name.clone()).collect();
+                    for p in &mut f.params {
+                        p.name = long(&p.name);
+                    }
+                    for b in &mut f.blocks {
+                        for i in &mut b.instructions {
+                            match &mut i.op {
+                                Op::Read { root, .. } if names.contains(root.as_str()) => {
+                                    *root = long(root)
                                 }
+                                Op::Write { place, .. } => {
+                                    let (root, rest) = place
+                                        .split_once('.')
+                                        .map_or((place.as_str(), ""), |(a, b)| (a, b));
+                                    if names.contains(root) {
+                                        let renamed = long(root);
+                                        *place = if rest.is_empty() {
+                                            renamed
+                                        } else {
+                                            format!("{renamed}.{rest}")
+                                        };
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
-                    let Some(input) = check_words::ir_input(c.world, &program) else {
-                        continue;
-                    };
-                    let rust = vesper::ir_check::validate(c.world, &program);
-                    diags += rust.len();
-                    unlabeled += rust.iter().filter(|d| d.related.is_empty()).count();
-                    if check_words::decode_diagnostics(&words.words(&input)) != rust {
-                        bad += 1;
-                        if bad <= 3 {
-                            eprintln!("origin limits: {} differs", c.name);
-                        }
+                }
+                let Some(input) = check_words::ir_input(c.world, &program) else {
+                    assert_ne!(step, 1, "unencoded origin case: {}", c.name);
+                    continue;
+                };
+                compared += 1;
+                let rust = vesper::ir_check::validate(c.world, &program);
+                diags += rust.len();
+                unlabeled += rust.iter().filter(|d| d.related.is_empty()).count();
+                if check_words::decode_diagnostics(&words.words(&input)) != rust {
+                    bad += 1;
+                    if bad <= 3 {
+                        eprintln!("origin limits: {} differs", c.name);
                     }
                 }
             }
-            (bad, diags, unlabeled)
-        },
-    );
-    let (bad, diags, unlabeled) = results
+        }
+        (bad, diags, unlabeled, compared)
+    });
+    let (bad, diags, unlabeled, compared) = results
         .into_iter()
-        .fold((0, 0, 0), |(a, b, c), (d, e, f)| (a + d, b + e, c + f));
+        .fold((0, 0, 0, 0), |(a, b, c, d), (e, f, g, h)| {
+            (a + e, b + f, c + g, d + h)
+        });
     eprintln!(
-        "origin limits: {bad} cases differ ({diags} diagnostics, {unlabeled} without labels)"
+        "origin limits: {bad} of {compared} cases differ ({diags} diagnostics, {unlabeled} without labels)"
     );
     assert!(unlabeled > 0, "no diagnostic lost its labels");
     assert_eq!(bad, 0);
