@@ -298,7 +298,10 @@ function highlight(code, definitions, symbols, listing) {
     span.replaceChildren(link);
   }
   code.replaceChildren();
-  source.split('\n').forEach((text, index) => {
+  // Keep the formatter's final newline for Edit and Copy without numbering
+  // an extra empty row in the read-only listing.
+  const display = panel ? source : source.replace(/\n$/, '');
+  display.split('\n').forEach((text, index) => {
     const line = element('span', panel ? '' : 'line');
     if (panel && index) code.append('\n');
     line.dataset.number = index + 1;

@@ -33,7 +33,7 @@ function listings(file, source = pages.get(file).source) {
   return [...blocks].map(([, attrs, code]) => ({
     name: attrs.match(/data-file="([^"]+)"/)[1],
     expected: attrs.match(/data-output="([^"]+)"/)?.[1],
-    program: code.replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&'),
+    program: code.replaceAll('\r\n', '\n').replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&'),
   }));
 }
 
@@ -61,21 +61,17 @@ test('all runnable listings give their documented answer with one compilation', 
   assert.deepEqual(listings('index.html'), listings('playground.html'));
 });
 
-test('every editable example keeps its result after Vesper formatting', async () => {
+test('all published Vesper examples already match the editor formatter', async () => {
   const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
-  const exercises = listings(referenceFile).filter(item => item.expected !== undefined);
-  assert.equal(exercises.length, chapterSectionCount);
-  const failed = [];
-  for (const { name, program, expected } of [...exercises, ...listings('playground.html')]) {
-    const formatted = await interpret({ source: program, mode: formatMode });
-    if (!formatted.ok) {
-      failed.push({ name, error: formatted.output });
-      continue;
+  for (const file of pages.keys()) {
+    // The reference copies are compared to the chapter examples below.
+    if (file === referenceFile) continue;
+    for (const { name, program } of listings(file)) {
+      const formatted = await interpret({ source: program, mode: formatMode });
+      assert(formatted.ok, file + ' ' + name + ' ' + formatted.output);
+      assert.equal(program, formatted.output, file + ' ' + name);
     }
-    const result = await interpret({ source: formatted.output, mode: 'run' });
-    if (!result.ok || result.output !== expected) failed.push({ name, expected, actual: result.output, code: formatted.output });
   }
-  assert.deepEqual(failed, []);
 });
 
 test('formatting keeps the caret after a typed token and a selection around its original text', () => {
@@ -244,9 +240,14 @@ test('the quickstart and testing guide have working unit tests', async () => {
 });
 
 test('downloadable examples match the repository', async () => {
+  const interpret = createInterpreter(async () => WebAssembly.compile(await readFile(wasm)));
   for (const name of ['transaction.ves', 'projections.ves', 'checked_math.ves']) {
     const original = await readFile(resolve(root, '../examples', name));
     assert.deepEqual(await readFile(resolve(dist, 'examples', name)), original);
+    const source = original.toString('utf8').replaceAll('\r\n', '\n');
+    const formatted = await interpret({ source, mode: formatMode });
+    assert(formatted.ok, name + ' ' + formatted.output);
+    assert.equal(source, formatted.output, name);
   }
 });
 
