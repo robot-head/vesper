@@ -74,7 +74,7 @@ fn step(default: usize) -> usize {
 // ------------------------------------------------------------------ scopes
 
 #[test]
-fn hybrid_ir_transport_defers_per_leaf_loans_to_rust() {
+fn hybrid_ir_transport_checks_per_leaf_loans() {
     let source = "copy struct Budget { work: u64, cap: u64 }
 fn step(p.{inout work, cap}: Budget) -> u64 { p.work = p.work +% 1; p.cap }
 fn main() -> u64 { let mut p = Budget { work: 0, cap: 42 }; step(inout p) }";
@@ -85,12 +85,54 @@ fn main() -> u64 { let mut p = Budget { work: 0, cap: 42 }; step(inout p) }";
     let world = &checked.world;
     let program = vesper::ir::lower_world(world);
     assert!(vesper::ir_check::rust_validate(world, &program).is_empty());
-    assert!(check_words::ir_input(world, &program).is_none());
+    let words = ir_package().entry("check_ir_words", true);
+    let parts = ir_package().entry("check_ir_parts", true);
     let mut log = WorldLog::new(world);
-    assert!(
-        log.ir_part(world, &mut Cursor::default(), &program)
-            .is_none()
-    );
+    let mut cursor = Cursor::default();
+    let mut inputs = Vec::new();
+    let mut expected = Vec::new();
+    let mut compare = |p: &vesper::ir::Program| {
+        let rust = vesper::ir_check::rust_validate(world, p);
+        let input = check_words::ir_input(world, p).unwrap();
+        assert_eq!(check_words::decode_diagnostics(&words.words(&input)), rust);
+        inputs.push(log.ir_part(world, &mut cursor, p).unwrap());
+        expected.push(rust.clone());
+        rust
+    };
+    assert!(compare(&program).is_empty());
+    for m in 1..=IR_MUTANTS {
+        compare(&ir_mutant(&program, m));
+    }
+    for (field, message) in [
+        ("cap", "IR mutates a shared parameter"),
+        ("other", "exceeds the declared projections"),
+    ] {
+        let mut changed = program.clone();
+        let written = changed
+            .functions
+            .get_mut("step")
+            .unwrap()
+            .blocks
+            .iter_mut()
+            .flat_map(|b| &mut b.instructions)
+            .find_map(|i| match &mut i.op {
+                vesper::ir::Op::Write { place, .. } => Some(place),
+                _ => None,
+            })
+            .unwrap();
+        *written = format!("p.{field}");
+        assert!(
+            compare(&changed)
+                .iter()
+                .any(|d| d.message.contains(message))
+        );
+    }
+    let answers = parts.words(&pack(&inputs));
+    let decoded: Vec<_> = unpack(&answers)
+        .into_iter()
+        .map(check_words::decode_diagnostics)
+        .collect();
+    assert_eq!(decoded, expected);
 }
 
 #[test]
