@@ -92,7 +92,8 @@ BeforeAll {
         $expected = @('run')
         if ($Precompiled) { $expected += '--allow-precompiled' }
         $expected += $Options
-        $expected += @('--dir', "${Root}::.", '--dir', "${directory}::/out")
+        # The script gives Wasmtime forward slashes, which only matters on Windows.
+        $expected += @('--dir', ($Root.Replace('\', '/') + '::.'), '--dir', ($directory.Replace('\', '/') + '::/out'))
         if ($Symbols) { $expected += @('--env', "VESPER_STAGE2_SYMS=$Symbols") }
         return $expected + @('--argv0', 'stage2', $Source, $Package, ('/out/' + [IO.Path]::GetFileName($full)), $Entry)
     }
@@ -472,8 +473,8 @@ Describe 'bootstrap-stage2.ps1' {
             $result = Invoke-Stage2Script @('run', 'stage2.wasm', 'packages/demo', 'back\slash/demo.wasm')
             $result.ExitCode | Should -Be 1
             $arguments = (Get-RunCall)[0].Arguments
-            $arguments[2] | Should -BeExactly ((Join-Path $script:Here 'check/out') + '::.')
-            $arguments[4] | Should -BeExactly ((Join-Path $script:Here 'back/slash') + '::/out')
+            $arguments[2] | Should -BeExactly ((Join-Path $script:Here 'check/out').Replace('\', '/') + '::.')
+            $arguments[4] | Should -BeExactly ((Join-Path $script:Here 'back/slash').Replace('\', '/') + '::/out')
         }
     }
 
@@ -584,7 +585,7 @@ Describe 'bootstrap-stage2.ps1' {
             $result = Invoke-Stage2Script @('verify', 'stage2.wasm')
             $result.ExitCode | Should -Be 0
             (Get-RunCall)[0].Arguments[-2] | Should -BeExactly '/out/stage3.wasm'
-            (Get-RunCall)[0].Arguments[4] | Should -BeExactly "${work}::/out"
+            (Get-RunCall)[0].Arguments[4] | Should -BeExactly ($work.Replace('\', '/') + '::/out')
         }
 
         It 'stops at a mismatch' {
