@@ -468,7 +468,10 @@ Describe 'bootstrap-stage2.ps1' {
             [void][IO.Directory]::CreateDirectory($checkout)
             $Fake.Paths[$script:RootKey] = $checkout
             $result = Invoke-Stage2Script @('run', 'stage2.wasm', 'packages/demo', 'back\slash/demo.wasm')
-            $result.ExitCode | Should -Be 1
+            # Off Windows back\slash is its own directory, so the component is not found where Wasmtime wrote it;
+            # on Windows both spellings name one directory and the run succeeds.
+            $expectedExit = if ($IsWindows) { 0 } else { 1 }
+            $result.ExitCode | Should -Be $expectedExit
             $arguments = (Get-RunCall)[0].Arguments
             $arguments[2] | Should -BeExactly ((Join-Path $script:Here 'check/out').Replace('\', '/') + '::.')
             $arguments[4] | Should -BeExactly ((Join-Path $script:Here 'back/slash').Replace('\', '/') + '::/out')
