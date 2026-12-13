@@ -260,6 +260,33 @@ impl<F: FnMut() -> u64> BenchCase for Arm<F> {
 #[test]
 #[ignore = "benchmark; run in release with --ignored --nocapture"]
 fn abba_pool_policy() {
+    compare_cycles("pool_policy", rust_cycle, port_cycle);
+}
+
+// Pool size is a runtime choice. Exercise every starting index on both
+// power-of-two and irregular rings without a constant divisor.
+#[test]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
+fn abba_victim_scans() {
+    const RING_SIZES: [u64; 4] = [4, 7, 8, 13];
+    macro_rules! scans {
+        ($policy:ident) => {{
+            let picker = $policy::Picker::new();
+            let mut sum = 0;
+            for workers in black_box(RING_SIZES) {
+                for start in 0..workers {
+                    for victim in picker.victims(start, workers) {
+                        sum += victim;
+                    }
+                }
+            }
+            sum
+        }};
+    }
+    compare_cycles("victim_scans", || scans!(reference), || scans!(port));
+}
+
+fn compare_cycles(name: &str, rust_cycle: impl Fn() -> u64, port_cycle: impl Fn() -> u64) {
     assert_eq!(rust_cycle(), port_cycle());
     let run = RunConfig {
         epochs: BENCH_EPOCHS,
@@ -280,11 +307,11 @@ fn abba_pool_policy() {
         .iter()
         .map(|p| format!("{}:{}", p.baseline_total(), p.candidate_total()))
         .collect();
-    println!("flip-gate pairs pool_policy {}", line.join(" "));
+    println!("flip-gate pairs {name} {}", line.join(" "));
     let analysis = analyze_pairs(pairs, BENCH_MAX_REGRESSION_BP).expect("analysis");
     if let Some(i) = analysis.interval {
         println!(
-            "pool_policy: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
+            "{name}: 95% median interval of Vesper/Rust [{:.3}, {:.3}], {:?}",
             i.lower.candidate_total() as f64 / i.lower.baseline_total() as f64,
             i.upper.candidate_total() as f64 / i.upper.baseline_total() as f64,
             analysis.decision

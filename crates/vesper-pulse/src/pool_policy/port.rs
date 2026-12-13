@@ -29,7 +29,23 @@ impl Picker {
 
     pub fn victims(&self, start: u64, workers: u64) -> impl Iterator<Item = u64> + use<> {
         let stride = self.0.victim_stride;
-        (0..workers).map(move |k| start.wrapping_add(k.wrapping_mul(stride)) % workers)
+        // A worker starts inside the ring and walks it once. A unit
+        // stride can cross the end only once, so skip per-victim division.
+        let single_lap = start < workers && stride == 1;
+        (0..workers).map(move |k| {
+            let index = start.wrapping_add(k.wrapping_mul(stride));
+            if workers.is_power_of_two() {
+                index & (workers - 1)
+            } else if single_lap {
+                if index < workers {
+                    index
+                } else {
+                    index - workers
+                }
+            } else {
+                index % workers
+            }
+        })
     }
 }
 

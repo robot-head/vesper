@@ -1071,7 +1071,9 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
                         event: Event::Yield,
                     },
                 );
-                if self.local().len() > 1 {
+                // Publish before checking for sleepers. A worker parking
+                // later rechecks the queues after incrementing parked.
+                if shared.flags.parked() != 0 && self.local().len() > 1 {
                     shared.notify_one();
                 }
             }
