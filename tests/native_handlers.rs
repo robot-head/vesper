@@ -301,6 +301,21 @@ fn enum_payloads_and_return_values_survive_resumption() {
 }
 
 #[test]
+fn wrapping_operators_preserve_the_operand_width() {
+    for source in [
+        "fn main() -> u8 { 255u8 +% 1u8 }",
+        "fn main() -> u32 { 0u32 -% 1u32 }",
+        "fn main() -> u8 { 128u8 *% 2u8 }",
+        "fn main() -> u64 { 0u64 -% 1u64 }",
+        "fn main() -> i64 { 9223372036854775807i64 +% 1i64 }",
+    ] {
+        let w = world(source);
+        let run = native_handlers::jit(&w, "main").unwrap();
+        assert_eq!(run.value.to_string(), evaluate(&w), "{source}");
+    }
+}
+
+#[test]
 fn repository_examples_match_the_evaluator() {
     for source in [
         include_str!("../examples/fail.ves"),

@@ -739,6 +739,7 @@ struct Worker<C, D> {
     local: Option<Deque<Ready<C>>>,
     rng: Rng,
     ticks: u64,
+    picker: policy::Picker,
     lifo_streak: u32,
     /// The wake pipe's read end while no read is in flight.
     wake_reader: Option<File>,
@@ -775,6 +776,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             local: Some(local),
             rng: Rng::new(seed, index as u64 + 1),
             ticks: 0,
+            picker: policy::Picker::new(),
             lifo_streak: 0,
             wake_reader: None,
             wake_inflight: false,
@@ -956,8 +958,8 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         }
         self.stats.steal_attempts += 1;
         let start = self.rng.below(n) as u64;
-        for k in 0..n as u64 {
-            let victim = policy::steal_victim(start, k, n as u64) as usize;
+        for victim in policy::victims(start, n as u64) {
+            let victim = victim as usize;
             if victim == self.index {
                 continue;
             }
@@ -987,7 +989,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
     fn next_job(&mut self, shared: &Shared<C>) -> Option<(Ready<C>, Option<usize>)> {
         self.ticks += 1;
         let me = &shared.workers[self.index];
-        let pick = policy::pick(self.ticks, self.lifo_streak);
+        let pick = self.picker.pick(self.ticks, self.lifo_streak);
         // Every so often a pick serves the injector first, so external spawns
         // are never starved by a busy local queue.
         if pick.injector

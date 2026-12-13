@@ -17,14 +17,15 @@ const MAX_REPORTED: u64 = 5;
 const BOUNDARIES: [u64; 8] = [0, 1, 2, 60, 61, 62, u64::MAX - 1, u64::MAX];
 
 struct Counter {
+    picker: port::Picker,
     differences: u64,
     cases: u64,
 }
 
 impl Counter {
     fn pick(&mut self, ticks: u64, streak: u32) {
-        let a = reference::pick(ticks, streak);
-        let b = port::pick(ticks, streak);
+        let a = reference::Picker::new().pick(ticks, streak);
+        let b = self.picker.pick(ticks, streak);
         self.check(
             "pick",
             format!("{ticks}, {streak}"),
@@ -85,6 +86,7 @@ fn mix(state: &mut u64) -> u64 {
 #[test]
 fn port_matches_the_rust_policy() {
     let mut c = Counter {
+        picker: port::Picker::new(),
         differences: 0,
         cases: 0,
     };
@@ -127,6 +129,12 @@ fn port_matches_the_rust_policy() {
     }
     for start in 0..MAX_WORKERS {
         for workers in 1..=MAX_WORKERS {
+            c.check(
+                "victims",
+                format!("{start}, {workers}"),
+                reference::victims(start, workers).collect::<Vec<_>>(),
+                port::victims(start, workers).collect::<Vec<_>>(),
+            );
             for k in 0..workers {
                 c.victim(start, k, workers);
             }
@@ -149,10 +157,19 @@ fn port_matches_the_rust_policy() {
         c.victim(mix(&mut state), mix(&mut state) % workers, workers);
     }
     for &b in &BOUNDARIES {
+        c.pick(b, 0);
+        c.pick(b, u32::MAX);
         c.ticks(b);
         c.len(b);
         c.victim(b, b % MAX_WORKERS, MAX_WORKERS);
         c.victim(b, 1, 1);
+    }
+    // Every alignment of the injector period against a mask boundary,
+    // including windows with two injector picks and the final u64 window.
+    let cycle = reference::INJECTOR_PERIOD * u64::from(u64::BITS);
+    for tick in 0..cycle {
+        c.pick(tick, reference::MAX_LIFO_STREAK);
+        c.pick(u64::MAX - tick, reference::MAX_LIFO_STREAK - 1);
     }
     println!(
         "flip-gate differential differences={} cases={}",
@@ -177,14 +194,15 @@ const BENCH_MAX_REGRESSION_BP: i64 = 5_000;
 macro_rules! picks {
     ($policy:ident) => {{
         let mut sum = 0u64;
+        let mut picker = $policy::Picker::new();
         for ticks in 1..=BENCH_PICKS {
-            let pick = $policy::pick(ticks, (ticks % 5) as u32);
+            let pick = picker.pick(ticks, (ticks % 5) as u32);
             sum += u64::from(pick.injector);
             sum += u64::from(pick.lifo);
             sum += u64::from(pick.pinned);
             if ticks % 8 == 0 {
-                for k in 0..BENCH_WORKERS {
-                    sum += $policy::steal_victim(ticks, k, BENCH_WORKERS);
+                for victim in $policy::victims(ticks, BENCH_WORKERS) {
+                    sum += victim;
                 }
                 sum += $policy::steal_extra(BENCH_QUEUE + ticks);
             }
