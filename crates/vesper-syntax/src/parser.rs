@@ -5023,7 +5023,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if member {
-                if !matches!(token.kind, K::Lower | K::SelfKw) {
+                if !matches!(token.kind, K::Lower | K::SelfKw) && !contextual_kind(token.kind) {
                     return false;
                 }
                 last = token.kind;
@@ -5032,7 +5032,7 @@ impl<'a> Parser<'a> {
             }
             member = !member;
         }
-        !member && matches!(last, K::Lower | K::SelfKw)
+        !member && (matches!(last, K::Lower | K::SelfKw) || contextual_kind(last))
     }
     /// `p +%= e` is `p = p +% e`; likewise `-%=` and `*%=`.
     fn wrapping_update(&mut self, op: &str, lhs: Expr, rhs: Expr) -> ExprKind {
