@@ -171,6 +171,38 @@ following medians. The policy speedup had little effect on throughput.
 | Cached windows at `66de883a3` | 37,968,225 | 25.60 µs | 36.69 µs |
 | Worker plan | 37,892,626 | 25.60 µs | 36.37 µs |
 
+### Victim scans and wakeups
+
+The worker uses a mask for power-of-two rings and at most one
+subtraction for a unit-stride walk from a valid start. On yield it
+checks for sleeping workers before reading the queue length. Workers
+that park later recheck for published work before sleeping.
+
+The original eight-worker test has a constant divisor. The separate
+`abba_victim_scans` test passes the worker counts 4, 7, 8 and 13 through
+`black_box` and walks each ring from every possible start. Both arms
+include policy setup. The comparison binary uses the same test with
+the earlier modulo operation. Each cell spans the two 95% median
+intervals from 30-epoch ABBA runs, relative to Rust.
+
+| CPU | Original policy test after changes | Scans before | Scans after |
+| --- | ---: | ---: | ---: |
+| 3 | 1.285–1.405 | 1.014–1.020 | 0.549–0.607 |
+| 4 | 1.103–1.106 | 1.000–1.002 | 0.334–0.335 |
+| 5 | 1.107–1.108 | 1.000–1.001 | 0.334–0.336 |
+| 6 | 1.105–1.108 | 1.000–1.002 | 0.335–0.336 |
+
+After the release tests finished, the four-worker io_uring test on
+CPUs 0–3 measured 3.0% more polls per second. The shared host was
+under variable load, so compare revisions within this run.
+
+| Median of 40 runs in 20 ABBA blocks | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Worker plan at `b148614bd` | 32,000,867 | 25.46 µs | 41.70 µs |
+| Faster scans and wakeup check | 32,959,199 | 23.69 µs | 40.97 µs |
+
+### Direct I/O
+
 The composed Stage 2 CLI emitted the workers used by the direct I/O
 test on an ext4 mirror of two Micron 7450 NVMe drives. All 4,096
 two-read rounds returned both expected blocks. The worker thread made
