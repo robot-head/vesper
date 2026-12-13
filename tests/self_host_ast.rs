@@ -1232,6 +1232,7 @@ fn desugarings_and_limits_match_the_rust_ast() {
         "fn f() { if let Some(mut x) = option { x = 42; x } else { 0 }; while let A { field: Some(mut x), .. } = value { x = 42; } }",
         // `p +%= e` is `p = p +% e` for a name or field path `p`.
         "fn f(n: u8) { let mut x = n; x +%= 1; self.a.b -%= g(x); x *%= y *%= 3; (x) +%= 1; }",
+        "fn f() { let mut state = 0; state +%= 1; row.eff -%= 2; with.state *%= 3; }",
         // Constants: every use becomes a call of `const$NAME`.
         "const A: u8 = 1; const B: [u8; 2] = [A; 2]; fn f() -> u8 { A + B.0 + g(A) } fn g(x: u8) -> u8 { let A = 1; x }",
         "const OP: u8 = (1 << 4) | (2 + 1); const BAD: u8 = (255 + 1) - 255; const SHIFT: u8 = 1 << 8; fn f(x: u8) -> u8 { match x { OP => 1, BAD => 2, SHIFT => 3, _ => 0 } }",

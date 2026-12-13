@@ -74,6 +74,18 @@ fn wrapping_updates_lower_to_plain_assignments() {
 }
 
 #[test]
+fn wrapping_updates_take_contextual_names() {
+    assert_eq!(
+        body("fn f() { state +%= 1; row.eff -%= 2; with.state *%= 3; }"),
+        [
+            "state = (state +% 1)",
+            "row.eff = (row.eff -% 2)",
+            "with.state = (with.state *% 3)",
+        ]
+    );
+}
+
+#[test]
 fn wrapping_updates_refuse_other_places() {
     for source in [
         "fn f() { (x) +%= 1; }",
@@ -97,5 +109,36 @@ fn wrapping_updates_refuse_other_places() {
             .find(|d| d.message == PLACE_MESSAGE)
             .unwrap();
         assert_eq!(refusal.span, at..at + 3, "{source}");
+    }
+}
+
+/// The longest `1 + 1 + ...` chain that parses in `template` with `op`.
+fn deepest_right_side(template: &str, op: &str) -> usize {
+    (1..400)
+        .take_while(|&n| {
+            let chain = vec!["1"; n].join(" + ");
+            let source = template
+                .replace("OP", op)
+                .replace("RHS", &format!("({chain})"));
+            parse(&source).diagnostics.is_empty()
+        })
+        .last()
+        .unwrap()
+}
+
+#[test]
+fn wrapping_updates_fit_the_depth_of_a_plain_assignment() {
+    // The desugared binary shares the assignment's span; its height must
+    // not be counted again when the assignment is recorded.
+    for template in [
+        "fn f() { x OP RHS; }",
+        "fn f() { let y = { x OP RHS }; }",
+        "fn f() { a.b OP RHS; }",
+        "fn f() { g(|| x OP RHS); }",
+    ] {
+        assert!(
+            deepest_right_side(template, "+%=") + 1 >= deepest_right_side(template, "="),
+            "{template}"
+        );
     }
 }

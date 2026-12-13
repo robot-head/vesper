@@ -653,6 +653,7 @@ fn edge_cases_and_limits_match_the_rust_parser() {
         "fn f() { x +%= 1; self.a.b -%= y +% 2; z *%= w *%= 3; x +%= }",
         "fn f() { (x) +%= 1; a[i] -%= 1; g().n *%= 2; x.self +%= 1; 0 +%= 1; +%= 1; }",
         "fn f() { x+%=1; x +% = 1; x + %= 1; x . +%= 1; s.a /* c */ . b +%= 1; }",
+        "fn f() { state +%= 1; row.eff -%= 2; with.state *%= 3; handle +%= 1; effect.copy -%= 1; }",
         // Qualified paths, `pub use`, `super` and open intervals (#1106).
         "use super::super::m::{a, B as C, state as linear};",
         "pub use self::m::f; pub use @a/b-c::m::T; pub use super::x; pub use x::y; pub use;",
