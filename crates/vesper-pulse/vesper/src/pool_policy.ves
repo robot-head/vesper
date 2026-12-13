@@ -1,9 +1,10 @@
 //! The pool's scheduling policy: which queue a worker looks at next, and how
-//! much a steal takes. The Rust pool owns the queues themselves and asks these
-//! functions every decision, in the threaded run and the seeded one.
+//! much a steal takes. Each worker loads an immutable plan at startup.
+//! Short queues and seeded idle decisions call the policy directly.
 
 /// Every this-many picks a worker serves the injector first, so external
 /// spawns are never starved by a busy local queue.
+// Must be odd for the modular inverse in pick_plan.
 const INJECTOR_PERIOD: u64 = 61;
 
 /// A worker takes at most this many fibers in a row from its LIFO slot
@@ -61,36 +62,42 @@ pub fn lifo_allowed(streak: u32) -> bool {
 /// Does the pick numbered `ticks` try the worker's pinned queue before its
 /// run queue? The two alternate, so neither starves the other.
 pub fn pinned_first(ticks: u64) -> bool {
-    (ticks & 1) == 0
+    (ticks & PINNED_MASK) == 0
 }
 
-/// One bit per tick, starting at an aligned multiple of the word width.
-/// The worker tests the current streak only after previous picks have run.
-pub copy struct PickWindow {
-    pub injector: u64,
-    pub pinned: u64,
+/// Encode the periodic decisions once per worker. For an odd period d,
+/// multiplication by its inverse modulo 2^64 maps the multiples of d
+/// exactly onto the integers from zero through floor(u64::MAX / d).
+pub copy struct PickPlan {
+    pub injector_inverse: u64,
+    pub injector_last: u64,
+    pub pinned_mask: u64,
     pub lifo_limit: u32,
+    pub victim_stride: u64,
+    pub saturated_len: u64,
+    pub saturated_extra: u64,
 }
 
-const WINDOW_BITS: u64 = 64;
-const EVEN_TICKS: u64 = 0x5555555555555555;
+const WORD_MAX: u64 = 0xffff_ffff_ffff_ffff;
+const WORD_BITS: u32 = 64;
+const PINNED_MASK: u64 = 1;
 
-pub fn pick_window(base: u64) -> PickWindow {
-    let residue = mod_u64(base, INJECTOR_PERIOD);
-    let mut offset = if residue == 0 {
-        0
-    } else {
-        INJECTOR_PERIOD -% residue
-    };
-    let mut injector: u64 = 0;
-    while offset < WINDOW_BITS {
-        injector = injector | wrapping_shl_u64(1, wrapping_u32(offset));
-        offset = offset +% INJECTOR_PERIOD;
+pub fn pick_plan() -> PickPlan {
+    // Newton iteration doubles the number of correct low bits each step.
+    let mut inverse: u64 = 1;
+    let mut bits: u32 = 1;
+    while bits < WORD_BITS {
+        inverse = inverse *% (2 -% INJECTOR_PERIOD *% inverse);
+        bits = bits +% bits;
     }
-    PickWindow {
-        injector,
-        pinned: EVEN_TICKS,
+    PickPlan {
+        injector_inverse: inverse,
+        injector_last: WORD_MAX / INJECTOR_PERIOD,
+        pinned_mask: PINNED_MASK,
         lifo_limit: MAX_LIFO_STREAK,
+        victim_stride: VICTIM_STRIDE,
+        saturated_len: MAX_STEAL_BATCH *% 2 -% 1,
+        saturated_extra: steal_extra(WORD_MAX),
     }
 }
 
@@ -105,26 +112,14 @@ pub fn steal_extra(len: u64) -> u64 {
     if half < limit { half } else { limit }
 }
 
-/// Two consecutive ranges cover every victim exactly once. The caller can
-/// stop at the first successful steal without crossing the ABI for each miss.
-pub copy struct Victims {
-    pub first: u64,
-    pub end: u64,
-}
-
-pub fn victims(start: u64, workers: u64) -> Victims {
-    Victims {
-        first: steal_victim(start, 0, workers),
-        end: workers,
-    }
-}
+const VICTIM_STRIDE: u64 = 1;
 
 /// The `k`-th victim a thief tries, starting from `start`, among `workers`.
 pub fn steal_victim(start: u64, k: u64, workers: u64) -> u64 {
     if workers == 0 {
         return 0;
     }
-    let sum = start +% k;
+    let sum = start +% k *% VICTIM_STRIDE;
     if sum < workers {
         sum
     } else {

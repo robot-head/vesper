@@ -4,32 +4,32 @@ use crate::port::pool_policy as port;
 use super::reference::Pick;
 pub use port::{IdleAction, seeded_idle, seeded_probe_due};
 
-pub struct Picker {
-    base: u64,
-    window: port::PickWindow,
-}
+pub struct Picker(port::PickPlan);
 
 impl Picker {
     pub fn new() -> Self {
-        Self {
-            base: 0,
-            window: port::pick_window(0),
-        }
+        Self(port::pick_plan())
     }
 
     pub fn pick(&mut self, ticks: u64, streak: u32) -> Pick {
-        const OFFSET_MASK: u64 = u64::BITS as u64 - 1;
-        let base = ticks & !OFFSET_MASK;
-        if self.base != base {
-            self.window = port::pick_window(base);
-            self.base = base;
-        }
-        let tick = 1 << (ticks & OFFSET_MASK);
         Pick {
-            injector: self.window.injector & tick != 0,
-            lifo: streak < self.window.lifo_limit,
-            pinned: self.window.pinned & tick != 0,
+            injector: ticks.wrapping_mul(self.0.injector_inverse) <= self.0.injector_last,
+            lifo: streak < self.0.lifo_limit,
+            pinned: ticks & self.0.pinned_mask == 0,
         }
+    }
+
+    pub fn steal_extra(&self, len: u64) -> u64 {
+        if len >= self.0.saturated_len {
+            self.0.saturated_extra
+        } else {
+            port::steal_extra(len)
+        }
+    }
+
+    pub fn victims(&self, start: u64, workers: u64) -> impl Iterator<Item = u64> + use<> {
+        let stride = self.0.victim_stride;
+        (0..workers).map(move |k| start.wrapping_add(k.wrapping_mul(stride)) % workers)
     }
 }
 
@@ -46,15 +46,6 @@ pub fn lifo_allowed(streak: u32) -> bool {
 #[cfg(test)]
 pub fn pinned_first(ticks: u64) -> bool {
     port::pinned_first(ticks)
-}
-
-pub fn steal_extra(len: u64) -> u64 {
-    port::steal_extra(len)
-}
-
-pub fn victims(start: u64, workers: u64) -> impl Iterator<Item = u64> {
-    let order = port::victims(start, workers);
-    (order.first..order.end).chain(0..order.first)
 }
 
 #[cfg(test)]

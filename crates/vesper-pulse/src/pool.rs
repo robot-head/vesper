@@ -958,7 +958,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
         }
         self.stats.steal_attempts += 1;
         let start = self.rng.below(n) as u64;
-        for victim in policy::victims(start, n as u64) {
+        for victim in self.picker.victims(start, n as u64) {
             let victim = victim as usize;
             if victim == self.index {
                 continue;
@@ -969,7 +969,7 @@ impl<C: Resume, D: CompletionDriver<Task<C>>> Worker<C, D> {
             if len == 0 {
                 continue;
             }
-            let limit = (policy::steal_extra(len) + 1) as usize;
+            let limit = (self.picker.steal_extra(len) + 1) as usize;
             let before = self.local().len();
             let Some(first) = shared.workers[victim]
                 .stealer

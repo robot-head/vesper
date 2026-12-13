@@ -62,7 +62,13 @@ impl Counter {
             "steal_extra",
             format!("{len}"),
             reference::steal_extra(len),
-            port::steal_extra(len),
+            self.picker.steal_extra(len),
+        );
+        self.check(
+            "steal_extra_scalar",
+            format!("{len}"),
+            reference::steal_extra(len),
+            crate::port::pool_policy::steal_extra(len),
         );
     }
     fn victim(&mut self, start: u64, k: u64, workers: u64) {
@@ -133,7 +139,7 @@ fn port_matches_the_rust_policy() {
                 "victims",
                 format!("{start}, {workers}"),
                 reference::victims(start, workers).collect::<Vec<_>>(),
-                port::victims(start, workers).collect::<Vec<_>>(),
+                c.picker.victims(start, workers).collect::<Vec<_>>(),
             );
             for k in 0..workers {
                 c.victim(start, k, workers);
@@ -164,8 +170,26 @@ fn port_matches_the_rust_policy() {
         c.victim(b, b % MAX_WORKERS, MAX_WORKERS);
         c.victim(b, 1, 1);
     }
-    // Every alignment of the injector period against a mask boundary,
-    // including windows with two injector picks and the final u64 window.
+    // Random ticks rarely hit the injector. Test exact multiples and
+    // neighbors across the word, including the last representable multiple.
+    for bit in 0..u64::BITS {
+        let high = u64::MAX >> bit;
+        let multiple = high - high % reference::INJECTOR_PERIOD;
+        for tick in [multiple.wrapping_sub(1), multiple, multiple.wrapping_add(1)] {
+            c.pick(tick, 0);
+        }
+    }
+    for workers in 0..=MAX_WORKERS {
+        for start in [u64::MAX - workers, u64::MAX - 1, u64::MAX] {
+            c.check(
+                "victims",
+                format!("{start}, {workers}"),
+                reference::victims(start, workers).collect::<Vec<_>>(),
+                c.picker.victims(start, workers).collect::<Vec<_>>(),
+            );
+        }
+    }
+    // Sweep both ends of the tick range for many full periods.
     let cycle = reference::INJECTOR_PERIOD * u64::from(u64::BITS);
     for tick in 0..cycle {
         c.pick(tick, reference::MAX_LIFO_STREAK);
@@ -201,10 +225,10 @@ macro_rules! picks {
             sum += u64::from(pick.lifo);
             sum += u64::from(pick.pinned);
             if ticks % 8 == 0 {
-                for victim in $policy::victims(ticks, BENCH_WORKERS) {
+                for victim in picker.victims(ticks, BENCH_WORKERS) {
                     sum += victim;
                 }
-                sum += $policy::steal_extra(BENCH_QUEUE + ticks);
+                sum += picker.steal_extra(BENCH_QUEUE + ticks);
             }
         }
         sum

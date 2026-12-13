@@ -44,6 +44,14 @@ impl Picker {
         Self
     }
 
+    pub fn victims(&self, start: u64, workers: u64) -> impl Iterator<Item = u64> + use<> {
+        victims(start, workers)
+    }
+
+    pub fn steal_extra(&self, len: u64) -> u64 {
+        steal_extra(len)
+    }
+
     pub fn pick(&mut self, ticks: u64, streak: u32) -> Pick {
         Pick {
             injector: serve_injector_first(ticks),
