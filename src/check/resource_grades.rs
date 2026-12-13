@@ -151,8 +151,8 @@ fn term(e: &Expr, params: &[Param], depth: usize) -> Option<Cost> {
 }
 
 fn grade(e: &Effect) -> Option<&Type> {
-    // Fission checks peak live escrow and outstanding reap obligations.
-    // Preserve their bounds for that analysis, including in mixed rows.
+    // Fission checks peak escrow bytes and outstanding reapers together.
+    // Preserve both bounds for that pass, even in a mixed resource row.
     if super::fission::is_grade(e) {
         return None;
     }

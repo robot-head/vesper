@@ -510,9 +510,15 @@ fn stateful_projection_and_grade_declarations() {
     ] {
         rejects(&format!("fn bad() eff [{row}] {{}}"), "E0406");
     }
-    accepted("fn budget() eff [Stack @ <= 8, IoReap @ <= 1] {}");
-    rejects("fn budget() eff [Stack @ <= 0, IoReap @ <= 1] {}", "E1594");
-    rejects("fn budget() eff [Stack @ <= 8, IoReap @ <= -1] {}", "E0406");
+    accepted("fn budget() eff [Stack @ <= 1, EscrowMem @ <= 0] {}");
+    rejects(
+        "fn budget() eff [Stack @ <= 0, EscrowMem @ <= 0] {}",
+        "E1594",
+    );
+    rejects(
+        "fn budget() eff [Stack @ <= 1, EscrowMem @ <= -1] {}",
+        "E0406",
+    );
 }
 
 #[test]
