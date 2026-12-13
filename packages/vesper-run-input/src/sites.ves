@@ -6,24 +6,36 @@ use @vesper/check-data::types::{
     Types, TyKind, TyPass, FAIL_NAME, RESULT_NAME, RESULT_ARITY, RESULT_ERROR_ARG, default_type,
     display
 };
-use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, w};
+use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at, w};
 use @vesper/check-layout::{layout_of, layouts_new};
-use @vesper/ir-opt::view::{fn_view};
+use @vesper/ir-opt::view::{FnView, fn_view};
+use super::bindings::{Bindings, empty_bindings};
 use super::replay_sites::{closure_body_row};
-use @vesper/place-ir::{InstRow, Program};
-use @vesper/place-ir::codes::{Op, Pat};
+use @vesper/place-ir::{FnRow, InstRow, Program};
+use @vesper/place-ir::codes::{Op, Pat, PoolKind};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Hd};
 use @vesper/place-ir-lower::lower::{
     L, NK_BODY, NK_CLAUSE, clause_free_names, nested_name, sorted_names
 };
 use @vesper/run::machine::{
-    SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, SITE_ELEMENT_BIND, FLAG_COERCE, FLAG_INIT_COERCE,
-    FLAG_STATE, PAT_OTHER, PAT_PAIR, PAT_WILD
+    SITE_HANDLE, SITE_EFFECT_CALL, SITE_TRY, FLAG_COERCE, FLAG_INIT_COERCE, FLAG_STATE, PAT_OTHER,
+    PAT_PAIR, PAT_WILD, SITE_ELEMENT_BIND, ELEMENT_VIEW_OTHER, SITE_STUB_CALL, SITE_BOX
 };
 
 const MISSING_NAME: u32 = 4294967295;
 const MISSING_DECL: u64 = 18446744073709551615;
 const ARG_WORDS: u64 = 4;
+// Seq, Fip and Call operands start with the operation or callee, arity,
+// then (pass, value, root, path) for each argument.
+const FIRST_ARGUMENT_VALUE: u64 = 3;
+const DYNAMIC_KEY: Str = "$static:$dyn:";
+const TRY_GET: Str = "TryGet";
+const VIEW_SPAN_WORDS: u64 = 2;
+// Pattern header (kind, start, end) and constructor body (name, named,
+// field count). The first field starts with its name, then its pattern.
+const PATTERN_HEADER: u64 = 3;
+const FIELD_COUNT: u64 = 2;
+const FIRST_FIELD_PATTERN: u64 = 4;
 const HANDLE_POOL_OPERAND: u64 = 2;
 const NAME_SORT_SHIFT: u32 = 32;
 const PAIR_ARITY: u64 = 2;
@@ -50,7 +62,6 @@ const REGION_BOX_ELEMENT_ARG: u64 = 1;
 // to the element in its sequence, so a write through `x` (`xs[? i] = v`)
 // reaches the sequence. A `Seq` instruction's operands are the pool entry,
 // the argument count, then (pass, value, root, path) per argument.
-const TRY_GET_LABEL: Str = "TryGet";
 // The bytes of "Some".
 const SOME_BYTE_0: u8 = 83;
 const SOME_BYTE_1: u8 = 111;
@@ -73,6 +84,14 @@ const NOT_A_VIEW: u32 = 0;
 const READ_PASS_AT: u64 = 2;
 const PATH_FIELD_BYTE: u8 = 46;
 const PATH_INDEX_BYTE: u8 = 91;
+// A numbered slot name is `$slot`, digits, `_`, then the source name.
+const SLOT_PREFIX_LEN: u64 = 5;
+const BYTE_DOLLAR: u8 = 36;
+const BYTE_S: u8 = 115;
+const BYTE_L: u8 = 108;
+const BYTE_O: u8 = 111;
+const BYTE_T: u8 = 116;
+const BYTE_UNDERSCORE: u8 = 95;
 
 // The `Bind` instructions that bind an element view.
 pub struct ViewBinds {
@@ -110,44 +129,158 @@ fn ends_with_some(in names: Names, sym: u32) -> bool {
         && names.byte(sym, add(at, 3)) == SOME_BYTE_3
 }
 
-// Whether `place` is `root` or a field or element path below it.
-fn rooted(in names: Names, place: u32, root: u32) -> bool {
-    if place == root {
-        return true;
-    }
-    let size = names.size(root);
-    if names.size(place) <= size {
+// Whether `place` is the name `root` spells from its byte `skip` on, or a
+// field or element path below it.
+fn rooted(in names: Names, place: u32, root: u32, skip: u64) -> bool {
+    let size = wrapping_sub(names.size(root), skip);
+    if names.size(place) < size {
         return false;
     }
     for i in 0..size {
-        if names.byte(place, i) != names.byte(root, i) {
+        if names.byte(place, i) != names.byte(root, add(skip, i)) {
             return false;
         }
+    }
+    if names.size(place) == size {
+        return true;
     }
     let next = names.byte(place, size);
     next == PATH_FIELD_BYTE || next == PATH_INDEX_BYTE
 }
 
-// Whether function `fi` writes to `name` or passes it `inout`: a view that is
-// only read needs no alias of its element.
-fn written_through(in program: Program, in names: Names, fi: u64, name: u32) -> bool {
+// The byte where the source name of the slot name `sym` starts
+// (`$slot12_view` -> `view`), or 0 when `sym` is not a numbered slot name.
+fn source_name_at(in names: Names, sym: u32) -> u64 {
+    let size = names.size(sym);
+    if size <= SLOT_PREFIX_LEN {
+        return 0;
+    }
+    if names.byte(sym, 0) != BYTE_DOLLAR
+        || names.byte(sym, 1) != BYTE_S
+        || names.byte(sym, 2) != BYTE_L
+        || names.byte(sym, 3) != BYTE_O
+        || names.byte(sym, 4) != BYTE_T
+    {
+        return 0;
+    }
+    let mut at = SLOT_PREFIX_LEN;
+    while at < size && names.byte(sym, at) >= DIGIT_ZERO && names.byte(sym, at) <= DIGIT_NINE {
+        at = inc(at);
+    }
+    if at == SLOT_PREFIX_LEN || at >= size || names.byte(sym, at) != BYTE_UNDERSCORE {
+        return 0;
+    }
+    inc(at)
+}
+
+// Whether function `fi` writes to the name `root` (from its byte `skip`) or
+// passes it `inout`.
+fn writes_name(in program: Program, in names: Names, fi: u64, root: u32, skip: u64) -> bool {
     let f = program.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
         let b = program.block(bi);
         for ii in b.i0..add(b.i0, b.ic) {
             let inst = program.inst(ii);
-            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), name) {
+            if inst.op == Op::Write && rooted(in names, n32(program.op(inst.a)), root, skip) {
                 return true;
             }
             if inst.op == Op::Read
-                && n32(program.op(inst.a)) == name
                 && program.op(add(inst.a, READ_PASS_AT)) == widen_u64(TyPass::Inout)
+                && rooted(in names, n32(program.op(inst.a)), root, skip)
             {
                 return true;
             }
         }
     }
     false
+}
+
+// The decimal number that ends `sym` after `skip` underscore-separated
+// numbers (`$handler_body_173_233`: 233 for 0, 173 for 1), or `MISSING_DECL`.
+fn trailing_number(in names: Names, sym: u32, skip: u64) -> u64 {
+    let mut end = names.size(sym);
+    let mut seen: u64 = 0;
+    loop {
+        let mut at = end;
+        while at > 0
+            && names.byte(sym, wrapping_sub(at, 1)) >= DIGIT_ZERO
+            && names.byte(sym, wrapping_sub(at, 1)) <= DIGIT_NINE
+        {
+            at = wrapping_sub(at, 1);
+        }
+        if at == end {
+            return MISSING_DECL;
+        }
+        if seen == skip {
+            let mut value: u64 = 0;
+            for i in at..end {
+                let digit = widen_u64(wrapping_sub(names.byte(sym, i), DIGIT_ZERO));
+                value = add(wrapping_mul(value, DECIMAL_BASE), digit);
+            }
+            return value;
+        }
+        if at == 0 || names.byte(sym, wrapping_sub(at, 1)) != BYTE_UNDERSCORE {
+            return MISSING_DECL;
+        }
+        end = wrapping_sub(at, 1);
+        seen = inc(seen);
+    }
+}
+
+// Whether a function lifted out of the span `s0..s1` of function `fi`
+// (a handler body, handler clause) writes the source name `source` of the
+// slot name `name` that `bind` of `fi` introduces.
+fn lifted_write(
+    in program: Program,
+    in names: Names,
+    fi: u64,
+    bind: u64,
+    name: u32,
+    source: u64
+) -> bool {
+    let f = program.function(fi);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let b = program.block(bi);
+        for ii in b.i0..add(b.i0, b.ic) {
+            let inst = program.inst(ii);
+            if inst.op != Op::Handle || ii < bind {
+                continue;
+            }
+            for fj in 0..program.fn_count() {
+                let lifted = program.function(fj).name;
+                if fj == fi || names.byte(lifted, 0) != BYTE_DOLLAR {
+                    continue;
+                }
+                let end = trailing_number(in names, lifted, 0);
+                let start = trailing_number(in names, lifted, 1);
+                if start != MISSING_DECL
+                    && end != MISSING_DECL
+                    && start >= inst.s0
+                    && end <= inst.s1
+                    && writes_name(in program, in names, fj, name, source)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether the binding `name`, introduced by instruction `bind` of function
+// `fi`, is written through: a view that is only read needs no alias of its
+// element. A handler body or clause is lifted into a function of its own that
+// refers to the binding by its source name, so the functions lifted out of
+// the handlers that follow the binding are scanned for that name too.
+fn written_through(in program: Program, in names: Names, fi: u64, bind: u64, name: u32) -> bool {
+    if writes_name(in program, in names, fi, name, 0) {
+        return true;
+    }
+    let source = source_name_at(in names, name);
+    if source == 0 {
+        return false;
+    }
+    lifted_write(in program, in names, fi, bind, name, source)
 }
 
 // The element-view binds of `p` (`Op::Bind { Some(x), value }` where `value`
@@ -170,7 +303,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                 if inst.op == Op::Seq && program.op(inc(inst.a)) >= SEQ_MIN_ARGS {
                     let pool = program.pool_row(program.op(inst.a));
                     let label = pool.label;
-                    if names.spells(label, in TRY_GET_LABEL.as_bytes()) {
+                    if names.spells(label, in TRY_GET.as_bytes()) {
                         view_values.push(w(inst.dest));
                         view_insts.push(ii);
                     }
@@ -215,7 +348,7 @@ pub fn view_binds(in program: Program, in names: Names) -> ViewBinds {
                     continue;
                 }
                 let name = n32(program.op(add(payload, PAYLOAD_NAME_AT)));
-                if !written_through(in program, in names, fi, name) {
+                if !written_through(in program, in names, fi, ii, name) {
                     continue;
                 }
                 rows.push(base);
@@ -563,6 +696,7 @@ fn call_site(
     inout l: L,
     inst: InstRow,
     callee: u32,
+    in bindings: Bindings,
     global: u64,
     inout words: ChunkSeq[u64]
 ) -> bool {
@@ -579,6 +713,21 @@ fn call_site(
         return false;
     }
     let eff = l.ast.effect_decl(decl);
+    // Never install a foreign dispatch site absent from the entry's
+    // checked imports. The reachability walk rejects a missing site,
+    // including those in lifted handlers, closures and dynamic callees.
+    if l.ctx.names.has_prefix(effect, in super::FOREIGN_PREFIX.as_bytes()) {
+        let mut allowed = false;
+        for i in 0..bindings.host_effects.len() {
+            if u32_at(in bindings.host_effects, i) == effect {
+                allowed = true;
+                break;
+            }
+        }
+        if !allowed || !eff.linear {
+            return false;
+        }
+    }
     let mut declared = false;
     for i in 0.. eff.op_count {
         if l.ast.eop(add(eff.op_start, i)).name == op {
@@ -614,7 +763,142 @@ fn call_site(
     true
 }
 
+// For each TryGet the checker identified as an element view, record the
+// operand offset by value id. A match can bind it in a different block.
+fn view_sources(in l: L, f: FnRow, count: u64, in spans: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut sources = ChunkSeq::new[u64]();
+    if spans.len() == 0 {
+        return sources;
+    }
+    sources.resize(count, MISSING_DECL);
+    for bi in f.b0..add(f.b0, f.bc) {
+        let b = l.program.block(bi);
+        for ii in b.i0..add(b.i0, b.ic) {
+            let inst = l.program.inst(ii);
+            if inst.op != Op::Seq {
+                continue;
+            }
+            let row = l.program.pool_row(l.program.op(inst.a));
+            if row.kind != PoolKind::MakeSeq
+                || !l.ctx.names.spells(row.label, in TRY_GET.as_bytes())
+            {
+                continue;
+            }
+            for pair in 0..(spans.len() / VIEW_SPAN_WORDS) {
+                let at = wrapping_mul(pair, VIEW_SPAN_WORDS);
+                if u64_at(in spans, at) == inst.s0 && u64_at(in spans, inc(at)) == inst.s1 {
+                    let _ = sources.try_set(w(inst.dest), inst.a);
+                    break;
+                }
+            }
+        }
+    }
+    sources
+}
+
+// The only single-field constructor of TryGet's Option is Some. Give
+// its binder the sequence and index, so writes through it reach the slot.
+fn element_bind(
+    in p: Program,
+    inst: InstRow,
+    in sources: ChunkSeq[u64],
+    global: u64,
+    inout words: ChunkSeq[u64]
+) -> bool {
+    let source = sources.try_get(p.op(inst.a)).unwrap_or(MISSING_DECL);
+    let pattern = inc(inst.a);
+    let body = add(pattern, PATTERN_HEADER);
+    if source == MISSING_DECL
+        || p.op(pattern) != widen_u64(Pat::Constructor)
+        || p.op(add(body, FIELD_COUNT)) != 1
+    {
+        return false;
+    }
+    let inner = add(body, FIRST_FIELD_PATTERN);
+    let bound = if p.op(inner) == widen_u64(Pat::Wild) {
+        0
+    } else if p.op(inner) == widen_u64(Pat::Bind) {
+        inc(p.op(add(inner, PATTERN_HEADER)))
+    } else {
+        ELEMENT_VIEW_OTHER
+    };
+    let base = add(source, FIRST_ARGUMENT_VALUE);
+    words.push(global);
+    words.push(SITE_ELEMENT_BIND);
+    words.push(p.op(base));
+    words.push(p.op(add(base, ARG_WORDS)));
+    words.push(bound);
+    true
+}
+
+// A Box[dyn Trait] carries the slot functions selected for its concrete
+// argument. The evaluator scans all of them before executing the entry.
+fn box_site(
+    in l: L,
+    inst: InstRow,
+    in view: FnView,
+    in bindings: Bindings,
+    in rows: ChunkSeq[u32],
+    global: u64,
+    inout s: Sites
+) -> bool {
+    let node = l.ctx.types.node(inst.ty);
+    if node.kind != TyKind::Named || node.name != l.ctx.world.k.box_ || node.n != 1 {
+        return false;
+    }
+    let object = l.ctx.types.arg(inst.ty, 0);
+    let actual = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)));
+    if l.ctx.types.name(object) != l.ctx.world.k.dyn_
+        || l.ctx.types.name(actual) == l.ctx.world.k.dyn_
+    {
+        return false;
+    }
+    let index = bindings.table_index(object, actual);
+    if let Option::Some(t) = bindings.tables.try_get(index) {
+        for k in t.start..add(t.start, t.count) {
+            let method = u32_at(in bindings.methods, k);
+            let slot = u32_at(in rows, w(method));
+            if slot != 0 {
+                s.edges.push(w(wrapping_sub(slot, 1)));
+            }
+        }
+    }
+    s.words.push(global);
+    s.words.push(SITE_BOX);
+    s.words.push(index);
+    true
+}
+
+// A method of a boxed trait object dispatches through the receiver.
+// Preserve the dynamic receiver key used by Runtime::invoke_scoped.
+fn stub_site(
+    inout l: L,
+    inst: InstRow,
+    in view: FnView,
+    slot: u32,
+    global: u64,
+    inout words: ChunkSeq[u64]
+) {
+    let receiver = view.vtype(l.program.op(add(inst.a, FIRST_ARGUMENT_VALUE)));
+    let mut key: u64 = 0;
+    if receiver != MISSING_NAME && l.ctx.types.kind(receiver) == TyKind::Named {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in DYNAMIC_KEY.as_bytes());
+        l.ctx.names.write(l.ctx.types.name(receiver), inout text);
+        key = inc(w(l.ctx.names.intern(in text.as_slice())));
+    }
+    words.push(global);
+    words.push(SITE_STUB_CALL);
+    words.push(w(slot));
+    words.push(key);
+}
+
 pub fn effect_sites(inout l: L) -> Sites {
+    let bindings = empty_bindings();
+    effect_sites_with_bindings(inout l, in bindings)
+}
+
+pub fn effect_sites_with_bindings(inout l: L, in bindings: Bindings) -> Sites {
     let mut s = empty_sites();
     let views = view_binds(in l.program, in l.ctx.names);
     s.slots.resize(l.program.insts.len(), 0);
@@ -633,13 +917,31 @@ pub fn effect_sites(inout l: L) -> Sites {
     for i in 0..l.program.fn_count() {
         let f = l.program.function(i);
         let view = fn_view(in l.program, f);
+        let sources = view_sources(in l, f, view.next_value, in bindings.views);
         for bi in f.b0..add(f.b0, f.bc) {
             let b = l.program.block(bi);
             for ii in b.i0..add(b.i0, b.ic) {
                 let inst = l.program.inst(ii);
                 let edge_start = s.edges.len();
                 let mut ready = false;
-                if inst.op == Op::Handle {
+                if inst.op == Op::Bind && (sources.len() != 0 || views.is_view(ii)) {
+                    // Prefer the checker's element-view spans; fall back to
+                    // the written-through binds `view_binds` finds.
+                    if sources.len() != 0 {
+                        ready = element_bind(in l.program, inst, in sources, global, inout s.words);
+                    }
+                    if !ready && views.is_view(ii) {
+                        let row = views.row_start(ii);
+                        s.words.push(global);
+                        s.words.push(SITE_ELEMENT_BIND);
+                        for k in 0..VIEW_ROW_WORDS {
+                            s.words.push(views.row_word(add(row, k)));
+                        }
+                        ready = true;
+                    }
+                } else if inst.op == Op::Fip && bindings.tables.len() != 0 {
+                    ready = box_site(in l, inst, in view, in bindings, in rows, global, inout s);
+                } else if inst.op == Op::Handle {
                     let slot = handlers
                         .try_get(l.program.op(add(inst.a, HANDLE_POOL_OPERAND)))
                         .unwrap_or(0);
@@ -649,8 +951,18 @@ pub fn effect_sites(inout l: L) -> Sites {
                     }
                 } else if inst.op == Op::Call {
                     let callee = n32(l.program.op(inst.a));
-                    if u32_at(in rows, w(callee)) == 0 {
-                        ready = call_site(inout l, inst, callee, global, inout s.words);
+                    if let Option::Some(slot) = bindings.stub_slot(callee) {
+                        stub_site(inout l, inst, in view, slot, global, inout s.words);
+                        ready = true;
+                    } else if u32_at(in rows, w(callee)) == 0 {
+                        ready = call_site(
+                            inout l,
+                            inst,
+                            callee,
+                            in bindings,
+                            global,
+                            inout s.words
+                        );
                     }
                 } else if inst.op == Op::Closure {
                     // The closure's captured names and lifted body, as the
@@ -666,14 +978,6 @@ pub fn effect_sites(inout l: L) -> Sites {
                             ready = true;
                         }
                     }
-                } else if inst.op == Op::Bind && views.is_view(ii) {
-                    let row = views.row_start(ii);
-                    s.words.push(global);
-                    s.words.push(SITE_ELEMENT_BIND);
-                    for k in 0..VIEW_ROW_WORDS {
-                        s.words.push(views.row_word(add(row, k)));
-                    }
-                    ready = true;
                 } else if inst.op == Op::Try {
                     let ty = view.vtype(l.program.op(inst.a));
                     let mut args = ChunkSeq::new[u32]();

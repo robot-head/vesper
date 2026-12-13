@@ -6,13 +6,14 @@
 // internal convention), its signature `signature_with_abi`'s, and its
 // symbol the export's or `local_symbol`'s.
 use @vesper/cranelift::{
-    Module, Ty, call_conv_default, declare_function, linkage_export, linkage_local, sig_new,
-    sig_param, sig_return, ty_f32, ty_f64, ty_i128, ty_i64
+    Ty, call_conv_default, declare_function, linkage_export, linkage_local, sig_new, sig_param,
+    sig_return, ty_f32, ty_f64, ty_i128, ty_i64
 };
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-layout::{layouts_new};
 use @vesper/place-ir::{read_program_sized};
 use @vesper/codegen-calls::data::{read_calls};
+use @vesper/codegen-scalar::body::{source_location};
 use @vesper/codegen-calls::instances::{
     Conc, Syms, concrete, discover_roots, is_root, program_facts, syms_new
 };
@@ -21,7 +22,7 @@ use @vesper/codegen-calls::abi::{
     signature
 };
 use @vesper/native-walk::frame::{frame_plan};
-use @vesper/check-data::types::{Types};
+use @vesper/check-data::types::{TyKind, Types};
 use self::entry::{entry_graphs};
 
 const NO_LIBRARY: Str = "the calls input has no library task";
@@ -30,9 +31,6 @@ const NO_ENTRY: Str = "the calls input has no executable entry task";
 const BAD_MAIN: Str = "executable main must take no arguments and return an integer or Unit";
 // `Calls::function` of a name that is no function.
 const NO_FUNCTION: u32 = 4294967295;
-// `Types::name` of a type that is not `Named`: Rust's `Type::name` is ""
-// then, which `vesper build` takes as Unit.
-const NO_NAME: u32 = 0;
 const NOT_STANDALONE: Str = " is not compiled as a standalone native function";
 const DECLARE_FAILED: Str = "declaring a function failed: ";
 // `local_symbol`'s prefix (src/native.rs, #1451): the instance index and
@@ -171,6 +169,8 @@ pub struct Declared {
     // the body request's first word)
     pub names: ChunkSeq[u8],
     pub name_at: ChunkSeq[u64],
+    // Declaration locations for entry setup before the first body instruction.
+    pub entry_locations: ChunkSeq[u64],
     // per instance: its key (`native.rs`'s `instance_key`: the CLIF text's
     // header), `keys[key_at[i]..key_at[i+1]]`
     pub keys: ChunkSeq[u8],
@@ -216,6 +216,7 @@ pub fn copy_declared(in d: Declared) -> Declared {
         returns_n: copy_words(in d.returns_n),
         names: copy_bytes(in d.names),
         name_at: copy_words(in d.name_at),
+        entry_locations: copy_words(in d.entry_locations),
         keys: copy_bytes(in d.keys),
         key_at: copy_words(in d.key_at),
         status: copy_words(in d.status),
@@ -256,6 +257,7 @@ pub fn declared_new() -> Declared {
         returns_n: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u8](),
         name_at: ChunkSeq::new[u64](),
+        entry_locations: ChunkSeq::new[u64](),
         keys: ChunkSeq::new[u8](),
         key_at: ChunkSeq::new[u64](),
         status: ChunkSeq::new[u64](),
@@ -413,10 +415,14 @@ fn declare_task(
         if func_index != NO_FUNCTION {
             let info = calls.fn_info(func_index);
             let result = c.types.name(info.result);
+            // A nonempty tuple needs a result buffer. The C runtime supplies
+            // argc in that position, so only the empty tuple can mean Unit.
+            let empty_tuple = c.types.kind(info.result) == TyKind::Tuple
+                && c.types.arity(info.result) == 0;
             // `build` alone checks `main`'s shape; `emit` compiles any entry.
             entry_ok = task.emit
                 || info.param_count == 0
-                    && (k.is_integer(result) || result == k.unit || result == NO_NAME);
+                    && (k.is_integer(result) || result == k.unit || empty_tuple);
             if jit == JitValue::Requested {
                 if info.param_count != 0 {
                     err.extend(in "JIT entry must take no arguments".as_bytes());
@@ -609,6 +615,10 @@ fn declare_task(
         d.ids.push(widen_u64(id.id));
         d.sigs.push(widen_u64(s.id));
         d.status.push(if abi.status { 1 } else { 0 });
+        if executable {
+            let declaration = calls.fn_info(f.func_index);
+            d.entry_locations.push(source_location(declaration.s0, declaration.s1));
+        }
         d.name_at.push(d.names.len());
         c.names.write(inst.name, inout d.names);
         if d.keep_keys {
