@@ -1,0 +1,112 @@
+BeforeAll {
+    . (Join-Path $PSScriptRoot 'TestSupport.ps1')
+    $script:Script = Join-Path $WindowsScripts 'tests/run-tests.ps1'
+    $script:Tests = Join-Path $WindowsScripts 'tests'
+    $script:Root = [IO.Path]::GetFullPath((Join-Path $WindowsScripts '../..'))
+
+    # Pester and PSMutant as this machine has them: Get-Module lists
+    # $Fake.Installed[name], Invoke-Pester answers $Fake.Result with
+    # $Fake.Failed failures, and Invoke-PSMutation exits with $Fake.Mutation.
+    function Add-Toolchain {
+        $Fake.Installed = @{
+            Pester = @([pscustomobject]@{ Version = [version]'5.7.1' })
+            PSMutant = @([pscustomobject]@{ Version = [version]'0.9.3' })
+        }
+        $Fake.Result = 'Passed'
+        $Fake.Failed = 0
+        $Fake.Mutation = 0
+        Add-FakeTool Get-Module { param($Arguments) $Fake.Installed[$Arguments[2]] }
+        Add-FakeTool Install-Module
+        Add-FakeTool Import-Module
+        Add-FakeTool New-PesterConfiguration {
+            $Fake.Configuration = [pscustomobject]@{
+                Run = [pscustomobject]@{ Path = $null; PassThru = $null }
+            }
+            $Fake.Configuration
+        }
+        Add-FakeTool Invoke-Pester {
+            [pscustomobject]@{ Result = $Fake.Result; FailedCount = $Fake.Failed }
+        }
+        Add-FakeTool Invoke-PSMutation {
+            [pscustomobject]@{ ExitCode = $Fake.Mutation }
+        }
+    }
+
+    function Get-Line([string]$Name) {
+        return @(Get-FakeCall $Name | ForEach-Object { $_.Arguments -join ' ' })
+    }
+}
+
+Describe 'run-tests.ps1' {
+    BeforeEach {
+        Reset-FakeTool
+        Add-Toolchain
+    }
+
+    AfterEach {
+        Reset-FakeTool
+    }
+
+    It 'runs the tests and then the mutation run with the pinned tools' {
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure | Should -BeNullOrEmpty
+        $result.ExitCode | Should -Be 0
+        Get-Line Get-Module | Should -Be @('-ListAvailable -Name Pester', '-ListAvailable -Name PSMutant')
+        Get-FakeCall Install-Module | Should -BeNullOrEmpty
+        Get-Line Import-Module | Should -Be @('-Name Pester -RequiredVersion 5.7.1', '-Name PSMutant -RequiredVersion 0.9.3')
+        $Fake.Configuration.Run.Path | Should -Be $script:Tests
+        $Fake.Configuration.Run.PassThru | Should -BeTrue
+        (Get-FakeCall Invoke-Pester).Arguments | Should -Be @('-Configuration', '@{Run=}')
+        $mutation = Get-FakeCall Invoke-PSMutation
+        $mutation.Arguments | Should -Be @('-ConfigFile', (Join-Path $script:Tests 'psmutant.config.json'))
+        $mutation.Location | Should -Be $script:Root
+    }
+
+    It 'installs a pinned module this machine lacks' {
+        $Fake.Installed.Pester = @([pscustomobject]@{ Version = [version]'5.7.0' }, [pscustomobject]@{ Version = [version]'5.7.10' })
+        $Fake.Installed.PSMutant = @()
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.ExitCode | Should -Be 0
+        Get-Line Install-Module | Should -Be @(
+            '-Name Pester -RequiredVersion 5.7.1 -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck',
+            '-Name PSMutant -RequiredVersion 0.9.3 -Repository PSGallery -Scope CurrentUser -Force -SkipPublisherCheck'
+        )
+    }
+
+    It 'fails without the mutation run when a test fails' {
+        $Fake.Result = 'Failed'
+        $Fake.Failed = 2
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.ExitCode | Should -Be 1
+        $result.Errors | Should -BeExactly ('PowerShell tests did not pass: 2 failed' + [Environment]::NewLine)
+        Get-FakeCall Invoke-PSMutation | Should -BeNullOrEmpty
+        Get-Line Import-Module | Should -Be @('-Name Pester -RequiredVersion 5.7.1')
+    }
+
+    It 'takes only an exact Passed as passing' {
+        $Fake.Result = 'passed'
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.ExitCode | Should -Be 1
+    }
+
+    It 'skips the mutation run when asked' {
+        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ SkipMutation = $true }
+        $result.ExitCode | Should -Be 0
+        Get-FakeCall Invoke-PSMutation | Should -BeNullOrEmpty
+        Get-Line Import-Module | Should -Be @('-Name Pester -RequiredVersion 5.7.1')
+    }
+
+    It 'fails with the mutation run' {
+        $Fake.Mutation = 1
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.ExitCode | Should -Be 1
+    }
+
+    It 'stops at the first error a command reports' {
+        Add-FakeTool Install-Module { Write-Error 'the gallery is unreachable' }
+        $Fake.Installed.Pester = @()
+        $result = Invoke-ScriptUnderTest $script:Script
+        $result.Failure.Message | Should -BeLike '*the gallery is unreachable*'
+        Get-FakeCall Import-Module | Should -BeNullOrEmpty
+    }
+}
