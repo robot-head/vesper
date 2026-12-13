@@ -74,6 +74,46 @@ impl Runtime<'_> {
         let fault = |e: crate::regions::store::RegionFault| e.to_string();
         if let Some(name) = regions::allocation_type(op) {
             let len = args.len();
+            if name == regions::SLICE_TYPE
+                && args.first().is_some_and(|v| matches!(v, Value::UInt(_, 8)))
+            {
+                let backing = self
+                    .regions
+                    .alloc(id, regions::store::slot_bytes(len), None)
+                    .map_err(fault)?;
+                let word_count = len.div_ceil(regions::store::SLOT_ALIGN);
+                for w in 0..word_count {
+                    let mut packed = 0u64;
+                    for b in 0..regions::store::SLOT_ALIGN {
+                        let idx = w * regions::store::SLOT_ALIGN + b;
+                        if let Some(Value::UInt(v, _)) = args.get(idx) {
+                            packed |= (*v & regions::BYTE_MASK) << (b as u64 * regions::BYTE_BITS);
+                        }
+                    }
+                    self.regions
+                        .store(id, backing, w as u64, packed)
+                        .map_err(fault)?;
+                }
+                let desc = self
+                    .regions
+                    .alloc(id, regions::SLICE_DESC_BYTES, None)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::LENGTH_WORD, len as u64)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::SLICE_OFFSET_WORD, 0)
+                    .map_err(fault)?;
+                self.regions
+                    .store(
+                        id,
+                        desc,
+                        regions::SLICE_BACKING_WORD,
+                        backing | regions::PACKED_BYTE_REF,
+                    )
+                    .map_err(fault)?;
+                return Ok(Control::Return(handle(name, id, desc)));
+            }
             if len > 1 && self.unique_region_payload(&args[0])? {
                 args = vec![Value::Tuple(args)];
             }
@@ -86,7 +126,31 @@ impl Runtime<'_> {
                         .map_err(fault)?,
                 );
             }
-            let storage = if regions::collection(name) {
+            let storage = if name == regions::SLICE_TYPE {
+                let backing = self
+                    .regions
+                    .alloc(id, items.len() * regions::store::SLOT_ALIGN, None)
+                    .map_err(fault)?;
+                for (i, item) in items.into_iter().enumerate() {
+                    self.regions
+                        .store(id, backing, i as u64, item)
+                        .map_err(fault)?;
+                }
+                let desc = self
+                    .regions
+                    .alloc(id, regions::SLICE_DESC_BYTES, None)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::LENGTH_WORD, len as u64)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::SLICE_OFFSET_WORD, 0)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::SLICE_BACKING_WORD, backing)
+                    .map_err(fault)?;
+                desc
+            } else if name == regions::ARENA_TYPE {
                 let table = self
                     .regions
                     .alloc(id, regions::table_size(items.len()), None)
@@ -111,6 +175,48 @@ impl Runtime<'_> {
                 .ok_or_else(|| format!("region operation '{op}' lacks an argument"))
         };
         let value = match op {
+            regions::SUBSLICE_OPERATION => {
+                let storage = arg(0)?;
+                let raw = handle_index(&storage, regions::SLICE_TYPE, id)?;
+                let Value::UInt(start, _) = arg(1)? else {
+                    return Err("expected a u64 start offset".into());
+                };
+                let Value::UInt(sub_len, _) = arg(2)? else {
+                    return Err("expected a u64 subslice length".into());
+                };
+                let parent_len = self
+                    .regions
+                    .load(id, raw, regions::LENGTH_WORD)
+                    .map_err(fault)?;
+                let end = start
+                    .checked_add(sub_len)
+                    .ok_or_else(|| fault(regions::store::RegionFault::Stale))?;
+                if end > parent_len {
+                    return Err(fault(regions::store::RegionFault::Stale));
+                }
+                let parent_offset = self
+                    .regions
+                    .load(id, raw, regions::SLICE_OFFSET_WORD)
+                    .map_err(fault)?;
+                let backing = self
+                    .regions
+                    .load(id, raw, regions::SLICE_BACKING_WORD)
+                    .map_err(fault)?;
+                let desc = self
+                    .regions
+                    .alloc(id, regions::SLICE_DESC_BYTES, None)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::LENGTH_WORD, sub_len)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::SLICE_OFFSET_WORD, parent_offset + start)
+                    .map_err(fault)?;
+                self.regions
+                    .store(id, desc, regions::SLICE_BACKING_WORD, backing)
+                    .map_err(fault)?;
+                handle(regions::SLICE_TYPE, id, desc)
+            }
             regions::GET_OPERATION
             | regions::SET_OPERATION
             | regions::TAKE_OPERATION
@@ -132,8 +238,130 @@ impl Runtime<'_> {
                         .map_err(fault)?;
                     return Ok(Control::Return(Value::UInt(len, 64)));
                 }
+                if ty == regions::REF_TYPE && (raw & regions::PACKED_BYTE_REF) != 0 {
+                    let desc = raw & !regions::PACKED_BYTE_REF;
+                    let backing = self
+                        .regions
+                        .load(id, desc, regions::BYTE_REF_BACKING_WORD)
+                        .map_err(fault)?;
+                    let byte_idx = self
+                        .regions
+                        .load(id, desc, regions::BYTE_REF_INDEX_WORD)
+                        .map_err(fault)?;
+                    let word_idx = byte_idx / regions::store::SLOT_ALIGN as u64;
+                    let shift = (byte_idx % regions::store::SLOT_ALIGN as u64) * regions::BYTE_BITS;
+                    let word = self.regions.load(id, backing, word_idx).map_err(fault)?;
+                    return match op {
+                        regions::GET_OPERATION => {
+                            let byte = (word >> shift) & regions::BYTE_MASK;
+                            Ok(Control::Return(Value::UInt(byte, 8)))
+                        }
+                        regions::SET_OPERATION => {
+                            let Value::UInt(v, _) = arg(1)? else {
+                                return Err("expected a u8 payload".into());
+                            };
+                            let updated = (word & !(regions::BYTE_MASK << shift))
+                                | ((v & regions::BYTE_MASK) << shift);
+                            self.regions
+                                .store(id, backing, word_idx, updated)
+                                .map_err(fault)?;
+                            Ok(Control::Return(Value::Tuple(vec![])))
+                        }
+                        _ => Err(fault(regions::store::RegionFault::Stale)),
+                    };
+                }
+                if ty == regions::SLICE_TYPE {
+                    let len = self
+                        .regions
+                        .load(id, raw, regions::LENGTH_WORD)
+                        .map_err(fault)?;
+                    let base = self
+                        .regions
+                        .load(id, raw, regions::SLICE_OFFSET_WORD)
+                        .map_err(fault)?;
+                    let backing_word = self
+                        .regions
+                        .load(id, raw, regions::SLICE_BACKING_WORD)
+                        .map_err(fault)?;
+                    let packed = (backing_word & regions::PACKED_BYTE_REF) != 0;
+                    let backing = backing_word & !regions::PACKED_BYTE_REF;
+                    if op == regions::AT_OPERATION {
+                        let Value::UInt(i, _) = arg(1)? else {
+                            return Err("expected a u64 index".into());
+                        };
+                        if i >= len {
+                            return Err(fault(regions::store::RegionFault::Stale));
+                        }
+                        let pos = base + i;
+                        if packed {
+                            let desc = self
+                                .regions
+                                .alloc(id, regions::BYTE_REF_DESC_BYTES, None)
+                                .map_err(fault)?;
+                            self.regions
+                                .store(id, desc, regions::BYTE_REF_BACKING_WORD, backing)
+                                .map_err(fault)?;
+                            self.regions
+                                .store(id, desc, regions::BYTE_REF_INDEX_WORD, pos)
+                                .map_err(fault)?;
+                            return Ok(Control::Return(handle(
+                                regions::REF_TYPE,
+                                id,
+                                desc | regions::PACKED_BYTE_REF,
+                            )));
+                        }
+                        let item = self.regions.load(id, backing, pos).map_err(fault)?;
+                        return Ok(Control::Return(handle(regions::REF_TYPE, id, item)));
+                    }
+                    if len == 0 {
+                        return Err(fault(regions::store::RegionFault::Stale));
+                    }
+                    if packed {
+                        let word_idx = base / regions::store::SLOT_ALIGN as u64;
+                        let shift = (base % regions::store::SLOT_ALIGN as u64) * regions::BYTE_BITS;
+                        let word = self.regions.load(id, backing, word_idx).map_err(fault)?;
+                        return match op {
+                            regions::GET_OPERATION => {
+                                let byte = (word >> shift) & regions::BYTE_MASK;
+                                Ok(Control::Return(Value::UInt(byte, 8)))
+                            }
+                            regions::SET_OPERATION => {
+                                let Value::UInt(v, _) = arg(1)? else {
+                                    return Err("expected a u8 payload".into());
+                                };
+                                let updated = (word & !(regions::BYTE_MASK << shift))
+                                    | ((v & regions::BYTE_MASK) << shift);
+                                self.regions
+                                    .store(id, backing, word_idx, updated)
+                                    .map_err(fault)?;
+                                Ok(Control::Return(Value::Tuple(vec![])))
+                            }
+                            _ => Err(fault(regions::store::RegionFault::Stale)),
+                        };
+                    }
+                    let index = self.regions.load(id, backing, base).map_err(fault)?;
+                    return match op {
+                        regions::GET_OPERATION => Ok(Control::Return(
+                            self.regions.get(id, index).map_err(fault)?.clone(),
+                        )),
+                        regions::SET_OPERATION => {
+                            self.regions.set(id, index, arg(1)?).map_err(fault)?;
+                            Ok(Control::Return(Value::Tuple(vec![])))
+                        }
+                        _ => {
+                            self.regions.take(id, raw).map_err(fault)?;
+                            self.regions.take(id, backing).map_err(fault)?;
+                            Ok(Control::Return(
+                                self.regions
+                                    .take(id, index)
+                                    .map_err(fault)?
+                                    .ok_or("region payload has no value")?,
+                            ))
+                        }
+                    };
+                }
                 let mut offset = regions::FIRST_ELEMENT;
-                let index = if regions::collection(ty) {
+                let index = if ty == regions::ARENA_TYPE {
                     let key = if matches!(op, regions::LOOKUP_OPERATION | regions::REMOVE_OPERATION)
                     {
                         let key = handle_index(&arg(1)?, regions::NODE_TYPE, id)?;
@@ -195,7 +423,7 @@ impl Runtime<'_> {
                         Value::Tuple(vec![])
                     }
                     _ => {
-                        if regions::collection(ty) {
+                        if ty == regions::ARENA_TYPE {
                             self.regions.take(id, raw).map_err(fault)?;
                         }
                         self.regions

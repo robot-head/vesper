@@ -102,7 +102,7 @@ impl Checker<'_> {
             | regions::KEY_OPERATION
             | regions::LOOKUP_OPERATION
             | regions::REMOVE_OPERATION => 2,
-            regions::INSERT_OPERATION => 3,
+            regions::INSERT_OPERATION | regions::SUBSLICE_OPERATION => 3,
             _ => usize::MAX,
         };
         if args.len() != arity {
@@ -195,6 +195,7 @@ impl Checker<'_> {
             | regions::LOOKUP_OPERATION
             | regions::REMOVE_OPERATION
             | regions::LEN_OPERATION
+            | regions::SUBSLICE_OPERATION
             | crate::regions::TAKE_OPERATION => {
                 let usage = if op == crate::regions::TAKE_OPERATION {
                     Usage::Own
@@ -233,6 +234,9 @@ impl Checker<'_> {
                 {
                     self.error("E0798", "expected a SlotArena", args[0].expr.span.clone());
                 }
+                if op == regions::SUBSLICE_OPERATION && boxed.name() != regions::SLICE_TYPE {
+                    self.error("E0798", "expected a RegionSlice", args[0].expr.span.clone());
+                }
                 if matches!(op, regions::AT_OPERATION | regions::LEN_OPERATION)
                     && !regions::collection(boxed.name())
                 {
@@ -264,6 +268,7 @@ impl Checker<'_> {
                     | regions::LOOKUP_OPERATION
                     | regions::REMOVE_OPERATION
                     | regions::INSERT_OPERATION
+                    | regions::SUBSLICE_OPERATION
                         if mode != Mode::Copy =>
                     {
                         self.diagnostics.push(
@@ -294,6 +299,17 @@ impl Checker<'_> {
                     _ => {}
                 }
                 match op {
+                    regions::SUBSLICE_OPERATION => {
+                        let u64_ty = Type::named("u64");
+                        let start = self.expr_expected(&args[1].expr, env, Usage::Own, &u64_ty);
+                        self.expect_type(&u64_ty, &start, args[1].expr.span.clone());
+                        let len = self.expr_expected(&args[2].expr, env, Usage::Own, &u64_ty);
+                        self.expect_type(&u64_ty, &len, args[2].expr.span.clone());
+                        Type::Named(
+                            regions::SLICE_TYPE.into(),
+                            vec![regions::region_row(&cap), payload],
+                        )
+                    }
                     regions::AT_OPERATION
                     | regions::KEY_OPERATION
                     | regions::LOOKUP_OPERATION

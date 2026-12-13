@@ -190,6 +190,59 @@ impl<M: Module> Codegen<'_, '_, M> {
             op if regions::allocation_type(op).is_some() => {
                 let element = self.ty(&args[0].expr);
                 let len = args.len();
+                if op == regions::SLICE_OPERATION && regions::is_packed_byte_type(&element) {
+                    let values = args
+                        .iter()
+                        .map(|arg| self.expr(&arg.expr))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let backing_bytes = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::store::slot_bytes(len) as i64);
+                    let backing = self.region_call(regions::ALLOC_SYMBOL, &[id, backing_bytes])?;
+                    let word_count = len.div_ceil(regions::store::SLOT_ALIGN);
+                    for w in 0..word_count {
+                        let mut packed = self.zero();
+                        for b in 0..regions::store::SLOT_ALIGN {
+                            let idx = w * regions::store::SLOT_ALIGN + b;
+                            if let Some(&byte_val) = values.get(idx) {
+                                let ext = if self.b.func.dfg.value_type(byte_val).bits() < 64 {
+                                    self.b.ins().uextend(types::I64, byte_val)
+                                } else {
+                                    byte_val
+                                };
+                                let masked = self.b.ins().band_imm(ext, regions::BYTE_MASK as i64);
+                                let shifted = self
+                                    .b
+                                    .ins()
+                                    .ishl_imm(masked, (b as u64 * regions::BYTE_BITS) as i64);
+                                packed = self.b.ins().bor(packed, shifted);
+                            }
+                        }
+                        let word_off = self.b.ins().iconst(types::I64, w as i64);
+                        self.region_call(regions::STORE_SYMBOL, &[id, backing, word_off, packed])?;
+                    }
+                    let desc_bytes = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_DESC_BYTES as i64);
+                    let desc = self.region_call(regions::ALLOC_SYMBOL, &[id, desc_bytes])?;
+                    let len_val = self.b.ins().iconst(types::I64, len as i64);
+                    let zero = self.zero();
+                    let w0 = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+                    let w1 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_OFFSET_WORD as i64);
+                    let w2 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_BACKING_WORD as i64);
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w0, len_val])?;
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w1, zero])?;
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w2, backing])?;
+                    return Ok(desc);
+                }
                 let unique = len > 1 && self.world.mode(&element, &BTreeMap::new()) != Mode::Copy;
                 let ty = if unique {
                     Type::Tuple(vec![element; len])
@@ -231,7 +284,38 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.region_store_payload(id, handle, &layout, value)?;
                     items.push(handle);
                 }
-                if !matches!(op, regions::SLICE_OPERATION | regions::SLOTS_OPERATION) {
+                if op == regions::SLICE_OPERATION {
+                    let backing_bytes = self.b.ins().iconst(
+                        types::I64,
+                        (items.len() * regions::store::SLOT_ALIGN) as i64,
+                    );
+                    let backing = self.region_call(regions::ALLOC_SYMBOL, &[id, backing_bytes])?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let offset = self.b.ins().iconst(types::I64, i as i64);
+                        self.region_call(regions::STORE_SYMBOL, &[id, backing, offset, item])?;
+                    }
+                    let desc_bytes = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_DESC_BYTES as i64);
+                    let desc = self.region_call(regions::ALLOC_SYMBOL, &[id, desc_bytes])?;
+                    let len_val = self.b.ins().iconst(types::I64, len as i64);
+                    let zero = self.zero();
+                    let w0 = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+                    let w1 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_OFFSET_WORD as i64);
+                    let w2 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_BACKING_WORD as i64);
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w0, len_val])?;
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w1, zero])?;
+                    self.region_call(regions::STORE_SYMBOL, &[id, desc, w2, backing])?;
+                    return Ok(desc);
+                }
+                if op != regions::SLOTS_OPERATION {
                     return Ok(items[0]);
                 }
                 let bytes = self
@@ -245,6 +329,48 @@ impl<M: Module> Codegen<'_, '_, M> {
                     self.region_call(crate::regions::STORE_SYMBOL, &[id, table, offset, item])?;
                 }
                 Ok(table)
+            }
+            regions::SUBSLICE_OPERATION => {
+                let raw = self.expr(&args[0].expr)?;
+                let start = self.expr(&args[1].expr)?;
+                let sub_len = self.expr(&args[2].expr)?;
+                let w0 = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+                let w1 = self
+                    .b
+                    .ins()
+                    .iconst(types::I64, regions::SLICE_OFFSET_WORD as i64);
+                let w2 = self
+                    .b
+                    .ins()
+                    .iconst(types::I64, regions::SLICE_BACKING_WORD as i64);
+                let parent_len = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w0])?;
+                let end = self.b.ins().iadd(start, sub_len);
+                let no_overflow = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, end, start);
+                let in_bounds = self
+                    .b
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, end, parent_len);
+                let valid = self.b.ins().band(no_overflow, in_bounds);
+                let stale = self
+                    .b
+                    .ins()
+                    .iconst(types::I64, regions::INVALID_HANDLE as i64);
+                let checked = self.b.ins().select(valid, raw, stale);
+                let parent_offset = self.region_call(regions::LOAD_SYMBOL, &[id, checked, w1])?;
+                let backing = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w2])?;
+                let desc_bytes = self
+                    .b
+                    .ins()
+                    .iconst(types::I64, regions::SLICE_DESC_BYTES as i64);
+                let desc = self.region_call(regions::ALLOC_SYMBOL, &[id, desc_bytes])?;
+                let new_offset = self.b.ins().iadd(parent_offset, start);
+                self.region_call(regions::STORE_SYMBOL, &[id, desc, w0, sub_len])?;
+                self.region_call(regions::STORE_SYMBOL, &[id, desc, w1, new_offset])?;
+                self.region_call(regions::STORE_SYMBOL, &[id, desc, w2, backing])?;
+                Ok(desc)
             }
             regions::LOOKUP_OPERATION | regions::REMOVE_OPERATION => {
                 let table = self.expr(&args[0].expr)?;
@@ -266,6 +392,51 @@ impl<M: Module> Codegen<'_, '_, M> {
             | regions::LEN_OPERATION
             | regions::KEY_OPERATION
             | regions::INSERT_OPERATION => {
+                if op == regions::AT_OPERATION
+                    && self.ty(&args[0].expr).name() == regions::SLICE_TYPE
+                {
+                    let raw = self.expr(&args[0].expr)?;
+                    let index = self.expr(&args[1].expr)?;
+                    let w0 = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+                    let w1 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_OFFSET_WORD as i64);
+                    let w2 = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::SLICE_BACKING_WORD as i64);
+                    let len = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w0])?;
+                    let valid = self.b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+                    let stale = self
+                        .b
+                        .ins()
+                        .iconst(types::I64, regions::INVALID_HANDLE as i64);
+                    let checked = self.b.ins().select(valid, raw, stale);
+                    let base = self.region_call(regions::LOAD_SYMBOL, &[id, checked, w1])?;
+                    let backing = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w2])?;
+                    let pos = self.b.ins().iadd(base, index);
+                    let ty = payload_of(self, &args[0].expr)?;
+                    if regions::is_packed_byte_type(&ty) {
+                        let desc_bytes = self
+                            .b
+                            .ins()
+                            .iconst(types::I64, regions::BYTE_REF_DESC_BYTES as i64);
+                        let desc = self.region_call(regions::ALLOC_SYMBOL, &[id, desc_bytes])?;
+                        let r0 = self
+                            .b
+                            .ins()
+                            .iconst(types::I64, regions::BYTE_REF_BACKING_WORD as i64);
+                        let r1 = self
+                            .b
+                            .ins()
+                            .iconst(types::I64, regions::BYTE_REF_INDEX_WORD as i64);
+                        self.region_call(regions::STORE_SYMBOL, &[id, desc, r0, backing])?;
+                        self.region_call(regions::STORE_SYMBOL, &[id, desc, r1, pos])?;
+                        return Ok(self.b.ins().bor_imm(desc, regions::PACKED_BYTE_REF as i64));
+                    }
+                    return self.region_call(regions::LOAD_SYMBOL, &[id, backing, pos]);
+                }
                 let table = self.expr(&args[0].expr)?;
                 let offset = if op != regions::LEN_OPERATION {
                     let index = self.expr(&args[1].expr)?;
@@ -303,6 +474,18 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             regions::GET_OPERATION | crate::regions::TAKE_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
+                let recv_ty = self.ty(&args[0].expr);
+                if op == regions::GET_OPERATION && regions::is_packed_byte_type(&ty) {
+                    if recv_ty.name() == regions::SLICE_TYPE {
+                        let raw = self.expr(&args[0].expr)?;
+                        let (backing, base) = self.region_slice_first_pos(id, raw)?;
+                        return self.region_load_packed_byte(id, backing, base);
+                    }
+                    if recv_ty.name() == regions::REF_TYPE {
+                        let raw = self.expr(&args[0].expr)?;
+                        return self.region_get_byte_ref(id, raw, &ty);
+                    }
+                }
                 let handle = self.region_first(id, &args[0].expr, op == regions::TAKE_OPERATION)?;
                 if let Some(p) = self.region_payload_words(&ty) {
                     let kind = if op == crate::regions::TAKE_OPERATION {
@@ -323,6 +506,23 @@ impl<M: Module> Codegen<'_, '_, M> {
             }
             regions::SET_OPERATION => {
                 let ty = payload_of(self, &args[0].expr)?;
+                let recv_ty = self.ty(&args[0].expr);
+                if regions::is_packed_byte_type(&ty) {
+                    if recv_ty.name() == regions::SLICE_TYPE {
+                        let raw = self.expr(&args[0].expr)?;
+                        let value = self.expr(&args[1].expr)?;
+                        let (backing, base) = self.region_slice_first_pos(id, raw)?;
+                        self.region_store_packed_byte(id, backing, base, value)?;
+                        return Ok(self.zero());
+                    }
+                    if recv_ty.name() == regions::REF_TYPE {
+                        let raw = self.expr(&args[0].expr)?;
+                        let value = self.expr(&args[1].expr)?;
+                        let layout = Layout::of(self.world, &ty)?;
+                        self.region_set_byte_ref(id, raw, &layout, value)?;
+                        return Ok(self.zero());
+                    }
+                }
                 let layout = Layout::of(self.world, &ty)?;
                 let handle = self.region_first(id, &args[0].expr, false)?;
                 let value = self.expr(&args[1].expr)?;
@@ -403,6 +603,170 @@ impl<M: Module> Codegen<'_, '_, M> {
         Ok((offset, handle))
     }
 
+    fn region_slice_first_pos(
+        &mut self,
+        id: ir::Value,
+        raw: ir::Value,
+    ) -> Result<(ir::Value, ir::Value), String> {
+        let w0 = self.b.ins().iconst(types::I64, regions::LENGTH_WORD as i64);
+        let w1 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::SLICE_OFFSET_WORD as i64);
+        let w2 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::SLICE_BACKING_WORD as i64);
+        let len = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w0])?;
+        let valid = self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, len, 0);
+        let stale = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::INVALID_HANDLE as i64);
+        let checked = self.b.ins().select(valid, raw, stale);
+        let base = self.region_call(regions::LOAD_SYMBOL, &[id, checked, w1])?;
+        let backing = self.region_call(regions::LOAD_SYMBOL, &[id, raw, w2])?;
+        Ok((backing, base))
+    }
+
+    fn region_load_packed_byte(
+        &mut self,
+        id: ir::Value,
+        backing: ir::Value,
+        byte_idx: ir::Value,
+    ) -> Result<ir::Value, String> {
+        let word_shift = regions::store::SLOT_ALIGN.trailing_zeros() as i64;
+        let byte_mask = (regions::store::SLOT_ALIGN - 1) as i64;
+        let bits_shift = regions::BYTE_BITS.trailing_zeros() as i64;
+        let word_idx = self.b.ins().ushr_imm(byte_idx, word_shift);
+        let byte_in_word = self.b.ins().band_imm(byte_idx, byte_mask);
+        let shift = self.b.ins().ishl_imm(byte_in_word, bits_shift);
+        let word = self.region_call(regions::LOAD_SYMBOL, &[id, backing, word_idx])?;
+        let shifted = self.b.ins().ushr(word, shift);
+        let masked = self.b.ins().band_imm(shifted, regions::BYTE_MASK as i64);
+        Ok(masked)
+    }
+
+    fn region_store_packed_byte(
+        &mut self,
+        id: ir::Value,
+        backing: ir::Value,
+        byte_idx: ir::Value,
+        value: ir::Value,
+    ) -> Result<(), String> {
+        let word_shift = regions::store::SLOT_ALIGN.trailing_zeros() as i64;
+        let byte_mask = (regions::store::SLOT_ALIGN - 1) as i64;
+        let bits_shift = regions::BYTE_BITS.trailing_zeros() as i64;
+        let word_idx = self.b.ins().ushr_imm(byte_idx, word_shift);
+        let byte_in_word = self.b.ins().band_imm(byte_idx, byte_mask);
+        let shift = self.b.ins().ishl_imm(byte_in_word, bits_shift);
+        let word = self.region_call(regions::LOAD_SYMBOL, &[id, backing, word_idx])?;
+        let full_mask = self.b.ins().iconst(types::I64, regions::BYTE_MASK as i64);
+        let mask = self.b.ins().ishl(full_mask, shift);
+        let cleared = self.b.ins().band_not(word, mask);
+        let ext = if self.b.func.dfg.value_type(value).bits() < 64 {
+            self.b.ins().uextend(types::I64, value)
+        } else {
+            value
+        };
+        let masked_val = self.b.ins().band_imm(ext, regions::BYTE_MASK as i64);
+        let shifted_val = self.b.ins().ishl(masked_val, shift);
+        let updated = self.b.ins().bor(cleared, shifted_val);
+        self.region_call(regions::STORE_SYMBOL, &[id, backing, word_idx, updated])?;
+        Ok(())
+    }
+
+    fn region_get_byte_ref(
+        &mut self,
+        id: ir::Value,
+        raw: ir::Value,
+        ty: &Type,
+    ) -> Result<ir::Value, String> {
+        let scalar_ty = scalar(ty, &[])?;
+        let tag = self.b.ins().band_imm(raw, regions::PACKED_BYTE_REF as i64);
+        let is_packed = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 0);
+        let packed_block = self.b.create_block();
+        let plain_block = self.b.create_block();
+        let merge_block = self.b.create_block();
+        self.b.append_block_param(merge_block, scalar_ty);
+        self.b
+            .ins()
+            .brif(is_packed, packed_block, &[], plain_block, &[]);
+
+        self.b.switch_to_block(packed_block);
+        self.b.seal_block(packed_block);
+        let desc = self
+            .b
+            .ins()
+            .band_imm(raw, (!regions::PACKED_BYTE_REF) as i64);
+        let r0 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::BYTE_REF_BACKING_WORD as i64);
+        let r1 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::BYTE_REF_INDEX_WORD as i64);
+        let backing = self.region_call(regions::LOAD_SYMBOL, &[id, desc, r0])?;
+        let byte_idx = self.region_call(regions::LOAD_SYMBOL, &[id, desc, r1])?;
+        let packed_val = self.region_load_packed_byte(id, backing, byte_idx)?;
+        self.b.ins().jump(merge_block, &[packed_val.into()]);
+
+        self.b.switch_to_block(plain_block);
+        self.b.seal_block(plain_block);
+        let plain_val = self.region_load_payload(id, raw, ty)?;
+        self.b.ins().jump(merge_block, &[plain_val.into()]);
+
+        self.b.switch_to_block(merge_block);
+        self.b.seal_block(merge_block);
+        Ok(self.b.block_params(merge_block)[0])
+    }
+
+    fn region_set_byte_ref(
+        &mut self,
+        id: ir::Value,
+        raw: ir::Value,
+        layout: &Layout,
+        value: ir::Value,
+    ) -> Result<(), String> {
+        let tag = self.b.ins().band_imm(raw, regions::PACKED_BYTE_REF as i64);
+        let is_packed = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 0);
+        let packed_block = self.b.create_block();
+        let plain_block = self.b.create_block();
+        let merge_block = self.b.create_block();
+        self.b
+            .ins()
+            .brif(is_packed, packed_block, &[], plain_block, &[]);
+
+        self.b.switch_to_block(packed_block);
+        self.b.seal_block(packed_block);
+        let desc = self
+            .b
+            .ins()
+            .band_imm(raw, (!regions::PACKED_BYTE_REF) as i64);
+        let r0 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::BYTE_REF_BACKING_WORD as i64);
+        let r1 = self
+            .b
+            .ins()
+            .iconst(types::I64, regions::BYTE_REF_INDEX_WORD as i64);
+        let backing = self.region_call(regions::LOAD_SYMBOL, &[id, desc, r0])?;
+        let byte_idx = self.region_call(regions::LOAD_SYMBOL, &[id, desc, r1])?;
+        self.region_store_packed_byte(id, backing, byte_idx, value)?;
+        self.b.ins().jump(merge_block, &[]);
+
+        self.b.switch_to_block(plain_block);
+        self.b.seal_block(plain_block);
+        self.region_store_payload(id, raw, layout, value)?;
+        self.b.ins().jump(merge_block, &[]);
+
+        self.b.switch_to_block(merge_block);
+        self.b.seal_block(merge_block);
+        Ok(())
+    }
+
     fn region_first(
         &mut self,
         id: ir::Value,
@@ -410,7 +774,18 @@ impl<M: Module> Codegen<'_, '_, M> {
         take: bool,
     ) -> Result<ir::Value, String> {
         let raw = self.expr(expr)?;
-        if !regions::collection(self.ty(expr).name()) {
+        let recv_ty = self.ty(expr);
+        let recv_name = recv_ty.name();
+        if recv_name == regions::SLICE_TYPE {
+            let (backing, base) = self.region_slice_first_pos(id, raw)?;
+            let item = self.region_call(crate::regions::LOAD_SYMBOL, &[id, backing, base])?;
+            if take {
+                self.region_call(crate::regions::RELEASE_SYMBOL, &[id, raw])?;
+                self.region_call(crate::regions::RELEASE_SYMBOL, &[id, backing])?;
+            }
+            return Ok(item);
+        }
+        if recv_name != regions::ARENA_TYPE {
             return Ok(raw);
         }
         let offset = self

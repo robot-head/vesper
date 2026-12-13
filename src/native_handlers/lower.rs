@@ -2493,6 +2493,9 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         ret: &Clause,
         ops: &[Clause],
     ) -> Result<ir::Value> {
+        if crate::regions::block_capacity(effect, ret).is_some() {
+            return unsupported("region block");
+        }
         let world = self.l.world;
         let Some(decl) = world.effects.get(&effect.name) else {
             return unsupported(format!("effect {}", effect.name));

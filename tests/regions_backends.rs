@@ -154,13 +154,14 @@ fn main() -> i64 {
         include_str!("regions/generic_copy.ves"),
         "42",
     ),
+    ("subslice", include_str!("regions/subslice.ves"), "42"),
 ];
 
 /// Programs the checker accepts that fault at run time, with the fault text
 /// every backend reports.
 const STALE: &str = "region handle is stale";
 const BOUND_EXHAUSTED: &str = "region bound exhausted";
-const FAULTS: [(&str, &str, &str); 11] = [
+const FAULTS: [(&str, &str, &str); 13] = [
     (
         "loop_bound",
         include_str!("regions/loop_bound.ves"),
@@ -213,7 +214,17 @@ const FAULTS: [(&str, &str, &str); 11] = [
     (
         "bounds",
         "fn main() -> i64 { region r { let c = r.slice(1, 2); r.get(r.at(c, 2u64)) } }",
-        "region handle does not belong to this region",
+        STALE,
+    ),
+    (
+        "subslice_bounds",
+        "fn main() -> u64 { region r { let c = r.slice(1u64, 2u64); let s = r.subslice(c, 1u64, 2u64); r.len(s) } }",
+        STALE,
+    ),
+    (
+        "packed_subslice_bounds",
+        "fn main() -> u8 { region r { let c = r.slice(1u8, 2u8, 3u8); let s = r.subslice(c, 1u64, 1u64); r.get(r.at(s, 1u64)) } }",
+        STALE,
     ),
 ];
 
