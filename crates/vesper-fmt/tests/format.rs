@@ -976,7 +976,7 @@ fn short_if_else_expressions_stay_on_one_line_like_rustfmt() {
     );
 }
 #[test]
-fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
+fn match_patterns_take_a_line_per_alternative_and_long_bodies_can_wrap() {
     let out = verify(concat!(
         "fn classify(in value:Kind)->i64{match value{",
         "Kind::FirstChoiceHere|Kind::SecondChoiceHere|Kind::ThirdChoiceHere|",
@@ -984,21 +984,57 @@ fn match_patterns_pack_at_the_arm_indent_and_long_bodies_can_wrap() {
         "Kind::HighlySpecificFallbackChoiceThatCannotBeShortened=>compute_fallback_value_for_this_case(value),",
         "_=>0}}"
     ));
-    assert!(
-        out.contains("Kind::FirstChoiceHere | Kind::SecondChoiceHere"),
-        "{out}"
+    assert_eq!(
+        out,
+        "fn classify(in value: Kind) -> i64 {
+    match value {
+        Kind::FirstChoiceHere
+        | Kind::SecondChoiceHere
+        | Kind::ThirdChoiceHere
+        | Kind::FourthChoiceHere
+        | Kind::FifthChoiceHere => 1,
+        Kind::HighlySpecificFallbackChoiceThatCannotBeShortened =>
+            compute_fallback_value_for_this_case(value),
+        _ => 0
+    }
+}
+"
     );
-    assert!(out.contains("\n        | Kind::"), "{out}");
-    assert!(
-        out.contains("=>\n            compute_fallback_value_for_this_case(value)"),
-        "{out}"
-    );
-    assert!(out.lines().all(|line| line.len() <= 100), "{out}");
 
     let commented = verify("fn f(x:Kind)->i64{match x{Kind::A // same arm\n|Kind::B=>1,_=>0}}");
     assert!(
         commented.contains("\n        | Kind::B => 1,"),
         "{commented}"
+    );
+}
+
+#[test]
+fn a_broken_patterns_body_follows_its_last_alternative_and_literal_lists_fill_lines() {
+    let source = "fn code(n: u32) -> u32 { match n { 103 | 104 | 105 | 120 | 124 | 127 | 131 | \
+138 | 140 | 146 | 155 | 157 | 169 | 172 | 174 | 178 | 183 | 184 => 5, -1 | 0 => 0, Shape::Line | \
+Shape::Arc(radius) | Shape::Spiral { turns, radius } | Shape::Polygon(points_of_it) => 2, \
+Shape::Line | Shape::Arc(radius) | Shape::Spiral { turns, radius } | Shape::Polygon(points) => \
+compute_the_fallback_value(first_argument_value, second_argument), _ => 1 } }";
+    assert_eq!(
+        verify(source),
+        "fn code(n: u32) -> u32 {
+    match n {
+        103 | 104 | 105 | 120 | 124 | 127 | 131 | 138 | 140 | 146 | 155 | 157 | 169 | 172 | 174
+        | 178 | 183 | 184 => 5,
+        -1 | 0 => 0,
+        Shape::Line
+        | Shape::Arc(radius)
+        | Shape::Spiral { turns, radius }
+        | Shape::Polygon(points_of_it) => 2,
+        Shape::Line
+        | Shape::Arc(radius)
+        | Shape::Spiral { turns, radius }
+        | Shape::Polygon(points) =>
+            compute_the_fallback_value(first_argument_value, second_argument),
+        _ => 1
+    }
+}
+"
     );
 }
 
@@ -1441,5 +1477,13 @@ impl A {
 
 fn three() {}
 "
+    );
+}
+
+#[test]
+fn a_comment_after_an_items_brace_keeps_the_blank_line_stable() {
+    assert_eq!(
+        verify("fn a() -> u64 { 1 } // tail\nfn b() -> u64 { 2 }\n"),
+        "fn a() -> u64 {\n    1\n}\n\n// tail\nfn b() -> u64 {\n    2\n}\n"
     );
 }
