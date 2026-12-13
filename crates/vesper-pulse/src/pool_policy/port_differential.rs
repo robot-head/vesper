@@ -22,6 +22,16 @@ struct Counter {
 }
 
 impl Counter {
+    fn pick(&mut self, ticks: u64, streak: u32) {
+        let a = reference::pick(ticks, streak);
+        let b = port::pick(ticks, streak);
+        self.check(
+            "pick",
+            format!("{ticks}, {streak}"),
+            (a.injector, a.lifo, a.pinned),
+            (b.injector, b.lifo, b.pinned),
+        );
+    }
     fn check<T: PartialEq + std::fmt::Debug>(&mut self, what: &str, input: String, a: T, b: T) {
         self.cases += 1;
         if a != b {
@@ -79,6 +89,31 @@ fn port_matches_the_rust_policy() {
         cases: 0,
     };
     for n in 0..SMALL_LIMIT {
+        for runnable in [false, true] {
+            let expected = match reference::seeded_idle(runnable, n) {
+                reference::IdleAction::Retry => port::IdleAction::Retry,
+                reference::IdleAction::Drained => port::IdleAction::Drained,
+                reference::IdleAction::Wait => port::IdleAction::Wait,
+                reference::IdleAction::PollAll(us) => port::IdleAction::PollAll(us),
+            };
+            c.check(
+                "seeded_idle",
+                format!("{runnable}, {n}"),
+                expected,
+                port::seeded_idle(runnable, n),
+            );
+        }
+        for workers in 1..=MAX_WORKERS {
+            c.check(
+                "seeded_probe_due",
+                format!("{n}, {workers}"),
+                reference::seeded_probe_due(n, workers),
+                port::seeded_probe_due(n, workers),
+            );
+        }
+        for streak in 0..=reference::MAX_LIFO_STREAK + 1 {
+            c.pick(n, streak);
+        }
         c.ticks(n);
         c.len(n);
     }
@@ -103,6 +138,7 @@ fn port_matches_the_rust_policy() {
         c.ticks(ticks);
         c.len(mix(&mut state));
         let streak = mix(&mut state) as u32;
+        c.pick(ticks, streak);
         c.check(
             "lifo_allowed",
             format!("{streak}"),
@@ -142,9 +178,10 @@ macro_rules! picks {
     ($policy:ident) => {{
         let mut sum = 0u64;
         for ticks in 1..=BENCH_PICKS {
-            sum += u64::from($policy::serve_injector_first(ticks));
-            sum += u64::from($policy::lifo_allowed((ticks % 5) as u32));
-            sum += u64::from($policy::pinned_first(ticks));
+            let pick = $policy::pick(ticks, (ticks % 5) as u32);
+            sum += u64::from(pick.injector);
+            sum += u64::from(pick.lifo);
+            sum += u64::from(pick.pinned);
             if ticks % 8 == 0 {
                 for k in 0..BENCH_WORKERS {
                     sum += $policy::steal_victim(ticks, k, BENCH_WORKERS);
