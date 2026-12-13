@@ -44,50 +44,38 @@ impl Abi for IdleAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PickWindow { pub injector: u64, pub pinned: u64, pub lifo_limit: u32 }
+pub struct PickPlan { pub injector_inverse: u64, pub injector_last: u64, pub pinned_mask: u64, pub lifo_limit: u32, pub victim_stride: u64, pub saturated_len: u64, pub saturated_extra: u64 }
 
-impl Abi for PickWindow {
-    const WORDS: usize = 3;
+impl Abi for PickPlan {
+    const WORDS: usize = 7;
     fn put(&self, out: &mut [u64]) {
-        Abi::put(&self.injector, &mut out[0..]);
-        Abi::put(&self.pinned, &mut out[1..]);
-        Abi::put(&self.lifo_limit, &mut out[2..]);
+        Abi::put(&self.injector_inverse, &mut out[0..]);
+        Abi::put(&self.injector_last, &mut out[1..]);
+        Abi::put(&self.pinned_mask, &mut out[2..]);
+        Abi::put(&self.lifo_limit, &mut out[3..]);
+        Abi::put(&self.victim_stride, &mut out[4..]);
+        Abi::put(&self.saturated_len, &mut out[5..]);
+        Abi::put(&self.saturated_extra, &mut out[6..]);
     }
     fn get(words: &[u64]) -> Self {
-        PickWindow { injector: Abi::get(&words[0..]), pinned: Abi::get(&words[1..]), lifo_limit: Abi::get(&words[2..]) }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Victims { pub first: u64, pub end: u64 }
-
-impl Abi for Victims {
-    const WORDS: usize = 2;
-    fn put(&self, out: &mut [u64]) {
-        Abi::put(&self.first, &mut out[0..]);
-        Abi::put(&self.end, &mut out[1..]);
-    }
-    fn get(words: &[u64]) -> Self {
-        Victims { first: Abi::get(&words[0..]), end: Abi::get(&words[1..]) }
+        PickPlan { injector_inverse: Abi::get(&words[0..]), injector_last: Abi::get(&words[1..]), pinned_mask: Abi::get(&words[2..]), lifo_limit: Abi::get(&words[3..]), victim_stride: Abi::get(&words[4..]), saturated_len: Abi::get(&words[5..]), saturated_extra: Abi::get(&words[6..]) }
     }
 }
 
 const _: () = assert!(<IdleAction as Abi>::WORDS == 2);
-const _: () = assert!(<PickWindow as Abi>::WORDS == 3);
-const _: () = assert!(<Victims as Abi>::WORDS == 2);
+const _: () = assert!(<PickPlan as Abi>::WORDS == 7);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_pulse_pool_policy_lifo_allowed(streak: i64) -> i64;
-    fn vesper_pulse_pool_policy_pick_window(result: *mut u64, base: i64) -> i64;
+    fn vesper_pulse_pool_policy_pick_plan(result: *mut u64) -> i64;
     fn vesper_pulse_pool_policy_pinned_first(ticks: i64) -> i64;
     fn vesper_pulse_pool_policy_seeded_idle(result: *mut u64, runnable: i64, busy: i64) -> i64;
     fn vesper_pulse_pool_policy_seeded_probe_due(misses: i64, workers: i64) -> i64;
     fn vesper_pulse_pool_policy_serve_injector_first(ticks: i64) -> i64;
     fn vesper_pulse_pool_policy_steal_extra(len: i64) -> i64;
     fn vesper_pulse_pool_policy_steal_victim(start: i64, k: i64, workers: i64) -> i64;
-    fn vesper_pulse_pool_policy_victims(result: *mut u64, start: i64, workers: i64) -> i64;
 }
 
 /// Calls `lifo_allowed` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_lifo_allowed`).
@@ -98,13 +86,13 @@ pub fn lifo_allowed(streak: u32) -> bool {
     raw != 0
 }
 
-/// Calls `pick_window` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_pick_window`).
-pub fn pick_window(base: u64) -> PickWindow {
-    let mut result = [0u64; 3];
-    // SAFETY: `vesper_pulse_pool_policy_pick_window` has exactly this signature in the export ABI; every
+/// Calls `pick_plan` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_pick_plan`).
+pub fn pick_plan() -> PickPlan {
+    let mut result = [0u64; 7];
+    // SAFETY: `vesper_pulse_pool_policy_pick_plan` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires.
-    unsafe { vesper_pulse_pool_policy_pick_window(result.as_mut_ptr(), base as i64) };
-    <PickWindow as Abi>::get(&result)
+    unsafe { vesper_pulse_pool_policy_pick_plan(result.as_mut_ptr()) };
+    <PickPlan as Abi>::get(&result)
 }
 
 /// Calls `pinned_first` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_pinned_first`).
@@ -154,13 +142,4 @@ pub fn steal_victim(start: u64, k: u64, workers: u64) -> u64 {
     // pointer is a live, writable buffer of the size the ABI requires.
     let raw = unsafe { vesper_pulse_pool_policy_steal_victim(start as i64, k as i64, workers as i64) };
     raw as u64
-}
-
-/// Calls `victims` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_victims`).
-pub fn victims(start: u64, workers: u64) -> Victims {
-    let mut result = [0u64; 2];
-    // SAFETY: `vesper_pulse_pool_policy_victims` has exactly this signature in the export ABI; every
-    // pointer is a live, writable buffer of the size the ABI requires.
-    unsafe { vesper_pulse_pool_policy_victims(result.as_mut_ptr(), start as i64, workers as i64) };
-    <Victims as Abi>::get(&result)
 }
