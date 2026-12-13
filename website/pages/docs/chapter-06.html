@@ -3,40 +3,67 @@
 <p>Wait for the device’s final report before reusing the memory. With <a href="#ch-fission-1">continuation fission</a>, unfinished work has two paths. The program can continue normally or hand the pending read to a cleanup task. The caller can then do other work while the task waits for the device.</p>
 
 <h2 id="ch-fission-1">Separate the deadline from the cleanup</h2>
-<p>A deadline limits how long you want to wait. It says nothing about when the device will finish. Freeing the memory as soon as the deadline passes could let the device overwrite someone else’s data. Waiting for every operation to finish could keep the caller waiting long past the deadline.</p>
-<p>Normally, <a href="chapter-05.html#ch-5-2">the owner must finish pending work</a> before letting an error escape. If every outstanding linear resource has a cleanup action, a <a href="../glossary.html#handler">handler</a> can choose to clean up instead of resuming the <a href="../glossary.html#continuation">continuation</a>.</p>
-<p>A database can undo a local change right away. A pending read needs a <a href="../glossary.html#reaper">reaper</a>, the task that waits for the device to finish and then releases the memory. On the ordinary success path, the program must still finish every <a href="../glossary.html#linear">linear obligation</a> itself.</p>
+<p>Imagine you give up on a slow read and start a second one using the same buffer. The second read finishes first. While you’re looking at the new data, the first read finishes and overwrites it. Both reads succeeded, yet you have the wrong data.</p>
+<p>You could wait for the first read to finish before reporting the timeout. That keeps the data safe, but now a slow disk can keep the caller waiting long past its deadline.</p>
+<p>Vesper separates two responsibilities. The <a href="../glossary.html#handler">handler</a> can return an error to the caller. A <a href="../glossary.html#reaper">reaper</a> keeps the buffer out of circulation until the device finishes. The caller can get on with other work, including starting another read with a <em>different</em> buffer.</p>
 
 <h2 id="ch-fission-2">Mark the memory a device may still use</h2>
-<p>Suppose the device needs only the first 4,096 bytes of a larger buffer. The argument <a href="reference.html#ch-fission-1"><code>escrow buf[0..4096]</code></a> identifies that slice. You can keep using the rest of the buffer if the <a href="chapter-04.html#ch-4-3">slices do not overlap</a>.</p>
-<p>The call gives the program a ticket for the pending operation. The ticket’s type can declare a <a href="../glossary.html#reaper"><code>reap</code></a> action for cancellation. For a disk read, that action asks the system to cancel the operation and then waits for final confirmation.</p>
-<p>The two possible actions on the <a href="../glossary.html#continuation">continuation</a> are <a href="reference.html#ch-fission-2"><code>resume</code></a> to continue and <a href="reference.html#ch-fission-2"><code>reap</code></a> to run cleanup. The handler must choose exactly one.</p>
+<p>The argument <a href="reference.html#ch-fission-1"><code>escrow buf[0..4096]</code></a> lends the first 4,096 bytes to the device. You can still use the rest of the buffer if the <a href="chapter-04.html#ch-4-3">slices do not overlap</a>.</p>
+<p>The call returns a <a href="../glossary.html#ticket">ticket</a> for the loan. The ticket’s type can declare a <a href="reference.html#ch-fission-2"><code>reap</code></a> action that says how to end the loan if the caller stops waiting.</p>
 
 <h2 id="ch-fission-3">Keep track of the ticket</h2>
-<p>While a slice is in <a href="../glossary.html#escrow">escrow</a>, the program cannot read, change, or free it. To regain access on success, it must present the matching ticket and slice together. A ticket for a different read cannot unlock this one.</p>
-<p>On cancellation, each <a href="../glossary.html#reaper">reaper</a> takes responsibility for its ticket. Cleanup proceeds in <a href="chapter-03.html#ch-3-3">reverse order</a>, starting with the most recently acquired resource. Two cleanup actions cannot both claim the same memory for writing. Cleanup itself must be able to finish without another early exit.</p>
-<p>What if a resource has no safe cancellation action? The owner must finish using it before letting a failure escape. Otherwise, the checker reports <a href="chapter-05.html#ch-5-2"><code>E0301</code></a>.</p>
+<p>Suppose you start two reads, each into its own 4 KiB buffer. The first finishes. Both buffers have the same size and type. How does Vesper know which one you can safely read?</p>
+<p>When you submit a read, Vesper pairs its <a href="../glossary.html#ticket">ticket</a> with the <em>exact slice</em> you lent. The slice goes into <a href="../glossary.html#escrow">escrow</a>. Your program can’t read it, write to it, pass it to another owner, or free it. You still hold the ticket, so you’re responsible for ending the loan.</p>
+<h3>When the read finishes normally</h3>
+<p>In the <a href="#ch-fission-5">page copy</a>, the <a href="../glossary.html#ticket">ticket</a> is <a href="reference.html#ch-fission-5"><code>disk_sqe</code></a> and the slice is <a href="reference.html#ch-fission-5"><code>disk_page[0..4096]</code></a>. The wait operation <a href="reference.html#ch-fission-5"><code>IoUring::await_pread</code></a> consumes the ticket. It returns control of the slice to your program once the device finishes.</p>
+<p>Try substituting the second buffer. The checker rejects the pair because the first <a href="../glossary.html#ticket">ticket</a> can only release the first slice. A second wait on the same ticket fails the check too, because the first wait consumed it. The <a href="#rule-T-EscrowLoan">loan rule</a> creates the pair and the <a href="#rule-T-EscrowClaim">claim rule</a> checks it.</p>
+<h3>When something else fails first</h3>
+<p>Now put a header check between starting the read and waiting for it. If the header is invalid, <a href="chapter-05.html#ch-5-2"><code>?</code></a> can skip the wait. The <a href="../glossary.html#ticket">ticket</a> is still live. Who takes it?</p>
+<p>This is where <a href="../glossary.html#fission">continuation fission</a> matters. The compiler checks two ways to finish the work that remains after the header check. The handler chooses one.</p>
+<ul>
+  <li><a href="#rule-T-With-Resume"><code>resume</code></a> continues the calculation with an answer. The code that waits for the read still has to use the <a href="../glossary.html#ticket">ticket</a>.</li>
+  <li><a href="#rule-T-With-Reap"><code>reap</code></a> runs the cleanup actions. The disk reaper takes the <a href="../glossary.html#ticket">ticket</a>, asks the system to cancel the read, and waits for final confirmation. The original calculation can’t resume and claim the same slice.</li>
+</ul>
+<p>What if the header is valid and you simply forget the wait? That’s a normal exit. The <a href="reference.html#ch-fission-2">cleanup action</a> only runs on an early exit that the handler sends to cleanup. The checker still requires you to use the ticket on the normal path.</p>
+<p>An early exit can fail the check for a different reason. Imagine your function also owns a transaction with no cleanup action. You must explicitly commit or abort it. A disk reaper can’t make that decision. The checker reports <a href="chapter-05.html#ch-5-2"><code>E0301</code></a> if the exit leaves the transaction unresolved. One fix is to check the header before opening the transaction.</p>
+<p>To see this in the <a href="#rule-T-Let-Fission">sequencing rule</a>, look above the line for two checks. One covers the code that runs next. The other checks the <a href="#rule-T-ReapSlice">cleanup actions</a> for everything the program still owes.</p>
 
 <h2 id="ch-fission-4">Budget for several timeouts at once</h2>
-<p>Memory waiting for a device to finish is in <a href="reference.html#ch-fission-4">quarantine</a>. A burst of timeouts can fill a worker’s memory even if every caller has already received an answer. The budget tracks the bytes held aside with <a href="reference.html#ch-fission-4"><code>EscrowMem</code></a> and the extra cleanup operations with <a href="reference.html#ch-fission-5"><code>IoReap</code></a>.</p>
-<p>Two 4 KiB reads need 8 KiB if both can be pending at once. They need only 4 KiB if the first always finishes and releases its memory before the second starts. This is the same <a href="chapter-05.html#ch-5-3">peak usage calculation</a> used for temporary space.</p>
-<p>Before starting work, multiply the worst case for one task by the number that can run at once. For example, 100 tasks at 8 KiB each need room for 800 KiB. If the worker has less space, reduce the number of simultaneous tasks or reserve more memory.</p>
+<p>After a timeout, the system holds the device’s buffer in <a href="../glossary.html#quarantine">quarantine</a>. The budget tracks the bytes held aside with <a href="reference.html#ch-fission-4"><code>EscrowMem</code></a> and the extra disk cleanup operations with <a href="reference.html#ch-fission-5"><code>IoReap</code></a>.</p>
+<p>Suppose your code starts a 4 KiB read, waits for an answer, and starts another 4 KiB read. Is 4 KiB enough?</p>
+<ul>
+  <li>If you always reclaim the first buffer before the second read starts, the two reads can share 4 KiB.</li>
+  <li>If the first answer can be a timeout, the reaper may still hold the first buffer. The second read needs another 4 KiB, bringing the peak to 8 KiB.</li>
+</ul>
+<p>The deciding factor is <a href="chapter-05.html#ch-5-3">which loans can overlap</a>. Two calls can appear one after the other in the source while their devices work at the same time.</p>
+<p>For 100 tasks that can each hold 8 KiB at once, reserve 800 KiB. If the worker has a 512 KiB pool, at most 64 such tasks fit. The <a href="reference.html#ch-fission-4">compiler’s budget check</a> uses the maximum number of simultaneous tasks, so a quiet test run can’t hide a shortage.</p>
 
 <h2 id="ch-fission-5">Follow a failed page copy</h2>
-<p>The <a href="reference.html#ch-fission-5"><code>replicate_verified_page</code></a> example starts a disk read, reserves a second buffer for a reply from another machine, and opens a <a href="../glossary.html#transaction">transaction</a> in a log. Then it checks the incoming header.</p>
-<ol>
-  <li>If the header is invalid or the deadline passes at this point, the program first undoes the pending log changes.</li>
-  <li>It starts cleanup for the network buffer and then the disk buffer. The caller can receive an error while both buffers stay in <a href="#ch-fission-4">quarantine</a>.</li>
-  <li>The network task waits for confirmation that remote access has ended. The disk task waits for the operating system’s final report on the read. Each releases its own buffer only after that confirmation.</li>
-</ol>
-<p>On success, the program waits for both operations, checks the results, and commits the transaction. The example’s five milliseconds describe the caller’s deadline. They do not set a time limit on either device.</p>
+<p>In <a href="reference.html#ch-fission-5"><code>replicate_verified_page</code></a>, a server needs a page from disk and a reply from another machine. It starts both operations before it checks the incoming header. That gives the disk and network a head start. It also means a bad header can leave two devices using memory the server no longer needs.</p>
+<p>On success, the server waits for the read and the reply, records the verified data in a <a href="../glossary.html#write-ahead-log">log</a>, and commits the transaction. Now follow a run where the five-millisecond deadline expires during the header check. The device times below illustrate one possible order.</p>
+<dl class="timeline">
+  <dt>Start</dt>
+  <dd>The server lends 4 KiB to the disk, sets aside 4 KiB for the reply, then opens the log transaction. It now has three things to finish.</dd>
+  <dt>5 ms</dt>
+  <dd>The handler chooses cleanup. The server rolls back the transaction immediately, starts cleanup for the network and then the disk, and returns an error. Both buffers stay in quarantine.</dd>
+  <dt>7 ms</dt>
+  <dd>The disk reports that the read has ended. Its reaper can finish. The other machine may still write to the reply buffer.</dd>
+  <dt>12 ms</dt>
+  <dd>The network confirms that remote access has ended. The second reaper finishes. Neither device can touch the memory now.</dd>
+</dl>
+<h3>Why can the disk finish cleanup first?</h3>
+<p>Cleanup <em>starts</em> in <a href="chapter-03.html#ch-3-3">reverse order</a>. The transaction came last, so the server rolls it back first. The network and disk reapers then wait independently. Each has its own <a href="../glossary.html#ticket">ticket</a> and a different buffer, so either device can finish first.</p>
+<p>If you change the example so that both reapers need to write to the same scratch space, the <a href="#rule-T-ReapSlice">cleanup check</a> fails. Starting one reaper before the other gives you no guarantee that the first has finished writing.</p>
 
 <h2 id="ch-fission-6">Check what the model proves</h2>
-<p>The <a href="../glossary.html#lean">Lean</a> model starts after the program has given the device access. It tracks the ticket and its memory as the work finishes normally or transfers to a cleanup task. While the device may still use the memory, the model keeps the program from taking it back or recycling it.</p>
-<p>Try following the case where a completion names the wrong buffer. The <a href="reference.html#ch-fission-6"><code>completeReapCqe</code></a> step rejects that report. A matching final report lets the cleanup task finish.</p>
-<p>The <a href="chapter-09.html#ch-8-4">proof depends on an assumption</a> that the system gives a correct final report. Whether a real device sends that report, and how long it takes, remain outside the model.</p>
+<p>At 7 ms in the <a href="#ch-fission-5">example</a>, the disk has finished and the network hasn’t. Could the disk’s report accidentally release the reply buffer? This is a question the <a href="../glossary.html#lean">Lean</a> model can answer.</p>
+<p>The model starts once the program has lent the buffers. It keeps two records that must agree. A <a href="../glossary.html#ticket">ticket</a> identifies the memory a device may still touch. The record for that memory points back to the same ticket. When a reaper takes over, <a href="reference.html#ch-fission-6"><code>detachToReaper</code></a> updates both records together.</p>
+<p>Suppose the report gives the disk ticket number but names the network buffer. <a href="reference.html#ch-fission-6"><code>completeReapCqe</code></a> looks up the disk ticket, compares the two locations, and refuses the mismatch. A matching report releases the disk buffer. A duplicate report then fails because that <a href="../glossary.html#ticket">ticket</a> has already been used.</p>
+<p>That agreement between the records is an <a href="../glossary.html#invariant">invariant</a>. The proof checks that each allowed step preserves it. Even if a device takes a minute to finish, the buffer stays protected for that whole minute.</p>
+<p>Could we also prove that the caller gets its memory back within a minute? The model <a href="chapter-09.html#ch-8-4">assumes a trustworthy final report</a> and puts no deadline on its arrival. A device that never reports back can leave memory in quarantine indefinitely without violating the safety rule.</p>
 
 <h2 id="ch-fission-7">See what the compiler keeps</h2>
-<p>The <a href="chapter-08.html#ch-7-5">compiler’s record of memory access</a> shows which values a cleanup task still needs. The compiler reserves a separate area of memory called an <a href="reference.html#ch-fission-7"><code>EscrowCell</code></a> for those values. That lets the program reuse the rest of the task’s memory while the two buffers in the <a href="#ch-fission-5">page copy</a> stay protected.</p>
-<p>The compiler also records where to resume and where to start cleanup. The estimated instruction counts describe the work involved in handing off cleanup. They give no measured bound on how quickly a caller can continue.</p>
-<p>For a library author, a new cleanup action lets callers handle cancellation in more situations. Removing that action could break existing callers. Raising the maximum amount of memory required could also break a caller’s budget. The <a href="chapter-12.html#ch-11-2">compatibility rules</a> explain how to classify those changes.</p>
+<p>At the timeout, why can the server reuse the task’s stack while the disk is still writing? The compiler makes that decision about storage <em>before</em> the read starts.</p>
+<p>The <a href="chapter-08.html#ch-7-5">compiler’s record of memory access</a> shows which values the reapers need. It places both 4 KiB buffers in a separate 8 KiB area called an <a href="reference.html#ch-fission-7"><code>EscrowCell</code></a>. Ordinary local values stay on the task’s 64 KiB stack.</p>
+<p>On cancellation, the server gives the cleanup queue a reference to that cell. The buffers stay at the addresses the devices already know. The server can reuse the stack immediately and keep just the cell for cleanup. The <a href="reference.html#ch-fission-7">instruction counts</a> estimate the cost of this handoff. They say nothing about how long the disk takes.</p>
+<p>This cost matters to library users. If an update doubles the memory needed per task, the <a href="#ch-fission-4">512 KiB pool</a> that held 64 tasks now holds only 32. That’s why <a href="chapter-12.html#ch-11-2">raising a resource limit can break callers</a> even when the function still takes the same inputs.</p>

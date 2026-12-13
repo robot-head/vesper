@@ -29,7 +29,9 @@ The [Aspect build](../.aspect/website.axl) recreates `dist/`, exports the HTML s
 
 ## Maintain the chapter pages
 
-Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). Each section starts with an explanation and a practical example. Expand it to read the rules, tables and code from the same web edition as `docs/reference.html`. Search favors definitions and guides. A match found only in the specification opens the relevant section.
+Chapters 1–12 have individual pages and a [reading guide](pages/specification.html). Readers can expand each numbered subsection to see its rules, tables and code from the same web edition as `docs/reference.html`. Search favors definitions and guides. A match found only in the specification opens the relevant subsection.
+
+Give each subsection the space a reader needs to understand the idea. In [Chapter 6](pages/docs/chapter-06.html), a slice of a buffer is enough to explain the syntax in 6.2. Following the ticket in 6.3 takes more work. Show how a normal read ends, what changes on an early exit and why the checker rejects a mismatched ticket. When the order of events matters, a timeline like the one in 6.5 can help. Link the step that needs justification to the exact rule or proof.
 
 Describe features in the present tense. The [web edition wording](reference-wording.json) maps individual passages in the Typst export to their website wording before the build creates chapter pages and the search index. Keep the markup and inline code intact. In program listings, only matching line comments can change. Preserve proof assumptions, limits of the models and the distinction between performance budgets and measurements. The PDF retains the manuscript wording.
 
