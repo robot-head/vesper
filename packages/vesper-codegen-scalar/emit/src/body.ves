@@ -4620,6 +4620,8 @@ impl Body {
         let cancel_is_ctor = w.next() != 0;
         let cancel_tag = w.next();
         let cancel_code = w.next();
+        let buf_local = w.next();
+        let buf_is_scalar = w.next() != 0;
         if !self.session.active {
             return Value { id: invalid() };
         }
@@ -4642,8 +4644,13 @@ impl Body {
         );
         let mut buf_ptr = Value { id: invalid() };
         if has_buffer {
-            buf_ptr = self.value(at64(in ops, 0));
-            self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
+            if buf_is_scalar {
+                let v = use_var(inout b, var_at(in self.locals, buf_local));
+                ins_store(inout b, PLAIN, v, prep.staged, 0);
+            } else {
+                buf_ptr = use_var(inout b, var_at(in self.locals, buf_local));
+                self.copy_buf_bytes(inout b, buf_ptr, prep.staged, buf_len);
+            }
         }
         let arg0 = if has_buffer { wrapping_i64(buf_len) } else { 0 };
         let arg1 = if has_buffer {
@@ -4680,7 +4687,15 @@ impl Body {
         let park_join = create_block(inout b);
         // `on_value` (current block): copy buffer back if Read, store value ctor.
         if has_buffer {
-            self.copy_buf_bytes(inout b, em.staged, buf_ptr, buf_len);
+            if buf_is_scalar {
+                let v0 = use_var(inout b, var_at(in self.locals, buf_local));
+                let vty = value_type(inout b, v0);
+                let loaded = ins_load(inout b, vty, PLAIN, em.staged, 0);
+                def_var(inout b, var_at(in self.locals, buf_local), loaded);
+                self.store_local(inout b, buf_local, loaded);
+            } else {
+                self.copy_buf_bytes(inout b, em.staged, buf_ptr, buf_len);
+            }
         }
         let vt = ins_iconst(inout b, ty_i64(), wrapping_i64(val_tag));
         ins_store(inout b, PLAIN, vt, r#out, 0);
@@ -7897,7 +7912,7 @@ impl Body {
             let first = w.next();
             let stored = if first == NONE64 { w.next() } else { 0 };
             let call_idx = if first == NONE64 { w.next() } else { first };
-            if call_idx >= self.callees.len() {
+            if !self.session.active && call_idx >= self.callees.len() {
                 return false;
             }
             let mut temps: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -11867,6 +11882,7 @@ fn emit_body_words_why_divs_session(
     s.nviews = nviews;
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
+        why = w.at;
         return BODY_ERROR;
     }
     for k in 0..s.wide_divs.len() {
