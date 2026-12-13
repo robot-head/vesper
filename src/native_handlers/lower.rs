@@ -1787,6 +1787,17 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
     fn unary(&mut self, e: &Expr, op: &str, x: &Expr) -> Result<ir::Value> {
         let kind = self.kind(x);
         let v = self.expr(x, self.ty(e))?;
+        // Suffixed literals also lower to a checked lossless conversion.
+        // Supported integers already occupy a sign- or zero-extended word.
+        if kind.integer()
+            && self.kind(e).integer()
+            && matches!(
+                crate::numeric::conversion(op),
+                Some((crate::numeric::Conversion::Widen, _))
+            )
+        {
+            return Ok(v);
+        }
         match (op, &kind) {
             ("!", Kind::Bool) => Ok(self.b.ins().bxor_imm(v, 1)),
             ("-", Kind::I64) => {
@@ -1876,6 +1887,11 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         }
         if !kind.integer() {
             return unsupported(format!("operator {op} on {kind:?}"));
+        }
+        if let Some(base) =
+            crate::numeric::wrapping_operator(op).and_then(crate::numeric::wrapping_intrinsic)
+        {
+            return Ok(self.wrap_integer(base, kind, x, y));
         }
         let checked = self.overflow_checked(e);
         let max = kind.max();
@@ -2231,15 +2247,19 @@ impl<'l, 'w, 'f, M: Module> FnCx<'l, 'w, 'f, M> {
         let kind = self.operand_kind(&a.expr, &b.expr);
         let x = self.expr(&a.expr, None)?;
         let y = self.expr(&b.expr, None)?;
+        Ok(Some(self.wrap_integer(op, kind, x, y)))
+    }
+
+    fn wrap_integer(&mut self, op: &str, kind: Kind, x: ir::Value, y: ir::Value) -> ir::Value {
         let r = match op {
             "+" => self.b.ins().iadd(x, y),
             "-" => self.b.ins().isub(x, y),
             _ => self.b.ins().imul(x, y),
         };
-        Ok(Some(match kind.max() {
+        match kind.max() {
             Some(max) => self.b.ins().band_imm(r, max as i64),
             None => r,
-        }))
+        }
     }
 
     // A borrowed operation argument outlives the perform call when the

@@ -114,7 +114,7 @@ until the next poll. The throughput timer includes worker startup,
 shutdown and collection. The reported percentiles come from the 16,384
 samples in each trial, before taking medians across trials.
 
-### Linux hardware rerun on 2026-12-13
+### Linux hardware reruns on 2026-12-13
 
 The four-worker test above ran on an AMD EPYC 4344P with io_uring,
 pinned to CPUs 0–3. Each column is the median of 40 release runs in
@@ -129,7 +129,19 @@ An earlier run under different build load reversed the direction of
 the p99 change. These measurements do not establish a tail latency win.
 The separate 30-epoch ABBA tests on CPU 3 gave 95% median intervals
 for Vesper time divided by Rust time of 1.031–1.191 for epoll and
-6.305–6.475 for pool policy. Pool policy remains above its speed target.
+6.305–6.475 for the initial combined pool policy.
+
+The follow-up caches 64 picks per worker and returns both parts of a
+rotated victim scan in one call. A fresh comparison on CPU 3 measured
+6.225–6.283 for the initial combined policy and 2.517–2.546 for the
+cached policy, both relative to their Rust implementations. This still
+exceeds the 1.50 target. The differential covers all alignments of the
+61-tick injector period against the 64-bit mask, including near u64::MAX.
+
+| Follow-up, median of 40 runs | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Combined pick at `adfb18996` | 38,640,778 | 25.25 µs | 38.00 µs |
+| Cached picks and victim ranges | 39,206,002 | 24.58 µs | 37.71 µs |
 
 The composed Stage 2 CLI emitted the workers used by the direct I/O
 test on an ext4 mirror of two Micron 7450 NVMe drives. All 4,096

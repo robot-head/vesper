@@ -37,11 +37,19 @@ pub struct Pick {
     pub pinned: bool,
 }
 
-pub fn pick(ticks: u64, streak: u32) -> Pick {
-    Pick {
-        injector: serve_injector_first(ticks),
-        lifo: lifo_allowed(streak),
-        pinned: pinned_first(ticks),
+pub struct Picker;
+
+impl Picker {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn pick(&mut self, ticks: u64, streak: u32) -> Pick {
+        Pick {
+            injector: serve_injector_first(ticks),
+            lifo: lifo_allowed(streak),
+            pinned: pinned_first(ticks),
+        }
     }
 }
 
@@ -63,6 +71,10 @@ pub fn steal_extra(len: u64) -> u64 {
         return 0;
     }
     ((len - 1) / 2).min(MAX_STEAL_BATCH - 1)
+}
+
+pub fn victims(start: u64, workers: u64) -> impl Iterator<Item = u64> {
+    (0..workers).map(move |k| steal_victim(start, k, workers))
 }
 
 pub fn steal_victim(start: u64, k: u64, workers: u64) -> u64 {
