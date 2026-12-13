@@ -4,9 +4,10 @@
 
 use self::util::{add, copy_seq, inc, fold, inc32, n32, u32_at, u64_at, u8_at, w};
 use self::names::{Names};
-use self::types::{Types, Vars, substitute, vars_new, TyKind, TyMode};
+use self::types::{EffNode, Types, Vars, substitute, vars_new, TyKind, TyMode, MAX_MONO_INSTANCES};
 
 const NONE32: u32 = 4294967295;
+pub const REGION_STORAGE_ARITY: u32 = 2;
 // Source AST positions are u32. Stage 2 reserves the higher words after
 // the module slots for instantiated code (vesper-stage2/src/ast_lower.ves).
 pub const SOURCE_OFFSET_BITS: u32 = 32;
@@ -48,12 +49,21 @@ pub copy struct Field {
     modality: u8,
 }
 
+use self::names::{
+    REGION_BOX_NAME, REGION_REF_NAME, REGION_SLICE_NAME, SLOT_ARENA_NAME, NODE_ID_NAME,
+    WATERMARK_NAME
+};
+
 // Symbols the rules compare against, interned once.
 pub copy struct Known {
     string: u32,
     str_: u32,
     dyn_: u32,
     region_box: u32,
+    region_ref: u32,
+    region_slice: u32,
+    slot_arena: u32,
+    node_id: u32,
     watermark: u32,
     chunk_seq: u32,
     slice: u32,
@@ -89,8 +99,12 @@ pub fn known_new(inout names: Names) -> Known {
         string: names.intern(in "String".as_bytes()),
         str_: names.intern(in "Str".as_bytes()),
         dyn_: names.intern(in "dyn".as_bytes()),
-        region_box: names.intern(in "RegionBox".as_bytes()),
-        watermark: names.intern(in "Watermark".as_bytes()),
+        region_box: names.intern(in REGION_BOX_NAME.as_bytes()),
+        region_ref: names.intern(in REGION_REF_NAME.as_bytes()),
+        region_slice: names.intern(in REGION_SLICE_NAME.as_bytes()),
+        slot_arena: names.intern(in SLOT_ARENA_NAME.as_bytes()),
+        node_id: names.intern(in NODE_ID_NAME.as_bytes()),
+        watermark: names.intern(in WATERMARK_NAME.as_bytes()),
         chunk_seq: names.intern(in "ChunkSeq".as_bytes()),
         slice: names.intern(in "Slice".as_bytes()),
         tiled_seq: names.intern(in "TiledSeq".as_bytes()),
@@ -122,6 +136,22 @@ pub fn known_new(inout names: Names) -> Known {
 }
 
 impl Known {
+    pub fn region_pointer(self, sym: u32) -> bool {
+        sym == self.region_box || sym == self.region_ref
+    }
+
+    pub fn region_collection(self, sym: u32) -> bool {
+        sym == self.region_slice || sym == self.slot_arena
+    }
+
+    pub fn region_storage(self, sym: u32) -> bool {
+        self.region_pointer(sym) || self.region_collection(sym)
+    }
+
+    pub fn region_handle(self, sym: u32) -> bool {
+        self.region_storage(sym) || sym == self.watermark || sym == self.node_id
+    }
+
     pub fn is_integer(self, sym: u32) -> bool {
         sym == self.u8_
             || sym == self.u16_
@@ -172,6 +202,151 @@ impl Known {
 pub copy struct EffectRow {
     name: u32,
     linear: bool,
+}
+
+// `region_row(label)`: `eff [label: Region]`.
+pub fn region_row(inout types: Types, known: Known, label: u32) -> u32 {
+    let mut effects: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
+    let args: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    effects.push(EffNode { label: inc32(label), name: known.region, a: 0, n: 0 });
+    let row = types.mk_row(in effects, in args, 0);
+    types.row_type(row)
+}
+
+// `row_label`: label symbol + 1, or 0.
+pub fn region_label(in types: Types, known: Known, ty: u32) -> u32 {
+    let node = types.node(ty);
+    if node.kind != TyKind::Row {
+        return 0;
+    }
+    let row = types.row(node.r2);
+    if row.tail != 0 || row.n != 1 {
+        return 0;
+    }
+    let effect = types.effect_at(w(row.a));
+    if effect.label != 0 && effect.name == known.region && effect.n == 0 {
+        effect.label
+    } else {
+        0
+    }
+}
+
+// Match Checker::has_linear_region_payload on the checked type. A
+// product may contain a linear box even if its outermost node carries
+// no region. Always use the enclosing function's mode bounds.
+pub fn has_linear_region_payload(
+    inout types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    cap: u32,
+    in bounds: Bounds
+) -> bool {
+    if ty == NONE32 || cap == 0 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named
+        && world.k.region_storage(node.name)
+        && node.n == REGION_STORAGE_ARITY
+        && region_label(in types, world.k, types.arg(ty, 0)) == cap
+    {
+        let payload = types.arg(ty, 1);
+        if mode_of(inout types, in names, in world, payload, in bounds) == TyMode::Linear {
+            return true;
+        }
+    }
+    for i in 0..w(node.n) {
+        let part = types.arg(ty, i);
+        if has_linear_region_payload(inout types, in names, in world, part, cap, in bounds) {
+            return true;
+        }
+    }
+    false
+}
+
+// `source_name`: symbol + 1, or 0.
+pub fn region_source_name(in types: Types, ty: u32) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named && node.n == 0 {
+        return inc32(node.name);
+    }
+    if node.kind == TyKind::Row {
+        let row = types.row(node.r2);
+        if row.n == 0 && row.tail != 0 {
+            return row.tail;
+        }
+    }
+    0
+}
+
+// Walk region-bearing types once for both checkers, including arguments
+// inside latent effects of closures. Labels here are raw symbol IDs.
+pub fn normalize_regions(inout types: Types, known: Known, ty: u32, in labels: Vars) -> u32 {
+    let node = types.node(ty);
+    if node.kind == TyKind::Row {
+        let row = normalize_region_effects(inout types, known, node.r2, in labels);
+        return types.row_type(row);
+    }
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple && node.kind != TyKind::Fn {
+        return ty;
+    }
+    if node.kind != TyKind::Fn && node.n == 0 {
+        return ty;
+    }
+    let mut args = ChunkSeq::with_capacity[u32](w(node.n));
+    for i in 0..w(node.n) {
+        let arg = types.arg(ty, i);
+        args.push(normalize_regions(inout types, known, arg, in labels));
+    }
+    if node.kind == TyKind::Tuple {
+        return types.tuple(in args);
+    }
+    if node.kind == TyKind::Fn {
+        let mut passes = ChunkSeq::with_capacity[u8](w(node.n));
+        for i in 0..w(node.n) {
+            passes.push(types.param_pass(ty, i));
+        }
+        let result = normalize_regions(inout types, known, node.r, in labels);
+        let row = normalize_region_effects(inout types, known, node.r2, in labels);
+        return types
+            .mk_with(TyKind::Fn, node.mode, node.name, in args, in passes, result, row, node.lit);
+    }
+    let tiled = node.name == known.tiled_seq && node.n == 2;
+    if tiled || known.region_handle(node.name) {
+        let slot: u64 = if tiled { 1 } else { 0 };
+        let source = region_source_name(in types, u32_at(in args, slot));
+        if source != 0 {
+            let cap = labels.get(wrapping_sub(source, 1));
+            if cap != NONE32 {
+                let row = region_row(inout types, known, cap);
+                args.try_set(slot, row);
+            }
+        }
+    }
+    types.named(node.name, in args)
+}
+
+fn normalize_region_effects(inout types: Types, known: Known, id: u32, in labels: Vars) -> u32 {
+    let row = types.row(id);
+    if row.n == 0 {
+        return id;
+    }
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..w(row.n) {
+        let eff = types.effect_at(add(w(row.a), i));
+        let start = n32(args.len());
+        for j in 0..w(eff.n) {
+            let arg = u32_at(in types.items, add(w(eff.a), j));
+            args.push(normalize_regions(inout types, known, arg, in labels));
+        }
+        effects.push(EffNode { label: eff.label, name: eff.name, a: start, n: eff.n });
+    }
+    types.mk_row(in effects, in args, row.tail)
 }
 
 // A row of a span-keyed table (`world.types`, `partial_ops`,
@@ -288,6 +463,44 @@ pub fn set_by_symbol(inout table: ChunkSeq[u32], name: u32, value: u32) {
         table.push(0);
     }
     let ok = table.try_set(w(name), value);
+}
+
+// A path dependency closure is one compilation unit. Unrelated generic
+// definitions must not consume one another's specialization budget. Charge
+// each distinct substitution and evidence tuple to its original definition,
+// across every caller. The planners still enforce depth and type size.
+// All links are one-based so row zero remains a valid instance.
+pub struct MonoIndex {
+    heads: ChunkSeq[u32],
+    next: ChunkSeq[u32],
+    counts: ChunkSeq[u32],
+    by_name: ChunkSeq[u32]
+}
+
+pub fn mono_index_new() -> MonoIndex {
+    MonoIndex {
+        heads: ChunkSeq::new[u32](),
+        next: ChunkSeq::new[u32](),
+        counts: ChunkSeq::new[u32](),
+        by_name: ChunkSeq::new[u32]()
+    }
+}
+
+impl MonoIndex {
+    pub fn full(in self, origin: u32) -> bool {
+        w(u32_at(in self.counts, w(origin))) >= MAX_MONO_INSTANCES
+            || self.next.len() >= w(NONE32) -% 1
+    }
+
+    pub fn record(inout self, origin: u32, name: u32) {
+        let prior = u32_at(in self.heads, w(origin));
+        let count = u32_at(in self.counts, w(origin));
+        self.next.push(prior);
+        let link = n32(self.next.len());
+        set_by_symbol(inout self.heads, origin, link);
+        set_by_symbol(inout self.counts, origin, inc32(count));
+        set_by_symbol(inout self.by_name, name, link);
+    }
 }
 
 pub fn span_row(in rows: ChunkSeq[SpanRow], i: u64) -> SpanRow {
@@ -452,6 +665,10 @@ impl World {
             str_: self.k.str_,
             dyn_: self.k.dyn_,
             region_box: self.k.region_box,
+            region_ref: self.k.region_ref,
+            region_slice: self.k.region_slice,
+            slot_arena: self.k.slot_arena,
+            node_id: self.k.node_id,
             watermark: self.k.watermark,
             chunk_seq: self.k.chunk_seq,
             slice: self.k.slice,
@@ -763,20 +980,103 @@ test {
     }
 }
 
-// `vector::layout_words`: words of a valid `Vec[e, N]` / `Mask[e, N]`, or 0.
+pub const BASELINE_BITS: u32 = 128;
+const AVX2_BITS: u32 = 256;
+const AVX512_BITS: u32 = 512;
+const BASELINE_PROFILE: Str = "Baseline128";
+const AVX2_PROFILE: Str = "Avx2";
+const AVX512_PROFILE: Str = "Avx512";
+pub const SVE_PROFILE: Str = "Sve2";
+pub const RVV_PROFILE: Str = "Rvv1";
+pub const ISA_PROFILE_BOUND: Str = "IsaProfile";
+const PROFILE_VECTOR_NAME: Str = "VVec";
+const PROFILE_MASK_NAME: Str = "VMask";
+const WORD_BITS: u32 = 64;
+pub const VECTOR_TYPE_ARGS: u32 = 2;
+
+pub fn vector_lanes(bits: u64, width: u64) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    bits / width
+}
+
+// Scalable values use a bounded stack slot. Only a hardware predicate
+// determines how much of the slot is live. Keep distinct, internal type
+// names in compact IR so an emitter cannot confuse the slot with a Vec.
+pub const SCALABLE_SLOT_BITS: u32 = 2048;
+pub const BITS_PER_BYTE: u32 = 8;
+const SCALABLE_MASK_BITS: u32 = SCALABLE_SLOT_BITS / BITS_PER_BYTE;
+const SCALABLE_VECTOR_WORDS: u32 = SCALABLE_SLOT_BITS / WORD_BITS;
+const SCALABLE_MASK_WORDS: u32 = SCALABLE_MASK_BITS / WORD_BITS;
+pub const SVE_SLOT: Str = "$Sve2";
+pub const RVV_SLOT: Str = "$Rvv1";
+
+pub fn scalable_profile(in names: Names, name: u32) -> bool {
+    names.spells(name, in SVE_PROFILE.as_bytes()) || names.spells(name, in RVV_PROFILE.as_bytes())
+}
+
+pub fn scalable_slot(in names: Names, name: u32) -> bool {
+    names.spells(name, in SVE_SLOT.as_bytes()) || names.spells(name, in RVV_SLOT.as_bytes())
+}
+
+// Fixed profiles alone have a compile-time vector length.
+pub fn profile_bits(in names: Names, profile: u32) -> u32 {
+    if names.spells(profile, in BASELINE_PROFILE.as_bytes()) {
+        BASELINE_BITS
+    } else if names.spells(profile, in AVX2_PROFILE.as_bytes()) {
+        AVX2_BITS
+    } else if names.spells(profile, in AVX512_PROFILE.as_bytes()) {
+        AVX512_BITS
+    } else {
+        0
+    }
+}
+
+pub fn profile_vector(in names: Names, sym: u32) -> bool {
+    names.spells(sym, in PROFILE_VECTOR_NAME.as_bytes())
+        || names.spells(sym, in PROFILE_MASK_NAME.as_bytes())
+}
+
+// `vector::layout_words`: words of a valid vector or mask, or 0.
 pub fn vector_words(in types: Types, in names: Names, known: Known, ty: u32) -> u32 {
     let node = types.node(ty);
-    if node.kind != TyKind::Named
-        || (node.name != known.vec && node.name != known.mask)
-        || node.n != 2
-    {
+    if node.kind != TyKind::Named || node.n != VECTOR_TYPE_ARGS {
         return 0;
+    }
+    if node.name != known.vec && node.name != known.mask {
+        if !profile_vector(in names, node.name) {
+            return 0;
+        }
+        let p = types.node(types.arg(ty, 0));
+        let t = types.node(types.arg(ty, 1));
+        if p.kind != TyKind::Named
+            || p.n != 0
+            || t.kind != TyKind::Named
+            || t.n != 0
+            || known.elem_bits(t.name) == 0
+        {
+            return 0;
+        }
+        if scalable_profile(in names, p.name) && t.name == known.u8_ {
+            if names.spells(node.name, in PROFILE_MASK_NAME.as_bytes()) {
+                return SCALABLE_MASK_WORDS;
+            }
+            return SCALABLE_VECTOR_WORDS;
+        }
+        return profile_bits(in names, p.name) / WORD_BITS;
     }
     let elem = types.arg(ty, 0);
     let count = types.arg(ty, 1);
     let count_node = types.node(count);
     if count_node.kind != TyKind::Named || count_node.n != 0 {
         return 0;
+    }
+    if scalable_slot(in names, count_node.name) && types.name(elem) == known.u8_ {
+        if node.name == known.mask {
+            return SCALABLE_MASK_WORDS;
+        }
+        return SCALABLE_VECTOR_WORDS;
     }
     let size = names.size(count_node.name);
     if size == 0 {
@@ -900,13 +1200,23 @@ pub fn mode_of(
     ty: u32,
     in bounds: Bounds
 ) -> u8 {
+    read_mode(in types, in names, in world, ty, in bounds)
+}
+
+pub fn read_mode(
+    in types: Types,
+    in names: Names,
+    in world: World,
+    ty: u32,
+    in bounds: Bounds
+) -> u8 {
     let mut seen_names: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut seen_modes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    mode_visit(inout types, in names, in world, ty, in bounds, inout seen_names, inout seen_modes)
+    mode_visit(in types, in names, in world, ty, in bounds, inout seen_names, inout seen_modes)
 }
 
 fn mode_visit(
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     ty: u32,
@@ -923,7 +1233,7 @@ fn mode_visit(
         let mut mode = TyMode::Copy;
         for i in 0..w(node.n) {
             let part_mode = mode_visit(
-                inout types,
+                in types,
                 in names,
                 in world,
                 u32_at(in types.items, add(w(node.a), i)),
@@ -945,18 +1255,18 @@ fn mode_visit(
     if vector_words(in types, in names, known, ty) != 0 {
         return TyMode::Copy;
     }
-    if known.is_scalar(node.name) {
+    if known.is_scalar(node.name) || node.name == known.node_id {
         return TyMode::Copy;
     }
     if node.name == known.string || node.name == known.str_ || node.name == known.dyn_ {
         return TyMode::Affine;
     }
-    if node.name == known.region_box {
-        if node.n < 2 {
+    if known.region_storage(node.name) {
+        if node.n < REGION_STORAGE_ARITY {
             return TyMode::Linear;
         }
         return mode_visit(
-            inout types,
+            in types,
             in names,
             in world,
             types.arg(ty, 1),
@@ -970,7 +1280,7 @@ fn mode_visit(
             return TyMode::Affine;
         }
         let part_mode = mode_visit(
-            inout types,
+            in types,
             in names,
             in world,
             types.arg(ty, 0),
@@ -990,7 +1300,7 @@ fn mode_visit(
     let mut key: u64 = fold(14695981039346656037, w(node.n));
     for i in 0..w(node.n) {
         let part_mode = mode_visit(
-            inout types,
+            in types,
             in names,
             in world,
             u32_at(in types.items, add(w(node.a), i)),
@@ -1021,7 +1331,7 @@ fn mode_visit(
         for fi in 0..w(variant.fc) {
             let field = world.field(add(w(variant.fa), fi));
             let intrinsic = mode_visit(
-                inout types,
+                in types,
                 in names,
                 in world,
                 field.ty,
@@ -1165,5 +1475,25 @@ test {
                     && row.named,
             Option::None => false,
         }
+    }
+}
+
+test {
+    fn test_specialization_limit_is_shared_by_callers_of_each_definition() -> bool {
+        let mut index = mono_index_new();
+        for i in 0..MAX_MONO_INSTANCES {
+            if index.full(0) || index.full(n32(i +% 1)) {
+                return false;
+            }
+            index.record(0, n32(i *% 2));
+            index.record(n32(i +% 1), n32(i *% 2 +% 1));
+        }
+        let head = u32_at(in index.heads, 0);
+        index.full(0)
+            && !index.full(1)
+            && head == n32(MAX_MONO_INSTANCES *% 2 -% 1)
+            && u32_at(in index.next, w(head) -% 1) == head -% 2
+            && u32_at(in index.by_name, 0) == 1
+            && u32_at(in index.by_name, 1) == 2
     }
 }

@@ -366,7 +366,16 @@ fn reserved_kind(k: K) -> bool {
 fn contextual_kind(k: K) -> bool {
     matches!(
         k,
-        K::State | K::Linear | K::Copy | K::Affine | K::With | K::Eff | K::Effect | K::Handle
+        K::State
+            | K::Linear
+            | K::Copy
+            | K::Affine
+            | K::With
+            | K::Eff
+            | K::Effect
+            | K::Handle
+            | K::Reap
+            | K::Escrow
     )
 }
 
@@ -627,6 +636,7 @@ fn parse_module_profile(
         record_fields: Default::default(),
         generator_suspensions: None,
         generator_nodes: 0,
+        inline_generics: vec![],
         new_constants: vec![],
         pending_bounds: vec![],
         limits,
@@ -814,6 +824,8 @@ struct Parser<'a> {
     /// The number of suspensions in the current generator, if any.
     generator_suspensions: Option<usize>,
     generator_nodes: usize,
+    // The lifted constructor must bind the same type and row variables as its use.
+    inline_generics: Vec<Generic>,
     new_constants: Vec<(String, bool)>,
     /// Trait bounds read by the latest `generics` call (`[T: Trait]`).
     pending_bounds: Vec<TraitBoundSyntax>,
@@ -1244,6 +1256,7 @@ impl<'a> Parser<'a> {
             K::Inout => Pass::Inout,
             K::Sink => Pass::Sink,
             K::Out => Pass::Out,
+            K::Escrow => Pass::Escrow,
             _ => return (Pass::In, false),
         };
         self.bump_token();
@@ -1400,10 +1413,17 @@ impl<'a> Parser<'a> {
         self.expect(K::RBracket);
         out
     }
-    fn fields(&mut self, cli: bool) -> Vec<Field> {
+    fn fields(&mut self, cli: bool, owner: Option<(&str, &[Generic])>) -> Vec<Field> {
         let mut out = vec![];
         self.expect(K::LBrace);
         while !self.at(K::RBrace) && !self.at(K::Eof) {
+            if let Some((name, generics)) = owner
+                && self.at(K::Reap)
+                && self.nth(1) == K::LParen
+            {
+                self.reap_decl(name, generics);
+                break;
+            }
             // `pub` is contextual: `pub: T` remains a field named `pub`.
             if self.at_word(0, "pub")
                 && ((self.nth(1) == K::Lower && self.nth(2) == K::Colon)
@@ -1473,6 +1493,42 @@ impl<'a> Parser<'a> {
         }
         self.expect(K::RBrace);
         out
+    }
+    // Keep compensation bodies in the ordinary function pipeline, including
+    // source mapping, generic substitution, type checking and code generation.
+    fn reap_decl(&mut self, owner: &str, generics: &[Generic]) {
+        let start = self.start();
+        self.expect(K::Reap);
+        self.expect(K::LParen);
+        let mark = self.bound_values.mark();
+        if !self.at(K::Sink) || self.nth(1) != K::SelfKw {
+            self.error("a reap declaration must begin with 'sink self'");
+        }
+        let mut params = self.params(K::RParen);
+        self.expect(K::RParen);
+        if let Some(receiver) = params.first_mut() {
+            if receiver.ty != Type::Infer || !receiver.projections.is_empty() {
+                self.error("expected unannotated 'sink self' in reap");
+            }
+            receiver.ty = Type::Named(
+                owner.into(),
+                generics.iter().map(|g| Type::named(&g.name)).collect(),
+            );
+        }
+        self.bind_generator_parameters(&params);
+        let effects = self.effects();
+        let body = self.block();
+        self.bound_values.restore(mark);
+        self.extra_items.push(Item::Function(Box::new(Function {
+            name: format!("{REAP_PREFIX}{owner}"),
+            generics: generics.to_vec(),
+            fip: false,
+            params,
+            result: Type::unit(),
+            effects,
+            body: Some(body),
+            span: start..self.end(),
+        })));
     }
     fn ghost_field_ahead(&self, at: usize) -> bool {
         self.at_zero(at)
@@ -1963,7 +2019,7 @@ impl<'a> Parser<'a> {
                     self.error("@cli must precede a non-generic struct");
                 }
                 self.own_type_bounds(&name);
-                let fields = self.fields(cli);
+                let fields = self.fields(cli, Some((&name, &generics)));
                 if !derive_requests.is_empty() {
                     let self_ty = Type::Named(
                         name.clone(),
@@ -2027,7 +2083,7 @@ impl<'a> Parser<'a> {
                     let name = self.upper();
                     let named = self.at(K::LBrace);
                     let fields = if named {
-                        self.fields(false)
+                        self.fields(false, None)
                     } else if self.eat(K::LParen) {
                         let mut fields = vec![];
                         while !self.at(K::RParen) && !self.at(K::Eof) {
@@ -2161,7 +2217,7 @@ impl<'a> Parser<'a> {
                         }
                         self.generator_function(start, Some((&ty, &generics)))
                     } else {
-                        self.method()
+                        self.method(&generics)
                     });
                 }
                 self.expect(K::RBrace);
@@ -2330,7 +2386,7 @@ impl<'a> Parser<'a> {
                 self.error("expected a quotient method after its attributes");
                 break;
             }
-            let mut method = self.method();
+            let mut method = self.method(&generics);
             if !attributes.is_empty() {
                 has_attributes = true;
                 method.span.start = start;
@@ -2476,7 +2532,7 @@ impl<'a> Parser<'a> {
                 && (self.nth(1) == K::Fn || (self.nth(1) == K::At && self.at_word(2, "fip"))))
             || (self.at(K::At) && self.at_word(1, "fip"))
     }
-    fn method(&mut self) -> Function {
+    fn method(&mut self, impl_generics: &[Generic]) -> Function {
         let start = self.start();
         let mut fip = self.fip_attr();
         let public = self.at_word(0, "pub")
@@ -2490,7 +2546,10 @@ impl<'a> Parser<'a> {
         if fip && !self.at(K::Fn) {
             self.error("@fip may only annotate a fn declaration");
         }
+        let outer = self.inline_generics.len();
+        self.inline_generics.extend_from_slice(impl_generics);
         let mut function = self.function(false, fip);
+        self.inline_generics.truncate(outer);
         if public || fip {
             function.span.start = start;
         }
@@ -2525,7 +2584,11 @@ impl<'a> Parser<'a> {
             self.expect(K::Semi);
             None
         } else {
-            Some(self.block())
+            let outer = self.inline_generics.len();
+            self.inline_generics.extend_from_slice(&generics);
+            let body = self.block();
+            self.inline_generics.truncate(outer);
+            Some(body)
         };
         self.row_names = old_rows;
         self.bound_values.restore(old_values);
@@ -2672,7 +2735,7 @@ impl<'a> Parser<'a> {
             let ghost = (self.at_zero(0)
                 || matches!(
                     self.nth(1),
-                    K::Lower | K::SelfKw | K::In | K::Inout | K::Out | K::Sink
+                    K::Lower | K::SelfKw | K::In | K::Inout | K::Out | K::Sink | K::Escrow
                 ))
                 && self.eat_ghost_type_modifier();
             let (outer_pass, outer_explicit) = self.pass();
@@ -3554,7 +3617,7 @@ impl<'a> Parser<'a> {
                 });
             } else if self.at_method() {
                 let mark = self.trait_bounds.len();
-                methods.push(self.method());
+                methods.push(self.method(&generics));
                 self.unsupported_owned(mark);
             } else {
                 self.error("expected 'type' or 'fn' in an impl or model");
@@ -5181,7 +5244,7 @@ impl<'a> Parser<'a> {
             let start = self.start();
             let ghost = self.ghost_expression_starts()
                 || (self.at_word(0, "ghost")
-                    && matches!(self.nth(1), K::In | K::Inout | K::Out | K::Sink));
+                    && matches!(self.nth(1), K::In | K::Inout | K::Out | K::Sink | K::Escrow));
             if ghost {
                 self.trivia();
                 self.builder.start_node(GHOST_ARG_MODIFIER);

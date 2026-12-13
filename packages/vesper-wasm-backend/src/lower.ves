@@ -101,7 +101,7 @@ pub const OP_I64_GT_U: u8 = 86;
 const OP_I64_LE_S: u8 = 87;
 const OP_I64_LE_U: u8 = 88;
 const OP_I64_GE_S: u8 = 89;
-const OP_I64_GE_U: u8 = 90;
+pub const OP_I64_GE_U: u8 = 90;
 const OP_F32_EQ: u8 = 91;
 const OP_F64_EQ: u8 = 97;
 const OP_F64_NE: u8 = 98;
@@ -113,12 +113,12 @@ const OP_I32_OR: u8 = 114;
 const OP_I64_CLZ: u8 = 121;
 pub const OP_I64_ADD: u8 = 124;
 pub const OP_I64_SUB: u8 = 125;
-const OP_I64_MUL: u8 = 126;
+pub const OP_I64_MUL: u8 = 126;
 const OP_I64_DIV_S: u8 = 127;
 const OP_I64_DIV_U: u8 = 128;
 const OP_I64_REM_S: u8 = 129;
 const OP_I64_REM_U: u8 = 130;
-const OP_I64_AND: u8 = 131;
+pub const OP_I64_AND: u8 = 131;
 const OP_I64_OR: u8 = 132;
 const OP_I64_XOR: u8 = 133;
 const OP_I64_SHL: u8 = 134;
@@ -260,10 +260,11 @@ const INVALID_RANGE_PATTERN: u64 = 642;
 
 // Callable block slots.
 // Cells and value aggregates use one i64 slot per value.
-const ABI_SLOT_BYTES: u64 = 8;
+pub const ABI_SLOT_BYTES: u64 = 8;
 // The payload of an exclusively borrowed erased stream follows its variant tag.
 pub const STREAM_UPDATE_PAYLOAD: Str = "$wasm_stream_update";
 const CALL_ARG_WORDS: u64 = 4;
+const CALL_FIRST_ROOT: u64 = CALL_FIRST_VALUE + 1;
 const STREAM_STORAGE_PREFIX: Str = "$WasmStream";
 const STREAM_UPDATE_ARITY: u64 = 2;
 const STREAM_UPDATE_ARITY_SITE: u64 = 643;
@@ -1548,7 +1549,7 @@ impl L {
             let node = self.ctx.types.node(field_ty);
             if shape.kind != SH_SCALAR
                 && shape.kind != SH_FUNCTION
-                && !(node.kind == TyKind::Named && node.name == self.ctx.known.region_box)
+                && !(node.kind == TyKind::Named && self.ctx.known.region_handle(node.name))
             {
                 let copy_idx = self.copy_fn(field_ty);
                 code.get(field_value);
@@ -1910,8 +1911,13 @@ impl L {
         }
         self.cur_fn.values.resize(info.value_count, 0);
         let mut mode: u8 = 255;
+        let mut first_borrow = NONE64;
         if inst.role == R_OP_CLAUSE {
             let clause = self.plan.clause_of(inst.handler, inst.op);
+            let effect = self.plan.handler(inst.handler).effect_name;
+            if contains32(in self.plan.slot_effects, effect) {
+                first_borrow = clause.cap_count;
+            }
             self.cur_fn.resume = clause.resume;
             self.cur_fn.clause_handler = inst.handler;
             mode = clause.mode;
@@ -1922,7 +1928,9 @@ impl L {
             if param.name == self.cur_fn.resume {
                 continue;
             }
-            let cell = param.pass == TyPass::Inout || inst.role == R_HANDLER_BODY;
+            let cell = param.pass == TyPass::Inout
+                || inst.role == R_HANDLER_BODY
+                || (i >= first_borrow && param.pass == TyPass::In);
             self.cur_fn.names.push(NameSlot { name: param.name, local: index, cell: cell });
             index = wrapping_add(index, 1);
         }
@@ -2272,6 +2280,41 @@ impl L {
 
     // ----- the block graph ---------------------------------------------------
 
+    // Allocate before branching. A resumed body can assign the place in a
+    // different block and its clause can inspect it after the body returns.
+    fn reserve_operation_slots(inout self, operands: u64) eff [Fail[WErr]] {
+        let callee = n32(self.ctx.ir.word(operands));
+        let (effect, _operation) = self.split_op(callee);
+        if !contains32(in self.plan.slot_effects, effect) {
+            return;
+        }
+        let count = self.ctx.ir.word(inc(operands));
+        for i in 0..count {
+            let root_at = add(add(operands, CALL_FIRST_ROOT), wrapping_mul(i, CALL_ARG_WORDS));
+            let root = self.ctx.ir.word(root_at);
+            let path = self.ctx.ir.word(inc(root_at));
+            if root == 0 || !self.whole_operation_argument(path) {
+                continue;
+            }
+            let name = n32(wrapping_sub(root, 1));
+            let index = self.slot_index(name);
+            if index == NONE64 {
+                continue;
+            }
+            let slot = self.name_slot(name);
+            if !slot.cell {
+                let cell = self.alloc_block(ABI_SLOT_BYTES);
+                self.store(cell, 0, slot.local);
+                self.cur_fn.names.try_set(index, NameSlot { name, local: cell, cell: true });
+            }
+        }
+    }
+
+    // Place IR may allocate a distinct empty path at each use of a root.
+    fn whole_operation_argument(in self, path: u64) -> bool {
+        path == 0 || (self.plan.slot_effects.len() != 0 && self.ctx.ir.program.path(path).n == 0)
+    }
+
     fn body(inout self, inout refusal: ChunkSeq[u8]) eff [Fail[WErr]] {
         let fn_index = self.cur_fn.inst.fn_index;
         let row = self.ctx.ir.program.function(fn_index);
@@ -2293,6 +2336,9 @@ impl L {
                 let op = self.ctx.ir.program.inst(add(blk.i0, ii)).op;
                 if op == Op::Loop {
                     loops = true;
+                } else if op == Op::Call && self.plan.slot_effects.len() != 0 {
+                    let operands = self.ctx.ir.program.inst(add(blk.i0, ii)).a;
+                    self.reserve_operation_slots(operands);
                 }
             }
         }
@@ -2978,6 +3024,14 @@ impl L {
         self.cur_fn.code.tee(boundary);
         self.cur_fn.code.get(mark);
         self.cur_fn.code.op(OP_I64_GT_U);
+        // A buffer above the heap cursor is not allocated yet (a caller
+        // may reset the heap below data it still reads). Its end must not
+        // raise the mark above the cursor, or the next rewind would move the
+        // cursor up past that data.
+        self.cur_fn.code.get(boundary);
+        self.cur_fn.code.global_get(self.heap);
+        self.cur_fn.code.op(OP_I64_LE_U);
+        self.cur_fn.code.op(OP_I32_AND);
         self.cur_fn.code.open(OP_IF);
         self.cur_fn.code.get(boundary);
         self.cur_fn.code.set(mark);
@@ -4753,7 +4807,7 @@ impl L {
                 continue;
             }
             let root_sym = n32(wrapping_sub(root, 1));
-            if path == 0 {
+            if self.whole_operation_argument(path) {
                 let slot_idx = self.slot_index(root_sym);
                 if slot_idx != NONE64 {
                     let slot = self.name_slot(root_sym);
@@ -4983,8 +5037,31 @@ impl L {
             }
         }
         let mut cells = ChunkSeq::new[Cell]();
-        let vals = self.call_args(inc(operands), in passes, in tys, inout cells);
+        let mut vals = self.call_args(inc(operands), in passes, in tys, inout cells);
         let n_args = self.ctx.ir.word(inc(operands));
+        if contains32(in self.plan.slot_effects, ename) {
+            for i in 0..n_args {
+                if u8_at(in passes, i) != TyPass::In {
+                    continue;
+                }
+                let root_at = add(add(operands, CALL_FIRST_ROOT), wrapping_mul(i, CALL_ARG_WORDS));
+                let root = self.ctx.ir.word(root_at);
+                if root != 0 && self.whole_operation_argument(self.ctx.ir.word(inc(root_at))) {
+                    let name = n32(wrapping_sub(root, 1));
+                    if self.slot_index(name) != NONE64 {
+                        let slot = self.name_slot(name);
+                        if slot.cell {
+                            vals.try_set(i, slot.local);
+                            continue;
+                        }
+                    }
+                }
+                // A temporary has no caller place to update.
+                let cell = self.alloc_block(ABI_SLOT_BYTES);
+                self.store(cell, 0, u32_at(in vals, i));
+                vals.try_set(i, cell);
+            }
+        }
         let targs_at = add(add(operands, 2), wrapping_mul(n_args, 4));
         let n_targs = self.ctx.ir.word(targs_at);
         let mut types = ChunkSeq::new[u32]();
@@ -5610,6 +5687,11 @@ impl L {
         if handler_row.cps {
             let record = self.local();
             emit_pending_resumes(inout self.cur_fn.code, self.abort, frame, r#out, record, hfns);
+            // A suspended clause can write its inout argument after the
+            // body returns. Commit these writes before leaving the handler.
+            if contains32(in self.plan.slot_effects, handler_row.effect_name) {
+                self.writeback_handler_cells(in cells, in cell_slots);
+            }
         }
         self.abort_check();
         r#out
@@ -7236,23 +7318,15 @@ impl L {
             self.cur_fn.code.get(in_bounds);
             self.cur_fn.code.op(OP_I32_WRAP_I64);
             self.cur_fn.code.open(OP_IF);
-            for i in 0..bytes {
-                // Byte `i` of the value, low first; `big` stores it at the
-                // mirrored offset.
+            if big {
+                self.wide_store_big(addr, val, bytes);
+            } else {
+                // Wasm memory is little-endian and allows unaligned access,
+                // so one store writes the whole value.
                 self.cur_fn.code.get(addr);
                 self.cur_fn.code.addr();
                 self.cur_fn.code.get(val);
-                self.cur_fn.code.u64_const(wrapping_mul(i, 8));
-                self.cur_fn.code.op(OP_I64_SHR_U);
-                self.cur_fn.code.mem(
-                    OP_I64_STORE8,
-                    0,
-                    if big {
-                        wrapping_sub(wrapping_sub(bytes, 1), i)
-                    } else {
-                        i
-                    }
-                );
+                self.cur_fn.code.mem(wide_store_op(bytes), UNALIGNED, 0);
             }
             self.cur_fn.code.op(OP_END);
             if total {
@@ -7270,22 +7344,13 @@ impl L {
         self.cur_fn.code.get(in_bounds);
         self.cur_fn.code.op(OP_I32_WRAP_I64);
         self.cur_fn.code.open(OP_IF);
-        for i in 0..bytes {
-            self.cur_fn.code.get(val);
+        if big {
+            self.wide_load_big(addr, val, bytes);
+        } else {
+            // One little-endian load, as for the store above.
             self.cur_fn.code.get(addr);
             self.cur_fn.code.addr();
-            self.cur_fn.code.mem(
-                OP_I64_LOAD8_U,
-                0,
-                if big {
-                    wrapping_sub(wrapping_sub(bytes, 1), i)
-                } else {
-                    i
-                }
-            );
-            self.cur_fn.code.u64_const(wrapping_mul(i, 8));
-            self.cur_fn.code.op(OP_I64_SHL);
-            self.cur_fn.code.op(OP_I64_OR);
+            self.cur_fn.code.mem(wide_load_op(bytes), UNALIGNED, 0);
             self.cur_fn.code.set(val);
         }
         self.cur_fn.code.op(OP_END);
@@ -7301,6 +7366,67 @@ impl L {
             self.cur_fn.code.get(val);
             self.cur_fn.code.set(dest);
         }
+    }
+
+    // A big-endian wide store: byte `i` of `val`, low first, at the
+    // mirrored offset (wasm has no byte swap).
+    fn wide_store_big(inout self, addr: u32, val: u32, bytes: u64) {
+        for i in 0..bytes {
+            self.cur_fn.code.get(addr);
+            self.cur_fn.code.addr();
+            self.cur_fn.code.get(val);
+            self.cur_fn.code.u64_const(wrapping_mul(i, BITS_PER_BYTE));
+            self.cur_fn.code.op(OP_I64_SHR_U);
+            self.cur_fn.code.mem(OP_I64_STORE8, UNALIGNED, wrapping_sub(wrapping_sub(bytes, 1), i));
+        }
+    }
+
+    // A big-endian wide load into `val`, which holds 0: the bytes from the
+    // last, each shifted into place.
+    fn wide_load_big(inout self, addr: u32, val: u32, bytes: u64) {
+        for i in 0..bytes {
+            self.cur_fn.code.get(val);
+            self.cur_fn.code.get(addr);
+            self.cur_fn.code.addr();
+            self.cur_fn
+                .code
+                .mem(OP_I64_LOAD8_U, UNALIGNED, wrapping_sub(wrapping_sub(bytes, 1), i));
+            self.cur_fn.code.u64_const(wrapping_mul(i, BITS_PER_BYTE));
+            self.cur_fn.code.op(OP_I64_SHL);
+            self.cur_fn.code.op(OP_I64_OR);
+            self.cur_fn.code.set(val);
+        }
+    }
+}
+
+// A memory access's alignment hint (log2 bytes): a wide access may sit at
+// any byte offset.
+const UNALIGNED: u64 = 0;
+const BITS_PER_BYTE: u64 = 8;
+// The widths of `read_u16_le` and the rest of the wide accesses.
+const WIDE_U16_BYTES: u64 = 2;
+const WIDE_U32_BYTES: u64 = 4;
+const WIDE_U64_BYTES: u64 = 8;
+
+// The little-endian load of a 2, 4 or 8 byte wide read, zero-extended.
+fn wide_load_op(bytes: u64) -> u8 {
+    if bytes == WIDE_U16_BYTES {
+        OP_I64_LOAD16_U
+    } else if bytes == WIDE_U32_BYTES {
+        OP_I64_LOAD32_U
+    } else {
+        OP_I64_LOAD
+    }
+}
+
+// The little-endian store of a 2, 4 or 8 byte wide write.
+fn wide_store_op(bytes: u64) -> u8 {
+    if bytes == WIDE_U16_BYTES {
+        OP_I64_STORE16
+    } else if bytes == WIDE_U32_BYTES {
+        OP_I64_STORE32
+    } else {
+        OP_I64_STORE
     }
 }
 
@@ -7325,11 +7451,11 @@ fn tramp_operands(inout code: Code, ncaps: u64, arity: u64, caps: u32) {
 fn wide_bytes(k: u64) -> u64 {
     let width_index = wrapping_shr_u64(k, 3);
     if width_index == 0 {
-        2
+        WIDE_U16_BYTES
     } else if width_index == 1 {
-        4
+        WIDE_U32_BYTES
     } else {
-        8
+        WIDE_U64_BYTES
     }
 }
 
