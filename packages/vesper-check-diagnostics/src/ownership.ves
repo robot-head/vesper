@@ -341,6 +341,20 @@ fn call_type_is_hole(in ck: Ck, ex: Ex) -> bool {
 // The pass of argument `i` of the call `ex`.
 fn arg_pass(inout ck: Ck, ex: Ex, i: u64, arg: Arg) -> u8 {
     let callee = ck.ex(ex.x);
+    // An unqualified call can resolve to a local function value even
+    // when the module has a helper with the same name. Its own checked
+    // signature determines which arguments it borrows.
+    if callee.kind == E_NAME && ex_site(in ck, ex.x) != NONE64 {
+        let ty = ex_type(in ck, ex.x);
+        if ty != NONE32 && ck.ctx.types.node(ty).kind == TyKind::Fn {
+            if arg.explicit {
+                return arg.pass;
+            }
+            if i < widen_u64(ck.ctx.types.node(ty).n) {
+                return ck.ctx.types.param_pass(ty, i);
+            }
+        }
+    }
     // A slice store lends its slice `inout` even where the source says
     // otherwise (`vector_slice_io`: E0308 rejects the spelling).
     if i == 0
@@ -470,6 +484,111 @@ fn lent_param(
     false
 }
 
+// A literal directly supplied to a resolved, unprojected, non-copy
+// function parameter passed `in` is lent for the duration of this call
+// (§4.2). A local callable with the same spelling, an escaping literal
+// or a sink argument does not prove that lifetime.
+fn lent_literal_call(in ck: Ck, literal: u32) -> u32 {
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if ck.ex_kind(id) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(id);
+        for k in 0..widen_u64(call.n) {
+            let arg = arg_at(in ck, wrapping_add(widen_u64(call.a), k));
+            if arg.expr != literal {
+                continue;
+            }
+            let callee = ck.ex(call.x);
+            if callee.kind != E_NAME
+                || ex_site(in ck, call.x) != NONE64
+                || (arg.explicit && arg.pass != P_IN)
+            {
+                return NONE32;
+            }
+            let f = fn_index(in ck, callee.x);
+            if f == NONE32 || param_pass(in ck, f, k) != P_IN {
+                return NONE32;
+            }
+            let sig = ck.fsig(f);
+            let param = ck.param(wrapping_add(widen_u64(sig.param_start), k));
+            if param.projections != 0 || param.ty == NONE32 {
+                return NONE32;
+            }
+            let ty = ck.ctx.types.node(param.ty);
+            if ty.kind == TyKind::Fn && ty.mode != TyMode::Copy {
+                return id;
+            }
+            return NONE32;
+        }
+    }
+    NONE32
+}
+
+// A borrowed callback may be called from a lent literal. Prove each
+// occurrence is a direct call of this exact parameter, and exclude a
+// competing use in the enclosing call or capture by a nested closure.
+fn lent_callback_read(
+    in ck: Ck,
+    in user: ChunkSeq[u8],
+    in spans: ChunkSeq[u64],
+    in uses: NameUses,
+    literal: u32,
+    name: u32
+) -> bool {
+    let closure = ck.ex(literal);
+    let (lo, hi) = function_at(in spans, closure.start);
+    let mut site = NONE64;
+    for i in 0..ck.params.len() {
+        let p = ck.param(i);
+        if p.start < lo || p.end > hi || p.name != name || !marked(in user, wrapping_u32(i)) {
+            continue;
+        }
+        if site != NONE64 || p.pass != P_IN || p.projections != 0 || p.ty == NONE32 {
+            return false;
+        }
+        let ty = ck.ctx.types.node(p.ty);
+        if ty.kind != TyKind::Fn || ty.mode == TyMode::Copy {
+            return false;
+        }
+        site = p.start;
+    }
+    if site == NONE64 {
+        return false;
+    }
+    let parent = lent_literal_call(in ck, literal);
+    if parent == NONE32 {
+        return false;
+    }
+    let call = ck.ex(parent);
+    for i in 0..ck.exs.len() {
+        let id = wrapping_u32(i);
+        if id != literal
+            && (ck.ex_kind(id) == E_CLOSURE || ck.ex_kind(id) == E_HANDLE)
+            && within(ck.ex(id), closure)
+        {
+            return false;
+        }
+    }
+    let mut found = false;
+    let mut id = uses.heads.try_get(widen_u64(name)).unwrap_or(NONE32);
+    while id != NONE32 {
+        let occurrence = ck.ex(id);
+        if within(occurrence, call) {
+            if !within(occurrence, closure)
+                || ex_site(in ck, id) != site
+                || call_of_callee(in ck, id) == NONE32
+            {
+                return false;
+            }
+            found = true;
+        }
+        id = u32_at(in uses.next, widen_u64(id));
+    }
+    found
+}
+
 // The call whose callee is the expression `e`, or NONE32.
 fn call_of_callee(in ck: Ck, e: u32) -> u32 {
     for i in 0..ck.exs.len() {
@@ -573,8 +692,57 @@ fn borrowed_position(inout ck: Ck, e: u32) -> bool {
     false
 }
 
-// A lent element is an implicit borrowed parameter. A direct move to a
-// sink reports E0305 at the use and points back to the loop pattern.
+// The complete place moved to a local binding. A field read has a
+// type on the last projection, not necessarily on the root expression.
+fn lent_initializer(inout ck: Ck, root: u32) -> u32 {
+    for i in 0..ck.stmts.len() {
+        if let Option::Some(stmt) = ck.stmts.try_get(i) {
+            if !stmt.is_let || ck.pats.pat(stmt.pat).kind != PAT_BIND {
+                continue;
+            }
+            let mut at = stmt.value;
+            while ck.ex_kind(at) == E_FIELD {
+                at = ck.ex(at).x;
+            }
+            if at == root {
+                let ty = ex_type(in ck, stmt.value);
+                if ty != NONE32 && mode_at(inout ck, ty, ck.ex(at).start) == TyMode::Affine {
+                    return stmt.value;
+                }
+            }
+        }
+    }
+    NONE32
+}
+
+// Only a resolved inout receiver proves a write. The conservative
+// receiver_pass fallback for an unknown builtin is not evidence.
+fn lent_receiver_write(inout ck: Ck, root: u32) -> bool {
+    let ty = ex_type(in ck, root);
+    if ty == NONE32 {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind != E_CALL {
+            continue;
+        }
+        let callee = ck.ex(call.x);
+        if callee.kind == E_FIELD && callee.x == root {
+            let resolved = answered_function(in ck, call.start, call.end);
+            let method = if resolved != NONE32 {
+                resolved
+            } else {
+                inherent_index(inout ck, ty, callee.y)
+            };
+            return method != NONE32 && param_pass(in ck, method, 0) == P_INOUT;
+        }
+    }
+    false
+}
+
+// A lent element is an implicit shared parameter. Its declaration
+// span is the loop pattern for both moves (E0305) and writes (E0307).
 fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind]) -> bool {
     let binding = match ck.pat_extras.try_get(widen_u64(ex.y)) {
         Option::Some(x) => x,
@@ -601,13 +769,30 @@ fn lent_uses_ok(inout ck: Ck, ex: Ex, body: Ex, inout found: ChunkSeq[FailUnwind
             return false;
         }
         if !borrowed_position(inout ck, wrapping_u32(i)) {
-            if access_pass(inout ck, wrapping_u32(i)) != P_SINK
+            let index = wrapping_u32(i);
+            let site = ex_site(in ck, index);
+            if (site != NONE64 && site != binding.start)
                 || bound_inside(in ck, name, NONE64, body.start, body.end)
                 || named_after(in ck, name, occurrence.end, body.end)
             {
                 return false;
             }
-            found.push(borrowed_move_finding(occurrence, name, binding.start, binding.end));
+            let pass = access_pass(inout ck, index);
+            if pass == P_SINK {
+                found.push(borrowed_move_finding(occurrence, name, binding.start, binding.end));
+            } else if pass == P_INOUT && lent_receiver_write(inout ck, index) {
+                let mut write = borrowed_move_finding(occurrence, name, binding.start, binding.end);
+                write.kind = FINDING_SHARED_WRITE;
+                found.push(write);
+            } else {
+                let place = lent_initializer(inout ck, index);
+                let mut path = ChunkSeq::new[u32]();
+                if place == NONE32 || place_of(in ck, place, inout path) != name {
+                    return false;
+                }
+                let full = place_name(inout ck, name, in path);
+                found.push(borrowed_move_finding(ck.ex(place), full, binding.start, binding.end));
+            }
             moved = true;
         }
     }
@@ -3928,11 +4113,12 @@ pub fn maybe_ownership_error(
         if ex.kind == E_CALL {
             // Calling an affine or linear function value consumes it
             // (E0303 on a second call): a move of the binding, which the
-            // checks below skip for callees.
+            // checks below skip for callees. A lexical callee still
+            // consumes its own binding when it shadows a global function.
             let callee = ck.ex(ex.x);
             if callee.kind == E_NAME
                 && callee.y == 0
-                && fn_index(in ck, callee.x) == NONE32
+                && (fn_index(in ck, callee.x) == NONE32 || ex_site(in ck, ex.x) != NONE64)
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Copy
                 && mode_at(inout ck, ex_type(in ck, ex.x), callee.start) != TyMode::Linear
                 && !lent_param(inout ck, in user, in spans, callee.start, callee.x)
@@ -4024,13 +4210,26 @@ pub fn maybe_ownership_error(
             }
             mark(inout borrowed, ex.x);
             mark(inout borrowed, iterated_place(in ck, ex.x));
+        } else if ex.kind == E_FOR && ck.ex(ex.x).kind == E_NAME {
+            // A sequence or slice place is read by borrow even when the
+            // pattern cannot bind its elements. Core typing reports E0213
+            // there. A stream still moves into the loop.
+            let ty = ex_type(in ck, ex.x);
+            if ty != NONE32
+                && is_seq_or_slice(in ck, ty)
+                && !streams_iter(in ck, ck.ex(ex.x).start)
+            {
+                mark(inout borrowed, ex.x);
+            }
         } else if ex.kind == E_INDEX {
             mark(inout borrowed, ex.x);
         } else if ex.kind == E_CLOSURE {
             // E0310: a captured borrowed parameter.
             for k in 0..widen_u64(ex.n) {
                 let name = u32_at(in ck.closure_free, wrapping_add(widen_u64(ex.b), k));
-                if borrowed_param(inout ck, in user, in spans, ex.start, name, true, true) {
+                if borrowed_param(inout ck, in user, in spans, ex.start, name, true, true)
+                    && !lent_callback_read(in ck, in user, in spans, in uses, wrapping_u32(i), name)
+                {
                     return OWNERSHIP_CAPTURE;
                 }
             }

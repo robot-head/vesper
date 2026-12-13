@@ -25,13 +25,14 @@ use @vesper/check-diagnostics::generators::{ShellLowering, lower_shells};
 use @vesper/check-lower-input::{
     TensorModule, checked_all, checked_all_of, checked_all_for_graph, emit_ir_input_words_of,
     lean_lower_input_words_lowered_of, lean_lower_input_words_of, lean_lower_input_words_pact,
-    optimizer_types, optimizer_types_pact, pact_lowering_module, pact_with_module,
-    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lower_input_words_of, tensor_diagnostics_debug,
-    tensor_module_of
+    optimizer_types, optimizer_types_pact, pact_lowering_module, pact_with_module, recheck_pact_run,
+    TYPING_DETAIL_BASE, optimizer_types_lowered, run_lower_input_words_of,
+    run_lower_input_words_pact, tensor_diagnostics_debug, tensor_module_of
 };
 use @vesper/check-collect::{
     TYPING_BOUNDS, TYPING_CONFORMANCE, TYPING_GENERATOR, TYPING_MODEL_USES, TYPING_OTHER_FRONTEND,
-    TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined_with_lowered_generators
+    TYPING_TRAIT, decls_bytes_of, has_generator, name_text, typing_declined,
+    typing_declined_with_lowered_generators
 };
 use @vesper/check-data::names::{GENERATED_PRELUDE_FILE};
 use @vesper/check-data::input::{Reader, read_ctx};
@@ -45,7 +46,7 @@ use super::interface::{interface_projections};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/optimize::{optimize_checked};
-use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at};
+use @vesper/ast::{Ast, StmtNode, ast_clone_in_heap, none, type_at, DYN_TYPE_NAME, TYPE_NAMED};
 use @vesper/ast::lower::{lower_source};
 use @vesper/ast::words::{WordReader, put_ast_words, read_ast_words, word_reader};
 use @vesper/driver::{format_unlocated_error, localize_diagnostics_stream, package_diagnostics_json};
@@ -1041,18 +1042,77 @@ pub fn dh_run_pure_value(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
     run_program_with(inout s, false, true, false)
 }
 
+// A package can need Pact through an imported conformance or bounded
+// helper even when the entry has no generics. Use the checked module and
+// the source its spans index together, including after an AST rewrite.
+fn pact_package_run(in s: HostSession) -> Option[(String, Ast, ChunkSeq[u64])] {
+    if !s.packaged || s.include_tests {
+        return Option::None;
+    }
+    let text = session_text(in s)?;
+    match s.merged.try_get(0) {
+        Option::Some(a) => pact_run_of(in text.as_str(), in a, s.ast_optimize),
+        Option::None => Option::None,
+    }
+}
+
+fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, ChunkSeq[u64])] {
+    if !typing_declined(in text, in a) || has_generator(in a) {
+        return Option::None;
+    }
+    // The interpreter does not implement dynamic dispatch. A field read
+    // in its place would execute a different program.
+    if let Option::Some(symbol) = a.names.lookup(in DYN_TYPE_NAME) {
+        for i in 0..a.types.len() {
+            let ty = type_at(in a, wrapping_u32(i));
+            if ty.kind == TYPE_NAMED && ty.a == symbol.id() {
+                return Option::None;
+            }
+        }
+    }
+    let first = pact_lowering_module(in text, in a)?;
+    let resolved = if optimize {
+        let typed = optimizer_types_pact(in first)?;
+        let (optimized, changed) = optimize_checked(
+            sink typed.ast,
+            in typed.codes,
+            in typed.inferred
+        );
+        if changed {
+            recheck_pact_run(in first, in optimized, text.len())?
+        } else {
+            first
+        }
+    } else {
+        first
+    };
+    let words = run_lower_input_words_pact(in resolved)?;
+    Option::Some((resolved.text, resolved.module, words))
+}
+
 fn run_program_with(
     inout s: HostSession,
     print: bool,
     pure: bool,
     observe: bool
 ) -> i64 eff [Ffi[StdFs]] {
-    let (text, parsed) = match lowering_module(in s) {
-        Lowering::LowerModule(text, parsed) => (text, parsed),
-        Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+    let elaborated = if pure {
+        Option::None
+    } else {
+        pact_package_run(in s)
     };
-    let words = run_lower_input_words_of(in text.as_str(), in parsed);
+    let (text, parsed, words) = match elaborated {
+        Option::Some(run) => run,
+        Option::None => {
+            let (text, parsed) = match lowering_module(in s) {
+                Lowering::LowerModule(text, parsed) => (text, parsed),
+                Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
+                Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+            };
+            let words = run_lower_input_words_of(in text.as_str(), in parsed);
+            (text, parsed, words)
+        },
+    };
     // The collected world gives the entry's error; a module it declines (an
     // unused trait, say) gives it from the lowering below.
     let mut entry_checked = false;
@@ -2717,6 +2777,20 @@ pub fn dh_write(inout s: HostSession, in text: Slice[u8]) -> i64 eff [Ffi[StdFs]
 }
 
 test {
+    fn test_package_run_uses_checked_pact_calls_in_both_modes() -> bool {
+        let source = "fn lesser[T: mod copy + Ord](a: T, b: T) -> T { match b.cmp(a) { Less => b, _ => a, } } copy struct Point { x: u64 } fn sample(in points: Slice[Point]) -> u64 { match points.try_get(0) { Option::Some(p) => p.x, Option::None => 0, } } pub fn main() -> i32 { 0 }";
+        let parsed = lower_source(in source);
+        for i in 0..2 {
+            match pact_run_of(in source, in parsed.ast, i == 1) {
+                Option::Some((_, _, words)) if words.try_get(0)
+                    == Option::Some(INPUT_PRODUCED) =>
+                {},
+                _ => return false,
+            }
+        }
+        true
+    }
+
     fn graph_test_bytes(inout bytes: ChunkSeq[u8], in value: Str) {
         put_len_bytes(inout bytes, in value.as_bytes());
         let rem = bytes.len() % WORD_BYTES;

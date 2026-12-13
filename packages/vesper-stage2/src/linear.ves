@@ -44,7 +44,7 @@ use self::handler_rows::{is_capability_effect};
 use self::region_flow::{builtin_region};
 use self::region_signatures::{has_region};
 use self::traits::{split_last_colon};
-use self::typecheck::{find_eop};
+use self::typecheck::{effect_with_label, find_eop};
 use self::vcl_decls::{vcl_decl, vcl_decl_count};
 
 const NONE32: u32 = 4294967295;
@@ -2181,7 +2181,16 @@ fn transparent_resumption_handler(
         return false;
     }
     let mut checked = ChunkSeq::new[u32]();
-    if !resumptive_expression(inout c, in a, handler.body, inout checked, 0, NONE32, NONE32) {
+    if !resumptive_expression(
+        inout c,
+        in a,
+        handler.body,
+        inout checked,
+        0,
+        NONE32,
+        NONE32,
+        NONE32
+    ) {
         return false;
     }
     let (captures, known) = expression_free_names(in a, in c.names, inout lc.free_names, id);
@@ -2234,7 +2243,7 @@ fn tail_resuming_body(inout c: Ctx, in a: Ast, clause: Cl, body: u64, resume: u6
     for i in 0..call.n {
         let arg = a.x(inc(add(call.b, wrapping_mul(i, PAIR_WORDS))));
         if !stays_in_resume_argument(in a, arg, resume)
-            || !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32)
+            || !resumptive_expression(inout c, in a, arg, inout checked, 0, NONE32, NONE32, NONE32)
         {
             return false;
         }
@@ -2773,7 +2782,7 @@ fn walk_resume(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, owner: u64) {
 
 // An omitted effect row presently does not establish that a function body
 // cannot perform an abortive operation. A caller holding a linear obligation
-// needs a pure signature and a check of the statically resolved transitive body.
+// needs a non-abortive signature and a check of the resolved transitive body.
 pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool {
     let mut checked = ChunkSeq::new[u32]();
     resumptive_function(inout c, in a, decl, inout checked, 0, NONE32)
@@ -2781,7 +2790,8 @@ pub fn verified_resumptive_function(inout c: Ctx, in a: Ast, decl: FnR) -> bool 
 
 fn verified_generator_step(inout c: Ctx, in a: Ast, decl: FnR, failure: u32, row: u32) -> bool {
     let mut checked = ChunkSeq::new[u32]();
-    decl.has_body && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row)
+    decl.has_body
+        && resumptive_expression(inout c, in a, decl.body, inout checked, 0, failure, row, NONE32)
 }
 
 fn resumptive_function(
@@ -2793,7 +2803,7 @@ fn resumptive_function(
     handled_row: u32
 ) -> bool {
     if !decl.has_body
-        || (!capability_only_signature(in c, in a, decl.effects)
+        || (!resumptive_signature(in c, in a, decl)
             && !generator_effect_subset(in c, decl.effects, handled_row))
         || depth >= RESUMPTIVE_CALL_DEPTH_BUDGET
     {
@@ -2805,12 +2815,22 @@ fn resumptive_function(
     // A back edge visits the same function body, including all of its other
     // outgoing calls. The scan stops as soon as any of those paths is unsafe.
     checked.push(decl.name);
-    resumptive_expression(inout c, in a, decl.body, inout checked, inc(depth), NONE32, handled_row)
+    resumptive_expression(
+        inout c,
+        in a,
+        decl.body,
+        inout checked,
+        inc(depth),
+        NONE32,
+        handled_row,
+        decl.effects
+    )
 }
 
 // Marker capabilities constrain code generation and have no operations
 // to perform. The body and every named callee still need verification.
-fn capability_only_signature(in c: Ctx, in a: Ast, row: u32) -> bool {
+fn resumptive_signature(in c: Ctx, in a: Ast, owner: FnR) -> bool {
+    let row = owner.effects;
     if row == c.types.empty_row {
         return true;
     }
@@ -2826,7 +2846,16 @@ fn capability_only_signature(in c: Ctx, in a: Ast, row: u32) -> bool {
         let effect = c.types.effect_at(add(w(effects.a), i));
         let decl = a.effect_index(effect.name);
         if effect.label != 0 {
-            return false;
+            // A lexical Region performs only linear operations. No
+            // other labeled capability gets this proof by spelling.
+            if effect.name != c.world.k.region
+                || effect.n != 0
+                || !builtin_region(in a, in c.names, c.world.k.region)
+                || shadows_capability(in a, owner, wrapping_sub(effect.label, 1))
+            {
+                return false;
+            }
+            continue;
         }
         if decl != NONE64 {
             // An effect declared without operations is a marker: a call under it
@@ -2841,6 +2870,58 @@ fn capability_only_signature(in c: Ctx, in a: Ast, row: u32) -> bool {
         }
     }
     true
+}
+
+fn shadows_capability(in a: Ast, owner: FnR, symbol: u32) -> bool {
+    for i in 0..owner.param_count {
+        if a.param(add(owner.param_start, i)).name == symbol {
+            return true;
+        }
+    }
+    let body = a.ex(owner.body);
+    for i in 0..a.pts.len() {
+        let p = a.pt(i);
+        if p.kind == Pat::Bind && n32(p.a) == symbol && p.s0 >= body.s0 && p.s1 <= body.s1 {
+            return true;
+        }
+    }
+    false
+}
+
+// The row here belongs to the function under inspection, never its
+// caller. check_region_method records the operation and result types
+// without treating the capability label as a value receiver.
+fn resumptive_region_operation(in c: Ctx, in a: Ast, row: u32, call: Ex, callee: Ex) -> bool {
+    if callee.kind != X_FIELD || row == NONE32 || row == c.types.empty_row {
+        return false;
+    }
+    let base = a.ex(callee.a);
+    if base.kind != X_NAME || c.world.expr_type(base.s0, base.s1) != NONE32 {
+        return false;
+    }
+    let label = wrapping_add(n32(base.a), 1);
+    let effect = match effect_with_label(in c.types, row, label) {
+        Option::Some(effect) => effect,
+        Option::None => return false,
+    };
+    if effect.name != c.world.k.region
+        || label == 0
+        || !builtin_region(in a, in c.names, effect.name)
+    {
+        return false;
+    }
+    let ty = c.world.expr_type(call.s0, call.s1);
+    if ty == NONE32 || c.world.expr_type(callee.s0, callee.s1) != ty {
+        return false;
+    }
+    let decl = a.effect_decl(a.effect_index(effect.name));
+    for i in 0..decl.op_count {
+        let op = a.eop(add(decl.op_start, i));
+        if op.name == n32(callee.b) {
+            return op.param_count == call.n;
+        }
+    }
+    false
 }
 
 fn names_local_value(in a: Ast, symbol: u32) -> bool {
@@ -2865,7 +2946,8 @@ fn resumptive_expression(
     inout checked: ChunkSeq[u32],
     depth: u64,
     caught_failure: u32,
-    handled_row: u32
+    handled_row: u32,
+    ambient_row: u32
 ) -> bool {
     let e = a.ex(id);
     if e.kind == X_CLOSURE {
@@ -2888,7 +2970,10 @@ fn resumptive_expression(
     }
     if e.kind == X_CALL {
         let callee = a.ex(e.a);
-        if e.x == 0 && !resolve_seq_call(inout c, in a, e, callee, false).matched {
+        if e.x == 0
+            && !resolve_seq_call(inout c, in a, e, callee, false).matched
+            && !resumptive_region_operation(in c, in a, ambient_row, e, callee)
+        {
             let name = if callee.kind == X_NAME && !names_local_value(in a, n32(callee.a)) {
                 n32(callee.a)
             } else {
@@ -2928,7 +3013,8 @@ fn resumptive_expression(
                 inout checked,
                 depth,
                 caught_failure,
-                handled_row
+                handled_row,
+                ambient_row
             ) {
                 return false;
             }
@@ -3110,7 +3196,16 @@ fn resumptive_callback(
         let argument = a.ex(a.x(inc(add(e.b, wrapping_mul(parameter, PAIR_WORDS)))));
         if argument.kind == X_CLOSURE {
             let mut checked = ChunkSeq::new[u32]();
-            if !resumptive_expression(inout c, in a, argument.c, inout checked, 0, NONE32, NONE32) {
+            if !resumptive_expression(
+                inout c,
+                in a,
+                argument.c,
+                inout checked,
+                0,
+                NONE32,
+                NONE32,
+                NONE32
+            ) {
                 return false;
             }
             continue;
@@ -4108,6 +4203,8 @@ test {
     use @vesper/check-data::input::{ctx_new};
     use @vesper/check-data::types::{EffNode};
     use @vesper/place-ir-lower::ast::{ast_empty};
+    use @vesper/check-data::names::{REGION_OPERATIONS, region_operation};
+    use @vesper/check-data::world::{SpanRow, set_by_symbol};
 
     fn callback_contract(effectful: bool, open: bool, unknown: bool) -> bool {
         let mut c = ctx_new();
@@ -4146,5 +4243,57 @@ test {
             && !callback_contract(true, false, false)
             && !callback_contract(false, true, false)
             && !callback_contract(false, false, true)
+    }
+
+    fn test_linear_region_needs_a_checked_operation() -> bool {
+        let mut c = ctx_new();
+        let mut a = ast_empty();
+        let region = c.world.k.region;
+        let label = c.names.intern(in "pool".as_bytes());
+        let get = c.names.intern(in "get".as_bytes());
+        let mut decl = a.effect_decl(NONE64);
+        decl.name = region;
+        decl.linear = true;
+        decl.op_count = REGION_OPERATIONS;
+        for i in 0..REGION_OPERATIONS {
+            let mut op = a.eop(NONE64);
+            op.name = c.names.intern(in region_operation(i).as_bytes());
+            op.param_count = 1;
+            a.eops.push(op);
+        }
+        a.effs.push(decl);
+        set_by_symbol(inout a.eff_by_name, region, 1);
+        let mut effects = ChunkSeq::new[EffNode]();
+        effects.push(EffNode { label: wrapping_add(label, 1), name: region, a: 0, n: 0 });
+        let row = c.types.mk_row(in effects, in ChunkSeq::new[u32](), 0);
+        let mut receiver = a.ex(NONE64);
+        receiver.kind = X_NAME;
+        receiver.a = w(label);
+        receiver.s1 = 4;
+        a.exs.push(receiver);
+        let mut callee = a.ex(NONE64);
+        callee.kind = X_FIELD;
+        callee.a = 0;
+        callee.b = w(get);
+        callee.s1 = 8;
+        let mut call = a.ex(NONE64);
+        call.kind = X_CALL;
+        call.n = 1;
+        call.s1 = 11;
+        let ty = c.types.unit;
+        c.world.expr_types.push(SpanRow { start: 0, end: 8, ty });
+        c.world.expr_types.push(SpanRow { start: 0, end: 11, ty });
+        if !resumptive_region_operation(in c, in a, row, call, callee)
+            || resumptive_region_operation(in c, in a, NONE32, call, callee)
+        {
+            return false;
+        }
+        call.n = 2;
+        if resumptive_region_operation(in c, in a, row, call, callee) {
+            return false;
+        }
+        call.n = 1;
+        callee.b = w(c.names.intern(in "not_an_operation".as_bytes()));
+        !resumptive_region_operation(in c, in a, row, call, callee)
     }
 }

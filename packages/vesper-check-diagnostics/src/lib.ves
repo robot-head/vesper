@@ -3473,6 +3473,21 @@ test {
             )
     }
 
+    fn test_for_rejected_pattern_does_not_move_a_borrowed_sequence() -> bool {
+        rejects_iterand(
+            in "fn f(in entries: ChunkSeq[(String, u64)]) { for (key, value) in entries {} }",
+            in "entries"
+        )
+            && rejects_iterand(
+                in "fn f(inout values: ChunkSeq[(String, u64)]) { for (a, b) in values {} }",
+                in "values"
+            )
+            && rejects_iterand(
+                in "fn f(in borrowed: Slice[(String, u64)]) { for (a, b) in borrowed {} }",
+                in "borrowed"
+            )
+    }
+
     fn needs_str_world_check(in source: Str) -> bool {
         let mut d = diags_new();
         let reason = checked(in source, inout d);
@@ -4195,6 +4210,52 @@ fn checked_pass2(
         return reason_text(in REASON_MONOMORPHIZE);
     }
     reason
+}
+
+// The AST optimizer rewrites the module *after* Pact elaboration. Recheck
+// those bodies in the same session as checked_pass2 / checked_lowered:
+// re-injecting the prelude or treating an instance as source loses its
+// original declarations and the resolver's answers.
+pub fn recheck_pact_bodies(
+    in first: InjectedModule,
+    in rewritten: Ast,
+    source_len: u64
+) -> Option[InjectedModule] {
+    if !first.plain && !first.second {
+        return Option::None;
+    }
+    let mut d = diags_new();
+    d.defer_world = true;
+    d.tensor_lowered = first.tensor;
+    let reason = checked_typed(
+        in first.text.as_str(),
+        in rewritten,
+        first.plain,
+        in first.original,
+        first.resolving,
+        if first.second {
+            first.text.len()
+        } else {
+            source_len
+        },
+        first.injected,
+        first.second,
+        NONE64,
+        inout d
+    );
+    // A pass-two instance has no source markers of its own. Original
+    // markers have already been checked before the optimizer was run.
+    if d.rows.len() != 0 {
+        return Option::None;
+    }
+    let markers = resolved_markers(in d, first.text.len());
+    if markers.len() != 0 {
+        return Option::None;
+    }
+    match deferred_of(sink reason, sink d) {
+        DeferredFields::CleanModule(checked) => Option::Some(checked),
+        _ => Option::None,
+    }
 }
 
 // Monomorphization's errors as the module's diagnostics (Rust's
@@ -6356,6 +6417,42 @@ test {
         details.text.as_slice()[row.code_a..row.code_b].eq(in code.as_bytes())
     }
 
+    fn test_nested_lent_callback_lifetime() -> bool {
+        clean_through_ownership(
+            in "fn apply(x: u64, p: fn(in u64) -> bool) -> bool { p(in x) } fn cmp(key: u64, less: fn(in u64, in u64) -> bool) -> bool { apply(1, |in x| less(in key, in x)) }"
+        )
+            && !clean_through_ownership(
+                in "fn apply(x: u64, sink p: fn(in u64) -> bool) -> bool { p(in x) } fn cmp(key: u64, less: fn(in u64, in u64) -> bool) -> bool { apply(1, |in x| less(in key, in x)) }"
+            )
+            && !clean_through_ownership(
+                in "fn cmp(less: fn(u64) -> bool) -> fn(u64) -> bool { |x| less(x) }"
+            )
+            && !clean_through_ownership(
+                in "fn apply(p: fn(u64) -> bool) -> bool { p(1) } fn cmp(less: fn(u64) -> bool) -> bool { apply(|x| { let f = less; f(x) }) }"
+            )
+    }
+
+    fn test_lent_element_moves_and_receiver_writes() -> bool {
+        has_single_error(
+            in "fn scan(in words: ChunkSeq[String]) { for word in words { let saved = word; } }",
+            in "E0305"
+        )
+            && has_single_error(
+                in "struct Key { name: String } struct Row { key: Key } fn scan(in rows: Slice[Row]) { for row in rows { let saved = row.key.name; } }",
+                in "E0305"
+            )
+            && has_single_error(
+                in "struct Row { key: String } impl Row { fn clear(inout self) {} } fn scan(in rows: ChunkSeq[Row]) { for row in rows { row.clear(); } }",
+                in "E0307"
+            )
+            && clean_through_ownership(
+                in "struct Row { key: String, index: u64 } fn scan(in rows: ChunkSeq[Row]) { for row in rows { let id = row.index; } }"
+            )
+            && clean_through_ownership(
+                in "struct Row { key: String } impl Row { fn inspect(in self) {} } fn scan(in rows: ChunkSeq[Row]) { for row in rows { row.inspect(); } }"
+            )
+    }
+
     fn test_guarded_cases_do_not_prove_exhaustiveness() -> bool {
         has_single_error(
             in "fn f() -> u64 { match true { true if true => 42, false => 0 } }",
@@ -6399,6 +6496,16 @@ test {
         )
             && !clean_through_ownership(
                 in "copy struct Entry { slot: Option[u64] } fn tick(inout n: u64) -> u64 { n = 42; n } fn f(inout n: u64) -> Option[Entry] { let x = handle Fail[ArithOverflow] in { Option::Some(Entry { slot: Option::Some(n + 1) }) } with {return v => v, raise(_, _) => Option::None,}; match x { Option::Some(item) if item.slot != Option::Some(tick(inout n)) => x, _ => Option::None, } }"
+            )
+    }
+
+    fn test_shadowed_global_does_not_change_callback_ownership() -> bool {
+        has_single_error(
+            in "fn callback(x: u64) -> u64 { x } fn twice(sink callback: fn(u64) -> u64) -> u64 { let prior = callback(1); callback(prior) }",
+            in "E0303"
+        )
+            && clean_through_ownership(
+                in "fn callback(x: u64) -> u64 { x } fn twice(in callback: fn(u64) -> u64) -> u64 { let prior = callback(1); callback(prior) }"
             )
     }
 
