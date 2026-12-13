@@ -151,6 +151,11 @@ fn term(e: &Expr, params: &[Param], depth: usize) -> Option<Cost> {
 }
 
 fn grade(e: &Effect) -> Option<&Type> {
+    // Fission checks peak live escrow and outstanding reap obligations.
+    // Preserve their bounds for that analysis, including in mixed rows.
+    if super::fission::is_grade(e) {
+        return None;
+    }
     e.args.last().filter(|t| is_effect_grade(t.name()))
 }
 

@@ -29,9 +29,8 @@ reference modules need the runner's native Cranelift imports.
 load("//tools/bazel:stage2_sources.bzl", "SH7_ENV", "Sh7Sources", "stage2_source_path")
 load("//tools/bazel:vesper_port.bzl", "VesperPackageInfo")
 
-# Stage 2 expands include_str while loading the CLI. Its native fuzz driver
-# embeds the C draw provider even when the compiler itself targets WASI.
-_READ = [".ves", ".toml", ".vsys", "/data/bridge_linux.c", "/data/bridge_linux.ld", "/sh7/draw.c"]
+# Loom packages also declare package-relative include_str assets in data/.
+_READ = [".ves", ".toml", ".vsys"]
 
 # Peak resident memory of one Stage 2 wasmtime run, measured 2026-11-30 on
 # main (a 4 CPU, 15 GB cloud container) and rounded up to 512 MiB. Bazel
@@ -81,7 +80,7 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     files = [
         f
         for f in package.files.to_list()
-        if any([f.short_path.endswith(e) for e in _READ])
+        if "/data/" in f.short_path or any([f.short_path.endswith(e) for e in _READ])
     ]
     manifest = ctx.actions.declare_file(output.basename + ".sources")
     ctx.actions.write(
