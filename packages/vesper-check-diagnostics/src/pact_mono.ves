@@ -22,7 +22,7 @@ use @vesper/check-core-typing::exprs::{
     ANSWER_WIDTH, CALL_ROW_COUNT, BOX_ROW_WIDTH, CALL_ROW_WIDTH, CALL_VAR_NAME, CALL_VAR_TYPE,
     CALL_VAR_WIDTH, Ck
 };
-use @vesper/check-data::names::{Names};
+use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{add, n32, put_text_words, u32_at, u64_at, u8_at, w};
 use @vesper/check-pact::{
@@ -322,19 +322,20 @@ fn words_bytes(in words: ChunkSeq[u64]) -> ChunkSeq[u8] {
 
 // ---------------------------------------------------------------- the module
 
-fn text_less(x: Slice[u8], y: Slice[u8]) -> bool {
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
+fn name_less(in names: Names, x: u32, y: u32) -> bool {
+    let xn = names.size(x);
+    let yn = names.size(y);
+    let n = if xn < yn { xn } else { yn };
     for i in 0..n {
-        let p = x.try_get(i).unwrap_or(0);
-        let q = y.try_get(i).unwrap_or(0);
+        let p = names.byte(x, i);
+        let q = names.byte(y, i);
         if p != q {
             return p < q;
         }
     }
-    x.len() < y.len()
+    xn < yn
 }
 
-// Whether function node `x` sorts before function node `y` by name.
 fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
     if x.len() != y.len() {
         return false;
@@ -347,28 +348,19 @@ fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
     true
 }
 
-// The inherent impl that function `f` is a method of: its node, or `NONE32`.
-fn impl_of(in a: Ast, f: u32) -> u32 {
-    for i in 0..a.m_items.len() {
-        let item = item_at(in a, u32_at(in a.m_items, i));
-        if item.kind != ITEM_IMPL {
-            continue;
-        }
-        let imp = impl_at(in a, item.node);
-        for j in 0..list_len(in a, imp.methods) {
-            if list_at(in a, imp.methods, j) == f {
-                return item.node;
-            }
-        }
-    }
-    NONE32
+// Plan order, first inherent impl per function node, and first plan index
+// per spelling. Symbols here are private to this plan, never AST or Ck IDs.
+struct Functions {
+    ids: ChunkSeq[u32],
+    owners: ChunkSeq[u32],
+    names: Names,
+    first: ChunkSeq[u64]
 }
 
 // The name the plan gives function `f`: `Type::method` for a method of an
 // inherent impl (`collect_mono_funcs`), else its own.
-fn plan_name(in a: Ast, f: u32) -> String {
+fn plan_name(in a: Ast, f: u32, imp: u32) -> String {
     let node = fn_at(in a, f);
-    let imp = impl_of(in a, f);
     if imp == NONE32 {
         return name_text(in a, node.name);
     }
@@ -376,9 +368,8 @@ fn plan_name(in a: Ast, f: u32) -> String {
 }
 
 // The type parameters of function `f` in the plan: its impl's, then its own.
-fn plan_generics(in a: Ast, f: u32) -> ChunkSeq[u32] {
+fn plan_generics(in a: Ast, f: u32, imp: u32) -> ChunkSeq[u32] {
     let mut ids = ChunkSeq::new[u32]();
-    let imp = impl_of(in a, f);
     if imp != NONE32 {
         let leading = impl_at(in a, imp).generics;
         for g in 0..list_len(in a, leading) {
@@ -392,10 +383,42 @@ fn plan_generics(in a: Ast, f: u32) -> ChunkSeq[u32] {
     ids
 }
 
-fn fn_name_less(in a: Ast, x: u32, y: u32) -> bool {
-    let p = plan_name(in a, x);
-    let q = plan_name(in a, y);
-    text_less(p.as_bytes(), q.as_bytes())
+// Merge sorted runs, taking the left row first on equal names. This keeps
+// the declaration order of overloads without repeatedly scanning the AST.
+fn sort_functions(inout ids: ChunkSeq[u32], in keys: ChunkSeq[u32], in names: Names) {
+    let mut merged = ChunkSeq::with_capacity[u32](ids.len());
+    let mut width: u64 = 1;
+    while width < ids.len() {
+        merged.truncate(0);
+        let mut base: u64 = 0;
+        while base < ids.len() {
+            let mid = add(base, width);
+            let limit = add(mid, width);
+            let end = if limit < ids.len() { limit } else { ids.len() };
+            let mut left = base;
+            let mut right = mid;
+            for _ in base..end {
+                if right >= end
+                    || (left < mid
+                        && !name_less(
+                            in names,
+                            u32_at(in keys, w(u32_at(in ids, right))),
+                            u32_at(in keys, w(u32_at(in ids, left)))
+                        ))
+                {
+                    merged.push(u32_at(in ids, left));
+                    left = add(left, 1);
+                } else {
+                    merged.push(u32_at(in ids, right));
+                    right = add(right, 1);
+                }
+            }
+            base = end;
+        }
+        ids.truncate(0);
+        ids.extend(in merged.as_slice());
+        width = add(width, width);
+    }
 }
 
 fn item_at(in a: Ast, id: u32) -> ItemNode {
@@ -424,8 +447,10 @@ fn trait_ref_at(in a: Ast, id: u32) -> TraitRefNode {
 // The functions of the module and the methods of its inherent impls, by plan
 // name (`collect_mono_funcs` is a `BTreeMap`), or `None` for an impl whose
 // type is not a named type.
-fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
+fn sorted_functions(in a: Ast) -> Option[Functions] {
     let mut all = ChunkSeq::new[u32]();
+    let mut owners = ChunkSeq::with_capacity[u32](a.fns.len());
+    owners.resize(a.fns.len(), NONE32);
     for i in 0..a.m_items.len() {
         let item = item_at(in a, u32_at(in a.m_items, i));
         if item.kind == ITEM_IMPL {
@@ -434,52 +459,52 @@ fn sorted_functions(in a: Ast) -> Option[ChunkSeq[u32]] {
                 return Option::None;
             }
             for j in 0..list_len(in a, imp.methods) {
-                all.push(list_at(in a, imp.methods, j));
+                let method = list_at(in a, imp.methods, j);
+                if u32_at(in owners, w(method)) == NONE32 {
+                    let _ = owners.try_set(w(method), item.node);
+                }
+                all.push(method);
             }
         }
         if item.kind == ITEM_FN {
             all.push(item.node);
         }
     }
-    // Selection by name: the smallest unused function each round.
-    let mut used = ChunkSeq::new[bool]();
-    for _ in 0..all.len() {
-        used.push(false);
-    }
-    let mut fns = ChunkSeq::new[u32]();
-    for _ in 0..all.len() {
-        let mut best = NONE64;
-        for k in 0..all.len() {
-            if used.try_get(k).unwrap_or(true) {
-                continue;
-            }
-            if best == NONE64 || fn_name_less(in a, u32_at(in all, k), u32_at(in all, best)) {
-                best = k;
-            }
+    let mut names = names_new();
+    let mut keys = ChunkSeq::with_capacity[u32](a.fns.len());
+    keys.resize(a.fns.len(), NONE32);
+    for f in all.as_slice() {
+        let name = plan_name(in a, f, u32_at(in owners, w(f)));
+        let key = names.intern(in name.as_bytes());
+        if !keys.try_set(w(f), key) {
+            return Option::None;
         }
-        if best == NONE64 {
-            break;
-        }
-        let ok = used.try_set(best, true);
-        fns.push(u32_at(in all, best));
     }
-    Option::Some(fns)
+    sort_functions(inout all, in keys, in names);
+    let mut first = ChunkSeq::with_capacity[u64](names.len());
+    first.resize(names.len(), NONE64);
+    for i in 0..all.len() {
+        let key = w(u32_at(in keys, w(u32_at(in all, i))));
+        if u64_at(in first, key) == NONE64 {
+            let _ = first.try_set(key, i);
+        }
+    }
+    Option::Some(Functions { ids: all, owners: owners, names: names, first: first })
 }
 
-// The index of the function named like `text`, or NONE64.
-fn function_named(in a: Ast, in fns: ChunkSeq[u32], in text: ChunkSeq[u8]) -> u64 {
-    for i in 0..fns.len() {
-        let name = plan_name(in a, u32_at(in fns, i));
-        if same_text(name.as_bytes(), text.as_slice()) {
-            return i;
-        }
+// Compare the caller's spelling, even when it comes from another name table.
+fn function_named(in fns: Functions, in text: Slice[u8]) -> u64 {
+    let key = fns.names.lookup(in text);
+    if key == NONE32 {
+        NONE64
+    } else {
+        u64_at(in fns.first, w(key))
     }
-    NONE64
 }
 
 // The function a call row names: the Pact answer for a trait call, else the
 // name of a plain callee. NONE64 when it is no function of the module.
-fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) -> u64 {
+fn callee_of(in ck: Ck, in a: Ast, in fns: Functions, start: u64, end: u64) -> u64 {
     for r in 0..ck.answers.len() / ANSWER_WIDTH {
         let row = wrapping_mul(r, ANSWER_WIDTH);
         if u64_at(in ck.answers, add(row, ANSWER_START)) == start
@@ -488,7 +513,7 @@ fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) 
         {
             let mut text = ChunkSeq::new[u8]();
             ck.ctx.names.write(n32(u64_at(in ck.answers, add(row, ANSWER_A))), inout text);
-            return function_named(in a, in fns, in text);
+            return function_named(in fns, in text.as_slice());
         }
     }
     for i in 0..a.exprs.len() {
@@ -504,9 +529,7 @@ fn callee_of(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], start: u64, end: u64) 
             continue;
         }
         let name = name_text(in a, callee.a);
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(name.as_bytes());
-        return function_named(in a, in fns, in text);
+        return function_named(in fns, in name.as_bytes());
     }
     NONE64
 }
@@ -533,7 +556,7 @@ fn typed_head(in ck: Ck, start: u64, end: u64) -> ChunkSeq[u8] {
 // `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
 // no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
 // known here and a method of that name exists.
-fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) -> u64 {
+fn method_callee(in ck: Ck, in a: Ast, in fns: Functions, callee: ExprNode) -> u64 {
     let mut receiver = expr_at(in a, callee.a);
     if receiver.kind == EX_UNARY {
         receiver = expr_at(in a, receiver.b);
@@ -541,9 +564,10 @@ fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) 
     let method = name_text(in a, callee.b);
     let mut key = typed_head(in ck, w(receiver.start), w(receiver.end));
     if key.len() == 0 {
-        for i in 0..fns.len() {
-            let f = u32_at(in fns, i);
-            if impl_of(in a, f) != NONE32 && name_text(in a, fn_at(in a, f).name) == method {
+        for f in fns.ids.as_slice() {
+            if u32_at(in fns.owners, w(f)) != NONE32
+                && name_text(in a, fn_at(in a, f).name) == method
+            {
                 return UNRESOLVED_CALL;
             }
         }
@@ -551,7 +575,7 @@ fn method_callee(in ck: Ck, in a: Ast, in fns: ChunkSeq[u32], callee: ExprNode) 
     }
     key.extend(MEMBER_SEPARATOR.as_bytes());
     key.extend(method.as_bytes());
-    function_named(in a, in fns, in key)
+    function_named(in fns, in key.as_slice())
 }
 
 // The function values inside the function spanning `start..end` (`fn_val_uses`
@@ -567,7 +591,7 @@ copy struct FunctionValue {
 fn function_values(
     in ck: Ck,
     in a: Ast,
-    in fns: ChunkSeq[u32],
+    in fns: Functions,
     start: u64,
     end: u64
 ) -> ChunkSeq[FunctionValue] {
@@ -588,9 +612,7 @@ fn function_values(
             continue;
         }
         let name = name_text(in a, n.a);
-        let mut text = ChunkSeq::new[u8]();
-        text.extend(name.as_bytes());
-        let target = function_named(in a, in fns, in text);
+        let target = function_named(in fns, in name.as_bytes());
         if target == NONE64 || !typed_as_function(in ck, w(n.start), w(n.end)) {
             continue;
         }
@@ -690,22 +712,14 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
 // the plan input cannot spell.
 fn type_bound_rows(
     in ck: Ck,
-    in a: Ast,
-    in fns: ChunkSeq[u32],
+    in fns: Functions,
     in original: Ast
 ) -> Option[ChunkSeq[TypeBoundRow]] {
     let mut rows = ChunkSeq::new[TypeBoundRow]();
     for i in 0..original.m_bounds.len() {
         let b = bound_at(in original, u32_at(in original.m_bounds, i));
         let owner = name_text(in original, b.owner);
-        let mut on_function = false;
-        for k in 0..fns.len() {
-            let name = plan_name(in a, u32_at(in fns, k));
-            if same_text(name.as_bytes(), owner.as_bytes()) {
-                on_function = true;
-            }
-        }
-        if on_function {
+        if function_named(in fns, in owner.as_bytes()) != NONE64 {
             continue;
         }
         let adt_index = world_adt_named(in ck, owner.as_bytes());
@@ -846,7 +860,7 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     let mut body = ChunkSeq::new[u64]();
     // The ADT table (the ADTs whose parameters are bounded) and the type
     // bounds, per ADT.
-    let tb_rows = match type_bound_rows(in ck, in a, in fns, in original) {
+    let tb_rows = match type_bound_rows(in ck, in fns, in original) {
         Option::Some(rows) => rows,
         Option::None => return Option::None,
     };
@@ -906,11 +920,12 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     for _ in 0..ck.ctx.types.nodes.len() {
         walked_seen.push(0);
     }
-    body.push(fns.len());
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
-        let name = plan_name(in a, u32_at(in fns, fi));
-        let generic_ids = plan_generics(in a, u32_at(in fns, fi));
+    body.push(fns.ids.len());
+    for id in fns.ids.as_slice() {
+        let f = fn_at(in a, id);
+        let owner = u32_at(in fns.owners, w(id));
+        let name = plan_name(in a, id, owner);
+        let generic_ids = plan_generics(in a, id, owner);
         let name_word = enc_name(inout e, name.as_bytes());
         body.push(name_word);
         body.push(w(f.start));
@@ -1128,8 +1143,8 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
         }
     }
     // Whether each function has a `dyn` parameter (`has_dyn`).
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
+    for id in fns.ids.as_slice() {
+        let f = fn_at(in a, id);
         let mut has_dyn = false;
         for g in 0..list_len(in a, f.generics) {
             if is_dyn_parameter(in a, generic_at(in a, list_at(in a, f.generics, g)).name) {
@@ -1140,8 +1155,8 @@ fn plan_input(in ck: Ck, in a: Ast, in original: Ast, input_types: u64) -> Optio
     }
     // The boxed-object coercions of each function (`box_coercions_in`): the
     // call span, the value type and the trait name.
-    for fi in 0..fns.len() {
-        let f = fn_at(in a, u32_at(in fns, fi));
+    for id in fns.ids.as_slice() {
+        let f = fn_at(in a, id);
         let mut count: u64 = 0;
         for r in 0..ck.box_coercions.len() / BOX_ROW_WIDTH {
             let row = wrapping_mul(r, BOX_ROW_WIDTH);
