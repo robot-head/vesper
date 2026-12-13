@@ -10,6 +10,9 @@ import { evaluate } from '../tour-wasm.js';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const dist = resolve(root, 'dist');
 const wasm = resolve(dist, 'vesper-tour.wasm');
+const chapterPageCount = 12;
+const chapterNumberWidth = 2;
+const chapterFile = number => `docs/chapter-${String(number).padStart(chapterNumberWidth, '0')}.html`;
 const pages = new Map();
 for (const file of await readdir(dist, { recursive: true })) {
   if (!file.endsWith('.html')) continue;
@@ -98,13 +101,47 @@ test('the HTML and PDF specifications are available', async () => {
   assert.equal(reference.source.match(/class="infer-rule"/g).length, manuscript.match(/^#_infer\(/gm).length);
   assert(reference.source.includes('<table>') && reference.source.includes('<math>'));
   const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
-  const sections = [...manuscript.matchAll(/^=== .+\r?\n<([\w-]+)>/gm)].map(m => m[1]);
-  for (const id of sections) {
+  for (const [, heading, id] of manuscript.matchAll(/^=== (.+)\r?\n<([\w:-]+)>/gm)) {
     assert(reference.ids.has(id), id);
-    assert(topics.some(t => t.url === 'docs/reference.html#' + id), id);
+    const chapter = heading.split('.')[0];
+    const dedicated = Number(chapter) <= chapterPageCount;
+    const file = dedicated ? chapterFile(chapter) : 'docs/reference.html';
+    const results = topics.filter(t => t.url.endsWith('#' + id));
+    assert.deepEqual(results.map(t => t.url), [file + '#' + id], id);
+    if (dedicated) {
+      const intro = pages.get(file).source.split('<div class="chapter-body">')[0];
+      assert(intro.includes(`href="#${id}"`), `Missing introduction link to ${id} in ${file}`);
+      assert(results[0].text.trim(), `Missing search text for ${id}`);
+    }
   }
+  assert(topics.some(t => t.url === 'docs/chapter-06.html#ch-fission-5' && t.text.includes('RdmaWindowTicket')));
   const pdf = await readFile(resolve(dist, 'vesper-specification.pdf'));
   assert(pdf.subarray(0, 5).equals(Buffer.from('%PDF-')));
+});
+
+test('chapter pages preserve the complete text, examples and rules from the HTML specification', async () => {
+  const reference = pages.get('docs/reference.html').source;
+  const guide = pages.get('specification.html').source.match(/<article>([\s\S]*?)<\/article>/)[1];
+  const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
+  const chapters = reference.matchAll(/<h3 id="([^"]+)">([\s\S]*?)<\/h3>([\s\S]*?)(?=<h[23]\b)/g);
+  const headings = { h4: 'h2', h5: 'h3', h6: 'h4' };
+  for (let number = 1; number <= chapterPageCount; number++) {
+    const file = chapterFile(number);
+    const [, id, title, original] = chapters.next().value;
+    const { source, ids } = pages.get(file);
+    assert(ids.has(id) && title.startsWith(number + '. ') && source.includes(`<h1>${title}</h1>`), file);
+    assert.equal(topics.find(t => t.url === file)?.title, 'Chapter ' + title, file);
+    assert(source.includes(`href="../${file}" aria-current="page"`), file);
+    assert(guide.includes(`href="${file}"`), file);
+    const body = source.match(/<div class="chapter-body">([\s\S]*?)<\/div>\s*<\/article>/)?.[1];
+    assert(body, file);
+    const expected = original.replace(/(<\/?)(h[456])\b/g, (_, tag, level) => tag + headings[level]);
+    const actual = body.replace(/<a href="(?:chapter-\d+|reference)\.html#/g, '<a href="#');
+    assert.equal(actual, expected, file);
+  }
+  const fission = pages.get(chapterFile(6)).source;
+  assert(fission.includes('href="chapter-08.html#ch-7-5"'));
+  assert(fission.includes('href="reference.html#ch-34-2"'));
 });
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
