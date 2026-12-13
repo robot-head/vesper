@@ -14,6 +14,35 @@ const MAX_LIFO_STREAK: u32 = 3;
 /// rest moved to the thief's queue). crossbeam's batch limit.
 const MAX_STEAL_BATCH: u64 = 32;
 
+const IDLE_PICKS_PER_WORKER: u64 = 4;
+const MULTI_DRIVER_PAUSE_US: u64 = 100;
+
+/// The seeded executor only blocks when a single driver can make progress.
+/// Waiting on one of several drivers could hide a wakeup on another.
+pub copy enum IdleAction {
+    Retry,
+    Drained,
+    Wait,
+    PollAll(u64),
+}
+
+pub fn seeded_probe_due(misses: u64, workers: u64) -> bool {
+    misses >= workers *% IDLE_PICKS_PER_WORKER
+}
+
+pub fn seeded_idle(runnable: bool, busy: u64) -> IdleAction {
+    if runnable {
+        return IdleAction::Retry;
+    }
+    if busy == 0 {
+        return IdleAction::Drained;
+    }
+    if busy == 1 {
+        return IdleAction::Wait;
+    }
+    IdleAction::PollAll(MULTI_DRIVER_PAUSE_US)
+}
+
 fn mod_u64(a: u64, b: u64) -> u64 {
     if b == 0 { 0 } else { a % b }
 }
@@ -35,18 +64,30 @@ pub fn pinned_first(ticks: u64) -> bool {
     (ticks & 1) == 0
 }
 
+/// Decide the worker's queue order in one call, before it touches a queue.
+pub copy struct Pick {
+    pub injector: bool,
+    pub lifo: bool,
+    pub pinned: bool,
+}
+
+pub fn pick(ticks: u64, streak: u32) -> Pick {
+    Pick {
+        injector: serve_injector_first(ticks),
+        lifo: lifo_allowed(streak),
+        pinned: pinned_first(ticks),
+    }
+}
+
 /// How many fibers beyond the one it runs a steal moves from a queue holding
 /// `len`: about half the queue, at most one batch.
 pub fn steal_extra(len: u64) -> u64 {
     if len == 0 {
         return 0;
     }
-    let half = wrapping_shr_u64(wrapping_sub(len, 1), 1);
-    if half < wrapping_sub(MAX_STEAL_BATCH, 1) {
-        half
-    } else {
-        wrapping_sub(MAX_STEAL_BATCH, 1)
-    }
+    let half = wrapping_shr_u64(len -% 1, 1);
+    let limit = MAX_STEAL_BATCH -% 1;
+    if half < limit { half } else { limit }
 }
 
 /// The `k`-th victim a thief tries, starting from `start`, among `workers`.
@@ -54,11 +95,11 @@ pub fn steal_victim(start: u64, k: u64, workers: u64) -> u64 {
     if workers == 0 {
         return 0;
     }
-    let sum = wrapping_add(start, k);
+    let sum = start +% k;
     if sum < workers {
         sum
     } else {
-        let r = wrapping_sub(sum, workers);
+        let r = sum -% workers;
         if r < workers {
             r
         } else {

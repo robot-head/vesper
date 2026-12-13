@@ -1,14 +1,19 @@
 //! The pool policy in Vesper (`vesper/src/pool_policy.ves`), behind the same API.
 use crate::port::pool_policy as port;
 
+pub use port::{IdleAction, pick, seeded_idle, seeded_probe_due};
+
+#[cfg(test)]
 pub fn serve_injector_first(ticks: u64) -> bool {
     port::serve_injector_first(ticks)
 }
 
+#[cfg(test)]
 pub fn lifo_allowed(streak: u32) -> bool {
     port::lifo_allowed(streak)
 }
 
+#[cfg(test)]
 pub fn pinned_first(ticks: u64) -> bool {
     port::pinned_first(ticks)
 }

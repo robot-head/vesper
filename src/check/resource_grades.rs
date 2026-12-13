@@ -151,6 +151,11 @@ fn term(e: &Expr, params: &[Param], depth: usize) -> Option<Cost> {
 }
 
 fn grade(e: &Effect) -> Option<&Type> {
+    // Fission checks peak escrow bytes and outstanding reapers together.
+    // Preserve both bounds for that pass, even in a mixed resource row.
+    if super::fission::is_grade(e) {
+        return None;
+    }
     e.args.last().filter(|t| is_effect_grade(t.name()))
 }
 

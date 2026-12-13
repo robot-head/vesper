@@ -5,12 +5,70 @@
 
 use vesper_port_abi::Abi;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IdleAction {
+    Retry,
+    Drained,
+    Wait,
+    PollAll(u64),
+}
+
+impl Abi for IdleAction {
+    const WORDS: usize = 2;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            IdleAction::Retry => {
+                out[0] = 0;
+            }
+            IdleAction::Drained => {
+                out[0] = 1;
+            }
+            IdleAction::Wait => {
+                out[0] = 2;
+            }
+            IdleAction::PollAll(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => IdleAction::Retry,
+            1 => IdleAction::Drained,
+            2 => IdleAction::Wait,
+            3 => IdleAction::PollAll(Abi::get(&words[1..])),
+            tag => panic!("invalid IdleAction tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pick { pub injector: bool, pub lifo: bool, pub pinned: bool }
+
+impl Abi for Pick {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.injector, &mut out[0..]);
+        Abi::put(&self.lifo, &mut out[1..]);
+        Abi::put(&self.pinned, &mut out[2..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        Pick { injector: Abi::get(&words[0..]), lifo: Abi::get(&words[1..]), pinned: Abi::get(&words[2..]) }
+    }
+}
+
+const _: () = assert!(<IdleAction as Abi>::WORDS == 2);
+const _: () = assert!(<Pick as Abi>::WORDS == 3);
 const _: () = assert!(<bool as Abi>::WORDS == 1);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 
 unsafe extern "C" {
     fn vesper_pulse_pool_policy_lifo_allowed(streak: i64) -> i64;
+    fn vesper_pulse_pool_policy_pick(result: *mut u64, ticks: i64, streak: i64) -> i64;
     fn vesper_pulse_pool_policy_pinned_first(ticks: i64) -> i64;
+    fn vesper_pulse_pool_policy_seeded_idle(result: *mut u64, runnable: i64, busy: i64) -> i64;
+    fn vesper_pulse_pool_policy_seeded_probe_due(misses: i64, workers: i64) -> i64;
     fn vesper_pulse_pool_policy_serve_injector_first(ticks: i64) -> i64;
     fn vesper_pulse_pool_policy_steal_extra(len: i64) -> i64;
     fn vesper_pulse_pool_policy_steal_victim(start: i64, k: i64, workers: i64) -> i64;
@@ -24,11 +82,37 @@ pub fn lifo_allowed(streak: u32) -> bool {
     raw != 0
 }
 
+/// Calls `pick` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_pick`).
+pub fn pick(ticks: u64, streak: u32) -> Pick {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_pulse_pool_policy_pick` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    unsafe { vesper_pulse_pool_policy_pick(result.as_mut_ptr(), ticks as i64, streak as i64) };
+    <Pick as Abi>::get(&result)
+}
+
 /// Calls `pinned_first` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_pinned_first`).
 pub fn pinned_first(ticks: u64) -> bool {
     // SAFETY: `vesper_pulse_pool_policy_pinned_first` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires.
     let raw = unsafe { vesper_pulse_pool_policy_pinned_first(ticks as i64) };
+    raw != 0
+}
+
+/// Calls `seeded_idle` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_seeded_idle`).
+pub fn seeded_idle(runnable: bool, busy: u64) -> IdleAction {
+    let mut result = [0u64; 2];
+    // SAFETY: `vesper_pulse_pool_policy_seeded_idle` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    unsafe { vesper_pulse_pool_policy_seeded_idle(result.as_mut_ptr(), runnable as i64, busy as i64) };
+    <IdleAction as Abi>::get(&result)
+}
+
+/// Calls `seeded_probe_due` of the Vesper library `pulse_pool_policy` (`vesper_pulse_pool_policy_seeded_probe_due`).
+pub fn seeded_probe_due(misses: u64, workers: u64) -> bool {
+    // SAFETY: `vesper_pulse_pool_policy_seeded_probe_due` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires.
+    let raw = unsafe { vesper_pulse_pool_policy_seeded_probe_due(misses as i64, workers as i64) };
     raw != 0
 }
 

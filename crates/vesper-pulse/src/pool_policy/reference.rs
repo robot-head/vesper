@@ -7,6 +7,44 @@ pub const MAX_LIFO_STREAK: u32 = 3;
 /// A steal takes at most this many fibers: crossbeam's batch limit.
 pub const MAX_STEAL_BATCH: u64 = 32;
 
+const IDLE_PICKS_PER_WORKER: u64 = 4;
+const MULTI_DRIVER_PAUSE_US: u64 = 100;
+
+#[derive(Debug, PartialEq)]
+pub enum IdleAction {
+    Retry,
+    Drained,
+    Wait,
+    PollAll(u64),
+}
+
+pub fn seeded_probe_due(misses: u64, workers: u64) -> bool {
+    misses >= workers.wrapping_mul(IDLE_PICKS_PER_WORKER)
+}
+
+pub fn seeded_idle(runnable: bool, busy: u64) -> IdleAction {
+    match (runnable, busy) {
+        (true, _) => IdleAction::Retry,
+        (false, 0) => IdleAction::Drained,
+        (false, 1) => IdleAction::Wait,
+        (false, _) => IdleAction::PollAll(MULTI_DRIVER_PAUSE_US),
+    }
+}
+
+pub struct Pick {
+    pub injector: bool,
+    pub lifo: bool,
+    pub pinned: bool,
+}
+
+pub fn pick(ticks: u64, streak: u32) -> Pick {
+    Pick {
+        injector: serve_injector_first(ticks),
+        lifo: lifo_allowed(streak),
+        pinned: pinned_first(ticks),
+    }
+}
+
 pub fn serve_injector_first(ticks: u64) -> bool {
     ticks.is_multiple_of(INJECTOR_PERIOD)
 }

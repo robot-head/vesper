@@ -114,6 +114,30 @@ until the next poll. The throughput timer includes worker startup,
 shutdown and collection. The reported percentiles come from the 16,384
 samples in each trial, before taking medians across trials.
 
+### Linux hardware rerun on 2026-12-13
+
+The four-worker test above ran on an AMD EPYC 4344P with io_uring,
+pinned to CPUs 0–3. Each column is the median of 40 release runs in
+20 ABBA blocks. Other builds were active on the host.
+
+| Revision | Polls/s | p50 time queued | p99 time queued |
+| --- | ---: | ---: | ---: |
+| Main at `709244f61` | 32,294,546 | 28.70 µs | 42.41 µs |
+| Combined worker pick | 33,624,422 | 28.10 µs | 41.35 µs |
+
+An earlier run under different build load reversed the direction of
+the p99 change. These measurements do not establish a tail latency win.
+The separate 30-epoch ABBA tests on CPU 3 gave 95% median intervals
+for Vesper time divided by Rust time of 1.031–1.191 for epoll and
+6.305–6.475 for pool policy. Pool policy remains above its speed target.
+
+The composed Stage 2 CLI emitted the workers used by the direct I/O
+test on an ext4 mirror of two Micron 7450 NVMe drives. All 4,096
+two-read rounds returned both expected blocks. The worker thread made
+no allocations during those rounds or the following 4,096 cancellation
+races. Every direct read won the race. A separate blocked pipe read
+exercised cancellation before completion.
+
 ## Original wave-nine results
 
 ### Lock-free run queues
