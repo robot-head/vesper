@@ -259,7 +259,8 @@ fn spelled_shape(in a: Ast, sym: u32) -> Shape {
 fn type_shape(in a: Ast, ty: u32) -> Shape {
     let plain = base(in a, resolve(in a, ty));
     if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
-        if product_type(in a, plain, 0) {
+        let mut budget = MAX_STORE;
+        if product_type(in a, plain, 0, inout budget) {
             return shape(V_PRODUCT, 0);
         }
         return unknown_shape();
@@ -359,7 +360,9 @@ fn element_label(in a: Ast, ty: u32, index: u64) -> u32 {
     }
 }
 
-fn product_type(in a: Ast, ty: u32, depth: u64) -> bool {
+// Every element visited spends `budget`, so a type that reuses the same
+// child type across many fields cannot expand into an exponential tree.
+fn product_type(in a: Ast, ty: u32, depth: u64, inout budget: u64) -> bool {
     if depth >= PRODUCT_DEPTH {
         return false;
     }
@@ -368,6 +371,10 @@ fn product_type(in a: Ast, ty: u32, depth: u64) -> bool {
         return false;
     }
     for i in 0..count {
+        if budget == 0 {
+            return false;
+        }
+        budget = wrapping_sub(budget, 1);
         let s = element_type(in a, ty, i);
         if s == none() {
             return false;
@@ -378,10 +385,57 @@ fn product_type(in a: Ast, ty: u32, depth: u64) -> bool {
         }
         let plain = base(in a, resolve(in a, s));
         if type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain) {
-            if !product_type(in a, plain, wrapping_add(depth, 1)) {
+            if !product_type(in a, plain, wrapping_add(depth, 1), inout budget) {
                 return false;
             }
         } else if !typed(spelled_shape(in a, type_name(in a, plain))) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_product_type(in a: Ast, plain: u32) -> bool {
+    type_at(in a, plain).kind == TYPE_TUPLE || product_struct(in a, plain)
+}
+
+// Whether two unrefined types store the same value: scalars by their
+// spelled name, aggregates element by element (an array is a tuple of
+// its length, so a different length is a different type).
+pub fn same_storage(in a: Ast, x: u32, y: u32) -> bool {
+    same_storage_at(in a, x, y, 0)
+}
+
+fn same_storage_at(in a: Ast, x: u32, y: u32, depth: u64) -> bool {
+    let px = base(in a, resolve(in a, x));
+    let py = base(in a, resolve(in a, y));
+    if !is_product_type(in a, px) && !is_product_type(in a, py) {
+        return type_name(in a, px) == type_name(in a, py);
+    }
+    if !is_product_type(in a, px) || !is_product_type(in a, py) {
+        return false;
+    }
+    let nx = type_at(in a, px);
+    let ny = type_at(in a, py);
+    if nx.kind == TYPE_NAMED && ny.kind == TYPE_NAMED && nx.a == ny.a {
+        return true;
+    }
+    if depth >= PRODUCT_DEPTH {
+        return false;
+    }
+    let count = element_count(in a, px);
+    if count != element_count(in a, py) {
+        return false;
+    }
+    for i in 0..count {
+        if element_label(in a, px, i) != element_label(in a, py, i)
+            || !same_storage_at(
+                in a,
+                element_type(in a, px, i),
+                element_type(in a, py, i),
+                wrapping_add(depth, 1)
+            )
+        {
             return false;
         }
     }
