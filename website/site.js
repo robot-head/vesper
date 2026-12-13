@@ -1,4 +1,5 @@
 import { createRunner } from './tour-client.js';
+import { bindFormatting } from './editor-format.js';
 
 const paths = {
   menu: 'M3 6h18M3 12h18M3 18h18',
@@ -26,6 +27,7 @@ const paths = {
   users: 'M14 21v-2q0-4-5-4H7q-5 0-5 4v2M12 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Zm4-4a4 4 0 0 1 0 8m1 4q5 0 5 4v2',
   list: 'M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5',
   edit: 'm15 5 4 4M4 16 17 3q1-1 2 0l2 2q1 1 0 2L8 20l-5 1Z',
+  format: 'M4 5h16M9 10h11M9 15h8M4 20h16M3 10l2.5 2.5L3 15',
   issue: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 12h.01',
   left: 'M20 12H4m7 7-7-7 7-7',
   right: 'M4 12h16m-7-7 7 7-7 7',
@@ -373,10 +375,28 @@ async function linkListings() {
   revealTarget();
 }
 
-const runProgram = createRunner();
+const request = createRunner();
 const feedbackDuration = 1800;
 const minEditorRows = 4;
 const maxEditorRows = 24;
+
+function addFormatting(view, editor, file, changed) {
+  const bar = element('div', 'format-bar');
+  const label = element('label');
+  const automatic = element('input');
+  automatic.type = 'checkbox';
+  automatic.setAttribute('aria-label', 'Format on type for ' + file);
+  label.append(automatic, 'Format on type');
+  const format = button('format', 'Format ' + file, 'Format');
+  format.title += ' (Shift+Alt+F)';
+  format.setAttribute('aria-keyshortcuts', 'Shift+Alt+F');
+  const status = element('span', 'format-status');
+  status.setAttribute('role', 'status');
+  bar.append(label, status, format);
+  view.append(bar);
+  return bindFormatting({ editor, file, automatic, format, status, request, changed });
+}
+
 function wireExample(pre) {
   const { file, output: expected } = pre.dataset;
   const original = pre.textContent;
@@ -395,6 +415,7 @@ function wireExample(pre) {
   const source = () => editable ? editor.value : original;
   const result = element('output');
   let revision = 0;
+  let cancelFormat;
   result.hidden = true;
   block.append(pre);
   if (editable) {
@@ -420,8 +441,9 @@ function wireExample(pre) {
       reset.hidden = interactive && source() === original;
       if (!view.hidden) paint();
     };
-    editor.oninput = changed;
+    cancelFormat = addFormatting(view, editor, file, changed);
     reset.onclick = () => {
+      cancelFormat();
       editor.value = original;
       changed();
       if (view.hidden) refresh();
@@ -444,6 +466,7 @@ function wireExample(pre) {
           paint();
           editor.focus({ preventScroll: true });
         } else {
+          cancelFormat();
           clear();
           refresh();
         }
@@ -464,12 +487,13 @@ function wireExample(pre) {
       }
     };
     run.onclick = async () => {
+      cancelFormat?.();
       const submitted = revision;
       result.hidden = false;
       result.classList.remove('error');
       result.textContent = 'Running…';
       run.disabled = true;
-      const { ok, output } = await runProgram(source());
+      const { ok, output } = await request(source());
       run.disabled = false;
       if (submitted !== revision) return;
       result.classList.toggle('error', !ok);

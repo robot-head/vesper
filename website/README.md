@@ -35,7 +35,9 @@ Give each subsection the space a reader needs to understand the idea. In [Chapte
 
 End each numbered subsection with a short prompt in `<p class="exercise">` and one standalone `<pre data-file="name.ves" data-editable data-output="42"><code>…</code></pre>`. Give each program a unique filename and its actual output. Tell the reader what they can change. For examples that model a device or a compiler check, explain which part the program simulates. The build includes the same prompt and program under “Try the example” in the full reference.
 
-All Run buttons use [one queue](tour-client.js) per page. A [shared worker](tour-worker.js) loads and compiles the browser interpreter on the first run. Browsers without shared workers use one dedicated worker per page. The Stage 2 heap grows without a reset operation, so each program gets fresh memory from the cached module. Edits and results stay in the tab where you ran the program.
+Each editor formats code after a short typing pause. Clear **Format on type** to format only when you click **Format** or press **Shift+Alt+F**. The browser remembers this choice by filename. Incomplete programs stay as you typed them.
+
+Run and Format use [one queue](tour-client.js) per page. A [shared worker](tour-worker.js) loads and compiles the browser interpreter on the first request. Browsers without shared workers use one dedicated worker per page. The Stage 2 heap grows without a reset operation, so each request gets fresh memory from the cached module. Edits and results stay in the tab where you made them.
 
 Describe features in the present tense. The [web edition wording](reference-wording.json) maps individual passages in the Typst export to their website wording before the build creates chapter pages and the search index. Keep the markup and inline code intact. In program listings, only matching line comments can change. Preserve proof assumptions, limits of the models and the distinction between performance budgets and measurements. The PDF retains the manuscript wording.
 
