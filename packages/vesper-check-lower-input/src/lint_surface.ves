@@ -6,7 +6,7 @@
 // declines it). `lint_surface_ok` is the verdict plus the shapes the lint
 // facts cover.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, list_at,
+    Ast, ArgNode, ClauseNode, EffectNode, EffectsNode, ExprNode, StmtNode, expr_at, pat_at, list_at,
     list_len, none, type_at, PROJECTION_TYPE_NAME, TYPE_FUNCTION, TYPE_INT_LITERAL, TYPE_NAMED,
     TYPE_ROW, TYPE_TUPLE
 };
@@ -14,7 +14,7 @@ use @vesper/ast::{
     AdtNode, ConfNode, EffectDeclNode, FieldNode, FnNode, GenericNode, ImplNode, ItemNode,
     ParamNode, TraitNode, TraitRefNode, VariantNode, WhereNode
 };
-use @vesper/check-collect::{name_text};
+use @vesper/check-collect::{has_generator, name_text};
 use @vesper/check-data::names::{GENERATOR_STREAM_PACKAGE};
 use @vesper-std/arena::{idx_from_raw};
 
@@ -501,6 +501,105 @@ fn is_result_ctor(in a: Ast, callee: ExprNode) -> bool {
         || is_name(in a, callee.a, in "Result::Err")
 }
 
+// A free function returning Result[A, B] cannot duplicate an inferred
+// nominal tree when A and B are distinct variables and *every* reference
+// is a direct call with explicit scalar type arguments. A missing argument,
+// recursive call or a first-class use invalidates the proof. Spend from
+// the module's existing expansion budget, including unused declarations.
+fn closed_result_sites(
+    in a: Ast,
+    inout x: Expansion,
+    f: FnNode,
+    in variables: ChunkSeq[u32]
+) -> bool {
+    let result = type_at(in a, f.result);
+    if result.kind != TYPE_NAMED
+        || !is_name(in a, result.a, in "Result")
+        || adt_index(in x, result.a) < x.adt_names.len()
+        || list_len(in a, result.b) != RESULT_TYPE_ARGS
+        || f.body == none()
+        || variables.len() != list_len(in a, f.generics)
+        || a.exprs.len() > x.remaining
+    {
+        return false;
+    }
+    let left = type_at(in a, list_at(in a, result.b, 0));
+    let right = type_at(in a, list_at(in a, result.b, 1));
+    if left.kind != TYPE_NAMED
+        || right.kind != TYPE_NAMED
+        || left.a == right.a
+        || list_len(in a, left.b) != 0
+        || list_len(in a, right.b) != 0
+        || !is_variable(in a, in variables, left.a)
+        || !is_variable(in a, in variables, right.a)
+    {
+        return false;
+    }
+    x.remaining = wrapping_sub(x.remaining, a.exprs.len());
+    let mut references: u64 = 0;
+    let mut calls: u64 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == X_NAME && e.a == f.name {
+            references = wrapping_add(references, 1);
+        }
+        if e.kind != X_CALL {
+            continue;
+        }
+        let callee = expr_at(in a, e.a);
+        if callee.kind != X_NAME || callee.a != f.name {
+            continue;
+        }
+        if (f.start <= e.start && e.end <= f.end) || list_len(in a, e.b) != variables.len() {
+            return false;
+        }
+        for j in 0..list_len(in a, e.b) {
+            let id = list_at(in a, e.b, j);
+            let ty = type_at(in a, id);
+            if ty.kind != TYPE_NAMED
+                || !interface_type_ok(in a, id, 0)
+                || adt_index(in x, ty.a) < x.adt_names.len()
+            {
+                return false;
+            }
+        }
+        calls = wrapping_add(calls, 1);
+    }
+    calls == references
+}
+
+// Only constructors in return position inherit this closed expected
+// type. A nested argument or a local initializer must still name its
+// own concrete type arguments.
+fn result_position(in a: Ast, root: u32, target: u32, depth: u64, inout x: Expansion) -> bool {
+    if root == none() || depth > MAX_NOMINAL_DEPTH || x.remaining == 0 {
+        return false;
+    }
+    x.remaining = wrapping_sub(x.remaining, 1);
+    if root == target {
+        return true;
+    }
+    let e = expr_at(in a, root);
+    let next = wrapping_add(depth, 1);
+    if e.kind == X_BLOCK {
+        return result_position(in a, e.b, target, next, inout x);
+    }
+    if e.kind == X_IF {
+        return result_position(in a, e.b, target, next, inout x)
+            || result_position(in a, e.c, target, next, inout x);
+    }
+    if e.kind == X_MATCH {
+        let mut i = PAIR_SECOND;
+        while i < list_len(in a, e.b) {
+            if result_position(in a, list_at(in a, e.b, i), target, next, inout x) {
+                return true;
+            }
+            i = wrapping_add(i, PAIR_WORDS);
+        }
+    }
+    false
+}
+
 // `Expansion::function` for the function `f` with the generics of its
 // enclosing declaration `outer`: its signature types and its body's
 // expression walk.
@@ -509,7 +608,10 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     push_generic_names(in a, outer, inout variables);
     push_generic_names(in a, f.generics, inout variables);
     let own = occurrences(in a, f.result, in variables, true);
-    if own.refusal != SURFACE_ADMITTED {
+    let bounded = own.refusal == SURFACE_DUPLICATING
+        && list_len(in a, outer) == 0
+        && closed_result_sites(in a, inout x, f, in variables);
+    if own.refusal != SURFACE_ADMITTED && !bounded {
         return own.refusal;
     }
     let first = visit_type(in a, inout x, f.result, 0);
@@ -530,10 +632,67 @@ fn visit_function(in a: Ast, inout x: Expansion, f: FnNode, outer: u32) -> u64 {
     if f.body == none() {
         return SURFACE_ADMITTED;
     }
-    visit_body(in a, inout x, f.body, in variables)
+    // A declared tuple result supplies a context for the final expression.
+    // The lint facts cannot represent that conversion. Keep the analysis
+    // partial instead of reporting an inferred tuple on an explicit result.
+    let body = expr_at(in a, f.body);
+    let result = if type_at(in a, f.result).kind == TYPE_TUPLE && body.kind == X_BLOCK {
+        body.b
+    } else {
+        none()
+    };
+    visit_body(in a, inout x, f.body, in variables, result, bounded)
 }
 
-fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u32]) -> u64 {
+const PAT_BIND: u8 = 2;
+const FRAME_PREFIX: Str = "_generator_frame_";
+
+fn clause_argument(in a: Ast, tuple: u32) -> bool {
+    // A resumption gets its argument type from the operation declaration.
+    // The surface walk does not resolve continuation bindings.
+    for i in 0..a.clauses.len() {
+        if let Option::Some(c) = a.clauses.at(i) {
+            let count = list_len(in a, c.pats);
+            if count == 0 {
+                continue;
+            }
+            let arm = expr_at(in a, c.body);
+            if arm.kind == X_BLOCK && arm.b == none() {
+                continue;
+            }
+            let call = if arm.kind == X_BLOCK {
+                expr_at(in a, arm.b)
+            } else {
+                arm
+            };
+            if call.kind != X_CALL || list_len(in a, call.c) == 0 {
+                continue;
+            }
+            let k = pat_at(in a, list_at(in a, c.pats, wrapping_sub(count, 1)));
+            let callee = expr_at(in a, call.a);
+            if k.kind != PAT_BIND || callee.kind != X_NAME || callee.a != k.a {
+                continue;
+            }
+            let arg = a.args.get_or(
+                idx_from_raw[ArgNode](list_at(in a, call.c, 0)),
+                ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 }
+            );
+            if arg.expr == tuple {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn visit_body(
+    in a: Ast,
+    inout x: Expansion,
+    body: u32,
+    in variables: ChunkSeq[u32],
+    result: u32,
+    bounded: bool
+) -> u64 {
     let mut stack: ChunkSeq[u32] = ChunkSeq::new[u32]();
     stack.push(body);
     loop {
@@ -550,6 +709,9 @@ fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u
             if n > 1 {
                 for i in 0..n {
                     if expr_at(in a, list_at(in a, e.a, i)).kind != X_LITERAL {
+                        if top == result || clause_argument(in a, top) {
+                            return SURFACE_UNKNOWN;
+                        }
                         return SURFACE_TUPLE;
                     }
                 }
@@ -581,7 +743,11 @@ fn visit_body(in a: Ast, inout x: Expansion, body: u32, in variables: ChunkSeq[u
             stack.push(e.b);
         } else if e.kind == X_CALL {
             let callee = expr_at(in a, e.a);
-            if is_result_ctor(in a, callee) {
+            if is_result_ctor(in a, callee)
+                && !(bounded
+                    && list_len(in a, e.b) == 0
+                    && result_position(in a, body, top, 0, inout x))
+            {
                 if list_len(in a, e.b) != RESULT_TYPE_ARGS {
                     return SURFACE_RESULT;
                 }
@@ -743,18 +909,38 @@ fn visit_trait_args(in a: Ast, inout x: Expansion, reference: u32) -> u64 {
     SURFACE_ADMITTED
 }
 
+// The generator lowerer synthesizes a generic frame, tuple construction
+// and inferred Result constructors. The checker resolves these before
+// facts are collected. Retain the hard surface and type-depth limits.
+pub fn lint_engine_surface(in a: Ast) -> u64 {
+    let verdict = lint_surface_verdict(in a);
+    if (verdict == SURFACE_GENERIC_IMPL || verdict == SURFACE_TUPLE || verdict == SURFACE_RESULT)
+        && has_generator(in a)
+    {
+        return SURFACE_UNKNOWN;
+    }
+    verdict
+}
+
 // `surface_expansion`: the refusal src/tooling/lint.rs ends with before it
 // checks the module, `SURFACE_ADMITTED` when it admits it, or
 // `SURFACE_UNKNOWN` for a module with forms this walk does not model (uses,
 // aliases, constants, bounds, models, repeated type names).
 pub fn lint_surface_verdict(in a: Ast) -> u64 {
+    surface_verdict(in a, false)
+}
+
+// Once typing has resolved constant initializers, their synthetic function
+// IDs are excluded from runtime facts. Charge their declarations and types
+// against the same surface budgets as the rest of the module.
+fn surface_verdict(in a: Ast, typed: bool) -> u64 {
     if a.m_items.len() > MAX_ITEMS {
         return SURFACE_ITEM_LIMIT;
     }
     if a.m_uses.len() != 0 || a.m_model_uses.len() != 0 || a.m_bounds.len() != 0 {
         return SURFACE_UNKNOWN;
     }
-    if a.type_aliases.len() != 0 || a.constants.len() != 0 {
+    if a.type_aliases.len() != 0 || (!typed && a.constants.len() != 0) {
         return SURFACE_UNKNOWN;
     }
     let mut x = Expansion {
@@ -850,6 +1036,16 @@ pub fn lint_surface_verdict(in a: Ast) -> u64 {
         } else if item.kind == ITEM_IMPL {
             let block = lint_impl_node(in a, item.node);
             if block.generics != none() && list_len(in a, block.generics) != 0 {
+                // Inline generators inherit the enclosing generics. Their
+                // synthetic frame impl has no source signature to lint.
+                let frame_prefix = FRAME_PREFIX.as_bytes();
+                let owner = name_text(in a, lint_impl_type_name(in a, block));
+                let owner_bytes: Slice[u8] = owner.as_bytes();
+                if owner_bytes.len() >= frame_prefix.len()
+                    && owner_bytes[0..frame_prefix.len()].eq(in frame_prefix)
+                {
+                    return SURFACE_UNKNOWN;
+                }
                 return SURFACE_GENERIC_IMPL;
             }
             let mut found = visit_type(in a, inout x, block.ty, 0);
@@ -938,7 +1134,7 @@ fn text_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
 // by the parser forward to the inherent methods already in the fact set.
 // The checker still validates the whole module and the function inventory.
 pub fn lint_surface_ok(in a: Ast) -> bool {
-    if lint_surface_verdict(in a) != SURFACE_ADMITTED {
+    if surface_verdict(in a, true) != SURFACE_ADMITTED {
         return false;
     }
     lint_structure_ok(in a)
@@ -948,16 +1144,52 @@ pub fn lint_surface_ok(in a: Ast) -> bool {
 // the shapes the facts cover. `vesper tool-facts lint` has no budgets
 // (`checked_facts` of src/tooling/lint.rs).
 pub fn lint_structure_ok(in a: Ast) -> bool {
+    fact_structure_ok(in a, false)
+}
+
+// Only the lint engine encodes opaque operations and generated bodies
+// separately. Keep the unbudgeted tool-facts wire contract unchanged.
+pub fn lint_engine_structure_ok(in a: Ast) -> bool {
+    fact_structure_ok(in a, true)
+}
+
+// The compiler gives a generator frame's methods the span of the
+// original generator. They do not have editable method signatures there.
+pub fn generator_frame_impl(in a: Ast, owner: u32) -> bool {
+    if owner == none() {
+        return false;
+    }
+    let block = lint_impl_node(in a, owner);
+    let name = name_text(in a, lint_impl_type_name(in a, block));
+    let prefix = FRAME_PREFIX.as_bytes();
+    let name_bytes: Slice[u8] = name.as_bytes();
+    name_bytes.len() >= prefix.len() && name_bytes[0..prefix.len()].eq(in prefix)
+}
+
+fn fact_structure_ok(in a: Ast, engine: bool) -> bool {
     for i in 0..a.m_items.len() {
         let item = item_node(in a, a.m_items.try_get(i).unwrap_or(none()));
         if item.kind == ITEM_ADT || item.kind == ITEM_FUNCTION {
+            continue;
+        }
+        if engine
+            && (item.kind == ITEM_TRAIT
+                || item.kind == ITEM_CONFORMANCE
+                || item.kind == ITEM_EFFECT)
+        {
             continue;
         }
         if item.kind == ITEM_IMPL {
             let block = lint_impl_node(in a, item.node);
             // The facts name a method `Type::name`: the type is a plain name.
             let impl_ty = type_at(in a, block.ty);
-            if impl_ty.kind != TYPE_NAMED || list_len(in a, impl_ty.b) != 0 {
+            if impl_ty.kind != TYPE_NAMED {
+                return false;
+            }
+            if engine && generator_frame_impl(in a, item.node) {
+                continue;
+            }
+            if list_len(in a, impl_ty.b) != 0 {
                 return false;
             }
             for j in 0..list_len(in a, block.methods) {
