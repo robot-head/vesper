@@ -336,3 +336,60 @@ The digests of this crate are byte-identical to ring's (every test and the
 recorded differential digests pass unchanged); `sigs` has a divergence
 check (`VESPER_AEGIS_DIVERGE=sigs`: ECDSA verdicts inverted, caught by the
 `attestation` tests).
+
+## Part 4b: X.509 path validation in Vesper (#7774)
+
+`rustls-webpki` is gone from the runtime dependencies of `vesper-aegis`
+(and `rustls-pki-types`: both are dev-dependencies now, the reference the
+Vesper validator is compared with). The path building, signature checks and
+revocation checks of `chain.rs` are the `pki_*` modules of `@vesper/aegis`:
+
+| Module | Port of |
+|---|---|
+| `pki_der.ves` | webpki `der.rs`, `time.rs`, `error.rs`: strict DER reader, X.509 times, error words and ranks |
+| `pki_cert.ves` | `cert.rs`, `x509.rs`, `trust_anchor.rs`: certificate and trust-anchor parsing (v1 anchors too) |
+| `pki_crl.ves` | `crl/mod.rs`, `crl/types.rs`: CRL parsing, issuing distribution points, revoked entries, `authoritative`, key usage |
+| `pki_path.ves` | `verify_cert.rs`, `signed_data.rs`: depth-first path building as an explicit stack, budgets (100 signatures, 200,000 build calls, 6 sub-CAs), the `CHAIN_ALGS` table, distrusted SPKIs, `verify_path` |
+| `distrusted.ves` | webpki's eight distrusted P-384 issuing-CA keys |
+
+`src/pki.rs` is the adapter: one blob (leaf, intermediates, root, CRLs), a
+word list that says where each is, a work buffer sized by `pki_work_words`,
+and a table that turns the validator's error words back into webpki's
+variant names for `AttestError::CertificateChain`. `chain.rs` keeps its
+public API (`TrustRoot`, `verify_chain`, `verify_chain_with_crls`,
+`verify_issued_by`, `verify_by_certificate`).
+
+Two things differ from webpki, both in the strict direction:
+
+* A certificate or trust anchor with a `nameConstraints` extension is
+  refused (`UnsupportedNameConstraints`, rank 230) instead of matched. No
+  Intel, AMD or CCA chain in the vendor samples carries one, and webpki's
+  DNS and IP matching (about 2,000 lines) is not needed for hardware roots.
+  `tests/chain_differential.rs::name_constraints_are_refused` pins it.
+* The `...Context` error payloads (the algorithm ids of an unsupported
+  signature algorithm, the EKUs present) are not produced; the variant
+  names are.
+
+`vesper-crypto-sys` gains two additive ECDSA codes, `P256_SHA384_ASN1` (5)
+and `P384_SHA256_ASN1` (6), because webpki's `CHAIN_ALGS` accepts those
+curve/digest pairs and the path validator must too.
+
+`tests/chain_differential.rs` runs generated chains (0 to 3 intermediates,
+random curves, basicConstraints, path lengths, EKUs, key usages, validity
+windows, critical unknown extensions, SANs, CRL distribution points) with
+CRLs (issuing distribution points and scopes, reason codes, invalidity
+dates, stale lists), each with 12 seeded mutations (truncation, appended
+byte, bit flips) and under three revocation modes, against the old webpki
+glue: 0 differing verdicts across about 20,000 comparisons per seed set
+(`VESPER_AEGIS_DIFF_SEED`, `VESPER_AEGIS_DIFF_CASES`). It found two layout
+and ordering bugs while the port was written. The vendor samples and every
+earlier aegis test pass unchanged. Divergence checks: `pki_revoked`,
+`pki_expiry`, `pki_time`, `pki_ca`.
+
+Speed (A B B A, 5 epochs, valid 0-3 intermediate chains with CRLs, release,
+4-core cloud box): Vesper 1.48 s against webpki 1.50 s for 1,000 path
+validations, ratio 0.99 (`chain_validation_speed`, run with `--ignored`).
+Both are dominated by the ECDSA verifications in ring.
+
+Left for `vesper-aegis`: the Vault gate and leak ledger (part 3b).
+

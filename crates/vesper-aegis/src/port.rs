@@ -1774,8 +1774,6 @@ pub(crate) mod crypto {
     /// Algorithm codes of `@vesper/crypto` (`EcdsaAlg`).
     pub(crate) const ECDSA_P256_SHA256_FIXED: u32 = 1;
     pub(crate) const ECDSA_P384_SHA384_FIXED: u32 = 2;
-    /// Algorithm code of `@vesper/crypto` (`RsaAlg`): RSASSA-PSS with SHA-384.
-    pub(crate) const RSA_PSS_SHA384: u32 = 2;
     /// The verdict word of a successful call.
     const OK: u64 = 1;
     /// The largest digest (SHA-512).
@@ -1795,10 +1793,5 @@ pub(crate) mod crypto {
     /// Whether `sig` verifies `msg` under the SEC1 point `pk`.
     pub(crate) fn ecdsa_verify(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         vesper::ecdsa_check(alg, pk, msg, sig) == OK
-    }
-
-    /// Whether `sig` verifies `msg` under the DER `RSAPublicKey` `pk`.
-    pub(crate) fn rsa_verify(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-        vesper::rsa_check(alg, pk, msg, sig) == OK
     }
 }
