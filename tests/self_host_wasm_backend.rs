@@ -734,11 +734,25 @@ fn check_handlers(port: &Entry) {
         effects: EffectLowering::Portable,
         ..WasmOptions::default()
     };
-    for source in [ABORT, RESUMPTIONS] {
+    // The wide heap elides unchanged record writes. Exercise both arms
+    // of the slot comparison while an earlier value remains observable.
+    const NESTED_UPDATE: &str = r#"
+        copy struct Inner { value: i64 }
+        copy struct Outer { inner: Inner, tag: i64 }
+        fn main() -> i64 {
+            let mut current = Outer { inner: Inner { value: 4 }, tag: 2 };
+            let prior = current;
+            current.inner.value = 4;
+            current.inner.value = 7;
+            current.tag = 2;
+            if prior.inner.value == 4 && current.tag == 2 { current.inner.value } else { 0 }
+        }
+    "#;
+    for source in [ABORT, RESUMPTIONS, NESTED_UPDATE] {
         let checked = vesper::check::check(&vesper::parser::parse(source).module);
         assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
         let artifact = compile_with(&checked.world, "main", &options, |input| port.words(input))
-            .expect("Vesper compiles the memory64 handler");
+            .expect("Vesper compiles the memory64 program");
         let got = run_main(&artifact.component, false);
         let expected = evaluate(&checked.world);
         assert!(same_run(&got, &expected), "memory64: {got} vs {expected}");
