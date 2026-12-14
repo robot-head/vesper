@@ -59,7 +59,7 @@ rechecks current policy, even when the blob is already present. Successful
 reports bind full evaluated context and operation/outcome metadata; reports
 are diagnostic values, never reusable authorization handles.
 
-The [admission library](../crates/vesper-loom-admission/README.md) additionally
+The [admission library](../packages/vesper-loom-admission/src/lib.ves) additionally
 supports freshly validated bounded retrieval and no-clobber materialization.
 The supplied expected identity, key policy, operator grouping and clock retain
 the same explicit trust boundary as `attest verify`.
