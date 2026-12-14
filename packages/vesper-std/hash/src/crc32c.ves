@@ -1,31 +1,132 @@
-// @vesper/quarry::crc: the CRC32C slicing-by-8 tables (`src/page.rs`
-// `CRC_TABLES` before #7735). Castagnoli polynomial, bit-reflected
-// 0x82f63b78. Table `k` (entries `256 * k ..`) holds the CRC state of a byte
-// followed by `k` zero bytes, so table 0 is the plain byte table.
+// @vesper-std/hash::crc32c: CRC-32C (Castagnoli), the checksum of Kafka
+// record batches, iSCSI and Quarry's pages and WAL. Polynomial 0x1edc6f41,
+// bit-reflected 0x82f63b78, initial state and final XOR 0xffffffff.
+//
+// Slicing-by-8 over eight tables of 256 words: table `k` holds the CRC
+// state of a byte followed by `k` zero bytes, so table 0 is the plain byte
+// table.
+//
+// `crc32c` is the whole checksum. `crc32c_update` and `crc32c_step` carry
+// a raw state for checksums built in pieces: start at `CRC32C_INIT`, update
+// with each piece and finish with `crc32c_finish`.
 
 const TABLE_ENTRIES: u64 = 256;
 const TABLE_SLICES: u64 = 8;
 const TABLE_WORDS: u64 = TABLE_ENTRIES * TABLE_SLICES;
-// The mask restates the bound for the checker, which does
-// not carry `idx < TABLE_WORDS` into the index.
-const TABLE_INDEX_MASK: u64 = TABLE_WORDS - 1;
+// The masks restate the bounds for the checker, which does not carry
+// `idx < TABLE_ENTRIES` into the index.
+const ENTRY_MASK: u64 = TABLE_ENTRIES - 1;
+// `idx >> ENTRY_BITS` is the table of entry `idx` of all eight.
+const ENTRY_BITS: u64 = 8;
+const MASK_32: u64 = 4294967295;
+const BYTE_BITS: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
+const SHIFT_32: u64 = 32;
+// Bytes folded per slicing-by-8 step, one table each.
+const SLICE_BYTES: u64 = 8;
+const SLICE_0: u64 = 0;
+const SLICE_1: u64 = 1;
+const SLICE_2: u64 = 2;
+const SLICE_3: u64 = 3;
+const SLICE_4: u64 = 4;
+const SLICE_5: u64 = 5;
+const SLICE_6: u64 = 6;
 
-// Entry `idx` of the tables (0 past the end).
-pub fn crc_table_word(idx: u64) -> u64 {
+// The reflected polynomial, for the bitwise definition in the tests.
+const POLY_REFLECTED: u64 = 0x82f63b78;
+
+// The state before any byte.
+pub const CRC32C_INIT: u64 = 4294967295;
+
+// Entry `idx` of the eight tables taken in order (0 past the end).
+pub fn crc32c_table_word(idx: u64) -> u64 {
     if idx < TABLE_WORDS {
-        widen_u64(CRC32C_TABLES[idx & TABLE_INDEX_MASK])
+        slice_word(idx >> ENTRY_BITS, idx & ENTRY_MASK)
     } else {
         0
     }
 }
 
-// Entry `idx` of byte table `k`.
-pub fn crc_slice_word(k: u64, idx: u64) -> u64 {
-    crc_table_word(wrapping_add(wrapping_mul(k, TABLE_ENTRIES), idx))
+// Entry `idx` (masked to 0..=255) of byte table `k` (`SLICE_0` to `SLICE_6`,
+// table 7 for any other `k`).
+fn slice_word(k: u64, idx: u64) -> u64 {
+    widen_u64(
+        if k == SLICE_0 {
+            CRC32C_T0[idx & ENTRY_MASK]
+        } else if k == SLICE_1 {
+            CRC32C_T1[idx & ENTRY_MASK]
+        } else if k == SLICE_2 {
+            CRC32C_T2[idx & ENTRY_MASK]
+        } else if k == SLICE_3 {
+            CRC32C_T3[idx & ENTRY_MASK]
+        } else if k == SLICE_4 {
+            CRC32C_T4[idx & ENTRY_MASK]
+        } else if k == SLICE_5 {
+            CRC32C_T5[idx & ENTRY_MASK]
+        } else if k == SLICE_6 {
+            CRC32C_T6[idx & ENTRY_MASK]
+        } else {
+            CRC32C_T7[idx & ENTRY_MASK]
+        },
+    )
 }
 
-// The eight tables of 256 words, 32 rows each, in table order.
-const CRC32C_TABLES: [u32; TABLE_WORDS] = [
+fn byte_at(in b: Slice[u8], i: u64) -> u64 {
+    widen_u64(b.try_get(i).unwrap_or(0))
+}
+
+fn u64_at(in b: Slice[u8], i: u64) -> u64 {
+    b.try_read_u64_le(i).unwrap_or(0)
+}
+
+// The state after one more byte (its low 8 bits).
+pub fn crc32c_step(state: u64, byte: u64) -> u64 {
+    ((state & MASK_32) >> BYTE_BITS) ^ widen_u64(CRC32C_T0[(state ^ byte) & ENTRY_MASK])
+}
+
+// The state after the bytes `b[start..end]` (none if `end <= start`; bytes
+// past the end of `b` read as 0).
+pub fn crc32c_update(state: u64, in b: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut crc = state & MASK_32;
+    let mut at = start;
+    loop {
+        if at >= end || wrapping_sub(end, at) < SLICE_BYTES {
+            break;
+        }
+        let w = u64_at(in b, at);
+        let lo = (crc ^ w) & MASK_32;
+        let hi = w >> SHIFT_32;
+        crc = widen_u64(CRC32C_T7[lo & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T6[(lo >> BYTE_BITS) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T5[(lo >> SHIFT_16) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T4[(lo >> SHIFT_24) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T3[hi & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T2[(hi >> BYTE_BITS) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T1[(hi >> SHIFT_16) & ENTRY_MASK])
+            ^ widen_u64(CRC32C_T0[(hi >> SHIFT_24) & ENTRY_MASK]);
+        at = wrapping_add(at, SLICE_BYTES);
+    }
+    for i in at..end {
+        crc = crc32c_step(crc, byte_at(in b, i));
+    }
+    crc
+}
+
+// The checksum of a finished state.
+pub fn crc32c_finish(state: u64) -> u64 {
+    (state ^ MASK_32) & MASK_32
+}
+
+// The CRC-32C of `b`.
+pub fn crc32c(in b: Slice[u8]) -> u64 {
+    crc32c_finish(crc32c_update(CRC32C_INIT, in b, 0, b.len()))
+}
+
+// Byte table k holds the state of a byte followed by k zero bytes; each
+// stays a separate 256-word array so no constant exceeds the checker's
+// type arity limit.
+const CRC32C_T0: [u32; TABLE_ENTRIES] = [
     0x00000000, 0xf26b8303, 0xe13b70f7, 0x1350f3f4, 0xc79a971f, 0x35f1141c, 0x26a1e7e8, 0xd4ca64eb,
     0x8ad958cf, 0x78b2dbcc, 0x6be22838, 0x9989ab3b, 0x4d43cfd0, 0xbf284cd3, 0xac78bf27, 0x5e133c24,
     0x105ec76f, 0xe235446c, 0xf165b798, 0x030e349b, 0xd7c45070, 0x25afd373, 0x36ff2087, 0xc494a384,
@@ -58,6 +159,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0x69e9f0d5, 0x9b8273d6, 0x88d28022, 0x7ab90321, 0xae7367ca, 0x5c18e4c9, 0x4f48173d, 0xbd23943e,
     0xf36e6f75, 0x0105ec76, 0x12551f82, 0xe03e9c81, 0x34f4f86a, 0xc69f7b69, 0xd5cf889d, 0x27a40b9e,
     0x79b737ba, 0x8bdcb4b9, 0x988c474d, 0x6ae7c44e, 0xbe2da0a5, 0x4c4623a6, 0x5f16d052, 0xad7d5351,
+];
+
+const CRC32C_T1: [u32; TABLE_ENTRIES] = [
     0x00000000, 0x13a29877, 0x274530ee, 0x34e7a899, 0x4e8a61dc, 0x5d28f9ab, 0x69cf5132, 0x7a6dc945,
     0x9d14c3b8, 0x8eb65bcf, 0xba51f356, 0xa9f36b21, 0xd39ea264, 0xc03c3a13, 0xf4db928a, 0xe7790afd,
     0x3fc5f181, 0x2c6769f6, 0x1880c16f, 0x0b225918, 0x714f905d, 0x62ed082a, 0x560aa0b3, 0x45a838c4,
@@ -90,6 +194,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0xe64b1c47, 0xf5e98430, 0xc10e2ca9, 0xd2acb4de, 0xa8c17d9b, 0xbb63e5ec, 0x8f844d75, 0x9c26d502,
     0x449a2e7e, 0x5738b609, 0x63df1e90, 0x707d86e7, 0x0a104fa2, 0x19b2d7d5, 0x2d557f4c, 0x3ef7e73b,
     0xd98eedc6, 0xca2c75b1, 0xfecbdd28, 0xed69455f, 0x97048c1a, 0x84a6146d, 0xb041bcf4, 0xa3e32483,
+];
+
+const CRC32C_T2: [u32; TABLE_ENTRIES] = [
     0x00000000, 0xa541927e, 0x4f6f520d, 0xea2ec073, 0x9edea41a, 0x3b9f3664, 0xd1b1f617, 0x74f06469,
     0x38513ec5, 0x9d10acbb, 0x773e6cc8, 0xd27ffeb6, 0xa68f9adf, 0x03ce08a1, 0xe9e0c8d2, 0x4ca15aac,
     0x70a27d8a, 0xd5e3eff4, 0x3fcd2f87, 0x9a8cbdf9, 0xee7cd990, 0x4b3d4bee, 0xa1138b9d, 0x045219e3,
@@ -122,6 +229,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0x9557324b, 0x3016a035, 0xda386046, 0x7f79f238, 0x0b899651, 0xaec8042f, 0x44e6c45c, 0xe1a75622,
     0xdda47104, 0x78e5e37a, 0x92cb2309, 0x378ab177, 0x437ad51e, 0xe63b4760, 0x0c158713, 0xa954156d,
     0xe5f54fc1, 0x40b4ddbf, 0xaa9a1dcc, 0x0fdb8fb2, 0x7b2bebdb, 0xde6a79a5, 0x3444b9d6, 0x91052ba8,
+];
+
+const CRC32C_T3: [u32; TABLE_ENTRIES] = [
     0x00000000, 0xdd45aab8, 0xbf672381, 0x62228939, 0x7b2231f3, 0xa6679b4b, 0xc4451272, 0x1900b8ca,
     0xf64463e6, 0x2b01c95e, 0x49234067, 0x9466eadf, 0x8d665215, 0x5023f8ad, 0x32017194, 0xef44db2c,
     0xe964b13d, 0x34211b85, 0x560392bc, 0x8b463804, 0x924680ce, 0x4f032a76, 0x2d21a34f, 0xf06409f7,
@@ -154,6 +264,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0xd867e1b5, 0x05224b0d, 0x6700c234, 0xba45688c, 0xa345d046, 0x7e007afe, 0x1c22f3c7, 0xc167597f,
     0xc747336e, 0x1a0299d6, 0x782010ef, 0xa565ba57, 0xbc65029d, 0x6120a825, 0x0302211c, 0xde478ba4,
     0x31035088, 0xec46fa30, 0x8e647309, 0x5321d9b1, 0x4a21617b, 0x9764cbc3, 0xf54642fa, 0x2803e842,
+];
+
+const CRC32C_T4: [u32; TABLE_ENTRIES] = [
     0x00000000, 0x38116fac, 0x7022df58, 0x4833b0f4, 0xe045beb0, 0xd854d11c, 0x906761e8, 0xa8760e44,
     0xc5670b91, 0xfd76643d, 0xb545d4c9, 0x8d54bb65, 0x2522b521, 0x1d33da8d, 0x55006a79, 0x6d1105d5,
     0x8f2261d3, 0xb7330e7f, 0xff00be8b, 0xc711d127, 0x6f67df63, 0x5776b0cf, 0x1f45003b, 0x27546f97,
@@ -186,6 +299,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0x873c0134, 0xbf2d6e98, 0xf71ede6c, 0xcf0fb1c0, 0x6779bf84, 0x5f68d028, 0x175b60dc, 0x2f4a0f70,
     0xcd796b76, 0xf56804da, 0xbd5bb42e, 0x854adb82, 0x2d3cd5c6, 0x152dba6a, 0x5d1e0a9e, 0x650f6532,
     0x081e60e7, 0x300f0f4b, 0x783cbfbf, 0x402dd013, 0xe85bde57, 0xd04ab1fb, 0x9879010f, 0xa0686ea3,
+];
+
+const CRC32C_T5: [u32; TABLE_ENTRIES] = [
     0x00000000, 0xef306b19, 0xdb8ca0c3, 0x34bccbda, 0xb2f53777, 0x5dc55c6e, 0x697997b4, 0x8649fcad,
     0x6006181f, 0x8f367306, 0xbb8ab8dc, 0x54bad3c5, 0xd2f32f68, 0x3dc34471, 0x097f8fab, 0xe64fe4b2,
     0xc00c303e, 0x2f3c5b27, 0x1b8090fd, 0xf4b0fbe4, 0x72f90749, 0x9dc96c50, 0xa975a78a, 0x4645cc93,
@@ -218,6 +334,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0xf7fee2af, 0x18ce89b6, 0x2c72426c, 0xc3422975, 0x450bd5d8, 0xaa3bbec1, 0x9e87751b, 0x71b71e02,
     0x57f4ca8e, 0xb8c4a197, 0x8c786a4d, 0x63480154, 0xe501fdf9, 0x0a3196e0, 0x3e8d5d3a, 0xd1bd3623,
     0x37f2d291, 0xd8c2b988, 0xec7e7252, 0x034e194b, 0x8507e5e6, 0x6a378eff, 0x5e8b4525, 0xb1bb2e3c,
+];
+
+const CRC32C_T6: [u32; TABLE_ENTRIES] = [
     0x00000000, 0x68032cc8, 0xd0065990, 0xb8057558, 0xa5e0c5d1, 0xcde3e919, 0x75e69c41, 0x1de5b089,
     0x4e2dfd53, 0x262ed19b, 0x9e2ba4c3, 0xf628880b, 0xebcd3882, 0x83ce144a, 0x3bcb6112, 0x53c84dda,
     0x9c5bfaa6, 0xf458d66e, 0x4c5da336, 0x245e8ffe, 0x39bb3f77, 0x51b813bf, 0xe9bd66e7, 0x81be4a2f,
@@ -250,6 +369,9 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0xfcaf7760, 0x94ac5ba8, 0x2ca92ef0, 0x44aa0238, 0x594fb2b1, 0x314c9e79, 0x8949eb21, 0xe14ac7e9,
     0x2ed97095, 0x46da5c5d, 0xfedf2905, 0x96dc05cd, 0x8b39b544, 0xe33a998c, 0x5b3fecd4, 0x333cc01c,
     0x60f48dc6, 0x08f7a10e, 0xb0f2d456, 0xd8f1f89e, 0xc5144817, 0xad1764df, 0x15121187, 0x7d113d4f,
+];
+
+const CRC32C_T7: [u32; TABLE_ENTRIES] = [
     0x00000000, 0x493c7d27, 0x9278fa4e, 0xdb448769, 0x211d826d, 0x6821ff4a, 0xb3657823, 0xfa590504,
     0x423b04da, 0x0b0779fd, 0xd043fe94, 0x997f83b3, 0x632686b7, 0x2a1afb90, 0xf15e7cf9, 0xb86201de,
     0x847609b4, 0xcd4a7493, 0x160ef3fa, 0x5f328edd, 0xa56b8bd9, 0xec57f6fe, 0x37137197, 0x7e2f0cb0,
@@ -283,3 +405,61 @@ const CRC32C_TABLES: [u32; TABLE_WORDS] = [
     0xa777317b, 0xee4b4c5c, 0x350fcb35, 0x7c33b612, 0x866ab316, 0xcf56ce31, 0x14124958, 0x5d2e347f,
     0xe54c35a1, 0xac704886, 0x7734cfef, 0x3e08b2c8, 0xc451b7cc, 0x8d6dcaeb, 0x56294d82, 0x1f1530a5,
 ];
+
+test {
+    // The CRC catalogue's check value and RFC 3720 (iSCSI) section B.4.
+    // @case empty(in "", 0x00000000)
+    // @case check(in "123456789", 0xe3069283)
+    // @case one_byte(in "a", 0xc1d04330)
+    // @case past_one_slice(in "The quick brown fox jumps over the lazy dog", 0x22620404)
+    fn test_crc32c(in input: Str, expected: u64) -> bool {
+        crc32c(in input.as_bytes()) == expected
+    }
+
+    // Every 0..=255 single byte and a byte run of each length to 40 against
+    // the bitwise definition, and pieces agree with the whole.
+    fn test_crc32c_matches_bitwise() -> bool {
+        let mut ok = true;
+        for v in 0..TABLE_ENTRIES {
+            let mut one: ChunkSeq[u8] = ChunkSeq::new[u8]();
+            one.push(wrapping_u8(v));
+            ok = ok && crc32c(in one.as_slice()) == bitwise(in one.as_slice());
+        }
+        let mut run: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for n in 0..RUN_LENGTHS {
+            run.push(wrapping_u8(wrapping_add(wrapping_mul(n, RUN_STEP), RUN_START)));
+            let s = run.as_slice();
+            ok = ok && crc32c(in s) == bitwise(in s);
+            let half = n / 2;
+            let pieces = crc32c_update(
+                crc32c_update(CRC32C_INIT, in s, 0, half),
+                in s,
+                half,
+                s.len()
+            );
+            ok = ok && crc32c_finish(pieces) == bitwise(in s);
+        }
+        ok
+    }
+
+    // Run lengths cover several slicing steps plus every tail length; the
+    // bytes step by a prime so no two neighbours repeat.
+    const RUN_LENGTHS: u64 = 40;
+    const RUN_STEP: u64 = 37;
+    const RUN_START: u64 = 11;
+
+    fn bitwise(in b: Slice[u8]) -> u64 {
+        let mut crc = CRC32C_INIT;
+        for i in 0..b.len() {
+            crc = crc ^ byte_at(in b, i);
+            for _bit in 0..BYTE_BITS {
+                crc = if (crc & 1) == 1 {
+                    (crc >> 1) ^ POLY_REFLECTED
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc32c_finish(crc)
+    }
+}
