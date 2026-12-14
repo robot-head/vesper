@@ -813,7 +813,16 @@ fn checked_guard_reads_and_shared_writes_match_rust() {
     const VIEW_GUARD: &str = "struct Line { tag: u64, text: ChunkSeq[u8] } fn matches(in lines: ChunkSeq[Line]) -> u64 { match lines.try_get(0) { Option::Some(line) if line.tag == 3 && line.text.len() > 0 => 1, _ => 0, } }";
     const WRITE_AFTER_READ: &str = "fn bad(in data: ChunkSeq[u64]) { let previous = data.last(); data = ChunkSeq::new[u64](); }";
     const SHARED_WRITE: &str = "E0307";
-    for source in [ELEMENT_READS, FIELD_READ, OWNED_GUARD, VIEW_GUARD] {
+    const DIRECT_GUARD: &str = "copy struct Status { ok: bool } fn success(s: Status) -> bool { s.ok } fn ready(v: Option[Status]) -> bool { match v { Option::Some(status) if success(status) => true, _ => false, } }";
+    const BYTE_GUARD: &str = "fn present(v: Option[ChunkSeq[u8]]) -> bool { match v { Option::Some(s) if !(s.as_slice().len() == 0) => true, _ => false, } }";
+    for source in [
+        ELEMENT_READS,
+        FIELD_READ,
+        OWNED_GUARD,
+        VIEW_GUARD,
+        DIRECT_GUARD,
+        BYTE_GUARD,
+    ] {
         let expected = rust(source).expect("parses");
         assert!(expected.is_empty(), "{source}");
         assert_eq!(all(source), Ok(hybrid_fields(&expected)), "{source}");
