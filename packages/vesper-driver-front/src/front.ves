@@ -20,7 +20,7 @@ use @vesper/front::parse::{hard_depth, parse_surface_tokens};
 use @vesper/front::source_macro::{macro_limits_default, parse_macro_surface_tokens};
 use @vesper-std/fmt::{fmt, write_str, write_u64};
 use @vesper-std/toml::debug::{put_debug_str};
-use @vesper/sugar::driver::{ForgeRange, ForgeRegion, expand_words, imports_none};
+use @vesper/sugar::driver::{expand_words, imports_none};
 use @vesper/driver::{remap_diagnostics_stream};
 use @vesper/driver::diagnostics::{diagnostic_map_coverage};
 use @vesper/diagnostics::{prepare_check, terminal, Caps, Failure, Res, Sizes, Totals};
@@ -638,43 +638,68 @@ fn skip_word_text(in w: ChunkSeq[u64], inout at: u64) {
     at = wrapping_add(wrapping_add(at, 1), len);
 }
 
-fn policy_range(in w: ChunkSeq[u64], inout at: u64) -> ForgeRange {
-    let start = next_word(in w, inout at);
-    let end = next_word(in w, inout at);
-    ForgeRange { start, end, pass: 0 }
-}
-
-// Preserve the region records supplied by expand_words. The standalone
-// checker consumes these before lowering, just as the Forge command does.
-pub fn expansion_regions(in w: ChunkSeq[u64]) -> ChunkSeq[ForgeRegion] {
-    let mut regions = ChunkSeq::new[ForgeRegion]();
+// The policy frame starts at the region count and ends immediately before
+// the mapping count. Keep the original words, including import indices.
+pub fn expansion_regions(in w: ChunkSeq[u64]) -> (u64, u64) {
     let mut at: u64 = 1;
     skip_word_text(in w, inout at);
     skip_word_text(in w, inout at);
-    let count = next_word(in w, inout at);
-    for _ in 0..count {
-        let span = policy_range(in w, inout at);
-        let mut holes = ChunkSeq::new[ForgeRange]();
-        let hole_count = next_word(in w, inout at);
-        for _ in 0..hole_count {
-            holes.push(policy_range(in w, inout at));
-        }
-        let mut places = ChunkSeq::new[ForgeRange]();
-        let place_count = next_word(in w, inout at);
-        for _ in 0..place_count {
-            let mut place = policy_range(in w, inout at);
-            place.pass = next_word(in w, inout at);
-            places.push(place);
-        }
-        let mut emits = ChunkSeq::new[u8]();
-        put_word_bytes(inout emits, in w, inout at);
-        let call = policy_range(in w, inout at);
-        let rule = policy_range(in w, inout at);
-        // The import index is absent for standalone sources.
-        at = wrapping_add(at, 1);
-        regions.push(ForgeRegion { span, holes, places, emits, call, rule });
+    let start = at;
+    let regions = next_word(in w, inout at);
+    for _ in 0..regions {
+        at = wrapping_add(at, SPAN_WORDS);
+        let holes = next_word(in w, inout at);
+        at = wrapping_add(at, wrapping_mul(holes, SPAN_WORDS));
+        let places = next_word(in w, inout at);
+        at = wrapping_add(at, wrapping_mul(places, PLACE_WORDS));
+        skip_word_text(in w, inout at);
+        at = wrapping_add(at, REGION_TAIL_WORDS);
     }
-    regions
+    (start, at)
+}
+
+test {
+    fn test_policy_range_preserves_import_and_stops_before_map() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        // Success tag and two empty texts.
+        words.resize(3, 0);
+        let from = words.len();
+        words.push(1);
+        // Span, one hole and one borrowed place.
+        words.push(5);
+        words.push(9);
+        words.push(1);
+        words.push(6);
+        words.push(7);
+        words.push(1);
+        words.push(7);
+        words.push(8);
+        words.push(1);
+        // One-byte emits text, call and rule spans, import index.
+        words.push(1);
+        words.push(65);
+        words.push(10);
+        words.push(14);
+        words.push(15);
+        words.push(19);
+        words.push(42);
+        let until = words.len();
+        words.push(1);
+        words.push(5);
+        words.push(9);
+        words.push(10);
+        words.push(14);
+        words.push(1);
+        let (a, b) = expansion_regions(in words);
+        let origin = expansion_origins(in words);
+        let map = expansion_map(in words);
+        a == from
+            && b == until
+            && origin.len() == MAP_SEG_WORDS
+            && origin.try_get(0) == Option::Some(5)
+            && origin.try_get(4) == Option::Some(1)
+            && map.try_get(4) == Option::Some(MAP_KIND_SOURCE)
+    }
 }
 
 // Recover the exact buffer whose parse the standalone host receives.
@@ -695,19 +720,8 @@ pub fn expansion_origins(in w: ChunkSeq[u64]) -> ChunkSeq[u64] {
 }
 
 fn mapping_rows(in w: ChunkSeq[u64], raw: bool) -> ChunkSeq[u64] {
-    let mut at: u64 = 1;
-    skip_word_text(in w, inout at);
-    skip_word_text(in w, inout at);
-    let regions = next_word(in w, inout at);
-    for _ in 0..regions {
-        at = wrapping_add(at, SPAN_WORDS);
-        let holes = next_word(in w, inout at);
-        at = wrapping_add(at, wrapping_mul(holes, SPAN_WORDS));
-        let places = next_word(in w, inout at);
-        at = wrapping_add(at, wrapping_mul(places, PLACE_WORDS));
-        skip_word_text(in w, inout at);
-        at = wrapping_add(at, REGION_TAIL_WORDS);
-    }
+    let (_, end) = expansion_regions(in w);
+    let mut at = end;
     let mappings = next_word(in w, inout at);
     let mut map: ChunkSeq[u64] = ChunkSeq::new[u64]();
     for _ in 0..mappings {
