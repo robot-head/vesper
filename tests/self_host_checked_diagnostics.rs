@@ -9940,6 +9940,25 @@ const LOOP_REJECT_SOURCES: &[(&str, bool)] = &[
 ];
 
 #[test]
+fn str_in_param_matches_rust() {
+    for source in [
+        "fn len(in s: Str) -> u64 { s.len() } fn bad() -> u64 { true }",
+        "fn ok(in s: Str) -> Str { \"a\" } fn bad() -> u64 { true }",
+    ] {
+        let rows = rust(source).expect(source);
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+    let bad_ret = "fn tag(in s: Str) -> Str { s } fn bad() -> u64 { true }";
+    let rows = rust(bad_ret).expect(bad_ret);
+    let answer = vesper(bad_ret);
+    assert!(
+        matches!(&answer, Answer::Declined(_)) || answer == Answer::Rows(rows_of(&rows)),
+        "{answer:?}"
+    );
+}
+
+#[test]
 fn literal_constants_match_rust_and_others_decline() {
     let bad = "fn bad() -> u64 { true }";
     // Literal constants alone raise nothing of `arrays::check_world`: the
