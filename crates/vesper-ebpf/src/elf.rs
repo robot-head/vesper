@@ -1060,6 +1060,15 @@ impl<'a> VesperElf<'a> {
     }
 }
 
+// What `classify_reloc` says a relocation is: the tags that the Vesper
+// port's `elf_classify_reloc` returns too.
+const RELOC_CLASS_KFUNC: u64 = 0;
+const RELOC_CLASS_MAP: u64 = 1;
+const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
+#[cfg(any(test, not(vesper_port)))]
+const RELOC_CLASS_ERR_UNSUPPORTED_RELOC: u64 = 3;
+const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
+
 /// [`read_object`] with the ELF container read by the Vesper port
 /// (vesper/src/elf.ves `read_object_table`) in place of the `object` crate,
 /// for the differential test and the ABBA run.
@@ -1138,10 +1147,6 @@ pub fn read_object_vesper(bytes: &[u8]) -> Result<Program, ElfError> {
     }
     let mut kfuncs = Vec::new();
     let mut map_relocs = Vec::new();
-    const RELOC_CLASS_KFUNC: u64 = 0;
-    const RELOC_CLASS_MAP: u64 = 1;
-    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
-    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     let relocs = crate::port::ffi::elf_read_object_relocs(bytes, &file.table, text as u64);
     for rel in relocs.as_chunks::<{ ro::REL_WORDS }>().0 {
         let off = rel[ro::REL_OFFSET];
@@ -1303,10 +1308,6 @@ pub fn read_object_reference(bytes: &[u8]) -> Result<Program, ElfError> {
     }
     let mut kfuncs = Vec::new();
     let mut map_relocs = Vec::new();
-    const RELOC_CLASS_KFUNC: u64 = 0;
-    const RELOC_CLASS_MAP: u64 = 1;
-    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
-    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     for (off, rel) in text.relocations() {
         let r_type = match rel.flags() {
             RelocationFlags::Elf { r_type } => r_type,
@@ -1783,11 +1784,6 @@ fn classify_reloc_reference(
     sym_undefined: bool,
     sym_in_maps: bool,
 ) -> u64 {
-    const RELOC_CLASS_KFUNC: u64 = 0;
-    const RELOC_CLASS_MAP: u64 = 1;
-    const RELOC_CLASS_ERR_UNSUPPORTED_CALL: u64 = 2;
-    const RELOC_CLASS_ERR_UNSUPPORTED_RELOC: u64 = 3;
-    const RELOC_CLASS_ERR_NON_MAP: u64 = 4;
     if r_type == object::elf::R_BPF_64_32 {
         if !has_symbol {
             return RELOC_CLASS_ERR_UNSUPPORTED_RELOC;
