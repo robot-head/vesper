@@ -1,6 +1,6 @@
 // Stage 2 package lint. Resolve manifest policy before inspecting any sources.
-// WASI paths are relative to the preopened directory. Do not follow links or
-// let ".." or a symlink hide an enclosing manifest.
+// The driver resolves the nearest manifest with the same platform-aware
+// ancestor walk as single-file lint. Discovery never follows nested links.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/fs::{IoError, kind_dir, kind_file, read_nofollow_limit, symlink_metadata_path};
 use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, list_dir_path};
@@ -13,8 +13,6 @@ use self::settings::{MAX_CONFIG_BYTES, Policy, configured_policy};
 const SEP: u8 = 47;
 const DOT: u8 = 46;
 const LF: u8 = 10;
-const BACKSLASH: u8 = 92;
-const HERE: Str = ".";
 const MANIFEST: Str = "Loom.toml";
 const SOURCE: Str = ".ves";
 const BUILD: Str = "target";
@@ -25,7 +23,6 @@ const ENTRY_LIMIT: u64 = 65536;
 // Space retained below the per-file analysis scratch on Stage 2's bump heap.
 const REPORT_SPARE: u64 = 65536;
 const DEPTH_LIMIT: u64 = 64;
-const ANCESTOR_LIMIT: u64 = 256;
 const REFUSED: Str = "lint source exceeds the supported Stage 2 analysis";
 const DENIED: Str = "lint policy denied remaining findings or unavailable analysis";
 const INVALID_POLICY: Str = "cannot load bounded lint policy";
@@ -83,56 +80,6 @@ fn kind(in path: Slice[u8]) -> u32 eff [Ffi[StdFs]] {
 fn manifest(in dir: Slice[u8]) -> bool eff [Ffi[StdFs]] {
     let file = join(in dir, in MANIFEST.as_bytes());
     kind(in file.as_slice()) == kind_file()
-}
-
-// Check every path component before using it. Normalize "." and repeated
-// separators so walking back up cannot skip the nearest manifest.
-fn normalize(in path: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    if path.len() == 0 || path.try_get(0).unwrap_or(0) == SEP {
-        return Option::None;
-    }
-    let mut dir = ChunkSeq::new[u8]();
-    let mut start: u64 = 0;
-    for i in 0..wrapping_add(path.len(), 1) {
-        let c = path.try_get(i).unwrap_or(SEP);
-        if c == BACKSLASH {
-            return Option::None;
-        }
-        if c != SEP {
-            continue;
-        }
-        if start < i && !same_text(in path, start, i, in HERE.as_bytes()) {
-            if same_text(in path, start, i, in "..".as_bytes()) {
-                return Option::None;
-            }
-            if dir.len() != 0 {
-                dir.push(SEP);
-            }
-            dir.extend(in path[start..i]);
-            let k = kind(in dir.as_slice());
-            if k != kind_dir() && (i != path.len() || k != kind_file()) {
-                return Option::None;
-            }
-        }
-        start = wrapping_add(i, 1);
-    }
-    if dir.len() == 0 {
-        dir.push(DOT);
-    }
-    Option::Some(dir)
-}
-
-fn parent(inout dir: ChunkSeq[u8]) {
-    let mut n: u64 = 0;
-    for i in 0..dir.len() {
-        if dir.try_get(i).unwrap_or(0) == SEP {
-            n = i;
-        }
-    }
-    dir.truncate(n);
-    if n == 0 {
-        dir.push(DOT);
-    }
 }
 
 fn read_bounded(in path: Slice[u8], limit: u64) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
@@ -399,42 +346,22 @@ fn package_report(
 }
 
 pub fn lint_path(
-    has_path: bool,
-    in path: Slice[u8],
+    in dir: Slice[u8],
+    in discovered: Slice[u8],
     json: bool,
     explicit: bool,
     in config: Slice[u8]
 ) -> Output eff [Ffi[StdFs]] {
-    let start = if has_path {
-        match normalize(in path) {
-            Option::Some(p) => p,
-            Option::None => return invalid(in "expected a regular relative lint path", json),
-        }
-    } else {
-        text(in HERE.as_bytes())
-    };
-    if kind(in start.as_slice()) != kind_dir() {
+    if kind(in dir) != kind_dir() {
         return invalid(in "expected a lint package directory", json);
     }
-    let mut dir = text(in start.as_slice());
-    let mut discovered = ChunkSeq::new[u8]();
-    for _level in 0..ANCESTOR_LIMIT {
-        if manifest(in dir.as_slice()) {
-            discovered = join(in dir.as_slice(), in MANIFEST.as_bytes());
-            break;
-        }
-        if same_text(in dir.as_slice(), 0, dir.len(), in HERE.as_bytes()) {
-            break;
-        }
-        parent(inout dir);
+    if explicit && config.len() == 0 {
+        return invalid(in INVALID_POLICY, json);
     }
     let selected = if explicit {
-        match normalize(in config) {
-            Option::Some(p) => p,
-            Option::None => return invalid(in INVALID_POLICY, json),
-        }
+        text(in config)
     } else {
-        text(in discovered.as_slice())
+        text(in discovered)
     };
     let bytes = if selected.len() == 0 {
         ChunkSeq::new[u8]()
@@ -453,8 +380,5 @@ pub fn lint_path(
         Option::Some(p) => p,
         Option::None => return invalid(in INVALID_POLICY, json),
     };
-    if discovered.len() == 0 {
-        return package_report(in start.as_slice(), in policy, in discovered.as_slice(), json);
-    }
-    package_report(in dir.as_slice(), in policy, in discovered.as_slice(), json)
+    package_report(in dir, in policy, in discovered, json)
 }

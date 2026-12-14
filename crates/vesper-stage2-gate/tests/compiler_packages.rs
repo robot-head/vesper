@@ -463,51 +463,18 @@ fn stage2_fixed_point_lists_every_package() {
     );
 }
 
-/// @vesper/cli's replacement for @vesper/driver-engines' engines module
-/// (#2919), which its Stage 2 build reads instead of that module (#2990).
-const CLI_ENGINES_OVERRIDE: &str =
-    "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
-/// The module it replaces.
-const DRIVER_ENGINES_MODULE: &str = "packages/vesper-driver-engines/src/engines.ves";
-/// Where a public function's signature starts.
-const PUB_FN: &str = "pub fn ";
-
-/// The public function signatures of a Vesper module, each from `pub fn`
-/// to its body's `{`, with whitespace removed and the `_` that marks an
-/// unused parameter dropped, so a refusing body and a working one compare
-/// equal.
-fn pub_signatures(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = text
-        .match_indices(PUB_FN)
-        .filter_map(|(at, _)| {
-            let sig = &text[at..at + text[at..].find('{')?];
-            let flat: String = sig.split_whitespace().collect::<Vec<_>>().join(" ");
-            Some(flat.replace("(_", "(").replace(" _", " ").replace(' ', ""))
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// The override declares every public function of the module it replaces,
-/// with the same parameters, result and row, so @vesper/driver-engines'
-/// lib.ves (`pub use self::engines::{..}`) and its callers build against
-/// either one.
 #[test]
-fn cli_engines_override_matches_the_engines_module() {
-    let read = |rel: &str| {
-        std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-    };
-    let ours = pub_signatures(&read(CLI_ENGINES_OVERRIDE));
-    let theirs = pub_signatures(&read(DRIVER_ENGINES_MODULE));
+fn lsp_uses_the_same_session_in_the_cli_and_differential_harness() {
+    let packages = repo().join("packages");
     assert!(
-        !theirs.is_empty(),
-        "{DRIVER_ENGINES_MODULE} has no public functions"
+        !packages
+            .join("vesper-cli/stage2-override/@vesper/driver-engines")
+            .exists()
     );
-    assert_eq!(
-        ours, theirs,
-        "{CLI_ENGINES_OVERRIDE} must declare {DRIVER_ENGINES_MODULE}'s public functions"
-    );
+    let manifest = std::fs::read_to_string(packages.join("vesper-lsp-server/Loom.toml")).unwrap();
+    for required in ["@vesper/lsp-session", "@vesper/cli-engine-commands"] {
+        assert!(manifest.contains(required), "missing {required}");
+    }
 }
 
 #[test]
@@ -713,29 +680,39 @@ fn cli_build_tee_package_checks_vsys_before_park() {
     });
 }
 
-/// The differential LSP loop still binds an external session. Command
-/// engines must run from their Vesper packages on every platform.
 #[test]
-fn only_lsp_uses_external_command_callbacks() {
+fn no_external_command_callbacks() {
     let packages = repo().join("packages");
-    let commands = packages.join("vesper-cli-engine-commands");
-    let manifest = std::fs::read_to_string(commands.join("Loom.toml")).unwrap();
-    assert!(!manifest.contains("@vesper/driver-engines"));
-    assert!(!manifest.contains("Ffi[HybridCommands]"));
-    for platform in ["linux", "macos", "windows", "wasip2"] {
-        let file = packages
-            .join("vesper-driver-engines")
-            .join(format!("commands-{platform}.vsys"));
-        let text = std::fs::read_to_string(&file).unwrap();
-        for signature in text
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix("fn "))
+    assert!(!packages.join("vesper-driver-engines").exists());
+    for name in [
+        "vesper-cli",
+        "vesper-driver-commands",
+        "vesper-driver-passes",
+        "vesper-cli-engine-commands",
+        "vesper-lsp-server",
+    ] {
+        let dir = packages.join(name);
+        for path in std::fs::read_dir(dir.join("src"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .chain([dir.join("Loom.toml")])
         {
-            assert!(
-                signature.starts_with("hc_lsp_engine_"),
-                "{} still imports {signature}",
-                file.display()
-            );
+            if !path.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for retired in [
+                "@vesper/driver-engines",
+                "Ffi[HybridCommands]",
+                "Ffi[HybridDriver]",
+                "hc_lsp_engine_",
+            ] {
+                assert!(
+                    !text.contains(retired),
+                    "{} still uses {retired}",
+                    path.display()
+                );
+            }
         }
     }
 }

@@ -505,12 +505,10 @@ pub const STAGE2_CRANELIFT_PACKAGES: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// Compiler packages over the WASI host libraries (StdFs, StdEnv,
-/// StdProcess, Blake3, HybridCommands and EbpfSys, whose wasm32-wasip2
+/// StdProcess, Blake3 and EbpfSys, whose wasm32-wasip2
 /// sources import nothing or WASI calls): (stem, package, path, probe
 /// `src/lib.ves`, the probe's exit code). Both Stage 2 compilers must
 /// build each one to the same bytes, and the probe must run to that code.
-/// @vesper/driver-commands left the gaps when its engine calls moved to
-/// @vesper/driver-engines (#1996):
 /// `vesper lsp` there is refused, prints its refusal to WASI stderr (#2507),
 /// and exits with [`DRIVER_REFUSAL_EXIT`].
 pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
@@ -518,7 +516,7 @@ pub const STAGE2_HOST_PACKAGES: &[(&str, &str, &str, &str, u64)] = &[
         "driver-commands",
         "@vesper/driver-commands",
         "packages/vesper-driver-commands",
-        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[HybridCommands], Ffi[Cranelift], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
+        "use @vesper/driver-commands::run;\nuse @vesper/driver::{args_new, args_push};\npub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[Cranelift], Ffi[EbpfSys]] { let mut a = args_new(); args_push(inout a, in \"lsp\".as_bytes()); wrapping_u64(run(in a)) }\n",
         DRIVER_REFUSAL_EXIT,
     ),
     (
@@ -562,7 +560,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-lsp-server",
-        "the `vesper lsp` loop over the `hc_lsp_engine_*` seam of @vesper/driver-engines, the Rust session until the checker runs in Vesper (#1828 part 15), reading and writing the client through @vesper-std/process (part 16a); its JIT differentials are tests/self_host_lsp_core.rs `server_loop_matches_rust` and `live_loop_matches_rust` (Rust session) and `session_matches_rust` and `live_session_matches_rust` (the Vesper session of the Rust-free `vesper lsp`, #6625), and on wasm32-wasip2 driver-engines refuses the seam",
+        "The Vesper session and live client loop are checked against Rust by tests/self_host_lsp_core.rs",
     ),
     (
         "vesper-cli-commands",
@@ -571,10 +569,6 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
         "vesper-cli-engine-commands",
         "the shared Vesper engines for lint, forge, doc, test and verify extraction, built under both @vesper/cli and the @vesper/driver-commands probe",
-    ),
-    (
-        "vesper-driver-engines",
-        "the external LSP session callbacks for the differential harness and @vesper/cli's Vesper session override",
     ),
     (
         "vesper-ebpf-input",

@@ -196,9 +196,7 @@ to.
    `codegen-numeric`: they assemble and check, since the Stage 2 loader
    reads each package's `[package] vsys` types, but they drive the native
    backend over `vesper-cranelift-sys`, and Stage 2 emits only Wasm, where
-   the Cranelift imports and `Ffi[Cranelift]` entry points have no host) and `driver-commands`, whose printing, help and
-   formatting go through the `HybridCommands` import that only the hybrid's
-   Rust implements (item 2). `@vesper-std/process` builds for WASI
+   the Cranelift imports and `Ffi[Cranelift]` entry points have no host). The command drivers now invoke Vesper packages directly. The LSP differential compares independent Rust and Vesper sessions. `@vesper-std/process` builds for WASI
    (`src-wasip2`: every start is refused with Unsupported, since WASI 0.2
    cannot start a process), and the Wasm backend takes `Ffi[StdProcess]`
    as a host capability that imports nothing. The

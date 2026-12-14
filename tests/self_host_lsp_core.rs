@@ -3854,83 +3854,6 @@ fn commands_speed() {
 
 // ------------------------------------------------------------------ server
 
-/// The session behind the Vesper loop's engine seam (`hc_lsp_engine_*`) in this test: a
-/// `vesper::lsp::Engine`, what its last frame wrote, how it ended and its
-/// error text.
-struct HostEngine {
-    engine: vesper::lsp::Engine,
-    frames: Vec<u8>,
-    exit: vesper::lsp::EngineExit,
-    error: Vec<u8>,
-}
-
-thread_local! {
-    static HOST_ENGINE: std::cell::RefCell<Option<HostEngine>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// `lsp_engine_exit`'s answers (lib.ves of @vesper/lsp-server).
-const ENGINE_CONTINUE: u64 = 0;
-const ENGINE_CLEAN: u64 = 1;
-const ENGINE_UNCLEAN: u64 = 2;
-const ENGINE_FAILED: u64 = 3;
-
-/// `hc_lsp_engine_start`'s answer for a session that started.
-const ENGINE_STARTED: u64 = 0;
-
-fn with_engine<T>(f: impl FnOnce(&mut HostEngine) -> T) -> T {
-    HOST_ENGINE.with(|cell| f(cell.borrow_mut().as_mut().expect("an engine")))
-}
-
-/// Copy-out: copies `data` when `buf` holds it, and returns its length.
-///
-/// # Safety
-/// `buf` is a writable slice of `len` bytes.
-unsafe fn copy_out(data: &[u8], buf: *mut u8, len: usize) -> u64 {
-    if data.len() <= len && !buf.is_null() && !data.is_empty() {
-        // SAFETY: `buf` holds `len >= data.len()` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len()) };
-    }
-    data.len() as u64
-}
-
-/// # Safety
-/// `body` is a readable slice of `len` bytes.
-unsafe extern "C" fn lsp_engine_frame(body: *const u8, len: usize) -> u64 {
-    // SAFETY: the `.vsys` contract lends the body.
-    let body = unsafe { std::slice::from_raw_parts(body, len) };
-    with_engine(|h| {
-        let (frames, exit, error) = h.engine.frame(body);
-        h.frames = frames;
-        h.exit = exit;
-        h.error = error.into_bytes();
-        h.frames.len() as u64
-    })
-}
-
-/// # Safety
-/// `buf` is a writable slice of `len` bytes.
-unsafe extern "C" fn lsp_engine_take(buf: *mut u8, len: usize) -> u64 {
-    // SAFETY: as `copy_out` requires.
-    with_engine(|h| unsafe { copy_out(&h.frames, buf, len) })
-}
-
-extern "C" fn lsp_engine_exit() -> u64 {
-    with_engine(|h| match h.exit {
-        vesper::lsp::EngineExit::Continue => ENGINE_CONTINUE,
-        vesper::lsp::EngineExit::Clean => ENGINE_CLEAN,
-        vesper::lsp::EngineExit::Unclean => ENGINE_UNCLEAN,
-        vesper::lsp::EngineExit::Failed => ENGINE_FAILED,
-    })
-}
-
-/// # Safety
-/// `buf` is a writable slice of `len` bytes.
-unsafe extern "C" fn lsp_engine_error(buf: *mut u8, len: usize) -> u64 {
-    // SAFETY: as `copy_out` requires.
-    with_engine(|h| unsafe { copy_out(&h.error, buf, len) })
-}
-
 /// A byte slice of the C glue's `(pointer, length)` pair; an empty slice may
 /// carry a null pointer.
 ///
@@ -4032,25 +3955,6 @@ unsafe extern "C" fn blake3_derive_key_hash(
     1
 }
 
-/// The host engine is installed before the loop starts.
-extern "C" fn lsp_engine_start() -> u64 {
-    ENGINE_STARTED
-}
-
-extern "C" fn lsp_engine_deadline() -> i64 {
-    with_engine(|h| h.engine.deadline())
-}
-
-extern "C" fn lsp_engine_tick() -> u64 {
-    with_engine(|h| {
-        let (frames, exit, error) = h.engine.tick();
-        h.frames = frames;
-        h.exit = exit;
-        h.error = error.into_bytes();
-        h.frames.len() as u64
-    })
-}
-
 /// The server's Lens configuration on both sides: no auditor, so no
 /// background proof runs (the loop arms no timers yet).
 fn server_config() -> vesper::lsp::LensConfig {
@@ -4061,7 +3965,7 @@ fn server_config() -> vesper::lsp::LensConfig {
     }
 }
 
-/// `lsp_server_run` of @vesper/lsp-server, bound to the host engine.
+/// `lsp_server_run` of @vesper/lsp-server, using the Vesper session.
 fn server_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
     ENTRY.get_or_init(|| server_function("lsp_server_run"))
@@ -4071,115 +3975,13 @@ fn server_entry() -> &'static Entry {
 /// the publish seam answering as @vesper/cli's override does.
 fn session_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
-    ENTRY.get_or_init(|| native_function("lsp_session_run"))
+    ENTRY.get_or_init(|| server_function("lsp_session_run"))
 }
 
-/// `lsp_server_live` of @vesper/lsp-server, bound to the host engine.
+/// `lsp_server_live` of @vesper/lsp-server, using the Vesper session.
 fn live_entry() -> &'static Entry {
     static ENTRY: OnceLock<Entry> = OnceLock::new();
     ENTRY.get_or_init(|| server_function("lsp_server_live"))
-}
-
-/// `lsp_server_live` of the loop with the Vesper publish seam: the live
-/// session's entry (#6625).
-fn native_live_entry() -> &'static Entry {
-    static ENTRY: OnceLock<Entry> = OnceLock::new();
-    ENTRY.get_or_init(|| native_function("lsp_server_live"))
-}
-
-/// The loop with the publish seam of @vesper/cli's override of
-/// @vesper/driver-engines (stage2-override), which the Rust loader never
-/// reads: the loop's package and @vesper/driver-engines are copied beside
-/// each other, the seam's stub in the copy replaced by the override's
-/// function and @vesper/lsp-session added to its dependencies.
-fn native_root() -> &'static std::path::Path {
-    static ROOT: OnceLock<std::path::PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        let root = std::env::temp_dir().join(format!("vesper-lsp-native-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let engines = root.join("driver-engines");
-        copy_package(
-            &repo().join("packages/vesper-lsp-server"),
-            &root.join("lsp-server"),
-            Some(("@vesper/driver-engines", &engines)),
-        );
-        copy_package(
-            &repo().join("packages/vesper-driver-engines"),
-            &engines,
-            None,
-        );
-        let over = std::fs::read_to_string(repo().join(OVERRIDE_ENGINES)).unwrap();
-        let path = engines.join("src/engines.ves");
-        let mut patched = std::fs::read_to_string(&path).unwrap();
-        for seam_fn in SEAM_FNS {
-            let seam = &over[over.find(seam_fn).expect("the override's seam")..];
-            let seam = &seam[..seam.find("\n}\n").unwrap() + "\n}\n".len()];
-            let from = patched.find(seam_fn).expect("the stub's seam");
-            let to = from + patched[from..].find("\n}\n").unwrap() + "\n}\n".len();
-            patched = format!("{}{seam}{}", &patched[..from], &patched[to..]);
-        }
-        let patched = format!("use @vesper/lsp-session::{{{SEAM_IMPORTS}}};\n{patched}");
-        std::fs::write(&path, patched).unwrap();
-        let manifest = engines.join("Loom.toml");
-        let mut text = std::fs::read_to_string(&manifest).unwrap();
-        text.push_str(&format!(
-            "\"@vesper/lsp-session\" = {{ version = \"^0.1\", path = {:?} }}\n",
-            repo().join("packages/vesper-lsp-session")
-        ));
-        std::fs::write(&manifest, text).unwrap();
-        root
-    })
-}
-
-/// The override of the engines module and the seam's signature line.
-const OVERRIDE_ENGINES: &str =
-    "packages/vesper-cli/stage2-override/@vesper/driver-engines/engines.ves";
-/// The seams the override answers from @vesper/lsp-session: their signature
-/// lines, and the names the override imports for them.
-const SEAM_FNS: [&str; 2] = [
-    "pub fn lsp_publish_diagnostics(",
-    "pub fn lsp_session_request(",
-];
-const SEAM_IMPORTS: &str = "publish_diagnostics, session_request";
-
-/// Copy the package at `from` to `to`, its manifest's dependency paths made
-/// absolute, and the dependency `replaced` pointed at another directory.
-fn copy_package(
-    from: &std::path::Path,
-    to: &std::path::Path,
-    replaced: Option<(&str, &std::path::Path)>,
-) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let (source, target) = (entry.path(), to.join(entry.file_name()));
-        if source.is_dir() {
-            copy_package(&source, &target, replaced);
-        } else if entry.file_name() == "Loom.toml" {
-            let text = std::fs::read_to_string(&source).unwrap();
-            let text: Vec<String> = text
-                .lines()
-                .map(|line| match line.split_once("path = \"") {
-                    Some((head, rest)) => {
-                        let (relative, tail) = rest.split_once('"').unwrap();
-                        let dir = match replaced {
-                            Some((name, dir)) if head.contains(name) => dir.to_path_buf(),
-                            _ => from.join(relative).canonicalize().unwrap(),
-                        };
-                        format!("{head}path = {:?}{tail}", dir)
-                    }
-                    None => line.to_string(),
-                })
-                .collect();
-            std::fs::write(&target, text.join("\n") + "\n").unwrap();
-        } else {
-            std::fs::copy(&source, &target).unwrap();
-        }
-    }
-}
-
-fn native_function(name: &str) -> Entry {
-    server_function_in(&native_root().join("lsp-server"), name)
 }
 
 fn server_function(name: &str) -> Entry {
@@ -4193,13 +3995,6 @@ fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
     let checked = vesper::ffi_lowering::check_module(&assembled.module, &imports)
         .unwrap_or_else(|e| panic!("{e}"));
     let mut symbols: Vec<(&str, *const u8)> = vec![
-        ("hc_lsp_engine_start", lsp_engine_start as *const u8),
-        ("hc_lsp_engine_frame", lsp_engine_frame as *const u8),
-        ("hc_lsp_engine_take", lsp_engine_take as *const u8),
-        ("hc_lsp_engine_exit", lsp_engine_exit as *const u8),
-        ("hc_lsp_engine_error", lsp_engine_error as *const u8),
-        ("hc_lsp_engine_deadline", lsp_engine_deadline as *const u8),
-        ("hc_lsp_engine_tick", lsp_engine_tick as *const u8),
         ("vesper_blake3_hash", blake3_hash as *const u8),
         ("vesper_blake3_new", blake3_new as *const u8),
         ("vesper_blake3_new_keyed", blake3_new_keyed as *const u8),
@@ -4237,12 +4032,9 @@ fn rust_server(stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
     (out, result)
 }
 
-/// The Vesper loop over `stream`, with a fresh Rust session behind it.
+/// The Vesper loop over `stream`, with a fresh Vesper session.
 fn vesper_server(stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
-    host_engine();
-    let answer = run_stream(server_entry(), stream);
-    HOST_ENGINE.with(|cell| *cell.borrow_mut() = None);
-    answer
+    run_stream(server_entry(), stream)
 }
 
 /// The Vesper session over `stream`: no Rust session behind it.
@@ -4269,23 +4061,6 @@ fn run_stream(entry: &Entry, stream: &[u8]) -> (Vec<u8>, Result<(), String>) {
     (out, result)
 }
 
-/// Install a fresh Rust session as the host engine.
-fn host_engine() {
-    host_engine_with(server_config());
-}
-
-fn host_engine_with(config: vesper::lsp::LensConfig) {
-    let engine = vesper::lsp::Engine::new(config).unwrap();
-    HOST_ENGINE.with(|cell| {
-        *cell.borrow_mut() = Some(HostEngine {
-            engine,
-            frames: Vec::new(),
-            exit: vesper::lsp::EngineExit::Continue,
-            error: Vec::new(),
-        })
-    });
-}
-
 /// The most the live loop reads at a time in the differentials: a pipe's
 /// buffer, as `vesper lsp` reads.
 const LIVE_READ_MAX: usize = 65536;
@@ -4307,23 +4082,16 @@ fn raw_stream(end: &impl std::os::windows::io::AsRawHandle) -> u64 {
 /// (every other read waiting out a deadline of 0 instead when `ticks`),
 /// writing its frames to another pipe. The frames and the result.
 fn vesper_client(parts: Vec<Vec<u8>>, chunk: usize, ticks: bool) -> (Vec<u8>, Result<(), String>) {
-    vesper_client_with(parts, chunk, ticks, false)
+    vesper_client_configured(parts, chunk, ticks, &vesper::lsp::LensConfig::default())
 }
 
-/// `vesper_client`, over the Vesper session instead of the Rust one when
-/// `native`.
-fn vesper_client_with(
+fn vesper_client_configured(
     parts: Vec<Vec<u8>>,
     chunk: usize,
     ticks: bool,
-    native: bool,
+    config: &vesper::lsp::LensConfig,
 ) -> (Vec<u8>, Result<(), String>) {
-    // Compile the loop first, so a pause starts once it is reading.
-    let entry = if native {
-        native_live_entry()
-    } else {
-        live_entry()
-    };
+    let entry = live_entry();
     let (input_rd, mut input_wr) = std::io::pipe().unwrap();
     let (mut output_rd, output_wr) = std::io::pipe().unwrap();
     let feeder = std::thread::spawn(move || {
@@ -4348,12 +4116,19 @@ fn vesper_client_with(
         raw_stream(&output_wr),
         chunk.min(LIVE_READ_MAX) as u64,
         u64::from(ticks),
-        u64::from(native),
     ] {
         input.extend_from_slice(&word.to_le_bytes());
     }
+    let auditor = config
+        .auditor
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .unwrap_or_default();
+    for path in [config.lean.as_str(), auditor] {
+        input.extend_from_slice(&(path.len() as u64).to_le_bytes());
+        input.extend_from_slice(path.as_bytes());
+    }
     let words = entry.words(&input);
-    HOST_ENGINE.with(|cell| *cell.borrow_mut() = None);
     drop(input_rd);
     drop(output_wr);
     feeder.join().unwrap();
@@ -4366,7 +4141,6 @@ fn vesper_client_with(
 /// The live Vesper loop over `stream`, read in `chunk`-byte pieces (every
 /// other read waiting out a deadline of 0 instead when `ticks`).
 fn vesper_live(stream: &[u8], chunk: usize, ticks: bool) -> (Vec<u8>, Result<(), String>) {
-    host_engine();
     vesper_client(vec![stream.to_vec()], chunk, ticks)
 }
 
@@ -4515,7 +4289,7 @@ fn check_native_benchmark() {
         notify("exit", Value::Null),
     ]
     .concat();
-    let (out, status) = vesper_client_with(vec![stream], LIVE_READ_MAX, false, true);
+    let (out, status) = vesper_client(vec![stream], LIVE_READ_MAX, false);
     status.unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out)));
     let mut cursor = std::io::Cursor::new(out);
     let mut replies = Vec::new();
@@ -5014,11 +4788,6 @@ fn server_loop_matches_rust() {
 /// (`DECLINED` in @vesper/lsp-server).
 const SESSION_DECLINED: &str = "is not available in the Rust-free vesper yet";
 
-/// The fewest of `server_sessions` the Vesper session must answer. A
-/// decline is not a difference, so this floor is what keeps a regression
-/// from turning answered sessions into declined ones.
-const MIN_SESSIONS_ANSWERED: usize = 20;
-
 /// How a replay of one recorded session ended.
 enum Replay {
     /// The Vesper session answered and matched Rust byte for byte.
@@ -5067,7 +4836,7 @@ fn replay(rust: &(Vec<u8>, Result<(), String>), vesper: &(Vec<u8>, Result<(), St
 
 /// The recorded sessions against the Vesper session (#6625): a session the
 /// Vesper session answers must match Rust's `serve_with` byte for byte and in
-/// its result; one it declines is counted, not compared.
+/// its result. Every recorded session must be answered.
 #[test]
 fn session_matches_rust() {
     let (mut answered, mut declined) = (0, vec![]);
@@ -5088,10 +4857,7 @@ fn session_matches_rust() {
         declined.len()
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
-    assert!(
-        answered >= MIN_SESSIONS_ANSWERED,
-        "{answered} sessions answered, floor {MIN_SESSIONS_ANSWERED}"
-    );
+    assert_eq!(answered, sessions.len(), "declined: {declined:?}");
 }
 
 /// The live loop over the Vesper session: every session at every chunk
@@ -5105,7 +4871,7 @@ fn live_session_matches_rust() {
         for chunk in LIVE_CHUNKS {
             for waits in LIVE_WAITS {
                 runs += 1;
-                let vesper = vesper_client_with(vec![stream.clone()], chunk, waits, true);
+                let vesper = vesper_client(vec![stream.clone()], chunk, waits);
                 match replay(&rust, &vesper) {
                     Replay::Answered => answered += 1,
                     Replay::Declined(_) => declined += 1,
@@ -5121,8 +4887,7 @@ fn live_session_matches_rust() {
         differ.len()
     );
     assert!(differ.is_empty(), "{}", differ.join("\n"));
-    let floor = MIN_SESSIONS_ANSWERED * LIVE_CHUNKS.len() * LIVE_WAITS.len();
-    assert!(answered >= floor, "{answered} runs answered, floor {floor}");
+    assert_eq!(answered, runs, "{declined} declined");
 }
 
 /// Chunk sizes the live loop's client is read in: byte by byte, inside a
@@ -5184,8 +4949,8 @@ fn live_loop_runs_timers() {
         &mut rust_out,
         timed_config(),
     );
-    host_engine_with(timed_config());
-    let (vesper_out, vesper_result) = vesper_client(parts, LIVE_READ_MAX, false);
+    let (vesper_out, vesper_result) =
+        vesper_client_configured(parts, LIVE_READ_MAX, false, &timed_config());
     // A run's wall time is the one field that differs between runs.
     let messages = |out: &[u8]| -> Vec<Value> {
         let mut cursor = std::io::Cursor::new(out);
@@ -5219,7 +4984,7 @@ fn live_loop_runs_timers() {
 }
 
 /// Whole sessions through Rust's `serve_with` and through the Vesper loop
-/// over the same Rust session, best of five ABBA pairs. Both sides spend
+/// over its own Vesper session, best of five ABBA pairs. Both sides spend
 /// most of their time in the session; the difference is the loop's own
 /// framing, envelope and gates against Rust's threads and channels.
 #[test]

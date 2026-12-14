@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 /// The most a run may print on each stream.
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
-/// Wasmtime fuel of one command. `check packages/vesper-driver-engines` takes
+/// Wasmtime fuel of one command. `check packages/vesper-std/process` takes
 /// 23 billion since the checker runs over packages that name `Telemetrable`
 /// (#6730).
 const COMMAND_FUEL: u64 = 40_000_000_000;

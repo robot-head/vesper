@@ -20,16 +20,14 @@ checker. It answers a document that parses cleanly, passes the editor guards
 "checked" when it has none, the rendered diagnostics (@vesper/lsp-publish)
 otherwise. A parse failure (the recovery payload, slice 3), a guard trip or a
 budget refusal (the "analysis unavailable" warning and the Lens re-check) is
-declined. @vesper/lsp-server reaches it through `lsp_publish_diagnostics` of
-@vesper/driver-engines, which only @vesper/cli's override answers.
+declined. @vesper/lsp-server imports this function directly.
 
 The differentials are `tests/self_host_lsp_session.rs` (the params against the
 Rust server's frames) and `tests/self_host_lsp_core.rs` (recorded sessions
 through the loop).
 
 Slices 4 to 8, `session_request` (request.ves): the answer to a request the
-loop passed its gates, through `lsp_session_request` of
-@vesper/driver-engines (the frame body, the open documents, the negotiated
+loop passed through its gates (the frame body, the open documents, the negotiated
 capability bits; a result, an error object or a decline):
 
 - `textDocument/formatting` (formatting.ves) over @vesper/lsp-format.

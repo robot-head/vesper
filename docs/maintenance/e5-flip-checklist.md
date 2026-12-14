@@ -27,9 +27,11 @@ whether to retire any remaining Rust code.
 - [x] Share the Vesper test, documentation, Forge, lint and verification
   commands across both entry points. Removed their `HybridCommands`
   callbacks and platform imports.
-- [ ] Retire the remaining `Ffi[HybridCommands]` declarations. The
-  [LSP differential](../../tests/self_host_lsp_core.rs) still binds the
-  external session callbacks. Stage 2 uses `@vesper/lsp-session`.
+- [x] Removed the final `Ffi[HybridCommands]` declarations, the driver engine
+  package and the CLI override. The [LSP differential](../../tests/self_host_lsp_core.rs)
+  invokes the same Vesper session as the CLI.
+- [ ] Confirm zero discrepancies and zero declines in the integrated LSP
+  replays, including chunked reads and proof timers.
 - [ ] The standalone Rust reference in `src/` and `//:bin/vesper` is separate
   from E6. Track retirement in [#7037](https://github.com/robot-head/vesper/pull/7037).
   Keep the reference until its own differential gates pass.

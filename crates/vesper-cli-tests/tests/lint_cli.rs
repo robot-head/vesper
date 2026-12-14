@@ -778,6 +778,29 @@ fn nearest_manifest_applies_to_file_and_package_and_explicit_config_wins() {
         assert_eq!(report["policy"]["provenance"]["kind"], "discovered");
         assert!(findings(report, "L0102").is_empty());
     }
+    let child = nested.join("src");
+    fs::create_dir(&child).unwrap();
+    let inherited = support::vesper()
+        .current_dir(&child)
+        .args(["lint", "--json"])
+        .output()
+        .unwrap();
+    assert!(inherited.status.success(), "{inherited:?}");
+    let report: Value = serde_json::from_slice(&inherited.stdout).unwrap();
+    assert_eq!(report["files"][0]["path"], "nested.ves");
+    let overridden = support::vesper()
+        .current_dir(&child)
+        .args(["lint", ".", "--json", "--config"])
+        .arg(f.dir.join("Loom.toml"))
+        .output()
+        .unwrap();
+    assert!(!overridden.status.success());
+    let report: Value = serde_json::from_slice(&overridden.stdout).unwrap();
+    assert_eq!(report["status"], "denied");
+    assert_eq!(
+        report["files"][0]["report"]["policy"]["provenance"]["kind"],
+        "explicit"
+    );
     let out = support::vesper()
         .arg("lint")
         .arg(&source)

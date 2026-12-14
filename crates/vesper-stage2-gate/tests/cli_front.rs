@@ -138,7 +138,7 @@ const PACKAGE_ROOTS: &[&str] = &[
 ];
 /// Repository packages that import `.vsys` libraries: their `check` must be
 /// answered, not declined, and as the shipped compiler answers it (#6504).
-const VSYS_PACKAGES: &[&str] = &["packages/vesper-driver-engines", "packages/vesper-std/fs"];
+const VSYS_PACKAGES: &[&str] = &["packages/vesper-std/process", "packages/vesper-std/fs"];
 /// Sources past this size are left out (the front end's display profile
 /// prints them raw, which the syntax cases already cover).
 const MAX_SOURCE_BYTES: u64 = 256 * 1024;
