@@ -1214,6 +1214,7 @@ unsafe extern "C" {
     fn vesper_ebpf_elf_slot_byte_offset(slot: i64) -> i64;
     fn vesper_ebpf_elf_subprog_is_global(index_or_addr: i64) -> i64;
     fn vesper_ebpf_elf_subprog_symbol_spans(starts: *mut u64, insn_count: i64, spans_out: *mut u64) -> i64;
+    fn vesper_ebpf_elf_write_object(insns: *mut u64, strs: *mut u64, words: *mut u64, btf: *mut u64, ext: *mut u64, err: *mut u64) -> i64;
     fn vesper_ebpf_helpers_allowed(prog_type: *mut u64, id: i64) -> i64;
     fn vesper_ebpf_helpers_gpl_compatible(license: *mut u64) -> i64;
     fn vesper_ebpf_helpers_name_index(id: i64) -> i64;
@@ -1882,6 +1883,15 @@ pub fn elf_subprog_symbol_spans(starts: &[u64], insn_count: u64, spans_out: &mut
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(starts, |view_starts| vesper_port_abi::with_slice_mut(spans_out, |view_spans_out| unsafe { vesper_ebpf_elf_subprog_symbol_spans(view_starts, insn_count as i64, view_spans_out) }));
     { let _ = raw; }
+}
+
+/// Calls `elf_write_object` of the Vesper library `ebpf` (`vesper_ebpf_elf_write_object`).
+pub fn elf_write_object(insns: &[crate::port::vesper__ebpf__insn__RawInsn], strs: &[u8], words: &[u64], btf: &[u8], ext: &[u8], err: &mut [u64]) -> Vec<u8> {
+    // SAFETY: `vesper_ebpf_elf_write_object` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(insns, |view_insns| vesper_port_abi::with_slice(strs, |view_strs| vesper_port_abi::with_slice(words, |view_words| vesper_port_abi::with_slice(btf, |view_btf| vesper_port_abi::with_slice(ext, |view_ext| vesper_port_abi::with_slice_mut(err, |view_err| unsafe { vesper_ebpf_elf_write_object(view_insns, view_strs, view_words, view_btf, view_ext, view_err) }))))));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `helpers_allowed` of the Vesper library `ebpf` (`vesper_ebpf_helpers_allowed`).

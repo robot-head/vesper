@@ -1,4 +1,9 @@
-//! BPF ELF emission and read-back (`object` crate).
+//! BPF ELF emission and read-back. The writer ([`write_object`]) runs in
+//! Vesper (`vesper/src/elf.ves`), laying the object out byte for byte as
+//! the `object` crate does; the `object` crate's writer stays as
+//! [`write_object_reference`] for the differential test and the seed
+//! build. Reading an object back ([`read_object`]) still uses the `object`
+//! crate.
 //!
 //! The emitted relocatable object follows the layout libbpf and aya load:
 //!
@@ -617,8 +622,121 @@ pub fn needs_ext_reference(prog: &Program) -> bool {
         || crate::btf::subprog_starts(prog).len() > 1
 }
 
-/// Emit a relocatable BPF ELF object for `prog`.
+/// Emit a relocatable BPF ELF object for `prog`: backed by
+/// [`write_object_vesper`] (`vesper/src/elf.ves`) when `vesper_port` is
+/// active.
 pub fn write_object(prog: &Program) -> Result<Vec<u8>, ElfError> {
+    #[cfg(vesper_port)]
+    {
+        write_object_vesper(prog)
+    }
+    #[cfg(not(vesper_port))]
+    {
+        write_object_reference(prog)
+    }
+}
+
+/// Header words of the Vesper writer's flattened program (`WO_*` in
+/// `vesper/src/elf.ves`): the section name, license and program name as
+/// byte ranges of the names, whether the object has a `.BTF.ext`, whether
+/// building it failed, the `.maps` size and the record counts. The
+/// records follow: per map its name, offset and member count; per named
+/// function and per kfunc call its name and slot; per map relocation its
+/// slot and map.
+#[cfg(vesper_port)]
+mod wo {
+    pub const HEADER_WORDS: usize = 13;
+    pub const ERR_WORDS: usize = 2;
+    pub const ERR_CODE: usize = 0;
+    pub const ERR_DETAIL: usize = 1;
+    pub const ERR_MISSING_SLOT: u64 = 1;
+    pub const ERR_EXT: u64 = 2;
+    pub const ERR_MISSING_MAP: u64 = 3;
+}
+
+/// The Vesper ELF writer (`vesper/src/elf.ves`), for the differential test
+/// and the ABBA run.
+#[cfg(vesper_port)]
+#[doc(hidden)]
+pub fn write_object_vesper(prog: &Program) -> Result<Vec<u8>, ElfError> {
+    let section = program_section(prog);
+    let rich = needs_ext(prog);
+    let mut ext_error = None;
+    let (btf, ext, offsets, maps_size) = if rich {
+        match crate::btf_ext::build(prog, &section) {
+            Ok(e) => (e.btf, e.ext, e.map_offsets, e.maps_size),
+            Err(e) => {
+                ext_error = Some(e.to_string());
+                (Vec::new(), Vec::new(), Vec::new(), 0)
+            }
+        }
+    } else if prog.maps.is_empty() {
+        (Vec::new(), Vec::new(), Vec::new(), 0)
+    } else {
+        let (btf, offsets, size) = maps_btf(&prog.maps);
+        (btf, Vec::new(), offsets, size)
+    };
+    let mut strs: Vec<u8> = Vec::new();
+    let mut name = |s: &str| -> [u64; 2] {
+        let at = strs.len() as u64;
+        strs.extend_from_slice(s.as_bytes());
+        [at, s.len() as u64]
+    };
+    let maps: Vec<(&MapDef, &u64)> = prog.maps.iter().zip(&offsets).collect();
+    let [section_at, section_len] = name(&section);
+    let [license_at, license_len] = name(&prog.license);
+    let [name_at, name_len] = name(&prog.name);
+    let mut words = vec![
+        section_at,
+        section_len,
+        license_at,
+        license_len,
+        name_at,
+        name_len,
+        u64::from(rich),
+        u64::from(ext_error.is_some()),
+        maps_size,
+        maps.len() as u64,
+        prog.functions.len() as u64,
+        prog.kfuncs.len() as u64,
+        prog.map_relocs.len() as u64,
+    ];
+    debug_assert_eq!(words.len(), wo::HEADER_WORDS);
+    for (m, off) in &maps {
+        words.extend_from_slice(&name(&m.name));
+        words.extend_from_slice(&[**off, map_fields(m).len() as u64]);
+    }
+    for (n, e) in &prog.functions {
+        words.extend_from_slice(&name(n));
+        words.push(*e as u64);
+    }
+    for k in &prog.kfuncs {
+        words.extend_from_slice(&name(&k.name));
+        words.push(k.slot as u64);
+    }
+    for &(at, map) in &prog.map_relocs {
+        words.extend_from_slice(&[at as u64, map as u64]);
+    }
+    let mut err = [0u64; wo::ERR_WORDS];
+    let bytes =
+        crate::port::ffi::elf_write_object(&prog.insns, &strs, &words, &btf, &ext, &mut err);
+    let detail = err[wo::ERR_DETAIL];
+    match err[wo::ERR_CODE] {
+        wo::ERR_MISSING_SLOT => Err(ElfError::Write(format!(
+            "relocation at missing slot {detail}"
+        ))),
+        wo::ERR_EXT => Err(ElfError::Write(ext_error.unwrap_or_default())),
+        wo::ERR_MISSING_MAP => Err(ElfError::Write(format!(
+            "relocation to missing map {detail}"
+        ))),
+        _ => Ok(bytes),
+    }
+}
+
+/// The Rust ELF writer (the `object` crate's), kept for the differential
+/// test and `#[cfg(not(vesper_port))]` builds.
+#[doc(hidden)]
+pub fn write_object_reference(prog: &Program) -> Result<Vec<u8>, ElfError> {
     let mut obj = Object::new(BinaryFormat::Elf, Architecture::Bpf, Endianness::Little);
     let text = obj.add_section(
         Vec::new(),

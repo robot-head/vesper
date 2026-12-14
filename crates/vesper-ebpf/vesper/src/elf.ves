@@ -1,8 +1,9 @@
 // Module elf of @vesper/ebpf (see lib.ves): the `.BTF` writer for a
-// program's `.maps` section (src/elf.rs `maps_btf`). Port of the L5 lane
-// (#3915); the ELF container itself is still written by Rust.
+// program's `.maps` section (src/elf.rs `maps_btf`) and the ELF container
+// itself (src/elf.rs `write_object`). Port of the L5 lane (#3915); reading
+// an object back is still Rust.
 
-use self::insn::{RawInsn};
+use self::insn::{RawInsn, slots_to_bytes};
 use self::btf_ext::{bytes_of, word_at};
 
 const BTF_MAGIC_LO: u8 = 159;
@@ -959,4 +960,907 @@ const MAP_FIELD_PTR_BYTES: u64 = 8;
 
 pub fn map_struct_size(field_count: u64) -> u64 {
     wrapping_mul(field_count, MAP_FIELD_PTR_BYTES)
+}
+
+// --- The ELF container (`elf::write_object`) ---
+//
+// A relocatable 64-bit little-endian BPF object laid out byte for byte as
+// the `object` crate's writer (0.37) lays it out: the file header; the
+// section data in the order the sections are added, each at its alignment;
+// the symbol table (locals before globals, each group in the order the
+// symbols are added); `.strtab`; the `.rel` entries; `.shstrtab`; the
+// section headers. Both string tables share suffixes the way the crate's
+// does (strings sorted by their reversed bytes, a string that ends the one
+// before it points into it).
+
+// The flattened program (`words`): a header, then the map, function,
+// kfunc and map-relocation records. Names are byte ranges of `strs`.
+const WO_SECTION_AT: u64 = 0;
+const WO_SECTION_LEN: u64 = 1;
+const WO_LICENSE_AT: u64 = 2;
+const WO_LICENSE_LEN: u64 = 3;
+const WO_NAME_AT: u64 = 4;
+const WO_NAME_LEN: u64 = 5;
+const WO_RICH: u64 = 6;
+const WO_EXT_FAILED: u64 = 7;
+const WO_MAPS_SIZE: u64 = 8;
+const WO_MAP_COUNT: u64 = 9;
+const WO_FN_COUNT: u64 = 10;
+const WO_KFUNC_COUNT: u64 = 11;
+const WO_RELOC_COUNT: u64 = 12;
+const WO_HEADER_WORDS: u64 = 13;
+// A map: name, offset in `.maps`, number of `__uint()` members.
+const WO_MAP_WORDS: u64 = 4;
+const WO_MAP_OFFSET: u64 = 2;
+const WO_MAP_FIELDS: u64 = 3;
+// A function or a kfunc call: name, slot.
+const WO_REF_WORDS: u64 = 3;
+const WO_REF_SLOT: u64 = 2;
+// A map relocation: slot, map index.
+const WO_RELOC_WORDS: u64 = 2;
+const WO_RELOC_MAP: u64 = 1;
+
+// `err`: the error code and its detail.
+const WO_ERR_CODE: u64 = 0;
+const WO_ERR_DETAIL: u64 = 1;
+const WO_OK: u64 = 0;
+const WO_ERR_MISSING_SLOT: u64 = 1;
+const WO_ERR_EXT: u64 = 2;
+const WO_ERR_MISSING_MAP: u64 = 3;
+
+const ELF_CLASS64: u8 = 2;
+const ELF_DATA_LSB: u8 = 1;
+const ELF_VERSION_CURRENT: u64 = 1;
+const ELF_IDENT_PAD: u64 = 9;
+const ELF_TYPE_REL: u64 = 1;
+const ELF_MACHINE_BPF: u64 = 247;
+const ELF_HEADER_BYTES: u64 = 64;
+const ELF_SECTION_HEADER_BYTES: u64 = 64;
+const ELF_SYM_BYTES: u64 = 24;
+const ELF_REL_BYTES: u64 = 16;
+const ELF_ALIGN: u64 = 8;
+const ELF_MAG0: u8 = 127;
+const ELF_MAG1: u8 = 69;
+const ELF_MAG2: u8 = 76;
+const ELF_MAG3: u8 = 70;
+const SHT_PROGBITS: u64 = 1;
+const SHT_SYMTAB: u64 = 2;
+const SHT_STRTAB: u64 = 3;
+const SHT_REL: u64 = 9;
+const SHF_WRITE_ALLOC: u64 = 3;
+const SHF_ALLOC_EXECINSTR: u64 = 6;
+const SHF_INFO_LINK: u64 = 64;
+const STB_LOCAL: u64 = 0;
+const STB_GLOBAL: u64 = 1;
+const STT_NOTYPE: u64 = 0;
+const STT_OBJECT: u64 = 1;
+const STT_FUNC: u64 = 2;
+const ST_BIND_SHIFT: u64 = 4;
+const R_BPF_64_64: u64 = 1;
+const R_BPF_64_32: u64 = 10;
+const REL_SYM_SHIFT: u64 = 32;
+const TEXT_ALIGN: u64 = 8;
+const LICENSE_ALIGN: u64 = 1;
+const BTF_ALIGN: u64 = 4;
+const MAPS_ALIGN: u64 = 8;
+const NO_SECTION: u64 = 0;
+const STRTAB_ALIGN: u64 = 1;
+
+// A section: name, flags, alignment and its data in the data pool.
+const SEC_WORDS: u64 = 6;
+const SEC_NAME: u64 = 0;
+const SEC_NAME_LEN: u64 = 1;
+const SEC_FLAGS: u64 = 2;
+const SEC_ALIGN: u64 = 3;
+const SEC_DATA: u64 = 4;
+const SEC_DATA_LEN: u64 = 5;
+// A symbol, in the order added: name, `st_info`, the section (its index
+// in the section list plus one, or `NO_SECTION`), value, size, local.
+const SYM_WORDS: u64 = 7;
+const SYM_NAME: u64 = 0;
+const SYM_NAME_LEN: u64 = 1;
+const SYM_INFO: u64 = 2;
+const SYM_SECTION: u64 = 3;
+const SYM_VALUE: u64 = 4;
+const SYM_SIZE: u64 = 5;
+const SYM_LOCAL: u64 = 6;
+// A relocation of the code: offset, symbol (in the order added), type.
+const REL_WORDS: u64 = 3;
+const REL_SYMBOL: u64 = 1;
+const REL_TYPE: u64 = 2;
+// A string reference: offset and length in the pool.
+const STR_WORDS: u64 = 2;
+
+fn push_u16_le(inout r#out: ChunkSeq[u8], v: u64) {
+    r#out.push(wrapping_u8(v));
+    r#out.push(wrapping_u8(v >> 8));
+}
+
+fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
+    push_u32_le(inout r#out, v & U32_MASK);
+    push_u32_le(inout r#out, v >> REL_SYM_SHIFT);
+}
+
+// Alignments are powers of two.
+fn pad_to(inout r#out: ChunkSeq[u8], align: u64) {
+    let target = align_up(r#out.len(), align);
+    while r#out.len() < target {
+        r#out.push(0);
+    }
+}
+
+fn align_up(at: u64, align: u64) -> u64 {
+    if align > 1 {
+        let mask = wrapping_sub(align, 1);
+        wrapping_add(at, mask) & (mask ^ umax_word())
+    } else {
+        at
+    }
+}
+
+// Append `s` to the pool; its offset.
+fn pool_add(inout pool: ChunkSeq[u8], in s: Slice[u8]) -> u64 {
+    let at = pool.len();
+    pool.extend(in s);
+    at
+}
+
+fn ranges_equal(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if a_len != b_len {
+        return false;
+    }
+    for i in 0..a_len {
+        if byte_of(in pool, wrapping_add(a, i)) != byte_of(in pool, wrapping_add(b, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// The byte `pos` places from the end of a string (1 is the last), or 0
+// past its start.
+fn byte_from_end(in pool: Slice[u8], at: u64, len: u64, pos: u64) -> u8 {
+    if pos > len {
+        0
+    } else {
+        byte_of(in pool, wrapping_add(at, wrapping_sub(len, pos)))
+    }
+}
+
+// Whether string `a` sorts before string `b`: by their reversed bytes,
+// greater first, a string before the strings it ends with.
+fn sorts_before(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    let n = max_len(a_len, b_len);
+    for p in 0..n {
+        let pos = wrapping_add(p, 1);
+        let x = byte_from_end(in pool, a, a_len, pos);
+        let y = byte_from_end(in pool, b, b_len, pos);
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+fn max_len(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn ends_with(in pool: Slice[u8], a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    if b_len > a_len {
+        return false;
+    }
+    ranges_equal(in pool, wrapping_add(a, wrapping_sub(a_len, b_len)), b_len, b, b_len)
+}
+
+// The string table of `refs` (`STR_WORDS` per string, every string
+// nonempty): a NUL, then the distinct strings sorted and suffix-shared.
+// `offs` gets the offset of each reference.
+fn string_table(
+    in pool: Slice[u8],
+    in refs: Slice[u64],
+    inout offs: ChunkSeq[u64]
+) -> ChunkSeq[u8] {
+    let n = refs.len() / STR_WORDS;
+    // The first reference of each distinct string, and each reference's
+    // distinct string.
+    let mut uniq: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut which: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..n {
+        let at = word_at(in refs, wrapping_mul(i, STR_WORDS));
+        let len = word_at(in refs, wrapping_add(wrapping_mul(i, STR_WORDS), 1));
+        let mut found = uniq.len();
+        for u in 0..uniq.len() {
+            let r = word_at(in uniq.as_slice(), u);
+            let rat = word_at(in refs, wrapping_mul(r, STR_WORDS));
+            let rlen = word_at(in refs, wrapping_add(wrapping_mul(r, STR_WORDS), 1));
+            if found == uniq.len() && ranges_equal(in pool, at, len, rat, rlen) {
+                found = u;
+            }
+        }
+        if found == uniq.len() {
+            uniq.push(i);
+        }
+        which.push(found);
+    }
+    // Insertion sort of the distinct strings.
+    let nu = uniq.len();
+    let mut order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for u in 0..nu {
+        order.push(u);
+    }
+    for i in 1..nu {
+        let key = word_at(in order.as_slice(), i);
+        let kr = word_at(in uniq.as_slice(), key);
+        let kat = word_at(in refs, wrapping_mul(kr, STR_WORDS));
+        let klen = word_at(in refs, wrapping_add(wrapping_mul(kr, STR_WORDS), 1));
+        let mut j = i;
+        while j > 0 {
+            let prev = word_at(in order.as_slice(), wrapping_sub(j, 1));
+            let pr = word_at(in uniq.as_slice(), prev);
+            let pat = word_at(in refs, wrapping_mul(pr, STR_WORDS));
+            let plen = word_at(in refs, wrapping_add(wrapping_mul(pr, STR_WORDS), 1));
+            if !sorts_before(in pool, kat, klen, pat, plen) {
+                break;
+            }
+            order.try_set(j, prev);
+            j = wrapping_sub(j, 1);
+        }
+        order.try_set(j, key);
+    }
+    let mut table: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    table.push(0);
+    let mut uoff: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    uoff.resize(nu, 0);
+    let mut prev_at: u64 = 0;
+    let mut prev_len: u64 = 0;
+    for k in 0..nu {
+        let u = word_at(in order.as_slice(), k);
+        let r = word_at(in uniq.as_slice(), u);
+        let at = word_at(in refs, wrapping_mul(r, STR_WORDS));
+        let len = word_at(in refs, wrapping_add(wrapping_mul(r, STR_WORDS), 1));
+        if ends_with(in pool, prev_at, prev_len, at, len) {
+            uoff.try_set(u, wrapping_sub(wrapping_sub(table.len(), len), 1));
+        } else {
+            uoff.try_set(u, table.len());
+            for i in 0..len {
+                table.push(byte_of(in pool, wrapping_add(at, i)));
+            }
+            table.push(0);
+            prev_at = at;
+            prev_len = len;
+        }
+    }
+    for i in 0..n {
+        offs.push(word_at(in uoff.as_slice(), word_at(in which.as_slice(), i)));
+    }
+    table
+}
+
+fn add_section(
+    inout secs: ChunkSeq[u64],
+    inout data: ChunkSeq[u8],
+    name: u64,
+    name_len: u64,
+    flags: u64,
+    align: u64,
+    in bytes: Slice[u8],
+) -> u64 {
+    // `data` is the file from the end of the header, which is aligned to
+    // every section alignment: each section starts at its alignment.
+    pad_to(inout data, align);
+    secs.push(name);
+    secs.push(name_len);
+    secs.push(flags);
+    secs.push(align);
+    secs.push(pool_add(inout data, in bytes));
+    secs.push(bytes.len());
+    secs.len() / SEC_WORDS
+}
+
+fn add_symbol(
+    inout syms: ChunkSeq[u64],
+    name: u64,
+    name_len: u64,
+    info: u64,
+    section: u64,
+    value: u64,
+    size: u64,
+    local: bool,
+) -> u64 {
+    syms.push(name);
+    syms.push(name_len);
+    syms.push(info);
+    syms.push(section);
+    syms.push(value);
+    syms.push(size);
+    syms.push(if local { 1 } else { 0 });
+    wrapping_sub(syms.len() / SYM_WORDS, 1)
+}
+
+fn st_info(bind: u64, kind: u64) -> u64 {
+    (bind << ST_BIND_SHIFT) | kind
+}
+
+fn fail(inout err: Slice[u64], code: u64, detail: u64) -> ChunkSeq[u8] {
+    err.try_set(WO_ERR_CODE, code);
+    err.try_set(WO_ERR_DETAIL, detail);
+    ChunkSeq::new[u8]()
+}
+
+fn push_section_header(
+    inout r#out: ChunkSeq[u8],
+    name: u64,
+    sh_type: u64,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u64,
+    info: u64,
+    align: u64,
+    entsize: u64,
+) {
+    push_u32_le(inout r#out, name);
+    push_u32_le(inout r#out, sh_type);
+    push_u64_le(inout r#out, flags);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, offset);
+    push_u64_le(inout r#out, size);
+    push_u32_le(inout r#out, link);
+    push_u32_le(inout r#out, info);
+    push_u64_le(inout r#out, align);
+    push_u64_le(inout r#out, entsize);
+}
+
+// `elf::write_object`: the object for the flattened program `words` (see
+// `WO_*`) with instructions `insns`, names in `strs` and the `.BTF` and
+// `.BTF.ext` blobs; on an error, `err` gets its code and detail and the
+// result is empty.
+pub fn write_object(
+    in insns: Slice[RawInsn],
+    in strs: Slice[u8],
+    in words: Slice[u64],
+    in btf: Slice[u8],
+    in ext: Slice[u8],
+    inout err: Slice[u64],
+) -> ChunkSeq[u8] {
+    err.try_set(WO_ERR_CODE, WO_OK);
+    err.try_set(WO_ERR_DETAIL, 0);
+    let n_maps = word_at(in words, WO_MAP_COUNT);
+    let n_fns = word_at(in words, WO_FN_COUNT);
+    let n_kfuncs = word_at(in words, WO_KFUNC_COUNT);
+    let n_relocs = word_at(in words, WO_RELOC_COUNT);
+    let maps_at = WO_HEADER_WORDS;
+    let fns_at = wrapping_add(maps_at, wrapping_mul(n_maps, WO_MAP_WORDS));
+    let kfuncs_at = wrapping_add(fns_at, wrapping_mul(n_fns, WO_REF_WORDS));
+    let relocs_at = wrapping_add(kfuncs_at, wrapping_mul(n_kfuncs, WO_REF_WORDS));
+    let rich = word_at(in words, WO_RICH) != 0;
+
+    // Map immediates are zero in the object; the relocation names the map.
+    let mut code_slots: ChunkSeq[RawInsn] = ChunkSeq::new[RawInsn]();
+    code_slots.extend(in insns);
+    for r in 0..n_relocs {
+        let at = word_at(in words, wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS)));
+        match code_slots.as_slice().try_get(at) {
+            Option::Some(s) => {
+                code_slots.try_set(
+                    at,
+                    RawInsn { code: s.code, dst: s.dst, src: s.src, off: s.off, imm: 0 }
+                );
+            }
+            Option::None => {
+                return fail(inout err, WO_ERR_MISSING_SLOT, at);
+            }
+        }
+    }
+    if word_at(in words, WO_EXT_FAILED) != 0 {
+        return fail(inout err, WO_ERR_EXT, 0);
+    }
+    for r in 0..n_relocs {
+        let map = word_at(
+            in words,
+            wrapping_add(wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS)), WO_RELOC_MAP)
+        );
+        if map >= n_maps {
+            return fail(inout err, WO_ERR_MISSING_MAP, map);
+        }
+    }
+    let code = slots_to_bytes(in code_slots.as_slice());
+
+    // Every name, in one pool: the program's, then the fixed ones.
+    let mut pool: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    pool.extend(in strs);
+    let n_license = bytes_of("license");
+    let at_license = pool_add(inout pool, in n_license.as_slice());
+    let n_sym_license = bytes_of("_license");
+    let at_sym_license = pool_add(inout pool, in n_sym_license.as_slice());
+    let n_btf = bytes_of(".BTF");
+    let at_btf = pool_add(inout pool, in n_btf.as_slice());
+    let n_ext = bytes_of(".BTF.ext");
+    let at_ext = pool_add(inout pool, in n_ext.as_slice());
+    let n_maps_sec = bytes_of(".maps");
+    let at_maps_sec = pool_add(inout pool, in n_maps_sec.as_slice());
+    let n_symtab = bytes_of(".symtab");
+    let at_symtab = pool_add(inout pool, in n_symtab.as_slice());
+    let n_strtab = bytes_of(".strtab");
+    let at_strtab = pool_add(inout pool, in n_strtab.as_slice());
+    let n_shstrtab = bytes_of(".shstrtab");
+    let at_shstrtab = pool_add(inout pool, in n_shstrtab.as_slice());
+    let n_rel = bytes_of(".rel");
+    let at_rel = pool_add(inout pool, in n_rel.as_slice());
+    let sec_at = word_at(in words, WO_SECTION_AT);
+    let sec_len = word_at(in words, WO_SECTION_LEN);
+    for i in 0..sec_len {
+        pool.push(byte_of(in strs, wrapping_add(sec_at, i)));
+    }
+    let rel_len = wrapping_add(n_rel.len(), sec_len);
+
+    // Sections, in the order added.
+    let mut secs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut data: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let text = add_section(
+        inout secs,
+        inout data,
+        sec_at,
+        sec_len,
+        SHF_ALLOC_EXECINSTR,
+        TEXT_ALIGN,
+        in code.as_slice()
+    );
+    let lic_at = word_at(in words, WO_LICENSE_AT);
+    let lic_len = word_at(in words, WO_LICENSE_LEN);
+    let mut lic: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..lic_len {
+        lic.push(byte_of(in strs, wrapping_add(lic_at, i)));
+    }
+    lic.push(0);
+    let license = add_section(
+        inout secs,
+        inout data,
+        at_license,
+        n_license.len(),
+        SHF_WRITE_ALLOC,
+        LICENSE_ALIGN,
+        in lic.as_slice()
+    );
+    let mut syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    add_symbol(
+        inout syms,
+        at_sym_license,
+        n_sym_license.len(),
+        st_info(STB_GLOBAL, STT_OBJECT),
+        license,
+        0,
+        lic.len(),
+        false
+    );
+    if rich {
+        add_section(inout secs, inout data, at_btf, n_btf.len(), 0, BTF_ALIGN, in btf);
+        add_section(inout secs, inout data, at_ext, n_ext.len(), 0, BTF_ALIGN, in ext);
+    }
+    let mut map_syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if n_maps > 0 {
+        let mut zeros: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        zeros.resize(word_at(in words, WO_MAPS_SIZE), 0);
+        let maps = add_section(
+            inout secs,
+            inout data,
+            at_maps_sec,
+            n_maps_sec.len(),
+            SHF_WRITE_ALLOC,
+            MAPS_ALIGN,
+            in zeros.as_slice()
+        );
+        for m in 0..n_maps {
+            let base = wrapping_add(maps_at, wrapping_mul(m, WO_MAP_WORDS));
+            map_syms.push(add_symbol(
+                inout syms,
+                word_at(in words, base),
+                word_at(in words, wrapping_add(base, 1)),
+                st_info(STB_GLOBAL, STT_OBJECT),
+                maps,
+                word_at(in words, wrapping_add(base, WO_MAP_OFFSET)),
+                map_struct_size(word_at(in words, wrapping_add(base, WO_MAP_FIELDS))),
+                false
+            ));
+        }
+        if !rich {
+            add_section(inout secs, inout data, at_btf, n_btf.len(), 0, BTF_ALIGN, in btf);
+        }
+    }
+
+    // The entry function and the named subprograms, by entry slot (a
+    // stable sort, so equal slots keep their order).
+    let mut entries: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    entries.push(word_at(in words, WO_NAME_AT));
+    entries.push(word_at(in words, WO_NAME_LEN));
+    entries.push(0);
+    for f in 0..n_fns {
+        let base = wrapping_add(fns_at, wrapping_mul(f, WO_REF_WORDS));
+        let slot = word_at(in words, wrapping_add(base, WO_REF_SLOT));
+        if slot != 0 {
+            entries.push(word_at(in words, base));
+            entries.push(word_at(in words, wrapping_add(base, 1)));
+            entries.push(slot);
+        }
+    }
+    let n_entries = entries.len() / WO_REF_WORDS;
+    for i in 1..n_entries {
+        let kb = wrapping_mul(i, WO_REF_WORDS);
+        let k_at = word_at(in entries.as_slice(), kb);
+        let k_len = word_at(in entries.as_slice(), wrapping_add(kb, 1));
+        let k_slot = word_at(in entries.as_slice(), wrapping_add(kb, WO_REF_SLOT));
+        let mut j = i;
+        while j > 0 {
+            let pb = wrapping_mul(wrapping_sub(j, 1), WO_REF_WORDS);
+            let p_slot = word_at(in entries.as_slice(), wrapping_add(pb, WO_REF_SLOT));
+            if p_slot <= k_slot {
+                break;
+            }
+            let jb = wrapping_mul(j, WO_REF_WORDS);
+            entries.try_set(jb, word_at(in entries.as_slice(), pb));
+            entries
+                .try_set(wrapping_add(jb, 1), word_at(in entries.as_slice(), wrapping_add(pb, 1)));
+            entries.try_set(wrapping_add(jb, WO_REF_SLOT), p_slot);
+            j = wrapping_sub(j, 1);
+        }
+        let jb = wrapping_mul(j, WO_REF_WORDS);
+        entries.try_set(jb, k_at);
+        entries.try_set(wrapping_add(jb, 1), k_len);
+        entries.try_set(wrapping_add(jb, WO_REF_SLOT), k_slot);
+    }
+    let insn_count = insns.len();
+    for i in 0..n_entries {
+        let b = wrapping_mul(i, WO_REF_WORDS);
+        let start = word_at(in entries.as_slice(), wrapping_add(b, WO_REF_SLOT));
+        let next = wrapping_add(i, 1);
+        let end = if next < n_entries {
+            word_at(
+                in entries.as_slice(),
+                wrapping_add(wrapping_mul(next, WO_REF_WORDS), WO_REF_SLOT)
+            )
+        } else {
+            insn_count
+        };
+        let len_slots = if end >= start {
+            wrapping_sub(end, start)
+        } else {
+            0
+        };
+        let global = subprog_is_global(i);
+        add_symbol(
+            inout syms,
+            word_at(in entries.as_slice(), b),
+            word_at(in entries.as_slice(), wrapping_add(b, 1)),
+            st_info(if global { STB_GLOBAL } else { STB_LOCAL }, STT_FUNC),
+            text,
+            slot_byte_offset(start),
+            slot_byte_offset(len_slots),
+            !global
+        );
+    }
+
+    // Kfunc calls: R_BPF_64_32 against an undefined global symbol, one
+    // per name; then the map relocations.
+    let mut rels: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    // `(kfunc record, symbol)` per distinct kfunc name.
+    let mut kfunc_syms: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for k in 0..n_kfuncs {
+        let base = wrapping_add(kfuncs_at, wrapping_mul(k, WO_REF_WORDS));
+        let k_at = word_at(in words, base);
+        let k_len = word_at(in words, wrapping_add(base, 1));
+        let mut sym = umax_word();
+        let nk = kfunc_syms.len() / 2;
+        for s in 0..nk {
+            let ob = word_at(in kfunc_syms.as_slice(), wrapping_mul(s, 2));
+            let o_at = word_at(in words, ob);
+            let o_len = word_at(in words, wrapping_add(ob, 1));
+            if sym == umax_word() && ranges_equal(in strs, k_at, k_len, o_at, o_len) {
+                sym = word_at(in kfunc_syms.as_slice(), wrapping_add(wrapping_mul(s, 2), 1));
+            }
+        }
+        if sym == umax_word() {
+            sym = add_symbol(
+                inout syms,
+                k_at,
+                k_len,
+                st_info(STB_GLOBAL, STT_NOTYPE),
+                NO_SECTION,
+                0,
+                0,
+                false
+            );
+            kfunc_syms.push(base);
+            kfunc_syms.push(sym);
+        }
+        rels.push(slot_byte_offset(word_at(in words, wrapping_add(base, WO_REF_SLOT))));
+        rels.push(sym);
+        rels.push(R_BPF_64_32);
+    }
+    for r in 0..n_relocs {
+        let base = wrapping_add(relocs_at, wrapping_mul(r, WO_RELOC_WORDS));
+        let map = word_at(in words, wrapping_add(base, WO_RELOC_MAP));
+        rels.push(slot_byte_offset(word_at(in words, base)));
+        rels.push(word_at(in map_syms.as_slice(), map));
+        rels.push(R_BPF_64_64);
+    }
+    let n_rels = rels.len() / REL_WORDS;
+    write_elf(
+        in pool.as_slice(),
+        in secs.as_slice(),
+        in data.as_slice(),
+        in syms.as_slice(),
+        in rels.as_slice(),
+        at_rel,
+        rel_len,
+        at_symtab,
+        n_symtab.len(),
+        at_strtab,
+        n_strtab.len(),
+        at_shstrtab,
+        n_shstrtab.len(),
+        n_rels
+    )
+}
+
+fn umax_word() -> u64 {
+    U32_MASK | (U32_MASK << REL_SYM_SHIFT)
+}
+
+// Lay out and write the object: `secs` and `syms` as built by
+// `write_object`, `rels` the relocations of the first section, whose
+// `.rel` name is at `rel_at` in the pool (`rel_at` is the start of ".rel"
+// followed by the section's name).
+fn write_elf(
+    in pool: Slice[u8],
+    in secs: Slice[u64],
+    in data: Slice[u8],
+    in syms: Slice[u64],
+    in rels: Slice[u64],
+    rel_at: u64,
+    rel_len: u64,
+    symtab_at: u64,
+    symtab_len: u64,
+    strtab_at: u64,
+    strtab_len: u64,
+    shstrtab_at: u64,
+    shstrtab_len: u64,
+    n_rels: u64,
+) -> ChunkSeq[u8] {
+    let n_secs = secs.len() / SEC_WORDS;
+    // Section indexes (null is 0) and data offsets.
+    let mut sec_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut sec_offset: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut shnames: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut next_index: u64 = 1;
+    let at_data = ELF_HEADER_BYTES;
+    let mut at = wrapping_add(at_data, data.len());
+    for s in 0..n_secs {
+        let b = wrapping_mul(s, SEC_WORDS);
+        sec_index.push(next_index);
+        next_index = wrapping_add(next_index, 1);
+        sec_offset.push(wrapping_add(at_data, word_at(in secs, wrapping_add(b, SEC_DATA))));
+        shnames.push(word_at(in secs, wrapping_add(b, SEC_NAME)));
+        shnames.push(word_at(in secs, wrapping_add(b, SEC_NAME_LEN)));
+        if s == 0 && n_rels > 0 {
+            next_index = wrapping_add(next_index, 1);
+            shnames.push(rel_at);
+            shnames.push(rel_len);
+        }
+    }
+
+    // Symbol indexes: the null symbol, the locals, the globals.
+    let n_syms = syms.len() / SYM_WORDS;
+    let mut sym_index: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    sym_index.resize(n_syms, 0);
+    let mut next_sym: u64 = 1;
+    for s in 0..n_syms {
+        if word_at(in syms, wrapping_add(wrapping_mul(s, SYM_WORDS), SYM_LOCAL)) != 0 {
+            sym_index.try_set(s, next_sym);
+            next_sym = wrapping_add(next_sym, 1);
+        }
+    }
+    let num_local = next_sym;
+    for s in 0..n_syms {
+        if word_at(in syms, wrapping_add(wrapping_mul(s, SYM_WORDS), SYM_LOCAL)) == 0 {
+            sym_index.try_set(s, next_sym);
+            next_sym = wrapping_add(next_sym, 1);
+        }
+    }
+    let symtab_count = next_sym;
+    // Names of the named symbols, in the order added.
+    let mut sym_names: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for s in 0..n_syms {
+        let b = wrapping_mul(s, SYM_WORDS);
+        let len = word_at(in syms, wrapping_add(b, SYM_NAME_LEN));
+        if len != 0 {
+            sym_names.push(word_at(in syms, wrapping_add(b, SYM_NAME)));
+            sym_names.push(len);
+        }
+    }
+    let mut sym_name_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let strtab = string_table(in pool, in sym_names.as_slice(), inout sym_name_offs);
+
+    let symtab_index = next_index;
+    let strtab_index = wrapping_add(symtab_index, 1);
+    let shstrtab_index = wrapping_add(symtab_index, 2);
+    let shnum = wrapping_add(shstrtab_index, 1);
+    shnames.push(symtab_at);
+    shnames.push(symtab_len);
+    shnames.push(strtab_at);
+    shnames.push(strtab_len);
+    shnames.push(shstrtab_at);
+    shnames.push(shstrtab_len);
+    let mut shname_offs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let shstrtab = string_table(in pool, in shnames.as_slice(), inout shname_offs);
+
+    at = align_up(at, ELF_ALIGN);
+    let symtab_off = at;
+    at = wrapping_add(at, wrapping_mul(symtab_count, ELF_SYM_BYTES));
+    let strtab_off = at;
+    at = wrapping_add(at, strtab.len());
+    let mut rel_off: u64 = 0;
+    if n_rels > 0 {
+        at = align_up(at, ELF_ALIGN);
+        rel_off = at;
+        at = wrapping_add(at, wrapping_mul(n_rels, ELF_REL_BYTES));
+    }
+    let shstrtab_off = at;
+    at = wrapping_add(at, shstrtab.len());
+    at = align_up(at, ELF_ALIGN);
+    let shoff = at;
+
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    r#out.push(ELF_MAG0);
+    r#out.push(ELF_MAG1);
+    r#out.push(ELF_MAG2);
+    r#out.push(ELF_MAG3);
+    r#out.push(ELF_CLASS64);
+    r#out.push(ELF_DATA_LSB);
+    r#out.push(wrapping_u8(ELF_VERSION_CURRENT));
+    for _pad in 0..ELF_IDENT_PAD {
+        r#out.push(0);
+    }
+    push_u16_le(inout r#out, ELF_TYPE_REL);
+    push_u16_le(inout r#out, ELF_MACHINE_BPF);
+    push_u32_le(inout r#out, ELF_VERSION_CURRENT);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, 0);
+    push_u64_le(inout r#out, shoff);
+    push_u32_le(inout r#out, 0);
+    push_u16_le(inout r#out, ELF_HEADER_BYTES);
+    push_u16_le(inout r#out, 0);
+    push_u16_le(inout r#out, 0);
+    push_u16_le(inout r#out, ELF_SECTION_HEADER_BYTES);
+    push_u16_le(inout r#out, shnum);
+    push_u16_le(inout r#out, shstrtab_index);
+
+    r#out.extend(in data);
+
+    pad_to(inout r#out, ELF_ALIGN);
+    for _pad in 0..ELF_SYM_BYTES {
+        r#out.push(0);
+    }
+    for pass in 0..2 {
+        let want_local: u64 = if pass == 0 { 1 } else { 0 };
+        let mut named: u64 = 0;
+        for s in 0..n_syms {
+            let b = wrapping_mul(s, SYM_WORDS);
+            let has_name = word_at(in syms, wrapping_add(b, SYM_NAME_LEN)) != 0;
+            let name = if has_name {
+                word_at(in sym_name_offs.as_slice(), named)
+            } else {
+                0
+            };
+            if has_name {
+                named = wrapping_add(named, 1);
+            }
+            if word_at(in syms, wrapping_add(b, SYM_LOCAL)) == want_local {
+                let section = word_at(in syms, wrapping_add(b, SYM_SECTION));
+                let shndx = if section == NO_SECTION {
+                    0
+                } else {
+                    word_at(in sec_index.as_slice(), wrapping_sub(section, 1))
+                };
+                push_u32_le(inout r#out, name);
+                r#out.push(wrapping_u8(word_at(in syms, wrapping_add(b, SYM_INFO))));
+                r#out.push(0);
+                push_u16_le(inout r#out, shndx);
+                push_u64_le(inout r#out, word_at(in syms, wrapping_add(b, SYM_VALUE)));
+                push_u64_le(inout r#out, word_at(in syms, wrapping_add(b, SYM_SIZE)));
+            }
+        }
+    }
+    r#out.extend(in strtab.as_slice());
+    if n_rels > 0 {
+        pad_to(inout r#out, ELF_ALIGN);
+        for r in 0..n_rels {
+            let b = wrapping_mul(r, REL_WORDS);
+            push_u64_le(inout r#out, word_at(in rels, b));
+            let sym = word_at(
+                in sym_index.as_slice(),
+                word_at(in rels, wrapping_add(b, REL_SYMBOL))
+            );
+            push_u64_le(
+                inout r#out,
+                (sym << REL_SYM_SHIFT) | word_at(in rels, wrapping_add(b, REL_TYPE))
+            );
+        }
+    }
+    r#out.extend(in shstrtab.as_slice());
+
+    pad_to(inout r#out, ELF_ALIGN);
+    for _pad in 0..ELF_SECTION_HEADER_BYTES {
+        r#out.push(0);
+    }
+    let mut name_k: u64 = 0;
+    for s in 0..n_secs {
+        let b = wrapping_mul(s, SEC_WORDS);
+        let flags = word_at(in secs, wrapping_add(b, SEC_FLAGS));
+        push_section_header(
+            inout r#out,
+            word_at(in shname_offs.as_slice(), name_k),
+            SHT_PROGBITS,
+            flags,
+            word_at(in sec_offset.as_slice(), s),
+            word_at(in secs, wrapping_add(b, SEC_DATA_LEN)),
+            0,
+            0,
+            word_at(in secs, wrapping_add(b, SEC_ALIGN)),
+            0
+        );
+        name_k = wrapping_add(name_k, 1);
+        if s == 0 && n_rels > 0 {
+            push_section_header(
+                inout r#out,
+                word_at(in shname_offs.as_slice(), name_k),
+                SHT_REL,
+                SHF_INFO_LINK,
+                rel_off,
+                wrapping_mul(n_rels, ELF_REL_BYTES),
+                symtab_index,
+                word_at(in sec_index.as_slice(), 0),
+                ELF_ALIGN,
+                ELF_REL_BYTES
+            );
+            name_k = wrapping_add(name_k, 1);
+        }
+    }
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), name_k),
+        SHT_SYMTAB,
+        0,
+        symtab_off,
+        wrapping_mul(symtab_count, ELF_SYM_BYTES),
+        strtab_index,
+        num_local,
+        ELF_ALIGN,
+        ELF_SYM_BYTES
+    );
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), wrapping_add(name_k, 1)),
+        SHT_STRTAB,
+        0,
+        strtab_off,
+        strtab.len(),
+        0,
+        0,
+        STRTAB_ALIGN,
+        0
+    );
+    push_section_header(
+        inout r#out,
+        word_at(in shname_offs.as_slice(), wrapping_add(name_k, 2)),
+        SHT_STRTAB,
+        0,
+        shstrtab_off,
+        shstrtab.len(),
+        0,
+        0,
+        STRTAB_ALIGN,
+        0
+    );
+    r#out
 }
