@@ -1,0 +1,160 @@
+// Own a host allocation from finalization through the last call. None of
+// the executable addresses cross the Stage 2 serialization boundary.
+use @vesper/cli-progress::{
+    image_page, image_reserve, image_publish, image_release, image_symbol, image_u64, image_f32,
+    image_f64, image_buffer, image_drop_buffer, image_transfer
+};
+use @vesper/cranelift-native::api::{Module, Ty, FuncId, module_new};
+use @vesper/cranelift-native::codes::{TyCode};
+use @vesper/cranelift-native::image::{Image, layout, relocate};
+use @vesper/cranelift-native::func::{w, n32};
+use @vesper/cranelift-native::module::{LINKAGE_IMPORT};
+use @vesper/cranelift-native::reloc::{external_name, EXTERNAL_COUNT};
+
+const SEPARATOR: u8 = b'\n';
+const IMAGE_NAME: Str = "vesper-jit";
+
+pub fn jit_module_new(
+    in triple: Slice[u8],
+    in flags: Slice[u8],
+    in symbols: Slice[u8],
+    in addresses: Slice[u64]
+) -> Option[Module] eff [Ffi[CodegenProgress]] {
+    if image_page() == 0 {
+        return Option::None;
+    }
+    let mut m = module_new(in triple, in flags, in IMAGE_NAME.as_bytes())?;
+    m.image.symbols.extend(in symbols);
+    m.image.bindings.extend(in addresses);
+    Option::Some(m)
+}
+
+fn resolve(in image: Image, in name: Slice[u8]) -> u64 eff [Ffi[CodegenProgress]] {
+    let mut start: u64 = 0;
+    let mut index: u64 = 0;
+    for i in 0..image.symbols.len() {
+        if image.symbols.try_get(i) == Option::Some(SEPARATOR) {
+            if name.eq(in image.symbols[start..i]) {
+                return image.bindings.try_get(index).unwrap_or(0);
+            }
+            start = wrapping_add(i, 1);
+            index = wrapping_add(index, 1);
+        }
+    }
+    image_symbol(in name)
+}
+
+pub fn module_finalize(inout m: Module) -> bool eff [Ffi[CodegenProgress]] {
+    if m.image.base != 0 {
+        return false;
+    }
+    let mut image = match layout(in m.raw, image_page()) {
+        Option::Some(image) => image,
+        Option::None => {
+            m.raw.fail(in "invalid native JIT layout");
+            return false;
+        },
+    };
+    let mut functions = ChunkSeq::new[u64]();
+    for i in 0..m.raw.funcs.len() {
+        let mut address: u64 = 0;
+        if m.raw.function_linkage(n32(i)) == LINKAGE_IMPORT {
+            let name = m.raw.symbol_name(n32(i), true);
+            address = resolve(in m.image, in name.as_slice());
+        }
+        functions.push(address);
+    }
+    let mut data = ChunkSeq::new[u64]();
+    for i in 0..m.raw.datas.len() {
+        let mut address: u64 = 0;
+        if let Option::Some(d) = m.raw.datas.try_get(i) {
+            if d.linkage == LINKAGE_IMPORT {
+                let name = m.raw.symbol_name(n32(i), false);
+                address = resolve(in m.image, in name.as_slice());
+            }
+        }
+        data.push(address);
+    }
+    let mut routines = ChunkSeq::new[u64]();
+    for i in 0..EXTERNAL_COUNT {
+        let name = external_name(i);
+        routines.push(image_symbol(in name.as_bytes()));
+    }
+    let size = image.bytes.len();
+    let base = image_reserve(size);
+    if base == 0 {
+        m.raw.fail(in "native JIT allocation failed");
+        return false;
+    }
+    if !relocate(
+        in m.raw,
+        inout image,
+        base,
+        in functions.as_slice(),
+        in data.as_slice(),
+        in routines.as_slice()
+    ) {
+        image_release(base, size);
+        m.raw.fail(in "native JIT unresolved symbol or invalid relocation");
+        return false;
+    }
+    if image_publish(base, image.writable, in image.bytes.as_slice()) == 0 {
+        image_release(base, size);
+        m.raw.fail(in "native JIT executable page publication failed");
+        return false;
+    }
+    m.image.base = base;
+    m.image.size = size;
+    m.image.entries = image.functions;
+    true
+}
+
+pub fn jit_invoke_scalar(
+    inout m: Module,
+    func: FuncId,
+    ty: Ty
+) -> Option[u64] eff [Ffi[CodegenProgress]] {
+    if m.image.base == 0 || m.raw.function_linkage(func.id) == LINKAGE_IMPORT {
+        return Option::None;
+    }
+    let sig = m.raw.signatures.try_get(w(m.raw.function_signature(func.id)))?;
+    if sig.params != 0 || sig.returns != 1 || sig.cc != m.config.cc {
+        return Option::None;
+    }
+    let result = m.raw.sigs.try_get(w(sig.last))?;
+    if !result.is_return || result.arg.ty != ty.code {
+        return Option::None;
+    }
+    let offset = m.image.entries.try_get(w(func.id))?;
+    if offset >= m.image.size {
+        return Option::None;
+    }
+    let entry = wrapping_add(m.image.base, offset);
+    match ty.code {
+        TyCode::I64 => Option::Some(image_u64(entry)),
+        TyCode::F32 => Option::Some(image_f32(entry)),
+        TyCode::F64 => Option::Some(image_f64(entry)),
+        _ => Option::None,
+    }
+}
+
+pub fn jit_words(
+    inout m: Module,
+    write: bool,
+    inout words: ChunkSeq[u64]
+) -> u64 eff [Ffi[CodegenProgress]] {
+    if m.image.buffer == 0 && write && words.len() != 0 {
+        m.image.buffer = image_buffer(words.len());
+        m.image.words = words.len();
+    }
+    if m.image.buffer == 0 || m.image.words != words.len() {
+        return 0;
+    }
+    image_transfer(m.image.buffer, if write { 1 } else { 0 }, inout words.as_slice_mut());
+    m.image.buffer
+}
+
+pub fn drop_image(sink m: Module) eff [Ffi[CodegenProgress]] {
+    image_release(m.image.base, m.image.size);
+    image_drop_buffer(m.image.buffer);
+}

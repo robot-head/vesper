@@ -134,6 +134,36 @@ fn main() -> i64 {
     );
 }
 
+/// The second word fits exactly at capacity, and fails one byte below it.
+#[cfg(unix)]
+#[test]
+fn native_region_word_capacity_boundary() {
+    let source = |capacity| {
+        format!(
+            "fn main() -> i64 {{ region r({capacity}) {{ let x = r.box(19); let y = r.box(23); \
+         wrapping_add(r.get(x), r.get(y)) }} }}"
+        )
+    };
+    faults(&source(15), "region bound exhausted");
+    let temp = Temp::new(&source(16));
+    let exe = temp.0.join("main");
+    let built = support::vesper()
+        .arg("build")
+        .arg(temp.source())
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let run = Command::new(exe).output().unwrap();
+    assert_eq!(run.status.code(), Some(42));
+    assert!(run.stderr.is_empty());
+}
+
 /// From `escape_attempts_keep_their_diagnostics`.
 #[test]
 fn reject_escape_closure() {
