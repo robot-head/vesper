@@ -502,27 +502,68 @@ fn verify_input(
     input
 }
 
+pub fn check_with_policy(
+    in text: Str,
+    in isolated: Ast,
+    dyn_checked: bool,
+    in expansion: ChunkSeq[u64]
+) -> ModuleChecks eff [Ffi[StdFs]] {
+    let mut mapped = false;
+    isolated_fields(in text, in isolated, dyn_checked, in expansion, inout mapped)
+}
+
+fn isolated_fields(
+    in text: Str,
+    in isolated: Ast,
+    dyn_checked: bool,
+    in expansion: ChunkSeq[u64],
+    inout mapped: bool
+) -> ModuleChecks eff [Ffi[StdFs]] {
+    let (count, fields) = match check_fields(in text, in isolated, dyn_checked) {
+        ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
+        ModuleChecks::ModuleUnanswered => return ModuleChecks::ModuleUnanswered,
+    };
+    if expansion.len() == 0 || count != 0 {
+        return ModuleChecks::ModuleAnswered(count, fields);
+    }
+    match @vesper/driver-front::host::isolated_policy_fields(in text, in isolated, in expansion) {
+        Option::Some(policy) => {
+            mapped = policy.len() != 0;
+            ModuleChecks::ModuleAnswered(if mapped { 1 } else { 0 }, policy)
+        },
+        Option::None => ModuleChecks::ModuleUnanswered,
+    }
+}
+
 // `check_isolated_item` of the module item `item` and `verify_expect_error`:
 // the module without the `expect_error` functions `drop` lists plus that
 // one, checked, and the diagnostics verified against `spec`.
 pub fn run_negative(
+    in raw: Str,
+    in expansion: ChunkSeq[u64],
     in text: Str,
     in isolated: Ast,
     in spec: Slice[u8],
     packaged: bool
-) -> Negative {
+) -> Negative eff [Ffi[StdFs]] {
+    let mut mapped = false;
     let (count, fields) = if packaged {
         match checked_all_of(in text, in isolated) {
             CheckedFields::Fields(count, fields) => (count, fields),
             CheckedFields::Declined(_) => return Negative::NegativeDeclined,
         }
     } else {
-        match check_fields(in text, in isolated, true) {
+        match isolated_fields(in text, in isolated, true, in expansion, inout mapped) {
             ModuleChecks::ModuleAnswered(count, fields) => (count, fields),
             ModuleChecks::ModuleUnanswered => return Negative::NegativeDeclined,
         }
     };
-    let input = verify_input(in text.as_bytes(), in spec, count, in fields.as_slice());
+    let source = if mapped {
+        raw.as_bytes()
+    } else {
+        text.as_bytes()
+    };
+    let input = verify_input(in source, in spec, count, in fields.as_slice());
     verdict(verify_expect_error(in input.as_slice()))
 }
 
