@@ -55,6 +55,11 @@ fn kind(k: TKind) -> TokenKind {
     crate::port::transport_kind_from_code(code)
 }
 
+#[cfg(not(vesper_port))]
+fn kind(k: TKind) -> TokenKind {
+    kind_rust(k)
+}
+
 #[cfg(any(test, not(vesper_port)))]
 fn kind_rust(k: TKind) -> TokenKind {
     match k {
