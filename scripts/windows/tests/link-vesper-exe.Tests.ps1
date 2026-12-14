@@ -1,7 +1,6 @@
 BeforeAll {
     . (Join-Path $PSScriptRoot 'TestSupport.ps1')
     $script:Script = Get-ScriptUnderTest 'link-vesper-exe.ps1'
-    $script:Workspace = (Resolve-Path (Join-Path $WindowsScripts '../..')).Path
     $script:Msvc = Join-Path $TestDrive 'VS\VC\Tools\MSVC\14.40\bin\Hostx64\x64'
     $script:Msvc = $script:Msvc.Replace('/', '\')
 
@@ -36,6 +35,10 @@ BeforeAll {
             Add-FakeTool (Get-MsvcTool $name) {
                 param($Arguments)
                 Save-WorkDirectory $Arguments
+                if ($Fake.EmitObjects) {
+                    $objectPath = ($Arguments | Where-Object { $_ -like '/Fo*' }) -replace '^/Fo'
+                    [IO.File]::WriteAllBytes($objectPath, [byte[]]@(0))
+                }
                 $status = $Fake.Status[[IO.Path]::GetFileName($Arguments[-1])]
                 if ($status) { $global:LASTEXITCODE = $status }
             }
@@ -64,7 +67,7 @@ BeforeAll {
             Object = 'in/vesper.obj'
             Plan = $planPath
             Out = 'out/vesper.exe'
-            LibraryDir = 'lib'
+            Workspace = $script:Workspace
         }
     }
 }
@@ -76,7 +79,13 @@ Describe 'link-vesper-exe.ps1' {
         [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', (Join-Path $TestDrive 'Program Files (x86)'))
         $script:Vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         [void][IO.Directory]::CreateDirectory((Join-Path $TestDrive 'in'))
-        [void][IO.Directory]::CreateDirectory((Join-Path $TestDrive 'lib'))
+        $script:Workspace = Join-Path $TestDrive 'staged inputs'
+        foreach ($relative in 'packages/pkg/glue.c', 'packages/my pkg/glue.c', 'packages/pkg/stubs.asm', 'packages/pkg/arch.s', 'packages/pkg/direct.obj', 'packages/pkg/other.o', 'packages/pkg/invalid.txt') {
+            $source = Join-Path $script:Workspace $relative
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $source))
+            [IO.File]::WriteAllText($source, '')
+        }
+        Add-FakeTool 'clang.exe'
         [IO.File]::WriteAllText((Join-Path $TestDrive 'in/vesper.obj'), '')
         Push-Location -LiteralPath $TestDrive
         Add-Machine
@@ -95,14 +104,15 @@ Describe 'link-vesper-exe.ps1' {
             [pscustomobject]@{ Source = 'C:\Other\VC\Tools\MSVC\13\link.exe' }
         )
         $result = Invoke-Link @(
-            'lib foo static',
-            '',
-            'lib c',
-            'lib m',
-            'lib C',
+            'lib foo s',
+            'lib c d',
+            'lib m s',
+            'lib C d',
             'obj packages/pkg/glue.c',
             'obj packages/pkg/stubs.asm',
-            'obj scripts/windows/link-vesper-exe.ps1'
+            'obj packages/pkg/arch.s',
+            'obj packages/pkg/direct.obj',
+            'obj packages/pkg/other.o'
         )
         $result.Failure | Should -BeNullOrEmpty
         $result.ExitCode | Should -Be 0
@@ -132,28 +142,34 @@ Describe 'link-vesper-exe.ps1' {
         (Get-FakeCall (Get-MsvcTool 'link.exe')).Arguments | Should -Be @(
             '/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF',
             "/OUT:$(Join-Path $TestDrive 'out/vesper.exe')",
-            "/LIBPATH:$(Join-Path $TestDrive 'lib')",
             (Join-Path $TestDrive 'in/vesper.obj'),
+            'foo.lib', 'C.lib',
             (Join-Path $work 'package-object-0.obj'),
             (Join-Path $work 'package-object-1.obj'),
             (Join-Path $work 'package-object-2.obj'),
-            'foo.lib', 'C.lib',
-            'ntdll.lib', 'userenv.lib', 'ws2_32.lib', 'dbghelp.lib', 'synchronization.lib', 'legacy_stdio_definitions.lib',
+            (Join-Path $script:Workspace 'packages/pkg/direct.obj'),
+            (Join-Path $script:Workspace 'packages/pkg/other.o'),
             'libcmt.lib', 'libucrt.lib', 'libvcruntime.lib', 'kernel32.lib'
         )
-        $Fake.LinkedInputs | Should -Be @($false, $false, $true)
+        (Get-FakeCall 'clang.exe').Arguments | Should -Be @(
+            '--target=x86_64-pc-windows-msvc', '-c', '-o', (Join-Path $work 'package-object-2.obj'), (Join-Path $script:Workspace 'packages/pkg/arch.s')
+        )
+        $Fake.LinkedInputs | Should -Be @($false, $false, $false)
         Test-Path -LiteralPath $work | Should -BeFalse
     }
 
     It 'keeps spaces in a package object''s path' {
+        $Fake.EmitObjects = $true
         $result = Invoke-Link @('obj packages/my pkg/glue.c')
         $result.Failure | Should -BeNullOrEmpty
+        $Fake.LinkedInputs | Should -Be @($true)
+        Test-Path -LiteralPath $Fake.Work | Should -BeFalse
         (Get-FakeCall (Get-MsvcTool 'cl.exe')).Arguments[-1] | Should -BeExactly (Join-Path $script:Workspace 'packages/my pkg/glue.c')
     }
 
     It 'uses the MSVC environment already on PATH' {
         $Fake.ClOnPath = $true
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo d')
         $result.Failure | Should -BeNullOrEmpty
         Get-FakeCall $script:Vswhere | Should -BeNullOrEmpty
         Get-FakeCall Import-Module | Should -BeNullOrEmpty
@@ -167,7 +183,7 @@ Describe 'link-vesper-exe.ps1' {
     ) {
         $Fake.Installation = $Installation
         Add-FakeTool $script:Vswhere { param($Arguments) $Fake.Installation } -ExitCode $Status
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo d')
         $result.Failure.Message | Should -BeExactly 'Visual Studio with the C++ x64 tools was not found.'
         Get-FakeCall Import-Module | Should -BeNullOrEmpty
     }
@@ -175,7 +191,7 @@ Describe 'link-vesper-exe.ps1' {
     It 'needs vswhere to exit cleanly' {
         $null = New-FailingExecutable (Split-Path -Parent $script:Vswhere) 'vswhere.exe'
         $global:VesperFakeTools.Remove($script:Vswhere)
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo d')
         $result.Failure.Message | Should -BeExactly 'Visual Studio with the C++ x64 tools was not found.'
     }
 
@@ -185,12 +201,17 @@ Describe 'link-vesper-exe.ps1' {
         @{ Tool = 'link.exe' }
     ) {
         $Fake.Commands[$Tool] = @([pscustomobject]@{ Source = 'C:\Program Files\Git\usr\bin\' + $Tool })
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo d')
         $result.Failure.Message | Should -BeExactly "$Tool was not found in the MSVC tools."
     }
 
     It 'rejects a malformed plan line <Line>' -ForEach @(
-        @{ Line = 'Lib foo' }
+        @{ Line = 'Lib foo d' }
+        @{ Line = 'lib foo' }
+        @{ Line = 'lib foo D' }
+        @{ Line = 'lib foo static' }
+        @{ Line = 'lib /bad s' }
+        @{ Line = 'obj ' }
         @{ Line = 'Obj foo.obj' }
         @{ Line = 'dll foo' }
     ) {
@@ -198,6 +219,20 @@ Describe 'link-vesper-exe.ps1' {
         $result.Failure.Message | Should -BeExactly "malformed link plan line: $Line"
         Get-FakeCall (Get-MsvcTool 'link.exe') | Should -BeNullOrEmpty
         Test-Path -LiteralPath $Fake.Work | Should -BeFalse
+    }
+
+    It 'rejects an invalid input <Line>' -ForEach @(
+        @{ Line = 'lib Cranelift_sys s'; Reason = 'SH7 link plan depends on Cranelift: lib Cranelift_sys s' }
+        @{ Line = 'obj /root/file.o'; Reason = 'invalid package object path: /root/file.o' }
+        @{ Line = 'obj ..' ; Reason = 'invalid package object path: ..' }
+        @{ Line = 'obj packages/../outside.c'; Reason = 'invalid package object path: packages/../outside.c' }
+        @{ Line = 'obj packages\pkg\glue.c'; Reason = 'invalid package object path: packages\pkg\glue.c' }
+        @{ Line = 'obj packages/pkg/invalid.txt'; Reason = 'unsupported package object: packages/pkg/invalid.txt' }
+        @{ Line = 'lib c d'; Reason = 'The CLI link plan has no package inputs.' }
+    ) {
+        $result = Invoke-Link @($Line)
+        $result.Failure.Message | Should -BeExactly $Reason
+        Get-FakeCall (Get-MsvcTool 'link.exe') | Should -BeNullOrEmpty
     }
 
     It 'stops when <Tool> fails' -ForEach @(
@@ -213,7 +248,7 @@ Describe 'link-vesper-exe.ps1' {
 
     It 'stops when the object is missing' {
         Remove-Item -LiteralPath (Join-Path $TestDrive 'in/vesper.obj')
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo d')
         $result.Failure.Message | Should -BeLike '*Cannot find path*'
         Get-FakeCall (Get-MsvcTool 'link.exe') | Should -BeNullOrEmpty
     }

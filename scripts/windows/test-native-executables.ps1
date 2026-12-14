@@ -63,6 +63,9 @@ try {
         }
         if ($failures) {
             $failures | ForEach-Object { [Console]::Error.WriteLine($_) }
+            if (!$Verified) {
+                throw "$($failures.Count) of $($cases.Count) native example cases failed"
+            }
             throw "$($failures.Count) native executable check(s) failed"
         }
     } finally {
