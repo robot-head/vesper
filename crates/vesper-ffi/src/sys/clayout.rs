@@ -348,25 +348,38 @@ mod port_differential {
         );
     }
 
+    /// Epochs of the ABBA schedule (the flip gate wants at least six).
+    const ABBA_EPOCHS: usize = 12;
+    /// Calls in one timed window.
+    const ABBA_WINDOW_CALLS: usize = 1000;
+
+    fn window(f: impl Fn()) -> u64 {
+        let start = std::time::Instant::now();
+        for _ in 0..ABBA_WINDOW_CALLS {
+            f();
+        }
+        (start.elapsed().as_nanos() as u64).max(1)
+    }
+
     #[test]
     #[ignore = "timing; ABBA benchmark"]
     fn abba_check_c_layout() {
         let desc = test_descriptor();
         let probe = "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8\nfield b 8 8\n";
-        let rounds = 1000;
-        let t0 = std::time::Instant::now();
-        for _ in 0..rounds {
+        let rust = || {
             let _ = std::hint::black_box(desc.check_c_layout_reference(probe));
-        }
-        let rust_ns = t0.elapsed().as_nanos();
-        let t1 = std::time::Instant::now();
-        for _ in 0..rounds {
+        };
+        let vesper = || {
             let _ = std::hint::black_box(desc.check_c_layout(probe));
+        };
+        rust();
+        vesper();
+        let mut pairs = Vec::with_capacity(ABBA_EPOCHS);
+        for _ in 0..ABBA_EPOCHS {
+            // Rust, Vesper, Vesper, Rust: each side's two windows are summed.
+            let (r1, v1, v2, r2) = (window(rust), window(vesper), window(vesper), window(rust));
+            pairs.push(format!("{}:{}", r1 + r2, v1 + v2));
         }
-        let vesper_ns = t1.elapsed().as_nanos();
-        eprintln!(
-            "check_c_layout ABBA ({rounds}x): rust={rust_ns}ns vesper={vesper_ns}ns ratio={:.3}x",
-            vesper_ns as f64 / rust_ns as f64
-        );
+        println!("flip-gate pairs check_c_layout {}", pairs.join(" "));
     }
 }
