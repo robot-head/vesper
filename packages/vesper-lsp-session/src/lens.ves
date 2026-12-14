@@ -25,8 +25,8 @@ use @vesper/serde::{Doc, Kind};
 use self::answer::{
     Answer, Found, analysis_unavailable, document_uri, find_document, invalid_params
 };
-use self::publish::{Standing, analyze, parse_damaged};
-use self::recovery::{REGION_WORDS, repaired_view};
+use self::publish::{Standing, analyze, diagnostic_spans, parse_damaged};
+use self::recovery::{REGION_WORDS, Repaired, repaired_view};
 
 // `unsigned`'s bound: a position's line and character are `u32`.
 const U32_MAX: u64 = 4294967295;
@@ -36,9 +36,13 @@ const BYTE_MASK: u64 = 255;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const NO_DECLINE: u64 = 0;
-// The view input's empty counts after the regions: diagnostics, cursors,
+// The view input's empty counts after the diagnostics: cursors,
 // binding and member queries, capability ceiling flag and entries.
-const NO_QUERY_WORDS: u64 = 6;
+const NO_QUERY_WORDS: u64 = 5;
+const SPAN_WORDS: u64 = 2;
+const ROW_POISON: u8 = 68;
+const ROW_TAG_BYTES: u64 = 2;
+const KIND_PUBLICATION: u64 = 3;
 const NULL_ROW: Str = "null";
 pub const OBLIGATIONS_NONE: u64 = 0;
 pub const OBLIGATIONS_TEXT: u64 = 1;
@@ -179,6 +183,7 @@ fn request_input(
     in regions: ChunkSeq[u64],
     in extras: ChunkSeq[u64],
     in names: ChunkSeq[u8],
+    in diagnostics: ChunkSeq[u64],
     in view_text: Slice[u8],
     in uri: Slice[u8],
     in text: Slice[u8],
@@ -188,10 +193,12 @@ fn request_input(
     let mut o = ChunkSeq::new[u8]();
     o.extend(in lens.prefix.as_slice());
     put_word(inout o, status);
-    // The repaired regions, then no diagnostics, cursors, binding or member
+    // The repaired regions and diagnostic spans, then no cursors, binding or member
     // queries, no capability ceiling.
     put_word(inout o, regions.len() / REGION_WORDS);
     put_words(inout o, in regions);
+    put_word(inout o, diagnostics.len() / SPAN_WORDS);
+    put_words(inout o, in diagnostics);
     for _ in 0..NO_QUERY_WORDS {
         put_word(inout o, 0);
     }
@@ -336,6 +343,7 @@ fn lens_answer(
         in ChunkSeq::new[u64](),
         in ChunkSeq::new[u64](),
         in ChunkSeq::new[u8](),
+        in ChunkSeq::new[u64](),
         in "".as_bytes(),
         in uri,
         in bytes,
@@ -368,7 +376,8 @@ fn lens_answer(
     let mut checked = standing == Standing::StChecked;
     let mut rejected = standing == Standing::StRejected;
     let mut clean_view = false;
-    if standing == Standing::StUnknown {
+    let mut spans = ChunkSeq::new[u64]();
+    if standing == Standing::StParse || standing == Standing::StUnknown {
         // A syntax-damaged document: the repaired text and its regions, then
         // the repaired text's own standing.
         if !parse_damaged(in text.as_str()) {
@@ -400,6 +409,9 @@ fn lens_answer(
         checked = inner == Standing::StChecked;
         rejected = inner == Standing::StRejected;
         clean_view = checked;
+        if rejected {
+            spans = diagnostic_spans(in again_fields.as_slice());
+        }
         view_text = repaired.text;
         regions = repaired.regions;
         extras = repaired.extras;
@@ -428,6 +440,7 @@ fn lens_answer(
         in regions,
         in extras,
         in names,
+        in spans,
         in view_str.as_bytes(),
         in uri,
         in bytes,
@@ -560,6 +573,7 @@ pub fn obligation_text(
         in ChunkSeq::new[u64](),
         in ChunkSeq::new[u64](),
         in ChunkSeq::new[u8](),
+        in ChunkSeq::new[u64](),
         in bytes,
         in uri,
         in bytes,
@@ -578,4 +592,69 @@ pub fn obligation_text(
     }
     text.extend(in dump[start..end]);
     OBLIGATIONS_TEXT
+}
+
+// The first row of the same request layer used for completion contains
+// both the poison notices and the Lens metadata, separated by a tab.
+pub fn repaired_notices(
+    in uri: Slice[u8],
+    in source: Str,
+    in repaired: Repaired,
+    inout notices: ChunkSeq[u8],
+    inout metadata: ChunkSeq[u8]
+) -> bool {
+    let view = repaired.text.as_str();
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    let standing = analyze(in view, inout count, inout fields);
+    let mut code: u64 = NO_DECLINE;
+    let lowered = lower_source(in view);
+    let mut spans = ChunkSeq::new[u64]();
+    let (lens, status) = if standing == Standing::StChecked {
+        match editor_lens_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_CLEAN),
+            Option::None => return false,
+        }
+    } else if standing == Standing::StRejected {
+        spans = diagnostic_spans(in fields.as_slice());
+        match editor_lens_partial_of(in view, lowered.ast, inout code) {
+            Option::Some(l) => (l, VIEW_SEMANTIC),
+            Option::None => return false,
+        }
+    } else {
+        return false;
+    };
+    let input = request_input(
+        in lens,
+        status,
+        in repaired.regions,
+        in repaired.extras,
+        in repaired.names,
+        in spans,
+        in view.as_bytes(),
+        in uri,
+        in source.as_bytes(),
+        KIND_PUBLICATION,
+        in ChunkSeq::new[u64]()
+    );
+    let rows = lens_requests_bytes(in input.as_slice());
+    let dump = rows.as_slice();
+    if dump.try_get(0) != Option::Some(ROW_POISON) || dump.try_get(1) != Option::Some(TAB) {
+        return false;
+    }
+    let mut separator: u64 = 0;
+    for i in ROW_TAG_BYTES..dump.len() {
+        if dump.try_get(i) == Option::Some(TAB) {
+            separator = i;
+        } else if dump.try_get(i) == Option::Some(NEWLINE) {
+            if separator == 0 {
+                return false;
+            }
+            let start = ROW_TAG_BYTES;
+            notices.extend(in dump[start..separator]);
+            metadata.extend(in dump[wrapping_add(separator, 1)..i]);
+            return true;
+        }
+    }
+    false
 }

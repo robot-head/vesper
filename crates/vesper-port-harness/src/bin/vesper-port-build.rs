@@ -352,7 +352,7 @@ fn stage2_object(args: &[std::ffi::OsString]) -> Result<(), String> {
     let parent = object.parent().ok_or("an object needs a directory")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     let scratch = parent.join(OBJECT_SCRATCH_DIR);
-    let built = stage2::build_executable(&stage2::ExeRequest {
+    let built = stage2::build_phased_executable(&stage2::ExeRequest {
         builder: &absolute(builder)?,
         wasmtime: &absolute(wasmtime)?,
         package: &absolute(package)?,

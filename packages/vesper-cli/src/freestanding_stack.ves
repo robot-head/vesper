@@ -1,0 +1,157 @@
+// The emitted graph is closed. Only the runtime may call the board exit
+// and the user entry. Reject a call site whose target cannot be accounted
+// for by a direct relocation before computing the two stack bounds.
+use @vesper/backend-checks::input::{SRW, SR_HAS_WORST, SR_WITHIN, report_new};
+use @vesper/backend-checks::stack_bound::{StackGraph, analyze_stack, graph_new, pol_new};
+use @vesper/check-data::names::{names_new};
+use @vesper/check-data::util::{add, inc, u64_at, w};
+use @vesper/codegen-freestanding::stub::{Target, exit_stack_bytes};
+use @vesper/codegen-freestanding-runtime::{MAIN_SYMBOL, RuntimeReadback};
+use @vesper/cranelift::relocations::{RELOC_WORDS, TARGET_ID, TARGET_KIND};
+use @vesper/cranelift::{
+    MachineDefinition, reloc_target_data, reloc_target_function, reloc_target_function_offset
+};
+use @vesper/silicon::prologue_aarch64;
+use super::riscv_frame::riscv_stack;
+
+const TRAP: Str = "vesper_freestanding_trap";
+const EXIT_NAME: Str = "vesper_board_exit";
+const ROOT_COUNT: u64 = 2;
+const CALL_SITE_WORDS: u64 = 2;
+
+fn stack_size(target: u64, in f: MachineDefinition) -> Option[u64] {
+    if target == Target::Riscv64 {
+        return riscv_stack(in f.code.as_slice(), f.frame_bytes);
+    }
+    let p = prologue_aarch64(in f.code.as_slice());
+    let locals = add(p.clobber_push_bytes, p.sp_sub_bytes);
+    if locals < f.frame_bytes {
+        return Option::None;
+    }
+    Option::Some(add(p.frame_record_bytes, locals))
+}
+
+fn position(in defs: ChunkSeq[MachineDefinition], id: u64) -> Option[u64] {
+    for i in 0..defs.len() {
+        if let Option::Some(f) = defs.try_get(i) {
+            if f.id == id {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+copy struct Imports {
+    runtime: bool,
+    offset: u64,
+    entry_id: u64,
+    exit_id: u64,
+    entry: u64,
+    exit: u64
+}
+
+fn edges(inout graph: StackGraph, in defs: ChunkSeq[MachineDefinition], links: Imports) -> bool {
+    for i in 0..defs.len() {
+        if let Option::Some(f) = defs.try_get(i) {
+            if f.relocations.len() % RELOC_WORDS != 0 {
+                return false;
+            }
+            let mut sites: u64 = 0;
+            for j in 0..(f.relocations.len() / RELOC_WORDS) {
+                let at = wrapping_mul(j, RELOC_WORDS);
+                let kind = u64_at(in f.relocations, add(at, TARGET_KIND));
+                if kind == reloc_target_data() || kind == reloc_target_function_offset() {
+                    continue;
+                }
+                if kind != reloc_target_function() {
+                    return false;
+                }
+                let id = u64_at(in f.relocations, add(at, TARGET_ID));
+                let dest = if links.runtime && id == links.entry_id {
+                    links.entry
+                } else if links.runtime && id == links.exit_id {
+                    links.exit
+                } else {
+                    match position(in defs, id) {
+                        Option::Some(index) => add(links.offset, index),
+                        Option::None => return false,
+                    }
+                };
+                graph.calls.push(add(links.offset, i));
+                graph.calls.push(dest);
+                sites = inc(sites);
+            }
+            if wrapping_mul(sites, CALL_SITE_WORDS) != f.call_sites.len() {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn within_stack(
+    target: u64,
+    device: u64,
+    budget: u64,
+    in user: ChunkSeq[MachineDefinition],
+    entry: u64,
+    in runtime: RuntimeReadback
+) -> bool {
+    let mut names = names_new();
+    let mut graph = graph_new();
+    let mut policy = pol_new();
+    for f in user.as_slice() {
+        graph.names.push(w(names.intern(in f.symbol.as_slice())));
+        match stack_size(target, in f) {
+            Option::Some(size) => graph.frames.push(size),
+            Option::None => return false,
+        }
+    }
+    for f in runtime.functions.as_slice() {
+        graph.names.push(w(names.intern(in f.symbol.as_slice())));
+        match stack_size(target, in f) {
+            Option::Some(size) => graph.frames.push(size),
+            Option::None => return false,
+        }
+    }
+    let stub = graph.names.len();
+    graph.names.push(w(names.intern(in EXIT_NAME.as_bytes())));
+    graph.frames.push(exit_stack_bytes(target, device));
+    let mut links = Imports {
+        runtime: false,
+        offset: 0,
+        entry_id: runtime.entry_id,
+        exit_id: runtime.exit_id,
+        entry: entry,
+        exit: stub
+    };
+    if !edges(inout graph, in user, links) {
+        return false;
+    }
+    links.runtime = true;
+    links.offset = user.len();
+    if !edges(inout graph, in runtime.functions, links) {
+        return false;
+    }
+    policy.roots.push(w(names.intern(in MAIN_SYMBOL.as_bytes())));
+    policy.roots.push(budget);
+    policy.roots.push(w(names.intern(in TRAP.as_bytes())));
+    policy.roots.push(budget);
+    let mut report = report_new();
+    analyze_stack(in names, in graph, in policy, inout report);
+    if report.sf.len() != 0 || report.sr.len() != wrapping_mul(ROOT_COUNT, SRW) {
+        return false;
+    }
+    for i in 0..ROOT_COUNT {
+        let at = wrapping_mul(i, SRW);
+        if u64_at(in report.sr, add(at, SR_HAS_WORST)) == 0
+            || u64_at(in report.sr, add(at, SR_WITHIN)) == 0
+        {
+            return false;
+        }
+    }
+    true
+}

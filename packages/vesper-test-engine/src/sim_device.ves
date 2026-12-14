@@ -1,0 +1,352 @@
+// The device model of crates/vesper-doc/src/sim.rs. All advances of
+// virtual time go through the scheduling kernel, including zero-delay I/O.
+use @vesper/simpulse::{
+    Code, Ev, Kernel, Wake, kernel_finish, kernel_is_complete, kernel_new, kernel_next_task,
+    kernel_now_ns, kernel_replay, kernel_schedule_io, kernel_sleep, kernel_spawn, kernel_unconsumed
+};
+use @vesper/test-runner::doctest::{device_clock, device_disk, device_net};
+use @vesper/test-runner::util::{is_text, push_decimal};
+
+const MAX_OPERATIONS: u64 = 4096;
+const MAX_VIRTUAL_NS: u64 = 10000000000;
+const MAX_INBOX: u64 = 64;
+const MAX_BLOCKS: u64 = 1024;
+const NET_BASE_NS: u64 = 50;
+const NET_JITTER_NS: u64 = 50;
+const DISK_WRITE_NS: u64 = 20;
+const DISK_READ_NS: u64 = 10;
+const DISK_FLUSH_NS: u64 = 100;
+const NET_UNREACHABLE: u64 = 113;
+const IO_SUCCESS: u64 = 0;
+const IO_RESULT_BYTES: u64 = 8;
+const SPLITMIX_GAMMA: u64 = 11400714819323198485;
+const SPLITMIX_MIX1: u64 = 13787848793156543929;
+const SPLITMIX_MIX2: u64 = 10723151780598845931;
+const SHIFT_FIRST: u32 = 30;
+const SHIFT_SECOND: u32 = 27;
+const SHIFT_FINAL: u32 = 31;
+pub const TWO_ARGS: u64 = 2;
+
+pub enum Op: _ {
+    Now,
+    Sleep,
+    Send,
+    Recv,
+    Write,
+    Read,
+    Flush,
+    End
+}
+
+pub fn op_name(op: u64) -> Str {
+    match op {
+        Op::Now => "now",
+        Op::Sleep => "sleep",
+        Op::Send => "send",
+        Op::Recv => "recv",
+        Op::Write => "write",
+        Op::Read => "read",
+        Op::Flush => "flush",
+        _ => "",
+    }
+}
+
+pub fn op_device(op: u64) -> u64 {
+    if op == Op::Now || op == Op::Sleep {
+        return device_clock();
+    }
+    if op == Op::Send || op == Op::Recv {
+        return device_net();
+    }
+    device_disk()
+}
+
+pub fn arity(op: u64) -> u64 {
+    if op == Op::Now || op == Op::Flush {
+        return 0;
+    }
+    if op == Op::Sleep || op == Op::Read {
+        return 1;
+    }
+    TWO_ARGS
+}
+
+pub fn effect(device: u64) -> Str {
+    if device == device_clock() {
+        return "Clock";
+    }
+    if device == device_net() {
+        return "Net";
+    }
+    "Disk"
+}
+
+pub fn device_name(device: u64) -> Str {
+    if device == device_clock() {
+        return "clock";
+    }
+    if device == device_net() {
+        return "net";
+    }
+    "disk"
+}
+
+pub fn devices(bits: u64) -> ChunkSeq[u64] {
+    let mut selected = ChunkSeq::new[u64]();
+    if (bits & device_clock()) != 0 {
+        selected.push(device_clock());
+    }
+    if (bits & device_net()) != 0 {
+        selected.push(device_net());
+    }
+    if (bits & device_disk()) != 0 {
+        selected.push(device_disk());
+    }
+    selected
+}
+
+pub fn operation(device: u64, in name: Slice[u8]) -> Option[u64] {
+    for op in 0..Op::End {
+        if op_device(op) == device && is_text(in name, 0, name.len(), in op_name(op)) {
+            return Option::Some(op);
+        }
+    }
+    Option::None
+}
+
+pub copy struct Event {
+    at: u64,
+    completed: u64,
+    op: u64,
+    first: u64,
+    second: u64,
+    result: u64
+}
+
+copy struct Message {
+    port: u64,
+    arrival: u64,
+    value: u64,
+    delivered: bool
+}
+
+pub copy struct Block {
+    key: u64,
+    value: u64
+}
+
+pub struct Host {
+    kernel: Kernel,
+    task: u64,
+    rng: u64,
+    journal: ChunkSeq[Ev],
+    events: ChunkSeq[Event],
+    messages: ChunkSeq[Message],
+    pending: u64,
+    blocks: ChunkSeq[Block],
+    durable: ChunkSeq[Block]
+}
+
+pub fn bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.extend(in text.as_bytes());
+    buf
+}
+
+fn limit(in label: Str, n: u64, in suffix: Str) -> ChunkSeq[u8] {
+    let mut msg = bytes(in label);
+    push_decimal(inout msg, n);
+    msg.extend(in suffix.as_bytes());
+    msg
+}
+
+const REPLAY_ERROR: Str = "replayed simulation diverged from the recording";
+
+fn collect(inout host: Host) {
+    host.journal.extend(in host.kernel.r#out.as_slice());
+}
+
+pub fn start(seed: u64, replay: bool, in events: Slice[Ev]) -> Result[Host, ChunkSeq[u8]] {
+    let kernel = if replay {
+        kernel_replay(seed, in events)
+    } else {
+        kernel_new(seed)
+    };
+    let mut host = Host {
+        kernel: kernel,
+        task: 0,
+        rng: seed ^ SPLITMIX_GAMMA,
+        journal: ChunkSeq::new[Ev](),
+        events: ChunkSeq::new[Event](),
+        messages: ChunkSeq::new[Message](),
+        pending: 0,
+        blocks: ChunkSeq::new[Block](),
+        durable: ChunkSeq::new[Block]()
+    };
+    let task = kernel_spawn(inout host.kernel);
+    collect(inout host);
+    let token = kernel_next_task(inout host.kernel);
+    collect(inout host);
+    if task.code != Code::Ok
+        || token.code != Code::Ok
+        || token.task != task.value
+        || token.wk != Wake::Start
+    {
+        return Result::Err(bytes(in REPLAY_ERROR));
+    }
+    host.task = token.task;
+    Result::Ok(host)
+}
+
+pub fn finish(inout host: Host) -> bool {
+    let done = kernel_finish(inout host.kernel, host.task, true);
+    collect(inout host);
+    done.code == Code::Ok
+        && kernel_unconsumed(in host.kernel) == 0
+        && kernel_is_complete(in host.kernel)
+}
+
+fn wait_for(inout host: Host, delay: u64, timer: bool) -> Result[u64, ChunkSeq[u8]] {
+    if delay > wrapping_sub(MAX_VIRTUAL_NS, kernel_now_ns(in host.kernel)) {
+        return Result::Err(limit(in "virtual time limit ", MAX_VIRTUAL_NS, in " ns exceeded"));
+    }
+    let task = host.task;
+    let parked = if timer {
+        kernel_sleep(inout host.kernel, task, true, delay)
+    } else {
+        kernel_schedule_io(inout host.kernel, task, true, delay, IO_SUCCESS, IO_RESULT_BYTES)
+    };
+    collect(inout host);
+    if parked.code != Code::Ok {
+        return Result::Err(bytes(in REPLAY_ERROR));
+    }
+    let token = kernel_next_task(inout host.kernel);
+    collect(inout host);
+    let reason: u64 = if timer { Wake::Timer } else { Wake::Io };
+    if token.code != Code::Ok
+        || token.task != task
+        || token.wc != parked.value
+        || token.wk != reason
+    {
+        return Result::Err(bytes(in REPLAY_ERROR));
+    }
+    Result::Ok(kernel_now_ns(in host.kernel))
+}
+
+// SplitMix64, independent of the kernel's scheduling stream.
+fn latency(inout host: Host) -> u64 {
+    host.rng = wrapping_add(host.rng, SPLITMIX_GAMMA);
+    let x = wrapping_mul(host.rng ^ (host.rng >> SHIFT_FIRST), SPLITMIX_MIX1);
+    let y = wrapping_mul(x ^ (x >> SHIFT_SECOND), SPLITMIX_MIX2);
+    wrapping_add(NET_BASE_NS, (y ^ (y >> SHIFT_FINAL)) % (NET_JITTER_NS + 1))
+}
+
+fn send(inout host: Host, at: u64, port: u64, value: u64) -> u64 {
+    let arrival = wrapping_add(at, latency(inout host));
+    let mut count: u64 = 0;
+    for msg in host.messages.as_slice() {
+        if !msg.delivered && msg.port == port {
+            count = wrapping_add(count, 1);
+        }
+    }
+    if count >= MAX_INBOX {
+        return NET_UNREACHABLE;
+    }
+    host.messages.push(Message { port: port, arrival: arrival, value: value, delivered: false });
+    host.pending = wrapping_add(host.pending, 1);
+    0
+}
+
+fn recv(inout host: Host, at: u64, port: u64, timeout: u64) -> Result[u64, ChunkSeq[u8]] {
+    // The append order breaks equal-arrival ties. Compare delays to avoid
+    // overflowing an absolute deadline when the caller supplies u64::MAX.
+    let mut index = host.messages.len();
+    let mut earliest: u64 = 0;
+    for i in 0..host.messages.len() {
+        if let Option::Some(msg) = host.messages.try_get(i) {
+            if !msg.delivered
+                && msg.port == port
+                && (index == host.messages.len() || msg.arrival < earliest)
+            {
+                index = i;
+                earliest = msg.arrival;
+            }
+        }
+    }
+    let delay = if earliest <= at {
+        0
+    } else {
+        wrapping_sub(earliest, at)
+    };
+    if delay <= timeout {
+        if let Option::Some(msg) = host.messages.try_get(index) {
+            let _ = wait_for(inout host, delay, false)?;
+            let _ = host.messages.try_set(
+                index,
+                Message { port: port, arrival: earliest, value: msg.value, delivered: true }
+            );
+            host.pending = wrapping_sub(host.pending, 1);
+            return Result::Ok(msg.value);
+        }
+    }
+    let _ = wait_for(inout host, timeout, true)?;
+    Result::Ok(0)
+}
+
+fn disk(inout host: Host, op: u64, key: u64, value: u64) -> Result[u64, ChunkSeq[u8]] {
+    if op == Op::Flush {
+        let _ = wait_for(inout host, DISK_FLUSH_NS, false)?;
+        host.durable.clear();
+        host.durable.extend(in host.blocks.as_slice());
+        return Result::Ok(host.durable.len());
+    }
+    let mut index = host.blocks.len();
+    let mut old: u64 = 0;
+    for i in 0..host.blocks.len() {
+        if let Option::Some(block) = host.blocks.try_get(i) {
+            if block.key == key {
+                index = i;
+                old = block.value;
+                break;
+            }
+        }
+    }
+    if op == Op::Read {
+        let _ = wait_for(inout host, DISK_READ_NS, false)?;
+        return Result::Ok(old);
+    }
+    if index == host.blocks.len() && index >= MAX_BLOCKS {
+        return Result::Err(limit(in "simulated disk block limit ", MAX_BLOCKS, in " exceeded"));
+    }
+    let _ = wait_for(inout host, DISK_WRITE_NS, false)?;
+    let block = Block { key: key, value: value };
+    if index == host.blocks.len() {
+        host.blocks.push(block);
+    } else {
+        let _ = host.blocks.try_set(index, block);
+    }
+    Result::Ok(0)
+}
+
+pub fn call(inout host: Host, op: u64, a: u64, b: u64) -> Result[u64, ChunkSeq[u8]] {
+    if host.events.len() >= MAX_OPERATIONS {
+        return Result::Err(limit(in "simulated operation limit ", MAX_OPERATIONS, in " exceeded"));
+    }
+    let at = kernel_now_ns(in host.kernel);
+    let result = match op {
+        Op::Now => at,
+        Op::Sleep => wait_for(inout host, a, true)?,
+        Op::Send => send(inout host, at, a, b),
+        Op::Recv => recv(inout host, at, a, b)?,
+        _ => disk(inout host, op, a, b)?,
+    };
+    host.events.push(Event {
+        at: at,
+        completed: kernel_now_ns(in host.kernel),
+        op: op,
+        first: a,
+        second: b,
+        result: result
+    });
+    Result::Ok(result)
+}

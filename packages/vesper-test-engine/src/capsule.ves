@@ -1,0 +1,171 @@
+// Replay artifacts for failed Anvil tests. The bundle, its metadata and
+// the key derivation follow write_vchrono_capsule in src/anvil_sim.rs.
+use @vesper/chrono-bundle::ring::{new_recorder, small_config, record_effect};
+use @vesper/chrono-bundle::redact::{new_policy};
+use @vesper/chrono-bundle::bundle::{capture_bundle, seal_bundle};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
+use @vesper-std/fs::{IoError, create_dir_all, write_path, write_stderr};
+use @vesper/cli-commands::{json_string};
+use @vesper/test-runner::util::{char_at, push_decimal};
+use @vesper/check-data::util::{add, inc, copy_seq};
+use super::words::{put_word};
+use super::{text_of};
+
+const ANVIL_DIR: Str = "target/anvil";
+const ANVIL_EFFECT: u16 = 1;
+const MAIN_FIBER: u64 = 0;
+const SEED_OP: u16 = 1;
+const TAPE_OP: u16 = 2;
+const SUMMARY_OP: u16 = 3;
+const SEED_TIME: u64 = 1;
+const WORD_BYTES: u64 = 8;
+const UNDERSCORE: u8 = 95;
+const DASH: u64 = 45;
+const UPPER_A: u64 = 65;
+const UPPER_Z: u64 = 90;
+const LOWER_A: u64 = 97;
+const LOWER_Z: u64 = 122;
+const ZERO: u64 = 48;
+const NINE: u64 = 57;
+const NEWLINE: u8 = 10;
+const SLASH: u8 = 47;
+const COLON: u8 = 58;
+
+fn file_name(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = text_of(in ANVIL_DIR);
+    path.push(SLASH);
+    let mut pos: u64 = 0;
+    loop {
+        if pos >= name.len() {
+            break;
+        }
+        let (c, width) = char_at(in name, pos);
+        pos = add(pos, width);
+        if (c >= UPPER_A && c <= UPPER_Z)
+            || (c >= LOWER_A && c <= LOWER_Z)
+            || (c >= ZERO && c <= NINE)
+            || c == DASH
+        {
+            path.push(wrapping_u8(c));
+        } else {
+            path.push(UNDERSCORE);
+        }
+    }
+    if name.len() == 0 {
+        path.extend(in "anvil_test".as_bytes());
+    }
+    path.extend(in ".vchrono".as_bytes());
+    path
+}
+
+fn bundle_bytes(
+    in name: Slice[u8],
+    seed: u64,
+    in tape: Slice[u64],
+    in summary: Slice[u8],
+    in key: Slice[u8]
+) -> Result[ChunkSeq[u8], u32] {
+    let config = small_config();
+    let mut recorder = new_recorder(config)?;
+    let mut payload = ChunkSeq::new[u8]();
+    put_word(inout payload, seed);
+    let _ = record_effect(
+        inout recorder,
+        MAIN_FIBER,
+        SEED_TIME,
+        ANVIL_EFFECT,
+        SEED_OP,
+        in payload.as_slice()
+    )?;
+    let mut time = inc(SEED_TIME);
+    let mut i: u64 = 0;
+    loop {
+        if i >= tape.len() {
+            break;
+        }
+        payload.clear();
+        for _ in 0..(config.max_payload / WORD_BYTES) {
+            if i == tape.len() {
+                break;
+            }
+            put_word(inout payload, tape.try_get(i).unwrap_or(0));
+            i = inc(i);
+        }
+        let _ = record_effect(
+            inout recorder,
+            MAIN_FIBER,
+            time,
+            ANVIL_EFFECT,
+            TAPE_OP,
+            in payload.as_slice()
+        )?;
+        time = inc(time);
+    }
+    let bound = if summary.len() < config.max_payload {
+        summary.len()
+    } else {
+        config.max_payload
+    };
+    let _ = record_effect(
+        inout recorder,
+        MAIN_FIBER,
+        time,
+        ANVIL_EFFECT,
+        SUMMARY_OP,
+        in summary[0..bound]
+    )?;
+    let mut metadata = text_of(in "{\"schema\":\"vesper.anvil.capsule/1\",\"seed\":");
+    push_decimal(inout metadata, seed);
+    metadata.extend(in ",\"summary\":".as_bytes());
+    json_string(inout metadata, in summary);
+    metadata.extend(in ",\"tape_len\":".as_bytes());
+    push_decimal(inout metadata, tape.len());
+    metadata.extend(in ",\"test\":".as_bytes());
+    json_string(inout metadata, in name);
+    metadata.extend(in "}".as_bytes());
+    let bundle = capture_bundle(in recorder, in new_policy(), in metadata.as_slice());
+    seal_bundle(in bundle, in key)
+}
+
+pub fn write_capsule(
+    in name: Slice[u8],
+    seed: u64,
+    in tape: Slice[u64],
+    in summary: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut material = text_of(in "vesper-anvil-capsule/1:");
+    material.extend(in name);
+    material.push(COLON);
+    push_decimal(inout material, seed);
+    let hash = blake3(in material.as_slice());
+    let mut key = ChunkSeq::new[u8]();
+    digest_bytes(hash, inout key);
+    let sealed = match bundle_bytes(in name, seed, in tape, in summary, in key.as_slice()) {
+        Result::Ok(bytes) => bytes,
+        Result::Err(_) => return ChunkSeq::new[u8](),
+    };
+    let mut hex = String::new();
+    digest_hex(hash, inout hex);
+    let mut key_data = ChunkSeq::new[u8]();
+    key_data.extend(in hex.as_bytes());
+    key_data.push(NEWLINE);
+    let path = file_name(in name);
+    let mut key_path = copy_seq(in path);
+    key_path.extend(in ".key".as_bytes());
+    let mut hint = text_of(in "Replay capsule: vesper replay ");
+    hint.extend(in path.as_slice());
+    hint.extend(in " --key-file ".as_bytes());
+    hint.extend(in key_path.as_slice());
+    hint.extend(in " --timeline\n".as_bytes());
+    let saved = handle Fail[IoError] in {
+        create_dir_all(in ANVIL_DIR);
+        write_path(in path.as_slice(), in sealed.as_slice());
+        write_path(in key_path.as_slice(), in key_data.as_slice());
+        write_stderr(in hint.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if saved { path } else { ChunkSeq::new[u8]() }
+}

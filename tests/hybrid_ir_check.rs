@@ -639,3 +639,38 @@ fn ir_check_speed() {
         },
     );
 }
+
+/// Repeated joins must preserve the live ticket and its loans in id order.
+#[test]
+fn successive_joins_match_rust() {
+    let source = "linear struct Ticket { id: u64 }
+fn inspect(in t: Ticket) -> u64 { t.id }
+fn choose(a: bool, b: bool) -> u64 {
+    let t = Ticket { id: 1 };
+    let x = if a { inspect(in t) } else { wrapping_add(inspect(in t), 2) };
+    let y = if b { wrapping_add(x, inspect(in t)) } else { x };
+    let Ticket { id } = t;
+    wrapping_add(y, id)
+}";
+    let parsed = vesper::parser::parse(source);
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let checked = vesper::check::check(&parsed.module);
+    assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+    let world = &checked.world;
+    let program = vesper::ir::lower_world(world);
+    assert!(vesper::ir_check::validate(world, &program).is_empty());
+    let words = package().entry("check_ir_words", true);
+    let mut rejected = 0;
+    for variant in 0..=IR_MUTANTS {
+        let case = ir_mutant(&program, variant);
+        let input = check_words::ir_input(world, &case).expect("join input encodes");
+        let rust = vesper::ir_check::validate(world, &case);
+        rejected += usize::from(!rust.is_empty());
+        assert_eq!(
+            check_words::decode_diagnostics(&words.words(&input)),
+            rust,
+            "variant {variant}"
+        );
+    }
+    assert!(rejected > 0);
+}

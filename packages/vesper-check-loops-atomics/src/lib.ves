@@ -18,12 +18,14 @@
 // default checker.
 
 use @vesper/check-data::{pack_text};
-use @vesper/check-data::input::{NamesCtx, Reader, read_ctx, read_names_ctx};
-use self::ast::{exprs_new, read_fns};
+use @vesper/check-data::input::{Ctx, NamesCtx, Reader, read_ctx, read_names_ctx};
+use @vesper/check-data::util::{compact_streams, stage2_heap_mark, stage2_heap_reset};
+use self::ast::{exprs_new, read_fn, read_fns};
 use self::control::{check_bodies, control_new};
 use self::atomics::{
-    any_atomic_name, atomics_new, check_program, check_world, needs_prelude, needs_workers,
-    read_items, read_ir, syms_new
+    Atomics, Syms, Worker, any_atomic_name, atomics_new, check_program, check_world,
+    declares_atomic, declares_workers, mentions_prelude, mentions_workers, read_items, read_ir,
+    syms_new, worker_signature
 };
 use self::stack::{read_graph, report_words, write_report};
 use self::r#out::{put};
@@ -83,21 +85,16 @@ pub fn check_atomics_split_bytes(in bytes: Slice[u8]) -> AtomicsSplit {
         put(inout output, "prelude 0 workers 0\n");
         return AtomicsSplit { world: output, program: ChunkSeq::new[u8]() };
     }
-    let mut exprs = exprs_new();
-    read_fns(inout reader, in bytes, inout exprs, in ctx.nmap, in ctx.tmap);
-    let mut prelude_needed = false;
-    let mut workers_needed = false;
-    if maybe_prelude || maybe_workers {
-        let items = read_items(inout reader, in bytes, in ctx.nmap, in ctx.tmap, exprs_new());
-        if maybe_prelude {
-            prelude_needed = needs_prelude(in ctx.names, in ctx.types, in items, in syms);
-        }
-        if maybe_workers {
-            workers_needed = needs_workers(in items, in syms);
-        }
-    } else if atomic {
-        let _items = read_items(inout reader, in bytes, in ctx.nmap, in ctx.tmap, exprs_new());
-    }
+    let mut atomics = atomics_new(sink syms, atomic, workers);
+    let world = world_checks(inout reader, in bytes, in ctx, inout atomics);
+    let (prelude_needed, workers_needed) = module_preludes(
+        inout reader,
+        in bytes,
+        in ctx,
+        in atomics.syms,
+        maybe_prelude,
+        maybe_workers
+    );
     let mut output = ChunkSeq::new[u8]();
     put(inout output, "prelude ");
     if prelude_needed {
@@ -112,23 +109,98 @@ pub fn check_atomics_split_bytes(in bytes: Slice[u8]) -> AtomicsSplit {
         output.push(48);
     }
     output.push(10);
-    let atomics = atomics_new(sink syms, atomic, workers);
-    if atomic || workers {
-        check_world(
-            inout output,
-            inout ctx.types,
-            in ctx.names,
-            in ctx.world,
-            in exprs,
-            in atomics
-        );
-    }
+    output.extend(in world.as_slice());
     let mut program = ChunkSeq::new[u8]();
     if atomic {
-        let ir = read_ir(inout reader, in bytes, in ctx.nmap, in ctx.tmap);
-        check_program(inout program, in ctx.names, in ctx.types, in ir, in atomics);
+        let count = reader.word(in bytes);
+        for i in 0..count {
+            let mark = stage2_heap_mark();
+            let ir = read_ir(inout reader, in bytes, in ctx.nmap, in ctx.tmap, 1);
+            let mut rows = ChunkSeq::new[u8]();
+            check_program(inout rows, in ctx.names, in ctx.types, in ir, in atomics);
+            append_rows(inout program, mark, sink rows);
+        }
     }
     AtomicsSplit { world: output, program: program }
+}
+
+// No allocation made while decoding one body escapes except diagnostic text.
+// In particular, the next body may reuse its expression and pattern tables.
+fn append_rows(inout output: ChunkSeq[u8], mark: u64, sink rows: ChunkSeq[u8]) {
+    if rows.len() == 0 {
+        stage2_heap_reset(mark);
+        return;
+    }
+    let (_, text) = compact_streams(mark, ChunkSeq::new[u64](), sink rows);
+    output.extend(in text.as_slice());
+}
+
+fn world_checks(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    in ctx: Ctx,
+    inout atomics: Atomics
+) -> ChunkSeq[u8] {
+    let count = reader.word(in bytes);
+    if atomics.workers {
+        let start = reader.pos;
+        atomics.signatures.reserve(count);
+        for i in 0..count {
+            let mark = stage2_heap_mark();
+            let mut exprs = exprs_new();
+            let func = read_fn(inout reader, in bytes, inout exprs, in ctx.nmap, in ctx.tmap);
+            // A sequence of records can retain a pointer to each record.
+            // Only the scalar fields may survive the body arena's rewind.
+            let Worker { name, shared_mutably, allowed } = worker_signature(in exprs, func);
+            stage2_heap_reset(mark);
+            atomics
+                .signatures
+                .push(Worker { name: name, shared_mutably: shared_mutably, allowed: allowed });
+        }
+        reader.pos = start;
+    }
+    let mut output = ChunkSeq::new[u8]();
+    for i in 0..count {
+        let mark = stage2_heap_mark();
+        let mut exprs = exprs_new();
+        let func = read_fn(inout reader, in bytes, inout exprs, in ctx.nmap, in ctx.tmap);
+        exprs.fns.push(func);
+        let mut rows = ChunkSeq::new[u8]();
+        check_world(inout rows, in ctx.types, in ctx.names, in ctx.world, in exprs, in atomics);
+        append_rows(inout output, mark, sink rows);
+    }
+    output
+}
+
+// A declaration anywhere in the module shadows the corresponding prelude,
+// even when the first use is in an earlier item.
+fn module_preludes(
+    inout reader: Reader,
+    in bytes: Slice[u8],
+    in ctx: Ctx,
+    in syms: Syms,
+    maybe_prelude: bool,
+    maybe_workers: bool
+) -> (bool, bool) {
+    let mut declared = false;
+    let mut defined = false;
+    let mut mentions = false;
+    let mut calls = false;
+    let count = reader.word(in bytes);
+    for i in 0..count {
+        let mark = stage2_heap_mark();
+        let items = read_items(inout reader, in bytes, in ctx.nmap, in ctx.tmap, exprs_new(), 1);
+        if maybe_prelude && !declared {
+            declared = declares_atomic(in items, in syms);
+            mentions = mentions || mentions_prelude(in ctx.names, in ctx.types, in items, in syms);
+        }
+        if maybe_workers && !defined {
+            defined = declares_workers(in items, in syms);
+            calls = calls || mentions_workers(in items, in syms);
+        }
+        stage2_heap_reset(mark);
+    }
+    (mentions && !declared, calls && !defined)
 }
 
 // Task "stack": one call graph and its policy. Returns the report's roots

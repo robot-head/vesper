@@ -1,0 +1,264 @@
+// Only a checked module with verified entry provenance can be sent to
+// the native compiler. Keep all the host capabilities in the CLI.
+use @vesper/cli-commands::{PrintFailed, fail, same};
+use @vesper/cli-commands::verification_store::{default_store};
+use @vesper-std/env::{os, os_windows};
+use @vesper/cli-engine-commands::engines::{print_test_run};
+use @vesper/check-data::util::{add, copy_seq, inc, u64_at};
+use @vesper/run::machine::{native_scalar_text};
+use @vesper/test-engine::{
+    UnitWork, UnitPlan, SuiteStep, begin_suite, next_file, finish_file, declined_run, finish_units,
+    start_units, text_of
+};
+use @vesper/test-engine::doc_report::{BatchSummary, DocRun, no_batch};
+use @vesper/test-engine::doctest::{
+    DocStep, Execution, PreparedExamples, RUNS, checked_examples, evaluate, pending_execution
+};
+use super::build::{host_triple};
+use @vesper/test-engine::{batch_cases};
+use @vesper/test-engine::report::{Case};
+use super::engine_checks::{check_engines};
+use super::native_batch::{BatchOutput, run_entry_batch};
+
+fn native_result(in batch: BatchOutput, index: u64, runs: u64, inout answer: Execution) {
+    answer.jit = true;
+    let tag = match batch.tags.try_get(index) {
+        Option::Some(tag) => tag,
+        Option::None => {
+            answer.message = text_of(in "native execution failed: missing result type");
+            return;
+        },
+    };
+    for i in 0..runs {
+        let pos = add(wrapping_mul(index, runs), i);
+        let value = match batch.values.try_get(pos) {
+            Option::Some(value) => value,
+            Option::None => {
+                answer.message = text_of(in "native execution failed: missing result");
+                return;
+            },
+        };
+        let text = match native_scalar_text(tag, value) {
+            Result::Ok(text) => text,
+            Result::Err(why) => {
+                answer.message = text_of(in "native execution failed: ");
+                answer.message.extend(in why.as_slice());
+                return;
+            },
+        };
+        if i != 0 && !same(in answer.result.as_slice(), in text.as_slice()) {
+            answer.message = text_of(in "native execution failed: repeated results differ");
+            return;
+        }
+        answer.result = text;
+    }
+    answer.passed = true;
+    answer.message = text_of(in "executed repeatedly in shared JIT module");
+}
+
+fn dispatch(
+    in source: Str,
+    in names: ChunkSeq[ChunkSeq[u8]],
+    in triple: Slice[u8],
+    runs: u64,
+    in negatives: Option[ChunkSeq[u64]],
+    inout b: BatchSummary,
+    inout results: ChunkSeq[Execution]
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    let mut covered = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut indices = ChunkSeq::new[u64]();
+    for i in 0..names.len() {
+        results.push(pending_execution());
+    }
+    let batch = match run_entry_batch(
+        in source.as_bytes(),
+        in triple,
+        in names,
+        runs,
+        in negatives
+    ) {
+        Result::Ok(batch) => {
+            for i in 0..names.len() {
+                indices.push(i);
+            }
+            batch
+        },
+        Result::Err(_) => {
+            // Probe each entry without executing it. Recompile just the
+            // supported set so a single aggregate cannot displace a
+            // different scalar example from the shared module.
+            for i in 0..names.len() {
+                if let Option::Some(name) = names.try_get(i) {
+                    let mut one = ChunkSeq::new[ChunkSeq[u8]]();
+                    one.push(copy_seq(in name));
+                    b.probes = inc(b.probes);
+                    match run_entry_batch(
+                        in source.as_bytes(),
+                        in triple,
+                        in one,
+                        0,
+                        in negatives
+                    ) {
+                        Result::Ok(_) => {
+                            covered.push(copy_seq(in name));
+                            indices.push(i);
+                        },
+                        Result::Err(why) => {
+                            if let Option::Some(x) = results.try_get_mut(i) {
+                                x.fallback = why;
+                            }
+                        },
+                    }
+                }
+            }
+            if covered.len() == 0 {
+                return true;
+            }
+            match run_entry_batch(in source.as_bytes(), in triple, in covered, runs, in negatives) {
+                Result::Ok(batch) => batch,
+                Result::Err(why) => {
+                    for i in indices.as_slice() {
+                        if let Option::Some(x) = results.try_get_mut(i) {
+                            x.fallback = text_of(in "shared module: ");
+                            x.fallback.extend(in why.as_slice());
+                        }
+                    }
+                    return true;
+                },
+            }
+        },
+    };
+    if batch.tags.len() != indices.len()
+        || batch.values.len() != wrapping_mul(indices.len(), runs)
+    {
+        return false;
+    }
+    b.functions = batch.functions;
+    b.work = batch.work;
+    b.entries = indices.len();
+    b.runs = batch.values.len();
+    for i in 0..indices.len() {
+        if let Option::Some(x) = results.try_get_mut(u64_at(in indices, i)) {
+            native_result(in batch, i, runs, inout x);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn execute(
+    inout p: PreparedExamples,
+    package: bool,
+    inout results: ChunkSeq[Execution]
+) -> DocStep eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    let job = match checked_examples(inout p, package) {
+        Result::Err(reason) => return DocStep::StopExamples(reason),
+        Result::Ok(Option::None) => return DocStep::ContinueExamples,
+        Result::Ok(Option::Some(job)) => job,
+    };
+    let triple = host_triple();
+    if triple.len() != 0
+        && !dispatch(
+            in job.text.as_str(),
+            in job.names,
+            in triple.as_slice(),
+            RUNS,
+            in Option::None,
+            inout p.report.batch,
+            inout results
+        )
+    {
+        return DocStep::StopExamples(DocRun::DocDeclined);
+    }
+    evaluate(in job, inout results)
+}
+
+// A file and a directory member use exactly the same entry selection,
+// JIT compilation and evaluator fallback.
+fn execute_units(
+    inout plan: UnitPlan,
+    in triple: Slice[u8]
+) -> Option[ChunkSeq[Case]] eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[RunHost],
+    Ffi[Cranelift]
+] {
+    let mut results = ChunkSeq::new[Execution]();
+    let mut stats = no_batch();
+    if !dispatch(
+        in plan.text.as_str(),
+        in plan.entries,
+        in triple,
+        1,
+        in plan.negatives,
+        inout stats,
+        inout results
+    ) {
+        return Option::None;
+    }
+    let mut cases = batch_cases(inout plan, in results)?;
+    if plan.engines_all {
+        check_engines(inout plan, in triple, inout cases);
+    }
+    Option::Some(cases)
+}
+
+// Unit tests run once. Doctests repeat their entries to check stability.
+pub fn run_unit_request(
+    in request: Slice[u8]
+) -> i64 eff [
+    Ffi[StdEnv],
+    Ffi[StdFs],
+    Ffi[StdProcess],
+    Ffi[RunHost],
+    Ffi[Cranelift],
+    Fail[PrintFailed]
+] {
+    let triple = host_triple();
+    let windows = os() == os_windows();
+    let store = match default_store(windows) {
+        Option::Some(path) => path,
+        Option::None => ChunkSeq::new[u8](),
+    };
+    let run = match start_units(in request, in triple.as_slice(), in store.as_slice(), windows) {
+        UnitWork::FinishedUnits(done) => done,
+        UnitWork::ExecuteUnits(batch) => {
+            let mut plan = batch;
+            match execute_units(inout plan, in triple.as_slice()) {
+                Option::Some(cases) => finish_units(in request, in plan, sink cases),
+                Option::None =>
+                    return fail(in "native test batch returned inconsistent results".as_bytes()),
+            }
+        },
+        UnitWork::WalkDirectory(o) => {
+            let mut suite = begin_suite(in o);
+            loop {
+                match next_file(in o, inout suite) {
+                    SuiteStep::FinishedSuite(answer) => break answer,
+                    SuiteStep::RunFile(batch) => {
+                        let mut plan = batch;
+                        let cases = match execute_units(inout plan, in triple.as_slice()) {
+                            Option::Some(results) => results,
+                            Option::None =>
+                                return fail(
+                                    in "native test batch returned inconsistent results".as_bytes()
+                                ),
+                        };
+                        if !finish_file(inout suite, in plan, sink cases) {
+                            break declined_run();
+                        }
+                    },
+                }
+            }
+        },
+    };
+    let err = print_test_run(sink run);
+    if err.len() == 0 {
+        0
+    } else {
+        fail(in err.as_slice())
+    }
+}

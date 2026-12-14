@@ -74,6 +74,7 @@ struct Port {
     script: native::WordFunction,
     stub: native::WordFunction,
     link: native::WordFunction,
+    boot: native::WordFunction,
     read_executable: native::WordFunction,
     compare_code: native::WordFunction,
     constants: native::WordFunction,
@@ -104,6 +105,7 @@ fn port() -> &'static Port {
             script: compile("freestanding_script"),
             stub: compile("freestanding_stub"),
             link: compile("freestanding_link"),
+            boot: compile("freestanding_image"),
             read_executable: compile("freestanding_read_executable"),
             compare_code: compile("freestanding_compare_code"),
             constants: compile("freestanding_constants"),
@@ -319,6 +321,72 @@ fn linked_images_are_byte_identical() {
             assert!(ours.elf == rust.elf, "{name}");
         }
     }
+}
+
+/// With the MMU disabled, an unaligned 64-bit literal load faults on virt.
+/// Check every changed byte against the original linked literal, including
+/// its destination register. No section, branch or trap PC may move.
+#[test]
+fn board_images_only_relax_unaligned_literal_loads() {
+    const INSN: usize = size_of::<u32>();
+    const LITERAL: usize = size_of::<u64>();
+    const REGISTER: u32 = 0x1f;
+    const LDR_LITERAL_PC_PLUS_8: u32 = 0x5800_0040;
+    const BRANCH_PAST_LITERAL: u32 = 0x1400_0003;
+    const ADR: u32 = 0x1000_0000;
+    const ADR_MASK: u32 = 0x9f00_0000;
+    const IMMLO_SHIFT: u32 = 29;
+    const IMMLO_BITS: u32 = 2;
+    const IMMHI_SHIFT: u32 = 5;
+    const IMMHI_MASK: u32 = 0x7ffff;
+    const SIGN_BIT: u32 = 1 << 20;
+    let mut relaxed = 0;
+    for (name, image) in images() {
+        let req = link_request(&image.objects, &link_options(image), &trap_entries(image));
+        let boot =
+            decode_stub(&call(&port().boot, &req.0)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let original = &image.elf;
+        assert_eq!(boot.len(), original.len(), "{name}");
+        let (_, start, len) = image
+            .layout
+            .sections
+            .iter()
+            .find(|s| s.0 == ".text")
+            .unwrap();
+        let text = image
+            .layout
+            .segments
+            .iter()
+            .find(|s| s.address == *start)
+            .unwrap();
+        let word = |bytes: &[u8], at| u32::from_le_bytes(bytes[at..at + INSN].try_into().unwrap());
+        for (at, (before, after)) in original.iter().zip(&boot).enumerate() {
+            if before == after {
+                continue;
+            }
+            assert_eq!(image.target, FreestandingTarget::Aarch64, "{name}");
+            let load = at - at % INSN;
+            let offset = (load as u64).checked_sub(text.file_offset).unwrap();
+            let pc = start + offset;
+            let literal = load + INSN + INSN;
+            assert!(offset + (INSN + INSN + LITERAL) as u64 <= *len, "{name}");
+            assert_ne!(pc % LITERAL as u64, 0, "{name}");
+            let ldr = word(original, load);
+            assert_eq!(ldr & !REGISTER, LDR_LITERAL_PC_PLUS_8, "{name}");
+            assert_eq!(word(original, load + INSN), BRANCH_PAST_LITERAL, "{name}");
+            let target =
+                u64::from_le_bytes(original[literal..literal + LITERAL].try_into().unwrap());
+            let adr = word(&boot, load);
+            assert_eq!(adr & ADR_MASK, ADR, "{name}");
+            assert_eq!(adr & REGISTER, ldr & REGISTER, "{name}");
+            let hi = (adr >> IMMHI_SHIFT) & IMMHI_MASK;
+            let displacement = (hi << IMMLO_BITS) | (adr >> IMMLO_SHIFT);
+            let signed = i64::from(displacement ^ SIGN_BIT) - i64::from(SIGN_BIT);
+            assert_eq!(pc.wrapping_add_signed(signed), target, "{name}");
+            relaxed += 1;
+        }
+    }
+    assert!(relaxed > 0, "missing misaligned AArch64 literal fixture");
 }
 
 #[test]

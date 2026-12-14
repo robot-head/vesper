@@ -1,0 +1,516 @@
+// The native coverage protocol of tool-facts fuzz-serve. The compiler owns
+// the argument and result stubs. Only their generated names are rewritten.
+use @vesper/ast::{
+    Ast, EffectNode, EffectsNode, FnNode, ParamNode, list_at, list_len, none, type_at, type_name
+};
+use @vesper/backend-checks::coverage::{
+    ARGS, BUFFER_WORDS, CoverageRun, EXHAUSTED, FUEL, MAX_ARGS, NO_RESULT, PARAM_BOOL, PARAM_I64,
+    PARAM_U32, PARAM_U64, PARAM_U8, SITE_WORDS, STACK_HIT, check_args, coverage_run_new, feed_json,
+    last_result
+};
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{add, inc, push_signed, u64_at};
+use @vesper/cranelift::{
+    Module, jit_invoke_scalar, jit_module_new, jit_words, module_error_text, module_finalize,
+    module_free, module_get_function, new_error_text, ty_i64
+};
+use @vesper/driver::eq;
+use @vesper/json-doc::json::{
+    Doc, field, is_true, item, items, put, put_string, put_u64, root, u64_value
+};
+use @vesper/native-lib::build_stats;
+use @vesper/native-lib::clif_log::clif_log_new;
+use @vesper/native-lib::coverage::{CASE_NAME, PREFIX, SINK_NAME, STUB};
+use @vesper/native-lib::declare::JitValue;
+use @vesper/native-lib::jit::{HOST_ENTRY, HOST_FLAGS, define_recorded};
+use @vesper/test-engine::tests::{function_of, name_bytes};
+use @vesper-std/arena::idx_from_raw;
+use super::build::host_triple;
+use super::frontmatter::starts_with;
+use super::native_batch::coverage_input;
+use super::tool_facts_fuzz::{
+    C_BOOL, C_I64, C_U32, C_U64, C_U8, FALSE_TEXT, TRUE_TEXT, bytes, compile_error, error_json,
+    lookup, missing
+};
+
+const FAIL_NAME: Str = "Fail";
+const TUPLE_TYPE: u8 = 2;
+const COVERAGE_FLAG: Str = "--native-coverage: ";
+const UNKNOWN_CARRIER: u64 = 18446744073709551615;
+
+fn carrier(in name: Slice[u8]) -> u64 {
+    if eq(in name, in C_I64) {
+        return PARAM_I64;
+    }
+    if eq(in name, in C_U64) {
+        return PARAM_U64;
+    }
+    if eq(in name, in C_U32) {
+        return PARAM_U32;
+    }
+    if eq(in name, in C_U8) {
+        return PARAM_U8;
+    }
+    if eq(in name, in C_BOOL) {
+        return PARAM_BOOL;
+    }
+    UNKNOWN_CARRIER
+}
+
+fn problem(in name: Slice[u8], in why: Str) -> ChunkSeq[u8] {
+    let mut text = bytes(in "'");
+    text.extend(in name);
+    put(inout text, in "' ");
+    put(inout text, in why);
+    text
+}
+
+fn native_problem(in name: Slice[u8], in why: Str) -> ChunkSeq[u8] {
+    let mut text = bytes(in COVERAGE_FLAG);
+    let suffix = problem(in name, in why);
+    text.extend(in suffix.as_slice());
+    text
+}
+
+fn type_text(inout text: ChunkSeq[u8], in a: Ast, ty: u32) {
+    let node = type_at(in a, ty);
+    if node.kind == TUPLE_TYPE {
+        put(inout text, in "(");
+        type_list(inout text, in a, node.a);
+        put(inout text, in ")");
+    } else {
+        if type_name(in a, ty) == none() {
+            return;
+        }
+        let name = name_bytes(in a, type_name(in a, ty));
+        text.extend(in name.as_slice());
+        if list_len(in a, node.b) != 0 {
+            put(inout text, in "[");
+            type_list(inout text, in a, node.b);
+            put(inout text, in "]");
+        }
+    }
+}
+
+fn type_list(inout text: ChunkSeq[u8], in a: Ast, list: u32) {
+    for i in 0..list_len(in a, list) {
+        if i != 0 {
+            put(inout text, in ", ");
+        }
+        type_text(inout text, in a, list_at(in a, list, i));
+    }
+}
+
+fn effects(inout run: CoverageRun, in a: Ast, f: FnNode, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](f.effects), EffectsNode { instances: 0, tail: none() });
+    if row.tail != none() {
+        return native_problem(
+            in name,
+            in "has an open effect row; only Fail[..] effects are handled natively"
+        );
+    }
+    for k in 0..list_len(in a, row.instances) {
+        let index = list_at(in a, row.instances, k);
+        let e = match a.effect_nodes.get(idx_from_raw[EffectNode](index)) {
+            Some(e) => e,
+            None => return native_problem(in name, in "missing effect"),
+        };
+        let mut spelling = name_bytes(in a, e.name);
+        let fail = eq(in spelling.as_slice(), in FAIL_NAME);
+        let count = list_len(in a, e.args);
+        if count > 0 {
+            put(inout spelling, in "[");
+            type_list(inout spelling, in a, e.args);
+            put(inout spelling, in "]");
+        }
+        if !fail || e.label != none() || count != 1 {
+            let mut why = native_problem(in name, in "declares ");
+            why.extend(in spelling.as_slice());
+            put(inout why, in "; only unlabeled Fail[..] effects are handled natively");
+            return why;
+        }
+        let symbol = run.names.intern(in spelling.as_slice());
+        run.fails.push(widen_u64(symbol));
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn wrapper(
+    inout run: CoverageRun,
+    in source: Slice[u8],
+    in a: Ast,
+    in name: Slice[u8]
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let f = match lookup(in a, in name) {
+        Some(f) => f,
+        None => return Result::Err(problem(in name, in "is not a function of the module")),
+    };
+    for k in 0..a.m_items.len() {
+        if let Some(item_fn) = function_of(in a, k) {
+            let key = name_bytes(in a, item_fn.name);
+            if starts_with(in key.as_slice(), in PREFIX) {
+                let mut why = bytes(in "names starting with '");
+                put(inout why, in PREFIX);
+                put(inout why, in "' are reserved for native coverage");
+                return Result::Err(why);
+            }
+        }
+    }
+    if list_len(in a, f.generics) != 0 {
+        return Result::Err(problem(in name, in "is generic"));
+    }
+    if f.body == none() {
+        return Result::Err(problem(in name, in "has no body"));
+    }
+    if list_len(in a, f.params) > MAX_ARGS {
+        let mut why = problem(in name, in "has more than ");
+        put_u64(inout why, MAX_ARGS);
+        put(inout why, in " parameters");
+        return Result::Err(why);
+    }
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in source);
+    let mut args = ChunkSeq::new[u8]();
+    for i in 0..list_len(in a, f.params) {
+        let p = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+            Some(p) => p,
+            None => return Result::Err(problem(in name, in "missing parameter")),
+        };
+        let ty = name_bytes(in a, type_name(in a, p.ty));
+        let code = carrier(in ty.as_slice());
+        if p.pass != TyPass::In || code == UNKNOWN_CARRIER {
+            let mut why = problem(in name, in "parameter '");
+            let key = name_bytes(in a, p.name);
+            why.extend(in key.as_slice());
+            if p.pass != TyPass::In {
+                put(inout why, in "' is not passed by value");
+            } else {
+                put(inout why, in "' has type ");
+                why.extend(in ty.as_slice());
+                put(inout why, in "; supported: i64, u64, u32, u8, bool");
+            }
+            return Result::Err(why);
+        }
+        run.params.push(code);
+        let mut stub = bytes(in STUB);
+        put_u64(inout stub, i);
+        put(inout stub, in "()");
+        if i != 0 {
+            put(inout args, in ", ");
+        }
+        args.extend(in stub.as_slice());
+        put(inout text, in "\nfn ");
+        text.extend(in stub.as_slice());
+        put(inout text, in " -> ");
+        text.extend(in ty.as_slice());
+        put(inout text, in " { ");
+        if code == PARAM_BOOL {
+            put(inout text, in FALSE_TEXT);
+        } else {
+            put(inout text, in "0");
+        }
+        put(inout text, in " }\n");
+    }
+    let error = effects(inout run, in a, f, in name);
+    if error.len() != 0 {
+        return Result::Err(error);
+    }
+    let ret = name_bytes(in a, type_name(in a, f.result));
+    let code = carrier(in ret.as_slice());
+    let mut body = bytes(in "{\n    let _result = ");
+    if code != UNKNOWN_CARRIER {
+        run.result = inc(code);
+        put(inout text, in "\nfn ");
+        put(inout text, in SINK_NAME);
+        put(inout text, in "(value: ");
+        text.extend(in ret.as_slice());
+        put(inout text, in ") -> i64 { 0 }\n");
+        put(inout body, in SINK_NAME);
+        put(inout body, in "(");
+    }
+    body.extend(in name);
+    put(inout body, in "(");
+    body.extend(in args.as_slice());
+    put(inout body, in ")");
+    if run.result != NO_RESULT {
+        put(inout body, in ")");
+    }
+    put(inout body, in ";\n    0\n}");
+    for i in 0..run.fails.len() {
+        let mut outer = bytes(in "{\n    handle ");
+        run.names.write(wrapping_u32(u64_at(in run.fails, i)), inout outer);
+        put(inout outer, in " in ");
+        outer.extend(in body.as_slice());
+        put(
+            inout outer,
+            in " with {\n        return value => value,\n        raise(error, resume) => "
+        );
+        put_u64(inout outer, inc(i));
+        put(inout outer, in ",\n    }\n}");
+        body = outer;
+    }
+    put(inout text, in "\nfn ");
+    put(inout text, in CASE_NAME);
+    put(inout text, in "() -> i64 ");
+    text.extend(in body.as_slice());
+    put(inout text, in "\n");
+    Result::Ok(text)
+}
+
+pub fn compile(
+    inout modules: ChunkSeq[Module],
+    inout runs: ChunkSeq[CoverageRun],
+    in source: Slice[u8],
+    in a: Ast,
+    in name: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    let mut run = coverage_run_new();
+    let text = match wrapper(inout run, in source, in a, in name) {
+        Result::Ok(text) => text,
+        Result::Err(why) => return compile_error(in why.as_slice()),
+    };
+    let triple = host_triple();
+    let wire = match coverage_input(
+        in text.as_slice(),
+        in triple.as_slice(),
+        in CASE_NAME.as_bytes()
+    ) {
+        Result::Ok(data) => data,
+        Result::Err(why) => {
+            let mut error = native_problem(in name, in "does not compile natively: ");
+            error.extend(in why.as_slice());
+            return compile_error(in error.as_slice());
+        },
+    };
+    let addresses = ChunkSeq::new[u64]();
+    let mut m = match jit_module_new(
+        in HOST_FLAGS.as_bytes(),
+        in "".as_bytes(),
+        in addresses.as_slice()
+    ) {
+        Some(m) => m,
+        None => {
+            let why = new_error_text();
+            return compile_error(in why.as_slice());
+        },
+    };
+    let mut log = clif_log_new(false);
+    run.buffer.resize(BUFFER_WORDS, 0);
+    log.coverage.base = jit_words(inout m, true, inout run.buffer);
+    if log.coverage.base == 0 {
+        module_free(sink m);
+        return compile_error(in "native coverage buffer allocation failed".as_bytes());
+    }
+    log.coverage.arguments = run.params.len();
+    log.coverage.result = run.result != NO_RESULT;
+    let mut stats = build_stats();
+    let mut result = JitValue::Requested;
+    let (ok, message) = define_recorded(
+        inout m,
+        in wire.as_slice(),
+        in triple.as_slice(),
+        in CASE_NAME.as_bytes(),
+        in HOST_ENTRY.as_bytes(),
+        inout result,
+        inout stats,
+        inout log
+    );
+    if !ok || !module_finalize(inout m) {
+        let mut error = native_problem(in name, in "does not compile natively: ");
+        if ok {
+            let why = module_error_text(in m);
+            error.extend(in why.as_slice());
+        } else {
+            error.extend(in message.as_slice());
+        }
+        module_free(sink m);
+        return compile_error(in error.as_slice());
+    }
+    let expected: u64 = if log.coverage.result { 1 } else { 0 };
+    if log.coverage.stubs != run.params.len() || log.coverage.sinks != expected {
+        module_free(sink m);
+        return compile_error(in "--native-coverage: an argument stub was not emitted".as_bytes());
+    }
+    let mut reply = bytes(in "{\"id\":");
+    put_u64(inout reply, runs.len());
+    put(inout reply, in ",\"functions\":");
+    put_u64(inout reply, log.coverage.functions);
+    put(inout reply, in ",\"edges\":");
+    put_u64(inout reply, log.coverage.edges);
+    put(inout reply, in ",\"comparisons\":");
+    put_u64(inout reply, log.coverage.sites.len() / SITE_WORDS);
+    put(inout reply, in "}");
+    run.sites = log.coverage.sites;
+    modules.push(sink m);
+    runs.push(sink run);
+    reply
+}
+
+fn run_error(in why: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"run_error\":");
+    put_string(inout reply, in why);
+    put(inout reply, in "}");
+    reply
+}
+
+fn outcome(in run: CoverageRun, shadow: bool) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"outcome\":");
+    if u64_at(in run.buffer, EXHAUSTED) != 0 {
+        put(inout reply, in "\"exhausted\",\"stack\":");
+        if u64_at(in run.buffer, STACK_HIT) == 0 {
+            put(inout reply, in FALSE_TEXT);
+        } else {
+            put(inout reply, in TRUE_TEXT);
+        }
+    } else if run.status == 0 {
+        put(inout reply, in "\"returned\"");
+        if run.result != NO_RESULT {
+            put(inout reply, in ",\"result\":");
+            put_u64(inout reply, last_result(in run));
+        }
+    } else if run.status <= run.fails.len() {
+        put(inout reply, in "\"failed\",\"effect\":");
+        let mut effect = ChunkSeq::new[u8]();
+        run.names
+            .write(wrapping_u32(u64_at(in run.fails, wrapping_sub(run.status, 1))), inout effect);
+        put_string(inout reply, in effect.as_slice());
+    } else {
+        let mut why = bytes(in "native wrapper returned unknown status ");
+        push_signed(inout why, wrapping_i64(run.status));
+        return run_error(in why.as_slice());
+    }
+    put(inout reply, in ",\"feed\":");
+    feed_json(in run, shadow, inout reply);
+    put(inout reply, in "}");
+    reply
+}
+
+fn invoke(
+    inout m: Module,
+    inout run: CoverageRun,
+    in args: Slice[u64],
+    shadow: bool,
+    fuel: u64
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    run.args.clear();
+    run.args.extend(in args);
+    let mut why = ChunkSeq::new[u8]();
+    if !check_args(in run, inout why, false) {
+        return run_error(in why.as_slice());
+    }
+    run.buffer.clear();
+    run.buffer.resize(BUFFER_WORDS, 0);
+    let armed = run.buffer.try_set(FUEL, fuel);
+    for i in 0..args.len() {
+        let stored = run.buffer.try_set(add(ARGS, i), args.try_get(i).unwrap_or(0));
+    }
+    let id = match module_get_function(inout m, in HOST_ENTRY.as_bytes()) {
+        Some(id) => id,
+        None => return run_error(in "missing JIT entry function".as_bytes()),
+    };
+    if jit_words(inout m, true, inout run.buffer) == 0 {
+        return run_error(in "native coverage buffer write failed".as_bytes());
+    }
+    run.status = match jit_invoke_scalar(inout m, id, ty_i64()) {
+        Some(code) => code,
+        None => {
+            let error = module_error_text(in m);
+            return run_error(in error.as_slice());
+        },
+    };
+    if jit_words(inout m, false, inout run.buffer) == 0 {
+        return run_error(in "native coverage buffer read failed".as_bytes());
+    }
+    outcome(in run, shadow)
+}
+
+// The JIT module is a linear resource. Move the selected pair out for the
+// duration of the call, then restore the original order, including on error.
+pub fn execute_coverage(
+    inout modules: ChunkSeq[Module],
+    inout runs: ChunkSeq[CoverageRun],
+    in d: Doc,
+    fuel: u64
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let node = root(in d);
+    let id = match u64_value(in d, field(in d, node, in "id")) {
+        Some(n) => n,
+        None => return missing(in "id"),
+    };
+    let shadow = is_true(in d, field(in d, node, in "shadow"));
+    let list = field(in d, node, in "args");
+    let mut args = ChunkSeq::new[u64]();
+    for i in 0..items(in d, list) {
+        match u64_value(in d, item(in d, list, i)) {
+            Some(value) => args.push(value),
+            None =>
+                return error_json(
+                    in "fuzz-serve: coverage arguments are machine values".as_bytes()
+                ),
+        }
+    }
+    if id >= runs.len() {
+        let mut why = bytes(in "fuzz-serve: no coverage target ");
+        put_u64(inout why, id);
+        return error_json(in why.as_slice());
+    }
+    let mut saved = ChunkSeq::new[Module]();
+    let mut suspended = ChunkSeq::new[CoverageRun]();
+    let mut reply = ChunkSeq::new[u8]();
+    loop {
+        if runs.len() <= id {
+            break;
+        }
+        match modules.pop() {
+            Some(m) => {
+                let mut active = m;
+                match runs.pop() {
+                    Some(run) => {
+                        let mut current = run;
+                        if runs.len() == id {
+                            reply = invoke(
+                                inout active,
+                                inout current,
+                                in args.as_slice(),
+                                shadow,
+                                fuel
+                            );
+                        }
+                        suspended.push(sink current);
+                    },
+                    None => {},
+                }
+                saved.push(sink active);
+            },
+            None => break,
+        }
+    }
+    loop {
+        match saved.pop() {
+            Some(m) => modules.push(sink m),
+            None => break,
+        }
+        if let Some(run) = suspended.pop() {
+            runs.push(sink run);
+        }
+    }
+    close(sink saved);
+    reply
+}
+
+pub fn close(sink modules: ChunkSeq[Module]) eff [Ffi[Cranelift]] {
+    let mut owned = modules;
+    loop {
+        match owned.pop() {
+            Some(m) => module_free(sink m),
+            None => break,
+        }
+    }
+    handle Fail[RuntimeError] in {
+        ChunkSeq::finish(sink owned)
+    } with {
+        return u => u,
+        raise(e, k) => (),
+    }
+}

@@ -712,3 +712,30 @@ fn cli_build_tee_package_checks_vsys_before_park() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+/// The differential LSP loop still binds an external session. Command
+/// engines must run from their Vesper packages on every platform.
+#[test]
+fn only_lsp_uses_external_command_callbacks() {
+    let packages = repo().join("packages");
+    let commands = packages.join("vesper-cli-engine-commands");
+    let manifest = std::fs::read_to_string(commands.join("Loom.toml")).unwrap();
+    assert!(!manifest.contains("@vesper/driver-engines"));
+    assert!(!manifest.contains("Ffi[HybridCommands]"));
+    for platform in ["linux", "macos", "windows", "wasip2"] {
+        let file = packages
+            .join("vesper-driver-engines")
+            .join(format!("commands-{platform}.vsys"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        for signature in text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("fn "))
+        {
+            assert!(
+                signature.starts_with("hc_lsp_engine_"),
+                "{} still imports {signature}",
+                file.display()
+            );
+        }
+    }
+}

@@ -1,0 +1,94 @@
+// The freestanding runtime supplies one hidden failure-record pointer.
+// A tag of zero means success. Tag i + 1 names the ith declared Fail.
+use @vesper/check-data::input::Ctx;
+use @vesper/check-data::types::{TyKind, display};
+use @vesper/check-data::util::{add, u32_at, w};
+use @vesper/check-layout::{layout_of, layouts_new};
+use @vesper/codegen-calls::data::FnInfo;
+use super::declare::JitValue;
+
+const WORD_BYTES: u64 = 8;
+const WORD_BITS: u64 = 64;
+const BYTE_BITS: u64 = 8;
+const U32_BITS: u64 = 32;
+const NO_LAYOUT: u32 = 4294967295;
+const MAX_RECORD: u64 = 4294967295;
+
+pub struct BoardEntry {
+    pub requested: bool,
+    pub bits: u64,
+    pub instances: ChunkSeq[ChunkSeq[u8]],
+    pub record_bytes: u64,
+}
+
+pub fn board_entry() -> BoardEntry {
+    BoardEntry {
+        requested: false,
+        bits: WORD_BITS,
+        instances: ChunkSeq::new[ChunkSeq[u8]](),
+        record_bytes: 0
+    }
+}
+
+// Check the exact ABI the board runtime can call. Return Object when
+// the result cannot be printed or the effect row is not closed and Fail-only.
+pub fn inspect_entry(inout board: BoardEntry, inout c: Ctx, info: FnInfo, fail_name: u32) -> u8 {
+    let row = c.types.row(info.row);
+    if info.generic_count != 0 || info.param_count != 0 || row.tail != 0 {
+        return JitValue::Object;
+    }
+    let k = c.world.k;
+    let ty = c.types.node(info.result);
+    let name = ty.name;
+    let kind = if ty.kind == TyKind::Tuple && ty.n == 0 {
+        JitValue::UnitResult
+    } else if ty.kind != TyKind::Named || ty.n != 0 {
+        return JitValue::Object;
+    } else if name == k.unit {
+        JitValue::UnitResult
+    } else if name == k.i64_ {
+        JitValue::Signed
+    } else if name == k.bool_ {
+        JitValue::Bool
+    } else if name == k.u64_ || name == k.u32_ || name == k.u8_ {
+        if name == k.u32_ {
+            board.bits = U32_BITS;
+        }
+        if name == k.u8_ {
+            board.bits = BYTE_BITS;
+        }
+        JitValue::Unsigned
+    } else {
+        return JitValue::Object;
+    };
+    let mut layouts = layouts_new();
+    let mut payload = WORD_BYTES;
+    for i in 0..w(row.n) {
+        let effect = c.types.effect_at(add(w(row.a), i));
+        if effect.name != fail_name || effect.label != 0 || effect.n != 1 {
+            return JitValue::Object;
+        }
+        let arg = u32_at(in c.types.items, w(effect.a));
+        let layout = layout_of(inout layouts, inout c.types, inout c.names, in c.world, arg);
+        if layout == NO_LAYOUT {
+            return JitValue::Object;
+        }
+        let size = w(layouts.node(layout).size);
+        if size > payload {
+            payload = size;
+        }
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "unhandled Fail[".as_bytes());
+        display(in c.types, in c.names, arg, inout message);
+        message.extend(in "]".as_bytes());
+        board.instances.push(sink message);
+    }
+    if row.n != 0 {
+        let words = add(payload, wrapping_sub(WORD_BYTES, 1)) / WORD_BYTES;
+        board.record_bytes = wrapping_mul(add(words, 1), WORD_BYTES);
+        if board.record_bytes > MAX_RECORD {
+            return JitValue::Object;
+        }
+    }
+    kind
+}

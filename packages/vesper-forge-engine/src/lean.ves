@@ -1,0 +1,138 @@
+// Forge's marked Lean extraction. Validate the same table as proof-audit
+// plus both source hashes and all UTF-8 ranges while the texts are here.
+use @vesper/check-lower-input::{lean_lower_input_bytes};
+use @vesper/doc::json::{PRETTY_OK, pretty};
+use @vesper/lean-extract::{LeanModule, extract_declarations};
+use @vesper/proof-audit::provenance::{MARKER_SUFFIX, MODULE_MARKER, lean_owner, verify};
+use @vesper/proof-audit::reader::{Table, rd_parse, table};
+use @vesper/proof-audit::strs::{count, get, put_str, same};
+use self::report::{put_hash};
+
+const UTF8_PREFIX_MASK: u8 = 192;
+const UTF8_CONTINUATION: u8 = 128;
+const EXPANDED: u8 = 1;
+const UNBOUNDED: u64 = 18446744073709551615;
+
+fn boundary(in text: Slice[u8], at: u64) -> bool {
+    at == text.len()
+        || (at < text.len()
+            && (text.try_get(at).unwrap_or(0) & UTF8_PREFIX_MASK) != UTF8_CONTINUATION)
+}
+
+fn within(in text: Slice[u8], in starts: ChunkSeq[u64], in ends: ChunkSeq[u64]) -> bool {
+    if starts.len() != ends.len() {
+        return false;
+    }
+    for i in 0..starts.len() {
+        let a = starts.try_get(i).unwrap_or(UNBOUNDED);
+        let b = ends.try_get(i).unwrap_or(UNBOUNDED);
+        if b < a || !boundary(in text, a) || !boundary(in text, b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_hash(in text: Slice[u8], in expected: ChunkSeq[u8]) -> bool {
+    let mut hash = ChunkSeq::new[u8]();
+    put_hash(inout hash, in text);
+    same(in hash.as_slice(), in expected.as_slice())
+}
+
+fn collision(in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    put_str(inout message, in "Lean declaration `");
+    message.extend(in name);
+    put_str(inout message, in "` collides with a provenance marker");
+    message
+}
+
+// Walk only the declarations the extractor produced, including the members
+// of mutual groups, generated CFG blocks, fuel companions and contracts.
+fn markers(inout module: LeanModule, in t: Table) -> ChunkSeq[u8] {
+    let n = count(in t.fn_names);
+    let mut marked = ChunkSeq::new[bool]();
+    marked.resize(n, false);
+    let declarations = module.declaration_count();
+    for i in 0..declarations {
+        let mut name = module.declaration(i);
+        let owner = lean_owner(in t, in name.as_slice());
+        if owner == n || t.fn_expanded.try_get(owner).unwrap_or(0) != EXPANDED {
+            continue;
+        }
+        name.extend(in MARKER_SUFFIX.as_bytes());
+        let digest = get(in t.fn_digests, owner);
+        if !module.add_constant(in name.as_slice(), in digest.as_slice()) {
+            return collision(in name.as_slice());
+        }
+        let _ = marked.try_set(owner, true);
+    }
+    let mut message = ChunkSeq::new[u8]();
+    for i in 0..n {
+        if t.fn_expanded.try_get(i).unwrap_or(0) == EXPANDED
+            && !marked.try_get(i).unwrap_or(false)
+        {
+            let name = get(in t.fn_names, i);
+            put_str(inout message, in "macro provenance: expanded function `");
+            message.extend(in name.as_slice());
+            put_str(inout message, in "` has no Lean declaration");
+            return message;
+        }
+    }
+    if !module.add_constant(in MODULE_MARKER.as_bytes(), in t.digest.as_slice()) {
+        return collision(in MODULE_MARKER.as_bytes());
+    }
+    message
+}
+
+pub struct Extraction {
+    text: ChunkSeq[u8],
+    manifest: ChunkSeq[u8],
+    error: ChunkSeq[u8]
+}
+
+fn failed(sink message: ChunkSeq[u8]) -> Extraction {
+    Extraction { text: ChunkSeq::new[u8](), manifest: ChunkSeq::new[u8](), error: message }
+}
+
+pub fn marked_lean(
+    in original: Slice[u8],
+    in expanded: Str,
+    in compact: Slice[u8]
+) -> Option[Extraction] {
+    let mut reader = rd_parse(in compact);
+    if reader.failed {
+        return Option::None;
+    }
+    let t = table(inout reader);
+    if reader.failed
+        || !matches_hash(in original, in t.source_blake3)
+        || !matches_hash(in expanded.as_bytes(), in t.expanded_blake3)
+        || !within(in original, in t.inv_starts, in t.inv_ends)
+        || !within(in expanded.as_bytes(), in t.gen_starts, in t.gen_ends)
+    {
+        return Option::None;
+    }
+    let problem = verify(in t);
+    if problem.len() != 0 {
+        return Option::Some(failed(sink problem));
+    }
+    let bytes = lean_lower_input_bytes(in expanded)?;
+    let mut module = match extract_declarations(in bytes.as_slice()) {
+        Result::Ok(module) => module,
+        Result::Err(message) => return Option::Some(failed(sink message)),
+    };
+    let issue = markers(inout module, in t);
+    if issue.len() != 0 {
+        return Option::Some(failed(sink issue));
+    }
+    let (ok, text) = module.render();
+    if !ok {
+        return Option::Some(failed(sink text));
+    }
+    let mut manifest = ChunkSeq::new[u8]();
+    if pretty(in compact, 0, compact.len(), UNBOUNDED, inout manifest) != PRETTY_OK {
+        return Option::None;
+    }
+    Option::Some(Extraction { text: text, manifest: manifest, error: ChunkSeq::new[u8]() })
+}

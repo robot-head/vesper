@@ -65,7 +65,8 @@ use @vesper/cranelift::{
     ins_atomic_store, ins_trapz, ins_isub, ins_binary_imm, ins_isplit, ins_ishl_imm, ins_ushr_imm,
     ins_sshr_imm, vals2, ins_bswap, ins_rotl, ins_rotr, data_align, data_define, data_func_addr,
     data_new, declare_data, define_data, append_block_params_for_function_params, block_param,
-    builder_new, define_function, define_trampoline, linkage_preemptible, seal_all_blocks
+    builder_new, define_function, define_trampoline, linkage_preemptible, seal_all_blocks,
+    arch_riscv64, Data
 };
 use @vesper/codegen-control-emit::{
     emit_session_data_offset, emit_session_exit, emit_session_park_emit, emit_session_park_prep
@@ -74,6 +75,9 @@ use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
+use @vesper/ffi-lowering::cpu::{
+    ARCH_AARCH64, ARCH_NONE, ARCH_X86_64, cpu_arch_name, wrong_cpu_arch
+};
 use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES, foreign_cstr_list, foreign_cwstr, foreign_cwstr_copy, pack_u32_wire,
     restore_u32_wire
@@ -1038,10 +1042,9 @@ const FOREIGN_CALL_CPU: u64 = 4;
 // A direct call of a symbol the module declared with another C signature:
 // called through that declaration's address (`foreign_import`).
 const FOREIGN_CALL_VIA_FIRST: u64 = 5;
-// The architecture word of an x86_64 CPU function (`cpu::ARCH_X86_64`).
-const FOREIGN_CPU_X86_64: u64 = 0;
 // The alignment of a CPU function's code (`HELPER_CODE_ALIGN`).
 const CPU_CODE_ALIGN: u64 = 16;
+const RISCV64_ARCH_NAME: Str = "riscv64";
 const FOREIGN_PARAM_CSTR: u64 = 4;
 // A list of C strings: a copy of a byte slice and a pointer array to its strings.
 const FOREIGN_PARAM_CSTR_LIST: u64 = 7;
@@ -1946,6 +1949,7 @@ fn emit_write_op(inout b: Builder, wop: u64, old: Value, rhs: Value) -> Value ef
 
 // The function's emission state.
 pub struct Body {
+    diagnostic: ChunkSeq[u8],
     optimize: bool,
     status: bool,
     locations: bool,
@@ -2279,7 +2283,7 @@ impl Body {
         inout m: Module,
         ptr: Value
     ) -> bool eff [Ffi[Cranelift]] {
-        let reference = if module_kind(in m) == module_jit() {
+        let reference = if module_kind(in m) == module_jit() && self.runtime.len() == 0 {
             self.libc(inout b, inout m, in BOX_FREE, 1, false)
         } else {
             if module_kind(in m) == module_freestanding()
@@ -2309,7 +2313,7 @@ impl Body {
         inout m: Module,
         size: u64
     ) -> Value eff [Ffi[Cranelift]] {
-        let reference = if module_kind(in m) == module_jit() {
+        let reference = if module_kind(in m) == module_jit() && self.runtime.len() == 0 {
             self.libc(inout b, inout m, in BOX_ALLOC, 1, true)
         } else {
             // The object defines its runtime where the walk does, in the
@@ -2547,10 +2551,11 @@ impl Body {
         id
     }
 
-    // `seq_ensure_runtime_if_hosted`: the object's runtime, defined where
-    // the walk defines it, before its first free.
+    // A standalone JIT owns its sequence runtime just like a hosted
+    // object. A lent JIT supplies no runtime words and imports its host's
+    // helpers instead. Keep their headers and allocation domains separate.
     fn ensure_runtime(inout self, inout b: Builder, inout m: Module) eff [Ffi[Cranelift]] {
-        if module_kind(in m) != module_jit() && !has_runtime(inout m) {
+        if (module_kind(in m) != module_jit() || self.runtime.len() != 0) && !has_runtime(inout m) {
             let _ = define_seq_runtime(inout m, in self.runtime.as_slice());
         }
     }
@@ -3122,13 +3127,30 @@ impl Body {
         let mut cpu_code: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut cpu_x86_64 = false;
         if cpu {
-            cpu_x86_64 = w.next() == FOREIGN_CPU_X86_64;
-            // An instruction of another architecture is no code for this
-            // target: left undone, as Rust refuses it.
+            let want = w.next();
+            if want != ARCH_X86_64 && want != ARCH_AARCH64 {
+                return Value { id: invalid() };
+            }
+            cpu_x86_64 = want == ARCH_X86_64;
             let module_arch = isa_triple_arch(in m);
             if (cpu_x86_64 && module_arch != arch_x86_64())
                 || (!cpu_x86_64 && module_arch != arch_aarch64())
             {
+                let target: Str = if module_arch == arch_x86_64() {
+                    cpu_arch_name(ARCH_X86_64)
+                } else if module_arch == arch_aarch64() {
+                    cpu_arch_name(ARCH_AARCH64)
+                } else if module_arch == arch_riscv64() {
+                    RISCV64_ARCH_NAME
+                } else {
+                    cpu_arch_name(ARCH_NONE)
+                };
+                wrong_cpu_arch(
+                    inout self.diagnostic,
+                    in name.as_slice(),
+                    want,
+                    in target.as_bytes()
+                );
                 return Value { id: invalid() };
             }
             let length = w.next();
@@ -11347,12 +11369,14 @@ pub const DECLINE_INLINE_CALL: u64 = 12;
 // not a body plan (nothing is declined once emission starts).
 pub fn emit_body(call: u64, inout b: Builder, inout m: Module) -> u64 eff [Ffi[Cranelift]] {
     let mut why: u64 = 0;
+    let mut diagnostic = ChunkSeq::new[u8]();
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let answer = emit_body_words_why_divs(
         call_args(call),
         inout b,
         inout m,
         inout why,
+        inout diagnostic,
         inout wide_divs
     );
     if answer == HANDLED {
@@ -11384,12 +11408,26 @@ pub fn emit_body_words_why(
     inout m: Module,
     inout why: u64
 ) -> u64 eff [Ffi[Cranelift]] {
+    let mut diagnostic = ChunkSeq::new[u8]();
+    emit_body_words_diagnostic(sink args, inout b, inout m, inout why, inout diagnostic)
+}
+
+// The native driver can also report a target error discovered inside
+// a body, where the import symbol and target ISA are both available.
+pub fn emit_body_words_diagnostic(
+    sink args: ChunkSeq[u64],
+    inout b: Builder,
+    inout m: Module,
+    inout why: u64,
+    inout diagnostic: ChunkSeq[u8]
+) -> u64 eff [Ffi[Cranelift]] {
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
     emit_body_words_why_divs_session(
         sink args,
         inout b,
         inout m,
         inout why,
+        inout diagnostic,
         inout wide_divs,
         session_emit_none()
     )
@@ -11403,11 +11441,13 @@ pub fn emit_session_body_words_why(
     session: SessionEmit
 ) -> u64 eff [Ffi[Cranelift]] {
     let mut wide_divs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut diagnostic = ChunkSeq::new[u8]();
     emit_body_words_why_divs_session(
         sink args,
         inout b,
         inout m,
         inout why,
+        inout diagnostic,
         inout wide_divs,
         session
     )
@@ -11418,6 +11458,7 @@ fn emit_body_words_why_divs(
     inout b: Builder,
     inout m: Module,
     inout why: u64,
+    inout diagnostic: ChunkSeq[u8],
     inout wide_divs: ChunkSeq[u64]
 ) -> u64 eff [Ffi[Cranelift]] {
     emit_body_words_why_divs_session(
@@ -11425,6 +11466,7 @@ fn emit_body_words_why_divs(
         inout b,
         inout m,
         inout why,
+        inout diagnostic,
         inout wide_divs,
         session_emit_none()
     )
@@ -11435,6 +11477,7 @@ fn emit_body_words_why_divs_session(
     inout b: Builder,
     inout m: Module,
     inout why: u64,
+    inout diagnostic: ChunkSeq[u8],
     inout wide_divs: ChunkSeq[u64],
     session: SessionEmit
 ) -> u64 eff [Ffi[Cranelift]] {
@@ -11602,7 +11645,7 @@ fn emit_body_words_why_divs_session(
     // A body that grows a sequence calls the sequence runtime (#2750): in
     // an object the walk defines it first, so without it the body is the
     // walk's.
-    // The shared empty header's JIT address is the walk's alone.
+    // A lent JIT without runtime words needs the walk's empty header.
     let runtime = w.next();
     // The values built in a field of a later constructor, which are homed
     // too.
@@ -11634,7 +11677,7 @@ fn emit_body_words_why_divs_session(
         }
     }
     let jit = module_kind(in m) == module_jit();
-    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit {
+    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && jit && nruntime == 0 {
         why = DECLINE_EMPTY_HEADER_JIT;
         return DECLINED;
     }
@@ -11698,6 +11741,7 @@ fn emit_body_words_why_divs_session(
     };
     let optimize = w.arg(ARG_OPTIMIZE) != 0;
     let mut s = Body {
+        diagnostic: ChunkSeq::new[u8](),
         optimize: optimize,
         status: w.arg(ARG_STATUS) != 0,
         locations: w.arg(ARG_LOCATIONS) != 0,
@@ -11886,6 +11930,7 @@ fn emit_body_words_why_divs_session(
     s.pre_views = pre_views;
     if !s.graph_rest(inout b, inout m, inout w, nb) {
         why = w.at;
+        swap(inout diagnostic, inout s.diagnostic);
         return BODY_ERROR;
     }
     for k in 0..s.wide_divs.len() {

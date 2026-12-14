@@ -258,6 +258,10 @@ pub fn kind_is(in doc: Doc, i: u64, k: Kind) -> bool {
     i != NO_TOKEN && token(in doc, i).kind == k
 }
 
+pub fn member_count(in doc: Doc, i: u64) -> u64 {
+    children(in doc, i, true)
+}
+
 // The member or element count of the container at `i`.
 fn children(in doc: Doc, i: u64, object: bool) -> u64 {
     let end = token(in doc, i).next;
@@ -369,24 +373,8 @@ fn refused(r: Refusal) -> bool {
     }
 }
 
-// An object's members: count them, charge each key, then push the
-// values in key order (the last key's value is walked next).
-fn walk_object(
-    in doc: Doc,
-    in body: Slice[u8],
-    inout w: Walk,
-    i: u64,
-    depth: u64,
-    inout enqueued: u64,
-    inout bytes: u64
-) -> Refusal {
-    // Rust counts the members first, so an object past the node bound
-    // refuses before its keys are read.
-    let members = children(in doc, i, true);
-    enqueued = wrapping_add(enqueued, members);
-    if enqueued > MAX_PARAM_NODES {
-        return Refusal::RfNodes;
-    }
+// Read the member keys once, decoding escapes before comparing them.
+fn collect_members(in doc: Doc, in body: Slice[u8], inout w: Walk, i: u64, inout bytes: u64) {
     w.keys.at.truncate(0);
     w.keys.len.truncate(0);
     w.keys.src.truncate(0);
@@ -414,6 +402,41 @@ fn walk_object(
         w.values.push(wrapping_add(j, 1));
         j = token(in doc, wrapping_add(j, 1)).next;
     }
+}
+
+// The values of an object in serde_json's key order. The key token
+// immediately precedes its value, including for nested containers.
+pub fn ordered_values(in doc: Doc, in body: Slice[u8], i: u64) -> ChunkSeq[u64] {
+    let mut gate = gate_new();
+    let mut bytes: u64 = 0;
+    collect_members(in doc, in body, inout gate.w, i, inout bytes);
+    sort_keys(in body, in gate.w.keys, inout gate.w.order, inout gate.w.merged);
+    let mut values = ChunkSeq::new[u64]();
+    for member in gate.w.order.as_slice() {
+        values.push(g64(in gate.w.values, member));
+    }
+    values
+}
+
+// An object's members: count them, charge each key, then push the
+// values in key order (the last key's value is walked next).
+fn walk_object(
+    in doc: Doc,
+    in body: Slice[u8],
+    inout w: Walk,
+    i: u64,
+    depth: u64,
+    inout enqueued: u64,
+    inout bytes: u64
+) -> Refusal {
+    // Rust counts the members first, so an object past the node bound
+    // refuses before its keys are read.
+    let members = children(in doc, i, true);
+    enqueued = wrapping_add(enqueued, members);
+    if enqueued > MAX_PARAM_NODES {
+        return Refusal::RfNodes;
+    }
+    collect_members(in doc, in body, inout w, i, inout bytes);
     // Rust charges the keys next: a byte total only grows, so the sum
     // breaks the bound exactly when some key does.
     if bytes > MAX_PARAM_STRING_BYTES {
@@ -1610,7 +1633,7 @@ fn put_refusal(inout o: ChunkSeq[u8], r: Refusal) {
     put(inout o, in message_of(r));
 }
 
-fn parse(inout doc: Doc, in body: Slice[u8]) -> bool {
+pub fn parse_tape(inout doc: Doc, in body: Slice[u8]) -> bool {
     let l = Limits {
         max_input_bytes: TAPE_BYTES,
         max_depth: TAPE_DEPTH,
@@ -1766,7 +1789,7 @@ pub fn command_checks(in b: Slice[u8]) -> ChunkSeq[u8] {
         if p_at != NO_TOKEN {
             b_at = wrapping_add(base, p_at);
             b_end = wrapping_add(b_at, le(in b, 0, wrapping_add(w0, C_PARAMS_LEN)));
-            json = parse(inout doc, in b[b_at..b_end]);
+            json = parse_tape(inout doc, in b[b_at..b_end]);
             params = 0;
         }
         if !json {

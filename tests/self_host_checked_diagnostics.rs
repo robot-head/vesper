@@ -1527,6 +1527,24 @@ fn field_place_for_loops_match_rust_or_decline() {
 /// `for x in v.as_slice()` / `for b in s.as_bytes()`: a shared whole view of a
 /// place, with copy elements. Each case is (source, Rust accepts it).
 const VIEW_METHOD_SOURCES: &[(&str, bool)] = &[
+    // A literal and the result of a named function returning Str are
+    // static. A view of a temporary owned String is not.
+    (
+        r#"fn literal() { for b in "abc".as_bytes() { let n: u8 = b; } }"#,
+        true,
+    ),
+    (
+        r#"fn text() -> Str { "abc" } fn named() { for b in text().as_bytes() { let n: u8 = b; } }"#,
+        true,
+    ),
+    (
+        r#"fn invalid() { for b in "abc".as_bytes() { let n: bool = b; } }"#,
+        false,
+    ),
+    (
+        "fn temporary() { for b in String::new().as_str().as_bytes() { let n: u8 = b; } }",
+        false,
+    ),
     (
         "fn total(v: ChunkSeq[u64]) -> u64 { let mut t: u64 = 0; for x in v.as_slice() { t = wrapping_add(t, x); } t }",
         true,
@@ -1750,6 +1768,10 @@ const LINEAR_BUILTIN_SUFFIX: &str = "    let _ = Sys::closedir(sink d);
 ";
 
 const LINEAR_BUILTIN_BODIES: &[(&str, bool)] = &[
+    ("let n = message().len();", true),
+    ("bytes.extend(in message().as_bytes());", true),
+    // A second-class byte view cannot itself be a method receiver.
+    ("let n = message().as_bytes().len();", false),
     ("let t = wrapping_u8(p);", true),
     ("let t = widen_u64(wrapping_u8(p));", true),
     ("let t = prefix.len();", true),
@@ -1779,7 +1801,7 @@ const LINEAR_BUILTIN_BODIES: &[(&str, bool)] = &[
     ("let moved = d; let k = bytes.len();", false),
 ];
 
-const MIN_LINEAR_BUILTIN_CERTIFIED: usize = 10;
+const MIN_LINEAR_BUILTIN_CERTIFIED: usize = 12;
 
 #[test]
 fn linear_across_builtin_calls_match_rust_or_decline() {
@@ -1792,6 +1814,7 @@ fn linear_across_builtin_calls_match_rust_or_decline() {
     for (i, (body, valid)) in LINEAR_BUILTIN_BODIES.iter().enumerate() {
         let source = format!(
             "copy struct E {{ code: u64 }}
+fn message() -> Str {{ \"ready\" }}
 fn may(x: u64) -> u64 eff [Fail[E]] {{
     if x == 0 {{ Fail::raise(E {{ code: 1 }}) }} else {{ x }}
 }}
@@ -2296,6 +2319,330 @@ fn ownership_allows_a_scalar_read_from_a_sibling_record_field() {
 }
 
 #[test]
+fn ownership_indexes_keep_receivers_and_parameter_scopes_distinct() {
+    let methods = "struct Buf { words: ChunkSeq[u64] }
+struct Cursor { at: u64 }
+impl Buf { fn read(in self) -> u64 { self.words.len() } }
+impl Cursor { fn read(inout self) -> u64 { self.at } }
+fn z(in c: Buf) -> u64 { c.read() }
+fn a(inout c: Cursor) -> u64 { c.read() }";
+    for source in [
+        methods,
+        "fn z(in x: u64) -> u64 { x }
+fn a(inout x: u64) { x = 3; }
+fn m(in x: u64) -> u64 { x }",
+    ] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+
+    // Only a shared parameter may produce a write diagnostic.
+    for source in [
+        "fn z(in x: u64) { x = 3; } fn a(inout x: u64) { x = 3; }",
+        "fn a(inout x: u64) { x = 3; } fn z(in x: u64) { x = 3; }",
+    ] {
+        let rows = rust(source).unwrap();
+        assert_eq!(rows.len(), 1, "{source}");
+        assert_eq!(rows[0].code, "E0307");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+
+    // With two findings, the elaborator visits functions in name order.
+    let source = "fn z(in x: u64) { x = 3; }
+fn a(inout x: u64) { x = 3; }
+fn m(in x: u64) { x = 4; }";
+    let rows = rust(source).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)));
+}
+
+#[test]
+fn handler_inside_a_loop_restores_jump_scope() {
+    let valid = "linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    for i in 0..2 {
+        let n = handle Ask in {
+            if i == 0 { return 1; }
+            Ask::ask()
+        } with {
+            return x => x,
+            ask(k) => k(1),
+        };
+    }
+    0
+}";
+    assert!(rust(valid).unwrap().is_empty());
+    assert_eq!(vesper_fields(valid), Err("post-checks".into()));
+
+    for jump in ["break;", "continue;"] {
+        let invalid = valid.replace("return 1;", jump);
+        let rows = rust(&invalid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].code, "E0213");
+        assert_eq!(vesper_fields(&invalid), Ok(hybrid_fields(&rows)));
+    }
+
+    // The handler can return past the enclosing loop but still owes every
+    // live linear value on that path.
+    let dropped = format!(
+        "linear struct Ticket {{}} fn consume(sink t: Ticket) {{ let Ticket {{}} = t; }}\n{}",
+        valid
+            .replace("let n =", "let t = Ticket {}; let n =")
+            .replace("};\n    }", "}; consume(sink t);\n    }")
+    );
+    let rows = rust(&dropped).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].code, "E0302");
+    assert_eq!(vesper_fields(&dropped), Ok(hybrid_fields(&rows)));
+}
+
+#[test]
+fn invalid_sequence_elements_match_rust() {
+    for (source, code) in [
+        (
+            "linear struct Handle { id: u64 }
+fn discard(inout items: ChunkSeq[Handle]) { items.clear(); }",
+            "E1523",
+        ),
+        (
+            "linear struct Handle { id: u64 }
+fn discard(inout items: ChunkSeq[Handle]) { items.truncate(0); }",
+            "E1523",
+        ),
+        (
+            "affine struct Handle { id: u64 }
+fn read(in items: ChunkSeq[Handle]) -> Option[Handle] { items.try_get(0) }",
+            "E1522",
+        ),
+        (
+            "affine struct Handle { id: u64 }
+fn copy(inout items: ChunkSeq[Handle], in s: Slice[Handle]) { items.extend(in s); }",
+            "E1522",
+        ),
+        (
+            "fn read(in items: ChunkSeq[u64]) -> Option[u64] { items.try_read_u64_le(0) }",
+            "E1525",
+        ),
+    ] {
+        let rows = rust(source).unwrap();
+        assert_eq!(rows.first().unwrap().code, code, "{source}");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
+fn matched_linear_elements_are_loans() {
+    let elements = "linear struct Child { live: bool }
+fn peek(in child: Child) -> bool { child.live }
+fn stop(inout child: Child) { child.live = false; }
+fn wait_all(inout children: ChunkSeq[Child]) -> bool {
+    let count = children.len();
+    for i in 0..count {
+        match children.try_get_mut(i) {
+            Option::Some(child) => {
+                if peek(in child) { stop(inout child); }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+fn first(in children: ChunkSeq[Child]) -> bool {
+    match children.try_get(0) {
+        Option::Some(child) => peek(in child),
+        Option::None => false,
+    }
+}";
+    let use_child = "if peek(in child) { stop(inout child); }";
+    let shared = elements.replace("children.try_get_mut(i)", "children.try_get(i)");
+    let fields = format!(
+        "struct Queue {{ left: ChunkSeq[Child], right: ChunkSeq[Child] }}\n{}",
+        elements
+            .replace("inout children: ChunkSeq[Child]", "inout queue: Queue")
+            .replace("children.len()", "queue.left.len()")
+            .replace("children.try_get_mut", "queue.left.try_get_mut")
+            .replace(use_child, "let n = queue.right.len();")
+    );
+    for source in [
+        elements.to_string(),
+        shared.replace(use_child, "let n = children.len();"),
+        fields.clone(),
+    ] {
+        assert!(rust(&source).unwrap().is_empty(), "{source}");
+        assert_eq!(
+            vesper_fields(&source),
+            Err("post-checks".into()),
+            "{source}"
+        );
+    }
+    for (source, code) in [
+        (
+            elements.replace(
+                "let count = children.len();",
+                "let count = children.len(); let extra = Child { live: true };",
+            ),
+            "E0302",
+        ),
+        (elements.replace(use_child, "let moved = child;"), "E0305"),
+        (
+            elements.replace(use_child, "let count_again = children.len();"),
+            "E0301",
+        ),
+        (
+            fields.replace("queue.right.len()", "queue.left.len()"),
+            "E0301",
+        ),
+        (elements.replace("inout children", "in children"), "E0307"),
+        (shared.clone(), "E0307"),
+        (shared.replace(use_child, "children.clear();"), "E0301"),
+        (shared.replace(use_child, "child.live = false;"), "E0307"),
+        (
+            format!(
+                "fn change(inout xs: ChunkSeq[Child]) {{}}\n{}",
+                shared.replace(use_child, "change(inout children);")
+            ),
+            "E0301",
+        ),
+    ] {
+        let rows = rust(&source).unwrap();
+        assert_eq!(rows.first().unwrap().code, code, "{source}");
+        assert_eq!(vesper_fields(&source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
+fn linear_owner_field_loans_and_nested_returns_match_rust() {
+    let fields = "linear struct Buffer { live: bool, bytes: ChunkSeq[u8] }
+fn update(inout b: Buffer, in data: Slice[u8]) {
+    b.live = true;
+    b.bytes.extend(in data);
+}
+fn length(in b: Buffer) -> u64 {
+    let view = b.bytes.as_slice();
+    view.len()
+}
+fn close(sink b: Buffer) {
+    let Buffer { live, bytes } = b;
+}
+fn example(sink b: Buffer) -> u64 {
+    let n = length(in b);
+    close(sink b);
+    n
+}";
+    let argument = "linear struct Ticket {}
+fn consume(sink ticket: Ticket) { let Ticket {} = ticket; }
+fn combine(a: u64, b: u64) -> u64 { wrapping_add(a, b) }
+fn parse(sink ticket: Ticket, n: Option[u64]) -> Option[u64] {
+    consume(sink ticket);
+    Option::Some(combine(1, n?))
+}";
+    // checked_fields runs below constant expansion. Exercise the accessor
+    // call here and the original constant in stage2-cli-check.
+    let guard = "linear struct Ticket {}
+fn consume(sink ticket: Ticket) { let Ticket {} = ticket; }
+copy struct Status { code: u64 }
+fn ok_code() -> u64 { 0 }
+fn success(s: Status) -> bool { s.code == ok_code() }
+fn run(sink ticket: Ticket, status: Option[Status], in bytes: ChunkSeq[u8]) -> bool {
+    consume(sink ticket);
+    match status {
+        Option::Some(s) if success(s) => true,
+        Option::Some(s) if s.code == bytes.len() => true,
+        _ => false,
+    }
+}";
+    for source in [fields, argument, guard] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for (source, code) in [
+        (fields.replace("    close(sink b);\n", ""), "E0302"),
+        (
+            fields.replace("close(sink b);", "close(sink b); let again = length(in b);"),
+            "E0303",
+        ),
+        (argument.replace("consume(sink ticket);", ""), "E0302"),
+        (
+            argument.replace("a: u64", "inout a: u64").replace(
+                "Option::Some(combine(1, n?))",
+                "let mut a: u64 = 1; Option::Some(combine(inout a, n?))",
+            ),
+            "E0402",
+        ),
+        (guard.replace("consume(sink ticket);", ""), "E0302"),
+    ] {
+        let rows = rust(&source).unwrap();
+        assert_eq!(rows.first().unwrap().code, code, "{source}");
+        assert_eq!(vesper_fields(&source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
+fn guarded_arms_and_nested_option_returns_check_linear_bindings() {
+    let nested = format!(
+        "{TICKET_PRELUDE}
+         fn nested(sink ticket: Ticket, n: Option[u64]) -> Option[u64] {{
+             consume(sink ticket);
+             Option::Some(n?)
+         }}"
+    );
+    let guarded = format!(
+        "{TICKET_PRELUDE}
+         fn guarded(sink ticket: Ticket, n: Option[u64], low: u64) -> Option[u64] {{
+             match n {{
+                 Option::Some(value) if value < low => {{ consume(sink ticket); Option::None }},
+                 _ => {{ consume(sink ticket); n }},
+             }}
+         }}"
+    );
+    for source in [&nested, &guarded] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+    for source in [
+        nested.replace("consume(sink ticket);", ""),
+        guarded.replacen(
+            "consume(sink ticket);",
+            "consume(sink ticket); peek(in ticket);",
+            1,
+        ),
+    ] {
+        let rows = rust(&source).unwrap();
+        assert!(!rows.is_empty(), "{source}");
+        assert_eq!(vesper_fields(&source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
+fn implicit_views_recheck_before_early_returns_and_preserve_diagnostics() {
+    let clean = "fn count(in v: Slice[u8]) -> u64 { v.len() }
+fn f(in v: ChunkSeq[u8], in n: Option[u64]) -> Option[u64] {
+    let k = n?;
+    Option::Some(wrapping_add(k, count(in v)))
+}";
+    assert!(rust(clean).unwrap().is_empty());
+    assert_eq!(vesper_fields(clean), Err("post-checks".into()));
+
+    for invalid in [
+        "fn count(in v: Slice[u8]) -> u64 { v.len() }
+fn f(in v: ChunkSeq[u8]) -> bool { count(in v) }",
+        "fn test(in data: ChunkSeq[u8], a: u64, b: u64) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    r.extend(in data.as_slice()[a..b]);
+    r
+}",
+    ] {
+        let rows = rust(invalid).unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            vesper_fields(invalid),
+            Ok(hybrid_fields(&rows)),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn ownership_uses_the_resolved_loan_of_whole_sequence_views() {
     let args = "struct Args { ends: ChunkSeq[u64] }";
     let shared = format!(
@@ -2469,6 +2816,65 @@ fn frozen_binding_guard_respects_resolved_mutable_places() {
 }
 
 #[test]
+fn frozen_operands_follow_resolved_passes() {
+    // A same-named mutator on a different receiver cannot lend a frozen value.
+    for source in [
+        "struct Container[T: mod copy] { v: T }
+         impl [T: mod copy] Container[T] { fn get(in self) -> T { self.v } }
+         struct Counter { n: u64 }
+         impl Counter { fn get(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+         fn read() -> u64 { let x: Container[u64] = Container { v: 1 }; x.get() }",
+        "struct Counter { n: u64 }
+         impl Counter { fn len(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+         fn read() -> u64 { let xs = ChunkSeq::new[u64](); xs.len() }",
+        "struct S[T: mod copy] { n: T }
+         impl [T: mod copy] S[T] { fn f(in self, x: T) -> T { x } }
+         struct R { n: u64 }
+         impl R { fn f(in self, inout x: u64) -> u64 { x = self.n; x } }
+         fn read() -> u64 { let s: S[u64] = S { n: 42 }; let a: u64 = 1; s.f(a) }",
+        "struct Writer { n: u64 }
+         impl Writer { fn set(inout self, n: u64) { self.n = n; } }
+         fn read(inout xs: Slice[u32]) eff [Fail[RuntimeError]] {
+             let next: u32 = 42; xs.set(0, next);
+         }",
+        "fn other() -> u64 { let left: u64 = 1; left }
+         fn value() -> Option[u64] {
+             let mut left: u64 = 0;
+             loop { if left > 2 { return Option::Some(left); } left = wrapping_add(left, 1); };
+             Option::Some(left)
+         }",
+        "fn read() -> u64 { let mut x: u64 = 0; let b: u64 = 42; replace(inout x, b) }",
+    ] {
+        assert!(rust(source).unwrap().is_empty(), "{source}");
+        assert_eq!(vesper_fields(source), Err("post-checks".into()), "{source}");
+    }
+
+    for source in [
+        "struct Container[T: mod copy] { v: T }
+         impl [T: mod copy] Container[T] { fn get(in self) -> T { self.v } }
+         struct Counter { n: u64 }
+         impl Counter { fn get(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+         fn read() -> u64 { let x = Counter { n: 1 }; x.get() }",
+        "fn read() { let x = ChunkSeq::new[u64](); x.push(1); }",
+        "fn read() { let x = ChunkSeq::new[u64](); match x.try_get_mut(0) { Option::Some(v) => { v = 2; }, Option::None => {}, } }",
+        "fn main() { let x: u64 = 1; x = false; }",
+        "fn main() { let x = ChunkSeq::new[u64](); x.push(false); }",
+        "fn main() { let x: u64 = 1; replace(x, false); }",
+        "fn change(inout n: i64, v: bool) {} fn main() { let n = 1; change(inout n, 123); }",
+        "fn change(inout n: i64) {} fn main() { let n = 1; change(sink n); }",
+        "fn change(inout n: i64) {} fn main() { let n = 1; change(n); }",
+        "struct R { n: u64 } impl R { fn f(inout self, inout x: u64) -> u64 { x = self.n; x } } fn read() -> u64 { let a: u64 = 1; let s = R { n: 42 }; s.f(inout a) }",
+        "fn read(sink value: u64) -> u64 { let x = 1; replace(inout x, value) }",
+        "fn read(sink value: u64) -> u64 { let x: u64 = 1; replace(inout x, value) }",
+        "fn read() { let mut a: u64 = 1; let b: u64 = 2; swap(inout a, inout b); }",
+    ] {
+        let rows = rust(source).unwrap();
+        assert!(rows.iter().any(|d| d.code == "E0313"), "{source}");
+        assert_eq!(vesper_fields(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
 fn frozen_binding_guard_respects_resolved_numeric_intrinsics() {
     for source in [
         "fn read() -> u32 { let byte: u8 = 5; widen_u32(byte) }",
@@ -2546,6 +2952,38 @@ fn ownership_recognizes_terminal_returns_of_affine_values() {
     ] {
         assert!(rust(&bad).unwrap().iter().any(|d| d.code == code), "{bad}");
         assert_eq!(vesper_fields(&bad), Err("ownership-move".into()), "{bad}");
+    }
+}
+
+#[test]
+fn ownership_follows_terminal_variant_construction_inside_a_loop() {
+    let source = "struct Args { values: ChunkSeq[u8] }
+    fn discard(sink value: Args) {}
+    fn choose(sink value: Args, limit: u64) -> Option[Args] {
+        for i in 0..limit {
+            if i == 0 { return Option::Some(value); }
+        }
+        discard(sink value);
+        Option::None
+    }";
+    assert!(rust(source).unwrap().is_empty());
+    assert_eq!(vesper_fields(source), Err("post-checks".into()));
+    for (bad, code) in [
+        (source.replace("choose(sink", "choose(in"), "E0305"),
+        (
+            source.replace("for i", "discard(sink value); for i"),
+            "E0303",
+        ),
+        (
+            source.replace(
+                "return Option::Some(value);",
+                "let taken = Option::Some(value);",
+            ),
+            "E0312",
+        ),
+    ] {
+        assert!(rust(&bad).unwrap().iter().any(|d| d.code == code), "{bad}");
+        assert_rejected_exactly_or_declined(&bad, "ownership-move");
     }
 }
 
@@ -3291,8 +3729,27 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
     ("fn bad(in x: T) -> u64 { true }", true),
     ("enum O[T] { S(T) } fn bad(in x: T) -> u64 { true }", true),
     ("fn bad(in x: Option[T]) -> u64 { true }", true),
-    ("fn main(x: ChunkSeq[Absent, i64]) {}", false),
-    ("fn main(x: i64[u8]) {}", false),
+    // Pact moves the generated impl back to the request. Neither its
+    // parameter nor a skipped test binds T in a different function.
+    (
+        "copy struct Idx[T] { raw: u32 } impl [T] Eq for Idx[T] {} test { fn id[T: mod copy](x: T) -> T { x } } fn bad(in x: T) -> u64 { 2 }",
+        true,
+    ),
+    // An arity mismatch is reported before its arguments. Each spelling
+    // needs a diagnostic even when the checker interns repeated types.
+    ("fn main(x: ChunkSeq[Absent, i64]) {}", true),
+    ("fn main(x: i64[u8]) {}", true),
+    ("fn main(x: ChunkSeq) {}", true),
+    ("fn bad(in a: i64[u8], in b: i64[u8]) {}", true),
+    ("fn bad(in x: Option[i64, u8]) {}", true),
+    ("fn bad(in x: Result[i64]) {}", true),
+    ("fn bad[T](in x: T[Absent]) {}", true),
+    // An arity diagnostic cannot explain a separate placement error.
+    ("fn bad(in x: Slice[i64, u8]) {}", false),
+    (
+        "fn bad(in a: ChunkSeq[u8, u32], in b: ChunkSeq[fn(u64) -> u64]) {}",
+        true,
+    ),
     ("fn main(x: Vec[u8, 3]) {}", false),
     // Rows of several functions come in name order.
     ("fn f(x: Absent) {} fn g(y: Absent2) {}", false),
@@ -3305,7 +3762,7 @@ const UNKNOWN_TYPE_SOURCES: &[(&str, bool)] = &[
 ];
 
 /// The least of [`UNKNOWN_TYPE_SOURCES`] the chain answers.
-const MIN_UNKNOWN_TYPE_ANSWERED: usize = 34;
+const MIN_UNKNOWN_TYPE_ANSWERED: usize = 43;
 
 #[test]
 fn unknown_type_rows_match_rust_or_decline() {
@@ -4880,6 +5337,17 @@ fn ownership_programs_certify() {
 /// (tests/self_host_check_post_checks.rs compares those with Rust). A module
 /// the walk cannot follow stays declined as `trace`.
 const TRACE_SOURCES: &[(&str, bool)] = &[
+    // A path suffix and non-code occurrences do not request the Beacon prelude.
+    (
+        r#"copy enum HttpMethod { Get, Trace }
+           fn method() -> HttpMethod { HttpMethod::Trace }
+           fn label() -> Str { "Trace" } // Trace::start_span"#,
+        true,
+    ),
+    (
+        "effect Trace { fn local() -> u64; } fn main() -> u64 { 0 }",
+        false,
+    ),
     (
         "fn finish(sink s: ActiveSpan) -> u64 eff [Trace] { Trace::emit_ok(sink s, 1); 1 } fn main() -> u64 eff [Trace] { let s = Trace::start_span(1, \"a\"); finish(sink s) }",
         true,
@@ -5393,14 +5861,14 @@ const FROZEN_FINDING_SOURCES: &[(&str, bool)] = &[
          }",
         true,
     ),
-    // A method that lends its receiver `inout` (not modelled: declines).
+    // A method that lends its receiver `inout`.
     (
         "fn main() -> u64 {
              let v: ChunkSeq[u8] = ChunkSeq::new[u8]();
              v.push(1);
              v.len()
          }",
-        false,
+        true,
     ),
     // A mutation next to a use of an unrelated mutable binding.
     (
@@ -5446,17 +5914,13 @@ fn mix(inout a: u64, b: u64) {}
 ";
 
 /// `f(in x)` for an `inout` parameter: Rust reports E0308 and, for a frozen
-/// `let`, E0313 right after it. One pair answers; several interleave and
-/// decline.
+/// `let`, E0313 right after it. Each pair must remain adjacent.
 const MISMATCH_PRELUDE: &str = "fn target(inout x: i64) {}\n";
 
 const MISMATCH_FINDING_SOURCES: &[(&str, bool)] = &[
     ("fn main() { let x = 1; target(in x); }", true),
     ("fn main() { let mut x = 1; target(in x); }", false),
-    (
-        "fn main() { let x = 1; target(in x); target(in x); }",
-        false,
-    ),
+    ("fn main() { let x = 1; target(in x); target(in x); }", true),
     ("fn main() { let x = 1; target(inout x); }", true),
     ("fn run(inout x: i64) { target(in x); }", false),
 ];
@@ -5691,16 +6155,10 @@ fn pass_mismatch_findings_match_rust_or_decline() {
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
 }
 
-/// The sources of [`BUILTIN_TRAIT_SOURCES`] the chain computes (rows or a clean
-/// world): a derive request that fails, an error of its own, or a call every
-/// builtin conformance of which is concrete.
-const MIN_BUILTIN_COMPUTED: usize = 32;
-
 /// Programs that name the builtin `Eq`/`Ord`/`Hash`/`Ordering` (D of #5785):
 /// derive requests that pass and fail, calls on scalars and derived structs,
 /// user conformances beside the builtin ones, and user declarations of the
-/// builtin names. Each matches Rust or declines; none may be called clean when
-/// Rust reports an error.
+/// builtin names. Every case must match the reference.
 const BUILTIN_TRAIT_SOURCES: &[&str] = &[
     "copy struct Point { x: i64, y: i64 } impl Ord for Point {} fn main() -> i64 { let a = Point { x: 1, y: 2 }; let b = Point { x: 1, y: 3 }; match Ord::cmp(a, b) { Less => 1, _ => 0 } }",
     "copy struct Span[K: Ord] { lo: K, hi: K } fn main() -> i64 { let s = Span { lo: 1, hi: 2 }; s.lo }",
@@ -5747,6 +6205,14 @@ const BUILTIN_TRAIT_SOURCES: &[&str] = &[
     "struct A { v: String } impl Eq for A { fn eq(in self, in other: A) -> bool { true } } fn main() -> i64 { 0 }",
     "trait Ord { fn cmp(in self, in other: Self) -> bool; } impl Ord for u64 { fn cmp(in self, in other: u64) -> bool { true } } fn main() -> bool { let x: u64 = 3; x.cmp(4) }",
     "enum Ordering { Less, More } fn main() -> i64 { 0 }",
+    "enum Ordering { Before, After } fn foo() -> Ordering { Before } fn main() -> i64 { 0 }",
+    "enum Ordering { Before, After } fn foo() -> Ordering { 1 } fn main() -> i64 { 0 }",
+    "enum Ordering { Before, After } fn main() -> bool { Eq::eq(true, true) }",
+    "copy struct Hash { n: u32 } fn main() -> bool { Eq::eq(true, true) }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } enum Wrap { A(Span[f64]), B } fn main() -> i64 { 0 }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } copy struct Both { s: Span[f64] } fn main() -> i64 { let a: Span[u8] = Span { lo: 1, hi: 2 }; 0 }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } copy struct Both { s: Span[f64] } fn low(s: Span[f64]) -> f64 { s.lo } fn main() -> i64 { 0 }",
+    "copy struct Span[K: Ord] { lo: K, hi: K } copy struct Both { s: Span[f64] } fn main() -> i64 { let bad: Span[f64] = Span { lo: 1.0, hi: 2.0 }; 0 }",
     "copy struct P { a: i64 } impl Ord for P {} fn same(in p: P, in q: P) -> bool { match Ord::cmp(p, q) { Equal => true, _ => false } } fn main() -> bool { let p = P { a: 1 }; same(p, p) }",
     "fn same[T: mod copy](in a: T, in b: T) -> bool where T: Eq { a.eq(b) } fn main() -> bool { same((1, 2), (1, 2)) }",
     "fn lt[T: mod copy](in a: T, in b: T) -> bool where T: Ord { match a.cmp(b) { Less => true, _ => false } } fn main() -> bool { lt((1, true, 3), (1, true, 4)) }",
@@ -5761,7 +6227,29 @@ const BUILTIN_TRAIT_SOURCES: &[&str] = &[
 ];
 
 #[test]
-fn builtin_trait_programs_match_rust_or_decline() {
+fn literal_and_tuple_trait_receivers_match_rust() {
+    for source in [
+        "fn main() -> u64 { Hash::hash(true) }",
+        "fn main() -> bool { Eq::eq(true, 42) }",
+        "fn main() -> bool { Eq::eq(1.5, 2.5) }",
+        "fn main() -> bool { Eq::eq((), ()) }",
+        "fn main() -> bool { Eq::eq((1, 2), (1, 2)) }",
+        "fn main() -> u64 { let pair: (i64, i64) = (1, 2); Hash::hash(pair) }",
+        "copy struct A { v: u8 } copy struct B { a: A, w: (u8, u32) } impl Eq for A {} impl Eq for B {} fn main() -> i64 { 0 }",
+        "fn digest[T: mod copy](in x: T) -> u64 where T: Hash { x.hash() } fn main() -> u64 { let t = (1, 2); wrapping_add(digest(7), t.hash()) }",
+    ] {
+        let expected = rust(source).expect(source);
+        let answer = if expected.is_empty() {
+            Answer::Declined(CERTIFIED.into())
+        } else {
+            Answer::Rows(rows_of(&expected))
+        };
+        assert_eq!(vesper(source), answer, "{source}");
+    }
+}
+
+#[test]
+fn builtin_trait_programs_match_rust() {
     let _quiet = quiet_panics();
     let mut tally = Tally {
         clean_means_clean: true,
@@ -5773,8 +6261,9 @@ fn builtin_trait_programs_match_rust_or_decline() {
     tally.report("builtin trait sources");
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
     let computed = tally.matched + tally.declined.get(CERTIFIED).copied().unwrap_or(0);
-    assert!(
-        computed >= MIN_BUILTIN_COMPUTED,
+    assert_eq!(
+        computed,
+        BUILTIN_TRAIT_SOURCES.len(),
         "{computed} computed: {:?}",
         tally.declined
     );
@@ -7171,6 +7660,10 @@ const AFFINE_LOOP_PRELUDE: &str = "struct Token { id: i64 }
          ";
 
 const AFFINE_LOOP_ACCEPTED: &[&str] = &[
+    // The conditional exit precedes the later use, including a field
+    // transfer nested one more block inside the exiting arm.
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); break; } peek(in t); } }",
+    "struct Run { token: Token } fn f(sink r: Run, c: bool, d: bool) { loop { if c { if d { take(sink r.token); } break; } peek(in r.token); } }",
     "fn f(sink t: Token) { loop { take(sink t); break; } }",
     "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); break; } } }",
     "fn f(sink t: Token, c: bool) -> i64 { loop { if c { take(sink t); return 1; } } }",
@@ -7183,6 +7676,14 @@ const AFFINE_LOOP_ACCEPTED: &[&str] = &[
 /// start (E0312), or uses it after the loop (E0303): Vesper answers Rust's
 /// rows or declines, and never certifies.
 const AFFINE_LOOP_REJECTED: &[&str] = &[
+    // A use before the exit, after the loop, or on another reachable path
+    // cannot be discarded. A return operand runs before the return.
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); peek(in t); break; } } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); break; } peek(in t); } peek(in t); }",
+    "fn f(sink t: Token, c: bool) { loop { loop { if c { take(sink t); break; } peek(in t); } peek(in t); break; } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); } if c { break; } peek(in t); } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); if c { continue; } break; } peek(in t); } }",
+    "fn f(sink t: Token, c: bool) { loop { if c { take(sink t); return peek(in t); } peek(in t); } }",
     "fn f(sink t: Token) { for i in 0..3 { take(sink t); } }",
     "fn f(sink t: Token) { loop { take(sink t); continue; } }",
     "fn f(sink t: Token) { loop { take(sink t); } }",
@@ -7897,11 +8398,20 @@ const ROW_NAME_SOURCES: &[&str] = &[
     "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 { true }",
     "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(e: u64) -> u64 eff [e] { 1 }",
     "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) } fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 { 1 }",
+    "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) }\nfn part(in xs: Slice[u8], e: u64) -> u64 eff [e] { xs[0..e].len() }",
+    "fn m(e: u64) -> u64 eff [e] { 1 }",
+    "fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 { 1 }",
+    "fn m(sink g: fn(u64) -> u64 eff [e]) -> u64 eff [e] { 1 }",
+    "fn m(e: u64) -> u64 eff [Missing, e] { 1 }",
 ];
 
 #[test]
 fn row_variable_words_outside_brackets_are_values() {
     let _quiet = quiet_panics();
+    let slice_bound = "fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) }\nfn part(in xs: Slice[u8], e: u64) -> u64 { xs[0..e].len() }";
+    assert!(rust(slice_bound).expect(slice_bound).is_empty());
+    assert_eq!(vesper(slice_bound), Answer::Declined(CERTIFIED.into()));
+    assert_eq!(vesper_fields(slice_bound), Err(CERTIFIED.into()));
     let mut tally = Tally::default();
     for (i, source) in ROW_NAME_SOURCES.iter().enumerate() {
         tally.compare(&format!("row name {i}"), source);
@@ -7909,9 +8419,8 @@ fn row_variable_words_outside_brackets_are_values() {
     tally.report("row name sources");
     assert_eq!(tally.unparsed, 0);
     assert!(tally.differ.is_empty(), "{:#?}", tally.differ);
-    // The first two are answered; an undeclared `e` inside a row declines.
-    assert_eq!(tally.matched, 2);
-    assert_eq!(tally.declined.values().sum::<usize>(), 2);
+    assert_eq!(tally.matched, ROW_NAME_SOURCES.len());
+    assert!(tally.declined.is_empty());
 }
 
 // ------------------------------------------------------------------ markers
@@ -8644,6 +9153,52 @@ const ARRAY_WRITE_SOURCES: &[(&str, bool)] = &[
 /// The valid sources of [`ARRAY_WRITE_SOURCES`] and how many answer Rust's rows.
 const MIN_ARRAY_WRITE_CERTIFIED: usize = 5;
 const MIN_ARRAY_WRITE_MATCHED: usize = 3;
+
+#[test]
+fn array_write_diagnostics_match_rust() {
+    for (source, code) in [
+        ("fn f() { let a: [u64; 2] = [1, 2]; a[0] = 3; }", "E0313"),
+        (
+            "fn g() -> [u64; 2] { [1, 2] } fn f() { g()[0] = 3; }",
+            "E0300",
+        ),
+        (
+            "fn g() -> [u64; 2] { [1, 2] }
+// The source has no parameters. This padding puts the span of a built-in linear parameter inside an unrelated function declaration.
+fn erroneous_array_write_across_a_prelude_parameter() { g()[0] = 3; }",
+            "E0300",
+        ),
+        (
+            "fn g() -> [u64; 2] { [1, 2] } fn f() { g().set(0, 3); }",
+            "E1540",
+        ),
+        (
+            "fn f() { let mut a: [u64; 2] = [1, 2]; a.set(0, 1, 2); }",
+            "E0207",
+        ),
+        ("fn f() { let a: [u64; 2] = [1, 2]; a.len(0); }", "E0207"),
+        (
+            "fn one() -> u64 { 1 } fn two() -> u64 { 2 }
+fn f() -> u64 { let mut a = [one, one]; a[0] = two; let f = a[0]; f() }",
+            "E1540",
+        ),
+        (
+            "fn one() -> u64 { 1 }
+fn f() { let mut a = [(one, 1), (one, 2)]; a[0] = (one, 3); }",
+            "E1540",
+        ),
+        (
+            "copy struct Cell { f: fn() -> u64 }
+fn one() -> u64 { 1 }
+fn f() { let mut a = [Cell { f: one }, Cell { f: one }]; a[0] = Cell { f: one }; }",
+            "E1540",
+        ),
+    ] {
+        let rows = rust(source).unwrap();
+        assert!(rows.iter().any(|d| d.code == code), "{source}: {rows:?}");
+        assert_eq!(vesper(source), Answer::Rows(rows_of(&rows)), "{source}");
+    }
+}
 
 #[test]
 fn array_element_writes_match_rust_or_decline() {
@@ -9754,6 +10309,11 @@ fn borrowed_arm_bindings_match_rust_or_decline() {
 /// (`inout`/`sink` parameters, `let mut` locals, their fields and intervals):
 /// Rust answers one E0213 and checks no more of the loop.
 const NON_COPY_VIEW_SOURCES: &[&str] = &[
+    "fn lengths() -> u64 {
+    let mut n: u64 = 0;
+    for text in [String::new(), String::new()] { n = wrapping_add(n, text.len()); }
+    n
+}",
     "pub affine struct V { pub name: String, pub number: u64 } fn f(inout s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
     "pub affine struct V { pub name: String, pub number: u64 } fn f(sink s: ChunkSeq[V]) -> u64 { let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",
     "pub affine struct V { pub name: String, pub number: u64 } fn f() -> u64 { let mut s = ChunkSeq::new[V](); let mut t: u64 = 0; for v in s.as_slice() { t = wrapping_add(t, v.number); } t }",

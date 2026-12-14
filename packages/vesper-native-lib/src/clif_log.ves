@@ -8,28 +8,122 @@
 // `; outlined::cold#<index>` line (the shim does not know the parent's
 // key), the helper and a blank line. The log takes that text per
 // instance and puts the instance's key in front.
-use @vesper/cranelift::{module_clif_from, module_clif_len};
+use @vesper/library-ir::inline::{InlineHistory, inline_history};
+use @vesper/clif::{Func, is_vector_type, read_func};
+use @vesper/clif::codes::NONE;
+use @vesper/cranelift::{
+    MachineDefinition, Module, func_of_word, module_clif_from, module_clif_len,
+    module_function_name, read_definition
+};
+use super::board::{BoardEntry, board_entry};
 use super::declare::{Declared, NEWLINE};
-use super::at64;
+use super::{at64, WORD_BYTES};
+use super::coverage::{Instrumentation, instrumentation};
 
-// The log: whether the request keeps the CLIF text, and the text so far.
+// Machine-code consumers opt in independently of the CLIF text listing.
+pub struct Callee {
+    pub id: u64,
+    pub symbol: ChunkSeq[u8],
+}
+
+pub struct Verification {
+    pub facts: ChunkSeq[u8],
+    pub callees: ChunkSeq[Callee],
+    pub indirect: ChunkSeq[bool],
+}
+
 pub struct ClifLog {
-    keep: bool,
+    pub keep: bool,
+    pub verification: bool,
+    pub arch: u32,
+    pub optimized: bool,
+    pub inlining: InlineHistory,
+    pub snapshots: ChunkSeq[Verification],
+    pub keys: ChunkSeq[ChunkSeq[u8]],
+    pub capture: bool,
+    pub batch: bool,
+    pub coverage: Instrumentation,
+    pub listing: bool,
+    pub board: BoardEntry,
+    pub counts: ChunkSeq[InstructionCounts],
+    pub sources: ChunkSeq[ChunkSeq[u8]],
+    pub definitions: ChunkSeq[MachineDefinition],
     text: ChunkSeq[u8],
 }
 
 pub fn clif_log_new(keep: bool) -> ClifLog {
-    ClifLog { keep: keep, text: ChunkSeq::new[u8]() }
+    ClifLog {
+        keep: keep,
+        verification: false,
+        arch: 0,
+        optimized: false,
+        inlining: inline_history(false),
+        snapshots: ChunkSeq::new[Verification](),
+        keys: ChunkSeq::new[ChunkSeq[u8]](),
+        capture: false,
+        batch: false,
+        coverage: instrumentation(),
+        listing: false,
+        board: board_entry(),
+        counts: ChunkSeq::new[InstructionCounts](),
+        sources: ChunkSeq::new[ChunkSeq[u8]](),
+        definitions: ChunkSeq::new[MachineDefinition](),
+        text: ChunkSeq::new[u8]()
+    }
+}
+
+pub copy struct InstructionCounts {
+    pub total: u64,
+    pub vectors: u64,
+}
+
+// A polymorphic CLIF instruction gets its controlling type from a
+// result or an operand. Count the instruction once even with several
+// vector operands, and only if it is in the function layout.
+fn vector_instruction(in f: Func, inst: u32) -> bool {
+    for j in 0..f.nresults(inst) {
+        if is_vector_type(f.value_type(f.result(inst, j))) {
+            return true;
+        }
+    }
+    for j in 0..f.nargs(inst) {
+        if is_vector_type(f.value_type(f.arg(inst, j))) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn instruction_counts(in words: Slice[u8]) -> InstructionCounts {
+    let f = read_func(in words);
+    let mut counts = InstructionCounts { total: 0, vectors: 0 };
+    let mut b = f.first_block();
+    while b != NONE {
+        let mut i = f.first_inst(b);
+        while i != NONE {
+            counts.total = wrapping_add(counts.total, 1);
+            if vector_instruction(in f, i) {
+                counts.vectors = wrapping_add(counts.vectors, 1);
+            }
+            i = f.next_inst(i);
+        }
+        b = f.next_block(b);
+    }
+    counts
 }
 
 // The text, empty unless kept.
-pub fn clif_log_text(sink log: ClifLog) -> ChunkSeq[u8] {
-    let ClifLog { keep: _keep, text } = log;
-    text
+pub fn take_text(inout log: ClifLog) -> ChunkSeq[u8] {
+    replace(inout log.text, ChunkSeq::new[u8]())
 }
 
 // The header line of a function: `; ` and its key.
 const HEADER: Str = "; ";
+// The textual parent function uses Cranelift's default display name.
+// The verifier and the machine-code call graph need its real module id.
+const USER_PREFIX: Str = "function u0:";
+const DEFAULT_USER: Str = "function u0:0";
+const OPEN_PARAMS: u8 = 40;
 // What the shim writes in front of a cold helper's key, and what
 // `native.rs` writes: the key of the instance, then `::cold#`.
 const SHIM_COLD_HEADER: Str = "; outlined::cold#";
@@ -79,6 +173,54 @@ fn key_range(in d: Declared, index: u64) -> (u64, u64) {
     (start, end)
 }
 
+// The Cranelift snapshot starts with the ids referenced by the finalized
+// function. Resolve them while we still own the module's declarations,
+// including any imports that have no definition in this executable.
+const SNAPSHOT: Str = "VCLFACT1";
+
+pub fn record_verification(
+    inout log: ClifLog,
+    in m: Module,
+    in d: Declared,
+    index: u64,
+    sink data: ChunkSeq[u8]
+) eff [Ffi[Cranelift]] {
+    let bytes = data.as_slice();
+    if !tag_at(in bytes, 0, in SNAPSHOT) || index >= d.indirect_at.len() {
+        return;
+    }
+    let count = match bytes.try_read_u64_le(SNAPSHOT.len()) {
+        Option::Some(n) => n,
+        Option::None => return,
+    };
+    let mut pos = wrapping_add(SNAPSHOT.len(), WORD_BYTES);
+    if count > wrapping_sub(bytes.len(), pos) / WORD_BYTES {
+        return;
+    }
+    let mut callees = ChunkSeq::new[Callee]();
+    for _ in 0..count {
+        let id = bytes.try_read_u64_le(pos).unwrap_or(0);
+        pos = wrapping_add(pos, WORD_BYTES);
+        let symbol = module_function_name(in m, func_of_word(id));
+        if symbol.len() == 0 {
+            return;
+        }
+        callees.push(Callee { id: id, symbol: symbol });
+    }
+    let mut facts = ChunkSeq::new[u8]();
+    facts.extend(in bytes[pos..bytes.len()]);
+    let start = at64(in d.indirect_at, index);
+    let next = wrapping_add(index, 1);
+    let end = if next < d.indirect_at.len() {
+        at64(in d.indirect_at, next)
+    } else {
+        d.indirect.len()
+    };
+    let mut indirect = ChunkSeq::new[bool]();
+    indirect.extend(in d.indirect[start..end]);
+    log.snapshots.push(Verification { facts: facts, callees: callees, indirect: indirect });
+}
+
 // The definition of instance `index` since `from` (`clif_mark`), added to
 // the log with its key.
 pub fn clif_log_definition(
@@ -88,6 +230,29 @@ pub fn clif_log_definition(
     in d: Declared,
     index: u64
 ) eff [Ffi[Cranelift]] {
+    if log.verification {
+        let (start, end) = key_range(in d, index);
+        let mut key = ChunkSeq::new[u8]();
+        key.extend(in d.keys[start..end]);
+        log.keys.push(sink key);
+        log.optimized = d.optimize;
+    }
+    if log.listing || log.verification {
+        let start = at64(in d.name_at, index);
+        let next = wrapping_add(index, 1);
+        let end = if next < d.name_at.len() {
+            at64(in d.name_at, next)
+        } else {
+            d.names.len()
+        };
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in d.names[start..end]);
+        log.sources.push(sink source);
+    }
+    if log.capture {
+        let id = at64(in d.ids, index);
+        log.definitions.push(read_definition(in m, func_of_word(id)));
+    }
     if !log.keep {
         return;
     }
@@ -98,7 +263,16 @@ pub fn clif_log_definition(
     log.text.extend(in d.keys[key_start..key_end]);
     log.text.push(NEWLINE);
     let mut at: u64 = 0;
-    let mut line_start = true;
+    if tag_at(in text, 0, in USER_PREFIX) {
+        for i in USER_PREFIX.len()..text.len() {
+            if text.try_get(i).unwrap_or(0) == OPEN_PARAMS {
+                log.text.extend(in DEFAULT_USER.as_bytes());
+                at = i;
+                break;
+            }
+        }
+    }
+    let mut line_start = at == 0;
     loop {
         if at >= text.len() {
             break;

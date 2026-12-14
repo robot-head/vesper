@@ -8,7 +8,7 @@
 // Names are symbols and types are arena ids, so `Atomic[T]` is one node
 // compare and a method name one symbol compare.
 
-use @vesper/check-data::types::{Types, default_type, display, TyKind, TyPass};
+use @vesper/check-data::types::{Types, default_integer_name, display, TyKind, TyPass};
 use @vesper/check-data::names::{Names};
 use @vesper/check-data::world::{World};
 use @vesper/check-data::input::{Reader};
@@ -176,13 +176,15 @@ pub fn cell_type(in types: Types, in syms: Syms, ty: u32) -> u32 {
 
 // `cell_kind`: 0 for no atomic operations, 1 for `bool`, 2 for an integer
 // kind.
-fn cell_kind(inout types: Types, in syms: Syms, ty: u32) -> u8 {
-    let defaulted = default_type(inout types, ty);
-    let node = types.node(defaulted);
+fn cell_kind(in types: Types, in syms: Syms, ty: u32) -> u8 {
+    // Only the outer constructor matters. Defaulting type arguments cannot
+    // change it, and interning fresh types would retain per-body scratch.
+    let node = types.node(ty);
     if node.kind == TyKind::Named && node.name == syms.bool_ && node.n == 0 {
         return 1;
     }
-    if node.kind == TyKind::Lit
+    if (node.kind == TyKind::Lit
+        && contains(in syms.int_kinds, default_integer_name(in types, node)))
         || (node.kind == TyKind::Named && contains(in syms.int_kinds, node.name))
     {
         return 2;
@@ -244,17 +246,25 @@ fn ty_of(in world: World, in exprs: Exprs, expr: u32) -> u32 {
     world.expr_type(row.start, row.end)
 }
 
-// The function of `world.functions` named `name`, as its index in `exprs.fns`.
-fn function_named(in exprs: Exprs, name: u32) -> u64 {
-    for i in 0..exprs.fn_count() {
-        if exprs.function(i).name == name {
-            return i;
+// Worker references can point forward. Retain just the signature properties
+// used by the scoped worker rules while checking bodies individually.
+pub copy struct Worker {
+    name: u32,
+    shared_mutably: bool,
+    allowed: bool
+}
+
+fn function_named(in atomics: Atomics, name: u32) -> Option[Worker] {
+    for func in atomics.signatures.as_slice() {
+        if func.name == name {
+            return Option::Some(func);
         }
     }
-    18446744073709551615
+    Option::None
 }
 
 pub struct Atomics {
+    signatures: ChunkSeq[Worker],
     syms: Syms,
     atomic: bool,
     workers: bool,
@@ -263,7 +273,7 @@ pub struct Atomics {
 // `check_expr`: the rules of one expression of a body.
 fn check_expr(
     inout output: ChunkSeq[u8],
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     in exprs: Exprs,
@@ -312,7 +322,7 @@ fn check_expr(
     if cell == NONE32 {
         return;
     }
-    let kind = cell_kind(inout types, in atomics.syms, cell);
+    let kind = cell_kind(in types, in atomics.syms, cell);
     if kind == 0 {
         open(inout output, "E0821", row.start, row.end);
         put(inout output, "'Atomic[");
@@ -380,13 +390,11 @@ fn worker_body(in names: Names, in exprs: Exprs, in atomics: Atomics, body: u32)
     if row.kind != E_NAME {
         return false;
     }
-    let fn_index = function_named(in exprs, row.name);
-    if fn_index == 18446744073709551615 {
-        return false;
-    }
-    let func = exprs.function(fn_index);
-    func.generics == 0
-        && func.worker_row
+    let func = match function_named(in atomics, row.name) {
+        Option::Some(func) => func,
+        Option::None => return false,
+    };
+    func.allowed
         && !is_prelude_function(
             in names,
             in atomics.syms,
@@ -421,10 +429,8 @@ fn check_workers(
     let shared_inout = data.pass == TyPass::Inout;
     let mut body_inout = false;
     if body.kind == E_NAME {
-        let fn_index = function_named(in exprs, body.name);
-        if fn_index != 18446744073709551615 {
-            let func = exprs.function(fn_index);
-            body_inout = func.param_count > 0 && exprs.param_pass(func, 0) != TyPass::In;
+        if let Option::Some(func) = function_named(in atomics, body.name) {
+            body_inout = func.shared_mutably;
         }
     }
     if shared_inout || body_inout {
@@ -452,7 +458,7 @@ fn check_workers(
 
 fn walk_check(
     inout output: ChunkSeq[u8],
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     in exprs: Exprs,
@@ -460,7 +466,7 @@ fn walk_check(
     expr: u32
 ) {
     if atomics.atomic {
-        check_expr(inout output, inout types, in names, in world, in exprs, in atomics, expr);
+        check_expr(inout output, in types, in names, in world, in exprs, in atomics, expr);
     }
     if atomics.workers {
         check_workers(inout output, in names, in exprs, in atomics, expr);
@@ -468,7 +474,7 @@ fn walk_check(
     for i in 0..exprs.kid_count(expr) {
         walk_check(
             inout output,
-            inout types,
+            in types,
             in names,
             in world,
             in exprs,
@@ -482,7 +488,7 @@ fn walk_check(
 // functions, in name order).
 pub fn check_world(
     inout output: ChunkSeq[u8],
-    inout types: Types,
+    in types: Types,
     in names: Names,
     in world: World,
     in exprs: Exprs,
@@ -503,21 +509,21 @@ pub fn check_world(
             continue;
         }
         if func.body != NONE32 {
-            walk_check(
-                inout output,
-                inout types,
-                in names,
-                in world,
-                in exprs,
-                in atomics,
-                func.body
-            );
+            walk_check(inout output, in types, in names, in world, in exprs, in atomics, func.body);
         }
     }
 }
 
 pub fn atomics_new(sink syms: Syms, atomic: bool, workers: bool) -> Atomics {
-    Atomics { syms: syms, atomic: atomic, workers: workers }
+    Atomics { syms: syms, atomic: atomic, workers: workers, signatures: ChunkSeq::new[Worker]() }
+}
+
+pub fn worker_signature(in exprs: Exprs, func: FnRow) -> Worker {
+    Worker {
+        name: func.name,
+        shared_mutably: func.param_count > 0 && exprs.param_pass(func, 0) != TyPass::In,
+        allowed: func.generics == 0 && func.worker_row
+    }
 }
 
 // ------------------------------------------------------------ preludes
@@ -710,14 +716,14 @@ pub fn read_items(
     in bytes: Slice[u8],
     in nmap: ChunkSeq[u32],
     in tmap: ChunkSeq[u32],
-    sink exprs: Exprs
+    sink exprs: Exprs,
+    n: u64
 ) -> Items {
     let mut items = Items {
         rows: ChunkSeq::new[ItemRow](),
         tys: ChunkSeq::new[u32](),
         exprs: exprs
     };
-    let n = reader.word(in bytes);
     for i in 0..n {
         let tag = wrapping_u8(reader.word(in bytes));
         let mut row = ItemRow {
@@ -792,13 +798,17 @@ fn item_functions_mention(
 
 // `needs_prelude`: the module uses `Atomic` or `MemoryOrder` without
 // declaring either.
-pub fn needs_prelude(in names: Names, in types: Types, in items: Items, in syms: Syms) -> bool {
+pub fn declares_atomic(in items: Items, in syms: Syms) -> bool {
     for i in 0..items.rows.len() {
         let row = item(in items, i);
         if row.tag == I_ADT && (row.name == syms.atomic || row.name == syms.memory_order) {
-            return false;
+            return true;
         }
     }
+    false
+}
+
+pub fn mentions_prelude(in names: Names, in types: Types, in items: Items, in syms: Syms) -> bool {
     for i in 0..items.rows.len() {
         let row = item(in items, i);
         if row.tag == I_ADT {
@@ -824,13 +834,17 @@ pub fn needs_prelude(in names: Names, in types: Types, in items: Items, in syms:
 }
 
 // `needs_workers`: the module calls `parallel_for` without declaring it.
-pub fn needs_workers(in items: Items, in syms: Syms) -> bool {
+pub fn declares_workers(in items: Items, in syms: Syms) -> bool {
     for i in 0..items.rows.len() {
         let row = item(in items, i);
         if row.tag == I_FUNCTION && row.name == syms.parallel_for {
-            return false;
+            return true;
         }
     }
+    false
+}
+
+pub fn mentions_workers(in items: Items, in syms: Syms) -> bool {
     for i in 0..items.rows.len() {
         let row = item(in items, i);
         if row.tag == I_FUNCTION || row.tag == I_IMPL || row.tag == I_CONFORMANCE {
@@ -910,14 +924,14 @@ pub fn read_ir(
     inout reader: Reader,
     in bytes: Slice[u8],
     in nmap: ChunkSeq[u32],
-    in tmap: ChunkSeq[u32]
+    in tmap: ChunkSeq[u32],
+    n: u64
 ) -> Ir {
     let mut ir = Ir {
         fns: ChunkSeq::new[IrFn](),
         typed: ChunkSeq::new[Typed](),
         insts: ChunkSeq::new[IrInst]()
     };
-    let n = reader.word(in bytes);
     ir.fns.reserve(n);
     for i in 0..n {
         let name = at32(in nmap, reader.word(in bytes));

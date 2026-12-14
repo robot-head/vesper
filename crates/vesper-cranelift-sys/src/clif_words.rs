@@ -1117,6 +1117,22 @@ fn build(func: &mut ir::Function, place: Place, s: &mut Script) -> Result<Inst, 
     };
     let ins = pos.ins();
     let made = match op {
+        Opcode::GetStackPointer => {
+            arity(0)?;
+            ins.get_stack_pointer(type_of(ty_word)?)
+        }
+        Opcode::F32const => {
+            arity(0)?;
+            ins.f32const(ir::immediates::Ieee32::with_bits(imm as u32))
+        }
+        Opcode::F64const => {
+            arity(0)?;
+            ins.f64const(ir::immediates::Ieee64::with_bits(imm as u64))
+        }
+        Opcode::Return => {
+            ins.return_(&args);
+            return made_inst(func, place);
+        }
         Opcode::StackAddr => {
             arity(0)?;
             let slot = ir::StackSlot::from_u32(u32::try_from(imm).map_err(|e| e.to_string())?);

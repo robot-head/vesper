@@ -1,0 +1,206 @@
+// The RISC-V stack adjustments emitted by Cranelift with Zca. Count the
+// saved frame record separately for the cross-check against frame_size,
+// as in vesper_silicon::prologue::measure_riscv64.
+use @vesper/codegen-freestanding::util::{rd16, rd32};
+use @vesper/check-data::util::{add, u64_at};
+
+const ZERO: u64 = 0;
+const RA: u64 = 1;
+const SP: u64 = 2;
+const FP: u64 = 8;
+const REG_COUNT: u64 = 32;
+const REG_MASK: u64 = 31;
+const RD: u32 = 7;
+const RS1: u32 = 15;
+const RS2: u32 = 20;
+const FUNCT3: u32 = 12;
+const FUNCT3_MASK: u64 = 7;
+const FUNCT7: u32 = 25;
+const SUB: u64 = 32;
+const OPCODE: u64 = 127;
+const STORE: u64 = 35;
+const ADDI: u64 = 19;
+const ADDIW: u64 = 27;
+const LUI: u64 = 55;
+const ARITH: u64 = 51;
+const IMM12: u32 = 20;
+const IMM12_SIGN: u64 = 2048;
+const UPPER_MASK: u64 = 4294963200;
+const UPPER_SHIFT: u32 = 12;
+const STORE_WORD: u64 = 2;
+const STORE_DOUBLE: u64 = 3;
+const WORD_BYTES: u64 = 4;
+const HALF_BYTES: u64 = 2;
+const QUADRANT: u64 = 3;
+const FULL: u64 = 3;
+const Q_IMMEDIATE: u64 = 1;
+const Q_REGISTER: u64 = 2;
+const C_FUNCT: u32 = 13;
+const C_RS2: u32 = 2;
+const C_ADD_BIT: u64 = 4096;
+const C_IMM_SIGN: u64 = 32;
+const C_SIGN_SHIFT: u32 = 7;
+const C_ADDI: u64 = 0;
+const C_ADDIW: u64 = 1;
+const C_LI: u64 = 2;
+const C_LUI: u64 = 3;
+const C_MOVE_ADD: u64 = 4;
+const C_SWSP: u64 = 6;
+const C_SDSP: u64 = 7;
+// c.addi16sp's nonzero immediate in instruction bits 12 and 6..2.
+const SP_SIGN: u64 = 512;
+const SP_SIGN_SHIFT: u32 = 3;
+const SP_BIT4: u64 = 16;
+const SP_BIT4_SHIFT: u32 = 2;
+const SP_BIT5: u64 = 32;
+const SP_BIT5_SHIFT: u32 = 3;
+const SP_BIT6: u64 = 64;
+const SP_BITS78: u64 = 384;
+const SP_BITS78_SHIFT: u32 = 4;
+
+fn extended(bits: u64, sign: u64) -> u64 {
+    wrapping_sub(bits ^ sign, sign)
+}
+
+fn sign_word(value: u64) -> u64 {
+    wrapping_u64(widen_i64(wrapping_i32(value)))
+}
+
+fn stack_delta(h: u64) -> u64 {
+    let imm = (wrapping_shr_u64(h, SP_SIGN_SHIFT) & SP_SIGN)
+        | (wrapping_shr_u64(h, SP_BIT4_SHIFT) & SP_BIT4)
+        | (wrapping_shl_u64(h, SP_BIT5_SHIFT) & SP_BIT5)
+        | (wrapping_shl_u64(h, 1) & SP_BIT6)
+        | (wrapping_shl_u64(h, SP_BITS78_SHIFT) & SP_BITS78);
+    extended(imm, SP_SIGN)
+}
+
+// Record immediate loads and additions used to materialize a large
+// negative stack adjustment. Unrecognized writes never supply a value.
+pub fn riscv_stack(in code: Slice[u8], layout: u64) -> Option[u64] {
+    let mut regs = ChunkSeq::new[u64]();
+    regs.resize(REG_COUNT, 0);
+    let mut known: u64 = 1;
+    let mut offset: u64 = 0;
+    let mut total: u64 = 0;
+    let mut first: u64 = 0;
+    let mut record: u64 = 0;
+    let mut after_first = false;
+    while offset < code.len() {
+        let h = widen_u64(rd16(in code, offset)?);
+        let q = h & QUADRANT;
+        let rd = wrapping_shr_u64(h, RD) & REG_MASK;
+        let mut src = ZERO;
+        let mut src2 = ZERO;
+        let mut imm: u64 = 0;
+        let mut word = false;
+        let mut store = false;
+        let mut reg_add = false;
+        let mut subtract = false;
+        if q == FULL {
+            let ins = widen_u64(rd32(in code, offset)?);
+            offset = add(offset, WORD_BYTES);
+            let op = ins & OPCODE;
+            let mode = wrapping_shr_u64(ins, FUNCT3) & FUNCT3_MASK;
+            let high = wrapping_shr_u64(ins, FUNCT7);
+            src = wrapping_shr_u64(ins, RS1) & REG_MASK;
+            src2 = wrapping_shr_u64(ins, RS2) & REG_MASK;
+            if op == STORE && src == SP && (mode == STORE_WORD || mode == STORE_DOUBLE) {
+                store = true;
+            } else if op == LUI {
+                imm = sign_word(ins & UPPER_MASK);
+                src = ZERO;
+            } else if (op == ADDI || op == ADDIW) && mode == 0 {
+                word = op == ADDIW;
+                imm = extended(wrapping_shr_u64(ins, IMM12), IMM12_SIGN);
+            } else if op == ARITH && mode == 0 && (high == 0 || high == SUB) {
+                reg_add = true;
+                subtract = high == SUB;
+            } else {
+                break;
+            }
+        } else {
+            offset = add(offset, HALF_BYTES);
+            let form = wrapping_shr_u64(h, C_FUNCT);
+            src2 = wrapping_shr_u64(h, C_RS2) & REG_MASK;
+            if q == Q_IMMEDIATE {
+                let bits = (wrapping_shr_u64(h, C_SIGN_SHIFT) & C_IMM_SIGN) | src2;
+                imm = extended(bits, C_IMM_SIGN);
+                if form == C_ADDI || form == C_ADDIW {
+                    src = rd;
+                    word = form == C_ADDIW;
+                } else if form == C_LUI && rd == SP {
+                    src = SP;
+                    imm = stack_delta(h);
+                } else if form == C_LUI {
+                    imm = wrapping_shl_u64(imm, UPPER_SHIFT);
+                } else if form != C_LI {
+                    break;
+                }
+            } else if q == Q_REGISTER && (form == C_SWSP || form == C_SDSP) {
+                store = true;
+            } else if q == Q_REGISTER && form == C_MOVE_ADD && src2 != ZERO {
+                reg_add = true;
+                if (h & C_ADD_BIT) != 0 {
+                    src = rd;
+                }
+            } else {
+                break;
+            }
+        }
+        if after_first && store && src2 == RA {
+            record = first;
+        }
+        after_first = false;
+        if store {
+            continue;
+        }
+        if rd == FP
+            && !word
+            && !subtract
+            && ((reg_add && src == ZERO && src2 == SP) || (!reg_add && src == SP && imm == 0))
+        {
+            continue;
+        }
+        if rd == SP && src == SP && !word {
+            if reg_add {
+                if (known & wrapping_shl_u64(1, wrapping_u32(src2))) == 0 {
+                    return Option::None;
+                }
+                let amount = u64_at(in regs, src2);
+                imm = if subtract {
+                    wrapping_sub(0, amount)
+                } else {
+                    amount
+                };
+            }
+            if wrapping_i64(imm) >= 0 {
+                break;
+            }
+            let amount = wrapping_sub(0, imm);
+            if total == 0 {
+                first = amount;
+                after_first = true;
+            }
+            if add(total, amount) < total {
+                return Option::None;
+            }
+            total = add(total, amount);
+        } else if !reg_add
+            && rd != SP
+            && rd != ZERO
+            && rd != FP
+            && (known & wrapping_shl_u64(1, wrapping_u32(src))) != 0
+        {
+            let value = add(u64_at(in regs, src), imm);
+            let _ = regs.try_set(rd, if word { sign_word(value) } else { value });
+            known = known | wrapping_shl_u64(1, wrapping_u32(rd));
+        } else {
+            break;
+        }
+    }
+    if wrapping_sub(total, record) < layout {
+        return Option::None;
+    }
+    Option::Some(total)
+}

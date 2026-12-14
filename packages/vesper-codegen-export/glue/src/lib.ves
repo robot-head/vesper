@@ -220,6 +220,44 @@ fn count(inout b: Builder, inout m: Module, live: DataId, delta: i64) eff [Ffi[C
     ins_atomic_rmw(inout b, RMW_ADD, ty_i64(), mem_trusted(), address, d);
 }
 
+// A library publishes one total. A test JIT reads each counter separately
+// so a leak and an excess free cannot cancel one another.
+pub fn define_live_reader(
+    inout m: Module,
+    in ln: ChunkSeq[u8],
+    flags: u64
+) -> bool eff [Ffi[Cranelift]] {
+    let live = declare(inout m, in ln, linkage_export(), 0);
+    // The counters, looked up before the body (as `get_name` is).
+    let mut counters = ChunkSeq::new[u32]();
+    if (flags & F_SEQ_COUNTER) != 0 {
+        let c = bytes_of(in "vesper_seq_live");
+        let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
+        counters.push(d.id);
+    }
+    if (flags & F_BOX_COUNTER) != 0 {
+        let c = bytes_of(in "vesper_box_live");
+        let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
+        counters.push(d.id);
+    }
+    match begin(inout m, 0) {
+        Option::Some(b) => {
+            let mut fb = b;
+            let mut total = zero(inout fb);
+            for k in 0..counters.len() {
+                let id = counters.try_get(k).unwrap_or(0);
+                let data = import_data(inout fb, in m, DataId { id: id });
+                let address = ins_symbol_value(inout fb, ty_i64(), data);
+                let value = ins_atomic_load(inout fb, ty_i64(), mem_trusted(), address);
+                total = ins_iadd(inout fb, total, value);
+            }
+            ins_return1(inout fb, total);
+            finish(inout m, live, sink fb)
+        },
+        Option::None => false,
+    }
+}
+
 // The glue after the runtime prelude (`glue::define` from `box_alloc` on).
 fn glue(inout m: Module, in i: Iface, flags: u64) eff [Ffi[Cranelift]] {
     let alloc_name = bytes_of(in "vesper_box_alloc");
@@ -274,35 +312,7 @@ fn glue(inout m: Module, in i: Iface, flags: u64) eff [Ffi[Cranelift]] {
         Option::None => {},
     }
     let ln = name_of(in i, i.live);
-    let live = declare(inout m, in ln, linkage_export(), 0);
-    // The counters, looked up before the body (as `get_name` is).
-    let mut counters = ChunkSeq::new[u32]();
-    if (flags & F_SEQ_COUNTER) != 0 {
-        let c = bytes_of(in "vesper_seq_live");
-        let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
-        counters.push(d.id);
-    }
-    if (flags & F_BOX_COUNTER) != 0 {
-        let c = bytes_of(in "vesper_box_live");
-        let d = declare_data(inout m, in c.as_slice(), linkage_import(), true);
-        counters.push(d.id);
-    }
-    match begin(inout m, 0) {
-        Option::Some(b) => {
-            let mut fb = b;
-            let mut total = zero(inout fb);
-            for k in 0..counters.len() {
-                let id = counters.try_get(k).unwrap_or(0);
-                let data = import_data(inout fb, in m, DataId { id: id });
-                let address = ins_symbol_value(inout fb, ty_i64(), data);
-                let value = ins_atomic_load(inout fb, ty_i64(), mem_trusted(), address);
-                total = ins_iadd(inout fb, total, value);
-            }
-            ins_return1(inout fb, total);
-            finish(inout m, live, sink fb);
-        },
-        Option::None => {},
-    }
+    let _ = define_live_reader(inout m, in ln, flags);
     // Drop glue: declare every seq_handle type's function first, since types
     // may refer to each other (and to themselves) through boxes.
     // drops[d] is the function of decl d (0 when it is not a seq_handle).

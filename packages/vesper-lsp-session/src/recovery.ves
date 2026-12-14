@@ -4,68 +4,38 @@
 // sites and diagnostics of the damaged source; the repair
 // (@vesper/lsp-features' `lens_repair_bytes`) cuts each damaged function,
 // header or member and closes it, and names the regions it cut.
+use self::inventory::{
+    NONE64, NO_LIMIT_OVERRIDE, TABLES_OK, HEADER_STATUS, HEADER_DECLARATIONS, HEADER_SITES,
+    HEADER_LEAVES, HEADER_DIAGNOSTICS, HEADER_WORDS, LEAF_KIND, LEAF_START, LEAF_END, LEAF_WORDS,
+    DIAGNOSTIC_HEAD_WORDS, DIAGNOSTIC_CODE, DIAGNOSTIC_START, DIAGNOSTIC_END, DIAGNOSTIC_TEXT_LEN,
+    DECLARATION_WORDS, SITE_START, SITE_END, SITE_KIND, SITE_OPAQUE_LEXICAL, SITE_OPAQUE_MACRO,
+    SITE_OWNER, SPAN_WORDS, DECL_KIND, DECL_NAME_START, DECL_NAME_END, DECL_START, DECL_END,
+    DECL_STATUS, TABLE_FUNCTION, TABLE_STRUCT, TABLE_ENUM, TABLE_EFFECT, TABLE_IMPL, word_at,
+    diagnostics_at, next_site, declarations_at
+};
 use @vesper/front::{parse_editor_tables};
 use @vesper/lsp-features::{lens_repair_bytes};
 use self::lens::{put_word};
+use @vesper/front::kinds::{k_whitespace, k_comment, k_block_comment, k_eof, k_lower, k_upper};
+use @vesper/lsp-features::json::{put, put_string};
+use @vesper/lsp-features::recovery::{
+    recovery_gate, reason_name, UNAVAILABLE_WORDS, U_REASON, U_START, U_END, SITE_OPAQUE,
+    SITE_PLAIN, TOKEN_TRIVIA, TOKEN_IDENTIFIER, TOKEN_OTHER, STATUS_COMPLETE
+};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use self::publish::{put_parse_code};
+use self::lens::{repaired_notices};
+use self::unavailable::{put_span};
 
 const WORD_BYTES: u64 = 8;
-const NONE64: u64 = 18446744073709551615;
 const NEWLINE: u8 = 10;
 const TAB: u8 = 9;
 const ZERO_DIGIT: u8 = 48;
 const NINE_DIGIT: u8 = 57;
 const DECIMAL: u64 = 10;
-const NO_LIMIT_OVERRIDE: u64 = 0;
 const BYTE_MASK: u64 = 255;
 const BYTE_BITS: u32 = 8;
 
-// The tables' header: the status word (0 when the recovery parse produced
-// them), the counts of declarations and sites, then the tree report's counts
-// of leaves, nodes and diagnostics.
-const TABLES_OK: u64 = 0;
-const HEADER_STATUS: u64 = 0;
-const HEADER_DECLARATIONS: u64 = 1;
-const HEADER_SITES: u64 = 2;
-const HEADER_LEAVES: u64 = 3;
-const HEADER_NODES: u64 = 4;
-const HEADER_DIAGNOSTICS: u64 = 5;
-const HEADER_WORDS: u64 = 6;
-const LEAF_WORDS: u64 = 4;
-const NODE_WORDS: u64 = 4;
-const DIAGNOSTIC_HEAD_WORDS: u64 = 4;
-// A diagnostic row: code, start, end, then the length of its text.
-const DIAGNOSTIC_START: u64 = 1;
-const DIAGNOSTIC_END: u64 = 2;
-const DIAGNOSTIC_TEXT_LEN: u64 = 3;
-const DECLARATION_WORDS: u64 = 12;
-const SITE_HEAD_WORDS: u64 = 4;
-// A site row: start, end, kind, owner; then the receiver root's words.
-const SITE_START: u64 = 0;
-const SITE_END: u64 = 1;
-const SITE_OWNER: u64 = 3;
-// A projection is a start and an end.
-const PROJECTION_WORDS: u64 = 2;
-// A diagnostic span in the repair input: start and end.
-const SPAN_WORDS: u64 = 2;
-const SITE_ROOT_ABSENT_WORDS: u64 = 1;
-const SITE_ROOT_HEAD_WORDS: u64 = 3;
-
-// A declaration's columns in the tables: kind, name span, span, header, body
-// and green spans, then its status.
-const DECL_KIND: u64 = 0;
-const DECL_NAME_START: u64 = 1;
-const DECL_NAME_END: u64 = 2;
-const DECL_START: u64 = 3;
-const DECL_END: u64 = 4;
-const DECL_STATUS: u64 = 11;
-
-// The recovery parse's declaration kinds, and the numbering the repair
-// reads (`DeclarationKind`).
-const TABLE_FUNCTION: u64 = 0;
-const TABLE_STRUCT: u64 = 1;
-const TABLE_ENUM: u64 = 2;
-const TABLE_EFFECT: u64 = 3;
-const TABLE_IMPL: u64 = 5;
 const REPAIR_OTHER: u64 = 0;
 const REPAIR_FUNCTION: u64 = 1;
 const REPAIR_IMPL: u64 = 2;
@@ -127,10 +97,6 @@ pub struct Repaired {
     text: String
 }
 
-fn word_at(in rows: ChunkSeq[u64], i: u64) -> u64 {
-    rows.try_get(i).unwrap_or(0)
-}
-
 fn repair_kind(table_kind: u64) -> u64 {
     if table_kind == TABLE_FUNCTION {
         REPAIR_FUNCTION
@@ -155,18 +121,13 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
     }
     let declarations = word_at(in rows, HEADER_DECLARATIONS);
     let sites = word_at(in rows, HEADER_SITES);
-    let leaves = word_at(in rows, HEADER_LEAVES);
-    let nodes = word_at(in rows, HEADER_NODES);
     let diagnostics = word_at(in rows, HEADER_DIAGNOSTICS);
     if diagnostics > EDITOR_MAX_DIAGNOSTICS {
         return Option::None;
     }
     let mut input = ChunkSeq::new[u8]();
     // The diagnostics' spans come first in the tables, the declarations after.
-    let mut at = wrapping_add(
-        HEADER_WORDS,
-        wrapping_add(wrapping_mul(leaves, LEAF_WORDS), wrapping_mul(nodes, NODE_WORDS))
-    );
+    let mut at = diagnostics_at(in rows);
     let mut spans = ChunkSeq::new[u64]();
     for _ in 0..diagnostics {
         spans.push(word_at(in rows, wrapping_add(at, DIAGNOSTIC_START)));
@@ -196,18 +157,7 @@ fn repair_input(in source: Str, in rows: ChunkSeq[u64]) -> Option[ChunkSeq[u8]] 
         put_word(inout input, word_at(in rows, wrapping_add(at, SITE_OWNER)));
         put_word(inout input, word_at(in rows, wrapping_add(at, SITE_START)));
         put_word(inout input, word_at(in rows, wrapping_add(at, SITE_END)));
-        let root = word_at(in rows, wrapping_add(at, SITE_HEAD_WORDS));
-        if root == NONE64 {
-            at = wrapping_add(at, wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_ABSENT_WORDS));
-        } else {
-            at = wrapping_add(
-                at,
-                wrapping_add(
-                    wrapping_add(SITE_HEAD_WORDS, SITE_ROOT_HEAD_WORDS),
-                    wrapping_mul(root, PROJECTION_WORDS)
-                )
-            );
-        }
+        at = next_site(in rows, at);
     }
     put_word(inout input, diagnostics);
     for i in 0..diagnostics {
@@ -316,6 +266,15 @@ fn region_row(
 // repair pass separately from a missing or malformed answer.
 pub fn repaired_view(in source: Str, inout reason: ChunkSeq[u8]) -> Option[Repaired] {
     let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    let mut reason = ChunkSeq::new[u8]();
+    repair_view(in source, in rows, inout reason)
+}
+
+fn repair_view(
+    in source: Str,
+    in rows: ChunkSeq[u64],
+    inout reason: ChunkSeq[u8]
+) -> Option[Repaired] {
     let input = repair_input(in source, in rows)?;
     let dump = lens_repair_bytes(in input.as_slice());
     let bytes = dump.as_slice();
@@ -370,4 +329,188 @@ pub fn repaired_view(in source: Str, inout reason: ChunkSeq[u8]) -> Option[Repai
         }
         at = wrapping_add(stop, 1);
     }
+}
+
+fn token_class(kind: u8) -> u64 {
+    if kind == k_whitespace()
+        || kind == k_comment()
+        || kind == k_block_comment()
+        || kind == k_eof()
+    {
+        TOKEN_TRIVIA
+    } else if kind == k_lower() || kind == k_upper() {
+        TOKEN_IDENTIFIER
+    } else {
+        TOKEN_OTHER
+    }
+}
+
+// The recovery snapshot is constructed locally from this source. Supply its
+// digest, and let the gate independently rehash and verify its identity.
+const DIGEST_BYTES: u64 = 32;
+const GATE_BLOCKED: u8 = 66;
+const GATE_OPEN: u8 = 79;
+
+fn gate_input(
+    in source: Str,
+    in rows: ChunkSeq[u64],
+    inout gate: ChunkSeq[u8],
+    inout fields: ChunkSeq[u8]
+) -> u64 {
+    put_word(inout gate, source.len());
+    gate.extend(in source.as_bytes());
+    digest_bytes(blake3(in source.as_bytes()), inout gate);
+    put_word(inout gate, 0);
+    for _ in 0..DIGEST_BYTES {
+        gate.push(0);
+    }
+    let count = word_at(in rows, HEADER_DIAGNOSTICS);
+    put_word(inout gate, count);
+    fields.truncate(0);
+    put_word(inout fields, count);
+    let mut at = diagnostics_at(in rows);
+    for _ in 0..count {
+        let start = word_at(in rows, wrapping_add(at, DIAGNOSTIC_START));
+        let end = word_at(in rows, wrapping_add(at, DIAGNOSTIC_END));
+        let len = word_at(in rows, wrapping_add(at, DIAGNOSTIC_TEXT_LEN));
+        let before = fields.len();
+        put_parse_code(
+            inout fields,
+            wrapping_u8(word_at(in rows, wrapping_add(at, DIAGNOSTIC_CODE)))
+        );
+        put_word(inout gate, wrapping_sub(wrapping_sub(fields.len(), before), WORD_BYTES));
+        put_word(inout gate, len);
+        put_word(inout gate, start);
+        put_word(inout gate, end);
+        put_word(inout gate, 0); // related
+        put_word(inout gate, 0); // help
+        put_word(inout gate, 0); // help length
+        put_word(inout fields, len);
+        at = wrapping_add(at, DIAGNOSTIC_HEAD_WORDS);
+        for i in 0..len {
+            fields.push(wrapping_u8(word_at(in rows, wrapping_add(at, i))));
+        }
+        at = wrapping_add(at, len);
+        put_word(inout fields, start);
+        put_word(inout fields, end);
+        put_word(inout fields, 0);
+        put_word(inout fields, 0);
+    }
+    let declarations_at = at;
+    let declarations = word_at(in rows, HEADER_DECLARATIONS);
+    put_word(inout gate, declarations);
+    for _ in 0..declarations {
+        let name = word_at(in rows, wrapping_add(at, DECL_NAME_START));
+        put_word(inout gate, word_at(in rows, wrapping_add(at, DECL_KIND)));
+        put_word(inout gate, word_at(in rows, wrapping_add(at, DECL_STATUS)));
+        put_word(inout gate, word_at(in rows, wrapping_add(at, DECL_START)));
+        put_word(inout gate, word_at(in rows, wrapping_add(at, DECL_END)));
+        put_word(inout gate, if name == NONE64 { 0 } else { 1 });
+        put_word(inout gate, name);
+        put_word(inout gate, word_at(in rows, wrapping_add(at, DECL_NAME_END)));
+        at = wrapping_add(at, DECLARATION_WORDS);
+    }
+    let sites = word_at(in rows, HEADER_SITES);
+    put_word(inout gate, sites);
+    for _ in 0..sites {
+        let kind = word_at(in rows, wrapping_add(at, SITE_KIND));
+        let owner = word_at(in rows, wrapping_add(at, SITE_OWNER));
+        put_word(
+            inout gate,
+            if kind == SITE_OPAQUE_MACRO || kind == SITE_OPAQUE_LEXICAL {
+                SITE_OPAQUE
+            } else {
+                SITE_PLAIN
+            }
+        );
+        put_word(inout gate, if owner == NONE64 { 0 } else { 1 });
+        put_word(inout gate, owner);
+        put_word(inout gate, word_at(in rows, wrapping_add(at, SITE_START)));
+        put_word(inout gate, word_at(in rows, wrapping_add(at, SITE_END)));
+        at = next_site(in rows, at);
+    }
+    let leaves = word_at(in rows, HEADER_LEAVES);
+    put_word(inout gate, leaves);
+    for i in 0..leaves {
+        let leaf = wrapping_add(HEADER_WORDS, wrapping_mul(i, LEAF_WORDS));
+        put_word(
+            inout gate,
+            token_class(wrapping_u8(word_at(in rows, wrapping_add(leaf, LEAF_KIND))))
+        );
+        put_word(inout gate, word_at(in rows, wrapping_add(leaf, LEAF_START)));
+        put_word(inout gate, word_at(in rows, wrapping_add(leaf, LEAF_END)));
+    }
+    declarations_at
+}
+
+// Publish from the recovery snapshot only. A checked snapshot never gets
+// replaced by a repaired view.
+pub fn recovery_payload(
+    in uri: Slice[u8],
+    in source: Str,
+    inout gate: ChunkSeq[u8],
+    inout count: u64,
+    inout fields: ChunkSeq[u8],
+    inout metadata: ChunkSeq[u8],
+    inout notices: ChunkSeq[u8]
+) -> bool {
+    let rows = parse_editor_tables(in source, NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK {
+        return false;
+    }
+    count = word_at(in rows, HEADER_DIAGNOSTICS);
+    if count == 0 || count > EDITOR_MAX_DIAGNOSTICS {
+        return false;
+    }
+    let declarations_at = gate_input(in source, in rows, inout gate, inout fields);
+    let mut verdict = ChunkSeq::new[u8]();
+    let mut unavailable = ChunkSeq::new[u64]();
+    recovery_gate(inout verdict, inout unavailable, in gate.as_slice(), 0);
+    let status = verdict.try_get(0).unwrap_or(0);
+    if status == GATE_OPEN {
+        // Complete components require scoped analysis before publication.
+        for i in 0..word_at(in rows, HEADER_DECLARATIONS) {
+            let base = wrapping_add(declarations_at, wrapping_mul(i, DECLARATION_WORDS));
+            if word_at(in rows, wrapping_add(base, DECL_STATUS)) == STATUS_COMPLETE {
+                return false;
+            }
+        }
+    } else if status != GATE_BLOCKED {
+        return false;
+    }
+    put(inout metadata, in "{\"analyzed_functions\":[],\"lens\":");
+    let mut reason = ChunkSeq::new[u8]();
+    match repair_view(in source, in rows, inout reason) {
+        Option::Some(repaired) => {
+            if !repaired_notices(in uri, in source, in repaired, inout notices, inout metadata) {
+                return false;
+            }
+        },
+        Option::None => {
+            if reason.len() == 0 {
+                return false;
+            }
+            put(inout metadata, in "{\"reason\":");
+            put_string(inout metadata, in reason.as_slice());
+            put(inout metadata, in ",\"status\":\"unavailable\"}");
+        },
+    }
+    put(inout metadata, in ",\"scope\":\"independent_functions\",\"unavailable\":[");
+    for i in 0..(unavailable.len() / UNAVAILABLE_WORDS) {
+        let base = wrapping_mul(i, UNAVAILABLE_WORDS);
+        if i > 0 {
+            put(inout metadata, in ",");
+        }
+        put(inout metadata, in "{\"reason\":\"");
+        put(inout metadata, in reason_name(word_at(in unavailable, wrapping_add(base, U_REASON))));
+        put(inout metadata, in "\",\"span\":");
+        put_span(
+            inout metadata,
+            word_at(in unavailable, wrapping_add(base, U_START)),
+            word_at(in unavailable, wrapping_add(base, U_END))
+        );
+        put(inout metadata, in "}");
+    }
+    put(inout metadata, in "]}");
+    true
 }

@@ -1,0 +1,2582 @@
+"""Exercise the shipped CLI's E5 command and target boundaries."""
+
+load("./bounded-stdio.axl", "bounded_run", "utf8")
+load("./lib/binary-fixture.axl", "write_bytes")
+load("./lib/lsp-fixture.axl", "decode_frames", "frame", "notice", "request")
+load("./lib/process.axl", "capture", "check", "root_path", "scratch_dir")
+load("./lib/strict-json.axl", "decode_list", "decode_object")
+
+_HELLO = "crates/vesper-port-harness/tests/stage2_executable/hello/src/lib.ves"
+_MACRO = "tests/fixtures/source_macros/keep.ves"
+_FORGE_GRAPH = "vesper.forge.compiler-authority/1:"
+_BPF_FIXTURES = "tests/fixtures/ebpf_backend/"
+_WASM_FIXTURES = "tests/fixtures/wasm_backend/"
+_WASI_TARGET = "wasm32-wasip2"
+_INVALID_REQUEST = -32600
+_INVALID_PARAMS = -32602
+_CONTENT_MODIFIED = -32801
+_ANALYSIS_UNAVAILABLE = -32003
+_TIMEOUT = 300
+# The compiler's complete dependency graph takes several typing passes.
+_SELF_CHECK_TIMEOUT = 3600
+# Leave room for memory64 to grow in place during a full compiler check.
+# Copying the old mapping on growth can exceed the 16 GiB builder limit.
+_GIB = 1024 * 1024 * 1024
+_GROWTH_RESERVATION_BYTES = 12 * _GIB
+_SELF_CHECK_PACKAGES = [
+    ("packages/vesper-ebpf-load", 6 * _GIB),
+    ("packages/vesper-codegen-scalar/emit", 8 * _GIB),
+    ("packages/vesper-cli", 16 * _GIB),
+]
+_SMALL_MODULE_LIMIT = 1408 * 1024 * 1024
+_OUTPUT_LIMIT = 1024 * 1024
+_ELF_TYPE = 16
+_ELF_MACHINE = 18
+_ELF_ENTRY = 24
+_RELOCATABLE = 1
+_EXECUTABLE = 2
+_X86_64 = 62
+_LINUX_TARGET = "x86_64-unknown-linux-gnu"
+_ARM_LINUX_TARGET = "aarch64-unknown-linux-gnu"
+_WINDOWS_TARGET = "x86_64-pc-windows-msvc"
+_MACOS_TARGET = "aarch64-apple-darwin"
+_BPF = 247
+_RISCV = 243
+_AARCH64 = 183
+_BOARDS = [
+    ("riscv64imac-unknown-none-elf", _RISCV, 0x80000000),
+    ("aarch64-unknown-none", _AARCH64, 0x40080000),
+]
+_BOOT_TIMEOUT = 15
+_EXIT_ABORT = 3
+_ABORT = "tests/fixtures/freestanding/abort.ves"
+_ABORT_PREFIX = "vesper: abort: unhandled Fail[%s] pc=0x"
+_BLAKE3_HEX_DIGITS = 64
+_HEX_WORD_DIGITS = 16
+_ABORT_CAUSES = {_RISCV: "0000000000000002", _AARCH64: "0000000002000000"}
+_ELF_HALF_BYTES = 2
+_ELF_ADDRESS_BYTES = 8
+_BYTE_RADIX = 256
+_FACTS = "vesper.tool-facts/1"
+_FUEL = "1000"
+_UNIT_FUEL = "4000000"
+_PROGRAM_RESULT = 14
+_TYPE_ERROR = "E0200"
+_UNKNOWN_FIELD = "E0202"
+_NOT_CALLABLE = "E0206"
+_UNKNOWN_TYPE = "E0101"
+_UNKNOWN_ROW = "E0406"
+_UNSATISFIED_BOUND = "E0608"
+_AMBIGUOUS_IMPL = "E0609"
+_SHARED_MUTATION = "E0307"
+_SLICE_ARGUMENT_ERROR = "E1521"
+_EXECUTABLE_MODE = 0o700
+
+def _expect(value, wanted, label):
+    if value != wanted:
+        fail("%s expected %s, got %s" % (label, wanted, value))
+
+def _run(ctx, driver, args, stdin = None, success = True, exit_code = None, diagnostic = None, timeout = _TIMEOUT):
+    # Keep progress messages out of diagnostic comparisons on both hosts.
+    if args and args[0] == "build":
+        args = ["build", "--simple"] + args[1:]
+    result = bounded_run(
+        ctx, driver.root, driver.work, driver.binary, driver.prefix + args,
+        timeout = timeout, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT,
+        input = stdin, label = " ".join(args),
+    )
+    if exit_code != None:
+        _expect(result.code, exit_code, "vesper " + " ".join(args) + " " + utf8(result.stderr))
+    elif (result.code == 0) != success:
+        fail("vesper %s exited %d\n%s\n%s" % (" ".join(args), result.code, utf8(result.stderr), utf8(result.stdout)))
+    if diagnostic != None:
+        _expect(utf8(result.stderr).strip().endswith("vesper: " + diagnostic), True, utf8(result.stderr))
+    return result.stdout
+
+def _file(ctx, driver, name, text):
+    ctx.std.fs.write(driver.work + "/" + name, text)
+    return driver.tmp + "/" + name
+
+def _named_cases(ctx, driver):
+    path = _file(ctx, driver, "cases.ves", """fn __vesper_test_case_0() -> bool { false }
+test {
+    // @case one(1, 2)
+    @case(two(2, 3))
+    fn test_successor(n: i64, expected: i64) -> bool {
+        wrapping_add(n, 1) == expected
+    }
+}
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json"])))
+    _expect([(t["name"], t["line"], t["result"]) for t in report["files"][0]["tests"]], [
+        ("test_successor::one", 3, "true"),
+        ("test_successor::two", 4, "true"),
+    ], "named rows in source order and reserved wrapper")
+    _file(ctx, driver, "cases.ves", """@case(one(1))
+@case(two(2))
+fn test_one(n: i64) -> bool { n == 1 }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json"], success = False)))
+    _expect((report["total"], report["failed"]), (2, 1), "named failure")
+    selected = decode_object(utf8(_run(ctx, driver, ["test", path, "--filter", "::one", "--json"])))
+    _expect((selected["total"], selected["failed"]), (1, 0), "named filter")
+    for text, error in [
+        ("""@case(one(1))
+@case(one(2))
+fn test_one(n: i64) -> bool { n == 1 }
+""", "2:1: duplicate test case 'test_one::one'"),
+        ("""// @case extra(1); false; test_one(1)
+fn test_one(n: i64) -> bool { n == 1 }
+""", "1:1: test_one::extra: expected a single argument list"),
+        ("""// @case bad_syntax(,)
+fn test_one(n: i64) -> bool { n == 1 }
+""", "1:1: test_one::bad_syntax: 1 syntax error(s); first: E0002 expected expression"),
+    ]:
+        _file(ctx, driver, "cases.ves", text)
+        report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json"], success = False)))
+        _expect(report["files"][0]["error"], error, "invalid case")
+    _file(ctx, driver, "cases.ves", """fn test_token() -> bool { "@case".len() == 5 }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json"])))
+    _expect(report["total"], 1, "literal case marker")
+    ctx.std.fs.create_dir_all(driver.work + "/cases/src")
+    _file(ctx, driver, "cases/Loom.toml", "[package]\nname = \"@test/arguments\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    _file(ctx, driver, "cases/src/arguments.ves", "pub fn arg() -> bool { true }\n")
+    module = _file(ctx, driver, "cases/src/suite.ves", """use self::arguments::arg as __vesper_test_case_0;
+// @case imported(__vesper_test_case_0())
+fn test_value(value: bool) -> bool { value }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", driver.tmp + "/cases", "--json"])))
+    _expect([(f["file"], f["tests"][0]["name"]) for f in report["files"]], [("src/suite.ves", "test_value::imported")], "imported argument")
+    _file(ctx, driver, "cases/src/suite.ves", """use self::arguments::arg as __vesper_test_case_0;
+// @case imported(__vesper_test_case_0())
+fn test_value(value: i64) -> bool { value == 1 }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", module, "--json"], success = False)))
+    _expect(report["files"][0]["error"], "2:1: test_value::imported: 1 semantic error(s); first: E0200 expected i64, found bool", "case error location")
+    for root, cases, files in [
+        ("packages/vesper-std/fmt", 90, 2),
+        ("packages/vesper-std/collections", 71, 5),
+        ("packages/vesper-std/sugar", 7, 1),
+        ("crates/vesper-prism-h3/vesper", 22, 1),
+    ]:
+        package = decode_object(utf8(_run(ctx, driver, ["test", root, "--no-cache", "--json", "--fuel", _UNIT_FUEL])))
+        _expect((package["total"], package["failed"], len(package["files"])), (cases, 0, files), root)
+    for label, source in [
+        ("hash", """fn hash_of[T: Hash](in t: T) -> u64 { t.hash() }
+test {
+    fn test_hash() -> bool {
+        let key: u64 = 42;
+        key.hash() == hash_of(in key)
+    }
+}
+"""),
+        ("telemetry", """fn hash_of[T: Hash](in t: T) -> u64 { t.hash() }
+copy struct TraceCount { count: u64 }
+impl Telemetrable for TraceCount {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.count) }
+}
+test {
+    fn test_telemetry() -> bool {
+        let t = TraceCount { count: 42 };
+        match t.telemetry_attr() { TelemetryAttr::Count(x) => x == 42, _ => false }
+    }
+}
+"""),
+    ]:
+        _file(ctx, driver, "cases.ves", source)
+        report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json", "--no-cache"])))
+        _expect((report["total"], report["failed"]), (1, 0), "Pact call to " + label)
+    ctx.std.io.stdout.write("Passed named unit cases and wrapper validation\n")
+
+def _negative_cases(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/negative/src")
+    _file(ctx, driver, "negative/Loom.toml", """[package]
+name = "@test/arguments"
+version = "0.1.0"
+edition = "2026"
+""")
+    _file(ctx, driver, "negative/src/arguments.ves", """pub linear struct Tx { id: i64 }
+pub fn boundary() -> i64 { 5 }
+""")
+    _file(ctx, driver, "negative/src/a.ves", """test {
+    use self::arguments::boundary;
+    fn test_boundary() -> bool { boundary() == 5 }
+}
+""")
+    _file(ctx, driver, "negative/src/b.ves", """test {
+    use self::arguments::{Tx, boundary};
+    // @case present(5)
+    fn test_sample(value: i64) -> bool { boundary() == value }
+
+    @test(expect_error = E0302, primary = "tx", related = "linear binding introduced here")
+    fn negative() -> i64 { let tx = Tx { id: boundary() }; 0 }
+}
+""")
+    _file(ctx, driver, "negative/src/c.ves", """test {
+    @test(expect_error = E0200)
+    fn negative() -> bool { 42 }
+}
+""")
+    package = driver.tmp + "/negative"
+    report = decode_object(utf8(_run(ctx, driver, ["test", package, "--no-cache", "--json"])))
+    _expect((report["total"], report["failed"]), (4, 0), "isolated package tests")
+    results = [(f["file"], t["message"]) for f in report["files"] for t in f["tests"] if t["engine"] == "checker"]
+    _expect(results, [("src/b.ves", "matched E0302"), ("src/c.ves", "matched E0200")], "same negative name in different modules")
+    report = decode_object(utf8(_run(ctx, driver, ["test", package + "/src/a.ves", "--no-cache", "--json"])))
+    _expect((report["total"], report["failed"]), (1, 0), "negative tests in unselected modules")
+    path = _file(ctx, driver, "wrong-expected.ves", """@test(expect_error = E0200)
+fn missing() -> bool { false }
+@test(expect_error = E0302)
+fn different() -> bool { 1 }
+@test(expect_error = E0200, primary = "false")
+fn span() -> bool { 1 }
+@test(expect_error = E0200, message = "no match")
+fn message() -> bool { 1 }
+@test(expect_error = E0200, related = "bad")
+fn related() -> bool { 1 }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", path, "--no-cache", "--json"], success = False)))
+    _expect([t["message"] for t in report["files"][0]["tests"]], [
+        "NoDiagnostics",
+        "CodeMismatch { expected: \"E0302\", observed_codes: [\"E0200\", \"E0200\"] }",
+        "PrimarySpanMismatch { code: \"E0200\", expected_primary: \"false\", observed_primary: \"1\" }",
+        "MessageMismatch { code: \"E0200\", expected_message: \"no match\", observed_messages: [\"expected bool, found integer literal 1\", \"expected bool, found integer literal 1\"] }",
+        "RelatedSpanMismatch { code: \"E0200\", expected_related: \"bad\", observed_related: [] }",
+    ], "failed diagnostic expectations")
+
+def _forge_lean(ctx, driver):
+    path = "tests/fixtures/source_macros/addone.ves"
+    expected = decode_object(utf8(_run(ctx, driver, ["forge", "check", path])))["provenance"]
+    name = "/provenance.json"
+    args = ["forge", "lean", path, "--provenance", driver.tmp + name]
+    text = utf8(_run(ctx, driver, args))
+    manifest = ctx.std.fs.read_to_string(driver.work + name)
+    _expect(decode_object(manifest), expected, "Forge check and Lean provenance")
+    digest = expected["functions"][0]["digest"]
+    for symbol, value in [("$block_main_0", digest), ("main", digest), ("vesper", expected["digest"])]:
+        marker = 'def «%s$macro_provenance»  : _root_.«String» := "%s"' % (symbol, value)
+        _expect(marker in text, True, "Lean marker for " + symbol)
+    _expect(utf8(_run(ctx, driver, args, exit_code = 1)), "", "existing manifest prevents Lean output")
+    _expect(ctx.std.fs.read_to_string(driver.work + name), manifest, "existing manifest intact")
+    _expect(utf8(_run(ctx, driver, ["forge", "lean", path])), text, "same markers without file")
+    migrated = utf8(_run(ctx, driver, ["forge", "migrate", "tests/fixtures/source_macros/literal_context.ves"]))
+    _expect('rule (literal!()) => {' in migrated, True, "nullary macro migration")
+    _expect('ignore("🦀 $ghost keep!(999)")' in migrated, True, "quoted macro syntax stays literal")
+    _expect('/* unknown!(0) */ literal!()' in migrated, True, "migration preserves call-site comments")
+    pairs = _file(ctx, driver, "migrate-pair.ves", """macro pair($first: expr, $second: expr) -> expr {
+    quote { ($first, $second) }
+}
+fn left(sink word: String) -> (String, i64) { pair!(word, 2) }
+fn right(sink word: String) -> (i64, String) { pair!(2, (word)) }
+fn both(sink a: String, sink b: String) -> (String, String) { pair!(a,b) }
+fn main() -> (i64, i64) { pair!(1,2) }
+""")
+    migrated = utf8(_run(ctx, driver, ["forge", "migrate", pairs]))
+    _expect(migrated, """sugar pair: call {
+    rule (pair!(sink $first:place, sink $second:place)) => { ($first, $second) }
+    rule (pair!(sink $first:place, $second:expr_syntax)) => { ($first, $second) }
+    rule (pair!($first:expr_syntax, sink $second:place)) => { ($first, $second) }
+    rule (pair!($first:expr_syntax, $second:expr_syntax)) => { ($first, $second) }
+}
+fn left(sink word: String) -> (String, i64) { pair!(sink word, 2) }
+fn right(sink word: String) -> (i64, String) { pair!(2, sink (word)) }
+fn both(sink a: String, sink b: String) -> (String, String) { pair!(sink a,sink b) }
+fn main() -> (i64, i64) { pair!(1,2) }
+""", "migration variants follow actual moves")
+    comments = _file(ctx, driver, "migrate-comments.ves", """macro /* head */ keep($x: expr) -> expr {
+    // keep this
+    quote { $x } /* tail */
+}
+fn main() -> i64 { keep!(2) }
+""")
+    migrated = utf8(_run(ctx, driver, ["forge", "migrate", comments]))
+    _expect(migrated, """/* head */
+// keep this
+sugar keep: call {
+    rule (keep!($x:expr_syntax)) => { $x }
+}
+/* tail */
+
+fn main() -> i64 { keep!(2) }
+""", "migration preserves definition comments")
+    ctx.std.io.stdout.write("Checked Forge migration, Lean markers and exclusive provenance output\n")
+
+def _forge_sugar(ctx, driver):
+    # Both orders of call and infix expansion must retain the literal's source.
+    for source, original, expanded, digest in [
+        ("""sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }
+sugar select: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { $b } }
+fn main() -> i64 { keep!(0 .+ 42) }
+""", "5d5d57a40b15f56bd62a6432c51723878965d1c2aef2a9be0183bcad9f5f9a5c", "ba645a85254e6bc02336a7a596f74fe08ebe8d1e58fa59ccdb7736c84bda2b27", "d6e88ed2bd9df70382563c3208409de3a6a49bb32433792312c614c429ac21f1"),
+        ("""sugar keep: call { rule (keep!($x:expr_syntax)) => { $x } }
+sugar select: infix(`.+`, additive, left) { rule ($a:expr .+ $b:expr) => { keep!($b) } }
+fn main() -> i64 { 0 .+ 42 }
+""", "2a1face6e252dc6f2d8a4a4b20c491862b35659637a7c3e5fbdb5d044acbacf1", "5f35866feefb9a409cf7edc6586d48f211e950b836007f5c747290e5488e50f3", "a0b30f990d484fa5c23fb8f69a4d2088e4d85343183b6e1738f34a02df1b24ad"),
+    ]:
+        path = _file(ctx, driver, "nested-sugar.ves", source)
+        report = decode_object(utf8(_run(ctx, driver, ["forge", "check", path])))
+        _expect(report["source_blake3"], original, "sugar source")
+        _expect(report["expanded_blake3"], expanded, "sugar expansion")
+        _expect(report["provenance"]["digest"], digest, "sugar provenance")
+        _expect(utf8(_run(ctx, driver, ["forge", "expand", path])), report["expanded_source"], "expanded text")
+        literal = False
+        for entry in report["source_map"]:
+            span = entry["original"]
+            if entry["kind"] == "source" and source[span["start"]:span["end"]] == "42":
+                literal = True
+                _expect(entry["macro"], None, "sugar source origin")
+        _expect(literal, True, "literal maps back to caller")
+        _expect(utf8(_run(ctx, driver, ["run", path])).strip(), "42", "nested sugar")
+    ctx.std.io.stdout.write("Checked both orders of call and infix sugar expansion\n")
+
+def _sugar_rules(ctx, driver):
+    # One expression used twice still executes its inout call only once.
+    # Nested cleanups split the inner rule into disjoint source ranges.
+    for source, expected in [
+        ("""sugar twice: expr {
+    rule (twice $x:expr $body:block) => { wrapping_add($x, $x) }
+}
+fn tick(inout calls: i64) -> i64 {
+    calls = wrapping_add(calls, 1);
+    calls
+}
+fn main() -> i64 {
+    let mut calls: i64 = 0;
+    let value = twice tick(inout calls) {};
+    wrapping_add(wrapping_mul(calls, 10), value)
+}
+""", "12"),
+        ("""sugar defer:stmt {
+ rule (defer $cleanup:block $..rest:scope) => {{
+     let exit = $..rest;
+     $cleanup;
+     exit.resume()
+ }}
+}
+fn f(inout n:i64,x:Option[i64])->Option[i64] {
+ defer {n=wrapping_add(wrapping_mul(n,10),1);}
+ defer {n=wrapping_add(wrapping_mul(n,10),2);}
+ loop {let v=x?; return Some(wrapping_add(v,1));}
+}
+fn main()->i64 {
+ let mut n:i64=0;
+ let a=f(inout n,Some(3));
+ let b=f(inout n,None);
+ match a { Some(4) => match b { None => n, Some(_) => 0, }, _ => 0, }
+}
+""", "2121"),
+    ]:
+        path = _file(ctx, driver, "scope.ves", source)
+        _expect(utf8(_run(ctx, driver, ["run", path])).strip(), expected, "sugar execution")
+    for source, code, call, message in [
+        ("effect Log { fn event(); } fn helper() eff [Log] { Log::event(); } sugar emit:expr { rule (emit $b:block) => { helper() } } fn main() eff [Log] { emit {} }", "E0144", "emit {}", "sugar rule introduces effect 'Log' outside its declared emits row"),
+        ("fn change(inout n:i64){n=1;} sugar alter:expr {rule(alter $p:place $b:block)=>{change($p)}} fn main(){let mut n=0;alter n {} }", "E0143", "alter n {}", "sugar rule requests Inout access to a caller place passed as In"),
+        ("sugar clear_seq:expr {rule(clear_seq $p:place $b:block)=>{$p.clear()}} fn main(){let mut xs = ChunkSeq::new[i64](); clear_seq xs {}}", "E0143", "clear_seq xs {}", "sugar rule requests Inout access to a caller place passed as In"),
+    ]:
+        path = _file(ctx, driver, "denied-rule.ves", source)
+        diagnostics = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], exit_code = 1)))
+        _expect(len(diagnostics), 1, code)
+        row = diagnostics[0]
+        _expect((row["code"], row["message"]), (code, message), "sugar policy")
+        span = row["span"]
+        _expect(source[span["start"]:span["end"]], call, "original call")
+        rule = row["related"][0]["span"]
+        _expect(source[rule["start"]:rule["end"]].startswith("rule"), True, "original rule")
+    for source in [
+        "effect Log { fn event(); } fn helper() eff [Log] { Log::event(); } sugar emit:expr emits eff [Log] { rule (emit $b:block) => { helper() } } fn main() eff [Log] { emit {} }",
+        "effect Log { fn event(); } fn helper() eff [Log] { Log::event(); } sugar emit:expr { rule (emit $b:block) => { $b } } fn main() eff [Log] { emit { helper() } }",
+        "fn change(inout n:i64){n=1;} sugar alter:expr {rule(alter inout $p:place $b:block)=>{change(inout $p)}} fn main(){let mut n=0;alter inout n {} }",
+        "sugar clear_seq:expr {rule(clear_seq inout $p:place $b:block)=>{$p.clear()}} fn main(){let mut xs = ChunkSeq::new[i64](); clear_seq inout xs {}}",
+    ]:
+        path = _file(ctx, driver, "allowed-rule.ves", source)
+        _expect(utf8(_run(ctx, driver, ["check", path, "--json"])).strip(), "[]", "permitted sugar")
+    ctx.std.io.stdout.write("Passed sugar call permissions, scope exits and evaluation order\n")
+
+def _forge_authority(ctx, driver):
+    # Source header digests taken from the reference CLI. Type declarations
+    # contribute to the identity without shifting the function numbers.
+    for path, expected in [
+        ("tests/fixtures/source_macro_tuples/singleton.ves", "5ffd1ab8bced4edb674e4711b655a60fc44f6b0c478dea0fa767c81b32eb0390"),
+        ("tests/fixtures/source_macro_tuples/nested_slot.ves", "debad6233d54ce84fac1544aa8e7e86a3c8011f448ec2cec3ff0d3ebe46dde3a"),
+        ("tests/fixtures/source_macro_tuples/linear_consume.ves", "c7f91487dcc1ce3a724de655e12d6f36b24497f5b4dfbf948fae8313d6a5c184"),
+        ("tests/fixtures/source_macro_parameters/linear_consume.ves", "7a944a64fea61dd19262e9ddd9a064e84a501171a34dd4d3d6fd72a649a51294"),
+        ("tests/fixtures/source_macro_parameters/self_parameter.ves", "d8b6f88007de48bf465efd7c4f23f486bbd2adb43da5d85175e12cd90a061f58"),
+    ]:
+        report = decode_object(utf8(_run(ctx, driver, ["forge", "check", path])))
+        _expect(report["audits"][0]["audit"]["graph_version"], _FORGE_GRAPH + expected, path)
+        _expect(utf8(_run(ctx, driver, ["forge", "expand", path])), report["expanded_source"], path)
+
+    # Rust's graph digests include the registry, expanded text, direct
+    # effect requirements and every call in evaluation order.
+    for fixture, macro, grant, effect, digest in [
+        ("implicit_overflow", "bump", "builtin::Fail", "Fail", "b2ea80f73bfa5c99ac4537b773f7728645ffb483ac5be9fedbb0531a01af3562"),
+        ("implicit_runtime_fail", "division", "builtin::Fail", "Fail", "ebdde9b8fcfa9a59da2ffb76f5f1fffe70bd289f4f96af50661d4705622f4922"),
+        ("transitive_effect", "leaky", "Log", "Log", "e0a1626c016aad4943618535304fe91b2c86600aa888f4dc8f2ca484a31a09aa"),
+    ]:
+        path = "tests/fixtures/source_macros/" + fixture + ".ves"
+        for emits, ceiling in [(False, False), (True, False), (False, True), (True, True)]:
+            policy = _file(ctx, driver, "grants.json", json.encode({
+                "schema": "vesper.forge.policy/1",
+                "macro_emits": [{"name": macro, "effects": [grant]}] if emits else [],
+                "caller_ceiling": [grant] if ceiling else [],
+            }))
+            allowed = emits and ceiling
+            result = decode_object(utf8(_run(ctx, driver, ["forge", "check", path, "--policy", policy], success = allowed)))
+            if allowed:
+                audit = result["audits"][0]["audit"]
+                _expect(audit["graph_version"], _FORGE_GRAPH + digest, fixture)
+                _expect(audit["operations"][0]["requirements"][0]["effect"]["name"], effect, fixture)
+                _expect(utf8(_run(ctx, driver, ["forge", "expand", path, "--policy", policy])), result["expanded_source"], fixture)
+            else:
+                _expect(result["stage"], "authority", fixture)
+                _expect(("emits of macro" in result["message"], "ceiling of pkg" in result["message"]), (not emits, not ceiling), fixture)
+    for macro, effects, error in [
+        ("missing", [], "policy names an unknown macro"),
+        ("keep", ["Unbound"], "unknown_definition"),
+    ]:
+        invalid = _file(ctx, driver, "invalid-grants.json", json.encode({
+            "schema": "vesper.forge.policy/1",
+            "macro_emits": [{"name": macro, "effects": effects}],
+        }))
+        rejection = decode_object(utf8(_run(ctx, driver, ["forge", "check", _MACRO, "--policy", invalid], success = False)))
+        _expect((rejection["stage"], rejection["message"]), ("config", error), "grant resolution")
+    duplicate = "tests/fixtures/source_macros/linear_duplicate.ves"
+    report = decode_object(utf8(_run(ctx, driver, ["forge", "check", duplicate], success = False)))
+    _expect(report["stage"], "check", "linear macro evaluation")
+    # This tuple fits the lexical token cap but exceeds typed quotation
+    # metadata. Keep it separate from the parser's nesting limit.
+    wide_tuple = ",".join(["0"] * 7000)
+    path = _file(ctx, driver, "wide-quote.ves", "macro make()->expr{quote{(" + wide_tuple + ")}} fn main(){make!()}")
+    budget = decode_object(utf8(_run(ctx, driver, ["forge", "check", path], success = False)))
+    _expect((budget["stage"], budget["message"], budget["expanded_source"]), ("resource", 'typed Expr quotation: Budget("metadata")', None), "quotation metadata")
+    ctx.std.io.stdout.write("Checked Forge grants and transitive authority\n")
+
+def _mutation_gate(ctx, driver):
+    path = _file(ctx, driver, "bounds.ves", """fn positive(n: i64) -> bool { n > 0 }
+// @case positive(1, true)
+// @case zero(0, false)
+fn test_positive(n: i64, expected: bool) -> bool { positive(n) == expected }
+""")
+    args = ["test", path, "--mutate", "--json"]
+    report = decode_object(utf8(_run(ctx, driver, args)))
+    _expect((report["killed"], report["survived"], report["tested"]), (2, 0, 2), "mutation replay")
+    _expect([m["killed_by"] for m in report["mutants"]], ["test_positive::positive", "test_positive::zero"], "first killing case")
+    page = decode_object(utf8(_run(ctx, driver, args + ["--mutant-offset", "1", "--max-mutants", "1"])))
+    _expect(page["mutants"], report["mutants"][1:], "stable mutation indices")
+    weak = decode_object(utf8(_run(ctx, driver, args + ["--filter", "::positive"], success = False)))
+    _expect((weak["killed"], weak["survived"]), (1, 1), "surviving mutant")
+    baseline = decode_object(utf8(_run(ctx, driver, args + ["--fuel", "1"], success = False)))
+    _expect(baseline["error"], "baseline unit tests failed before mutation testing", "baseline fuel")
+    _expect("mutants" in baseline, False, "failed baseline")
+    _run(ctx, driver, args + ["--mutant-offset", "2"], success = False, diagnostic = "--mutant-offset 2 is outside the 2 mutation candidate(s)")
+    ctx.std.fs.create_dir_all(driver.work + "/dependent/src")
+    ctx.std.fs.create_dir_all(driver.work + "/dep/src")
+    _file(ctx, driver, "dependent/Loom.toml", """[package]
+name = "@test/dependent"
+version = "0.1.0"
+edition = "2026"
+[dependencies]
+"@test/dep" = { version = "^0.1", path = "../dep" }
+""")
+    _file(ctx, driver, "dep/Loom.toml", """[package]
+name = "@test/dep"
+version = "0.1.0"
+edition = "2026"
+""")
+    original = "pub fn enabled() -> bool { true }\n"
+    dependency = _file(ctx, driver, "dep/src/lib.ves", original)
+    _file(ctx, driver, "dependent/src/lib.ves", """test {
+    use @test/dep::enabled;
+    // @case yes(true)
+    fn test_enabled(expected: bool) -> bool { enabled() == expected }
+}
+""")
+    package = ["test", driver.tmp + "/dependent", "--mutate", "--no-opt", "--mutate-dependency"]
+    replay = decode_object(utf8(_run(ctx, driver, package + [dependency, "--json"])))
+    _expect([m["killed_by"] for m in replay["mutants"]], ["test_enabled::yes"], "dependency and test overlays")
+    _expect(ctx.std.fs.read_to_string(driver.work + "/dep/src/lib.ves"), original, "dependency unchanged")
+    _run(ctx, driver, package + [path], success = False, diagnostic = path + " is not a source file in the package dependencies")
+
+def _directory_tests(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/unit-tree/nested")
+    _file(ctx, driver, "unit-tree/nested/b.ves", """test {
+    @test fn second() -> bool { true }
+    @test(expect_error = E0200) fn intentional() -> bool { 42 }
+}
+""")
+    _file(ctx, driver, "unit-tree/a.ves", """@test fn first() -> bool { 2 + 2 == 4 }
+""")
+    args = ["test", driver.tmp + "/unit-tree", "--json", "--no-cache"]
+    report = decode_object(utf8(_run(ctx, driver, args)))
+    unit = "evaluator" if driver.prefix else "jit"
+    _expect([(row["name"], row["engine"]) for file in report["files"] for row in file["tests"]], [
+        ("first", unit),
+        ("second", unit),
+        ("intentional", "checker"),
+    ], "directory test order and engines")
+    selected = decode_object(utf8(_run(ctx, driver, args + ["--filter", "second"])))
+    _expect((selected["total"], selected["files"][0]["tests"][0]["name"]), (1, "second"), "directory filter")
+
+def _mixed_harness(ctx, driver):
+    source = _file(ctx, driver, "mixed-anvil.ves", """test {
+    @test fn ordinary() -> bool { true }
+    @test(cases = 4) fn identity(n: i64) -> bool { n == n }
+    @test(expect_error = E0200) fn wrong_type() -> bool { 42 }
+    @test(sim_schedules = 1) fn scheduled() -> bool { true }
+    @test(max_stack = 384, max_cycles = 5000, zero_alloc = true)
+    fn bounded() -> bool { true }
+    @test(zero_alloc = true) fn assertion() -> bool { false }
+}
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", source, "--no-cache", "--json"], success = False)))
+    _expect((report["total"], report["failed"]), (6, 2), "mixed test modes")
+    cases = report["files"][0]["tests"]
+    unit = "evaluator" if driver.prefix else "jit"
+    _expect([(case["name"], case["engine"]) for case in cases], [
+        ("ordinary", unit),
+        ("identity", "crucible"),
+        ("wrong_type", "checker"),
+        ("scheduled", "sim_pulse"),
+        ("bounded", unit),
+        ("assertion", unit),
+    ], "mixed discovery order")
+    _expect((cases[4]["anvil_mode"], cases[4]["passed"], cases[4]["result"]), ("BudgetGate", False, "true"), "unmeasured gate")
+    _expect(cases[4]["message"], "budget gate not enforced: this harness cannot yet check max_stack, max_cycles, zero_alloc (the unit run passed)", "budget report")
+    _expect(cases[5]["message"], "assertion failed: test returned false", "budget assertion")
+
+def _cached_property(ctx, driver, args):
+    # Use a private store, including for the native CLI. Wasmtime forwards
+    # only explicitly configured environment variables.
+    prefix = []
+    for arg in driver.prefix:
+        if arg == "--argv0":
+            prefix.extend(["--env", "HOME=" + driver.tmp])
+        prefix.append(arg)
+    env = {"HOME": driver.work, "USERPROFILE": driver.work}
+    result = capture(ctx, driver.binary, prefix + args, driver.root, env)
+    return decode_object(result)["files"][0]["tests"][0]
+
+def _verdict_cache(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/memo/src")
+    _file(ctx, driver, "memo/Loom.toml", """[package]
+name = "@test/memo"
+version = "0.1.0"
+edition = "2026"
+""")
+    file = "memo/src/lib.ves"
+    source = """type Count = i64;
+copy struct Entry { n: Count }
+fn unused() -> bool { true }
+fn helper() -> bool { true }
+test { @test(cases = 4) fn property(n: i64) -> bool { helper() } }
+"""
+    _file(ctx, driver, file, source)
+    args = ["test", driver.tmp + "/memo", "--json"]
+    _expect(_cached_property(ctx, driver, args)["engine"], "crucible", "cold verdict")
+    _expect(_cached_property(ctx, driver, args + ["--no-cache"])["engine"], "crucible", "forced execution")
+    edited = source.replace("unused() -> bool { true", "unused() -> bool { false")
+    _file(ctx, driver, file, edited)
+    hit = _cached_property(ctx, driver, args)
+    _expect((hit["engine"], hit["cached"], hit["message"]), ("cache", True, "cached: ok (4 case(s))"), "unreachable change")
+    directory = driver.work + "/.vesper/store/test-verdicts-v1/objects"
+    records = [directory + "/" + record.path for record in ctx.std.fs.read_dir(directory)]
+    _expect(len(records), 1, "one cached verdict in " + directory)
+    ctx.std.fs.write(records[0], "corrupt")
+    _expect(ctx.std.fs.read_to_string(records[0]), "corrupt", "damaged verdict " + records[0])
+    _expect(_cached_property(ctx, driver, args)["engine"], "crucible", "corrupt cache miss")
+    _expect(_cached_property(ctx, driver, args)["engine"], "cache", "repaired cache")
+    _expect(_cached_property(ctx, driver, args + ["--fuel", "10000"])["engine"], "crucible", "fuel change")
+    _file(ctx, driver, file, edited.replace("type Count = i64", "type Count = u64"))
+    _expect(_cached_property(ctx, driver, args)["engine"], "crucible", "alias change")
+    _file(ctx, driver, file, edited.replace("helper() -> bool { true", "helper() -> bool { 2 > 1"))
+    _expect(_cached_property(ctx, driver, args)["engine"], "crucible", "reachable change")
+
+def _anvil_cases(ctx, driver):
+    # Capsules are written relative to the process directory. Give WASI
+    # the same private output directory as a native executable.
+    local = struct(
+        root = driver.work,
+        work = driver.work,
+        tmp = driver.tmp,
+        binary = driver.binary,
+        prefix = [driver.work + "::." if arg == driver.root + "::." else arg for arg in driver.prefix],
+    )
+    suite = _file(ctx, local, "anvil.ves", """@test(cases = 32)
+@test_case(0, 0)
+@test_case(b = -3, a = 7)
+fn prop_comm(a: i64, b: i64) -> bool { wrapping_add(a, b) == wrapping_add(b, a) }
+@test(cases = 4)
+fn widths(a: i8, b: i16, c: i32, d: i64, e: u8, f: u16, g: u32, h: u64, i: bool) -> bool {
+    a == a && b == b && c == c && d == d && e == e && f == f && g == g && h == h && i == i
+}
+@test(sim_schedules = 2, fault_profile = ClockSkew)
+fn time(seed: u64, offset: u64) -> bool { offset == 0 || offset >= 1000000 }
+@test(sim_schedules = 3, fault_profile = NetPartition)
+fn network(injected: bool) -> bool { injected || !injected }
+""")
+    args = ["test", suite, "--no-cache", "--json"]
+    report = decode_object(utf8(_run(ctx, local, args)))
+    _expect([(c["engine"], c["message"]) for c in report["files"][0]["tests"]], [
+        ("crucible", "ok (34 case(s))"),
+        ("crucible", "ok (4 case(s))"),
+        ("sim_pulse", "ok (2 schedule(s), 6 DPOR exec(s))"),
+        ("sim_pulse", "ok (3 schedule(s), 9 DPOR exec(s))"),
+    ], "generated inputs and explored schedules")
+    _file(ctx, local, "anvil.ves", """@test(cases = 64)
+fn prop_must_be_small(x: i64) -> bool { x < 10 }
+@test(sim_schedules = 4, fault_profile = TornWalSector)
+fn no_failure(injected: bool) -> bool { !injected }
+""")
+    failures = decode_object(utf8(_run(ctx, local, args, success = False)))["files"][0]["tests"]
+    _expect(failures[0]["test_case_pin"], "@test_case(10)", "shrunk counterexample")
+    _expect(failures[1]["message"], "SimPulse test 'no_failure' returned false under TornWalSector (injected=true)", "fault injection")
+    for failed in failures:
+        capsule = failed["vchrono_capsule"]
+        _expect(ctx.std.fs.metadata(local.work + "/" + capsule).size > 0, True, "recorded failure")
+        _expect(len(ctx.std.fs.read_to_string(local.work + "/" + capsule + ".key").strip()), _BLAKE3_HEX_DIGITS, "replay key")
+        if not local.prefix:
+            timeline = utf8(_run(ctx, local, ["replay", capsule, "--key-file", capsule + ".key", "--timeline"]))
+            _expect("bundle verified" in timeline, True, "replay " + capsule)
+    _file(ctx, local, "anvil.ves", """@test(cases = 4)
+fn prop_starved(x: i64) -> bool { x == x }
+""")
+    exhausted = decode_object(utf8(_run(ctx, local, args + ["--fuel", "1"], success = False)))
+    _expect(exhausted["files"][0]["tests"][0]["message"], "property 'prop_starved' was never checked: all 4 generated input(s) exhausted the fuel limit", "discarded inputs")
+    _file(ctx, local, "anvil.ves", """fn max_of(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+@test(cases = 64)
+fn prop_upper(a: i64, b: i64) -> bool {
+    let m = max_of(a, b);
+    m >= a && m >= b && (m == a || m == b)
+}
+""")
+    mutants = decode_object(utf8(_run(ctx, local, args + ["--mutate"], success = False)))
+    _expect((mutants["killed"], mutants["survived"]), (1, 1), "property replay")
+    _expect([m["killed_by"] for m in mutants["mutants"] if m["status"] == "killed"], ["prop_upper"], "property killer")
+
+def _array_writes(ctx, driver):
+    # The location of the second test overlaps a parameter of the prelude.
+    source = _file(ctx, driver, "array-writes.ves", """fn g() -> [u64; 2] { [1, 2] }
+fn one() -> u64 { 1 }
+fn two() -> u64 { 2 }
+test {
+    @test(expect_error = E0313) fn frozen() { let a: [u64; 2] = [1, 2]; a[0] = 3; }
+    @test(expect_error = E0300) fn target() { g()[0] = 3; }
+    @test(expect_error = E0207) fn arguments() { let mut a: [u64; 2] = [1, 2]; a.set(0, 1, 2); }
+    @test(expect_error = E1540) fn functions() { let mut a = [one, one]; a[0] = two; }
+}
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", source, "--json", "--no-cache"])))
+    _expect([row["message"] for row in report["files"][0]["tests"]], [
+        "matched E0313",
+        "matched E0300",
+        "matched E0207",
+        "matched E1540",
+    ], "array write diagnostics")
+
+def _engine_agreement(ctx, driver):
+    source = _file(ctx, driver, "agreement.ves", """fn offset() -> i64 { -257 }
+fn main() -> i64 { offset() }
+test {
+    @test fn same() -> bool { offset() == -257 }
+    @test fn truth() -> bool { true }
+}
+""")
+    flags = ["--json", "--no-cache", "--engines", "all"]
+    report = decode_object(utf8(_run(ctx, driver, ["test", source] + flags)))
+    _expect([row["message"] for row in report["files"][0]["tests"]], ["ok on every engine", "ok on every engine"], "JIT, evaluator, both objects and main exit status")
+    wrong = _file(ctx, driver, "disagreement.ves", """@test fn number() -> i64 { 42 }
+@test fn negative() -> bool { false }
+@test(expect_error = E0200) fn intentional() -> bool { 42 }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", wrong] + flags, success = False)))
+    _expect([row["message"] for row in report["files"][0]["tests"]], [
+        "--engines all: evaluator (optimize true) returned 42",
+        "assertion failed: test returned false",
+        "matched E0200",
+    ], "engine disagreement and preexisting verdicts")
+    allocation = _file(ctx, driver, "allocations.ves", """test {
+    @test fn owned() -> bool {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(41);
+        let boxed = Box::new(values.try_get(0).unwrap_or(0));
+        let Box(value) = boxed;
+        wrapping_add(value, 1) == 42
+    }
+}
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", allocation] + flags)))
+    _expect(report["files"][0]["tests"][0]["message"], "ok on every engine", "JIT releases the sequence and box")
+
+def _include_tests(ctx, driver):
+    for name in ["app", "helper"]:
+        ctx.std.fs.create_dir_all(driver.work + "/include/" + name + "/src")
+    _file(ctx, driver, "include/app/Loom.toml", """[package]
+name = "@test/app"
+version = "0.1.0"
+edition = "2026"
+[dependencies]
+"@test/helper" = { version = "^0.1", path = "../helper" }
+""")
+    _file(ctx, driver, "include/app/src/main.ves", """fn main() -> i64 { 0 }
+
+test {
+    use @test/helper::value;
+    fn run_suite() -> i64 { value() }
+}
+""")
+    _file(ctx, driver, "include/helper/Loom.toml", """[package]
+name = "@test/helper"
+version = "0.1.0"
+edition = "2026"
+""")
+    _file(ctx, driver, "include/helper/src/lib.ves", """pub fn value() -> i64 { 7 } test { fn test_bad_type() -> bool { 42 } }
+""")
+    _file(ctx, driver, "include/standalone.ves", """fn main() -> i64 { 0 }
+test { fn run_suite() -> i64 { 9 } }
+""")
+    _file(ctx, driver, "include/bad.ves", """fn main() -> i64 { 0 }
+test { fn test_bad_type() -> bool { 42 } }
+""")
+    # Both modes must keep the invalid test in the dependency out of scope.
+    for name, expected in [("app", "7"), ("standalone.ves", "9")]:
+        path = driver.tmp + "/include/" + name
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--include-tests", "--json"]))), [], "test-enabled check")
+        _run(ctx, driver, ["run", path, "--entry", "run_suite"], success = False)
+        # A standalone jit entry uses the evaluator on both hosts. Only
+        # package JIT requires the native Cranelift bindings.
+        commands = ["run"] if driver.prefix and name == "app" else ["run", "jit"]
+        for command in commands:
+            args = [command, path, "--entry", "run_suite", "--include-tests"]
+            _expect(utf8(_run(ctx, driver, args)).strip(), expected, command + " includes tests in " + name)
+    check = ["check", driver.tmp + "/include/bad.ves", "--json"]
+    _expect(decode_list(utf8(_run(ctx, driver, check))), [], "exclude test declaration")
+    errors = decode_list(utf8(_run(ctx, driver, check + ["--include-tests"], success = False)))
+    _expect([e["code"] for e in errors], [_TYPE_ERROR, _TYPE_ERROR], "check the enabled declaration")
+
+def _commands(ctx, driver, source):
+    _array_writes(ctx, driver)
+    _include_tests(ctx, driver)
+    if not driver.prefix:
+        _engine_agreement(ctx, driver)
+    _named_cases(ctx, driver)
+    _mutation_gate(ctx, driver)
+    _anvil_cases(ctx, driver)
+    _mixed_harness(ctx, driver)
+    _directory_tests(ctx, driver)
+    _verdict_cache(ctx, driver)
+    _negative_cases(ctx, driver)
+    suite = _file(ctx, driver, "suite.ves", "test { fn test_answer() -> bool { true } }\n")
+    report = decode_object(utf8(_run(ctx, driver, ["test", suite, "--json"])))
+    _expect((report["passed"], report["total"], report["failed"]), (True, 1, 0), "test")
+    _expect(report["files"][0]["tests"][0]["name"], "test_answer", "discovered test")
+    floats = _file(ctx, driver, "float-bits.ves", """test {
+    fn test_float_bits() -> bool {
+        let payload: u64 = 9221120237041090602;
+        let sign: u32 = 2147483648;
+        f64::from_bits(payload).to_bits() == payload && f32::from_bits(sign).to_bits() == sign
+    }
+}
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", floats, "--json", "--no-cache"])))
+    _expect((report["passed"], report["total"], report["failed"]), (True, 1, 0), "associated float bit conversions")
+    failing = _file(ctx, driver, "negative.ves", "test { fn test_false() -> bool { false } }\n")
+    report = decode_object(utf8(_run(ctx, driver, ["test", failing, "--json"], success = False)))
+    _expect((report["passed"], report["total"], report["failed"]), (False, 1, 1), "failing test")
+    doc = decode_object(utf8(_run(ctx, driver, ["doc", _HELLO, "--json"])))
+    _expect(doc["status"], "valid", "doc")
+    _expect([f["name"] for f in doc["document"]["functions"]], ["add", "main"], "documented functions")
+    forge = decode_object(utf8(_run(ctx, driver, ["forge", "check", _MACRO])))
+    _expect((forge["status"], forge["macro_definitions"]), ("expanded_checked", 1), "forge")
+    package = "@acceptance/macros"
+    policy = _file(ctx, driver, "empty-grants.json", '{"schema":"vesper.forge.policy/1","macro_emits":[],"caller_ceiling":[]}')
+    namespace = ["--package", package]
+    for opts in [namespace, namespace + ["--policy", policy]]:
+        custom = decode_object(utf8(_run(ctx, driver, ["forge", "check", _MACRO] + opts)))
+        _expect((custom["package"], custom["provenance"]["package"]), (package, package), "forge namespace")
+        # Reference digests include the selected package in the signed inputs.
+        _expect(custom["provenance"]["digest"], "ee5bb282c467b898c2752fb7723b3d13d1b617627fe9e299011a7e244e859f7d", "forge provenance")
+        _expect(custom["audits"][0]["audit"]["graph_version"], _FORGE_GRAPH + "b6aaec16406970487774c036745f4b09397b1acb4434d3bde570f938cc2742d0", "forge graph")
+    for invalid in ["@vesper/builtin", "bad package"]:
+        rejection = decode_object(utf8(_run(ctx, driver, ["forge", "check", _MACRO, "--package", invalid], success = False)))
+        _expect((rejection["stage"], rejection["message"]), ("config", "invalid_source_package"), "forge package validation")
+    _forge_authority(ctx, driver)
+    _forge_lean(ctx, driver)
+    _forge_sugar(ctx, driver)
+    _sugar_rules(ctx, driver)
+    script = _file(ctx, driver, "script.ves", "fn main() -> i64 { 0 }\n")
+    _run(ctx, driver, [script])
+    ctx.std.io.stdout.write("Passed test, doc, forge and script\n")
+    if driver.prefix:
+        ctx.std.io.stdout.write("Skipped live LSP on WASI, which lacks read_wait and write_all\n")
+        return
+    # A nonzero value distinguishes the evaluated result from a launcher
+    # that only checks or builds the script.
+    _run(ctx, driver, ["--sandbox", source], exit_code = _PROGRAM_RESULT)
+    ctx.std.io.stdout.write("Passed sandboxed script execution\n")
+    messages = [
+        request(1, "initialize", {"capabilities": {}}),
+        notice("initialized", {}),
+        request(2, "shutdown", {}),
+        notice("exit", {}),
+    ]
+    data = bytes("")
+    for msg in messages:
+        data += frame(msg)
+    responses = decode_frames(_run(ctx, driver, ["lsp"], stdin = data))
+    _expect([r.get("id") for r in responses if "id" in r], [1, 2], "LSP responses")
+    replies = {r["id"]: r["result"] for r in responses if "id" in r}
+    _expect("capabilities" in replies[1], True, "initialize")
+    _expect(replies[2], None, "shutdown")
+    # Both servers reject null params at the JSON-RPC envelope boundary.
+    invalid = frame(request(2, "shutdown", None)) + frame(notice("exit", None))
+    rejected = decode_frames(_run(ctx, driver, ["lsp"], stdin = invalid))
+    invalid_envelope = (None, _INVALID_REQUEST, "LSP InvalidEnvelope")
+    _expect([(r["id"], r["error"]["code"], r["error"]["message"]) for r in rejected], [invalid_envelope, invalid_envelope], "invalid LSP params")
+    ctx.std.io.stdout.write("Passed live LSP handshake, shutdown and invalid envelopes\n")
+    _lsp_edits(ctx, driver)
+    _lsp_damaged(ctx, driver)
+    _lsp_previews(ctx, driver)
+
+def _lsp_previews(ctx, driver):
+    base = driver.root + "/tests/fixtures/macro_preview/"
+    pure = ctx.std.fs.read_to_string(base + "helper_pure.ves")
+    fallible = ctx.std.fs.read_to_string(base + "helper_fallible.ves")
+    uri = "untitled:preview/λ"
+    method = "vesper/macroPreview"
+    first = {"uri": uri, "version": 1}
+    second = {"uri": uri, "version": 2}
+    wire = bytes("")
+    for msg in [
+        request(1, "initialize", {"capabilities": {}}),
+        notice("textDocument/didOpen", {"textDocument": {"uri": uri, "version": 1, "text": pure}}),
+        request(2, method, {"textDocument": first}),
+        notice("textDocument/didChange", {"textDocument": second, "contentChanges": [{"text": fallible}]}),
+        request(3, method, {"textDocument": first}),
+        request(4, method, {"textDocument": second}),
+        request(5, method, {"textDocument": second, "approved": True}),
+        notice("textDocument/didClose", {"textDocument": {"uri": uri}}),
+        request(6, method, {"textDocument": second}),
+        request(7, "shutdown", {}),
+        notice("exit", {}),
+    ]:
+        wire += frame(msg)
+    replies = decode_frames(_run(ctx, driver, ["lsp"], stdin = wire))
+    answers = {r["id"]: r for r in replies if "id" in r}
+    accepted = answers[2]["result"]
+    _expect((accepted["scope"], accepted["status"], accepted["version"]), ("expanded_source_only", "expanded_checked", 1), "unsaved preview")
+    _expect((len(accepted["audits"]), len(accepted["source_map"]) > 0), (1, True), "preview evidence")
+    _expect(answers[3]["error"]["code"], _CONTENT_MODIFIED, "stale preview")
+    denied = answers[4]["result"]
+    _expect((denied["stage"], denied["version"], denied["audits"], denied["source_map"]), ("authority", 2, [], []), "current authority rejection")
+    _expect(denied["source_blake3"] != accepted["source_blake3"], True, "preview revision")
+    _expect([answers[i]["error"]["code"] for i in [5, 6]], [_INVALID_PARAMS, _INVALID_PARAMS], "forged context and closed document")
+    _expect(answers[7]["result"], None, "shutdown after previews")
+    ctx.std.io.stdout.write("Passed live macro preview revision and authority checks\n")
+
+def _lsp_edits(ctx, driver):
+    uri = "untitled:stdio/🦀"
+    source = "// 😀\r\nfn first()->u64{1}\r\nfn main()->u64{first()}\r\n"
+    doc = {"textDocument": {"uri": uri}}
+    messages = [
+        request(1, "initialize", {"capabilities": {"textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": True}}}}),
+        notice("textDocument/didOpen", {"textDocument": {"uri": uri, "version": 1, "languageId": "vesper", "text": source}}),
+        request(2, "textDocument/definition", {"textDocument": doc["textDocument"], "position": {"line": 2, "character": 15}}),
+    ]
+    # A multi-change edit must roll back its first change when its second
+    # splits a surrogate pair. The same version can then be retried.
+    newline = {"range": {"start": {"line": 1, "character": 16}, "end": {"line": 1, "character": 17}}, "rangeLength": 1, "text": "\r\n1\r\n"}
+    split = {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}}, "text": "x"}
+    for version, changes, identifier, status in [(2, [newline, split], 3, 8), (2, [newline], 4, 9), (2, [{"text": "fn forged() {}"}], 5, 10)]:
+        messages.append(notice("textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": changes}))
+        messages.append(request(identifier, "textDocument/documentSymbol", doc))
+        messages.append(request(status, "vesper/recoveryStatus", doc))
+    messages.extend([
+        notice("textDocument/didClose", doc),
+        request(6, "textDocument/hover", {"textDocument": doc["textDocument"], "position": {"line": 1, "character": 3}}),
+        request(7, "shutdown", {}),
+        notice("exit", {}),
+    ])
+    wire = bytes("")
+    for msg in messages:
+        wire += frame(msg)
+    replies = decode_frames(_run(ctx, driver, ["lsp"], stdin = wire))
+    results = {r["id"]: r for r in replies if "id" in r}
+    _expect(results[2]["result"]["range"]["start"], {"line": 1, "character": 3}, "definition")
+    for identifier, line in [(3, 2), (4, 4), (5, 4)]:
+        item = results[identifier]["result"][1]
+        _expect((item["name"], item["selectionRange"]["start"]["line"]), ("main", line), "accepted snapshot")
+    opened = results[8]["result"]
+    edited = results[9]["result"]
+    _expect((opened["version"], opened["update_kind"]), (1, "opened"), "rejected edit preserved opening snapshot")
+    _expect((edited["version"], edited["update_kind"]), (2, "body_reparse"), "accepted function edit")
+    delta = len(newline["text"]) - newline["rangeLength"]
+    _expect(edited["declarations"][1]["span"]["start"], opened["declarations"][1]["span"]["start"] + delta, "relocated sibling")
+    _expect(results[10]["result"], edited, "stale edit preserved recovery inventory")
+    _expect([r["params"]["message"] for r in replies if r.get("method") == "window/logMessage"], [
+        "document store Index(SurrogateInterior)",
+        "document store Version",
+    ], "rejected changes")
+    _expect([r["params"].get("version") for r in replies if r.get("method") == "textDocument/publishDiagnostics"], [1, 2, None], "committed snapshots")
+    _expect(results[6]["error"]["code"], _INVALID_PARAMS, "closed document")
+    _expect(results[7]["result"], None, "shutdown after edits")
+    ctx.std.io.stdout.write("Passed live LSP navigation and transactional UTF-16 edits\n")
+
+def _lsp_damaged(ctx, driver):
+    uri = "untitled:broken"
+    doc = {"uri": uri, "version": 1, "text": "fn broken("}
+    hover = {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 3}}
+    wire = bytes("")
+    for msg in [
+        request(1, "initialize", {"capabilities": {}}),
+        notice("textDocument/didOpen", {"textDocument": doc}),
+        request(2, "textDocument/hover", hover),
+        request(3, "vesper/signatureSearch", {}),
+        notice("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": "fn fixed() {}"}]}),
+        request(4, "textDocument/documentSymbol", {"textDocument": {"uri": uri}}),
+        request(5, "shutdown", {}),
+        notice("exit", {}),
+    ]:
+        wire += frame(msg)
+    replies = decode_frames(_run(ctx, driver, ["lsp"], stdin = wire))
+    results = {r["id"]: r for r in replies if "id" in r}
+    publications = [r["params"] for r in replies if r.get("method") == "textDocument/publishDiagnostics"]
+    _expect([(p["version"], p["vesper"]["status"]) for p in publications], [(1, "parse_error"), (2, "checked")], "repaired document")
+    before = publications[0]
+    _expect(before["vesper"]["recovery"]["lens"], {"reason": "damaged_function_header", "status": "unavailable"}, "Lens refusal")
+    _expect([d["code"] for d in before["diagnostics"]], ["E0002"] * 3, "parse errors")
+    _expect(results[2]["error"]["code"], _ANALYSIS_UNAVAILABLE, "hover refusal")
+    _expect(results[2]["error"]["data"]["source_blake3"], before["vesper"]["source_blake3"], "refused snapshot")
+    _expect(results[3]["error"]["code"], _INVALID_PARAMS, "missing signature query")
+    _expect(results[4]["result"][0]["name"], "fixed", "repaired document symbol")
+    _expect(results[5]["result"], None, "shutdown after repair")
+    ctx.std.io.stdout.write("Passed live LSP syntax damage and repair\n")
+
+def _documents(ctx, driver):
+    # Package discovery and search use different orders. A dot sorts
+    # before a slash in a qualified name, and a directory component
+    # sorts before a longer filename with the same prefix.
+    for folder in ["src/d", "src/nested", "target"]:
+        ctx.std.fs.create_dir_all(driver.work + "/docs/" + folder)
+    _file(ctx, driver, "docs/Loom.toml", "[package]\nname = \"@test/surface\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\"]\n")
+    _file(ctx, driver, "docs/src/a space.ves", "pub fn zulu(in x: u64) -> u64 { x }\n")
+    _file(ctx, driver, "docs/src/d/enum.ves", "linear effect Ask { fn ask() -> i64; }\npub fn read() -> i64 eff [Ask] { Ask::ask() }\n")
+    _file(ctx, driver, "docs/src/d.ves", "pub fn twice(n: u64) -> u64 { wrapping_add(n, n) }\n")
+    _file(ctx, driver, "docs/target/broken.ves", "fn invalid(\n")
+    _file(ctx, driver, "docs/src/nested/Loom.toml", "[package]\nname = \"@test/nested\"\nversion = \"0.1.0\"\nedition = \"2026\"\n")
+    _file(ctx, driver, "docs/src/nested/broken.ves", "fn invalid(\n")
+    directory = driver.tmp + "/docs/src"
+    report = decode_object(utf8(_run(ctx, driver, ["doc", directory, "--json"])))
+    _expect(report["package"], {"name": "@test/surface", "manifest": True, "capability_ceiling": ["Fail"]}, "package metadata")
+    _expect([f["file"] for f in report["files"]], ["src/a space.ves", "src/d/enum.ves", "src/d.ves"], "package files")
+    entries = report["search_index"]["entries"]
+    _expect([e["path"] for e in entries], ["src/a space.ves::zulu", "src/d.ves::twice", "src/d/enum.ves::read"], "qualified search paths")
+    _expect(entries[0]["href"], "files/src/a%20space.ves.html#item-zulu", "escaped link")
+    _expect(report["capabilities"], {
+        "ceiling": ["Fail"],
+        "effects": ["Ask"],
+        "badges": ["zero_alloc"],
+        "outside_ceiling": [["src/d/enum.ves::read", "Ask"]],
+        "undetermined": [],
+    }, "package capabilities")
+    _run(ctx, driver, ["doc", directory], success = False, diagnostic = "a package directory needs --json or --bundle DIR")
+    html = _run(ctx, driver, ["doc", _HELLO])
+    output = driver.tmp + "/index.html"
+    _expect(_run(ctx, driver, ["doc", _HELLO, "-o", output]), bytes(""), "file output")
+    _expect(ctx.std.fs.open(driver.work + "/index.html").read(), html, "written HTML")
+    failure = decode_object(utf8(_run(ctx, driver, ["doc", _HELLO, "-o", output, "--json"], success = False)))
+    _expect(failure["status"], "invalid", "existing output")
+    _expect(ctx.std.fs.open(driver.work + "/index.html").read(), html, "preserved HTML")
+    ctx.std.io.stdout.write("Passed package documentation, index, ceiling and exclusive output checks\n")
+
+def _sim(ctx, driver):
+    # Reuse one machine across a suspended operation, an inout write and
+    # its resumption. Dropping it emits no reply.
+    requests = [
+        '{"load":{"source":"linear effect Net { fn fill(inout slot: u64) -> bool; }\\nfn main() -> u64 eff [Net] { let mut slot: u64 = 1; let ok = Net::fill(inout slot); if ok { slot } else { 0 } }"}}',
+        '{"begin":{"machine":1,"entry":"main","arguments":[],"fuel":1000}}',
+        '{"write":{"machine":1,"index":0,"value":{"u":[37,64]}}}',
+        '{"resume":{"machine":1,"value":{"b":true},"fuel":1000}}',
+        '{"drop":{"machine":1}}',
+        '{"resume":{"machine":1,"value":{"b":true}}}',
+        '{"begin":{"machine":2,"entry":"main","arguments":[],"fuel":1000,"optimize":false}}',
+        '{"resume":{"machine":2,"value":{"b":false}}}',
+    ]
+    output = _run(ctx, driver, ["sim-host"], stdin = bytes("\n".join(requests) + "\n"))
+    replies = [decode_object(line) for line in utf8(output).strip().split("\n")]
+    world = replies[0]["loaded"]
+    _expect(world["effects"]["Net"]["linear"], True, "linear effect")
+    _expect(world["effects"]["Net"]["ops"][0]["params"][0]["pass"], "inout", "operation mode")
+    _expect(replies[1:], [
+        {"suspended": {"arguments": [{"u": [1, 64]}], "effect": "Net", "operation": "fill"}},
+        {"written": None},
+        {"complete": {"u": [37, 64]}},
+        {"error": "no suspended machine to resume"},
+        {"suspended": {"arguments": [{"u": [1, 64]}], "effect": "Net", "operation": "fill"}},
+        {"complete": {"u": [0, 64]}},
+    ], "sim-host machine replies")
+    ctx.std.io.stdout.write("Passed sim-host suspend, write, resume and drop\n")
+
+def _bench(ctx, driver):
+    name = "/bench.json"
+    args = ["tool-facts", "bench", "--entry", "main", "--out", driver.tmp + name, "--source"]
+    kernel = _file(ctx, driver, "bench.ves", "fn add(x: u64) -> u64 { wrapping_add(x, x) }\nfn main() -> u64 { add(17) }\n")
+    _run(ctx, driver, args + [kernel, "--steps", "2", "--asm"])
+    report = decode_object(ctx.std.fs.read_to_string(driver.work + name))
+    _expect((report["kind"], report["schema"]), ("bench", _FACTS), "bench facts")
+    _expect(report.get("error"), None, "bench compilation")
+    batch = report["batch"]
+    _expect(batch["entries"], [{"func_id": 1, "name": "main", "result": {"unsigned": 64}}], "bench result")
+    _expect(batch["stats"], {"compilations": 1, "modules": 1, "defined_functions": 2, "entries": 1, "max_entry_work": 7}, "expanded work")
+    _expect([d["linkage"] for d in batch["declarations"]], ["Preemptible", "Preemptible"], "batch linkage")
+    _expect([f["func_id"] for f in batch["functions"]], [0, 1], "batch definitions")
+    _expect([r["target"] for r in batch["functions"][1]["relocs"]], [{"user": [0, 0]}], "batch call to add")
+    _expect(report["steps"], {"ok": {"value": "34", "steps": 9}}, "unoptimized evaluator")
+    listing = report["asm"]["ok"]
+    _expect(listing["vector_instructions"], 0, "scalar kernel")
+    _expect([f["source"] for f in listing["data"]["functions"]], ["add", "main"], "bench listing order")
+    _expect("@002d " in listing["data"]["functions"][1]["clif"], True, "frame starts at the second declaration")
+    for f in listing["data"]["functions"]:
+        _expect(f["clif_instructions"] > 0 and f["code_bytes"] > 0, True, f["symbol"])
+        _expect(len(f["machine"]) > 0 and f["machine"] in listing["text"], True, "machine listing")
+        _expect(f["clif"] in listing["text"], True, "CLIF listing")
+    for source, options, expected in [
+        ("fn main() -> u64 { false }", [], "E0200 at 19..24: expected u64, found bool"),
+        ("fn main() -> u64 { 2 + }", [], "E0002 at 23..24: expected expression"),
+        ("fn main() -> u64 { 1 }", ["--steps", "0"], "bench step repetitions out of range"),
+        ("fn main() -> u64 { main() }", [], "native batch recursion/cyclic call graph unsupported"),
+    ]:
+        path = _file(ctx, driver, "bad-bench.ves", source)
+        _run(ctx, driver, args + [path] + options)
+        _expect(decode_object(ctx.std.fs.read_to_string(driver.work + name)).get("error"), expected, "bench rejection")
+    ctx.std.io.stdout.write("Passed bench batch, relocations, steps, listing and refusals\n")
+
+def _fuzz(ctx, driver):
+    command = ["tool-facts", "fuzz-serve"]
+    _run(ctx, driver, command, success = False, diagnostic = "fuzz-serve requires --source <path>")
+    path = _file(ctx, driver, "fuzz.ves", """fn twice(x: i64) -> i64 { wrapping_add(x, x) }
+fn invert(b: bool) -> bool { !b }
+fn small(x: u8) -> u64 { widen_u64(x) }
+fn ignore(x: u64) {}
+fn increment(x: u8) -> u8 { wrapping_add(x, 1) }
+fn decrement(x: u32) -> u32 { wrapping_sub(x, 1) }
+""")
+    _run(ctx, driver, command + ["--source", path], success = False, diagnostic = "fuzz-serve requires --fuel <steps>")
+    if driver.prefix:
+        ctx.std.io.stdout.write("Checked fuzz-serve arguments on WASI, live requests require native stdio\n")
+        return
+    requests = [
+        '{"op":"target","name":"twice","role":"property"}',
+        '{"op":"tail","name":"twice"}',
+        '{"op":"check","text":"fn z() -> u64 { 1 } fn a() -> bool { true }"}',
+        '{"op":"eval","name":"twice","args":[{"carrier":"i64","value":13}]}',
+        '{"op":"eval","name":"twice","args":[{"carrier":"i64","value":18446744073709551612}]}',
+        '{"op":"eval","name":"invert","args":[{"carrier":"bool","value":1}]}',
+        '{"op":"eval","name":"small","args":[{"carrier":"u8","value":7}]}',
+        '{"op":"eval","name":"missing"}',
+        '{"op":"eval","name":"twice"}',
+        '{"op":"native","name":"twice","tail":"-> i64","args":[{"carrier":"i64","value":7}]}',
+        '{"op":"native","name":"ignore","tail":"","args":[{"carrier":"u64","value":23}]}',
+        '{"op":"native","name":"increment","tail":"-> u8","args":[{"carrier":"u8","value":254}]}',
+        '{"op":"native","name":"decrement","tail":"-> u32","args":[{"carrier":"u32","value":0}]}',
+        '{"op":"target","name":"missing","role":"property"}',
+        '{"op":"check","text":"fn bad() -> bool { 43 }"}',
+    ]
+    data = bytes("\n".join(requests) + "\n")
+    output = _run(ctx, driver, command + ["--source", path, "--fuel", _FUEL], stdin = data)
+    replies = [decode_object(line) for line in utf8(output).strip().split("\n")]
+    _expect(replies, [
+        {"ready": True},
+        {"carriers": ["i64"], "effectful": False, "result": "i64"},
+        {"tail": "-> i64"},
+        {"functions": ["a", "z"]},
+        {"ok": "26", "machine": 26},
+        {"ok": "-8", "machine": 18446744073709551608},
+        {"ok": "false", "machine": 0, "bool": False},
+        {"ok": "7", "machine": 7},
+        {"err": "unknown function 'missing'"},
+        {"err": "argument arity mismatch"},
+        {"ok": "14", "machine": 14},
+        {"ok": "()"},
+        {"ok": "255", "machine": 255},
+        {"ok": "4294967295", "machine": 4294967295},
+        {"error": "property 'missing' is not a function of the module"},
+        {"error": "2 semantic error(s); first: E0200 expected bool, found integer literal 43"},
+    ], "fuzz-serve requests")
+    ctx.std.io.stdout.write("Passed fuzz-serve evaluator and native calls\n")
+    _coverage(ctx, driver)
+
+# Reference transcript from the unoptimized native JIT. Preserve the slot
+# and site numbers so changes to edge hashing and shadow feeds are visible.
+_COVERAGE_FUEL = "12"
+
+def _coverage(ctx, driver):
+    path = _file(ctx, driver, "coverage.ves", """fn twice(x: i64) -> i64 { wrapping_add(x, x) }
+fn invert(b: bool) -> bool { !b }
+fn small(x: u8) -> u64 { widen_u64(x) }
+fn branch(x: i64) -> i64 { if x < 10 { 4 } else { 9 } }
+fn countdown(x: u64) -> u64 { if x == 0 { 0 } else { countdown(wrapping_sub(x, 1)) } }
+fn may_fail(x: u64) -> u64 eff [Fail[u64]] { if x == 0 { Fail::raise(x) } else { x } }
+""")
+    requests = [
+        '{"op":"coverage","name":"twice"}',
+        '{"op":"coverage","name":"branch"}',
+        '{"op":"coverage","name":"invert"}',
+        '{"op":"coverage_run","id":1,"args":[8]}',
+        '{"op":"coverage_run","id":1,"args":[15],"shadow":true}',
+        '{"op":"coverage_run","id":0,"args":[7]}',
+        '{"op":"coverage_run","id":2,"args":[0]}',
+        '{"op":"coverage_run","id":2,"args":[2]}',
+        '{"op":"coverage_run","id":2,"args":[]}',
+        '{"op":"coverage_run","id":7,"args":[]}',
+        '{"op":"coverage","name":"may_fail"}',
+        '{"op":"coverage_run","id":3,"args":[0]}',
+        '{"op":"coverage_run","id":3,"args":[9]}',
+        '{"op":"coverage","name":"countdown"}',
+        '{"op":"coverage_run","id":4,"args":[100]}',
+    ]
+    data = bytes("\n".join(requests) + "\n")
+    output = _run(ctx, driver, ["tool-facts", "fuzz-serve", "--source", path, "--fuel", _COVERAGE_FUEL], stdin = data)
+    replies = [decode_object(line) for line in utf8(output).strip().split("\n")]
+    _expect(replies, [
+        {"ready": True},
+        {"comparisons": 0, "edges": 2, "functions": 2, "id": 0},
+        {"comparisons": 1, "edges": 5, "functions": 2, "id": 1},
+        {"comparisons": 1, "edges": 2, "functions": 2, "id": 2},
+        {"feed": [[965, 1], [4806, 1], [4869, 1], [8090, 1], [0, "Lt", 8, 10], [2147483648, "Eq", 16, 20]], "outcome": "returned", "result": 4},
+        {"feed": [[12998, 1], [13451, 1], [14498, 1], [16282, 1], [536870912, "Lt", 15, 10], [2684354560, "Eq", 30, 20]], "outcome": "returned", "result": 9},
+        {"feed": [[4323, 1], [8090, 1]], "outcome": "returned", "result": 14},
+        {"feed": [[172, 1], [8090, 1], [0, "Eq", 0, 0]], "outcome": "returned", "result": 1},
+        {"run_error": "argument 0 (2) is out of range for bool"},
+        {"run_error": "expected 1 argument(s), got 0"},
+        {"error": "fuzz-serve: no coverage target 7"},
+        {"comparisons": 3, "edges": 18, "functions": 2, "id": 3},
+        {"effect": "Fail[u64]", "feed": [[270, 1], [2501, 1], [2679, 1], [3297, 1], [3818, 1], [4474, 1], [6029, 1], [7350, 1], [8090, 1], [2, "Eq", 0, 0], [0, "Eq", 1, 1], [1, "Eq", 0, 0]], "outcome": "failed"},
+        {"feed": [[270, 1], [1672, 1], [1995, 1], [3297, 1], [3679, 1], [5511, 1], [6029, 1], [6318, 1], [7375, 1], [7590, 1], [8090, 1], [2, "Eq", 9, 0], [0, "Eq", 0, 1], [1, "Eq", 0, 0]], "outcome": "returned", "result": 9},
+        {"comparisons": 1, "edges": 5, "functions": 2, "id": 4},
+        {"feed": [[97, 4], [1052, 6], [1112, 1], [6033, 1], [7237, 5], [8090, 1], [0, "Eq", 100, 0], [0, "Eq", 99, 0], [0, "Eq", 98, 0], [0, "Eq", 97, 0], [0, "Eq", 96, 0], [0, "Eq", 95, 0]], "outcome": "exhausted", "stack": False},
+    ], "native coverage replies")
+    ctx.std.io.stdout.write("Passed native coverage results, fuel, failures and shadow feeds\n")
+
+def _effect_lints(ctx, driver):
+    # Type arguments are interpreted under the declaring function's bounds.
+    effect = "effect Mark[T: mod copy] { fn touch(in value: T); }\n"
+    generic = "fn generic[T: mod copy](in value: T) eff [Mark[T]] { Mark::touch(in value); }\n"
+    main = "fn main() eff [left: Mark[u64], right: Mark[u64], Mark[u32]] { left.touch(1); generic[u64](2); }\n"
+    name = "lint-effects.ves"
+    path = _file(ctx, driver, name, effect + generic + main)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "copy-bounded effect")
+    args = ["lint", path, "--json"]
+    report = decode_object(utf8(_run(ctx, driver, args)))
+    _expect(report["status"], "checked", "generic call analysis")
+    _expect([(d["code"], d["message"]) for d in report["diagnostics"]], [("L0102", "unused effect capability Mark[u32]")], "instantiated effects")
+    if not driver.prefix:
+        fixed = decode_object(utf8(_run(ctx, driver, args + ["--fix"])))
+        _expect(fixed["changed"], True, "generic row fix")
+        _expect("left: Mark[u64], right: Mark[u64]" in ctx.std.fs.read_to_string(driver.work + "/" + name), True, "capability labels retained")
+    invalid = "fn other[T]() eff [Mark[T]] {}\n"
+    for body in [generic + invalid, invalid + generic]:
+        _file(ctx, driver, name, effect + body)
+        findings = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], exit_code = 1)))
+        _expect([(d["code"], d["message"]) for d in findings], [("E0205", "type T has mode Linear, exceeding Copy bound for T")], "independent generic scopes")
+    alias = "effect A { fn a(); } effect B { fn b(); } effect alias Both = [A, B]; copy struct Pair { a: u64 } fn main() -> u64 eff [Both] { let a: u64 = 42; Pair { a: a }.a }\n"
+    _file(ctx, driver, name, alias)
+    report = decode_object(utf8(_run(ctx, driver, args)))
+    _expect([(d["code"], d["fixable"]) for d in report["diagnostics"]], [("L0102", False), ("L0102", False), ("L0104", True)], "alias mapping and independent edit")
+    ctx.std.io.stdout.write("Passed generic and aliased lint effect rows\n")
+
+def _lint_fixes(ctx, driver):
+    _effect_lints(ctx, driver)
+    name = "lint-fix.ves"
+    clean = "fn main() -> u64 { 42 }\n"
+    path = _file(ctx, driver, name, clean)
+    args = ["lint", path, "--fix", "--semver-safe", "--json"]
+    report = decode_object(utf8(_run(ctx, driver, args)))
+    _expect(report["semver"], {"classification": "patch", "issues": [], "required_adapters": []}, "unchanged interface")
+    _expect(report["changed"], False, "unchanged source")
+    for body in ["", "local.act()"]:
+        named = "effect E { fn act(); } fn main() eff [local: E] { " + body + " }\n"
+        _file(ctx, driver, name, named)
+        invalid = decode_object(utf8(_run(ctx, driver, args, exit_code = 1)))
+        _expect(invalid["error"].startswith("semver-safe autofix refused:"), True, "unsupported interface")
+        _expect(ctx.std.fs.read_to_string(driver.work + "/" + name), named, "unsupported source preserved")
+    effect = "effect Audit { fn event(); } fn main() -> u64 eff [/* keep */ Audit] { 42 }\n"
+    _file(ctx, driver, name, effect)
+    if driver.prefix:
+        # WASI file identities carry no permissions that a replacement can preserve.
+        invalid = decode_object(utf8(_run(ctx, driver, args, exit_code = 1)))
+        _expect(invalid["error"], "cannot preserve source permissions on this host", "WASI replacement")
+        _expect(ctx.std.fs.read_to_string(driver.work + "/" + name), effect, "WASI source preserved")
+    else:
+        report = decode_object(utf8(_run(ctx, driver, args)))
+        _expect(report["semver"]["classification"], "minor", "narrowed effect row")
+        _expect(report["changed"], True, "certified fix")
+        _expect("/* keep */" in ctx.std.fs.read_to_string(driver.work + "/" + name), True, "retained comment")
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "recheck certified fix")
+        _expect(decode_object(utf8(_run(ctx, driver, args)))["changed"], False, "stable second fix")
+    # The nearest manifest governs the whole walk. Hidden, generated and
+    # nested-package sources are excluded even when they would fail.
+    for sub in ["src", ".skip", "target", "bazel-out", "nested"]:
+        ctx.std.fs.create_dir_all(driver.work + "/lint-walk/" + sub)
+    policy = "[lints.vesper]\nunused_effect_capability='deny'\n"
+    _file(ctx, driver, "lint-walk/Loom.toml", policy)
+    _file(ctx, driver, "lint-walk/nested/Loom.toml", policy)
+    _file(ctx, driver, "lint-walk/src/a.ves", clean)
+    _file(ctx, driver, "lint-walk/z.ves", effect)
+    for sub in [".skip", "target", "bazel-out", "nested"]:
+        _file(ctx, driver, "lint-walk/" + sub + "/excluded.ves", "fn broken( {")
+    walk = ["lint", driver.tmp + "/lint-walk/src", "--json"]
+    denied = decode_object(utf8(_run(ctx, driver, walk, exit_code = 1)))
+    _expect(denied["status"], "denied", "directory deny")
+    _expect([entry["path"] for entry in denied["files"]], ["src/a.ves", "z.ves"], "lint source order")
+    provenance = denied["files"][1]["report"]["policy"]["provenance"]
+    _expect(provenance["kind"], "discovered", "directory manifest")
+    _expect(provenance["bytes"], len(policy), "manifest bytes")
+    quiet = _file(ctx, driver, "lint-policy.toml", policy.replace("deny", "allow"))
+    passed = decode_object(utf8(_run(ctx, driver, walk + ["--config", quiet])))
+    _expect(passed["status"], "passed", "explicit lint config")
+    _expect(passed["files"][1]["report"]["policy"]["provenance"]["kind"], "explicit", "config origin")
+    _file(ctx, driver, "lint-walk/bad.ves", "fn broken( {")
+    failed = decode_object(utf8(_run(ctx, driver, walk, exit_code = 1)))
+    _expect(failed["status"], "failed", "directory errors take precedence")
+    _expect(len(failed["files"]), 3, "walk continues after an error")
+
+    ctx.std.fs.create_dir_all(driver.work + "/lint-package/src")
+    _file(ctx, driver, "lint-package/Loom.toml", """[package]
+name = "@local/lint"
+edition = "2026"
+version = "0.1.0"
+capability_ceiling = ["Audit"]
+""")
+    member = _file(ctx, driver, "lint-package/src/lib.ves", effect)
+    _file(ctx, driver, "lint-package/src/other.ves", "pub fn broken() -> bool { 2 }\n")
+    package_fix = ["lint", member, "--json", "--fix"]
+    invalid = decode_object(utf8(_run(ctx, driver, package_fix, exit_code = 1)))
+    _expect(invalid["error"], "autofix requires a clean package before and after the edit", "package precondition")
+    _expect(ctx.std.fs.read_to_string(driver.work + "/lint-package/src/lib.ves"), effect, "invalid package preserved")
+    _file(ctx, driver, "lint-package/src/other.ves", "pub fn valid() -> bool { true }\n")
+    if not driver.prefix:
+        fixed = decode_object(utf8(_run(ctx, driver, package_fix)))
+        _expect(fixed["changed"], True, "checked package overlay")
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", driver.tmp + "/lint-package", "--json"]))), [], "edited package")
+    ctx.std.io.stdout.write("Checked lint interface compatibility, package walks and refusal paths\n")
+
+def _facts(ctx, driver, source):
+    paths = _file(ctx, driver, "sources.txt", source + "\n")
+    package = "@local/smoke"
+    for kind, args, field in [
+        ("publish", ["--package", package], "interface"),
+        ("chroma", [], "facts"),
+        ("shot", [], "chroma"),
+        ("top", ["--entry", "main", "--fuel", _FUEL], "obligations"),
+        ("lint", [], "programs"),
+    ]:
+        name = "/" + kind + ".json"
+        path = paths if kind == "lint" else source
+        _run(ctx, driver, ["tool-facts", kind, "--source", path, "--out", driver.tmp + name] + args)
+        report = decode_object(ctx.std.fs.read_to_string(driver.work + name))
+        _expect((report["schema"], report["kind"], field in report), (_FACTS, kind, True), "tool-facts " + kind)
+        if kind == "lint":
+            _expect([p["path"] for p in report[field] if "error" not in p], [source], "lint input")
+        if kind == "publish":
+            _expect(package + "::fn::main" in decode_object(report[field])["exports"], True, "publish export")
+    _shot_doctest(ctx, driver, source)
+    _doctests(ctx, driver)
+    _simulated_doctests(ctx, driver)
+    # The Windows regression (#7344) also affects the empty entry point.
+    for case, program, expected in [
+        ("empty", "fn main() {}", []),
+        ("live", "linear struct Ticket {} fn main() -> Ticket { Ticket {} }", [{"kind": "Ticket", "serial": 0}]),
+        ("consumed", "linear struct Ticket {} fn main() { let Ticket {} = Ticket {}; }", []),
+    ]:
+        path = _file(ctx, driver, case + ".ves", program)
+        name = "/" + case + ".json"
+        _run(ctx, driver, ["tool-facts", "top", "--source", path, "--entry", "main", "--fuel", _FUEL, "--out", driver.tmp + name])
+        report = decode_object(ctx.std.fs.read_to_string(driver.work + name))
+        _expect((report["schema"], report["kind"]), (_FACTS, "top"), case)
+        _expect((report["effect_stack"], report["observer_truncated"]), ([], False), case)
+        _expect(report["obligations"], expected, case)
+    ctx.std.io.stdout.write("Passed publish, chroma, shot, top and lint facts\n")
+
+def _doctests(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/doc-tests")
+    good = _file(ctx, driver, "doc-tests/good.ves", """//! ```vesper,entry=first
+//! fn first() -> i64 { helper(41) }
+//! ```
+/// ```vesper,entry=second
+/// fn second() -> i64 { helper(8) }
+/// ```
+fn helper(x: i64) -> i64 { wrapping_add(x, 1) }
+""")
+    report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", good, "--json"])))
+    _expect([(x["line"], x["result"]) for x in report["report"]["examples"]], [(1, "42"), (4, "9")], "doctest entries")
+    if not driver.prefix:
+        batch = report["report"]["batch"]
+        _expect((batch["module_count"], batch["compilation_count"], batch["defined_functions"], batch["entry_count"], batch["runs"]), (1, 1, 3, 2, 4), "shared doctest helper")
+        mixed = _file(ctx, driver, "mixed-doc.ves", """//! ```vesper,entry=first
+//! fn first() -> bool { true }
+//! ```
+/// ```vesper,entry=second
+/// fn second() -> String { String::new() }
+/// ```
+""")
+        mixed_report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", mixed, "--json"])))["report"]
+        _expect((mixed_report["coverage_probes"], mixed_report["batch"]["runs"]), (2, 2), "probes do not execute")
+        _expect([(x["engine"], x["result"]) for x in mixed_report["examples"]], [("jit", "true"), ("evaluator", '""')], "per-entry fallback")
+        _expect(mixed_report["examples"][1]["fallback_reason"], "native batch unsupported scalar type String", "aggregate fallback")
+    _file(ctx, driver, "doc-tests/empty.ves", "fn untouched() {}\n")
+    leak = """/// ```vesper,compile_fail(E0302)
+/// fn bad() { let tx = Tx {}; }
+/// ```
+linear struct Tx {}
+"""
+    negative = _file(ctx, driver, "doc-tests/negative.ves", leak)
+    report = decode_object(utf8(_run(ctx, driver, ["test", negative, "--doc", "--json"])))
+    _expect([(d["code"], d["line"]) for d in report["report"]["examples"][0]["diagnostics"]], [("E0302", 2)], "remapped compile_fail")
+    package = driver.tmp + "/doc-tests"
+    _file(ctx, driver, "doc-tests/third.ves", "//! ```vesper\n//! fn main() -> i64 { 14 }\n//! ```\n")
+    report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", package, "--json"])))
+    _expect((report["package_module"], [f["examples"] for f in report["files"]]), (True, [False, True, True, True]), "combined doctests")
+    _file(ctx, driver, "doc-tests/third.ves", "//! ```vesper,entry=first\n//! fn first() -> i64 { 14 }\n//! ```\n")
+    report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", package, "--json"])))
+    _expect((report["package_module"], report["package_fallback"].endswith("E0100"), report["passed"]), (False, True, True), "separate doctest modules")
+    for bad in [leak.replace("E0302", "E0301"), leak + "fn broken() -> i64 { true }\n"]:
+        _file(ctx, driver, "doc-tests/negative.ves", bad)
+        report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", negative, "--json"], success = False)))
+        _expect(report["passed"], False, "unrelated diagnostics cannot satisfy compile_fail")
+    for tail, message in [
+        ([255], "invalid utf-8 sequence of 1 bytes from index 5"),
+        ([226, 130, 65], "invalid utf-8 sequence of 2 bytes from index 5"),
+        ([240, 144, 128], "incomplete utf-8 byte sequence from index 5"),
+    ]:
+        write_bytes(ctx, driver.work + "/malformed.ves", bytes("// α") + bytes(tail))
+        path = driver.tmp + "/malformed.ves"
+        for flags, reason in [(["--doc"], message), ([], path + ": " + message)]:
+            report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json"] + flags, success = False)))
+            _expect(report["error"], reason, "invalid UTF-8 in test source")
+    ctx.std.io.stdout.write("Checked doctest results, source locations, package merging and fallback\n")
+
+def _simulated_doctests(ctx, driver):
+    ledger = "crates/vesper-doc/examples/package/src/ledger.ves"
+    report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", ledger, "--json"])))["report"]
+    example = report["examples"][2]
+    sim = example["simulation"]
+    _expect((example["engine"], example["result"], sim["runs"], sim["replayed"]), ("simpulse_evaluator", "43", 2, True), "ledger simulation")
+    outcome = sim["outcome"]
+    _expect((outcome["final_ns"], outcome["durable_blocks"], outcome["undelivered_messages"]), (201, {"0": 42}, 0), "seeded network and durable disk")
+    _expect([e["completed_ns"] for e in outcome["events"]], [0, 71, 91, 191, 201], "device completion order")
+    net = """linear effect Net { fn send(port:u64,x:u64) -> u64; fn recv(port:u64,ns:u64) -> u64; }
+/// ```vesper,sim(seed=7,net),entry=ping
+/// fn ping() -> u64 eff [Net] {
+///     let a = Net::send(5, 41);
+///     let b = Net::send(5, 42);
+///     let timeout = Net::recv(3, 10);
+///     Net::recv(5, 500)
+/// }
+/// ```
+fn base() {}
+"""
+    clock = """linear effect Clock { fn now() -> u64; fn sleep(ns: u64) -> u64; }
+/// ```vesper,sim(seed=9,clock),entry=nap
+/// fn nap() -> u64 eff [Clock] { Clock::sleep(21) }
+/// ```
+fn base() {}
+"""
+    for name, text, result, elapsed, pending in [
+        ("deadline", net, "41", 73, 1),
+        ("sleep", clock, "21", 21, 0),
+        ("zero-delay", clock.replace("sleep(21)", "sleep(0)"), "0", 0, 0),
+        ("wrapped", clock.replace(",entry=nap", "").replace("fn nap() -> u64 eff [Clock] { Clock::sleep(21) }", "let slept = Clock::sleep(21);"), "()", 21, 0),
+    ]:
+        path = _file(ctx, driver, "sim-" + name + ".ves", text)
+        report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", path, "--json"])))["report"]
+        example = report["examples"][0]
+        outcome = example["simulation"]["outcome"]
+        _expect((example["result"], outcome["final_ns"], outcome["undelivered_messages"]), (result, elapsed, pending), name)
+        _expect(outcome["journal"]["events"][-1], {"Finish": {"at_ns": elapsed, "task": 1}}, "completed replay " + name)
+        _expect((report["jit_examples"], report["evaluator_examples"]), (0, 0), "simulation accounting")
+    for name, text, why in [
+        ("declaration", clock.replace("-> u64", "-> i64"), "Clock::now must take 0 u64 argument(s) and return u64"),
+        ("device", clock.replace("9,clock", "9,net"), "effect Clock is not a simulated device declared by this doctest"),
+        ("unknown", clock.replace("sleep", "later"), "Clock::later is not a simulated operation"),
+        ("limit", clock.replace("21", "10000000001"), "virtual time limit 10000000000 ns exceeded"),
+    ]:
+        path = _file(ctx, driver, "sim-" + name + ".ves", text)
+        report = decode_object(utf8(_run(ctx, driver, ["test", "--doc", path, "--json"], success = False)))["report"]
+        example = report["examples"][0]
+        _expect((example["passed"], example["message"], "simulation" in example), (False, "simulated execution failed: " + why, False), name)
+    ctx.std.io.stdout.write("Checked SimPulse recording, replay, contracts and limits\n")
+
+def _shot_doctest(ctx, driver, source):
+    # Rust run_doctest requires exactly one passing example. No callout or
+    # chroma information can appear after a refusal or failing check.
+    valid = "//! ```vesper\n//! fn main() -> i64 { 14 }\n//! ```\n"
+    fragment = "//! ```vesper\n//! let x = 1;\n//! ```\n"
+    mismatch = "//! ```vesper\n//! fn main() -> i64 { true }\n//! ```\n"
+    inherited = "//! ```vesper\n//! fn f() -> i64 { 14 }\n//! ```\nfn main() -> i64 { 42 }\n"
+    missing = "positive entry must be defined by this snippet, not inherited from the base package"
+    diagnostic = "E0200: expected i64, found bool"
+    merged = "merged positive module check/provenance failed: E0100"
+    mismatch_reasons = ["positive example failed full checking", diagnostic, diagnostic]
+    for case, example, passed, reasons, error in [
+        ("entry", valid, True, [], None),
+        ("wrapped", fragment, True, [], None),
+        ("sim-clock", """linear effect Clock { fn now() -> u64; fn sleep(ns: u64) -> u64; }
+/// ```vesper,sim(seed=9,clock),entry=nap
+/// fn nap() -> u64 eff [Clock] { Clock::sleep(21) }
+/// ```
+fn base() {}
+""", True, [], None),
+        ("twice", fragment + fragment, False, [], None),
+        ("negative", mismatch.replace("vesper", "vesper,compile_fail(E0200)"), True, [], None),
+        ("inherited", inherited, False, [missing], None),
+        ("type", mismatch, False, mismatch_reasons, None),
+        ("mixed", valid + mismatch + valid, False, [merged] + mismatch_reasons + [merged], None),
+        ("empty", "fn main() {}\n", False, [], "no Vesper documentation examples found"),
+        ("fence", "//! ```vesper\n", False, [], "unterminated Vesper doctest fence"),
+    ]:
+        path = _file(ctx, driver, "shot-" + case + ".ves", example)
+        name = "/shot-" + case + ".json"
+        _run(ctx, driver, ["tool-facts", "shot", "--source", source, "--doctest", path, "--out", driver.tmp + name])
+        report = decode_object(ctx.std.fs.read_to_string(driver.work + name))
+        _expect((report["schema"], report["kind"]), (_FACTS, "shot"), case)
+        _expect(("answers" in report, "chroma" in report), (passed, passed), case)
+        if error != None:
+            _expect(report.get("doctest_error"), error, case)
+            _expect("doctest" in report, False, case)
+        else:
+            _expect(report.get("doctest"), {"passed": passed, "reasons": reasons}, case)
+            _expect("doctest_error" in report, False, case)
+
+def _loop_inputs(ctx, driver):
+    static_bytes = """const ALPHABET: Str = "abc";
+fn contains(c: u8) -> bool {
+    for byte in ALPHABET.as_bytes() {
+        if byte == c { return true; }
+    }
+    false
+}
+fn main() -> bool { contains(97) }
+"""
+    for base in ["ALPHABET", '"abc"', "alphabet()"]:
+        text = "fn alphabet() -> Str { ALPHABET }\n" + static_bytes.replace("in ALPHABET.", "in " + base + ".")
+        path = _file(ctx, driver, "static-bytes.ves", text)
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "static byte view of " + base)
+    path = _file(ctx, driver, "static-bytes.ves", static_bytes.replace("if byte == c", "if byte"))
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([(d["code"], d["message"]) for d in rows], [(_TYPE_ERROR, "expected bool, found u8")], "static byte type")
+    copied = """fn items() -> ChunkSeq[u64] { let mut values = ChunkSeq::new[u64](); values.push(7); values }
+fn main() -> u64 {
+    let mut answer: u64 = 0;
+    for item in items() { answer = wrapping_add(answer, item); }
+    answer
+}
+"""
+    lent = """pub affine struct Row { name: String, n: u64 }
+fn rows() -> ChunkSeq[Row] {
+    let mut result = ChunkSeq::new[Row]();
+    result.push(Row { name: String::new(), n: 7 });
+    result
+}
+fn main() -> u64 {
+    let mut answer: u64 = 0;
+    for row in rows() { answer = wrapping_add(answer, row.n); }
+    answer
+}
+"""
+    receiver = """fn count(in text: Str, in name: Slice[u8]) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i..bytes.len()].eq(in name) { return true; }
+    }
+    false
+}
+"""
+    for name, source in [("copied", copied), ("lent", lent), ("receiver", receiver)]:
+        path = _file(ctx, driver, name + ".ves", source)
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], name)
+    # A second match reads the same lent enum. Only a move of the
+    # borrowed payload should fail.
+    sequence = """enum Step { Literal(ChunkSeq[u8]), Plus, Minus }
+fn inspect(in xs: ChunkSeq[Step]) -> u64 {
+    let mut n: u64 = 0;
+    for step in xs {
+        match step {
+            Step::Literal(v) => { n = v.len(); },
+            _ => { n = match step { Step::Plus => 1, _ => 2, }; },
+        }
+    }
+    n
+}
+fn main() -> u64 {
+    let mut xs = ChunkSeq::new[Step]();
+    xs.push(Step::Plus);
+    xs.push(Step::Minus);
+    inspect(in xs)
+}
+"""
+    sliced = sequence.replace("xs: ChunkSeq[Step]", "xs: Slice[Step]").replace("inspect(in xs)", "inspect(in xs.as_slice())")
+    for text in [sequence, sliced]:
+        path = _file(ctx, driver, "repeated-match.ves", text)
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "repeated match on lent element")
+        moved = text.replace("n = v.len();", "let moved = v;")
+        _file(ctx, driver, "repeated-match.ves", moved)
+        errors = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+        _expect([row["code"] for row in errors], ["E0305"], "move from lent enum payload")
+        _expect(errors[0]["span"]["start"], moved.index("v;"), "borrowed payload move span")
+    bad = copied.replace("answer = wrapping_add(answer, item);", "let invalid: bool = item;")
+    path = _file(ctx, driver, "loop-error.ves", bad)
+    errors = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([row["code"] for row in errors], [_TYPE_ERROR], "loop element type")
+    _expect(errors[0]["message"], "expected bool, found u64", "loop element diagnostic")
+
+    # This combination takes two successive rewrites and must retain
+    # the diagnostic state from before either heap reset.
+    implicit = """fn count(in v: Slice[u8]) -> u64 { v.len() }
+fn f(in v: ChunkSeq[u8], in n: Option[u64]) -> Option[u64] {
+    let k = n?;
+    Option::Some(wrapping_add(k, count(in v)))
+}
+"""
+    path = _file(ctx, driver, "implicit.ves", implicit)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "implicit view and early return")
+    scoped = """fn z(in x: u64) { x = 3; }
+fn a(inout x: u64) { x = 3; }
+fn m(in x: u64) { x = 4; }
+"""
+    path = _file(ctx, driver, "scoped.ves", scoped)
+    errors = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([row["code"] for row in errors], [_SHARED_MUTATION, _SHARED_MUTATION], "shared parameter writes")
+    _expect([row["span"]["start"] for row in errors], [scoped.index("x = 4"), scoped.index("x = 3")], "function order")
+
+    chained = """fn test(in data: ChunkSeq[u8], a: u64, b: u64) -> ChunkSeq[u8] {
+    let mut r = ChunkSeq::new[u8]();
+    r.extend(in data.as_slice()[a..b]);
+    r
+}
+"""
+    path = _file(ctx, driver, "chained-view.ves", chained)
+    errors = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([row["code"] for row in errors], [_SLICE_ARGUMENT_ERROR], "second-class borrow")
+    span = errors[0]["span"]
+    _expect(chained[span["start"]:span["end"]], "data.as_slice()", "inner view diagnostic")
+
+def _cpu_imports(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/cpu/src")
+    _file(ctx, driver, "cpu/Loom.toml", """[package]
+name = "@local/cpu"
+edition = "2026"
+version = "0.1.0"
+capability_ceiling = ["Ffi[StdCpu]"]
+vsys = ["cpu.vsys"]
+""")
+    package = driver.tmp + "/cpu"
+    descriptor = """sys library StdCpu (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "static", name = "vesper_std_cpu",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn %s() -> ForeignVal[u64];
+}
+"""
+    for symbol, arch, target, machine in [
+        ("vstd_cpu_rdtsc", "x86_64", _LINUX_TARGET, _X86_64),
+        ("vstd_cpu_cntvct", "aarch64", _ARM_LINUX_TARGET, _AARCH64),
+    ]:
+        _file(ctx, driver, "cpu/cpu.vsys", descriptor % symbol)
+        _file(ctx, driver, "cpu/src/main.ves", "pub fn main() -> u64 eff [Ffi[StdCpu]] { StdCpu::%s() }\n" % symbol)
+        _run(ctx, driver, ["run", package], exit_code = 1, diagnostic = "Codegen: StdCpu::%s is a CPU instruction, which only native code runs; the evaluator has none" % symbol)
+        obj = driver.tmp + "/cpu.o"
+        _run(ctx, driver, ["emit", package, "--target", target, "--emit", "object", "-o", obj])
+        _elf(ctx, driver.work + "/cpu.o", _RELOCATABLE, machine)
+        other = _ARM_LINUX_TARGET if target == _LINUX_TARGET else _LINUX_TARGET
+        _run(ctx, driver, ["build", package, "--target", other, "-o", driver.tmp + "/wrong-cpu"], exit_code = 1, diagnostic = "Codegen: '%s' is an %s instruction; this target is %s" % (symbol, arch, other.split("-")[0]))
+
+def _foreign(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/foreign/src")
+    _file(ctx, driver, "foreign/Loom.toml", """[package]
+name = "@local/foreign"
+edition = "2026"
+version = "0.1.0"
+capability_ceiling = ["Ffi"]
+vsys = ["math.vsys"]
+""")
+    _file(ctx, driver, "foreign/math.vsys", """sys library Libc (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "dynamic", name = "c",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    @link_name("labs")
+    fn absolute(x: i64) -> ForeignVal[i64];
+    fn labs(x: i64) -> ForeignVal[i64];
+    fn strlen(nocapture in s: CStr) -> ForeignVal[u64];
+}
+""")
+    source = "foreign/src/lib.ves"
+    _file(ctx, driver, source, """pub fn distance() -> i64 eff [Ffi[Libc]] { Libc::absolute(-42) }
+pub fn main() -> i64 { 14 }
+""")
+    package = driver.tmp + "/foreign"
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", package, "--json"]))), [], "foreign package")
+    _expect(utf8(_run(ctx, driver, ["run", package])).strip(), str(_PROGRAM_RESULT), "pure entry with imports")
+    if not driver.prefix:
+        _expect(utf8(_run(ctx, driver, ["jit", package])).strip(), str(_PROGRAM_RESULT), "JIT with imports")
+        for command in ["run", "jit"]:
+            args = [command, package, "--entry", "distance"]
+            _expect(utf8(_run(ctx, driver, args)).strip(), "42", command + " with an aliased libc call")
+        narrow = [("i8", -99), ("u8", 249), ("i16", -1025), ("u16", 65535), ("i32", -1048577), ("u32", 4294967295)]
+        _file(ctx, driver, source, "".join(["pub fn narrow_%s() -> %s { %d }\n" % (ty, ty, value) for ty, value in narrow]))
+        for ty, expected in narrow:
+            for flags in [[], ["--no-opt"]]:
+                actual = _run(ctx, driver, ["jit", package, "--entry", "narrow_" + ty] + flags)
+                _expect(utf8(actual).strip(), str(expected), "JIT return lane for " + ty)
+        _file(ctx, driver, source, """pub fn main() -> u64 eff [Ffi[Libc]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(12, 65);
+    match Libc::strlen(in bytes.as_slice()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => 100,
+    }
+}
+""")
+        for flags in [[], ["--no-opt"]]:
+            _expect(utf8(_run(ctx, driver, ["jit", package] + flags)).strip(), "12", "sequence runtime and C string")
+        _file(ctx, driver, source, """fn magnitude() -> i64 eff [Ffi[Libc]] { Libc::absolute(-42) }
+test {
+    linear struct Ticket { id: u64 }
+    // @case positive(42)
+    fn test_alias(expected: i64) -> bool eff [Ffi[Libc]] { magnitude() == expected }
+    @test(expect_error = E0302) fn leak() -> i64 eff [Ffi[Libc]] {
+        let ticket = Ticket { id: 1 };
+        magnitude()
+    }
+}
+""")
+        for path in [package, driver.tmp + "/" + source]:
+            report = decode_object(utf8(_run(ctx, driver, ["test", path, "--json", "--no-cache"])))
+            _expect([(t["name"], t["engine"], t["passed"]) for t in report["files"][0]["tests"]], [
+                ("test_alias::positive", "evaluator", True),
+                ("leak", "checker", True),
+            ], "checked foreign calls from unit tests")
+        report = decode_object(utf8(_run(ctx, driver, ["test", package, "--json", "--no-cache", "--fuel", "1"], success = False)))
+        _expect("fuel exhausted" in report["files"][0]["tests"][0]["message"], True, "fuel limit in foreign test")
+    _file(ctx, driver, source, "pub fn main() -> i64 eff [Ffi[Libc]] { Libc::labs(-42) }\n")
+    emit = ["emit", package, "--target", _LINUX_TARGET, "--emit"]
+    _run(ctx, driver, emit + ["object", "-o", driver.tmp + "/foreign.o"])
+    _elf(ctx, driver.work + "/foreign.o", _RELOCATABLE, _X86_64)
+    _expect("call " in utf8(_run(ctx, driver, emit + ["clif"])), True, "foreign package CLIF call")
+    _file(ctx, driver, source, "pub fn main() -> i64 { false }\n")
+    expected = decode_list(utf8(_run(ctx, driver, ["check", package, "--json"], success = False)))
+    _expect([row["code"] for row in expected], [_TYPE_ERROR, _TYPE_ERROR], "foreign type errors")
+    for command in [["run", package], ["jit", package], emit + ["clif"]]:
+        errors = decode_list(utf8(_run(ctx, driver, command + ["--json"], success = False)))
+        _expect(errors, expected, "unchanged package diagnostics before " + command[0])
+    _file(ctx, driver, source, "pub fn main() -> u64 eff [Ffi[Libc]] { Libc::nope() }\n")
+    missing = decode_list(utf8(_run(ctx, driver, ["check", package, "--json"], success = False)))
+    _expect([(d["code"], d["message"], d["span"]) for d in missing], [
+        ("bridge", "UnknownForeignFunction: library 'Libc' declares no function 'nope'", {"start": 39, "end": 51}),
+    ], "Bridge diagnostics")
+    _expect(missing[0]["file"].endswith("/src/lib.ves"), True, "Bridge source file")
+    _file(ctx, driver, source, """fn wrap_phase(phase: f64, period: f64) -> f64 eff [Realtime] { phase % period }
+pub fn main() -> u64 { if wrap_phase(7.5, 2.0) > 1.0 { 1 } else { 0 } }
+""")
+    output = _file(ctx, driver, "foreign.bin", "previous")
+    result = bounded_run(
+        ctx, driver.root, driver.work, driver.binary,
+        driver.prefix + ["build", "--simple", package, "--target", _LINUX_TARGET, "-o", output],
+        timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = "Bridge capability",
+    )
+    _expect(result.code, 1, utf8(result.stderr))
+    _expect("@local/foreign:1:1: error[realtime/rt-unknown-callee]" in utf8(result.stderr), True, utf8(result.stderr))
+    _expect(ctx.std.fs.read_to_string(driver.work + "/foreign.bin"), "previous", "rejected package output")
+    ctx.std.io.stdout.write("Passed .vsys package validation and execution\n")
+
+def _generic_scopes(ctx, driver):
+    # A view of expanded source must borrow a named buffer. The CLI
+    # checks this path in driver-front's session_text.
+    temporary = """fn expand(in words: ChunkSeq[u64]) -> ChunkSeq[u8] { ChunkSeq::new[u8]() }
+struct Session { expansion: ChunkSeq[u64] }
+fn session_text(in s: Session) -> Option[String] {
+    String::from_utf8(in expand(in s.expansion).as_slice())
+}
+fn main() -> i64 { 0 }
+"""
+    path = _file(ctx, driver, "session-text.ves", temporary)
+    errors = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNKNOWN_FIELD, _NOT_CALLABLE], "view on temporary buffer")
+    named = temporary.replace("String::from_utf8(in expand(in s.expansion).as_slice())", "let buf = expand(in s.expansion); String::from_utf8(in buf.as_slice())")
+    _file(ctx, driver, "session-text.ves", named)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "borrow named buffer")
+    identity = "fn id[T: mod copy](x: T) -> T { x }\n"
+    skipped = "test { fn another[T: mod copy](x: T) -> T { x } }\n"
+    entry = "pub fn main() -> u64 { id(2) }\n"
+    source = "scopes.ves"
+    path = _file(ctx, driver, source, identity + skipped + entry)
+    args = ["check", path, "--json"]
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "excluded test declarations")
+    invalid = identity + "fn other(in y: T) -> u64 { 2 }\n" + entry
+    _file(ctx, driver, source, invalid)
+    errors = decode_list(utf8(_run(ctx, driver, args, exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNKNOWN_TYPE], "generic outside its declaration")
+    span = errors[0]["span"]
+    _expect(invalid[span["start"]:span["end"]], "in y: T", "unscoped generic site")
+    ctx.std.fs.create_dir_all(driver.work + "/scopes/src")
+    _file(ctx, driver, "scopes/Loom.toml", '[package]\nname = "@test/scopes"\nversion = "0.1.0"\nedition = "2026"\n')
+    # The generated impls use T after the end of the user's source.
+    # Moving them to the request must preserve their own parameter binding.
+    derived = """pub copy struct Idx[T] { raw: u32 }
+impl [T] Eq for Idx[T] {}
+impl [T] Ord for Idx[T] {}
+impl [T] Hash for Idx[T] {}
+"""
+    package_args = ["check", driver.tmp + "/scopes", "--json"]
+    _file(ctx, driver, "scopes/src/lib.ves", derived + skipped)
+    _expect(decode_list(utf8(_run(ctx, driver, package_args))), [], "derived parameters beside excluded tests")
+    invalid = derived + skipped + "fn broken(in x: T) -> u64 { 2 }\n"
+    _file(ctx, driver, "scopes/src/lib.ves", invalid)
+    errors = decode_list(utf8(_run(ctx, driver, package_args, exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNKNOWN_TYPE], "derived generic outside its declaration")
+    span = errors[0]["span"]
+    _expect(invalid[span["start"]:span["end"]], "in x: T", "derived generic error span")
+    _file(ctx, driver, "scopes/src/lib.ves", identity + entry)
+    _file(ctx, driver, "scopes/src/other.ves", """pub copy struct T { value: u64 }
+pub fn get(in t: T) -> u64 { t.value }
+""" + skipped)
+    _expect(decode_list(utf8(_run(ctx, driver, package_args))), [], "package-local T")
+    indexed = """fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) }
+fn part(in xs: Slice[u8], e: u64) -> u64 { xs[0..e].len() }
+"""
+    _file(ctx, driver, source, "fn main() -> u64 { Hash::hash(true) }\n")
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "boolean trait receiver")
+    _file(ctx, driver, source, "fn main() -> bool { Eq::eq((), ()) }\n")
+    errors = decode_list(utf8(_run(ctx, driver, args, exit_code = 1)))
+    _expect([d["code"] for d in errors], [_AMBIGUOUS_IMPL], "ambiguous trait receiver")
+    local_order = _file(ctx, driver, "local-order.ves", "enum Ordering { Before, After } fn pick() -> Ordering { Before } fn main() -> i64 { 0 }\n")
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", local_order, "--json"]))), [], "local Ordering shadows the prelude")
+    declarations = "copy struct Span[K: Ord] { lo: K, hi: K } copy struct Both { s: Span[f64] } "
+    field = _file(ctx, driver, "bounded-field.ves", declarations + "fn main() -> i64 { let a: Span[u8] = Span { lo: 1, hi: 2 }; 0 }\n")
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", field, "--json"]))), [], "bounded field and distinct valid instance")
+    _file(ctx, driver, "bounded-field.ves", declarations + "fn low(s: Span[f64]) -> f64 { s.lo } fn main() -> i64 { 0 }\n")
+    errors = decode_list(utf8(_run(ctx, driver, ["check", field, "--json"], exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNSATISFIED_BOUND], "signature still requires Ord")
+    _file(ctx, driver, source, indexed)
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "slice bound shadows an effect row")
+    invalid = indexed.replace("u64 { xs", "u64 eff [e] { xs")
+    _file(ctx, driver, source, invalid)
+    errors = decode_list(utf8(_run(ctx, driver, args, exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNKNOWN_ROW], "undeclared effect row")
+    span = errors[0]["span"]
+    _expect(invalid[span["start"]:span["end"]], invalid.split("\n")[1], "undeclared row span")
+    for parameter, messages in [
+        ("x: i64[u8]", ["i64 expects 0 type arguments, found 1"]),
+        ("x: ChunkSeq[Absent, i64]", ["ChunkSeq expects 1 type argument, found 2", "unknown type 'Absent'"]),
+    ]:
+        invalid = "fn main(" + parameter + ") {}\n"
+        _file(ctx, driver, source, invalid)
+        errors = decode_list(utf8(_run(ctx, driver, args, exit_code = 1)))
+        _expect([d["message"] for d in errors], messages, "type argument count and nested errors")
+        for error in errors:
+            _expect(error["code"], _UNKNOWN_TYPE, "type argument error")
+            span = error["span"]
+            _expect(invalid[span["start"]:span["end"]], parameter, "type argument span")
+    ctx.std.io.stdout.write("Checked generic scopes across test blocks, package modules and slice bounds\n")
+
+def _bridge(ctx, driver):
+    ctx.std.fs.create_dir_all(driver.work + "/pin/src")
+    _file(ctx, driver, "pin/Loom.toml", """[package]
+name = "@local/pin"
+edition = "2026"
+version = "0.1.0"
+capability_ceiling = ["Alloc", "Ffi"]
+vsys = ["buffer.vsys"]
+""")
+    _file(ctx, driver, "pin/buffer.vsys", """sys library Buffer (
+    target = "@TARGET@", abi = "@ABI@",
+    link = "dynamic", name = "c",
+    artifact = "blake3:0000000000000000000000000000000000000000000000000000000000000000"
+) {
+    fn keep(inout data: Pinned[u8]) -> ForeignVal[i64];
+    fn size(nocapture in data: CSlice[u8]) -> ForeignVal[u64];
+}
+""")
+    source = "pin/src/lib.ves"
+    args = ["check", driver.tmp + "/pin", "--json"]
+    _file(ctx, driver, source, "pub fn size(in b: Pinned[u8]) -> u64 { b.data.len() }\n")
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "pinned read")
+    # Pinned[T] adds a generated binder. It must neither scan a skipped
+    # test's generic nor put the binder in scope in other functions.
+    pinned = """pub fn size(in b: Pinned[u8]) -> u64 { b.data.len() }
+fn id[T: mod copy](x: T) -> T { x }
+test { fn another[T: mod copy](x: T) -> T { x } }
+"""
+    _file(ctx, driver, source, pinned)
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "pinned and skipped generic")
+    _file(ctx, driver, source, pinned.replace("fn id", "// A different source location.\nfn id"))
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "generated method outside user spans")
+    _file(ctx, driver, source, """fn apply[e: eff](sink f: fn(u64) -> u64 eff [e], x: u64) -> u64 eff [e] { f(x) }
+fn part(in xs: Slice[u8], e: u64) -> u64 { xs[0..e].len() }
+""")
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "effect row sites survive package assembly")
+    invalid = pinned + "fn broken(in x: T) -> u64 { 2 }\n"
+    _file(ctx, driver, source, invalid)
+    errors = decode_list(utf8(_run(ctx, driver, args, exit_code = 1)))
+    _expect([d["code"] for d in errors], [_UNKNOWN_TYPE], "generated binder is local")
+    span = errors[0]["span"]
+    _expect(invalid[span["start"]:span["end"]], "in x: T", "unknown type beside generated binder")
+    _file(ctx, driver, source, "pub fn grow(inout b: Pinned[u8]) { b.data.push(0); }\n")
+    _run(ctx, driver, args, success = False)
+    ctx.std.io.stdout.write("Accepted pinned read and rejected pinned resize\n")
+    # Bridge reads slice lengths before the early return is desugared.
+    with_try = """pub fn probe() -> u64 eff [Ffi[Buffer]] {
+    let data: (u8, u8) = (1, 2);
+    Buffer::size(in data)
+}
+pub fn previous(value: Option[u64]) -> Option[u64] {
+    Option::Some(value?)
+}
+"""
+    _file(ctx, driver, source, with_try)
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "slice query with pending Option rewrite")
+    _file(ctx, driver, source, with_try.replace("u8", "u32"))
+    errors = decode_list(utf8(_run(ctx, driver, args, success = False)))
+    _expect([d["code"] for d in errors], [_TYPE_ERROR], "slice element type after Option rewrite")
+    # Conformances require Pact even without a bounded function (e.g. @vesper-std/hash).
+    conformance = """pub copy struct Digest { value: u64 }
+impl Eq for Digest {}
+impl Ord for Digest {}
+impl Hash for Digest {}
+pub fn probe() -> u64 eff [Ffi[Buffer]] {
+    let data: (u8, u8) = (1, 2);
+    Buffer::size(in data)
+}
+"""
+    _file(ctx, driver, source, conformance)
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "conformances without a bound")
+    _file(ctx, driver, source, conformance.replace("u8", "u32"))
+    errors = decode_list(utf8(_run(ctx, driver, args, success = False)))
+    _expect([d["code"] for d in errors], [_TYPE_ERROR], "slice element type with conformances")
+    # The CLI uses both preludes. A generated conformance and the
+    # monomorphized function must retain their original source spans.
+    bounded = """pub copy struct TraceCount { count: u64 }
+impl Eq for TraceCount {}
+impl Telemetrable for TraceCount {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.count) }
+}
+fn identity[T: mod copy + Ord](x: T) -> T { x }
+pub fn probe() -> u64 eff [Ffi[Buffer]] {
+    let data: (u8, u8) = (identity[u8](1), 2);
+    Buffer::size(in data)
+}
+"""
+    _file(ctx, driver, source, bounded)
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "bounded slice argument")
+    _file(ctx, driver, source, "const T0: u64 = 4;\n" + bounded + "pub fn top() -> u64 { T0 }\n")
+    _expect(decode_list(utf8(_run(ctx, driver, args))), [], "user constant named like a prelude generic")
+    for invalid in [bounded.replace("u8", "u32"), bounded.replace("{ x }", "{ false }")]:
+        _file(ctx, driver, source, invalid)
+        diagnostics = decode_list(utf8(_run(ctx, driver, args, success = False)))
+        if not any([d["code"] == _TYPE_ERROR and d["file"].replace("\\", "/").endswith("/src/lib.ves") for d in diagnostics]):
+            fail("Expected a localized type error, got %s" % diagnostics)
+    ctx.std.io.stdout.write("Checked bounded slice arguments and generic bodies\n")
+
+    # A write through an outer field in a handler does not move the field.
+    handler = """copy struct DecodeError { at: u64 }
+struct Program { insns: ChunkSeq[u8] }
+fn decode(in src: Slice[u8]) -> ChunkSeq[u8] eff [Fail[DecodeError]] {
+    if src.len() == 0 {
+        Fail::raise(DecodeError { at: 0 })
+    } else {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in src);
+        bytes
+    }
+}
+fn load() -> Program {
+    let mut data = ChunkSeq::new[u8]();
+    data.push(1);
+    let mut prog = Program { insns: ChunkSeq::new[u8]() };
+    let err = handle Fail[DecodeError] in {
+        prog.insns = decode(in data.as_slice());
+        false
+    } with {
+        return v => v,
+        raise(e, _) => true,
+    };
+    prog
+}
+fn main() -> u64 { let p = load(); p.insns.len() }
+"""
+    field = "prog.insns = decode(in data.as_slice());"
+    whole = "prog = Program { insns: decode(in data.as_slice()) };"
+    for assignment in [field, whole]:
+        path = _file(ctx, driver, "handler.ves", handler.replace(field, assignment))
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], assignment)
+    ctx.std.io.stdout.write("Checked field and whole binding assignments in handlers\n")
+
+def _ownership(ctx, driver):
+    http = _file(ctx, driver, "method.ves", """copy enum HttpMethod { Get, Trace }
+fn method() -> HttpMethod { HttpMethod::Trace }
+fn label() -> Str { "Trace" } // Trace::start_span
+""")
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", http, "--json"]))), [], "Trace variant and string literal")
+    guarded = """linear struct Ticket {}
+fn consume(sink ticket: Ticket) { let Ticket {} = ticket; }
+fn peek(in ticket: Ticket) {}
+fn guarded(sink ticket: Ticket, n: Option[u64], low: u64) -> Option[u64] {
+    match n {
+        Option::Some(value) if value < low => { consume(sink ticket); peek(in ticket); Option::None },
+        _ => { consume(sink ticket); n },
+    }
+}
+"""
+    moved = _file(ctx, driver, "guarded.ves", guarded)
+    rows = decode_list(utf8(_run(ctx, driver, ["check", moved, "--json"], success = False)))
+    _expect([d["code"] for d in rows], ["E0303"], "guarded use of moved ticket")
+    _expect(rows[0]["span"]["start"], guarded.index("peek(in ticket);") + len("peek(in "), "guarded read span")
+    _expect(len(rows[0]["related"]), 2, "declaration and earlier move")
+    _file(ctx, driver, "guarded.ves", guarded.replace("peek(in ticket);", ""))
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", moved, "--json"]))), [], "both arms consume")
+    # String literals have a special iteration plan. Named Str constants
+    # require the complete checker, including the constant and Str passes.
+    names = """const FIRST: Str = "x";
+const SECOND: Str = "y";
+fn lengths() -> u64 {
+    let mut n: u64 = 0;
+    for text in [FIRST, SECOND] { n = wrapping_add(n, text.len()); }
+    n
+}
+"""
+    values = "[FIRST, SECOND]"
+    path = _file(ctx, driver, "non-copy-array.ves", names)
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([d["code"] for d in rows], ["E0213"], "array of named Str constants")
+    start = names.index(values)
+    _expect(rows[0]["span"], {"start": start, "end": start + len(values)}, "non-copy array span")
+    _file(ctx, driver, "non-copy-array.ves", names.replace(values, '["x", "y"]'))
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "static text loop")
+    handler = """linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    for i in 0..2 {
+        let n = handle Ask in {
+            if i == 0 { return 1; }
+            Ask::ask()
+        } with {
+            return x => x,
+            ask(k) => k(1),
+        };
+    }
+    0
+}
+"""
+    path = _file(ctx, driver, "loop-handler.ves", handler)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "return inside handled loop")
+    for jump in ["break", "continue"]:
+        _file(ctx, driver, "loop-handler.ves", handler.replace("return 1", jump))
+        rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+        _expect([d["code"] for d in rows], ["E0213"], jump + " across handler boundary")
+    _file(ctx, driver, "loop-handler.ves", """linear struct Ticket {}
+fn consume(sink t: Ticket) { let Ticket {} = t; }
+linear effect Ask { fn ask() -> i64; }
+fn main() -> i64 {
+    for i in 0..2 {
+        let t = Ticket {};
+        let n = handle Ask in {
+            if i == 0 { return 1; }
+            Ask::ask()
+        } with {
+            return x => x,
+            ask(k) => k(1),
+        };
+        consume(sink t);
+    }
+    0
+}
+""")
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([d["code"] for d in rows], ["E0302"], "live linear value at handler return")
+    fields = """linear struct Buffer { live: bool, bytes: ChunkSeq[u8] }
+fn update(inout b: Buffer, in data: Slice[u8]) {
+    b.live = true;
+    b.bytes.extend(in data);
+}
+fn length(in b: Buffer) -> u64 {
+    let view = b.bytes.as_slice();
+    view.len()
+}
+fn close(sink b: Buffer) {
+    let Buffer { live, bytes } = b;
+}
+fn example(sink b: Buffer) -> u64 {
+    let n = length(in b);
+    close(sink b);
+    n
+}
+"""
+    guarded_call = """linear struct Ticket {}
+fn consume(sink ticket: Ticket) { let Ticket {} = ticket; }
+copy struct Status { code: u64 }
+const OK: u64 = 0;
+fn success(s: Status) -> bool { s.code == OK }
+fn run(sink ticket: Ticket, status: Option[Status], in bytes: ChunkSeq[u8]) -> bool {
+    consume(sink ticket);
+    match status {
+        Option::Some(s) if success(s) => true,
+        Option::Some(s) if s.code == bytes.len() => true,
+        _ => false,
+    }
+}
+"""
+    nested = """linear struct Ticket {}
+fn consume(sink ticket: Ticket) { let Ticket {} = ticket; }
+fn combine(a: u64, b: u64) -> u64 { wrapping_add(a, b) }
+fn parse(sink ticket: Ticket, n: Option[u64]) -> Option[u64] {
+    consume(sink ticket);
+    Option::Some(combine(1, n?))
+}
+"""
+    for label, program in [("fields", fields), ("guard", guarded_call), ("argument", nested)]:
+        path = _file(ctx, driver, label + ".ves", program)
+        _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], label)
+    crossed = nested.replace("a: u64", "inout a: u64").replace("Option::Some(combine(1, n?))", "let mut a: u64 = 1; Option::Some(combine(inout a, n?))")
+    for label, program, codes in [
+        ("owner-drop", fields.replace("close(sink b);", ""), ["E0302"]),
+        ("owner-move", fields.replace("close(sink b);", "close(sink b); let again = length(in b);"), ["E0303"]),
+        ("guard-drop", guarded_call.replace("consume(sink ticket);", ""), ["E0302"]),
+        ("argument-drop", nested.replace("consume(sink ticket);", ""), ["E0302", "E0302"]),
+        ("argument-loan", crossed, ["E0402"]),
+    ]:
+        path = _file(ctx, driver, label + ".ves", program)
+        rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+        _expect([d["code"] for d in rows], codes, label)
+        if label == "argument-loan":
+            _expect(rows[0]["span"]["start"], program.index("?"), label)
+    mutable = """fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(10);
+    values.push(41);
+    match values.try_get_mut(1) { Some(x) => bump(inout x), None => {} }
+    match values.pop() { Some(x) => x, None => 0 }
+}
+"""
+    path = _file(ctx, driver, "mutate.ves", mutable)
+    for flags in [[], ["--no-opt"]]:
+        _expect(utf8(_run(ctx, driver, ["run"] + flags + [path])).strip(), "42", "write to matched element")
+    children = """linear struct Child { live: bool }
+fn peek(in child: Child) -> bool { child.live }
+fn stop(inout child: Child) { child.live = false; }
+fn wait_all(inout children: ChunkSeq[Child]) -> bool {
+    let count = children.len();
+    for i in 0..count {
+        match children.try_get_mut(i) {
+            Option::Some(child) => {
+                if peek(in child) { stop(inout child); }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+fn first(in children: ChunkSeq[Child]) -> bool {
+    match children.try_get(0) {
+        Option::Some(child) => peek(in child),
+        Option::None => false,
+    }
+}
+"""
+    path = _file(ctx, driver, "elements.ves", children)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "shared and mutable linear elements")
+    _file(ctx, driver, "elements.ves", children.replace("let count = children.len();", "let count = children.len(); let extra = Child { live: true };"))
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([d["code"] for d in rows], ["E0302", "E0302"], "owned child at early return and function end")
+    for change, replacement, expected in [
+        ("if peek(in child) { stop(inout child); }", "let moved = child;", ["E0305", "E0302"]),
+        ("if peek(in child) { stop(inout child); }", "let n = children.len();", ["E0301"]),
+        ("children.try_get_mut(i)", "children.try_get(i)", ["E0307"]),
+        ("inout children", "in children", ["E0307"]),
+    ]:
+        _file(ctx, driver, "elements.ves", children.replace(change, replacement))
+        rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+        _expect([d["code"] for d in rows], expected, "element view " + replacement)
+    for label, program, codes in [
+        ("nested-copy", """pub copy enum Failure { Empty, Lost(u64) }
+pub copy enum Error { Transport(Failure) }
+struct State { previous: Failure }
+fn record(inout s: State, e: Error) {}
+fn identity(sink data: Failure) -> Failure { data }
+fn test(inout s: State) { record(inout s, Error::Transport(identity(sink s.previous))); }""", []),
+        ("lent-field", """pub copy enum Failure { Empty, Lost(u64) }
+pub copy enum Error { Transport(Failure) }
+struct State { previous: Failure }
+fn record(inout s: State, in e: Failure) {}
+fn test(inout s: State) { record(inout s, in s.previous); }""", ["E0301"]),
+        ("ordinary-field", """copy struct Secret[T] { value: T }
+copy struct Counter { value: u64 }
+impl Telemetrable for Counter {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.value) }
+}""", []),
+        ("secret-field", """copy struct Secret[T] { value: T }
+copy struct Counter { value: u64 }
+impl Telemetrable for Counter {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.value) }
+}
+fn show(in value: Secret[u64]) -> u64 { value.value }""", ["E0707"]),
+    ]:
+        path = _file(ctx, driver, label + ".ves", program)
+        rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = not codes)))
+        _expect([row["code"] for row in rows], codes, label)
+    callback = """fn apply(f: fn(u64) -> u64) -> u64 { f(1) }
+fn twice(f: fn(u64) -> u64) -> u64 { apply(|x: u64| f(f(x))) }
+fn main() -> u64 { twice(|x: u64| wrapping_add(x, 1)) }
+"""
+    path = _file(ctx, driver, "callback.ves", callback)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "call through a lent closure")
+    _file(ctx, driver, "callback.ves", callback.replace("apply(|x: u64| f(f(x)))", "let h = |x: u64| f(f(x)); h(1)"))
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([d["code"] for d in rows], ["E0310", "E0305"], "stored closure captures a lent callback")
+    for label, source, expected in [
+        ("set", """struct Writer { n: u64 }
+impl Writer { fn set(inout self, n: u64) { self.n = n; } }
+fn read(inout xs: Slice[u32]) eff [Fail[RuntimeError]] {
+    let next: u32 = 42;
+    xs.set(0, next);
+}
+""", []),
+        ("unreachable", """fn other() -> u64 { let left: u64 = 1; left }
+fn value() -> Option[u64] {
+    let mut left: u64 = 0;
+    loop {
+        if left > 2 { return Option::Some(left); }
+        left = wrapping_add(left, 1);
+    };
+    Option::Some(left)
+}
+""", []),
+        ("read", """struct Container[T: mod copy] { v: T }
+impl [T: mod copy] Container[T] { fn get(in self) -> T { self.v } }
+struct Counter { n: u64 }
+impl Counter { fn get(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+fn read() -> u64 { let x: Container[u64] = Container { v: 1 }; x.get() }
+""", []),
+        ("write", """struct Container[T: mod copy] { v: T }
+impl [T: mod copy] Container[T] { fn get(in self) -> T { self.v } }
+struct Counter { n: u64 }
+impl Counter { fn get(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+fn read() -> u64 { let x = Counter { n: 1 }; x.get() }
+""", ["E0313"]),
+        ("replace", "fn main() { let x: u64 = 1; replace(x, false); }\n", ["E0308", "E0313", _TYPE_ERROR]),
+    ]:
+        path = _file(ctx, driver, "frozen-" + label + ".ves", source)
+        rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = not expected)))
+        _expect([d["code"] for d in rows], expected, "frozen operand " + label)
+    # Source and symbol order disagree. The callee appears after its caller.
+    dispatch = """fn uses(v: Vec[u32, 8]) -> u32 { reduce(v) }
+fn ignore() {}
+fn reduce(v: Vec[u32, 8]) -> u32 eff [Isa[Avx2]] { Vec::reduce_add(v) }
+"""
+    path = _file(ctx, driver, "isa-order.ves", dispatch)
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], success = False)))
+    _expect([(d["code"], d["span"]) for d in rows], [("E1403", {"start": 33, "end": 42})], "callee ISA profile")
+    _file(ctx, driver, "isa-order.ves", dispatch.replace("-> u32 { reduce", "-> u32 eff [Isa[Avx2]] { reduce"))
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "granted ISA profile")
+    ctx.std.io.stdout.write("Passed handler jumps, guarded ownership, ISA and Trace name checks\n")
+
+def _little_endian(data, offset, size):
+    result = 0
+    for i in range(size - 1, -1, -1):
+        result = result * _BYTE_RADIX + data[offset + i]
+    return result
+
+def _elf(ctx, path, kind, machine, entry = None):
+    data = ctx.std.fs.open(path).read()
+    _expect(data[:6], bytes("\x7fELF\x02\x01"), path)
+    _expect(_little_endian(data, _ELF_TYPE, _ELF_HALF_BYTES), kind, "ELF type")
+    _expect(_little_endian(data, _ELF_MACHINE, _ELF_HALF_BYTES), machine, "ELF machine")
+    if entry != None:
+        _expect(_little_endian(data, _ELF_ENTRY, _ELF_ADDRESS_BYTES), entry, "ELF entry")
+
+def _boot(ctx, driver, machine, path, entry, expected, failure = None):
+    if machine == _RISCV:
+        program = "qemu-system-riscv64"
+        board = ["-cpu", "rv64,f=false,d=false,zfa=false", "-bios", "none"]
+    else:
+        program = "qemu-system-aarch64"
+        board = ["-cpu", "cortex-a53", "-semihosting-config", "enable=on,target=native"]
+    result = bounded_run(
+        ctx, driver.root, driver.work, program,
+        ["-machine", "virt", "-m", "128M", "-nic", "none", "-nographic", "-monitor", "none", "-serial", "stdio", "-kernel", path] + board,
+        timeout = _BOOT_TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = program,
+    )
+    output = utf8(result.stdout).strip()
+    if failure != None:
+        prefix = _ABORT_PREFIX % failure
+        _expect(result.code, _EXIT_ABORT, program + " " + output + utf8(result.stderr))
+        _expect(output.startswith(prefix), True, program + " " + output)
+        pc = output[len(prefix):len(prefix) + _HEX_WORD_DIGITS]
+        _expect(int(pc, 16) > 0, True, program + " abort PC")
+        _expect(output, prefix + pc + " cause=0x" + _ABORT_CAUSES[machine] + " tval=0x0000000000000000", program)
+    else:
+        _expect(result.code, 0, program + " " + utf8(result.stderr))
+        _expect(output, "vesper: %s() = %s" % (entry, expected), program)
+    ctx.std.io.stdout.write("Booted " + path + "\n")
+
+def _verify_named_entry(ctx, driver):
+    source = "tests/fixtures/integration_b/verifiers.ves"
+    policy = _file(ctx, driver, "inlined.json", '{"schema":"vesper.native-verifiers/1","realtime":{"roots":{"clean_main":null},"effects":{"forward":["Alloc"]}}}')
+    output = _file(ctx, driver, "named.o", "preserve")
+    for target in [_LINUX_TARGET, _ARM_LINUX_TARGET]:
+        command = ["emit", source, "--entry", "clean_main", "--target", target]
+        listing = utf8(_run(ctx, driver, command + ["--emit", "clif", "--verify-detfloat"]))
+        _expect("; clean_main\n" in listing, True, "named entry CLIF")
+        for opt, path in [([], "in `clean_main` via clean_main"), (["--no-opt"], "in `forward` via clean_main -> forward")]:
+            args = command + ["--emit", "object", "-o", output, "--verify-realtime", "--verify-policy", policy] + opt
+            result = bounded_run(
+                ctx, driver.root, driver.work, driver.binary, driver.prefix + args,
+                timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = "inlined effects",
+            )
+            finding = utf8(result.stderr)
+            _expect(result.code, 1, finding)
+            _expect("error[realtime/rt-forbidden-effect]" in finding and path in finding, True, finding)
+            _expect(ctx.std.fs.read_to_string(driver.work + "/named.o"), "preserve", "named output after rejection")
+    _run(ctx, driver, ["emit", source, "--entry", "absent", "--emit", "clif"], exit_code = 1, diagnostic = "unknown entry")
+    ctx.std.io.stdout.write("Verified named entries and effects of inlined helpers on both Linux targets\n")
+
+def _verify_emitted(ctx, driver):
+    target = ["--target", _LINUX_TARGET]
+    output = driver.tmp + "/checked.o"
+    obj = ["emit", _HELLO, "--emit", "object", "-o", output] + target
+    _run(ctx, driver, obj)
+    plain = ctx.std.fs.open(driver.work + "/checked.o").read()
+    _elf(ctx, driver.work + "/checked.o", _RELOCATABLE, _X86_64)
+    for flag in ["--verify-stack", "--verify-const-time", "--verify-realtime", "--verify-detfloat", "--verify=all"]:
+        _run(ctx, driver, obj + [flag])
+        _expect(ctx.std.fs.open(driver.work + "/checked.o").read() == plain, True, flag + " object bytes")
+    policy = _file(ctx, driver, "verification.json", '{"schema":"vesper.native-verifiers/1","const_time":{"add":{"secret":["a"]}},"stack":{"roots":{"main":1024,"add":1024}},"realtime":{"roots":{"main":null,"add":1024}},"det_float":{"functions":["add","main"]}}')
+    flags = ["--verify=all", "--verify-policy", policy]
+    args = ["emit", _HELLO, "--emit", "clif"] + target + flags
+    result = bounded_run(
+        ctx, driver.root, driver.work, driver.binary, driver.prefix + args,
+        timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = "native verification",
+    )
+    _expect(result.code, 0, utf8(result.stderr))
+    _expect([line for line in utf8(result.stdout).splitlines() if line.startswith("function ")], [
+        "function u0:0(i64, i64) -> i64 system_v {",
+        "function u0:0() -> i64 system_v {",
+    ], "CLIF headers")
+    _expect(utf8(result.stderr).strip().splitlines(), [
+        "stack add: worst case 16 bytes of 1024 byte budget (ok) via add",
+        "stack main: worst case 16 bytes of 1024 byte budget (ok) via main",
+        "verified 2 emitted function(s): const-time, stack, realtime, detfloat",
+    ], "measured stack and verifier report")
+    recursive = _file(ctx, driver, "recursive.ves", """fn in_depth(n: i64) -> i64 {
+    if n == 0 { 0 } else { wrapping_add(n, in_depth(wrapping_sub(n, 1))) }
+}
+pub fn main() -> i64 { in_depth(3) }
+""")
+    capabilities = "tests/fixtures/capability_verifiers/"
+    for fixture in ["consttime_generic", "consttime_select", "detfloat_canonical"]:
+        _run(ctx, driver, ["emit", capabilities + "accept/" + fixture + ".ves", "--emit", "object", "-o", output] + target)
+        _elf(ctx, driver.work + "/checked.o", _RELOCATABLE, _X86_64)
+    previous = "keep this output when verification fails"
+    _file(ctx, driver, "checked.o", previous)
+    _run(ctx, driver, ["emit", recursive, "--emit", "object", "-o", output, "--verify-stack"] + target, exit_code = 1, diagnostic = "1 native verifier finding(s)")
+    for fixture in ["realtime_fmod", "realtime_closure_fmod"]:
+        path = capabilities + "reject/" + fixture + ".ves"
+        result = bounded_run(
+            ctx, driver.root, driver.work, driver.binary,
+            driver.prefix + ["emit", path, "--emit", "object", "-o", output] + target,
+            timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = fixture,
+        )
+        _expect(result.code, 1, fixture)
+        _expect("error[realtime/rt-unknown-callee]" in utf8(result.stderr), True, utf8(result.stderr))
+        _expect("unknown callee `fmod`" in utf8(result.stderr), True, fixture)
+        _expect(ctx.std.fs.read_to_string(driver.work + "/checked.o"), previous, "output after imported call rejection")
+    for body, reason in [
+        ('{"schema":"vesper.native-verifiers/1","const_time":{"missing":{"secret":["a"]}}}', "verifier policy: const_time names 'missing', which was not emitted"),
+        ('{"schema":"vesper.native-verifiers/1","stack":{"roots":{"main":0}}}', "1 native verifier finding(s)"),
+        ('{"schema":"vesper.native-verifiers/1","realtime":{"roots":{"main":null},"effects":{"main":["Alloc"]}}}', "1 native verifier finding(s)"),
+        ('{"schema":"old"}', 'verifier policy: schema must be "vesper.native-verifiers/1", found "old"'),
+    ]:
+        _file(ctx, driver, "verification.json", body)
+        _run(ctx, driver, obj + flags, exit_code = 1, diagnostic = reason)
+        _expect(ctx.std.fs.read_to_string(driver.work + "/checked.o"), previous, "output after rejection")
+    for invalid, reason in [
+        ('{"schema":"vesper.native-verifiers/1","stack":{"roots":{"main":4294967296}}}', "verifier policy: invalid value: integer `4294967296`, expected u32 at line 1 column 73"),
+        ('{"schema":"vesper.native-verifiers/1","stack":{},"stack":{}}', "verifier policy: duplicate field `stack` at line 1 column 56"),
+        ('{"schema":"vesper.native-verifiers/1","det_float":{"allow_fma":1}}', "verifier policy: invalid type: integer `1`, expected a boolean at line 1 column 64"),
+        ('{"schema":"vesper.native-verifiers/1","unknown":{}}', "verifier policy: unknown field `unknown`, expected one of `schema`, `const_time`, `stack`, `realtime`, `det_float` at line 1 column 47"),
+        ('{"schema":"vesper.native-verifiers/1","const_time":{"add":{"secret":[false]}}}', "verifier policy: invalid type: boolean `false`, expected a string at line 1 column 74"),
+        ('{}', "verifier policy: missing field `schema` at line 1 column 2"),
+        ('{"schema":"vesper.native-verifiers/1","stack":{"roots":{"main":-3}}}', "verifier policy: invalid value: integer `-3`, expected u32 at line 1 column 65"),
+        ('{"schema":"vesper.native-verifiers/1","realtime":{"foo":null}}', "verifier policy: unknown field `foo`, expected one of `roots`, `allowed_effects`, `symbols`, `effects`, `loop_bounds`, `reject_unbounded_loops`, `max_loop_iterations` at line 1 column 55"),
+    ]:
+        _file(ctx, driver, "verification.json", invalid)
+        _run(ctx, driver, obj + flags, exit_code = 1, diagnostic = reason)
+        _expect(ctx.std.fs.read_to_string(driver.work + "/checked.o"), previous, "malformed policy")
+    if not driver.prefix:
+        exe = driver.work + "/verified-build"
+        _run(ctx, driver, ["build", _HELLO, "--verify=all", "-o", exe])
+        result = bounded_run(
+            ctx, driver.root, driver.work, exe, [],
+            timeout = _BOOT_TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = "verifier build",
+        )
+        _expect(result.code, 42, "verified native executable")
+    ctx.std.io.stdout.write("Passed native verifier flags, policies and output preservation\n")
+
+def _compiler_flags(ctx, driver):
+    for flag in ["--no-opt", "--no-ast-opt", "--no-ir-opt"]:
+        _expect(utf8(_run(ctx, driver, ["run", flag, _HELLO])).strip(), "42", flag)
+        ir = decode_object(utf8(_run(ctx, driver, ["emit", flag, _HELLO, "--emit", "ir"])))
+        _expect(ir["functions"]["main"]["name"], "main", "IR entry " + flag)
+        _expect(ir["functions"]["add"]["name"], "add", "IR callee " + flag)
+    # Validation happens before generating native code or reading the policy.
+    for args, message in [
+        (["build", "--target", _WASI_TARGET, "--verify=all", "-o", driver.tmp + "/invalid.wasm"], "--verify and --tee apply to native targets only"),
+        (["build", "--codegen", "verified", "--verify-stack", "-o", driver.tmp + "/invalid"], "--verify and --tee do not apply to --codegen verified"),
+        (["run", "--verify-stack"], "--verify flags require build or emit --emit object/clif"),
+        (["emit", "--emit", "object", "--verify-policy", "nonexistent"], "--verify-policy requires --verify=<list> or a --verify-<name> flag"),
+    ]:
+        _run(ctx, driver, args + [_HELLO], exit_code = 1, diagnostic = message)
+
+def _verified_objects(ctx, driver, source):
+    # The temporary object is written before the host linker is invoked.
+    # A missing parent exercises this path even on a host without processes.
+    for triple, suffix, linker in [
+        (_WINDOWS_TARGET, ".vesper.obj", "native linker"),
+        (_MACOS_TARGET, ".vesper.o", "linker"),
+    ]:
+        args = ["build", "--codegen", "verified", "--target", triple, source]
+        base = driver.tmp + "/absent/output"
+        result = bounded_run(
+            ctx, driver.root, driver.work, driver.binary, driver.prefix + args + ["-o", base + ".exe"],
+            timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = triple,
+        )
+        _expect(result.code, 1, "verified object write " + triple)
+        _expect(base + suffix + ": " in utf8(result.stderr), True, utf8(result.stderr))
+        if not driver.prefix:
+            base = driver.work + "/verified-link"
+            missing = driver.work + "/missing-linker"
+            result = bounded_run(
+                ctx, driver.root, driver.work, driver.binary, args + ["-o", base + ".exe", "--linker", missing],
+                timeout = _TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = triple,
+            )
+            _expect(result.code, 1, "verified link " + triple)
+            _expect("could not invoke " + linker + " '" + missing + "'" in utf8(result.stderr), True, utf8(result.stderr))
+            _expect(ctx.std.fs.exists(base + suffix), False, "temporary object after link error")
+    ctx.std.io.stdout.write("Checked verified COFF and Mach-O output paths\n")
+
+def _targets(ctx, driver, source, wasmtime):
+    _compiler_flags(ctx, driver)
+    _verify_emitted(ctx, driver)
+    _verify_named_entry(ctx, driver)
+    _verified_objects(ctx, driver, source)
+    for flags in [[], ["--no-opt"]]:
+        for name, kind, maps in [("counter", "xdp", 1), ("firewall", "xdp", 2), ("tc_guard", "classifier", 1)]:
+            output = "/" + name + ("-plain" if flags else "") + ".o"
+            args = ["build", "--target", "bpf"] + flags + [_BPF_FIXTURES + name + ".ves", "-o", driver.tmp + output]
+            report = utf8(_run(ctx, driver, args))
+            _expect(kind + " program `main`" in report, True, name + " program type")
+            _expect("%d map(s)" % maps in report, True, name + " map count")
+            _elf(ctx, driver.work + output, _RELOCATABLE, _BPF)
+        for path, expected in [
+            (_HELLO, "42"),
+            (_WASM_FIXTURES + "shapes.ves", "(12, 110)"),
+            (_WASM_FIXTURES + "remainder.ves", "1.5"),
+            (_WASM_FIXTURES + "extend_reversed.ves", "42"),
+        ]:
+            output = "/" + path.split("/")[-1] + ("-plain" if flags else "") + ".wasm"
+            _run(ctx, driver, ["build", "--target", _WASI_TARGET] + flags + [path, "-o", driver.tmp + output])
+            answer = capture(ctx, wasmtime, ["run", "--invoke", "main()", driver.work + output], driver.root)
+            _expect(answer.strip(), expected, "WASI result for " + path)
+        _run(ctx, driver, ["build", "--target", _WASI_TARGET] + flags + [_WASM_FIXTURES + "unhandled.ves", "-o", driver.tmp + "/unhandled.wasm"], exit_code = 1, diagnostic = "wasm32-wasip2: entry: the entry must handle effect Net: the host provides only Stdout, Clock and Trace")
+    for flag in ["--no-ast-opt", "--no-ir-opt"]:
+        _run(ctx, driver, ["build", "--target", _WASI_TARGET, flag, _HELLO], exit_code = 1, diagnostic = "--no-ast-opt and --no-ir-opt require run, jit or emit")
+    # The compiler's own scratch collector reads the heap cursor after
+    # each batch. A tail call to the portable stub would report zero.
+    heap = _file(ctx, driver, "heap.ves", """fn stage2_heap_mark() -> u64 { 0 }
+fn stage2_heap_limit() -> u64 { 0 }
+fn cursor() -> u64 { stage2_heap_mark() }
+fn capacity() -> u64 { stage2_heap_limit() }
+fn main() -> bool {
+    let mut data = ChunkSeq::new[u64]();
+    data.push(1);
+    let here = cursor();
+    here > 0 && here < capacity() && data.len() == 1
+}
+""")
+    for flags in [[], ["--no-opt"]]:
+        _run(ctx, driver, ["build", "--target", _WASI_TARGET] + flags + [heap, "-o", driver.tmp + "/heap.wasm"])
+        answer = capture(ctx, wasmtime, ["run", "--invoke", "main()", driver.work + "/heap.wasm"], driver.root)
+        _expect(answer.strip(), "true", "tail call to heap intrinsic")
+    _run(ctx, driver, ["build", "--target", _LINUX_TARGET, "--codegen", "verified", source, "-o", driver.tmp + "/verified"])
+    _elf(ctx, driver.work + "/verified", _EXECUTABLE, _X86_64)
+    if ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64":
+        executable = driver.work + "/verified"
+        ctx.std.fs.set_permissions(executable, _EXECUTABLE_MODE)
+        result = bounded_run(
+            ctx, driver.root, driver.work, executable, [],
+            timeout = _BOOT_TIMEOUT, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = "verified",
+        )
+        _expect(result.code, _PROGRAM_RESULT, "verified exit")
+    custom = _file(ctx, driver, "custom.ves", "pub fn answer() -> u64 { 42 } fn main() -> i64 { 0 }\n")
+    graph = _file(ctx, driver, "calls.ves", "fn twice(n: u64) -> u64 { wrapping_add(n, n) } fn plus_one(n: u64) -> u64 { wrapping_add(twice(n), 1) } fn main() -> u64 { plus_one(13) }\n")
+    in_bounds = _file(ctx, driver, "in-bounds.ves", "fn pick(i: i64) -> i64 eff [Fail[RuntimeError]] { let xs = (10, 20, 30); xs[i] } fn main() -> i64 eff [Fail[RuntimeError]] { pick(1) }\n")
+    handler = _file(ctx, driver, "lexical.ves", "linear effect Ask { fn ask() -> i64; } fn ask_twice() -> i64 eff [Ask] { wrapping_add(Ask::ask(), Ask::ask()) } fn main() -> i64 { handle Ask in { ask_twice() } with { return x => x, ask(k) => k(21), } }\n")
+    raise_call = _file(ctx, driver, "raise.ves", "fn raise() -> u64 eff [Fail[u64]] { Fail::raise(42) } fn main() -> u64 eff [Fail[u64]] { raise() }\n")
+    payload = _file(ctx, driver, "payload.ves", "copy struct Pair { a: u64, b: u64 } fn main() -> u64 eff [Fail[u64], Fail[Pair]] { Fail::raise(Pair { a: 1, b: 2 }) }\n")
+    parameter = _file(ctx, driver, "parameter.ves", "fn main(x: i64) -> i64 { x }\n")
+    for triple, machine, entry in _BOARDS:
+        output = "/" + triple + ".elf"
+        _run(ctx, driver, ["build", "--target", triple, source, "-o", driver.tmp + output])
+        _elf(ctx, driver.work + output, _EXECUTABLE, machine, entry)
+        if ctx.std.env.var("VESPER_REQUIRE_QEMU") == "1":
+            _boot(ctx, driver, machine, driver.work + output, "main", _PROGRAM_RESULT)
+            selected = "/" + triple + "-custom.elf"
+            _run(ctx, driver, ["build", "--target", triple, "--entry", "answer", custom, "-o", driver.tmp + selected])
+            _boot(ctx, driver, machine, driver.work + selected, "answer", 42)
+        calls = "/" + triple + "-calls.elf"
+        _run(ctx, driver, ["build", "--target", triple, "--no-opt", graph, "-o", driver.tmp + calls])
+        _elf(ctx, driver.work + calls, _EXECUTABLE, machine, entry)
+        if ctx.std.env.var("VESPER_REQUIRE_QEMU") == "1":
+            _boot(ctx, driver, machine, driver.work + calls, "main", 27)
+        for label, program, expected, failure in [
+            ("handler", handler, 42, None),
+            ("checked-sum", "tests/fixtures/freestanding/checked_sum.ves", 1049, None),
+            ("abort", _ABORT, None, "RuntimeError"),
+            ("in-bounds", in_bounds, 20, None),
+            ("raise", raise_call, None, "u64"),
+            ("payload", payload, None, "Pair"),
+        ]:
+            image = "/" + triple + "-" + label + ".elf"
+            _run(ctx, driver, ["build", "--target", triple, program, "-o", driver.tmp + image])
+            _elf(ctx, driver.work + image, _EXECUTABLE, machine, entry)
+            if ctx.std.env.var("VESPER_REQUIRE_QEMU") == "1":
+                _boot(ctx, driver, machine, driver.work + image, "main", expected, failure)
+        refused = driver.tmp + "/refused.elf"
+        _run(ctx, driver, ["build", "--target", triple, "--linker", "lld", source, "-o", refused], success = False)
+        _expect(ctx.std.fs.exists(driver.work + "/refused.elf"), False, "incompatible linker")
+        _run(ctx, driver, ["build", "--target", triple, parameter, "-o", refused], success = False)
+        _expect(ctx.std.fs.exists(driver.work + "/refused.elf"), False, "parameterized entry")
+    ctx.std.io.stdout.write("Passed BPF, WASI, verified and both freestanding targets\n")
+
+def _guest_limit(driver, limit):
+    if not driver.prefix:
+        return driver
+    return struct(
+        root = driver.root,
+        work = driver.work,
+        tmp = driver.tmp,
+        binary = driver.binary,
+        prefix = ["run", "-W", "max-memory-size=%d" % limit, "-W", "trap-on-grow-failure"] + driver.prefix[1:],
+    )
+
+def _stage2_cli_check(ctx: TaskContext) -> int:
+    values = ctx.args.tool_args
+    if len(values) != 1 and not (len(values) == 2 and values[1] == "--self-check"):
+        fail("Pass a Stage 2 CLI executable or composed .wasm after --, optionally followed by --self-check")
+    root = ctx.std.env.aspect_root_dir()
+    cli = root_path(ctx.std.env.current_dir(), values[0])
+    wasmtime = capture(ctx, ctx.std.env.current_exe(), ["bootstrap", "stage2", "--", "which"], root).strip()
+    work = scratch_dir(ctx, "vesper-stage2-check-")
+    if cli.endswith(".wasm"):
+        compiled = work + "/cli.cwasm"
+        check(ctx, wasmtime, ["compile", cli, "-o", compiled], root)
+        prefix = ["run"]
+        if "--self-check" in values:
+            prefix.extend(["-O", "memory-reservation-for-growth=%d" % _GROWTH_RESERVATION_BYTES])
+        prefix.extend(["--allow-precompiled", "--dir", root + "::.", "--dir", work + "::/tmp", "--env", "VESPER_BUILD_UI=simple", "--env", "VESPER_CRANELIFT_HOST=" + _LINUX_TARGET, "--argv0", "vesper", compiled])
+        driver = struct(root = root, work = work, tmp = "/tmp", binary = wasmtime, prefix = prefix)
+    else:
+        driver = struct(root = root, work = work, tmp = work, binary = cli, prefix = [])
+    source = _file(ctx, driver, "main.ves", "pub fn main() -> i64 { 2 + 3 * 4 }\n")
+    if cli.endswith(".wasm"):
+        # One small module should not require a compiler-sized lowering
+        # arena. Check the appended functions of both kinds under the cap.
+        small = _guest_limit(driver, _SMALL_MODULE_LIMIT)
+        example = _file(ctx, small, "small.ves", """linear effect Ask { fn ask() -> i64; }
+fn call(f: fn(i64) -> i64) -> i64 { f(1) }
+fn main() -> i64 {
+    let base: i64 = 20;
+    let x = call(|y: i64| wrapping_add(y, base));
+    handle Ask in { wrapping_add(Ask::ask(), x) } with {
+        return result => result,
+        ask(k) => k(21),
+    }
+}
+""")
+        _expect(decode_list(utf8(_run(ctx, small, ["check", example, "--json"]))), [], "small module check")
+        _expect(utf8(_run(ctx, small, ["run", example])).strip(), "42", "small module closure and handler")
+    literals = _file(ctx, driver, "literal-loops.ves", """fn width(in text: Str) -> u64 { text.len() }
+fn main() -> u64 {
+    let mut n: u64 = 0;
+    for word in ["a", "bc", "def"] {
+        for suffix in ["!"] {
+            n = wrapping_add(wrapping_mul(n, 10), wrapping_add(width(word), suffix.len()));
+        }
+    }
+    n
+}
+""")
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", literals, "--json"]))), [], "static text loops")
+    for flags in [[], ["--no-opt"]]:
+        _expect(utf8(_run(ctx, driver, ["run"] + flags + [literals])).strip(), "234", "ordered static text selection")
+    # The worker's signature must survive decoding and discarding other bodies.
+    workers = """struct Job { failed: Atomic[u64] }
+fn work(in job: Job, i: u64) { job.failed.fetch_or(i, MemoryOrder::Relaxed); }
+fn main() -> u64 {
+    let job = Job { failed: Atomic::new(0) };
+    parallel_for(in job, 1, work);
+    job.failed.load(MemoryOrder::SeqCst)
+}
+"""
+    path = _file(ctx, driver, "workers.ves", workers)
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", path, "--json"]))), [], "scoped worker with atomic data")
+    _file(ctx, driver, "workers.ves", workers.replace("fn work(", "fn work[T]("))
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], exit_code = 1, success = False)))
+    _expect([d["code"] for d in rows], ["E0823"], "generic worker rejected")
+    _expect(rows[0]["span"]["start"], workers.replace("fn work(", "fn work[T](").rindex("work"), "generic worker span")
+    private_cell = "fn main() -> u64 { let c: Atomic[u64] = Atomic::new(1); let n = c.cell.len(); n }"
+    path = _file(ctx, driver, "private-cell.ves", private_cell)
+    rows = decode_list(utf8(_run(ctx, driver, ["check", path, "--json"], exit_code = 1, success = False)))
+    _expect([d["code"] for d in rows], ["E0822"], "private atomic cell after clean world checks")
+    _expect(rows[0]["span"]["start"], private_cell.index("c.cell"), "private atomic cell span")
+    _commands(ctx, driver, source)
+    _documents(ctx, driver)
+    _facts(ctx, driver, source)
+    _lint_fixes(ctx, driver)
+    _bench(ctx, driver)
+    _fuzz(ctx, driver)
+    if not driver.prefix:
+        _sim(ctx, driver)
+    _targets(ctx, driver, source, wasmtime)
+    _generic_scopes(ctx, driver)
+    _bridge(ctx, driver)
+    _ownership(ctx, driver)
+    _foreign(ctx, driver)
+    _cpu_imports(ctx, driver)
+    _loop_inputs(ctx, driver)
+    rewrites = _file(ctx, driver, "rewrite.ves", """pub copy struct Pair { left: u64, right: u64 }
+pub fn replace(p: Pair, next: Option[u64]) -> Option[Pair] {
+    let value = next?;
+    Option::Some(Pair { left: value, ..p })
+}
+""")
+    _expect(decode_list(utf8(_run(ctx, driver, ["check", rewrites, "--json"]))), [], "early return and struct update")
+    for package in ["packages/vesper-driver", "packages/vesper-source-discovery", "packages/vesper-schema-outputs"]:
+        result = _run(ctx, driver, ["check", package, "--json"])
+        _expect(decode_list(utf8(result)), [], package)
+        ctx.std.io.stdout.write("Checked " + package + "\n")
+    if "--self-check" in values:
+        for package, limit in _SELF_CHECK_PACKAGES:
+            result = _run(ctx, _guest_limit(driver, limit), ["check", package, "--json"], timeout = _SELF_CHECK_TIMEOUT)
+            _expect(decode_list(utf8(result)), [], package)
+            ctx.std.io.stdout.write("Checked " + package + "\n")
+    return 0
+
+stage2_cli_check = task(
+    kind = "stage2-cli-check",
+    group = ["ci"],
+    summary = "Exercise Stage 2 commands, targets and CLI self-check",
+    implementation = _stage2_cli_check,
+    args = {"tool_args": args.trailing_var_args(description = "Stage 2 executable or composed CLI component, optionally followed by --self-check.")},
+)

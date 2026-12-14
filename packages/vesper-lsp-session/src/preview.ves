@@ -1,0 +1,210 @@
+// A preview is an isolated Forge check of the open revision. The ordinary
+// checked document, diagnostics and proof ledger are never updated here.
+use @vesper/forge-engine::check_buffer;
+use @vesper/lsp::{NO_TOKEN, decoded, new_doc};
+use @vesper/lsp::commands::{
+    get, int32, kind_is, member_count, method_is, ordered_values, parse_tape, token
+};
+use @vesper/lsp-features::json::{put, put_i64, put_string};
+use @vesper/lsp-features::macro_preview::{MAX_OUTPUT, MAX_SOURCE, MAX_URI, SCHEMA};
+use @vesper/serde::{Doc, Kind};
+use self::answer::{
+    Answer, CONTENT_MODIFIED_ERROR, MESSAGE_NOT_OPEN, analysis_unavailable, document_uri,
+    find_document, invalid_params
+};
+
+const ONLY_DOCUMENT: Str = "macro preview takes only textDocument";
+const UNKNOWN_FIELD: Str = "unknown macro preview document field";
+const BAD_VERSION: Str = "version must be an i32";
+const UNAVAILABLE: Str = "Macro preview is unavailable";
+const UNAVAILABLE_DATA: Str = "{\"status\":\"preview_unavailable\",\"scope\":\"expanded_source_only\"}";
+const REPORT_ROOT: u64 = 0;
+const REJECTED: Str = "rejected";
+const ACCEPTED: Str = "expanded_checked";
+const PARSE_STAGE: Str = "parse";
+
+fn unavailable(inout result: ChunkSeq[u8]) -> u64 {
+    analysis_unavailable(inout result, in UNAVAILABLE.as_bytes(), in UNAVAILABLE_DATA.as_bytes())
+}
+
+// Copy selected values from Forge's bounded report. In particular the CLI
+// provenance table is outside the editor protocol, as are file options.
+fn copy_field(
+    inout result: ChunkSeq[u8],
+    in report: Doc,
+    in bytes: Slice[u8],
+    in name: Str
+) -> bool {
+    let id = get(in report, in bytes, REPORT_ROOT, in name);
+    if id == NO_TOKEN {
+        return false;
+    }
+    let value = token(in report, id);
+    put(inout result, in ",");
+    put_string(inout result, in name.as_bytes());
+    put(inout result, in ":");
+    result.extend(in bytes[value.start..value.end]);
+    true
+}
+
+// The editor sends a JSON value with sorted object keys, unlike Forge's
+// source records. Preserve array order. parse_tape bounds nesting depth.
+fn put_value(inout result: ChunkSeq[u8], in doc: Doc, in body: Slice[u8], i: u64) {
+    let t = token(in doc, i);
+    if t.kind == Kind::Object {
+        put(inout result, in "{");
+        let values = ordered_values(in doc, in body, i);
+        let mut first = true;
+        for v in values.as_slice() {
+            if !first {
+                put(inout result, in ",");
+            }
+            first = false;
+            let key = token(in doc, wrapping_sub(v, 1));
+            result.extend(in body[key.start..key.end]);
+            put(inout result, in ":");
+            put_value(inout result, in doc, in body, v);
+        }
+        put(inout result, in "}");
+    } else if t.kind == Kind::Array {
+        put(inout result, in "[");
+        let first = wrapping_add(i, 1);
+        let mut j = first;
+        while j < t.next {
+            if j != first {
+                put(inout result, in ",");
+            }
+            put_value(inout result, in doc, in body, j);
+            j = token(in doc, j).next;
+        }
+        put(inout result, in "]");
+    } else {
+        result.extend(in body[t.start..t.end]);
+    }
+}
+
+fn render(in uri: Slice[u8], version: i64, in bytes: Slice[u8], inout result: ChunkSeq[u8]) -> u64 {
+    let mut report = new_doc();
+    if !parse_tape(inout report, in bytes) {
+        return Answer::AnsDeclined;
+    }
+    let status_at = get(in report, in bytes, REPORT_ROOT, in "status");
+    if !kind_is(in report, status_at, Kind::String) {
+        return Answer::AnsDeclined;
+    }
+    let mut status = ChunkSeq::new[u8]();
+    decoded(in report, in bytes, status_at, inout status);
+    result.truncate(0);
+    put(inout result, in "{\"schema\":");
+    put_string(inout result, in SCHEMA.as_bytes());
+    put(inout result, in ",\"scope\":\"expanded_source_only\",\"tier\":1,\"uri\":");
+    put_string(inout result, in uri);
+    put(inout result, in ",\"version\":");
+    put_i64(inout result, version);
+    put(inout result, in ",\"range_unit\":\"utf8_bytes\"");
+    for key in ["source_blake3", "status", "expanded_source"] {
+        if !copy_field(inout result, in report, in bytes, in key) {
+            return Answer::AnsDeclined;
+        }
+    }
+    if method_is(in status.as_slice(), in ACCEPTED) {
+        for key in [
+            "expanded_blake3", "package", "source_bytes", "expanded_bytes", "macro_definitions",
+            "invocations", "source_map", "audits"
+        ] {
+            if !copy_field(inout result, in report, in bytes, in key) {
+                return Answer::AnsDeclined;
+            }
+        }
+    } else if method_is(in status.as_slice(), in REJECTED) {
+        for key in ["stage", "message", "diagnostics"] {
+            if !copy_field(inout result, in report, in bytes, in key) {
+                return Answer::AnsDeclined;
+            }
+        }
+        let stage_at = get(in report, in bytes, REPORT_ROOT, in "stage");
+        if !kind_is(in report, stage_at, Kind::String) {
+            return Answer::AnsDeclined;
+        }
+        let mut stage = ChunkSeq::new[u8]();
+        decoded(in report, in bytes, stage_at, inout stage);
+        let expanded = get(in report, in bytes, REPORT_ROOT, in "expanded_source");
+        put(inout result, in ",\"source_map\":[],\"audits\":[],\"diagnostic_source\":");
+        if method_is(in stage.as_slice(), in PARSE_STAGE) {
+            put(inout result, in "\"original\"");
+        } else if kind_is(in report, expanded, Kind::String) {
+            put(inout result, in "\"expanded\"");
+        } else {
+            put(inout result, in "\"none\"");
+        }
+    } else {
+        return Answer::AnsDeclined;
+    }
+    put(inout result, in "}");
+    if result.len() > MAX_OUTPUT {
+        return unavailable(inout result);
+    }
+    let mut projected = ChunkSeq::new[u8]();
+    swap(inout projected, inout result);
+    let mut tree = new_doc();
+    if !parse_tape(inout tree, in projected.as_slice()) {
+        return Answer::AnsDeclined;
+    }
+    put_value(inout result, in tree, in projected.as_slice(), REPORT_ROOT);
+    Answer::AnsResult
+}
+
+pub fn preview_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let td = get(in doc, in body, params, in "textDocument");
+    if td == NO_TOKEN || member_count(in doc, params) != 1 {
+        return invalid_params(inout result, in ONLY_DOCUMENT.as_bytes());
+    }
+    let version = get(in doc, in body, td, in "version");
+    if kind_is(in doc, td, Kind::Object) {
+        let mut allowed: u64 = 0;
+        if get(in doc, in body, td, in "uri") != NO_TOKEN {
+            allowed = wrapping_add(allowed, 1);
+        }
+        if version != NO_TOKEN {
+            allowed = wrapping_add(allowed, 1);
+        }
+        if member_count(in doc, td) != allowed {
+            return invalid_params(inout result, in UNKNOWN_FIELD.as_bytes());
+        }
+    }
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let mut expected: i64 = 0;
+    if version != NO_TOKEN {
+        expected = match int32(in doc, in body, version) {
+            Option::Some(n) => n,
+            Option::None => return invalid_params(inout result, in BAD_VERSION.as_bytes()),
+        };
+    }
+    let found = find_document(in docs, in uri.as_slice());
+    if !found.ok {
+        return invalid_params(inout result, in MESSAGE_NOT_OPEN.as_bytes());
+    }
+    if version != NO_TOKEN && expected != found.version {
+        result.truncate(0);
+        put(inout result, in CONTENT_MODIFIED_ERROR);
+        return Answer::AnsError;
+    }
+    if found.text_len > MAX_SOURCE || uri.len() > MAX_URI {
+        return unavailable(inout result);
+    }
+    let end = wrapping_add(found.text_at, found.text_len);
+    let checked = check_buffer(in docs[found.text_at..end]);
+    if checked.declined {
+        return Answer::AnsDeclined;
+    }
+    render(in uri.as_slice(), found.version, in checked.stdout.as_slice(), inout result)
+}

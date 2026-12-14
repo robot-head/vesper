@@ -1,0 +1,309 @@
+// vesper/recoveryStatus over the accepted buffer. Keep both the full and
+// incremental paths syntax-only, with byte spans in the current text.
+use self::inventory::{
+    NONE64, NO_LIMIT_OVERRIDE, TABLES_OK, HEADER_STATUS, HEADER_DECLARATIONS, HEADER_SITES,
+    DECLARATION_WORDS, SITE_HEAD_WORDS, SITE_KIND, SITE_OPAQUE_LEXICAL, SITE_OPAQUE_MACRO,
+    SITE_OWNER, PROJECTION_WORDS, SITE_ROOT_HEAD_WORDS, DECL_KIND, DECL_NAME_START, DECL_NAME_END,
+    DECL_START, DECL_STATUS, TABLE_FUNCTION, TABLE_STRUCT, TABLE_ENUM, TABLE_EFFECT, TABLE_IMPL,
+    word_at, next_site, DECL_HEADER, DECL_BODY, TABLE_TRAIT, TABLE_MODEL, TABLE_USE,
+    TABLE_RECOVERED, MISSING_MEMBER, MISSING_DELIMITER, column, declarations_at
+};
+use @vesper/front::{parse_editor_tables};
+use @vesper/lsp-features::json::{put, put_i64, put_string, put_u64};
+use @vesper/lsp-features::recovery::{STATUS_COMPLETE};
+use @vesper/serde::{Doc};
+use self::answer::{
+    Answer, analysis_unavailable, document_uri, find_document, find_predecessor, invalid_params,
+    same_bytes
+};
+use self::incremental::{Shift, reparse, shifted};
+use self::publish::{source_digest_hex};
+use self::unavailable::{put_span};
+
+const OPENED: Str = "opened";
+const UNCHANGED: Str = "unchanged";
+const FULL_REPARSE: Str = "full_reparse";
+const BODY_REPARSE: Str = "body_reparse";
+const INVALID_LIMITS: u64 = 1;
+const INVALID_SPAN: u64 = 2;
+const CST_MISMATCH: u64 = 3;
+const INVALID_INVENTORY: u64 = 4;
+const ALLOCATION: u64 = 5;
+const UNSUPPORTED: u64 = 6;
+
+fn error_text(code: u64) -> Str {
+    if code == INVALID_LIMITS {
+        return "invalid recovery limits";
+    }
+    if code == INVALID_SPAN {
+        return "invalid recovery source range";
+    }
+    if code == CST_MISMATCH {
+        return "recovery CST does not match source";
+    }
+    if code == INVALID_INVENTORY {
+        return "invalid recovery syntax inventory";
+    }
+    if code == ALLOCATION {
+        return "recovery allocation failed";
+    }
+    if code == UNSUPPORTED {
+        return "unsupported recovery syntax context";
+    }
+    "recovery resource budget exceeded"
+}
+
+fn declaration_kind(kind: u64) -> Str {
+    if kind == TABLE_FUNCTION {
+        return "function";
+    }
+    if kind == TABLE_STRUCT {
+        return "struct";
+    }
+    if kind == TABLE_ENUM {
+        return "enum";
+    }
+    if kind == TABLE_EFFECT {
+        return "effect";
+    }
+    if kind == TABLE_TRAIT {
+        return "trait";
+    }
+    if kind == TABLE_IMPL {
+        return "impl";
+    }
+    if kind == TABLE_MODEL {
+        return "model";
+    }
+    if kind == TABLE_USE {
+        return "use";
+    }
+    "other"
+}
+
+fn status_name(status: u64) -> Str {
+    if status == STATUS_COMPLETE {
+        return "complete";
+    }
+    if status == TABLE_RECOVERED {
+        return "recovered";
+    }
+    "opaque"
+}
+
+fn site_kind(kind: u64) -> Str {
+    if kind == MISSING_MEMBER {
+        return "missing_member";
+    }
+    if kind == MISSING_DELIMITER {
+        return "missing_delimiter";
+    }
+    if kind == SITE_OPAQUE_LEXICAL {
+        return "opaque_lexical";
+    }
+    if kind == SITE_OPAQUE_MACRO {
+        return "opaque_macro";
+    }
+    "unexpected"
+}
+
+fn span(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], at: u64, delta: Shift) {
+    let start = word_at(in rows, at);
+    if start == NONE64 {
+        put(inout o, in "null");
+        return;
+    }
+    put_span(inout o, shifted(delta, start), shifted(delta, word_at(in rows, wrapping_add(at, 1))));
+}
+
+fn declaration(
+    inout o: ChunkSeq[u8],
+    in rows: ChunkSeq[u64],
+    at: u64,
+    delta: Shift,
+    in text: Slice[u8]
+) {
+    put(inout o, in "{\"body_span\":");
+    span(inout o, in rows, wrapping_add(at, DECL_BODY), delta);
+    put(inout o, in ",\"header_span\":");
+    span(inout o, in rows, wrapping_add(at, DECL_HEADER), delta);
+    put(inout o, in ",\"kind\":");
+    put_string(inout o, in declaration_kind(column(in rows, at, DECL_KIND)).as_bytes());
+    put(inout o, in ",\"name\":");
+    let start = shifted(delta, column(in rows, at, DECL_NAME_START));
+    if start == NONE64 {
+        put(inout o, in "null");
+    } else {
+        let end = shifted(delta, column(in rows, at, DECL_NAME_END));
+        put_string(inout o, in text[start..end]);
+    }
+    put(inout o, in ",\"span\":");
+    span(inout o, in rows, wrapping_add(at, DECL_START), delta);
+    put(inout o, in ",\"status\":");
+    put_string(inout o, in status_name(column(in rows, at, DECL_STATUS)).as_bytes());
+    put(inout o, in "}");
+}
+
+fn site(inout o: ChunkSeq[u8], in rows: ChunkSeq[u64], at: u64, delta: Shift) {
+    put(inout o, in "{\"declaration_index\":");
+    let owner = column(in rows, at, SITE_OWNER);
+    if owner == NONE64 {
+        put(inout o, in "null");
+    } else {
+        put_u64(inout o, owner);
+    }
+    put(inout o, in ",\"kind\":");
+    put_string(inout o, in site_kind(column(in rows, at, SITE_KIND)).as_bytes());
+    put(inout o, in ",\"receiver\":");
+    let receiver = wrapping_add(at, SITE_HEAD_WORDS);
+    let count = word_at(in rows, receiver);
+    if count == NONE64 {
+        put(inout o, in "null");
+    } else {
+        put(inout o, in "{\"projections\":[");
+        let mut p = wrapping_add(receiver, SITE_ROOT_HEAD_WORDS);
+        for i in 0..count {
+            if i > 0 {
+                put(inout o, in ",");
+            }
+            span(inout o, in rows, p, delta);
+            p = wrapping_add(p, PROJECTION_WORDS);
+        }
+        put(inout o, in "],\"root\":");
+        span(inout o, in rows, wrapping_add(receiver, 1), delta);
+        put(inout o, in "}");
+    }
+    put(inout o, in ",\"span\":");
+    span(inout o, in rows, at, delta);
+    put(inout o, in "}");
+}
+
+fn answer(
+    in rows: ChunkSeq[u64],
+    in update: Str,
+    delta: Shift,
+    in text: Slice[u8],
+    in uri: Slice[u8],
+    version: i64,
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let digest = source_digest_hex(in text);
+    let code = word_at(in rows, HEADER_STATUS);
+    if code != TABLES_OK {
+        let mut data = ChunkSeq::new[u8]();
+        put(inout data, in "{\"kind\":\"recovery\",\"reason\":");
+        put_string(inout data, in error_text(code).as_bytes());
+        put(inout data, in ",\"source_blake3\":");
+        put_string(inout data, in digest.as_bytes());
+        put(inout data, in ",\"status\":\"analysis_unavailable\",\"uri\":");
+        put_string(inout data, in uri);
+        put(inout data, in ",\"version\":");
+        put_i64(inout data, version);
+        put(inout data, in "}");
+        return analysis_unavailable(
+            inout result,
+            in "Recovery syntax is unavailable".as_bytes(),
+            in data.as_slice()
+        );
+    }
+    put(inout result, in "{\"byte_length\":");
+    put_u64(inout result, text.len());
+    put(inout result, in ",\"declarations\":[");
+    let mut at = declarations_at(in rows);
+    for i in 0..word_at(in rows, HEADER_DECLARATIONS) {
+        if i > 0 {
+            put(inout result, in ",");
+        }
+        declaration(inout result, in rows, at, delta, in text);
+        at = wrapping_add(at, DECLARATION_WORDS);
+    }
+    put(inout result, in "],\"scope\":\"syntax_only\",\"sites\":[");
+    for i in 0..word_at(in rows, HEADER_SITES) {
+        if i > 0 {
+            put(inout result, in ",");
+        }
+        site(inout result, in rows, at, delta);
+        at = next_site(in rows, at);
+    }
+    put(inout result, in "],\"source_blake3\":");
+    put_string(inout result, in digest.as_bytes());
+    put(inout result, in ",\"update_kind\":");
+    put_string(inout result, in update.as_bytes());
+    put(inout result, in ",\"uri\":");
+    put_string(inout result, in uri);
+    put(inout result, in ",\"version\":");
+    put_i64(inout result, version);
+    put(inout result, in "}");
+    Answer::AnsResult
+}
+
+// The previous snapshot is reconstructed on demand from the last accepted
+// buffer. Unchanged text reuses its inventory. Rejected edits leave both
+// tables unchanged, and didClose forgets both versions.
+pub fn status_result(
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64,
+    in docs: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> u64 {
+    let mut uri = ChunkSeq::new[u8]();
+    if !document_uri(in doc, in body, params, inout uri, inout result) {
+        return Answer::AnsError;
+    }
+    let current = find_document(in docs, in uri.as_slice());
+    if !current.ok {
+        return invalid_params(inout result, in "document URI is not open".as_bytes());
+    }
+    let end = wrapping_add(current.text_at, current.text_len);
+    let text = match String::from_utf8(in docs[current.text_at..end]) {
+        Option::Some(s) => s,
+        Option::None => return Answer::AnsDeclined,
+    };
+    let prior = find_predecessor(in docs, in uri.as_slice());
+    let identity = Shift { old_end: 0, new_end: 0 };
+    let mut update: Str = OPENED;
+    if prior.ok {
+        let limit = wrapping_add(prior.text_at, prior.text_len);
+        let old = match String::from_utf8(in docs[prior.text_at..limit]) {
+            Option::Some(s) => s,
+            Option::None => return Answer::AnsDeclined,
+        };
+        let rows = parse_editor_tables(in old.as_str(), NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+        if word_at(in rows, HEADER_STATUS) == TABLES_OK {
+            if same_bytes(in old.as_bytes(), in text.as_bytes()) {
+                return answer(
+                    in rows,
+                    in UNCHANGED,
+                    identity,
+                    in text.as_bytes(),
+                    in uri.as_slice(),
+                    current.version,
+                    inout result
+                );
+            }
+            if let Option::Some(delta) = reparse(in rows, in old.as_bytes(), in text.as_bytes()) {
+                return answer(
+                    in rows,
+                    in BODY_REPARSE,
+                    delta,
+                    in text.as_bytes(),
+                    in uri.as_slice(),
+                    current.version,
+                    inout result
+                );
+            }
+            update = FULL_REPARSE;
+        }
+    }
+    let rows = parse_editor_tables(in text.as_str(), NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    answer(
+        in rows,
+        in update,
+        identity,
+        in text.as_bytes(),
+        in uri.as_slice(),
+        current.version,
+        inout result
+    )
+}

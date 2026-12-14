@@ -1014,6 +1014,18 @@ pub fn park_executable_request(r: &ExeRequest<'_>) -> Result<ExeOutcome, String>
     run_exe_builder(r, Some(EXE_REQUEST_PHASE))
 }
 
+/// Build a shipping object in separate processes, including the first
+/// lowering step. Resetting the guest heap cannot release committed pages
+/// to Wasmtime, so native code generation needs a fresh memory on every host.
+pub fn build_phased_executable(r: &ExeRequest<'_>) -> Result<ExeOutcome, String> {
+    let parked = park_executable_request(r)?;
+    if parked.object == EXE_OBJECT_PARKED {
+        finish_exe_phases(r, parked)
+    } else {
+        Ok(parked)
+    }
+}
+
 fn finish_exe_phases(r: &ExeRequest<'_>, outcome: ExeOutcome) -> Result<ExeOutcome, String> {
     let result = run_exe_phases(r, outcome);
     for suffix in EXE_PHASE_SUFFIXES {
@@ -1388,15 +1400,7 @@ pub fn build_shipped(
         object: &object,
         scratch: &scratch.join("scratch"),
     };
-    // Resetting the guest heap does not return its committed pages to
-    // Wasmtime. Give the shipping front end and each native phase its own
-    // process so their resident memory never has to fit together.
-    let parked = park_executable_request(&request)?;
-    let built = if parked.object == EXE_OBJECT_PARKED {
-        finish_exe_phases(&request, parked)?
-    } else {
-        parked
-    };
+    let built = build_phased_executable(&request)?;
     if built.object != BUILT {
         return Err(format!(
             "the exe builder declined {} (object reason {}): {}",

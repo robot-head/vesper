@@ -5,9 +5,10 @@
 // `NativeAbi::plan`'s (an optimized build gives every non-export its
 // internal convention), its signature `signature_with_abi`'s, and its
 // symbol the export's or `local_symbol`'s.
+use super::board::{BoardEntry, board_entry, inspect_entry};
 use @vesper/cranelift::{
     Ty, call_conv_default, declare_function, linkage_export, linkage_local, sig_new, sig_param,
-    sig_return, ty_f32, ty_f64, ty_i128, ty_i64
+    sig_return, ty_f32, ty_f64, ty_i128, ty_i64, Module, linkage_preemptible
 };
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::{PULSE_WORKER, PULSE_POST, PULSE_RESUME};
@@ -22,7 +23,7 @@ use @vesper/codegen-calls::instances::{
 };
 use @vesper/codegen-calls::abi::{
     Errs, Sig, V_F32, V_F64, V_I128, V_I64, check_entry_with_effects, default_abi, internal,
-    push_symbol_key, signature, layout_facts, LayoutFacts
+    push_symbol_key, signature, layout_facts, LayoutFacts, check_entry_traced
 };
 use @vesper/native-walk::frame::{frame_plan};
 use @vesper/check-data::types::{TyKind, TyPass, Types};
@@ -179,6 +180,8 @@ pub struct Declared {
     pub name_at: ChunkSeq[u64],
     // Declaration locations for entry setup before the first body instruction.
     pub entry_locations: ChunkSeq[u64],
+    // Source offset of each instance for instructions emitted in its prologue.
+    pub starts: ChunkSeq[u64],
     // per instance: its key (`native.rs`'s `instance_key`: the CLIF text's
     // header), `keys[key_at[i]..key_at[i+1]]`
     pub keys: ChunkSeq[u8],
@@ -211,6 +214,9 @@ pub struct Declared {
     pub optimize: bool,
     // whether the keys above are collected (the request keeps the CLIF text)
     pub keep_keys: bool,
+    pub verification: bool,
+    pub indirect_at: ChunkSeq[u64],
+    pub indirect: ChunkSeq[bool],
     // Only an optimized executable's first walk needs the graph selection.
     pub select_entry: bool,
     pub walk_graphs: ChunkSeq[u8],
@@ -221,7 +227,12 @@ pub struct Declared {
 
 // A copy of `d` in fresh rows (`keep_declared` in lib.ves).
 pub fn copy_declared(in d: Declared) -> Declared {
+    let mut indirect = ChunkSeq::new[bool]();
+    indirect.extend(in d.indirect.as_slice());
     Declared {
+        verification: d.verification,
+        indirect_at: copy_words(in d.indirect_at),
+        indirect: indirect,
         ids: copy_words(in d.ids),
         projections: copy_words(in d.projections),
         sigs: copy_words(in d.sigs),
@@ -233,6 +244,7 @@ pub fn copy_declared(in d: Declared) -> Declared {
         names: copy_bytes(in d.names),
         name_at: copy_words(in d.name_at),
         entry_locations: copy_words(in d.entry_locations),
+        starts: copy_words(in d.starts),
         keys: copy_bytes(in d.keys),
         key_at: copy_words(in d.key_at),
         symbols: copy_bytes(in d.symbols),
@@ -279,6 +291,7 @@ pub fn declared_new() -> Declared {
         names: ChunkSeq::new[u8](),
         name_at: ChunkSeq::new[u64](),
         entry_locations: ChunkSeq::new[u64](),
+        starts: ChunkSeq::new[u64](),
         keys: ChunkSeq::new[u8](),
         key_at: ChunkSeq::new[u64](),
         symbols: ChunkSeq::new[u8](),
@@ -293,6 +306,9 @@ pub fn declared_new() -> Declared {
         export: ChunkSeq::new[u64](),
         optimize: false,
         keep_keys: false,
+        verification: false,
+        indirect_at: ChunkSeq::new[u64](),
+        indirect: ChunkSeq::new[bool](),
         select_entry: false,
         walk_graphs: ChunkSeq::new[u8](),
         is_session: false,
@@ -356,7 +372,16 @@ pub fn declare_library(
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut result = JitValue::Object;
-    declare_task(inout m, in input, in exports, TaskKind::Library, inout d, inout result)
+    let mut board = board_entry();
+    declare_task(
+        inout m,
+        in input,
+        in exports,
+        TaskKind::Library,
+        inout d,
+        inout result,
+        inout board
+    )
 }
 
 // Declares the instances of the first executable entry task of `input`
@@ -371,7 +396,16 @@ pub fn declare_executable(
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut result = JitValue::Object;
-    declare_task(inout m, in input, in exports, TaskKind::Executable, inout d, inout result)
+    let mut board = board_entry();
+    declare_task(
+        inout m,
+        in input,
+        in exports,
+        TaskKind::Executable,
+        inout d,
+        inout result,
+        inout board
+    )
 }
 
 pub enum JitValue: _ {
@@ -380,6 +414,9 @@ pub enum JitValue: _ {
     Unsigned = 2,
     Signed = 3,
     Bool = 4,
+    Batch = 5,
+    Listing = 6,
+    UnitResult = 7,
 }
 
 pub fn declare_jit(
@@ -387,10 +424,21 @@ pub fn declare_jit(
     in input: Slice[u8],
     in exports: Exports,
     inout d: Declared,
-    inout result: u8
+    inout result: u8,
+    inout board: BoardEntry
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    result = JitValue::Requested;
-    declare_task(inout m, in input, in exports, TaskKind::Executable, inout d, inout result)
+    if result != JitValue::Batch && result != JitValue::Listing {
+        result = JitValue::Requested;
+    }
+    declare_task(
+        inout m,
+        in input,
+        in exports,
+        TaskKind::Executable,
+        inout d,
+        inout result,
+        inout board
+    )
 }
 
 enum TaskKind: _ {
@@ -407,8 +455,17 @@ pub fn declare_capability(
     in exports: Exports,
     inout d: Declared
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut board = board_entry();
     let mut result = JitValue::Object;
-    declare_task(inout m, in input, in exports, TaskKind::Capability, inout d, inout result)
+    declare_task(
+        inout m,
+        in input,
+        in exports,
+        TaskKind::Capability,
+        inout d,
+        inout result,
+        inout board
+    )
 }
 
 fn declare_task(
@@ -417,7 +474,8 @@ fn declare_task(
     in exports: Exports,
     kind: u8,
     inout d: Declared,
-    inout jit: u8
+    inout jit: u8,
+    inout board: BoardEntry
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut r = Reader { pos: 0 };
@@ -446,6 +504,7 @@ fn declare_task(
     }
     let task = calls.task(first);
     d.optimize = task.optimize;
+    let mut batch_result = V_I64;
     let mut roots: ChunkSeq[u32] = ChunkSeq::new[u32]();
     roots.push(task.entry);
     if executable {
@@ -489,14 +548,48 @@ fn declare_task(
                 || d.is_session
                 || info.param_count == 0
                     && (k.is_integer(result) || result == k.unit || empty_tuple);
-            if jit == JitValue::Requested {
+            // The validated scalar batch supports every scalar ABI.
+            // Unlike an in-process JIT invocation it never narrows the
+            // return lane to an integer before handing out the code.
+            if jit == JitValue::Batch || jit == JitValue::Listing {
+                batch_result = if result == k.f64_ {
+                    V_F64
+                } else if result == k.f32_ {
+                    V_F32
+                } else {
+                    V_I64
+                };
+                entry_ok = info.param_count == 0
+                    && (k.is_integer(result)
+                        || result == k.unit
+                        || empty_tuple
+                        || result == k.f32_
+                        || result == k.f64_
+                        || result == k.bool_);
+            }
+            if board.requested {
+                jit = inspect_entry(inout board, inout c, info, k.fail);
+                entry_ok = jit != JitValue::Object;
+            } else if jit == JitValue::Requested {
                 if info.param_count != 0 {
                     err.extend(in "JIT entry must take no arguments".as_bytes());
                     return err;
                 }
-                jit = if result == k.u64_ || result == k.usize_ {
+                // The scalar emitter coerces narrow results into the I64
+                // return lane by zero extension or sign extension.
+                jit = if result == k.u8_
+                    || result == k.u16_
+                    || result == k.u32_
+                    || result == k.u64_
+                    || result == k.usize_
+                {
                     JitValue::Unsigned
-                } else if result == k.i64_ || result == k.isize_ {
+                } else if result == k.i8_
+                    || result == k.i16_
+                    || result == k.i32_
+                    || result == k.i64_
+                    || result == k.isize_
+                {
                     JitValue::Signed
                 } else if result == k.bool_ {
                     JitValue::Bool
@@ -521,13 +614,13 @@ fn declare_task(
                     && (capability_only(in c.types, in c.names, k, func.row)
                         || fail_only(inout c.types, in c.names, in c.world, k, in func));
             }
-            if !check_entry_with_effects(
+            if !check_entry_traced(
                 inout c.types,
                 in c.names,
                 in c.world,
                 in calls,
                 task.entry,
-                allowed,
+                allowed || (board.requested && board.instances.len() != 0),
                 inout entry_errs
             ) {
                 err.extend(in entry_errs.text.as_slice());
@@ -579,7 +672,11 @@ fn declare_task(
             }
         }
     }
-    let mut sig = Sig { params: ChunkSeq::new[u8](), returns: ChunkSeq::new[u8]() };
+    let mut sig = Sig {
+        params: ChunkSeq::new[u8](),
+        returns: ChunkSeq::new[u8](),
+        indirect: ChunkSeq::new[bool]()
+    };
     let mut errs = Errs { text: ChunkSeq::new[u8]() };
     for i in 0..found.insts.len() {
         let inst = found.inst(i);
@@ -617,6 +714,19 @@ fn declare_task(
             inout errs
         ) {
             err.extend(in errs.text.as_slice());
+            return err;
+        }
+        if d.verification {
+            d.indirect_at.push(d.indirect.len());
+            d.indirect.extend(in sig.indirect.as_slice());
+        }
+        if jit == JitValue::Batch
+            && root
+            && (sig.params.len() != 0
+                || sig.returns.len() != 1
+                || sig.returns.try_get(0).unwrap_or(0) != batch_result)
+        {
+            err.extend(in "native batch ABI mismatch".as_bytes());
             return err;
         }
         // The instance half of the plain gate: a library task has no
@@ -665,7 +775,7 @@ fn declare_task(
         // An export with a by-value 128-bit parameter or result is local
         // under `local_symbol`; its `define_wide_entry` adapter takes the
         // export symbol (exports.ves).
-        let linkage = if e < exports.count() && (executable || !has_wide(in sig)) {
+        let ordinary = if e < exports.count() && (executable || !has_wide(in sig)) {
             exports.push_symbol(e, inout symbol);
             linkage_export()
         } else if c.names.has_prefix(inst.name, in PULSE_WORKER.as_bytes()) {
@@ -679,6 +789,11 @@ fn declare_task(
             symbol.push(UNDERSCORE);
             push_symbol_key(in c.names, inst.key, inout symbol);
             linkage_local()
+        };
+        let linkage = if jit == JitValue::Batch {
+            linkage_preemptible()
+        } else {
+            ordinary
         };
         let s = sig_new(inout m, call_conv_default());
         d.params_at.push(d.types.len());
@@ -761,6 +876,7 @@ fn declare_task(
             d.entry_locations.push(source_location(declaration.s0, declaration.s1));
         }
         d.name_at.push(d.names.len());
+        d.starts.push(calls.fn_info(calls.function(inst.name)).s0);
         c.names.write(inst.name, inout d.names);
         if d.keep_keys {
             d.key_at.push(d.keys.len());

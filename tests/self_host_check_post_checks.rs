@@ -659,6 +659,72 @@ fn main() -> i64 {
 }
 
 #[test]
+fn clean_atomic_world_preserves_private_cell_diagnostics() {
+    let source =
+        "fn main() -> u64 { let c: Atomic[u64] = Atomic::new(1); let n = c.cell.len(); n }";
+    let diagnostics = rust(source).expect("parses");
+    assert!(diagnostics.iter().any(|d| d.code == "E0822"));
+    assert_eq!(post(source), Ok(hybrid_fields(&diagnostics)));
+    assert_eq!(all(source), Ok(hybrid_fields(&diagnostics)));
+}
+
+#[test]
+fn worker_signatures_survive_body_reclamation() {
+    let source = "struct Job { failed: Atomic[u64] }
+fn work(in job: Job, i: u64) { job.failed.fetch_or(i, MemoryOrder::Relaxed); }
+fn main() -> u64 {
+    let job = Job { failed: Atomic::new(0) };
+    parallel_for(in job, 1, work);
+    job.failed.load(MemoryOrder::SeqCst)
+}";
+    let generic = source.replace("fn work(", "fn work[T](");
+    for (program, codes) in [(source, &[][..]), (generic.as_str(), &["E0823"][..])] {
+        let diagnostics = rust(program).expect("parses");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            codes
+        );
+        assert_eq!(post(program), Ok(hybrid_fields(&diagnostics)));
+        assert_eq!(all(program), Ok(hybrid_fields(&diagnostics)));
+    }
+}
+
+// An interned T may be copy in one function and linear in its neighbour.
+// Check both declaration orders so the final function's scope cannot leak.
+#[test]
+fn declared_effect_arguments_use_their_function_bounds() {
+    let declaration = "effect Mark[T: mod copy] { fn touch(in value: T); }";
+    let valid = "fn f[T: mod copy]() eff [Mark[T]] {}";
+    let invalid = "fn g[T]() eff [Mark[T]] {}";
+    for (functions, code) in [
+        (valid.to_owned(), None),
+        ("fn f[T: mod copy]() eff [Mark[(T,T)]] {}".to_owned(), None),
+        (format!("{valid} {invalid}"), Some("E0205")),
+        (format!("{invalid} {valid}"), Some("E0205")),
+        ("fn f() eff [Mark[String]] {}".to_owned(), Some("E0205")),
+        (
+            "fn f[T: mod affine]() eff [Mark[T]] {}".to_owned(),
+            Some("E0205"),
+        ),
+        ("fn f() eff [Mark[u64,u32]] {}".to_owned(), Some("E0400")),
+        ("fn f() eff [Mark] {}".to_owned(), Some("E0400")),
+    ] {
+        let source = format!("{declaration} {functions}");
+        let diagnostics = rust(&source).unwrap();
+        if let Some(code) = code {
+            assert_eq!(diagnostics.len(), 1, "{source}");
+            assert_eq!(diagnostics[0].code, code);
+        } else {
+            assert!(diagnostics.is_empty(), "{source}");
+        }
+        assert_eq!(all(&source), Ok(hybrid_fields(&diagnostics)), "{source}");
+    }
+}
+
+#[test]
 fn small_sources_match_rust() {
     let sources = [
         "fn f(x: u64) -> u64 { x }",
@@ -1731,6 +1797,27 @@ impl Gen {
     fn emit(inout self) { put(inout self.bytes, self.test(1)); }
 }
 fn main() -> u64 { 0 }
+    // Nested by-value copies finish before the reserved loan activates.
+    r#"pub copy enum Failure { Empty, Lost(u64) }
+pub copy enum Error { Transport(Failure) }
+struct State { previous: Failure }
+fn record(inout s: State, e: Error) {}
+fn test(inout s: State) { record(inout s, Error::Transport(s.previous)); }"#,
+    r#"pub copy enum Failure { Empty, Lost(u64) }
+pub copy enum Error { Transport(Failure) }
+struct State { previous: Failure }
+fn record(inout s: State, e: Error) {}
+fn identity(sink data: Failure) -> Failure { data }
+fn test(inout s: State) { record(inout s, Error::Transport(identity(sink s.previous))); }"#,
+    // The inner read ends before the second argument lends the same
+    // binding. A direct place in its stead is a conflict (below).
+    r#"struct Report { paths: ChunkSeq[u32], findings: ChunkSeq[u32] }
+fn read(in xs: ChunkSeq[u32]) -> u32 { xs.try_get(0).unwrap_or(0) }
+fn record(n: u32, inout xs: ChunkSeq[u32]) { xs.push(n); }
+fn visit(inout r: Report) {
+    record(read(in r.paths), inout r.findings);
+    record(read(in r.findings), inout r.findings);
+}
 "#,
     r#"struct Row { end: u64, ra: u32 }
 struct Diags { rows: ChunkSeq[Row], text: ChunkSeq[u8], rel: ChunkSeq[u64] }
@@ -2493,6 +2580,359 @@ fn indexed_ownership_matches_rust_across_bodies() {
     let rows = rust(&source).expect("invalid loan");
     assert!(rows.iter().any(|row| row.code == "E0301"));
     assert_eq!(all(&source), Ok(hybrid_fields(&rows)));
+}
+
+#[test]
+fn receiver_passes_and_early_exits_match_rust() {
+    let _quiet = quiet_panics();
+    for source in [
+        r#"struct Container[T: mod copy] { v: T }
+impl [T: mod copy] Container[T] { fn get(in self) -> T { self.v } }
+struct Counter { n: u64 }
+impl Counter { fn get(inout self) -> u64 { self.n = wrapping_add(self.n, 1); self.n } }
+fn test(in x: Container[u64]) -> u64 { x.get() }"#,
+        r#"struct Row { items: ChunkSeq[u8] }
+fn test(in x: Row) -> u64 { x.items.as_slice().len() }"#,
+        r#"struct Row { items: ChunkSeq[String], done: bool }
+fn test(inout x: Row) {
+    if let Option::Some(s) = x.items.try_get(0) { x.done = s.len() > 0; }
+}"#,
+        r#"enum Fields { Fields(String), Other }
+fn test(sink fields: Fields) -> String {
+    match fields { Fields::Fields(fields) => fields, _ => String::new() }
+}"#,
+        r#"enum Step { Literal(String), Other }
+fn test(in formula: ChunkSeq[Step]) -> u64 {
+    let mut stack = ChunkSeq::new[String]();
+    for step in formula {
+        match step {
+            Step::Literal(v) => stack.push(String::new()),
+            _ => {
+                let rhs = match stack.pop() {
+                    Option::Some(v) => v,
+                    Option::None => return 0,
+                };
+                if rhs.len() == 0 {return 0;}
+            },
+        }
+    }
+    stack.len()
+}"#,
+        r#"fn test(in log: ChunkSeq[ChunkSeq[u8]]) -> u64 {
+    let source = match log.try_get(0) {
+        Option::Some(s) => s,
+        Option::None => return 0,
+    };
+    source.as_slice().len()
+}"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink sig: Item, n: u64) -> (String, u64) {
+    for i in 0..n { if i == 0 { return (sig.name, i); } }
+    (sig.name, sig.id)
+}"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink name: String, n: u64) -> Item {
+    if n == 0 { return Item { id: 3, name: name }; }
+    Item { name: name, id: n }
+}"#,
+        r#"fn test(sink a: String, b: bool) -> Option[String] {
+    Option::Some(if b { let k = a.len(); String::new() } else { a })
+}"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink name: String, n: u64) -> u64 {
+    let mut seq = ChunkSeq::new[Item]();
+    if n == 0 {
+        if seq.len() == 0 { seq.push(Item { name: name, id: n }); }
+        return seq.len();
+    }
+    name.len()
+}"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink o: Item, b: bool) -> u64 eff [Fail[Item]] {
+    if b { Fail::raise(sink o); }
+    o.name.len()
+}"#,
+        r#"enum Event { First, Second }
+fn show(event: Event) -> u64 {
+    match event {
+        Event::First => 1,
+        phase => {
+            if let Event::Second = phase {}
+            if let Event::First = phase {1} else {2}
+        },
+    }
+}"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink name: String, n: u64) -> Item {
+    handle Fail[u64] in {
+        let local = name;
+        if n == 0 { return Item {id: n, name: local}; }
+        Item {id: 1, name: local}
+    } with {return v => v, raise(e,k) => Item {name: String::new(), id: e}}
+}"#,
+        r#"fn use_path(in x: String) -> u64 {x.len()}
+fn test(sink name: String, sink other: String, fail: bool, staged: bool) -> u64 {
+    if fail {
+        let path = if staged {name} else {other};
+        return use_path(in path);
+    }
+    name.len()
+}"#,
+        r#"struct Container[T: mod copy] { v: T }
+impl [T: mod copy] Container[T] { fn get(in self, n: u64) -> Option[T] { Option::Some(self.v) } }
+struct Counter { n: u64 }
+impl Counter { fn get(inout self, n: u64) -> u64 { self.n = wrapping_add(self.n, n); self.n } }
+struct Read { container: Container[u64] }
+fn test(in x: Read) -> u64 { match x.container.get(0) { Option::Some(v) => v, _ => 0 } }"#,
+        r#"copy enum Event { First, Second }
+fn show(event: Event) -> u64 {
+    match event {
+        Event::First => 1,
+        phase => {
+            if let Event::Second = phase {}
+            if let Event::First = phase {1} else {2}
+        },
+    }
+}"#,
+        r#"enum Event { First, Second }
+fn show(event: Event) -> (Event,Event) { (event,event) }"#,
+        r#"struct Item { name: String, id: u64 }
+fn test(sink sig: Item, n: u64) -> (String, String) {
+    for i in 0..n { if i == 0 { return (sig.name, sig.name); } }
+    (sig.name, String::new())
+}"#,
+        r#"enum Event { First, Second }
+fn show(event: Event) -> u64 {
+    match event {
+        Event::First => 1,
+        phase => {
+            let a = phase;
+            if let Event::First = phase {1} else {2}
+        },
+    }
+}"#,
+    ] {
+        let reference = rust(source).expect("reference must check the source");
+        assert_eq!(all(source).unwrap(), hybrid_fields(&reference), "{source}");
+    }
+}
+
+#[test]
+fn terminal_moves_and_disjoint_uses_match_rust() {
+    let _quiet = quiet_panics();
+    for source in [
+        r#"struct Args { values: ChunkSeq[u8] }
+fn choose(sink value: Args, limit: u64) -> (Args, bool) {
+    for i in 0..limit {
+        if i == 0 { return (value, true); }
+    }
+    (value, false)
+}"#,
+        r#"struct Args { values: ChunkSeq[u8] }
+struct Report { args: Args, flag: bool }
+fn choose(sink value: Args, limit: u64) -> Option[Report] {
+    for i in 0..limit {
+        if i == 0 { return Option::Some(Report { args: value, flag: true }); }
+    }
+    Option::None
+}"#,
+        r#"struct Args { values: ChunkSeq[u8] }
+fn bad(sink value: Args) -> (Args, Option[Args]) { return (value, Option::Some(value)); }"#,
+        r#"struct Args { values: ChunkSeq[u8] }
+fn bad(in value: Args) -> (Args, bool) { return (value, true); }"#,
+        r#"struct Pair { a: String, b: String }
+struct Block { data: Pair }
+fn consume(sink block: Block) -> Pair {
+    Pair { a: block.data.a, b: block.data.b }
+}"#,
+        r#"struct Pair { a: String, b: String }
+struct Block { data: Pair }
+fn consume(sink block: Block) -> Pair {
+    Pair { a: block.data.a, b: block.data.a }
+}"#,
+        r#"struct Info { index: u64, n: u64 }
+fn update(inout obj: Info, x: u64) { obj.n = x; }
+fn test(inout obj: Info) { update(inout obj, if obj.index == 0 { obj.n } else { 0 }); }"#,
+        r#"struct Info { index: u64, n: u64 }
+fn ready(in obj: Info) -> bool { obj.n == 0 }
+fn update(inout obj: Info, x: bool) {}
+fn test(inout obj: Info) { update(inout obj, !ready(in obj)); }"#,
+        r#"fn test(inout data: Slice[u64], k: u64) eff [Fail[RuntimeError]] { data.set(k, data[k]); }"#,
+        r#"struct Row { a: ChunkSeq[u64], b: ChunkSeq[u64] }
+fn append(inout data: ChunkSeq[u64]) -> u64 { data.push(1); data.len() }
+fn test(inout r: Row) { r.a.push(append(inout r.b)); }"#,
+        r#"struct Row { a: ChunkSeq[u64], b: ChunkSeq[u64] }
+fn append(inout data: ChunkSeq[u64]) -> u64 { data.push(1); data.len() }
+fn test(inout r: Row) { r.a.push(append(inout r.a)); }"#,
+        r#"fn consume(inout a: Slice[u64], in b: Slice[u64], in c: Slice[u64], inout d: Slice[u64]) {}
+fn test(inout r: Slice[u64]) { consume(inout r[0..16], in r[16..32], in r[32..48], inout r[48..64]); }"#,
+        r#"fn consume(inout a: Slice[u64], in b: Slice[u64], in c: Slice[u64], inout d: Slice[u64]) {}
+fn test(inout r: Slice[u64]) { consume(inout r[0..16], in r[16..32], in r[32..48], inout r[39..64]); }"#,
+        r#"struct Info { values: ChunkSeq[u8], k: u64 }
+fn test(inout r: Info, in data: Slice[u8]) { r.values.extend(in data[0..r.k]); }"#,
+        r#"struct Data { values: ChunkSeq[u8] }
+fn label(in path: Data) -> u64 {
+    let path = Data { values: ChunkSeq::new[u8]() };
+    let first = path;
+    first.values.len()
+}"#,
+        r#"fn test(sink a: String, n: u64) -> String {
+    let mut buf = a;
+    for i in 0..n {
+        let part = String::new();
+        if i == 0 { buf = part; continue; }
+        buf.push_str(part.as_str());
+    }
+    buf
+}"#,
+    ] {
+        let reference = rust(source).expect("reference must check the source");
+        assert_eq!(all(source).unwrap(), hybrid_fields(&reference), "{source}");
+    }
+}
+
+#[test]
+fn repeated_matches_on_lent_elements_keep_the_borrow() {
+    let sequence = "enum Step { Literal(ChunkSeq[u8]), Plus, Minus }
+fn inspect(in xs: ChunkSeq[Step]) -> u64 {
+    let mut n: u64 = 0;
+    for step in xs {
+        match step {
+            Step::Literal(v) => { n = v.len(); },
+            _ => { n = match step { Step::Plus => 1, _ => 2, }; },
+        }
+    }
+    n
+}
+fn main() -> u64 {
+    let mut xs = ChunkSeq::new[Step]();
+    xs.push(Step::Plus);
+    xs.push(Step::Minus);
+    inspect(in xs)
+}";
+    let slice = sequence
+        .replace("xs: ChunkSeq[Step]", "xs: Slice[Step]")
+        .replace("inspect(in xs)", "inspect(in xs.as_slice())");
+    for program in [sequence, slice.as_str()] {
+        let diagnostics = rust(program).expect("parses");
+        assert!(diagnostics.is_empty(), "{program}");
+        assert_eq!(post(program), Ok(hybrid_fields(&diagnostics)));
+        assert_eq!(all(program), Ok(hybrid_fields(&diagnostics)));
+
+        let moved = program.replace("n = v.len();", "let moved = v;");
+        let diagnostics = rust(&moved).expect("parses");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "E0305");
+        assert_eq!(all(&moved), Ok(hybrid_fields(&diagnostics)));
+    }
+}
+
+#[test]
+fn lent_loop_elements_and_aliases_match_rust() {
+    let _quiet = quiet_panics();
+    for source in [
+        r#"struct Row { values: ChunkSeq[u64] }
+fn count(inout rows: ChunkSeq[Row]) -> u64 {
+    let mut n: u64 = 0;
+    for a in rows {
+        for b in rows {
+            rows.clear();
+        }
+    }
+    n
+}"#,
+        r#"struct Row { elements: ChunkSeq[String] }
+fn count(in rows: ChunkSeq[Row]) -> u64 {
+    let mut n: u64 = 0;
+    for row in rows {
+        match row.elements.try_get(0) {
+            Some(v) => n = wrapping_add(n, v.len()),
+            None => {}
+        }
+    }
+    n
+}"#,
+        r#"enum Step { Literal(String), Other }
+fn count(in rows: ChunkSeq[Step]) -> u64 {
+    let mut n: u64 = 0;
+    for row in rows {
+        match row {
+            Step::Literal(v) => n = wrapping_add(n, v.len()),
+            Step::Other => {}
+        }
+    }
+    n
+}"#,
+        r#"enum Step { Literal(String), Other }
+fn count(in rows: ChunkSeq[Step]) -> u64 {
+    let mut n: u64 = 0;
+    for row in rows {
+        match row {
+            Step::Literal(v) => { let moved = v; },
+            Step::Other => {}
+        }
+    }
+    n
+}"#,
+        r#"struct Row { values: ChunkSeq[u64] }
+fn count(in rows: ChunkSeq[Row]) -> u64 {
+    let mut n: u64 = 0;
+    for row in rows {
+        for x in row.values {
+            n = wrapping_add(n, x);
+        }
+    }
+    n
+}"#,
+        r#"struct Row { values: ChunkSeq[u64] }
+fn count(in rows: ChunkSeq[Row]) -> u64 {
+    let mut n: u64 = 0;
+    for a in rows {
+        for b in rows {
+            n = wrapping_add(a.values.len(), b.values.len());
+        }
+    }
+    n
+}"#,
+        r#"struct Name { text: ChunkSeq[u8] }
+fn count(in rows: ChunkSeq[Name]) -> u64 {
+    let mut n: u64 = 0;
+    for row in rows.as_slice() {
+        let bytes = row.text.as_slice();
+        n = wrapping_add(n, bytes.len());
+    }
+    n
+}"#,
+    ] {
+        let reference = rust(source).expect("reference must check the source");
+        assert_eq!(all(source).unwrap(), hybrid_fields(&reference), "{source}");
+    }
+}
+
+#[test]
+fn overlapping_field_and_secret_payload_match_rust() {
+    let _quiet = quiet_panics();
+    for source in [
+        r#"pub copy enum Failure { Empty, Lost(u64) }
+pub copy enum Error { Transport(Failure) }
+struct State { previous: Failure }
+fn record(inout s: State, in e: Failure) {}
+fn test(inout s: State) { record(inout s, in s.previous); }"#,
+        r#"copy struct Secret[T] { value: T }
+copy struct Counter { value: u64 }
+impl Telemetrable for Counter {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.value) }
+}
+fn show(in value: Secret[u64]) -> u64 { value.value }"#,
+        r#"copy struct Secret[T] { value: T }
+copy struct Counter { value: u64 }
+impl Telemetrable for Counter {
+    fn telemetry_attr(in self) -> TelemetryAttr { TelemetryAttr::Count(self.value) }
+}"#,
+    ] {
+        let reference = rust(source).expect("reference must check the source");
+        assert_eq!(all(source).unwrap(), hybrid_fields(&reference), "{source}");
+    }
 }
 
 #[test]

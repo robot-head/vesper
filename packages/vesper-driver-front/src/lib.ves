@@ -3,27 +3,24 @@ use @vesper/ast::hir_json::{module_json_words};
 // (#2922, split from @vesper/driver-passes, #2919). It reads the
 // arguments, opens the host session, loads the input, parses and checks
 // it, and answers `vesper check` and `vesper emit --emit cst|interface`
-// itself. @vesper/driver-passes runs the backends after it. Each pass not
-// yet run in Vesper is a host function (host.ves): the hybrid's Rust
-// session answers it. @vesper/cli's Stage 2 build replaces that module
-// (`stage2-override`), so the Rust-free vesper links no hybrid symbols.
-use @vesper/verify-source::boolean_contract::{prepare, prepare_compilation_output, Preparation};
+// itself. The Vesper session in host.ves owns each pass's state.
+use @vesper/verify-source::boolean_contract::{prepare, Preparation};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
-    HostSession, dh_close, host_session_new, dh_assembled, dh_front_begin, dh_has_vsys, dh_open,
-    dh_parsed, dh_parsed_sugar, dh_set_vsys, dh_text, dh_write
+    HostSession, host_session_for, dh_assembled, dh_configure_declines, dh_has_vsys, dh_help,
+    dh_parsed, dh_parsed_sugar, dh_print, dh_set_vsys, dh_step, dh_text, dh_write, emit_ir_input
 };
 use @vesper/driver::{
-    Args, Options, args_new, args_push, parse, parsed_ok, cmd_check, cmd_build, cmd_emit, cmd_jit,
-    exclusive, slot_input, slot_output, slot_format, slot_target, slot_package, slot_entry, has, is,
-    value_start, value_end, lib_mode, native_output, package_checks, record,
-    record_format as driver_record_format
+    Args, Options, args_new, args_push, parse, parsed_ok, parsed_help, parsed_script_help,
+    command_code, cmd_none, cmd_check, cmd_build, cmd_emit, slot_input, slot_output, slot_format,
+    slot_target, slot_package, slot_entry, has, is, value_start, value_end, lib_mode,
+    package_checks, record_format as driver_record_format
 };
-use @vesper/driver::triple::{is_freestanding, is_wasi_target};
-use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
+use @vesper/driver::triple::{is_freestanding};
+use @vesper/check-data::util::{compact_streams, stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/env::{arg_count, arg_bytes, os, os_windows};
 use @vesper-std/fs::{IoError, is_dir_path, is_file_path, read_path, write_path, replace_path};
-use @vesper-std/fmt::{fmt, write_bytes, write_str};
+use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // Rust's I/O error text and path joins (@vesper/cli-commands, #1996).
 use @vesper/cli-commands::{io_error_text as commands_io_error_text, join, utf8};
 // `fs::read_to_string`'s error for a source that is not UTF-8.
@@ -38,23 +35,16 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 use self::assemble::{assembled_words, assembled_words_from};
 // The package graph read of the package load (#1986 slice 2).
 use self::load::{GraphRead, read_graph, read_script_graph};
+// The checked world's declarations from the Vesper collector (#2024).
+use @vesper/check-collect::{decls_bytes};
 // hd_step group 2 (#1893): the front-end passes in Vesper.
-use self::front::{
-    FrontParse, cst_text, cst_token_count, expanded_source, parse_front, source_needs_wasm_package
-};
+use self::front::{FrontParse, cst_text, cst_token_count, parse_front};
 use self::interface::{interface_json};
 // `vesper emit --emit ir` in Vesper (#1894).
 use self::ir::{IrStatus, emit_ir_json};
 use self::check::{CH_LF, check, emit_diagnostics, emit_report, emit_report_colored};
 // The checked world the driver holds (#2024).
 use self::world::{world_of, interface_stream};
-
-// Keep host-specific authority in the replaceable I/O module. Hybrid
-// callers must not acquire filesystem authority for a driver-host call.
-pub use self::host_io::{
-    print, error, step, step_with, pass_failed, count_error, world_decls, pass, pass_with,
-    open_compile
-};
 
 pub const VERIFICATION_FAILED: Str = "source verification failed; run vesper verify for the contract diagnostic";
 
@@ -69,28 +59,17 @@ pub fn panicked() -> i64 {
     101
 }
 
-// The passes (`Step` in crates/vesper-hybrid/src/driver.rs). A pass
-// returns a count or 0, `fail_code()` when its error message is the
-// session's text, or `panic_code()`. 2 (`Load`, which decoded the source the
-// driver had read) is gone: the driver checks the UTF-8 itself and hands the
-// source over with the parse.
-// 3 (`EbpfBuild`) moved to @vesper/driver-passes (#1895). 4 (`Parse`),
-// 5 (`EmitCst`), and 6 (`ReportSyntax`) moved to front.ves (#1893).
-
-// The driver reports every syntax error itself (`parse_front`); a session
-// parse with any left is the driver's bug.
+// A successful parse must have reported all syntax errors.
 const UNREPORTED_SYNTAX: Str = "driver: the session's parse has syntax errors the driver did not report";
 
+// Session pass identifiers. Each pass returns a count or zero on
+// success and a negative code on failure.
 pub fn step_vsys_run() -> u32 {
     8
 }
 
 pub fn step_lib_build() -> u32 {
     10
-}
-
-pub fn step_optimize() -> u32 {
-    12
 }
 
 pub fn step_run() -> u32 {
@@ -113,10 +92,6 @@ fn step_hir_input() -> u32 {
     82
 }
 
-pub fn step_emit_ir() -> u32 {
-    23
-}
-
 pub fn step_emit_lean() -> u32 {
     24
 }
@@ -133,19 +108,6 @@ pub fn step_ebpf_input() -> u32 {
     61
 }
 
-// Expose only the verified, offset-preserving executable to lint.
-pub fn lint_verified_source(in bytes: Slice[u8]) -> Option[String] {
-    match prepare(in bytes, DEFAULT_SEARCH_BUDGET) {
-        Preparation::CheckedExecutable(text) if text.as_bytes().len() == bytes.len() =>
-            Option::Some(text),
-        _ => Option::None,
-    }
-}
-
-pub fn step_verified_input() -> u32 {
-    62
-}
-
 // Group 1's range (70-79, #1896).
 pub fn step_load_package() -> u32 {
     70
@@ -160,13 +122,12 @@ pub fn panic_code() -> i64 {
 }
 
 // Added to the answer of a package load that succeeded (or reported its
-// errors) when the package carries `.vsys` libraries (`PACKAGE_VSYS` of
-// crates/vesper-hybrid/src/driver.rs).
+// errors) when the package carries `.vsys` libraries.
 const PACKAGE_VSYS_FLAG: i64 = 1099511627776;
 
 // `load` without the vsys flag, which the session keeps: the load's error
 // count, or a failure code.
-fn finish_load(inout s: HostSession, r: i64) -> i64 eff [Ffi[HybridDriver]] {
+fn finish_load(inout s: HostSession, r: i64) -> i64 eff [Ffi[StdFs]] {
     if r < PACKAGE_VSYS_FLAG {
         return r;
     }
@@ -201,13 +162,58 @@ pub fn read_args() -> Option[Args] eff [Ffi[StdEnv]] {
     Option::Some(a)
 }
 
+pub fn print(stream: u32, in text: Slice[u8]) eff [Ffi[StdFs]] {
+    dh_print(stream, in text);
+}
+
+// `vesper: <message>` on stderr; exit code 1.
+pub fn error(in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    let line = fmt{
+        new;
+        write_str(in "vesper: "),
+        write_bytes(in message),
+        write_str(in "\n")
+    };
+    print(stderr_stream(), in line.as_slice());
+    1
+}
+
 // The session's text (a pass's error message or result).
-pub fn text(in s: HostSession) -> ChunkSeq[u8] eff [Ffi[HybridDriver]] {
+pub fn text(in s: HostSession) -> ChunkSeq[u8] {
     dh_text(in s)
+}
+
+pub fn step(inout s: HostSession, which: u32) -> i64 eff [Ffi[StdFs]] {
+    dh_step(inout s, which, in "".as_bytes())
+}
+
+pub fn step_with(inout s: HostSession, which: u32, in a: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    dh_step(inout s, which, in a)
+}
+
+// A pass's failure as the exit code: the message for `fail_code()`, the
+// panic for `panic_code()`.
+pub fn pass_failed(in s: HostSession, r: i64) -> i64 eff [Ffi[StdFs]] {
+    if r == panic_code() {
+        return panicked();
+    }
+    let m = text(in s);
+    error(in m.as_slice())
 }
 
 pub fn is_failure(r: i64) -> bool {
     r == fail_code() || r == panic_code()
+}
+
+// `<n> <what>` as an error.
+pub fn count_error(n: i64, in what: Str) -> i64 eff [Ffi[StdFs]] {
+    let m = fmt{
+        new;
+        write_u64(wrapping_u64(n)),
+        write_str(in " "),
+        write_str(in what)
+    };
+    error(in m.as_slice())
 }
 
 pub fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
@@ -221,7 +227,7 @@ pub fn value(in o: Options, k: u64) -> ChunkSeq[u8] {
 }
 
 // A package is assembled by the package loader. For a standalone file, pass
-// the source bytes to the Rust session that still holds the parse and world.
+// the source bytes to the session that will check and lower the parse.
 // `source` receives a standalone file's bytes; `package` is set for a
 // package: a directory holding a `Loom.toml` (`packages::is_package`).
 pub fn load_input(
@@ -229,18 +235,7 @@ pub fn load_input(
     in o: Options,
     inout source: ChunkSeq[u8],
     inout package: bool
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    let mut proofs = ChunkSeq::new[u8]();
-    load_with_proofs(inout s, in o, inout source, inout package, inout proofs)
-}
-
-fn load_with_proofs(
-    inout s: HostSession,
-    in o: Options,
-    inout source: ChunkSeq[u8],
-    inout package: bool,
-    inout proofs: ChunkSeq[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     let input = value(in o, slot_input());
     package = is_package(in input.as_slice());
     let r = if package {
@@ -279,15 +274,7 @@ fn load_with_proofs(
             message.extend(in detail.as_slice());
             return error(in message.as_slice());
         }
-        // Retain obligations from this exact input before erasure. Do
-        // not reopen the path during Lean emission.
-        let lean = o.command == cmd_emit() && is(in o, slot_format(), in "lean");
-        match prepare_compilation_output(
-            in source.as_slice(),
-            DEFAULT_SEARCH_BUDGET,
-            lean,
-            inout proofs
-        ) {
+        match prepare(in source.as_slice(), DEFAULT_SEARCH_BUDGET) {
             Preparation::CheckedExecutable(text) => {
                 source.truncate(0);
                 source.extend(in text.as_bytes());
@@ -327,45 +314,20 @@ pub fn load_package(
     json: bool,
     include_tests: bool,
     inout failure: ChunkSeq[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    let graph = read_graph(
+) -> i64 eff [Ffi[StdFs]] {
+    let mark = stage2_heap_mark();
+    match read_graph(
         inout s,
         in input,
         has_target,
         in target,
         os() == os_windows(),
         include_tests
-    );
-    load_package_graph(inout s, sink graph, json, inout failure)
-}
-
-// The script launcher supplies an ordinary host run of its scratch
-// package. Keep the original path in the graph and return the diagnostic
-// count directly so the launcher can add its own failure summary.
-pub fn load_script_package(
-    inout s: HostSession,
-    in o: Options,
-    in path: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    let input = value(in o, slot_input());
-    let mut failure = ChunkSeq::new[u8]();
-    package_checks(in o, inout failure);
-    if failure.len() != 0 || !is_package(in input.as_slice()) {
-        return fail_code();
-    }
-    let graph = read_script_graph(inout s, in input.as_slice(), in path, os() == os_windows());
-    load_package_graph(inout s, sink graph, false, inout failure)
-}
-
-fn load_package_graph(
-    inout s: HostSession,
-    sink graph: GraphRead,
-    json: bool,
-    inout failure: ChunkSeq[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    match graph {
+    ) {
         GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
             let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            // Only these two streams survive graph resolution and assembly.
+            let (words, bytes) = compact_streams(mark, sink words, sink bytes);
             let r = dh_assembled(inout s, in words.as_slice(), in bytes.as_slice());
             return finish_load(inout s, r);
         },
@@ -385,7 +347,6 @@ fn load_package_graph(
             failure = message;
             return fail_code();
         },
-        GraphRead::GraphSourceLimit => return fail_code(),
         GraphRead::GraphHandedBack => {},
     }
     let r = step(inout s, step_load_package());
@@ -414,10 +375,8 @@ pub fn is_package(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 }
 
 // The package an interface without `--package` exports under: the loaded
-// package directory's manifest name (`Step::EmitInterface` of
-// crates/vesper-hybrid/src/driver/front.rs did this over the Rust
-// session's load), validated as `PackageName::parse` validates it; or
-// false and the error.
+// package directory's manifest name, validated as `PackageName::parse`
+// validates it, or false and the error.
 pub fn manifest_package(
     in input: Slice[u8],
     package: bool
@@ -461,13 +420,31 @@ pub fn declined() -> i64 {
     -3
 }
 
+// `WorldDecls`: for a standalone source the driver parsed itself (`held`),
+// the Vesper collector's declarations of its checked world
+// (@vesper/check-collect, which declines a module the checker elaborates
+// first); else the session's encoding. The AST optimizer keeps the
+// declarations, so its re-check changes none.
+pub fn world_decls(inout s: HostSession, in source: Slice[u8], held: bool) -> i64 eff [Ffi[StdFs]] {
+    if held {
+        match String::from_utf8(in source) {
+            Option::Some(t) => match decls_bytes(in t.as_str()) {
+                Option::Some(d) => return step_with(inout s, step_world_decls(), in d.as_slice()),
+                Option::None => (),
+            },
+            Option::None => (),
+        }
+    }
+    step(inout s, step_world_decls())
+}
+
 // `crate::write` of `cli()`: the command's output to `-o`'s path, or to
 // stdout; 0, or the exit code of the write error.
 pub fn write_output(
     inout s: HostSession,
     in o: Options,
     in bytes: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     if !has(in o, slot_output()) {
         let r = dh_write(inout s, in bytes);
         if is_failure(r) {
@@ -496,7 +473,7 @@ pub fn write_atomic_output(
     inout s: HostSession,
     in o: Options,
     in bytes: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     if !has(in o, slot_output()) {
         let r = dh_write(inout s, in bytes);
         if is_failure(r) {
@@ -517,6 +494,23 @@ pub fn write_atomic_output(
     }
     let m = io_error_text(wrapping_sub(failed, 2));
     error(in m.as_slice())
+}
+
+// Run a pass that ends the command: its exit code.
+pub fn pass(inout s: HostSession, which: u32) -> i64 eff [Ffi[StdFs]] {
+    let r = step(inout s, which);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    0
+}
+
+pub fn pass_with(inout s: HostSession, which: u32, in a: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
+    let r = step_with(inout s, which, in a);
+    if is_failure(r) {
+        return pass_failed(in s, r);
+    }
+    0
 }
 
 pub fn error_word(e: IoError) -> u64 {
@@ -543,6 +537,39 @@ pub enum Opened {
     OpenedSession(HostSession, Options),
 }
 
+// `main` for the compile commands up to the session: the arguments read
+// and parsed, and the host session opened with those options.
+pub fn open_compile() -> Opened eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let args = match read_args() {
+        Option::Some(a) => a,
+        Option::None => return Opened::OpenedDone(delegate()),
+    };
+    if args.ends.len() == 0 {
+        return Opened::OpenedCommand(args);
+    }
+    let first = match args.ends.try_get(0) {
+        Option::Some(e) => e,
+        Option::None => 0,
+    };
+    // Every other command goes to the caller's command layers.
+    if command_code(in args.bytes[0..first]) == cmd_none() {
+        return Opened::OpenedCommand(args);
+    }
+    let p = parse(in args);
+    // The host prints the whole help, which ends with the script help.
+    if p.status == parsed_help() || p.status == parsed_script_help() {
+        dh_help();
+        return Opened::OpenedDone(0);
+    }
+    if p.status != parsed_ok() {
+        return Opened::OpenedDone(error(in p.message.as_slice()));
+    }
+    let o = p.options;
+    let mut s = host_session_for(in o);
+    dh_configure_declines(inout s);
+    Opened::OpenedSession(s, o)
+}
+
 // Where the front leaves a compile command: its exit code, or the backend
 // it goes on to: `build --target bpf` after the load (with the source of a
 // standalone file, which no parse hand-off has given the session), `build
@@ -557,10 +584,7 @@ pub enum FrontEnd {
 
 // `cli()` of src/main.rs from loading the input through the check, pass by
 // pass, and `vesper check` and `vesper emit --emit cst|interface` whole.
-pub fn drive_front(
-    inout s: HostSession,
-    in o: Options
-) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn drive_front(inout s: HostSession, in o: Options) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv]] {
     drive_front_colored(inout s, in o, Option::None)
 }
 
@@ -568,13 +592,12 @@ pub fn drive_front_colored(
     inout s: HostSession,
     in o: Options,
     diagnostic_dawn: Option[bool]
-) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut stats = front_stats(false);
-    drive_front_measured(inout s, in o, diagnostic_dawn, false, inout stats)
+    drive_front_measured(inout s, in o, diagnostic_dawn, inout stats)
 }
 
-pub struct FrontStats {
-    pub proofs: ChunkSeq[u8],
+pub copy struct FrontStats {
     enabled: bool,
     pub tokens: Option[u64],
     pub expanded_parse: bool,
@@ -582,49 +605,19 @@ pub struct FrontStats {
 }
 
 pub fn front_stats(enabled: bool) -> FrontStats {
-    FrontStats {
-        enabled: enabled,
-        tokens: Option::None,
-        expanded_parse: false,
-        checked: false,
-        proofs: ChunkSeq::new[u8]()
-    }
+    FrontStats { enabled: enabled, tokens: Option::None, expanded_parse: false, checked: false }
 }
 
 pub fn drive_front_measured(
     inout s: HostSession,
     in o: Options,
     diagnostic_dawn: Option[bool],
-    stage2_wasm: bool,
     inout stats: FrontStats
-) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
-    drive_front_with_jit(inout s, in o, diagnostic_dawn, stage2_wasm, inout stats, false)
-}
-
-// The checked package evaluator reads and checks the package's own imports.
-// Only the CLI using that evaluator can handle a foreign JIT request here.
-pub fn drive_front_for_package_jit(
-    inout s: HostSession,
-    in o: Options,
-    diagnostic_dawn: Option[bool],
-    stage2_wasm: bool,
-    inout stats: FrontStats
-) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
-    drive_front_with_jit(inout s, in o, diagnostic_dawn, stage2_wasm, inout stats, true)
-}
-
-fn drive_front_with_jit(
-    inout s: HostSession,
-    in o: Options,
-    diagnostic_dawn: Option[bool],
-    stage2_wasm: bool,
-    inout stats: FrontStats,
-    package_jit: bool
-) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+) -> FrontEnd eff [Ffi[StdFs], Ffi[StdEnv]] {
     let c = o.command;
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
-    let loaded = load_with_proofs(inout s, in o, inout source, inout package, inout stats.proofs);
+    let loaded = load_input(inout s, in o, inout source, inout package);
     if loaded != 0 {
         return FrontEnd::FrontDone(loaded);
     }
@@ -632,14 +625,8 @@ fn drive_front_with_jit(
         return FrontEnd::FrontBpf(source);
     }
     let emit_cst_format = c == cmd_emit() && is(in o, slot_format(), in "cst");
-    // The driver parses a standalone source in every swap set
-    // (`VESPER_HYBRID_SWAPS`); `dh_front_begin` starts its stats clock. A
-    // package's load parsed it, and `--emit cst` of a package is refused
-    // at the load.
+    // The package loader has already parsed each source.
     let front = !package;
-    if front {
-        dh_front_begin();
-    }
     if emit_cst_format && front {
         let input = value(in o, slot_input());
         let cst = cst_text(in source.as_slice(), in input.as_slice(), o.json);
@@ -647,7 +634,7 @@ fn drive_front_with_jit(
         return FrontEnd::FrontDone(write_output(inout s, in o, in cst.text.as_slice()));
     }
     let mut r: i64 = 0;
-
+    let mut sugared = false;
     if front {
         let input = value(in o, slot_input());
         match parse_front(in source, in input.as_slice(), o.json, o.include_tests) {
@@ -671,7 +658,7 @@ fn drive_front_with_jit(
                 if is_failure(r) {
                     return FrontEnd::FrontDone(pass_failed(in s, r));
                 }
-                source = expanded_source(in expansion);
+                sugared = true;
                 if stats.enabled {
                     stats.tokens = Option::Some(cst_token_count(in words));
                     stats.expanded_parse = true;
@@ -696,7 +683,7 @@ fn drive_front_with_jit(
     // The session's module is the parse of `source` itself (without its
     // test blocks), so the Vesper collector can give its checked world's
     // declarations.
-    let held = front && !o.include_tests;
+    let held = front && !sugared && !o.include_tests;
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
@@ -705,34 +692,22 @@ fn drive_front_with_jit(
     }
     let lib = lib_mode(in o);
     if dh_has_vsys(in s) && !lib {
-        // `emit --emit object` and `--emit clif` of a package with `.vsys`
-        // imports build from its directory, as `build` does (the request
-        // carries the libraries, and the C symbols stay undefined): no
-        // `.vsys` pass, which answers `check`, `run` and `jit`.
-        let checked_jit = package_jit
-            && package
-            && c == cmd_jit()
-            && !o.include_tests
-            && !exclusive(in o);
-        if checked_jit || (o.command == cmd_emit() && native_output(in o)) {
-            return FrontEnd::FrontChecked(source, held);
+        // Every command sees the diagnostics of the Bridge rewrite before
+        // its backend can use the checked package or open a library.
+        let result = step(inout s, step_vsys_run());
+        if is_failure(result) {
+            return FrontEnd::FrontDone(pass_failed(in s, result));
         }
-        return FrontEnd::FrontDone(pass(inout s, step_vsys_run()));
-    }
-    // Stage 2 checks erased streams and nested sequence borrows in the
-    // package compiler before emitting the component.
-    let wasm_source = stage2_wasm && held && !lib && !package && c == cmd_build();
-    if wasm_source && source_needs_wasm_package(in source.as_slice()) {
+        if result > 0 {
+            return FrontEnd::FrontDone(count_error(result, in "semantic error(s)"));
+        }
+        stats.checked = true;
+        if c == cmd_check() {
+            return FrontEnd::FrontDone(0);
+        }
         return FrontEnd::FrontChecked(source, held);
     }
     let r = check(inout s);
-    // For a plain file Stage 2's check_frontend reports a checker decline
-    // as fail_code(). The package compiler can resolve more programs,
-    // including borrowed generator loops inside handlers. It must check
-    // the file itself. Diagnostics (positive counts) and panics still exit.
-    if wasm_source && r == fail_code() {
-        return FrontEnd::FrontChecked(source, held);
-    }
     if is_failure(r) {
         return FrontEnd::FrontDone(pass_failed(in s, r));
     }
@@ -778,6 +753,7 @@ const BUILD_ENTRY: Str = "main";
 // The targets whose package builds do not run through this check: a bare-metal
 // image, eBPF and a component are built whole by their own backends.
 const TARGET_BPF: Str = "bpf";
+const TARGET_WASI: Str = "wasm32-wasip2";
 
 // The whole-program check the Rust CLI runs before it builds a package
 // executable: `Some(exit code)` when the check reported errors (the same
@@ -787,9 +763,7 @@ const TARGET_BPF: Str = "bpf";
 // answers those itself). Without it a program that `check` rejects, such as
 // an unhandled `Fail` in `main`, reached the native planner and was refused
 // there (#7112).
-pub fn check_package_build(
-    in args: Args
-) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+pub fn check_package_build(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
         return Option::None;
@@ -801,7 +775,7 @@ pub fn check_package_build(
     let target = value(in o, slot_target());
     if is_freestanding(in target.as_slice())
         || is(in o, slot_target(), in TARGET_BPF)
-        || is_wasi_target(true, in target.as_slice())
+        || is(in o, slot_target(), in TARGET_WASI)
     {
         return Option::None;
     }
@@ -815,28 +789,20 @@ pub fn check_package_build(
     found
 }
 
-fn package_check_code(
-    in o: Options
-) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
-    let rec = record(in o);
-    let mut s = host_session_new();
-    if !dh_open(inout s, in rec.as_slice()) {
-        return Option::None;
-    }
+fn package_check_code(in o: Options) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let mut s = host_session_for(in o);
+    dh_configure_declines(inout s);
     let mut source: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut package = false;
     let loaded = load_input(inout s, in o, inout source, inout package);
     if loaded != 0 {
-        dh_close(inout s);
         return Option::Some(loaded);
     }
     if dh_has_vsys(in s) {
-        dh_close(inout s);
         return Option::None;
     }
     let r = check(inout s);
     if is_failure(r) {
-        dh_close(inout s);
         return Option::None;
     }
     let mut found: Option[i64] = Option::None;
@@ -844,8 +810,15 @@ fn package_check_code(
         emit_diagnostics(in s);
         found = Option::Some(count_error(r, in "semantic error(s)"));
     }
-    dh_close(inout s);
     found
+}
+
+// Export the declarations of a checked, sugar-expanded standalone source
+// under the supplied package name, as for `emit --emit interface`.
+pub fn checked_source_interface(in source: Str, in package: Str) -> Option[ChunkSeq[u8]] {
+    let world = world_of(decls_bytes(in source)?);
+    let input = interface_stream(in world, in package.as_bytes());
+    Option::Some(interface_json(in input.as_slice()))
 }
 
 // `vesper emit --emit interface` of the checked input. An explicit
@@ -857,7 +830,7 @@ fn emit_interface(
     in source: Slice[u8],
     package: bool,
     held: bool
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     let name = if has(in o, slot_package()) {
         let pkg = value(in o, slot_package());
         let err = lock_graph_focus_error(in pkg.as_slice());
@@ -890,7 +863,7 @@ pub fn emit_text(
     in o: Options,
     which: u32,
     in request: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     let r = step_with(inout s, which, in request);
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -899,7 +872,7 @@ pub fn emit_text(
     write_output(inout s, in o, in emitted.as_slice())
 }
 
-pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
     let r = step(inout s, step_hir_input());
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -911,50 +884,89 @@ pub fn emit_hir(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi
     }
 }
 
-// `EmitIr`'s flag bits (`EMIT_*` in crates/vesper-hybrid/src/driver/native.rs):
-// run the IR optimizer; hand over the lowering input when the session can
-// encode it.
-pub const EMIT_OPTIMIZE: u8 = 1;
-pub const EMIT_VESPER_LOWER: u8 = 2;
-// `EmitIr`'s return codes (`EMIT_IR_*` there) beside the Rust fallback JSON
-// (0): `text(in s)` holds `ir_words::program_json_input` for
-// `@vesper/place-ir::place_ir_json_bytes`, or the lowering input of
-// `emit_ir_json` (ir.ves).
-pub const EMIT_IR_ENCODED: i64 = 1;
-pub const EMIT_IR_LOWER_INPUT: i64 = 2;
+pub const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
 
-// What `emit_ir_lowered` did.
-pub enum IrEmit {
-    // The command is over: the exit code (the JSON written, or an error).
-    IrDone(i64),
-    // The session answered with the return code, not the lowering input:
-    // its text is the program's (`EMIT_IR_ENCODED` or the Rust fallback).
-    IrSession(i64),
-    // The lowering input was handed over but `emit_ir_json` did not finish
-    // the program: the session's own `EmitIr` pass has to.
-    IrUnfinished,
-}
-
-// `vesper emit --emit ir` (#1894): the session's lowering input, then the
-// lowering, the optimizer and the JSON in Vesper (ir.ves).
-pub fn emit_ir_lowered(
-    inout s: HostSession,
-    in o: Options
-) -> IrEmit eff [Ffi[StdFs], Ffi[HybridDriver]] {
-    let optimize: u8 = if o.optimize { EMIT_OPTIMIZE } else { 0 };
-    let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    flags.push(optimize | EMIT_VESPER_LOWER);
-    let r = step_with(inout s, step_emit_ir(), in flags.as_slice());
+// Both drivers render the same lowering input. Only the JSON returned on
+// success can reach the output path.
+pub fn emit_ir_lowered(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
+    let mut input = ChunkSeq::new[u8]();
+    let r = emit_ir_input(inout s, inout input);
     if is_failure(r) {
-        return IrEmit::IrDone(pass_failed(in s, r));
+        return pass_failed(in s, r);
     }
-    if r != EMIT_IR_LOWER_INPUT {
-        return IrEmit::IrSession(r);
-    }
-    let input = text(in s);
     let (status, json) = emit_ir_json(in input.as_slice(), o.optimize);
     if status != IrStatus::Ok {
-        return IrEmit::IrUnfinished;
+        return error(in BACKEND_NOT_YET.as_bytes());
     }
-    IrEmit::IrDone(write_output(inout s, in o, in json.as_slice()))
+    write_output(inout s, in o, in json.as_slice())
+}
+
+pub fn lint_verified_source(in bytes: Slice[u8]) -> Option[String] {
+    match prepare(in bytes, DEFAULT_SEARCH_BUDGET) {
+        Preparation::CheckedExecutable(text) if text.as_bytes().len() == bytes.len() =>
+            Option::Some(text),
+        _ => Option::None,
+    }
+}
+
+pub fn load_script_package(
+    inout s: HostSession,
+    in o: Options,
+    in path: Slice[u8]
+) -> i64 eff [Ffi[StdFs]] {
+    let input = value(in o, slot_input());
+    let mut failure = ChunkSeq::new[u8]();
+    package_checks(in o, inout failure);
+    if failure.len() != 0 || !is_package(in input.as_slice()) {
+        return fail_code();
+    }
+    let graph = read_script_graph(inout s, in input.as_slice(), in path, os() == os_windows());
+    load_package_graph(inout s, sink graph, false, inout failure)
+}
+
+fn load_package_graph(
+    inout s: HostSession,
+    sink graph: GraphRead,
+    json: bool,
+    inout failure: ChunkSeq[u8]
+) -> i64 eff [Ffi[StdFs]] {
+    match graph {
+        GraphRead::GraphReadDone(graph, assembly, origins, bytes) => {
+            let words = assembled_words_from(sink assembly, in graph.as_slice(), in origins, true);
+            let r = dh_assembled(inout s, in words.as_slice(), in bytes.as_slice());
+            return finish_load(inout s, r);
+        },
+        // `package_diagnostics` of the manifest errors.
+        GraphRead::GraphManifestErrors(n, stream, lines) => {
+            if json {
+                let mut r#out = package_diagnostics_json(in stream.as_slice());
+                r#out.push(CH_LF);
+                print(stdout_stream(), in r#out.as_slice());
+            } else {
+                print(stderr_stream(), in lines.as_slice());
+            }
+            return wrapping_i64(n);
+        },
+        // The loader's error, which `failure` gets.
+        GraphRead::GraphLoadFailed(message) => {
+            failure = message;
+            return fail_code();
+        },
+        GraphRead::GraphSourceLimit => return fail_code(),
+        GraphRead::GraphHandedBack => {},
+    }
+    let r = step(inout s, step_load_package());
+    let r = finish_load(inout s, r);
+    if r != 0 {
+        return r;
+    }
+    let graph = text(in s);
+    if graph.len() == 0 {
+        return 0;
+    }
+    let words = assembled_words(in graph.as_slice());
+    // The host read this graph itself: it holds no bytes of the driver's.
+    let no_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let r = dh_assembled(inout s, in words.as_slice(), in no_bytes.as_slice());
+    finish_load(inout s, r)
 }

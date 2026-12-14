@@ -1671,9 +1671,9 @@ fn backend_checks_input_opcodes_match_cranelift() {
         let opcode = data.opcode();
         let mut want = text_words(&opcode.to_string());
         want.extend([
-            backend_checks_input::op_code(opcode),
-            backend_checks_input::op_flags(opcode),
-            backend_checks_input::format_code(data),
+            vesper_cranelift_sys::verification::op_code(opcode),
+            vesper_cranelift_sys::verification::op_flags(opcode),
+            vesper_cranelift_sys::verification::format_code(data),
         ]);
         let have = got.get(at..at + want.len()).unwrap_or(&[]);
         if have != want.as_slice() {

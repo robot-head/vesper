@@ -37,6 +37,7 @@
 
 pub mod codes;
 pub mod value_facts;
+pub mod verification;
 pub mod windows_unwind;
 
 /// The Cranelift crates the shim wraps, for Rust hosts that build the same
@@ -214,6 +215,8 @@ pub struct Module {
     error: Option<String>,
     /// Keep the CLIF text of each defined function (`vcl_module_keep_clif`).
     keep_clif: bool,
+    /// Ask Cranelift to retain its machine listing for this module.
+    keep_machine: bool,
     /// Copy definition metadata into the FFI readback buffers.
     definition_readback: DefinitionReadback,
     clif: String,
@@ -236,6 +239,8 @@ pub struct Module {
     last_call_sites: Vec<u64>,
     last_frame_size: u64,
     last_clif: String,
+    last_machine: String,
+    last_alignment: u64,
 }
 
 /// Pool of data declarations for immutable payloads and their alignments.
@@ -351,6 +356,7 @@ impl Module {
             ctx: None,
             error: None,
             keep_clif: false,
+            keep_machine: false,
             definition_readback: DefinitionReadback::Full,
             clif: String::new(),
             code_bytes: 0,
@@ -361,6 +367,8 @@ impl Module {
             last_call_sites: Vec::new(),
             last_frame_size: 0,
             last_clif: String::new(),
+            last_machine: String::new(),
+            last_alignment: 0,
         }
     }
     /// Keep what [`finished`] read back of the function just compiled or
@@ -373,6 +381,8 @@ impl Module {
         self.last_call_sites = done.call_sites;
         self.last_frame_size = done.frame_size;
         self.last_clif = clif.unwrap_or_default();
+        self.last_machine = done.machine;
+        self.last_alignment = done.alignment;
     }
 }
 
@@ -1234,6 +1244,38 @@ pub unsafe extern "C" fn vcl_module_keep_clif(m: *mut Module, keep: bool) {
     })
 }
 
+/// Ask for Cranelift's machine listing on subsequent definitions.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_module_keep_machine(m: *mut Module, keep: bool) {
+    with_module(m, (), |m| {
+        m.keep_machine = keep;
+        Ok(())
+    })
+}
+
+/// Copy a slice of the most recent machine listing, returning the full length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_module_last_machine(
+    m: *const Module,
+    offset: u64,
+    out: *mut u8,
+    out_len: usize,
+) -> u64 {
+    // SAFETY: a live handle.
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return 0;
+    };
+    copy_out(m.last_machine.as_bytes(), offset, out, out_len);
+    m.last_machine.len() as u64
+}
+
+/// Cranelift's required alignment for the last code buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_module_last_alignment(m: *const Module) -> u64 {
+    // SAFETY: a live handle.
+    unsafe { m.as_ref() }.map_or(0, |m| m.last_alignment)
+}
+
 /// Bytes of machine code defined so far.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vcl_module_code_bytes(m: *const Module) -> u64 {
@@ -1404,7 +1446,9 @@ pub unsafe extern "C" fn vcl_define_function(m: *mut Module, func: u32, b: *mut 
         let readback = m.definition_readback;
         let collect_unwind = m.windows_unwind.is_some();
         let mut unwind = None;
+        let keep_machine = m.keep_machine;
         let (module, ctx) = m.parts();
+        ctx.set_disasm(keep_machine);
         ctx.func = f;
         if jit {
             normalize_jit_references(&mut ctx.func);
@@ -1490,6 +1534,8 @@ unsafe fn take_builder(b: *mut Builder) -> Option<Box<Builder>> {
 struct Finished {
     code_size: u64,
     code: Vec<u8>,
+    alignment: u64,
+    machine: String,
     /// Windows x64 unwind information (empty elsewhere).
     unwind: Vec<u8>,
     /// Offset and trap code words, one pair per trap.
@@ -1547,6 +1593,8 @@ fn finished(
             Ok(Finished {
                 code_size,
                 code: c.code_buffer().to_vec(),
+                alignment: u64::from(c.buffer.alignment),
+                machine: c.vcode.clone().unwrap_or_default(),
                 unwind,
                 traps,
                 relocs: extras::reloc_words(&ctx.func, c.buffer.relocs()),
@@ -3339,6 +3387,46 @@ pub unsafe extern "C" fn vcl_function_address(m: *mut Module, func: u32) -> u64 
     })
 }
 
+/// Transfer the complete, module-owned word buffer between host calls.
+/// The address may be embedded in this module's code until the module is
+/// freed. The guest slice is borrowed for the duration of the copy only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vcl_jit_words(
+    m: *mut Module,
+    write: bool,
+    words: *mut u64,
+    len: usize,
+) -> u64 {
+    with_module(m, 0, |m| {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Backend::Jit(jit) = &mut m.m else {
+                return Err("word transfers require a JIT module".into());
+            };
+            if words.is_null() {
+                return Err("missing JIT words".into());
+            }
+            let base = jit.word_buffer(len)?;
+            // SAFETY: the CSlice holds len writable words. The exclusive
+            // module borrow excludes concurrent entry calls and the owned
+            // buffer has exactly the same length.
+            unsafe {
+                if write {
+                    std::ptr::copy(words, base, len);
+                } else {
+                    std::ptr::copy(base, words, len);
+                }
+            }
+            Ok(base as usize as u64)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (m, write, words, len);
+            Err("no JIT under Wasm".into())
+        }
+    })
+}
+
 /// Call a defined, published, nullary scalar entry in the host process. The
 /// expected type must match the declaration. Floating results are returned
 /// as their unmodified bit patterns. On failure the output stays unchanged.
@@ -3507,7 +3595,9 @@ pub unsafe extern "C" fn vcl_compile(m: *mut Module, b: *mut Builder) -> u64 {
     with_module(m, COMPILE_FAILED, |m| {
         let f = b.finish()?;
         let clif = m.keep_clif.then(|| f.display().to_string());
+        let keep_machine = m.keep_machine;
         let (module, ctx) = m.parts();
+        ctx.set_disasm(keep_machine);
         ctx.func = f;
         let isa = module.isa();
         let r = ctx
@@ -3932,6 +4022,9 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_module_error,
         vcl_module_pointer_type,
         vcl_module_keep_clif,
+        vcl_module_keep_machine,
+        vcl_module_last_machine,
+        vcl_module_last_alignment,
         vcl_module_code_bytes,
         vcl_module_clif,
         vcl_sig_new,
@@ -4018,6 +4111,7 @@ pub fn symbols() -> Vec<(&'static str, *const u8)> {
         vcl_module_finalize,
         vcl_function_address,
         vcl_jit_invoke_scalar,
+        vcl_jit_words,
         vcl_module_function_count,
         vcl_module_function_name,
         vcl_module_get_function,

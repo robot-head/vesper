@@ -1,0 +1,227 @@
+// NativeVerifierPolicy and its deny_unknown_fields subrecords. Deserialize
+// in input order so wrong types, missing fields and duplicate keys report
+// the original byte positions, then read the tape in declaration order.
+use @vesper/backend-checks::input::{Cx};
+use @vesper/backend-checks::util::{NONE, find_row, insert_row, put, sorted_slot};
+use @vesper/check-data::names::{Names};
+use @vesper/check-data::util::{inc, u64_at, w};
+use @vesper/driver::{Options, eq, has, slot_policy};
+use @vesper/driver-front::{value};
+use @vesper/serde-typed::{
+    FLAG_DEFAULT, FLAG_OPTION, FLAG_PRESENCE, Parsed, TY_BOOL, TY_STRING, TY_U32, TY_U64,
+    parse_typed, schema_field, schema_new, schema_struct, ty_map, ty_seq, ty_struct, word
+};
+use @vesper-std/fs::{IoError, error_text, read_path};
+
+const SCHEMA: Str = "vesper.native-verifiers/1";
+const PREFIX: Str = "verifier policy: ";
+const ROOTS: Str = "roots";
+const EFFECTS: Str = "effects";
+
+fn parse_policy(in bytes: Slice[u8]) -> Parsed {
+    let mut s = schema_new();
+    let strings = ty_seq(TY_STRING);
+    let section = FLAG_DEFAULT | FLAG_PRESENCE;
+    let ct = schema_struct(inout s, "ConstTimeEntry");
+    schema_field(inout s, "secret", strings, FLAG_DEFAULT);
+    schema_field(inout s, "declassify", strings, FLAG_DEFAULT);
+    schema_field(inout s, "constant_time_callees", strings, FLAG_DEFAULT);
+    let stack = schema_struct(inout s, "StackSection");
+    schema_field(inout s, ROOTS, ty_map(TY_U32, false), FLAG_DEFAULT);
+    schema_field(inout s, "external_bounds", ty_map(TY_U32, false), FLAG_DEFAULT);
+    let symbol = schema_struct(inout s, "RealtimeSymbol");
+    schema_field(inout s, EFFECTS, strings, FLAG_DEFAULT);
+    schema_field(inout s, "frame_bytes", TY_U64, FLAG_DEFAULT);
+    let rt = schema_struct(inout s, "RealtimeSection");
+    schema_field(inout s, ROOTS, ty_map(TY_U64, true), FLAG_DEFAULT);
+    schema_field(inout s, "allowed_effects", strings, FLAG_OPTION);
+    schema_field(inout s, "symbols", ty_map(ty_struct(symbol), false), FLAG_DEFAULT);
+    schema_field(inout s, EFFECTS, ty_map(strings, false), FLAG_DEFAULT);
+    schema_field(inout s, "loop_bounds", ty_map(TY_U64, false), FLAG_DEFAULT);
+    schema_field(inout s, "reject_unbounded_loops", TY_BOOL, section);
+    schema_field(inout s, "max_loop_iterations", TY_U64, FLAG_OPTION);
+    let df = schema_struct(inout s, "DetFloatSection");
+    schema_field(inout s, "functions", strings, FLAG_OPTION);
+    schema_field(inout s, "allow_fma", TY_BOOL, FLAG_DEFAULT);
+    schema_field(inout s, "allowed_float_calls", strings, FLAG_DEFAULT);
+    schema_field(inout s, "reduction_order", TY_STRING, FLAG_OPTION);
+    let root = schema_struct(inout s, "NativeVerifierPolicy");
+    schema_field(inout s, "schema", TY_STRING, 0);
+    schema_field(inout s, "const_time", ty_map(ty_struct(ct), false), FLAG_DEFAULT);
+    schema_field(inout s, "stack", ty_struct(stack), section);
+    schema_field(inout s, "realtime", ty_struct(rt), section);
+    schema_field(inout s, "det_float", ty_struct(df), section);
+    parse_typed(in bytes, in s, root)
+}
+
+struct Tape {
+    parsed: Parsed,
+    at: u64,
+}
+
+impl Tape {
+    fn take(inout self) -> u64 {
+        let n = word(in self.parsed.words, self.at);
+        self.at = inc(self.at);
+        n
+    }
+
+    fn symbol(inout self, inout names: Names) -> u64 {
+        let start = self.take();
+        let end = self.take();
+        w(names.intern(in self.parsed.pool[start..end]))
+    }
+
+    fn strings(inout self, inout names: Names, inout list: ChunkSeq[u64]) {
+        let count = self.take();
+        for _ in 0..count {
+            list.push(self.symbol(inout names));
+        }
+    }
+
+    fn list_field(inout self, inout ctx: Cx, inout row: ChunkSeq[u64]) {
+        let first = ctx.policy.list_pool.len();
+        self.strings(inout ctx.names, inout ctx.policy.list_pool);
+        row.push(first);
+        row.push(wrapping_sub(ctx.policy.list_pool.len(), first));
+    }
+}
+
+enum MapKind: _ {
+    ConstTime,
+    Number,
+    RtRoot,
+    Symbol,
+    Effects,
+}
+
+fn dictionary(inout ctx: Cx, inout t: Tape, tag: u8) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    let count = t.take();
+    for _ in 0..count {
+        let key = t.symbol(inout ctx.names);
+        let mut row = ChunkSeq::new[u64]();
+        row.push(key);
+        if tag == MapKind::ConstTime {
+            t.list_field(inout ctx, inout row);
+            t.list_field(inout ctx, inout row);
+            t.list_field(inout ctx, inout row);
+        } else if tag == MapKind::Symbol {
+            t.list_field(inout ctx, inout row);
+            row.push(t.take());
+        } else if tag == MapKind::Effects {
+            t.list_field(inout ctx, inout row);
+        } else if tag == MapKind::RtRoot {
+            let present = t.take();
+            row.push(present);
+            row.push(if present == 1 { t.take() } else { 0 });
+        } else {
+            row.push(t.take());
+        }
+        // A JSON map is collected by key. The final occurrence wins.
+        let width = row.len();
+        let existing = find_row(in rows, width, key);
+        if existing == NONE {
+            let at = sorted_slot(in ctx.names, in rows, width, key);
+            insert_row(inout rows, width, at, in row);
+        } else {
+            let base = wrapping_mul(existing, width);
+            for j in 0..width {
+                let _ = rows.try_set(wrapping_add(base, j), u64_at(in row, j));
+            }
+        }
+    }
+    rows
+}
+
+fn policy(inout ctx: Cx, inout t: Tape) {
+    let vault = dictionary(inout ctx, inout t, MapKind::ConstTime);
+    ctx.policy.const_time = vault;
+    if t.take() == 1 {
+        let roots = dictionary(inout ctx, inout t, MapKind::Number);
+        ctx.policy.stack_roots = roots;
+        let bounds = dictionary(inout ctx, inout t, MapKind::Number);
+        ctx.policy.stack_ext_bounds = bounds;
+    }
+    if t.take() == 1 {
+        let roots = dictionary(inout ctx, inout t, MapKind::RtRoot);
+        ctx.policy.rt_roots = roots;
+        ctx.policy.rt_has_allowed = t.take() == 1;
+        if ctx.policy.rt_has_allowed {
+            t.strings(inout ctx.names, inout ctx.policy.rt_allowed);
+        }
+        let symbols = dictionary(inout ctx, inout t, MapKind::Symbol);
+        ctx.policy.rt_symbols = symbols;
+        let effects = dictionary(inout ctx, inout t, MapKind::Effects);
+        ctx.policy.rt_effects = effects;
+        let bounds = dictionary(inout ctx, inout t, MapKind::Number);
+        ctx.policy.rt_loop_bounds = bounds;
+        if t.take() == 1 {
+            ctx.policy.rt_reject_unbounded = t.take() == 1;
+        }
+        ctx.policy.rt_has_max_iters = t.take() == 1;
+        if ctx.policy.rt_has_max_iters {
+            ctx.policy.rt_max_iters = t.take();
+        }
+    }
+    if t.take() == 1 {
+        ctx.policy.df_has_functions = t.take() == 1;
+        if ctx.policy.df_has_functions {
+            t.strings(inout ctx.names, inout ctx.policy.df_functions);
+        }
+        ctx.policy.df_allow_fma = t.take() == 1;
+        t.strings(inout ctx.names, inout ctx.policy.df_allowed_calls);
+        ctx.policy.df_has_reduction = t.take() == 1;
+        if ctx.policy.df_has_reduction {
+            ctx.policy.df_reduction_order = t.symbol(inout ctx.names);
+        }
+    }
+}
+
+pub fn load_policy(inout ctx: Cx, in o: Options) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut message = ChunkSeq::new[u8]();
+    if !has(in o, slot_policy()) {
+        return message;
+    }
+    let path = value(in o, slot_policy());
+    let input: Result[ChunkSeq[u8], IoError] = handle Fail[IoError] in {
+        let success: Result[ChunkSeq[u8], IoError] = Result::Ok(read_path(in path.as_slice()));
+        success
+    } with {
+        raise(e, _) => Result::Err(e),
+    };
+    let bytes = match input {
+        Result::Ok(text) => text,
+        Result::Err(e) => {
+            message.extend(in path.as_slice());
+            put(inout message, ": ");
+            let detail = error_text(e);
+            message.extend(in detail.as_slice());
+            return message;
+        },
+    };
+    let parsed = parse_policy(in bytes.as_slice());
+    if !parsed.ok {
+        put(inout message, PREFIX);
+        message.extend(in parsed.error.as_slice());
+        return message;
+    }
+    let mut t = Tape { parsed: parsed, at: 0 };
+    let first = t.take();
+    let end = t.take();
+    if !eq(in t.parsed.pool[first..end], in SCHEMA) {
+        put(inout message, PREFIX);
+        put(inout message, "schema must be \"");
+        put(inout message, SCHEMA);
+        put(inout message, "\", found \"");
+        message.extend(in t.parsed.pool[first..end]);
+        put(inout message, "\"");
+        return message;
+    }
+    policy(inout ctx, inout t);
+    if t.at != t.parsed.words.len() {
+        put(inout message, PREFIX);
+        put(inout message, "inconsistent policy record");
+    }
+    message
+}

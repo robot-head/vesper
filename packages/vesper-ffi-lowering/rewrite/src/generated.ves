@@ -11,7 +11,7 @@ use self::drops::{alloc_list};
 use @vesper/ast::{
     Ast, TypeNode, ParamNode, EffectsNode, EffectNode, FnNode, FieldNode, VariantNode, AdtNode,
     GenericNode, EffectDeclNode, ImplNode, ItemNode, ExprNode, TraitNode, ConfNode, Lit, none,
-    list_len, list_at
+    list_len, list_at, TYPE_NAMED
 };
 use @vesper-std/arena::{idx_from_raw};
 use @vesper/ffi-lowering::{
@@ -111,6 +111,18 @@ fn empty_effects(inout dst: Ast) -> u32 {
 
 fn effect_row(inout dst: Ast, name: u32) -> u32 {
     dst.effect_nodes.alloc(EffectNode { label: none(), name: name, args: 0 }).raw
+}
+
+// Both the Pinned declaration and its impl introduce their own T.
+// Their type arguments are bound there and have no user source span.
+fn pinned_application(inout dst: Ast, outer: u32, parameter: u32) -> u32 {
+    let arg = dst.types
+        .alloc(TypeNode { kind: TYPE_NAMED, a: parameter, b: 0, c: none(), d: none() })
+        .raw;
+    let mut args = ChunkSeq::new[u32]();
+    args.push(arg);
+    let list = alloc_list(inout dst, in args);
+    dst.types.alloc(TypeNode { kind: TYPE_NAMED, a: outer, b: list, c: 0, d: 0 }).raw
 }
 
 // A type of the state's table as an `Ast` type.
@@ -312,13 +324,15 @@ fn expr_row(inout dst: Ast, kind: u8, start: u32, end: u32, a: u32, b: u32, c: u
         .raw
 }
 
-// `{ self.address() }`.
-fn pinned_address_body(inout dst: Ast, self_name: u32, address: u32) -> u32 {
+// `{ self.address() }`. The wire dump keeps the offsets of the parsed
+// helper. When checking a package, the method follows the source so no
+// user function shares its expression spans or generic bounds.
+fn pinned_address_body(inout dst: Ast, self_name: u32, address: u32, base: u32) -> u32 {
     let receiver = expr_row(
         inout dst,
         EX_NAME,
-        PINNED_CALL_START,
-        PINNED_SELF_END,
+        wrapping_add(base, PINNED_CALL_START),
+        wrapping_add(base, PINNED_SELF_END),
         self_name,
         none(),
         none()
@@ -326,14 +340,30 @@ fn pinned_address_body(inout dst: Ast, self_name: u32, address: u32) -> u32 {
     let callee = expr_row(
         inout dst,
         EX_FIELD,
-        PINNED_CALL_START,
-        PINNED_FIELD_END,
+        wrapping_add(base, PINNED_CALL_START),
+        wrapping_add(base, PINNED_FIELD_END),
         receiver,
         address,
         none()
     );
-    let call = expr_row(inout dst, EX_CALL, PINNED_CALL_START, PINNED_CALL_END, callee, 0, 0);
-    expr_row(inout dst, EX_BLOCK, PINNED_BLOCK_START, PINNED_BLOCK_END, 0, call, none())
+    let call = expr_row(
+        inout dst,
+        EX_CALL,
+        wrapping_add(base, PINNED_CALL_START),
+        wrapping_add(base, PINNED_CALL_END),
+        callee,
+        0,
+        0
+    );
+    expr_row(
+        inout dst,
+        EX_BLOCK,
+        wrapping_add(base, PINNED_BLOCK_START),
+        wrapping_add(base, PINNED_BLOCK_END),
+        0,
+        call,
+        none()
+    )
 }
 
 // One past the largest item `end` of the module (`Generated::append`'s first
@@ -480,6 +510,17 @@ pub fn append_generated(
     in insts: ChunkSeq[Inst],
     in lens: ChunkSeq[u64]
 ) {
+    append_generated_at(inout dst, inout state, pass2, in insts, in lens, 0)
+}
+
+pub fn append_generated_at(
+    inout dst: Ast,
+    inout state: S,
+    pass2: bool,
+    in insts: ChunkSeq[Inst],
+    in lens: ChunkSeq[u64],
+    base: u32
+) {
     let structs = sorted_struct_rows(in state);
     for i in 0..structs.len() {
         let adt = state.gs(find_gs(in state, structs.try_get(i).unwrap_or(0)));
@@ -543,10 +584,9 @@ pub fn append_generated(
         let mut generic_list = ChunkSeq::new[u32]();
         generic_list.push(generic);
         let generics = alloc_list(inout dst, in generic_list);
-        let generic_ty = state.ty_name(S_T);
-        let seq = state.ty_app1(S_CHUNK_SEQ, generic_ty);
+        let seq = ast_sym(inout dst, in state, S_CHUNK_SEQ);
         let data = ast_sym(inout dst, in state, S_DATA);
-        let seq_ty = ast_type(inout dst, in state, seq);
+        let seq_ty = pinned_application(inout dst, seq, t_sym);
         let mut fields = ChunkSeq::new[u32]();
         fields.push(field_row(inout dst, data, seq_ty));
         let variants = struct_variant(inout dst, pinned, in fields);
@@ -558,9 +598,8 @@ pub fn append_generated(
         let mut impl_generic_list = ChunkSeq::new[u32]();
         impl_generic_list.push(impl_generic);
         let impl_generics = alloc_list(inout dst, in impl_generic_list);
-        let pinned_ty = state.ty_app1(S_PINNED, generic_ty);
-        let self_ty = ast_type(inout dst, in state, pinned_ty);
-        let impl_ty = ast_type(inout dst, in state, pinned_ty);
+        let self_ty = pinned_application(inout dst, pinned, t_sym);
+        let impl_ty = pinned_application(inout dst, pinned, t_sym);
         let self_name = named_sym(inout dst, in "self");
         let mut params = ChunkSeq::new[u32]();
         params.push(param_row(inout dst, self_name, PASS_IN, self_ty));
@@ -568,8 +607,13 @@ pub fn append_generated(
         let u64_ty = state.ty_name(sym8(SC_U64));
         let result = ast_type(inout dst, in state, u64_ty);
         let address = named_sym(inout dst, in "address");
-        let body = pinned_address_body(inout dst, self_name, address);
-        let method = fn_row(inout dst, address, param_list, result, body, 0, 0);
+        let body = pinned_address_body(inout dst, self_name, address, base);
+        let end = if base == 0 {
+            0
+        } else {
+            wrapping_add(base, PINNED_BLOCK_END)
+        };
+        let method = fn_row(inout dst, address, param_list, result, body, base, end);
         let mut methods = ChunkSeq::new[u32]();
         methods.push(method);
         let method_list = alloc_list(inout dst, in methods);

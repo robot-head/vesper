@@ -25,7 +25,9 @@ use @vesper/check-layout::{L_PRODUCT, layout_of};
 use @vesper/place-ir::{FnRow, InstRow};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Tag, Term};
 use super::{Gen};
-use super::body::{Header, LANE_F64, LANE_I64, LANE_I128, LANE_PRODUCT, grow_set};
+use super::body::{
+    Header, LANE_F64, LANE_I64, LANE_I128, LANE_PRODUCT, grow_set, PASS_INOUT, READ_PASS
+};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -506,6 +508,60 @@ impl Gen {
         );
         let ops_s = self.ops;
         self.body_raise(in h, ops_s.runtime_error, ops_s.index_out_of_bounds, inout extra)
+    }
+
+    // Inlining leaves a literal argument in a Bind and reads its
+    // local in the callee's block. Follow only the unique definition
+    // reaching this read. Any write or mutable loan prevents elision.
+    fn bound_index_check(inout self, f: FnRow, at: u64, len: u64) -> u64 {
+        let read = self.program.inst(at);
+        if read.op != Op::Read
+            || self.program.path(self.program.op(add(read.a, READ_PATH))).n != 0
+            || self.program.op(add(read.a, READ_PROJECTIONS)) != 0
+        {
+            return NONE64;
+        }
+        let name = self.program.op(read.a);
+        let (bi, ii) = self.table_position(f, at);
+        let mut stack = ChunkSeq::new[u64]();
+        let mut budget = RESOLVE_BUDGET;
+        let def = self.table_resolve(f, name, bi, ii, inout stack, inout budget);
+        // PHI_BASE also excludes RESOLVED_UNKNOWN and RESOLVED_PARAM.
+        if def >= PHI_BASE {
+            return NONE64;
+        }
+        let bind = self.program.inst(def);
+        if bind.op != Op::Bind {
+            return NONE64;
+        }
+        let origin = self.table_def(f, self.program.op(bind.a));
+        if origin == NONE64 {
+            return NONE64;
+        }
+        let value = self.program.inst(origin);
+        if value.op != Op::Const || self.program.op(value.a) != Lit::Int {
+            return NONE64;
+        }
+        if self.program.op(inc(value.a)) >= len {
+            return INDEX_CHECKED;
+        }
+        if self.body_kind(value.ty) != 0 || self.body_kind(read.ty) != 0 {
+            return NONE64;
+        }
+        for b in 0..f.bc {
+            let block = self.program.block(add(f.b0, b));
+            for k in block.i0..add(block.i0, block.ic) {
+                let x = self.program.inst(k);
+                if (k != def && self.table_defines(k, name))
+                    || (x.op == Op::Read
+                        && self.program.op(x.a) == name
+                        && self.program.op(add(x.a, READ_PASS)) == PASS_INOUT)
+                {
+                    return NONE64;
+                }
+            }
+        }
+        INDEX_UNCHECKED
     }
 
     // Whether the Cranelift value of value `id` of graph `f` may be one

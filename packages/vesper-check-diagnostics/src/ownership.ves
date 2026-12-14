@@ -3122,6 +3122,7 @@ fn within(inner: Ex, outer: Ex) -> bool {
 // and sites count.
 fn names_binding(
     in ck: Ck,
+    scope: u64,
     root: u32,
     site: u64,
     start: u64,
@@ -3147,7 +3148,9 @@ fn names_binding(
         }
         let other = ex_site(in ck, wrapping_u32(i));
         if site == NONE64 || other == NONE64 || other == site {
-            if moved.end <= start && exclusive(in ck, moved, ex) {
+            if moved.end <= start
+                && (exclusive(in ck, moved, ex) || past_loop_exit(in ck, scope, moved, ex))
+            {
                 continue;
             }
             return true;
@@ -3194,6 +3197,7 @@ fn first_field(in ck: Ck, e: u32) -> u32 {
 // the binding does not count.
 fn names_binding_overlapping(
     in ck: Ck,
+    scope: u64,
     root: u32,
     site: u64,
     start: u64,
@@ -3203,7 +3207,7 @@ fn names_binding_overlapping(
 ) -> bool {
     let held = first_field(in ck, moved_id);
     if held == NONE32 {
-        return names_binding(in ck, root, site, start, end, moved, moved_id);
+        return names_binding(in ck, scope, root, site, start, end, moved, moved_id);
     }
     let mut next = ck.name_heads.try_get(widen_u64(root)).unwrap_or(NONE32);
     loop {
@@ -3220,7 +3224,9 @@ fn names_binding_overlapping(
         if site != NONE64 && other != NONE64 && other != site {
             continue;
         }
-        if moved.end <= start && exclusive(in ck, moved, ex) {
+        if moved.end <= start
+            && (exclusive(in ck, moved, ex) || past_loop_exit(in ck, scope, moved, ex))
+        {
             continue;
         }
         let seen = first_field(in ck, mention_place(in ck, wrapping_u32(i)));
@@ -3354,10 +3360,12 @@ fn move_conflicts(
     let end = function_end(in spans, moved.start);
     let terminal = returned && returns_from_function(in ck, moved, end);
     let reach = reach_end(inout ck, e, end);
-    if !terminal && names_binding_overlapping(in ck, root, site, moved.end, reach, moved, e) {
+    let (scope, _) = function_at(in spans, moved.start);
+    if !terminal
+        && names_binding_overlapping(in ck, scope, root, site, moved.end, reach, moved, e)
+    {
         return true;
     }
-    let (scope, _) = function_at(in spans, moved.start);
     move_blocked(inout ck, e, root, terminal, scope, loops)
 }
 
@@ -3512,7 +3520,16 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loo
         }
         // An earlier closure argument borrows its whole captured binding.
         if around.kind == E_CALL
-            && (names_binding_overlapping(in ck, root, site, around.start, moved.start, moved, e)
+            && (names_binding_overlapping(
+                in ck,
+                scope,
+                root,
+                site,
+                around.start,
+                moved.start,
+                moved,
+                e
+            )
                 || captured_later(in ck, root, around.start, moved.start))
         {
             return true;
@@ -3524,7 +3541,7 @@ fn move_blocked(inout ck: Ck, e: u32, root: u32, terminal: bool, scope: u64, loo
             && !iterable
             && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
             && !bound_inside(in ck, root, site, around.start, around.end)
-            && (around.kind == E_CLOSURE || !leaves_loop(inout ck, e, wrapping_u32(i)))
+            && (around.kind == E_CLOSURE || !leaves_loop(in ck, ck.ex(e), wrapping_u32(i), NONE64))
         {
             return true;
         }
@@ -3551,7 +3568,7 @@ fn moving_loops(inout ck: Ck, e: u32, root: u32) -> ChunkSeq[u32] {
         if in_body
             && (around.kind == E_LOOP || around.kind == E_FOR || around.kind == E_CLOSURE)
             && !bound_inside(in ck, root, site, around.start, around.end)
-            && (around.kind == E_CLOSURE || !leaves_loop(inout ck, e, wrapping_u32(i)))
+            && (around.kind == E_CLOSURE || !leaves_loop(in ck, ck.ex(e), wrapping_u32(i), NONE64))
         {
             loops.push(wrapping_u32(i));
         }
@@ -3724,21 +3741,21 @@ fn loop_body_of(lp: Ex) -> u32 {
 // Whether a `break` or `return` expression statement follows the statement
 // `at` of the block `blk` (its tail counts as the last statement), and a
 // `break` there leaves the loop being checked when `breaks` holds.
-fn exit_follows(inout ck: Ck, blk: Ex, at: u64, breaks: bool) -> bool {
+fn exit_follows(in ck: Ck, blk: Ex, at: u64, breaks: bool, before: u64) -> bool {
     let count = widen_u64(blk.n);
     for j in wrapping_add(at, 1)..count {
         let stmt = match ck.stmts.try_get(wrapping_add(widen_u64(blk.a), j)) {
             Option::Some(x) => x,
             Option::None => return false,
         };
-        let kind = ck.ex(stmt.value).kind;
-        if kind == E_RETURN || (kind == E_BREAK && breaks) {
+        let v = ck.ex(stmt.value);
+        if v.end <= before && (v.kind == E_RETURN || (v.kind == E_BREAK && breaks)) {
             return true;
         }
     }
     if at < count && blk.x != NONE32 {
-        let kind = ck.ex(blk.x).kind;
-        if kind == E_RETURN || (kind == E_BREAK && breaks) {
+        let v = ck.ex(blk.x);
+        if v.end <= before && (v.kind == E_RETURN || (v.kind == E_BREAK && breaks)) {
             return true;
         }
     }
@@ -3749,9 +3766,8 @@ fn exit_follows(inout ck: Ck, blk: Ex, at: u64, breaks: bool) -> bool {
 // loop before its next iteration: a `return`, or a `break` of this loop,
 // follows it in its block or an enclosing one, and no `continue` is in the
 // loop to bring a path back (Rust's back edge, E0312).
-fn leaves_loop(inout ck: Ck, e: u32, lp_index: u32) -> bool {
+fn leaves_loop(in ck: Ck, moved: Ex, lp_index: u32, before: u64) -> bool {
     let lp = ck.ex(lp_index);
-    let moved = ck.ex(e);
     let mut next = ck.next_inside(0, lp.start, lp.end);
     while next < ck.exs.len() {
         let i = next;
@@ -3848,7 +3864,7 @@ fn leaves_loop(inout ck: Ck, e: u32, lp_index: u32) -> bool {
                 }
             }
         }
-        if exit_follows(inout ck, blk, at, !inner) {
+        if exit_follows(in ck, blk, at, !inner, before) {
             return true;
         }
         if found == body {
@@ -4985,4 +5001,39 @@ test {
             && !indexed_name_inside(in ck, in uses, x, 14, 15)
             && !indexed_name_inside(in ck, in uses, NONE32, 0, NONE64)
     }
+}
+
+// Only an unconditional exit in the innermost loop makes a subsequent
+// use unreachable. A use in the exit operand itself still counts.
+fn past_loop_exit(in ck: Ck, scope: u64, moved: Ex, use_ex: Ex) -> bool {
+    if moved.end > use_ex.start {
+        return false;
+    }
+    let mut inner = NONE32;
+    let mut width = NONE64;
+    let mut next = ck.next_enclosing(0, moved.start, moved.end);
+    while next < ck.exs.len() {
+        let id = wrapping_u32(next);
+        next = ck.next_enclosing(wrapping_add(next, 1), moved.start, moved.end);
+        let kind = ck.ex_kind(id);
+        if kind != E_FOR && kind != E_LOOP {
+            continue;
+        }
+        let lp = ck.ex(id);
+        if lp.start < scope || !within(moved, lp) {
+            continue;
+        }
+        let size = wrapping_sub(lp.end, lp.start);
+        if size < width {
+            inner = id;
+            width = size;
+        }
+    }
+    if inner == NONE32 {
+        return false;
+    }
+    let lp = ck.ex(inner);
+    within_body(in ck, lp, moved)
+        && within_body(in ck, lp, use_ex)
+        && leaves_loop(in ck, moved, inner, use_ex.start)
 }

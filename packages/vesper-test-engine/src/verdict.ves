@@ -1,0 +1,268 @@
+// Anvil verdicts are local hints. A miss, an invalid record or a storage
+// error always runs the normal harness. Version this encoding separately
+// from the reference compiler's serde and Debug based fingerprints.
+use @vesper/cli-commands::artifact_store::{DIGEST_SIZE, load, named, publish};
+use @vesper/cli-commands::{join};
+use @vesper/check-data::util::{add, inc, w, stage2_heap_mark, stage2_heap_reset};
+use @vesper/place-ir::{Op};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/test-runner::util::{trim_start};
+use @vesper/test-runner::discover::{MODE_EXPECT_ERROR, MODE_PROPERTY};
+use @vesper-std/fs::{IoError};
+use @vesper-std/hash::blake3::{Digest, blake3, digest_bytes};
+use super::options::{Options};
+use super::report::{Case};
+use super::tests::{ROW_CACHEABLE};
+use super::words::{put_text, put_word};
+use super::{text_of};
+
+const DOMAIN: Str = "vesper.stage2.anvil.v1";
+const CHECKED_GRAPH: Str = "vesper.anvil.checked-graph.v1\0";
+const REACHABLE_FUNCTION: u64 = 1;
+const DECLARATIONS: u64 = 0;
+const DIRECTORY: Str = "test-verdicts-v1";
+const OBJECTS: Str = "objects";
+const INDEXES: Str = "inputs";
+const CACHE_PREFIX: Str = "cached: ";
+const MAX_VERDICT_BYTES: u64 = 1048576;
+const STATUS: u64 = DIGEST_SIZE;
+const MESSAGE_LENGTH: u64 = STATUS + 1;
+const WORD_BYTES: u64 = 8;
+const MESSAGE: u64 = MESSAGE_LENGTH + WORD_BYTES;
+const PASS: u8 = 1;
+const FAIL: u8 = 0;
+
+pub fn eligible(in o: Options, in rows: ChunkSeq[u64], at: u64) -> bool {
+    !o.mutate
+        && !o.no_cache
+        && o.store.len() != 0
+        && rows.try_get(add(at, ROW_CACHEABLE)).unwrap_or(0) != 0
+}
+
+fn fingerprint(
+    in o: Options,
+    mode: u64,
+    in entry: Slice[u8],
+    in spec: Slice[u8],
+    context: Digest
+) -> Digest {
+    let mut data = text_of(in DOMAIN);
+    put_text(inout data, in o.host.as_slice());
+    put_word(inout data, o.fuel);
+    put_word(inout data, mode);
+    put_text(inout data, in entry);
+    put_text(inout data, in spec);
+    digest_bytes(context, inout data);
+    blake3(in data.as_slice())
+}
+
+// An expected diagnostic can include source positions. Bind its key to
+// the complete diagnostic source, including all the package declarations.
+pub fn negative_key(
+    in o: Options,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in spec: Slice[u8]
+) -> Digest {
+    fingerprint(in o, MODE_EXPECT_ERROR, in entry, in spec, blake3(in source))
+}
+
+// Follow the checked call targets, including resolved impl/model methods.
+// The evaluator's IR optimizer forwards values without inlining bodies.
+// When dispatch can escape that graph, retain the entire source instead.
+fn reachable(in program: L, in entry: Slice[u8]) -> Option[ChunkSeq[bool]] {
+    let mut functions = ChunkSeq::new[u64]();
+    let mut seen = ChunkSeq::new[bool]();
+    for _ in 0..program.ctx.names.len() {
+        functions.push(0);
+        seen.push(false);
+    }
+    for i in 0..program.program.fn_count() {
+        let name = w(program.program.function(i).name);
+        if functions.try_get(name)? != 0 {
+            return Option::None;
+        }
+        functions.try_set(name, inc(i));
+    }
+    let root = w(program.ctx.names.lookup(in entry));
+    if functions.try_get(root)? == 0 {
+        return Option::None;
+    }
+    let mut todo = ChunkSeq::new[u64]();
+    todo.push(root);
+    seen.try_set(root, true);
+    while todo.len() != 0 {
+        let name = todo.pop()?;
+        let f = program.program.function(wrapping_sub(functions.try_get(name)?, 1));
+        for b in f.b0..add(f.b0, f.bc) {
+            let block = program.program.block(b);
+            for i in block.i0..add(block.i0, block.ic) {
+                let inst = program.program.inst(i);
+                if inst.op == Op::Indirect
+                    || inst.op == Op::Closure
+                    || inst.op == Op::Handle
+                    || inst.op == Op::Fip
+                {
+                    return Option::None;
+                }
+                if inst.op == Op::Call || inst.op == Op::Read {
+                    let target = program.program.op(inst.a);
+                    if functions.try_get(target)? != 0 && !seen.try_get(target)? {
+                        seen.try_set(target, true);
+                        todo.push(target);
+                    }
+                }
+            }
+        }
+    }
+    Option::Some(seen)
+}
+
+// Hash every declaration and all reachable bodies in source order. Skip
+// only the expression spans of unreferenced checked functions. Keep a
+// boundary between spans so a deletion cannot join adjacent tokens.
+fn checked_context(in program: L, in entry: Slice[u8], in source: Slice[u8]) -> Option[Digest] {
+    let seen = reachable(in program, in entry)?;
+    let mut skip = ChunkSeq::with_capacity[bool](source.len());
+    for _ in 0..source.len() {
+        skip.push(false);
+    }
+    let mut data = text_of(in CHECKED_GRAPH);
+    for fi in 0..program.ast.fns.len() {
+        let f = program.ast.function(fi);
+        if !f.has_body || f.constant {
+            continue;
+        }
+        let body = program.ast.ex(f.body);
+        if body.s0 >= body.s1 || body.s1 > source.len() {
+            return Option::None;
+        }
+        if seen.try_get(w(f.name))? {
+            // Multiple monomorphizations can share a source span. Retain
+            // the selected body even when a sibling shares that span.
+            let begin = program.ctx.names.start(f.name);
+            let end = program.ctx.names.end(f.name);
+            put_word(inout data, REACHABLE_FUNCTION);
+            put_text(inout data, in program.ctx.names.text[begin..end]);
+            put_text(inout data, in source[body.s0..body.s1]);
+        }
+        for pos in body.s0..body.s1 {
+            skip.try_set(pos, true);
+        }
+    }
+    put_word(inout data, DECLARATIONS);
+    let mut start = trim_start(in source, 0, source.len());
+    let mut pos = start;
+    while pos < source.len() {
+        if skip.try_get(pos)? {
+            put_text(inout data, in source[start..pos]);
+            while pos < source.len() && skip.try_get(pos)? {
+                pos = inc(pos);
+            }
+            start = pos;
+        } else {
+            pos = inc(pos);
+        }
+    }
+    put_text(inout data, in source[start..source.len()]);
+    Option::Some(blake3(in data.as_slice()))
+}
+
+pub fn property_key(
+    in o: Options,
+    in program: L,
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in spec: Slice[u8]
+) -> Digest {
+    let mark = stage2_heap_mark();
+    let context = match checked_context(in program, in entry, in source) {
+        Option::Some(hash) => hash,
+        Option::None => blake3(in source),
+    };
+    // An aggregate result can live in the scratch range on Stage 2.
+    // Retain its scalar words and reconstruct it after releasing that range.
+    let w0 = context.w0;
+    let w1 = context.w1;
+    let w2 = context.w2;
+    let w3 = context.w3;
+    stage2_heap_reset(mark);
+    fingerprint(in o, MODE_PROPERTY, in entry, in spec, Digest { w0: w0, w1: w1, w2: w2, w3: w3 })
+}
+
+fn paths(in o: Options, key: Digest) -> (ChunkSeq[u8], ChunkSeq[u8], ChunkSeq[u8]) {
+    let root = join(in o.store.as_slice(), in DIRECTORY.as_bytes(), o.windows);
+    let indexes = join(in root.as_slice(), in INDEXES.as_bytes(), o.windows);
+    let objects = join(in root.as_slice(), in OBJECTS.as_bytes(), o.windows);
+    let record = named(in indexes.as_slice(), key, o.windows);
+    (objects, indexes, record)
+}
+
+pub fn lookup(
+    in o: Options,
+    key: Digest,
+    mode: u64,
+    in name: Slice[u8],
+    line: u64,
+    column: u64
+) -> Option[Case] eff [Ffi[StdFs]] {
+    let (objects, _, record) = paths(in o, key);
+    let bytes = load(in objects.as_slice(), in record.as_slice(), o.windows, MAX_VERDICT_BYTES);
+    let mut expected = ChunkSeq::new[u8]();
+    digest_bytes(key, inout expected);
+    if bytes.len() < MESSAGE || !bytes[0..DIGEST_SIZE].eq(in expected.as_slice()) {
+        return Option::None;
+    }
+    let status = bytes.try_get(STATUS)?;
+    let length = bytes.as_slice().try_read_u64_le(MESSAGE_LENGTH)?;
+    if (status != PASS && status != FAIL) || length > wrapping_sub(bytes.len(), MESSAGE) {
+        return Option::None;
+    }
+    let capsule_start = add(MESSAGE, length);
+    let mut message = text_of(in CACHE_PREFIX);
+    let message_start = MESSAGE;
+    message.extend(in bytes[message_start..capsule_start]);
+    let mut capsule = ChunkSeq::new[u8]();
+    capsule.extend(in bytes[capsule_start..bytes.len()]);
+    let mut display = ChunkSeq::new[u8]();
+    display.extend(in name);
+    Option::Some(Case {
+        name: display,
+        line: line,
+        column: column,
+        passed: status == PASS,
+        message: message,
+        has_result: false,
+        result: ChunkSeq::new[u8](),
+        jit: false,
+        cached: true,
+        fallback: ChunkSeq::new[u8](),
+        mode: mode,
+        pin: ChunkSeq::new[u8](),
+        capsule: capsule
+    })
+}
+
+pub fn remember(in o: Options, key: Digest, in c: Case) eff [Ffi[StdFs]] {
+    let (objects, indexes, record) = paths(in o, key);
+    let mut bytes = ChunkSeq::new[u8]();
+    digest_bytes(key, inout bytes);
+    bytes.push(if c.passed { PASS } else { FAIL });
+    put_word(inout bytes, c.message.len());
+    bytes.extend(in c.message.as_slice());
+    bytes.extend(in c.capsule.as_slice());
+    if bytes.len() <= MAX_VERDICT_BYTES {
+        handle Fail[IoError] in {
+            publish(
+                in bytes.as_slice(),
+                in objects.as_slice(),
+                in indexes.as_slice(),
+                in record.as_slice(),
+                o.windows
+            );
+        } with {
+            return v => v,
+            raise(_, _) => {},
+        };
+    }
+}

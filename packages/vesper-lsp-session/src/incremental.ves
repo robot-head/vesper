@@ -1,0 +1,203 @@
+// The syntax inventory of a recoveryStatus request can reuse all declarations
+// outside one complete function. Reparse just that function with its original
+// header to recover the same argument bindings and row names. An uncertain
+// edit falls back to parsing the whole new document.
+use self::inventory::{
+    NONE64, NO_LIMIT_OVERRIDE, TABLES_OK, HEADER_STATUS, HEADER_DECLARATIONS, HEADER_SITES,
+    HEADER_LEAVES, HEADER_DIAGNOSTICS, HEADER_WORDS, LEAF_KIND, LEAF_START, LEAF_WORDS,
+    DIAGNOSTIC_START, DECLARATION_WORDS, SITE_HEAD_WORDS, SITE_KIND, SITE_OPAQUE_LEXICAL,
+    PROJECTION_WORDS, SITE_ROOT_ABSENT_WORDS, DECL_KIND, DECL_NAME_END, DECL_START, DECL_STATUS,
+    TABLE_FUNCTION, word_at, diagnostics_at, next_site, DECL_BODY, DECL_RAW_BODY, column,
+    next_diagnostic, declarations_at, sites_at
+};
+use @vesper/front::{parse_editor_tables};
+use @vesper/front::kinds::{k_whitespace, k_block_comment, k_comment, k_l_paren};
+use @vesper/lsp-features::json::{byte};
+use @vesper/lsp-features::recovery::{STATUS_COMPLETE};
+
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+const UTF8_PREFIX_MASK: u8 = 192;
+const UTF8_CONTINUATION: u8 = 128;
+const DELIMITERS: Str = "{}()[]";
+const OPEN_BODY: u8 = 123;
+const CLOSE_BODY: u8 = 125;
+const MIN_BODY_BYTES: u64 = 2;
+
+// Only the offsets at or after the replaced region move. Absent spans
+// use NONE64 in the parser's tables.
+pub copy struct Shift {
+    old_end: u64,
+    new_end: u64
+}
+
+pub fn shifted(delta: Shift, offset: u64) -> u64 {
+    if offset == NONE64 || offset < delta.old_end {
+        return offset;
+    }
+    wrapping_add(delta.new_end, wrapping_sub(offset, delta.old_end))
+}
+
+fn split_character(in text: Slice[u8], at: u64) -> bool {
+    if at == 0 || at == text.len() {
+        return false;
+    }
+    let c = byte(in text, at);
+    (c & UTF8_PREFIX_MASK) == UTF8_CONTINUATION
+        || (c == LINE_FEED && byte(in text, wrapping_sub(at, 1)) == CARRIAGE_RETURN)
+}
+
+fn delimiter(in text: Slice[u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        let c = byte(in text, i);
+        for d in DELIMITERS.as_bytes() {
+            if c == d {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The minimal byte difference, widened at UTF-8 and CRLF boundaries.
+fn difference(in old: Slice[u8], in text: Slice[u8]) -> Option[(u64, Shift)] {
+    let mut start: u64 = 0;
+    while start < old.len() && start < text.len() && byte(in old, start) == byte(in text, start) {
+        start = wrapping_add(start, 1);
+    }
+    while split_character(in old, start) || split_character(in text, start) {
+        start = wrapping_sub(start, 1);
+    }
+    let mut left = old.len();
+    let mut right = text.len();
+    while left > start
+        && right > start
+        && byte(in old, wrapping_sub(left, 1)) == byte(in text, wrapping_sub(right, 1))
+    {
+        left = wrapping_sub(left, 1);
+        right = wrapping_sub(right, 1);
+    }
+    while split_character(in old, left) || split_character(in text, right) {
+        left = wrapping_add(left, 1);
+        right = wrapping_add(right, 1);
+    }
+    if delimiter(in old, start, left) || delimiter(in text, start, right) {
+        return Option::None;
+    }
+    Option::Some((start, Shift { old_end: left, new_end: right }))
+}
+
+// The recovery parser only saves a clean nongeneric header's context.
+// Its first nontrivia token after the name is the argument list opener.
+fn has_context(in rows: ChunkSeq[u64], name_end: u64) -> bool {
+    let mut at = HEADER_WORDS;
+    for _ in 0..word_at(in rows, HEADER_LEAVES) {
+        if column(in rows, at, LEAF_START) >= name_end {
+            let k = wrapping_u8(column(in rows, at, LEAF_KIND));
+            if k != k_whitespace() && k != k_comment() && k != k_block_comment() {
+                return k == k_l_paren();
+            }
+        }
+        at = wrapping_add(at, LEAF_WORDS);
+    }
+    false
+}
+
+fn intersects(in rows: ChunkSeq[u64], at: u64, start: u64, end: u64) -> bool {
+    word_at(in rows, at) < end && word_at(in rows, wrapping_add(at, 1)) > start
+}
+
+fn damage_outside(in rows: ChunkSeq[u64], start: u64, end: u64) -> bool {
+    let mut at = diagnostics_at(in rows);
+    for _ in 0..word_at(in rows, HEADER_DIAGNOSTICS) {
+        if intersects(in rows, wrapping_add(at, DIAGNOSTIC_START), start, end) {
+            return false;
+        }
+        at = next_diagnostic(in rows, at);
+    }
+    at = sites_at(in rows, at);
+    for _ in 0..word_at(in rows, HEADER_SITES) {
+        if column(in rows, at, SITE_KIND) == SITE_OPAQUE_LEXICAL
+            || intersects(in rows, at, start, end)
+        {
+            return false;
+        }
+        let next = next_site(in rows, at);
+        let mut part = wrapping_add(wrapping_add(at, SITE_HEAD_WORDS), SITE_ROOT_ABSENT_WORDS);
+        while part < next {
+            if intersects(in rows, part, start, end) {
+                return false;
+            }
+            part = wrapping_add(part, PROJECTION_WORDS);
+        }
+        at = next;
+    }
+    true
+}
+
+// Reparse an isolated function, including the unchanged header. The old
+// declaration and all other inventory rows can be retained only when this
+// parse consumes the exact replacement body and produces no recovery sites.
+fn exact_body(in text: Slice[u8], header: u64, start: u64, end: u64) -> bool {
+    if end < wrapping_add(start, MIN_BODY_BYTES)
+        || end > text.len()
+        || header >= start
+        || byte(in text, start) != OPEN_BODY
+        || byte(in text, wrapping_sub(end, 1)) != CLOSE_BODY
+    {
+        return false;
+    }
+    let fragment = match String::from_utf8(in text[header..end]) {
+        Option::Some(s) => s,
+        Option::None => return false,
+    };
+    let rows = parse_editor_tables(in fragment.as_str(), NO_LIMIT_OVERRIDE, NO_LIMIT_OVERRIDE);
+    if word_at(in rows, HEADER_STATUS) != TABLES_OK
+        || word_at(in rows, HEADER_DECLARATIONS) != 1
+        || word_at(in rows, HEADER_DIAGNOSTICS) != 0
+        || word_at(in rows, HEADER_SITES) != 0
+    {
+        return false;
+    }
+    let at = declarations_at(in rows);
+    column(in rows, at, DECL_KIND) == TABLE_FUNCTION
+        && column(in rows, at, DECL_STATUS) == STATUS_COMPLETE
+        && column(in rows, at, DECL_BODY) == wrapping_sub(start, header)
+        && column(in rows, at, wrapping_add(DECL_BODY, 1)) == fragment.len()
+}
+
+pub fn reparse(in rows: ChunkSeq[u64], in old: Slice[u8], in text: Slice[u8]) -> Option[Shift] {
+    let (from, delta) = difference(in old, in text)?;
+    let mut at = declarations_at(in rows);
+    let mut selected = NONE64;
+    for _ in 0..word_at(in rows, HEADER_DECLARATIONS) {
+        let start = column(in rows, at, DECL_BODY);
+        let end = column(in rows, at, wrapping_add(DECL_BODY, 1));
+        if column(in rows, at, DECL_KIND) == TABLE_FUNCTION
+            && column(in rows, at, DECL_STATUS) == STATUS_COMPLETE
+            && start < from
+            && delta.old_end < end
+            && end >= wrapping_add(start, MIN_BODY_BYTES)
+            && column(in rows, at, DECL_RAW_BODY) == start
+            && column(in rows, at, wrapping_add(DECL_RAW_BODY, 1)) == end
+        {
+            if selected != NONE64 {
+                return Option::None;
+            }
+            selected = at;
+        }
+        at = wrapping_add(at, DECLARATION_WORDS);
+    }
+    if selected == NONE64 || !has_context(in rows, column(in rows, selected, DECL_NAME_END)) {
+        return Option::None;
+    }
+    let start = column(in rows, selected, DECL_BODY);
+    let end = column(in rows, selected, wrapping_add(DECL_BODY, 1));
+    let header = column(in rows, selected, DECL_START);
+    if damage_outside(in rows, start, end)
+        && exact_body(in text, header, start, shifted(delta, end))
+    {
+        return Option::Some(delta);
+    }
+    Option::None
+}

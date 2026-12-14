@@ -1,0 +1,454 @@
+// Feed the actual object definitions and the finalized CLIF of the same
+// emission to @vesper/backend-checks. The caller publishes only on success.
+use @vesper/backend-checks::{render_report, verifier_name};
+use @vesper/backend-checks::input::{
+    ARCH_AARCH64, ARCH_X86_64, Cx, FDW, LAYOUT_AGGREGATE, MODE_CAPABILITIES, V_DF, WORD_BYTES,
+    append_function, new_context
+};
+use @vesper/backend-checks::util::{intern_str, put, putn, set_insert};
+use @vesper/backend-checks::verify::{capability_verifiers, run};
+use @vesper/check-data::names::{Names, names_new};
+use @vesper/check-data::input::{Ctx};
+use @vesper/check-effects::prog::{Fun, Prog};
+use @vesper/check-data::util::{add, inc, n32, u64_at, w};
+use @vesper/check-lower-input::{verifier_effects, verifier_effects_of};
+use @vesper/cranelift::{
+    MachineDefinition, arch_aarch64, arch_x86_64, reloc_target_data, reloc_target_function,
+    reloc_target_function_offset, reloc_target_libcall
+};
+use @vesper/cranelift::relocations::{RELOC_WORDS, TARGET_ID, TARGET_KIND, libcall_name};
+use @vesper/exe-builder::object::{FileRequest};
+use @vesper/driver::{Options, cmd_build, has, slot_target, slot_input};
+use @vesper/driver-front::{error, load_package, print, stderr_stream, value};
+use @vesper/driver-front::host::{
+    dh_has_vsys, dh_package_name, dh_session_ast, dh_session_text, dh_set_quiet, dh_vsys_ast,
+    host_session_for
+};
+use @vesper/native-lib::{BuildStats, executable_recorded};
+use @vesper/native-lib::clif_log::{ClifLog, Verification, clif_log_new};
+use super::verify_effects::{capture};
+use super::verify_policy::{load_policy};
+
+const VERDICT_WORDS: u64 = 2;
+const EMPTY_NAME: u64 = 0;
+const NO_INSTANCE_ERROR: u64 = 0;
+const DIRECT: u64 = 0;
+const COMPILED: u64 = 0;
+const X86_NAME: Str = "x86_64";
+const ARM_NAME: Str = "aarch64";
+const INCOMPLETE: Str = "native verifier could not account for all emitted functions";
+const LIBCALL: Str = "libcall:";
+
+fn padded(n: u64) -> u64 {
+    let tail = n % WORD_BYTES;
+    if tail == 0 {
+        n
+    } else {
+        add(n, wrapping_sub(WORD_BYTES, tail))
+    }
+}
+
+// The seam has no Vesper symbols. Each string carries the index of its
+// placeholder word in the following table. Intern in the build's namespace.
+fn snapshot(inout names: Names, in bytes: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    if bytes.len() % WORD_BYTES != 0 {
+        return Option::None;
+    }
+    let count = bytes.try_read_u64_le(0)?;
+    let mut pos = WORD_BYTES;
+    let mut indices = ChunkSeq::new[u64]();
+    let mut symbols = ChunkSeq::new[u64]();
+    for i in 0..count {
+        let index = bytes.try_read_u64_le(pos)?;
+        pos = add(pos, WORD_BYTES);
+        let size = bytes.try_read_u64_le(pos)?;
+        pos = add(pos, WORD_BYTES);
+        if size > wrapping_sub(bytes.len(), pos)
+            || (i > 0 && index <= u64_at(in indices, wrapping_sub(i, 1)))
+        {
+            return Option::None;
+        }
+        indices.push(index);
+        symbols.push(w(names.intern(in bytes[pos..add(pos, size)])));
+        pos = add(pos, padded(size));
+    }
+    let n = bytes.try_read_u64_le(pos)?;
+    pos = add(pos, WORD_BYTES);
+    if n <= VERDICT_WORDS || n != wrapping_sub(bytes.len(), pos) / WORD_BYTES {
+        return Option::None;
+    }
+    let mut words = ChunkSeq::with_capacity[u64](n);
+    let mut k: u64 = 0;
+    for i in 0..n {
+        let word = bytes.try_read_u64_le(pos)?;
+        pos = add(pos, WORD_BYTES);
+        if k < count && i == u64_at(in indices, k) {
+            if word != 0 {
+                return Option::None;
+            }
+            words.push(u64_at(in symbols, k));
+            k = inc(k);
+        } else {
+            words.push(word);
+        }
+    }
+    if count == 0 || k != count || u64_at(in indices, 0) != 1 {
+        return Option::None;
+    }
+    Option::Some(words)
+}
+
+fn flag(b: bool) -> u64 {
+    if b { 1 } else { 0 }
+}
+
+fn signature(in src: Ctx, in prog: Prog, in source: Slice[u8]) -> Option[Fun] {
+    for i in 0..prog.funs.len() {
+        let f = prog.fun(n32(i));
+        if src.names.spells(f.key, in source) {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+fn layout(in table: Verification, i: u64, inout words: ChunkSeq[u64]) {
+    // record() checks the count before writing any layouts.
+    words.push(
+        if table.indirect.try_get(i).unwrap_or(false) {
+            LAYOUT_AGGREGATE
+        } else {
+            DIRECT
+        }
+    );
+    words.push(EMPTY_NAME);
+}
+
+fn declared(in table: Verification, id: u64) -> bool {
+    for i in 0..table.callees.len() {
+        if let Option::Some(f) = table.callees.try_get(i) {
+            if f.id == id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn machine(
+    inout names: Names,
+    inout words: ChunkSeq[u64],
+    in table: Verification,
+    in f: MachineDefinition
+) -> bool {
+    if f.code.len() == 0 || f.relocations.len() % RELOC_WORDS != 0 {
+        return false;
+    }
+    let mut calls = ChunkSeq::new[u64]();
+    for j in 0..(f.relocations.len() / RELOC_WORDS) {
+        let at = wrapping_mul(j, RELOC_WORDS);
+        let kind = u64_at(in f.relocations, add(at, TARGET_KIND));
+        let id = u64_at(in f.relocations, add(at, TARGET_ID));
+        if kind == reloc_target_libcall() {
+            let name = libcall_name(id);
+            if name.len() == 0 {
+                return false;
+            }
+            let mut text = ChunkSeq::new[u8]();
+            put(inout text, LIBCALL);
+            put(inout text, name);
+            let sym = w(names.intern(in text.as_slice()));
+            set_insert(in names, inout calls, sym);
+        } else if kind == reloc_target_function() {
+            if !declared(in table, id) {
+                return false;
+            }
+        } else if kind != reloc_target_function_offset() && kind != reloc_target_data() {
+            return false;
+        }
+    }
+    words.push(COMPILED);
+    words.push(f.code.len());
+    let mut code = ChunkSeq::new[u8]();
+    code.extend(in f.code.as_slice());
+    code.resize(padded(code.len()), 0);
+    words.push(code.len() / WORD_BYTES);
+    for i in 0..(code.len() / WORD_BYTES) {
+        words.push(code.try_read_u64_le(wrapping_mul(i, WORD_BYTES)).unwrap_or(0));
+    }
+    words.push(f.frame_bytes);
+    words.push(calls.len());
+    words.extend(in calls.as_slice());
+    true
+}
+
+// Mirror the final definition observer. Prefer a specialization's own
+// report, then the original source function's. Only the inliner's actual
+// members carry policy effects into this body.
+fn inlined_members(
+    inout names: Names,
+    in log: ClifLog,
+    key: u32,
+    source: u32,
+    inout words: ChunkSeq[u64]
+) -> bool {
+    let mut matched = log.inlining.rows.len();
+    for i in 0..log.inlining.rows.len() {
+        if let Option::Some(row) = log.inlining.rows.try_get(i) {
+            if names.spells(key, in row.caller.as_slice()) {
+                matched = i;
+                break;
+            }
+            if names.spells(source, in row.caller.as_slice()) {
+                matched = i;
+            }
+        }
+    }
+    if matched == log.inlining.rows.len() {
+        words.push(0);
+        return true;
+    }
+    if let Option::Some(row) = log.inlining.rows.try_get(matched) {
+        words.push(row.members.len());
+        for j in 0..row.members.len() {
+            match row.members.try_get(j) {
+                Option::Some(name) => words.push(w(names.intern(in name.as_slice()))),
+                Option::None => return false,
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn record(
+    inout ctx: Cx,
+    in src: Ctx,
+    in prog: Prog,
+    in log: ClifLog,
+    in table: Verification,
+    i: u64,
+    in f: MachineDefinition
+) -> bool {
+    let key = match log.keys.try_get(i) {
+        Option::Some(k) => w(ctx.names.intern(in k.as_slice())),
+        Option::None => return false,
+    };
+    let sig = match log.sources.try_get(i) {
+        Option::Some(s) => match signature(in src, in prog, in s.as_slice()) {
+            Option::Some(row) => row,
+            Option::None => return false,
+        },
+        Option::None => return false,
+    };
+    if table.indirect.len() != inc(w(sig.param_count)) {
+        return false;
+    }
+    let facts = match snapshot(inout ctx.names, in table.facts.as_slice()) {
+        Option::Some(words) => words,
+        Option::None => return false,
+    };
+    let mut words = ChunkSeq::new[u64]();
+    words.push(key);
+    let source = ctx.names.intern_from(in src.names, sig.key);
+    words.push(w(source));
+    words.push(w(ctx.names.intern(in f.symbol.as_slice())));
+    words.push(f.id);
+    words.push(flag(log.optimized));
+    if !inlined_members(inout ctx.names, in log, n32(key), source, inout words) {
+        return false;
+    }
+    words.push(table.callees.len());
+    for k in 0..table.callees.len() {
+        if let Option::Some(callee) = table.callees.try_get(k) {
+            words.push(callee.id);
+            words.push(w(ctx.names.intern(in callee.symbol.as_slice())));
+        }
+    }
+    words
+        .push(0); // bound function arguments
+    words.push(NO_INSTANCE_ERROR);
+    layout(in table, 0, inout words);
+    words.push(w(sig.param_count));
+    for j in 0..w(sig.param_count) {
+        let p = prog.param(add(w(sig.param_start), j));
+        words.push(w(ctx.names.intern_from(in src.names, p.name)));
+        layout(in table, inc(j), inout words);
+    }
+    words.extend(in facts[0..VERDICT_WORDS]);
+    if !machine(inout ctx.names, inout words, in table, in f) {
+        return false;
+    }
+    let first = VERDICT_WORDS;
+    words.extend(in facts[first..facts.len()]);
+    append_function(inout ctx, in words.as_slice())
+}
+
+fn package_effects(in o: Options) -> Option[(ChunkSeq[u8], String, Ctx, Prog)] eff [Ffi[StdFs]] {
+    let mut session = host_session_for(in o);
+    dh_set_quiet(inout session);
+    let root = value(in o, slot_input());
+    let target = value(in o, slot_target());
+    let mut failure = ChunkSeq::new[u8]();
+    if load_package(
+        inout session,
+        in root.as_slice(),
+        has(in o, slot_target()),
+        in target.as_slice(),
+        o.json,
+        false,
+        inout failure
+    )
+        != 0
+    {
+        return Option::None;
+    }
+    let text = dh_session_text(in session)?;
+    let ast = if dh_has_vsys(in session) {
+        dh_vsys_ast(in session)?
+    } else {
+        dh_session_ast(in session, in text.as_str())?
+    };
+    let (input, prog) = verifier_effects_of(in text.as_str(), in ast)?;
+    // The reference Bridge reports executable codegen at the package
+    // name without a file offset. Keep the typed spans for verification.
+    if dh_has_vsys(in session) && o.command == cmd_build() {
+        return Option::Some((dh_package_name(in session)?, String::new(), input, prog));
+    }
+    Option::Some((root, text, input, prog))
+}
+
+fn context(
+    in o: Options,
+    in source: Slice[u8],
+    in log: ClifLog,
+    requirements: FileRequest,
+    package: bool
+) -> Option[Cx] eff [Ffi[StdFs]] {
+    let n = log.definitions.len();
+    if n == 0 || log.keys.len() != n || log.snapshots.len() != n || log.sources.len() != n {
+        return Option::None;
+    }
+    let (file, text, input, prog) = if package {
+        package_effects(in o)?
+    } else {
+        let original = String::from_utf8(in source)?;
+        let (c, p) = verifier_effects(in original.as_str())?;
+        (value(in o, slot_input()), original, c, p)
+    };
+    let mut src = input;
+    let mut names = names_new();
+    let path = w(names.intern(in file.as_slice()));
+    let body = w(names.intern(in text.as_bytes()));
+    let mut ctx = new_context(sink names, MODE_CAPABILITIES, o.verifiers, path, body, false);
+    if log.arch == arch_x86_64() {
+        ctx.arch = ARCH_X86_64;
+        ctx.arch_name = intern_str(inout ctx.names, X86_NAME);
+    } else if log.arch == arch_aarch64() {
+        ctx.arch = ARCH_AARCH64;
+        ctx.arch_name = intern_str(inout ctx.names, ARM_NAME);
+    } else {
+        return Option::None;
+    }
+    if !capture(inout ctx, inout src, in prog)
+        || (capability_verifiers(in ctx) != 0) != requirements.verified
+        || ctx.canonical_nan != requirements.canonical_nan
+    {
+        return Option::None;
+    }
+    for i in 0..n {
+        if let Option::Some(f) = log.definitions.try_get(i) {
+            if let Option::Some(table) = log.snapshots.try_get(i) {
+                if !record(inout ctx, in src, in prog, in log, in table, i, in f) {
+                    return Option::None;
+                }
+            } else {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(ctx)
+}
+
+fn verify_native(
+    in o: Options,
+    in source: Slice[u8],
+    in log: ClifLog,
+    requirements: FileRequest,
+    package: bool
+) -> i64 eff [Ffi[StdFs]] {
+    let mut ctx = match context(in o, in source, in log, requirements, package) {
+        Option::Some(c) => c,
+        Option::None => return error(in INCOMPLETE.as_bytes()),
+    };
+    let failed = load_policy(inout ctx, in o);
+    if failed.len() != 0 {
+        return error(in failed.as_slice());
+    }
+    run(inout ctx);
+    if ctx.failed {
+        return error(in ctx.error_text.as_slice());
+    }
+    let mut output = ChunkSeq::new[u8]();
+    render_report(in ctx, inout output);
+    let count = ctx.report.findings.len() / FDW;
+    if count != 0 {
+        print(stderr_stream(), in output.as_slice());
+        let mut message = ChunkSeq::new[u8]();
+        if package && requirements.foreign && o.command == cmd_build() {
+            put(inout message, "Codegen: ");
+        }
+        putn(inout message, count);
+        put(inout message, " native verifier finding(s)");
+        return error(in message.as_slice());
+    }
+    put(inout output, "verified ");
+    putn(inout output, ctx.report.functions);
+    put(inout output, " emitted function(s): ");
+    let mut first = true;
+    let mut bit: u64 = 1;
+    loop {
+        if (ctx.report.verifiers & bit) != 0 {
+            if !first {
+                put(inout output, ", ");
+            }
+            first = false;
+            verifier_name(inout output, bit);
+        }
+        if bit == V_DF {
+            break;
+        }
+        bit = add(bit, bit);
+    }
+    put(inout output, "\n");
+    print(stderr_stream(), in output.as_slice());
+    0
+}
+
+pub fn verified_request(
+    in o: Options,
+    in source: Slice[u8],
+    in request: Slice[u8],
+    split_sections: bool,
+    package: bool,
+    requirements: FileRequest,
+    inout stats: BuildStats
+) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let mut log = clif_log_new(false);
+    let (ok, object, listing) = executable_recorded(
+        in request,
+        split_sections,
+        inout stats,
+        inout log
+    );
+    if !ok {
+        let _ = error(in object.as_slice());
+        return Option::None;
+    }
+    if verify_native(in o, in source, in log, requirements, package) != 0 {
+        return Option::None;
+    }
+    Option::Some((object, listing))
+}

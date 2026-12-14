@@ -1,0 +1,257 @@
+// Named cases share @vesper/test-runner's parser and wrapper allocator.
+// The loader reparses text, so write the checked wrapper's return type and
+// effects back into its signature before loading the test module.
+
+use @vesper/ast::{
+    Ast, EX_BLOCK, EX_CALL, EX_NAME, ExprNode, FnNode, UseNameNode, UseNode, list_at, list_len, none
+};
+use @vesper/ast::lower::{lower_source_tests};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/front::kinds::{k_fn, k_l_paren, k_r_paren};
+use @vesper/test-runner::discover::{Toks, case_rows, toks};
+use @vesper/test-runner::util::{location, push_decimal};
+use @vesper-std/arena::{idx_from_raw};
+use super::evaluate::{first_error, read_error};
+use super::tests::{function_of, name_bytes};
+use super::words::{
+    cursor_new, next_flag, next_text, next_word, put_flag, put_text, put_word, status_error
+};
+use super::{same_bytes, syntax_error};
+
+pub enum Prepared {
+    NoCases,
+    WithCases(String, ChunkSeq[u8]),
+    InvalidCases(ChunkSeq[u8]),
+    CasesUnavailable
+}
+
+fn case_input(in source: Slice[u8], in a: Ast) -> ChunkSeq[u8] {
+    let mut names = ChunkSeq::new[u8]();
+    let mut items = ChunkSeq::new[u8]();
+    let mut functions: u64 = 0;
+    for index in 0..a.m_items.len() {
+        if let Option::Some(f) = function_of(in a, index) {
+            let name = name_bytes(in a, f.name);
+            put_text(inout names, in name.as_slice());
+            put_word(inout items, index);
+            put_word(inout items, widen_u64(f.start));
+            put_flag(inout items, list_len(in a, f.generics) != 0);
+            put_flag(inout items, f.body != none());
+            put_text(inout items, in name.as_slice());
+            functions = wrapping_add(functions, 1);
+        }
+    }
+    let mut taken = functions;
+    for i in 0..a.m_uses.len() {
+        let id = a.m_uses.try_get(i).unwrap_or(none());
+        if let Option::Some(u) = a.uses.get(idx_from_raw[UseNode](id)) {
+            for j in 0..list_len(in a, u.names) {
+                let n = list_at(in a, u.names, j);
+                if let Option::Some(item) = a.use_names.get(idx_from_raw[UseNameNode](n)) {
+                    let local = if item.alias == none() {
+                        item.name
+                    } else {
+                        item.alias
+                    };
+                    let name = name_bytes(in a, local);
+                    put_text(inout names, in name.as_slice());
+                    taken = wrapping_add(taken, 1);
+                }
+            }
+        }
+    }
+    let mut input = ChunkSeq::new[u8]();
+    put_text(inout input, in source);
+    put_word(inout input, taken);
+    input.extend(in names.as_slice());
+    put_word(inout input, functions);
+    input.extend(in items.as_slice());
+    input
+}
+
+// Locate the end of the parameter list using tokens, including nested
+// tuple and function types. Comments and string literals are single tokens.
+fn parameters_end(in tokens: Toks, f: FnNode, body: u64) -> Option[u64] {
+    let mut started = false;
+    let mut depth: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let start = tokens.start.try_get(i)?;
+        if start >= body {
+            break;
+        }
+        if start < widen_u64(f.start) {
+            continue;
+        }
+        let kind = tokens.kind.try_get(i)?;
+        if kind == k_fn() {
+            started = true;
+        } else if started && kind == k_l_paren() {
+            depth = wrapping_add(depth, 1);
+        } else if depth != 0 && kind == k_r_paren() {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                return tokens.end.try_get(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Check the entire generated span and the direct call. A comment row
+// cannot close its invocation early and insert statements or declarations.
+fn checked_signature(
+    in a: Ast,
+    in tokens: Toks,
+    index: u64,
+    target: u64,
+    in entry: Slice[u8],
+    start: u64,
+    end: u64
+) -> Option[(u64, u64, u64)] {
+    let f = function_of(in a, target)?;
+    let wrapper = function_of(in a, index)?;
+    let actual = name_bytes(in a, wrapper.name);
+    if widen_u64(wrapper.start) != start
+        || widen_u64(wrapper.end) != end
+        || !same_bytes(in actual.as_slice(), in entry)
+    {
+        return Option::None;
+    }
+    let block = a.exprs.get(idx_from_raw[ExprNode](wrapper.body))?;
+    if block.kind != EX_BLOCK || list_len(in a, block.a) != 0 {
+        return Option::None;
+    }
+    let call = a.exprs.get(idx_from_raw[ExprNode](block.b))?;
+    if call.kind != EX_CALL {
+        return Option::None;
+    }
+    let callee = a.exprs.get(idx_from_raw[ExprNode](call.a))?;
+    if callee.kind != EX_NAME || callee.a != f.name {
+        return Option::None;
+    }
+    let original = a.exprs.get(idx_from_raw[ExprNode](f.body))?;
+    let body = widen_u64(original.start);
+    let cut = parameters_end(in tokens, wrapper, widen_u64(block.start))?;
+    let after = parameters_end(in tokens, f, body)?;
+    Option::Some((cut, after, body))
+}
+
+fn case_prefix(in source: Slice[u8], start: u64, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let (line, column) = location(in source, start);
+    let mut msg = ChunkSeq::new[u8]();
+    push_decimal(inout msg, line);
+    msg.extend(in ":".as_bytes());
+    push_decimal(inout msg, column);
+    msg.extend(in ": ".as_bytes());
+    msg.extend(in name);
+    msg.extend(in ": ".as_bytes());
+    msg
+}
+
+fn invalid(in source: Slice[u8], start: u64, in name: Slice[u8]) -> Prepared {
+    let mut msg = case_prefix(in source, start, in name);
+    msg.extend(in "expected a single argument list".as_bytes());
+    Prepared::InvalidCases(msg)
+}
+
+pub fn prepare_cases(in text: Str, in a: Ast) -> Prepared {
+    let source = text.as_bytes();
+    let input = case_input(in source, in a);
+    let mut c = cursor_new(case_rows(in input.as_slice()));
+    if let Option::Some(message) = status_error(inout c) {
+        return Prepared::InvalidCases(message);
+    }
+    let count = next_word(inout c);
+    if count == 0 {
+        return Prepared::NoCases;
+    }
+    let rows = c.pos;
+    let mut cases = ChunkSeq::new[u8]();
+    put_word(inout cases, count);
+    for _ in 0..count {
+        let name = next_text(inout c);
+        let start = next_word(inout c);
+        let end = next_word(inout c);
+        let entry = next_text(inout c);
+        let generated_start = next_word(inout c);
+        let generated_end = next_word(inout c);
+        let target = next_word(inout c);
+        put_text(inout cases, in entry.as_slice());
+        put_text(inout cases, in name.as_slice());
+        put_word(inout cases, start);
+        put_word(inout cases, end);
+        put_word(inout cases, target);
+    }
+    if !next_flag(inout c) {
+        return Prepared::CasesUnavailable;
+    }
+    let suffix = next_text(inout c);
+    let mut raw = ChunkSeq::new[u8]();
+    raw.extend(in source);
+    raw.extend(in suffix.as_slice());
+    let raw_text = match String::from_utf8(in raw.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return Prepared::CasesUnavailable,
+    };
+    let words = parse_for(in raw_text.as_str(), true);
+    let errors = diagnostic_count(in words);
+    if errors != 0 {
+        // The wrapper may not have an AST. Locate the first error in the
+        // generated byte ranges before adding the original return types.
+        let fields = syntax_fields(in words);
+        let mut at = first_error();
+        let first = read_error(in fields.as_slice(), inout at);
+        let error = syntax_error(in text, errors, in fields);
+        c.pos = rows;
+        for _ in 0..count {
+            let name = next_text(inout c);
+            let start = next_word(inout c);
+            let _end = next_word(inout c);
+            let _entry = next_text(inout c);
+            let generated_start = next_word(inout c);
+            let generated_end = next_word(inout c);
+            let _target = next_word(inout c);
+            if first.start >= generated_start && first.start <= generated_end {
+                let mut msg = case_prefix(in source, start, in name.as_slice());
+                msg.extend(in error.as_slice());
+                return Prepared::InvalidCases(msg);
+            }
+        }
+        return Prepared::InvalidCases(error);
+    }
+    let expanded = lower_source_tests(in raw_text.as_str(), false).ast;
+    let tokens = toks(in raw.as_slice());
+    let mut finished = ChunkSeq::new[u8]();
+    let mut from: u64 = 0;
+    c.pos = rows;
+    for i in 0..count {
+        let name = next_text(inout c);
+        let start = next_word(inout c);
+        let end = next_word(inout c);
+        let entry = next_text(inout c);
+        let generated_start = next_word(inout c);
+        let generated_end = next_word(inout c);
+        let target = next_word(inout c);
+        let index = wrapping_add(a.m_items.len(), i);
+        let (cut, after, body) = match checked_signature(
+            in expanded,
+            in tokens,
+            index,
+            target,
+            in entry.as_slice(),
+            generated_start,
+            generated_end
+        ) {
+            Option::Some(parts) => parts,
+            Option::None => return invalid(in source, start, in name.as_slice()),
+        };
+        finished.extend(in raw[from..cut]);
+        finished.extend(in source[after..body]);
+        from = cut;
+    }
+    finished.extend(in raw[from..raw.len()]);
+    match String::from_utf8(in finished.as_slice()) {
+        Option::Some(t) => Prepared::WithCases(t, cases),
+        Option::None => Prepared::CasesUnavailable,
+    }
+}

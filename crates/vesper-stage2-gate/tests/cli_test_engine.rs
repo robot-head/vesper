@@ -43,7 +43,7 @@ const SHOW_ENV: &str = "VESPER_TEST_ENGINE_SHOW";
 /// The Rust-free `vesper`, relative to the repository.
 const CLI_PACKAGE: &str = "packages/vesper-cli";
 /// The rest of the engine refusal after `vesper test`.
-const TEST_REFUSED: &str = "vesper: `vesper test` is not available in the Rust-free vesper yet: its engine is still the Rust compiler's (#1996)\n";
+const TEST_REFUSED: &str = "vesper: `vesper test` does not yet support this input in Stage 2\n";
 /// The directory of the Vesper test suite, relative to the repository.
 const SUITE_ROOT: &str = "tests/vesper";
 /// Exercise both the built-in capability and an ordinary user effect named Region.

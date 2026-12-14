@@ -255,6 +255,9 @@ struct Published {
 pub struct Jit {
     pub module: HostModule,
     published: Published,
+    // Native entries can share one fixed-size, zeroed word array. It
+    // remains at the same address until the last published image is gone.
+    words: Vec<u64>,
     imports: HashMap<String, *const u8>,
 }
 
@@ -266,9 +269,26 @@ impl Jit {
         Self {
             module: HostModule::new(isa),
             published: Published::default(),
+            words: Vec::new(),
             imports,
         }
     }
+    pub(crate) fn word_buffer(&mut self, count: usize) -> Result<*mut u64, String> {
+        if count == 0 {
+            return Err("empty JIT word buffer".into());
+        }
+        if self.words.is_empty() {
+            self.words
+                .try_reserve_exact(count)
+                .map_err(|e| e.to_string())?;
+            self.words.resize(count, 0);
+        }
+        if self.words.len() != count {
+            return Err("the JIT word buffer cannot change size".into());
+        }
+        Ok(self.words.as_mut_ptr())
+    }
+
     pub fn finalize(&mut self) -> Result<(), String> {
         self.published.finalize(&mut self.module, &self.imports)
     }

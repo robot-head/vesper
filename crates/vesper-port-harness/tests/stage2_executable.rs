@@ -109,6 +109,7 @@ const FOREIGN_FIXTURES: &[(&str, bool)] = &[
     ("vsys_blake3", true),
     ("vsys_wide_result", true),
     ("vsys_cstr_list", true),
+    ("vsys_copy_result", true),
     ("vsys_cwstr", true),
     ("vsys_pinned", true),
     ("vsys_wire_enum", true),
@@ -785,6 +786,7 @@ const RISCV64_FIXTURES: &[&str] = &[
     "vsys_blake3",
     "vsys_wide_result",
     "vsys_cstr_list",
+    "vsys_copy_result",
     "vsys_cwstr",
     "vsys_pinned",
     "vsys_wire_enum",
@@ -795,6 +797,7 @@ const ALL_FOREIGN_FIXTURES: &[&str] = &[
     "vsys_blake3",
     "vsys_wide_result",
     "vsys_cstr_list",
+    "vsys_copy_result",
     "vsys_cwstr",
     "vsys_pinned",
     "vsys_wire_enum",
@@ -839,14 +842,32 @@ fn compare_cross(
     let record = dir.join("record");
     std::fs::create_dir_all(&record).map_err(|e| format!("{}: {e}", record.display()))?;
     let object = dir.join("stage2.o");
-    let built = stage2::build_executable(&stage2::ExeRequest {
+    let request = stage2::ExeRequest {
         builder,
         wasmtime,
         package: &package,
         target: triple,
         object: &object,
         scratch: &dir.join("scratch"),
-    })?;
+    };
+    let built = stage2::build_executable(&request)?;
+    if name == BATCH_FIXTURE {
+        // --stage2-object must preserve the cross-target package inputs
+        // parked by the first process as well as the final machine code.
+        let phased = dir.join("phased.o");
+        let split = stage2::build_phased_executable(&stage2::ExeRequest {
+            object: &phased,
+            ..request
+        })?;
+        if built != split {
+            return Err(format!("monolithic {built:?} and phased {split:?} differ"));
+        }
+        let read =
+            |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+        if read(&object)? != read(&phased)? {
+            return Err("cross-target objects differ across phase boundaries".to_owned());
+        }
+    }
     if built.object != 0 {
         let why = OBJECT_DECLINES
             .get(built.object as usize)

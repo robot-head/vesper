@@ -1,3 +1,4 @@
+use @vesper/check-effects::prog::{Prog, read_prog};
 // @vesper/check-lower-input: the input of Place IR lowering
 // (@vesper/place-ir-lower's `ir_lower_words`) built in Vesper from the
 // source alone (#1179, Stage 2 slice 4f), in place of the Rust encoding of
@@ -63,7 +64,9 @@ use @vesper/check-core-typing::handlers::{handler_row};
 use @vesper/check-core-typing::moves::{moves_end, moves_exact, moves_len, moves_names, moves_start};
 use @vesper/check-data::input::{Ctx, Reader, put_world, read_ctx};
 use @vesper/check-data::types::{Types, TyKind, default_type};
-use @vesper/check-data::util::{copy_seq, push_decimal, stage2_heap_mark, stage2_heap_reset};
+use @vesper/check-data::util::{
+    compact_streams, copy_seq, push_decimal, stage2_heap_mark, stage2_heap_reset
+};
 use @vesper/check-data::world::{SpanRow, find_span};
 use @vesper/check-data::{pack_text};
 use @vesper/check-collect::trace::{trace_prelude};
@@ -3799,4 +3802,109 @@ pub fn lean_lower_input_bytes(in source: Str) -> Option[ChunkSeq[u8]] {
         stream.push(words.try_get(i).unwrap_or(0));
     }
     Option::Some(to_bytes(in stream))
+}
+
+pub fn evaluator_input_of(in source: Str, in a: Ast) -> (ChunkSeq[u64], ChunkSeq[u64]) {
+    let input = lower_input_of(in source, in a);
+    (input.words, input.views)
+}
+
+pub struct ElaboratedRun {
+    pub text: String,
+    pub words: ChunkSeq[u64],
+    pub views: ChunkSeq[u64]
+}
+
+pub fn run_lower_input_elaborated_of(in source: Str, in a: Ast) -> Option[ElaboratedRun] {
+    let mut m = match checked_fields_of_deferred(in source, in a) {
+        DeferredFields::CleanModule(m) => m,
+        _ => return Option::None,
+    };
+    if m.tensor || (!m.second && !m.plain && (!m.injected || m.resolving)) {
+        return Option::None;
+    }
+    let mut code = PRODUCED;
+    let mut t = typed_injected(in m, inout code)?;
+    let input = lower_typed(inout t);
+    Option::Some(ElaboratedRun { text: m.text, words: input.words, views: input.views })
+}
+
+pub fn verifier_effects(in source: Str) -> Option[(Ctx, Prog)] {
+    let mark = stage2_heap_mark();
+    let mut code = PRODUCED;
+    let mut t = typed(in source, inout code)?;
+    verifier_graph(mark, inout t)
+}
+
+pub fn verifier_effects_of(in source: Str, in ast: Ast) -> Option[(Ctx, Prog)] {
+    let mark = stage2_heap_mark();
+    let mut code = PRODUCED;
+    let mut t = typed_of(in source, in ast, inout code)?;
+    verifier_graph(mark, inout t)
+}
+
+fn verifier_graph(mark: u64, inout t: Typed) -> Option[(Ctx, Prog)] {
+    let input = effects_stream(inout t);
+    if word_at(in input, 0) != PRODUCED {
+        return Option::None;
+    }
+    let (_, bytes) = compact_streams(mark, ChunkSeq::new[u64](), le_bytes(in input, 1));
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes.as_slice());
+    let prog = read_prog(inout reader, in bytes.as_slice(), in ctx);
+    if reader.pos != bytes.len() {
+        return Option::None;
+    }
+    Option::Some((ctx, prog))
+}
+
+pub fn effect_free_expansion(in source: Str, captures: bool) -> bool {
+    let mut code = PRODUCED;
+    let l = match lowered_from_source(in source, inout code) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    if l.ctx.world.partial_ops.len() != 0 || l.ctx.world.overflow_ops.len() != 0 {
+        return false;
+    }
+    for fi in 0..l.ast.fns.len() {
+        let f = l.ast.function(fi);
+        let row = l.ctx.types.row(l.ctx.types.node(f.effects).r2);
+        if row.n != 0 || row.tail != 0 {
+            return false;
+        }
+    }
+    for i in 0..l.program.insts.len() {
+        let inst = l.program.inst(i);
+        if inst.fallible != 0 {
+            return false;
+        }
+        if captures
+            && (inst.op == Op::Read
+                || inst.op == Op::Write
+                || inst.op == Op::Project
+                || inst.op == Op::Call)
+        {
+            return false;
+        }
+        if inst.op == Op::Call {
+            let name = wrapping_u32(l.program.op(inst.a));
+            if l.ast.fn_index(name) >= l.ast.fns.len() {
+                return false;
+            }
+        } else if inst.op != Op::Const
+            && inst.op != Op::Unit
+            && inst.op != Op::Read
+            && inst.op != Op::Bind
+            && inst.op != Op::Write
+            && inst.op != Op::Unary
+            && inst.op != Op::Binary
+            && inst.op != Op::Tuple
+            && inst.op != Op::Data
+            && inst.op != Op::Project
+        {
+            return false;
+        }
+    }
+    true
 }

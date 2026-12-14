@@ -27,7 +27,7 @@ use @vesper/native-lib::{
     executable_object_batched, executable_plans_probe
 };
 use @vesper/stage2::{Lowered, profile_heap};
-use @vesper/native-lib::jit::{execute};
+use @vesper/native-lib::jit::{execute_bound};
 use @vesper-std/fs::{IoError, append_path, read_path, remove_staged, rename_path, write_path};
 
 // The object was written.
@@ -105,14 +105,18 @@ pub fn jit_package(
     in root: Slice[u8],
     in triple: Slice[u8],
     in entry: Slice[u8],
+    include_tests: bool,
     ast_optimize: bool,
-    optimize: bool
+    optimize: bool,
+    in symbols: Slice[u8],
+    in addresses: Slice[u64]
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[Cranelift]] {
     let os = target_os(in triple);
     let calls = stage2_entry_calls_input_with_optimizers(
         in root,
         in os.as_slice(),
         in entry,
+        include_tests,
         ast_optimize,
         optimize,
         false
@@ -132,7 +136,7 @@ pub fn jit_package(
         return (false, error);
     }
     let wire = calls_wire_bytes(in calls);
-    execute(in wire.as_slice(), in triple, in entry, optimize)
+    execute_bound(in wire.as_slice(), in triple, in entry, optimize, in symbols, in addresses)
 }
 
 fn put_word(inout r#out: ChunkSeq[u8], v: u64) {
@@ -147,8 +151,7 @@ fn put_bytes(inout r#out: ChunkSeq[u8], in b: Slice[u8]) {
 }
 
 // @vesper/native-lib's executable request (packages/vesper-native-lib
-// `executable_object`) over the calls input `calls`. The symbol must match
-// the chosen entry even when verifying a package's non-main JIT entry.
+// `executable_object`) over the calls input `calls`.
 pub fn request_of(
     in triple: Slice[u8],
     in calls: CallsInput,
@@ -185,23 +188,62 @@ pub fn request_of(
     q
 }
 
+// The CLI can verify an emitted file after the front-end heap is released.
+// Preserve its mandatory checks separately from the parking result.
+pub copy struct FileRequest {
+    pub reason: u64,
+    pub verified: bool,
+    pub foreign: bool,
+    pub canonical_nan: bool
+}
+
+pub fn park_entry_request(
+    in root: Slice[u8],
+    in triple: Slice[u8],
+    in object: Slice[u8],
+    in entry: Slice[u8],
+    keep_clif: bool,
+    emit: bool,
+    optimize: bool,
+    can_verify: bool
+) -> FileRequest eff [Ffi[StdFs]] {
+    let scratch = stage2_heap_mark();
+    let result = request_step(
+        in root,
+        in triple,
+        in object,
+        in entry,
+        false,
+        keep_clif,
+        emit,
+        optimize,
+        can_verify
+    );
+    if scratch != NO_HEAP_MARK {
+        stage2_heap_reset(scratch);
+    }
+    result
+}
+
 // The front end's step: the request (`OBJECT_BUILT`) or the front end's
 // error (`OBJECT_NO_CALLS`) at `object`, or `STEP_IO`.
 fn request_step(
     in root: Slice[u8],
     in triple: Slice[u8],
     in object: Slice[u8],
+    in entry: Slice[u8],
     profile: bool,
     keep_clif: bool,
     emit: bool,
-    optimize: bool
-) -> u64 eff [Ffi[StdFs]] {
+    optimize: bool,
+    can_verify: bool
+) -> FileRequest eff [Ffi[StdFs]] {
     let os = target_os(in triple);
     let mut calls = stage2_entry_calls_input(
         in root,
         in os.as_slice(),
         in triple,
-        in ENTRY.as_bytes(),
+        in entry,
         optimize,
         profile
     );
@@ -209,7 +251,21 @@ fn request_step(
     if emit && calls.declined == CALLS_OK {
         mark_emit_entry(inout calls);
     }
-    park_calls(in calls, in triple, in ENTRY.as_bytes(), in object, keep_clif, optimize)
+    let reason = park_calls(
+        in calls,
+        in triple,
+        in object,
+        in entry,
+        keep_clif,
+        optimize,
+        can_verify
+    );
+    FileRequest {
+        reason: reason,
+        verified: calls.verified,
+        foreign: calls.foreign,
+        canonical_nan: calls.det_float
+    }
 }
 
 // Keep the export and the task chosen by the front end in agreement.
@@ -217,18 +273,18 @@ fn request_step(
 pub fn park_calls(
     in calls: CallsInput,
     in triple: Slice[u8],
-    in entry: Slice[u8],
     in object: Slice[u8],
+    in entry: Slice[u8],
     keep_clif: bool,
-    optimize: bool
+    optimize: bool,
+    can_verify: bool
 ) -> u64 eff [Ffi[StdFs]] {
     // An empty input (no front end ran) declines too.
     if calls.declined != CALLS_OK || calls_wire_len(in calls) == 0 {
         return park(in object, in calls.err.as_slice(), OBJECT_NO_CALLS);
     }
-    // The Rust CLI verifies the capabilities the program names: that does
-    // not happen here yet.
-    if calls.verified {
+    // Object-only callers cannot publish a capability-bearing request.
+    if calls.verified && !can_verify {
         return park(in object, in NEEDS_VERIFIERS.as_bytes(), OBJECT_VERIFIERS);
     }
     // The plan covers the manifests' descriptors for the target the program
@@ -288,31 +344,6 @@ pub fn park_request_optimized(
     park_request_kept(in root, in triple, in object, false, false, false, optimize)
 }
 
-// `park_request_optimized` for `emit --emit object`: `main` is compiled as
-// it is written, where only `build` requires no arguments and an integer or
-// Unit result (@vesper/native-lib `declare_task`).
-pub fn park_request_emit(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in object: Slice[u8],
-    optimize: bool
-) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, false, true, optimize)
-}
-
-// `park_request` for a request that keeps the CLIF text, which
-// `clif_from_request` reads back, for `emit --emit clif` (any `main`, as
-// `park_request_emit`); the code is optimized unless `--no-opt` (`optimize`
-// false).
-pub fn park_request_clif(
-    in root: Slice[u8],
-    in triple: Slice[u8],
-    in object: Slice[u8],
-    optimize: bool
-) -> u64 eff [Ffi[StdFs]] {
-    park_request_kept(in root, in triple, in object, false, true, true, optimize)
-}
-
 pub fn park_request_profiled(
     in root: Slice[u8],
     in triple: Slice[u8],
@@ -332,7 +363,18 @@ fn park_request_kept(
     optimize: bool
 ) -> u64 eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
-    let reason = request_step(in root, in triple, in object, profile, keep_clif, emit, optimize);
+    let result = request_step(
+        in root,
+        in triple,
+        in object,
+        in ENTRY.as_bytes(),
+        profile,
+        keep_clif,
+        emit,
+        optimize,
+        false
+    );
+    let reason = result.reason;
     profile_heap(profile, in "request_before_heap_reset");
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
@@ -384,7 +426,7 @@ fn lowered_request_step(
     if calls.libraries.len() != 0 {
         return park(in object, in NEEDS_FOREIGN_SCHEMA.as_bytes(), OBJECT_FOREIGN);
     }
-    park_calls(in calls, in triple, in ENTRY.as_bytes(), in object, false, optimized)
+    park_calls(in calls, in triple, in object, in ENTRY.as_bytes(), false, OPTIMIZE, false)
 }
 
 // The text `park_request` parked at `object` (the front end's error after

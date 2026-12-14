@@ -1,16 +1,11 @@
-// The package assembly of the driver's package load (#1986): the Rust
-// loader reads the package graph (`packages::read_for_target`) and the
-// Vesper driver assembles it with `@vesper/check-names-packages`, as
-// `Loader::assemble` does. The result goes back to the Rust session as one
-// word stream, read by crates/vesper-hybrid/src/swap/assemble.rs:
+// Package assembly shared by the driver, call, lint and test engines.
+// The Vesper session reads this private stream in `dh_assembled`.
 //
-//   format        `assembled_format()`
-//   parse errors  the number of parse diagnostics in the graph's modules;
-//                 when it is not 0 the stream ends here (the Rust loader
-//                 loads such a graph, reporting them)
-//   modules       count; per module its file, then its renamed AST as the
-//                 `ast` section of `parse_words` (`put_ast_words` of
-//                 @vesper/ast's words.ves)
+//   format        ASSEMBLED_FORMAT
+//   status        ASSEMBLED_HERE or HANDED_BACK (no payload)
+//   modules       count; per module its file, the renamed AST in
+//                 `put_ast_words` format, and the row tail sites (count,
+//                 then source offsets indexed by effect row).
 //   sugar         count; per expanded sugar region of the modules, in
 //                 order (`Module::sugar_origins`): its expanded span, its
 //                 holes (count, then spans), its places (count, then span
@@ -37,16 +32,11 @@ use @vesper/ast::words::{put_ast_words};
 use @vesper/ast::lower::{lower_source};
 use @vesper-std/intern::{Interner, symbol_from_id};
 
-// The layout version of `assembled_words`; the Rust reader checks it.
-fn assembled_format() -> u64 {
-    2
-}
-
-// A stream the Rust reader takes for a graph with parse errors: the Rust
-// loader loads it again.
+// Version 3 preserves effect row locations without changing AST words
+// shared with the parser and HIR readers.
+pub const ASSEMBLED_FORMAT: u64 = 3;
 const HANDED_BACK: u64 = 1;
-// A stream of the graph's assembly.
-const ASSEMBLED_HERE: u64 = 0;
+pub const ASSEMBLED_HERE: u64 = 0;
 
 // The words of a diagnostic row (`AssemblyMetadata::diagnostic_rows`).
 const DIAGNOSTIC_ROW: u64 = 6;
@@ -222,7 +212,7 @@ pub fn assembled_words(in graph: Slice[u8]) -> ChunkSeq[u64] {
 // sugar regions are `sugar`. With `parse_errors`, the modules' parse
 // diagnostics are the loader's own (no sugar is left in a module that
 // has them) and come before the assembler's; else a graph with any goes
-// back to the Rust loader.
+// back to the caller without a payload.
 pub fn assembled_words_from(
     sink begun: Assembly,
     in graph: Slice[u8],
@@ -231,7 +221,7 @@ pub fn assembled_words_from(
 ) -> ChunkSeq[u64] {
     let mut a = begun;
     let mut o = ChunkSeq::new[u64]();
-    o.push(assembled_format());
+    o.push(ASSEMBLED_FORMAT);
     if assembly_parse_errors(in a) != 0 && !parse_errors {
         o.push(HANDED_BACK);
         return o;
@@ -246,6 +236,10 @@ pub fn assembled_words_from(
             Option::Some(m) => {
                 o.push(widen_u64(m.file));
                 put_ast_words(inout o, in m.ast);
+                o.push(m.ast.tail_sites.len());
+                for site in m.ast.tail_sites.as_slice() {
+                    o.push(widen_u64(site));
+                }
                 n = wrapping_add(n, 1);
             },
             Option::None => break,
@@ -254,7 +248,7 @@ pub fn assembled_words_from(
     let _ = o.try_set(at, n);
     if !put_sugar_origins(inout o, inout a, in sugar) {
         let mut back = ChunkSeq::new[u64]();
-        back.push(assembled_format());
+        back.push(ASSEMBLED_FORMAT);
         back.push(HANDED_BACK);
         return back;
     }

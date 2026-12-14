@@ -594,7 +594,7 @@ fn pow10(e: u64) -> f64 {
 }
 
 fn infinite(f: f64) -> bool {
-    (to_bits_f64(f) >> F64::ExponentShift) & F64::ExponentMask == F64::ExponentMask
+    ((to_bits_f64(f) >> F64::ExponentShift) & F64::ExponentMask) == F64::ExponentMask
 }
 
 fn signed(positive: bool, f: f64) -> u64 {
@@ -875,7 +875,7 @@ fn exact_odd(x: u64, m: u64, scale: i64) -> bool {
 // Rust's shortest digits round a halfway value up; zmij takes the even
 // candidate (see @vesper/lsp's encode.ves).
 fn even_tie(bits: u64, s: Shortest) -> Shortest {
-    if s.n == 0 || s.digits & 1 == 0 {
+    if s.n == 0 || (s.digits & 1) == 0 {
         return s;
     }
     let biased = (bits >> F64::ExponentShift) & F64::ExponentMask;
@@ -886,7 +886,7 @@ fn even_tie(bits: u64, s: Shortest) -> Shortest {
         e = wrapping_sub(wrapping_i64(biased), EXPONENT_BIAS);
     }
     loop {
-        if m & 1 == 1 {
+        if (m & 1) == 1 {
             break;
         }
         m = m >> 1;
@@ -933,7 +933,7 @@ fn put_zmij(inout t: ChunkSeq[u8], bits: u64) {
     if bits >> F64::SignShift == 1 {
         t.push(wrapping_u8(Ch::Minus));
     }
-    if bits & F64::MagnitudeMask == 0 {
+    if (bits & F64::MagnitudeMask) == 0 {
         put(inout t, "0.0");
         return;
     }
@@ -1129,12 +1129,19 @@ const TY_ENUM: u64 = 262144;
 const TY_VEC: u64 = 1048576;
 // A `Vec` of scalars from `TY_SEQ` (`ty_seq`).
 const TY_SEQ: u64 = 2097152;
+// String-keyed maps. The low bits encode the value's scalar, sequence,
+// enum or struct type. Nullable values use the Option tape convention.
+const TY_MAP: u64 = 4194304;
+const TY_MAP_OPTION: u64 = 8388608;
 
 // A field's flags.
 // `Option<T>`: `null` or an absent field is `None`.
 pub const FLAG_OPTION: u64 = 1;
 // `#[serde(default)]`.
 pub const FLAG_DEFAULT: u64 = 2;
+// A default supplied by the caller (e.g. nested Default or true). Emit
+// a presence word even though an explicit null still fails type checking.
+pub const FLAG_PRESENCE: u64 = 4;
 
 // The expected-type texts of the numbers.
 const EXPECT_U16: Str = "u16";
@@ -1146,6 +1153,7 @@ const EXPECT_USIZE: Str = "usize";
 const EXPECT_STRING: Str = "a string";
 const EXPECT_BOOL: Str = "a boolean";
 const EXPECT_SEQUENCE: Str = "a sequence";
+const EXPECT_MAP: Str = "a map";
 const EXPECT_STRUCT: Str = "struct ";
 const NO_NAME: Str = "";
 
@@ -1181,6 +1189,12 @@ pub fn ty_enum(id: u64) -> u64 {
 // A `Vec` of the scalar `ty` (`Vec<u64>`, `Vec<String>`).
 pub fn ty_seq(ty: u64) -> u64 {
     wrapping_add(TY_SEQ, ty)
+}
+
+// A map with string keys, retaining input order and duplicate entries
+// for the caller to collect according to its map's semantics.
+pub fn ty_map(ty: u64, nullable: bool) -> u64 {
+    wrapping_add(if nullable { TY_MAP_OPTION } else { TY_MAP }, ty)
 }
 
 // The structs a document is read as, and their fields in declaration
@@ -1308,7 +1322,7 @@ fn absent_ok(flags: u64) -> bool {
 
 // An absent field's words: `None`, or the default of a scalar or a `Vec`.
 fn push_absent(inout w: ChunkSeq[u64], ty: u64, flags: u64) {
-    if flags & FLAG_OPTION == 0 && (ty == TY_STRING || ty == TY_NAME) {
+    if flags & (FLAG_OPTION | FLAG_PRESENCE) == 0 && (ty == TY_STRING || ty == TY_NAME) {
         w.push(0);
     }
     w.push(0);
@@ -1436,7 +1450,7 @@ fn option(inout j: J, in t: Slice[u8]) -> u64 {
 
 // One value of field type `ty` onto the tape.
 fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool {
-    if flags & FLAG_OPTION != 0 {
+    if (flags & FLAG_OPTION) != 0 {
         let o = option(inout j, in t);
         if o == Opt::Failed {
             return false;
@@ -1446,6 +1460,14 @@ fn value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool
             return true;
         }
         j.words.push(1);
+    } else if (flags & FLAG_PRESENCE) != 0 {
+        j.words.push(1);
+    }
+    if ty >= TY_MAP_OPTION {
+        return map_value(inout j, in t, in s, wrapping_sub(ty, TY_MAP_OPTION), FLAG_OPTION);
+    }
+    if ty >= TY_MAP {
+        return map_value(inout j, in t, in s, wrapping_sub(ty, TY_MAP), 0);
     }
     if ty >= TY_SEQ {
         return scalar_seq_value(inout j, in t, in s, wrapping_sub(ty, TY_SEQ));
@@ -1722,6 +1744,36 @@ fn scalar_seq_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64) -> bool 
     true
 }
 
+// A count followed by pairs of string and value, just like a sequence
+// of two-field records. Read the key before the colon so errors keep
+// the same byte positions as the struct visitor.
+fn map_value(inout j: J, in t: Slice[u8], in s: Schema, ty: u64, flags: u64) -> bool {
+    if !open(inout j, in t, Ch::LBrace, EXPECT_MAP) {
+        return false;
+    }
+    let slot = j.words.len();
+    j.words.push(0);
+    let mut first = true;
+    let mut count: u64 = 0;
+    loop {
+        let step = next_key(inout j, in t, inout first);
+        if step == Next::Done {
+            break;
+        }
+        if step == Next::Failed
+            || !str_value(inout j, in t, false)
+            || !colon(inout j, in t)
+            || !value(inout j, in t, in s, ty, flags)
+        {
+            return map_failed(inout j, in t);
+        }
+        count = wrapping_add(count, 1);
+    }
+    eat(inout j);
+    j.words.try_set(slot, count);
+    true
+}
+
 // A `Vec` of structs of kind `k`: the count, then the elements.
 fn struct_seq_value(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
     if !open(inout j, in t, Ch::LBracket, EXPECT_SEQUENCE) {
@@ -1928,7 +1980,7 @@ fn struct_from_seq(inout j: J, in t: Slice[u8], in s: Schema, k: u64) -> bool {
             if !value(inout j, in t, in s, ty, flags) {
                 return seq_failed(inout j, in t);
             }
-        } else if flags & FLAG_DEFAULT != 0 {
+        } else if (flags & FLAG_DEFAULT) != 0 {
             push_absent(inout j.words, ty, flags);
         } else {
             j.msg.clear();

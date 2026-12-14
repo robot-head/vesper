@@ -207,6 +207,31 @@ fn a_user_region_dispatches_ordinary_clauses_even_for_a_builtin_operation_name()
 }
 
 #[test]
+fn matched_element_writes_reach_the_sequence() {
+    on_compiler_stack(|| {
+        let source = "fn bump(inout x: u64) { x = wrapping_add(x, 1); }
+fn main() -> u64 {
+    let mut values = ChunkSeq::new[u64]();
+    values.push(10);
+    values.push(41);
+    match values.try_get_mut(1) { Some(x) => bump(inout x), None => {} }
+    match values.pop() { Some(x) => x, None => 0 }
+}";
+        for program in [
+            source.to_owned(),
+            source.replace("try_get_mut(1)", "try_get_mut(0)"),
+            source.replace("try_get_mut(1)", "try_get_mut(2)"),
+            source.replace("Some(x) => bump(inout x)", "Some(_) => {}"),
+        ] {
+            let world = checked(&program).expect("element view fixture checks");
+            let expected = rust_answer(&world, false, DEFAULT_FUEL);
+            assert!(matches!(expected, Answer::Value(_)), "{expected:?}");
+            assert_eq!(vesper_answer(&program, DEFAULT_FUEL), expected, "{program}");
+        }
+    });
+}
+
+#[test]
 fn run_input_checks_effect_sites_from_the_selected_entry() {
     on_compiler_stack(check_selected_entry_sites);
 }

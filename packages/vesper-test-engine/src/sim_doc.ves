@@ -1,0 +1,286 @@
+// Only a validated linear device contract can suspend at the simulation
+// boundary. The evaluator owns language semantics, including local handlers.
+use @vesper/ast::{Ast, EffectNode, FnNode, TYPE_NAMED, list_at, list_len, none};
+use @vesper/cli-commands::{same};
+use @vesper/run::{
+    K_U64, M, STOP_CALL, STOP_DONE, STOP_ERROR, display, foreign_message, int_val, name_of,
+    resume_operation, task_begin, task_continue, task_start
+};
+use @vesper/driver-front::ir::{external_input};
+use @vesper/simpulse::{Ev};
+use @vesper/test-runner::util::{is_text, push_decimal};
+use super::doc_report::{Example};
+use super::options::{DEFAULT_FUEL};
+use super::sim_device::{
+    Host, Op, arity, bytes, call, devices, effect, finish, op_device, op_name, operation, start
+};
+use super::sim_journal::{simulation, state};
+use super::tests::{function_of, name_bytes};
+use super::words::{put_text, put_word};
+
+const PASS_IN: u8 = 0;
+const EFFECT_SEPARATOR: u8 = 0;
+const BAD_ARGUMENTS: Str = "simulated operations take u64 arguments";
+const DIVERGED: Str = "replayed simulation diverged from the recording";
+
+pub fn put_devices(inout input: ChunkSeq[u8], bits: u64) {
+    let selected = devices(bits);
+    put_word(inout input, selected.len());
+    for device in selected.as_slice() {
+        put_text(inout input, in effect(device).as_bytes());
+    }
+}
+
+fn is_u64(in ast: Ast, id: u32) -> bool {
+    let t = match ast.types.at(widen_u64(id)) {
+        Option::Some(t) => t,
+        Option::None => return false,
+    };
+    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+        return false;
+    }
+    let name = name_bytes(in ast, t.a);
+    is_text(in name.as_slice(), 0, name.len(), in "u64")
+}
+
+fn signature(in ast: Ast, f: FnNode, n: u64) -> bool {
+    if list_len(in ast, f.params) != n || !is_u64(in ast, f.result) {
+        return false;
+    }
+    let row = match ast.effects.at(widen_u64(f.effects)) {
+        Option::Some(r) => r,
+        Option::None => return false,
+    };
+    if row.tail != none() || list_len(in ast, row.instances) != 0 {
+        return false;
+    }
+    for i in 0..n {
+        let p = match ast.params.at(widen_u64(list_at(in ast, f.params, i))) {
+            Option::Some(p) => p,
+            Option::None => return false,
+        };
+        if p.pass != PASS_IN || !is_u64(in ast, p.ty) {
+            return false;
+        }
+    }
+    true
+}
+
+fn declaration(in ast: Ast, instance: EffectNode, bits: u64) -> Option[ChunkSeq[u8]] {
+    let name = name_bytes(in ast, instance.name);
+    let selected = devices(bits);
+    let mut device: u64 = 0;
+    for d in selected.as_slice() {
+        if is_text(in name.as_slice(), 0, name.len(), in effect(d)) {
+            device = d;
+        }
+    }
+    if device == 0 {
+        let mut msg = bytes(in "effect ");
+        msg.extend(in name.as_slice());
+        msg.extend(in " is not a simulated device declared by this doctest".as_bytes());
+        return Option::Some(msg);
+    }
+    for i in 0..ast.effect_decls.len() {
+        let decl = match ast.effect_decls.at(i) {
+            Option::Some(d) => d,
+            Option::None => continue,
+        };
+        if decl.name != instance.name {
+            continue;
+        }
+        if !decl.linear || list_len(in ast, decl.generics) != 0
+            || list_len(in ast, instance.args) != 0
+        {
+            let mut msg = bytes(in "simulated device ");
+            msg.extend(in name.as_slice());
+            msg.extend(in " must be a non-generic linear effect".as_bytes());
+            return Option::Some(msg);
+        }
+        for j in 0..list_len(in ast, decl.ops) {
+            let f = match ast.fns.at(widen_u64(list_at(in ast, decl.ops, j))) {
+                Option::Some(f) => f,
+                Option::None => return Option::Some(bytes(in "missing device operation")),
+            };
+            let method = name_bytes(in ast, f.name);
+            let mut msg = bytes(in effect(device));
+            msg.extend(in "::".as_bytes());
+            msg.extend(in method.as_slice());
+            let op = match operation(device, in method.as_slice()) {
+                Option::Some(op) => op,
+                Option::None => {
+                    msg.extend(in " is not a simulated operation".as_bytes());
+                    return Option::Some(msg);
+                },
+            };
+            if !signature(in ast, f, arity(op)) {
+                msg.extend(in " must take ".as_bytes());
+                push_decimal(inout msg, arity(op));
+                msg.extend(in " u64 argument(s) and return u64".as_bytes());
+                return Option::Some(msg);
+            }
+        }
+        return Option::None;
+    }
+    Option::Some(bytes(in "missing simulated device declaration"))
+}
+
+fn contract(in ast: Ast, in entry: Slice[u8], bits: u64) -> Option[ChunkSeq[u8]] {
+    for i in 0..ast.m_items.len() {
+        let f = match function_of(in ast, i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let name = name_bytes(in ast, f.name);
+        if !same(in entry, in name.as_slice()) {
+            continue;
+        }
+        let row = match ast.effects.at(widen_u64(f.effects)) {
+            Option::Some(row) => row,
+            Option::None => break,
+        };
+        if row.tail != none() {
+            return Option::Some(bytes(in "simulated entry requires a closed effect row"));
+        }
+        for j in 0..list_len(in ast, row.instances) {
+            let instance = match ast.effect_nodes.at(widen_u64(list_at(in ast, row.instances, j))) {
+                Option::Some(instance) => instance,
+                Option::None => return Option::Some(bytes(in "missing simulated effect")),
+            };
+            if let Option::Some(msg) = declaration(in ast, instance, bits) {
+                return Option::Some(msg);
+            }
+        }
+        return Option::None;
+    }
+    Option::Some(bytes(in "missing simulated entry"))
+}
+
+fn suspend(inout host: Host, in m: M) -> Result[u64, ChunkSeq[u8]] {
+    for op in 0..Op::End {
+        if name_of(in m, in effect(op_device(op)).as_bytes()) == m.foreign_effect
+            && name_of(in m, in op_name(op).as_bytes()) == m.foreign_op
+        {
+            if m.arg_vals.len() != arity(op) {
+                return Result::Err(bytes(in BAD_ARGUMENTS));
+            }
+            let mut a: u64 = 0;
+            let mut b: u64 = 0;
+            for i in 0..m.arg_vals.len() {
+                if let Option::Some(v) = m.arg_vals.try_get(i) {
+                    if v.tag != K_U64 {
+                        return Result::Err(bytes(in BAD_ARGUMENTS));
+                    }
+                    if i == 0 {
+                        a = v.payload;
+                    } else {
+                        b = v.payload;
+                    }
+                }
+            }
+            return call(inout host, op, a, b);
+        }
+    }
+    Result::Err(bytes(in "unexpected simulated operation"))
+}
+
+fn execute(
+    in input: Slice[u8],
+    in names: Slice[u8],
+    inout host: Host
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut m = task_begin(in input, in names);
+    let mut status = task_start(inout m);
+    loop {
+        if status == STOP_DONE {
+            if !finish(inout host) {
+                return Result::Err(bytes(in DIVERGED));
+            }
+            let mut result = ChunkSeq::new[u8]();
+            display(in m, m.ret_value, inout result, 0);
+            return Result::Ok(result);
+        }
+        if status == STOP_ERROR {
+            return Result::Err(foreign_message(in m));
+        }
+        if status != STOP_CALL {
+            break;
+        }
+        let result = suspend(inout host, in m)?;
+        resume_operation(inout m, int_val(K_U64, widen_i128(result)));
+        status = task_continue(inout m);
+    }
+    Result::Err(bytes(in "unsupported simulated execution"))
+}
+
+fn run(
+    in source: Str,
+    in ast: Ast,
+    seed: u64,
+    bits: u64,
+    runs: u64,
+    inout example: Example
+) -> Result[bool, ChunkSeq[u8]] {
+    if let Option::Some(message) = contract(in ast, in example.entry.as_slice(), bits) {
+        return Result::Err(message);
+    }
+    let entry = match String::from_utf8(in example.entry.as_slice()) {
+        Option::Some(e) => e,
+        Option::None => return Result::Err(bytes(in "missing simulated entry")),
+    };
+    let input = match external_input(in source, in entry.as_str(), DEFAULT_FUEL, true) {
+        Option::Some(input) => input,
+        Option::None => return Result::Err(bytes(in "could not lower simulated example")),
+    };
+    let selected = devices(bits);
+    let mut names = ChunkSeq::new[u8]();
+    for device in selected.as_slice() {
+        names.extend(in effect(device).as_bytes());
+        names.push(EFFECT_SEPARATOR);
+    }
+    let empty = ChunkSeq::new[Ev]();
+    let mut recording = start(seed, false, in empty.as_slice())?;
+    let value = execute(in input.as_slice(), in names.as_slice(), inout recording)?;
+    let outcome = state (in recording);
+    for _ in 1..runs {
+        let mut replay = start(seed, true, in recording.journal.as_slice())?;
+        let again = execute(in input.as_slice(), in names.as_slice(), inout replay)?;
+        let after = state (in replay);
+        if !same(in value.as_slice(), in again.as_slice())
+            || !same(in outcome.as_slice(), in after.as_slice())
+        {
+            return Result::Err(bytes(in DIVERGED));
+        }
+    }
+    example
+        .simulation = simulation(
+            seed,
+            bits,
+            runs,
+            in recording.journal.as_slice(),
+            in outcome.as_slice()
+        );
+    example.result = value;
+    Result::Ok(true)
+}
+
+pub fn simulate(
+    in source: Str,
+    in ast: Ast,
+    seed: u64,
+    bits: u64,
+    runs: u64,
+    inout example: Example
+) {
+    match run(in source, in ast, seed, bits, runs, inout example) {
+        Result::Ok(passed) => {
+            example.executed = true;
+            example.passed = passed;
+            example.message = bytes(in "simulated twice under SimPulse; journal replay matched");
+        },
+        Result::Err(why) => {
+            example.message = bytes(in "simulated execution failed: ");
+            example.message.extend(in why.as_slice());
+        },
+    }
+}
