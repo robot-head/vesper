@@ -282,18 +282,34 @@ mod port_differential {
             "ok_name",
             "_123",
         ];
+        let mut differences = 0u64;
         for s in cases {
-            assert_eq!(
-                c_ident(s),
-                c_ident_reference(s),
-                "c_ident mismatch for {s:?}"
-            );
-            assert_eq!(
-                parser::header(s),
-                parser::header_reference(s),
-                "header mismatch for {s:?}"
-            );
+            differences += u64::from(c_ident(s) != c_ident_reference(s));
+            differences += u64::from(parser::header(s) != parser::header_reference(s));
         }
+        // Every one- and two-byte string over the bytes that decide the verdicts.
+        let alphabet = [b'a', b'Z', b'0', b'_', b'-', b'.', b'/', b' ', 0x80];
+        let mut exhaustive = 0u64;
+        for first in alphabet {
+            for second in alphabet {
+                for bytes in [vec![first], vec![first, second]] {
+                    let Ok(s) = std::str::from_utf8(&bytes) else {
+                        continue;
+                    };
+                    exhaustive += 1;
+                    differences += u64::from(c_ident(s) != c_ident_reference(s));
+                    differences += u64::from(parser::header(s) != parser::header_reference(s));
+                }
+            }
+        }
+        println!(
+            "flip-gate differential differences={differences} cases={}",
+            cases.len() as u64 + exhaustive
+        );
+        assert_eq!(
+            differences, 0,
+            "c_ident or header differ from the Rust reference"
+        );
     }
 
     #[test]
@@ -317,13 +333,19 @@ mod port_differential {
             "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8 extra\n".to_owned(),
             huge,
         ];
+        let mut differences = 0u64;
         for out in &outputs {
-            assert_eq!(
-                desc.check_c_layout(out),
-                desc.check_c_layout_reference(out),
-                "check_c_layout mismatch for {out:?}"
-            );
+            differences +=
+                u64::from(desc.check_c_layout(out) != desc.check_c_layout_reference(out));
         }
+        println!(
+            "flip-gate differential differences={differences} cases={}",
+            outputs.len()
+        );
+        assert_eq!(
+            differences, 0,
+            "check_c_layout differs from the Rust reference"
+        );
     }
 
     #[test]
