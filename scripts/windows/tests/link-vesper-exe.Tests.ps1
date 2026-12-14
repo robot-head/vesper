@@ -32,6 +32,12 @@ BeforeAll {
         }
         Add-FakeTool Import-Module
         Add-FakeTool Enter-VsDevShell
+        Add-FakeTool 'clang.exe' {
+            param($Arguments)
+            Save-WorkDirectory $Arguments
+            $status = $Fake.Status[[IO.Path]::GetFileName($Arguments[-1])]
+            if ($status) { $global:LASTEXITCODE = $status }
+        }
         foreach ($name in 'cl.exe', 'ml64.exe') {
             Add-FakeTool (Get-MsvcTool $name) {
                 param($Arguments)
@@ -53,7 +59,11 @@ BeforeAll {
     function global:Save-WorkDirectory([string[]]$Arguments) {
         $compiled = @($Arguments | Where-Object { $_ -like '*package-object-*' })
         if ($compiled) {
-            $Fake.Work = Split-Path -Parent ($compiled[0] -replace '^/Fo')
+            $target = $compiled[0] -replace '^/Fo', ''
+            $Fake.Work = Split-Path -Parent $target
+            if (-not (Test-Path -LiteralPath $target)) {
+                [IO.File]::WriteAllText($target, '')
+            }
         }
     }
 
@@ -83,6 +93,9 @@ Describe 'link-vesper-exe.ps1' {
         [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/glue.c'), '')
         [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/stubs.asm'), '')
         [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/extra.obj'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/extra.o'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/gas.s'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/bad.cpp'), '')
         [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/my pkg/glue.c'), '')
         Push-Location -LiteralPath $TestDrive
         Add-Machine
@@ -108,7 +121,9 @@ Describe 'link-vesper-exe.ps1' {
             'lib C s',
             'obj packages/pkg/glue.c',
             'obj packages/pkg/stubs.asm',
-            'obj packages/pkg/extra.obj'
+            'obj packages/pkg/gas.s',
+            'obj packages/pkg/extra.obj',
+            'obj packages/pkg/extra.o'
         )
         $result.Failure | Should -BeNullOrEmpty
         $result.ExitCode | Should -Be 0
@@ -135,6 +150,9 @@ Describe 'link-vesper-exe.ps1' {
         (Get-FakeCall (Get-MsvcTool 'ml64.exe')).Arguments | Should -Be @(
             '/nologo', '/c', "/Fo$(Join-Path $work 'package-object-1.obj')", (Join-Path $script:Workspace 'packages/pkg/stubs.asm')
         )
+        (Get-FakeCall 'clang.exe').Arguments | Should -Be @(
+            '--target=x86_64-pc-windows-msvc', '-c', '-o', (Join-Path $work 'package-object-2.obj'), (Join-Path $script:Workspace 'packages/pkg/gas.s')
+        )
         (Get-FakeCall (Get-MsvcTool 'link.exe')).Arguments | Should -Be @(
             '/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF',
             "/OUT:$(Join-Path $TestDrive 'out/vesper.exe')",
@@ -142,10 +160,12 @@ Describe 'link-vesper-exe.ps1' {
             'foo.lib', 'bar.lib', 'C.lib',
             (Join-Path $work 'package-object-0.obj'),
             (Join-Path $work 'package-object-1.obj'),
+            (Join-Path $work 'package-object-2.obj'),
             (Join-Path $script:Workspace 'packages/pkg/extra.obj'),
+            (Join-Path $script:Workspace 'packages/pkg/extra.o'),
             'libcmt.lib', 'libucrt.lib', 'libvcruntime.lib', 'kernel32.lib'
         )
-        $Fake.LinkedInputs | Should -Be @($false, $false)
+        $Fake.LinkedInputs | Should -Be @($true, $true, $true)
         Test-Path -LiteralPath $work | Should -BeFalse
     }
 
@@ -194,7 +214,8 @@ Describe 'link-vesper-exe.ps1' {
     }
 
     It 'rejects a malformed plan line <Line>' -ForEach @(
-        @{ Line = 'Lib foo' }
+        @{ Line = 'Lib foo s' }
+        @{ Line = 'lib foo S' }
         @{ Line = 'Obj foo.obj' }
         @{ Line = 'dll foo' }
     ) {
@@ -238,5 +259,10 @@ Describe 'link-vesper-exe.ps1' {
     It 'rejects a plan with no package inputs' {
         $result = Invoke-Link @('lib c s')
         $result.Failure.Message | Should -BeExactly 'The CLI link plan has no package inputs.'
+    }
+
+    It 'rejects an unsupported package object extension' {
+        $result = Invoke-Link @('obj packages/pkg/bad.cpp')
+        $result.Failure.Message | Should -BeExactly 'unsupported package object: packages/pkg/bad.cpp'
     }
 }
