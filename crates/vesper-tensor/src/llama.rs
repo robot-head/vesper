@@ -24,15 +24,15 @@
 //! linearity rules.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::Error;
-use crate::attention::{AttentionMode, AttentionShape, kv, paged_gqa_attention_with};
+use crate::attention::{kv, paged_gqa_attention_with, AttentionMode, AttentionShape};
 use crate::gguf::{self, GgmlType, Gguf};
 use crate::kv::{KvConfig, KvFormat, KvPool, Sequence, TOKENS_PER_PAGE};
 use crate::ops::{add_assign, argmax, rms_norm, rope, rope_half, silu, swiglu_matvec_with};
-use crate::quant::{Matrix, WeightFormat, encode_bf16};
+use crate::quant::{encode_bf16, Matrix, WeightFormat};
 use crate::safetensors::{self, Dtype, SafeTensors};
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::simd::{DotAcc, Kernel};
+use crate::Error;
 
 pub const BOS: u32 = crate::tokenizer::BOS;
 pub const RMS_EPSILON: f32 = 1e-5;
@@ -368,16 +368,8 @@ impl Model {
             ),
             |_| Error::Overflow,
         )?)?;
-        let [
-            dim,
-            hidden_dim,
-            layers,
-            heads,
-            kv_heads,
-            vocab,
-            seq_len,
-            shared,
-        ] = d.map(|v| v as usize);
+        let [dim, hidden_dim, layers, heads, kv_heads, vocab, seq_len, shared] =
+            d.map(|v| v as usize);
         let config = Config::llama2c(
             dim,
             hidden_dim,
