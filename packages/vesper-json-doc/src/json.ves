@@ -3,7 +3,8 @@
 // error messages and positions, and its compact string writer.
 //
 // A parsed document is a node table. Node kinds: NULL, BOOL (`a` is 0 or
-// 1), NUMBER (`a` is 1 for a u64 and `b` its value), STRING (`a`, `b`:
+// 1), NUMBER (`a` is the numeric kind and `b` the unsigned magnitude of
+// an integer), STRING (`a`, `b`:
 // offset and length of the decoded bytes in `pool`), ARRAY (`a`, `b`:
 // offset and count of its element ids in `kids`) and OBJECT (`a`, `b`:
 // offset and count of its key and value id pairs in `kids`; keys are
@@ -20,6 +21,10 @@ use self::numbers::{U64_MAX_LAST_DIGIT, U64_MAX_TENTH, number_out_of_range};
 pub const NULL: u8 = 0;
 pub const BOOL: u8 = 1;
 pub const NUMBER: u8 = 2;
+const NUM_FLOAT: u64 = 0;
+const NUM_UNSIGNED: u64 = 1;
+const NUM_NEGATIVE: u64 = 2;
+const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 pub const STRING: u8 = 3;
 pub const ARRAY: u8 = 4;
 pub const OBJECT: u8 = 5;
@@ -239,9 +244,18 @@ fn number(inout doc: Doc, in text: Slice[u8], inout cursor: P, positive: bool, s
     if float && number_out_of_range(in text[start..cursor.pos]) {
         return fail(inout doc, OUT_OF_RANGE, cursor.pos);
     }
-    // A negative or fractional number is not a u64.
-    let is_u64 = positive && !float;
-    node(inout doc, NUMBER, if is_u64 { 1 } else { 0 }, significand)
+    // serde_json represents negative zero and integers outside its signed
+    // and unsigned ranges as floating-point values.
+    let numeric = if float {
+        NUM_FLOAT
+    } else if positive {
+        NUM_UNSIGNED
+    } else if significand != 0 && significand <= I64_MIN_MAGNITUDE {
+        NUM_NEGATIVE
+    } else {
+        NUM_FLOAT
+    };
+    node(inout doc, NUMBER, numeric, significand)
 }
 
 fn hex_digit(c: u8) -> u64 {
@@ -641,11 +655,28 @@ pub fn is_true(in doc: Doc, node_id: u64) -> bool {
 }
 
 pub fn u64_value(in doc: Doc, node_id: u64) -> Option[u64] {
-    if kind(in doc, node_id) == NUMBER && g64(in doc.a, node_id) == 1 {
+    if kind(in doc, node_id) == NUMBER && g64(in doc.a, node_id) == NUM_UNSIGNED {
         Option::Some(g64(in doc.b, node_id))
     } else {
         Option::None
     }
+}
+
+// serde_json's as_i64. Keep the magnitude unsigned until the final
+// conversion, including for the most negative representable integer.
+pub fn i64_value(in doc: Doc, node_id: u64) -> Option[i64] {
+    if kind(in doc, node_id) != NUMBER {
+        return Option::None;
+    }
+    let numeric = g64(in doc.a, node_id);
+    let magnitude = g64(in doc.b, node_id);
+    if numeric == NUM_NEGATIVE {
+        return Option::Some(wrapping_i64(wrapping_sub(0, magnitude)));
+    }
+    if numeric == NUM_UNSIGNED && magnitude < I64_MIN_MAGNITUDE {
+        return Option::Some(wrapping_i64(magnitude));
+    }
+    Option::None
 }
 
 // `as_u64`, or 0.
@@ -793,4 +824,47 @@ pub fn put_string(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
         }
     }
     r#out.push(QUOTE);
+}
+
+test {
+    fn test_signed_integer_boundaries() -> bool {
+        let text = "[-9223372036854775808,-1,0,9223372036854775807,9223372036854775808,18446744073709551615]";
+        let doc = parse(in text.as_bytes());
+        let a = root(in doc);
+        let min = item(in doc, a, 0);
+        let negative = item(in doc, a, 1);
+        let zero = item(in doc, a, 2);
+        let max = item(in doc, a, 3);
+        let high = item(in doc, a, 4);
+        let last = item(in doc, a, 5);
+        !failed(in doc)
+            && i64_value(in doc, min) == Option::Some(wrapping_i64(I64_MIN_MAGNITUDE))
+            && u64_value(in doc, min).is_none()
+            && i64_value(in doc, negative) == Option::Some(-1)
+            && u64_value(in doc, negative).is_none()
+            && i64_value(in doc, zero) == Option::Some(0)
+            && u64_value(in doc, zero) == Option::Some(0)
+            && i64_value(in doc, max) == Option::Some(9223372036854775807)
+            && i64_value(in doc, high).is_none()
+            && u64_value(in doc, high) == Option::Some(I64_MIN_MAGNITUDE)
+            && i64_value(in doc, last).is_none()
+            && u64_value(in doc, last) == Option::Some(18446744073709551615)
+    }
+
+    fn test_float_forms_are_not_integers() -> bool {
+        let doc = parse(
+            in "[-0,-9223372036854775809,18446744073709551616,1.0,-2.5,3e1]".as_bytes()
+        );
+        if failed(in doc) {
+            return false;
+        }
+        let a = root(in doc);
+        for i in 0..items(in doc, a) {
+            let id = item(in doc, a, i);
+            if i64_value(in doc, id).is_some() || u64_value(in doc, id).is_some() {
+                return false;
+            }
+        }
+        true
+    }
 }

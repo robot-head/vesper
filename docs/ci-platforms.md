@@ -116,17 +116,14 @@ every push to a pull request reruns its workflows. On 2026-11-21 that left 78
 runs queued and every Platforms run cancelled by the next push before it
 finished (#1321). To keep pull requests within the limit:
 
-- `Hybrid compiler` and the `Vesper ports` jobs (the compiler build and its
-  nine shards, about eleven Linux runners) run only on pushes to main, the
-  nightly schedule and manual runs, not on pull requests (#1479). Neither is
-  a required check, and Bazel builds and tests both crates on every pull
-  request.
+- The nine `Vesper ports` shards run on main, the nightly schedule and
+  maintainer dispatches (#1479). The separate hybrid workflow retired in #6955.
 - The narrow integration lanes (Kafka, lavapipe GPU, Ignis Vulkan, Aura GTK,
   QEMU vectors) are not triggered on pull requests by `Cargo.toml` or
   `Cargo.lock` alone; pushes to main still run them on those changes.
 - A push to main cancels the older main run of the same workflow, except
-  Platforms and `Hybrid compiler`: pull requests skip the port shards and the
-  hybrid job, so their main runs must finish. They run one at a time on main,
+  Platforms. Pull requests skip the port shards, so their main runs must
+  finish. They run one at a time on main,
   and a burst of merges waits as a single newest run (#1479). A maintainer
   who wants a pull request's port shards before it merges can dispatch
   Platforms on its branch with profile `pr` and `pull_request` left empty;
@@ -136,11 +133,9 @@ finished (#1321). To keep pull requests within the limit:
   a second macOS job. On 2026-11-25 twelve of the fifteen Platforms runs
   queued for a macOS runner were hand dispatches, three of them for one
   branch.
-- `Hybrid compiler` runs its nine divergent rebuilds (the checks that its
-  harnesses catch a wrong layout, parse, IR check, inliner, optimizers, trait
-  pass, doc pages or stack bound) on Linux only. The harnesses are the same
-  code on every host; macOS and Windows still build the hybrid and run its
-  tests, the CLI suites included.
+- [Windows CLI](../.github/workflows/windows-vesper-cli.yml) builds the Stage 2
+  object on Linux. Windows links the object and runs the resulting compiler,
+  its native examples and the wrapper smoke test.
 - The merge gate (`.github/actions/merge-gate`, `aspect ci merge-gate`)
   enforces the project rule that pull requests which cannot merge yet get no
   CI: when a pull request's base is not main, its branch carries another open
@@ -233,10 +228,10 @@ runs nightly in `self-host-scheduled.yml` (it outgrew an hour of its own, even w
 `_SELF_HOST_PART6`) as `Self-host differentials 6`, the `lsp_*`, `native_*` and
 `place_ir*` ones (tagged `self_host_part5`, by `_SELF_HOST_PART5`) as
 `Self-host differentials 5` (part 4 is the nightly, so the numbers skip it), and
-the rest as `Self-host differentials`, each on its own runner. The tests of `crates/vesper-hybrid` and
-`crates/vesper-cli-tests` (tag `hybrid_tests`) run as `Hybrid driver tests`: they
-wait for the `hybrid_driver` compile and were the tail that took `Test all
-targets` past the hour (#5809). `crates/vesper-aura-gtk` runs as `Aura GTK
+the rest as `Self-host differentials`, each on its own runner. The
+`crates/vesper-cli-tests` suite still uses the historical tag `hybrid_tests`
+and job name `Hybrid driver tests`. It runs against the Stage 2 compiler.
+`crates/vesper-aura-gtk` runs as `Aura GTK
 tests`: Bazel builds GTK 4 from source for it, which was 25 minutes of tail
 after every other test of `Test all targets` had finished, so that check leaves
 the crate out. The self-host checks print every
@@ -245,19 +240,13 @@ by moving prefixes between `_SELF_HOST_PART2`, `_SELF_HOST_PART3`,
 `_SELF_HOST_PART4`, `_SELF_HOST_PART5` and `_SELF_HOST_PART6`. The Stage 2 port builder
 differential (`test/stage2_builder`, tagged `stage2_builder`) alone ran past 50
 minutes, so its six shards run as `Stage 2 builder differentials` and
-`Test all targets` leaves them out (#5809). That check skips `hybrid_driver`
-(`VESPER_PORT_SKIP`), whose two Stage 2 builds (the gate builds each port twice
-and compares them, with no Rust compiler, S5 of #6801) take about an hour or
-more together; `stage2-builder-scheduled.yml` runs it nightly (#6318). The Stage 2 gate
+`Test all targets` leaves them out (#5809). The Stage 2 gate
 (`crates/vesper-stage2-gate`, tag `stage2_gate`) runs as `Stage 2 gate tests`,
 its `seed_runner` (tag `stage2_runner`) as `Stage 2 runner tests`, and the port
 harness's `stage2_executable` (tag `stage2_executable`) as `Stage 2 executable
 test`: their memory reservations ran them one at a time after the rest of `Test
 all targets` and took it past the hour, and each of the two long runs needs most
-of an hour on its own runner. The one Rust compile that outgrows
-a BuildBuddy executor, `hybrid_driver` (about 11 GB resident), is built in each
-check's own VM (`heavy` in `vesper_port_object`), where it used to be killed
-on the executors. `Test all targets` downloads remote outputs as local actions need
+of an hour on its own runner. `Test all targets` downloads remote outputs as local actions need
 them and excludes the Bazel test targets tagged `lean_replay` from its
 build and test selection. `Native and acceptance
 scripts` runs the acceptance scripts, the Lean model audit and, when
@@ -293,16 +282,6 @@ left, and the cap killed Native (#5893). They link and compare a prebuilt
 object, so they take seconds.
 Draft pull requests don't start the BuildBuddy checks (`skip_drafts`); marking
 one ready does.
-
-A `heavy` Vesper object (`hybrid_driver`, a 12 GiB compile of about 1000 s) is
-built once, in the exec configuration, and forwarded by `vesper_exec_object`
-(`tools/bazel/vesper_port.bzl`). The Cargo build script of `vesper-hybrid` needs
-it there, and the binary and tests need it in the target configuration, so
-before #5901 "Test all targets" compiled it twice, one after the other: the
-18 GiB local budget fits one 12 GiB action at a time.
-The divergent `hybrid_driver` object, a second such compile that no test reads, is
-tagged `hybrid_tests` and built by `//crates/vesper-hybrid:divergent_objects_build`
-in "Hybrid driver tests", so "Test all targets" does not build it (#5905).
 
 The Lean replay has a BuildBuddy check of its own, "Lean replay" (#6216): the
 model validation (`ci check-lean-models`), the certificate replays and the Lean

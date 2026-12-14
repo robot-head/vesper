@@ -1,0 +1,296 @@
+// Package metadata and the cross-file index of doc_commands::generate_package.
+// File reports stay in filesystem path order. Search entries and ceiling
+// violations are sorted by the byte order of their qualified names.
+use @vesper/doc::{pretty_json};
+use @vesper/check-data::util::{copy_seq, stage2_heap_mark, stage2_heap_reset};
+use @vesper/json-doc::json::{field, item, items, parse, put_str_of, root};
+use @vesper/manifest-core::{parse_manifest};
+use self::emit::{
+    JSON_COMMA, JSON_OPEN_BRACKET, JSON_CLOSE_BRACKET, bytes_less, push_word, put, put_json_string
+};
+use self::sets::{put_set_strings, set_add, set_has, set_union};
+use self::preflight::{extend_range};
+
+pub const PACKAGE_FACTOR: u64 = 16;
+pub const MANIFEST_LIMIT: u64 = 65536;
+pub const INDEX_START: Str = "{\"format\":\"vesper-codex-search\",\"version\":2,\"entries\":[";
+pub const INDEX_END: Str = "],\"unsupported\":[]}";
+const OUTPUT_FACTOR: u64 = 4;
+pub const RESULT_OK: u8 = 0;
+const HEX_DIGITS: Str = "0123456789ABCDEF";
+const URL_SAFE: Str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/";
+const PERCENT: u8 = 37;
+const NIBBLE: u8 = 4;
+const LOW_BITS: u8 = 15;
+const NAME_END: u8 = 0;
+
+copy struct Entry {
+    start: u64,
+    path_end: u64,
+    effects_end: u64,
+    end: u64
+}
+
+pub struct PackageReport {
+    name: ChunkSeq[u8],
+    manifest: bool,
+    ceiling: ChunkSeq[u8],
+    effects: ChunkSeq[u8],
+    file: ChunkSeq[u8],
+    href: ChunkSeq[u8],
+    data: ChunkSeq[u8],
+    entries: ChunkSeq[Entry],
+    nodes: u64,
+    pure: bool,
+    linear: bool,
+    abortable: bool
+}
+
+pub fn package_new() -> PackageReport {
+    PackageReport {
+        name: ChunkSeq::new[u8](),
+        manifest: false,
+        ceiling: ChunkSeq::new[u8](),
+        effects: ChunkSeq::new[u8](),
+        file: ChunkSeq::new[u8](),
+        href: ChunkSeq::new[u8](),
+        data: ChunkSeq::new[u8](),
+        entries: ChunkSeq::new[Entry](),
+        nodes: 0,
+        pure: true,
+        linear: true,
+        abortable: true
+    }
+}
+
+// Reclaim parser and checker scratch between complete file reports.
+// The manifest was read before the mark. Only the compact file bytes,
+// qualified search entries and accumulated capability names survive.
+const FILE_SCRATCH_BYTES: u64 = 268435456;
+
+fn keep_index(inout p: PackageReport, inout files: ChunkSeq[u8]) {
+    let mut entries = ChunkSeq::with_capacity[Entry](p.entries.len());
+    for e in p.entries.as_slice() {
+        entries.push(Entry {
+            start: e.start,
+            path_end: e.path_end,
+            effects_end: e.effects_end,
+            end: e.end
+        });
+    }
+    p.entries = entries;
+    p.data = copy_seq(in p.data);
+    p.effects = copy_seq(in p.effects);
+    p.file = ChunkSeq::new[u8]();
+    p.href = ChunkSeq::new[u8]();
+    files = copy_seq(in files);
+}
+
+pub fn finish_file(inout p: PackageReport, inout files: ChunkSeq[u8], mark: u64) {
+    let top = stage2_heap_mark();
+    if mark == 0 || top <= mark || wrapping_sub(top, mark) < FILE_SCRATCH_BYTES {
+        return;
+    }
+    keep_index(inout p, inout files);
+    if wrapping_sub(stage2_heap_mark(), top) <= wrapping_sub(top, mark) {
+        stage2_heap_reset(mark);
+        keep_index(inout p, inout files);
+    }
+}
+
+pub fn read_manifest(inout p: PackageReport, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut json = ChunkSeq::new[u8]();
+    let mut errors = ChunkSeq::new[u8]();
+    let mut message = ChunkSeq::new[u8]();
+    if !parse_manifest(in bytes, inout json, inout errors) {
+        let d = parse(in errors.as_slice());
+        put(inout message, in "Loom.toml: ");
+        put_str_of(inout message, in d, field(in d, item(in d, root(in d), 0), in "message"));
+        return message;
+    }
+    let d = parse(in json.as_slice());
+    let pkg = field(in d, root(in d), in "package");
+    p.manifest = true;
+    put_str_of(inout p.name, in d, field(in d, pkg, in "name"));
+    let ceiling = field(in d, pkg, in "capability_ceiling");
+    for i in 0..items(in d, ceiling) {
+        let mut text = ChunkSeq::new[u8]();
+        put_str_of(inout text, in d, item(in d, ceiling, i));
+        set_add(inout p.ceiling, in text.as_slice());
+    }
+    message
+}
+
+fn safe(c: u8) -> bool {
+    for byte in URL_SAFE.as_bytes() {
+        if byte == c {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn select_file(inout p: PackageReport, sink path: ChunkSeq[u8]) {
+    p.file = path;
+    p.href.clear();
+    put(inout p.href, in "files/");
+    let digits = HEX_DIGITS.as_bytes();
+    for c in p.file.as_slice() {
+        if safe(c) {
+            p.href.push(c);
+        } else {
+            p.href.push(PERCENT);
+            p.href.push(digits.try_get(widen_u64(c >> NIBBLE)).unwrap_or(0));
+            p.href.push(digits.try_get(widen_u64(c & LOW_BITS)).unwrap_or(0));
+        }
+    }
+    put(inout p.href, in ".html");
+}
+
+pub fn qualified(in p: PackageReport, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in p.file.as_slice());
+    put(inout path, in "::");
+    path.extend(in name);
+    path
+}
+
+pub fn add_entry(
+    inout p: PackageReport,
+    in path: Slice[u8],
+    in effects: Slice[u8],
+    in json: Slice[u8],
+    nodes: u64,
+    linear: bool,
+    abortable: bool
+) {
+    p.nodes = wrapping_add(p.nodes, nodes);
+    p.pure = p.pure && effects.len() == 0;
+    p.linear = p.linear && linear;
+    p.abortable = p.abortable && abortable;
+    set_union(inout p.effects, in effects);
+    let start = p.data.len();
+    p.data.extend(in path);
+    let path_end = p.data.len();
+    p.data.extend(in effects);
+    let effects_end = p.data.len();
+    p.data.extend(in json);
+    let entry = Entry {
+        start: start,
+        path_end: path_end,
+        effects_end: effects_end,
+        end: p.data.len()
+    };
+    // Most entries are already in order, since functions within one
+    // source are emitted in name order.
+    let mut i = p.entries.len();
+    p.entries.push(entry);
+    while i > 0 {
+        let previous = wrapping_sub(i, 1);
+        let before = p.entries.try_get(previous).unwrap_or(entry);
+        if !bytes_less(in path, in p.data[before.start..before.path_end]) {
+            break;
+        }
+        let _ = p.entries.try_set(i, before);
+        i = previous;
+    }
+    let _ = p.entries.try_set(i, entry);
+}
+
+fn put_ceiling(inout o: ChunkSeq[u8], in p: PackageReport) {
+    if p.manifest {
+        o.push(JSON_OPEN_BRACKET);
+        put_set_strings(inout o, in p.ceiling.as_slice());
+        o.push(JSON_CLOSE_BRACKET);
+    } else {
+        put(inout o, in "null");
+    }
+}
+
+fn put_outside(inout o: ChunkSeq[u8], in p: PackageReport) {
+    if !p.manifest {
+        return;
+    }
+    let mut comma = false;
+    for e in p.entries.as_slice() {
+        let mut start = e.path_end;
+        for k in e.path_end..e.effects_end {
+            if p.data.try_get(k).unwrap_or(NAME_END) != NAME_END {
+                continue;
+            }
+            if !set_has(in p.ceiling.as_slice(), in p.data[start..k]) {
+                if comma {
+                    o.push(JSON_COMMA);
+                }
+                comma = true;
+                o.push(JSON_OPEN_BRACKET);
+                put_json_string(inout o, in p.data[e.start..e.path_end]);
+                o.push(JSON_COMMA);
+                put_json_string(inout o, in p.data[start..k]);
+                o.push(JSON_CLOSE_BRACKET);
+            }
+            start = wrapping_add(k, 1);
+        }
+    }
+}
+
+pub fn finish_package(
+    in p: PackageReport,
+    in files: Slice[u8],
+    max_output: u64
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut o = ChunkSeq::new[u8]();
+    push_word(inout o, wrapping_mul(OUTPUT_FACTOR, max_output));
+    put(inout o, in "{\"schema_version\":1,\"status\":\"valid\",\"package\":{\"name\":");
+    if p.manifest {
+        put_json_string(inout o, in p.name.as_slice());
+        put(inout o, in ",\"manifest\":true");
+    } else {
+        put(inout o, in "\"(no Loom.toml)\",\"manifest\":false");
+    }
+    put(inout o, in ",\"capability_ceiling\":");
+    put_ceiling(inout o, in p);
+    put(inout o, in "},\"files\":[");
+    o.extend(in files);
+    put(inout o, in "],\"capabilities\":{\"ceiling\":");
+    put_ceiling(inout o, in p);
+    put(inout o, in ",\"effects\":[");
+    put_set_strings(inout o, in p.effects.as_slice());
+    put(inout o, in "],\"badges\":[");
+    // The file engine admits closed rows without Alloc. Its four
+    // possible badges intersect across every documented function.
+    if p.entries.len() != 0 {
+        if p.pure {
+            put(inout o, in "\"pure\",");
+        }
+        put(inout o, in "\"zero_alloc\"");
+        if p.linear {
+            put(inout o, in ",\"uncancellable_linear_io\"");
+        }
+        if p.abortable {
+            put(inout o, in ",\"abortable_checkpoint\"");
+        }
+    }
+    put(inout o, in "],\"outside_ceiling\":[");
+    put_outside(inout o, in p);
+    put(inout o, in "],\"undetermined\":[]},\"proof_audits\":[],\"search_index\":");
+    put(inout o, in INDEX_START);
+    let mut comma = false;
+    for e in p.entries.as_slice() {
+        if comma {
+            o.push(JSON_COMMA);
+        }
+        comma = true;
+        o.extend(in p.data[e.effects_end..e.end]);
+    }
+    put(inout o, in INDEX_END);
+    put(inout o, in ",\"certificates\":[]}");
+    let result = pretty_json(in o.as_slice());
+    let mut text = ChunkSeq::new[u8]();
+    extend_range(inout text, in result.as_slice(), 1, result.len());
+    if result.try_get(0).unwrap_or(1) == RESULT_OK {
+        Result::Ok(text)
+    } else {
+        Result::Err(text)
+    }
+}

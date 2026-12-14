@@ -1,0 +1,181 @@
+// Render the journal committed by SimPulse and the device observations
+// separately. A replay consumes its input journal without emitting events.
+use @vesper/simpulse::{Ev, EvKind, kernel_now_ns};
+use @vesper/test-runner::util::{push_decimal};
+use super::sim_device::{Event, Host, TWO_ARGS, arity, device_name, devices, op_device, op_name};
+
+const JOURNAL_VERSION: u64 = 1;
+const SIM_SEMANTICS: Str = "vesper.codex.sim/1";
+
+fn put(inout buf: ChunkSeq[u8], in s: Str) {
+    buf.extend(in s.as_bytes());
+}
+
+fn event_name(kind: u64) -> Str {
+    match kind {
+        EvKind::Spawn => "Spawn",
+        EvKind::Dispatch => "Dispatch",
+        EvKind::Sleep => "Sleep",
+        EvKind::SubmitIo => "SubmitIo",
+        EvKind::ClockAdvance => "ClockAdvance",
+        EvKind::TimerElapsed => "TimerElapsed",
+        EvKind::IoCompleted => "IoCompleted",
+        EvKind::Finish => "Finish",
+        _ => "",
+    }
+}
+
+fn journal_event(inout buf: ChunkSeq[u8], ev: Ev) {
+    put(inout buf, in "{\"");
+    put(inout buf, in event_name(ev.kind));
+    put(inout buf, in "\":{");
+    if ev.kind == EvKind::ClockAdvance {
+        put(inout buf, in "\"from_ns\":");
+        push_decimal(inout buf, ev.a);
+        put(inout buf, in ",\"to_ns\":");
+        push_decimal(inout buf, ev.b);
+    } else {
+        if ev.kind != EvKind::Sleep && ev.kind != EvKind::SubmitIo {
+            put(inout buf, in "\"at_ns\":");
+            push_decimal(inout buf, ev.a);
+            put(inout buf, in ",");
+        }
+        if ev.completion != 0 {
+            put(inout buf, in "\"completion\":");
+            push_decimal(inout buf, ev.completion);
+            put(inout buf, in ",");
+        }
+        if ev.kind == EvKind::Dispatch {
+            put(inout buf, in "\"round\":");
+            push_decimal(inout buf, ev.b);
+            put(inout buf, in ",");
+        }
+        if ev.kind == EvKind::Sleep {
+            put(inout buf, in "\"deadline_ns\":");
+            push_decimal(inout buf, ev.a);
+            put(inout buf, in ",");
+        }
+        // A device wait schedules a successful, one-word I/O completion.
+        if ev.kind == EvKind::SubmitIo || ev.kind == EvKind::IoCompleted {
+            if ev.kind == EvKind::SubmitIo {
+                put(inout buf, in "\"scheduled\":[");
+                push_decimal(inout buf, ev.a);
+                put(inout buf, in ",");
+            } else {
+                put(inout buf, in "\"result\":");
+            }
+            put(inout buf, in "{\"Success\":{\"bytes\":");
+            push_decimal(inout buf, ev.rv);
+            put(inout buf, in "}}");
+            if ev.kind == EvKind::SubmitIo {
+                put(inout buf, in "]");
+            }
+            put(inout buf, in ",");
+        }
+        put(inout buf, in "\"task\":");
+        push_decimal(inout buf, ev.task);
+    }
+    put(inout buf, in "}}");
+}
+
+fn observation(inout buf: ChunkSeq[u8], e: Event) {
+    put(inout buf, in "{\"arguments\":[");
+    let n = arity(e.op);
+    if n != 0 {
+        push_decimal(inout buf, e.first);
+    }
+    if n == TWO_ARGS {
+        put(inout buf, in ",");
+        push_decimal(inout buf, e.second);
+    }
+    put(inout buf, in "],\"at_ns\":");
+    push_decimal(inout buf, e.at);
+    put(inout buf, in ",\"completed_ns\":");
+    push_decimal(inout buf, e.completed);
+    put(inout buf, in ",\"device\":\"");
+    put(inout buf, in device_name(op_device(e.op)));
+    put(inout buf, in "\",\"operation\":\"");
+    put(inout buf, in op_name(e.op));
+    put(inout buf, in "\",\"result\":");
+    push_decimal(inout buf, e.result);
+    put(inout buf, in "}");
+}
+
+// Compare every part of the external device state, including the events
+// which do not park a task and therefore do not occur in the journal.
+pub fn state (in host: Host) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    put(inout buf, in "\"durable_blocks\":{");
+    let mut first = true;
+    for block in host.durable.as_slice() {
+        if !first {
+            put(inout buf, in ",");
+        }
+        first = false;
+        put(inout buf, in "\"");
+        push_decimal(inout buf, block.key);
+        put(inout buf, in "\":");
+        push_decimal(inout buf, block.value);
+    }
+    put(inout buf, in "},\"events\":[");
+    first = true;
+    for e in host.events.as_slice() {
+        if !first {
+            put(inout buf, in ",");
+        }
+        first = false;
+        observation(inout buf, e);
+    }
+    put(inout buf, in "],\"final_ns\":");
+    push_decimal(inout buf, kernel_now_ns(in host.kernel));
+    put(inout buf, in ",\"undelivered_messages\":");
+    push_decimal(inout buf, host.pending);
+    buf
+}
+
+pub fn simulation(
+    seed: u64,
+    bits: u64,
+    runs: u64,
+    in journal: Slice[Ev],
+    in outcome: Slice[u8]
+) -> ChunkSeq[u8] {
+    let mut buf = ChunkSeq::new[u8]();
+    put(inout buf, in "{\"outcome\":{");
+    buf.extend(in outcome);
+    put(inout buf, in ",\"journal\":{\"events\":[");
+    let mut first = true;
+    for ev in journal {
+        if !first {
+            put(inout buf, in ",");
+        }
+        first = false;
+        journal_event(inout buf, ev);
+    }
+    put(inout buf, in "],\"seed\":");
+    push_decimal(inout buf, seed);
+    put(inout buf, in ",\"version\":");
+    push_decimal(inout buf, JOURNAL_VERSION);
+    put(inout buf, in "},\"seed\":");
+    push_decimal(inout buf, seed);
+    put(inout buf, in ",\"semantics\":\"");
+    put(inout buf, in SIM_SEMANTICS);
+    put(inout buf, in "\"},\"replayed\":true,\"runs\":");
+    push_decimal(inout buf, runs);
+    put(inout buf, in ",\"spec\":{\"devices\":[");
+    first = true;
+    let selected = devices(bits);
+    for device in selected.as_slice() {
+        if !first {
+            put(inout buf, in ",");
+        }
+        first = false;
+        put(inout buf, in "\"");
+        put(inout buf, in device_name(device));
+        put(inout buf, in "\"");
+    }
+    put(inout buf, in "],\"seed\":");
+    push_decimal(inout buf, seed);
+    put(inout buf, in "}}");
+    buf
+}

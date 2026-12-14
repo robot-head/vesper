@@ -561,6 +561,7 @@ fn rust_open(uri: &str, version: i64, text: &str, flags: u64) -> Vec<String> {
 #[derive(Default)]
 struct Publications {
     checked: usize,
+    parse: usize,
     semantic: usize,
     with_related: usize,
     with_help: usize,
@@ -615,6 +616,7 @@ impl Publications {
                 assert_eq!(rust.len(), 1, "extra frames for {uri:?}");
                 match status.as_str() {
                     "checked" => self.checked += 1,
+                    "parse_error" => self.parse += 1,
                     "semantic_error" => {
                         self.semantic += 1;
                         self.with_related += usize::from(expected.contains("relatedInformation"));
@@ -733,9 +735,10 @@ fn publish_diagnostics_matches_rust() {
         }
     }
     eprintln!(
-        "published {} checked and {} semantic ({} with related, {} with help); declined {:?}; \
+        "published {} checked, {} parse and {} semantic ({} with related, {} with help); declined {:?}; \
          refused by Rust {}; {} documents where the Vesper checker's diagnostics differ",
         seen.checked,
+        seen.parse,
         seen.semantic,
         seen.with_related,
         seen.with_help,
@@ -758,6 +761,48 @@ fn publish_diagnostics_matches_rust() {
         "{} documents where the checker differs",
         seen.checker_differs.len()
     );
+}
+
+/// A damaged header has strict errors for navigation, a recovery publication,
+/// and no Lens view. Both replies must survive UTF-16 and URI escaping.
+#[test]
+fn damaged_header_matches_rust() {
+    use serde_json::json;
+
+    let uri = "untitled:stdio/🦀";
+    for text in ["fn broken(", "// 😀\r\nfn broken("] {
+        let docs = [Open {
+            uri,
+            version: 1,
+            text,
+        }];
+        for flags in FLAG_SETS {
+            let actual = vesper_publish(uri, 1, text, flags).expect("parse publication");
+            let expected = rust_open(uri, 1, text, flags);
+            assert_eq!(vec![format!("{PUBLISH_PREFIX}{actual}}}")], expected);
+        }
+        let position = json!({"line":text.lines().count() - 1, "character":3});
+        for (method, params) in [
+            (
+                "textDocument/hover",
+                json!({"textDocument":{"uri":uri},"position":position}),
+            ),
+            (
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+            ),
+            ("vesper/signatureSearch", json!({})),
+            ("vesper/signatureSearch", json!({"query":false})),
+        ] {
+            let expected = rust_request(json!({}), &docs, method, params.clone());
+            assert!(matches!(expected, Reply::Error(_)));
+            assert_eq!(
+                vesper_request(0, &docs, method, params),
+                expected,
+                "{text:?} {method}"
+            );
+        }
+    }
 }
 
 /// The constants `publish.ves` mirrors from Rust.
@@ -841,6 +886,15 @@ fn rust_session(
     docs: &[Open],
     requests: &[(&str, serde_json::Value)],
 ) -> Vec<Reply> {
+    rust_session_after(capabilities, docs, &[], requests)
+}
+
+fn rust_session_after(
+    capabilities: serde_json::Value,
+    docs: &[Open],
+    changes: &[Open],
+    requests: &[(&str, serde_json::Value)],
+) -> Vec<Reply> {
     use serde_json::json;
     let config = vesper::lsp::LensConfig {
         auditor: None,
@@ -859,6 +913,13 @@ fn rust_session(
         let (_, _, error) = engine.frame(&message(json!({"jsonrpc":"2.0",
             "method":"textDocument/didOpen",
             "params":{"textDocument":{"uri":d.uri,"version":d.version,"text":d.text}}})));
+        assert!(error.is_empty(), "{error}");
+    }
+    for d in changes {
+        let (_, _, error) = engine.frame(&message(json!({"jsonrpc":"2.0",
+            "method":"textDocument/didChange",
+            "params":{"textDocument":{"uri":d.uri,"version":d.version},
+                "contentChanges":[{"text":d.text}]}})));
         assert!(error.is_empty(), "{error}");
     }
     let mut replies = Vec::new();
@@ -897,6 +958,134 @@ fn vesper_request(flags: u64, docs: &[Open], method: &str, params: serde_json::V
     vesper_request_in(flags, docs, &[], method, params).0
 }
 
+#[test]
+fn macro_previews_match_rust() {
+    use serde_json::json;
+
+    const METHOD: &str = "vesper/macroPreview";
+    const URI: &str = "untitled:unsaved-λ.ves";
+    const VERSION: i64 = 7;
+    let preview = json!({"textDocument":{"uri":URI,"version":VERSION}});
+    let sources = [
+        include_str!("fixtures/macro_preview/repeated.ves"),
+        include_str!("fixtures/macro_preview/helper_pure.ves"),
+        include_str!("fixtures/macro_preview/helper_fallible.ves"),
+        include_str!("fixtures/macro_preview/linear_duplicate.ves"),
+        include_str!("fixtures/macro_preview/malformed.ves"),
+        include_str!("fixtures/source_macro_tuples/linear_consume.ves"),
+        include_str!("fixtures/source_macro_parameters/self_parameter.ves"),
+    ];
+    let compare = |docs: &[Open], params: serde_json::Value| {
+        let expected = rust_request(json!({}), docs, METHOD, params.clone());
+        let (actual, record) = vesper_request_in(0, docs, &[], METHOD, params.clone());
+        assert!(record.is_empty(), "preview wrote to the proof ledger");
+        assert_ne!(expected, Reply::Declined);
+        assert_eq!(actual, expected, "{params}");
+    };
+    for text in sources {
+        compare(
+            &[Open {
+                uri: URI,
+                version: VERSION,
+                text,
+            }],
+            preview.clone(),
+        );
+    }
+    let docs = [Open {
+        uri: URI,
+        version: VERSION,
+        text: sources[0],
+    }];
+    for params in [
+        json!({"textDocument":{"uri":URI}}),
+        json!({"textDocument":{"uri":URI,"version":VERSION - 1}}),
+        json!({"textDocument":{"uri":URI,"version":null}}),
+        json!({"textDocument":{"uri":URI,"version":i64::from(i32::MAX) + 1}}),
+        json!({"textDocument":{"uri":URI,"policy":{}}}),
+        json!({"textDocument":{"uri":URI},"approved":true}),
+        json!({"textDocument":true}),
+        json!({}),
+    ] {
+        compare(&docs, params);
+    }
+    compare(&[], preview);
+}
+
+#[test]
+fn preview_sources_publish_original_diagnostics() {
+    const URI: &str = "untitled:preview";
+    const VERSION: i64 = 1;
+    for text in [
+        include_str!("fixtures/macro_preview/helper_pure.ves"),
+        include_str!("fixtures/macro_preview/helper_fallible.ves"),
+        include_str!("fixtures/macro_preview/malformed.ves"),
+        include_str!("fixtures/source_macro_tuples/linear_consume.ves"),
+    ] {
+        for flags in FLAG_SETS {
+            let params = vesper_publish(URI, VERSION, text, flags).expect("original diagnostics");
+            let expected = rust_open(URI, VERSION, text, flags);
+            assert_eq!(vec![format!("{PUBLISH_PREFIX}{params}}}")], expected);
+        }
+    }
+}
+
+#[test]
+fn recovery_status_matches_rust_after_edits() {
+    use serde_json::json;
+
+    const METHOD: &str = "vesper/recoveryStatus";
+    const URI: &str = "untitled:incremental/🦀";
+    const OPEN_VERSION: i64 = 1;
+    const NEXT_VERSION: i64 = OPEN_VERSION + 1;
+    let params = json!({"textDocument":{"uri":URI}});
+    let clean = "//😀\r\nfn value()->u64{1}\r\nfn sibling()->u64{7}\r\n";
+    let damaged = "// 🦀 é\r\nlinear struct Tx{}\r\nfn good()->u64{1}\r\nfn damaged(sink tx:Tx){tx.inner.}\r\nfn leak(sink other:Tx){}\r\n";
+    let generic = "fn id[T:mod copy](sink x:T)->T{x}";
+    for (source, next) in [
+        (clean, clean.to_owned()),
+        (clean, clean.replacen("{1}", "{1234}", 1)),
+        (clean, clean.replacen("value", "renamed", 1)),
+        (clean, clean.replacen("{1}", "{(1)}", 1)),
+        (clean, clean.replacen("{1}", "{/*1}", 1)),
+        (clean, clean.replacen("{1}", "{let}", 1)),
+        (generic, generic.replacen("{x}", "{x /*body*/}", 1)),
+        (damaged, damaged.replacen("{1}", "{12345}", 1)),
+        (damaged, damaged.replacen("inner.", "inner", 1)),
+    ] {
+        let before = [Open {
+            uri: URI,
+            version: OPEN_VERSION,
+            text: source,
+        }];
+        let after = [Open {
+            uri: URI,
+            version: NEXT_VERSION,
+            text: &next,
+        }];
+        let expected =
+            rust_session_after(json!({}), &before, &after, &[(METHOD, params.clone())]).remove(0);
+        let (actual, record) =
+            vesper_request_after(0, &after, &before, &[], METHOD, params.clone());
+        assert!(
+            record.is_empty(),
+            "syntax request wrote to the proof ledger"
+        );
+        assert!(matches!(expected, Reply::Result(_)), "{expected:?}");
+        assert_eq!(actual, expected, "{source:?} -> {next:?}");
+    }
+    let docs = [Open {
+        uri: URI,
+        version: NEXT_VERSION,
+        text: damaged,
+    }];
+    for open in [docs.as_slice(), &[]] {
+        let expected = rust_request(json!({}), open, METHOD, params.clone());
+        assert_ne!(expected, Reply::Declined);
+        assert_eq!(vesper_request(0, open, METHOD, params.clone()), expected);
+    }
+}
+
 /// `vesper_request` over the proof `ledger` the session recorded so far, and
 /// the record the request added to it (empty when it added none).
 fn vesper_request_in(
@@ -906,13 +1095,30 @@ fn vesper_request_in(
     method: &str,
     params: serde_json::Value,
 ) -> (Reply, Vec<u8>) {
+    vesper_request_after(flags, docs, &[], ledger, method, params)
+}
+
+fn vesper_request_after(
+    flags: u64,
+    docs: &[Open],
+    prior: &[Open],
+    ledger: &[u8],
+    method: &str,
+    params: serde_json::Value,
+) -> (Reply, Vec<u8>) {
     use serde_json::json;
     let mut table = Vec::new();
-    push_word(&mut table, docs.len());
-    for d in docs {
-        push_text(&mut table, d.uri);
-        table.extend_from_slice(&d.version.to_le_bytes());
-        push_text(&mut table, d.text);
+    let mut pack = |entries: &[Open]| {
+        push_word(&mut table, entries.len());
+        for d in entries {
+            push_text(&mut table, d.uri);
+            table.extend_from_slice(&d.version.to_le_bytes());
+            push_text(&mut table, d.text);
+        }
+    };
+    pack(docs);
+    if !prior.is_empty() {
+        pack(prior);
     }
     let request =
         json!({"jsonrpc":"2.0","id":REQUEST_ID,"method":method,"params":params}).to_string();

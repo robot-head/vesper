@@ -1,0 +1,514 @@
+// A checked, no-argument scalar entry on a QEMU virt board. Keep the
+// executable independent of any host linker, libc or allocation runtime.
+use @vesper/codegen-freestanding::{freestanding_compare_code, freestanding_image};
+use @vesper/codegen-freestanding::codes::Ehdr;
+use @vesper/codegen-freestanding::stub::{Exit, Target, stub_object};
+use @vesper/codegen-freestanding::util::{
+    push64, push_dec, push_hex, push_text, put_str, put_text, rd32, reader, span_end
+};
+use @vesper/codegen-freestanding-runtime::{
+    ABORT_TRAP_BASE, KIND_BOOL, KIND_SIGNED, KIND_UNSIGNED, KIND_UNIT, MAIN_SYMBOL, RuntimeReadback,
+    UART_NS16550, UART_PL011, runtime_readback, runtime_with_readback, isa_flags
+};
+use @vesper/cranelift::{
+    MachineDefinition, module_finish, module_free, module_keep_clif, module_new, object_bytes
+};
+use @vesper/driver::{
+    Options, has, is, item_count, slot_entry, slot_linker, slot_output, slot_policy, slot_target,
+    slot_target_features
+};
+use @vesper/driver::triple::FREESTANDING_RISCV64;
+use @vesper/driver-front::{error, print, stdout_stream, value};
+use @vesper/export-build::target_os;
+use @vesper/export-build::calls_input::{
+    CALLS_OK, calls_wire_bytes, calls_wire_len, stage2_entry_calls_input
+};
+use @vesper/native-lib::build_stats;
+use @vesper/native-lib::board::BoardEntry;
+use @vesper/native-lib::declare::JitValue;
+use @vesper/native-lib::clif_log::clif_log_new;
+use @vesper/native-lib::jit::define_recorded;
+use @vesper/check-data::util::u64_at;
+use super::freestanding_stack::within_stack;
+use @vesper-std/fs::{IoError, write_path};
+use super::frontmatter::contains;
+use super::single::{package_new, package_remove, scratch_directory};
+
+const RAM_BYTES: u64 = 134217728;
+const STACK_BYTES: u64 = 16384;
+const OBJECT_COUNT: u64 = 3;
+const DEFAULT_LINKER: Str = "cc";
+const DEFAULT_OUTPUT: Str = "a.out";
+const UNUSED_FLAGS: Str = "--verify, --verify-policy, --tee, --target-features, --linker and --link-search do not apply to freestanding targets";
+
+copy struct Board {
+    target: u64,
+    ram: u64,
+    image: u64,
+    uart: u64,
+    uart_base: u64,
+    exit: u64,
+    exit_base: u64
+}
+
+fn virt(riscv: bool) -> Board {
+    if riscv {
+        Board {
+            target: Target::Riscv64,
+            ram: 0x80000000,
+            image: 0x80000000,
+            uart: UART_NS16550,
+            uart_base: 0x10000000,
+            exit: Exit::SifiveTest,
+            exit_base: 0x100000
+        }
+    } else {
+        // Leave the device tree at the start of RAM.
+        Board {
+            target: Target::Aarch64,
+            ram: 0x40000000,
+            image: 0x40080000,
+            uart: UART_PL011,
+            uart_base: 0x09000000,
+            exit: Exit::Semihosting,
+            exit_base: 0
+        }
+    }
+}
+
+// Both the runtime and the image return a status followed by a byte string.
+fn payload(in reply: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut cursor = reader();
+    if cursor.word(in reply) != 0 {
+        return Option::None;
+    }
+    let body = cursor.span(in reply);
+    if cursor.bad || body.len == 0 {
+        return Option::None;
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in reply[body.start..span_end(body)]);
+    Option::Some(bytes)
+}
+
+// Cranelift stores an offset and the raw TrapCode at each site.
+const TRAP_WORDS: u64 = 2;
+const TRAP_REASON: u64 = 1;
+const USER_OBJECT: Str = "vesper.o";
+const RUNTIME_OBJECT: Str = "runtime.o";
+
+enum TrapCode: _ {
+    Unmatched = 1,
+    Bounds = 2,
+    Conditional = 3,
+    Resumption = 4,
+    Stack = 251,
+    Overflow = 252,
+    Memory = 253,
+    Division = 254,
+    Conversion = 255,
+}
+
+fn trap_message(code: u64) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    if code == widen_u64(TrapCode::Unmatched) {
+        push_text(inout text, in "no match arm or handler selector matched");
+    } else if code == widen_u64(TrapCode::Bounds) {
+        push_text(inout text, in "index out of bounds");
+    } else if code == widen_u64(TrapCode::Conditional) {
+        push_text(inout text, in "no branch of a conditional chain was taken");
+    } else if code == widen_u64(TrapCode::Resumption) {
+        push_text(inout text, in "invalid resumption selector");
+    } else if code == widen_u64(TrapCode::Stack) {
+        push_text(inout text, in "stack overflow");
+    } else if code == widen_u64(TrapCode::Overflow) {
+        push_text(inout text, in "integer overflow");
+    } else if code == widen_u64(TrapCode::Memory) {
+        push_text(inout text, in "memory access fault");
+    } else if code == widen_u64(TrapCode::Division) {
+        push_text(inout text, in "integer division by zero");
+    } else if code == widen_u64(TrapCode::Conversion) {
+        push_text(inout text, in "bad conversion to integer");
+    } else {
+        push_text(inout text, in "trap user");
+        push_dec(inout text, code);
+    }
+    text
+}
+
+struct TrapTable {
+    codes: ChunkSeq[u64],
+    messages: ChunkSeq[u8],
+    indices: ChunkSeq[u64],
+    sites: ChunkSeq[u8]
+}
+
+fn trap_table() -> TrapTable {
+    TrapTable {
+        codes: ChunkSeq::new[u64](),
+        messages: ChunkSeq::new[u8](),
+        indices: ChunkSeq::new[u64](),
+        sites: ChunkSeq::new[u8]()
+    }
+}
+
+fn message_index(inout table: TrapTable, code: u64) -> u64 {
+    for i in 0..table.codes.len() {
+        if u64_at(in table.codes, i) == code {
+            return i;
+        }
+    }
+    let index = table.codes.len();
+    table.codes.push(code);
+    let text = trap_message(code);
+    put_str(inout table.messages, in text.as_slice());
+    index
+}
+
+fn record_traps(inout table: TrapTable, in f: MachineDefinition) -> bool {
+    if f.traps.len() % TRAP_WORDS != 0 {
+        return false;
+    }
+    for i in 0..(f.traps.len() / TRAP_WORDS) {
+        let base = wrapping_mul(i, TRAP_WORDS);
+        let offset = u64_at(in f.traps, base);
+        if offset >= f.code.len() {
+            return false;
+        }
+        let reason = u64_at(in f.traps, wrapping_add(base, TRAP_REASON));
+        let index = message_index(inout table, reason);
+        table.indices.push(index);
+        put_text(inout table.sites, in USER_OBJECT);
+        put_str(inout table.sites, in f.symbol.as_slice());
+        push64(inout table.sites, offset);
+    }
+    true
+}
+
+// The linker must patch the same function and bytes Cranelift measured.
+fn code_matches(in object: Slice[u8], in f: MachineDefinition) -> bool {
+    if f.code.len() == 0 || f.symbol.len() == 0 {
+        return false;
+    }
+    let mut check = ChunkSeq::new[u8]();
+    put_str(inout check, in object);
+    put_str(inout check, in f.symbol.as_slice());
+    put_str(inout check, in f.code.as_slice());
+    let compared = freestanding_compare_code(in check.as_slice());
+    compared.as_slice().try_read_u64_le(0).unwrap_or(1) == 0
+}
+
+// Runtime aborts have distinct trap codes for each Fail instance and
+// one final code for an unknown tag. Resolve offsets from emitted code.
+fn abort_site(inout table: TrapTable, in runtime: RuntimeReadback, index: u64) -> bool {
+    let code = wrapping_add(widen_u64(ABORT_TRAP_BASE), index);
+    for k in 0..runtime.functions.len() {
+        if let Option::Some(f) = runtime.functions.try_get(k) {
+            if !f.symbol.as_slice().eq(in MAIN_SYMBOL.as_bytes()) {
+                continue;
+            }
+            if f.traps.len() % TRAP_WORDS != 0 {
+                return false;
+            }
+            for i in 0..(f.traps.len() / TRAP_WORDS) {
+                let base = wrapping_mul(i, TRAP_WORDS);
+                if u64_at(in f.traps, wrapping_add(base, TRAP_REASON)) == code {
+                    let offset = u64_at(in f.traps, base);
+                    if offset >= f.code.len() {
+                        return false;
+                    }
+                    table.indices.push(wrapping_add(table.codes.len(), index));
+                    put_text(inout table.sites, in RUNTIME_OBJECT);
+                    put_str(inout table.sites, in f.symbol.as_slice());
+                    push64(inout table.sites, offset);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn link_image(
+    board: Board,
+    in entry: Slice[u8],
+    kind: u64,
+    in object: Slice[u8],
+    in functions: ChunkSeq[MachineDefinition],
+    entry_index: u64,
+    entry_id: u64,
+    in params: BoardEntry,
+    inout traps: TrapTable
+) -> Option[ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let flags = match rd32(in object, Ehdr::Flags) {
+        Option::Some(flags) => flags,
+        Option::None => return Option::None,
+    };
+    let stub = stub_object(board.target, board.exit, board.exit_base, flags);
+    let mut spec = ChunkSeq::new[u8]();
+    push64(inout spec, board.target);
+    push64(inout spec, board.uart);
+    push64(inout spec, board.uart_base);
+    put_str(inout spec, in entry);
+    push64(inout spec, entry_id);
+    push64(inout spec, kind);
+    let count = params.instances.len();
+    let abort_count = if count == 0 {
+        0
+    } else {
+        wrapping_add(count, 1)
+    };
+    if wrapping_add(widen_u64(ABORT_TRAP_BASE), count) >= widen_u64(TrapCode::Stack) {
+        return Option::None;
+    }
+    push64(inout spec, params.bits);
+    push64(inout spec, if count == 0 { 0 } else { 1 });
+    push64(inout spec, count);
+    push64(inout spec, params.record_bytes);
+    push64(inout spec, wrapping_add(traps.codes.len(), abort_count));
+    spec.extend(in traps.messages.as_slice());
+    if count != 0 {
+        for i in 0..count {
+            if let Option::Some(message) = params.instances.try_get(i) {
+                put_str(inout spec, in message.as_slice());
+            } else {
+                return Option::None;
+            }
+        }
+        put_text(inout spec, in "unhandled Fail");
+    }
+    push64(inout spec, wrapping_add(traps.indices.len(), abort_count));
+    for index in traps.indices.as_slice() {
+        push64(inout spec, index);
+    }
+    for i in 0..abort_count {
+        push64(inout spec, wrapping_add(traps.codes.len(), i));
+    }
+    let mut readback = runtime_readback(true);
+    let runtime_reply = runtime_with_readback(in spec.as_slice(), inout readback);
+    let runtime = match payload(in runtime_reply.as_slice()) {
+        Option::Some(bytes) => bytes,
+        Option::None => return Option::None,
+    };
+    for k in 0..readback.functions.len() {
+        if let Option::Some(f) = readback.functions.try_get(k) {
+            if !code_matches(in runtime.as_slice(), in f) {
+                return Option::None;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    for i in 0..abort_count {
+        if !abort_site(inout traps, in readback, i) {
+            return Option::None;
+        }
+    }
+    if !within_stack(
+        board.target,
+        board.exit,
+        STACK_BYTES,
+        in functions,
+        entry_index,
+        in readback
+    ) {
+        return Option::None;
+    }
+    let mut req = ChunkSeq::new[u8]();
+    push64(inout req, board.target);
+    push64(inout req, board.image);
+    push64(inout req, board.ram);
+    push64(inout req, RAM_BYTES);
+    push64(inout req, STACK_BYTES);
+    push64(inout req, OBJECT_COUNT);
+    put_text(inout req, in "stub.o");
+    put_str(inout req, in stub.as_slice());
+    put_text(inout req, in USER_OBJECT);
+    put_str(inout req, in object);
+    put_text(inout req, in RUNTIME_OBJECT);
+    put_str(inout req, in runtime.as_slice());
+    push64(inout req, traps.indices.len());
+    req.extend(in traps.sites.as_slice());
+    let linked = freestanding_image(in req.as_slice());
+    payload(in linked.as_slice())
+}
+
+fn compile_entry(
+    board: Board,
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    in calls: Slice[u8],
+    inout reason: ChunkSeq[u8]
+) -> Option[ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let arch = if board.target == Target::Riscv64 {
+        "riscv64"
+    } else {
+        "aarch64"
+    };
+    let flags = isa_flags(board.target);
+    let mut m = match module_new(in arch.as_bytes(), in flags.as_slice(), in "vesper".as_bytes()) {
+        Option::Some(m) => m,
+        Option::None => return Option::None,
+    };
+    module_keep_clif(inout m, true);
+    let mut result = JitValue::Requested;
+    let mut stats = build_stats();
+    let mut log = clif_log_new(false);
+    log.capture = true;
+    log.board.requested = true;
+    let (ok, message) = define_recorded(
+        inout m,
+        in calls,
+        in triple,
+        in entry,
+        in entry,
+        inout result,
+        inout stats,
+        inout log
+    );
+    if !ok || stats.emitted_functions != log.definitions.len() || stats.outlined_helpers != 0 {
+        module_free(sink m);
+        reason = message;
+        return Option::None;
+    }
+    let object = match module_finish(sink m) {
+        Option::Some(product) => object_bytes(sink product),
+        Option::None => return Option::None,
+    };
+    let mut table = trap_table();
+    let mut entry_index = log.definitions.len();
+    let mut entry_id: u64 = 0;
+    for i in 0..log.definitions.len() {
+        if let Option::Some(f) = log.definitions.try_get(i) {
+            if f.clif.len() == 0
+                || !code_matches(in object.as_slice(), in f)
+                || (board.target == Target::Riscv64
+                    && (contains(in f.clif.as_slice(), in "f32")
+                        || contains(in f.clif.as_slice(), in "f64")))
+                || !record_traps(inout table, in f)
+            {
+                return Option::None;
+            }
+            let symbol = f.symbol.as_slice();
+            if symbol.eq(in entry) {
+                entry_index = i;
+                entry_id = f.id;
+            }
+        } else {
+            return Option::None;
+        }
+    }
+    if entry_index == log.definitions.len() {
+        return Option::None;
+    }
+    let kind = if result == JitValue::Signed {
+        KIND_SIGNED
+    } else if result == JitValue::Bool {
+        KIND_BOOL
+    } else if result == JitValue::UnitResult {
+        KIND_UNIT
+    } else {
+        KIND_UNSIGNED
+    };
+    link_image(
+        board,
+        in entry,
+        kind,
+        in object.as_slice(),
+        in log.definitions,
+        entry_index,
+        entry_id,
+        in log.board,
+        inout table
+    )
+}
+
+pub fn build_freestanding(
+    in o: Options,
+    in source: Slice[u8],
+    in triple: Slice[u8]
+) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    if o.verifiers != 0
+        || has(in o, slot_policy())
+        || o.tee
+        || has(in o, slot_target_features())
+        || !is(in o, slot_linker(), in DEFAULT_LINKER)
+        || item_count(in o) != 0
+    {
+        return Option::Some(error(in UNUSED_FLAGS.as_bytes()));
+    }
+    let scratch = scratch_directory();
+    let root = match package_new(in scratch.as_slice(), in source) {
+        Option::Some(root) => root,
+        Option::None => return Option::None,
+    };
+    let entry = value(in o, slot_entry());
+    let os = target_os(in triple);
+    let input = stage2_entry_calls_input(
+        in root.as_slice(),
+        in os.as_slice(),
+        in triple,
+        in entry.as_slice(),
+        o.optimize,
+        false
+    );
+    package_remove(in root.as_slice());
+    if input.declined != CALLS_OK
+        || input.verified
+        || input.det_float
+        || input.foreign
+        || input.libraries.len() != 0
+        || calls_wire_len(in input) == 0
+    {
+        return Option::None;
+    }
+    let wire = calls_wire_bytes(in input);
+    let board = virt(is(in o, slot_target(), in FREESTANDING_RISCV64));
+    let mut reason = ChunkSeq::new[u8]();
+    let image = match compile_entry(
+        board,
+        in triple,
+        in entry.as_slice(),
+        in wire.as_slice(),
+        inout reason
+    ) {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            if reason.len() != 0 {
+                return Option::Some(error(in reason.as_slice()));
+            }
+            return Option::None;
+        },
+    };
+    let mut path = value(in o, slot_output());
+    if !has(in o, slot_output()) {
+        push_text(inout path, in DEFAULT_OUTPUT);
+    }
+    let written = handle Fail[IoError] in {
+        write_path(in path.as_slice(), in image.as_slice());
+        true
+    } with {
+        return v => v,
+        raise(_e, _) => false,
+    };
+    if !written {
+        return Option::Some(error(in "cannot write freestanding image".as_bytes()));
+    }
+    let mut line = ChunkSeq::new[u8]();
+    push_text(inout line, in "built ");
+    line.extend(in path.as_slice());
+    push_text(inout line, in " (");
+    line.extend(in triple);
+    push_text(inout line, in " image for ");
+    let name = if board.target == Target::Riscv64 {
+        "qemu-riscv64-virt"
+    } else {
+        "qemu-aarch64-virt"
+    };
+    push_text(inout line, in name);
+    push_text(inout line, in ", entry ");
+    push_hex(inout line, board.image);
+    push_text(inout line, in ")\n");
+    print(stdout_stream(), in line.as_slice());
+    Option::Some(0)
+}

@@ -1,0 +1,432 @@
+// The test --doc file and package command. Check each file in isolation
+// before composing the shared module. Files without examples still take
+// part in discovery and in the package report.
+use @vesper/cli-commands::{
+    PrintFailed, fail, json_bool, json_key, json_string, print, push_decimal, stdout_stream
+};
+use @vesper/source-discovery::{
+    MANIFEST, join, manifest_root, source_display, source_path, walk_package
+};
+use super::doc_batch::{execute};
+use @vesper-std/fs::{IoError, canonicalize_path, is_dir_path};
+use @vesper/test-engine::{Run, declined_run, failed_run, text_of};
+use @vesper/test-engine::doc_report::{
+    BatchSummary, DocRun, render_batch, passed, render_json, render_text
+};
+use @vesper/test-engine::doctest::{
+    DocStep, Execution, MAX_SOURCE_BYTES, PreparedExamples, append_module, apply_results,
+    new_module, prepare_file
+};
+use @vesper/test-engine::options::{Options, parse_options};
+use @vesper/test-engine::source::{Source, read_doc_source};
+
+const LF: u8 = 10;
+
+enum Status {
+    DocNoFences,
+    DocDiscoveryError,
+    DocPreparationError,
+    DocChecked,
+}
+
+struct File {
+    name: ChunkSeq[u8],
+    status: Status,
+    error: ChunkSeq[u8],
+    prepared: PreparedExamples,
+}
+
+fn prepare(
+    in path: Slice[u8],
+    sink name: ChunkSeq[u8],
+    directory: bool
+) -> Option[File] eff [Ffi[StdFs]] {
+    let text = match read_doc_source(in path, MAX_SOURCE_BYTES) {
+        Source::SourceText(text) => text,
+        Source::SourceFailed(error) =>
+            return Option::Some(File {
+                name: name,
+                status: Status::DocDiscoveryError,
+                error: error,
+                prepared: new_module()
+            }),
+    };
+    let source = text_of(in text.as_str());
+    let mut discovered = false;
+    let prepared = match prepare_file(in source.as_slice(), directory, inout discovered) {
+        Result::Ok(p) => p,
+        Result::Err(reason) => {
+            let error = match reason {
+                DocRun::DocError(message) => message,
+                _ => return Option::None,
+            };
+            return Option::Some(File {
+                name: name,
+                status: if discovered {
+                    Status::DocPreparationError
+                } else {
+                    Status::DocDiscoveryError
+                },
+                error: error,
+                prepared: new_module()
+            });
+        },
+    };
+    let status = if prepared.report.base.len() == 0 && prepared.report.examples.len() == 0 {
+        Status::DocNoFences
+    } else {
+        Status::DocChecked
+    };
+    Option::Some(File {
+        name: name,
+        status: status,
+        error: ChunkSeq::new[u8](),
+        prepared: prepared
+    })
+}
+
+fn skipped(in file: File) -> bool {
+    match file.status {
+        Status::DocNoFences => true,
+        _ => false,
+    }
+}
+
+fn success(in file: File) -> bool {
+    file.error.len() == 0 && passed(in file.prepared.report)
+}
+
+fn file_json(inout buf: ChunkSeq[u8], in file: File, directory: bool) {
+    buf.extend(in "{".as_bytes());
+    let error = file.error.len() != 0;
+    if error {
+        json_key(inout buf, in "error", true);
+        json_string(inout buf, in file.error.as_slice());
+    }
+    let with_examples = directory && match file.status {
+        Status::DocDiscoveryError => false,
+        _ => true,
+    };
+    if with_examples {
+        json_key(inout buf, in "examples", !error);
+        json_bool(inout buf, !skipped(in file));
+    }
+    json_key(inout buf, in "file", !error && !with_examples);
+    json_string(inout buf, in file.name.as_slice());
+    if !skipped(in file) {
+        json_key(inout buf, in "passed", false);
+        json_bool(inout buf, success(in file));
+        if !error {
+            json_key(inout buf, in "report", false);
+            render_json(inout buf, in file.prepared.report);
+        }
+    }
+    buf.extend(in "}".as_bytes());
+}
+
+fn file_text(inout buf: ChunkSeq[u8], in file: File) {
+    if skipped(in file) {
+        buf.extend(in file.name.as_slice());
+        buf.extend(in ": no doc examples\n".as_bytes());
+    } else if file.error.len() != 0 {
+        buf.extend(in file.name.as_slice());
+        buf.extend(in ": FAIL: ".as_bytes());
+        buf.extend(in file.error.as_slice());
+        buf.push(LF);
+    } else {
+        let text = render_text(in file.name.as_slice(), in file.prepared.report);
+        buf.extend(in text.as_slice());
+    }
+}
+
+fn finish_file(inout p: PreparedExamples) -> DocStep eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    if p.starts.len() == 0 {
+        return DocStep::ContinueExamples;
+    }
+    let mut results = ChunkSeq::new[Execution]();
+    match execute(inout p, false, inout results) {
+        DocStep::StopExamples(reason) => return DocStep::StopExamples(reason),
+        DocStep::ContinueExamples => {},
+    }
+    if results.len() != 0 && !apply_results(inout p, in results, 0) {
+        return DocStep::StopExamples(DocRun::DocDeclined);
+    }
+    DocStep::ContinueExamples
+}
+
+pub fn run_doc_request(
+    in request: Slice[u8]
+) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift], Fail[PrintFailed]] {
+    let options = parse_options(in request);
+    let run = run_examples(in options);
+    if run.declined {
+        return fail(in "test --doc: unsupported documentation example".as_bytes());
+    }
+    print(stdout_stream(), in run.stdout.as_slice());
+    if run.error.len() != 0 {
+        return fail(in run.error.as_slice());
+    }
+    0
+}
+
+fn finish(inout file: File, directory: bool) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    match finish_file(inout file.prepared) {
+        DocStep::ContinueExamples => true,
+        DocStep::StopExamples(reason) => {
+            let error = match reason {
+                DocRun::DocError(message) => message,
+                _ => return false,
+            };
+            if directory {
+                for i in 0..file.prepared.report.examples.len() {
+                    if let Option::Some(x) = file.prepared.report.examples.try_get_mut(i) {
+                        x.passed = false;
+                        x.message.clear();
+                        x.message.extend(in error.as_slice());
+                    }
+                }
+            } else {
+                file.error = error;
+            }
+            true
+        },
+    }
+}
+
+fn one_file(in o: Options) -> Run eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in o.path.as_slice());
+    let mut file = match prepare(in o.path.as_slice(), sink name, false) {
+        Option::Some(f) => f,
+        Option::None => return declined_run(),
+    };
+    if !finish(inout file, false) {
+        return declined_run();
+    }
+    let mut stdout = ChunkSeq::new[u8]();
+    if o.json {
+        file_json(inout stdout, in file, false);
+        stdout.push(LF);
+    } else if file.error.len() == 0 {
+        file_text(inout stdout, in file);
+    }
+    if !success(in file) && file.error.len() == 0 {
+        file.error = text_of(in "documentation tests failed");
+    }
+    Run { declined: false, stdout: stdout, error: file.error }
+}
+
+copy struct Totals {
+    checked: u64,
+    failed: u64,
+    skipped: u64,
+    evaluated: u64,
+    native: u64,
+}
+
+fn package_error(in root: Slice[u8], totals: Totals) -> ChunkSeq[u8] {
+    if totals.checked == 0 {
+        let mut error = text_of(in "no Vesper documentation examples found in package ");
+        error.extend(in root);
+        return error;
+    }
+    if totals.failed == 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut error = text_of(in "documentation tests failed in ");
+    push_decimal(inout error, totals.failed);
+    error.extend(in " file(s)".as_bytes());
+    error
+}
+
+fn optional(inout buf: ChunkSeq[u8], in value: Slice[u8]) {
+    if value.len() != 0 {
+        json_string(inout buf, in value);
+    } else {
+        buf.extend(in "null".as_bytes());
+    }
+}
+
+fn package_report(
+    in root: Slice[u8],
+    in manifest: Slice[u8],
+    in files: ChunkSeq[File],
+    shared: bool,
+    batch: BatchSummary,
+    in fallback: Slice[u8],
+    json: bool
+) -> Run {
+    let mut totals = Totals { checked: 0, failed: 0, skipped: 0, evaluated: 0, native: 0 };
+    let mut lines = ChunkSeq::new[u8]();
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            if skipped(in file) {
+                totals.skipped = wrapping_add(totals.skipped, 1);
+            } else {
+                totals.checked = wrapping_add(totals.checked, 1);
+                if !success(in file) {
+                    totals.failed = wrapping_add(totals.failed, 1);
+                }
+            }
+            for k in 0..file.prepared.report.examples.len() {
+                if let Option::Some(x) = file.prepared.report.examples.try_get(k) {
+                    if x.jit {
+                        totals.native = wrapping_add(totals.native, 1);
+                    } else if x.executed {
+                        totals.evaluated = wrapping_add(totals.evaluated, 1);
+                    }
+                }
+            }
+            if json {
+                if i != 0 {
+                    lines.extend(in ",".as_bytes());
+                }
+                file_json(inout lines, in file, true);
+            } else {
+                file_text(inout lines, in file);
+            }
+        }
+    }
+    let error = package_error(in root, totals);
+    let mut buf = ChunkSeq::new[u8]();
+    if json {
+        buf.extend(in "{".as_bytes());
+        json_key(inout buf, in "batch", true);
+        render_batch(inout buf, batch);
+        json_key(inout buf, in "coverage_probes", false);
+        push_decimal(inout buf, batch.probes);
+        json_key(inout buf, in "error", false);
+        optional(inout buf, in error.as_slice());
+        json_key(inout buf, in "evaluator_examples", false);
+        push_decimal(inout buf, totals.evaluated);
+        json_key(inout buf, in "files", false);
+        buf.extend(in "[".as_bytes());
+        buf.extend(in lines.as_slice());
+        buf.extend(in "]".as_bytes());
+        json_key(inout buf, in "jit_examples", false);
+        push_decimal(inout buf, totals.native);
+        json_key(inout buf, in "manifest", false);
+        optional(inout buf, in manifest);
+        json_key(inout buf, in "package_fallback", false);
+        optional(inout buf, in fallback);
+        json_key(inout buf, in "package_module", false);
+        json_bool(inout buf, shared);
+        json_key(inout buf, in "passed", false);
+        json_bool(inout buf, error.len() == 0);
+        json_key(inout buf, in "root", false);
+        json_string(inout buf, in root);
+        buf.extend(in "}".as_bytes());
+    } else {
+        buf = lines;
+        if shared && batch.entries != 0 {
+            buf.extend(in "package module: ".as_bytes());
+            push_decimal(inout buf, batch.entries);
+            buf.extend(in " entry point(s) in one shared JIT module (".as_bytes());
+            push_decimal(inout buf, batch.probes);
+            buf.extend(in " probe module(s))\n".as_bytes());
+        } else if fallback.len() != 0 {
+            buf.extend(in "package module not used: ".as_bytes());
+            buf.extend(in fallback);
+            buf.extend(in "; one module per file\n".as_bytes());
+        }
+        buf.extend(in "doctests: ".as_bytes());
+        push_decimal(inout buf, totals.checked);
+        buf.extend(in " file(s) tested, ".as_bytes());
+        push_decimal(inout buf, totals.failed);
+        buf.extend(in " failed, ".as_bytes());
+        push_decimal(inout buf, totals.skipped);
+        buf.extend(in " without examples, under ".as_bytes());
+        buf.extend(in root);
+    }
+    buf.push(LF);
+    Run { declined: false, stdout: buf, error: error }
+}
+
+pub fn run_examples(in o: Options) -> Run eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    if o.path.len() != 0 && !is_dir_path(in o.path.as_slice()) {
+        return one_file(in o);
+    }
+    let mut start = ChunkSeq::new[u8]();
+    if o.path.len() == 0 {
+        start.extend(in ".".as_bytes());
+    } else {
+        start.extend(in o.path.as_slice());
+    }
+    let absolute = handle Fail[IoError] in {
+        canonicalize_path(in start.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if absolute.len() != 0 && is_dir_path(in absolute.as_slice()) {
+        start = absolute;
+    }
+    let mut manifest = ChunkSeq::new[u8]();
+    let dir = match manifest_root(in start.as_slice()) {
+        Option::Some(root) => {
+            manifest = join(in root.as_slice(), in MANIFEST);
+            root
+        },
+        Option::None => start,
+    };
+    let sources = walk_package(in dir.as_slice());
+    if sources.declined {
+        return failed_run(in o, in sources.error.as_slice());
+    }
+    if sources.ends.len() == 0 {
+        let mut message = text_of(in "no .ves sources found under package root ");
+        message.extend(in dir.as_slice());
+        return failed_run(in o, in message.as_slice());
+    }
+    let mut files = ChunkSeq::new[File]();
+    let mut joint = new_module();
+    for i in 0..sources.ends.len() {
+        let path = source_path(in dir.as_slice(), in sources, i);
+        let display = source_display(in sources, i);
+        let file = match prepare(in path.as_slice(), sink display, true) {
+            Option::Some(f) => f,
+            Option::None => return declined_run(),
+        };
+        append_module(inout joint, in file.prepared);
+        files.push(sink file);
+    }
+    let mut shared = false;
+    let mut fallback = ChunkSeq::new[u8]();
+    let mut results = ChunkSeq::new[Execution]();
+    if joint.starts.len() != 0 {
+        match execute(inout joint, true, inout results) {
+            DocStep::ContinueExamples => shared = true,
+            DocStep::StopExamples(reason) => {
+                fallback = match reason {
+                    DocRun::DocError(message) => message,
+                    _ => return declined_run(),
+                };
+            },
+        }
+    }
+    let mut cursor: u64 = 0;
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get_mut(i) {
+            if shared {
+                if !apply_results(inout file.prepared, in results, cursor) {
+                    return declined_run();
+                }
+                cursor = wrapping_add(cursor, file.prepared.starts.len());
+            } else if !finish(inout file, true) {
+                return declined_run();
+            }
+        }
+    }
+    if shared && cursor != results.len() {
+        return declined_run();
+    }
+    package_report(
+        in dir.as_slice(),
+        in manifest.as_slice(),
+        in files,
+        shared,
+        joint.report.batch,
+        in fallback.as_slice(),
+        o.json
+    )
+}

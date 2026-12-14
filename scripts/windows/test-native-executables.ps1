@@ -1,3 +1,5 @@
+param([switch]$Verified)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -38,9 +40,30 @@ try {
             }
             Write-Output "${name}: host exit $expected"
         }
+        # The Stage 2 CLI job also exercises the verified COFF object and
+        # its default MSVC linker. Historical checkouts run the examples only.
+        if ($Verified) {
+            $source = 'crates/vesper-port-harness/tests/stage2_executable/hello/src/lib.ves'
+            $expected = 42
+            $output = Join-Path $artifacts.FullName 'verified.exe'
+            & $compiler build --codegen verified $source -o $output
+            if ($LASTEXITCODE -ne 0) {
+                $failures += "verified: build failed with exit code $LASTEXITCODE"
+            } else {
+                & $output
+                if ($LASTEXITCODE -ne $expected) {
+                    $failures += "verified: expected $expected, got $LASTEXITCODE"
+                } else {
+                    Write-Output "verified: host exit $expected"
+                }
+            }
+            if (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($output, 'vesper.obj'))) {
+                $failures += 'verified: temporary COFF object left behind'
+            }
+        }
         if ($failures) {
             $failures | ForEach-Object { [Console]::Error.WriteLine($_) }
-            throw "$($failures.Count) of $($cases.Count) native example cases failed"
+            throw "$($failures.Count) native executable check(s) failed"
         }
     } finally {
         $artifacts.Delete($true)

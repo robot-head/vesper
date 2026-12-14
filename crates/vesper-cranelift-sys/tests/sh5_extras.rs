@@ -972,6 +972,40 @@ fn host_encoder_only_handles_plain_object_definitions() {
 }
 
 #[test]
+fn machine_listing_is_opt_in_and_preserves_code_and_alignment() {
+    let _serial = serial();
+    for triple in TRIPLES {
+        let m = shim_module(triple);
+        // SAFETY: each builder is consumed exactly once by this module.
+        unsafe {
+            let sig = vcl_sig_new(m, 0);
+            let mut code = Vec::new();
+            for (name, keep) in [("a", false), ("b", true), ("c", false)] {
+                vcl_module_keep_machine(m, keep);
+                let f = decl(m, name, Linkage::Export, sig);
+                let b = vcl_builder_new(m, sig);
+                let entry = vcl_create_block(b);
+                vcl_switch_to_block(b, entry);
+                vcl_trap(b, 1);
+                vcl_seal_all_blocks(b);
+                assert_eq!(vcl_define_function(m, f, b), 0, "{}", module_error(m));
+                let listing = bytes_of(|o, n| vcl_module_last_machine(m, 0, o, n));
+                assert_eq!(!listing.is_empty(), keep, "{triple} {name}");
+                if keep {
+                    let tail = bytes_of(|o, n| vcl_module_last_machine(m, 1, o, n));
+                    assert_eq!(&tail[..listing.len() - 1], &listing[1..]);
+                }
+                let alignment = vcl_module_last_alignment(m);
+                assert!(alignment.is_power_of_two());
+                code.push((alignment, bytes_of(|o, n| vcl_module_last_code(m, 0, o, n))));
+            }
+            assert!(code.windows(2).all(|pair| pair[0] == pair[1]), "{triple}");
+            vcl_module_free(m);
+        }
+    }
+}
+
+#[test]
 fn trap_only_definitions_keep_the_object_and_trap_records() {
     let _serial = serial();
     for triple in TRIPLES {
@@ -1060,4 +1094,51 @@ fn finishing_a_jit_module_frees_it() {
         before,
         "the refused finish leaked the module"
     );
+}
+
+#[test]
+fn jit_entries_access_only_the_module_owned_copy_between_transfers() {
+    let _lock = serial();
+    let before = live_handles();
+    const SECOND_WORD: i32 = size_of::<u64>() as i32;
+    const TRUSTED: u32 = codes::memflag::NOTRAP | codes::memflag::ALIGNED;
+    // SAFETY: the entry stays within the two words owned by its module.
+    // No call accesses the caller's slice after a transfer returns.
+    unsafe {
+        let empty = std::ptr::null();
+        let m = vcl_jit_module_new(empty, 0, empty, 0, std::ptr::null(), 0);
+        assert!(!m.is_null(), "{}", new_error());
+        let mut input = [41, 0];
+        let base = vcl_jit_words(m, true, input.as_mut_ptr(), input.len());
+        assert_ne!(base, 0);
+        let sig = vcl_sig_new(m, 0);
+        let lane = ty(types::I64);
+        vcl_sig_return(m, sig, lane);
+        let id = decl(m, "transfer", Linkage::Export, sig);
+        let b = vcl_builder_new(m, sig);
+        let block = vcl_create_block(b);
+        vcl_switch_to_block(b, block);
+        let address = vcl_iconst(b, lane, base as i64);
+        let value = vcl_load(b, codes::load::LOAD, lane, TRUSTED, address, 0);
+        vcl_store(b, codes::store::STORE, TRUSTED, value, address, SECOND_WORD);
+        vcl_return(b, &value, 1);
+        vcl_seal_all_blocks(b);
+        assert_eq!(vcl_define_function(m, id, b), 0, "{}", module_error(m));
+        assert_eq!(vcl_module_finalize(m), 0, "{}", module_error(m));
+        input.fill(0);
+        let mut returned = 0;
+        assert_eq!(vcl_jit_invoke_scalar(m, id, lane, &mut returned, 1), 0);
+        assert_eq!(returned, 41);
+        assert_eq!(input, [0, 0]);
+        let mut output = [0, 0];
+        assert_eq!(
+            vcl_jit_words(m, false, output.as_mut_ptr(), output.len()),
+            base
+        );
+        assert_eq!(output, [41, 41]);
+        assert_eq!(vcl_jit_words(m, true, input.as_mut_ptr(), 1), 0);
+        assert!(module_error(m).contains("change size"));
+        vcl_module_free(m);
+    }
+    assert_eq!(live_handles(), before);
 }

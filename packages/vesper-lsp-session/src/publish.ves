@@ -3,22 +3,25 @@
 // for the documents the Vesper session answers, and a decline for every
 // other.
 //
-// The session answers a document that parses cleanly, passes the editor's
-// guards, is no larger than `DOCUMENT_BOUND_BYTES` and whose diagnostics (the
-// Vesper checker's, `checked_all`) pass the aggregate budgets: "checked" when
-// it has none, the rendered diagnostics otherwise. A parse failure is the
-// recovery payload (slice 3), a guard trip or a budget refusal the "analysis
-// unavailable" warning and the Lens re-check (a later slice): each declines.
+// Use strict diagnostics for snapshot errors. Publication of syntax damage
+// uses the editor parse, the independent-functions gate and the Lens view.
+use @vesper/front::{Diags};
+use @vesper/front::diag::{diagnostic_number};
+use self::recovery::{recovery_payload};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-diagnostics::{CheckedFields};
 use @vesper/check-lower-input::{checked_all};
 use @vesper/editor-guard::{ast_trip, editor_limits, lexical_trip};
+use @vesper/lsp-features::json::{put_u64};
 use @vesper/lsp-publish::{checked_params, publish_params};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use self::budget::{Verdict, diagnostics_verdict};
 
 // `AnalysisLimits::default()`'s diagnostic budgets and the sizes of the
 // records they charge (`size_of::<Diagnostic>()`, `size_of::<DiagnosticLabel>()`).
+const MAX_FUNCTIONS: u64 = 64;
+const MAX_CONTEXT_ITEMS: u64 = 64;
+const MAX_RECOVERY_WORK: u64 = 4194304;
 pub const MAX_DIAGNOSTICS: u64 = 64;
 const MAX_DIAGNOSTIC_BYTES: u64 = 65536;
 const DIAGNOSTIC_RECORD_BYTES: u64 = 112;
@@ -44,6 +47,9 @@ const SPAN_LABEL_RECORD_BYTES: u64 = 48;
 const VALUE_RECORD_BYTES: u64 = 32;
 
 // `payload_tags::SEMANTIC` of src/lsp/session.rs.
+const TAG_PARSE: u64 = 0;
+const CODE_DIGITS: u64 = 4;
+const DIGIT_ZERO: u8 = 48;
 const TAG_SEMANTIC: u64 = 1;
 // `push_diag_fields`' help flag: 1 when a length and text follow.
 const HELP_PRESENT: u64 = 1;
@@ -108,6 +114,35 @@ fn parse_failed(in text: Str) -> bool {
     lowered.p.d.code.len() != 0 || lowered.desync != 0
 }
 
+// Lens accounts for the primary span of each diagnostic in the repaired
+// document. Labels and help are validated by the diagnostic budget first.
+pub fn diagnostic_spans(in fields: Slice[u8]) -> ChunkSeq[u64] {
+    let mut spans = ChunkSeq::new[u64]();
+    let mut r = Reader { pos: 0 };
+    let count = next(in fields, inout r);
+    for _ in 0..count {
+        skip_text(in fields, inout r);
+        skip_text(in fields, inout r);
+        spans.push(next(in fields, inout r));
+        spans.push(next(in fields, inout r));
+        let labels = next(in fields, inout r);
+        for _ in 0..labels {
+            let _start = next(in fields, inout r);
+            let _end = next(in fields, inout r);
+            skip_text(in fields, inout r);
+        }
+        if next(in fields, inout r) == HELP_PRESENT {
+            skip_text(in fields, inout r);
+        }
+    }
+    spans
+}
+
+fn skip_text(in fields: Slice[u8], inout r: Reader) {
+    let length = next(in fields, inout r);
+    r.pos = wrapping_add(r.pos, length);
+}
+
 // The input of `diagnostics_verdict`: the budgets, the source and the
 // diagnostics' fields (which begin with their count).
 pub fn budget_input(in text: Slice[u8], count: u64, in fields: Slice[u8]) -> ChunkSeq[u8] {
@@ -136,6 +171,7 @@ fn payload_input(
     in uri: Slice[u8],
     in text: Slice[u8],
     flags: u64,
+    tag: u64,
     count: u64,
     in fields: Slice[u8]
 ) -> ChunkSeq[u8] {
@@ -174,7 +210,7 @@ fn payload_input(
     o.extend(in uri);
     put_word(inout o, text.len());
     o.extend(in text);
-    put_word(inout o, TAG_SEMANTIC);
+    put_word(inout o, tag);
     put_word(inout o, count);
     let mut r = Reader { pos: WORD_BYTES };
     for _ in 0..count {
@@ -213,13 +249,66 @@ fn source_hex(in text: Slice[u8]) -> String {
     hex
 }
 
+// Diagnostic fields used by both the strict snapshot and the editor parse.
+pub fn put_parse_code(inout fields: ChunkSeq[u8], code: u8) {
+    let mut digits = ChunkSeq::new[u8]();
+    put_u64(inout digits, diagnostic_number(code));
+    put_word(inout fields, wrapping_add(1, CODE_DIGITS));
+    fields.extend(in "E".as_bytes());
+    for _ in digits.len()..CODE_DIGITS {
+        fields.push(DIGIT_ZERO);
+    }
+    fields.extend(in digits.as_slice());
+}
+
+fn strict_fields(in d: Diags, inout fields: ChunkSeq[u8]) {
+    put_word(inout fields, d.code.len());
+    let messages = d.text.as_slice();
+    let labels = d.label_text.as_slice();
+    let mut label: u64 = 0;
+    for i in 0..d.code.len() {
+        put_parse_code(inout fields, d.code.try_get(i).unwrap_or(0));
+        let start = widen_u64(d.at.try_get(i).unwrap_or(0));
+        let end = widen_u64(d.at.try_get(wrapping_add(i, 1)).unwrap_or(wrapping_u32(d.text.len())));
+        put_word(inout fields, wrapping_sub(end, start));
+        fields.extend(in messages[start..end]);
+        put_word(inout fields, widen_u64(d.start.try_get(i).unwrap_or(0)));
+        put_word(inout fields, widen_u64(d.end.try_get(i).unwrap_or(0)));
+        let mut related = ChunkSeq::new[u8]();
+        let first = label;
+        loop {
+            let row = match d.labels.try_get(label) {
+                Option::Some(r) => r,
+                Option::None => break,
+            };
+            if widen_u64(row.diagnostic) != i {
+                break;
+            }
+            label = wrapping_add(label, 1);
+            let from = widen_u64(row.at);
+            let to = match d.labels.try_get(label) {
+                Option::Some(r) => widen_u64(r.at),
+                Option::None => d.label_text.len(),
+            };
+            put_word(inout related, widen_u64(row.start));
+            put_word(inout related, widen_u64(row.end));
+            put_word(inout related, wrapping_sub(to, from));
+            related.extend(in labels[from..to]);
+        }
+        put_word(inout fields, wrapping_sub(label, first));
+        fields.extend(in related.as_slice());
+        put_word(inout fields, 0);
+    }
+}
+
 // How the session finds a document: it cannot answer for it, the checker
 // finds no diagnostics ("checked") or the checker rejects it with diagnostics
 // the aggregate budgets let through ("semantic").
 pub enum Standing: _ {
     StUnknown = 0,
     StChecked = 1,
-    StRejected = 2
+    StRejected = 2,
+    StParse = 3
 }
 
 // `Session::snapshot`'s analysis of `text`: its `Standing`, and for a
@@ -235,7 +324,17 @@ pub fn analyze(in text: Str, inout count: u64, inout fields: ChunkSeq[u8]) -> u6
     if guard != 0 {
         return Standing::StUnknown;
     }
-    if parse_failed(in text) {
+    let lowered = lower_source(in text);
+    if lowered.p.d.code.len() != 0 {
+        count = lowered.p.d.code.len();
+        strict_fields(in lowered.p.d, inout fields);
+        let budget = budget_input(in bytes, count, in fields.as_slice());
+        if diagnostics_verdict(in budget.as_slice()) != Verdict::Within {
+            return Standing::StUnknown;
+        }
+        return Standing::StParse;
+    }
+    if lowered.desync != 0 {
         return Standing::StUnknown;
     }
     let ast_guard = ast_trip(in text, editor_limits());
@@ -281,14 +380,49 @@ pub fn publish_diagnostics(
         checked_params(inout params, in uri.as_bytes(), version, in hex.as_bytes());
         return true;
     }
-    let input = payload_input(in uri.as_bytes(), in bytes, flags, count, in fields.as_slice());
+    let mut recovery = ChunkSeq::new[u8]();
+    let mut extra = ChunkSeq::new[u8]();
+    let mut tag = TAG_SEMANTIC;
+    if standing == Standing::StParse {
+        tag = TAG_PARSE;
+        let mut gate = ChunkSeq::new[u8]();
+        let limits = editor_limits();
+        put_word(inout gate, SPAN_MAX_SOURCE_BYTES);
+        put_word(inout gate, limits.ast_nodes);
+        put_word(inout gate, limits.type_nodes);
+        put_word(inout gate, limits.depth);
+        put_word(inout gate, limits.identifier_bytes);
+        put_word(inout gate, limits.printed_type_bytes);
+        put_word(inout gate, MAX_DIAGNOSTICS);
+        put_word(inout gate, MAX_DIAGNOSTIC_BYTES);
+        put_word(inout gate, limits.metadata_bytes);
+        put_word(inout gate, MAX_FUNCTIONS);
+        put_word(inout gate, MAX_CONTEXT_ITEMS);
+        put_word(inout gate, MAX_RECOVERY_WORK);
+        put_word(inout gate, DIAGNOSTIC_RECORD_BYTES);
+        put_word(inout gate, LABEL_RECORD_BYTES);
+        if !recovery_payload(
+            in uri.as_bytes(),
+            in text,
+            inout gate,
+            inout count,
+            inout fields,
+            inout recovery,
+            inout extra
+        ) {
+            return false;
+        }
+    }
+    let input = payload_input(in uri.as_bytes(), in bytes, flags, tag, count, in fields.as_slice());
     publish_params(
         inout params,
         in input.as_slice(),
         in text,
         in uri.as_bytes(),
         version,
-        in hex.as_bytes()
+        in hex.as_bytes(),
+        in recovery.as_slice(),
+        in extra.as_slice()
     )
 }
 

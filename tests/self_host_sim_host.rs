@@ -5,10 +5,9 @@
 //! Both sides serve a whole stream: Rust's `serve` is included from
 //! `src/sim_host.rs` itself and Vesper's `sim_host_run` is JIT-compiled.
 //! They must end the same way (end of input, or the error that stopped the
-//! host), with the same reply lines and the same error text. A stream the
-//! Vesper host declines (`SERVE_DECLINED`: a request that needs the
-//! evaluator's suspension at external operations, #2053, or a world the
-//! Vesper checker does not collect) is skipped and counted.
+//! host), with the same reply lines and the same error text. Protocol and
+//! suspension fixtures require every stream to be answered. The corpus
+//! load test also records programs whose world the checker declines.
 //!
 //! - `programs_load_as_the_rust_host_loads_them`: `load` of every
 //!   single-file source of the corpus, with and without a syntax error
@@ -42,10 +41,6 @@ const SYNTAX_ERROR: &str = "\nfn broken( {\n";
 /// it rejects. A run that keeps every n-th source ([`STRIDE_ENV`]) must
 /// answer the n-th part of it.
 const MIN_ANSWERED_LOADS: usize = 1000;
-/// The fewest protocol cases the Vesper host must answer.
-const MIN_ANSWERED_PROTOCOL: usize = 40;
-/// The fewest suspension flows the Vesper host must answer.
-const MIN_ANSWERED_SUSPENSION: usize = 20;
 /// Keeps every n-th source when set (callgrind, Bazel's memory budget): the
 /// harness's variable.
 const STRIDE_ENV: &str = "CHECK_HARNESS_STRIDE";
@@ -395,6 +390,8 @@ fn protocol_cases() -> Vec<(String, String)> {
         r#"{"i":true}"#,
         r#"{"i":9223372036854775808}"#,
         r#"{"i":9223372036854775807}"#,
+        r#"{"i":-9223372036854775808}"#,
+        r#"{"b":-1}"#,
         r#"{"u":1}"#,
         r#"{"u":[1]}"#,
         r#"{"u":[1,2,3]}"#,
@@ -474,6 +471,22 @@ fn suspension_cases() -> Vec<(String, String)> {
     let cancelled = r#"{"d":["Tick","TickCancelled",{},false]}"#;
     let got = r#"{"d":["Io","Got",{"0":{"u":[5,64]}},false]}"#;
     let block = r#"{"d":["Block","Block",{"hi":{"u":[9,64]},"lo":{"u":[3,64]}},false]}"#;
+    add(
+        "signed input and unknown data round trip",
+        lines(&[
+            load(
+                "copy enum Reply { Ok } fn identity(x: i64) -> i64 { x } fn echo(r: Reply) -> Reply { r }",
+            ),
+            begin(1, "identity", r#"{"i":-9223372036854775808}"#, fuel),
+            begin(1, "identity", r#"{"i":-17}"#, fuel),
+            begin(
+                2,
+                "echo",
+                r#"{"d":["Reply","Unrecognized",{"n":{"i":-4}},false]}"#,
+                fuel,
+            ),
+        ]),
+    );
     // The in-source example of src/sim_host.rs.
     let net = load(NET_PROGRAM);
     add(
@@ -683,11 +696,7 @@ fn suspension_answers_as_the_rust_host_answers() {
             .into_iter()
             .map(|(name, stream)| (name, stream.into_bytes()))
             .collect();
-        let (answered, _) = compare("suspension", &streams);
-        assert!(
-            answered >= MIN_ANSWERED_SUSPENSION,
-            "{answered} suspension cases answered, fewer than {MIN_ANSWERED_SUSPENSION}"
-        );
+        assert_eq!(compare("suspension", &streams), (streams.len(), 0));
     });
 }
 
@@ -708,10 +717,6 @@ fn protocol_answers_as_the_rust_host_answers() {
             "invalid utf-8 last".into(),
             b"{\"zz\":1}\n\xe2\x82".to_vec(),
         ));
-        let (answered, _) = compare("protocol", &streams);
-        assert!(
-            answered >= MIN_ANSWERED_PROTOCOL,
-            "{answered} protocol cases answered, fewer than {MIN_ANSWERED_PROTOCOL}"
-        );
+        assert_eq!(compare("protocol", &streams), (streams.len(), 0));
     });
 }

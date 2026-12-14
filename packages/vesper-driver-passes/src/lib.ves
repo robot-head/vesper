@@ -3,18 +3,13 @@
 // `vesper check`, `run`, `jit`, `build` and `emit` are parsed and
 // validated by @vesper/driver. @vesper/driver-front (#2922) opens the
 // session and runs the front of their pass sequence through the check,
-// and this package runs the backends after it. Each pass not run in
-// Vesper is a host function (@vesper/driver-front's host.ves): the
-// hybrid's Rust session answers them (crates/vesper-hybrid/src/driver.rs).
-// The linker runs through @vesper-std/process. Every other command, and
-// arguments that are not UTF-8, go back to the host's CLI (`main_code`
-// returns `delegate()`).
-use @vesper/driver-front::host::{HostSession, dh_close, dh_commands_answered};
+// and this package runs the backends after it. The linker runs through
+// @vesper-std/process.
+use @vesper/driver-front::host::{HostSession};
 use @vesper/driver-front::{
-    FrontEnd, Opened, delegate, drive_front, error, error_word, io_error_text, is_failure,
-    open_compile, pass, pass_failed, pass_with, print, stderr_stream, stdout_stream, step,
-    step_with, text, value, world_decls, step_ebpf_input, step_lib_build, step_optimize, step_jit,
-    step_run, step_wasm_input
+    FrontEnd, Opened, drive_front, error, error_word, io_error_text, is_failure, open_compile, pass,
+    pass_failed, pass_with, print, stdout_stream, step, step_with, text, value, world_decls,
+    step_ebpf_input, step_lib_build, step_jit, step_run, step_wasm_input
 };
 use @vesper/driver::{
     Options, cmd_run, cmd_jit, cmd_build, slot_input, slot_output, slot_entry, slot_target,
@@ -23,7 +18,7 @@ use @vesper/driver::{
     lib_instance_directives, lib_default_name, file_name, with_extension,
     windows_output_stage_prefix
 };
-use @vesper-std/env::{var_bytes, os, os_linux, os_macos, os_name, os_windows};
+use @vesper-std/env::{os, os_linux, os_macos, os_name, os_windows};
 use @vesper-std/process::{
     ProcCommand, command_path, arg_bytes as proc_arg, spawn, wait, release, success, stdio,
     stdout_stream as process_stdout, stderr_stream as process_stderr, null as process_null
@@ -41,7 +36,6 @@ use @vesper/ebpf-backend::{ebpf_backend_build, ebpf_object_diagnostic};
 use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
 // SH5 lane 13 (#1336): the layers of the commands off the compile path.
 use @vesper/driver-commands::{measure_tee, run as run_command};
-use @vesper/driver::{Args};
 // Target triples (#1896).
 use @vesper/driver::triple::{is_windows as triple_is_windows};
 // `build --lib` of a package in Vesper (#1893).
@@ -50,56 +44,31 @@ use @vesper/export-build::request_isa::{host_triple_of};
 // `vesper emit` and the native object (#2919).
 use self::emit::{emit, word_at, write_object};
 // The verified build and the semantic check (#2919).
-use self::verified::{contains, starts_with, verified_build};
+use self::verified::{verified_build};
+use @vesper/verified-input::target::{contains, starts_with};
 use self::windows_link::{DEFAULT_LINKER, link_failed, windows_link};
 // The checked world the driver holds (#2024).
 use @vesper/driver-front::world::{
     world_of, function, is_none, param_count, run_entry_error, main_result
 };
 
-// A command off the compile path, in its Vesper layer (SH5 lane 13,
-// #1336), which hands back (`delegate()`) the commands it does not port
-// yet; the hybrid counts the ones it answers (`VESPER_HYBRID_STATS=1`).
-fn commands(
-    in args: Args
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdProcess],
-    Ffi[StdEnv],
-    Ffi[Blake3],
-    Ffi[HybridDriver],
-    Ffi[HybridCommands],
-    Ffi[Cranelift],
-    Ffi[EbpfSys]
-] {
-    let code = run_command(in args);
-    if code != delegate() {
-        dh_commands_answered();
-    }
-    code
-}
-
-// The hybrid's `main` for the compile commands: the process exit code, or
-// `delegate()`.
 pub fn main_code()
     -> i64 eff [
         Ffi[StdFs],
         Ffi[StdProcess],
         Ffi[StdEnv],
         Ffi[Blake3],
-        Ffi[HybridDriver],
         Ffi[HybridCommands],
+        Ffi[RunHost],
         Ffi[Cranelift],
         Ffi[EbpfSys]
     ] {
     match open_compile() {
-        Opened::OpenedCommand(args) => commands(in args),
+        Opened::OpenedCommand(args) => run_command(in args),
         Opened::OpenedDone(code) => code,
         Opened::OpenedSession(s0, o) => {
             let mut s = s0;
-            let code = drive(inout s, in o);
-            dh_close(inout s);
-            code
+            drive(inout s, in o)
         },
     }
 }
@@ -110,14 +79,7 @@ pub fn main_code()
 fn drive(
     inout s: HostSession,
     in o: Options
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdProcess],
-    Ffi[StdEnv],
-    Ffi[HybridDriver],
-    Ffi[HybridCommands],
-    Ffi[Cranelift]
-] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[Cranelift]] {
     let c = o.command;
     let (source, held) = match drive_front(inout s, in o) {
         FrontEnd::FrontDone(code) => return code,
@@ -135,12 +97,8 @@ fn drive(
         },
         FrontEnd::FrontChecked(source, held) => (source, held),
     };
-    if o.ast_optimize {
-        let r = step(inout s, step_optimize());
-        if is_failure(r) {
-            return pass_failed(in s, r);
-        }
-    }
+    // The session and standalone backends apply the selected optimizers
+    // when they lower the program.
     if c == cmd_run() {
         return run(inout s, in o, in source.as_slice(), held);
     }
@@ -219,9 +177,7 @@ fn directives_outside_root(in input: Slice[u8]) -> bool eff [Ffi[StdFs]] {
 // `--target-features`, both optimizers on or both off (`--no-opt`), and
 // the `--instance` specs. True when the outputs were written and the
 // summary printed; false leaves the whole build to `LibBuild`.
-fn lib_build_vesper(
-    in o: Options
-) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver], Ffi[Cranelift]] {
+fn lib_build_vesper(in o: Options) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
     if o.split_optimize || o.optimize != o.ast_optimize {
         return false;
     }
@@ -285,7 +241,6 @@ fn lib_build_vesper(
         in r#out,
         in options
     );
-    lib_build_stats(in library.as_slice(), built.declined);
     if built.declined != LIB_BUILT {
         return false;
     }
@@ -308,50 +263,13 @@ fn lib_build_vesper(
 // The triple prefixes of the native targets (`native::isa_with_flags`).
 const LIB_TRIPLE_X86_64: Str = "x86_64-";
 const LIB_TRIPLE_AARCH64: Str = "aarch64-";
-// The hybrid's stats switch; with it set, the driver says on stderr
-// whether it built the library or why it left it to the Rust pass.
-const HYBRID_STATS: Str = "VESPER_HYBRID_STATS";
-
-// `vesper-hybrid: lib build <library> in Vesper` or `... left to Rust
-// (reason <n>)` on stderr at `VESPER_HYBRID_STATS`.
-fn lib_build_stats(in library: Slice[u8], declined: u64) eff [Ffi[StdEnv], Ffi[HybridDriver]] {
-    match var_bytes(in HYBRID_STATS) {
-        Option::Some(_) => (),
-        Option::None => return,
-    }
-    let line = if declined == LIB_BUILT {
-        fmt{
-            new;
-            write_str(in "vesper-hybrid: lib build "),
-            write_bytes(in library),
-            write_str(in " in Vesper\n")
-        }
-    } else {
-        fmt{
-            new;
-            write_str(in "vesper-hybrid: lib build "),
-            write_bytes(in library),
-            write_str(in " left to Rust (reason "),
-            write_u64(declined),
-            write_str(in ")\n")
-        }
-    };
-    print(stderr_stream(), in line.as_slice());
-}
 
 fn build(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
     held: bool
-) -> i64 eff [
-    Ffi[Cranelift],
-    Ffi[StdFs],
-    Ffi[StdProcess],
-    Ffi[StdEnv],
-    Ffi[HybridDriver],
-    Ffi[HybridCommands]
-] {
+) -> i64 eff [Ffi[Cranelift], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     // Wave-eight lane 2: the direct verified code generator (§42).
     if has(in o, slot_codegen()) {
         if !is(in o, slot_codegen(), in "verified") {
@@ -360,7 +278,7 @@ fn build(
         if o.verifiers != 0 || has(in o, slot_policy()) || o.tee {
             return error(in "--verify and --tee do not apply to --codegen verified".as_bytes());
         }
-        return verified_build(inout s, in o);
+        return verified_build(in o, in source);
     }
     // Wave-seven lane 25: `--target wasm32-wasip2` builds a component.
     if is(in o, slot_target(), in "wasm32-wasip2") {
@@ -530,7 +448,7 @@ fn link_object(
 // its fallbacks stay Rust's.
 const WASM_MISSING_ENTRY: i64 = 2;
 
-fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
+fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[StdFs]] {
     let entry = value(in o, slot_entry());
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in "wasm32-wasip2: entry: unknown entry function '".as_bytes());
@@ -539,10 +457,7 @@ fn wasm_missing_entry(in o: Options) -> i64 eff [Ffi[HybridDriver]] {
     error(in message.as_slice())
 }
 
-fn wasm_invalid_host_capability(
-    in name: Slice[u8],
-    in signature: Str
-) -> i64 eff [Ffi[HybridDriver]] {
+fn wasm_invalid_host_capability(in name: Slice[u8], in signature: Str) -> i64 eff [Ffi[StdFs]] {
     let message = fmt{
         new;
         write_str(in "wasm32-wasip2: entry: host capability "),
@@ -589,10 +504,7 @@ fn wasm_temporary(in prefix: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
 // diagnostic.
 const WASM_WRAP_DECLINED: Str = "wasm32-wasip2: internal: the Vesper component encoder declined this module";
 
-fn wasm_build(
-    inout s: HostSession,
-    in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+fn wasm_build(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
     let r = step(inout s, step_wasm_input());
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -746,11 +658,7 @@ const EBPF_WORD_BYTES: u64 = 8;
 // checked input. Vesper reports the diagnostics or builds the ELF. `source`
 // is a standalone file's text, which the session reads the program from (a
 // package's is the session's own).
-fn ebpf_build(
-    inout s: HostSession,
-    in o: Options,
-    in source: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn ebpf_build(inout s: HostSession, in o: Options, in source: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let r = step_with(inout s, step_ebpf_input(), in source);
     if is_failure(r) {
         return pass_failed(in s, r);
@@ -801,7 +709,7 @@ fn ebpf_build(
     0
 }
 
-fn ebpf_source_error(in path: Slice[u8], in fields: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+fn ebpf_source_error(in path: Slice[u8], in fields: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let count = word_at(in fields, 0);
     let mut at = EBPF_WORD_BYTES;
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -821,7 +729,7 @@ fn ebpf_source_error(in path: Slice[u8], in fields: Slice[u8]) -> i64 eff [Ffi[H
     ebpf_path_error(in path, in message.as_slice())
 }
 
-fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
+fn ebpf_path_error(in path: Slice[u8], in message: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let mut line: ChunkSeq[u8] = ChunkSeq::new[u8]();
     line.extend(in path);
     line.extend(in ": ".as_bytes());
@@ -840,7 +748,7 @@ fn is_windows_target(in o: Options) -> bool {
 }
 
 // Remove the object file: 0, or the exit code of the error.
-fn remove(inout s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn remove(inout s: HostSession, in object: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let path = match String::from_utf8(in object) {
         Option::Some(p) => p,
         Option::None => String::new(),
@@ -866,7 +774,7 @@ fn run(
     in o: Options,
     in source: Slice[u8],
     held: bool
-) -> i64 eff [Ffi[HybridDriver]] {
+) -> i64 eff [Ffi[StdFs]] {
     let r = world_decls(inout s, in source, held);
     if is_failure(r) {
         return pass_failed(in s, r);

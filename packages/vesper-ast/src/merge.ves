@@ -1,9 +1,9 @@
 // The merge of the module ASTs of a package graph (slice A of #4321): the
 // renamed `Ast` of each module of an assembled package, merged into the
 // one module `Loading::assembled` hands the checker. Like the Rust
-// loader's, the merged module holds the items, model uses and trait bounds
-// of every module, in load order, with no imports (`m_uses`) or type
-// aliases. Spans are kept as they are: the assembler already put them in
+// loader's, the merged module holds items, model uses, trait bounds and
+// transparent type aliases in load order. Imports have been resolved.
+// Spans are kept as they are: the assembler already put them in
 // the joined sources.
 //
 // The merge is a tree copy in the order of `Writer::module` in
@@ -16,14 +16,14 @@
 // whatever arena layout the module ASTs had.
 
 use self::{
-    Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, Lit, StmtNode, ArgNode, ClauseNode,
-    ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode, FnNode,
-    EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode, AssocBindNode,
-    ConfNode, ItemNode, ModelUseNode, BoundNode, list_len, list_at, expr_at, pat_at, type_at,
-    lit_at, LIT_BYTE_STRING, PAT_RANGE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE, TYPE_FUNCTION,
-    TYPE_ROW, TYPE_INT_LITERAL, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN, FUNCTION_PARAM_WORDS,
-    FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY,
-    EX_BINARY, EX_IF, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
+    Ast, ast_new, none, ListRef, ExprNode, PatNode, TypeNode, TypeAliasNode, Lit, StmtNode, ArgNode,
+    ClauseNode, ParamNode, EffectsNode, EffectNode, GenericNode, FieldNode, VariantNode, AdtNode,
+    FnNode, EffectDeclNode, ImplNode, TraitNode, AssocDeclNode, TraitRefNode, WhereNode,
+    AssocBindNode, ConfNode, ItemNode, ModelUseNode, BoundNode, list_len, list_at, expr_at, pat_at,
+    type_at, lit_at, LIT_BYTE_STRING, PAT_RANGE, PAT_CONSTRUCTOR, TYPE_NAMED, TYPE_TUPLE,
+    TYPE_FUNCTION, TYPE_ROW, TYPE_INT_LITERAL, TYPE_PART_I_EXPR, TYPE_PART_I_PATTERN,
+    FUNCTION_PARAM_WORDS, FUNCTION_PARAM_TYPE, EX_LITERAL, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL,
+    EX_FIELD, EX_UNARY, EX_BINARY, EX_IF, PROJECTION_BRANCH_WORDS, PROJECTION_BRANCH_PATH
 };
 use self::region_calls::{Rename, RegionCall, identity, renamed, captures, hide, rename_receiver};
 use @vesper-std/arena::{idx_from_raw};
@@ -171,7 +171,12 @@ fn copy_effects(inout m: Merger, in a: Ast, e: u32) -> u32 {
     let instances = make_list(inout m, in ids);
     let raw = name(inout m, in a, n.tail);
     let tail = renamed(in m.ast, m.scope, raw);
-    m.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw()
+    let row = m.ast.effects.alloc(EffectsNode { instances: instances, tail: tail }).raw();
+    if tail != none() {
+        let site = a.tail_sites.try_get(widen_u64(e)).unwrap_or(none());
+        m.ast.keep_tail_site(row, site);
+    }
+    row
 }
 
 // A type is reserved before its children, so a node precedes them.
@@ -182,6 +187,8 @@ fn copy_type(inout m: Merger, in a: Ast, t: u32) -> u32 {
     if n.kind == TYPE_NAMED {
         row.a = name(inout m, in a, n.a);
         row.b = copy_types(inout m, in a, n.b);
+        row.c = n.c;
+        row.d = n.d;
     } else if n.kind == TYPE_TUPLE {
         row.a = copy_types(inout m, in a, n.a);
     } else if n.kind == TYPE_FUNCTION {
@@ -943,9 +950,34 @@ fn merge_bounds(inout m: Merger, in a: Ast) {
     }
 }
 
-// The one module of the modules `mods`, in load order: all their items,
-// then all their model uses, then all their trait bounds, as the Rust
-// loader concatenates them. Their imports and type aliases are left out.
+// Alias declarations are stored outside the item list. Remap both the
+// parameter symbols and the target tree into the merged module.
+fn merge_aliases(inout m: Merger, in a: Ast) {
+    if a.type_aliases.len() == 0 {
+        return;
+    }
+    begin_module(inout m, in a);
+    for i in 0..a.type_aliases.len() {
+        if let Option::Some(alias) = a.type_aliases.at(i) {
+            let key = name(inout m, in a, alias.name);
+            let mut params = ChunkSeq::new[u32]();
+            for j in 0..list_len(in a, alias.params) {
+                params.push(name(inout m, in a, list_at(in a, alias.params, j)));
+            }
+            let list = make_list(inout m, in params);
+            let ty = copy_type(inout m, in a, alias.ty);
+            let _ = m.ast.type_aliases.alloc(TypeAliasNode {
+                name: key,
+                params: list,
+                ty: ty,
+                start: alias.start,
+                end: alias.end
+            });
+        }
+    }
+}
+
+// Copy each table in module load order, following the AST word writer.
 pub fn ast_merge(in mods: ChunkSeq[Ast]) -> Ast {
     let mut m = merger_new();
     for i in 0..mods.len() {
@@ -964,6 +996,11 @@ pub fn ast_merge(in mods: ChunkSeq[Ast]) -> Ast {
         match mods.try_get(i) {
             Option::Some(a) => merge_bounds(inout m, in a),
             Option::None => {},
+        }
+    }
+    for i in 0..mods.len() {
+        if let Option::Some(a) = mods.try_get(i) {
+            merge_aliases(inout m, in a);
         }
     }
     m.ast

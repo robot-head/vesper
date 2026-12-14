@@ -1,0 +1,208 @@
+// bind_source assigns source definition numbers in path order. The
+// authority graph also needs each operation in declaration order within
+// its effect and the original signature tokens for the identity digest.
+use @vesper/front::kinds::{
+    k_affine, k_copy, k_effect, k_enum, k_linear, k_fn, k_l_brace, k_r_brace, k_semi, k_lower,
+    k_struct, k_upper
+};
+use self::expand::{NONE, Rows, Toks, field, sig_range};
+use self::scope::{
+    Defs, D_EFFECT, D_OP, D_FUNCTION, D_MACRO, PACKAGE_SOURCE, bytes_less, defs_new, def_add,
+    def_name, def_find
+};
+
+const RANGE_WORDS: u64 = 2;
+// One bit per concrete authority, with room for both builtin failures.
+// Keep the all-ones value available as NONE.
+pub const FAIL_BITS: u64 = 2;
+const AUTHORITY_BITS: u64 = 63;
+const MAX_EFFECTS: u64 = AUTHORITY_BITS - FAIL_BITS;
+
+pub fn requirement_bit(index: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(index))
+}
+
+const PATH_SEP: Str = "::";
+
+pub struct Bindings {
+    pub defs: Defs,
+    // Data declarations contribute to the identity, without taking a
+    // function, macro or operation number in the definition registry.
+    pub data_count: u64,
+    pub order: ChunkSeq[u64],
+    pub effects: ChunkSeq[u64],
+    pub linear: ChunkSeq[bool],
+    pub end_op: ChunkSeq[u64],
+    pub op_start: ChunkSeq[u64],
+    pub op_end: ChunkSeq[u64]
+}
+
+pub fn bindings_new() -> Bindings {
+    Bindings {
+        defs: defs_new(),
+        data_count: 0,
+        order: ChunkSeq::new[u64](),
+        effects: ChunkSeq::new[u64](),
+        linear: ChunkSeq::new[bool](),
+        end_op: ChunkSeq::new[u64](),
+        op_start: ChunkSeq::new[u64](),
+        op_end: ChunkSeq::new[u64]()
+    }
+}
+
+fn add(inout b: Bindings, in name: Slice[u8], kind: u64, parent: u64) -> u64 {
+    let id = def_add(inout b.defs, in name, kind, PACKAGE_SOURCE, 0, parent);
+    b.linear.push(false);
+    b.end_op.push(0);
+    b.op_start.push(0);
+    b.op_end.push(0);
+    id
+}
+
+fn token_kind(in t: Toks, i: u64) -> u64 {
+    field(t.kind, field(t.sig, i))
+}
+
+fn data_declaration(in t: Toks, first: u64, end: u64) -> bool {
+    let prefix = token_kind(in t, first);
+    let mut i = first;
+    if prefix == widen_u64(k_copy())
+        || prefix == widen_u64(k_affine())
+        || prefix == widen_u64(k_linear())
+    {
+        i = wrapping_add(i, 1);
+    }
+    if i >= end {
+        return false;
+    }
+    let kind = token_kind(in t, i);
+    kind == widen_u64(k_struct()) || kind == widen_u64(k_enum())
+}
+
+fn declare_effect(inout b: Bindings, in t: Toks, in src: Slice[u8], start: u64, end: u64) -> bool {
+    let mut i = start;
+    let linear = token_kind(in t, i) == widen_u64(k_linear());
+    if linear {
+        i = wrapping_add(i, 1);
+    }
+    if token_kind(in t, i) != widen_u64(k_effect()) {
+        return false;
+    }
+    i = wrapping_add(i, 1);
+    if token_kind(in t, i) != widen_u64(k_upper()) {
+        return false;
+    }
+    let name = field(t.sig, i);
+    let label = src[field(t.start, name)..field(t.end, name)];
+    let effect = add(inout b, in label, D_EFFECT, NONE);
+    b.linear.try_set(effect, linear);
+    i = wrapping_add(i, 1);
+    // Generic effects require concrete argument identities at each call.
+    if token_kind(in t, i) != widen_u64(k_l_brace()) {
+        return false;
+    }
+    i = wrapping_add(i, 1);
+    while i < end && token_kind(in t, i) == widen_u64(k_fn()) {
+        let first = i;
+        i = wrapping_add(i, 1);
+        if token_kind(in t, i) != widen_u64(k_lower()) {
+            return false;
+        }
+        let op = field(t.sig, i);
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in label);
+        path.extend(in PATH_SEP.as_bytes());
+        path.extend(in src[field(t.start, op)..field(t.end, op)]);
+        let id = add(inout b, in path.as_slice(), D_OP, effect);
+        while i < end && token_kind(in t, i) != widen_u64(k_semi()) {
+            i = wrapping_add(i, 1);
+        }
+        if i == end {
+            return false;
+        }
+        b.op_start.try_set(id, first);
+        b.op_end.try_set(id, i);
+        i = wrapping_add(i, 1);
+    }
+    b.end_op.try_set(effect, b.defs.s.len());
+    wrapping_add(i, 1) == end && token_kind(in t, i) == widen_u64(k_r_brace())
+}
+
+pub fn register(
+    inout b: Bindings,
+    in src: Slice[u8],
+    in words: Slice[u64],
+    in t: Toks,
+    in r: Rows,
+    in fn_s: ChunkSeq[u64],
+    in fn_e: ChunkSeq[u64],
+    in mac_s: ChunkSeq[u64],
+    in mac_e: ChunkSeq[u64]
+) -> bool {
+    for i in 0..fn_s.len() {
+        let _id = add(inout b, in src[field(fn_s, i)..field(fn_e, i)], D_FUNCTION, i);
+    }
+    for i in 0..mac_s.len() {
+        let _id = add(inout b, in src[field(mac_s, i)..field(mac_e, i)], D_MACRO, i);
+    }
+    // The strict parser appends token ranges for all support declarations.
+    let mut at = wrapping_add(r.tokens_at, r.tokens);
+    while at < words.len() {
+        let first = words.try_get(at).unwrap_or(NONE);
+        let last = words.try_get(wrapping_add(at, 1)).unwrap_or(NONE);
+        if last <= first || last > t.kind.len() {
+            return false;
+        }
+        at = wrapping_add(at, RANGE_WORDS);
+        let range = sig_range(in t, field(t.start, first), field(t.end, wrapping_sub(last, 1)));
+        if range.count == 0 {
+            return false;
+        }
+        let end = wrapping_add(range.first, range.count);
+        if data_declaration(in t, range.first, end) {
+            b.data_count = wrapping_add(b.data_count, 1);
+            continue;
+        }
+        if token_kind(in t, range.first) != widen_u64(k_fn())
+            && !declare_effect(inout b, in t, in src, range.first, end)
+        {
+            return false;
+        }
+    }
+    for i in 0..b.defs.s.len() {
+        let name = def_name(in b.defs, i);
+        b.order.push(i);
+        let mut j = i;
+        while j > 0 {
+            let prev = wrapping_sub(j, 1);
+            let prior = field(b.order, prev);
+            let other = def_name(in b.defs, prior);
+            if !bytes_less(in name.as_slice(), in other.as_slice()) {
+                break;
+            }
+            b.order.try_set(j, prior);
+            j = prev;
+        }
+        b.order.try_set(j, i);
+    }
+    for rank in 0..b.order.len() {
+        let id = field(b.order, rank);
+        b.defs.item.try_set(id, rank);
+        if field(b.defs.kind, id) == D_EFFECT {
+            if b.effects.len() >= MAX_EFFECTS {
+                return false;
+            }
+            b.defs.aux.try_set(id, requirement_bit(wrapping_add(FAIL_BITS, b.effects.len())));
+            b.effects.push(id);
+        }
+    }
+    true
+}
+
+pub fn effect_bit(in b: Bindings, in name: Slice[u8]) -> u64 {
+    let id = def_find(in b.defs, in name);
+    if id == NONE || field(b.defs.kind, id) != D_EFFECT {
+        return NONE;
+    }
+    field(b.defs.aux, id)
+}

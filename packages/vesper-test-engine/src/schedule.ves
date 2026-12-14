@@ -1,0 +1,426 @@
+// The two Anvil fibers share one object. Crucible chooses enabled
+// processes, including virtual timers. Rebuild a fresh SimPulse kernel
+// for every backtracked prefix and recheck its enabled set.
+use @vesper/ast::{Ast, ParamNode, list_at, list_len, type_name};
+use @vesper-std/arena::{idx_from_raw};
+use @vesper/check-data::util::{add, inc, stage2_heap_mark, compact_streams};
+use @vesper/crucible::{
+    Choose, Rng, Search, rng_next, search_backtrack, search_child, search_choose, search_footprint,
+    search_key, search_new, search_nodes, search_prefix, search_root, search_same_enabled,
+    search_timer
+};
+use @vesper/simpulse::{
+    Code, Kernel, State, Wake, kernel_new, kernel_spawn, kernel_task_state, kernel_is_complete,
+    kernel_next_task, kernel_yield_task, kernel_finish, kernel_sleep
+};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/run::{
+    K_I64, K_U64, RUN_DECLINED, RUN_OK, Val, ScalarResult, bool_val, int_val, evaluate_values, unit
+};
+use @vesper/run-input::{checked_run_input, PreparedRun};
+use @vesper/test-runner::discover::{
+    MODE_SIMPULSE, FAULT_NONE, FAULT_CUSTOM, FAULT_TORN_WAL_SECTOR, FAULT_NET_PARTITION,
+    FAULT_CLOCK_SKEW
+};
+use @vesper/test-runner::util::{Reader, push_decimal, is_text};
+use super::{text_of};
+use super::tests::{name_bytes, function_of};
+use super::report::{Case};
+use super::capsule::{write_capsule};
+
+const SIM_FUEL: u64 = 100000;
+const MAX_EXECUTIONS: u64 = 64;
+const MAX_DEPTH: u64 = 256;
+const WORKLOAD: u64 = 0;
+const INJECTOR: u64 = 1;
+const NO_STATE_KEY: u64 = 18446744073709551615;
+const TIMER_TRANSITION: u64 = 0;
+const FIRST_TIMER: u32 = 0;
+const SKEW_BASE_NS: u64 = 1000000;
+const SKEW_RANGE_NS: u64 = 500000;
+const SLEEP_NS: u64 = 10;
+const NO_FAULT: Str = "None";
+const TORN_WAL: Str = "TornWalSector";
+const NET_PARTITION: Str = "NetPartition";
+const CLOCK_SKEW: Str = "ClockSkew";
+
+fn profile_name(profile: u64) -> Str {
+    if profile == FAULT_TORN_WAL_SECTOR {
+        TORN_WAL
+    } else if profile == FAULT_NET_PARTITION {
+        NET_PARTITION
+    } else if profile == FAULT_CLOCK_SKEW {
+        CLOCK_SKEW
+    } else {
+        NO_FAULT
+    }
+}
+
+fn named_profile(in name: Slice[u8]) -> u64 {
+    if name.len() == 0
+        || is_text(in name, 0, name.len(), in NO_FAULT)
+        || is_text(in name, 0, name.len(), in "none")
+    {
+        FAULT_NONE
+    } else if is_text(in name, 0, name.len(), in "torn_wal_sector") {
+        FAULT_TORN_WAL_SECTOR
+    } else if is_text(in name, 0, name.len(), in "net_partition") {
+        FAULT_NET_PARTITION
+    } else if is_text(in name, 0, name.len(), in "clock_skew") {
+        FAULT_CLOCK_SKEW
+    } else {
+        FAULT_CUSTOM
+    }
+}
+
+struct Round {
+    kernel: Kernel,
+    seed: u64,
+    profile: u64,
+    prepared: bool,
+    injected: bool,
+    skew: u64,
+    failure: ChunkSeq[u8]
+}
+
+copy struct Footprints {
+    workload: u64,
+    injector: u64
+}
+
+fn spawn(seed: u64, profile: u64) -> Option[Round] {
+    let mut k = kernel_new(seed);
+    if kernel_spawn(inout k).code != Code::Ok {
+        return Option::None;
+    }
+    if profile != FAULT_NONE && kernel_spawn(inout k).code != Code::Ok {
+        return Option::None;
+    }
+    Option::Some(Round {
+        kernel: k,
+        seed: seed,
+        profile: profile,
+        prepared: false,
+        injected: false,
+        skew: 0,
+        failure: ChunkSeq::new[u8]()
+    })
+}
+
+// DPOR task indices start at zero. Kernel task tokens start at one.
+// Sleeping fibers keep a footprint, but the timer is enabled only after
+// every ready fiber has finished or blocked.
+fn transitions(
+    in round: Round,
+    fp: Footprints,
+    inout enabled: ChunkSeq[u64],
+    inout nexts: ChunkSeq[u64]
+) {
+    enabled.clear();
+    nexts.clear();
+    let work = kernel_task_state(in round.kernel, inc(WORKLOAD));
+    if work.kind == State::Ready {
+        enabled.push(WORKLOAD);
+        nexts.push(WORKLOAD);
+        nexts.push(fp.workload);
+    }
+    if round.profile == FAULT_NONE {
+        return;
+    }
+    let fault = kernel_task_state(in round.kernel, inc(INJECTOR));
+    if fault.kind == State::Ready || fault.kind == State::Sleeping {
+        nexts.push(INJECTOR);
+        nexts.push(fp.injector);
+        if fault.kind == State::Ready {
+            enabled.push(INJECTOR);
+        } else {
+            let timer = search_timer(INJECTOR, FIRST_TIMER);
+            nexts.push(timer);
+            nexts.push(TIMER_TRANSITION);
+            if enabled.len() == 0 {
+                enabled.push(timer);
+            }
+        }
+    }
+}
+
+fn workload(
+    in round: Round,
+    in ast: Ast,
+    item: u64,
+    in entry: Str,
+    in wire: Slice[u8]
+) -> Option[ChunkSeq[u8]] {
+    let f = function_of(in ast, item)?;
+    let mut values = ChunkSeq::new[Val]();
+    for i in 0..list_len(in ast, f.params) {
+        let p = ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))?;
+        let ty = name_bytes(in ast, type_name(in ast, p.ty));
+        let n = if i == 0 { round.seed } else { round.skew };
+        let arg = if is_text(in ty.as_slice(), 0, ty.len(), in "bool") {
+            bool_val(round.injected)
+        } else if is_text(in ty.as_slice(), 0, ty.len(), in "u64") {
+            int_val(K_U64, widen_i128(n))
+        } else if is_text(in ty.as_slice(), 0, ty.len(), in "i64") {
+            int_val(K_I64, widen_i128(wrapping_i64(n)))
+        } else {
+            unit()
+        };
+        values.push(arg);
+    }
+    let (answer, result, _) = evaluate_values(in wire, in values.as_slice());
+    if answer.status == RUN_DECLINED {
+        return Option::None;
+    }
+    if answer.status != RUN_OK {
+        return Option::Some(answer.message);
+    }
+    let mut error = ChunkSeq::new[u8]();
+    if let ScalarResult::ResultTruth(value) = result {
+        if !value {
+            error = text_of(in "SimPulse test '");
+            error.extend(in entry.as_bytes());
+            error.extend(in "' returned false under ".as_bytes());
+            error.extend(in profile_name(round.profile).as_bytes());
+            let suffix = if round.injected {
+                " (injected=true)"
+            } else {
+                " (injected=false)"
+            };
+            error.extend(in suffix.as_bytes());
+        }
+    }
+    Option::Some(error)
+}
+
+fn step(
+    inout r: Round,
+    process: u64,
+    in ast: Ast,
+    item: u64,
+    in entry: Str,
+    in wire: Slice[u8]
+) -> bool {
+    if process == search_timer(INJECTOR, FIRST_TIMER) {
+        let t = kernel_next_task(inout r.kernel);
+        return t.code == Code::Ok
+            && t.task == inc(INJECTOR)
+            && t.wk == Wake::Timer
+            && kernel_yield_task(inout r.kernel, t.task, true).code == Code::Ok;
+    }
+    if process != WORKLOAD && process != INJECTOR {
+        return false;
+    }
+    let task = inc(process);
+    if kernel_task_state(in r.kernel, task).kind != State::Ready {
+        return false;
+    }
+    loop {
+        let t = kernel_next_task(inout r.kernel);
+        if t.code != Code::Ok || t.task == 0 {
+            return false;
+        }
+        if task == t.task {
+            break;
+        }
+        if kernel_yield_task(inout r.kernel, t.task, true).code != Code::Ok {
+            return false;
+        }
+    }
+    if process == WORKLOAD {
+        if !r.prepared {
+            r.prepared = true;
+            return kernel_yield_task(inout r.kernel, task, true).code == Code::Ok;
+        }
+        let message = match workload(in r, in ast, item, in entry, in wire) {
+            Option::Some(message) => message,
+            Option::None => return false,
+        };
+        r.failure = message;
+    } else if !r.injected {
+        r.injected = true;
+        if r.profile == FAULT_CLOCK_SKEW {
+            r.skew = add(SKEW_BASE_NS, r.seed % SKEW_RANGE_NS);
+            return kernel_sleep(inout r.kernel, task, true, SLEEP_NS).code == Code::Ok;
+        }
+    }
+    kernel_finish(inout r.kernel, task, true).code == Code::Ok
+}
+
+fn footprints(inout search: Search, profile: u64) -> Footprints {
+    let mut object = ChunkSeq::new[u64]();
+    object.push(profile);
+    let empty = ChunkSeq::new[u64]();
+    let work = search_footprint(
+        inout search,
+        in object.as_slice(),
+        in object.as_slice(),
+        false,
+        in empty.as_slice()
+    );
+    let fault = search_footprint(
+        inout search,
+        in empty.as_slice(),
+        in object.as_slice(),
+        false,
+        in empty.as_slice()
+    );
+    Footprints { workload: work, injector: fault }
+}
+
+fn explore(
+    in ast: Ast,
+    item: u64,
+    in entry: Str,
+    in wire: Slice[u8],
+    profile: u64,
+    seed: u64
+) -> Option[(u64, ChunkSeq[u8])] {
+    let mark = stage2_heap_mark();
+    let mut search = search_new(true, false, 0, false);
+    let fp = footprints(inout search, profile);
+    let mut enabled = ChunkSeq::new[u64]();
+    let mut nexts = ChunkSeq::new[u64]();
+    let mut runs: u64 = 0;
+    let mut failure = ChunkSeq::new[u8]();
+    loop {
+        let mut r = spawn(seed, profile)?;
+        let prefix = search_prefix(in search);
+        for p in prefix.as_slice() {
+            if !step(inout r, p, in ast, item, in entry, in wire) {
+                return Option::None;
+            }
+        }
+        transitions(in r, fp, inout enabled, inout nexts);
+        if search_nodes(in search) == 0 {
+            search_root(inout search, in enabled.as_slice(), in nexts.as_slice(), NO_STATE_KEY);
+        } else if !search_same_enabled(in search, in enabled.as_slice()) {
+            return Option::None;
+        }
+        let mut depth = prefix.len();
+        loop {
+            if kernel_is_complete(in r.kernel) {
+                runs = inc(runs);
+                if runs > MAX_EXECUTIONS {
+                    return Option::None;
+                }
+                if failure.len() == 0 && r.failure.len() != 0 {
+                    // Keep the first failure without partially moving the
+                    // execution record across the nested loop's break.
+                    swap(inout failure, inout r.failure);
+                }
+                break;
+            }
+            let choice = search_choose(inout search);
+            if choice.code == Choose::AllSleep {
+                break;
+            }
+            if choice.code != Choose::Run || depth >= MAX_DEPTH {
+                return Option::None;
+            }
+            let p = choice.value;
+            if !step(inout r, p, in ast, item, in entry, in wire) {
+                return Option::None;
+            }
+            depth = inc(depth);
+            let ready = (p == WORKLOAD || p == INJECTOR)
+                && kernel_task_state(in r.kernel, inc(p)).kind == State::Ready;
+            transitions(in r, fp, inout enabled, inout nexts);
+            search_child(inout search, ready, in enabled.as_slice(), in nexts.as_slice());
+            if search_key(inout search, NO_STATE_KEY) {
+                break;
+            }
+        }
+        if !search_backtrack(inout search) {
+            break;
+        }
+    }
+    let (_, message) = compact_streams(mark, ChunkSeq::new[u64](), sink failure);
+    Option::Some((runs, message))
+}
+
+pub fn schedule_case(
+    in ast: Ast,
+    item: u64,
+    in code: Str,
+    inout program: L,
+    in entry: Str,
+    in specs: Slice[u8],
+    sink name: ChunkSeq[u8],
+    line: u64,
+    column: u64,
+    replay: bool
+) -> Option[Case] eff [Ffi[StdFs]] {
+    let mut reader = Reader { pos: 0 };
+    let schedules = reader.word(in specs);
+    let seed = reader.word(in specs);
+    let mut profile = reader.word(in specs);
+    let (begin, end) = reader.text(in specs);
+    let mut c = Case {
+        name: name,
+        line: line,
+        column: column,
+        passed: false,
+        message: ChunkSeq::new[u8](),
+        has_result: false,
+        result: ChunkSeq::new[u8](),
+        jit: false,
+        cached: false,
+        fallback: ChunkSeq::new[u8](),
+        mode: MODE_SIMPULSE,
+        pin: ChunkSeq::new[u8](),
+        capsule: ChunkSeq::new[u8]()
+    };
+    let mut failing_seed = seed;
+    if profile == FAULT_CUSTOM {
+        profile = named_profile(in specs[begin..end]);
+    }
+    if profile == FAULT_CUSTOM {
+        c.message = text_of(in "unknown SimPulse fault profile '");
+        c.message.extend(in specs[begin..end]);
+        c.message
+            .extend(in "'; expected None, TornWalSector, NetPartition, or ClockSkew".as_bytes());
+    } else {
+        let wire = match checked_run_input(in code, inout program, in entry, SIM_FUEL) {
+            PreparedRun::RunBytes(bytes) => bytes,
+            PreparedRun::RunRefusal(_) => return Option::None,
+        };
+        let mut rng = Rng { word: seed };
+        let mut executions: u64 = 0;
+        for i in 0..schedules {
+            let round_seed = if i == 0 { seed } else { rng_next(inout rng) };
+            let (runs, error) = explore(
+                in ast,
+                item,
+                in entry,
+                in wire.as_slice(),
+                profile,
+                round_seed
+            )?;
+            if error.len() != 0 {
+                c.message = error;
+                failing_seed = round_seed;
+                break;
+            }
+            executions = add(executions, runs);
+        }
+        if c.message.len() == 0 {
+            c.passed = true;
+            c.message = text_of(in "ok (");
+            push_decimal(inout c.message, schedules);
+            c.message.extend(in " schedule(s), ".as_bytes());
+            push_decimal(inout c.message, executions);
+            c.message.extend(in " DPOR exec(s))".as_bytes());
+        }
+    }
+    if !c.passed && !replay {
+        let empty = ChunkSeq::new[u64]();
+        c.capsule = write_capsule(
+            in c.name.as_slice(),
+            failing_seed,
+            in empty.as_slice(),
+            in c.message.as_slice()
+        );
+    }
+    Option::Some(c)
+}

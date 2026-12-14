@@ -3,9 +3,10 @@ use @vesper/lsp::{NO_TOKEN, decoded};
 use @vesper/lsp::commands::{get, int32, token, kind_is, bounded_u64, method_is};
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp-documents::document::{
-    Store, StoreError, Change, default_store, store_open, store_change, store_close, store_get,
-    store_len, doc_version, doc_text, doc_uri
+    Store, Change, default_store, store_open, store_change, store_close, store_get, store_len,
+    doc_version, doc_text, doc_uri
 };
+pub use @vesper/lsp-documents::document::{StoreError};
 use @vesper/span::{Position, Range};
 use self::source::{source_lenses, Lens};
 
@@ -55,6 +56,9 @@ pub fn forget(inout d: Documents, in doc: Doc, in body: Slice[u8], params: u64) 
     }
 }
 
+// The external session's acknowledged mirror can be discarded when a
+// change cannot be replayed. The native session owns its store and must
+// retain the last committed revision on every failed transaction.
 pub fn observe(
     inout d: Documents,
     in method: Slice[u8],
@@ -62,27 +66,46 @@ pub fn observe(
     in body: Slice[u8],
     params: u64
 ) {
-    if method_is(in method, in "textDocument/didClose") {
-        forget(inout d, in doc, in body, params);
-        return;
+    match observe_checked(inout d, in method, in doc, in body, params) {
+        Option::None => {},
+        Option::Some(StoreError::SVersion) => {},
+        Option::Some(_) => forget(inout d, in doc, in body, params),
     }
+}
+
+pub fn observe_checked(
+    inout d: Documents,
+    in method: Slice[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    params: u64
+) -> Option[StoreError] {
     let td = get(in doc, in body, params, in "textDocument");
     let uri = match string(in doc, in body, get(in doc, in body, td, in "uri")) {
         Option::Some(v) => v,
-        Option::None => return,
+        Option::None => return Option::Some(StoreError::SInvalidUri),
     };
+    let close = method_is(in method, in "textDocument/didClose");
     let version = match int32(in doc, in body, get(in doc, in body, td, in "version")) {
         Option::Some(v) => v,
-        Option::None => return,
-    };
-    let valid = handle Fail[StoreError] in {
-        if method_is(in method, in "textDocument/didOpen") {
-            match string(in doc, in body, get(in doc, in body, td, in "text")) {
-                Option::Some(v) => {
-                    let at = store_open(inout d.store, in uri.as_str(), version, in v.as_str());
-                },
-                Option::None => {},
+        Option::None => {
+            if !close {
+                return Option::Some(StoreError::SVersion);
             }
+            0
+        },
+    };
+    // Return the rejection through the handler result. An assignment in
+    // the raise clause is local to its captured state on native targets.
+    let result: Option[StoreError] = handle Fail[StoreError] in {
+        if close {
+            let closed = store_close(inout d.store, in uri.as_str());
+        } else if method_is(in method, in "textDocument/didOpen") {
+            let text = match string(in doc, in body, get(in doc, in body, td, in "text")) {
+                Option::Some(v) => v,
+                Option::None => return Option::Some(StoreError::SInvalidUri),
+            };
+            let at = store_open(inout d.store, in uri.as_str(), version, in text.as_str());
         } else if method_is(in method, in "textDocument/didChange") {
             let changes = get(in doc, in body, params, in "contentChanges");
             let mut items = ChunkSeq::new[Change]();
@@ -91,7 +114,7 @@ pub fn observe(
             while c < end {
                 let text = match string(in doc, in body, get(in doc, in body, c, in "text")) {
                     Option::Some(v) => v,
-                    Option::None => return,
+                    Option::None => return Option::Some(StoreError::SInvalidUri),
                 };
                 let r = get(in doc, in body, c, in "range");
                 let len = bounded_u64(
@@ -114,16 +137,35 @@ pub fn observe(
             }
             let at = store_change(inout d.store, in uri.as_str(), version, in items);
         }
+        store_ok()
+    } with {
+        return v => v,
+        raise(e, _) => store_err(e),
+    };
+    result
+}
+
+// Keep both exits at the concrete type, including the nested span error.
+fn store_ok() -> Option[StoreError] {
+    Option::None
+}
+
+fn store_err(e: StoreError) -> Option[StoreError] {
+    Option::Some(e)
+}
+
+// A formerly damaged document may have no checked mirror to edit.
+// Replace that mirror from the accepted snapshot, including its version.
+pub fn mirror_checked(inout d: Documents, in uri: Str, version: i64, in text: Str) -> bool {
+    handle Fail[StoreError] in {
+        if store_get(in d.store, in uri) != Option::None {
+            let _ = store_close(inout d.store, in uri);
+        }
+        let _ = store_open(inout d.store, in uri, version, in text);
         true
     } with {
         return v => v,
-        raise(e, _) => match e {
-            StoreError::SVersion => true,
-            _ => false,
-        },
-    };
-    if !valid {
-        forget(inout d, in doc, in body, params);
+        raise(_, _) => false,
     }
 }
 
@@ -216,6 +258,18 @@ pub fn stored_version(
 
 pub fn doc_count(in d: Documents) -> u64 {
     store_len(in d.store)
+}
+
+// A didChange names the incoming version, so it cannot use lookup_text
+// (which checks the requested version). Read the last committed snapshot.
+pub fn committed_text(in d: Documents, in uri: Str, inout text: ChunkSeq[u8]) -> Option[i64] {
+    match store_get(in d.store, in uri) {
+        Option::Some(at) => {
+            doc_text(in d.store, at, inout text);
+            Option::Some(doc_version(in d.store, at))
+        },
+        Option::None => Option::None,
+    }
 }
 
 pub fn doc_at(in d: Documents, at: u64, inout uri_out: ChunkSeq[u8], inout text_out: ChunkSeq[u8]) {

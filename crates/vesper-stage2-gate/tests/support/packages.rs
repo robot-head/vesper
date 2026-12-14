@@ -570,11 +570,11 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-cli-engine-commands",
-        "the shared documentation command and the Vesper front ends for `vesper lint`, `forge` and `test` (#2921), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES, and inside the Rust-free `vesper` (vesper-cli) over its @vesper/driver-engines override",
+        "the shared Vesper engines for lint, forge, doc, test and verify extraction, built under both @vesper/cli and the @vesper/driver-commands probe",
     ),
     (
         "vesper-driver-engines",
-        "the command engines still in Rust (#1996), built under Stage 2 as a dependency of the @vesper/driver-commands probe in STAGE2_HOST_PACKAGES (src-wasip2 refuses each engine)",
+        "the external LSP session callbacks for the differential harness and @vesper/cli's Vesper session override",
     ),
     (
         "vesper-ebpf-input",
@@ -594,15 +594,15 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-driver-front",
-        "the front of the compile commands' pass sequence over its host seam (src/host.ves, #2922): @vesper/driver-passes builds on it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it inside @vesper/cli once the cli replaces the host module (stage2-override)",
+        "the Vesper session that loads packages, checks sources and reports diagnostics (#2922), built and exercised by @vesper/cli in cli_front.rs",
     ),
     (
         "vesper-driver-passes",
-        "the compile commands' backends after @vesper/driver-front's host seam (#2919, #2922): the hybrid's driver module (crates/vesper-hybrid/modules/driver) is a thin wrapper over it, so the hybrid's driver tests (crates/vesper-hybrid/tests/driver*.rs) and the CLI suites run it; Stage 2 builds it once @vesper/cli replaces the host module",
+        "the alternative command driver (#2919). The shipped @vesper/cli has its own dispatch and shares @vesper/driver-front and the target encoders with this package",
     ),
     (
         "vesper-cli",
-        "the Rust-free `vesper` (#2831): crates/vesper-port-harness/tests/stage2_executable.rs `stage2_builds_the_rust_free_vesper` builds it natively with //:vesper-exe-builder.wasm and meters its refused definitions until it links (the exe builder's front end traps on it since its `build` carries the compiler, #2931); `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
+        "the Rust-free `vesper` (#2831): stage2_executable.rs builds its native object and link plan with //:vesper-exe-builder.wasm; `rust_free_vesper_build_matches_rust` runs its `build` from //:vesper-cli.wasm (#2918)",
     ),
     (
         "vesper-verified-input",
@@ -614,11 +614,11 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-forge-engine",
-        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override and compared by tests/cli_front.rs",
+        "`vesper forge` of the Rust-free `vesper` (#6623): the source and policy files, the configuration and the strict macro parse answered as the shipped compiler answers them, built under Stage 2 through @vesper/cli-engine-commands and compared by tests/cli_front.rs",
     ),
     (
         "vesper-lint-engine",
-        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+        "`vesper lint` of the Rust-free `vesper` (#6616): a file's checked facts analyzed by @vesper/lint and reported as the shipped compiler reports them, built under Stage 2 through @vesper/cli-engine-commands",
     ),
     (
         "vesper-sim-host",
@@ -786,7 +786,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-parse-words",
-        "the `parse_words` stream of the parser (#1155; moved from crates/vesper-hybrid/modules/parse, #6811): built under Stage 2 as a dependency of @vesper/driver-front and as the `hybrid_parse` object of crates/vesper-port-harness/tests/stage2_builder.rs, compared with the Rust parser by crates/vesper-hybrid/tests/parse.rs",
+        "the `parse_words` stream of the parser (#1155; moved from crates/vesper-hybrid/modules/parse, #6811): built under Stage 2 as a dependency of @vesper/driver-front and as the `hybrid_parse` object of crates/vesper-port-harness/tests/stage2_builder.rs",
     ),
     (
         "vesper-std",
@@ -814,7 +814,7 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     ),
     (
         "vesper-test-engine",
-        "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 inside @vesper/cli over its @vesper/driver-engines override",
+        "`vesper test` of the Rust-free `vesper` (#6606): the unit tests of a standalone file on the Vesper evaluator, built under Stage 2 through @vesper/cli-engine-commands",
     ),
     (
         "vesper-wasm-input",

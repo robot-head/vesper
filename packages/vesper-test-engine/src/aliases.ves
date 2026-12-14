@@ -1,0 +1,118 @@
+// Resolve transparent scalar aliases on the test module, after package
+// qualification. Discovery, isolated negative checks and the evaluator must
+// see the same carrier. Leave the original tree intact for the general
+// checker if there is a name collision, a shadowing binder, a malformed
+// application or a target outside the scalar subset.
+use @vesper/ast::{Ast, TypeAliasNode, TypeNode, TYPE_NAMED, type_at, list_len};
+use @vesper-std/arena::{arena_new, idx_from_raw};
+use super::property::{carrier};
+use super::tests::{name_bytes};
+
+fn distinct(in a: Ast, name: u32) -> bool {
+    for i in 0..a.generics.len() {
+        if let Option::Some(g) = a.generics.at(i) {
+            if g.name == name {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.adts.len() {
+        if let Option::Some(d) = a.adts.at(i) {
+            if d.name == name {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.traits.len() {
+        if let Option::Some(t) = a.traits.at(i) {
+            if t.name == name {
+                return false;
+            }
+        }
+    }
+    for i in 0..a.effect_decls.len() {
+        if let Option::Some(e) = a.effect_decls.at(i) {
+            if e.name == name {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Keep the same recursion limit as the reference type alias expander.
+const DEPTH_LIMIT: u64 = 256;
+
+fn targets(in a: Ast) -> Option[(ChunkSeq[u64], ChunkSeq[TypeNode])] {
+    let mut by_name = ChunkSeq::new[u64]();
+    by_name.resize(a.names.len(), 0);
+    for i in 0..a.type_aliases.len() {
+        let alias = a.type_aliases.at(i)?;
+        let name = widen_u64(alias.name);
+        if list_len(in a, alias.params) != 0
+            || !distinct(in a, alias.name)
+            || by_name.try_get(name)? != 0
+        {
+            return Option::None;
+        }
+        by_name.try_set(name, wrapping_add(i, 1));
+    }
+    let mut resolved = ChunkSeq::new[TypeNode]();
+    for i in 0..a.type_aliases.len() {
+        let alias = a.type_aliases.at(i)?;
+        let mut target = type_at(in a, alias.ty);
+        let mut depth: u64 = 0;
+        loop {
+            if depth >= DEPTH_LIMIT
+                || depth >= a.type_aliases.len()
+                || target.kind != TYPE_NAMED
+                || list_len(in a, target.b) != 0
+            {
+                return Option::None;
+            }
+            let row = by_name.try_get(widen_u64(target.a))?;
+            if row == 0 {
+                break;
+            }
+            let next = a.type_aliases.at(wrapping_sub(row, 1))?;
+            target = type_at(in a, next.ty);
+            depth = wrapping_add(depth, 1);
+        }
+        let name = name_bytes(in a, target.a);
+        let _ = carrier(in name.as_slice())?;
+        resolved.push(target);
+    }
+    Option::Some((by_name, resolved))
+}
+
+pub fn resolve_scalars(inout a: Ast) {
+    if a.type_aliases.len() == 0 {
+        return;
+    }
+    let (by_name, resolved) = match targets(in a) {
+        Option::Some(rows) => rows,
+        Option::None => return,
+    };
+    // Validate every application before mutating the first type node.
+    for index in 0..a.types.len() {
+        let ty = type_at(in a, wrapping_u32(index));
+        if ty.kind == TYPE_NAMED
+            && by_name.try_get(widen_u64(ty.a)).unwrap_or(0) != 0
+            && list_len(in a, ty.b) != 0
+        {
+            return;
+        }
+    }
+    for index in 0..a.types.len() {
+        let id = wrapping_u32(index);
+        let ty = type_at(in a, id);
+        if ty.kind == TYPE_NAMED {
+            let row = by_name.try_get(widen_u64(ty.a)).unwrap_or(0);
+            if row != 0 {
+                let value = resolved.try_get(wrapping_sub(row, 1)).unwrap_or(ty);
+                a.types.set(idx_from_raw[TypeNode](id), value);
+            }
+        }
+    }
+    a.type_aliases = arena_new[TypeAliasNode]();
+}

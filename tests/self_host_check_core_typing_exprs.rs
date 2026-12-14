@@ -521,6 +521,19 @@ fn assert_types_match_rust(source: &str) {
     assert_eq!(first_difference(&rust_types(&world, &functions), &v), None);
 }
 
+/// A literal probe in a caller must keep every other body's facts separate.
+/// The callee is decoded after its caller and several bodies reuse a name.
+#[test]
+fn function_expression_ranges_match_rust() {
+    assert_types_match_rust(
+        "fn first() -> u8 { let x = 7; narrow(x) }
+         fn middle() -> u64 { let x = 99; wide(x) }
+         fn narrow(x: u8) -> u8 { x }
+         fn wide(x: u64) -> u64 { x }
+         fn last() -> bool { narrow(first()) == 7 && wide(middle()) == 99 }",
+    );
+}
+
 /// A suffixed float literal is the unary conversion `nearest_f` of its
 /// digits: the literal is an `f64` and the conversion the suffix's kind.
 #[test]

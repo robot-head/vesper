@@ -207,6 +207,8 @@ pub copy struct Val {
 
 copy struct Agg {
     ctor: u32,
+    // A sim-host wire value can name a constructor outside the program.
+    wire_type: u32,
     kid_start: u64,
     kid_count: u64,
 }
@@ -1998,17 +2000,12 @@ fn ctor_of(inout machine: M, sym: u32) -> u32 {
 
 // ----- types -------------------------------------------------------------------
 
-pub fn int_kind(inout machine: M, ty: u32) -> u8 {
-    let ty_index = w(ty);
-    let cached = u8_at(in machine.type_kinds, ty_index);
-    if ty_index < machine.type_kinds.len() && cached != TK_UNSEEN {
-        return cached;
-    }
-    let kind = if machine.ctx.types.kind(ty) != TyKind::Named || machine.ctx.types.arity(ty) != 0 {
+fn integer_kind(in ctx: Ctx, ty: u32) -> u8 {
+    if ctx.types.kind(ty) != TyKind::Named || ctx.types.arity(ty) != 0 {
         TK_NONE
     } else {
-        let name = machine.ctx.types.name(ty);
-        let known = machine.ctx.world.k;
+        let name = ctx.types.name(ty);
+        let known = ctx.world.k;
         if name == known.i64_ || name == known.isize_ {
             K_I64
         } else if name == known.u8_ {
@@ -2032,7 +2029,42 @@ pub fn int_kind(inout machine: M, ty: u32) -> u8 {
         } else {
             TK_NONE
         }
-    };
+    }
+}
+
+// The single-register subset shared by the evaluator and native batch
+// results. The empty tuple is the only aggregate with such a result.
+pub fn scalar_tag(in ctx: Ctx, ty: u32) -> u8 {
+    let node = ctx.types.node(ty);
+    if node.kind == TyKind::Tuple && node.n == 0 {
+        return T_TUPLE;
+    }
+    if node.kind != TyKind::Named || node.n != 0 {
+        return T_UNDEF;
+    }
+    let k = ctx.world.k;
+    if node.name == k.unit {
+        T_TUPLE
+    } else if node.name == k.bool_ {
+        T_BOOL
+    } else if node.name == k.f32_ {
+        T_F32
+    } else if node.name == k.f64_ {
+        T_F64
+    } else if k.is_wide(node.name) {
+        T_UNDEF
+    } else {
+        integer_kind(in ctx, ty)
+    }
+}
+
+pub fn int_kind(inout machine: M, ty: u32) -> u8 {
+    let ty_index = w(ty);
+    let cached = u8_at(in machine.type_kinds, ty_index);
+    if ty_index < machine.type_kinds.len() && cached != TK_UNSEEN {
+        return cached;
+    }
+    let kind = integer_kind(in machine.ctx, ty);
     if ty_index >= machine.type_kinds.len() {
         machine.type_kinds.resize(inc(ty_index), TK_UNSEEN);
     }
@@ -3128,11 +3160,11 @@ pub fn scan(inout machine: M) {
 
 pub fn agg(in machine: M, value: Val) -> Agg {
     if value.payload == NONE64 {
-        return Agg { ctor: 0, kid_start: 0, kid_count: 0 };
+        return Agg { ctor: 0, wire_type: NONE32, kid_start: 0, kid_count: 0 };
     }
     match machine.heap.try_get(value.payload) {
         Option::Some(found) => found,
-        Option::None => Agg { ctor: 0, kid_start: 0, kid_count: 0 },
+        Option::None => Agg { ctor: 0, wire_type: NONE32, kid_start: 0, kid_count: 0 },
     }
 }
 
@@ -3145,12 +3177,21 @@ pub fn kid(in machine: M, kid_index: u64) -> Val {
 
 // A new aggregate from `kids[a..]` (appended by the caller).
 pub fn make(inout machine: M, tag: u8, ctor: u32, kid_start: u64) -> Val {
+    make_named(inout machine, tag, ctor, kid_start, NONE32)
+}
+
+pub fn make_named(inout machine: M, tag: u8, ctor: u32, kid_start: u64, wire_type: u32) -> Val {
     let kid_count = wrapping_sub(machine.kids.len(), kid_start);
     if tag == T_TUPLE && kid_count == 0 {
         return unit();
     }
     let heap_index = machine.heap.len();
-    machine.heap.push(Agg { ctor: ctor, kid_start: kid_start, kid_count: kid_count });
+    machine.heap.push(Agg {
+        ctor: ctor,
+        wire_type: wire_type,
+        kid_start: kid_start,
+        kid_count: kid_count
+    });
     Val { tag: tag, payload: heap_index }
 }
 
@@ -3187,8 +3228,8 @@ pub fn sym_less(in machine: M, lhs: u32, rhs: u32) -> bool {
     lhs_len < rhs_len
 }
 
-// `Value::Display`.
-pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
+// Format native and interpreted scalar results identically.
+fn put_scalar(value: Val, inout r#out: ChunkSeq[u8]) {
     if value.tag <= K_I32 {
         if is_signed(value.tag) {
             put_signed(inout r#out, wrapping_i64(value.payload));
@@ -3199,12 +3240,63 @@ pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64)
         put_decimal(inout r#out, value.tag == W_I128, wide_pattern(in machine, value));
     } else if value.tag == T_F64 || value.tag == T_F32 {
         display_float(inout r#out, value.payload, value.tag == T_F64);
+    } else if value.tag == T_F64 {
+        put_float(
+            inout r#out,
+            value.payload,
+            F64_SIGN,
+            F64_EXPONENT,
+            F64_FRACTION,
+            shortest(value.payload)
+        );
+    } else if value.tag == T_F32 {
+        put_float(
+            inout r#out,
+            value.payload,
+            F32_SIGN,
+            F32_EXPONENT,
+            F32_FRACTION,
+            shortest_f32(value.payload)
+        );
     } else if value.tag == T_BOOL {
         if value.payload != 0 {
             put(inout r#out, "true");
         } else {
             put(inout r#out, "false");
         }
+    }
+}
+
+pub fn native_scalar_text(tag: u8, payload: u64) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let mut text = ChunkSeq::new[u8]();
+    if tag <= K_I32 && wrap(tag, widen_i128(payload)) != payload {
+        if is_signed(tag) {
+            put(inout text, "noncanonical native signed result");
+        } else {
+            put(inout text, "noncanonical native unsigned result");
+        }
+    } else if tag == T_BOOL && payload > 1 {
+        put(inout text, "noncanonical native bool result");
+    } else if tag == T_TUPLE && payload != 0 {
+        put(inout text, "noncanonical native Unit result");
+    } else if tag == T_TUPLE {
+        put(inout text, "()");
+        return Result::Ok(text);
+    } else if tag <= K_I32 || tag == T_BOOL || tag == T_F32 || tag == T_F64 {
+        put_scalar(Val { tag: tag, payload: payload }, inout text);
+        return Result::Ok(text);
+    } else {
+        put(inout text, "unsupported native result");
+    }
+    Result::Err(text)
+}
+
+// `Value::Display`.
+pub fn display(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
+    if value.tag <= K_I32 || value.tag == T_F64 || value.tag == T_F32 || value.tag == T_BOOL {
+        put_scalar(value, inout r#out);
+    } else if is_wide_kind(value.tag) {
+        put_decimal(inout r#out, value.tag == W_I128, wide_pattern(in machine, value));
     } else if value.tag == T_STR {
         let text = str_at(in machine, value.payload);
         put_debug_str(

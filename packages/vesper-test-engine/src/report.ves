@@ -3,8 +3,11 @@
 
 use @vesper/cli-commands::{json_bool, json_key, json_string};
 use @vesper/test-runner::report::{unit_text};
+use @vesper/test-runner::discover::{
+    MODE_UNIT, MODE_BUDGET, MODE_PROPERTY, MODE_SIMPULSE, MODE_EXPECT_ERROR
+};
 use @vesper/test-runner::util::{push_decimal};
-use @vesper/test-runner::words::{cursor_new, next_text, put_flag, put_text, put_word, status_error};
+use super::words::{cursor_new, next_text, put_flag, put_text, put_word, status_error};
 
 const LEFT_BRACE: u8 = 123;
 const RIGHT_BRACE: u8 = 125;
@@ -12,15 +15,17 @@ const LEFT_BRACKET: u8 = 91;
 const RIGHT_BRACKET: u8 = 93;
 const COMMA: u8 = 44;
 const LINE_FEED: u8 = 10;
-// The engine every test is reported on (#6606: the Rust-free vesper has no
-// JIT) and `TestMode::Unit`'s serde name.
+const CACHE_ENGINE: Str = "cache";
+const JIT_ENGINE: Str = "jit";
 const ENGINE: Str = "evaluator";
 const MODE_UNIT_NAME: Str = "Unit";
-const MODE_BUDGET_GATE_NAME: Str = "BudgetGate";
-const CRUCIBLE_ENGINE: Str = "crucible";
-const MODE_PROPERTY_NAME: Str = "Property";
+const MODE_BUDGET_NAME: Str = "BudgetGate";
 // An `expect_error` test is checked, not run: the engine and `TestMode`
 // name of its report.
+const SIM_ENGINE: Str = "sim_pulse";
+const MODE_SIM_NAME: Str = "SimPulse";
+const PROPERTY_ENGINE: Str = "crucible";
+const MODE_PROPERTY_NAME: Str = "Property";
 const CHECKER_ENGINE: Str = "checker";
 const MODE_EXPECT_ERROR_NAME: Str = "ExpectError";
 
@@ -33,13 +38,12 @@ pub struct Case {
     pub message: ChunkSeq[u8],
     pub has_result: bool,
     pub result: ChunkSeq[u8],
-    // An `expect_error` test: reported on the checker engine.
-    pub negative: bool,
-    // A `BudgetGate` test: reported with `anvil_mode = "BudgetGate"`.
-    pub budget_gate: bool,
-    pub property: bool,
-    pub has_pin: bool,
-    pub pin: ChunkSeq[u8]
+    pub jit: bool,
+    pub cached: bool,
+    pub fallback: ChunkSeq[u8],
+    pub mode: u64,
+    pub pin: ChunkSeq[u8],
+    pub capsule: ChunkSeq[u8]
 }
 
 // One file's report (`UnitTestFileReport`).
@@ -137,21 +141,15 @@ fn put_file(inout w: ChunkSeq[u8], in file: FileReport) {
                 put_word(inout w, c.column);
                 put_flag(inout w, c.passed);
                 put_text(inout w, in c.message.as_slice());
-                if c.negative {
-                    put_text(inout w, in CHECKER_ENGINE.as_bytes());
-                } else if c.property {
-                    put_text(inout w, in CRUCIBLE_ENGINE.as_bytes());
-                } else {
-                    put_text(inout w, in ENGINE.as_bytes());
-                }
-                // No pin, no capsule.
-                if c.has_pin {
-                    put_flag(inout w, true);
+                put_text(inout w, in engine(in c).as_bytes());
+                put_flag(inout w, c.pin.len() != 0);
+                if c.pin.len() != 0 {
                     put_text(inout w, in c.pin.as_slice());
-                } else {
-                    put_word(inout w, 0);
                 }
-                put_word(inout w, 0);
+                put_flag(inout w, c.capsule.len() != 0);
+                if c.capsule.len() != 0 {
+                    put_text(inout w, in c.capsule.as_slice());
+                }
             },
             Option::None => {},
         };
@@ -186,31 +184,48 @@ fn json_number(inout r#out: ChunkSeq[u8], value: u64) {
     push_decimal(inout r#out, value);
 }
 
+fn engine(in c: Case) -> Str {
+    if c.cached {
+        CACHE_ENGINE
+    } else if c.mode == MODE_SIMPULSE {
+        SIM_ENGINE
+    } else if c.mode == MODE_PROPERTY {
+        PROPERTY_ENGINE
+    } else if c.mode == MODE_EXPECT_ERROR {
+        CHECKER_ENGINE
+    } else if c.jit {
+        JIT_ENGINE
+    } else {
+        ENGINE
+    }
+}
+
 fn json_case(inout r#out: ChunkSeq[u8], in c: Case) {
     r#out.push(LEFT_BRACE);
     json_key(inout r#out, in "anvil_mode", true);
-    if c.negative {
-        json_string(inout r#out, in MODE_EXPECT_ERROR_NAME.as_bytes());
+    if c.mode == MODE_BUDGET {
+        json_string(inout r#out, in MODE_BUDGET_NAME.as_bytes());
+    } else if c.mode != MODE_UNIT {
+        let mode = if c.mode == MODE_SIMPULSE {
+            MODE_SIM_NAME
+        } else if c.mode == MODE_PROPERTY {
+            MODE_PROPERTY_NAME
+        } else {
+            MODE_EXPECT_ERROR_NAME
+        };
+        json_string(inout r#out, in mode.as_bytes());
         json_key(inout r#out, in "cached", false);
-        json_bool(inout r#out, false);
-    } else if c.property {
-        json_string(inout r#out, in MODE_PROPERTY_NAME.as_bytes());
-        json_key(inout r#out, in "cached", false);
-        json_bool(inout r#out, false);
-    } else if c.budget_gate {
-        json_string(inout r#out, in MODE_BUDGET_GATE_NAME.as_bytes());
+        json_bool(inout r#out, c.cached);
     } else {
         json_string(inout r#out, in MODE_UNIT_NAME.as_bytes());
     }
     json_key(inout r#out, in "column", false);
     json_number(inout r#out, c.column);
     json_key(inout r#out, in "engine", false);
-    if c.negative {
-        json_string(inout r#out, in CHECKER_ENGINE.as_bytes());
-    } else if c.property {
-        json_string(inout r#out, in CRUCIBLE_ENGINE.as_bytes());
-    } else {
-        json_string(inout r#out, in ENGINE.as_bytes());
+    json_string(inout r#out, in engine(in c).as_bytes());
+    if c.fallback.len() != 0 {
+        json_key(inout r#out, in "fallback_reason", false);
+        json_string(inout r#out, in c.fallback.as_slice());
     }
     json_key(inout r#out, in "line", false);
     json_number(inout r#out, c.line);
@@ -224,9 +239,13 @@ fn json_case(inout r#out: ChunkSeq[u8], in c: Case) {
         json_key(inout r#out, in "result", false);
         json_string(inout r#out, in c.result.as_slice());
     }
-    if c.has_pin {
+    if c.pin.len() != 0 {
         json_key(inout r#out, in "test_case_pin", false);
         json_string(inout r#out, in c.pin.as_slice());
+    }
+    if c.capsule.len() != 0 {
+        json_key(inout r#out, in "vchrono_capsule", false);
+        json_string(inout r#out, in c.capsule.as_slice());
     }
     r#out.push(RIGHT_BRACE);
 }
@@ -289,13 +308,14 @@ pub fn report_json(in files: ChunkSeq[FileReport], passed: bool) -> ChunkSeq[u8]
 }
 
 // The error line of a failed run under `--json`.
-pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+pub fn error_json(in message: Slice[u8], mutate: bool) -> ChunkSeq[u8] {
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
     r#out.push(LEFT_BRACE);
     json_key(inout r#out, in "error", true);
     json_string(inout r#out, in message);
     json_key(inout r#out, in "mode", false);
-    json_string(inout r#out, in "unit".as_bytes());
+    let mode = if mutate { "mutate" } else { "unit" };
+    json_string(inout r#out, in mode.as_bytes());
     json_key(inout r#out, in "passed", false);
     json_bool(inout r#out, false);
     r#out.push(RIGHT_BRACE);

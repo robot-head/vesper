@@ -1,0 +1,359 @@
+// Agreement checks for passing Anvil unit tests (src/test_engines.rs).
+// The ordinary batch verdict remains visible, including the selected engine.
+use @vesper-std/env::{current_exe_bytes, os, os_windows};
+use @vesper-std/fs::{IoError};
+use @vesper-std/process::{arg, arg_bytes, command, command_path, output, success};
+use @vesper/check-data::types::{TyKind};
+use @vesper/check-data::util::{push_decimal, push_signed};
+use @vesper/cli-commands::{same};
+use @vesper/exe-builder::object::{request_of};
+use @vesper/export-build::{target_os};
+use @vesper/export-build::calls_input::{
+    CALLS_OK, CallsInput, calls_wire_bytes, calls_wire_len, mark_emit_entry,
+    stage2_entry_calls_input_lowered
+};
+use @vesper/native-lib::{build_stats, object_bytes_with_stats};
+use @vesper/native-lib::jit::{execute_with_counters};
+use @vesper/run-host::{host_new, jit_bindings};
+use @vesper/place-ir-lower::lower::{L};
+use @vesper/run::{RUN_OK};
+use @vesper/run-input::{run_checked};
+use @vesper/test-engine::{UnitPlan, text_of, unit_entry};
+use @vesper/test-engine::evaluate::{lowered_program};
+use @vesper/test-engine::report::{Case};
+use super::native_batch::{lower_native};
+use super::script::{exit_status};
+use super::single::{
+    SOURCE_FILE, child, package_new, package_remove, remove_quietly, scratch_directory
+};
+
+const MAIN: Str = "main";
+const X86_LINUX: Str = "x86_64-unknown-linux-gnu";
+const ARM_LINUX: Str = "aarch64-unknown-linux-gnu";
+const EVALUATOR: Str = "evaluator";
+const JIT: Str = "JIT";
+const TRUE: Str = "true";
+
+fn disagreement(in engine: Str, optimize: bool, ok: bool, in value: Slice[u8]) -> ChunkSeq[u8] {
+    if ok && same(in value, in TRUE.as_bytes()) {
+        return ChunkSeq::new[u8]();
+    }
+    let mut reason = text_of(in engine);
+    if optimize {
+        reason.extend(in " (optimize true)".as_bytes());
+    } else {
+        reason.extend(in " (optimize false)".as_bytes());
+    }
+    if ok {
+        reason.extend(in " returned ".as_bytes());
+    } else {
+        reason.extend(in " failed: ".as_bytes());
+    }
+    reason.extend(in value);
+    reason
+}
+
+fn entry_input(
+    in plan: UnitPlan,
+    in triple: Slice[u8],
+    in entry: Str,
+    optimize: bool
+) -> Result[CallsInput, ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let system = target_os(in triple);
+    let mut lowered = match lower_native(
+        in plan.text.as_bytes(),
+        in system.as_slice(),
+        in plan.negatives
+    ) {
+        Result::Ok(program) => program,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let calls = stage2_entry_calls_input_lowered(
+        inout lowered,
+        in system.as_slice(),
+        in entry.as_bytes(),
+        optimize
+    );
+    if calls.declined != CALLS_OK
+        || calls.foreign
+        || calls.verified
+        || calls_wire_len(in calls) == 0
+    {
+        if calls.err.len() != 0 {
+            return Result::Err(calls.err);
+        }
+        return Result::Err(text_of(in "cannot encode the native entry"));
+    }
+    Result::Ok(calls)
+}
+
+fn evaluate(
+    in text: Str,
+    inout program: L,
+    in entry: Str,
+    fuel: u64,
+    optimize: bool
+) -> ChunkSeq[u8] {
+    let answer = run_checked(in text, inout program, in entry, fuel);
+    disagreement(in EVALUATOR, optimize, answer.status == RUN_OK, in answer.message.as_slice())
+}
+
+fn compare(
+    inout plan: UnitPlan,
+    in triple: Slice[u8],
+    in entry: Str,
+    optimize: bool
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[RunHost], Ffi[Cranelift]] {
+    let error = if optimize {
+        evaluate(in plan.text.as_str(), inout plan.program, in entry, plan.fuel, optimize)
+    } else {
+        let mut plain = match plan.negatives {
+            Option::Some(drop) =>
+                match lowered_program(in plan.text.as_str(), in drop.as_slice(), false)
+            {
+                Option::Some(program) => program,
+                Option::None =>
+                    return text_of(in "evaluator (optimize false) failed: cannot lower test"),
+            },
+            Option::None => return text_of(in "missing test selection"),
+        };
+        evaluate(in plan.text.as_str(), inout plain, in entry, plan.fuel, optimize)
+    };
+    if error.len() != 0 {
+        return error;
+    }
+    let calls = match entry_input(in plan, in triple, in entry, optimize) {
+        Result::Ok(calls) => calls,
+        Result::Err(why) => return disagreement(in JIT, optimize, false, in why.as_slice()),
+    };
+    let wire = calls_wire_bytes(in calls);
+    // The fuel-limited evaluator has just returned true. This is an
+    // explicit single-entry JIT, with the same checked frontend as jit
+    // and no user libraries. Leave the bounded batch path unchanged.
+    let mut host = host_new();
+    let mut symbols = ChunkSeq::new[u8]();
+    let mut addresses = ChunkSeq::new[u64]();
+    let libraries = ChunkSeq::new[u64]();
+    let binding = jit_bindings(inout host, in libraries.as_slice(), inout symbols, inout addresses);
+    if binding.len() != 0 {
+        return disagreement(in JIT, optimize, false, in binding.as_slice());
+    }
+    let (ok, value) = execute_with_counters(
+        in wire.as_slice(),
+        in triple,
+        in entry.as_bytes(),
+        optimize,
+        in symbols.as_slice(),
+        in addresses.as_slice(),
+        true
+    );
+    disagreement(in JIT, optimize, ok, in value.as_slice())
+}
+
+// Both targets have the same OS-specific lowering. Compile separate
+// objects with the target's actual Cranelift ISA and ABI.
+fn objects(
+    in plan: UnitPlan,
+    in entry: Str
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    let mut calls = match entry_input(in plan, in X86_LINUX.as_bytes(), in entry, true) {
+        Result::Ok(calls) => calls,
+        Result::Err(why) => {
+            let mut reason = text_of(in "object lowering failed: ");
+            reason.extend(in why.as_slice());
+            return reason;
+        },
+    };
+    // Agreement compiles the selected function as an object. Preserve its
+    // signature, including a Boolean result, as emit --emit object does.
+    mark_emit_entry(inout calls);
+    let first = check_object(in calls, in entry, in X86_LINUX);
+    if first.len() != 0 {
+        return first;
+    }
+    check_object(in calls, in entry, in ARM_LINUX)
+}
+
+fn check_object(
+    in calls: CallsInput,
+    in entry: Str,
+    in target: Str
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let req = request_of(in target.as_bytes(), in calls, in entry.as_bytes(), false, true);
+    let mut stats = build_stats();
+    let (ok, bytes) = object_bytes_with_stats(in req.as_slice(), true, inout stats);
+    if ok && bytes.len() != 0 {
+        return ChunkSeq::new[u8]();
+    }
+    let mut reason = text_of(in target);
+    reason.extend(in " object for `".as_bytes());
+    reason.extend(in entry.as_bytes());
+    reason.extend(in "` failed: ".as_bytes());
+    reason.extend(in bytes.as_slice());
+    reason
+}
+
+fn main_signature(in program: L) -> (bool, bool) {
+    let symbol = program.ctx.names.lookup(in MAIN.as_bytes());
+    let idx = program.ast.fn_index(symbol);
+    if idx >= program.ast.fns.len() {
+        return (false, false);
+    }
+    let decl = program.ast.function(idx);
+    if decl.param_count != 0 || decl.generic_count != 0 {
+        return (false, false);
+    }
+    let ty = program.ctx.types.node(decl.result);
+    let k = program.ctx.world.k;
+    (
+        true,
+        ty.kind == TyKind::Named
+            && ty.n == 0
+            && k.is_integer(ty.name)
+            && !k.is_wide(ty.name)
+            && ty.name != k.isize_
+            && ty.name != k.usize_
+    )
+}
+
+fn agree(
+    inout plan: UnitPlan,
+    in triple: Slice[u8],
+    in entry: Str
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[RunHost], Ffi[Cranelift]] {
+    let optimized = compare(inout plan, in triple, in entry, true);
+    if optimized.len() != 0 {
+        return optimized;
+    }
+    let plain = compare(inout plan, in triple, in entry, false);
+    if plain.len() != 0 {
+        return plain;
+    }
+    let error = objects(in plan, in entry);
+    let (present, integer) = main_signature(in plan.program);
+    if error.len() != 0 || !present {
+        return error;
+    }
+    let main_error = objects(in plan, in MAIN);
+    if main_error.len() != 0 || !integer || os() == os_windows() || !can_link() {
+        return main_error;
+    }
+    let answer = run_checked(in plan.text.as_str(), inout plan.program, in MAIN, plan.fuel);
+    if answer.status != RUN_OK {
+        let mut reason = text_of(in "evaluator `main()` failed: ");
+        reason.extend(in answer.message.as_slice());
+        return reason;
+    }
+    match exit_status(in answer.message.as_slice()) {
+        Option::Some(expected) =>
+            check_main(in plan.text.as_bytes(), in answer.message.as_slice(), expected),
+        Option::None => text_of(in "`main()` did not return an integer"),
+    }
+}
+
+pub fn check_engines(
+    inout plan: UnitPlan,
+    in triple: Slice[u8],
+    inout cases: ChunkSeq[Case]
+) eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[RunHost], Ffi[Cranelift]] {
+    for i in 0..cases.len() {
+        if let Option::Some(c) = cases.try_get_mut(i) {
+            if c.passed {
+                if let Option::Some(entry) = unit_entry(in plan, i) {
+                    let error = agree(inout plan, in triple, in entry.as_str());
+                    if error.len() == 0 {
+                        c.message.extend(in " on every engine".as_bytes());
+                    } else {
+                        c.passed = false;
+                        c.message = text_of(in "--engines all: ");
+                        c.message.extend(in error.as_slice());
+                    }
+                }
+            }
+        }
+    }
+}
+
+// As in test_engines.rs, a standalone integer main is also built and
+// executed on Unix hosts with a working C driver. Compare its low byte
+// to the evaluator result before returning an agreement.
+const C_DRIVER: Str = "cc";
+const BUILD: Str = "build";
+const OUTPUT: Str = "-o";
+const VERSION: Str = "--version";
+const BINARY: Str = "anvil-main";
+
+fn can_link() -> bool eff [Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        let mut cc = command(in C_DRIVER);
+        arg(inout cc, in VERSION);
+        let check = output(sink cc);
+        success(check.status)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn build_and_run(
+    in source: Slice[u8],
+    in path: Slice[u8],
+    in shown: Slice[u8],
+    expected: u64
+) -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
+    let compiler = current_exe_bytes();
+    let mut build = command_path(in compiler.as_slice());
+    arg(inout build, in BUILD);
+    arg_bytes(inout build, in source);
+    arg(inout build, in OUTPUT);
+    arg_bytes(inout build, in path);
+    let built = output(sink build);
+    if !success(built.status) {
+        let mut reason = text_of(in "vesper build failed\n");
+        reason.extend(in built.stdout.as_slice());
+        reason.extend(in built.stderr.as_slice());
+        return reason;
+    }
+    let run = command_path(in path);
+    let status = output(sink run);
+    if !status.status.exited || status.status.code != wrapping_i64(expected) {
+        let mut reason = text_of(in "the executable exited with ");
+        if status.status.exited {
+            reason.extend(in "Some(".as_bytes());
+            push_signed(inout reason, status.status.code);
+            reason.extend(in ")".as_bytes());
+        } else {
+            reason.extend(in "None".as_bytes());
+        }
+        reason.extend(in "; the evaluator's `main()` is ".as_bytes());
+        reason.extend(in shown);
+        reason.extend(in " (low byte ".as_bytes());
+        push_decimal(inout reason, expected);
+        reason.extend(in ")".as_bytes());
+        return reason;
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn check_main(
+    in source: Slice[u8],
+    in shown: Slice[u8],
+    expected: u64
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let scratch = scratch_directory();
+    let root = match package_new(in scratch.as_slice(), in source) {
+        Option::Some(path) => path,
+        Option::None => return text_of(in "cannot create a package for main()"),
+    };
+    let input = child(in root.as_slice(), in SOURCE_FILE);
+    let binary = child(in root.as_slice(), in BINARY);
+    let result = handle Fail[IoError] in {
+        build_and_run(in input.as_slice(), in binary.as_slice(), in shown, expected)
+    } with {
+        return v => v,
+        raise(_, _) => text_of(in "cannot build and run main()"),
+    };
+    remove_quietly(in binary.as_slice(), false);
+    package_remove(in root.as_slice());
+    result
+}

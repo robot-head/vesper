@@ -34,6 +34,8 @@ bazel build //:vesper_shipped_compiler
 bazel build --config=sh7-compiler //:port_builder //:exe_builder //:cli_wasm
 bazel test --config=sh7-compiler //crates/vesper-cli-tests/...
 aspect ci check-sh7-compiler
+bazel test //crates/vesper-cli-tests/...
+bazel build //:bin/vesper
 ```
 
 The build stages the compiler sources from the working tree in
@@ -50,10 +52,15 @@ Workspace dependency audits and the behavioral flip gate run separately.
 The checklist of what the default switch changes is
 [e5-flip-checklist.md](maintenance/e5-flip-checklist.md).
 
-Native Windows builds do not link yet: the hermetic toolchain links MSVC
-binaries through `clang-cl`, and rustc passes it `link.exe`-style arguments
-(rules_rs 0.2.4 with llvm 0.8.26). Use Cargo on Windows for now; CI does the
-same. Bazel first asks you to accept the
+The [E5 and E6 checklist](maintenance/e5-flip-checklist.md) records the
+command and target smoke tests and remaining parity work.
+
+The [Windows CLI workflow](../.github/workflows/windows-vesper-cli.yml)
+uses Stage 2 on Linux to produce the MSVC object and link plan. On Windows,
+it builds the static Cranelift library with Cargo, links `vesper.exe` with
+[`link-vesper-exe.ps1`](../scripts/windows/link-vesper-exe.ps1), and runs
+the native examples. This path does not require an all-Windows Bazel build.
+For Bazel on Windows, accept the
 [Visual Studio license](https://visualstudio.microsoft.com/license-terms) with
 `common --repo_env=BAZEL_MSVC_RUNTIME_VISUAL_STUDIO_EULA=1` in `user.bazelrc`.
 
@@ -131,8 +138,8 @@ aspect maintenance bazel sync-loom-files -- --check
 ```
 
 Commit the generated `BUILD.bazel` and `BUCK` files and the generated Bazel
-indexes. The generator covers `packages/` and the Loom sources of Rust ports
-and hybrid modules. Both engines expose `//packages/<directory>:package` with
+indexes. The generator covers `packages/` and the Loom sources of Rust ports.
+Both engines expose `//packages/<directory>:package` with
 its source files, platform variants, declared native inputs and transitive
 package inputs. The Bazel port and Stage 2 rules use these inputs for compilation.
 Buck2 can query and build the package input targets directly.

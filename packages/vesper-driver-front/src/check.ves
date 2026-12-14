@@ -1,100 +1,15 @@
 // The semantic check of the compile commands, sequenced in Vesper, and the
 // diagnostics it prints; split out of lib.ves so each file stays inside the
 // self-host checker corpus's token limit (#2919).
+use self::host::{HostSession, check_frontend, check_report};
 use @vesper/chroma-kit::ansi::{color_diagnostic};
 use @vesper/driver::{
     diagnostics_json, format_manifest_error, format_raw_diagnostics, format_unlocated_error,
     localize_diagnostics_stream, package_diagnostics_json, remap_diagnostics_stream
 };
-pub use self::host_io::{check, emit_diagnostics, emit_report, emit_report_colored};
+use super::{print, stderr_stream, stdout_stream, text};
 
-// ---- The semantic check ----
-//
-// `check::check` of src/check.rs, sequenced in Vesper (front-end wiring
-// slice 2, #1900): the driver's semantic check runs here instead of one
-// Rust `Check` pass. Each part is still the Rust checker's own code, one
-// `hd_step` over the session (the `Check*` steps of
-// crates/vesper-hybrid/src/driver.rs), so the hybrid prints what the
-// default compiler prints; later slices swap each part for its Vesper
-// port (#1179 core typing, #1180 effects, #1185 pact). The checked world
-// stays in the session, where the passes after the check read it.
-
-// The parts (`Step::Check*` in crates/vesper-hybrid/src/driver.rs).
-fn part_untyped() -> u32 {
-    28
-}
-
-fn part_tensor() -> u32 {
-    29
-}
-
-fn part_frontend() -> u32 {
-    30
-}
-
-fn part_uses() -> u32 {
-    31
-}
-
-fn part_finish() -> u32 {
-    32
-}
-
-fn part_report() -> u32 {
-    33
-}
-
-// The host executes one pass at a time. Failure codes and the final
-// report result go straight to the caller.
-pub fn first_check() -> u32 {
-    part_untyped()
-}
-
-pub fn next_check(which: u32, result: i64) -> Option[u32] {
-    if result < 0 || which == part_report() {
-        return Option::None;
-    }
-    if which == part_untyped() {
-        return Option::Some(
-            if result == 0 {
-                part_tensor()
-            } else {
-                part_untyped()
-            }
-        );
-    }
-    if which == part_tensor() {
-        return Option::Some(
-            if result == 0 {
-                part_frontend()
-            } else {
-                part_finish()
-            }
-        );
-    }
-    if which == part_frontend() {
-        return Option::Some(part_uses());
-    }
-    if which == part_uses() {
-        return Option::Some(part_finish());
-    }
-    Option::Some(part_report())
-}
-
-// The semantic check of the session's parse: the number of diagnostics it
-// printed (0 when it printed none), or a pass failure (`hd_step`'s
-// negative codes). The steps of `check::check`:
-// 1. Untyped value-enum members are literals at every use (§2.2): while a
-//    rewrite applies, the rewritten module is checked instead and the
-//    rewrite's diagnostics follow the check's.
-// 2. A module with source tensor types (§28.2) is checked and elaborated
-//    by `tensor_types`, which runs the core checker itself.
-// 3. Otherwise the Beacon prelude is added when the module uses it, Pact
-//    elaborates traits and models and the core checker runs, then the
-//    Beacon rules (§22) and the `use`-outside-a-package diagnostics.
-// 4. The diagnostics are printed unless the library export path reports
-//    them.
-const DIAG_JSON_SINGLE: u8 = 0;
+// The report stream for a file or a package.
 const DIAG_JSON_PACKAGE: u8 = 1;
 const DIAG_TEXT_STREAM: u8 = 2;
 const DIAG_CHUNK_LITERAL: u8 = 0;
@@ -124,85 +39,12 @@ fn diag_read_u64(in s: Slice[u8], inout at: u64) -> u64 {
     v
 }
 
-// Offsets of a primary diagnostic in push_diag_fields' byte stream. Some
-// commands need the unrendered code and message in their own reports.
-pub copy struct DiagnosticRow {
-    code_start: u64,
-    code_end: u64,
-    message_start: u64,
-    message_end: u64,
-    start: u64,
-    end: u64
-}
-
-fn field_word(in fields: Slice[u8], inout at: u64) -> Option[u64] {
-    let value = fields.try_read_u64_le(at)?;
-    at = wrapping_add(at, DIAG_WORD_BYTES);
-    Option::Some(value)
-}
-
-// Return the text's start and move to its end.
-fn field_text(in fields: Slice[u8], inout at: u64) -> Option[u64] {
-    let len = field_word(in fields, inout at)?;
-    if len > wrapping_sub(fields.len(), at) {
-        return Option::None;
-    }
-    let start = at;
-    at = wrapping_add(start, len);
-    Option::Some(start)
-}
-
-// Start at the code length (after the count for the first row). Advance
-// past related labels and optional help only if the row was complete.
-pub fn diagnostic_row(in fields: Slice[u8], inout at: u64) -> Option[DiagnosticRow] {
-    let mut pos = at;
-    let code_start = field_text(in fields, inout pos)?;
-    let code_end = pos;
-    let message_start = field_text(in fields, inout pos)?;
-    let message_end = pos;
-    let start = field_word(in fields, inout pos)?;
-    let end = field_word(in fields, inout pos)?;
-    let related = field_word(in fields, inout pos)?;
-    for _ in 0..related {
-        let _ = field_word(in fields, inout pos)?;
-        let _ = field_word(in fields, inout pos)?;
-        let _ = field_text(in fields, inout pos)?;
-    }
-    let help = field_word(in fields, inout pos)?;
-    if help != 0 {
-        let _ = field_text(in fields, inout pos)?;
-    }
-    at = pos;
-    Option::Some(DiagnosticRow {
-        code_start: code_start,
-        code_end: code_end,
-        message_start: message_start,
-        message_end: message_end,
-        start: start,
-        end: end
-    })
-}
-
-// A single-source JSON report prefixes the fields with a type byte and
-// optional sugar map. Span remapping leaves codes and messages untouched.
-pub fn first_report_diagnostic(in report: Slice[u8], count: u64) -> Option[DiagnosticRow] {
-    if count == 0 || report.try_get(0) != Option::Some(DIAG_JSON_SINGLE) {
-        return Option::None;
-    }
-    let mut at: u64 = 1;
-    let segments = field_word(in report, inout at)?;
-    if segments > wrapping_sub(report.len(), at) / DIAG_WORD_BYTES / DIAG_MAP_SEG_WORDS {
-        return Option::None;
-    }
-    at = wrapping_add(
-        at,
-        wrapping_mul(segments, wrapping_mul(DIAG_MAP_SEG_WORDS, DIAG_WORD_BYTES))
-    );
-    let rows = field_word(in report, inout at)?;
-    if count != rows {
-        return Option::None;
-    }
-    diagnostic_row(in report, inout at)
+// Emit diagnostics encoded in `s`'s text buffer by
+// `CheckReport` (tag 0 = single-file JSON, tag 1 = package JSON,
+// tag 2 = stderr text chunks).
+pub fn emit_diagnostics(in s: HostSession) eff [Ffi[StdFs]] {
+    let raw = text(in s);
+    emit_report(in raw.as_slice());
 }
 
 // The stderr text of a `DIAG_TEXT_STREAM` report (the chunks `emit_report`
@@ -267,21 +109,27 @@ pub fn report_text(in slice: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
-pub fn report_text_colored(in slice: Slice[u8], dawn: Option[bool]) -> ChunkSeq[u8] {
-    let chunks = report_text(in slice);
-    match dawn {
-        Option::Some(light) => color_diagnostic(in chunks.as_slice(), light),
-        Option::None => chunks,
+// Emit a report in the layout of `emit_diagnostics`.
+pub fn emit_report(in slice: Slice[u8]) eff [Ffi[StdFs]] {
+    emit_report_colored(in slice, Option::None);
+}
+
+pub fn emit_report_colored(in slice: Slice[u8], dawn: Option[bool]) eff [Ffi[StdFs]] {
+    if slice.len() == 0 {
+        return ();
     }
-}
-
-pub fn report_is_text(in slice: Slice[u8]) -> bool {
-    diag_byte(in slice, 0) == DIAG_TEXT_STREAM
-}
-
-// Format a complete non-text report for stdout.
-pub fn report_json(in slice: Slice[u8]) -> ChunkSeq[u8] {
     let tag = diag_byte(in slice, 0);
+    if tag == DIAG_TEXT_STREAM {
+        let chunks = report_text(in slice);
+        match dawn {
+            Option::Some(light) => {
+                let colored = color_diagnostic(in chunks.as_slice(), light);
+                print(stderr_stream(), in colored.as_slice());
+            },
+            Option::None => print(stderr_stream(), in chunks.as_slice()),
+        };
+        return ();
+    }
     let mut json = if tag == DIAG_JSON_PACKAGE {
         let mut at: u64 = 1;
         let m_len = diag_read_u64(in slice, inout at);
@@ -339,29 +187,89 @@ pub fn report_json(in slice: Slice[u8]) -> ChunkSeq[u8] {
         }
     };
     json.push(CH_LF);
-    json
+    print(stdout_stream(), in json.as_slice());
 }
 
-test {
-    fn test_check_pass_routing() -> bool {
-        first_check() == part_untyped()
-            && next_check(part_untyped(), 1) == Option::Some(part_untyped())
-            && next_check(part_untyped(), 0) == Option::Some(part_tensor())
-            && next_check(part_tensor(), 0) == Option::Some(part_frontend())
-            && next_check(part_tensor(), 1) == Option::Some(part_finish())
-            && next_check(part_frontend(), 1) == Option::Some(part_uses())
-            && next_check(part_uses(), 1) == Option::Some(part_finish())
-            && next_check(part_finish(), 1) == Option::Some(part_report())
-            && next_check(part_report(), 0) == Option::None
-            && next_check(part_report(), 1) == Option::None
+// The Vesper checker runs all semantic passes before producing the
+// report. Propagate any failure before reading the diagnostic stream.
+pub fn check(inout s: HostSession) -> i64 eff [Ffi[StdFs]] {
+    let result = check_frontend(inout s);
+    if result < 0 {
+        return result;
     }
+    check_report(inout s)
+}
 
-    fn test_check_stops_on_failed_pass() -> bool {
-        next_check(part_untyped(), -1) == Option::None
-            && next_check(part_tensor(), -1) == Option::None
-            && next_check(part_frontend(), -1) == Option::None
-            && next_check(part_uses(), -1) == Option::None
-            && next_check(part_finish(), -1) == Option::None
-            && next_check(part_report(), -1) == Option::None
+pub copy struct DiagnosticRow {
+    code_start: u64,
+    code_end: u64,
+    message_start: u64,
+    message_end: u64,
+    start: u64,
+    end: u64
+}
+
+fn field_word(in fields: Slice[u8], inout at: u64) -> Option[u64] {
+    let value = fields.try_read_u64_le(at)?;
+    at = wrapping_add(at, DIAG_WORD_BYTES);
+    Option::Some(value)
+}
+
+fn field_text(in fields: Slice[u8], inout at: u64) -> Option[u64] {
+    let len = field_word(in fields, inout at)?;
+    if len > wrapping_sub(fields.len(), at) {
+        return Option::None;
     }
+    let start = at;
+    at = wrapping_add(start, len);
+    Option::Some(start)
+}
+
+pub fn diagnostic_row(in fields: Slice[u8], inout at: u64) -> Option[DiagnosticRow] {
+    let mut pos = at;
+    let code_start = field_text(in fields, inout pos)?;
+    let code_end = pos;
+    let message_start = field_text(in fields, inout pos)?;
+    let message_end = pos;
+    let start = field_word(in fields, inout pos)?;
+    let end = field_word(in fields, inout pos)?;
+    let related = field_word(in fields, inout pos)?;
+    for _ in 0..related {
+        let _ = field_word(in fields, inout pos)?;
+        let _ = field_word(in fields, inout pos)?;
+        let _ = field_text(in fields, inout pos)?;
+    }
+    let help = field_word(in fields, inout pos)?;
+    if help != 0 {
+        let _ = field_text(in fields, inout pos)?;
+    }
+    at = pos;
+    Option::Some(DiagnosticRow {
+        code_start: code_start,
+        code_end: code_end,
+        message_start: message_start,
+        message_end: message_end,
+        start: start,
+        end: end
+    })
+}
+
+pub fn first_report_diagnostic(in report: Slice[u8], count: u64) -> Option[DiagnosticRow] {
+    if count == 0 || report.try_get(0) != Option::Some(DIAG_JSON_SINGLE) {
+        return Option::None;
+    }
+    let mut at: u64 = 1;
+    let segments = field_word(in report, inout at)?;
+    if segments > wrapping_sub(report.len(), at) / DIAG_WORD_BYTES / DIAG_MAP_SEG_WORDS {
+        return Option::None;
+    }
+    at = wrapping_add(
+        at,
+        wrapping_mul(segments, wrapping_mul(DIAG_MAP_SEG_WORDS, DIAG_WORD_BYTES))
+    );
+    let rows = field_word(in report, inout at)?;
+    if count != rows {
+        return Option::None;
+    }
+    diagnostic_row(in report, inout at)
 }

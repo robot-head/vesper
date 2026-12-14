@@ -30,8 +30,9 @@ use @vesper/place-ir::{Program};
 use @vesper/place-ir-lower::ast::{Ast as IrAst, Cl};
 use @vesper/check-names-packages::{
     AssembledModule, Assembly, AssemblyMetadata, append_parse_diagnostics, assemble_next_bytes,
-    assembly_begin_bytes, assembly_begin_given_bytes, assembly_file_is, assembly_metadata,
-    assembly_module_count, assembly_parse_errors
+    assembly_begin_bytes, assembly_begin_given_bytes, assembly_begin_tests_bytes, assembly_file_is,
+    assembly_metadata, assembly_module_count, assembly_parse_errors, assembly_has_diagnostics,
+    assembly_has_sugar_policy, assembly_diagnostics_text
 };
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/wasm-backend::{compile_with_facts, compile_with_facts_diag};
@@ -794,6 +795,7 @@ pub fn stage2_lower_dir_with_discovery(
         in root_extra,
         in NO_TENSOR_SOURCE.as_bytes(),
         in discovered,
+        false,
         ast_optimize,
         profile,
         scalar_handlers,
@@ -813,6 +815,7 @@ pub fn stage2_lower_dir_tensor(
     in root_extra: Slice[u8],
     in tensor_source: Slice[u8],
     in discovered: Option[PackageGraph],
+    include_tests: bool,
     ast_optimize: bool,
     profile: bool,
     scalar_handlers: bool,
@@ -828,6 +831,7 @@ pub fn stage2_lower_dir_tensor(
         in tensor_source,
         in discovered,
         in generated,
+        include_tests,
         ast_optimize,
         profile,
         scalar_handlers,
@@ -856,6 +860,7 @@ pub fn stage2_lower_dir_for_evaluation(
         in NO_TENSOR_SOURCE.as_bytes(),
         in discovered,
         in generated,
+        false,
         ast_optimize,
         false,
         true,
@@ -883,6 +888,7 @@ pub fn stage2_lower_dir_with_codegen(
         in NO_TENSOR_SOURCE.as_bytes(),
         in discovered,
         in generated,
+        false,
         false,
         false,
         true,
@@ -974,6 +980,7 @@ fn lower_dir_with_modules(
     in tensor_source: Slice[u8],
     in discovered: Option[PackageGraph],
     in generated: ChunkSeq[GeneratedModule],
+    include_tests: bool,
     ast_optimize: bool,
     profile: bool,
     scalar_handlers: bool,
@@ -1040,11 +1047,14 @@ fn lower_dir_with_modules(
         root_source.extend(in tensor_source);
         root_source.extend(in root_extra);
     }
-    let mut front = assemble_native_front(
+    let mut front = assemble_root(
         in encoded.as_slice(),
         true,
         sink foreign,
-        in root_source.as_slice()
+        in root_source.as_slice(),
+        true,
+        Option::None,
+        include_tests
     );
     // A comparison entry lowers the unoptimized front (a `.vsys` library) with
     // Rust's shapes as well.
@@ -1059,7 +1069,8 @@ fn lower_dir_with_modules(
         let (optimized, optimize_why) = optimize_library_front_with(
             sink front,
             sink again,
-            rust_shape
+            rust_shape,
+            include_tests
         );
         return match optimized {
             Option::Some(f) => {
@@ -1185,7 +1196,16 @@ const NO_TENSOR_SOURCE: Str = "";
 // The assembly of `encoded` with the root module given as the lowering of
 // `tensor_source` when that is not empty (and as its parse when it does not
 // lower).
-fn begin_front_assembly(in encoded: Slice[u8], in tensor_source: Slice[u8]) -> Assembly {
+const ROOT_PACKAGE: u64 = 0;
+
+fn begin_front_assembly(
+    in encoded: Slice[u8],
+    in tensor_source: Slice[u8],
+    include_tests: bool
+) -> Assembly {
+    if include_tests {
+        return assembly_begin_tests_bytes(in encoded, ROOT_PACKAGE);
+    }
     if tensor_source.len() != 0 {
         match String::from_utf8(in tensor_source) {
             Option::Some(text) => {
@@ -1221,6 +1241,26 @@ fn assemble_front(
     in tensor_source: Slice[u8],
     keep_encoded: bool
 ) -> LibraryFront {
+    assemble_root(
+        in encoded,
+        retain,
+        sink foreign,
+        in tensor_source,
+        keep_encoded,
+        Option::None,
+        false
+    )
+}
+
+fn assemble_root(
+    in encoded: Slice[u8],
+    retain: bool,
+    sink foreign: Foreign,
+    in tensor_source: Slice[u8],
+    keep_encoded: bool,
+    sink given: Option[Ast],
+    include_tests: bool
+) -> LibraryFront {
     // The front end's tables are moved into this region once the assembly
     // is done, and everything after it is freed (#2931): assembling a
     // compiler-sized package allocates more than a GiB that is dead once
@@ -1245,7 +1285,10 @@ fn assemble_front(
         front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     };
-    let mut a = begin_front_assembly(in encoded, in tensor_source);
+    let mut a = match given {
+        Option::Some(parsed) => assembly_begin_given_bytes(in encoded, sink parsed),
+        Option::None => begin_front_assembly(in encoded, in tensor_source, include_tests),
+    };
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded) {
@@ -1343,7 +1386,7 @@ fn check_library_front(
 pub fn optimize_library_front(
     sink front: LibraryFront
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
-    optimize_library_front_with(sink front, Option::None, false)
+    optimize_library_front_with(sink front, Option::None, false, false)
 }
 
 // `optimize_library_front` with an untouched copy of the front's import
@@ -1353,7 +1396,8 @@ pub fn optimize_library_front(
 fn optimize_library_front_with(
     sink front: LibraryFront,
     sink again: Option[Foreign],
-    rust_shape: bool
+    rust_shape: bool,
+    include_tests: bool
 ) -> (Option[LibraryFront], ChunkSeq[u8]) eff [Ffi[StdFs]] {
     let shared = has_declarations(in front);
     let retain = front.scratch != 0;
@@ -1394,7 +1438,11 @@ fn optimize_library_front_with(
         front_perm_buf.reserve(FRONT_PERM_BYTES);
         stage2_heap_mark()
     };
-    let mut a = begin_front_assembly(in encoded.as_slice(), in tensor_source.as_slice());
+    let mut a = begin_front_assembly(
+        in encoded.as_slice(),
+        in tensor_source.as_slice(),
+        include_tests
+    );
     let mut mods = ChunkSeq::with_capacity[AssembledModule](assembly_module_count(in a));
     loop {
         match assemble_next_bytes(inout a, in encoded.as_slice()) {
@@ -3147,4 +3195,140 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs]] {
     } else {
         wrapping_add(wrapping_mul(code, 1000000), val)
     }
+}
+
+pub fn stage2_lower_tests(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    sink parsed: Ast,
+    inout err: ChunkSeq[u8]
+) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let discovered: Option[PackageGraph] = Option::None;
+    let encoded = match load_graph_compact_with(
+        in root_dir,
+        in os,
+        in NO_ROOT_EXTRA.as_bytes(),
+        true,
+        true,
+        in discovered,
+        inout err
+    ) {
+        Option::Some(bytes) => bytes,
+        Option::None => {
+            err.extend(in "load_package_graph".as_bytes());
+            return Option::None;
+        },
+    };
+    let front = assemble_root(
+        in encoded.as_slice(),
+        true,
+        sink foreign_none(),
+        in NO_TENSOR_SOURCE.as_bytes(),
+        true,
+        Option::Some(parsed),
+        false
+    );
+    let (lowered, why) = stage2_lower_library_front(sink front, true);
+    err.extend(in why.as_slice());
+    lowered
+}
+
+fn check_policy(
+    inout assembly: Assembly,
+    in mods: ChunkSeq[AssembledModule],
+    inout problem: Option[PolicyFailure],
+    inout message: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut sugar = match policy_inputs(in assembly, in mods, inout problem) {
+        Option::Some(sugar) => sugar,
+        Option::None => {
+            message.extend(in INVALID_SUGAR_POLICY.as_bytes());
+            return false;
+        },
+    };
+    if sugar.policies.regions.len() == 0 {
+        return true;
+    }
+    let p = collect_program(in mods);
+    let (ast, names0, types0, world) = build_ir_ast(sink p, in mods);
+    let mut names = names0;
+    let mut types = types0;
+    if !resolve_rows(inout sugar, inout assembly, inout names, inout types) {
+        message.extend(in "cannot resolve sugar emits rows".as_bytes());
+        return false;
+    }
+    let mut region_errors = ChunkSeq::new[u8]();
+    let (checked_names, _, _, _, _, violation) = typecheck_ast(
+        in ast,
+        sink names,
+        sink types,
+        sink world,
+        sink sugar,
+        false,
+        inout region_errors
+    );
+    problem = violation;
+    if let Option::Some(fault) = violation {
+        if fault.kind == PolicyFailureKind::Effect {
+            self::sugar_policy::effect_message(fault, in checked_names, inout message);
+        }
+    }
+    ! has_failure(violation) && region_errors.len() == 0
+}
+
+pub enum ExpansionPolicy {
+    PolicyAccepted,
+    PolicyUnresolved(ChunkSeq[u8]),
+    PolicyDenied(bool, ChunkSeq[u8], u64, u64, u64, u64, u64, u64)
+}
+
+pub fn standalone_sugar_policy(
+    in source: Slice[u8],
+    in regions: Slice[u64]
+) -> ExpansionPolicy eff [Ffi[StdFs]] {
+    let graph = self::loader::standalone_graph(in source, in regions);
+    let mut assembly = assembly_begin_bytes(in graph.as_slice());
+    let mut modules = ChunkSeq::new[AssembledModule]();
+    match assemble_next_bytes(inout assembly, in graph.as_slice()) {
+        Option::Some(m) => modules.push(sink m),
+        Option::None =>
+            return ExpansionPolicy::PolicyUnresolved(assembly_diagnostics_text(in assembly)),
+    }
+    if assembly_parse_errors(in assembly) != 0
+        || assembly_has_diagnostics(in assembly)
+        || !assembly_has_sugar_policy(in assembly)
+    {
+        return ExpansionPolicy::PolicyUnresolved(assembly_diagnostics_text(in assembly));
+    }
+    let mut problem: Option[PolicyFailure] = Option::None;
+    let mut message = ChunkSeq::new[u8]();
+    if check_policy(inout assembly, in modules, inout problem, inout message) {
+        return ExpansionPolicy::PolicyAccepted;
+    }
+    let fault = match problem {
+        Option::Some(fault) => fault,
+        Option::None => return ExpansionPolicy::PolicyUnresolved(message),
+    };
+    let origin = match fault.origin {
+        Option::Some(origin) => origin,
+        Option::None => return ExpansionPolicy::PolicyUnresolved(message),
+    };
+    let access = fault.kind == PolicyFailureKind::Access;
+    if access {
+        message.clear();
+        self::sugar_policy::access_message(fault, inout message);
+    } else if fault.kind != PolicyFailureKind::Effect || message.len() == 0 {
+        write_policy_diagnostic(fault, inout message);
+        return ExpansionPolicy::PolicyUnresolved(message);
+    }
+    ExpansionPolicy::PolicyDenied(
+        access,
+        message,
+        origin.call.start,
+        origin.call.end,
+        origin.rule_start,
+        origin.rule_end,
+        origin.span.start,
+        origin.span.end
+    )
 }

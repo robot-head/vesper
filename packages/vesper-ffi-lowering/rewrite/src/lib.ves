@@ -22,7 +22,7 @@
 // parser shares between owners gets the rewrite every Rust copy gets.
 
 use self::drops::{append_drops};
-use self::generated::{append_generated, append_open_type};
+use self::generated::{append_generated, append_generated_at, append_open_type};
 use @vesper/check-lower-input::{TYPE_ROW_NAMED, TYPE_ROW_TUPLE, TypeRows, expression_type_rows_why};
 use @vesper/vsys::{parse_and_encode};
 use @vesper/vsys::lexer::{VsysError};
@@ -33,13 +33,14 @@ use @vesper/ast::{
     ImplNode, TraitNode, ConfNode, ItemNode, list_len, list_at, expr_at, pat_at, type_at
 };
 use @vesper/ast::lower::{lower_source};
+use @vesper/check-data::util::{put_text_words, stage2_heap_mark, stage2_heap_reset};
 use @vesper/ast::dump::{dump_ast};
 use @vesper-std/arena::{idx_from_raw};
 use @vesper-std/intern::{symbol_from_id};
 use @vesper/ffi-lowering::{
     S, Err, Sh, Sp, ConstRow, Reader, Inst, Item, s_new, read_library, generate, slice_count,
-    put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_PINNED,
-    UNPORTED_CALLBACK, UNPORTED_DROP, has_slice_parameters, slice_length, H_DIRECT, P_FUNCTION
+    put_op_name, check_collisions, unported_check, UNPORTED_NONE, UNPORTED_CALLBACK, UNPORTED_DROP,
+    has_slice_parameters, slice_length, H_DIRECT, P_FUNCTION
 };
 
 const NONE: u32 = 4294967295;
@@ -1286,9 +1287,9 @@ fn report(inout r: R) {
             );
             r.state.nl();
         }
-        let call_count = r.calls.len() / 6;
+        let call_count = r.calls.len() / CALL_WORDS;
         for i in 0..call_count {
-            let row = wrapping_mul(i, 6);
+            let row = wrapping_mul(i, CALL_WORDS);
             r.state.put(in "call");
             put_span(
                 inout r.state,
@@ -1296,10 +1297,10 @@ fn report(inout r: R) {
                 u64_at(in r.calls, wrapping_add(row, 1))
             );
             r.state.put(in " ");
-            let lib = r.state.lib(u64_at(in r.calls, wrapping_add(row, 2)));
+            let lib = r.state.lib(u64_at(in r.calls, wrapping_add(row, CALL_LIBRARY)));
             r.state.put_q(lib.name);
             r.state.put(in " ");
-            let fn_sym = r.state.fun(u64_at(in r.calls, wrapping_add(row, 3))).sym;
+            let fn_sym = r.state.fun(u64_at(in r.calls, wrapping_add(row, CALL_FUNCTION))).sym;
             r.state.put_q(fn_sym);
             if lib.handler == H_MPK {
                 r.state.put(in " isolated(mpk) ");
@@ -1610,7 +1611,7 @@ pub fn decline_name(decline: u64) -> Str {
     } else if reason == DECLINE_GENERATE {
         "generate"
     } else if reason == DECLINE_PINNED {
-        "unported-pinned"
+        "pinned-buffer"
     } else if reason == DECLINE_CALLBACK {
         "unported-callback"
     } else if reason == DECLINE_DROP {
@@ -1632,9 +1633,7 @@ pub fn decline_name(decline: u64) -> Str {
 const SITE_ARG_WORDS: u64 = 5;
 
 fn unported_reason(unported: u64) -> u64 {
-    if unported == UNPORTED_PINNED {
-        DECLINE_PINNED
-    } else if unported == UNPORTED_CALLBACK {
+    if unported == UNPORTED_CALLBACK {
         DECLINE_CALLBACK
     } else {
         DECLINE_DROP
@@ -1649,6 +1648,22 @@ fn encode_library(in text: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
         return v => v,
         raise(_e, _) => Option::None,
     }
+}
+
+// The canonical descriptors expected by @vesper/run::begin_foreign.
+// Direct libraries use the same handler tier as the Bridge check below.
+pub fn direct_descriptors(in texts: ChunkSeq[ChunkSeq[u8]]) -> Option[ChunkSeq[u64]] {
+    let mut words = ChunkSeq::new[u64]();
+    words.push(texts.len());
+    for i in 0..texts.len() {
+        let bytes = match texts.try_get(i) {
+            Option::Some(t) => encode_library(in t)?,
+            Option::None => return Option::None,
+        };
+        words.push(H_DIRECT);
+        put_text_words(inout words, in bytes.as_slice());
+    }
+    Option::Some(words)
 }
 
 // The state of the libraries of `texts`, or why the Vesper port cannot check
@@ -1688,6 +1703,7 @@ pub fn bridge_declined(in texts: ChunkSeq[ChunkSeq[u8]]) -> u64 {
 // or why the lengths of the slice arguments could not be read.
 enum FirstPass {
     PassMade(S),
+    PassError(BridgeDiagnostic),
     PassDeclined(u64),
 }
 
@@ -1706,7 +1722,8 @@ fn first_pass(
     let mut r1 = r_new(sink state, sink probe, false, in len_rows, in lens);
     module(inout r1);
     if r1.has_err {
-        return FirstPass::PassDeclined(DECLINE_REWRITE);
+        let err = r1.err;
+        return FirstPass::PassError(bridge_error(inout r1.state, err));
     }
     if r1.sites.len() == 0 {
         let untouched = r1.state;
@@ -1714,7 +1731,8 @@ fn first_pass(
     }
     let no_insts = ChunkSeq::new[Inst]();
     let no_lens = ChunkSeq::new[u64]();
-    append_generated(inout r1.ast, inout r1.state, false, in no_insts, in no_lens);
+    let base = wrapping_u32(wrapping_add(source.len(), 1));
+    append_generated_at(inout r1.ast, inout r1.state, false, in no_insts, in no_lens, base);
     append_open_type(inout r1.ast, in r1.state);
     let sites = r1.sites;
     let mut checked_state = r1.state;
@@ -1736,7 +1754,24 @@ fn first_pass(
 // port does not give it.
 pub enum BridgeLowered {
     BridgeModule(Ast),
+    BridgeError(BridgeDiagnostic),
     BridgeDeclined(u64),
+}
+
+pub struct BridgeDiagnostic {
+    message: ChunkSeq[u8],
+    start: u64,
+    end: u64
+}
+
+fn bridge_error(inout state: S, err: Err) -> BridgeDiagnostic {
+    state.r#out.clear();
+    put_kind(inout state, err.kind);
+    state.put(in ": ");
+    state.put_name(err.msg);
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in state.r#out.as_slice());
+    BridgeDiagnostic { message: message, start: err.start, end: err.end }
 }
 
 // The state type for the tree of words `rows` holds at `at` (advancing it):
@@ -1863,13 +1898,64 @@ pub fn bridge_lower(
     in source: Str,
     sink ast: Ast
 ) -> BridgeLowered {
+    let mut unused = ChunkSeq::new[bool]();
+    bridge_lower_for_host(in texts, in source, sink ast, inout unused)
+}
+
+// As Imports::for_host_calls, keep each called library and those sharing
+// a called link symbol. A constant by itself needs no native library.
+const CALL_WORDS: u64 = 6;
+const CALL_LIBRARY: u64 = 2;
+const CALL_FUNCTION: u64 = 3;
+
+fn host_libraries(in r: R, inout selected: ChunkSeq[bool]) {
+    if selected.len() == 0 {
+        return;
+    }
+    let mut symbols = ChunkSeq::new[bool]();
+    for i in 0..r.calls.len() / CALL_WORDS {
+        let at = wrapping_mul(i, CALL_WORDS);
+        let library = u64_at(in r.calls, wrapping_add(at, CALL_LIBRARY));
+        let _ = selected.try_set(library, true);
+        let f = r.state.fun(u64_at(in r.calls, wrapping_add(at, CALL_FUNCTION)));
+        if !f.indirect {
+            let symbol = w(if f.link == NONE { f.sym } else { f.link });
+            if symbol >= symbols.len() {
+                symbols.resize(wrapping_add(symbol, 1), false);
+            }
+            let _ = symbols.try_set(symbol, true);
+        }
+    }
+    for i in 0..r.state.libs.len() {
+        let lib = r.state.lib(i);
+        for j in 0..lib.fun_count {
+            let f = r.state.fun(wrapping_add(lib.fun_start, j));
+            let symbol = w(if f.link == NONE { f.sym } else { f.link });
+            if !f.indirect && symbols.try_get(symbol).unwrap_or(false) {
+                let _ = selected.try_set(i, true);
+                break;
+            }
+        }
+    }
+}
+
+pub fn bridge_lower_for_host(
+    in texts: ChunkSeq[ChunkSeq[u8]],
+    in source: Str,
+    sink ast: Ast,
+    inout selected: ChunkSeq[bool]
+) -> BridgeLowered {
     let (built, reason) = bridge_state(in texts);
     if reason != DECLINE_NONE {
         return BridgeLowered::BridgeDeclined(reason);
     }
     let mut state = built;
     let items = collision_items(in ast, inout state);
-    if check_collisions(inout state, in items).msg != NONE {
+    let collision = check_collisions(inout state, in items);
+    if collision.msg != NONE {
+        if collision.has_span {
+            return BridgeLowered::BridgeError(bridge_error(inout state, collision));
+        }
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
     }
     let mut len_rows = ChunkSeq::new[u64]();
@@ -1877,6 +1963,7 @@ pub fn bridge_lower(
     let ready = if has_slice_parameters(in state) {
         match first_pass(sink state, in ast, in source, inout len_rows, inout lens) {
             FirstPass::PassMade(made) => made,
+            FirstPass::PassError(error) => return BridgeLowered::BridgeError(error),
             FirstPass::PassDeclined(why) => return BridgeLowered::BridgeDeclined(why),
         }
     } else {
@@ -1885,13 +1972,86 @@ pub fn bridge_lower(
     let mut r = r_new(sink ready, sink ast, true, in len_rows, in lens);
     module(inout r);
     if r.has_err {
-        return BridgeLowered::BridgeDeclined(DECLINE_REWRITE);
+        let err = r.err;
+        return BridgeLowered::BridgeError(bridge_error(inout r.state, err));
     }
+    host_libraries(in r, inout selected);
     let insts = used_instances(in r);
     let inst_lens = r.inst_lens;
-    append_generated(inout r.ast, inout r.state, true, in insts, in inst_lens);
+    let base = wrapping_u32(wrapping_add(source.len(), 1));
+    append_generated_at(inout r.ast, inout r.state, true, in insts, in inst_lens, base);
+    if r.state.pinned && !pinned_ok(in source, inout r.ast) {
+        return BridgeLowered::BridgeDeclined(DECLINE_PINNED);
+    }
     let lowered = r.ast;
     BridgeLowered::BridgeModule(lowered)
+}
+
+// Check the final, rewritten AST. In particular the slice-arity probe does
+// not yet have the signatures that determine the bindings' actual types.
+fn pinned_ok(in source: Str, inout ast: Ast) -> bool {
+    let mark = stage2_heap_mark();
+    let ok = check_pinned_types(in source, inout ast);
+    // Only the interner can have changed. Drop the per-expression spans,
+    // type rows and buffer walk before the full package check. Preserve
+    // the interner's symbol IDs and avoid overlapping the scratch copy.
+    let top = stage2_heap_mark();
+    if mark != 0 && top > mark {
+        let high = ast.names.deep_clone_in_heap();
+        if wrapping_sub(stage2_heap_mark(), top) <= wrapping_sub(top, mark) {
+            stage2_heap_reset(mark);
+            ast.names = high.deep_clone_in_heap();
+        }
+    }
+    ok
+}
+
+fn check_pinned_types(in source: Str, inout ast: Ast) -> bool {
+    let mut walk = w_new(inout ast);
+    walk.add_buffer(ast.names.intern(in "Pinned").id);
+    let mut spans = ChunkSeq::new[u64]();
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        spans.push(widen_u64(e.start));
+        spans.push(widen_u64(e.end));
+    }
+    let mut why: u64 = 0;
+    let rows = match expression_type_rows_why(in source, in ast, in spans, inout why) {
+        Option::Some(rows) => rows,
+        Option::None => return false,
+    };
+    let mut at: u64 = 0;
+    for i in 0..ast.exprs.len() {
+        let ty = buffer_type(in rows, inout at, inout ast, inout walk);
+        walk.rec_ty.push(ty);
+    }
+    ! check_buffers(in ast, inout walk)
+}
+
+fn buffer_type(in rows: TypeRows, inout at: u64, inout ast: Ast, inout walk: W) -> u32 {
+    let tag = u64_at(in rows.words, at);
+    at = wrapping_add(at, 1);
+    if tag != TYPE_ROW_NAMED && tag != TYPE_ROW_TUPLE {
+        return NONE;
+    }
+    let mut name = NONE;
+    if tag == TYPE_ROW_NAMED {
+        let start = u64_at(in rows.words, at);
+        let len = u64_at(in rows.words, wrapping_add(at, 1));
+        at = wrapping_add(at, 2);
+        let bytes = rows.text.as_slice();
+        if let Option::Some(text) = String::from_utf8(in bytes[start..wrapping_add(start, len)]) {
+            name = ast.names.intern(in text.as_str()).id;
+        }
+    }
+    let count = u64_at(in rows.words, at);
+    at = wrapping_add(at, 1);
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..count {
+        let arg = buffer_type(in rows, inout at, inout ast, inout walk);
+        args.push(arg);
+    }
+    walk.ty(wrapping_u8(tag), name, in args)
 }
 
 // The same work without the text: its length, for timing.

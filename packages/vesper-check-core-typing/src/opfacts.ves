@@ -191,6 +191,7 @@ pub struct OpFacts {
     marks: ChunkSeq[u64],
     body_names: ChunkSeq[u32],
     body_ids: ChunkSeq[u32],
+    first_body: ChunkSeq[u32],
     // The body the last walk covered (NONE32 for none), and its failing
     // operations as sorted (start, end) pairs.
     body: u32,
@@ -211,6 +212,7 @@ pub fn facts_new() -> OpFacts {
         marks: ChunkSeq::new[u64](),
         body_names: ChunkSeq::new[u32](),
         body_ids: ChunkSeq::new[u32](),
+        first_body: ChunkSeq::new[u32](),
         body: NONE32,
         partial: ChunkSeq::new[u64](),
         overflow: ChunkSeq::new[u64](),
@@ -236,6 +238,16 @@ pub fn note_pattern(inout facts: OpFacts, pat: u32, ty: u32) {
 pub fn note_body(inout facts: OpFacts, name: u32, body: u32) {
     facts.body_names.push(name);
     facts.body_ids.push(body);
+    // Constant lookups use the first body. Keep the ordered lists as well
+    // for call range inference, which visits every definition.
+    if name != NONE32 {
+        if w(name) >= facts.first_body.len() {
+            facts.first_body.resize(add(w(name), 1), NONE32);
+        }
+        if u32_at(in facts.first_body, w(name)) == NONE32 {
+            let _ = facts.first_body.try_set(w(name), body);
+        }
+    }
 }
 
 fn mark(inout facts: OpFacts, start: u64, end: u64, kind: u64, datum: u64) {
@@ -751,12 +763,7 @@ fn saturating_fact(k: K, op: u32, lhs: V, rhs: V) -> OptV {
 }
 
 pub fn function_body(in ck: Ck, sym: u32) -> u32 {
-    for i in 0..ck.facts.body_names.len() {
-        if u32_at(in ck.facts.body_names, i) == sym {
-            return u32_at(in ck.facts.body_ids, i);
-        }
-    }
-    NONE32
+    ck.facts.first_body.try_get(w(sym)).unwrap_or(NONE32)
 }
 
 // The body of a module constant whose initializer is an integer literal.
@@ -2014,6 +2021,15 @@ fn ev_array_write(in ck: Ck, inout fw: Fw, e: Ex) {
     let index = kid(in ck, pair, 0);
     let value = kid(in ck, pair, 1);
     let root = place_root(in ck, e.x);
+    if root == NONE32 {
+        // No element access occurs after an invalid assignment target.
+        // The method form still checks the arguments of the rejected set.
+        if pair.end <= ck.ex(index).start {
+            let _i = ev(in ck, inout fw, index);
+            let _v = ev(in ck, inout fw, value);
+        }
+        return;
+    }
     let base_ty = ty_of(in ck, e.x);
     let n = array_len(in ck, base_ty);
     let _i = ev(in ck, inout fw, index);

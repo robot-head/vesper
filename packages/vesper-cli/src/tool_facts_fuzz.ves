@@ -1,0 +1,682 @@
+// Line-oriented compiler service for @vesper/tool-fuzz-kit. Parse and check
+// once, then run each evaluation on the immutable lowered program with a new
+// frame and the original fuel budget.
+use @vesper/ast::{Ast, EffectsNode, FnNode, ParamNode, expr_at, list_at, list_len, none, type_name};
+use @vesper/ast::lower::lower_source;
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{push_signed, stage2_heap_mark, stage2_heap_reset};
+use @vesper/cli-commands::{PrintFailed, fail, io_error_text};
+use @vesper/driver::eq;
+use @vesper/driver-front::error_word;
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/driver-front::world::cmp_bytes;
+use @vesper/json-doc::json::{
+    Doc, STRING, failed, field, item, items, kind, parse, put, put_error, put_str_of, put_string,
+    put_u64, root, str_is, u64_value
+};
+use @vesper/place-ir-lower::lower::L;
+use @vesper/run::{
+    RUN_DECLINED, RUN_OK, ScalarArgument, ScalarResult, evaluate_arguments, scalar_result
+};
+use @vesper/run-input::lowered_replay_input;
+use @vesper/test-engine::evaluate::{
+    Verdict, check_module, first_error, lowered_program_of, read_error
+};
+use @vesper/test-engine::tests::{function_of, name_bytes};
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/fs::{IoError, read_path};
+use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+use @vesper/run::machine::native_scalar_text;
+use @vesper/backend-checks::coverage::CoverageRun;
+use @vesper/cranelift::Module;
+use @vesper/native-lib::coverage::CASE_NAME;
+use super::fuzz_coverage::{compile as compile_coverage, execute_coverage, close};
+use super::build::host_triple;
+use super::frontmatter::trim_bounds;
+use super::native_batch::run_batch;
+
+// Error words reserve zero and one for successful host operations.
+const IO_ERROR_BASE: u64 = 2;
+const REQUEST_BUFFER: u64 = 8192;
+const READ_FOREVER: i64 = -1;
+const LF: u8 = 10;
+const CR: u8 = 13;
+const OPEN_PAREN: u8 = 40;
+const CLOSE_PAREN: u8 = 41;
+const OP_TARGET: Str = "target";
+const OP_TAIL: Str = "tail";
+const OP_CHECK: Str = "check";
+const OP_EVAL: Str = "eval";
+const OP_NATIVE: Str = "native";
+const OP_COVERAGE: Str = "coverage";
+const OP_COVERAGE_RUN: Str = "coverage_run";
+pub const C_I64: Str = "i64";
+pub const C_U64: Str = "u64";
+pub const C_U32: Str = "u32";
+pub const C_U8: Str = "u8";
+pub const C_BOOL: Str = "bool";
+
+pub fn bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    put(inout b, in text);
+    b
+}
+
+pub fn error_json(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"error\":");
+    put_string(inout reply, in message);
+    put(inout reply, in "}");
+    reply
+}
+
+pub fn missing(in key: Str) -> ChunkSeq[u8] {
+    let mut message = bytes(in "fuzz-serve request without '");
+    put(inout message, in key);
+    put(inout message, in "'");
+    error_json(in message.as_slice())
+}
+
+fn string(in d: Doc, node: u64, in key: Str) -> Option[ChunkSeq[u8]] {
+    let id = field(in d, node, in key);
+    if kind(in d, id) != STRING {
+        return Option::None;
+    }
+    let mut b = ChunkSeq::new[u8]();
+    put_str_of(inout b, in d, id);
+    Option::Some(b)
+}
+
+fn diagnosis(
+    count: u64,
+    in category: Str,
+    in code: ChunkSeq[u8],
+    in message: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_u64(inout text, count);
+    put(inout text, in category);
+    text.extend(in code.as_slice());
+    put(inout text, in " ");
+    text.extend(in message.as_slice());
+    text
+}
+
+fn checked(in text: Str) -> Result[Ast, ChunkSeq[u8]] {
+    let words = parse_for(in text, false);
+    let count = diagnostic_count(in words);
+    if count != 0 {
+        let fields = syntax_fields(in words);
+        let mut at = first_error();
+        let d = read_error(in fields.as_slice(), inout at);
+        return Result::Err(diagnosis(
+            count,
+            in " syntax error(s); first: ",
+            in d.code,
+            in d.message
+        ));
+    }
+    let parsed = lower_source(in text);
+    match check_module(in text, in parsed.ast) {
+        Verdict::VerdictClean => Result::Ok(parsed.ast),
+        Verdict::VerdictDiagnosed(n, code, message) =>
+            Result::Err(diagnosis(n, in " semantic error(s); first: ", in code, in message)),
+        Verdict::VerdictUnchecked =>
+            Result::Err(bytes(in "fuzz-serve: checker declined the module")),
+    }
+}
+
+pub fn lookup(in a: Ast, in name: Slice[u8]) -> Option[FnNode] {
+    for i in 0..a.m_items.len() {
+        let f = match function_of(in a, i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let found = name_bytes(in a, f.name);
+        if found.as_slice().eq(in name) {
+            return Option::Some(f);
+        }
+    }
+    Option::None
+}
+
+fn target(in a: Ast, in name: Slice[u8], in role: Slice[u8]) -> ChunkSeq[u8] {
+    let mut why = ChunkSeq::new[u8]();
+    why.extend(in role);
+    put(inout why, in " '");
+    why.extend(in name);
+    put(inout why, in "' ");
+    let f = match lookup(in a, in name) {
+        Option::Some(f) => f,
+        Option::None => {
+            put(inout why, in "is not a function of the module");
+            return error_json(in why.as_slice());
+        },
+    };
+    if list_len(in a, f.generics) != 0 {
+        put(inout why, in "is generic; fuzz a concrete instance");
+        return error_json(in why.as_slice());
+    }
+    let mut reply = bytes(in "{\"carriers\":[");
+    for i in 0..list_len(in a, f.params) {
+        let p = match a.params.get(idx_from_raw[ParamNode](list_at(in a, f.params, i))) {
+            Option::Some(p) => p,
+            Option::None => return error_json(in "missing parameter".as_bytes()),
+        };
+        let ty = name_bytes(in a, type_name(in a, p.ty));
+        let carrier = ty.as_slice();
+        if p.pass != TyPass::In
+            || !(eq(in carrier, in C_I64)
+                || eq(in carrier, in C_U64)
+                || eq(in carrier, in C_U32)
+                || eq(in carrier, in C_U8)
+                || eq(in carrier, in C_BOOL))
+        {
+            let label = name_bytes(in a, p.name);
+            put(inout why, in "parameter '");
+            why.extend(in label.as_slice());
+            if p.pass != TyPass::In {
+                put(inout why, in "' is not passed by value");
+            } else {
+                put(inout why, in "' has type ");
+                why.extend(in carrier);
+                put(inout why, in "; supported: i64, u64, u32, u8, bool");
+            }
+            return error_json(in why.as_slice());
+        }
+        if i != 0 {
+            put(inout reply, in ",");
+        }
+        put_string(inout reply, in carrier);
+    }
+    if f.body == none() {
+        put(inout why, in "has no body");
+        return error_json(in why.as_slice());
+    }
+    let ret = name_bytes(in a, type_name(in a, f.result));
+    put(inout reply, in "],\"result\":");
+    put_string(inout reply, in ret.as_slice());
+    let row = a.effects
+        .get_or(idx_from_raw[EffectsNode](f.effects), EffectsNode { instances: 0, tail: none() });
+    if list_len(in a, row.instances) != 0 || row.tail != none() {
+        put(inout reply, in ",\"effectful\":true}");
+    } else {
+        put(inout reply, in ",\"effectful\":false}");
+    }
+    reply
+}
+
+fn tail(in source: Slice[u8], in a: Ast, in name: Slice[u8]) -> ChunkSeq[u8] {
+    let f = match lookup(in a, in name) {
+        Option::Some(f) => f,
+        Option::None => return error_json(in "target is not a function of the module".as_bytes()),
+    };
+    if f.body == none() {
+        return error_json(in "target has no body".as_bytes());
+    }
+    let end = widen_u64(expr_at(in a, f.body).start);
+    if end > source.len() || end < widen_u64(f.start) {
+        return error_json(in "target span is outside the source".as_bytes());
+    }
+    let mut depth: u64 = 0;
+    for i in widen_u64(f.start)..end {
+        let c = source.try_get(i).unwrap_or(0);
+        if c == OPEN_PAREN {
+            depth = wrapping_add(depth, 1);
+        } else if c == CLOSE_PAREN && depth != 0 {
+            depth = wrapping_sub(depth, 1);
+            if depth == 0 {
+                let rest = source[wrapping_add(i, 1)..end];
+                let (start, stop) = trim_bounds(in rest);
+                let mut reply = bytes(in "{\"tail\":");
+                put_string(inout reply, in rest[start..stop]);
+                put(inout reply, in "}");
+                return reply;
+            }
+        }
+    }
+    if depth == 0 {
+        return error_json(in "target header has no parameter list".as_bytes());
+    }
+    error_json(in "unbalanced target parameter list".as_bytes())
+}
+
+// Return names in the checker's key order, independent of source order.
+fn functions(in a: Ast) -> ChunkSeq[u8] {
+    let mut order = ChunkSeq::new[u32]();
+    for i in 0..a.m_items.len() {
+        let f = match function_of(in a, i) {
+            Option::Some(f) => f,
+            Option::None => continue,
+        };
+        let name = name_bytes(in a, f.name);
+        let mut j = order.len();
+        order.push(f.name);
+        while j != 0 {
+            let prev = wrapping_sub(j, 1);
+            let key = order.try_get(prev).unwrap_or(none());
+            let other = name_bytes(in a, key);
+            if cmp_bytes(in name.as_slice(), 0, name.len(), in other.as_slice(), 0, other.len())
+                >= 0
+            {
+                break;
+            }
+            let _ = order.try_set(j, key);
+            j = prev;
+        }
+        let _ = order.try_set(j, f.name);
+    }
+    let mut reply = bytes(in "{\"functions\":[");
+    for i in 0..order.len() {
+        if i != 0 {
+            put(inout reply, in ",");
+        }
+        let name = name_bytes(in a, order.try_get(i).unwrap_or(none()));
+        put_string(inout reply, in name.as_slice());
+    }
+    put(inout reply, in "]}");
+    reply
+}
+
+fn arguments(in d: Doc, id: u64) -> Result[ChunkSeq[ScalarArgument], ChunkSeq[u8]] {
+    let mut args = ChunkSeq::new[ScalarArgument]();
+    for i in 0..items(in d, id) {
+        let arg = item(in d, id, i);
+        let carrier = field(in d, arg, in "carrier");
+        if kind(in d, carrier) != STRING {
+            return Result::Err(bytes(in "fuzz-serve: argument without a carrier"));
+        }
+        let n = match u64_value(in d, field(in d, arg, in "value")) {
+            Option::Some(v) => v,
+            Option::None => return Result::Err(bytes(in "fuzz-serve: argument without a value")),
+        };
+        if str_is(in d, carrier, in C_I64.as_bytes()) {
+            args.push(ScalarArgument::ArgSigned(wrapping_i64(n)));
+        } else if str_is(in d, carrier, in C_U64.as_bytes()) {
+            args.push(ScalarArgument::ArgUnsigned(n));
+        } else if str_is(in d, carrier, in C_U32.as_bytes()) {
+            args.push(ScalarArgument::ArgWord(n));
+        } else if str_is(in d, carrier, in C_U8.as_bytes()) {
+            args.push(ScalarArgument::ArgByte(n));
+        } else if str_is(in d, carrier, in C_BOOL.as_bytes()) {
+            args.push(ScalarArgument::ArgBoolean(n != 0));
+        } else {
+            let mut why = bytes(in "fuzz-serve: unknown carrier '");
+            put_str_of(inout why, in d, carrier);
+            put(inout why, in "'");
+            return Result::Err(why);
+        }
+    }
+    Result::Ok(args)
+}
+
+fn call_error(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"err\":");
+    put_string(inout reply, in message);
+    put(inout reply, in "}");
+    reply
+}
+
+fn success(in shown: Slice[u8], result: ScalarResult) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"ok\":");
+    put_string(inout reply, in shown);
+    match result {
+        ScalarResult::ResultTruth(b) => {
+            if b {
+                put(inout reply, in ",\"machine\":1,\"bool\":true");
+            } else {
+                put(inout reply, in ",\"machine\":0,\"bool\":false");
+            }
+        },
+        ScalarResult::ResultBits(n) => {
+            put(inout reply, in ",\"machine\":");
+            put_u64(inout reply, n);
+        },
+        ScalarResult::ResultOther => {},
+    }
+    put(inout reply, in "}");
+    reply
+}
+
+fn evaluate(
+    in a: Ast,
+    in program: Option[L],
+    in name: Slice[u8],
+    in args: Slice[ScalarArgument],
+    fuel: u64
+) -> ChunkSeq[u8] {
+    let f = match lookup(in a, in name) {
+        Option::Some(f) => f,
+        Option::None => {
+            let mut why = bytes(in "unknown function '");
+            why.extend(in name);
+            put(inout why, in "'");
+            return call_error(in why.as_slice());
+        },
+    };
+    if list_len(in a, f.params) != args.len() {
+        return call_error(in "argument arity mismatch".as_bytes());
+    }
+    let input = match program {
+        Option::Some(l) => lowered_replay_input(in l, l.ctx.names.lookup(in name), fuel),
+        Option::None => Option::None,
+    };
+    let wire = match input {
+        Option::Some(b) => b,
+        Option::None => return error_json(in "fuzz-serve: lowering declined the module".as_bytes()),
+    };
+    let (answer, result, _) = evaluate_arguments(in wire.as_slice(), in args);
+    if answer.status == RUN_DECLINED {
+        return error_json(in "fuzz-serve: evaluator declined the entry".as_bytes());
+    }
+    if answer.status != RUN_OK {
+        return call_error(in answer.message.as_slice());
+    }
+    success(in answer.message.as_slice(), result)
+}
+
+pub const TRUE_TEXT: Str = "true";
+pub const FALSE_TEXT: Str = "false";
+
+fn literal(inout buf: ChunkSeq[u8], arg: ScalarArgument) {
+    match arg {
+        ScalarArgument::ArgSigned(n) => push_signed(inout buf, n),
+        ScalarArgument::ArgUnsigned(n) => put_u64(inout buf, n),
+        ScalarArgument::ArgWord(n) => put_u64(inout buf, n),
+        ScalarArgument::ArgByte(n) => put_u64(inout buf, n),
+        ScalarArgument::ArgBoolean(b) => {
+            if b {
+                put(inout buf, in TRUE_TEXT);
+            } else {
+                put(inout buf, in FALSE_TEXT);
+            }
+        },
+    }
+}
+
+pub fn compile_error(in message: Slice[u8]) -> ChunkSeq[u8] {
+    let mut reply = bytes(in "{\"compile_error\":");
+    put_string(inout reply, in message);
+    put(inout reply, in "}");
+    reply
+}
+
+fn native_case(
+    in source: Slice[u8],
+    in name: Slice[u8],
+    in signature: Slice[u8],
+    in args: Slice[ScalarArgument]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    let mut wrapper = ChunkSeq::new[u8]();
+    wrapper.extend(in source);
+    put(inout wrapper, in "\nfn ");
+    put(inout wrapper, in CASE_NAME);
+    put(inout wrapper, in "() ");
+    wrapper.extend(in signature);
+    put(inout wrapper, in " {\n    ");
+    wrapper.extend(in name);
+    put(inout wrapper, in "(");
+    for i in 0..args.len() {
+        if i != 0 {
+            put(inout wrapper, in ", ");
+        }
+        match args.try_get(i) {
+            Option::Some(arg) => literal(inout wrapper, arg),
+            Option::None => return compile_error(in "missing argument".as_bytes()),
+        }
+    }
+    put(inout wrapper, in ")\n}\n");
+    let text = match String::from_utf8(in wrapper.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return compile_error(in "invalid source text".as_bytes()),
+    };
+    match checked(in text.as_str()) {
+        Result::Ok(_) => {},
+        Result::Err(why) => return compile_error(in why.as_slice()),
+    }
+    let triple = host_triple();
+    let mut names = ChunkSeq::new[ChunkSeq[u8]]();
+    names.push(bytes(in CASE_NAME));
+    let batch = match run_batch(in wrapper.as_slice(), in triple.as_slice(), in names, 1) {
+        Result::Ok(batch) => batch,
+        Result::Err(why) => return compile_error(in why.as_slice()),
+    };
+    let tag = match batch.tags.try_get(0) {
+        Option::Some(tag) => tag,
+        Option::None =>
+            return call_error(in "native execution failed: missing result type".as_bytes()),
+    };
+    let value = match batch.values.try_get(0) {
+        Option::Some(value) => value,
+        Option::None => return call_error(in "native execution failed: missing result".as_bytes()),
+    };
+    match native_scalar_text(tag, value) {
+        Result::Ok(text) => success(in text.as_slice(), scalar_result(tag, value)),
+        Result::Err(why) => call_error(in why.as_slice()),
+    }
+}
+
+fn answer(
+    inout modules: ChunkSeq[Module],
+    inout runs: ChunkSeq[CoverageRun],
+    in source: Slice[u8],
+    in a: Ast,
+    in program: Option[L],
+    fuel: u64,
+    in d: Doc
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    let node = root(in d);
+    let op = field(in d, node, in "op");
+    if str_is(in d, op, in OP_CHECK.as_bytes()) {
+        let raw = match string(in d, node, in "text") {
+            Option::Some(b) => b,
+            Option::None => return missing(in "text"),
+        };
+        let text = match String::from_utf8(in raw.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return error_json(in "invalid source text".as_bytes()),
+        };
+        return match checked(in text.as_str()) {
+            Result::Ok(module) => functions(in module),
+            Result::Err(error) => error_json(in error.as_slice()),
+        };
+    }
+    if str_is(in d, op, in OP_COVERAGE_RUN.as_bytes()) {
+        return execute_coverage(inout modules, inout runs, in d, fuel);
+    }
+    let coverage_op = str_is(in d, op, in OP_COVERAGE.as_bytes());
+    let target_op = str_is(in d, op, in OP_TARGET.as_bytes());
+    let tail_op = str_is(in d, op, in OP_TAIL.as_bytes());
+    let eval_op = str_is(in d, op, in OP_EVAL.as_bytes());
+    let native_op = str_is(in d, op, in OP_NATIVE.as_bytes());
+    if !target_op && !tail_op && !eval_op && !native_op && !coverage_op {
+        let mut why = bytes(in "fuzz-serve: unknown request '");
+        put_str_of(inout why, in d, op);
+        put(inout why, in "'");
+        return error_json(in why.as_slice());
+    }
+    let name = match string(in d, node, in "name") {
+        Option::Some(b) => b,
+        Option::None => return missing(in "name"),
+    };
+    if coverage_op {
+        return compile_coverage(inout modules, inout runs, in source, in a, in name.as_slice());
+    }
+    if target_op {
+        let role = match string(in d, node, in "role") {
+            Option::Some(b) => b,
+            Option::None => return missing(in "role"),
+        };
+        return target(in a, in name.as_slice(), in role.as_slice());
+    }
+    if tail_op {
+        return tail(in source, in a, in name.as_slice());
+    }
+    let args = match arguments(in d, field(in d, node, in "args")) {
+        Result::Ok(values) => values,
+        Result::Err(why) => return error_json(in why.as_slice()),
+    };
+    if native_op {
+        let signature = match string(in d, node, in "tail") {
+            Option::Some(b) => b,
+            Option::None => return missing(in "tail"),
+        };
+        return native_case(
+            in source,
+            in name.as_slice(),
+            in signature.as_slice(),
+            in args.as_slice()
+        );
+    }
+    evaluate(in a, in program, in name.as_slice(), in args.as_slice(), fuel)
+}
+
+fn send(sink reply: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+    let mut line = reply;
+    line.push(LF);
+    match write_all(stdout_handle(), in line.as_slice()) {
+        Result::Ok(written) => written == line.len(),
+        Result::Err(_) => false,
+    }
+}
+
+fn respond(
+    inout modules: ChunkSeq[Module],
+    inout runs: ChunkSeq[CoverageRun],
+    in source: Slice[u8],
+    in a: Ast,
+    in program: Option[L],
+    fuel: u64,
+    in line: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Ffi[StdProcess]] {
+    let request = parse(in line);
+    if failed(in request) {
+        let mut error = bytes(in "fuzz-serve: ");
+        put_error(inout error, in request, in line);
+        return error;
+    }
+    let reply = answer(inout modules, inout runs, in source, in a, in program, fuel, in request);
+    if !send(sink reply) {
+        return bytes(in "fuzz-serve: cannot write response");
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn serve_lines(
+    inout modules: ChunkSeq[Module],
+    inout runs: ChunkSeq[CoverageRun],
+    in source: Slice[u8],
+    in text: Str,
+    in a: Ast,
+    fuel: u64
+) -> ChunkSeq[u8] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Ffi[StdProcess]] {
+    let program = lowered_program_of(in text, in a);
+    if !send(bytes(in "{\"ready\":true}")) {
+        return bytes(in "fuzz-serve: cannot write response");
+    }
+    let input = stdin_handle();
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(REQUEST_BUFFER, 0);
+    let mut line = ChunkSeq::new[u8]();
+    loop {
+        let read_count = match read_wait(input, inout buf.as_slice_mut(), READ_FOREVER) {
+            Result::Ok(n) => n,
+            Result::Err(_) => return bytes(in "fuzz-serve: cannot read request"),
+        };
+        if read_count == 0 {
+            if line.len() != 0 {
+                return respond(
+                    inout modules,
+                    inout runs,
+                    in source,
+                    in a,
+                    in program,
+                    fuel,
+                    in line.as_slice()
+                );
+            }
+            return ChunkSeq::new[u8]();
+        }
+        if read_count < 0 {
+            continue;
+        }
+        for i in 0..wrapping_u64(read_count) {
+            let c = buf.try_get(i).unwrap_or(0);
+            if c == LF {
+                if line.len() != 0 && line.try_get(wrapping_sub(line.len(), 1)).unwrap_or(0) == CR {
+                    let _ = line.pop();
+                }
+                // The protocol never keeps a reference to a request after its
+                // reply. Keep the reusable input buffers below the mark.
+                let count = modules.len();
+                let mark = stage2_heap_mark();
+                let status = respond(
+                    inout modules,
+                    inout runs,
+                    in source,
+                    in a,
+                    in program,
+                    fuel,
+                    in line.as_slice()
+                );
+                if status.len() != 0 {
+                    return status;
+                }
+                if modules.len() == count {
+                    stage2_heap_reset(mark);
+                }
+                line.clear();
+            } else {
+                line.push(c);
+            }
+        }
+    }
+}
+
+fn session(
+    in source: Slice[u8],
+    in text: Str,
+    in a: Ast,
+    fuel: u64
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut modules = ChunkSeq::new[Module]();
+    let mut runs = ChunkSeq::new[CoverageRun]();
+    let error = serve_lines(inout modules, inout runs, in source, in text, in a, fuel);
+    close(sink modules);
+    if error.len() != 0 {
+        return fail(in error.as_slice());
+    }
+    0
+}
+
+fn source_error(in message: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
+    if send(error_json(in message)) {
+        return 0;
+    }
+    fail(in "fuzz-serve: cannot write response".as_bytes())
+}
+
+pub fn serve(
+    in path: Slice[u8],
+    fuel: u64
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift], Ffi[StdProcess], Fail[PrintFailed]] {
+    let mut source = ChunkSeq::new[u8]();
+    let error = handle Fail[IoError] in {
+        source = read_path(in path);
+        0
+    } with {
+        return v => v,
+        raise(e, _) => error_word(e),
+    };
+    if error != 0 {
+        let message = io_error_text(wrapping_sub(error, IO_ERROR_BASE));
+        return source_error(in message.as_slice());
+    }
+    let text = match String::from_utf8(in source.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return source_error(in "stream did not contain valid UTF-8".as_bytes()),
+    };
+    match checked(in text.as_str()) {
+        Result::Ok(a) => session(in source.as_slice(), in text.as_str(), in a, fuel),
+        Result::Err(message) => source_error(in message.as_slice()),
+    }
+}

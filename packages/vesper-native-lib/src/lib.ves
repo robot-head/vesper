@@ -53,11 +53,12 @@ use @vesper/cranelift::{
     module_free, module_keep_clif, module_last_call_sites, module_last_code, module_last_frame_size,
     module_last_relocs, module_new, module_new_error, new_error_text, object_bytes, object_publish,
     outline_cold, seal_all_blocks, set_srcloc, switch_to_block, ty_i64, value_type, words_shapes,
-    words_simd, create_stack_slot, ins_stack_addr, module_pointer_type, ins_load
+    words_simd, create_stack_slot, ins_stack_addr, module_pointer_type, ins_load, Builder, Module,
+    set_func_name, words_verification
 };
 use @vesper/codegen-scalar-emit::{HANDLED};
 use @vesper/codegen-seq-emit::{runtime_args};
-use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_why};
+use @vesper/codegen-scalar-emit::body::{NESTED_CALLS_SHIFT, emit_body_words_diagnostic};
 use @vesper/native-clif-opt::{STEP_MERGE_TAILS, is_ported, object_pass_steps, run_steps};
 use @vesper/native-vectorize::{vectorize_script};
 use @vesper/native-cold-outline::{outline_script};
@@ -74,7 +75,7 @@ use @vesper/native-walk::frame::{graph_plain};
 use @vesper/library-ir::{
     Status as IrStatus, Walk, library_inline_apply, library_inline_apply_words,
     library_hoist_released, library_inline_input, library_inline_words, library_walk_optimized,
-    library_walk_segment, library_walk_selected
+    library_walk_segment, library_walk_selected, library_walk_observed
 };
 use self::declare::{
     Declared, Exports, NEWLINE, PARAM_VALUE, RESULT_BUFFER, RESULT_SRET, RESULT_WORDS,
@@ -82,7 +83,7 @@ use self::declare::{
     exports_new, param_load_ty
 };
 use @vesper/check-data::util::{
-    heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset, u64_at
+    compact_streams, heap_profile_text, le_word_at, stage2_heap_mark, stage2_heap_reset, u64_at
 };
 use self::generic::{
     HOMES_ENTRY, HOME_HEADER_WORDS, INSTANCE_ALL, INSTANCE_FACTS, INSTANCE_FACTS_PARTS,
@@ -91,7 +92,11 @@ use self::generic::{
     read_instance_batches
 };
 use @vesper/codegen-scalar::views::{graph_views};
-use self::clif_log::{ClifLog, clif_log_definition, clif_log_new, clif_log_text, clif_mark};
+use self::coverage::instrument;
+use self::clif_log::{
+    ClifLog, instruction_counts, clif_log_definition, record_verification, clif_log_new, take_text,
+    clif_mark
+};
 use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
 use @vesper/bounds-hoist::hoists::{HOIST_NONE};
 use @vesper/bounds-hoist::hoists::{view_tail_words};
@@ -101,8 +106,11 @@ pub const OK: u64 = 0;
 const FAILED: u64 = 1;
 // A request flag word that is set.
 pub const SET: u64 = 1;
+const USER_FUNCTION_NAMESPACE: u32 = 0;
+// Cranelift reserves u32::MAX for the unknown source location.
+const LAST_SOURCE_LOCATION: u64 = 4294967294;
 // The bytes of one request or answer word.
-const WORD_BYTES: u64 = 8;
+pub const WORD_BYTES: u64 = 8;
 // Decimal digits of a number in an error, from ASCII `0`.
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
@@ -284,6 +292,7 @@ fn define_one(
     in runtime: Slice[u64],
     defer_definitions: bool,
     observe: bool,
+    inout target_error: bool,
     inout batch: ChunkSeq[Builder],
     inout batch_at: ChunkSeq[u64],
     inout batch_big: u64,
@@ -344,6 +353,18 @@ fn define_one(
             return err;
         }
     };
+    // Set the instance identity and the initial source location before
+    // emitting its frame. The body walk updates it at each instruction.
+    set_func_name(inout b, USER_FUNCTION_NAMESPACE, wrapping_u32(id));
+    if locations == SET {
+        let start = at64(in d.starts, index);
+        let loc = if start < LAST_SOURCE_LOCATION {
+            start
+        } else {
+            LAST_SOURCE_LOCATION
+        };
+        set_srcloc(inout b, wrapping_u32(loc));
+    }
     let entry = create_block(inout b);
     let np = append_block_params_for_function_params(inout b, entry);
     switch_to_block(inout b, entry);
@@ -355,8 +376,8 @@ fn define_one(
     // The values `aggregates::plan` builds in the result (#2843), on the
     // optimize path. The walk keeps a graph with split locals or another
     // home to itself.
-    // Only the scalar result and reason survive body emission. The module
-    // and builder are opaque component handles created before this mark.
+    // The module and builder are opaque component handles created before
+    // this mark. Copy a target diagnostic out before releasing the plan.
     let mut why: u64 = 0;
     let body_from = stage2_heap_mark();
     let homes = plans.homes_of(index, optimize == SET);
@@ -486,7 +507,16 @@ fn define_one(
         wrapping_add(at, plan_word(in plans.words, in main, parked, wrapping_sub(at, 1)))
     );
     let plan_words = plan_word(in plans.words, in main, parked, wrapping_sub(at, 1));
-    let answer = emit_body_words_why(sink args, inout b, inout m, inout why);
+    let answer = emit_body_words_diagnostic(sink args, inout b, inout m, inout why, inout err);
+    if err.len() != 0 {
+        builder_free(sink b);
+        let (_, message) = compact_streams(body_from, ChunkSeq::new[u64](), sink err);
+        target_error = true;
+        let mut diagnostic = ChunkSeq::new[u8]();
+        diagnostic.extend(in "Codegen: ".as_bytes());
+        diagnostic.extend(in message.as_slice());
+        return diagnostic;
+    }
     stage2_heap_reset(body_from);
     if answer != HANDLED {
         builder_free(sink b);
@@ -551,6 +581,37 @@ fn define_one(
         batch_at.push(index);
         return err;
     }
+    if (log.listing || log.coverage.base != 0 || log.verification) && !builder_finalize(inout b) {
+        builder_free(sink b);
+        err.extend(in PASS_FAILED.as_bytes());
+        return err;
+    }
+    if log.listing || log.coverage.base != 0 {
+        let words = function_words(inout b, 0, NO_POINTER_TYPE);
+        if words.len() == 0 {
+            builder_free(sink b);
+            err.extend(in PASS_FAILED.as_bytes());
+            return err;
+        }
+        if log.listing {
+            log.counts.push(instruction_counts(in words.as_slice()));
+        }
+        if log.coverage.base != 0 {
+            let mut key = ChunkSeq::new[u8]();
+            append_origin(inout key, in d, index);
+            let edits = instrument(inout log.coverage, in key.as_slice(), in words.as_slice());
+            if edits.len() == 0 || !apply_edits(inout b, in edits.as_slice()) {
+                builder_free(sink b);
+                err.extend(in PASS_FAILED.as_bytes());
+                push_instance_name(inout err, in d, index);
+                return err;
+            }
+        }
+    }
+    if log.verification {
+        let data = function_words(inout b, words_verification(), NO_POINTER_TYPE);
+        record_verification(inout log, in m, in d, index, sink data);
+    }
     let func = FuncId { id: wrapping_u32(id) };
     let from = clif_mark(in m, in log);
     if !define_with_cold_helpers(inout m, func, sink b) {
@@ -607,6 +668,17 @@ fn define_deferred(
             push_instance_name(inout err, in d, index);
             return err;
         }
+    }
+    if log.verification {
+        // The last-definition readback only describes one function.
+        // Reject an outlined group until all helpers can be observed.
+        if helpers != 0 {
+            builder_free(sink b);
+            err.extend(in "verification requires snapshots for outlined helpers".as_bytes());
+            return err;
+        }
+        let data = function_words(inout b, words_verification(), NO_POINTER_TYPE);
+        record_verification(inout log, in m, in d, index, sink data);
     }
     let func = FuncId { id: wrapping_u32(at64(in d.ids, index)) };
     let from = clif_mark(in m, in log);
@@ -2258,10 +2330,64 @@ fn object_of_measured(
     inout fs_log: FreestandingLog,
     inout stats: BuildStats
 ) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut log = clif_log_new(false);
+    object_recorded(
+        in req,
+        executable,
+        read_clif,
+        split_sections,
+        phase,
+        in walk_in,
+        in main_in,
+        publish,
+        in batches,
+        inout stats,
+        inout log
+    )
+}
+
+// Record the finalized CLIF and the corresponding compiled machine code
+// in the same pass that produces the object. Publication follows verification.
+pub fn executable_recorded(
+    in req: Slice[u8],
+    split_sections: bool,
+    inout stats: BuildStats,
+    inout log: ClifLog
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    log.verification = true;
+    log.capture = true;
+    object_recorded(
+        in req,
+        true,
+        true,
+        split_sections,
+        PHASE_ALL,
+        in NO_WALK.as_bytes(),
+        in NO_WALK.as_bytes(),
+        false,
+        in NO_WALK.as_bytes(),
+        inout stats,
+        inout log
+    )
+}
+
+fn object_recorded(
+    in req: Slice[u8],
+    executable: bool,
+    read_clif: bool,
+    split_sections: bool,
+    phase: u64,
+    in walk_in: Slice[u8],
+    in main_in: Slice[u8],
+    publish: bool,
+    in batches: Slice[u8],
+    inout stats: BuildStats,
+    inout log: ClifLog
+) -> (bool, ChunkSeq[u8], ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut r = Reader { pos: 0, bad: false };
     let triple = r.bytes(in req);
     let mut flags = r.bytes(in req);
-    if !fs_log.keep {
+    if !fs_log.keep && !log.capture {
         flags.extend(in SKIP_DEFINITION_READBACK.as_bytes());
     }
     if split_sections {
@@ -2281,6 +2407,10 @@ fn object_of_measured(
         }
     };
     module_keep_clif(inout m, keep);
+    log.keep = keep;
+    if log.verification {
+        log.arch = isa_triple_arch(in m);
+    }
     let ne = r.word(in req);
     let mut exports = exports_new();
     for _ in 0..ne {
@@ -2297,7 +2427,8 @@ fn object_of_measured(
     }
     let declare_from = stage2_heap_mark();
     let mut d = declared_new();
-    d.keep_keys = keep || fs_log.keep;
+    d.keep_keys = keep || fs_log.keep || log.verification;
+    d.verification = log.verification;
     d.select_entry = phase == PHASE_ALL || phase == PHASE_WALK;
     let declare_err = if executable {
         declare_executable(inout m, in req[calls_start..calls_end], in exports, inout d)
@@ -2422,7 +2553,7 @@ fn object_of_measured(
             rest_in,
             locations,
             executable,
-            keep,
+            inout log,
             in main_in,
             publish,
             in batches,
@@ -2458,11 +2589,13 @@ fn object_of_measured(
         }
         return (true, walk_answer(rest, d.optimize, in walk.as_slice()), ChunkSeq::new[u8]());
     }
-    let (status, walk, rest) = library_walk_selected(
+    log.inlining.record = log.verification;
+    let (status, walk, rest) = library_walk_observed(
         in req[calls_start..calls_end],
         d.optimize,
         Walk::All,
-        in d.walk_graphs.as_slice()
+        in d.walk_graphs.as_slice(),
+        inout log.inlining
     );
     if status != IrStatus::Ok {
         module_free(sink m);
@@ -2480,7 +2613,7 @@ fn object_of_measured(
         rest,
         locations,
         executable,
-        keep,
+        inout log,
         in NO_WALK.as_bytes(),
         publish,
         in NO_WALK.as_bytes(),
@@ -2506,7 +2639,7 @@ fn define_walked(
     rest: u64,
     locations: u64,
     executable: bool,
-    keep: bool,
+    inout log: ClifLog,
     in main: Slice[u8],
     publish: bool,
     in batches: Slice[u8],
@@ -2531,7 +2664,7 @@ fn define_walked(
         rest,
         locations,
         executable,
-        keep,
+        inout log,
         in main,
         in batches,
         inout fs_log,
@@ -2674,6 +2807,7 @@ pub fn compile_entry(
         relocations: ChunkSeq::new[u64]()
     };
     for i in 0..d.ids.len() {
+        let mut target_error = false;
         let err = define_one(
             inout m,
             i,
@@ -2685,6 +2819,7 @@ pub fn compile_entry(
             in runtime.as_slice(),
             false,
             true,
+            inout target_error,
             inout batch,
             inout positions,
             inout big,
@@ -2734,7 +2869,7 @@ pub fn define_into(
     rest: u64,
     locations: u64,
     executable: bool,
-    keep: bool,
+    inout log: ClifLog,
     in main: Slice[u8],
     in batches: Slice[u8],
     inout fs_log: FreestandingLog,
@@ -2794,13 +2929,13 @@ pub fn define_into(
     let mut batch_at: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
-    let mut log = clif_log_new(keep);
     // A library stops at its first refused definition. An executable
     // checks every definition. Keep each diagnostic in instance order so
     // the shipping gate can identify all refusals from the same build.
     let mut errors: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut origin: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut refused: u64 = 0;
+    let mut target_error = false;
     // One step more than there are definitions: the last flushes the batch.
     for step in 0..wrapping_add(count, 1) {
         let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -2817,6 +2952,7 @@ pub fn define_into(
                 in runtime.as_slice(),
                 refused == 0,
                 false,
+                inout target_error,
                 inout batch,
                 inout batch_at,
                 inout batch_big,
@@ -2869,6 +3005,11 @@ pub fn define_into(
     drained(sink batch);
     if refused != 0 {
         drained(sink pending);
+        // A single target mismatch is already a complete codegen
+        // diagnostic. Keep the aggregate for multiple failures.
+        if target_error && refused == 1 {
+            return (false, errors, origin);
+        }
         errors.push(NEWLINE);
         push_dec(inout errors, refused);
         errors.extend(in REFUSED_OF.as_bytes());
@@ -2900,7 +3041,7 @@ pub fn define_into(
             return failure(sink err);
         }
     }
-    (true, ChunkSeq::new[u8](), clif_log_text(sink log))
+    (true, ChunkSeq::new[u8](), take_text(inout log))
 }
 
 // A calls input read and written back by @vesper/codegen-calls' writers

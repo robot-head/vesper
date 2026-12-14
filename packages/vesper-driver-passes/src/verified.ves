@@ -1,47 +1,26 @@
-// `vesper build --codegen verified` in Vesper (#1886): the verified code
-// generator's target, summary and executable, split out of lib.ves so each
-// file stays inside the self-host checker corpus's token limit (#2919).
-use @vesper/driver-front::host::{HostSession};
-use @vesper/driver::{Options, slot_output, slot_target, slot_linker, has, with_extension};
+// Verified builds use the same lowering and artifact encoder as @vesper/cli.
+use @vesper/driver::{
+    Options, slot_entry, slot_input, slot_output, slot_target, slot_linker, has, with_extension
+};
 use @vesper-std/env::{os, os_linux, os_macos, os_windows};
 use @vesper-std/fs::{
-    IoError, write_path, remove_file, set_permissions, arch, arch_x86_64, arch_aarch64
+    IoError, write_path, remove_file, set_permissions, arch, arch_x86_64, arch_aarch64, is_dir_path
 };
-use @vesper/verified-codegen::{compile_bytes};
-use @vesper-std/fmt::{fmt, write_bytes, write_str, write_u64};
-use @vesper/driver-front::{
-    error, error_word, io_error_text, is_failure, pass_failed, print, stdout_stream,
-    step_verified_input, step_with, text, value
+use @vesper/verified-input::{
+    INPUT_BUILT, INPUT_CODEGEN_ERROR, PROTOCOL_EXIT_STATUS, verified_executable
 };
-use super::{link_with, unpack};
-use self::windows_link::windows_link;
-use self::emit::{word_at};
-// The target words and error text are @vesper/verified-input's (#6558);
-// lib.ves reads `starts_with` and `contains` through here.
-pub use @vesper/verified-input::target::{contains, starts_with};
 use @vesper/verified-input::target::{
-    TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS, VERIFIED_WINDOWS,
-    VERIFIED_X86_64, arch_name, error_message, host_target, os_name, triple_target
+    NO_TARGET, TARGET_ARCH_STRIDE, VERIFIED_AARCH64, VERIFIED_LINUX, VERIFIED_MACOS,
+    VERIFIED_WINDOWS, VERIFIED_X86_64, arch_name, error_message, host_target, os_name, triple_target
 };
+use @vesper-std/fmt::{fmt, write_bytes, write_str};
+use @vesper/driver-front::{error, error_word, io_error_text, print, stdout_stream, value};
+use super::{link_with};
+use self::windows_link::windows_link;
 
-// The first word of the `VerifiedInput` step's text: the code generator's
-// input follows (`verified_build_input` in
-// crates/vesper-hybrid/src/swap/verified_codegen.rs), or the artifact Rust's
-// code generator built (the swap is off, or the program does not encode).
-const VERIFIED_PORT_INPUT: u64 = 0;
-const VERIFIED_RUST_BUILT: u64 = 1;
-// The text's header: that word, then (Rust's build) the code size and the
-// artifact's byte length.
-const VERIFIED_WORD_BYTES: u64 = 8;
-// The newline byte that ends a summary line.
-const NEWLINE: u8 = 10;
-// The executable's mode on Unix hosts (`0o755`).
 const EXECUTABLE_MODE: u32 = 493;
+const INPUT_UNAVAILABLE: Str = "verified codegen: cannot lower this input";
 
-// `verified_codegen::Target::from_triple` of `--target`, or `Target::host`
-// without one (@vesper/verified-input's `triple_target` and `host_target`):
-// `target_code` of the architecture and the operating system, or
-// `NO_TARGET` with the error's display in `message`.
 fn verified_target(in o: Options, inout message: ChunkSeq[u8]) -> u64 {
     if !has(in o, slot_target()) {
         let host_arch = arch();
@@ -68,15 +47,8 @@ fn verified_target(in o: Options, inout message: ChunkSeq[u8]) -> u64 {
     triple_target(in triple.as_slice(), inout message)
 }
 
-// The code generator's `error: <display>\n` summary, reported as Rust's
-// `decode_build` and `VerifiedError`'s display print it.
-fn verified_error(in summary: Slice[u8]) -> i64 eff [Ffi[HybridDriver]] {
-    let m = error_message(in summary);
-    error(in m.as_slice())
-}
-
 // `<path>: <io error>`, as Rust's build reports a failed write.
-fn path_failed(in path: Slice[u8], failed: u64) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn path_failed(in path: Slice[u8], failed: u64) -> i64 eff [Ffi[StdFs]] {
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     m.extend(in path);
     m.extend(in ": ".as_bytes());
@@ -111,69 +83,53 @@ fn remove_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
     };
 }
 
-// `--codegen verified`: the target is parsed here, the session checks the
-// program and encodes it (the `verified_codegen` swap's input), and
-// @vesper/verified-codegen builds it (a program the input cannot hold, or
-// the swap off, comes back built by Rust's code generator); the
-// executable is written here, or the Mach-O or COFF object is written and
-// linked (`verified_codegen::build_command`).
 pub fn verified_build(
-    inout s: HostSession,
-    in o: Options
-) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv], Ffi[HybridDriver]] {
+    in o: Options,
+    in source: Slice[u8]
+) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut target_error: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let target = verified_target(in o, inout target_error);
-    let target_arch = wrapping_u8(target / TARGET_ARCH_STRIDE);
-    let target_os = wrapping_u8(target % TARGET_ARCH_STRIDE);
-    // The program's check and refusals come before the target's error.
-    let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if target_arch != 0 {
-        request.push(target_arch);
-        request.push(target_os);
-    }
-    let r = step_with(inout s, step_verified_input(), in request.as_slice());
-    if is_failure(r) {
-        return pass_failed(in s, r);
-    }
-    if target_arch == 0 {
+    if target == NO_TARGET {
         return error(in target_error.as_slice());
     }
-    let input = text(in s);
-    let b = input.as_slice();
-    let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let target_arch = wrapping_u8(target / TARGET_ARCH_STRIDE);
+    let target_os = wrapping_u8(target % TARGET_ARCH_STRIDE);
+    let input = value(in o, slot_input());
+    if is_dir_path(in input.as_slice()) {
+        return error(in INPUT_UNAVAILABLE.as_bytes());
+    }
+    let text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return error(in INPUT_UNAVAILABLE.as_bytes()),
+    };
+    let name = value(in o, slot_entry());
+    let entry = match String::from_utf8(in name.as_slice()) {
+        Option::Some(t) => t,
+        Option::None => return error(in INPUT_UNAVAILABLE.as_bytes()),
+    };
+    let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if word_at(in b, 0) == VERIFIED_RUST_BUILT {
-        write_u64(inout code, word_at(in b, VERIFIED_WORD_BYTES));
-        let len = word_at(in b, wrapping_mul(2, VERIFIED_WORD_BYTES));
-        let start = wrapping_mul(3, VERIFIED_WORD_BYTES);
-        bytes.extend(in b[start..wrapping_add(start, len)]);
-    } else {
-        let start = VERIFIED_WORD_BYTES;
-        let words = compile_bytes(in b[start..b.len()]);
-        let mut summary: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        let at = unpack(in words, 0, inout summary);
-        if starts_with(in summary.as_slice(), in "error: ".as_bytes()) {
-            return verified_error(in summary.as_slice());
-        }
-        let _ = unpack(in words, at, inout bytes);
-        // `code <bytes>` is the summary's first line.
-        let prefix = "code ".as_bytes();
-        if !starts_with(in summary.as_slice(), in prefix) {
-            return error(
-                in "verified codegen: invalid input: Vesper verified codegen: no code size"
-                    .as_bytes()
-            );
-        }
-        for i in prefix.len()..summary.len() {
-            let c = match summary.try_get(i) {
-                Option::Some(c) => c,
-                Option::None => NEWLINE,
-            };
-            if c == NEWLINE {
-                break;
-            }
-            code.push(c);
-        }
+    let mut code: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut declined: u64 = 0;
+    let status = verified_executable(
+        in text.as_str(),
+        in entry.as_str(),
+        wrapping_sub(widen_u64(target_arch), 1),
+        wrapping_sub(widen_u64(target_os), 1),
+        PROTOCOL_EXIT_STATUS,
+        o.ast_optimize,
+        o.optimize,
+        inout summary,
+        inout bytes,
+        inout code,
+        inout declined
+    );
+    if status == INPUT_CODEGEN_ERROR {
+        let message = error_message(in summary.as_slice());
+        return error(in message.as_slice());
+    }
+    if status != INPUT_BUILT {
+        return error(in INPUT_UNAVAILABLE.as_bytes());
     }
     let mut path = value(in o, slot_output());
     if !has(in o, slot_output()) {

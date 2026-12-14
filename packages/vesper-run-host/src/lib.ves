@@ -19,12 +19,13 @@
 // fails, is declined, or reaches a library's operation.
 
 use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/ffi-lowering::cpu::{CPU_LINK_NAME, cpu_instruction};
 use @vesper/run::{
     ForeignCall, M, RunOutput, RUN_DECLINED, RUN_ERROR, RUN_OK, STOP_CALL, answer_foreign_call,
     begin_foreign, call_is_indirect, call_symbol, fail_foreign, foreign_message, function_name,
     library_is_static, library_link_name, library_name, result_is_cstr, result_is_cwstr,
     library_count, library_is_isolated, library_symbols, run_foreign, take_foreign_call, MAX_WORDS,
-    UTF16_UNIT_BYTES
+    UTF16_UNIT_BYTES, foreign_output, native_imports
 };
 
 // The link names of the libraries a native process already links.
@@ -559,6 +560,155 @@ fn bind_libraries(inout host: HostState, in machine: M) -> ChunkSeq[u8] eff [Ffi
     why
 }
 
+// Cranelift accepts one C symbol per line and one address per symbol.
+// Resolve only the functions the descriptors actually declare. Two link
+// names can alias the same symbol, but cannot disagree about its address.
+const SYMBOL_SEPARATOR: u8 = 10;
+
+// Code emitted for C strings, errno, floating point and the local
+// sequence and box runtimes also calls these C functions. Keep the
+// module's explicit import requirement. A platform-specific symbol
+// absent from this process stays unresolved until actually referenced.
+const RUNTIME_IMPORTS: Str = "malloc calloc realloc free memcpy memmove memset memcmp memchr strlen exit write __errno_location __error fmod fmodf";
+
+fn runtime_bindings(
+    inout seen: Strings,
+    inout symbols: ChunkSeq[u8],
+    inout addresses: ChunkSeq[u64]
+) eff [Ffi[RunHost]] {
+    let names = RUNTIME_IMPORTS.as_bytes();
+    let mut start: u64 = 0;
+    for i in 0..inc(names.len()) {
+        if i == names.len() || u8_at_slice(in names, i) == SPACE {
+            let symbol = names[start..i];
+            let address = match RunHost::dlsym(RunHost::RTLD_DEFAULT, in symbol) {
+                Result::Ok(value) => value,
+                Result::Err(_) => 0,
+            };
+            if address != 0 {
+                seen.push(in symbol);
+                symbols.extend(in symbol);
+                symbols.push(SYMBOL_SEPARATOR);
+                addresses.push(address);
+            }
+            start = inc(i);
+        }
+    }
+}
+
+pub fn jit_bindings(
+    inout host: HostState,
+    in libraries: Slice[u64],
+    inout symbols: ChunkSeq[u8],
+    inout addresses: ChunkSeq[u64]
+) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    resolve_bindings(inout host, in libraries, inout symbols, inout addresses, in "jit", true)
+}
+
+// Validate the complete selected import set once, before starting a test
+// or replaying a mutant. open_import caches the handles for the evaluator.
+pub fn test_bindings(
+    inout host: HostState,
+    in libraries: Slice[u64]
+) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut symbols = ChunkSeq::new[u8]();
+    let mut addresses = ChunkSeq::new[u64]();
+    resolve_bindings(inout host, in libraries, inout symbols, inout addresses, in "test", false)
+}
+
+fn resolve_bindings(
+    inout host: HostState,
+    in libraries: Slice[u64],
+    inout symbols: ChunkSeq[u8],
+    inout addresses: ChunkSeq[u64],
+    in command: Str,
+    runtime: bool
+) -> ChunkSeq[u8] eff [Ffi[RunHost]] {
+    let mut why = ChunkSeq::new[u8]();
+    let mut seen = strings_new();
+    if runtime {
+        runtime_bindings(inout seen, inout symbols, inout addresses);
+    }
+    let imports = native_imports(in libraries);
+    for lib in imports.as_slice() {
+        let link = lib.link.name.as_slice();
+        if link.eq(in CPU_LINK_NAME.as_bytes()) {
+            continue;
+        }
+        let handle = match open_import(inout host, in command, in lib.name.as_slice(), in link) {
+            Result::Ok(handle) => handle,
+            Result::Err(reason) => return reason,
+        };
+        for name in lib.symbols.as_slice() {
+            let symbol = name.as_slice();
+            if cpu_instruction(in symbol) {
+                continue;
+            }
+            let address = match RunHost::dlsym(handle, in symbol) {
+                Result::Ok(value) => value,
+                Result::Err(_) => 0,
+            };
+            if address == 0 {
+                why.extend(in command.as_bytes());
+                why.extend(in ": ".as_bytes());
+                why.extend(in lib.name.as_slice());
+                why.extend(in "::".as_bytes());
+                why.extend(in symbol);
+                why.extend(in " is not a symbol of ".as_bytes());
+                why.extend(in link);
+                return why;
+            }
+            let mut duplicate = false;
+            for i in 0..seen.count() {
+                if seen.data[seen.start(i)..seen.end(i)].eq(in symbol) {
+                    if u64_at(in addresses, i) != address {
+                        why.extend(in command.as_bytes());
+                        why.extend(in ": symbol '".as_bytes());
+                        why.extend(in symbol);
+                        why.extend(
+                            in "' resolves to different functions in two imported libraries"
+                                .as_bytes()
+                        );
+                        return why;
+                    }
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                seen.push(in symbol);
+                symbols.extend(in symbol);
+                symbols.push(SYMBOL_SEPARATOR);
+                addresses.push(address);
+            }
+        }
+    }
+    why
+}
+
+fn open_import(
+    inout host: HostState,
+    in command: Str,
+    in name: Slice[u8],
+    in link: Slice[u8]
+) -> Result[u64, ChunkSeq[u8]] eff [Ffi[RunHost]] {
+    let mut why = ChunkSeq::new[u8]();
+    match open_library(inout host, in link) {
+        Result::Ok(handle) => Result::Ok(handle),
+        Result::Err(reason) => {
+            why.extend(in command.as_bytes());
+            why.extend(in ": library ".as_bytes());
+            why.extend(in name);
+            why.extend(in " links '".as_bytes());
+            why.extend(in link);
+            why.extend(in "', which could not be loaded (".as_bytes());
+            why.extend(in reason.as_slice());
+            why.extend(in "); link it into an executable with `vesper build`".as_bytes());
+            Result::Err(why)
+        },
+    }
+}
+
 // Copies `data` into fresh C memory: its address, or 0.
 fn to_c(in data: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
     let size = if data.len() == 0 { 1 } else { data.len() };
@@ -776,9 +926,6 @@ fn host_call(
     why
 }
 
-// How `FfiError` shows a failure of the evaluator or of a host call.
-const ERROR_PREFIX: Str = "Codegen: ";
-
 // A word that is a plain value, not a buffer's address.
 const NONE_BUFFER: u64 = 18446744073709551615;
 
@@ -821,22 +968,7 @@ pub fn evaluate_with_host(
             break;
         }
     }
-    let status = if machine.declined {
-        RUN_DECLINED
-    } else if machine.failed {
-        RUN_ERROR
-    } else {
-        RUN_OK
-    };
-    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if status == RUN_ERROR {
-        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
-        // `Codegen: <text>`.
-        message.extend(in ERROR_PREFIX.as_bytes());
-    }
-    let text = foreign_message(in machine);
-    message.extend(in text.as_slice());
-    RunOutput { status: status, message: message }
+    foreign_output(in machine)
 }
 
 test {

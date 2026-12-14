@@ -7,7 +7,9 @@ mod support;
 use support::*;
 use vesper_cranelift_sys::clif_words::{self, E_BLOCK, E_END, E_PLACE};
 use vesper_cranelift_sys::cranelift_codegen::ir;
-use vesper_cranelift_sys::seam::{WORDS_SHAPES, WORDS_SIMD, finalized_function};
+use vesper_cranelift_sys::seam::{
+    WORDS_SHAPES, WORDS_SIMD, WORDS_VERIFICATION, finalized_function,
+};
 use vesper_cranelift_sys::*;
 
 /// The shim's `i64` type code.
@@ -134,9 +136,72 @@ fn function_words_match_clif_words() {
         let mut shaped = clif_words::encode(&f, false);
         shaped.extend(clif_words::shapes(&f));
         assert_eq!(words(b, WORDS_SHAPES, 0), shaped);
+        let facts = words(b, WORDS_VERIFICATION, 0);
+        assert!(facts.starts_with(b"VCLFACT1"));
+        assert!(facts.windows(b"iadd".len()).any(|word| word == b"iadd"));
+        assert_eq!(words(b, WORDS_VERIFICATION, 0), facts);
+        assert_eq!(words(b, 0, 0), clif_words::encode_with(&f, false, None));
         vcl_builder_free(b);
         vcl_module_free(m);
     }
+}
+
+#[test]
+fn replay_stack_read_and_typed_fuel_exit() {
+    use ir::{AbiParam, Opcode, types};
+    use vesper_cranelift_sys::clif_words::{E_INS, opcode_code, type_code};
+    use vesper_cranelift_sys::cranelift_codegen::{settings, verify_function};
+
+    let mut function = ir::Function::new();
+    let entry = function.dfg.make_block();
+    function.layout.append_block(entry);
+    let mut edits = Vec::new();
+    let mut results = Vec::new();
+    // A nullary instruction has no condition, immediate (the floats are
+    // zero), offset, memory flags, arguments or destinations.
+    for (op, ty) in [
+        (Opcode::GetStackPointer, types::I64),
+        (Opcode::F32const, types::F32),
+        (Opcode::F64const, types::F64),
+    ] {
+        let index = results.len() as u64;
+        edits.extend([
+            E_INS,
+            u64::from(entry.as_u32()),
+            opcode_code(op),
+            type_code(ty),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            index,
+        ]);
+        results.push(index);
+        function.signature.returns.push(AbiParam::new(ty));
+    }
+    let ret = results.len() as u64;
+    edits.extend([
+        E_INS,
+        u64::from(entry.as_u32()),
+        opcode_code(Opcode::Return),
+        0,
+        0,
+        0,
+        0,
+        0,
+        ret,
+    ]);
+    edits.extend(results);
+    edits.extend([0, ret, E_END]);
+    clif_words::apply(&mut function, &edits).expect("replay coverage edits");
+    let flags = settings::Flags::new(settings::builder());
+    verify_function(&function, &flags).expect("well-typed coverage exit");
+    assert_eq!(
+        function.dfg.insts[function.layout.last_inst(entry).unwrap()].opcode(),
+        Opcode::Return
+    );
 }
 
 #[test]

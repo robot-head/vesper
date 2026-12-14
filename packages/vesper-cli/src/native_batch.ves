@@ -1,0 +1,592 @@
+// Limits shared by the bench and fuzz native entry points. Check the
+// unoptimized graph, including repeated calls to the same callee, before
+// handing any code to the JIT.
+use @vesper/check-data::types::{TyKind, TyPass, display as display_type};
+use @vesper/export-build::target_os;
+use @vesper/export-build::calls_input::{
+    CALLS_OK, calls_wire_bytes, calls_wire_len, stage2_entry_calls_input_lowered,
+    stage2_library_calls_input_lowered
+};
+use @vesper/stage2::{ForeignSource, Lowered, stage2_lower_dir, stage2_lower_tests};
+use @vesper/test-engine::evaluate::{ITEM_NONE, parse_without};
+use @vesper/stage2::facts::children;
+use @vesper/stage2::handler_rows::is_capability_effect;
+use super::single::{package_new, package_remove, scratch_directory};
+use @vesper/check-data::util::{add, inc, n32, u64_at};
+use @vesper/cranelift::{Ty, ty_f32, ty_f64, ty_i64};
+use @vesper/native-lib::{build_stats};
+use @vesper/native-lib::jit::{execute_library};
+use @vesper/run::machine::{T_F32, T_F64, T_UNDEF, scalar_tag};
+use @vesper/place-ir::{FnRow, Program};
+use @vesper/place-ir::codes::{Op, Tag};
+use @vesper/place-ir-lower::lower::L;
+
+const MAX_ENTRIES: u64 = 64;
+const LF: u8 = 10;
+const MAX_WORLD_ADTS: u64 = 256;
+const MAX_WORLD_EFFECTS: u64 = 128;
+const MAX_AST_DEPTH: u64 = 64;
+const MAX_AST_NODES: u64 = 20000;
+const MAX_FUNCTION_PARAMS: u64 = 64;
+const MAX_FUNCTIONS: u64 = 256;
+const MAX_INSTRUCTIONS: u64 = 50000;
+const MAX_BLOCKS: u64 = 4096;
+const MAX_WORK: u64 = 100000;
+const MAX_CALL_DEPTH: u64 = 32;
+const NO_FUNCTION: u64 = 18446744073709551615;
+
+fn failure(in why: Str) -> ChunkSeq[u8] {
+    let mut error = ChunkSeq::new[u8]();
+    error.extend(in why.as_bytes());
+    error
+}
+
+fn named_error(in low: L, in why: Str, name: u32) -> ChunkSeq[u8] {
+    let mut error = failure(in why);
+    low.ctx.names.write(name, inout error);
+    error
+}
+
+// Block operands carry local block numbers. Kahn's algorithm visits each
+// terminator twice even when its match has many arms.
+fn check_blocks(in p: Program, f: FnRow) -> ChunkSeq[u8] {
+    let mut incoming = ChunkSeq::new[u64]();
+    incoming.resize(f.bc, 0);
+    for i in f.b0..add(f.b0, f.bc) {
+        let b = p.block(i);
+        for k in b.ta..add(b.ta, b.tn) {
+            if p.tag(k) == Tag::Block {
+                let target = p.op(k);
+                if target >= f.bc {
+                    return failure(in "native batch invalid CFG target");
+                }
+                let n = u64_at(in incoming, target);
+                let _ = incoming.try_set(target, inc(n));
+            }
+        }
+    }
+    let mut ready = ChunkSeq::new[u64]();
+    for i in 0..f.bc {
+        if u64_at(in incoming, i) == 0 {
+            ready.push(i);
+        }
+    }
+    let mut visited: u64 = 0;
+    while visited < ready.len() {
+        let b = p.block(add(f.b0, u64_at(in ready, visited)));
+        visited = inc(visited);
+        for k in b.ta..add(b.ta, b.tn) {
+            if p.tag(k) == Tag::Block {
+                let target = p.op(k);
+                let n = wrapping_sub(u64_at(in incoming, target), 1);
+                let _ = incoming.try_set(target, n);
+                if n == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+    }
+    if visited != f.bc {
+        return failure(in "native batch cyclic CFG unsupported");
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn function_index(in p: Program, name: u32) -> u64 {
+    for i in 0..p.fn_count() {
+        if p.function(i).name == name {
+            return i;
+        }
+    }
+    NO_FUNCTION
+}
+
+copy struct Work {
+    first: u64,
+    end: u64,
+    own: u64,
+    cost: u64,
+    depth: u64
+}
+
+fn empty_work() -> Work {
+    Work { first: 0, end: 0, own: 0, cost: 0, depth: 0 }
+}
+
+fn total_work(
+    inout tasks: ChunkSeq[Work],
+    in edges: ChunkSeq[u64],
+    entries: u64,
+    inout maximum: u64
+) -> ChunkSeq[u8] {
+    let mut done: u64 = 0;
+    while done < tasks.len() {
+        let before = done;
+        for i in 0..tasks.len() {
+            let mut task = task_at(in tasks, i);
+            if task.depth != 0 {
+                continue;
+            }
+            let mut cost = task.own;
+            let mut depth: u64 = 1;
+            for k in task.first..task.end {
+                let target = task_at(in tasks, u64_at(in edges, k));
+                if target.depth == 0 {
+                    depth = 0;
+                    break;
+                }
+                cost = add(cost, target.cost);
+                if depth <= target.depth {
+                    depth = inc(target.depth);
+                }
+            }
+            if depth == 0 {
+                continue;
+            }
+            if cost > MAX_WORK || depth > MAX_CALL_DEPTH {
+                return failure(in "native batch expanded-work/call-depth limit");
+            }
+            task.cost = cost;
+            task.depth = depth;
+            let _ = tasks.try_set(i, task);
+            done = inc(done);
+        }
+        if done == before {
+            return failure(in "native batch recursion/cyclic call graph unsupported");
+        }
+    }
+    maximum = 0;
+    for i in 0..entries {
+        let cost = task_at(in tasks, i).cost;
+        if cost > maximum {
+            maximum = cost;
+        }
+    }
+    ChunkSeq::new[u8]()
+}
+
+fn task_at(in tasks: ChunkSeq[Work], i: u64) -> Work {
+    tasks.try_get(i).unwrap_or(empty_work())
+}
+
+fn task_index(in pending: ChunkSeq[u64], index: u64) -> u64 {
+    for i in 0..pending.len() {
+        if u64_at(in pending, i) == index {
+            return i;
+        }
+    }
+    pending.len()
+}
+
+fn scalar(in low: L, ty: u32) -> bool {
+    let node = low.ctx.types.node(ty);
+    if node.kind == TyKind::Lit || (node.kind == TyKind::Tuple && node.n == 0) {
+        return true;
+    }
+    let k = low.ctx.world.k;
+    let name = node.name;
+    node.kind == TyKind::Named
+        && node.n == 0
+        && (k.is_integer(name)
+            || name == k.f64_
+            || name == k.f32_
+            || name == k.bool_
+            || name == k.unit)
+}
+
+// Count only bodies reached by the selected entry. A breadth-first walk
+// bounds depth without using the host stack or counting shared call targets
+// more than once.
+fn body_fits(in low: L, body: u64, inout count: u64) -> bool {
+    let mut queue = ChunkSeq::new[u64]();
+    queue.push(body);
+    let mut first: u64 = 0;
+    let mut depth: u64 = 0;
+    while first < queue.len() {
+        depth = inc(depth);
+        if depth > MAX_AST_DEPTH {
+            return false;
+        }
+        let last = queue.len();
+        for i in first..last {
+            count = inc(count);
+            if count > MAX_AST_NODES {
+                return false;
+            }
+            let ex = low.ast.ex(u64_at(in queue, i));
+            children(in low.ast, ex, inout queue);
+        }
+        first = last;
+    }
+    true
+}
+
+fn pure_row(in low: L, effects: u32) -> bool {
+    let row = low.ctx.types.row(effects);
+    if row.tail != 0 {
+        return false;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..widen_u64(row.n) {
+        let effect = low.ctx.types.effect_at(add(widen_u64(row.a), i));
+        if effect.n != 0 || !is_capability_effect(in low.ctx.names, effect.name, inout text) {
+            return false;
+        }
+    }
+    true
+}
+
+fn unsupported_scalar(in low: L, ty: u32) -> ChunkSeq[u8] {
+    let mut why = failure(in "native batch unsupported scalar type ");
+    display_type(in low.ctx.types, in low.ctx.names, ty, inout why);
+    why
+}
+
+fn validate_batch(
+    in low: L,
+    in entries: ChunkSeq[ChunkSeq[u8]],
+    inout work: u64,
+    inout tags: ChunkSeq[u8]
+) -> ChunkSeq[u8] {
+    if low.ctx.world.adts.len() > MAX_WORLD_ADTS || low.ast.effs.len() > MAX_WORLD_EFFECTS {
+        return failure(in "native batch world limit");
+    }
+    let mut nodes: u64 = 0;
+    // Start with every requested entry so a shared callee is counted
+    // once, including when it is also an entry in its own right.
+    let mut pending = ChunkSeq::new[u64]();
+    for i in 0..entries.len() {
+        let index = match entries.try_get(i) {
+            Option::Some(entry) => {
+                let id = function_index(in low.program, low.ctx.names.lookup(in entry.as_slice()));
+                if id == NO_FUNCTION {
+                    let mut unknown = failure(in "unknown native batch function ");
+                    unknown.extend(in entry.as_slice());
+                    return unknown;
+                }
+                id
+            },
+            Option::None => return failure(in "native batch entry limit"),
+        };
+        if task_index(in pending, index) < pending.len() {
+            return failure(in "native batch duplicate entry");
+        }
+        pending.push(index);
+    }
+    let mut tasks = ChunkSeq::new[Work]();
+    let mut edges = ChunkSeq::new[u64]();
+    let mut blocks: u64 = 0;
+    let mut instructions: u64 = 0;
+    while tasks.len() < pending.len() {
+        let id = u64_at(in pending, tasks.len());
+        let f = low.program.function(id);
+        let key = low.ast.fn_index(f.name);
+        if key == NO_FUNCTION {
+            return named_error(in low, in "unknown native batch function ", f.name);
+        }
+        let decl = low.ast.function(key);
+        let entry = tasks.len() < entries.len();
+        if entry && decl.param_count != 0 {
+            return failure(in "native batch entry must take no arguments");
+        }
+        if !decl.has_body {
+            return named_error(in low, in "native batch rejects ambient/foreign import ", f.name);
+        }
+        if decl.generic_count != 0 || !pure_row(in low, decl.effects) {
+            return named_error(
+                in low,
+                in "native batch requires pure ordinary monomorphic function ",
+                f.name
+            );
+        }
+        if decl.param_count > MAX_FUNCTION_PARAMS {
+            return failure(in "native batch signature limit");
+        }
+        let tag = scalar_tag(in low.ctx, decl.result);
+        if tag == T_UNDEF {
+            return unsupported_scalar(in low, decl.result);
+        }
+        if entry {
+            tags.push(tag);
+        }
+        for i in 0..decl.param_count {
+            let ty = low.ast.param(add(decl.param_start, i)).ty;
+            if scalar_tag(in low.ctx, ty) == T_UNDEF {
+                return unsupported_scalar(in low, ty);
+            }
+            if low.ast.param(add(decl.param_start, i)).pass == TyPass::Inout {
+                return failure(in "native batch inout parameters unsupported");
+            }
+        }
+        if !body_fits(in low, decl.body, inout nodes) {
+            return failure(in "native batch AST limit");
+        }
+        blocks = add(blocks, f.bc);
+        if blocks > MAX_BLOCKS {
+            return failure(in "native batch IR volume limit");
+        }
+        let mut task = empty_work();
+        task.first = edges.len();
+        task.own = f.bc;
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = low.program.block(bi);
+            instructions = add(instructions, b.ic);
+            task.own = add(task.own, b.ic);
+            if instructions > MAX_INSTRUCTIONS {
+                return failure(in "native batch IR volume limit");
+            }
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = low.program.inst(ii);
+                if !scalar(in low, inst.ty) {
+                    return failure(in "native batch aggregate/function values unsupported");
+                }
+                if inst.fallible != 0 && inst.op != Op::Call {
+                    return failure(in "native batch fallible primitive unsupported");
+                }
+                if inst.op == Op::Call {
+                    let name = n32(low.program.op(inst.a));
+                    let callee = function_index(in low.program, name);
+                    if callee == NO_FUNCTION {
+                        return named_error(
+                            in low,
+                            in "native batch unresolved/foreign call ",
+                            name
+                        );
+                    }
+                    let pos = task_index(in pending, callee);
+                    if pos == pending.len() {
+                        if pos >= MAX_FUNCTIONS {
+                            return failure(in "native batch reachable function limit");
+                        }
+                        pending.push(callee);
+                    }
+                    edges.push(pos);
+                } else if inst.op == Op::Indirect
+                    || inst.op == Op::Try
+                    || inst.op == Op::Handle
+                    || inst.op == Op::Closure
+                    || inst.op == Op::Data
+                    || inst.op == Op::Project
+                    || inst.op == Op::Index
+                    || inst.op == Op::Vector
+                    || inst.op == Op::Tiled
+                    || inst.op == Op::Seq
+                    || inst.op == Op::Fip
+                {
+                    return failure(
+                        in "native batch unsupported aggregate/indirect/handler operation"
+                    );
+                }
+            }
+        }
+        let error = check_blocks(in low.program, f);
+        if error.len() != 0 {
+            return error;
+        }
+        task.end = edges.len();
+        tasks.push(task);
+    }
+    total_work(inout tasks, in edges, entries.len(), inout work)
+}
+
+// Build a native request from exactly the graph whose limits we checked.
+pub fn batch_input(
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool,
+    inout work: u64
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in entry);
+    let mut entries = ChunkSeq::new[ChunkSeq[u8]]();
+    entries.push(sink name);
+    let mut tags = ChunkSeq::new[u8]();
+    checked_input(
+        in source,
+        in triple,
+        in entries,
+        optimize,
+        false,
+        in Option::None,
+        inout work,
+        inout tags
+    )
+}
+
+fn checked_input(
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entries: ChunkSeq[ChunkSeq[u8]],
+    optimize: bool,
+    library: bool,
+    in negatives: Option[ChunkSeq[u64]],
+    inout work: u64,
+    inout tags: ChunkSeq[u8]
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    if entries.len() == 0 || entries.len() > MAX_ENTRIES {
+        return Result::Err(failure(in "native batch entry limit"));
+    }
+    let os = target_os(in triple);
+    let mut lowered = match lower_native(in source, in os.as_slice(), in negatives) {
+        Result::Ok(program) => program,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let error = validate_batch(in lowered.low, in entries, inout work, inout tags);
+    if error.len() != 0 {
+        return Result::Err(error);
+    }
+    let mut roots = ChunkSeq::new[u8]();
+    for i in 0..entries.len() {
+        if i != 0 {
+            roots.push(LF);
+        }
+        if let Option::Some(name) = entries.try_get(i) {
+            roots.extend(in name.as_slice());
+        }
+    }
+    encode_native(inout lowered, in os.as_slice(), in roots.as_slice(), optimize, library)
+}
+
+// Instrumented runs enforce fuel and stack bounds at each block and call.
+// Their graphs can include loops, recursion and Fail handlers. Use the same
+// checked lowering and foreign-call restrictions as a finite native batch.
+pub fn coverage_input(
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8]
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let os = target_os(in triple);
+    let mut lowered = match lower_native(in source, in os.as_slice(), in Option::None) {
+        Result::Ok(program) => program,
+        Result::Err(why) => return Result::Err(why),
+    };
+    encode_native(inout lowered, in os.as_slice(), in entry, false, false)
+}
+
+pub fn lower_native(
+    in source: Slice[u8],
+    in os: Slice[u8],
+    in negatives: Option[ChunkSeq[u64]]
+) -> Result[Lowered, ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let scratch = scratch_directory();
+    let root = match package_new(in scratch.as_slice(), in source) {
+        Option::Some(root) => root,
+        Option::None => return Result::Err(failure(in "cannot create native batch package")),
+    };
+    let foreign = ChunkSeq::new[ForeignSource]();
+    let mut why = ChunkSeq::new[u8]();
+    let program = match negatives {
+        Option::None => stage2_lower_dir(in root.as_slice(), in os, in foreign, inout why),
+        Option::Some(drop) => match String::from_utf8(in source) {
+            Option::Some(text) => stage2_lower_tests(
+                in root.as_slice(),
+                in os,
+                parse_without(in text.as_str(), in drop.as_slice(), ITEM_NONE),
+                inout why
+            ),
+            Option::None => Option::None,
+        },
+    };
+    package_remove(in root.as_slice());
+    match program {
+        Option::Some(module) => Result::Ok(module),
+        Option::None => Result::Err(why),
+    }
+}
+
+fn encode_native(
+    inout lowered: Lowered,
+    in os: Slice[u8],
+    in roots: Slice[u8],
+    optimize: bool,
+    library: bool
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let input = if library {
+        stage2_library_calls_input_lowered(inout lowered, in os, in roots, optimize)
+    } else {
+        stage2_entry_calls_input_lowered(inout lowered, in os, in roots, optimize)
+    };
+    if input.declined != CALLS_OK
+        || input.foreign
+        || input.verified
+        || calls_wire_len(in input) == 0
+    {
+        if input.err.len() != 0 {
+            return Result::Err(input.err);
+        }
+        return Result::Err(failure(in "native batch cannot encode the entry"));
+    }
+    Result::Ok(calls_wire_bytes(in input))
+}
+
+// A successful batch owns the output of every invocation in entry order.
+// Probes ask the backend to declare, compile and finalize with no runs.
+pub struct BatchOutput {
+    pub functions: u64,
+    pub work: u64,
+    pub values: ChunkSeq[u64],
+    pub tags: ChunkSeq[u8],
+}
+
+pub fn run_batch(
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entries: ChunkSeq[ChunkSeq[u8]],
+    repetitions: u64
+) -> Result[BatchOutput, ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    run_entry_batch(in source, in triple, in entries, repetitions, in Option::None)
+}
+
+pub fn run_entry_batch(
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entries: ChunkSeq[ChunkSeq[u8]],
+    repetitions: u64,
+    in negatives: Option[ChunkSeq[u64]]
+) -> Result[BatchOutput, ChunkSeq[u8]] eff [Ffi[StdEnv], Ffi[StdFs], Ffi[Cranelift]] {
+    let mut tags = ChunkSeq::new[u8]();
+    let mut work: u64 = 0;
+    let calls = match checked_input(
+        in source,
+        in triple,
+        in entries,
+        true,
+        true,
+        in negatives,
+        inout work,
+        inout tags
+    ) {
+        Result::Ok(calls) => calls,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let mut lanes = ChunkSeq::new[Ty]();
+    for tag in tags.as_slice() {
+        let ty = if tag == T_F32 {
+            ty_f32()
+        } else if tag == T_F64 {
+            ty_f64()
+        } else {
+            ty_i64()
+        };
+        lanes.push(ty);
+    }
+    let mut stats = build_stats();
+    let values = match execute_library(
+        in calls.as_slice(),
+        in triple,
+        in entries,
+        in lanes,
+        repetitions,
+        inout stats
+    ) {
+        Result::Ok(values) => values,
+        Result::Err(why) => return Result::Err(why),
+    };
+    Result::Ok(BatchOutput {
+        functions: stats.emitted_functions,
+        work: work,
+        values: values,
+        tags: tags
+    })
+}

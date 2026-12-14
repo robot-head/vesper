@@ -32,11 +32,11 @@
 // <path>` is printed. A package with `.vsys` imports refuses it as the Rust
 // CLI does (`vsys_commands::run`).
 //
-// Everything else `build` takes says it is not here yet: `--target bpf`,
-// and the freestanding triples
-// (`riscv64imac-unknown-none-elf`, `aarch64-unknown-none`), the verifier
-// flags and `--codegen`.
+// The checked front dispatches BPF, WASI, freestanding and verified
+// codegen to their target modules. Verified COFF reuses link_windows.
 use @vesper/cli-progress::{observe_codegen, stop_observing_codegen};
+use @vesper/driver-front::{load_input};
+use @vesper/driver-front::host::{VSYS_EXCLUSIVE, dh_check_imports, host_session_for};
 use @vesper/driver::{
     Args, Options, cmd_build, eq, format_windows_linker_failed, has, item_count, lib_default_name,
     lib_instance_directives, lib_job_checks, lib_mode, list_instance, list_link_search, parse,
@@ -62,7 +62,10 @@ use @vesper/optimize::{optimize_checked};
 use @vesper/codegen-export::iface::{
     ABI_V1_TAG, ABI_V2_TAG, ABI_V3_TAG, ABI_V4_TAG, Iface, read_iface
 };
-use @vesper/export-build::{DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse};
+use @vesper/export-build::{
+    DECLINE_NONE, DECLINE_REFUSED, discover_package_graph, export_reuse,
+    foreign_inputs_with_discovery, target_os
+};
 use @vesper/stage2::loader::{discovered_vsys_paths};
 use @vesper/export-build::request_isa::{
     feature_flags, host_triple_of, request_for_host_cpu, request_with_flags
@@ -75,14 +78,15 @@ use @vesper/driver::cli::cli_help;
 use @vesper/cli-commands::tool::{measure_tee};
 use @vesper/driver::triple::{is_freestanding, is_wasi_target, is_windows};
 use @vesper/exe-builder::object::{
-    BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats,
-    object_from_request_with_origin, park_request_optimized, parked_text
+    Built, BuildStats, LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, build_stats, FileRequest,
+    object_from_request_with_origin, park_entry_request, parked_text
 };
 use @vesper-std/env::{current_exe_bytes, os_name, var_bytes};
 use @vesper/msvc::{
     MsvcTools, apply_compile_environment, apply_library_environment, find_lld_link, find_msvc_if,
     find_on_path, has_lib_env
 };
+use self::native_verify::{verified_request};
 use self::single::{package_new, package_new_lib, package_remove};
 use self::wasm::{build_wasm_package};
 use @vesper-std/fs::{
@@ -161,7 +165,7 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
         tty,
         o.json
     );
-    let terminal_width = if let UiMode::VizLive = mode {
+    let terminal_width = if live_ui(in mode) {
         clear_progress_on_interrupt();
         stderr_columns()
     } else {
@@ -186,6 +190,13 @@ pub fn build_ui(in o: Options) -> BuildUi eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdT
     }
 }
 
+fn live_ui(in mode: UiMode) -> bool {
+    match mode {
+        UiMode::VizLive => true,
+        _ => false,
+    }
+}
+
 pub fn build_progress(inout ui: BuildUi, event: Event) eff [Ffi[StdFs], Ffi[StdTerminal]] {
     build_metric(inout ui, event, 0, in "");
 }
@@ -199,7 +210,7 @@ pub fn build_metric(
     if let UiMode::VizSilent = ui.mode {
         return;
     }
-    if let UiMode::VizLive = ui.mode {
+    if live_ui(in ui.mode) {
         let columns = stderr_columns();
         if columns != 0 && columns != ui.columns {
             park_build_frame(inout ui);
@@ -368,8 +379,8 @@ pub fn build_file_size(
 
 // `vesper build`'s defaults: the executable's path, and the object's
 // extension beside it.
-const DEFAULT_OUTPUT: Str = "a.out";
-const OBJECT_EXTENSION: Str = "vesper.o";
+pub const DEFAULT_OUTPUT: Str = "a.out";
+pub const OBJECT_EXTENSION: Str = "vesper.o";
 // The entry `vesper build` requires.
 const ENTRY: Str = "main";
 // A package is a directory with this manifest.
@@ -451,6 +462,8 @@ const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const LINKER_NOT_INVOKED: Str = "could not invoke native linker '";
 const LINKER_NOT_INVOKED_END: Str = "': ";
 const LINKER_FAILED: Str = "native linker failed";
+const VERIFIED_LINKER_FAILED: Str = "linker failed";
+const VERIFIED_LINKER_NOT_INVOKED: Str = "could not invoke linker '";
 // The Windows link's names: the compiler driver `--linker` defaults to
 // (not an explicit Windows linker), the fallback linker, the `PATH`
 // variable.
@@ -535,9 +548,6 @@ const DIGIT_ZERO: u64 = 48;
 // `stage2_heap_mark` outside Stage 2's self-built heap.
 const NO_HEAP_MARK: u64 = 0;
 const NOT_YET_EXCLUSIVE: Str = "--verify, --verify-policy and --codegen";
-// `vsys_commands::run`'s refusal of the options `exclusive` names for a
-// package with `.vsys` imports.
-const VSYS_EXCLUSIVE: Str = "--verify, --verify-policy, --tee and --codegen do not apply to packages with .vsys imports yet";
 // The parked request could not be rewritten for the ISA options (`--target-features`).
 const NOT_YET_FEATURES: Str = "--target-features: the parked request did not read back";
 const NOT_YET_TARGET: Str = "--target ";
@@ -1155,7 +1165,7 @@ fn assembler_not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs
 // streams: the package objects in the plan are compiled first, and a
 // program with libraries also takes `-lpthread -ldl`. `mode` says a static
 // library links as `-l<name>` there.
-fn link_search_item(in o: Options, index: u64) -> Option[ChunkSeq[u8]] {
+pub fn link_search_item(in o: Options, index: u64) -> Option[ChunkSeq[u8]] {
     let kind = match o.item_kind.try_get(index) {
         Option::Some(k) => k,
         Option::None => return Option::None,
@@ -1774,6 +1784,68 @@ fn link_windows(
     }
 }
 
+// The verified generator writes a complete ELF on Linux. Its Mach-O
+// and COFF objects need a host link with no additional package inputs.
+// Always remove the temporary object, including after a failed spawn.
+pub fn link_verified(
+    in o: Options,
+    in object: Slice[u8],
+    in path: Slice[u8],
+    windows: bool
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let linker = value(in o, slot_linker());
+    let status = handle Fail[IoError] in {
+        if windows {
+            let plan = ChunkSeq::new[u8]();
+            let host = os_name();
+            link_windows(
+                in linker.as_slice(),
+                in object,
+                in path,
+                in plan.as_slice(),
+                in o,
+                eq(in host.as_bytes(), in OS_WINDOWS),
+                WindowsSubsystem::Console
+            )
+        } else {
+            link_macho(in linker.as_slice(), in object, in path)
+        }
+    } with {
+        return v => v,
+        raise(_e, _k) => EXIT_FAILED,
+    };
+    remove_quietly(in object);
+    wrapping_i64(status)
+}
+
+// The verified Mach-O link takes just the object and output path.
+fn link_macho(
+    in linker: Slice[u8],
+    in object: Slice[u8],
+    in path: Slice[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut command = command_path(in linker);
+    arg_bytes(inout command, in object);
+    arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
+    arg_bytes(inout command, in path);
+    let mut child = match spawn(sink command) {
+        Result::Ok(child) => child,
+        Result::Err(e) => return invocation_error(in VERIFIED_LINKER_NOT_INVOKED, in linker, e),
+    };
+    let waited = wait(inout child);
+    release(sink child);
+    match waited {
+        Result::Ok(status) => {
+            if success(status) {
+                EXIT_OK
+            } else {
+                error(in VERIFIED_LINKER_FAILED.as_bytes())
+            }
+        },
+        Result::Err(e) => invocation_error(in VERIFIED_LINKER_NOT_INVOKED, in linker, e),
+    }
+}
+
 // Remove each of `paths`, quietly (the package objects compiled for a link).
 fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
     for i in 0..paths.len() {
@@ -1786,8 +1858,16 @@ fn remove_all(in paths: ChunkSeq[ChunkSeq[u8]]) eff [Ffi[StdFs]] {
 
 // `could not invoke native linker '<linker>': <error>`.
 fn not_invoked(in linker: Slice[u8], e: IoError) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
+    invocation_error(in LINKER_NOT_INVOKED, in linker, e)
+}
+
+fn invocation_error(
+    in prefix: Str,
+    in linker: Slice[u8],
+    e: IoError
+) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    m.extend(in LINKER_NOT_INVOKED.as_bytes());
+    m.extend(in prefix.as_bytes());
     m.extend(in linker);
     m.extend(in LINKER_NOT_INVOKED_END.as_bytes());
     let text = error_text(e);
@@ -1842,18 +1922,18 @@ pub fn apply_target_features(
     }
 }
 
-// The options that make `build` not take the command yet: the verifier
-// flags, the verifier policy and `--codegen` (`exclusive` of @vesper/driver
-// without `--tee`, which `build_executable` routes).
-fn untee_exclusive(in o: Options) -> bool {
-    o.verifiers != 0 || has(in o, slot_policy()) || has(in o, slot_codegen())
+// Executables can verify either a file or the assembled package.
+// A library has multiple independent export roots.
+fn untee_exclusive(in o: Options, file: bool) -> bool {
+    (!file && lib_mode(in o) && (o.verifiers != 0 || has(in o, slot_policy())))
+        || has(in o, slot_codegen())
 }
 
 // What `build` does not take here yet, or empty. `--no-ast-opt` and
 // `--no-ir-opt` alone are `emit`'s: `build` refuses them while the options
 // are parsed.
 pub fn declined(in o: Options) -> ChunkSeq[u8] {
-    declined_target(in o, true)
+    declined_target(in o, true, false)
 }
 
 // What `emit --emit object|clif` does not take here yet, or empty. The
@@ -1861,11 +1941,11 @@ pub fn declined(in o: Options) -> ChunkSeq[u8] {
 // AST optimizer. A bare-metal triple is an ordinary `--target` to `emit`
 // (Rust compiles the hosted object for its ISA); only `build` links an image.
 pub fn declined_emit(in o: Options) -> ChunkSeq[u8] {
-    declined_target(in o, false)
+    declined_target(in o, false, true)
 }
 
-fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
-    if untee_exclusive(in o) {
+fn declined_target(in o: Options, image: bool, file: bool) -> ChunkSeq[u8] {
+    if untee_exclusive(in o, file) {
         return str_bytes(in NOT_YET_EXCLUSIVE);
     }
     if has(in o, slot_target()) {
@@ -1886,7 +1966,6 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 pub fn run_build(
     in args: Args
 ) -> u64 eff [
-    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdEnv],
     Ffi[StdProcess],
@@ -1935,7 +2014,6 @@ fn build_package(
     in o: Options,
     inout ui: BuildUi
 ) -> u64 eff [
-    Ffi[HybridDriver],
     Ffi[StdFs],
     Ffi[StdTerminal],
     Ffi[StdEnv],
@@ -2018,7 +2096,7 @@ pub fn build_single(
     Ffi[CodegenProgress],
     Fail[IoError]
 ] {
-    let what = declined(in o);
+    let what = declined_target(in o, true, true);
     if what.len() != 0 {
         return not_yet(in what.as_slice());
     }
@@ -2106,11 +2184,30 @@ fn build_executable(
             tee_vsys_checked = true;
         }
     }
-    let reason = if schema {
-        park_schema_request(in root, in triple.as_slice(), in object.as_slice(), optimized)
+    let requirements = if schema {
+        if o.verifiers != 0 || has(in o, slot_policy()) {
+            return not_yet_str(in NOT_YET_EXCLUSIVE);
+        }
+        let status = park_schema_request(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            optimized
+        );
+        FileRequest { reason: status, verified: false, foreign: false, canonical_nan: false }
     } else {
-        park_request_optimized(in root, in triple.as_slice(), in object.as_slice(), optimized)
+        park_entry_request(
+            in root,
+            in triple.as_slice(),
+            in object.as_slice(),
+            in entry.as_slice(),
+            false,
+            false,
+            optimized,
+            true
+        )
     };
+    let reason = requirements.reason;
     if tee_package && !tee_vsys_checked && reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
         return not_yet_str(in NOT_YET_TEE_PACKAGE);
@@ -2129,6 +2226,11 @@ fn build_executable(
     }
     let plan = read_plan(in object.as_slice());
     let plan_path = beside(in object.as_slice(), in LINK_SUFFIX);
+    if package && requirements.foreign && (o.tee || o.verifiers != 0 || has(in o, slot_policy())) {
+        remove_quietly(in object.as_slice());
+        remove_quietly(in plan_path.as_slice());
+        return error(in VSYS_EXCLUSIVE.as_bytes());
+    }
     let pulse_session = is_pulse_session(in plan.as_slice());
     if o.tee && has_vsys_plan(in plan.as_slice()) {
         // Package `.vsys` imports, or `.vsys` imports of a source file the
@@ -2147,7 +2249,37 @@ fn build_executable(
     build_progress(inout ui, Event::BuildVizCodegen);
     let mut stats = build_stats();
     let progress = begin_codegen_progress(inout ui);
-    let (built, origin) = object_from_request_with_origin(in object.as_slice(), inout stats);
+    let (built, origin) = if o.verifiers != 0 || requirements.verified {
+        let request = parked_text(in object.as_slice());
+        let verified = verified_request(
+            in o,
+            in single_source,
+            in request.as_slice(),
+            true,
+            package,
+            requirements,
+            inout stats
+        );
+        match verified {
+            Option::Some(pair) => {
+                let (bytes, _) = pair;
+                let status = if rewrite_request(in object.as_slice(), in bytes.as_slice()) {
+                    OBJECT_BUILT
+                } else {
+                    STEP_IO
+                };
+                (Built { reason: status, error: ChunkSeq::new[u8]() }, ChunkSeq::new[u8]())
+            },
+            Option::None => {
+                end_codegen_progress(inout ui, progress);
+                remove_quietly(in object.as_slice());
+                remove_quietly(in plan_path.as_slice());
+                return EXIT_FAILED;
+            },
+        }
+    } else {
+        object_from_request_with_origin(in object.as_slice(), inout stats)
+    };
     end_codegen_progress(inout ui, progress);
     if built.reason != OBJECT_BUILT {
         remove_quietly(in object.as_slice());
@@ -2565,8 +2697,46 @@ fn build_lib_single_with(
     status
 }
 
-// The library of the package at `input` (`named`: the path its default name
-// comes from). The exit status.
+// The native planner identifies a type error by a packed module and
+// offset. Recheck a failed foreign export against the original files so
+// its diagnostic names the source file and uses file-local byte offsets.
+fn report_foreign_export(
+    in o: Options,
+    in input: Slice[u8],
+    in triple: Slice[u8]
+) -> i64 eff [Ffi[StdFs]] {
+    let os = target_os(in triple);
+    let mut graph = discover_package_graph(in input);
+    let imports = match foreign_inputs_with_discovery(
+        in input,
+        in os.as_slice(),
+        in triple,
+        inout graph
+    ) {
+        Option::Some(imports) => imports,
+        Option::None => return 0,
+    };
+    if imports.len() == 0 {
+        return 0;
+    }
+    let mut texts = ChunkSeq::new[ChunkSeq[u8]]();
+    for i in 0..imports.len() {
+        if let Option::Some(descriptor) = imports.try_get(i) {
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in descriptor.text.as_slice());
+            texts.push(sink text);
+        }
+    }
+    let mut s = host_session_for(in o);
+    let mut source = ChunkSeq::new[u8]();
+    let mut package = false;
+    if load_input(inout s, in o, inout source, inout package) != 0 || !package {
+        return 0;
+    }
+    dh_check_imports(inout s, in texts)
+}
+
+// The library of the package at `input` (`named` supplies its default name).
 fn build_lib_at(
     in o: Options,
     in input: Slice[u8],
@@ -2700,6 +2870,16 @@ fn build_lib_at(
             m.extend(in object.as_slice());
             m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
             return error(in m.as_slice());
+        }
+        if single_source.len() == 0 {
+            let count = report_foreign_export(in o, in input, in triple.as_slice());
+            if count > 0 {
+                let mut message = ChunkSeq::new[u8]();
+                push_dec(inout message, wrapping_u64(count));
+                message.extend(in " semantic error(s); the export path reported: ".as_bytes());
+                message.extend(in text.as_slice());
+                return error(in message.as_slice());
+            }
         }
         return lib_error(in text.as_slice());
     }

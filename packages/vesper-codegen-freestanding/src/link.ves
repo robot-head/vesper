@@ -28,6 +28,22 @@ use self::elf::{OutSec, Placement, executable_layout, pf_rw, pf_rx, write_execut
 // The four sections contributed by input objects precede the stack.
 const OUTS: u64 = Out::Stack;
 
+// AArch64 LoadExtNameFar and ADR encodings.
+const A64_INSTRUCTION_BYTES: u64 = 4;
+const A64_LITERAL_BYTES: u64 = 8;
+const A64_LITERAL_OFFSET: u64 = 8;
+const A64_LDR_LITERAL: u32 = 0x58000040;
+const A64_SKIP_LITERAL: u32 = 0x14000003;
+const A64_OPCODE_MASK: u32 = 0xffffffe0;
+const A64_REGISTER_MASK: u32 = 0x1f;
+const A64_ADR: u32 = 0x10000000;
+const ADR_HALF_RANGE: u64 = 1048576;
+const ADR_LOW_MASK: u32 = 3;
+const ADR_HIGH_MASK: u32 = 0x7ffff;
+const ADR_LOW_SHIFT: u32 = 29;
+const ADR_HIGH_SHIFT: u32 = 5;
+const ADR_SPLIT: u32 = 2;
+
 // The object index of linker-defined symbols.
 const LINKER_OBJECT: u64 = Absent::Row;
 
@@ -71,6 +87,7 @@ fn linker_name(i: u64) -> Str {
 }
 
 pub copy struct LinkOptions {
+    boot_image: bool,
     target: u64,
     image_base: u64,
     ram_base: u64,
@@ -584,6 +601,33 @@ impl Linker {
                 fail_object_in(inout err, in obj_name, in "relocation runs past its section");
                 return false;
             }
+            // With the MMU off an unaligned literal load faults on virt.
+            // Relax Cranelift's exact LDR Xt, #8 / B #12 / .quad sequence
+            // to ADR Xt, symbol. Keep the branch, literal and layout intact.
+            if self.opts.boot_image
+                && !riscv
+                && piece.out_index == Out::Text
+                && place % A64_LITERAL_BYTES != 0
+            {
+                let load = sub(at, A64_LITERAL_OFFSET);
+                let word = self.read32(load);
+                let offset = sub(s_plus_a, sub(place, A64_LITERAL_OFFSET));
+                if rel.offset < A64_LITERAL_OFFSET
+                    || (word & A64_OPCODE_MASK) != A64_LDR_LITERAL
+                    || self.read32(add(load, A64_INSTRUCTION_BYTES)) != A64_SKIP_LITERAL
+                    || add(offset, ADR_HALF_RANGE) >= add(ADR_HALF_RANGE, ADR_HALF_RANGE)
+                {
+                    fail_range(inout err, in obj_name, in name, r_type);
+                    return false;
+                }
+                let lo = wrapping_u32(offset) & ADR_LOW_MASK;
+                let hi = (wrapping_u32(offset) >> ADR_SPLIT) & ADR_HIGH_MASK;
+                let adr = A64_ADR
+                    | (lo << ADR_LOW_SHIFT)
+                    | (hi << ADR_HIGH_SHIFT)
+                    | (word & A64_REGISTER_MASK);
+                let patched = self.piece_data.try_write_u32_le(load, adr);
+            }
             let ok = self.piece_data.try_write_u64_le(at, s_plus_a);
         } else if riscv && (r_type == RelType::RiscvCall || r_type == RelType::RiscvCallPlt) {
             // auipc rX, hi ; jalr rY, lo(rX)
@@ -689,7 +733,9 @@ impl Linker {
         let mut file_offsets = ChunkSeq::new[u64]();
         let payload_end = executable_layout(in secs, inout file_offsets, inout self.placements);
         push64(inout r#out, 0);
-        self.put_metadata(in req, in pcs, inout r#out);
+        if !self.opts.boot_image {
+            self.put_metadata(in req, in pcs, inout r#out);
+        }
         let length_at = r#out.len();
         push64(inout r#out, 0);
         let base = r#out.len();

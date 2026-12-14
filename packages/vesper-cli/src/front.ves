@@ -1,43 +1,47 @@
 // `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
 // build` of a single source file: the compile commands' front
-// (@vesper/driver-front) over the Vesper host this package's Stage 2 build
-// puts in place of the hybrid's (stage2-override/@vesper/driver-front/
-// host.ves). The front answers `check` and `emit --emit cst|interface`
+// (@vesper/driver-front) over its Vesper host session.
+// The front answers `check` and `emit --emit cst|interface`
 // whole; `build` of a source file the front finds clean goes on to
 // build.ves (`build_single`); a command it leaves to a backend is not here
 // yet.
 use @vesper/driver::{
-    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, has, is, lib_has_instances, slot_codegen,
-    slot_entry, slot_format, slot_input, slot_output, slot_target
+    Options, cmd_build, cmd_emit, cmd_jit, cmd_run, item_count, has, is, lib_has_instances,
+    slot_codegen, slot_entry, slot_format, slot_input, slot_output, slot_target
 };
 use @vesper/driver-front::{
-    FrontEnd, IrEmit, Opened, delegate, drive_front_measured, emit_hir, emit_ir_lowered, error,
-    front_stats, is_failure, open_compile, pass, pass_failed, print, stdout_stream, step_emit_lean,
-    stderr_stream, step_run, step_with, text, value, world_decls, write_output
+    BACKEND_NOT_YET, FrontEnd, Opened, delegate, drive_front_measured, emit_hir, emit_ir_lowered,
+    error, front_stats, is_failure, open_compile, pass, pass_failed, print, stdout_stream,
+    step_emit_lean, step_run, step_with, text, value, world_decls, write_output
 };
 use @vesper/lean-extract::extract_text_bytes_from_lowering;
 use @vesper/driver-front::world::{
     function, function_count, has_pulse_session, is_none, main_result, param_count, world_of
 };
 use @vesper/driver-front::front::{source_has_pub_fn, source_names_tensor};
-use @vesper/driver-front::host::{HostSession, dh_close, dh_set_diagnostic_dawn};
-use @vesper/run-input::{JIT_ENTRY_ARGUMENTS};
+use @vesper/driver-front::host::{
+    HostSession, dh_set_diagnostic_dawn, dh_foreign_input, dh_libraries, dh_has_vsys, finish_run
+};
+use @vesper/run-host::{HostState, add_search_dir, evaluate_with_host, host_new, jit_bindings};
 use @vesper/exe-builder::object::{
-    LINK_SUFFIX, OBJECT_BUILT, OBJECT_FINDINGS, STEP_IO, beside, clif_from_request, jit_package,
-    object_from_request, park_request_clif, park_request_emit, parked_text
+    LINK_SUFFIX, OBJECT_BUILT, STEP_IO, beside, clif_from_request, jit_package, object_from_request,
+    park_entry_request, parked_text
 };
 use @vesper-std/fs::{IoError, is_dir_path, process_id, read_path, remove_file};
 use @vesper/cli-engine-commands::emit_host_triple;
 use super::build::{
     BuildUi, apply_target_features, build_diagnostic_palette, build_enabled, build_file_size,
     build_lib_single, build_metric, build_progress, build_single, build_ui, declined_emit,
-    host_triple, lib_no_exports, lib_tensor, park_build_frame
+    host_triple, lib_no_exports, lib_tensor, link_search_item, park_build_frame
 };
 use @vesper/build-viz::{Event};
 use super::bpf::{build_bpf};
+use super::native_verify::{verified_request};
+use @vesper/native-lib::{build_stats};
+use @vesper/driver::triple::is_freestanding;
+use super::freestanding::build_freestanding;
 use super::verified::{build_verified};
 use super::wasm::{build_wasm};
-use @vesper/driver::triple::{is_wasi_target};
 use super::single::{package_new, package_remove, scratch_directory};
 
 // The entry `vesper build` requires, and the Rust CLI's messages for a
@@ -45,14 +49,13 @@ use super::single::{package_new, package_remove, scratch_directory};
 const BUILD_ENTRY: Str = "main";
 const ENTRY_REQUIRED: Str = "build currently requires entry 'main'";
 const MAIN_MISSING: Str = "missing main function";
+const UNKNOWN_ENTRY: Str = "unknown entry";
 const MAIN_INVALID: Str = "executable main must take no arguments and return an integer or Unit";
 
 // The status of a build whose output could not be written (a panicking
 // `main` of the Rust CLI).
 const BUILD_IO_FAILED: u64 = 101;
 
-// A command the front leaves to a backend.
-const BACKEND_NOT_YET: Str = "this command's backend is not yet in the Rust-free vesper (#2922)";
 const FORMAT_LEAN: Str = "lean";
 // `EmitLean`'s request byte for the lowering input and the return code of a
 // session that holds it (`EMIT_LEAN_LOWER_INPUT` and `EMIT_LEAN_LOWER_RESULT`
@@ -63,28 +66,26 @@ const EMIT_LEAN_LOWER_RESULT: i64 = 1;
 const EMIT_LEAN_GENERATOR_RESULT: i64 = 2;
 const FORMAT_OBJECT: Str = "object";
 const FORMAT_CLIF: Str = "clif";
+const JIT_ENTRY_ARGUMENTS: Str = "JIT entry must take no arguments";
 const OBJECT_OUTPUT_REQUIRED: Str = "object output requires -o <path>";
 const OBJECT_NOT_WRITTEN: Str = ": could not write object";
 const CLIF_FAILED: Str = "Stage 2 could not emit CLIF text for this program";
-const VERIFICATION_FAILED: i64 = 1;
 const CLIF_REQ_PREFIX: Str = "/vesper-clif-";
 const CLIF_REQ_SUFFIX: Str = ".req";
 const DECIMAL_BASE: u64 = 10;
 const DIGIT_ZERO: u64 = 48;
 
-// Verify that `source` defines a `main` entry point before building or
-// emitting an executable object; for `build` (`building`) also that it takes
-// no arguments and returns an integer or Unit, which Rust's `emit` does not
-// require. Returns 0 on success or an error exit code.
-fn check_main(
+// Only build requires a main function with the executable ABI. Emission
+// uses the requested definition as the root and exports it by name.
+fn check_entry(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
     held: bool,
     building: bool,
     inout ui: BuildUi
-) -> i64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[HybridDriver]] {
-    if !is(in o, slot_entry(), in BUILD_ENTRY) {
+) -> i64 eff [Ffi[StdFs], Ffi[StdTerminal]] {
+    if building && !is(in o, slot_entry(), in BUILD_ENTRY) {
         return error(in ENTRY_REQUIRED.as_bytes());
     }
     let r = world_decls(inout s, in source, held);
@@ -100,13 +101,19 @@ fn check_main(
             in "checked functions"
         );
     }
-    let main = function(in world, in BUILD_ENTRY.as_bytes());
-    if is_none(main) {
-        return error(in MAIN_MISSING.as_bytes());
+    let name = value(in o, slot_entry());
+    let entry = function(in world, in name.as_slice());
+    if is_none(entry) {
+        let missing = if building {
+            MAIN_MISSING
+        } else {
+            UNKNOWN_ENTRY
+        };
+        return error(in missing.as_bytes());
     }
     if building
-        && (param_count(in world, main) != 0
-            || (!main_result(in world, main) && !has_pulse_session(in world, main)))
+        && (param_count(in world, entry) != 0
+            || (!main_result(in world, entry) && !has_pulse_session(in world, entry)))
     {
         return error(in MAIN_INVALID.as_bytes());
     }
@@ -126,7 +133,7 @@ fn remove_file_quietly(in path: Slice[u8]) eff [Ffi[StdFs]] {
     }
 }
 
-fn object_write_error(in output: Slice[u8]) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn object_write_error(in output: Slice[u8]) -> i64 eff [Ffi[StdFs]] {
     let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
     m.extend(in output);
     m.extend(in OBJECT_NOT_WRITTEN.as_bytes());
@@ -155,13 +162,22 @@ fn emit_native_from_root(
     in root: Slice[u8],
     in triple: Slice[u8],
     in request_path: Slice[u8],
-    clif: bool
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver], Ffi[Cranelift]] {
-    let reason = if clif {
-        park_request_clif(in root, in triple, in request_path, o.optimize)
-    } else {
-        park_request_emit(in root, in triple, in request_path, o.optimize)
-    };
+    in source: Slice[u8],
+    clif: bool,
+    package: bool
+) -> i64 eff [Ffi[StdFs], Ffi[Cranelift]] {
+    let entry = value(in o, slot_entry());
+    let requirements = park_entry_request(
+        in root,
+        in triple,
+        in request_path,
+        in entry.as_slice(),
+        clif,
+        true,
+        o.optimize,
+        true
+    );
+    let reason = requirements.reason;
     let plan_path = beside(in request_path, in LINK_SUFFIX);
     remove_file_quietly(in plan_path.as_slice());
     if reason == STEP_IO {
@@ -172,14 +188,35 @@ fn emit_native_from_root(
         remove_file_quietly(in request_path);
         return error(in text.as_slice());
     }
+    if o.verifiers != 0 || requirements.verified {
+        if !clif && !apply_target_features(in o, in triple, in request_path) {
+            remove_file_quietly(in request_path);
+            return error(in BACKEND_NOT_YET.as_bytes());
+        }
+        let request = parked_text(in request_path);
+        remove_file_quietly(in request_path);
+        let mut stats = build_stats();
+        let (object, listing) = match verified_request(
+            in o,
+            in source,
+            in request.as_slice(),
+            false,
+            package,
+            requirements,
+            inout stats
+        ) {
+            Option::Some(pair) => pair,
+            Option::None => return 1,
+        };
+        if clif {
+            return write_output(inout s, in o, in listing.as_slice());
+        }
+        return write_output(inout s, in o, in object.as_slice());
+    }
     if clif {
         let built = clif_from_request(in request_path);
         remove_file_quietly(in request_path);
         if built.reason != OBJECT_BUILT {
-            if built.reason == OBJECT_FINDINGS {
-                print(stderr_stream(), in built.error.as_slice());
-                return VERIFICATION_FAILED;
-            }
             if built.reason == STEP_IO {
                 return object_write_error(in request_path);
             }
@@ -198,16 +235,17 @@ fn emit_native_from_root(
     let built = object_from_request(in request_path);
     if built.reason != OBJECT_BUILT {
         remove_file_quietly(in request_path);
-        if built.reason == OBJECT_FINDINGS {
-            print(stderr_stream(), in built.error.as_slice());
-            return VERIFICATION_FAILED;
-        }
         if built.reason == STEP_IO {
             return object_write_error(in request_path);
         }
         return error(in built.error.as_slice());
     }
-    0
+    let bytes = parked_text(in request_path);
+    remove_file_quietly(in request_path);
+    if bytes.len() == 0 {
+        return object_write_error(in request_path);
+    }
+    write_output(inout s, in o, in bytes.as_slice())
 }
 
 fn emit_native_checked(
@@ -217,14 +255,7 @@ fn emit_native_checked(
     held: bool,
     clif: bool,
     inout ui: BuildUi
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdTerminal],
-    Ffi[StdEnv],
-    Ffi[HybridDriver],
-    Ffi[Cranelift],
-    Ffi[CodegenProgress]
-] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[Cranelift], Ffi[CodegenProgress]] {
     if !clif && !has(in o, slot_output()) {
         return error(in OBJECT_OUTPUT_REQUIRED.as_bytes());
     }
@@ -243,26 +274,24 @@ fn emit_native_checked(
         return error(in BACKEND_NOT_YET.as_bytes());
     }
     let scratch = scratch_directory();
-    let request_path = if clif {
-        clif_request_path(in scratch.as_slice())
-    } else {
-        value(in o, slot_output())
-    };
     let input_path = value(in o, slot_input());
-    if is_dir_path(in input_path.as_slice()) {
-        if !is(in o, slot_entry(), in BUILD_ENTRY) {
-            return error(in ENTRY_REQUIRED.as_bytes());
-        }
+    let package = is_dir_path(in input_path.as_slice());
+    // Both kinds of input may imply a mandatory verifier. Keep the
+    // destination intact until all checks on the new object succeed.
+    let request_path = clif_request_path(in scratch.as_slice());
+    if package {
         return emit_native_from_root(
             inout s,
             in o,
             in input_path.as_slice(),
             in triple.as_slice(),
             in request_path.as_slice(),
-            clif
+            in source,
+            clif,
+            package
         );
     }
-    let main_status = check_main(inout s, in o, in source, held, false, inout ui);
+    let main_status = check_entry(inout s, in o, in source, held, false, inout ui);
     if main_status != 0 {
         return main_status;
     }
@@ -276,15 +305,12 @@ fn emit_native_checked(
         in root.as_slice(),
         in triple.as_slice(),
         in request_path.as_slice(),
-        clif
+        in source,
+        clif,
+        package
     );
     package_remove(in root.as_slice());
     status
-}
-
-fn wasm_target(in o: Options) -> bool {
-    let target = value(in o, slot_target());
-    is_wasi_target(has(in o, slot_target()), in target.as_slice())
 }
 
 // `vesper build` of the checked source file `source` (`held`: the driver
@@ -303,7 +329,6 @@ fn build_checked(
     Ffi[StdTerminal],
     Ffi[StdEnv],
     Ffi[StdProcess],
-    Ffi[HybridDriver],
     Ffi[Cranelift],
     Ffi[CodegenProgress]
 ] {
@@ -316,7 +341,30 @@ fn build_checked(
             Option::None => error(in BACKEND_NOT_YET.as_bytes()),
         };
     }
-    let main_status = check_main(inout s, in o, in source, held, true, inout ui);
+    if @vesper/driver::triple::is_wasi_target(
+        has(in o, slot_target()),
+        in value(in o, slot_target()).as_slice()
+    ) {
+        // A standalone file's component build lowers the source in Vesper
+        // itself (and reports a missing or invalid entry itself); a source
+        // the Vesper lowering does not cover, and a package, stay a not-yet.
+        build_progress(inout ui, Event::BuildVizCodegen);
+        park_build_frame(inout ui);
+        return match build_wasm(in o, in source, false) {
+            Option::Some(code) => code,
+            Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+        };
+    }
+    let target = value(in o, slot_target());
+    if held && is_freestanding(in target.as_slice()) {
+        build_progress(inout ui, Event::BuildVizCodegen);
+        park_build_frame(inout ui);
+        return match build_freestanding(in o, in source, in target.as_slice()) {
+            Option::Some(code) => code,
+            Option::None => error(in BACKEND_NOT_YET.as_bytes()),
+        };
+    }
+    let main_status = check_entry(inout s, in o, in source, held, true, inout ui);
     if main_status != 0 {
         return main_status;
     }
@@ -339,14 +387,7 @@ fn lib_checked(
     inout s: HostSession,
     in o: Options,
     inout ui: BuildUi
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdTerminal],
-    Ffi[StdEnv],
-    Ffi[Cranelift],
-    Ffi[CodegenProgress],
-    Ffi[HybridDriver]
-] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdTerminal], Ffi[StdEnv], Ffi[Cranelift], Ffi[CodegenProgress]] {
     let input = value(in o, slot_input());
     let scratch = scratch_directory();
     let status = handle Fail[IoError] in {
@@ -383,11 +424,7 @@ fn lib_checked(
 // module, then the Lean extraction in Vesper (@vesper/lean-extract). A module
 // the host does not lower is a not-yet; the extractor's refusals are Rust's
 // own (a string `len`, a SIMD load, a `bit_xor` operator, ...).
-fn emit_lean_checked(
-    inout s: HostSession,
-    in o: Options,
-    in proofs: Slice[u8]
-) -> i64 eff [Ffi[StdFs], Ffi[HybridDriver]] {
+fn emit_lean_checked(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs]] {
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
     flags.push(EMIT_LEAN_LOWER_INPUT);
     let r = step_with(inout s, step_emit_lean(), in flags.as_slice());
@@ -411,9 +448,40 @@ fn emit_lean_checked(
         // command's error.
         return error(in extracted.as_slice());
     }
-    let mut module = extracted;
-    module.extend(in proofs);
-    write_output(inout s, in o, in module.as_slice())
+    write_output(inout s, in o, in extracted.as_slice())
+}
+
+// Bind only after the package, its entry point and its input have been checked.
+fn host_with_search(in o: Options) -> HostState {
+    let mut host = host_new();
+    for i in 0..item_count(in o) {
+        match link_search_item(in o, i) {
+            Option::Some(dir) => add_search_dir(inout host, in dir.as_slice()),
+            Option::None => {},
+        }
+    }
+    host
+}
+
+fn run_foreign_package(inout s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[RunHost]] {
+    // Bridge has selected the imports. Report an object-only provider
+    // before attempting evaluator lowering, as eval_host_in does.
+    let libraries = match dh_libraries(in s, in "run") {
+        Result::Ok(words) => words,
+        Result::Err(why) => return error(in why.as_slice()),
+    };
+    let prepared = dh_foreign_input(inout s);
+    if is_failure(prepared) {
+        return pass_failed(in s, prepared);
+    }
+    let mut host = host_with_search(in o);
+    let input = text(in s);
+    let result = evaluate_with_host(in input.as_slice(), in libraries.as_slice(), inout host);
+    let code = finish_run(inout s, true, result.status, in result.message.as_slice());
+    if is_failure(code) {
+        return pass_failed(in s, code);
+    }
+    code
 }
 
 // A command on a checked input, including a JIT entry executed in this process.
@@ -421,7 +489,6 @@ fn checked_command(
     inout s: HostSession,
     in o: Options,
     in source: Slice[u8],
-    in proofs: Slice[u8],
     held: bool,
     inout ui: BuildUi
 ) -> i64 eff [
@@ -429,20 +496,20 @@ fn checked_command(
     Ffi[StdTerminal],
     Ffi[StdEnv],
     Ffi[StdProcess],
-    Ffi[HybridDriver],
     Ffi[Cranelift],
-    Ffi[CodegenProgress]
+    Ffi[CodegenProgress],
+    Ffi[RunHost]
 ] {
     if o.command == cmd_build() {
         return build_checked(inout s, in o, in source, held, inout ui);
     }
     if o.command == cmd_run() {
+        if dh_has_vsys(in s) {
+            return run_foreign_package(inout s, in o);
+        }
         return pass(inout s, step_run());
     }
     if o.command == cmd_jit() {
-        if o.include_tests {
-            return error(in "Stage 2 JIT does not support test blocks".as_bytes());
-        }
         let path = value(in o, slot_input());
         // A source file runs on the evaluator, as `run` does (Matt: the
         // evaluator is the JIT's engine for a source).
@@ -465,12 +532,30 @@ fn checked_command(
             return error(in "unsupported host target for Stage 2 JIT".as_bytes());
         }
         let entry = value(in o, slot_entry());
+        let mut symbols = ChunkSeq::new[u8]();
+        let mut addresses = ChunkSeq::new[u64]();
+        let libraries = if dh_has_vsys(in s) {
+            match dh_libraries(in s, in "jit") {
+                Result::Ok(words) => words,
+                Result::Err(why) => return error(in why.as_slice()),
+            }
+        } else {
+            ChunkSeq::new[u64]()
+        };
+        let mut host = host_with_search(in o);
+        let why = jit_bindings(inout host, in libraries.as_slice(), inout symbols, inout addresses);
+        if why.len() != 0 {
+            return error(in why.as_slice());
+        }
         let (ok, text) = jit_package(
             in path.as_slice(),
             in triple.as_slice(),
             in entry.as_slice(),
+            o.include_tests,
             o.ast_optimize,
-            o.optimize
+            o.optimize,
+            in symbols.as_slice(),
+            in addresses.as_slice()
         );
         if !ok {
             return error(in text.as_slice());
@@ -484,16 +569,10 @@ fn checked_command(
         return emit_hir(inout s, in o);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in "ir") {
-        // The host answers only a program the Vesper lowering finishes;
-        // any other answer is a backend this build does not have.
-        return match emit_ir_lowered(inout s, in o) {
-            IrEmit::IrDone(code) => code,
-            IrEmit::IrSession(_) => error(in BACKEND_NOT_YET.as_bytes()),
-            IrEmit::IrUnfinished => error(in BACKEND_NOT_YET.as_bytes()),
-        };
+        return emit_ir_lowered(inout s, in o);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_LEAN) {
-        return emit_lean_checked(inout s, in o, in proofs);
+        return emit_lean_checked(inout s, in o);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {
         return emit_native_checked(inout s, in o, in source, held, false, inout ui);
@@ -511,9 +590,9 @@ pub fn front_command()
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[StdTerminal],
-        Ffi[HybridDriver],
         Ffi[Cranelift],
-        Ffi[CodegenProgress]
+        Ffi[CodegenProgress],
+        Ffi[RunHost]
     ] {
     match open_compile() {
         // `main` routes only compile commands here.
@@ -540,14 +619,7 @@ pub fn front_command()
             };
             dh_set_diagnostic_dawn(inout s, diagnostic_dawn);
             let mut stats = front_stats(show_build && build_enabled(in ui));
-            let stage2_wasm = show_build && !has(in o, slot_codegen()) && wasm_target(in o);
-            let front = drive_front_measured(
-                inout s,
-                in o,
-                diagnostic_dawn,
-                stage2_wasm,
-                inout stats
-            );
+            let front = drive_front_measured(inout s, in o, diagnostic_dawn, inout stats);
             if show_build && stats.checked {
                 if let Option::Some(tokens) = stats.tokens {
                     build_metric(inout ui, Event::BuildVizParse, tokens, in "CST tokens");
@@ -573,27 +645,9 @@ pub fn front_command()
                     build_progress(inout ui, Event::BuildVizExport);
                     lib_checked(inout s, in o, inout ui)
                 },
-                FrontEnd::FrontChecked(source, held) => if stage2_wasm && held {
-                    build_progress(inout ui, Event::BuildVizCodegen);
-                    park_build_frame(inout ui);
-                    // Only use the standalone encoder after a successful
-                    // check. The package path runs the full Stage 2 checker.
-                    match build_wasm(in o, in source.as_slice(), !stats.checked) {
-                        Option::Some(code) => code,
-                        Option::None => error(in BACKEND_NOT_YET.as_bytes()),
-                    }
-                } else {
-                    checked_command(
-                        inout s,
-                        in o,
-                        in source.as_slice(),
-                        in stats.proofs.as_slice(),
-                        held,
-                        inout ui
-                    )
-                },
+                FrontEnd::FrontChecked(source, held) =>
+                    checked_command(inout s, in o, in source.as_slice(), held, inout ui),
             };
-            dh_close(inout s);
             if show_build {
                 build_progress(
                     inout ui,

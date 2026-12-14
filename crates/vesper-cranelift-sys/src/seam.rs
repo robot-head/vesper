@@ -19,6 +19,9 @@ pub const WORDS_SIMD: u32 = 1;
 /// `vcl_function_words` flag: append the shapes section
 /// (`clif_words::shapes`, which `merge_tails` reads).
 pub const WORDS_SHAPES: u32 = 2;
+/// Request the finalized DFG and Cranelift's verification verdict instead
+/// of the optimizer input. This encoding has its own versioned header.
+pub const WORDS_VERIFICATION: u32 = 4;
 /// `vcl_function_words`'s `ptr_ty` when there is no pointer type.
 const NO_POINTER_TYPE: u32 = 0;
 
@@ -105,7 +108,7 @@ pub unsafe extern "C" fn vcl_builder_finalize(b: *mut Builder) -> u32 {
 /// The function words of finalized builder `b` (`clif_words::encode_with`)
 /// copied from byte `offset` into `out`; returns their full length (0 on
 /// an error, which the builder keeps). `flags` holds [`WORDS_SIMD`] and
-/// [`WORDS_SHAPES`]; `ptr_ty` is the pointer type's code, or 0 for none.
+/// [`WORDS_SHAPES`], or [`WORDS_VERIFICATION`] alone. `ptr_ty` is the pointer type's code, or 0 for none.
 /// The encoding is kept until the next `vcl_apply_edits` or a call with
 /// other `flags` or `ptr_ty`, so a caller can ask for the length and then
 /// read it.
@@ -127,9 +130,13 @@ pub unsafe extern "C" fn vcl_function_words(
             };
             // Release the previous encoding before the encoder allocates its scratch.
             *words = Words::default();
-            words.bytes = clif_words::encode_with(func, flags & WORDS_SIMD != 0, ptr);
-            if flags & WORDS_SHAPES != 0 {
-                words.bytes.extend(clif_words::shapes(func));
+            if flags == WORDS_VERIFICATION {
+                words.bytes = crate::verification::snapshot(func);
+            } else {
+                words.bytes = clif_words::encode_with(func, flags & WORDS_SIMD != 0, ptr);
+                if flags & WORDS_SHAPES != 0 {
+                    words.bytes.extend(clif_words::shapes(func));
+                }
             }
             words.key = key;
         }

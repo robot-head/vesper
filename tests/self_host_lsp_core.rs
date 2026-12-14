@@ -4032,11 +4032,6 @@ unsafe extern "C" fn blake3_derive_key_hash(
     1
 }
 
-/// A command engine of `HybridCommands` that the LSP loop never calls.
-extern "C" fn not_the_loop() -> u64 {
-    panic!("the LSP loop called a command engine")
-}
-
 /// The host engine is installed before the loop starts.
 extern "C" fn lsp_engine_start() -> u64 {
     ENGINE_STARTED
@@ -4220,42 +4215,10 @@ fn server_function_in(package: &std::path::Path, name: &str) -> Entry {
             blake3_derive_key_hash as *const u8,
         ),
     ];
-    // The rest of the `HybridCommands` import: command engines the loop
-    // never calls.
-    let vsys =
-        std::fs::read_to_string(repo().join("packages/vesper-driver-engines/commands-linux.vsys"))
-            .unwrap();
-    let others: Vec<String> = vsys
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("fn hc_"))
-        .filter_map(|l| l.split('(').next())
-        .map(|name| format!("hc_{name}"))
-        .filter(|name| !symbols.iter().any(|(bound, _)| bound == name))
-        .collect();
     // The client's streams go through @vesper-std/fs and process (part
     // 16a), bound to the C library's own functions.
     let std = std_io_support::symbols();
     symbols.extend(std.iter().copied());
-    symbols.extend(
-        others
-            .iter()
-            .map(|name| (name.as_str(), not_the_loop as *const u8)),
-    );
-    // Engine-command dependencies (the driver, and Cranelift for WCSD)
-    // import more libraries; the loop calls none of them either.
-    let mut unbound: Vec<String> = checked
-        .calls()
-        .iter()
-        .map(|call| call.symbol.clone())
-        .filter(|name| !symbols.iter().any(|(bound, _)| bound == name))
-        .collect();
-    unbound.sort();
-    unbound.dedup();
-    symbols.extend(
-        unbound
-            .iter()
-            .map(|name| (name.as_str(), not_the_loop as *const u8)),
-    );
     Entry(
         checked
             .word_function(name, &symbols, optimize())

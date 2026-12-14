@@ -1,0 +1,536 @@
+// A checked scalar kernel is compiled once as relocatable code. The
+// optional listing uses normal object linkage, as it does in vesper bench.
+use @vesper/ast::Ast;
+use @vesper/ast::lower::lower_source;
+use @vesper/check-data::util::{
+    add, copy_seq, inc, n32, push_signed, stage2_heap_mark, stage2_heap_reset, u64_at, w
+};
+use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-lower-input::checked_all;
+use @vesper/cranelift::{
+    MachineDefinition, Module, func_word, linkage_export, linkage_hidden, linkage_import,
+    linkage_local, linkage_preemptible, module_data_count, module_free, module_function_at,
+    module_function_count, module_function_linkage, module_function_name, module_get_function,
+    module_keep_clif, module_keep_machine, module_new, new_error_text, reloc_target_data,
+    reloc_target_function, reloc_target_function_offset, reloc_target_known_symbol,
+    reloc_target_libcall, reloc_target_user_name
+};
+use @vesper/cranelift::relocations::{
+    RELOC_WORDS, RELOC_OFFSET, RELOC_KIND, TARGET_KIND, TARGET_ID, RELOC_ADDEND, libcall_name,
+    relocation_name
+};
+use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
+use @vesper/editor-guard::bench_source_guard;
+use @vesper/json-doc::json::{put, put_string, put_u64};
+use @vesper/native-lib::build_stats;
+use @vesper/native-lib::clif_log::{ClifLog, clif_log_new};
+use @vesper/native-lib::jit::define_recorded;
+use @vesper/run::{RUN_OK, ScalarArgument, evaluate_arguments};
+use @vesper/run-input::lowered_replay_input;
+use @vesper/test-engine::evaluate::{first_error, unoptimized_program_of, read_error};
+use @vesper-std/hash::blake3::{blake3, digest_hex};
+use super::bench_guard::{scalar_source, result_json};
+use @vesper/cli-engine-commands::emit_host_triple;
+use super::frontmatter::contains;
+use super::native_batch::batch_input;
+
+const MAX_SOURCE: u64 = 262144;
+const STEP_FUEL: u64 = 50000000;
+const MAX_REPETITIONS: u64 = 64;
+const FLAGS: Str = "use_colocated_libcalls=false;is_pic=false";
+const MODULE_NAME: Str = "vesper_bench";
+const SCOPE: Str = "the benchmark's unoptimized IR recompiled with the benchmark JIT's ISA flags; code bytes are this recompilation's, not read from JIT memory";
+const NO_LISTING: Str = "Cranelift produced no machine listing";
+const NO_FUNCTIONS: Str = "no compiled functions to list";
+const NO_STEPS: Str = "evaluator reported zero steps";
+const UNSTABLE: Str = "evaluator step count is not deterministic";
+const NEWLINE: u8 = 10;
+const HEX: Str = "0123456789abcdef";
+const NIBBLE: u64 = 16;
+
+fn bytes(in text: Str) -> ChunkSeq[u8] {
+    let mut b = ChunkSeq::new[u8]();
+    put(inout b, in text);
+    b
+}
+
+fn diagnosis(in fields: Slice[u8]) -> ChunkSeq[u8] {
+    let mut at = first_error();
+    let d = read_error(in fields, inout at);
+    let mut b = ChunkSeq::new[u8]();
+    b.extend(in d.code.as_slice());
+    put(inout b, in " at ");
+    put_u64(inout b, d.start);
+    put(inout b, in "..");
+    put_u64(inout b, d.end);
+    put(inout b, in ": ");
+    b.extend(in d.message.as_slice());
+    b
+}
+
+fn checked(in text: Str) -> Result[Ast, ChunkSeq[u8]] {
+    if text.len() > MAX_SOURCE {
+        return Result::Err(bytes(in "bench source exceeds 256 KiB"));
+    }
+    let limit = bench_source_guard(in text);
+    if limit.len() != 0 {
+        return Result::Err(bytes(in limit));
+    }
+    let words = parse_for(in text, false);
+    if diagnostic_count(in words) != 0 {
+        let fields = syntax_fields(in words);
+        return Result::Err(diagnosis(in fields.as_slice()));
+    }
+    let parsed = lower_source(in text);
+    let refusal = scalar_source(in parsed.ast);
+    if refusal.len() != 0 {
+        return Result::Err(bytes(in refusal));
+    }
+    match checked_all(in text) {
+        CheckedFields::Fields(count, fields) => {
+            if count != 0 {
+                return Result::Err(diagnosis(in fields.as_slice()));
+            }
+        },
+        CheckedFields::Declined(reason) => return Result::Err(reason),
+    }
+    Result::Ok(parsed.ast)
+}
+
+fn deterministic_steps(
+    in text: Str,
+    in a: Ast,
+    in entry: Slice[u8],
+    repetitions: u64
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let input = match unoptimized_program_of(in text, in a) {
+        Option::Some(l) => lowered_replay_input(in l, l.ctx.names.lookup(in entry), STEP_FUEL),
+        Option::None => Option::None,
+    };
+    let wire = match input {
+        Option::Some(b) => b,
+        Option::None => return Result::Err(bytes(in "bench could not lower the kernel")),
+    };
+    let args = ChunkSeq::new[ScalarArgument]();
+    let (first, _, steps) = evaluate_arguments(in wire.as_slice(), in args.as_slice());
+    if first.status != RUN_OK {
+        return Result::Err(first.message);
+    }
+    if steps == 0 {
+        return Result::Err(bytes(in NO_STEPS));
+    }
+    for _ in 1..repetitions {
+        let from = stage2_heap_mark();
+        let (next, _, cost) = evaluate_arguments(in wire.as_slice(), in args.as_slice());
+        if next.status != RUN_OK {
+            return Result::Err(next.message);
+        }
+        if cost != steps || !first.message.as_slice().eq(in next.message.as_slice()) {
+            return Result::Err(bytes(in UNSTABLE));
+        }
+        stage2_heap_reset(from);
+    }
+    let mut b = bytes(in "{\"steps\":");
+    put_u64(inout b, steps);
+    put(inout b, in ",\"value\":");
+    put_string(inout b, in first.message.as_slice());
+    put(inout b, in "}");
+    Result::Ok(b)
+}
+
+fn hex(inout b: ChunkSeq[u8], in code: Slice[u8]) {
+    let digits = HEX.as_bytes();
+    put(inout b, in "\"");
+    for byte in code {
+        let n = w(widen_u32(byte));
+        b.push(digits.try_get(n / NIBBLE).unwrap_or(0));
+        b.push(digits.try_get(n % NIBBLE).unwrap_or(0));
+    }
+    put(inout b, in "\"");
+}
+
+const FUNCTION_NAMESPACE: u64 = 0;
+const DATA_NAMESPACE: u64 = 1;
+const NAMESPACE_SHIFT: u32 = 32;
+const KNOWN_GOT: u64 = 0;
+
+fn pair(inout b: ChunkSeq[u8], in key: Str, a: u64, z: u64) {
+    put(inout b, in "{\"");
+    put(inout b, in key);
+    put(inout b, in "\":[");
+    put_u64(inout b, a);
+    put(inout b, in ",");
+    put_u64(inout b, z);
+    put(inout b, in "]}");
+}
+
+fn target(inout b: ChunkSeq[u8], kind: u64, id: u64, func: u64) -> Str {
+    if kind == reloc_target_function() {
+        pair(inout b, in "user", FUNCTION_NAMESPACE, id);
+    } else if kind == reloc_target_data() {
+        pair(inout b, in "user", DATA_NAMESPACE, id);
+    } else if kind == reloc_target_user_name() {
+        pair(inout b, in "user", wrapping_shr_u64(id, NAMESPACE_SHIFT), w(n32(id)));
+    } else if kind == reloc_target_function_offset() {
+        pair(inout b, in "function_offset", func, id);
+    } else if kind == reloc_target_libcall() {
+        let name = libcall_name(id);
+        if name.len() == 0 {
+            return "unknown native batch libcall";
+        }
+        put(inout b, in "{\"libcall\":");
+        put_string(inout b, in name.as_bytes());
+        put(inout b, in "}");
+    } else if kind == reloc_target_known_symbol() {
+        if id == KNOWN_GOT {
+            return "native batch relocation to known symbol ElfGlobalOffsetTable is unsupported";
+        }
+        return "native batch relocation to known symbol CoffTlsIndex is unsupported";
+    } else {
+        return "unknown native batch relocation target";
+    }
+    ""
+}
+
+fn function_code(inout b: ChunkSeq[u8], in f: MachineDefinition) -> ChunkSeq[u8] {
+    put(inout b, in "{\"func_id\":");
+    put_u64(inout b, f.id);
+    put(inout b, in ",\"alignment\":");
+    put_u64(inout b, f.alignment);
+    put(inout b, in ",\"code\":");
+    hex(inout b, in f.code.as_slice());
+    put(inout b, in ",\"relocs\":[");
+    if f.relocations.len() % RELOC_WORDS != 0 {
+        return bytes(in "incomplete native batch relocation");
+    }
+    for j in 0..(f.relocations.len() / RELOC_WORDS) {
+        let at = wrapping_mul(j, RELOC_WORDS);
+        let kind = relocation_name(u64_at(in f.relocations, add(at, RELOC_KIND)));
+        if kind.len() == 0 {
+            return bytes(in "unknown native batch relocation");
+        }
+        if j != 0 {
+            put(inout b, in ",");
+        }
+        put(inout b, in "{\"offset\":");
+        put_u64(inout b, u64_at(in f.relocations, add(at, RELOC_OFFSET)));
+        put(inout b, in ",\"kind\":");
+        put_string(inout b, in kind.as_bytes());
+        put(inout b, in ",\"target\":");
+        let why = target(
+            inout b,
+            u64_at(in f.relocations, add(at, TARGET_KIND)),
+            u64_at(in f.relocations, add(at, TARGET_ID)),
+            f.id
+        );
+        if why.len() != 0 {
+            return bytes(in why);
+        }
+        put(inout b, in ",\"addend\":");
+        push_signed(inout b, wrapping_i64(u64_at(in f.relocations, add(at, RELOC_ADDEND))));
+        put(inout b, in "}");
+    }
+    put(inout b, in "]}");
+    ChunkSeq::new[u8]()
+}
+
+fn linkage(code: u32) -> Str {
+    if code == linkage_preemptible() {
+        return "Preemptible";
+    }
+    if code == linkage_local() {
+        return "Local";
+    }
+    if code == linkage_import() {
+        return "Import";
+    }
+    if code == linkage_hidden() {
+        return "Hidden";
+    }
+    if code == linkage_export() {
+        return "Export";
+    }
+    ""
+}
+
+fn batch_json(
+    inout m: Module,
+    in log: ClifLog,
+    in entry: Slice[u8],
+    in result: Str,
+    work: u64
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    if module_data_count(in m) != 0 {
+        return Result::Err(bytes(in "native scalar batches cannot carry data definitions"));
+    }
+    let id = match module_get_function(inout m, in entry) {
+        Option::Some(f) => func_word(f),
+        Option::None => return Result::Err(bytes(in "missing native batch entry")),
+    };
+    if result.len() == 0 {
+        return Result::Err(bytes(in "native batch ABI mismatch"));
+    }
+    let mut b = bytes(in "{\"declarations\":[");
+    let count = w(module_function_count(in m));
+    for i in 0..count {
+        if i != 0 {
+            put(inout b, in ",");
+        }
+        let f = match module_function_at(inout m, n32(i)) {
+            Option::Some(f) => f,
+            Option::None => return Result::Err(bytes(in "missing native batch declaration")),
+        };
+        let symbol = module_function_name(in m, f);
+        let label = linkage(module_function_linkage(inout m, f));
+        if label.len() == 0 || func_word(f) != i {
+            return Result::Err(bytes(in "invalid native batch declaration"));
+        }
+        put(inout b, in "{\"symbol\":");
+        put_string(inout b, in symbol.as_slice());
+        put(inout b, in ",\"linkage\":");
+        put_string(inout b, in label.as_bytes());
+        put(inout b, in "}");
+    }
+    put(inout b, in "],\"functions\":[");
+    for i in 0..log.definitions.len() {
+        if i != 0 {
+            put(inout b, in ",");
+        }
+        if let Option::Some(f) = log.definitions.try_get(i) {
+            let why = function_code(inout b, in f);
+            if why.len() != 0 {
+                return Result::Err(why);
+            }
+        }
+    }
+    put(inout b, in "],\"entries\":[{\"name\":");
+    put_string(inout b, in entry);
+    put(inout b, in ",\"func_id\":");
+    put_u64(inout b, id);
+    put(inout b, in ",\"result\":");
+    put(inout b, in result);
+    put(
+        inout b,
+        in "}],\"stats\":{\"modules\":1,\"compilations\":1,\"entries\":1,\"defined_functions\":"
+    );
+    put_u64(inout b, log.definitions.len());
+    put(inout b, in ",\"max_entry_work\":");
+    put_u64(inout b, work);
+    put(inout b, in "}}");
+    Result::Ok(b)
+}
+
+fn vector_line(in line: Slice[u8]) -> bool {
+    contains(in line, in "%xmm")
+        || contains(in line, in "%ymm")
+        || contains(in line, in "%zmm")
+        || contains(in line, in " z0")
+        || contains(in line, in ".16b")
+        || contains(in line, in ".8b")
+        || contains(in line, in ".8h")
+        || contains(in line, in ".4h")
+        || contains(in line, in ".4s")
+        || contains(in line, in ".2s")
+        || contains(in line, in ".2d")
+        || contains(in line, in ".1d")
+}
+
+fn vector_lines(in machine: Slice[u8]) -> u64 {
+    let mut lines: u64 = 0;
+    let mut at: u64 = 0;
+    for i in 0..inc(machine.len()) {
+        if i == machine.len() || machine.try_get(i).unwrap_or(0) == NEWLINE {
+            if vector_line(in machine[at..i]) {
+                lines = inc(lines);
+            }
+            at = inc(i);
+        }
+    }
+    lines
+}
+
+fn listing(in log: ClifLog, in triple: Slice[u8]) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    if log.definitions.len() == 0 {
+        return Result::Err(bytes(in NO_FUNCTIONS));
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let mut b = bytes(in "{\"data\":{\"target\":");
+    put_string(inout b, in triple);
+    put(inout b, in ",\"scope\":");
+    put_string(inout b, in SCOPE.as_bytes());
+    put(inout b, in ",\"functions\":[");
+    let mut vectors: u64 = 0;
+    for i in 0..log.definitions.len() {
+        let counts = match log.counts.try_get(i) {
+            Option::Some(c) => c,
+            Option::None => return Result::Err(bytes(in NO_LISTING)),
+        };
+        let source = match log.sources.try_get(i) {
+            Option::Some(s) => copy_seq[u8](in s),
+            Option::None => return Result::Err(bytes(in NO_LISTING)),
+        };
+        if let Option::Some(f) = log.definitions.try_get(i) {
+            if f.machine.len() == 0 || f.clif.len() == 0 {
+                return Result::Err(bytes(in NO_LISTING));
+            }
+            vectors = add(vectors, counts.vectors);
+            put(inout text, in ";; ");
+            text.extend(in f.symbol.as_slice());
+            put(inout text, in " (");
+            text.extend(in source.as_slice());
+            put(inout text, in "): ");
+            put_u64(inout text, counts.total);
+            put(inout text, in " CLIF instructions, ");
+            put_u64(inout text, counts.vectors);
+            put(inout text, in " vector-typed; ");
+            put_u64(inout text, f.code.len());
+            put(inout text, in " code bytes\n");
+            text.extend(in f.clif.as_slice());
+            put(inout text, in "\n;; machine code (");
+            text.extend(in triple);
+            put(inout text, in ")\n");
+            text.extend(in f.machine.as_slice());
+            text.push(NEWLINE);
+            if i != 0 {
+                put(inout b, in ",");
+            }
+            put(inout b, in "{\"symbol\":");
+            put_string(inout b, in f.symbol.as_slice());
+            put(inout b, in ",\"source\":");
+            put_string(inout b, in source.as_slice());
+            put(inout b, in ",\"clif\":");
+            put_string(inout b, in f.clif.as_slice());
+            put(inout b, in ",\"machine\":");
+            put_string(inout b, in f.machine.as_slice());
+            put(inout b, in ",\"clif_instructions\":");
+            put_u64(inout b, counts.total);
+            put(inout b, in ",\"vector_clif_instructions\":");
+            put_u64(inout b, counts.vectors);
+            put(inout b, in ",\"machine_vector_register_lines\":");
+            put_u64(inout b, vector_lines(in f.machine.as_slice()));
+            put(inout b, in ",\"code_bytes\":");
+            put_u64(inout b, f.code.len());
+            let mut digest = String::new();
+            digest_hex(blake3(in f.code.as_slice()), inout digest);
+            put(inout b, in ",\"code_blake3\":");
+            put_string(inout b, in digest.as_bytes());
+            put(inout b, in "}");
+        }
+    }
+    put(inout b, in "]},\"text\":");
+    put_string(inout b, in text.as_slice());
+    put(inout b, in ",\"vector_instructions\":");
+    put_u64(inout b, vectors);
+    put(inout b, in "}");
+    Result::Ok(b)
+}
+
+fn compile(
+    in wire: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    in result: Str,
+    work: u64,
+    asm: bool
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let mut m = match module_new(in "".as_bytes(), in FLAGS.as_bytes(), in MODULE_NAME.as_bytes()) {
+        Option::Some(m) => m,
+        Option::None => return Result::Err(new_error_text()),
+    };
+    let mut log = clif_log_new(false);
+    log.capture = true;
+    log.batch = !asm;
+    log.listing = asm;
+    module_keep_clif(inout m, asm);
+    module_keep_machine(inout m, asm);
+    let mut stats = build_stats();
+    let mut lane: u8 = 0;
+    let (ok, error) = define_recorded(
+        inout m,
+        in wire,
+        in triple,
+        in entry,
+        in entry,
+        inout lane,
+        inout stats,
+        inout log
+    );
+    let answer = if !ok {
+        Result::Err(error)
+    } else if asm {
+        listing(in log, in triple)
+    } else {
+        batch_json(inout m, in log, in entry, in result, work)
+    };
+    module_free(sink m);
+    answer
+}
+
+fn outcome(inout b: ChunkSeq[u8], sink result: Result[ChunkSeq[u8], ChunkSeq[u8]]) {
+    match result {
+        Result::Ok(value) => {
+            put(inout b, in "{\"ok\":");
+            b.extend(in value.as_slice());
+        },
+        Result::Err(why) => {
+            put(inout b, in "{\"error\":");
+            put_string(inout b, in why.as_slice());
+        },
+    }
+    put(inout b, in "}");
+}
+
+// The caller writes the schema and kind for both successful and failed
+// queries. Errors from the optional measurements belong to those fields.
+pub fn bench(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    measure: bool,
+    steps: u64,
+    asm: bool
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[Cranelift]] {
+    let source_text = match String::from_utf8(in source) {
+        Option::Some(t) => t,
+        Option::None => return Result::Err(bytes(in "invalid source text")),
+    };
+    let text = source_text.as_str();
+    let a = match checked(in text) {
+        Result::Ok(ast) => ast,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let triple = emit_host_triple();
+    let mut work: u64 = 0;
+    let wire = match batch_input(in source, in triple.as_slice(), in entry, false, inout work) {
+        Result::Ok(request) => request,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let result = result_json(in a, in entry);
+    let batch = match compile(
+        in wire.as_slice(),
+        in triple.as_slice(),
+        in entry,
+        in result,
+        work,
+        false
+    ) {
+        Result::Ok(batch) => batch,
+        Result::Err(why) => return Result::Err(why),
+    };
+    let mut fields = bytes(in ",\"batch\":");
+    fields.extend(in batch.as_slice());
+    if measure {
+        if steps == 0 || steps > MAX_REPETITIONS {
+            return Result::Err(bytes(in "bench step repetitions out of range"));
+        }
+        put(inout fields, in ",\"steps\":");
+        outcome(inout fields, deterministic_steps(in text, in a, in entry, steps));
+    }
+    if asm {
+        put(inout fields, in ",\"asm\":");
+        outcome(
+            inout fields,
+            compile(in wire.as_slice(), in triple.as_slice(), in entry, in result, work, true)
+        );
+    }
+    Result::Ok(fields)
+}

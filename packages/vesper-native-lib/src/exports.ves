@@ -20,7 +20,9 @@ use @vesper/cranelift::{
     module_error_len, module_error_text, module_get_data, module_get_function, module_pointer_type,
     seal_all_blocks, sig_new, sig_param, sig_return, switch_to_block, ty_i128, ty_i64
 };
-use @vesper/codegen-export-glue::{F_BOX_COUNTER, F_BOX_FREE, F_SEQ_COUNTER, define_export_glue};
+use @vesper/codegen-export-glue::{
+    F_BOX_COUNTER, F_BOX_FREE, F_SEQ_COUNTER, define_export_glue, define_live_reader
+};
 use @vesper/codegen-numeric::boxes::{define_box_runtime};
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use super::{MALFORMED, NO_CALLEE, Reader, SET, UNKNOWN_FUNCTION, at64};
@@ -76,14 +78,25 @@ fn define_counter(inout m: Module, in name: Str) -> bool eff [Ffi[Cranelift]] {
     define_data(inout m, id, sink data)
 }
 
+fn live_counters(inout m: Module) -> bool eff [Ffi[Cranelift]] {
+    define_counter(inout m, in SEQ_LIVE) && define_counter(inout m, in BOX_LIVE)
+}
+
+// Install counters before any body emits its runtime operations.
+pub fn jit_counters(inout m: Module, in seq: Str, in boxes: Str) -> bool eff [Ffi[Cranelift]] {
+    let sequences = bytes_of(in seq);
+    let allocations = bytes_of(in boxes);
+    live_counters(inout m)
+        && define_live_reader(inout m, in sequences, F_SEQ_COUNTER)
+        && define_live_reader(inout m, in allocations, F_BOX_COUNTER)
+}
+
 pub fn prime_live_counters(
     inout m: Module,
     in req: Slice[u8],
     in r: Reader
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
-    if expects_live_counters(in req, in r)
-        && (!define_counter(inout m, in SEQ_LIVE) || !define_counter(inout m, in BOX_LIVE))
-    {
+    if expects_live_counters(in req, in r) && !live_counters(inout m) {
         return module_failure(in m, in GLUE_FAILED);
     }
     ChunkSeq::new[u8]()
@@ -96,7 +109,7 @@ copy struct EntryParam {
     loaded: bool,
 }
 
-fn error_of(in message: Str) -> ChunkSeq[u8] {
+fn bytes_of(in message: Str) -> ChunkSeq[u8] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     err.extend(in message.as_bytes());
     err
@@ -143,7 +156,7 @@ pub fn define_wide_entries(
         }
     }
     if r.bad {
-        return error_of(in MALFORMED);
+        return bytes_of(in MALFORMED);
     }
     ChunkSeq::new[u8]()
 }
@@ -175,12 +188,12 @@ fn define_wide_entry(
         params.push(EntryParam { pointer: pointer, loaded: loaded });
     }
     if r.bad {
-        return error_of(in MALFORMED);
+        return bytes_of(in MALFORMED);
     }
     let inner = inner_of(in d, exports.find_symbol(in symbol.as_slice()), exports.count());
     let id = at64(in d.ids, inner);
     if id == NO_CALLEE {
-        return error_of(in UNKNOWN_FUNCTION);
+        return bytes_of(in UNKNOWN_FUNCTION);
     }
     let pointer = module_pointer_type(in m);
     // The internal signature: [result pointer] params.. [fail record].
@@ -224,7 +237,7 @@ fn define_wide_entry(
     let export = declare_function(inout m, in symbol.as_slice(), linkage_export(), entry);
     let mut b = match builder_new(in m, entry) {
         Option::Some(b) => b,
-        Option::None => return error_of(in NO_ENTRY_BUILDER),
+        Option::None => return bytes_of(in NO_ENTRY_BUILDER),
     };
     let block = create_block(inout b);
     let nargs = append_block_params_for_function_params(inout b, block);
@@ -302,7 +315,7 @@ pub fn define_v2_glue(
 ) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let v2 = r.word(in req) == SET;
     if r.bad {
-        return error_of(in MALFORMED);
+        return bytes_of(in MALFORMED);
     }
     if !v2 {
         return ChunkSeq::new[u8]();
@@ -313,13 +326,13 @@ pub fn define_v2_glue(
     }
     let interface = r.bytes(in req);
     if r.bad {
-        return error_of(in MALFORMED);
+        return bytes_of(in MALFORMED);
     }
     let wide_pointer = module_pointer_type(in m).code == ty_i64().code;
     // `seq::aot_runtime::define`, unless the walk defined it.
     if !has_function(inout m, in SEQ_FAULT) {
         if !wide_pointer {
-            return error_of(in NARROW_POINTER);
+            return bytes_of(in NARROW_POINTER);
         }
         if !define_seq_runtime(inout m, in runtime.as_slice()) {
             return module_failure(in m, in GLUE_FAILED);

@@ -123,7 +123,11 @@ crates, the frozen seeds, the hybrid and the port harness, about 238k
 non-test lines) goes in **one** retirement PR, and that PR merges only when
 every box below is ticked. Each box names how it is checked.
 
-### The default switch
+### The default switch (historical)
+
+Stage 2 became the default in #6663 and #6955 removed the hybrid driver.
+The swap sets below describe the old gate. See the
+[E5 checklist](e5-flip-checklist.md) for current commands and remaining work.
 
 The hybrid installs its swaps in one of three sets
 (`crates/vesper-hybrid/src/swaps.rs`, `VESPER_HYBRID_SWAPS`; each swap's

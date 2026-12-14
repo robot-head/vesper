@@ -1,0 +1,396 @@
+// Instrument the unoptimized native definitions before they enter the JIT.
+// Every address is relative to a stable, module-owned BUFFER_WORDS allocation.
+// The ABI and the feed decoder live together in @vesper/backend-checks.
+use @vesper/backend-checks::coverage::{
+    ARGS, CMP_COUNT, CMP_LOG, EDGES, EDGE_SLOTS, EXHAUSTED, FUEL, KIND_EQ, KIND_GE, KIND_GT,
+    KIND_LE, KIND_LT, KIND_NE, MAX_ARGS, MAX_CMP_LOG, OP_TABLE, PREV, RECORD, RECORD_LHS,
+    RECORD_RHS, RESULT, OP_COMPARE, OP_SELECT as SITE_SELECT, SITE_WORDS, STACK_HIT, STACK_LIMIT
+};
+use @vesper/clif::{Func, inc, read_func, u64_at, w};
+use @vesper/clif::codes::{
+    CC_EQ, CC_NE, CC_SGE, CC_SGT, CC_SLE, CC_SLT, CC_UGE, CC_UGT, CC_ULE, CC_ULT, M_ALIGNED,
+    M_NOTRAP, NONE, NONE64, OP_BAND, OP_BOR, OP_BRIF, OP_BR_TABLE, OP_BXOR, OP_F32CONST,
+    OP_F64CONST, OP_GET_STACK_POINTER, OP_IADD, OP_IADD_IMM, OP_ICMP, OP_ICMP_IMM, OP_ICONST,
+    OP_IMUL_IMM, OP_LOAD, OP_RETURN, OP_SELECT, OP_STORE, OP_UEXTEND, TY_F32, TY_F64, TY_I8, TY_I16,
+    TY_I32, TY_I64
+};
+use @vesper-std/hash::blake3::blake3_new;
+use super::{WORD_BYTES, push64};
+use @vesper/check-data::util::push_decimal;
+
+pub const PREFIX: Str = "__vesper_fuzz_";
+pub const STUB: Str = "__vesper_fuzz_arg_";
+pub const SINK_NAME: Str = "__vesper_fuzz_result";
+pub const CASE_NAME: Str = "__vesper_fuzz_case";
+const STACK_BUDGET: u64 = 524288;
+const WORD_BITS: u64 = 64;
+const BYTE_BITS: u64 = 8;
+const SHORT_BITS: u64 = 16;
+const INT_BITS: u64 = 32;
+const TRUSTED: u64 = M_ALIGNED | M_NOTRAP;
+
+pub struct Instrumentation {
+    pub base: u64,
+    pub arguments: u64,
+    pub result: bool,
+    pub functions: u64,
+    pub edges: u64,
+    pub sites: ChunkSeq[u64],
+    pub stubs: u64,
+    pub sinks: u64,
+}
+
+pub fn instrumentation() -> Instrumentation {
+    Instrumentation {
+        base: 0,
+        arguments: 0,
+        result: false,
+        functions: 0,
+        edges: 0,
+        sites: ChunkSeq::new[u64](),
+        stubs: 0,
+        sinks: 0
+    }
+}
+
+fn same(in x: Slice[u8], in y: Slice[u8]) -> bool {
+    x.eq(in y)
+}
+
+fn block_label(in key: Slice[u8], index: u64) -> u64 {
+    let mut hasher = blake3_new();
+    hasher.update(in key);
+    let mut suffix = ChunkSeq::new[u8]();
+    push64(inout suffix, index);
+    hasher.update(in suffix.as_slice());
+    let mut digest = ChunkSeq::new[u8]();
+    hasher.finalize_xof(WORD_BYTES, inout digest);
+    digest.as_slice().try_read_u64_le(0).unwrap_or(0) & wrapping_sub(EDGE_SLOTS, 1)
+}
+
+fn bits(ty: u64) -> u64 {
+    if ty == TY_I8 {
+        return BYTE_BITS;
+    }
+    if ty == TY_I16 {
+        return SHORT_BITS;
+    }
+    if ty == TY_I32 {
+        return INT_BITS;
+    }
+    if ty == TY_I64 {
+        return WORD_BITS;
+    }
+    0
+}
+
+fn kind(cond: u64) -> u64 {
+    if cond == CC_EQ {
+        return KIND_EQ;
+    }
+    if cond == CC_NE {
+        return KIND_NE;
+    }
+    if cond == CC_ULT || cond == CC_SLT {
+        return KIND_LT;
+    }
+    if cond == CC_ULE || cond == CC_SLE {
+        return KIND_LE;
+    }
+    if cond == CC_UGT || cond == CC_SGT {
+        return KIND_GT;
+    }
+    KIND_GE
+}
+
+fn emit(
+    inout f: Func,
+    b: u32,
+    op: u64,
+    ty: u64,
+    cond: u64,
+    imm: u64,
+    offset: u64,
+    first: u32,
+    second: u32,
+    third: u32
+) -> u32 {
+    let mut args = ChunkSeq::new[u32]();
+    if first != NONE {
+        args.push(first);
+    }
+    if second != NONE {
+        args.push(second);
+    }
+    if third != NONE {
+        args.push(third);
+    }
+    let empty = ChunkSeq::new[u32]();
+    let mem = if op == OP_LOAD || op == OP_STORE {
+        TRUSTED
+    } else {
+        0
+    };
+    let i = f.ins(b, op, ty, cond, imm, wrapping_mul(offset, WORD_BYTES), mem, in args, in empty);
+    if f.nresults(i) == 0 {
+        return NONE;
+    }
+    f.result(i, 0)
+}
+
+fn iconst(inout f: Func, b: u32, x: u64) -> u32 {
+    emit(inout f, b, OP_ICONST, TY_I64, 0, x, 0, NONE, NONE, NONE)
+}
+
+fn unary(inout f: Func, b: u32, op: u64, x: u32, imm: u64) -> u32 {
+    emit(inout f, b, op, TY_I64, 0, imm, 0, x, NONE, NONE)
+}
+
+fn binary(inout f: Func, b: u32, op: u64, x: u32, y: u32) -> u32 {
+    emit(inout f, b, op, TY_I64, 0, 0, 0, x, y, NONE)
+}
+
+fn load_word(inout f: Func, b: u32, base: u32, offset: u64) -> u32 {
+    emit(inout f, b, OP_LOAD, TY_I64, 0, 0, offset, base, NONE, NONE)
+}
+
+fn store_word(inout f: Func, b: u32, base: u32, offset: u64, x: u32) {
+    let stored = emit(inout f, b, OP_STORE, 0, 0, 0, offset, x, base, NONE);
+}
+
+fn widen(inout f: Func, b: u32, x: u32) -> u32 {
+    if f.value_type(x) == TY_I64 {
+        return x;
+    }
+    unary(inout f, b, OP_UEXTEND, x, 0)
+}
+
+// For each original comparison, append its site metadata once, then emit
+// the log write. A full log writes to one reserved overflow record.
+fn comparison(inout c: Instrumentation, inout f: Func, b: u32, inst: u32, base: u32) {
+    let row = f.inst(w(inst));
+    if row.op != OP_ICMP && row.op != OP_ICMP_IMM && row.op != OP_SELECT && row.op != OP_BR_TABLE {
+        return;
+    }
+    let left = f.arg(inst, 0);
+    let width = bits(f.value_type(left));
+    if width == 0 {
+        return;
+    }
+    let mut cond = row.cond;
+    let mut rhs = row.imm;
+    let mut cases: u64 = 0;
+    let mut op = OP_COMPARE;
+    if row.op == OP_SELECT {
+        cond = CC_NE;
+        op = SITE_SELECT;
+        rhs = 0;
+    } else if row.op == OP_BR_TABLE {
+        cond = CC_ULT;
+        op = OP_TABLE;
+        cases = wrapping_sub(f.ndests(inst), 1);
+        rhs = cases;
+    }
+    let signed = cond == CC_SLT || cond == CC_SLE || cond == CC_SGT || cond == CC_SGE;
+    let id = c.sites.len() / SITE_WORDS;
+    c.sites.push(kind(cond));
+    c.sites.push(if signed { 1 } else { 0 });
+    c.sites.push(width);
+    c.sites.push(op);
+    c.sites.push(cases);
+    let x = widen(inout f, b, left);
+    let mut y = NONE;
+    if row.op == OP_ICMP {
+        let right = f.arg(inst, 1);
+        y = widen(inout f, b, right);
+    } else {
+        let mask = wrapping_shr_u64(NONE64, wrapping_u32(wrapping_sub(WORD_BITS, width)));
+        y = iconst(inout f, b, rhs & mask);
+    }
+    let count = load_word(inout f, b, base, CMP_COUNT);
+    let cap = iconst(inout f, b, MAX_CMP_LOG);
+    let room = emit(inout f, b, OP_ICMP, TY_I8, CC_ULT, 0, 0, count, cap, NONE);
+    let slot = emit(inout f, b, OP_SELECT, TY_I64, 0, 0, 0, room, count, cap);
+    let offset = unary(inout f, b, OP_IMUL_IMM, slot, wrapping_mul(RECORD, WORD_BYTES));
+    let record = binary(inout f, b, OP_IADD, base, offset);
+    let label = iconst(inout f, b, id);
+    store_word(inout f, b, record, CMP_LOG, label);
+    store_word(inout f, b, record, wrapping_add(CMP_LOG, RECORD_LHS), x);
+    store_word(inout f, b, record, wrapping_add(CMP_LOG, RECORD_RHS), y);
+    let next = unary(inout f, b, OP_IADD_IMM, count, 1);
+    store_word(inout f, b, base, CMP_COUNT, next);
+}
+
+// An edge combines a stable block label with the shifted previous label.
+// Their XOR is always below EDGE_SLOTS, a power of two.
+fn edge(inout f: Func, b: u32, base: u32, label: u64) {
+    let prev = load_word(inout f, b, base, PREV);
+    let cur = iconst(inout f, b, label);
+    let slot = binary(inout f, b, OP_BXOR, prev, cur);
+    let offset = unary(inout f, b, OP_IMUL_IMM, slot, WORD_BYTES);
+    let addr = binary(inout f, b, OP_IADD, base, offset);
+    let hits = load_word(inout f, b, addr, EDGES);
+    let more = unary(inout f, b, OP_IADD_IMM, hits, 1);
+    store_word(inout f, b, addr, EDGES, more);
+    let shifted = iconst(inout f, b, label >> 1);
+    store_word(inout f, b, base, PREV, shifted);
+}
+
+fn guard(inout f: Func, b: u32, base: u32, rest: u32, exhausted: u32, wrapper: bool) {
+    let fuel = load_word(inout f, b, base, FUEL);
+    let mut ok = emit(inout f, b, OP_ICMP_IMM, TY_I8, CC_NE, 0, 0, fuel, NONE, NONE);
+    if b == f.first_block() {
+        let sp = emit(inout f, b, OP_GET_STACK_POINTER, TY_I64, 0, 0, 0, NONE, NONE, NONE);
+        // The wrapper is the single external entry. Establish the stack
+        // limit here so it follows the stack of the invoking thread.
+        if wrapper {
+            let bound = unary(inout f, b, OP_IADD_IMM, sp, wrapping_sub(0, STACK_BUDGET));
+            store_word(inout f, b, base, STACK_LIMIT, bound);
+        }
+        let limit = load_word(inout f, b, base, STACK_LIMIT);
+        let deep = emit(inout f, b, OP_ICMP, TY_I8, CC_ULT, 0, 0, sp, limit, NONE);
+        let deep64 = widen(inout f, b, deep);
+        let hit = load_word(inout f, b, base, STACK_HIT);
+        let flagged = binary(inout f, b, OP_BOR, hit, deep64);
+        store_word(inout f, b, base, STACK_HIT, flagged);
+        let room = emit(inout f, b, OP_ICMP, TY_I8, CC_UGE, 0, 0, sp, limit, NONE);
+        ok = binary(inout f, b, OP_BAND, ok, room);
+    }
+    let less = unary(inout f, b, OP_IADD_IMM, fuel, NONE64);
+    let zero = iconst(inout f, b, 0);
+    let left = emit(inout f, b, OP_SELECT, TY_I64, 0, 0, 0, ok, less, zero);
+    store_word(inout f, b, base, FUEL, left);
+    let mut args = ChunkSeq::new[u32]();
+    args.push(ok);
+    let mut dests = ChunkSeq::new[u32]();
+    dests.push(rest);
+    dests.push(0);
+    dests.push(exhausted);
+    dests.push(0);
+    let branch = f.ins(b, OP_BRIF, 0, 0, 0, 0, 0, in args, in dests);
+}
+
+fn finish(inout f: Func, b: u32, in values: ChunkSeq[u32]) {
+    let empty = ChunkSeq::new[u32]();
+    let ret = f.ins(b, OP_RETURN, 0, 0, 0, 0, 0, in values, in empty);
+}
+
+fn fuel_exit(inout f: Func, b: u32, address: u64) -> bool {
+    let base = iconst(inout f, b, address);
+    let one = iconst(inout f, b, 1);
+    store_word(inout f, b, base, EXHAUSTED, one);
+    let mut values = ChunkSeq::new[u32]();
+    for k in 0..f.returns.len() {
+        let ty = u64_at(in f.returns, k);
+        let mut op = OP_ICONST;
+        if ty == TY_F32 {
+            op = OP_F32CONST;
+        } else if ty == TY_F64 {
+            op = OP_F64CONST;
+        } else if bits(ty) == 0 {
+            return false;
+        }
+        values.push(emit(inout f, b, op, ty, 0, 0, 0, NONE, NONE, NONE));
+    }
+    finish(inout f, b, in values);
+    true
+}
+
+// The compiler emits each generated stub as a single straight-line body.
+// Replace only these exact keys and check their scalar ABI before editing.
+fn stub(inout f: Func, address: u64, index: u64, result: bool) -> ChunkSeq[u64] {
+    let entry = f.first_block();
+    if entry == NONE
+        || f.next_block(entry) != NONE
+        || f.returns.len() != 1
+        || u64_at(in f.returns, 0) != TY_I64
+    {
+        return ChunkSeq::new[u64]();
+    }
+    if result {
+        if f.nparams(entry) != 1 || f.value_type(f.param(entry, 0)) != TY_I64 {
+            return ChunkSeq::new[u64]();
+        }
+    } else if f.nparams(entry) != 0 || index >= MAX_ARGS {
+        return ChunkSeq::new[u64]();
+    }
+    loop {
+        let last = f.last_inst(entry);
+        if last == NONE {
+            break;
+        }
+        f.remove_inst(last);
+    }
+    let base = iconst(inout f, entry, address);
+    let mut values = ChunkSeq::new[u32]();
+    if result {
+        let arg = f.param(entry, 0);
+        store_word(inout f, entry, base, RESULT, arg);
+        values.push(iconst(inout f, entry, 0));
+    } else {
+        values.push(load_word(inout f, entry, base, wrapping_add(ARGS, index)));
+    }
+    finish(inout f, entry, in values);
+    f.script()
+}
+
+pub fn instrument(
+    inout c: Instrumentation,
+    in key: Slice[u8],
+    in words: Slice[u8]
+) -> ChunkSeq[u64] {
+    let mut f = read_func(in words);
+    if c.result && same(in key, in SINK_NAME.as_bytes()) {
+        c.sinks = inc(c.sinks);
+        return stub(inout f, c.base, 0, true);
+    }
+    for index in 0..c.arguments {
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in STUB.as_bytes());
+        push_decimal(inout name, index);
+        if same(in key, in name.as_slice()) {
+            c.stubs = inc(c.stubs);
+            return stub(inout f, c.base, index, false);
+        }
+    }
+    c.functions = inc(c.functions);
+    let wrapper = same(in key, in CASE_NAME.as_bytes());
+    let mut block = f.first_block();
+    let last = f.llast;
+    if block == NONE {
+        return ChunkSeq::new[u64]();
+    }
+    let exhausted = f.make_block();
+    f.insert_block_after(exhausted, last);
+    let mut ordinal: u64 = 0;
+    loop {
+        if block == exhausted {
+            break;
+        }
+        // Keep the original parameters on the guard block. Move only the
+        // original instructions and insert log writes before their users.
+        let next = f.next_block(block);
+        let rest = f.make_block();
+        f.insert_block_after(rest, block);
+        let mut inst = f.first_inst(block);
+        let base = iconst(inout f, block, c.base);
+        edge(inout f, block, base, block_label(in key, ordinal));
+        guard(inout f, block, base, rest, exhausted, wrapper);
+        loop {
+            if inst == NONE || inst == f.def_inst(base) {
+                break;
+            }
+            let after = f.next_inst(inst);
+            comparison(inout c, inout f, rest, inst, base);
+            f.move_to_bottom(inst, rest);
+            inst = after;
+        }
+        ordinal = inc(ordinal);
+        block = next;
+    }
+    c.edges = wrapping_add(c.edges, ordinal);
+    if !fuel_exit(inout f, exhausted, c.base) {
+        return ChunkSeq::new[u64]();
+    }
+    f.script()
+}

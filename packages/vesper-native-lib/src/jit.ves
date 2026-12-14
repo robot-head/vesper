@@ -1,18 +1,22 @@
 // Native, in-process compilation of an entry whose body plans and result
 // ABI are supported. The module owns its executable pages through the call.
 use @vesper/cranelift::{
-    jit_invoke_scalar, jit_module_new, module_error_text, module_finalize, module_free,
+    jit_invoke_scalar, jit_module_new, module_error_text, module_finalize, module_free, Module, Ty,
     module_get_function, new_error_text, ty_i64
 };
 use @vesper/check-data::util::{push_decimal, push_signed};
 use @vesper/library-ir::{Status as IrStatus, Walk, library_walk_selected};
-use super::declare::{JitValue, declare_jit, declared_new, exports_new};
-use super::{Reader, build_stats, define_into, walk_error};
+use super::exports::{jit_counters};
+use super::clif_log::{ClifLog, clif_log_new};
+use super::declare::{
+    Declared, Exports, JitValue, declare_library, declare_jit, declared_new, exports_new
+};
+use super::{BuildStats, Reader, build_stats, define_into, walk_error};
 
-const HOST_FLAGS: Str = "enable_llvm_abi_extensions=true;use_colocated_libcalls=false;is_pic=false;vesper_explicit_jit_imports=true";
+pub const HOST_FLAGS: Str = "enable_llvm_abi_extensions=true;use_colocated_libcalls=false;is_pic=false;vesper_explicit_jit_imports=true";
 const OPTIMIZED: Str = ";opt_level=speed";
 const SOURCE_LOCATIONS: u64 = 1;
-const HOST_ENTRY: Str = "__vesper_jit_entry";
+pub const HOST_ENTRY: Str = "__vesper_jit_entry";
 
 fn message(in text: Str) -> (bool, ChunkSeq[u8]) {
     let mut bytes = ChunkSeq::new[u8]();
@@ -26,21 +30,52 @@ pub fn execute(
     in entry: Slice[u8],
     optimize: bool
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let addresses = ChunkSeq::new[u64]();
+    execute_bound(
+        in calls,
+        in triple,
+        in entry,
+        optimize,
+        in "".as_bytes(),
+        in addresses.as_slice()
+    )
+}
+
+pub fn execute_bound(
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool,
+    in symbols: Slice[u8],
+    in addresses: Slice[u64]
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    execute_with_counters(in calls, in triple, in entry, optimize, in symbols, in addresses, false)
+}
+
+const LIVE_SEQUENCES: Str = "__vesper_test_sequences";
+const LIVE_BOXES: Str = "__vesper_test_boxes";
+
+// Each comparison owns a fresh module. Both runtime counters start at
+// zero and must return there before the module is freed.
+pub fn execute_with_counters(
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool,
+    in symbols: Slice[u8],
+    in addresses: Slice[u64],
+    check_live: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut flags = ChunkSeq::new[u8]();
     flags.extend(in HOST_FLAGS.as_bytes());
     if optimize {
         flags.extend(in OPTIMIZED.as_bytes());
     }
-    let no_imports = ChunkSeq::new[u64]();
-    let mut m = match jit_module_new(
-        in flags.as_slice(),
-        in "".as_bytes(),
-        in no_imports.as_slice()
-    ) {
+    let mut m = match jit_module_new(in flags.as_slice(), in symbols, in addresses) {
         Some(m) => m,
         None => return (false, new_error_text()),
     };
-    let result = define_and_run(inout m, in calls, in triple, in entry);
+    let result = define_and_run(inout m, in calls, in triple, in entry, check_live);
     module_free(sink m);
     result
 }
@@ -49,17 +84,123 @@ fn define_and_run(
     inout m: Module,
     in calls: Slice[u8],
     in triple: Slice[u8],
-    in entry: Slice[u8]
+    in entry: Slice[u8],
+    check_live: bool
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    if check_live && !jit_counters(inout m, in LIVE_SEQUENCES, in LIVE_BOXES) {
+        return message(in "cannot install JIT allocation counters");
+    }
+    let mut result = JitValue::Requested;
+    let mut stats = build_stats();
+    let (ok, error) = define_scalar(
+        inout m,
+        in calls,
+        in triple,
+        in entry,
+        in HOST_ENTRY.as_bytes(),
+        inout result,
+        inout stats
+    );
+    if !ok {
+        return (false, error);
+    }
+    let (ran, value) = invoke(inout m, result);
+    if ran && check_live {
+        let sequences = balance(inout m, in LIVE_SEQUENCES, in "sequence");
+        if sequences.len() != 0 {
+            return (false, sequences);
+        }
+        let boxes = balance(inout m, in LIVE_BOXES, in "box");
+        if boxes.len() != 0 {
+            return (false, boxes);
+        }
+    }
+    (ran, value)
+}
+
+fn balance(inout m: Module, in symbol: Str, in label: Str) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut error = ChunkSeq::new[u8]();
+    if let Some(id) = module_get_function(inout m, in symbol.as_bytes()) {
+        if let Some(bits) = jit_invoke_scalar(inout m, id, ty_i64()) {
+            if bits != 0 {
+                error.extend(in label.as_bytes());
+                error.extend(in " allocation balance was ".as_bytes());
+                push_signed(inout error, wrapping_i64(bits));
+            }
+            return error;
+        }
+    }
+    error.extend(in "cannot read JIT allocation counter for ".as_bytes());
+    error.extend(in label.as_bytes());
+    error
+}
+
+// Share the no-argument scalar ABI with the freestanding runtime. The
+// caller owns the module and chooses a JIT invocation or an object file.
+pub fn define_scalar(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    in symbol: Slice[u8],
+    inout result: u8,
+    inout stats: BuildStats
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
+    let mut log = clif_log_new(false);
+    define_recorded(
+        inout m,
+        in calls,
+        in triple,
+        in entry,
+        in symbol,
+        inout result,
+        inout stats,
+        inout log
+    )
+}
+
+pub fn define_recorded(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    in symbol: Slice[u8],
+    inout result: u8,
+    inout stats: BuildStats,
+    inout log: ClifLog
 ) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let mut exports = exports_new();
-    exports.push(in entry, in HOST_ENTRY.as_bytes());
+    exports.push(in entry, in symbol);
     let mut d = declared_new();
     d.select_entry = true;
-    let mut result = JitValue::Requested;
-    let error = declare_jit(inout m, in calls, in exports, inout d, inout result);
+    result = if log.batch {
+        JitValue::Batch
+    } else if log.listing {
+        JitValue::Listing
+    } else {
+        JitValue::Requested
+    };
+    let error = declare_jit(inout m, in calls, in exports, inout d, inout result, inout log.board);
     if error.len() != 0 {
         return (false, error);
     }
+    define_declared(inout m, in calls, in triple, in exports, in d, true, inout stats, inout log)
+}
+
+// Two little-endian request words for a scalar library. There are no
+// wide entry wrappers and no version-two runtime glue.
+const SCALAR_EXPORT_BYTES: u64 = 16;
+
+fn define_declared(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in exports: Exports,
+    in d: Declared,
+    executable: bool,
+    inout stats: BuildStats,
+    inout log: ClifLog
+) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     let (status, walk, rest) = library_walk_selected(
         in calls,
         d.optimize,
@@ -70,12 +211,15 @@ fn define_and_run(
         return (false, walk_error(status));
     }
     let mut reader = Reader { pos: 0, bad: false };
-    let mut stats = build_stats();
     let empty = "".as_bytes();
     let mut fs_log = super::freestanding::freestanding_log_new(false);
+    let mut request = ChunkSeq::new[u8]();
+    if !executable {
+        request.resize(SCALAR_EXPORT_BYTES, 0);
+    }
     let (ok, error, _clif) = define_into(
         inout m,
-        in empty,
+        in request.as_slice(),
         inout reader,
         in triple,
         in calls,
@@ -84,16 +228,119 @@ fn define_and_run(
         in walk.as_slice(),
         rest,
         SOURCE_LOCATIONS,
-        true,
-        false,
+        executable,
+        inout log,
         in empty,
         in empty,
         inout fs_log,
         inout stats
     );
-    if !ok {
-        return (false, error);
+    (ok, error)
+}
+
+// One declaration pass and one finalization for the whole set of
+// independently checked, finite scalar entries. A coverage probe sets
+// repetitions to zero and never invokes an entry.
+pub fn execute_library(
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in keys: ChunkSeq[ChunkSeq[u8]],
+    in lanes: ChunkSeq[Ty],
+    repetitions: u64,
+    inout stats: BuildStats
+) -> Result[ChunkSeq[u64], ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let mut flags = ChunkSeq::new[u8]();
+    flags.extend(in HOST_FLAGS.as_bytes());
+    flags.extend(in OPTIMIZED.as_bytes());
+    let addresses = ChunkSeq::new[u64]();
+    let mut m = match jit_module_new(
+        in flags.as_slice(),
+        in "".as_bytes(),
+        in addresses.as_slice()
+    ) {
+        Some(m) => m,
+        None => return Result::Err(new_error_text()),
+    };
+    let answer = run_library(
+        inout m,
+        in calls,
+        in triple,
+        in keys,
+        in lanes,
+        repetitions,
+        inout stats
+    );
+    module_free(sink m);
+    answer
+}
+
+fn jit_symbol(index: u64) -> ChunkSeq[u8] {
+    let mut symbol = ChunkSeq::new[u8]();
+    symbol.extend(in HOST_ENTRY.as_bytes());
+    push_decimal(inout symbol, index);
+    symbol
+}
+
+fn run_library(
+    inout m: Module,
+    in calls: Slice[u8],
+    in triple: Slice[u8],
+    in keys: ChunkSeq[ChunkSeq[u8]],
+    in lanes: ChunkSeq[Ty],
+    repetitions: u64,
+    inout stats: BuildStats
+) -> Result[ChunkSeq[u64], ChunkSeq[u8]] eff [Ffi[Cranelift]] {
+    let mut exports = exports_new();
+    for i in 0..keys.len() {
+        if let Option::Some(name) = keys.try_get(i) {
+            let symbol = jit_symbol(i);
+            exports.push(in name.as_slice(), in symbol.as_slice());
+        }
     }
+    let mut d = declared_new();
+    let error = declare_library(inout m, in calls, in exports, inout d);
+    if error.len() != 0 {
+        return Result::Err(error);
+    }
+    let mut log = clif_log_new(false);
+    let (ok, why) = define_declared(
+        inout m,
+        in calls,
+        in triple,
+        in exports,
+        in d,
+        false,
+        inout stats,
+        inout log
+    );
+    if !ok {
+        return Result::Err(why);
+    }
+    if !module_finalize(inout m) {
+        return Result::Err(module_error_text(in m));
+    }
+    let mut values = ChunkSeq::new[u64]();
+    for i in 0..keys.len() {
+        let symbol = jit_symbol(i);
+        let id = match module_get_function(inout m, in symbol.as_slice()) {
+            Some(id) => id,
+            None => return Result::Err(module_error_text(in m)),
+        };
+        let ty = match lanes.try_get(i) {
+            Option::Some(lane) => lane,
+            Option::None => return Result::Err(module_error_text(in m)),
+        };
+        for _ in 0..repetitions {
+            match jit_invoke_scalar(inout m, id, ty) {
+                Some(value) => values.push(value),
+                None => return Result::Err(module_error_text(in m)),
+            }
+        }
+    }
+    Result::Ok(values)
+}
+
+fn invoke(inout m: Module, result: u8) -> (bool, ChunkSeq[u8]) eff [Ffi[Cranelift]] {
     // The native linker resolves relocations against explicit bindings.
     // A missing binding for a referenced runtime operation fails here.
     if !module_finalize(inout m) {

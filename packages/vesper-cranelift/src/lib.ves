@@ -155,6 +155,10 @@
 // |     fn vcl_builder_into_address(sink b: Builder) -> ForeignVal[u64];
 // |     fn vcl_builder_from_address(addr: u64) -> ForeignVal[Option[Builder]];
 // |     fn vcl_builder_freshness_words(inout b: Builder, ctx: u32, park: u32, offset: u64, nocapture inout out: CSlice[u8]) -> ForeignVal[u64];
+// |     fn vcl_module_keep_machine(inout m: Module, keep: bool);
+// |     fn vcl_module_last_machine(in m: Module, offset: u64, nocapture inout out: CSlice[u8]) -> ForeignVal[u64];
+// |     fn vcl_module_last_alignment(in m: Module) -> ForeignVal[u64];
+// |     fn vcl_jit_words(inout m: Module, write: bool, nocapture inout words: CSlice[u64]) -> ForeignVal[u64];
 // | }
 //
 // @vesper/cranelift: Cranelift 0.125 from Vesper (self-hosting wave SH0,
@@ -1514,6 +1518,16 @@ pub fn function_address(inout m: Module, func: FuncId) -> u64 eff [Ffi[Cranelift
     Cranelift::vcl_function_address(inout m, func.id)
 }
 
+// The first transfer fixes the size. Only the JIT module owns the storage
+// used by its code, so no address into a movable Vesper sequence escapes.
+pub fn jit_words(
+    inout m: Module,
+    write: bool,
+    inout words: ChunkSeq[u64]
+) -> u64 eff [Ffi[Cranelift]] {
+    Cranelift::vcl_jit_words(inout m, write, inout words.as_slice_mut())
+}
+
 // Invoke an already finalized, nullary host function. Float values are
 // returned as bits, preserving negative zero and NaN payloads.
 pub fn jit_invoke_scalar(
@@ -1937,6 +1951,51 @@ pub fn module_last_frame_size(in m: Module) -> u64 eff [Ffi[Cranelift]] {
     Cranelift::vcl_module_last_frame_size(in m)
 }
 
+pub fn module_keep_machine(inout m: Module, keep: bool) eff [Ffi[Cranelift]] {
+    Cranelift::vcl_module_keep_machine(inout m, keep);
+}
+
+pub fn module_last_machine(in m: Module) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut none = ChunkSeq::new[u8]();
+    let n = Cranelift::vcl_module_last_machine(in m, 0, inout none.as_slice_mut());
+    if n == 0 {
+        return none;
+    }
+    let mut bytes = zeroed_bytes(n);
+    Cranelift::vcl_module_last_machine(in m, 0, inout bytes.as_slice_mut());
+    bytes
+}
+
+// The Cranelift host retains only its most recent definition. Snapshot it
+// before another definition can overwrite the machine code or metadata.
+pub struct MachineDefinition {
+    id: u64,
+    symbol: ChunkSeq[u8],
+    code: ChunkSeq[u8],
+    alignment: u64,
+    machine: ChunkSeq[u8],
+    clif: ChunkSeq[u8],
+    relocations: ChunkSeq[u64],
+    traps: ChunkSeq[u64],
+    call_sites: ChunkSeq[u64],
+    frame_bytes: u64
+}
+
+pub fn read_definition(in m: Module, func: FuncId) -> MachineDefinition eff [Ffi[Cranelift]] {
+    MachineDefinition {
+        id: func_word(func),
+        symbol: module_function_name(in m, func),
+        code: module_last_code(in m),
+        alignment: Cranelift::vcl_module_last_alignment(in m),
+        machine: module_last_machine(in m),
+        clif: module_last_clif(in m),
+        relocations: module_last_relocs(in m),
+        traps: module_last_traps(in m),
+        call_sites: module_last_call_sites(in m),
+        frame_bytes: module_last_frame_size(in m)
+    }
+}
+
 pub fn ins_fvpromote_low(inout b: Builder, x: Value) -> Value eff [Ffi[Cranelift]] {
     ins_unary(inout b, 20, x)
 }
@@ -1984,6 +2043,11 @@ pub fn isa_profile_enabled(in m: Module, profile: u32) -> bool eff [Ffi[Cranelif
 // finalized first; `define_function` then takes it as it is.
 pub fn words_simd() -> u32 {
     1
+}
+
+// Read a finalized function's VCLFACT1 tables and verifier verdict.
+pub fn words_verification() -> u32 {
+    4
 }
 
 pub fn words_shapes() -> u32 {

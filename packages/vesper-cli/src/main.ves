@@ -5,20 +5,9 @@
 // the Cranelift shim (vesper-cranelift-sys). For wasm32-wasip2 it is
 // composed with the Cranelift component (`//:vesper-cli.wasm`).
 //
-// It answers what runs in Vesper without the Rust CLI around it: no
-// arguments and `--help` print the help, and `--version` the banner, byte
-// for byte as `vesper` does (@vesper/driver::cli). Every command says it
-// is not here yet and exits with 1, except `build` of a package's native
-// executable (build.ves, #2918), `build` of a single source file (checked
-// by the compile commands' front, then built as a one-module package,
-// #5726) and `check`, `run`, `jit` and `emit` through the compile
-// commands' front (front.ves, #2922), which answers what its Vesper host
-// runs and says the rest is not here yet. `fmt`, `graph`, `ebpf check` (with
-// `--load`, ebpf.ves, #6620) and the hand-off to `vesper-<tool>` programs
-// run in Vesper end to end through @vesper/cli-commands, as the hybrid's
-// driver runs them (#2906); the verified build and the `lsp`
-// loop join as they leave the Rust engines. `sim-host` serves its JSON line
-// protocol over standard input and output (sim_host.ves, #6622).
+// Compile commands use the Vesper host session. Other commands share
+// the command layers with @vesper/driver-commands. Native doctests,
+// scripts, LSP and sim-host use this executable's service entry points.
 use @vesper/driver::{Args, args_new, args_push, eq};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper-std/env::{arg_bytes, arg_count, os_name, var_bytes};
@@ -30,7 +19,7 @@ use @vesper/driver-front::{check_package_build};
 use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
-use self::verify_extract::{run_extract};
+use @vesper/cli-engine-commands::verify_extract::{run_extract};
 use self::tool_facts::run_tool_facts;
 use @vesper/cli-commands::{Ascii, PrintFailed, byte_at, delegate, print_panic};
 use self::ebpf::{run_ebpf};
@@ -44,7 +33,9 @@ use @vesper/cli-commands::tool::{
 use @vesper/cli-engine-commands::doc::{run_doc};
 use @vesper/cli-engine-commands::forge::{run_forge};
 use @vesper/cli-engine-commands::lint::{run_lint};
-use @vesper/cli-engine-commands::test::{run_test};
+use @vesper/cli-engine-commands::test::{doctest_request, test_request};
+use self::doc_batch::{run_unit_request};
+use self::test_doc::{run_doc_request};
 use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 
 // Exit statuses: Rust's for a failed command, and for a panicking `main`
@@ -63,10 +54,7 @@ const CHECK: Str = "check";
 const EMIT: Str = "emit";
 const RUN: Str = "run";
 const JIT: Str = "jit";
-// The commands whose option parsing is Vesper but whose engines are still
-// the Rust compiler's (@vesper/cli-engine-commands, #2921): their `--help`
-// and usage errors answer as `vesper` does, and the engine says it is not
-// here yet (@vesper/cli's @vesper/driver-engines override).
+// Commands with shared Vesper engines.
 const DOC: Str = "doc";
 const FORGE: Str = "forge";
 const LINT: Str = "lint";
@@ -78,8 +66,8 @@ const VERIFY: Str = "verify";
 const PROOF_AUDIT: Str = "proof-audit";
 // The hidden command the tool binaries ask the compiler for (tool_facts.ves).
 const TOOL_FACTS: Str = "tool-facts";
-// `verify --refute` runs the `vesper-refute` tool (it links Crucible), as the
-// hybrid's driver does (@vesper/driver-commands).
+// `verify --refute` runs the `vesper-refute` tool (it links Crucible), as
+// @vesper/driver-commands does (@vesper/driver-commands).
 const REFUTE_OPTION: Str = "--refute";
 const EBPF: Str = "ebpf";
 // `vesper lsp`: the Vesper session of @vesper/lsp-server (#6625). The Rust
@@ -236,7 +224,7 @@ fn run_engine(
     Ffi[StdFs],
     Ffi[StdEnv],
     Ffi[StdProcess],
-    Ffi[HybridCommands],
+    Ffi[RunHost],
     Ffi[Cranelift],
     Fail[PrintFailed]
 ] {
@@ -249,14 +237,22 @@ fn run_engine(
     if eq(in name, in LINT) {
         return run_lint(in args);
     }
-    run_test(in args)
+    if let Option::Some(request) = doctest_request(in args) {
+        return run_doc_request(in request.as_slice());
+    }
+    let mut packed = ChunkSeq::new[u8]();
+    let status = test_request(in args, inout packed);
+    if status != 0 || packed.len() == 0 {
+        return status;
+    }
+    run_unit_request(in packed.as_slice())
 }
 
 // The exit status of the engine command `name`: a failed print panics as
 // Rust's `print!` does (@vesper/cli-commands::print_panic).
 fn engine_command(
     in name: Slice[u8]
-) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Ffi[Cranelift]] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[RunHost], Ffi[Cranelift]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
@@ -273,15 +269,7 @@ fn engine_command(
 // CLI (`delegate`, as for an argument that is not UTF-8) is not here yet.
 fn shared_command(
     in name: Slice[u8]
-) -> u64 eff [
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[Blake3],
-    Ffi[EbpfSys],
-    Ffi[HybridDriver],
-    Fail[IoError]
-] {
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3], Ffi[EbpfSys], Fail[IoError]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         if eq(in name, in FMT) {
@@ -323,7 +311,7 @@ fn tool_facts_command()
         Ffi[StdFs],
         Ffi[StdEnv],
         Ffi[StdProcess],
-        Ffi[HybridDriver],
+        Ffi[Cranelift],
         Ffi[CodegenProgress],
         Fail[IoError]
     ] {
@@ -370,7 +358,7 @@ fn route()
         Ffi[EbpfSys],
         Ffi[Cranelift],
         Ffi[CodegenProgress],
-        Ffi[HybridDriver],
+        Ffi[RunHost],
         Ffi[HybridCommands],
         Fail[IoError]
     ] {
@@ -478,7 +466,7 @@ pub fn main()
         Ffi[EbpfSys],
         Ffi[Cranelift],
         Ffi[CodegenProgress],
-        Ffi[HybridDriver],
+        Ffi[RunHost],
         Ffi[HybridCommands]
     ] {
     let status = handle Fail[IoError] in {

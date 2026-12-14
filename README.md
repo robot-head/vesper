@@ -1,7 +1,7 @@
 # Vesper
 
 Vesper is a systems programming language with modal ownership, lexical effects,
-and disjoint place projections. This repository contains its Rust compiler,
+and disjoint place projections. This repository contains its self-hosted compiler,
 runtime libraries, developer tools, and Lean 4 models.
 
 The [specification in `docs/manuscript`](docs/manuscript/README.md) is the sole
@@ -34,6 +34,9 @@ first, then `vesper-stage2` beside the compiler, then the workspace's
 `bazel-bin/shipped/vesper` for a standard Cargo build. Set `VESPER_SHIPPED`
 to the path of a native Stage 2 executable when using a custom build
 directory.
+
+The separate reference compiler is available as `//:bin/vesper`. The hybrid
+driver was retired in [#6955](https://github.com/robot-head/vesper/pull/6955).
 
 See [building with Bazel](docs/bazel.md) for toolchain setup, Windows support,
 and individual test targets. Lean checks use the version in
@@ -79,7 +82,7 @@ aspect bootstrap stage2 -- which
 ```
 
 Repository automation runs in native Aspect tasks. Windows CI uses PowerShell
-for native executable, export ABI, and hybrid CLI checks. The full Aspect test
+for native executable, export ABI, and shipped CLI checks. The full Aspect test
 suite uses Rust, Git, yq v4, LZ4, and ripgrep with PCRE2. With PowerShell
 available it also exercises the Windows entry points.
 

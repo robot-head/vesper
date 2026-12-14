@@ -586,6 +586,35 @@ fn source_modal_ghost_erasure() {
     }
 }
 
+/// A static text loop selects only the current literal. The typed source
+/// has no tuple for the entire list, even for a singleton.
+#[test]
+fn nested_static_text_loops_lower_from_source() {
+    let check = input_package().entry("ir_check_from_source", true);
+    let source = r#"fn width(in text: Str) -> u64 { text.len() }
+fn main() -> u64 {
+    let mut n: u64 = 0;
+    for word in ["a", "bc", "def"] {
+        for suffix in ["!"] {
+            n = wrapping_add(wrapping_mul(n, 10), wrapping_add(width(word), suffix.len()));
+        }
+    }
+    n
+}"#;
+    assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
+}
+
+/// A lent callback can be called repeatedly by a closure borrowed for
+/// one call. Only the capture's slot receives the shared permission.
+#[test]
+fn lent_closure_can_reuse_a_borrowed_callback() {
+    let check = input_package().entry("ir_check_from_source", true);
+    let source = "fn apply(f: fn(u64) -> u64) -> u64 { f(1) }
+fn twice(f: fn(u64) -> u64) -> u64 { apply(|x: u64| f(f(x))) }
+fn main() -> u64 { twice(|x: u64| wrapping_add(x, 1)) }";
+    assert_eq!(check.words(source.as_bytes()), vec![PRODUCED, 0]);
+}
+
 /// Element view matches (`world.element_views`, #1173) reach the IR check as
 /// instruction flags from core typing's view table: `ir_check_from_source`
 /// answers a clean program with one, over linear and over copy elements

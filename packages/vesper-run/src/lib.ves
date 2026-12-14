@@ -78,7 +78,7 @@ pub use self::foreign::{
     ForeignCall, LibraryLink, MAX_WORDS, answer_foreign_call, call_is_indirect, call_symbol,
     fail_foreign, function_name, library_is_static, library_link, library_link_name, library_name,
     library_count, library_is_isolated, library_symbols, result_is_cstr, result_is_cwstr,
-    take_foreign_call, UTF16_UNIT_BYTES
+    take_foreign_call, UTF16_UNIT_BYTES, NativeImport, native_imports
 };
 use self::replay_entry::{drive_unsigned, drive_boolean, drive_word_args};
 pub use self::replay_entry::MAX_REPLAY_SLICE_ELEMENTS;
@@ -89,10 +89,10 @@ pub use self::machine::{
 
 pub use self::task::{
     WRITE_OK, WRITE_NOT_MUTABLE, WRITE_NO_PLACE, float_value, make_data, make_tuple, name_of,
-    push_argument, put_request, put_result, resume_operation, set_effects, text_value,
+    wire_data, push_argument, put_request, put_result, resume_operation, set_effects, text_value,
     write_argument
 };
-pub use self::machine::{Val, int_val, bool_val, unit};
+pub use self::machine::{Val, display, int_val, bool_val, unit};
 pub use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8};
 pub const K_BOOL: u8 = 8;
 
@@ -167,6 +167,85 @@ pub fn unsigned_division_fault(in bytes: Slice[u8], in inputs: Slice[u64]) -> Op
 pub struct RunOutput {
     status: u64,
     message: ChunkSeq[u8]
+}
+
+// Wire carriers accepted by the fuzz service. Keep callers from constructing
+// evaluator handles or passing sequence IDs into another machine.
+pub copy enum ScalarArgument {
+    ArgSigned(i64),
+    ArgUnsigned(u64),
+    ArgWord(u64),
+    ArgByte(u64),
+    ArgBoolean(bool)
+}
+
+pub copy enum ScalarResult {
+    ResultBits(u64),
+    ResultTruth(bool),
+    ResultOther
+}
+
+// Both execution engines return the same wire carriers. A Unit result
+// has a display value but no integer payload in the service protocol.
+pub fn scalar_result(tag: u8, payload: u64) -> ScalarResult {
+    if tag == self::machine::T_BOOL {
+        ScalarResult::ResultTruth(payload != 0)
+    } else if tag == K_I64 || (tag >= K_U8 && tag <= K_U64) {
+        ScalarResult::ResultBits(payload)
+    } else {
+        ScalarResult::ResultOther
+    }
+}
+
+// Evaluate one tool request with a fresh fuel budget and argument frame.
+// The display text and the numeric result come from the same invocation.
+pub fn evaluate_arguments(
+    in bytes: Slice[u8],
+    in args: Slice[ScalarArgument]
+) -> (RunOutput, ScalarResult, u64) {
+    let mut values = ChunkSeq::with_capacity[Val](args.len());
+    for arg in args {
+        values.push(match arg {
+            ScalarArgument::ArgSigned(n) => int_val(K_I64, widen_i128(n)),
+            ScalarArgument::ArgUnsigned(n) => int_val(K_U64, widen_i128(n)),
+            ScalarArgument::ArgWord(n) => int_val(K_U32, widen_i128(n)),
+            ScalarArgument::ArgByte(n) => int_val(K_U8, widen_i128(n)),
+            ScalarArgument::ArgBoolean(b) => bool_val(b),
+        });
+    }
+    evaluate_values(in bytes, in values.as_slice())
+}
+
+// Preserve integer widths in generated property inputs, including narrow
+// signed integers. A fresh frame restores the configured fuel per case.
+pub fn evaluate_values(
+    in bytes: Slice[u8],
+    in values: Slice[Val]
+) -> (RunOutput, ScalarResult, u64) {
+    let mut machine = loaded_machine(in bytes);
+    let budget = machine.fuel;
+    if !machine.declined {
+        clear_entry_arguments(inout machine);
+        for value in values {
+            push_argument(inout machine, value);
+        }
+        self::machine::drive_entry(inout machine);
+    }
+    let status = if machine.declined || machine.foreign_wait {
+        RUN_DECLINED
+    } else if machine.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
+    let value = machine.ret_value;
+    let result = if status == RUN_OK {
+        scalar_result(value.tag, value.payload)
+    } else {
+        ScalarResult::ResultOther
+    };
+    let used = wrapping_sub(budget, machine.fuel);
+    (RunOutput { status: status, message: machine.message }, result, used)
 }
 
 pub fn evaluate(in bytes: Slice[u8]) -> RunOutput {
@@ -351,6 +430,54 @@ pub fn foreign_message(in machine: M) -> ChunkSeq[u8] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
     message.extend(in machine.message.as_slice());
     message
+}
+
+// Marshaling may reject an operation (such as a CPU instruction) or
+// answer it locally (a C string with an interior NUL). A loader is
+// needed only for an actual host call.
+pub fn evaluate_unbound(
+    in bytes: Slice[u8],
+    in libraries: Slice[u64],
+    in refused: Str
+) -> RunOutput {
+    let mut machine = begin_foreign(in bytes, in libraries);
+    while run_foreign(inout machine) == STOP_CALL {
+        let call = take_foreign_call(inout machine);
+        if machine.failed || machine.declined {
+            break;
+        }
+        if !call.refused {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in refused.as_bytes());
+            return RunOutput { status: RUN_DECLINED, message: message };
+        }
+        answer_foreign_call(inout machine, in call);
+        if machine.failed || machine.declined {
+            break;
+        }
+    }
+    foreign_output(in machine)
+}
+
+const FOREIGN_ERROR_PREFIX: Str = "Codegen: ";
+
+pub fn foreign_output(in machine: M) -> RunOutput {
+    let status = if machine.declined {
+        RUN_DECLINED
+    } else if machine.failed {
+        RUN_ERROR
+    } else {
+        RUN_OK
+    };
+    let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if status == RUN_ERROR {
+        // `ForeignChecked::evaluate` shows every failure as `FfiError`'s
+        // `Codegen: <text>`.
+        message.extend(in FOREIGN_ERROR_PREFIX.as_bytes());
+    }
+    let text = foreign_message(in machine);
+    message.extend(in text.as_slice());
+    RunOutput { status: status, message: message }
 }
 
 pub fn run_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {

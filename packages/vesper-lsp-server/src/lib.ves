@@ -4,9 +4,8 @@
 // frame, answers a body the envelope refuses, drops `$/cancelRequest` and
 // client responses, runs the request and notification gates of the session
 // and answers their refusals, and hands every frame that passes them to
-// the checked-document engine seam (`lsp_engine_*` of
-// @vesper/driver-engines, crates/vesper-hybrid/src/lsp_engine.rs), whose
-// frames it writes. The engine is the Rust session until the checker runs in Vesper.
+// the checked-document session. The CLI uses @vesper/lsp-session.
+// The differential harness can run this loop with Rust session callbacks.
 //
 // The loop is single-threaded: each frame is handled before the next is
 // read, so a cancellation only ever names an answered request (which the
@@ -25,7 +24,8 @@ use @vesper/lsp::commands::{
 };
 use @vesper/lsp-features::benchmark::{benchmark_key};
 use @vesper/lsp-proof-run::{run_benchmark};
-use @vesper/lsp-features::json::{put_string as put_json_string};
+use @vesper/lsp-features::json::{put, put_string as put_json_string};
+use @vesper/lsp-features::nav::{put_span_error};
 use @vesper/lsp-features::{
     definition_json, document_symbols_json, workspace_symbol_docs_ok, workspace_symbol_query_ok,
     workspace_symbols_doc
@@ -33,7 +33,7 @@ use @vesper/lsp-features::{
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
     Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
-    observe, stored_version
+    StoreError, committed_text, mirror_checked, observe, observe_checked, stored_version
 };
 use @vesper/driver-engines::{
     lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
@@ -160,6 +160,10 @@ fn no_client(native: bool) -> Client {
     Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native: native }
 }
 
+// Session::accepted reopens the syntax mirrors at this many accepted
+// revisions and whenever any document closes.
+const RESET_REVISIONS: u64 = 64;
+
 // The loop's output and its error text, if it failed.
 struct Server {
     r#out: ChunkSeq[u8],
@@ -167,6 +171,9 @@ struct Server {
     state: u64,
     gate: Gate,
     snapshots: Documents,
+    // Only accepted changes replace the predecessor of a syntax snapshot.
+    predecessors: Documents,
+    accepted_revisions: u64,
     checked_docs: Documents,
     // Set once the engine rejected a document notification: it may still hold
     // a document the mirrors forgot, so the mirrors no longer list its documents.
@@ -311,12 +318,15 @@ fn refuse_request(
 // never receives a response). Gate messages are short ASCII, well inside
 // the 4,096 characters Rust keeps.
 fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
+    log_warning(inout s, in refusal_message(r).as_bytes(), limits)
+}
+
+fn log_warning(inout s: Server, in message: Slice[u8], limits: Plimits) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     let method = "window/logMessage";
     let key_message = "message";
     let key_type = "type";
-    let message = refusal_message(r);
     words.push(Envelope::Notification);
     words.push(0);
     words.push(method.len());
@@ -332,7 +342,7 @@ fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(message.len());
-    pool.extend(in message.as_bytes());
+    pool.extend(in message);
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(key_type.len());
@@ -573,7 +583,11 @@ fn session_answer(
             s.pending_action = Option::Some(env);
             return Next::NextGo;
         }
-        let docs = pack_documents(in s.snapshots);
+        let mut docs = pack_documents(in s.snapshots);
+        if method_is(in s.method.as_slice(), in "vesper/recoveryStatus") {
+            let prior = pack_documents(in s.predecessors);
+            docs.extend(in prior.as_slice());
+        }
         let mut result = ChunkSeq::new[u8]();
         let mut record = ChunkSeq::new[u8]();
         let outcome = lsp_session_request(
@@ -782,11 +796,33 @@ fn is_manifest(in uri: Slice[u8]) -> bool {
     method_is(in uri[wrapping_add(slash, 1)..uri.len()], in MANIFEST_NAME)
 }
 
-// The Vesper session's answer to a document notification that passed the
-// gates (#6625, slice 2b): the mirror takes the change as the store accepts
-// it, and the notification publishes what the Rust session would. A
-// notification the store rejects, a manifest and a document the publish seam
-// declines end the session with its decline.
+fn document_warning(inout s: Server, error: StoreError, limits: Plimits) -> Next {
+    let mut message = ChunkSeq::new[u8]();
+    put(inout message, in "document store ");
+    match error {
+        StoreError::SInvalidLimits => put(inout message, in "InvalidLimits"),
+        StoreError::SInvalidUri => put(inout message, in "InvalidUri"),
+        StoreError::SAlreadyOpen => put(inout message, in "AlreadyOpen"),
+        StoreError::SNotOpen => put(inout message, in "NotOpen"),
+        StoreError::SVersion => put(inout message, in "Version"),
+        StoreError::SDocumentLimit => put(inout message, in "DocumentLimit"),
+        StoreError::STotalLimit => put(inout message, in "TotalLimit"),
+        StoreError::SChangeLimit => put(inout message, in "ChangeLimit"),
+        StoreError::SWorkLimit => put(inout message, in "WorkLimit"),
+        StoreError::SRevisionOverflow => put(inout message, in "RevisionOverflow"),
+        StoreError::SRangeLength => put(inout message, in "RangeLength"),
+        StoreError::SAllocation => put(inout message, in "Allocation"),
+        StoreError::SIndex(reason) => {
+            put(inout message, in "Index(");
+            put_span_error(inout message, reason);
+            put(inout message, in ")");
+        },
+    }
+    log_warning(inout s, in message.as_slice(), limits)
+}
+
+// Only a committed store update can publish diagnostics or change the
+// checked mirror. A rejected edit logs its cause and leaves both intact.
 fn native_document(
     inout s: Server,
     in doc: Doc,
@@ -800,12 +836,47 @@ fn native_document(
     if is_manifest(in uri_bytes.as_slice()) {
         return fail(inout s, in DECLINED);
     }
-    let before = stored_version(in s.snapshots, in doc, in body, env.params);
-    if method_is(in s.method.as_slice(), in "textDocument/didClose") {
-        if before == Option::None {
+    let uri = match String::from_utf8(in uri_bytes.as_slice()) {
+        Option::Some(v) => v,
+        Option::None => return fail(inout s, in DECLINED),
+    };
+    let mut previous = ChunkSeq::new[u8]();
+    let base = if method_is(in s.method.as_slice(), in "textDocument/didChange") {
+        committed_text(in s.snapshots, in uri.as_str(), inout previous)
+    } else {
+        Option::None
+    };
+    if let Option::Some(error) = observe_checked(
+        inout s.snapshots,
+        in s.method.as_slice(),
+        in doc,
+        in body,
+        env.params
+    ) {
+        return document_warning(inout s, error, limits);
+    }
+    let close = method_is(in s.method.as_slice(), in "textDocument/didClose");
+    s.accepted_revisions = wrapping_add(s.accepted_revisions, 1);
+    if close || s.accepted_revisions >= RESET_REVISIONS {
+        s.accepted_revisions = 0;
+        s.predecessors = documents();
+    } else if let Option::Some(prior_version) = base {
+        let prior_text = match String::from_utf8(in previous.as_slice()) {
+            Option::Some(v) => v,
+            Option::None => return fail(inout s, in DECLINED),
+        };
+        if !mirror_checked(
+            inout s.predecessors,
+            in uri.as_str(),
+            prior_version,
+            in prior_text.as_str()
+        ) {
             return fail(inout s, in DECLINED);
         }
-        observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+    } else {
+        forget(inout s.predecessors, in doc, in body, env.params);
+    }
+    if close {
         forget(inout s.checked_docs, in doc, in body, env.params);
         let mut params = ChunkSeq::new[u8]();
         params.extend(in CLOSED_PARAMS_HEAD.as_bytes());
@@ -813,15 +884,7 @@ fn native_document(
         params.push(125);
         return publish(inout s, limits, in params.as_slice());
     }
-    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
-    let opened = method_is(in s.method.as_slice(), in "textDocument/didOpen");
     let after = stored_version(in s.snapshots, in doc, in body, env.params);
-    let sent = int32(in doc, in body, get(in doc, in body, td, in "version"));
-    let moved = if opened {
-        before == Option::None
-    } else {
-        before != after
-    };
     let mut text_bytes = ChunkSeq::new[u8]();
     let mut uri_again = ChunkSeq::new[u8]();
     let found = lookup_text(
@@ -836,13 +899,9 @@ fn native_document(
         Option::Some(v) => v,
         Option::None => return fail(inout s, in DECLINED),
     };
-    if !found || !moved || sent != Option::Some(version) {
+    if !found {
         return fail(inout s, in DECLINED);
     }
-    let uri = match String::from_utf8(in uri_bytes.as_slice()) {
-        Option::Some(v) => v,
-        Option::None => return fail(inout s, in DECLINED),
-    };
     let text = match String::from_utf8(in text_bytes.as_slice()) {
         Option::Some(v) => v,
         Option::None => return fail(inout s, in DECLINED),
@@ -859,7 +918,9 @@ fn native_document(
         return fail(inout s, in DECLINED);
     }
     if ends_with(in params.as_slice(), in CHECKED_PARAMS_END) {
-        observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
+        if !mirror_checked(inout s.checked_docs, in uri.as_str(), version, in text.as_str()) {
+            return fail(inout s, in DECLINED);
+        }
     } else {
         forget(inout s.checked_docs, in doc, in body, env.params);
         // The package loader can overlay one snapshot here. A second
@@ -1136,6 +1197,8 @@ fn serve_stream(
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
+        predecessors: documents(),
+        accepted_revisions: 0,
         checked_docs: documents(),
         mirrors_lost: false,
         hierarchical: false,
@@ -1272,6 +1335,8 @@ pub fn serve_live(
         state: STATE_UNINITIALIZED,
         gate: gate_new(),
         snapshots: documents(),
+        predecessors: documents(),
+        accepted_revisions: 0,
         checked_docs: documents(),
         mirrors_lost: false,
         hierarchical: false,

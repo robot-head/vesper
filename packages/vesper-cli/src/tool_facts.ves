@@ -1,21 +1,13 @@
 // `vesper tool-facts <kind> --source <file> --out <path> [options]` in the
 // Rust-free vesper (#6604, part of #3912): what the tool binaries of
 // crates/vesper-tools and crates/vesper-lint ask the compiler, over a process
-// boundary, as src/tool_facts.rs answers them. The argument layer is the
-// Rust command's, error for error; each kind that has no Vesper engine yet
-// is not here yet (`delegate`).
-//
-// Kinds answered: `publish` (the parse and check error counts, every
-// function's effect instances and the interface JSON the release records),
-// `top` (the same counts, the entry's refusals, and the evaluator's run of a
-// program that has no linear struct to trace), `chroma` and `shot`, and
-// `lint` (the checked facts `vesper lint` analyzes, tool_facts_lint.ves).
+// boundary, as src/tool_facts.rs answers them.
 use @vesper/driver::{Args, args_count, args_new, args_push, eq, parse, parsed_ok};
 use @vesper/driver-front::{error_word, is_failure, text, world_decls};
 use @vesper/driver-front::check::{check};
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::host::{
-    HostSession, dh_close, dh_open, dh_open_args, dh_parsed, dh_run_observed, dh_observed,
+    HostSession, dh_configure_declines, host_session_for, dh_parsed, dh_run_observed, dh_observed,
     dh_observed_truncated, host_session_new
 };
 use @vesper/driver-front::interface::{interface_json};
@@ -33,9 +25,10 @@ use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{checked_all, editor_chroma_facts, editor_hover_of};
 use @vesper/lsp-features::{callout_session};
 use @vesper/loom-calculus::{lock_graph_focus_error};
-use self::tool_facts_doctest::{DoctestOutcome, run_doctest};
+use @vesper/test-engine::doctest::{ExampleResult, example_verdict};
+use self::tool_facts_bench::bench;
+use self::tool_facts_fuzz::serve;
 use self::tool_facts_lint::{lint_facts_document};
-use self::fuzz_serve::{fuzz_serve};
 use @vesper-std/fs::{IoError, read_path, write_path};
 use @vesper-std/process::{monotonic_nanos};
 use self::frontmatter::{starts_with};
@@ -83,7 +76,6 @@ const ARG_FIRST_OPTION: u64 = 2;
 // reads up to 4 MiB).
 const MAX_SOURCE_BYTES: u64 = 4194304;
 // `str::parse::<u64>` messages (`ParseIntError`).
-const PARSE_OK: Str = "";
 const PARSE_EMPTY: Str = "cannot parse integer from empty string";
 const PARSE_INVALID_DIGIT: Str = "invalid digit found in string";
 const PARSE_OVERFLOW: Str = "number too large to fit in target type";
@@ -97,12 +89,11 @@ const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const DOT: u8 = 46;
 
-// Parse and analysis results own their diagnostics. Str views can only
-// be borrowed during the call that materializes the message.
-fn diagnostic_bytes(in message: Str) -> ChunkSeq[u8] {
-    let mut bytes = ChunkSeq::with_capacity[u8](message.len());
-    bytes.extend(in message.as_bytes());
-    bytes
+// A Str is a borrowed view. Results kept past the call own their text.
+fn owned_message(in message: Str) -> ChunkSeq[u8] {
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in message.as_bytes());
+    result
 }
 
 // The outcome of an integer parse: the message of `ParseIntError`, or empty
@@ -115,12 +106,12 @@ struct Parsed {
 // Whether `source` is a number `str::parse::<u64>` accepts; else its error.
 fn parse_u64(in source: Slice[u8]) -> Parsed {
     if source.len() == 0 {
-        return Parsed { message: diagnostic_bytes(in PARSE_EMPTY), value: 0 };
+        return Parsed { message: owned_message(in PARSE_EMPTY), value: 0 };
     }
     let mut start: u64 = 0;
     if byte_at(in source, 0) == SIGN_PLUS {
         if source.len() == 1 {
-            return Parsed { message: diagnostic_bytes(in PARSE_INVALID_DIGIT), value: 0 };
+            return Parsed { message: owned_message(in PARSE_INVALID_DIGIT), value: 0 };
         }
         start = 1;
     }
@@ -128,15 +119,15 @@ fn parse_u64(in source: Slice[u8]) -> Parsed {
     for i in start..source.len() {
         let byte = byte_at(in source, i);
         if byte < DIGIT_ZERO || byte > DIGIT_NINE {
-            return Parsed { message: diagnostic_bytes(in PARSE_INVALID_DIGIT), value: 0 };
+            return Parsed { message: owned_message(in PARSE_INVALID_DIGIT), value: 0 };
         }
         let digit = widen_u64(wrapping_sub(byte, DIGIT_ZERO));
         if value > U64_MAX_TENTH || (value == U64_MAX_TENTH && digit > U64_MAX_LAST_DIGIT) {
-            return Parsed { message: diagnostic_bytes(in PARSE_OVERFLOW), value: 0 };
+            return Parsed { message: owned_message(in PARSE_OVERFLOW), value: 0 };
         }
         value = wrapping_add(wrapping_mul(value, DECIMAL_BASE), digit);
     }
-    Parsed { message: diagnostic_bytes(in PARSE_OK), value }
+    Parsed { message: ChunkSeq::new[u8](), value: value }
 }
 
 // `head`, `middle` and `tail`, as one message.
@@ -215,11 +206,7 @@ fn read_source(in path: Slice[u8], inout source: ChunkSeq[u8]) -> ChunkSeq[u8] e
     } else {
         bytes.len()
     };
-    let valid = {
-        let data = bytes.as_slice();
-        utf8(in data[0..len])
-    };
-    if !valid {
+    if !utf8(in bytes[0..len]) {
         return message_of("", in path, ": stream did not contain valid UTF-8");
     }
     if bytes.len() > MAX_SOURCE_BYTES {
@@ -262,10 +249,7 @@ enum Facts {
 // `publish_facts` of src/tool_facts.rs over the source `source`: the parse
 // and check error counts, else every function's effect instances and the
 // interface export under `package`.
-fn publish(
-    in source: ChunkSeq[u8],
-    in package: Slice[u8]
-) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridDriver]] {
+fn publish(in source: ChunkSeq[u8], in package: Slice[u8]) -> Facts eff [Ffi[StdEnv], Ffi[StdFs]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return Facts::FactsDeclined,
@@ -276,9 +260,7 @@ fn publish(
         return Facts::FactsDocument(count_document(in KIND_PUBLISH, in "syntax_errors", syntax));
     }
     let mut s = host_session_new();
-    if !dh_open(inout s, in "".as_bytes()) {
-        return Facts::FactsDeclined;
-    }
+    dh_configure_declines(inout s);
     let parsed = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
     if is_failure(parsed) {
         return Facts::FactsDeclined;
@@ -322,7 +304,6 @@ fn publish(
     document.extend(in ",\"schema\":".as_bytes());
     json_string(inout document, in SCHEMA.as_bytes());
     document.extend(in "}".as_bytes());
-    dh_close(inout s);
     Facts::FactsDocument(document)
 }
 
@@ -341,14 +322,13 @@ fn refusal(in message: Slice[u8]) -> Facts {
 }
 
 // `top` of src/tool_facts.rs: the parse and check error counts, the entry's
-// refusals, else the facts of one run of `entry` under `fuel`. A program
-// that may declare a linear struct is declined: Rust traces those through
-// the resource observer, which the evaluator does not have.
+// refusals, else the facts of one run of `entry` under `fuel`, including
+// any linear obligations still live when the entry returns.
 fn top(
     in source: ChunkSeq[u8],
     in entry: Slice[u8],
     fuel: u64
-) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let source_text = match String::from_utf8(in source.as_slice()) {
         Option::Some(t) => t,
         Option::None => return Facts::FactsDeclined,
@@ -368,16 +348,12 @@ fn top(
     args_push(inout session_args, in entry);
     args_push(inout session_args, in OPTION_FUEL.as_bytes());
     args_push(inout session_args, in fuel_text.as_slice());
-    if parse(in session_args).status != parsed_ok() {
+    let p = parse(in session_args);
+    if p.status != parsed_ok() {
         return Facts::FactsDeclined;
     }
-    let mut s = host_session_new();
-    if !dh_open_args(inout s, in session_args) {
-        return Facts::FactsDeclined;
-    }
-    let facts = top_in_session(inout s, in source, in words, in entry);
-    dh_close(inout s);
-    facts
+    let mut s = host_session_for(in p.options);
+    top_in_session(inout s, in source, in words, in entry)
 }
 
 fn top_in_session(
@@ -385,7 +361,7 @@ fn top_in_session(
     in source: ChunkSeq[u8],
     in words: ChunkSeq[u64],
     in entry: Slice[u8]
-) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridDriver]] {
+) -> Facts eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let parsed = dh_parsed(inout s, in words.as_slice(), in source.as_slice());
     if is_failure(parsed) {
         return Facts::FactsDeclined;
@@ -408,7 +384,8 @@ fn top_in_session(
     let world = world_of(text(in s));
     let found = function(in world, in entry);
     if is_none(found) {
-        return refusal(in message_of("missing entry function '", in entry, "'").as_slice());
+        let failure = message_of("missing entry function '", in entry, "'");
+        return refusal(in failure.as_slice());
     }
     if param_count(in world, found) != 0 {
         return refusal(in ENTRY_TAKES_ARGUMENTS.as_bytes());
@@ -458,21 +435,14 @@ fn top_in_session(
 // answer yet.
 pub fn run_tool_facts(
     in args: Args
-) -> i64 eff [
-    Ffi[StdFs],
-    Ffi[StdEnv],
-    Ffi[StdProcess],
-    Ffi[HybridDriver],
-    Ffi[CodegenProgress],
-    Fail[PrintFailed]
-] {
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Cranelift], Fail[PrintFailed]] {
     let n = args_count(in args);
     if n <= ARG_KIND {
         return fail(in "tool-facts requires a kind".as_bytes());
     }
     let kind = arg(in args, ARG_KIND);
     // One process for a whole campaign, over the standard streams.
-    let campaign = eq(in kind.as_slice(), in KIND_FUZZ_SERVE);
+    let fuzz = eq(in kind.as_slice(), in KIND_FUZZ_SERVE);
     let mut out_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_out = false;
     let mut source_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -483,6 +453,9 @@ pub fn run_tool_facts(
     let mut has_entry = false;
     let mut fuel: u64 = 0;
     let mut has_fuel = false;
+    let mut steps: u64 = 0;
+    let mut measure = false;
+    let mut asm = false;
     let mut doctest_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_doctest = false;
     let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -495,8 +468,9 @@ pub fn run_tool_facts(
         let option = arg(in args, i);
         let name = option.as_slice();
         i = wrapping_add(i, 1);
-        if campaign && !eq(in name, in OPTION_SOURCE) && !eq(in name, in OPTION_FUEL) {
-            return fail(in message_of("unknown fuzz-serve option '", in name, "'").as_slice());
+        if fuzz && !eq(in name, in OPTION_SOURCE) && !eq(in name, in OPTION_FUEL) {
+            let failure = message_of("unknown fuzz-serve option '", in name, "'");
+            return fail(in failure.as_slice());
         }
         let takes_value = eq(in name, in OPTION_OUT)
             || eq(in name, in OPTION_SOURCE)
@@ -507,15 +481,16 @@ pub fn run_tool_facts(
             || eq(in name, in OPTION_DOCTEST)
             || eq(in name, in OPTION_SPAN);
         if eq(in name, in OPTION_ASM) {
+            asm = true;
             continue;
         }
         if !takes_value {
-            let message = message_of("unknown tool-facts option '", in name, "'");
-            return fail(in message.as_slice());
+            let failure = message_of("unknown tool-facts option '", in name, "'");
+            return fail(in failure.as_slice());
         }
         if i >= n {
-            let message = message_of("", in name, " requires a value");
-            return fail(in message.as_slice());
+            let failure = message_of("", in name, " requires a value");
+            return fail(in failure.as_slice());
         }
         let value = arg(in args, i);
         i = wrapping_add(i, 1);
@@ -541,6 +516,9 @@ pub fn run_tool_facts(
             if eq(in name, in OPTION_FUEL) {
                 fuel = parsed.value;
                 has_fuel = true;
+            } else {
+                steps = parsed.value;
+                measure = true;
             }
         } else if eq(in name, in OPTION_DOCTEST) {
             doctest_path = value;
@@ -548,25 +526,25 @@ pub fn run_tool_facts(
         } else if eq(in name, in OPTION_SPAN) {
             let span = parse_span(in value.as_slice());
             if !span.valid {
-                let message = message_of(
+                let why = message_of(
                     "--span takes <start>..<end>, not '",
                     in value.as_slice(),
                     "'"
                 );
-                return fail(in message.as_slice());
+                return fail(in why.as_slice());
             }
             span_starts.push(span.start);
             span_ends.push(span.end);
         }
     }
-    if campaign {
+    if fuzz {
         if !has_source {
             return fail(in "fuzz-serve requires --source <path>".as_bytes());
         }
         if !has_fuel {
             return fail(in "fuzz-serve requires --fuel <steps>".as_bytes());
         }
-        return fuzz_serve(in source_path.as_slice(), fuel);
+        return serve(in source_path.as_slice(), fuel);
     }
     if !has_out {
         return fail(in "tool-facts requires --out <path>".as_bytes());
@@ -600,41 +578,35 @@ pub fn run_tool_facts(
     } else if eq(in kind.as_slice(), in KIND_CHROMA) {
         chroma(in source)
     } else if eq(in kind.as_slice(), in KIND_SHOT) {
+        let mut doctest: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if has_doctest {
-            let mut doctest_source: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            let doc_unreadable = read_source(in doctest_path.as_slice(), inout doctest_source);
-            if doc_unreadable.len() != 0 {
-                return fail(in doc_unreadable.as_slice());
+            let error = read_source(in doctest_path.as_slice(), inout doctest);
+            if error.len() != 0 {
+                return fail(in error.as_slice());
             }
-            match run_doctest(in doctest_source.as_slice()) {
-                DoctestOutcome::DoctestDeclined => return delegate(),
-                DoctestOutcome::DoctestError(err) => {
-                    let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                    doc.extend(in "{\"doctest_error\":".as_bytes());
-                    json_string(inout doc, in err.as_slice());
-                    facts_header(inout doc, in KIND_SHOT);
-                    Facts::FactsDocument(doc)
-                },
-                DoctestOutcome::DoctestVerdict(passed, verdict_json) => if !passed {
-                    let mut doc: ChunkSeq[u8] = ChunkSeq::new[u8]();
-                    doc.extend(in "{\"doctest\":".as_bytes());
-                    doc.extend(in verdict_json.as_slice());
-                    facts_header(inout doc, in KIND_SHOT);
-                    Facts::FactsDocument(doc)
-                } else {
-                    shot(in source, in span_starts, in span_ends, in verdict_json.as_slice())
-                },
-            }
-        } else {
-            shot(in source, in span_starts, in span_ends, in "".as_bytes())
         }
+        shot(in source, in span_starts, in span_ends, has_doctest, in doctest.as_slice())
+    } else if eq(in kind.as_slice(), in KIND_BENCH) {
+        if !has_entry {
+            return fail(in "bench facts require --entry".as_bytes());
+        }
+        let mut document = ChunkSeq::new[u8]();
+        document.extend(in "{\"schema\":".as_bytes());
+        json_string(inout document, in SCHEMA.as_bytes());
+        document.extend(in ",\"kind\":".as_bytes());
+        json_string(inout document, in KIND_BENCH.as_bytes());
+        match bench(in source.as_slice(), in entry.as_slice(), measure, steps, asm) {
+            Result::Ok(fields) => document.extend(in fields.as_slice()),
+            Result::Err(message) => {
+                document.extend(in ",\"error\":".as_bytes());
+                json_string(inout document, in message.as_slice());
+            },
+        }
+        document.extend(in "}".as_bytes());
+        Facts::FactsDocument(document)
     } else {
-        if known_kind(in kind.as_slice()) {
-            // A kind whose engine is not in Vesper yet.
-            return delegate();
-        }
-        let message = message_of("unknown tool-facts kind '", in kind.as_slice(), "'");
-        return fail(in message.as_slice());
+        let failure = message_of("unknown tool-facts kind '", in kind.as_slice(), "'");
+        return fail(in failure.as_slice());
     };
     match facts {
         Facts::FactsDeclined => delegate(),
@@ -647,18 +619,12 @@ pub fn run_tool_facts(
                 raise(e, _) => error_word(e),
             };
             if failed != 0 {
-                let message = path_error(in out_path.as_slice(), failed);
-                return fail(in message.as_slice());
+                let failure = path_error(in out_path.as_slice(), failed);
+                return fail(in failure.as_slice());
             }
             0
         },
     }
-}
-
-// Whether `kind` is one the Rust command answers (and this build does not
-// yet).
-fn known_kind(in kind: Slice[u8]) -> bool {
-    eq(in kind, in KIND_BENCH)
 }
 
 // Chroma's Tier 1 facts of a snippet that does not parse or check: the
@@ -823,7 +789,7 @@ fn checked_facts(in source: ChunkSeq[u8]) -> Option[ChunkSeq[u8]] {
 // guards, the parse, the AST guards and then the check.
 fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
     if source.len() > CHROMA_MAX_SOURCE_BYTES {
-        return Analysis::AnalysisBudget(diagnostic_bytes(in BUDGET_SOURCE_MESSAGE));
+        return Analysis::AnalysisBudget(owned_message(in BUDGET_SOURCE_MESSAGE));
     }
     if source.len() > CHROMA_SMALL_BYTES {
         return Analysis::AnalysisUnanswered;
@@ -837,7 +803,7 @@ fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
         return Analysis::AnalysisUnanswered;
     }
     if lexical != 0 {
-        return Analysis::AnalysisBudget(diagnostic_bytes(in trip_message(lexical)));
+        return Analysis::AnalysisBudget(owned_message(in trip_message(lexical)));
     }
     let words = parse_for(in text.as_str(), false);
     let syntax = diagnostic_count(in words);
@@ -852,7 +818,7 @@ fn analyze(in source: ChunkSeq[u8], in limits: GuardLimits) -> Analysis {
         return Analysis::AnalysisUnanswered;
     }
     if guarded != 0 {
-        return Analysis::AnalysisBudget(diagnostic_bytes(in trip_message(guarded)));
+        return Analysis::AnalysisBudget(owned_message(in trip_message(guarded)));
     }
     semantic(in text.as_str())
 }
@@ -1077,15 +1043,44 @@ fn put_callout_answers(
     true
 }
 
-// `vesper tool-facts shot`: the Chroma facts, the checker's answer for each
-// callout span in order (`null` when it has none), and the optional doctest
-// verdict when `--doctest` passed.
+// Check the documentation example first. Only a passing verdict goes on
+// to Chroma and the callouts, in order (null when the checker has no answer).
 fn shot(
     in source: ChunkSeq[u8],
     in span_starts: ChunkSeq[u64],
     in span_ends: ChunkSeq[u64],
-    in doctest_json: Slice[u8]
+    has_doctest: bool,
+    in doctest: Slice[u8]
 ) -> Facts {
+    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    document.extend(in "{".as_bytes());
+    if has_doctest {
+        match example_verdict(in doctest) {
+            ExampleResult::ExampleDeclined => return Facts::FactsDeclined,
+            ExampleResult::ExampleError(message) => {
+                document.extend(in "\"doctest_error\":".as_bytes());
+                json_string(inout document, in message.as_slice());
+                facts_header(inout document, in KIND_SHOT);
+                return Facts::FactsDocument(document);
+            },
+            ExampleResult::ExampleVerdict(passed, reasons) => {
+                document.extend(in "\"doctest\":{\"passed\":".as_bytes());
+                if passed {
+                    document.extend(in "true".as_bytes());
+                } else {
+                    document.extend(in "false".as_bytes());
+                }
+                document.extend(in ",\"reasons\":[".as_bytes());
+                document.extend(in reasons.as_slice());
+                document.extend(in "]}".as_bytes());
+                if !passed {
+                    facts_header(inout document, in KIND_SHOT);
+                    return Facts::FactsDocument(document);
+                }
+                document.extend(in ",".as_bytes());
+            },
+        }
+    }
     let analysis = analyze(in source, in hard_limits());
     let mut chroma_json: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut answers: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1162,15 +1157,10 @@ fn shot(
         },
     }
     answers.extend(in "]".as_bytes());
-    let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    document.extend(in "{\"answers\":".as_bytes());
+    document.extend(in "\"answers\":".as_bytes());
     document.extend(in answers.as_slice());
     document.extend(in ",\"chroma\":".as_bytes());
     document.extend(in chroma_json.as_slice());
-    if doctest_json.len() != 0 {
-        document.extend(in ",\"doctest\":".as_bytes());
-        document.extend(in doctest_json);
-    }
     facts_header(inout document, in KIND_SHOT);
     Facts::FactsDocument(document)
 }

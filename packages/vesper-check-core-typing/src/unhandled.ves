@@ -8,7 +8,8 @@ use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::types::{TyKind, Vars, substitute};
 use self::exprs::{
     Ck, Ex, FnSig, Inst, cap_at, effect_decl, function_capability, is_capability_effect,
-    is_handler_request, is_latent_request, lookup_alias, open_type, request_label, same_inst_args
+    is_handler_request, is_latent_request, lookup_alias, open_type, request_label, same_inst_args,
+    check_generic_argument
 };
 use self::opfacts::{op_fails};
 use self::regions::{labeled_region, renamed_label};
@@ -17,7 +18,7 @@ use self::report::{error as report_error, fail};
 
 const ROW_UNHANDLED: Str = "U ";
 // `Checker::valid_effects`' E0400 for an undeclared effect and for an effect
-// given no type arguments.
+// given the wrong number of type arguments.
 const UNKNOWN_EFFECT: Str = "E0400 unknown effect '$n'";
 const EFFECT_ARITY: Str = "E0400 effect '$n' expects $d type arguments";
 // `Checker::require_effect`'s E0401 without and with a labeled request.
@@ -377,12 +378,8 @@ fn bound_row_unported(inout ck: Ck, sig: FnSig, call: Ex, in vars: Vars) {
     }
 }
 
-// `Checker::valid_effects` on a function's declared row: E0400 for an effect
-// the program does not declare, and for an effect given no type arguments
-// where it declares some, both at the function's span `start..end`
-// (`function_body` runs it before the body). Capability effects (and `Isa`)
-// and an instance with arguments of the wrong count have checks of their own
-// that stay declined (`maybe_invalid_instance`).
+// Check declared effect instances before the body while the signature's
+// generic bounds are in scope. Capability effects have separate checks.
 pub fn declared_effect_rows(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
     for i in 0..w(sig.inst_count) {
         let inst = ck.inst(add(w(sig.inst_start), i));
@@ -392,8 +389,18 @@ pub fn declared_effect_rows(inout ck: Ck, sig: FnSig, start: u64, end: u64) {
         let decl = effect_decl(in ck, inst.name);
         if decl.name == NO_NAME {
             fail(inout ck, UNKNOWN_EFFECT, w(inst.name), 0, 0, start, end);
-        } else if decl.generic_count != 0 && inst.arg_count == 0 {
+            continue;
+        }
+        if decl.generic_count != inst.arg_count {
             fail(inout ck, EFFECT_ARITY, w(inst.name), w(decl.generic_count), 0, start, end);
+        }
+        for j in 0..w(inst.arg_count) {
+            if j >= w(decl.generic_count) {
+                break;
+            }
+            let generic = ck.gen(add(w(decl.generic_start), j));
+            let argument = u32_at(in ck.inst_args, add(w(inst.arg_start), j));
+            check_generic_argument(inout ck, generic, argument, start, end);
         }
     }
 }
@@ -555,8 +562,8 @@ pub fn declares_fail(inout ck: Ck, in error: Str) -> bool {
 // Whether the span `start..end` is inside a closure or the body of a
 // handler, where `failure_effects` requires its failure.
 pub fn followed(in ck: Ck, start: u64, end: u64) -> bool {
-    for i in 0..ck.exs.len() {
-        let ex = ck.ex(n32(i));
+    for i in 0..ck.failure_scopes.len() {
+        let ex = ck.ex(u32_at(in ck.failure_scopes, i));
         let around = if ex.kind == E_CLOSURE {
             ex
         } else if ex.kind == E_HANDLE {

@@ -18,23 +18,23 @@
 // crates/vesper-codegen-swap-test/tests/self_host_freestanding_runtime.rs.
 
 use @vesper/cranelift::{
-    Block, DataId, FuncId, SigId, Value, append_block_param,
-    append_block_params_for_function_params, block_param, builder_new, call_conv_default, cc_eq,
-    cc_sge, cc_slt, cc_ult, create_block, create_stack_slot, data_align, data_data_addr,
-    data_define, data_free, data_new, declare_data, declare_function, define_data, define_function,
-    import_data_colocated, import_function, ins_band_imm, ins_brif, ins_brif0, ins_call, ins_iadd,
-    ins_iadd_imm, ins_iconst, ins_icmp, ins_icmp_imm, ins_imul, ins_imul_imm, ins_ineg, ins_isub,
-    ins_istore32, ins_istore8, ins_jump, ins_jump0, ins_load, ins_return, ins_select,
-    ins_stack_addr, ins_store, ins_symbol_value, ins_trap, ins_udiv, ins_uload32, ins_uload8,
-    ins_ushr, inst_result, linkage_export, linkage_import, linkage_local, mem_trusted, module_clif,
-    module_error_text, module_finish, module_free, module_keep_clif, module_last_traps, module_new,
-    new_error_text, object_bytes, seal_all_blocks, set_func_name, sig_new, sig_param, sig_return,
-    switch_to_block, trap_user, ty_i64, vals1, vals2, vals3
+    MachineDefinition, read_definition, func_word, Block, DataId, FuncId, SigId, Value,
+    append_block_param, append_block_params_for_function_params, block_param, builder_new,
+    call_conv_default, cc_eq, cc_sge, cc_slt, cc_ult, create_block, create_stack_slot, data_align,
+    data_data_addr, data_define, data_free, data_new, declare_data, declare_function, define_data,
+    define_function, import_data_colocated, import_function, ins_band_imm, ins_brif, ins_brif0,
+    ins_call, ins_iadd, ins_iadd_imm, ins_iconst, ins_icmp, ins_icmp_imm, ins_imul, ins_imul_imm,
+    ins_ineg, ins_isub, ins_istore32, ins_istore8, ins_jump, ins_jump0, ins_load, ins_return,
+    ins_select, ins_stack_addr, ins_store, ins_symbol_value, ins_trap, ins_udiv, ins_uload32,
+    ins_uload8, ins_ushr, inst_result, linkage_export, linkage_import, linkage_local, mem_trusted,
+    module_clif, module_error_text, module_finish, module_free, module_keep_clif, module_last_traps,
+    module_new, new_error_text, object_bytes, seal_all_blocks, set_func_name, sig_new, sig_param,
+    sig_return, switch_to_block, trap_user, ty_i64, vals1, vals2, vals3
 };
 
 // `super::ABORT_TRAP_BASE`: the first user trap code of the runtime's
 // unhandled-failure aborts.
-const ABORT_TRAP_BASE: u32 = 16;
+pub const ABORT_TRAP_BASE: u32 = 16;
 // `super::EXIT_ABORT` and `super::EXIT_EXCEPTION`.
 const EXIT_ABORT: i64 = 3;
 const EXIT_EXCEPTION: i64 = 4;
@@ -46,11 +46,14 @@ const RUNTIME_NAMESPACE: u64 = 1;
 const STUB_NAMESPACE: u64 = 2;
 
 // Result kinds (`ResultKind`) of the request.
-const KIND_SIGNED: u64 = 0;
-const KIND_UNSIGNED: u64 = 1;
-const KIND_BOOL: u64 = 2;
+pub const KIND_SIGNED: u64 = 0;
+pub const KIND_UNSIGNED: u64 = 1;
+pub const KIND_BOOL: u64 = 2;
+pub const KIND_UNIT: u64 = 3;
+pub const MAIN_SYMBOL: Str = "vesper_freestanding_main";
 // UART kinds (`Uart`): NS16550 and PL011.
-const UART_NS16550: u64 = 0;
+pub const UART_NS16550: u64 = 0;
+pub const UART_PL011: u64 = 1;
 // Targets: 0 is riscv64imac, 1 is aarch64.
 const TARGET_RISCV: u64 = 0;
 const RUNTIME_FUNCTIONS: u64 = 6;
@@ -333,6 +336,24 @@ fn ret(inout builder: Builder) eff [Ffi[Cranelift]] {
     ins_return(inout builder, in none.as_slice());
 }
 
+pub struct RuntimeReadback {
+    pub measure: bool,
+    pub entry_id: u64,
+    pub exit_id: u64,
+    pub functions: ChunkSeq[MachineDefinition],
+    records: ChunkSeq[u8]
+}
+
+pub fn runtime_readback(measure: bool) -> RuntimeReadback {
+    RuntimeReadback {
+        measure: measure,
+        entry_id: 0,
+        exit_id: 0,
+        functions: ChunkSeq::new[MachineDefinition](),
+        records: ChunkSeq::new[u8]()
+    }
+}
+
 // Seal, define, and record the function's trap records in `traps`:
 // `(offset, TrapCode::as_raw)` pairs after its object symbol. False if it failed.
 fn finish_runtime_function(
@@ -340,18 +361,21 @@ fn finish_runtime_function(
     sink builder: Builder,
     id: FuncId,
     in symbol: Slice[u8],
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = builder;
     seal_all_blocks(inout builder);
     if !define_function(inout module, id, sink builder) {
         return false;
     }
+    if traps.measure {
+        traps.functions.push(read_definition(in module, id));
+    }
     let records = module_last_traps(in module);
-    put_str(inout traps, in symbol);
-    push64(inout traps, records.len() / 2);
+    put_str(inout traps.records, in symbol);
+    push64(inout traps.records, records.len() / 2);
     for i in 0..records.len() {
-        push64(inout traps, word_of(in records, i));
+        push64(inout traps.records, word_of(in records, i));
     }
     true
 }
@@ -381,7 +405,7 @@ fn build_putc(
     ids: Ids,
     uart: u64,
     base: u64,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_one_arg) {
         Option::Some(builder) => builder,
@@ -424,7 +448,7 @@ fn build_putc(
 fn build_puts(
     inout module: Module,
     ids: Ids,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_two_args) {
         Option::Some(builder) => builder,
@@ -465,7 +489,7 @@ fn build_puts(
 fn build_put_udec(
     inout module: Module,
     ids: Ids,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_one_arg) {
         Option::Some(builder) => builder,
@@ -519,7 +543,7 @@ fn build_put_udec(
 fn build_put_hex(
     inout module: Module,
     ids: Ids,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_one_arg) {
         Option::Some(builder) => builder,
@@ -575,7 +599,7 @@ fn build_main(
     ids: Ids,
     in spec: Spec,
     strings: MainStrings,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_no_args) {
         Option::Some(builder) => builder,
@@ -698,7 +722,7 @@ fn build_trap(
     inout module: Module,
     ids: Ids,
     strings: TrapStrings,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let mut builder = match builder_new(in module, ids.sig_three_args) {
         Option::Some(builder) => builder,
@@ -842,7 +866,7 @@ fn emit(
     inout module: Module,
     in req: Slice[u8],
     in spec: Spec,
-    inout traps: ChunkSeq[u8]
+    inout traps: RuntimeReadback
 ) -> bool eff [Ffi[Cranelift]] {
     let sig_one_arg = sig(inout module, 1, 0);
     let sig_two_args = sig(inout module, 2, 0);
@@ -888,7 +912,7 @@ fn emit(
     );
     let main = declare_function(
         inout module,
-        in "vesper_freestanding_main".as_bytes(),
+        in MAIN_SYMBOL.as_bytes(),
         linkage_export(),
         sig_no_args
     );
@@ -898,6 +922,8 @@ fn emit(
         linkage_export(),
         sig_three_args
     );
+    traps.entry_id = func_word(entry);
+    traps.exit_id = func_word(exit);
     let ids = Ids {
         putc: putc,
         puts: puts,
@@ -985,7 +1011,7 @@ fn emit(
     build_trap(inout module, ids, trap_strings, inout traps)
 }
 
-fn isa_flags(target: u64) -> ChunkSeq[u8] {
+pub fn isa_flags(target: u64) -> ChunkSeq[u8] {
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
     // `vesper_silicon::stack::target_isa_with`: the ISA Silicon measures.
     flags.extend(
@@ -996,7 +1022,6 @@ fn isa_flags(target: u64) -> ChunkSeq[u8] {
         // `FreestandingTarget::isa_flags`.
         flags.extend(in ";has_zca=true;has_zcd=false".as_bytes());
     }
-    flags.extend(in TRAP_DEFINITION_READBACK.as_bytes());
     flags
 }
 
@@ -1005,6 +1030,14 @@ fn isa_flags(target: u64) -> ChunkSeq[u8] {
 // pairs, then Silicon's names of main, trap and exit; or status 1 and the
 // error.
 pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
+    let mut traps = runtime_readback(false);
+    runtime_with_readback(in req, inout traps)
+}
+
+pub fn runtime_with_readback(
+    in req: Slice[u8],
+    inout traps: RuntimeReadback
+) -> ChunkSeq[u8] eff [Ffi[Cranelift]] {
     let mut cursor = Reader { pos: 0, bad: false };
     let spec = read_spec(in req, inout cursor);
     let request_flags = if cursor.pos < req.len() {
@@ -1021,7 +1054,10 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelif
     } else {
         "aarch64"
     };
-    let flags = isa_flags(spec.target);
+    let mut flags = isa_flags(spec.target);
+    if !traps.measure {
+        flags.extend(in TRAP_DEFINITION_READBACK.as_bytes());
+    }
     let mut module = match module_new(
         in triple.as_bytes(),
         in flags.as_slice(),
@@ -1036,7 +1072,6 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Cranelif
     if emit_clif {
         module_keep_clif(inout module, true);
     }
-    let mut traps: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !emit(inout module, in req, in spec, inout traps) {
         let message = module_error_text(in module);
         module_free(sink module);

@@ -47,7 +47,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
-use @vesper/codegen-calls::instances::{contains_function};
+use @vesper/codegen-calls::instances::{Syms, contains_function, inline_handler_effects, syms_new};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use super::{
@@ -11022,10 +11022,10 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
-// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
-// `Fail[E]` beside a capability effect that takes an argument. Read from
-// the row alone, so that marking every function interns no type.
-fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+// Expand a graph with bare lexical effects at its handler, or a
+// Fail[E] alongside a capability effect with an argument. This only
+// selects candidate graphs. body_header_effects checks the scope.
+fn inline_effect_row(in program: Program, in ctx: Ctx, keys: Syms, ops: Ops, f: FnRow) -> bool {
     let mut i = f.ha;
     let np = program.op(i);
     i = inc(i);
@@ -11036,7 +11036,11 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
         i = add(i, 3);
     }
     let effects = n32(program.op(inc(i)));
-    let row = ctx.types.row(ctx.types.node(effects).r2);
+    let row_id = ctx.types.node(effects).r2;
+    if inline_handler_effects(in ctx.types, in ctx.names, keys, row_id) {
+        return true;
+    }
+    let row = ctx.types.row(row_id);
     if row.tail != 0 {
         return false;
     }
@@ -11116,15 +11120,16 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
     rows
 }
 
-// `Gen::inline_by_name`: each function whose row `native::inline_fail_row`
+// `Gen::inline_by_name`: each function whose row `inline_effect_row`
 // or `inline_function_param` names, by the name it is called by (#5717).
 // Listed over the program as read, with the nested calls
 // (`nested_entries_of`).
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let keys = syms_new(inout ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_fail_row(in program, in ctx, ops, f)
+        if inline_effect_row(in program, in ctx, keys, ops, f)
             || inline_function_param(in program, inout ctx, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));

@@ -1,0 +1,253 @@
+// Keep source locations from the verdict pass. Both command formats and
+// the shot verdict read the same checked examples, in fence order.
+use @vesper/cli-commands::{json_bool, json_key, json_string};
+use @vesper/test-runner::report::{doc_text};
+use @vesper/test-runner::util::{push_decimal};
+use super::words::{cursor_new, next_text, put_flag, put_text, put_word, status_error};
+
+pub struct Located {
+    pub code: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub column: u64,
+}
+
+pub struct Example {
+    pub start: u64,
+    pub line: u64,
+    pub column: u64,
+    pub expected: ChunkSeq[u8],
+    pub entry: ChunkSeq[u8],
+    pub diagnostics: ChunkSeq[Located],
+    pub passed: bool,
+    pub message: ChunkSeq[u8],
+    pub result: ChunkSeq[u8],
+    pub executed: bool,
+    pub jit: bool,
+    pub fallback: ChunkSeq[u8],
+    pub simulation: ChunkSeq[u8],
+}
+
+// A probe compiles but never runs. A nonempty entry set belongs to a
+// single finalized module. Per-file reports in a joint run carry no batch.
+pub copy struct BatchSummary {
+    pub probes: u64,
+    pub entries: u64,
+    pub functions: u64,
+    pub runs: u64,
+    pub work: u64,
+}
+
+pub fn no_batch() -> BatchSummary {
+    BatchSummary { probes: 0, entries: 0, functions: 0, runs: 0, work: 0 }
+}
+
+pub fn render_batch(inout buf: ChunkSeq[u8], b: BatchSummary) {
+    if b.entries == 0 {
+        buf.extend(in "null".as_bytes());
+        return;
+    }
+    buf.extend(in "{".as_bytes());
+    json_key(inout buf, in "compilation_count", true);
+    push_decimal(inout buf, 1);
+    json_key(inout buf, in "defined_functions", false);
+    push_decimal(inout buf, b.functions);
+    json_key(inout buf, in "entry_count", false);
+    push_decimal(inout buf, b.entries);
+    json_key(inout buf, in "max_entry_work", false);
+    push_decimal(inout buf, b.work);
+    json_key(inout buf, in "module_count", false);
+    push_decimal(inout buf, 1);
+    json_key(inout buf, in "runs", false);
+    push_decimal(inout buf, b.runs);
+    buf.extend(in "}".as_bytes());
+}
+
+pub struct Report {
+    pub batch: BatchSummary,
+    pub base: ChunkSeq[Located],
+    pub examples: ChunkSeq[Example],
+}
+
+pub enum DocRun {
+    DocReported(Report),
+    DocError(ChunkSeq[u8]),
+    DocDeclined,
+}
+
+pub fn empty_report() -> Report {
+    Report { batch: no_batch(), base: ChunkSeq::new[Located](), examples: ChunkSeq::new[Example]() }
+}
+
+pub fn passed(in r: Report) -> bool {
+    if r.base.len() != 0 {
+        return false;
+    }
+    for i in 0..r.examples.len() {
+        match r.examples.try_get(i) {
+            Option::Some(x) => {
+                if !x.passed {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn put_diags(inout input: ChunkSeq[u8], in rows: ChunkSeq[Located]) {
+    put_word(inout input, rows.len());
+    for i in 0..rows.len() {
+        if let Option::Some(d) = rows.try_get(i) {
+            put_word(inout input, d.line);
+            put_word(inout input, d.column);
+            put_text(inout input, in d.code.as_slice());
+            put_text(inout input, in d.message.as_slice());
+        }
+    }
+}
+
+pub fn render_text(in file: Slice[u8], in r: Report) -> ChunkSeq[u8] {
+    let mut input = ChunkSeq::new[u8]();
+    put_text(inout input, in file);
+    put_diags(inout input, in r.base);
+    put_word(inout input, r.examples.len());
+    for i in 0..r.examples.len() {
+        if let Option::Some(x) = r.examples.try_get(i) {
+            put_word(inout input, i);
+            put_word(inout input, x.line);
+            put_word(inout input, x.column);
+            put_flag(inout input, x.passed);
+            put_text(inout input, in x.message.as_slice());
+            put_flag(inout input, x.result.len() != 0);
+            if x.result.len() != 0 {
+                put_text(inout input, in x.result.as_slice());
+            }
+            put_diags(inout input, in x.diagnostics);
+        }
+    }
+    let mut c = cursor_new(doc_text(in input.as_slice()));
+    match status_error(inout c) {
+        Option::Some(message) => message,
+        Option::None => next_text(inout c),
+    }
+}
+
+fn optional(inout buf: ChunkSeq[u8], in value: Slice[u8]) {
+    if value.len() == 0 {
+        buf.extend(in "null".as_bytes());
+    } else {
+        json_string(inout buf, in value);
+    }
+}
+
+fn diagnostics(inout buf: ChunkSeq[u8], in rows: ChunkSeq[Located]) {
+    buf.extend(in "[".as_bytes());
+    for i in 0..rows.len() {
+        if let Option::Some(d) = rows.try_get(i) {
+            if i != 0 {
+                buf.extend(in ",".as_bytes());
+            }
+            buf.extend(in "{".as_bytes());
+            json_key(inout buf, in "byte_end", true);
+            push_decimal(inout buf, d.end);
+            json_key(inout buf, in "byte_start", false);
+            push_decimal(inout buf, d.start);
+            json_key(inout buf, in "code", false);
+            json_string(inout buf, in d.code.as_slice());
+            json_key(inout buf, in "column", false);
+            push_decimal(inout buf, d.column);
+            json_key(inout buf, in "line", false);
+            push_decimal(inout buf, d.line);
+            json_key(inout buf, in "message", false);
+            json_string(inout buf, in d.message.as_slice());
+            buf.extend(in "}".as_bytes());
+        }
+    }
+    buf.extend(in "]".as_bytes());
+}
+
+fn example_json(inout buf: ChunkSeq[u8], index: u64, in x: Example) {
+    buf.extend(in "{".as_bytes());
+    json_key(inout buf, in "byte_start", true);
+    push_decimal(inout buf, x.start);
+    json_key(inout buf, in "column", false);
+    push_decimal(inout buf, x.column);
+    json_key(inout buf, in "diagnostics", false);
+    diagnostics(inout buf, in x.diagnostics);
+    if x.executed {
+        json_key(inout buf, in "engine", false);
+        if x.simulation.len() != 0 {
+            json_string(inout buf, in "simpulse_evaluator".as_bytes());
+        } else if x.jit {
+            json_string(inout buf, in "jit".as_bytes());
+        } else {
+            json_string(inout buf, in "evaluator".as_bytes());
+        }
+    }
+    json_key(inout buf, in "entry", false);
+    optional(inout buf, in x.entry.as_slice());
+    json_key(inout buf, in "expected_code", false);
+    optional(inout buf, in x.expected.as_slice());
+    if x.fallback.len() != 0 {
+        json_key(inout buf, in "fallback_reason", false);
+        json_string(inout buf, in x.fallback.as_slice());
+    }
+    json_key(inout buf, in "index", false);
+    push_decimal(inout buf, index);
+    json_key(inout buf, in "line", false);
+    push_decimal(inout buf, x.line);
+    json_key(inout buf, in "message", false);
+    json_string(inout buf, in x.message.as_slice());
+    json_key(inout buf, in "passed", false);
+    json_bool(inout buf, x.passed);
+    json_key(inout buf, in "result", false);
+    optional(inout buf, in x.result.as_slice());
+    if x.simulation.len() != 0 {
+        json_key(inout buf, in "simulation", false);
+        buf.extend(in x.simulation.as_slice());
+    }
+    buf.extend(in "}".as_bytes());
+}
+
+pub fn render_json(inout buf: ChunkSeq[u8], in r: Report) {
+    buf.extend(in "{".as_bytes());
+    json_key(inout buf, in "base_diagnostics", true);
+    diagnostics(inout buf, in r.base);
+    let mut evaluated: u64 = 0;
+    let mut native: u64 = 0;
+    for i in 0..r.examples.len() {
+        if let Option::Some(x) = r.examples.try_get(i) {
+            if x.jit {
+                native = wrapping_add(native, 1);
+            } else if x.executed && x.simulation.len() == 0 {
+                evaluated = wrapping_add(evaluated, 1);
+            }
+        }
+    }
+    json_key(inout buf, in "batch", false);
+    render_batch(inout buf, r.batch);
+    json_key(inout buf, in "coverage_probes", false);
+    push_decimal(inout buf, r.batch.probes);
+    json_key(inout buf, in "evaluator_examples", false);
+    push_decimal(inout buf, evaluated);
+    json_key(inout buf, in "examples", false);
+    buf.extend(in "[".as_bytes());
+    for i in 0..r.examples.len() {
+        if let Option::Some(x) = r.examples.try_get(i) {
+            if i != 0 {
+                buf.extend(in ",".as_bytes());
+            }
+            example_json(inout buf, i, in x);
+        }
+    }
+    buf.extend(in "]".as_bytes());
+    json_key(inout buf, in "jit_examples", false);
+    push_decimal(inout buf, native);
+    json_key(inout buf, in "passed", false);
+    json_bool(inout buf, passed(in r));
+    buf.extend(in "}".as_bytes());
+}

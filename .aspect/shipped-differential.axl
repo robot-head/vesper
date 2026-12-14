@@ -8,6 +8,13 @@ _HELLO_EXIT = 42
 _DIAGNOSTIC_EXIT = 1
 _PROGRAM = "hello"
 _INPUT = "package"
+_VERIFIED_FIXTURES = "tests/fixtures/verified_codegen"
+_VERIFIED_TARGETS = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "riscv64gc-unknown-linux-gnu",
+]
+_MIN_VERIFIED_FIXTURES = 21
 
 def _observe(ctx, binary, args, cwd):
     result = command(ctx, binary, args, cwd, {"VESPER_BUILD_UI": "simple"}).stdout("piped").stderr("piped").spawn().wait_with_output()
@@ -31,6 +38,41 @@ def _answers(ctx, binary, root):
         ("run built executable", _HELLO_EXIT, executed),
     ]
 
+def _verified(ctx, reference, candidate, root):
+    fixtures = root_path(root, _VERIFIED_FIXTURES)
+    sources = sorted([entry.path.rsplit("/", 1)[-1] for entry in ctx.std.fs.read_dir(fixtures) if entry.is_file and entry.path.endswith(".ves")])
+    if len(sources) < _MIN_VERIFIED_FIXTURES:
+        fail("Incomplete verified-codegen corpus in " + fixtures)
+    old_dir = scratch_dir(ctx, "vesper-verified-ref-")
+    new_dir = scratch_dir(ctx, "vesper-verified-cli-")
+    differences = 0
+    cases = 0
+    for target in _VERIFIED_TARGETS:
+        for flags in [[], ["--no-opt"]]:
+            for source in sources:
+                # Distinct paths prevent an earlier build from satisfying a
+                # later case. Both compilers print the same relative name.
+                output = target + ("-plain-" if flags else "-") + source + ".elf"
+                args = ["build", root_path(fixtures, source), "--codegen", "verified", "--target", target] + flags + ["-o", output]
+                old = _observe(ctx, reference, args, old_dir)
+                new = _observe(ctx, candidate, args, new_dir)
+                cases += 1
+                if old[0] != 0 or old != new:
+                    ctx.std.io.stderr.write("%s: reference %r, candidate %r\n" % (output, old, new))
+                    differences += 1
+                    continue
+                left = root_path(old_dir, output)
+                right = root_path(new_dir, output)
+                if not ctx.std.fs.exists(left) or not ctx.std.fs.exists(right):
+                    ctx.std.io.stderr.write("%s: missing verified executable\n" % output)
+                    differences += 1
+                    continue
+                expected = ctx.std.fs.open(left).read()
+                if not expected or expected != ctx.std.fs.open(right).read():
+                    ctx.std.io.stderr.write("%s: verified executable bytes differ or are empty\n" % output)
+                    differences += 1
+    return (differences, cases)
+
 def _differential(ctx: TaskContext) -> int:
     if len(ctx.args.tool_args) != 2:
         ctx.std.process.exit(2, "supply the reference and candidate executable paths")
@@ -43,7 +85,9 @@ def _differential(ctx: TaskContext) -> int:
         if old == None or old[0] != expected or old != new:
             ctx.std.io.stderr.write("%s: expected exit %d; reference %r; candidate %r\n" % (name, expected, old, new))
             differences += 1
-    ctx.std.io.stdout.write("flip-gate differential differences=%d cases=%d\n" % (differences, len(reference_answers)))
+    verified_diffs, verified_cases = _verified(ctx, reference, candidate, root)
+    differences += verified_diffs
+    ctx.std.io.stdout.write("flip-gate differential differences=%d cases=%d\n" % (differences, len(reference_answers) + verified_cases))
     return 1 if differences else 0
 
 shipped_differential = task(

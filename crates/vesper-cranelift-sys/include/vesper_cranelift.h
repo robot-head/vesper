@@ -131,6 +131,7 @@ uint32_t vcl_emit(vcl_builder *b, const uint64_t *code, size_t code_len, uint32_
 vcl_module *vcl_jit_module_new(const uint8_t *flags, size_t flags_len, const uint8_t *symbols, size_t symbols_len, const uint64_t *addrs, size_t addrs_len);
 uint32_t vcl_module_finalize(vcl_module *m);
 uint64_t vcl_function_address(vcl_module *m, uint32_t func);
+uint64_t vcl_jit_words(vcl_module *m, bool write, uint64_t *words, size_t len);
 uint32_t vcl_jit_invoke_scalar(vcl_module *m, uint32_t func, uint32_t ty, uint64_t *out, size_t out_len);
 uint32_t vcl_define_trampoline(vcl_module *m, uint32_t target, uint64_t key, uint32_t sig);
 uint32_t vcl_module_function_count(const vcl_module *m);
@@ -208,7 +209,8 @@ uint32_t vcl_has_x86_pshufb_lowering(const vcl_module *m);
 uint32_t vcl_isa_profile_enabled(const vcl_module *m, uint32_t profile);
 
 /* The CLIF seam (#2606): a finalized builder's function as the words of
-   clif_words.rs, and edit scripts replayed on it. Flags: 1 simd, 2 shapes. */
+   clif_words.rs, and edit scripts replayed on it. Flags: 1 simd, 2 shapes, or 4 alone for
+   the VCLFACT1 verification snapshot (verification.rs). */
 uint32_t vcl_builder_finalize(vcl_builder *b);
 uint64_t vcl_function_words(vcl_builder *b, uint32_t flags, uint32_t ptr_ty, uint64_t offset, uint8_t *out, size_t out_len);
 uint64_t vcl_builder_freshness_words(vcl_builder *b, uint32_t ctx, uint32_t park, uint64_t offset, uint8_t *out, size_t out_len);

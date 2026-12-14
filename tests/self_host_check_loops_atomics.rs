@@ -1080,6 +1080,18 @@ fn atomic_sources() -> Vec<(String, String)> {
             "effect Log { fn log(x: u64); }\nfn body(in s: Shared, i: u64) eff [Log] { Log::log(i) }\nfn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, body); 0 }",
         ),
         (
+            "forward worker signature",
+            "fn main() -> u64 { let s = Shared { hits: Atomic::new(0) }; parallel_for(in s, 8, worker); 0 }\nfn worker(inout s: Shared, i: u64) { }",
+        ),
+        (
+            "later worker declaration",
+            "fn main() -> u64 { parallel_for(1) }\nfn parallel_for(n: u64) -> u64 { n }",
+        ),
+        (
+            "later atomic declaration",
+            "fn main() -> u64 { let a = Atomic { x: 1 }; a.x }\nstruct Atomic { x: u64 }",
+        ),
+        (
             "no workers",
             "fn parallel_for(n: u64) -> u64 { n }\nfn main() -> u64 { parallel_for(1) }",
         ),
@@ -1202,20 +1214,15 @@ fn atomics_rules_match_rust() {
                 }
             }
         };
-    let mut cases: Vec<(String, Module, World)> = vec![];
-    for (name, src) in atomic_sources() {
-        let m = source_module(&src);
-        let c = vesper::check::check(&m);
-        cases.push((name, m, c.world));
-    }
-    for c in corpus() {
-        cases.push((c.name.clone(), c.module.clone(), c.world.clone()));
-    }
-    for (name, m, w) in &cases {
+    // Check and release each package before loading the next. Cloning
+    // the entire corpus alongside its original worlds exceeds 16 GiB.
+    let mut fired = 0;
+    let mut check_case = |name: &str, m: &Module, w: &World| {
+        fired += vesper::atomics::check_world(w).len();
         let program = lower(w);
         compare(name, m, w, program.as_ref());
         if !(w.atomic_prelude || w.workers_prelude) {
-            continue;
+            return;
         }
         if let Some(p) = &program {
             compare(&format!("{name}#cell"), m, w, Some(&cell_mutant(w, p)));
@@ -1223,13 +1230,14 @@ fn atomics_rules_match_rust() {
         for k in 1..=8 {
             compare(&format!("{name}#m{k}"), m, &atomic_mutant(w, k), None);
         }
+    };
+    for (name, src) in atomic_sources() {
+        let module = source_module(&src);
+        check_case(&name, &module, &vesper::check::check(&module).world);
     }
+    for_each_corpus_case(|_, c| check_case(&c.name, &c.module, &c.world));
     eprintln!("atomics: {bad} of {worlds} worlds differ ({lines} lines)");
     assert_eq!(bad, 0);
-    let fired = cases
-        .iter()
-        .map(|(_, _, w)| vesper::atomics::check_world(w).len())
-        .sum::<usize>();
     assert!(
         fired > 100,
         "the generated programs must make the rules fire: {fired}"

@@ -33,7 +33,7 @@ use @vesper/check-collect::{
     name_is, name_text, norm_of, region_active, shift_of, sorted_keys, source_name, word32
 };
 use @vesper/check-collect::codes::{I_ADT, I_CONFORMANCE, I_EFFECT, I_TRAIT};
-use @vesper/check-data::util::{put_text_words};
+use @vesper/check-data::util::{put_text_words, stage2_heap_mark, stage2_heap_reset};
 use @vesper/check-data::names::{
     OUT_INITIALIZE, GENERATOR_FRAME_PREFIX, GENERATOR_STEP_SUFFIX, GENERATOR_SUSPEND_WORD,
     RECEIVER_MARKER_PREFIX, REGION_DEREF_WORD, OUTPUT_PROBE_WORD, OUTPUT_PROBE, region_handle_name
@@ -1627,6 +1627,29 @@ fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
     true
 }
 
+// fn_span widens two u32 offsets after applying the shift. Ignore absent
+// and empty spans before packing, so a generated body's span is counted
+// exactly like any other. Both callers retain the world table's ordering.
+const SPAN_OFFSET_BITS: u32 = 32;
+
+fn span_counts(in starts: ChunkSeq[u64], in ends: ChunkSeq[u64]) -> FlatTable[u64, u64] {
+    let mut counts = flat_table_new[u64, u64]();
+    for i in 0..starts.len() {
+        let start = u64_of(in starts, i);
+        let end = u64_of(in ends, i);
+        if start != NONE64 && start < end {
+            let key = (start << SPAN_OFFSET_BITS) | end;
+            let previous = counts.get(key).unwrap_or(0);
+            let _ = counts.insert(key, wrapping_add(previous, 1));
+        }
+    }
+    counts
+}
+
+fn shared_span(in counts: FlatTable[u64, u64], start: u64, end: u64) -> bool {
+    counts.get((start << SPAN_OFFSET_BITS) | end).unwrap_or(0) > 1
+}
+
 // The lowered generators' glue: the constructors and stream conformances that
 // share a generator's span with its frame's `next`. Core typing checks no body
 // of theirs (nothing of the program is in them, see `generator_step`), so the
@@ -1634,6 +1657,7 @@ fn has_name_suffix(in name: Slice[u8], in suffix: Str) -> bool {
 // bodies dropped is the one the post-checks see: the glue is generated code, and
 // the generator's own body, in `next`, stays. True when the module has generators.
 pub fn without_generated_bodies(inout module: Ast) -> bool {
+    let scan = stage2_heap_mark();
     let w = checked_collected_of(in module);
     let functions = sorted_keys(in w.c.functions);
     let mut starts = ChunkSeq::new[u64]();
@@ -1650,8 +1674,14 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
         }
     }
     if !stepped {
+        // No writes to the supplied AST. Release the temporary collected
+        // world before the caller encodes the module for post-checks.
+        if scan != 0 {
+            stage2_heap_reset(scan);
+        }
         return false;
     }
+    let counts = span_counts(in starts, in ends);
     let mut glue = ChunkSeq::new[u32]();
     for i in 0..functions.len() {
         let id = word32(in functions, i);
@@ -1664,11 +1694,8 @@ pub fn without_generated_bodies(inout module: Ast) -> bool {
         if generator_step(in key_text(in w.c.functions, id)) {
             continue;
         }
-        for j in 0..functions.len() {
-            if j != i && u64_of(in starts, j) == s && u64_of(in ends, j) == t {
-                glue.push(x.node);
-                break;
-            }
+        if shared_span(in counts, s, t) {
+            glue.push(x.node);
         }
     }
     for k in 0..glue.len() {
@@ -1710,6 +1737,7 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
     for i in 0..methods.len() {
         r#out.push(ast_name(inout e, in w.s.module, word32(in methods, i)));
     }
+    let counts = span_counts(in starts, in ends);
     let mut checked = ChunkSeq::new[u64]();
     for i in 0..functions.len() {
         let s = u64_of(in starts, i);
@@ -1717,14 +1745,7 @@ fn tail_section(inout e: Enc, in w: Collected, inout r#out: ChunkSeq[u64]) {
         if s == NONE64 || s >= t {
             continue;
         }
-        let mut shared = false;
-        for j in 0..functions.len() {
-            if j != i && u64_of(in starts, j) == s && u64_of(in ends, j) == t {
-                shared = true;
-                break;
-            }
-        }
-        if !shared
+        if !shared_span(in counts, s, t)
             || e.glue_bodies
             || (e.generators
                 && generator_step(in key_text(in w.c.functions, word32(in functions, i))))
