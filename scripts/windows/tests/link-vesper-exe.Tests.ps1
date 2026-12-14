@@ -63,8 +63,8 @@ BeforeAll {
         return Invoke-ScriptUnderTest $script:Script -Parameters @{
             Object = 'in/vesper.obj'
             Plan = $planPath
+            Workspace = $script:Workspace
             Out = 'out/vesper.exe'
-            LibraryDir = 'lib'
         }
     }
 }
@@ -75,9 +75,15 @@ Describe 'link-vesper-exe.ps1' {
         $script:Saved = Clear-TestEnvironment @('ProgramFiles(x86)')
         [Environment]::SetEnvironmentVariable('ProgramFiles(x86)', (Join-Path $TestDrive 'Program Files (x86)'))
         $script:Vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $script:Workspace = (Join-Path $TestDrive 'ws').Replace('/', '\')
         [void][IO.Directory]::CreateDirectory((Join-Path $TestDrive 'in'))
-        [void][IO.Directory]::CreateDirectory((Join-Path $TestDrive 'lib'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $script:Workspace 'packages/pkg'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $script:Workspace 'packages/my pkg'))
         [IO.File]::WriteAllText((Join-Path $TestDrive 'in/vesper.obj'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/glue.c'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/stubs.asm'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/pkg/extra.obj'), '')
+        [IO.File]::WriteAllText((Join-Path $script:Workspace 'packages/my pkg/glue.c'), '')
         Push-Location -LiteralPath $TestDrive
         Add-Machine
     }
@@ -95,14 +101,14 @@ Describe 'link-vesper-exe.ps1' {
             [pscustomobject]@{ Source = 'C:\Other\VC\Tools\MSVC\13\link.exe' }
         )
         $result = Invoke-Link @(
-            'lib foo static',
-            '',
-            'lib c',
-            'lib m',
-            'lib C',
+            'lib foo s',
+            'lib bar d',
+            'lib c s',
+            'lib m s',
+            'lib C s',
             'obj packages/pkg/glue.c',
             'obj packages/pkg/stubs.asm',
-            'obj scripts/windows/link-vesper-exe.ps1'
+            'obj packages/pkg/extra.obj'
         )
         $result.Failure | Should -BeNullOrEmpty
         $result.ExitCode | Should -Be 0
@@ -132,16 +138,14 @@ Describe 'link-vesper-exe.ps1' {
         (Get-FakeCall (Get-MsvcTool 'link.exe')).Arguments | Should -Be @(
             '/NOLOGO', '/SUBSYSTEM:CONSOLE', '/MACHINE:X64', '/DEBUG:NONE', '/OPT:REF,ICF',
             "/OUT:$(Join-Path $TestDrive 'out/vesper.exe')",
-            "/LIBPATH:$(Join-Path $TestDrive 'lib')",
             (Join-Path $TestDrive 'in/vesper.obj'),
+            'foo.lib', 'bar.lib', 'C.lib',
             (Join-Path $work 'package-object-0.obj'),
             (Join-Path $work 'package-object-1.obj'),
-            (Join-Path $work 'package-object-2.obj'),
-            'foo.lib', 'C.lib',
-            'ntdll.lib', 'userenv.lib', 'ws2_32.lib', 'dbghelp.lib', 'synchronization.lib', 'legacy_stdio_definitions.lib',
+            (Join-Path $script:Workspace 'packages/pkg/extra.obj'),
             'libcmt.lib', 'libucrt.lib', 'libvcruntime.lib', 'kernel32.lib'
         )
-        $Fake.LinkedInputs | Should -Be @($false, $false, $true)
+        $Fake.LinkedInputs | Should -Be @($false, $false)
         Test-Path -LiteralPath $work | Should -BeFalse
     }
 
@@ -153,7 +157,7 @@ Describe 'link-vesper-exe.ps1' {
 
     It 'uses the MSVC environment already on PATH' {
         $Fake.ClOnPath = $true
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo s')
         $result.Failure | Should -BeNullOrEmpty
         Get-FakeCall $script:Vswhere | Should -BeNullOrEmpty
         Get-FakeCall Import-Module | Should -BeNullOrEmpty
@@ -167,7 +171,7 @@ Describe 'link-vesper-exe.ps1' {
     ) {
         $Fake.Installation = $Installation
         Add-FakeTool $script:Vswhere { param($Arguments) $Fake.Installation } -ExitCode $Status
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo s')
         $result.Failure.Message | Should -BeExactly 'Visual Studio with the C++ x64 tools was not found.'
         Get-FakeCall Import-Module | Should -BeNullOrEmpty
     }
@@ -175,7 +179,7 @@ Describe 'link-vesper-exe.ps1' {
     It 'needs vswhere to exit cleanly' {
         $null = New-FailingExecutable (Split-Path -Parent $script:Vswhere) 'vswhere.exe'
         $global:VesperFakeTools.Remove($script:Vswhere)
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo s')
         $result.Failure.Message | Should -BeExactly 'Visual Studio with the C++ x64 tools was not found.'
     }
 
@@ -185,7 +189,7 @@ Describe 'link-vesper-exe.ps1' {
         @{ Tool = 'link.exe' }
     ) {
         $Fake.Commands[$Tool] = @([pscustomobject]@{ Source = 'C:\Program Files\Git\usr\bin\' + $Tool })
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo s')
         $result.Failure.Message | Should -BeExactly "$Tool was not found in the MSVC tools."
     }
 
@@ -213,8 +217,26 @@ Describe 'link-vesper-exe.ps1' {
 
     It 'stops when the object is missing' {
         Remove-Item -LiteralPath (Join-Path $TestDrive 'in/vesper.obj')
-        $result = Invoke-Link @('lib foo')
+        $result = Invoke-Link @('lib foo s')
         $result.Failure.Message | Should -BeLike '*Cannot find path*'
         Get-FakeCall (Get-MsvcTool 'link.exe') | Should -BeNullOrEmpty
+    }
+
+    It 'rejects a Cranelift link plan' {
+        $result = Invoke-Link @('lib vesper_cranelift s')
+        $result.Failure.Message | Should -BeExactly 'SH7 link plan depends on Cranelift: lib vesper_cranelift s'
+    }
+
+    It 'rejects an invalid package object path <Path>' -ForEach @(
+        @{ Path = '../escape.c' }
+        @{ Path = 'a\b.c' }
+    ) {
+        $result = Invoke-Link @("obj $Path")
+        $result.Failure.Message | Should -BeExactly "invalid package object path: $Path"
+    }
+
+    It 'rejects a plan with no package inputs' {
+        $result = Invoke-Link @('lib c s')
+        $result.Failure.Message | Should -BeExactly 'The CLI link plan has no package inputs.'
     }
 }
