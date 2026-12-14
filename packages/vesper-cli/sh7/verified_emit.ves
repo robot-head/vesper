@@ -2,8 +2,10 @@
 //! inspect the exact program and ISA that supply the requested artifact.
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver::{Options, has, slot_entry, slot_input, slot_policy};
-use @vesper/driver-front::{value};
-use @vesper/exe-builder::object::{park_calls};
+use @vesper/driver-front::{error, print, stderr_stream, value};
+use @vesper/exe-builder::object::{FileRequest, park_calls};
+use @vesper/native-lib::{BuildStats, executable_recorded};
+use @vesper/native-lib::clif_log::{clif_log_new};
 use @vesper/export-build::{target_os};
 use @vesper/export-build::verifier_source::{policy_error};
 use @vesper/export-build::calls_input::{
@@ -46,8 +48,10 @@ fn park_entry(
     in root: Slice[u8],
     in triple: Slice[u8],
     in output: Slice[u8],
-    clif: bool
-) -> Result[u64, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    clif: bool,
+    emit: bool,
+    optimize: bool
+) -> Result[FileRequest, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let policy = policy_bytes(in o)?;
     let os = target_os(in triple);
     let entry = value(in o, slot_entry());
@@ -57,24 +61,30 @@ fn park_entry(
         in os.as_slice(),
         in triple,
         in entry.as_slice(),
-        o.optimize,
+        optimize,
         false,
         in path.as_slice(),
         o.verifiers,
         in policy.as_slice()
     );
-    if calls.declined == CALLS_OK {
+    if emit && calls.declined == CALLS_OK {
         mark_emit_entry(inout calls);
     }
-    Result::Ok(park_calls(
+    let reason = park_calls(
         in calls,
         in triple,
         in output,
         in entry.as_slice(),
         clif,
-        o.optimize,
+        optimize,
         true
-    ))
+    );
+    Result::Ok(FileRequest {
+        reason: reason,
+        verified: calls.verified,
+        foreign: calls.foreign,
+        canonical_nan: calls.det_float
+    })
 }
 
 // As in the executable builder, the serialized request owns all information
@@ -84,14 +94,43 @@ pub fn park_emit_request(
     in root: Slice[u8],
     in triple: Slice[u8],
     in output: Slice[u8],
-    clif: bool
-) -> Result[u64, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    clif: bool,
+    emit: bool,
+    optimize: bool
+) -> Result[FileRequest, ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let scratch = stage2_heap_mark();
     // On failure the diagnostic belongs to this heap. Return it to the
     // caller before any reset. Only a successful request has been parked.
-    let reason = park_entry(in o, in root, in triple, in output, clif)?;
+    let reason = park_entry(in o, in root, in triple, in output, clif, emit, optimize)?;
     if scratch != NO_HEAP_MARK {
         stage2_heap_reset(scratch);
     }
     Result::Ok(reason)
+}
+
+// The definition walk validates every recorded instance before an object
+// or CLIF listing is returned to the caller.
+pub fn verified_request(
+    in request: Slice[u8],
+    split_sections: bool,
+    inout stats: BuildStats
+) -> Option[(ChunkSeq[u8], ChunkSeq[u8])] eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let mut log = clif_log_new(false);
+    let (ok, object, listing) = executable_recorded(
+        in request,
+        split_sections,
+        inout stats,
+        inout log
+    );
+    if !ok {
+        let _ = error(in object.as_slice());
+        return Option::None;
+    }
+    if stats.verdict.len() != 0 {
+        print(stderr_stream(), in stats.verdict.as_slice());
+    }
+    if stats.finding_count != 0 {
+        return Option::None;
+    }
+    Option::Some((object, listing))
 }

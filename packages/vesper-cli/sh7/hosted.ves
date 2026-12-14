@@ -4,10 +4,15 @@
 use @vesper/ast::{Ast, TYPE_FUNCTION, none};
 use @vesper/ast::lower::{HANDLER_EXPR_KIND, lower_source};
 use @vesper/check-collect::{declined, name_is};
-use @vesper/driver::{Options, has, slot_target_features};
+use @vesper/driver::{Options, has, slot_policy, slot_target_features};
 use @vesper/driver-front::{error, write_atomic_output};
 use @vesper/driver-front::host::{HostSession};
-use @vesper/exe-builder::object::{beside, parked_text};
+use @vesper/exe-builder::object::{
+    Built, FileRequest, OBJECT_BUILT, OBJECT_FAILED, STEP_IO, beside,
+    object_from_request_with_origin, parked_text
+};
+use @vesper/native-lib::{BuildStats};
+use @vesper-std/fs::{IoError, write_path};
 use @vesper/stage2-native::{entry_object, hosted_target};
 use super::single::{package_new_lib, package_remove, remove_quietly};
 
@@ -93,31 +98,106 @@ pub fn emit_hosted_entry(
         Option::Some(root) => root,
         Option::None => return Option::Some(error(in ENTRY_FAILED.as_bytes())),
     };
-    let mut bytes = ChunkSeq::new[u8]();
-    let status = match String::from_utf8(in root.as_slice()) {
-        Option::Some(dir) => {
-            let (code, size) = entry_object(
-                in dir.as_str(),
-                in dir.as_str(),
-                in entry,
-                target,
-                inout bytes
-            );
-            if code == 0 && size != 0 && size == bytes.len() {
-                write_atomic_output(inout s, in o, in bytes.as_slice())
-            } else {
-                let sidecar = beside(in root.as_slice(), in DIAGNOSTIC_SUFFIX);
-                let message = parked_text(in sidecar.as_slice());
-                remove_quietly(in sidecar.as_slice(), false);
-                if message.len() == 0 {
-                    error(in ENTRY_FAILED.as_bytes())
-                } else {
-                    error(in message.as_slice())
-                }
-            }
-        },
-        Option::None => error(in ENTRY_FAILED.as_bytes()),
+    let status = match hosted_object(in root.as_slice(), in entry, target) {
+        Result::Ok(bytes) => write_atomic_output(inout s, in o, in bytes.as_slice()),
+        Result::Err(message) => error(in message.as_slice()),
     };
     package_remove(in root.as_slice());
     Option::Some(status)
+}
+
+const REGION: Str = "Region";
+
+fn hosted_object(
+    in root: Slice[u8],
+    in entry: Str,
+    target: u8
+) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    if let Option::Some(dir) = String::from_utf8(in root) {
+        let (code, size) = entry_object(
+            in dir.as_str(),
+            in dir.as_str(),
+            in entry,
+            target,
+            inout bytes
+        );
+        if code == 0 && size != 0 && size == bytes.len() {
+            return Result::Ok(bytes);
+        }
+        let sidecar = beside(in root, in DIAGNOSTIC_SUFFIX);
+        let message = parked_text(in sidecar.as_slice());
+        remove_quietly(in sidecar.as_slice(), false);
+        if message.len() != 0 {
+            return Result::Err(message);
+        }
+    }
+    let mut failure = ChunkSeq::new[u8]();
+    failure.extend(in ENTRY_FAILED.as_bytes());
+    Result::Err(failure)
+}
+
+// A lexical region in the checked entry needs the native region planner.
+// Keep module ABI options and verification on the full definition walk.
+fn region_target(in source: Slice[u8], in triple: Slice[u8], in entry: Str) -> Option[u8] {
+    let target = hosted_target(in triple)?;
+    let text = String::from_utf8(in source)?;
+    let parsed = lower_source(in text.as_str());
+    if parsed.p.d.code.len() != 0 {
+        return Option::None;
+    }
+    for i in 0..parsed.ast.fns.len() {
+        let f = parsed.ast.fns.at(i)?;
+        if !name_is(in parsed.ast, f.name, in entry) {
+            continue;
+        }
+        for j in 0..parsed.ast.exprs.len() {
+            let e = parsed.ast.exprs.at(j)?;
+            if e.kind == HANDLER_EXPR_KIND && e.start >= f.start && e.end <= f.end {
+                let effect = parsed.ast.effect_nodes.at(widen_u64(e.a))?;
+                if effect.label != none() && name_is(in parsed.ast, effect.name, in REGION) {
+                    return Option::Some(target);
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn build_hosted_object(
+    in o: Options,
+    in requirements: FileRequest,
+    package: bool,
+    in root: Slice[u8],
+    in source: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Str,
+    in object: Slice[u8],
+    inout stats: BuildStats
+) -> (Built, ChunkSeq[u8]) eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    if !package
+        && !requirements.foreign
+        && !requirements.canonical_nan
+        && !o.tee
+        && !has(in o, slot_policy())
+        && !has(in o, slot_target_features())
+    {
+        if let Option::Some(target) = region_target(in source, in triple, in entry) {
+            let built = match hosted_object(in root, in entry, target) {
+                Result::Ok(bytes) => {
+                    let status = handle Fail[IoError] in {
+                        write_path(in object, in bytes.as_slice());
+                        OBJECT_BUILT
+                    } with {
+                        return v => v,
+                        raise(_, _) => STEP_IO,
+                    };
+                    Built { reason: status, error: ChunkSeq::new[u8]() }
+                },
+                Result::Err(message) => Built { reason: OBJECT_FAILED, error: message },
+            };
+            return (built, ChunkSeq::new[u8]());
+        }
+    }
+    object_from_request_with_origin(in object, inout stats)
 }
