@@ -2453,6 +2453,10 @@ pub fn dh_set_vsys_target(inout s: HostSession, selected: u64) {
     s.vsys_target = selected;
 }
 
+pub fn dh_vsys_target(in s: HostSession) -> u64 {
+    s.vsys_target
+}
+
 const VSYS_TARGET_MARK: Str = "@TARGET@";
 const VSYS_ABI_MARK: Str = "@ABI@";
 
@@ -2968,26 +2972,29 @@ test {
 // Keep the merged AST and the small pieces of the assembly which belong
 // to the session. The deserialized module arenas and name tables need not
 // stay live through both passes of Bridge and the checker.
-fn keep_assembly(inout s: HostSession, sink merged: Ast, mark: u64) {
-    s.merged.clear();
+// Keep the session itself below the mark. Assigning a field can allocate a
+// new record on the wide heap, which a reset would otherwise invalidate.
+fn keep_assembly(
+    sink merged: Ast,
+    sink pairs: ChunkSeq[u8],
+    sink sugar: ChunkSeq[u8],
+    mark: u64
+) -> (Ast, ChunkSeq[u8], ChunkSeq[u8]) {
     let top = stage2_heap_mark();
     if mark == 0 || top <= mark {
-        s.merged.push(sink merged);
-        return;
+        return (merged, pairs, sugar);
     }
     let mut scratch = String::new();
     let high = ast_clone_in_heap(in merged, inout scratch);
-    let pairs = copy_seq(in s.pairs);
-    let sugar = copy_seq(in s.sugar);
+    let high_pairs = copy_seq(in pairs);
+    let high_sugar = copy_seq(in sugar);
     if wrapping_sub(stage2_heap_mark(), top) > wrapping_sub(top, mark) {
-        s.merged.push(sink merged);
-        return;
+        return (merged, pairs, sugar);
     }
     stage2_heap_reset(mark);
-    let compact = ast_clone_in_heap(in high, inout scratch);
-    s.pairs = copy_seq(in pairs);
-    s.sugar = copy_seq(in sugar);
-    s.merged.push(sink compact);
+    let mut dest = String::new();
+    let compact = ast_clone_in_heap(in high, inout dest);
+    (compact, copy_seq(in high_pairs), copy_seq(in high_sugar))
 }
 
 // The assembled stream of the package graph the driver read: the
@@ -3087,15 +3094,21 @@ pub fn dh_assembled(
         put_len_bytes(inout pairs, in shown.as_slice());
     }
     let count = r.word(in bytes);
-    if regions != NO_SUGAR_ORIGINS {
-        s.sugar.extend(in sugar.as_slice());
-    }
     if count == 0 {
+        let sorted = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
+        let (compact, names, origins) = keep_assembly(sink merged, sink sorted, sink sugar, mark);
+        if regions != NO_SUGAR_ORIGINS {
+            s.sugar.extend(in origins.as_slice());
+        }
         s.vsys = graph_vsys_count(in graph) != 0;
         s.packaged = true;
-        s.pairs = sorted_pairs(in pairs.as_slice(), in spans.as_slice());
-        keep_assembly(inout s, sink merged, mark);
+        s.pairs = names;
+        s.merged.clear();
+        s.merged.push(sink compact);
         return PASS_DONE;
+    }
+    if regions != NO_SUGAR_ORIGINS {
+        s.sugar.extend(in sugar.as_slice());
     }
     // `package_diagnostics_json`'s stream, and the terminal report.
     let mut stream: ChunkSeq[u8] = ChunkSeq::new[u8]();
