@@ -1024,3 +1024,50 @@ fn read_object_abba() {
         ratios[EPOCHS - 1]
     );
 }
+
+/// Object symbols that all name one long string, which the reader used to
+/// rescan to its NUL for every symbol.
+const SHARED_NAME_SYMBOLS: usize = 20_000;
+const SHARED_NAME_BYTES: usize = 1_000_000;
+/// Far above the linear reader's time (well under a second), and below
+/// the 20 billion byte scans that rescanning the name for each symbol takes
+/// (about 11 seconds on a fast machine).
+const SHARED_NAME_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[test]
+fn many_symbols_sharing_one_long_name_read_in_linear_time() {
+    let objects = corpus_objects();
+    let (_, base) = &objects[0];
+    let mut elf = decode(base);
+    let s = symtab(&elf).expect("symtab");
+    let strtab = elf.secs[s].link as usize - 1;
+    let name = match &mut elf.secs[strtab].body {
+        Body::Raw(bytes) => {
+            let at = bytes.len() as u32;
+            bytes.extend(std::iter::repeat_n(b'x', SHARED_NAME_BYTES));
+            bytes.push(0);
+            at
+        }
+        other => panic!("strtab body {other:?}"),
+    };
+    let Body::Syms(syms) = &mut elf.secs[s].body else {
+        panic!("symtab body");
+    };
+    syms.extend(std::iter::repeat_n(
+        Sym {
+            name,
+            info: STT_OBJECT,
+            other: 0,
+            shndx: SHN_ABS,
+            value: 0,
+            size: 0,
+        },
+        SHARED_NAME_SYMBOLS,
+    ));
+    let bytes = encode(&elf);
+    let start = std::time::Instant::now();
+    let port = read_object_vesper(&bytes);
+    let took = start.elapsed();
+    assert_eq!(port, read_object_reference(&bytes));
+    assert!(took < SHARED_NAME_TIME_LIMIT, "took {took:?}");
+}
