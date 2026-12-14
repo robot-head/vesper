@@ -81,12 +81,43 @@ For each exported function the glue decodes the arguments from the words, calls 
 function under a `handle Fail[...]`, encodes the result as the same tokens, and `matches`
 compares them with the recorded ones. One `@test` per function, with a floor on the
 number of rows (`LEAST_*`) so an emptied golden cannot pass. Run it with
-`vesper test crates/<name>/replay --fuel 200000000`; the span replay needs under 30M
-steps per test.
+`vesper test crates/<name>/replay --fuel 400000000`; the span replay needs under 30M
+steps per test, the bench replay under 400M.
 
-The glue is the part that costs: about 75 lines of Vesper per exported function
-(span: 8 functions and 7 types in 590 lines). It is regular, because the binding states
-every signature and type layout, so it can be generated (see the cost table).
+The glue is the part that costs when written by hand: about 75 lines of Vesper per exported
+function (span: 8 functions and 7 types in 590 lines). It is regular, so it is generated
+(next section).
+
+### Generating the glue (`vesper-glue`)
+
+`tools/goldens/rust-recorder.patch` also adds `vesper-glue`, a std-only Rust binary in
+`vesper-port-harness` (it runs at the tag, next to the recorder; the glue it writes is kept
+by hand afterwards). It reads the library's `pub` structs, enums and functions from
+`crates/<name>/vesper/src/*.ves`, keeps the functions `port/binding.rs` exports, and writes
+`Loom.toml`, `BUCK` and `src/main.ves` of the replay package:
+
+```sh
+cd ../tag && cargo build -p vesper-port-harness --bin vesper-glue
+# keep at most 40 rows per function, spread over the recording (a golden is read whole by
+# include_str, which stops at 1 MiB, and a replay costs 10 to 100 ms a call):
+target/debug/vesper-glue trim /tmp/bench.raw.calls /tmp/bench/bench.calls 40
+target/debug/vesper-glue crates/vesper-bench /tmp/bench/bench.calls ../vesper/crates/vesper-bench/replay
+mkdir ../vesper/crates/vesper-bench/replay/data && cp /tmp/bench/bench.calls $_
+```
+
+It supports scalars (`u8` to `u64`, `usize`, `i64`, `bool`), `Str`, `Slice[scalar or struct]`
+arguments, `Unit`, scalar, `String`, `ChunkSeq[scalar or struct]`, struct and enum results
+(enums with tuple or named payloads), and `eff [Fail[E]]`. A word layout comes from the
+declarations and is checked against the binding's `WORDS` assertions. It lists every function
+it does not replay in the file header and on stderr: `inout` parameters (stateful
+functions), `Option[T]`, signed widths other than `i64`, floats, other effects.
+
+Measured: span regenerates with 8 of 8 tests passing and its three mutants caught;
+`vesper-bench` (40 exports, 35 types, `i64`, slices of structs, struct-payload enums) generates
+38 functions, type-checks on the first run after one fix, and 38 of 38 replay tests pass
+(40 rows per function, 1,364 rows, 3.6 minutes in the evaluator). 56,563 rows were recorded
+from its 17 Rust test files; the trim keeps 2.4%. Its two skipped exports are
+`backend_bound_bp` (`Option[u64]`) and `wire_validate` (no recorded calls).
 
 ## Adequacy: mutants
 
@@ -178,8 +209,9 @@ returned, so they pin behaviour rather than prove it.
 
 ## Not built yet
 
-- A glue generator (AXL, from `port/binding.rs`: field order, enum tags, signatures).
-- A recorder for stateful exports (`&mut` handles, mirrors, callbacks).
+- A recorder for stateful exports (`&mut` handles, mirrors, callbacks), and the glue
+  for them.
+- `Option[T]` and the remaining scalar widths in the glue generator.
 - The command-line recording launcher.
 - The Stage 2 `vesper test` has not run these replays (the box that built them had only
   the tag's compiler): `aspect acceptance test-goldens` in the acceptance job is their
