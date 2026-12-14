@@ -129,6 +129,31 @@ impl Drop for TempFile {
     }
 }
 
+/// The compiler's formatting command, which rewrites a file in place.
+const FORMAT_COMMAND: &str = "fmt";
+
+/// `text` formatted by the compiler's `vesper fmt` (a temporary copy of it),
+/// or the compiler's refusal.
+pub fn format_source(text: &str) -> Result<String, String> {
+    let compiler = locate()?;
+    let file = TempFile::source(text)?;
+    let output = Command::new(&compiler)
+        .arg(FORMAT_COMMAND)
+        .arg(file.path())
+        .output()
+        .map_err(|e| format!("{}: {e}", compiler.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{} {FORMAT_COMMAND} failed ({}): {}{}",
+            compiler.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    fs::read_to_string(file.path()).map_err(|e| format!("{}: {e}", file.path().display()))
+}
+
 /// Ask the compiler for `kind` facts about the source file `source`, with
 /// extra `options`. An answer whose service failed (`error`) comes back as
 /// `Err` with the compiler's message, as the in-process call returned it.
