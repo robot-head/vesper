@@ -1931,23 +1931,41 @@ fn result_row(inout rows: LiveResults, in name: Slice[u8], in key: Slice[u8], in
 const PROOF_TIMEOUT_SECONDS: u64 = 60;
 const OP_BACKGROUND: u64 = 66;
 
-pub fn run_background(
+const OP_COMMAND: u64 = 80;
+
+pub fn run_proof_job(
+    foreground: bool,
     in tools: LensTools,
     in obligations: Slice[u8],
     in text: Slice[u8],
     generation: u64,
     inout record: ChunkSeq[u8]
 ) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
-    if tools.auditor.len() == 0 || obligations.len() == 0 {
+    if (!foreground && tools.auditor.len() == 0) || obligations.len() == 0 {
         return false;
     }
     let mut input = ChunkSeq::new[u8]();
     live_text(inout input, in tools.launcher.as_slice());
-    live_word(inout input, 1);
-    live_text(inout input, in tools.auditor.as_slice());
+    if tools.auditor.len() != 0 {
+        live_word(inout input, 1);
+        live_text(inout input, in tools.auditor.as_slice());
+    } else {
+        live_word(inout input, 0);
+    }
     live_word(inout input, 0);
     live_word(inout input, PROOF_TIMEOUT_SECONDS);
-    input.extend(in obligations);
+    let mut header = Rd { pos: 0 };
+    let requested = if foreground {
+        word(in obligations, inout header)
+    } else {
+        0
+    };
+    let name = if foreground {
+        take(in obligations, inout header)
+    } else {
+        ChunkSeq::new[u8]()
+    };
+    input.extend(in obligations[header.pos..obligations.len()]);
     let job = read_job(in input.as_slice());
     if nfunctions(in job) == 0 && job.models.len() == 0 {
         return false;
@@ -1963,10 +1981,17 @@ pub fn run_background(
     }
     let end = monotonic_millis().unwrap_or(start);
     let mut words = ChunkSeq::new[u8]();
-    live_word(inout words, OP_BACKGROUND);
+    live_word(
+        inout words,
+        if foreground {
+            OP_COMMAND
+        } else {
+            OP_BACKGROUND
+        }
+    );
     live_word(inout words, generation);
-    live_word(inout words, 0);
-    live_word(inout words, 0);
+    live_word(inout words, requested);
+    live_word(inout words, name.len());
     live_word(inout words, runner.extraction.count);
     live_word(inout words, runner.semantic.count);
     live_word(inout words, runner.reused);
@@ -1985,6 +2010,7 @@ pub fn run_background(
     let digest = blake3(in text);
     digest_bytes(digest, inout blob);
     digest_bytes(digest, inout blob);
+    blob.extend(in name.as_slice());
     blob.extend(in runner.extraction.blob.as_slice());
     blob.extend(in runner.semantic.blob.as_slice());
     live_text(inout record, in words.as_slice());
