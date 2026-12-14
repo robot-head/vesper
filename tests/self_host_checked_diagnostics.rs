@@ -10114,3 +10114,37 @@ fn droppable_handle_abort_matches_rust() {
     assert!(diags.is_empty(), "{diags:?}");
     assert!(got.is_err(), "{got:?}");
 }
+
+#[test]
+fn atomics_clean_worlds_clear_atomics_decline() {
+    for source in [
+        "fn f() -> u64 { let a = Atomic::new(0u64); a.load(MemoryOrder::SeqCst) }\nfn mutant_bool() -> u64 { true }",
+        "struct Job { total: Atomic[u64] }\nfn f(in job: Job) -> u64 { job.total.fetch_add(1, MemoryOrder::Relaxed); 0 }\nfn mutant_bool() -> u64 { true }",
+        "struct Job { total: Atomic[u64] }\nfn body(in job: Job, i: u64) {}\nfn f(in job: Job) { parallel_for(in job, 4, body); }\nfn mutant_bool() -> u64 { true }",
+    ] {
+        let rust_rows = rust(source).expect("rust");
+        assert_eq!(
+            vesper(source),
+            Answer::Rows(rows_of(&rust_rows)),
+            "{source}"
+        );
+    }
+    let parallel_sum =
+        std::fs::read_to_string(repo().join("tests/fixtures/scoped_workers/parallel_sum.ves"))
+            .expect("parallel_sum.ves");
+    let parallel_sum_mutant = format!("{parallel_sum}\nfn mutant_bool() -> u64 {{ true }}\n");
+    let rust_rows = rust(&parallel_sum_mutant).expect("rust");
+    assert_eq!(
+        vesper(&parallel_sum_mutant),
+        Answer::Rows(rows_of(&rust_rows))
+    );
+    // Worlds with atomics/workers diagnostics (E0820..E0824) still decline as "atomics".
+    for bad in [
+        "fn f() -> Atomic[u64] { Atomic { cell: 0 } }\nfn mutant_bool() -> u64 { true }",
+        "fn f(in c: Atomic[bool]) -> bool { c.fetch_add(true, MemoryOrder::Relaxed) }\nfn mutant_bool() -> u64 { true }",
+        "fn f(in c: Atomic[u64]) -> u64 { c.load(MemoryOrder::Release) }\nfn mutant_bool() -> u64 { true }",
+        "struct Job { total: Atomic[u64] }\nfn body(in job: Job, i: u64) {}\nfn f(inout job: Job) { parallel_for(inout job, 4, body); }\nfn mutant_bool() -> u64 { true }",
+    ] {
+        assert_eq!(vesper(bad), Answer::Declined("atomics".into()), "{bad}");
+    }
+}
