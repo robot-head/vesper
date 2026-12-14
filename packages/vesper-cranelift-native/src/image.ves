@@ -1,0 +1,365 @@
+// A JIT image has one executable prefix and a writable suffix. All offsets
+// stay relative until the host supplies the address of its allocation.
+use self::codes::{RelocKind as K, RelocTarget as T};
+use self::func::{w};
+use self::module::{Module, LINKAGE_IMPORT};
+use self::reloc::{EXTERNAL_COUNT, INVALID};
+use @vesper/check-data::util::{add};
+
+const POINTER_BYTES: u64 = 8;
+// Both the x86-64 RIP-relative jump and the AArch64 literal-load jump
+// fit before the aligned target address in a sixteen-byte slot.
+const THUNK_BYTES: u64 = 16;
+const MAX_IMAGE_BYTES: u64 = 2147483647;
+
+pub struct Layout {
+    functions: ChunkSeq[u64],
+    data: ChunkSeq[u64],
+    externals: ChunkSeq[u64],
+    got: u64,
+    writable: u64,
+    bytes: ChunkSeq[u8]
+}
+
+fn align(inout bytes: ChunkSeq[u8], boundary: u64) -> bool {
+    if boundary == 0 || boundary > MAX_IMAGE_BYTES {
+        return false;
+    }
+    let mask = wrapping_sub(boundary, 1);
+    if boundary & mask != 0 {
+        return false;
+    }
+    let rem = bytes.len() & mask;
+    if rem != 0 {
+        let end = add(bytes.len(), wrapping_sub(boundary, rem));
+        if end > MAX_IMAGE_BYTES {
+            return false;
+        }
+        bytes.resize(end, 0);
+    }
+    true
+}
+
+fn reserve_thunk(inout bytes: ChunkSeq[u8]) -> u64 {
+    let at = bytes.len();
+    bytes.resize(add(at, THUNK_BYTES), 0);
+    at
+}
+
+pub fn layout(in m: Module, page: u64) -> Option[Layout] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut functions = ChunkSeq::new[u64]();
+    let mut data = ChunkSeq::new[u64]();
+    let mut externals = ChunkSeq::new[u64]();
+    for f in m.funcs.as_slice() {
+        if f.linkage == LINKAGE_IMPORT {
+            if !align(inout bytes, POINTER_BYTES) {
+                return Option::None;
+            }
+            functions.push(reserve_thunk(inout bytes));
+        } else {
+            if !f.defined
+                || !align(inout bytes, f.alignment)
+                || f.alignment > page
+                || f.code_len > wrapping_sub(MAX_IMAGE_BYTES, bytes.len())
+            {
+                return Option::None;
+            }
+            functions.push(bytes.len());
+            bytes.extend(in m.code[f.code..add(f.code, f.code_len)]);
+        }
+    }
+    if !align(inout bytes, POINTER_BYTES) {
+        return Option::None;
+    }
+    for i in 0..EXTERNAL_COUNT {
+        externals.push(reserve_thunk(inout bytes));
+    }
+    let got = bytes.len();
+    let slots = add(m.funcs.len(), m.datas.len());
+    bytes.resize(add(got, wrapping_mul(slots, POINTER_BYTES)), 0);
+    if !align(inout bytes, page) {
+        return Option::None;
+    }
+    let writable = bytes.len();
+    for d in m.datas.as_slice() {
+        if d.linkage == LINKAGE_IMPORT {
+            data.push(INVALID);
+        } else {
+            if !d.defined
+                || !align(inout bytes, d.align)
+                || d.align > page
+                || d.size > wrapping_sub(MAX_IMAGE_BYTES, bytes.len())
+            {
+                return Option::None;
+            }
+            data.push(bytes.len());
+            if d.zero {
+                bytes.resize(add(bytes.len(), d.size), 0);
+            } else {
+                bytes.extend(in m.data_bytes[d.bytes..add(d.bytes, d.size)]);
+            }
+        }
+    }
+    Option::Some(Layout {
+        functions: functions,
+        data: data,
+        externals: externals,
+        got: got,
+        writable: writable,
+        bytes: bytes
+    })
+}
+
+const X86_JUMP_INDIRECT: u32 = 0x000225ff;
+const ARM_LOAD_X16_LITERAL: u32 = 0x58000050;
+const ARM_BRANCH_X16: u32 = 0xd61f0200;
+const INSTRUCTION_BYTES: u64 = 4;
+const BRANCH_RANGE: u64 = 134217728;
+const BRANCH_MASK: u32 = 0x03ffffff;
+const BRANCH_OPCODE: u32 = 0xfc000000;
+const PAGE_BYTES: u64 = 4096;
+const ADRP_OPCODE: u32 = 0x9f00001f;
+const ADRP_LOW: u32 = 3;
+const ADRP_HIGH: u32 = 0x1ffffc;
+const ADRP_LOW_FACTOR: u32 = 0x20000000;
+const ADRP_HIGH_FACTOR: u32 = 8;
+const LOAD_OPCODE: u32 = 0xffc003ff;
+const LOAD_SCALE: u32 = 1024;
+
+fn thunk(inout bytes: ChunkSeq[u8], at: u64, target: u64, arm: bool) -> bool {
+    let first = if arm {
+        ARM_LOAD_X16_LITERAL
+    } else {
+        X86_JUMP_INDIRECT
+    };
+    let second = if arm { ARM_BRANCH_X16 } else { 0 };
+    bytes.try_write_u32_le(at, first)
+        && bytes.try_write_u32_le(add(at, INSTRUCTION_BYTES), second)
+        && bytes.try_write_u64_le(add(at, POINTER_BYTES), target)
+}
+
+fn patch(inout bytes: ChunkSeq[u8], at: u64, dest: u64, kind: u32) -> bool {
+    let delta = wrapping_sub(dest, at);
+    if kind == K::X86PcRel4
+        || kind == K::X86CallPcRel4
+        || kind == K::X86CallPltRel4
+        || kind == K::X86GotPcRel4
+    {
+        return bytes.try_write_u32_le(at, wrapping_u32(delta));
+    }
+    let word = match bytes.as_slice().try_read_u32_le(at) {
+        Option::Some(word) => word,
+        Option::None => return false,
+    };
+    let updated = if kind == K::Arm64Call {
+        if (delta >= BRANCH_RANGE && wrapping_sub(at, dest) > BRANCH_RANGE)
+            || delta % INSTRUCTION_BYTES != 0
+        {
+            return false;
+        }
+        (word & BRANCH_OPCODE) | (wrapping_u32(delta / INSTRUCTION_BYTES) & BRANCH_MASK)
+    } else if kind == K::Arm64AdrGotPage21 {
+        let pages = wrapping_u32(wrapping_sub(dest / PAGE_BYTES, at / PAGE_BYTES));
+        (word & ADRP_OPCODE)
+            | ((pages & ADRP_LOW) *% ADRP_LOW_FACTOR)
+            | ((pages & ADRP_HIGH) *% ADRP_HIGH_FACTOR)
+    } else if kind == K::Arm64Ld64GotLo12 {
+        let offset = wrapping_u32((dest % PAGE_BYTES) / POINTER_BYTES);
+        (word & LOAD_OPCODE) | ((offset) *% LOAD_SCALE)
+    } else {
+        return false;
+    };
+    bytes.try_write_u32_le(at, updated)
+}
+
+fn slot(in image: Layout, index: u64) -> u64 {
+    add(image.got, wrapping_mul(index, POINTER_BYTES))
+}
+
+// The host resolves each declared import and each used libcall. Calls to
+// distant shared libraries go through nearby jumps. Taking an imported
+// function's address through the GOT yields its original address.
+pub fn relocate(
+    in m: Module,
+    inout image: Layout,
+    base: u64,
+    in imports: Slice[u64],
+    in imported_data: Slice[u64],
+    in libcalls: Slice[u64]
+) -> bool {
+    if base == 0 || base % PAGE_BYTES != 0 || image.bytes.len() > MAX_IMAGE_BYTES {
+        return false;
+    }
+    let mut addresses = ChunkSeq::new[u64]();
+    for i in 0..m.funcs.len() {
+        let at = image.functions.try_get(i).unwrap_or(INVALID);
+        let mut address = add(base, at);
+        if let Option::Some(f) = m.funcs.try_get(i) {
+            if f.linkage == LINKAGE_IMPORT {
+                address = imports.try_get(i).unwrap_or(0);
+                if !thunk(inout image.bytes, at, address, m.aarch64) {
+                    return false;
+                }
+            }
+        }
+        addresses.push(address);
+    }
+    for i in 0..m.datas.len() {
+        let at = image.data.try_get(i).unwrap_or(INVALID);
+        addresses.push(
+            if at == INVALID {
+                imported_data.try_get(i).unwrap_or(0)
+            } else {
+                add(base, at)
+            }
+        );
+    }
+    for i in 0..addresses.len() {
+        let at = slot(in image, i);
+        if !image.bytes.try_write_u64_le(at, addresses.try_get(i).unwrap_or(0)) {
+            return false;
+        }
+    }
+    for i in 0..m.funcs.len() {
+        let start = image.functions.try_get(i).unwrap_or(INVALID);
+        if let Option::Some(f) = m.funcs.try_get(i) {
+            for j in 0..f.relocs {
+                let r = m.function_relocation(add(f.reloc, j));
+                if !r.fits(f.code_len) {
+                    return false;
+                }
+                let at = add(start, r.offset);
+                let mut dest = INVALID;
+                if r.space == T::Libcall {
+                    let index = r.external();
+                    let target = libcalls.try_get(index).unwrap_or(0);
+                    dest = image.externals.try_get(index).unwrap_or(INVALID);
+                    if target == 0 || !thunk(inout image.bytes, dest, target, m.aarch64) {
+                        return false;
+                    }
+                } else {
+                    let index = if r.space == T::Function && r.target < m.funcs.len() {
+                        r.target
+                    } else if r.space == T::Data && r.target < m.datas.len() {
+                        add(m.funcs.len(), r.target)
+                    } else {
+                        return false;
+                    };
+                    let address = addresses.try_get(index).unwrap_or(0);
+                    if address == 0 {
+                        return false;
+                    }
+                    if r.kind == K::Abs8 {
+                        if !image.bytes.try_write_u64_le(at, add(address, r.addend)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    dest = if r.kind == K::X86GotPcRel4
+                        || r.kind == K::Arm64AdrGotPage21
+                        || r.kind == K::Arm64Ld64GotLo12
+                    {
+                        slot(in image, index)
+                    } else if r.space == T::Function {
+                        image.functions.try_get(index).unwrap_or(INVALID)
+                    } else {
+                        image.data.try_get(r.target).unwrap_or(INVALID)
+                    };
+                }
+                if dest == INVALID || !patch(inout image.bytes, at, add(dest, r.addend), r.kind) {
+                    return false;
+                }
+            }
+        }
+    }
+    for i in 0..m.datas.len() {
+        let start = image.data.try_get(i).unwrap_or(INVALID);
+        if let Option::Some(d) = m.datas.try_get(i) {
+            for j in 0..d.relocs {
+                let r = match m.data_relocs.try_get(add(d.reloc, j)) {
+                    Option::Some(r) => r,
+                    Option::None => return false,
+                };
+                let index = if r.to_function {
+                    w(r.target)
+                } else {
+                    add(m.funcs.len(), w(r.target))
+                };
+                let address = addresses.try_get(index).unwrap_or(0);
+                if address == 0
+                    || start == INVALID
+                    || r.offset > d.size
+                    || wrapping_sub(d.size, r.offset) < POINTER_BYTES
+                    || !image.bytes.try_write_u64_le(add(start, r.offset), add(address, r.addend))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+test {
+    fn test_image_alignment_and_indirect_jump() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(1);
+        if align(inout bytes, 0) || align(inout bytes, 3) || !align(inout bytes, POINTER_BYTES) {
+            return false;
+        }
+        let at = reserve_thunk(inout bytes);
+        at == POINTER_BYTES
+            && thunk(inout bytes, at, 42, false)
+            && bytes.as_slice().try_read_u32_le(at) == Option::Some(X86_JUMP_INDIRECT)
+            && bytes.as_slice().try_read_u64_le(add(at, POINTER_BYTES)) == Option::Some(42)
+    }
+
+    fn test_image_relocations_preserve_opcodes_and_reject_out_of_range() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(16, 0);
+        bytes.try_write_u32_le(4, 0x94000000)
+            && patch(inout bytes, 4, 0, K::Arm64Call)
+            && bytes.as_slice().try_read_u32_le(4) == Option::Some(0x97ffffff)
+            && !patch(inout bytes, 0, BRANCH_RANGE, K::Arm64Call)
+            && !patch(inout bytes, 0, 1, K::Arm64Call)
+            && patch(inout bytes, 8, 4, K::X86CallPcRel4)
+            && bytes.as_slice().try_read_u32_le(8) == Option::Some(0xfffffffc)
+            && !patch(inout bytes, 14, 4, K::X86CallPcRel4)
+    }
+}
+
+pub struct Image {
+    symbols: ChunkSeq[u8],
+    bindings: ChunkSeq[u64],
+    entries: ChunkSeq[u64],
+    base: u64,
+    size: u64,
+    buffer: u64,
+    words: u64
+}
+
+pub fn new_image() -> Image {
+    Image {
+        symbols: ChunkSeq::new[u8](),
+        bindings: ChunkSeq::new[u64](),
+        entries: ChunkSeq::new[u64](),
+        base: 0,
+        size: 0,
+        buffer: 0,
+        words: 0
+    }
+}
+
+// Compaction moves the sole owning module. The original arena is discarded.
+pub fn snapshot_image(in source: Image) -> Image {
+    let mut image = new_image();
+    image.symbols.extend(in source.symbols.as_slice());
+    image.bindings.extend(in source.bindings.as_slice());
+    image.entries.extend(in source.entries.as_slice());
+    image.base = source.base;
+    image.size = source.size;
+    image.buffer = source.buffer;
+    image.words = source.words;
+    image
+}

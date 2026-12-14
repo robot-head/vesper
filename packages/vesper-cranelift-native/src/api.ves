@@ -14,7 +14,8 @@ use self::codes::{
     Bin, BinImm, CallConv, Cv, Ext, IntCc, Lanes, Linkage, Load, MemFlag, Overflow, Store, Ternary,
     Trap, TyCode, Un
 };
-use self::func::{AbiParam, Func, NONE, n32, w};
+use self::func::{AbiParam, Cat, Func, NONE, n32, w};
+use self::image::{Image, new_image, snapshot_image};
 use self::isa::{Config, config, missing_binary_format};
 use self::machine_cfg::{TARGET_X86, TARGET_PSHUFB};
 use self::module::{Module as NativeModule, binds_locally, copy_module, module_new_target};
@@ -401,8 +402,11 @@ copy struct Trampoline {
 
 pub struct Module {
     raw: NativeModule,
+    image: Image,
     config: Config,
     trampolines: ChunkSeq[Trampoline],
+    last_clif: u64,
+    last_calls: u64,
     keep_clif: bool,
     clif: ChunkSeq[u8],
 }
@@ -428,6 +432,7 @@ fn snapshot(in m: Module) -> Module {
     let c = m.config;
     Module {
         raw: copy_module(in m.raw),
+        image: snapshot_image(in m.image),
         config: Config {
             bits: c.bits,
             bare: c.bare,
@@ -442,6 +447,8 @@ fn snapshot(in m: Module) -> Module {
             unwind: c.unwind
         },
         trampolines: records,
+        last_clif: m.last_clif,
+        last_calls: m.last_calls,
         keep_clif: m.keep_clif,
         clif: module_clif(in m)
     }
@@ -482,8 +489,11 @@ pub fn module_new(in triple: Slice[u8], in flags: Slice[u8], in name: Slice[u8])
             raw.emit_dwarf = cfg.unwind;
             Option::Some(Module {
                 raw: raw,
+                image: new_image(),
                 config: cfg,
                 trampolines: ChunkSeq::new[Trampoline](),
+                last_clif: 0,
+                last_calls: 0,
                 keep_clif: false,
                 clif: ChunkSeq::new[u8]()
             })
@@ -558,6 +568,57 @@ pub fn module_kind(in m: Module) -> u32 {
     } else {
         module_freestanding()
     }
+}
+
+pub struct MachineDefinition {
+    id: u64,
+    symbol: ChunkSeq[u8],
+    code: ChunkSeq[u8],
+    alignment: u64,
+    machine: ChunkSeq[u8],
+    clif: ChunkSeq[u8],
+    relocations: ChunkSeq[u64],
+    traps: ChunkSeq[u64],
+    call_count: u64,
+    frame_bytes: u64
+}
+
+pub fn read_definition(in m: Module, func: FuncId) -> MachineDefinition {
+    let alignment = match m.raw.funcs.try_get(w(m.raw.last_function)) {
+        Option::Some(d) => d.alignment,
+        Option::None => 0,
+    };
+    MachineDefinition {
+        id: func_word(func),
+        symbol: module_function_name(in m, func),
+        code: module_last_code(in m),
+        alignment: alignment,
+        machine: ChunkSeq::new[u8](),
+        clif: module_clif_from(in m, m.last_clif),
+        relocations: module_last_relocs(in m),
+        traps: module_last_traps(in m),
+        call_count: m.last_calls,
+        frame_bytes: module_last_frame_size(in m)
+    }
+}
+
+// Count calls independently of relocations so an indirect edge cannot
+// disappear from the freestanding stack bound.
+fn count_calls(in f: Func) -> u64 {
+    let mut total: u64 = 0;
+    let mut block = f.first_block();
+    while block != NONE {
+        let mut inst = f.first_inst(block);
+        while inst != NONE {
+            let row = f.inst(inst);
+            if row.cat == Cat::Call || row.cat == Cat::CallIndirect || row.cat == Cat::ReturnCall {
+                total = wrapping_add(total, 1);
+            }
+            inst = f.next_inst(inst);
+        }
+        block = f.next_block(block);
+    }
+    total
 }
 
 pub fn module_last_traps(in m: Module) -> ChunkSeq[u64] {
@@ -1713,6 +1774,8 @@ const CLIF_NEWLINE: u8 = 10;
 const COLD_HEADER: Str = "; outlined::cold#";
 
 fn emit_definition(inout m: Module, id: u32, in f: Func, separated: bool, cold: bool) -> bool {
+    m.last_clif = m.clif.len();
+    m.last_calls = count_calls(in f);
     if m.keep_clif {
         let text = match function_text(in f) {
             Option::Some(bytes) => bytes,
