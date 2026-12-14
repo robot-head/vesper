@@ -15,9 +15,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::Error;
 use crate::mmap::{Mapping, WeightBytes};
 use crate::quant::{Matrix, WeightFormat};
-use crate::Error;
 
 pub const MAGIC: &[u8; 4] = b"GGUF";
 pub const DEFAULT_ALIGNMENT: usize = 32;
@@ -307,23 +307,6 @@ impl Gguf {
         #[cfg(not(vesper_port))]
         {
             crate::engine::gguf::parse(mapping)
-        }
-    }
-    /// The parts of a checked file, for the seed's Rust reader.
-    #[cfg(not(vesper_port))]
-    pub(crate) fn from_parts(
-        mapping: Arc<Mapping>,
-        version: u32,
-        alignment: usize,
-        metadata: Vec<(String, Value)>,
-        tensors: Vec<TensorInfo>,
-    ) -> Self {
-        Self {
-            mapping,
-            version,
-            alignment,
-            metadata,
-            tensors,
         }
     }
     /// The port-backed reader: `vesper/src/store.ves` checks the header and

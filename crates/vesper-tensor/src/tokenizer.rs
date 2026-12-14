@@ -27,12 +27,9 @@
 //! (`vesper/src/tokens.ves`); the seed copy the compiler links runs the
 //! frozen Rust encoder in `seed/src/engine/tokenizer.rs`.
 #[cfg(vesper_port)]
-use crate::llama::Tokenizer;
-#[cfg(vesper_port)]
 use crate::Error;
-
-#[cfg(not(vesper_port))]
-pub use crate::engine::tokenizer::Encoder;
+#[cfg(vesper_port)]
+use crate::llama::Tokenizer;
 
 pub const BOS: u32 = 1;
 pub const EOS: u32 = 2;

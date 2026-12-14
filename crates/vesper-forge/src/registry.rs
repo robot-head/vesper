@@ -183,7 +183,6 @@ impl DefinitionRegistry {
     }
 
     /// Every package, in id order.
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn packages(&self) -> impl Iterator<Item = &PackageInfo> {
         self.packages.values()
     }
@@ -204,11 +203,6 @@ impl DefinitionRegistry {
         let is_dep = pkg.is_some_and(|p| p.dependencies.contains(&def.package));
         let vis = info.map_or(Visibility::Public, |i| i.visibility);
         crate::port::registry_visible_from(from, def, info.is_some(), pkg.is_some(), is_dep, vis)
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn visible_from(&self, from: PackageId, def: DefId) -> Result<(), ForgeError> {
-        self.visible_from_reference(from, def)
     }
 
     #[cfg(any(test, not(vesper_port)))]
@@ -259,16 +253,6 @@ impl DefinitionRegistry {
             });
         }
         Ok(info)
-    }
-
-    #[cfg(not(vesper_port))]
-    pub fn validate_claim(
-        &self,
-        from: PackageId,
-        printed: &str,
-        def: DefId,
-    ) -> Result<&DefInfo, ForgeError> {
-        self.validate_claim_reference(from, printed, def)
     }
 
     #[cfg(any(test, not(vesper_port)))]

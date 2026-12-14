@@ -208,11 +208,6 @@ impl Counter {
         Ok(id)
     }
 
-    #[cfg(not(vesper_port))]
-    pub(crate) fn mint(&mut self) -> Result<u32, ForgeError> {
-        self.mint_reference()
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn mint_reference(&mut self) -> Result<u32, ForgeError> {
         if self.next >= self.limit {
@@ -232,11 +227,6 @@ impl Counter {
         crate::port::counter_minted(index, self.next)
     }
 
-    #[cfg(not(vesper_port))]
-    pub(crate) fn minted(&self, index: u32) -> bool {
-        self.minted_reference(index)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn minted_reference(&self, index: u32) -> bool {
         index < self.next
@@ -244,7 +234,6 @@ impl Counter {
 
     /// The next index and the limit, for a kernel that mints on the
     /// host's behalf (src/port.rs replays what it minted).
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn state(&self) -> (u32, u32) {
         (self.next, self.limit)
     }
