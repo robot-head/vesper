@@ -1147,59 +1147,70 @@ pub fn read_object_vesper(bytes: &[u8]) -> Result<Program, ElfError> {
     }
     let mut kfuncs = Vec::new();
     let mut map_relocs = Vec::new();
-    let relocs = crate::port::ffi::elf_read_object_relocs(bytes, &file.table, text as u64);
-    for rel in relocs.as_chunks::<{ ro::REL_WORDS }>().0 {
-        let off = rel[ro::REL_OFFSET];
-        let sym_index = rel[ro::REL_SYMBOL] as usize;
-        let r_type = rel[ro::REL_TYPE] as u32;
-        let sym = if sym_index == 0 {
-            None
-        } else if sym_index < file.symbols {
-            Some(sym_index)
-        } else {
-            return Err(ElfError::Read(ro::SYMBOL_INDEX.into()));
-        };
-        let (has_symbol, sym_undefined, sym_in_maps) = match sym {
-            Some(k) => (
-                true,
-                file.sym(k, ro::SYM_UNDEFINED) != 0,
-                maps_index.is_some_and(|m| file.sym_section(k) == m as u64 + 1),
-            ),
-            None => (false, false, false),
-        };
-        match classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps) {
-            RELOC_CLASS_KFUNC => {
-                let k = sym.expect("kfunc reloc has symbol");
-                let slot = apply_reloc(&mut insns, off, true, 0)?;
-                kfuncs.push(crate::program::KfuncRef {
-                    slot,
-                    name: file.sym_name(k)?.to_owned(),
-                });
-            }
-            RELOC_CLASS_MAP => {
-                let k = sym.expect("map reloc has symbol");
-                let m = find_u64(&map_at, file.sym(k, ro::SYM_VALUE))
-                    .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
-                let slot = apply_reloc(&mut insns, off, false, m)?;
-                map_relocs.push((slot, m));
-            }
-            RELOC_CLASS_ERR_UNSUPPORTED_CALL => {
-                return Err(ElfError::Malformed(format!(
-                    "unsupported call relocation at {off}"
-                )));
-            }
-            RELOC_CLASS_ERR_NON_MAP => {
-                return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
-            }
-            _ => {
-                if !has_symbol
-                    && (r_type == object::elf::R_BPF_64_32 || r_type == object::elf::R_BPF_64_64)
-                {
-                    return Err(ElfError::Malformed("relocation without symbol".into()));
+    // One relocation section at a time, so the first bad record stops the
+    // read before later sections are decoded.
+    let mut rel_section = text as u64;
+    loop {
+        rel_section = crate::port::ffi::elf_read_object_next_reloc(&file.table, rel_section);
+        if rel_section == 0 {
+            break;
+        }
+        let relocs =
+            crate::port::ffi::elf_read_object_section_relocs(bytes, &file.table, rel_section);
+        for rel in relocs.as_chunks::<{ ro::REL_WORDS }>().0 {
+            let off = rel[ro::REL_OFFSET];
+            let sym_index = rel[ro::REL_SYMBOL] as usize;
+            let r_type = rel[ro::REL_TYPE] as u32;
+            let sym = if sym_index == 0 {
+                None
+            } else if sym_index < file.symbols {
+                Some(sym_index)
+            } else {
+                return Err(ElfError::Read(ro::SYMBOL_INDEX.into()));
+            };
+            let (has_symbol, sym_undefined, sym_in_maps) = match sym {
+                Some(k) => (
+                    true,
+                    file.sym(k, ro::SYM_UNDEFINED) != 0,
+                    maps_index.is_some_and(|m| file.sym_section(k) == m as u64 + 1),
+                ),
+                None => (false, false, false),
+            };
+            match classify_reloc(r_type, has_symbol, sym_undefined, sym_in_maps) {
+                RELOC_CLASS_KFUNC => {
+                    let k = sym.expect("kfunc reloc has symbol");
+                    let slot = apply_reloc(&mut insns, off, true, 0)?;
+                    kfuncs.push(crate::program::KfuncRef {
+                        slot,
+                        name: file.sym_name(k)?.to_owned(),
+                    });
                 }
-                return Err(ElfError::Malformed(format!(
-                    "unsupported relocation at {off}"
-                )));
+                RELOC_CLASS_MAP => {
+                    let k = sym.expect("map reloc has symbol");
+                    let m = find_u64(&map_at, file.sym(k, ro::SYM_VALUE))
+                        .ok_or_else(|| ElfError::Malformed("relocation to unknown map".into()))?;
+                    let slot = apply_reloc(&mut insns, off, false, m)?;
+                    map_relocs.push((slot, m));
+                }
+                RELOC_CLASS_ERR_UNSUPPORTED_CALL => {
+                    return Err(ElfError::Malformed(format!(
+                        "unsupported call relocation at {off}"
+                    )));
+                }
+                RELOC_CLASS_ERR_NON_MAP => {
+                    return Err(ElfError::Malformed("relocation to a non-map symbol".into()));
+                }
+                _ => {
+                    if !has_symbol
+                        && (r_type == object::elf::R_BPF_64_32
+                            || r_type == object::elf::R_BPF_64_64)
+                    {
+                        return Err(ElfError::Malformed("relocation without symbol".into()));
+                    }
+                    return Err(ElfError::Malformed(format!(
+                        "unsupported relocation at {off}"
+                    )));
+                }
             }
         }
     }

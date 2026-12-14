@@ -68,9 +68,9 @@ fn new_out() -> BtfOut {
 
 fn put_u32(inout b: BtfOut, v: u64) {
     b.types.push(wrapping_u8(v));
-    b.types.push(wrapping_u8(v >> 8));
-    b.types.push(wrapping_u8(v >> 16));
-    b.types.push(wrapping_u8(v >> 24));
+    b.types.push(wrapping_u8(v >> SHIFT_8));
+    b.types.push(wrapping_u8(v >> SHIFT_16));
+    b.types.push(wrapping_u8(v >> SHIFT_24));
 }
 
 fn same_bytes(in strs: Slice[u8], at: u64, in want: Slice[u8]) -> bool {
@@ -114,9 +114,9 @@ fn header(inout b: BtfOut, name: u64, kind: u64, vlen: u64, size_or_type: u64) -
 
 fn push_u32_le(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v));
-    r#out.push(wrapping_u8(v >> 8));
-    r#out.push(wrapping_u8(v >> 16));
-    r#out.push(wrapping_u8(v >> 24));
+    r#out.push(wrapping_u8(v >> SHIFT_8));
+    r#out.push(wrapping_u8(v >> SHIFT_16));
+    r#out.push(wrapping_u8(v >> SHIFT_24));
 }
 
 fn finish(in b: BtfOut) -> ChunkSeq[u8] {
@@ -277,14 +277,16 @@ const BTF_OFF_TYPE_OFF: u64 = 8;
 const BTF_OFF_TYPE_LEN: u64 = 12;
 const BTF_OFF_STR_OFF: u64 = 16;
 const BTF_OFF_STR_LEN: u64 = 20;
-const BTF_SHIFT_8: u64 = 8;
-const BTF_SHIFT_16: u64 = 16;
+// Byte positions within a little-endian word.
+const SHIFT_8: u64 = 8;
+const SHIFT_16: u64 = 16;
+const SHIFT_24: u64 = 24;
 
 fn rd32(in b: Slice[u8], at: u64) -> u64 {
     widen_u64(byte_of(in b, at))
-        | (widen_u64(byte_of(in b, wrapping_add(at, 1))) << BTF_SHIFT_8)
-        | (widen_u64(byte_of(in b, wrapping_add(at, 2))) << BTF_SHIFT_16)
-        | (widen_u64(byte_of(in b, wrapping_add(at, 3))) << BTF_KIND_SHIFT)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 1))) << SHIFT_8)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 2))) << SHIFT_16)
+        | (widen_u64(byte_of(in b, wrapping_add(at, 3))) << SHIFT_24)
 }
 
 fn cstr_end(in b: Slice[u8], start: u64, strs_end: u64) -> u64 {
@@ -1074,7 +1076,7 @@ const STR_WORDS: u64 = 2;
 
 fn push_u16_le(inout r#out: ChunkSeq[u8], v: u64) {
     r#out.push(wrapping_u8(v));
-    r#out.push(wrapping_u8(v >> 8));
+    r#out.push(wrapping_u8(v >> SHIFT_8));
 }
 
 fn push_u64_le(inout r#out: ChunkSeq[u8], v: u64) {
@@ -1925,7 +1927,7 @@ const RO_SEC_RELOC: u64 = 8;
 const RO_SYM_WORDS: u64 = 7;
 const RO_GOOD: u64 = 0;
 const RO_BAD: u64 = 1;
-// A decoded relocation in `read_object_relocs`: offset, symbol index, type.
+// A decoded relocation in `read_object_section_relocs`: offset, symbol index, type.
 const RO_REL_WORDS: u64 = 3;
 
 const ELF_MAGIC_LE32: u64 = 1179403647;
@@ -2567,54 +2569,61 @@ fn ro_sleb(in b: Slice[u8], pos: u64, end: u64) -> RoLeb {
     }
 }
 
-// The relocations `object` yields for section `section` of a file that
-// `read_object_table` accepted (its table is `t`): `RO_REL_WORDS` each.
-pub fn read_object_relocs(in b: Slice[u8], in t: Slice[u64], section: u64) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+// The relocation section after `section` in its chain, for a file that
+// `read_object_table` accepted (its table is `t`); 0 at the end. Starting
+// from a code section gives its first relocation section.
+pub fn read_object_next_reloc(in t: Slice[u64], section: u64) -> u64 {
     let n = word_at(in t, RO_SECTIONS);
+    if section >= n {
+        return 0;
+    }
+    let rec = wrapping_add(RO_HEADER_WORDS, wrapping_mul(section, RO_SEC_WORDS));
+    let next = word_at(in t, wrapping_add(rec, RO_SEC_RELOC));
+    if next >= n { 0 } else { next }
+}
+
+// The relocations `object` yields for relocation section `rel_section`:
+// `RO_REL_WORDS` each. One section at a time, so a caller can stop at the
+// first bad record and never holds more than one section's records.
+pub fn read_object_section_relocs(
+    in b: Slice[u8],
+    in t: Slice[u64],
+    rel_section: u64
+) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let f = RoFmt { is64: word_at(in t, RO_IS64) != 0, big: word_at(in t, RO_BIG) != 0 };
-    let mut s = section;
-    loop {
-        if s >= n {
-            return r#out;
-        }
-        let rec = wrapping_add(RO_HEADER_WORDS, wrapping_mul(s, RO_SEC_WORDS));
-        s = word_at(in t, wrapping_add(rec, RO_SEC_RELOC));
-        if s == 0 {
-            return r#out;
-        }
-        let rs = wrapping_add(RO_HEADER_WORDS, wrapping_mul(s, RO_SEC_WORDS));
-        if word_at(in t, wrapping_add(rs, RO_SEC_DATA_OK)) != RO_GOOD {
-            continue;
-        }
-        let at = word_at(in t, wrapping_add(rs, RO_SEC_DATA_AT));
-        let size = word_at(in t, wrapping_add(rs, RO_SEC_DATA_LEN));
-        let sh_type = word_at(in t, wrapping_add(rs, RO_SEC_TYPE));
-        if sh_type == SHT_CREL {
-            ro_crel(in b, at, wrapping_add(at, size), inout r#out);
-            continue;
-        }
-        let entry = ro_rel_size(f, sh_type == SHT_REL);
-        // `object` reads REL and RELA data as a whole array of entries and
-        // skips a section whose size is not a multiple of one.
-        let count = size / entry;
-        if wrapping_mul(count, entry) != size {
-            continue;
-        }
-        let word = ro_pick(f, WORD32_SIZE, WORD64_SIZE);
-        for k in 0..count {
-            let e = wrapping_add(at, wrapping_mul(k, entry));
-            let info = ro_word(in b, wrapping_add(e, word), f);
-            r#out.push(ro_word(in b, e, f));
-            if f.is64 {
-                r#out.push(info >> REL_SYM_SHIFT);
-                r#out.push(info & U32_MASK);
-            } else {
-                r#out.push(info >> R32_SYM_SHIFT);
-                r#out.push(info & R32_TYPE_MASK);
-            }
+    let rs = wrapping_add(RO_HEADER_WORDS, wrapping_mul(rel_section, RO_SEC_WORDS));
+    if word_at(in t, wrapping_add(rs, RO_SEC_DATA_OK)) != RO_GOOD {
+        return r#out;
+    }
+    let at = word_at(in t, wrapping_add(rs, RO_SEC_DATA_AT));
+    let size = word_at(in t, wrapping_add(rs, RO_SEC_DATA_LEN));
+    let sh_type = word_at(in t, wrapping_add(rs, RO_SEC_TYPE));
+    if sh_type == SHT_CREL {
+        ro_crel(in b, at, wrapping_add(at, size), inout r#out);
+        return r#out;
+    }
+    let entry = ro_rel_size(f, sh_type == SHT_REL);
+    // `object` reads REL and RELA data as a whole array of entries and
+    // skips a section whose size is not a multiple of one.
+    let count = size / entry;
+    if wrapping_mul(count, entry) != size {
+        return r#out;
+    }
+    let word = ro_pick(f, WORD32_SIZE, WORD64_SIZE);
+    for k in 0..count {
+        let e = wrapping_add(at, wrapping_mul(k, entry));
+        let info = ro_word(in b, wrapping_add(e, word), f);
+        r#out.push(ro_word(in b, e, f));
+        if f.is64 {
+            r#out.push(info >> REL_SYM_SHIFT);
+            r#out.push(info & U32_MASK);
+        } else {
+            r#out.push(info >> R32_SYM_SHIFT);
+            r#out.push(info & R32_TYPE_MASK);
         }
     }
+    r#out
 }
 
 // A compact (`SHT_CREL`) relocation section in `b[at..end]`, decoded as
