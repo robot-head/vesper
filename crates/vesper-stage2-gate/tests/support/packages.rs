@@ -920,6 +920,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-audit",
         "@vesper/loom-audit, the dependency audit over a validated Loom solution in Vesper, built under Stage 2 as a dependency of @vesper/audit-core (#7778, the Rust crate retired)",
     ),
+    (
+        "vesper-loom-trust",
+        "@vesper/loom-trust, attestation, bundle and role-quorum verification in Vesper over @vesper/crypto, built under Stage 2 as a dependency of @vesper/loom-admission, @vesper/tool-attest and @vesper/tool-publish (#7778, the Rust crate retired)",
+    ),
 ];
 
 pub fn compiler_package_probe(
