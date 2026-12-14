@@ -281,6 +281,8 @@ Describe 'bootstrap-stage2.ps1' {
             $null = New-TestFile 'external/+wasmtime+wasmtime_a/wasmtime.txt'
             $result = Invoke-Stage2Script @('which')
             $result.ExitCode | Should -Be 1
+            $result.Errors | Should -BeExactly ('Could not find Wasmtime (set WASMTIME_BIN, put wasmtime on PATH, or use Bazel)' + [Environment]::NewLine)
+            $result.Output | Should -BeNullOrEmpty
         }
 
         It 'stops when it finds no Wasmtime' {

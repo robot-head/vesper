@@ -25,14 +25,18 @@ BeforeAll {
         Add-FakeTool $compiler {
             param($Arguments)
             $Fake.BuildUi += $env:VESPER_BUILD_UI
-            $name = [IO.Path]::GetFileNameWithoutExtension($Arguments[1])
+            $output = $Arguments[-1]
+            $name = [IO.Path]::GetFileNameWithoutExtension($output)
             $status = $Fake.BuildExit[$name]
             if ($status) {
                 $global:LASTEXITCODE = $status
                 return
             }
-            [IO.File]::WriteAllText($Arguments[3], '')
-            Add-FakeAlias $Arguments[3] "program:$name"
+            [IO.File]::WriteAllText($output, '')
+            if ($Fake.LeaveObject -and $name -eq 'verified') {
+                [IO.File]::WriteAllText([IO.Path]::ChangeExtension($output, 'vesper.obj'), '')
+            }
+            Add-FakeAlias $output "program:$name"
         }
         return $compiler
     }
@@ -73,6 +77,36 @@ Describe 'test-native-executables.ps1' {
         $env:VESPER_BUILD_UI | Should -Be 'fancy'
         Test-Path -LiteralPath $artifacts | Should -BeFalse
         (Get-FakeCall 'program:answer').Count | Should -Be 1
+    }
+
+    It 'checks the verified executable and cleanup for <Case>' -ForEach @(
+        @{ Case = 'success'; Build = 0; Status = 42; Leave = $false; ErrorText = '' }
+        @{ Case = 'build failure'; Build = 3; Status = 42; Leave = $false; ErrorText = 'verified: build failed with exit code 3' }
+        @{ Case = 'wrong exit'; Build = 0; Status = 0; Leave = $false; ErrorText = 'verified: expected 42, got 0' }
+        @{ Case = 'leaked object'; Build = 0; Status = 42; Leave = $true; ErrorText = 'verified: temporary COFF object left behind' }
+    ) {
+        $env:PLATFORM_WORKSPACE = New-Workspace 'hello:0'
+        $compiler = Add-Compiler
+        $Fake.BuildExit['verified'] = $Build
+        $Fake.LeaveObject = $Leave
+        Add-FakeTool 'program:hello'
+        Add-FakeTool 'program:verified' -ExitCode $Status
+        $result = Invoke-ScriptUnderTest $script:Script -Parameters @{ Verified = $true }
+        $calls = Get-FakeCall $compiler
+        $calls.Count | Should -Be 2
+        $artifacts = Split-Path -Parent $calls[0].Arguments[-1]
+        $calls[1].Arguments | Should -Be @(
+            'build', '--codegen', 'verified', 'crates/vesper-port-harness/tests/stage2_executable/hello/src/lib.ves',
+            '-o', (Join-Path $artifacts 'verified.exe')
+        )
+        if ($ErrorText) {
+            $result.Failure.Message | Should -BeExactly '1 native executable check(s) failed'
+            $result.Errors.Trim() | Should -BeExactly $ErrorText
+        } else {
+            $result.Failure | Should -BeNullOrEmpty
+            $result.Output | Should -Be @('hello: host exit 0', 'verified: host exit 42')
+        }
+        Test-Path -LiteralPath $artifacts | Should -BeFalse
     }
 
     It 'reports every failed case and fails once all have run' {
