@@ -75,11 +75,17 @@ pub enum PolicyFailureKind: _ {
 
 pub copy struct PolicyFailure {
     kind: u8,
+    detail: u32,
     origin: Option[PolicyRegion],
 }
 
 // Keep the success path allocation-free: zero is success, the low
-// bits are the kind, and the rest are the region index plus one.
+// bits are the kind, followed by the region index plus one. The upper
+// word carries the offending effect symbol or the requested and held modes.
+const POLICY_DETAIL_SHIFT: u32 = 32;
+const POLICY_LOCATION_MASK: u64 = 4294967295;
+const PASS_BITS: u32 = 3;
+const PASS_MASK: u32 = 7;
 const POLICY_FAILURE_KIND_BITS: u32 = 3;
 const POLICY_FAILURE_KIND_MASK: u64 = 7;
 pub const POLICY_OK: u64 = 0;
@@ -92,6 +98,18 @@ fn policy_fault(kind: u8, region: u64) -> u64 {
     wrapping_shl_u64(wrapping_add(region, 1), POLICY_FAILURE_KIND_BITS) | widen_u64(kind)
 }
 
+fn detailed_fault(kind: u8, region: u64, detail: u64) -> u64 {
+    policy_fault(kind, region) | wrapping_shl_u64(detail, POLICY_DETAIL_SHIFT)
+}
+
+fn denied_access(region: u64, requested: u64, floor: u64) -> u64 {
+    detailed_fault(
+        PolicyFailureKind::Access,
+        region,
+        requested | wrapping_shl_u64(floor, PASS_BITS)
+    )
+}
+
 fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[PolicyFailure] {
     if failure == POLICY_OK {
         return Option::None;
@@ -99,10 +117,11 @@ fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[
     if failure == CODEGEN_EFFECT_DENIED {
         return Option::Some(PolicyFailure {
             kind: PolicyFailureKind::CodegenEffect,
+            detail: 0,
             origin: Option::None
         });
     }
-    let indexed_region = wrapping_shr_u64(failure, POLICY_FAILURE_KIND_BITS);
+    let indexed_region = wrapping_shr_u64(failure & POLICY_LOCATION_MASK, POLICY_FAILURE_KIND_BITS);
     let origin = if indexed_region == 0 {
         Option::None
     } else {
@@ -110,6 +129,7 @@ fn materialize_policy_fault(in policies: SugarPolicies, failure: u64) -> Option[
     };
     Option::Some(PolicyFailure {
         kind: wrapping_u8(failure & POLICY_FAILURE_KIND_MASK),
+        detail: wrapping_u32(wrapping_shr_u64(failure, POLICY_DETAIL_SHIFT)),
         origin: origin
     })
 }
@@ -558,7 +578,7 @@ fn access_failure(
             match policies.places.try_get(j) {
                 Option::Some(capture) => {
                     if contains(capture.span, place) && !permit(capture.floor, requested) {
-                        return policy_fault(PolicyFailureKind::Access, i);
+                        return denied_access(i, requested, capture.floor);
                     }
                 },
                 Option::None => return policy_fault(PolicyFailureKind::Metadata, i),
@@ -590,7 +610,7 @@ pub fn captured_value_fault(in policies: SugarPolicies, site: PolicySpan, pass: 
                         && capture.span.end <= site.end
                         && !permit(capture.floor, requested)
                     {
-                        return policy_fault(PolicyFailureKind::Access, i);
+                        return denied_access(i, requested, capture.floor);
                     }
                 },
                 Option::None => return policy_fault(PolicyFailureKind::Metadata, i),
@@ -769,14 +789,20 @@ pub fn scoped_effect_failure(
                                 Option::Some(scope) => contains(region.span, scope),
                                 Option::None => false,
                             };
+                            let mut denied: u32 = 0;
                             if !permits_scoped_effects(
                                 in names,
                                 in types,
                                 declared,
                                 actual,
-                                local
+                                local,
+                                inout denied
                             ) {
-                                return policy_fault(PolicyFailureKind::Effect, i);
+                                return detailed_fault(
+                                    PolicyFailureKind::Effect,
+                                    i,
+                                    widen_u64(denied)
+                                );
                             }
                         },
                         Option::None => return POLICY_BAD_METADATA,
@@ -1498,7 +1524,8 @@ fn same_effect(in names: Names, in types: Types, allowed: EffNode, actual: EffNo
 // with the enclosing function's permissions. Caller holes are handled by
 // the region lookup before any call to this predicate.
 pub fn permits_effects(in names: Names, in types: Types, allowed: u32, actual: u32) -> bool {
-    permits_scoped_effects(in names, in types, allowed, actual, false)
+    let mut denied: u32 = 0;
+    permits_scoped_effects(in names, in types, allowed, actual, false, inout denied)
 }
 
 fn permits_scoped_effects(
@@ -1506,7 +1533,8 @@ fn permits_scoped_effects(
     in types: Types,
     allowed: u32,
     actual: u32,
-    timer: bool
+    timer: bool,
+    inout denied: u32
 ) -> bool {
     if widen_u64(allowed) >= types.rows.len() || widen_u64(actual) >= types.rows.len() {
         return false;
@@ -1527,6 +1555,7 @@ fn permits_scoped_effects(
             }
         }
         if !found {
+            denied = got.name;
             return false;
         }
     }
@@ -1656,6 +1685,8 @@ test {
             Option::None => return false,
         };
         fail.kind == PolicyFailureKind::Access
+            && fail.detail & PASS_MASK == wrapping_u32(PASS_INOUT)
+            && fail.detail >> PASS_BITS == wrapping_u32(PASS_IN)
             && reported.call.start == 3
             && reported.call.end == 4
             && reported.author_module == 1
