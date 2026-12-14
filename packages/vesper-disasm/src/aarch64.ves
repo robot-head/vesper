@@ -252,15 +252,28 @@ fn extend_name(code: u64) -> Str {
 // Bits 25..29: the major encoding group.
 const GROUP_SHIFT: u32 = 25;
 const GROUP_WIDTH: u64 = 4;
+// The groups, each with its two or four values of op0.
+const GROUP_DATA_IMMEDIATE: u64 = 0x8;
+const GROUP_DATA_IMMEDIATE_ALT: u64 = 0x9;
+const GROUP_BRANCH_SYSTEM: u64 = 0xa;
+const GROUP_BRANCH_SYSTEM_ALT: u64 = 0xb;
+const GROUP_LOAD_STORE_A: u64 = 0x4;
+const GROUP_LOAD_STORE_B: u64 = 0x6;
+const GROUP_LOAD_STORE_C: u64 = 0xc;
+const GROUP_LOAD_STORE_D: u64 = 0xe;
+const GROUP_DATA_REGISTER: u64 = 0x5;
+const GROUP_DATA_REGISTER_ALT: u64 = 0xd;
+const GROUP_FLOAT_SIMD: u64 = 0x7;
+const GROUP_FLOAT_SIMD_ALT: u64 = 0xf;
 
 fn decode(inout s: A64) -> bool {
     let group = bits(in s, GROUP_SHIFT, GROUP_WIDTH);
     match group {
-        0x8 | 0x9 => data_immediate(inout s),
-        0xa | 0xb => branch_system(inout s),
-        0x4 | 0x6 | 0xc | 0xe => load_store(inout s),
-        0x5 | 0xd => data_register(inout s),
-        0x7 | 0xf => float_simd(inout s),
+        GROUP_DATA_IMMEDIATE | GROUP_DATA_IMMEDIATE_ALT => data_immediate(inout s),
+        GROUP_BRANCH_SYSTEM | GROUP_BRANCH_SYSTEM_ALT => branch_system(inout s),
+        GROUP_LOAD_STORE_A | GROUP_LOAD_STORE_B | GROUP_LOAD_STORE_C | GROUP_LOAD_STORE_D => load_store(inout s),
+        GROUP_DATA_REGISTER | GROUP_DATA_REGISTER_ALT => data_register(inout s),
+        GROUP_FLOAT_SIMD | GROUP_FLOAT_SIMD_ALT => float_simd(inout s),
         _ => {
             if s.word < UDF_LIMIT {
                 text(inout s, "udf ");
@@ -410,9 +423,13 @@ fn data_immediate(inout s: A64) -> bool {
     }
 }
 
+// imms's six bits, inverted with N above them.
+const IMMS_MASK: u64 = 0x3f;
+const ALL_ONES: u64 = 0xffffffffffffffff;
+
 // DecodeBitMasks: the value of a logical immediate.
 fn bitmask(n: u64, immr: u64, imms: u64, sf: u64) -> (bool, u64) {
-    let combined = wrapping_add(wrapping_shl_u64(n, 6), imms ^ 0x3f);
+    let combined = wrapping_add(wrapping_shl_u64(n, 6), imms ^ IMMS_MASK);
     // The element size is the highest set bit of N:NOT(imms).
     let mut length: u64 = 6;
     loop {
@@ -435,14 +452,14 @@ fn bitmask(n: u64, immr: u64, imms: u64, sf: u64) -> (bool, u64) {
     }
     let rotate = immr & mask;
     let run = if ones >= DOUBLEWORD_BITS {
-        0xffffffffffffffff
+        ALL_ONES
     } else {
         wrapping_sub(wrapping_shl_u64(1, wrapping_u32(ones)), 1)
     };
     let mut pattern = run;
     if rotate != 0 {
         let element_mask = if element >= DOUBLEWORD_BITS {
-            0xffffffffffffffff
+            ALL_ONES
         } else {
             wrapping_sub(wrapping_shl_u64(1, wrapping_u32(element)), 1)
         };
@@ -603,12 +620,22 @@ const RETAA: u64 = 0xd65f0bff;
 const RETAB: u64 = 0xd65f0fff;
 const HLT: u64 = 0xd4400000;
 
+// Bits 26..31 of b and bl, bits 25..31 of cbz/cbnz and tbz/tbnz (each
+// with sf clear and set), bits 24..31 of b.cond.
+const OP_B: u64 = 0x05;
+const OP_BL: u64 = 0x25;
+const OP_CBZ_W: u64 = 0x1a;
+const OP_CBZ_X: u64 = 0x5a;
+const OP_TBZ_LOW: u64 = 0x1b;
+const OP_TBZ_HIGH: u64 = 0x5b;
+const OP_B_COND: u64 = 0x54;
+
 fn branch_system(inout s: A64) -> bool {
     let top6 = bits(in s, 26, 6);
-    if top6 == 0x05 || top6 == 0x25 {
+    if top6 == OP_B || top6 == OP_BL {
         let offset = wrapping_shl_u64(sign_extend(bits(in s, 0, 26), 26), 2);
         s.target = wrapping_add(s.at, offset);
-        if top6 == 0x05 {
+        if top6 == OP_B {
             op(inout s, "b");
             s.kind = KIND_JUMP;
         } else {
@@ -618,7 +645,7 @@ fn branch_system(inout s: A64) -> bool {
         return true;
     }
     let top7 = bits(in s, 25, 7);
-    if top7 == 0x1a || top7 == 0x5a {
+    if top7 == OP_CBZ_W || top7 == OP_CBZ_X {
         // cbz, cbnz
         let sf = bit(in s, 31);
         let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 19), 19), 2);
@@ -629,7 +656,7 @@ fn branch_system(inout s: A64) -> bool {
         comma(inout s);
         return true;
     }
-    if top7 == 0x1b || top7 == 0x5b {
+    if top7 == OP_TBZ_LOW || top7 == OP_TBZ_HIGH {
         // tbz, tbnz
         let number = wrapping_add(wrapping_shl_u64(bit(in s, 31), 5), bits(in s, 19, 5));
         let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 14), 14), 2);
@@ -642,7 +669,7 @@ fn branch_system(inout s: A64) -> bool {
         comma(inout s);
         return true;
     }
-    if bits(in s, 24, 8) == 0x54 && bit(in s, 4) == 0 {
+    if bits(in s, 24, 8) == OP_B_COND && bit(in s, 4) == 0 {
         let offset = wrapping_shl_u64(sign_extend(bits(in s, 5, 19), 19), 2);
         s.target = wrapping_add(s.at, offset);
         s.kind = KIND_BRANCH;
@@ -1448,6 +1475,11 @@ fn three_source(inout s: A64) -> bool {
 
 const SCALAR_FLOAT: u64 = 0x1e;
 const SCALAR_FLOAT_THREE_SOURCE: u64 = 0x1f;
+// Scalar pairwise: bits 17..21 and the opcode, bits 10..16, of addp.
+const PAIRWISE_SELECT: u64 = 0x18;
+const PAIRWISE_ADDP: u64 = 0x6e;
+// Bits 10..14 of a floating-point data-processing (1 source) instruction.
+const FLOAT_ONE_SOURCE: u64 = 0x10;
 
 fn float_simd(inout s: A64) -> bool {
     let top = bits(in s, 24, 5);
@@ -1485,7 +1517,7 @@ fn simd_scalar(inout s: A64) -> bool {
         velement(inout s, rn(in s), lane, index);
         return true;
     }
-    if top == SCALAR_FLOAT && u == 0 && bits(in s, 17, 5) == 0x18 && bits(in s, 10, 7) == 0x6e {
+    if top == SCALAR_FLOAT && u == 0 && bits(in s, 17, 5) == PAIRWISE_SELECT && bits(in s, 10, 7) == PAIRWISE_ADDP {
         // addp d, v.2d
         if bits(in s, 22, 2) != 3 {
             return false;
@@ -1589,7 +1621,7 @@ fn float_scalar(inout s: A64) -> bool {
             }
             return true;
         }
-        if bits(in s, 10, 5) == 0x10 {
+        if bits(in s, 10, 5) == FLOAT_ONE_SOURCE {
             return float_one_source(inout s, bytes);
         }
         if bits(in s, 10, 6) == 0 {
@@ -1757,14 +1789,19 @@ fn float_fixed_point(inout s: A64) -> bool {
 // which prints as Rust's shortest float display does.
 const FLOAT_IMM_SIGN: u64 = 0x80;
 const FLOAT_IMM_EXPONENT_FLIP: u64 = 0x4;
+// imm8 is a:b:cd:efgh, and the value (16 + efgh) << (NOT(b):c:d) / 128.
+const FLOAT_IMM_FRACTION_MASK: u64 = 0xf;
+const FLOAT_IMM_IMPLICIT_ONE: u64 = 16;
+const FLOAT_IMM_EXPONENT_SHIFT: u32 = 4;
+const FLOAT_IMM_EXPONENT_MASK: u64 = 0x7;
 const FRACTION_UNITS: u64 = 128;
 const FRACTION_BITS: u32 = 7;
 const DECIMAL: u64 = 10;
 const ASCII_ZERO: u8 = 0x30;
 
 fn float_immediate(inout s: A64, imm8: u64) {
-    let mantissa = wrapping_add(16, imm8 & 0xf);
-    let exponent = (wrapping_shr_u64(imm8, 4) & 0x7) ^ FLOAT_IMM_EXPONENT_FLIP;
+    let mantissa = wrapping_add(FLOAT_IMM_IMPLICIT_ONE, imm8 & FLOAT_IMM_FRACTION_MASK);
+    let exponent = (wrapping_shr_u64(imm8, FLOAT_IMM_EXPONENT_SHIFT) & FLOAT_IMM_EXPONENT_MASK) ^ FLOAT_IMM_EXPONENT_FLIP;
     let units = wrapping_shl_u64(mantissa, wrapping_u32(exponent));
     text(inout s, "#");
     if (imm8 & FLOAT_IMM_SIGN) != 0 {
@@ -1787,32 +1824,37 @@ fn float_immediate(inout s: A64, imm8: u64) {
 
 // ---------------------------------------------------- Advanced SIMD
 
+// Bits 24..28 of the vector groups: three-register and similar, then
+// modified immediate and shift by immediate.
+const SIMD_REGISTERS: u64 = 0x0e;
+const SIMD_IMMEDIATE: u64 = 0x0f;
+
 fn simd(inout s: A64) -> bool {
     let q = bit(in s, 30);
     let u = bit(in s, 29);
     let top = bits(in s, 24, 5);
-    if top == 0x0e && bit(in s, 21) == 1 && bit(in s, 10) == 1 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bit(in s, 10) == 1 {
         return simd_three_same(inout s, q, u);
     }
-    if top == 0x0e && bit(in s, 21) == 1 && bits(in s, 17, 4) == 0 && bits(in s, 10, 2) == 2 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bits(in s, 17, 4) == 0 && bits(in s, 10, 2) == 2 {
         return simd_two_misc(inout s, q, u);
     }
-    if top == 0x0e && bit(in s, 21) == 1 && bits(in s, 17, 4) == 8 && bits(in s, 10, 2) == 2 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bits(in s, 17, 4) == 8 && bits(in s, 10, 2) == 2 {
         return simd_across(inout s, q, u);
     }
-    if top == 0x0e && bit(in s, 21) == 1 && bits(in s, 10, 2) == 0 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 1 && bits(in s, 10, 2) == 0 {
         return simd_three_different(inout s, q, u);
     }
-    if top == 0x0e && bits(in s, 21, 3) == 0 && bit(in s, 15) == 0 && bit(in s, 10) == 1 {
+    if top == SIMD_REGISTERS && bits(in s, 21, 3) == 0 && bit(in s, 15) == 0 && bit(in s, 10) == 1 {
         return simd_copy(inout s, q, u);
     }
-    if top == 0x0e && bit(in s, 21) == 0 && bit(in s, 15) == 0 && bits(in s, 10, 2) == 0 && u == 0 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 0 && bit(in s, 15) == 0 && bits(in s, 10, 2) == 0 && u == 0 {
         return simd_table(inout s, q);
     }
-    if top == 0x0e && bit(in s, 21) == 0 && bit(in s, 15) == 0 && bits(in s, 10, 2) == 2 && u == 0 {
+    if top == SIMD_REGISTERS && bit(in s, 21) == 0 && bit(in s, 15) == 0 && bits(in s, 10, 2) == 2 && u == 0 {
         return simd_permute(inout s, q);
     }
-    if top == 0x0e && u == 1 && bits(in s, 21, 3) == 0 && bit(in s, 15) == 0 && bit(in s, 10) == 0 {
+    if top == SIMD_REGISTERS && u == 1 && bits(in s, 21, 3) == 0 && bit(in s, 15) == 0 && bit(in s, 10) == 0 {
         // ext
         op(inout s, "ext");
         vreg(inout s, rd(in s), 1, q);
@@ -1824,7 +1866,7 @@ fn simd(inout s: A64) -> bool {
         imm(inout s, bits(in s, 11, 4));
         return true;
     }
-    if top == 0x0f && bit(in s, 10) == 1 {
+    if top == SIMD_IMMEDIATE && bit(in s, 10) == 1 {
         if bits(in s, 19, 4) == 0 {
             return simd_modified_immediate(inout s, q, u);
         }
@@ -1851,17 +1893,22 @@ fn vector3(inout s: A64, in name: Str, lane: u64, q: u64, accumulate: bool) -> b
     true
 }
 
+// Three-same opcodes from this one up are floating point.
+const THREE_SAME_FLOAT: u64 = 0x18;
+// The low four bits of a floating-point three-same opcode.
+const THREE_SAME_FLOAT_OPCODE: u64 = 0xf;
+
 fn simd_three_same(inout s: A64, q: u64, u: u64) -> bool {
     let size = bits(in s, 22, 2);
     let opcode = bits(in s, 11, 5);
-    if opcode >= 0x18 {
+    if opcode >= THREE_SAME_FLOAT {
         // floating point: size bit 0 picks s or d, bit 1 the second op.
         let lane = if (size & 1) == 1 { 8 } else { 4 };
         if lane == 8 && q == 0 {
             return false;
         }
         let high = wrapping_shr_u64(size, 1);
-        let (name, accumulate) = match pack(u, 32, pack(high, 16, opcode & 0xf)) {
+        let (name, accumulate) = match pack(u, 32, pack(high, 16, opcode & THREE_SAME_FLOAT_OPCODE)) {
             0x9 => ("fmla", true),
             0x19 => ("fmls", true),
             0xa => ("fadd", false),
@@ -2279,12 +2326,18 @@ fn simd_permute(inout s: A64, q: u64) -> bool {
     vector3(inout s, in name, lane, q, false)
 }
 
+// cmode 1111 is fmov's immediate; 1110 with op set is movi with each imm8
+// bit standing for a whole byte of ones.
+const CMODE_FLOAT: u64 = 0xf;
+const CMODE_BYTES: u64 = 0xe;
+const BYTE_ONES: u64 = 0xff;
+
 fn simd_modified_immediate(inout s: A64, q: u64, op_bit: u64) -> bool {
     let cmode = bits(in s, 12, 4);
     let abc = bits(in s, 16, 3);
     let defgh = bits(in s, 5, 5);
     let imm8 = wrapping_add(wrapping_shl_u64(abc, 5), defgh);
-    if cmode == 0xf {
+    if cmode == CMODE_FLOAT {
         // fmov vector immediate
         if bit(in s, 11) != 0 {
             return false;
@@ -2299,13 +2352,13 @@ fn simd_modified_immediate(inout s: A64, q: u64, op_bit: u64) -> bool {
         float_immediate(inout s, imm8);
         return true;
     }
-    if cmode == 0xe && op_bit == 1 {
+    if cmode == CMODE_BYTES && op_bit == 1 {
         // movi with a byte mask: each bit of imm8 is a whole byte
         let mut value: u64 = 0;
         for i in 0..8 {
             if (wrapping_shr_u64(imm8, wrapping_u32(i)) & 1) == 1 {
                 value = value
-                    | wrapping_shl_u64(0xff, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
+                    | wrapping_shl_u64(BYTE_ONES, wrapping_u32(wrapping_mul(i, BITS_PER_BYTE)));
             }
         }
         op(inout s, "movi");
@@ -2330,7 +2383,7 @@ fn simd_modified_immediate(inout s: A64, q: u64, op_bit: u64) -> bool {
     let orr_form = (cmode & 1) == 1 && cmode < 12;
     let name = if orr_form {
         if op_bit == 1 { "bic" } else { "orr" }
-    } else if op_bit == 1 && cmode != 0xe {
+    } else if op_bit == 1 && cmode != CMODE_BYTES {
         "mvni"
     } else {
         "movi"

@@ -756,6 +756,7 @@ const MOV_GV_EV: u64 = 0x8b;
 const LEA: u64 = 0x8d;
 const POP_EV: u64 = 0x8f;
 const NOP: u64 = 0x90;
+const XCHG_ACCUMULATOR: u64 = 0x90;
 const CONVERT_ACCUMULATOR: u64 = 0x98;
 const CONVERT_TO_DOUBLE: u64 = 0x99;
 const TEST_AL_IB: u64 = 0xa8;
@@ -817,6 +818,16 @@ fn one_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
         let name = if row == PUSH_REGISTER { "push" } else { "pop" };
         mnemonic(inout s, in name, size);
         gpr(inout s, (op & FIELD_MASK) | s.b, size);
+        return true;
+    }
+    // 0x90 to 0x97 exchange a register with the accumulator; 0x90 alone,
+    // with no REX.B, is `nop`.
+    if row == XCHG_ACCUMULATOR && (op != NOP || s.b != 0) {
+        let size = operand_size(in s);
+        mnemonic(inout s, "xchg", size);
+        gpr(inout s, (op & FIELD_MASK) | s.b, size);
+        comma(inout s);
+        gpr(inout s, RAX, size);
         return true;
     }
     if (op & HIGH_NIBBLE_MASK) == JCC_SHORT {
@@ -1223,6 +1234,22 @@ fn packed(in code: Slice[u8], inout s: State, in name: Str, in tail: Str, nds: b
     true
 }
 
+// A conversion between lane widths, `op xmm/mem, xmm`: with VEX.L one of
+// its registers is a ymm register, the destination when the lanes widen
+// and the source when they narrow.
+fn packed_convert(in code: Slice[u8], inout s: State, in name: Str, widen: bool) -> bool {
+    let m = read_modrm(in code, inout s);
+    let wide = s.vex_l;
+    vector_mnemonic(inout s, in name, "");
+    s.vex_l = wide && !widen;
+    vrm(inout s, in m);
+    comma(inout s);
+    s.vex_l = wide && widen;
+    vector(inout s, m.reg);
+    s.vex_l = wide;
+    true
+}
+
 // `op xmm, xmm/mem`: a store form.
 fn packed_store(in code: Slice[u8], inout s: State, in name: Str, in tail: Str) -> bool {
     let m = read_modrm(in code, inout s);
@@ -1595,9 +1622,9 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
             } else if s.repne {
                 "cvtsd2ss"
             } else if s.operand16 {
-                "cvtpd2ps"
+                return packed_convert(in code, inout s, "cvtpd2ps", false);
             } else {
-                "cvtps2pd"
+                return packed_convert(in code, inout s, "cvtps2pd", true);
             };
             return packed(in code, inout s, in name, "", scalar(in s));
         },
@@ -1686,16 +1713,17 @@ fn two_byte(in code: Slice[u8], inout s: State, op: u64) -> bool {
             return to_gpr(in code, inout s, "pmovmskb", DWORD);
         },
         CVT_PACKED_DQ => {
-            let name = if s.rep {
-                "cvtdq2pd"
-            } else if s.repne {
+            if s.rep {
+                return packed_convert(in code, inout s, "cvtdq2pd", true);
+            }
+            let name = if s.repne {
                 "cvtpd2dq"
             } else if s.operand16 {
                 "cvttpd2dq"
             } else {
                 return false;
             };
-            return packed(in code, inout s, in name, "", false);
+            return packed_convert(in code, inout s, in name, false);
         },
         CPUID => plain(inout s, "cpuid"),
         BT_EV_GV => {
@@ -2346,6 +2374,12 @@ test {
     // @case call_indirect(in "41ffd0", in "call    *%r8")
     // @case call_memory(in "ff94ce41010000", in "call    *321(%rsi,%rcx,8)")
     // @case lock_xadd(in "f0480fc10f", in "lock xaddq %rcx, (%rdi)")
+    // @case xchg_r8d(in "4190", in "xchgl %r8d, %eax")
+    // @case xchg_r8(in "4990", in "xchgq %r8, %rax")
+    // @case widen_ymm(in "c5fc5ac1", in "vcvtps2pd %xmm1, %ymm0")
+    // @case narrow_ymm(in "c5fde6c1", in "vcvttpd2dq %ymm1, %xmm0")
+    // @case narrow_ps_ymm(in "c5fd5ac1", in "vcvtpd2ps %ymm1, %xmm0")
+    // @case widen_dq_ymm(in "c5fee6c1", in "vcvtdq2pd %xmm1, %ymm0")
     fn test_decodes(in hex: Str, in expected: Str) -> bool {
         let bytes = bytes_from_hex(in hex);
         decodes_to(in bytes.as_slice(), in expected)
