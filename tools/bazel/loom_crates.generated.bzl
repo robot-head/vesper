@@ -446,13 +446,6 @@ LOOM_CRATES = {
             directory = "vesper",
         ),
     ],
-    "crates/vesper-loom-trust": [
-        struct(
-            name = "port_package",
-            directory = "vesper",
-            deps = ["//packages/vesper-crypto:package"],
-        ),
-    ],
     "crates/vesper-loom-tuf": [
         struct(
             name = "port_package",
