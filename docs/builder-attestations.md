@@ -6,10 +6,10 @@ The repository contains a reproducible synthetic fixture with public test keys a
 
 ```sh
 cargo run -- attest verify \
-  --expected crates/vesper-loom-trust/tests/fixtures/identity.json \
-  --policy crates/vesper-loom-trust/tests/fixtures/policy.json \
-  --bundle crates/vesper-loom-trust/tests/fixtures/bundle.json \
-  --artifact crates/vesper-loom-trust/tests/fixtures/artifact.bin \
+  --expected packages/vesper-loom-trust/tests/fixtures/identity.json \
+  --policy packages/vesper-loom-trust/tests/fixtures/policy.json \
+  --bundle packages/vesper-loom-trust/tests/fixtures/bundle.json \
+  --artifact packages/vesper-loom-trust/tests/fixtures/artifact.bin \
   --at 150 --json
 ```
 
@@ -38,10 +38,10 @@ content checks, then imports the exact owned artifact bytes into the CAS:
 
 ```sh
 cargo run -- attest import \
-  --expected crates/vesper-loom-trust/tests/fixtures/identity.json \
-  --policy crates/vesper-loom-trust/tests/fixtures/policy.json \
-  --bundle crates/vesper-loom-trust/tests/fixtures/bundle.json \
-  --artifact crates/vesper-loom-trust/tests/fixtures/artifact.bin \
+  --expected packages/vesper-loom-trust/tests/fixtures/identity.json \
+  --policy packages/vesper-loom-trust/tests/fixtures/policy.json \
+  --bundle packages/vesper-loom-trust/tests/fixtures/bundle.json \
+  --artifact packages/vesper-loom-trust/tests/fixtures/artifact.bin \
   --store /tmp/vesper-admitted-artifacts --at 150 --json
 ```
 
