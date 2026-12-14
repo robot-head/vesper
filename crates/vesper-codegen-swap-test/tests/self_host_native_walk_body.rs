@@ -14766,6 +14766,44 @@ fn vesper_local_closures_match() {
     });
 }
 
+const CLOSURE_WITH_DROP_SLOT_SOURCE: &str = "
+fn bump(x: u64) -> u64 {
+    wrapping_add(x, 1)
+}
+fn scaled_seq(x: u64) -> u64 {
+    let mut s = ChunkSeq::new[u64]();
+    s.push(x);
+    let k: u64 = 3;
+    let f = |v: u64| wrapping_mul(bump(v), k);
+    f(s.len())
+}
+fn main() -> u64 {
+    scaled_seq(10)
+}
+";
+
+#[test]
+fn vesper_closure_with_drop_slot_matches() {
+    big_stack(|| {
+        let parsed = vesper::parser::parse(CLOSURE_WITH_DROP_SLOT_SOURCE);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = vesper::check::check(&parsed.module);
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        EMITTED_NAMES.with(|n| n.borrow_mut().clear());
+        let total = both("closure_with_drop_slot", &checked.world, true);
+        let names = EMITTED_NAMES.with(|n| n.borrow().clone());
+        eprintln!(
+            "closure_with_drop_slot: {}; emitted {names:?}",
+            total.summary()
+        );
+        assert!(
+            names.iter().any(|n| n == "scaled_seq"),
+            "scaled_seq should come from Vesper: {names:?}"
+        );
+        assert!(total.is_clean(), "{}", total.summary());
+    });
+}
+
 /// A function that returns a closure, expanded in its caller (#6716): the
 /// closure's capture is the callee's own parameter.
 const RETURNED_CLOSURE_SOURCE: &str = "
