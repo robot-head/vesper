@@ -311,6 +311,32 @@ impl Tally {
 }
 
 #[test]
+fn first_direct_argument_preserves_outer_linear_control_flow() {
+    for (source, code) in [
+        (
+            "linear struct Ticket { id: u64 } fn run(sink t: Ticket, inout xs: ChunkSeq[u64]) -> Ticket { loop { let n = wrapping_u32(match xs.pop() { Option::Some(v) => v, Option::None => break, }); } t }",
+            None,
+        ),
+        (
+            "linear struct Ticket { id: u64 } fn run(sink t: Ticket, inout xs: ChunkSeq[u64]) -> Ticket { loop { let n = wrapping_u32(match xs.pop() { Option::Some(v) => v, Option::None => continue, }); break; } t }",
+            None,
+        ),
+        (
+            "linear struct Ticket { id: u64 } fn run(sink t: Ticket, inout xs: ChunkSeq[u64]) -> Ticket { let n = wrapping_u32(match xs.pop() { Option::Some(v) => v, Option::None => return t, }); t }",
+            None,
+        ),
+        (
+            "linear struct Ticket { id: u64 } fn run(sink t: Ticket, inout xs: ChunkSeq[u64]) -> u64 { loop { let n = wrapping_u32(match xs.pop() { Option::Some(v) => v, Option::None => break, }); } 0 }",
+            Some("E0302"),
+        ),
+    ] {
+        let rows = rust(source).expect("parses");
+        assert_eq!(rows.first().map(|row| row.code.as_str()), code, "{source}");
+        assert_eq!(all(source), Ok(hybrid_fields(&rows)), "{source}");
+    }
+}
+
+#[test]
 fn initialized_out_destinations_match_rust() {
     for source in [
         "fn init(out x:u64) {x=2;} fn main() -> u64 {let mut x:u64=1; init(out x); x}",
