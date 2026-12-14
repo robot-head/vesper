@@ -85,22 +85,6 @@ pub fn lint_run(
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
     }
-    // The read-only package walk reports every source. Package autofix
-    // continues below to the checked package transaction (`lint_batch`).
-    if !fix && (!has_path || is_dir_path(in path)) {
-        let package = lint_path(has_path, in path, json, has_config, in config);
-        let unwritten = handle Fail[PrintFailed] in {
-            print(stdout_stream(), in package.stdout.as_slice());
-            false
-        } with {
-            return v => v,
-            raise(_e, _) => true,
-        };
-        if unwritten {
-            return failed_print();
-        }
-        return package.error;
-    }
     // The canonical working directory identifies Windows path syntax without
     // adding StdEnv to this engine's effect row. WASI paths use `/`.
     let cwd = handle Fail[IoError] in {
@@ -134,6 +118,42 @@ pub fn lint_run(
             return lint_invalid_bytes(json, in message.as_slice(), has_config, in config),
     };
     let found_manifest = manifest_path.len() != 0;
+    // The read-only package walk reports every source. Package autofix
+    // continues below to the checked package transaction (`lint_batch`).
+    if batch && !fix && target.len() == 0 {
+        let mut missing = false;
+        let root = if found_manifest {
+            parent(in manifest_path.as_slice(), windows, inout missing)
+        } else if has_path {
+            let mut directory = ChunkSeq::new[u8]();
+            directory.extend(in path);
+            directory
+        } else {
+            ChunkSeq::new[u8]()
+        };
+        let mut directory = root;
+        if directory.len() == 0 {
+            directory.push(DOT);
+        }
+        let package = lint_path(
+            in directory.as_slice(),
+            in manifest_path.as_slice(),
+            json,
+            has_config,
+            in config
+        );
+        let unwritten = handle Fail[PrintFailed] in {
+            print(stdout_stream(), in package.stdout.as_slice());
+            false
+        } with {
+            return v => v,
+            raise(_e, _) => true,
+        };
+        if unwritten {
+            return failed_print();
+        }
+        return package.error;
+    }
     if !found_manifest && target.len() != 0 {
         return lint_invalid(
             json,
@@ -1817,11 +1837,15 @@ fn clean_suite_snapshot(in uri: Slice[u8], in source: Slice[u8]) -> bool eff [Ff
 // Keep filesystem access out of the pure session replay. A package lookup
 // that fails verification must never fall back to an isolated lexical fix.
 pub fn lsp_live_request(
-    in body: Slice[u8],
-    in docs: Slice[u8],
+    in pending: ChunkSeq[u8],
+    from: u64,
+    end: u64,
+    in documents: ChunkSeq[u8],
     flags: u64,
     inout result: ChunkSeq[u8]
 ) -> u64 eff [Ffi[StdFs]] {
+    let body = pending[from..end];
+    let docs = documents.as_slice();
     if let Option::Some(snapshot) = package_notification(in body, in docs) {
         let mark = stage2_heap_mark();
         let clean = clean_suite_snapshot(in snapshot.uri.as_slice(), in snapshot.text.as_slice());
@@ -1837,6 +1861,7 @@ pub fn lsp_live_request(
         );
         return Answer::AnsResult;
     }
+    let mut allow_edits = true;
     if let Option::Some(selection) = package_action_request(in body, in docs, flags) {
         let prefix = LOCAL_URI.as_bytes();
         if let Option::Some(path) = local_uri_path(in selection.uri.as_slice()) {
@@ -1863,22 +1888,18 @@ pub fn lsp_live_request(
                     return Answer::AnsResult;
                 }
             } else {
-                result.clear();
-                result.extend(in "[]".as_bytes());
-                return Answer::AnsResult;
+                allow_edits = false;
             }
         } else if selection.uri.len() >= prefix.len()
             && selection.uri[0..prefix.len()].eq(in prefix)
         {
-            result.clear();
-            result.extend(in "[]".as_bytes());
-            return Answer::AnsResult;
+            allow_edits = false;
         }
     }
     // The live seam handles only document notifications and code actions.
     // Proof requests use lsp_session_request with the session's ledger.
     let mut record = ChunkSeq::new[u8]();
-    session_request(
+    let answer = session_request(
         in body,
         in docs,
         flags,
@@ -1886,7 +1907,12 @@ pub fn lsp_live_request(
         in "".as_bytes(),
         inout result,
         inout record
-    )
+    );
+    if !allow_edits && answer == Answer::AnsResult {
+        result.clear();
+        result.extend(in "[]".as_bytes());
+    }
+    answer
 }
 
 fn refused(in command: Str) -> ChunkSeq[u8] {

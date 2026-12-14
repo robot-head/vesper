@@ -551,3 +551,108 @@ pub fn lens_state(in input: Str) -> ChunkSeq[u64] {
     }
     pack(in r#out.as_slice())
 }
+
+// The live loop uses the same generation and deadline transitions as the
+// differential protocol. Its clock and negotiated delays are milliseconds.
+const LIVE_DOCUMENT_LIMIT: u64 = 256;
+pub struct Background {
+    queue: Debouncer,
+    names: ChunkSeq[u8],
+    tokens: ChunkSeq[u8]
+}
+
+pub fn background(delay: u64) -> Background {
+    Background {
+        queue: debouncer(delay, LIVE_DOCUMENT_LIMIT),
+        names: ChunkSeq::new[u8](),
+        tokens: ChunkSeq::new[u8]()
+    }
+}
+
+pub fn edit(inout bg: Background, in uri: Slice[u8], close: bool, now: u64) {
+    let at = bg.names.len();
+    bg.names.extend(in uri);
+    let found = entry(in bg.queue, in bg.names.as_slice(), at, uri.len());
+    if close {
+        forget(inout bg.queue, inout bg.tokens, in bg.names.as_slice(), at, uri.len());
+    } else {
+        let mut action = ChunkSeq::new[u8]();
+        touch(
+            inout bg.queue,
+            inout bg.tokens,
+            inout action,
+            in bg.names.as_slice(),
+            at,
+            uri.len(),
+            now
+        );
+    }
+    if close || found != NONE || entry(in bg.queue, in bg.names.as_slice(), at, uri.len()) == NONE {
+        bg.names.truncate(at);
+    }
+    if close && found != NONE {
+        let mut names = ChunkSeq::new[u8]();
+        for i in 0..bg.queue.u_at.len() {
+            let from = g64(in bg.queue.u_at, i);
+            let end = wrapping_add(from, g64(in bg.queue.u_len, i));
+            let _ = bg.queue.u_at.try_set(i, names.len());
+            names.extend(in bg.names[from..end]);
+        }
+        bg.names = names;
+    }
+}
+
+pub fn next_delay(in bg: Background, now: u64) -> Option[u64] {
+    let mut earliest = NONE;
+    for i in 0..bg.queue.armed.len() {
+        let deadline = g64(in bg.queue.deadline, i);
+        if g64(in bg.queue.armed, i) != 0 && deadline < earliest {
+            earliest = deadline;
+        }
+    }
+    if earliest == NONE {
+        return Option::None;
+    }
+    Option::Some(
+        if earliest > now {
+            wrapping_sub(earliest, now)
+        } else {
+            0
+        }
+    )
+}
+
+pub fn take_due(inout bg: Background, now: u64, inout uri: ChunkSeq[u8]) -> Option[u64] {
+    for i in 0..bg.queue.armed.len() {
+        if g64(in bg.queue.armed, i) != 0 && g64(in bg.queue.deadline, i) <= now {
+            let at = g64(in bg.queue.u_at, i);
+            let len = g64(in bg.queue.u_len, i);
+            let mut action = ChunkSeq::new[u8]();
+            timer(inout bg.queue, inout action, in bg.names.as_slice(), at, len, now);
+            if g64(in bg.queue.fired, i) != 0 {
+                uri.extend(in bg.names[at..wrapping_add(at, len)]);
+                return Option::Some(g64(in bg.queue.generation, i));
+            }
+        }
+    }
+    Option::None
+}
+
+test {
+    fn test_live_deadlines_rearm_and_close_independently() -> bool {
+        let mut bg = background(10);
+        edit(inout bg, in "one".as_bytes(), false, 0);
+        edit(inout bg, in "two".as_bytes(), false, 2);
+        edit(inout bg, in "one".as_bytes(), false, 5);
+        if next_delay(in bg, 8) != Option::Some(4) {
+            return false;
+        }
+        edit(inout bg, in "two".as_bytes(), true, 9);
+        let mut uri = ChunkSeq::new[u8]();
+        next_delay(in bg, 10) == Option::Some(5)
+            && take_due(inout bg, 14, inout uri) == Option::None
+            && take_due(inout bg, 15, inout uri) == Option::Some(2)
+            && uri.as_slice().eq(in "one".as_bytes())
+            && next_delay(in bg, 16) == Option::None
+    }
+}

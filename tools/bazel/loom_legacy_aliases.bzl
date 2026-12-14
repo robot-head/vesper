@@ -33,7 +33,6 @@ _LEGACY_PACKAGES = {
     "codegen_walk_package": "//packages/vesper-codegen-walk:package",
     "doc_package": "//packages/vesper-doc:package",
     "driver_commands_package": "//packages/vesper-driver-commands:package",
-    "driver_engines_package": "//packages/vesper-driver-engines:package",
     "driver_package": "//packages/vesper-driver:package",
     "driver_passes_package": "//packages/vesper-driver-passes:package",
     "ebpf_backend_package": "//packages/vesper-ebpf-backend:package",

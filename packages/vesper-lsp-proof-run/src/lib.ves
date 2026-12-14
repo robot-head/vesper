@@ -19,9 +19,9 @@ use @vesper-std/fs::{
     metadata, kind_dir, create_dir_mode, set_permissions, copy
 };
 use @vesper-std/process::{
-    ExitStatus, ProcCommand, command_path, arg, arg_bytes, env, env_clear, cwd, stdio, spawn,
-    wait_timeout, kill_tree, stdout, stderr, release, success, id, stdin_stream, stdout_stream,
-    stderr_stream, capture, null, process_group, capture_limit
+    monotonic_millis, ExitStatus, ProcCommand, command_path, arg, arg_bytes, env, env_clear, cwd,
+    stdio, spawn, wait_timeout, kill_tree, stdout, stderr, release, success, id, stdin_stream,
+    stdout_stream, stderr_stream, capture, null, process_group, capture_limit
 };
 use @vesper-std/env::{current_exe_bytes, var_bytes, os, os_windows};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
@@ -616,6 +616,8 @@ fn put_status_row(inout r#out: ChunkSeq[u8], in status: Status) {
 // ------------------------------------------------------------ the run
 
 struct St {
+    extraction: LiveResults,
+    semantic: LiveResults,
     ext_rows: ChunkSeq[u8],
     sem_rows: ChunkSeq[u8],
     reused: u64,
@@ -640,6 +642,7 @@ fn ext_row(inout runner: St, in function: Slice[u8], in status: Status) {
     runner.ext_rows.push(TAB);
     put_status_row(inout runner.ext_rows, in status);
     runner.ext_rows.push(NEWLINE);
+    result_row(inout runner.extraction, in function, in "".as_bytes(), in status);
 }
 
 fn sem_row(inout runner: St, in job: Job, model: Model, in status: Status) {
@@ -652,6 +655,7 @@ fn sem_row(inout runner: St, in job: Job, model: Model, in status: Status) {
     runner.sem_rows.push(TAB);
     put_status_row(inout runner.sem_rows, in status);
     runner.sem_rows.push(NEWLINE);
+    result_row(inout runner.semantic, in function.as_slice(), in key.as_slice(), in status);
 }
 
 fn stop(inout runner: St, in stage: Str, in reason: Slice[u8]) -> bool {
@@ -1580,6 +1584,8 @@ fn run_stages(
 
 fn new_st(pid: u64) -> St {
     St {
+        extraction: live_results(),
+        semantic: live_results(),
         ext_rows: ChunkSeq::new[u8](),
         sem_rows: ChunkSeq::new[u8](),
         reused: 0,
@@ -1760,6 +1766,8 @@ pub fn run_benchmark(
 
 // `run`'s `fail_all`: every function and model failed at the stage.
 fn fail_all(inout runner: St, in job: Job) {
+    runner.extraction = live_results();
+    runner.semantic = live_results();
     runner.ext_rows.clear();
     runner.sem_rows.clear();
     let stage = copy_bytes(in runner.fail_stage);
@@ -1819,4 +1827,167 @@ pub fn proof_run(
 pub fn job_obligations(in job: Slice[u8]) -> u64 {
     let parsed_job = read_job(in job);
     wrapping_add(nfunctions(in parsed_job), parsed_job.models.len())
+}
+
+pub struct LensTools {
+    launcher: ChunkSeq[u8],
+    auditor: ChunkSeq[u8],
+    background_ms: Option[u64]
+}
+
+pub fn no_lens_tools() -> LensTools {
+    LensTools {
+        launcher: ChunkSeq::new[u8](),
+        auditor: ChunkSeq::new[u8](),
+        background_ms: Option::None
+    }
+}
+
+// Only the server's configuration can name a program. The client controls
+// whether to request a run, never a filesystem path.
+pub fn lens_tools() -> LensTools eff [Ffi[StdEnv]] {
+    let mut tools = no_lens_tools();
+    if let Option::Some(path) = var_bytes(in "VESPER_LEAN") {
+        tools.launcher = path;
+    } else {
+        tools.launcher.extend(in "lean".as_bytes());
+    }
+    let exe = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return path => path,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let mut start: u64 = 0;
+    for i in 0..exe.len() {
+        let c = exe.try_get(i).unwrap_or(0);
+        if c == SLASH || c == BACKSLASH {
+            start = wrapping_add(i, 1);
+        }
+    }
+    if exe[start..exe.len()].eq(in "vesper".as_bytes())
+        || exe[start..exe.len()].eq(in "vesper.exe".as_bytes())
+    {
+        tools.auditor = exe;
+    }
+    if let Option::Some(delay) = var_bytes(in "VESPER_LENS_BACKGROUND_MS") {
+        let mut ms: u64 = 0;
+        for c in delay.as_slice() {
+            if c < DIGIT_ZERO || c > DIGIT_NINE || ms > MAX_LENS_DELAY_MS {
+                return tools;
+            }
+            ms = wrapping_add(
+                wrapping_mul(ms, LENS_DECIMAL_RADIX),
+                widen_u64(wrapping_sub(c, DIGIT_ZERO))
+            );
+        }
+        if delay.len() != 0 && ms <= MAX_LENS_DELAY_MS {
+            tools.background_ms = Option::Some(ms);
+        }
+    }
+    tools
+}
+
+const LENS_DECIMAL_RADIX: u64 = 10;
+const MAX_LENS_DELAY_MS: u64 = 60000;
+
+// Keep the structured results beside the command-line rows so a live
+// session never has to parse escaped tab-separated diagnostics.
+struct LiveResults {
+    count: u64,
+    words: ChunkSeq[u8],
+    blob: ChunkSeq[u8]
+}
+
+fn live_results() -> LiveResults {
+    LiveResults { count: 0, words: ChunkSeq::new[u8](), blob: ChunkSeq::new[u8]() }
+}
+
+fn live_word(inout dst: ChunkSeq[u8], value: u64) {
+    let at = dst.len();
+    dst.resize(wrapping_add(at, WORD_BYTES), 0);
+    let _ = dst.try_write_u64_le(at, value);
+}
+
+fn live_text(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
+    live_word(inout dst, value.len());
+    dst.extend(in value);
+}
+
+// The lens ledger reserves zero for NotAttempted.
+const FIRST_FINISHED_STATUS: u64 = 1;
+fn result_row(inout rows: LiveResults, in name: Slice[u8], in key: Slice[u8], in status: Status) {
+    rows.count = wrapping_add(rows.count, 1);
+    live_word(inout rows.words, name.len());
+    live_word(inout rows.words, wrapping_add(widen_u64(status.code), FIRST_FINISHED_STATUS));
+    live_word(inout rows.words, status.detail.len());
+    live_word(inout rows.words, status.reason.len());
+    rows.blob.extend(in name);
+    rows.blob.extend(in key);
+    rows.blob.extend(in status.detail.as_slice());
+    rows.blob.extend(in status.reason.as_slice());
+}
+
+const PROOF_TIMEOUT_SECONDS: u64 = 60;
+const OP_BACKGROUND: u64 = 66;
+
+pub fn run_background(
+    in tools: LensTools,
+    in obligations: Slice[u8],
+    in text: Slice[u8],
+    generation: u64,
+    inout record: ChunkSeq[u8]
+) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    if tools.auditor.len() == 0 || obligations.len() == 0 {
+        return false;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    live_text(inout input, in tools.launcher.as_slice());
+    live_word(inout input, 1);
+    live_text(inout input, in tools.auditor.as_slice());
+    live_word(inout input, 0);
+    live_word(inout input, PROOF_TIMEOUT_SECONDS);
+    input.extend(in obligations);
+    let job = read_job(in input.as_slice());
+    if nfunctions(in job) == 0 && job.models.len() == 0 {
+        return false;
+    }
+    let start = monotonic_millis().unwrap_or(0);
+    let mut runner = new_st(id());
+    let ok = run_stages(inout runner, in job);
+    if runner.has_stage {
+        f_remove_all(in runner.stage);
+    }
+    if !ok {
+        fail_all(inout runner, in job);
+    }
+    let end = monotonic_millis().unwrap_or(start);
+    let mut words = ChunkSeq::new[u8]();
+    live_word(inout words, OP_BACKGROUND);
+    live_word(inout words, generation);
+    live_word(inout words, 0);
+    live_word(inout words, 0);
+    live_word(inout words, runner.extraction.count);
+    live_word(inout words, runner.semantic.count);
+    live_word(inout words, runner.reused);
+    live_word(inout words, runner.compiled);
+    live_word(
+        inout words,
+        if end >= start {
+            wrapping_sub(end, start)
+        } else {
+            0
+        }
+    );
+    words.extend(in runner.extraction.words.as_slice());
+    words.extend(in runner.semantic.words.as_slice());
+    let mut blob = ChunkSeq::new[u8]();
+    let digest = blake3(in text);
+    digest_bytes(digest, inout blob);
+    digest_bytes(digest, inout blob);
+    blob.extend(in runner.extraction.blob.as_slice());
+    blob.extend(in runner.semantic.blob.as_slice());
+    live_text(inout record, in words.as_slice());
+    live_text(inout record, in blob.as_slice());
+    true
 }

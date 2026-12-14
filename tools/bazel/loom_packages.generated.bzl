@@ -82,7 +82,6 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-doc-engine",
     "packages/vesper-driver",
     "packages/vesper-driver-commands",
-    "packages/vesper-driver-engines",
     "packages/vesper-driver-front",
     "packages/vesper-driver-passes",
     "packages/vesper-ebpf-backend",

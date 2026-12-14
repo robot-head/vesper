@@ -18,6 +18,7 @@ use @vesper/check-lower-input::{
 };
 use @vesper/lean-extract::{extract_text_bytes_from_lowering};
 use @vesper/lsp-features::{proof_lenses_bytes, proof_models_bytes};
+use @vesper/lsp-features::proof::{model_jobs};
 use @vesper/lsp-features::benchmark::{append_benchmarks};
 use @vesper/lsp::commands::{BENCH_COMMAND};
 use @vesper/serde::{Doc};
@@ -77,6 +78,100 @@ const UNIT: u8 = 31;
 const MODEL_OK: u8 = 79;
 const NEWLINE: u8 = 10;
 const ROW_TAG_LENSES: u8 = 76;
+const ROW_TAG_BACKGROUND: u8 = b'B';
+const BACKGROUND_BATCH: u64 = 64;
+
+// Build the tool-independent suffix of the proof runner's job. As in
+// the foreground proof path the checker owns all function names.
+pub fn background_job(in text: Slice[u8], inout job: ChunkSeq[u8]) -> bool {
+    let source = match String::from_utf8(in text) {
+        Option::Some(source) => source,
+        Option::None => return false,
+    };
+    let mut count: u64 = 0;
+    let mut fields = ChunkSeq::new[u8]();
+    if analyze(in source.as_str(), inout count, inout fields) != Standing::StChecked {
+        return false;
+    }
+    let lowered = lower_source(in source.as_str());
+    let mut code: u64 = 0;
+    let proof = match editor_proof_of(in source.as_str(), lowered.ast, inout code) {
+        Option::Some(proof) => proof,
+        Option::None => return false,
+    };
+    let mut extracted = false;
+    if let Option::Some(input) = lean_lower_input_bytes(in source.as_str()) {
+        let (ok, lean) = extract_text_bytes_from_lowering(in input.as_slice());
+        if ok {
+            let mut picked = lens_functions(in proof, in lean.as_slice(), false);
+            picked.truncate(BACKGROUND_BATCH);
+            if picked.len() != 0 {
+                extracted = true;
+                put_word(inout job, 1);
+                put_word(inout job, lean.len());
+                job.extend(in lean.as_slice());
+                put_word(inout job, picked.len());
+                for f in picked.as_slice() {
+                    let at = proof.name_at.try_get(f).unwrap_or(0);
+                    let len = proof.name_len.try_get(f).unwrap_or(0);
+                    put_word(inout job, len);
+                    job.extend(in proof.names[at..wrapping_add(at, len)]);
+                }
+            }
+        }
+    }
+    if !extracted {
+        put_word(inout job, 0);
+    }
+    let mut models = model_jobs(in proof.models.as_slice());
+    models.truncate(BACKGROUND_BATCH);
+    put_word(inout job, models.len());
+    for i in 0..models.len() {
+        if let Option::Some(model) = models.try_get(i) {
+            job.extend(in model.as_slice());
+        }
+    }
+    extracted || models.len() != 0
+}
+
+// Format a completed job using the same proof ledger as codeLens.
+pub fn background_status(
+    in uri: Slice[u8],
+    version: i64,
+    in text: Slice[u8],
+    in record: Slice[u8],
+    inout result: ChunkSeq[u8]
+) -> bool {
+    let mut body = ChunkSeq::new[u8]();
+    put_index_limits(inout body);
+    put_word(inout body, uri.len());
+    put_word(inout body, text.len());
+    put_word(inout body, wrapping_u64(version));
+    put_word(inout body, PROOF_LEDGER_ENTRIES);
+    put_word(inout body, MODEL_PROOF_LEDGER_ENTRIES);
+    put_word(inout body, LENS_ROUNDS);
+    let mut blob = ChunkSeq::new[u8]();
+    blob.extend(in uri);
+    blob.extend(in text);
+    put_word(inout body, 0);
+    put_word(inout body, 0);
+    put_word(inout body, 1);
+    replay(in record, inout body, inout blob);
+    let mut input = ChunkSeq::new[u8]();
+    put_word(inout input, wrapping_add(body.len() / WORD_BYTES, 1));
+    input.extend(in body.as_slice());
+    input.extend(in blob.as_slice());
+    let answer = proof_lenses_bytes(in input.as_slice());
+    let payload = "B\t".len();
+    if answer.len() <= wrapping_add(payload, 1)
+        || answer.try_get(0) != Option::Some(ROW_TAG_BACKGROUND)
+    {
+        return false;
+    }
+    result.extend(in answer[payload..wrapping_sub(answer.len(), 1)]);
+    true
+}
+
 const TAB: u8 = 9;
 const ERROR_OPEN: Str = "{\"error\":";
 // The text a Lean definition of `name` starts with, around the name.

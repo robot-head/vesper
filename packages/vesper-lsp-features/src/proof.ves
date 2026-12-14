@@ -193,7 +193,9 @@ struct B {
     failed: bool,
     // Check-data type id -> model kind + 1 (0 not yet computed).
     memo: ChunkSeq[u8],
-    hash: bool
+    hash: bool,
+    capture_jobs: bool,
+    jobs: ChunkSeq[ChunkSeq[u8]]
 }
 
 fn fail(inout builder: B) -> u32 {
@@ -1385,6 +1387,7 @@ fn inline(
 fn model(
     inout builder: B,
     inout r#out: ChunkSeq[u8],
+    in function: Slice[u8],
     in ast: Ast,
     in ctx: Ctx,
     in symbols: Syms,
@@ -1448,11 +1451,70 @@ fn model(
     let digest = blake3(in keyed.as_slice());
     let mut key = ChunkSeq::new[u8]();
     digest_bytes(digest, inout key);
+    if builder.capture_jobs {
+        let mut job = ChunkSeq::new[u8]();
+        let mut name = ChunkSeq::new[u8]();
+        s(inout name, in "VesperLensModel_");
+        for i in 0..MODULE_KEY_BYTES {
+            let byte = g8(in key, i);
+            name.push(hex_digit(byte >> NIBBLE_BITS));
+            name.push(hex_digit(byte & NIBBLE_MASK));
+        }
+        job_text(inout job, in function);
+        job_text(inout job, in name.as_slice());
+        let mut theorem = ChunkSeq::new[u8]();
+        sb(inout theorem, in name);
+        s(inout theorem, in ".no_arith_fault");
+        job_text(inout job, in theorem.as_slice());
+        job_module(inout job, in name, in exact_text, false);
+        job_module(inout job, in name, in bitvec_text, true);
+        sb(inout job, in key);
+        job_word(inout job, param_count);
+        for i in 0..param_count {
+            let param = param_at(in ast, list_at(in ast, fn_node.params, i));
+            let mut raw = ChunkSeq::new[u8]();
+            put_name(inout raw, in ast, param.name);
+            job_text(inout job, in raw.as_slice());
+            job_word(inout job, widen_u64(g8(in sig.kinds, i)));
+        }
+        builder.jobs.push(sink job);
+    }
     for i in 0..key.len() {
         let byte = g8(in key, i);
         r#out.push(hex_digit(byte >> 4));
         r#out.push(hex_digit(byte & 15));
     }
+}
+
+const MODULE_KEY_BYTES: u64 = 12;
+const NIBBLE_BITS: u8 = 4;
+const NIBBLE_MASK: u8 = 15;
+const JOB_WORD_BYTES: u64 = 8;
+
+fn job_word(inout dst: ChunkSeq[u8], value: u64) {
+    let at = dst.len();
+    dst.resize(wrapping_add(at, JOB_WORD_BYTES), 0);
+    let _ = dst.try_write_u64_le(at, value);
+}
+
+fn job_text(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
+    job_word(inout dst, value.len());
+    dst.extend(in value);
+}
+
+fn job_module(inout dst: ChunkSeq[u8], in name: ChunkSeq[u8], in body: ChunkSeq[u8], bv: bool) {
+    let mut module = ChunkSeq::new[u8]();
+    if bv {
+        s(inout module, in "import Std.Tactic.BVDecide\n");
+    }
+    s(inout module, in "namespace ");
+    sb(inout module, in name);
+    s(inout module, in "\n");
+    sb(inout module, in body);
+    s(inout module, in "end ");
+    sb(inout module, in name);
+    s(inout module, in "\n");
+    job_text(inout dst, in module.as_slice());
 }
 
 fn hex_digit(nibble: u8) -> u8 {
@@ -1487,6 +1549,21 @@ pub fn proof_models(in input: Str) -> ChunkSeq[u64] {
 
 // `proof_models` over the input bytes, its answer unpacked.
 pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    let mut jobs = ChunkSeq::new[ChunkSeq[u8]]();
+    build_models(in bytes, false, inout jobs)
+}
+
+pub fn model_jobs(in bytes: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] {
+    let mut jobs = ChunkSeq::new[ChunkSeq[u8]]();
+    let _ = build_models(in bytes, true, inout jobs);
+    jobs
+}
+
+fn build_models(
+    in bytes: Slice[u8],
+    capture: bool,
+    inout jobs: ChunkSeq[ChunkSeq[u8]]
+) -> ChunkSeq[u8] {
     let mut ctx_reader = CtxReader { pos: 0 };
     let ctx = read_ctx(inout ctx_reader, in bytes);
     let mut reader = Rd { pos: ctx_reader.pos };
@@ -1601,7 +1678,9 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
         err: ChunkSeq::new[u8](),
         failed: false,
         memo: ChunkSeq::new[u8](),
-        hash: b_hash != 0
+        hash: b_hash != 0 || capture,
+        capture_jobs: capture,
+        jobs: ChunkSeq::new[ChunkSeq[u8]]()
     };
     let mut r#out = ChunkSeq::new[u8]();
     for round in 0..reps {
@@ -1620,6 +1699,7 @@ pub fn proof_models_bytes(in bytes: Slice[u8]) -> ChunkSeq[u8] {
             fn_count
         );
     }
+    jobs = builder.jobs;
     r#out
 }
 
@@ -1652,6 +1732,15 @@ fn all(
         let name_at = wrapping_add(names_at, g64(in name_offsets, i));
         r#out.extend(in bytes[name_at..wrapping_add(name_at, g64(in name_lens, i))]);
         r#out.push(31);
-        model(inout builder, inout r#out, in ast, in ctx, in symbols, in fn_table, i);
+        model(
+            inout builder,
+            inout r#out,
+            in bytes[name_at..wrapping_add(name_at, g64(in name_lens, i))],
+            in ast,
+            in ctx,
+            in symbols,
+            in fn_table,
+            i
+        );
     }
 }

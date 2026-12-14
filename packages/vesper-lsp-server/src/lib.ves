@@ -5,7 +5,7 @@
 // client responses, runs the request and notification gates of the session
 // and answers their refusals, and hands every frame that passes them to
 // the checked-document session. The CLI uses @vesper/lsp-session.
-// The differential harness can run this loop with Rust session callbacks.
+// The differential harness compares this loop with an independent Rust session.
 //
 // The loop is single-threaded: each frame is handled before the next is
 // read, so a cancellation only ever names an answered request (which the
@@ -19,11 +19,13 @@ use @vesper/lsp::{
 };
 use @vesper/serde::{Doc, Kind};
 use @vesper/lsp::commands::{
-    gate_execute_command, get, initialize_result, int32, is_hierarchical_symbols, kind_is,
+    gate_execute_command, get, initialize_with_lens, int32, is_hierarchical_symbols, kind_is,
     session_flags, request_position, request_query, SESSION_LENS_REFRESH
 };
 use @vesper/lsp-features::benchmark::{benchmark_key};
-use @vesper/lsp-proof-run::{run_benchmark};
+use @vesper/lsp-proof-run::{LensTools, lens_tools, no_lens_tools, run_background, run_benchmark};
+use @vesper/lsp-session::lenses::{background_job, background_status};
+use @vesper/lsp-features::lens_state::{Background, background, edit, next_delay, take_due};
 use @vesper/lsp-features::json::{put, put_string as put_json_string};
 use @vesper/lsp-features::nav::{put_span_error};
 use @vesper/lsp-features::{
@@ -35,12 +37,12 @@ use @vesper/lsp-proof-run::source_documents::{
     Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
     StoreError, committed_text, mirror_checked, observe, observe_checked, stored_version
 };
-use @vesper/driver-engines::{
-    lsp_engine_deadline, lsp_engine_error_text, lsp_engine_exit, lsp_engine_frame, lsp_engine_start,
-    lsp_engine_take, lsp_engine_tick, lsp_live_request, lsp_publish_diagnostics, lsp_session_request
+use @vesper/lsp-session::{
+    publish_diagnostics as lsp_publish_diagnostics, session_request as lsp_session_request
 };
+use @vesper/cli-engine-commands::engines::{lsp_live_request};
 use @vesper-std/fs::{IoError, error_text, unsupported};
-use @vesper-std/process::{read_wait, stdin_handle, stdout_handle, write_all};
+use @vesper-std/process::{monotonic_millis, read_wait, stdin_handle, stdout_handle, write_all};
 
 // Where the client stream starts in the input: after the limits.
 const BRANCH_PROOF_TITLE: Str = "Branch guard used by proof";
@@ -61,14 +63,6 @@ const BYTE_MASK: u64 = 255;
 const STATE_UNINITIALIZED: u64 = 0;
 const STATE_RUNNING: u64 = 1;
 const STATE_SHUTDOWN: u64 = 2;
-
-// `lsp_engine_exit`'s answers (`vesper::lsp::EngineExit`).
-const ENGINE_CONTINUE: u64 = 0;
-const ENGINE_CLEAN: u64 = 1;
-const ENGINE_UNCLEAN: u64 = 2;
-
-// `lsp_engine_start`'s answer for a session that started.
-const ENGINE_STARTED: u64 = 0;
 
 // `read_wait`'s answers besides a byte count, and the wait that has no
 // limit.
@@ -97,9 +91,6 @@ const CHECKED_PARAMS_END: Str = "\"status\":\"checked\"}}";
 // `manifests::is_manifest`: the last segment of a manifest's URI.
 const MANIFEST_NAME: Str = "Loom.toml";
 const SLASH: u8 = 47;
-
-// The deadline of an engine that never arms a timer: wait for the client.
-const NO_DEADLINE: i64 = -1;
 
 // How many bytes the live loop asks the host for at a time, and how many
 // handled bytes it keeps before dropping them from its buffer.
@@ -150,14 +141,11 @@ copy struct Client {
     chunk: u64,
     ticks: bool,
     ticked: bool,
-    // Whether the Vesper session answers the engine seam, not the Rust
-    // one behind the `lsp_engine_*` hooks (#6625).
-    native: bool
 }
 
 // The client `serve` has: none, since it reads a stream it was given.
-fn no_client(native: bool) -> Client {
-    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false, native: native }
+fn no_client() -> Client {
+    Client { input: 0, output: 0, chunk: 0, ticks: false, ticked: false }
 }
 
 // Session::accepted reopens the syntax mirrors at this many accepted
@@ -175,9 +163,6 @@ struct Server {
     predecessors: Documents,
     accepted_revisions: u64,
     checked_docs: Documents,
-    // Set once the engine rejected a document notification: it may still hold
-    // a document the mirrors forgot, so the mirrors no longer list its documents.
-    mirrors_lost: bool,
     hierarchical: bool,
     // The client's negotiated capabilities (`session_flags`).
     publication: u64,
@@ -190,6 +175,11 @@ struct Server {
     // (the session's `record`s back to back), and how many there are.
     proof_ledger: ChunkSeq[u8],
     proof_records: u64,
+    tools: LensTools,
+    background: Background,
+    watching: bool,
+    pending_uri: ChunkSeq[u8],
+    pending_close: bool,
     last_benchmark: ChunkSeq[u8],
     benchmark: BenchJob,
     refreshes: u64,
@@ -537,24 +527,6 @@ fn answer_null(
     }
 }
 
-// Hand a frame to the engine and write what it answered.
-fn engine(
-    inout s: Server,
-    in doc: Doc,
-    in body: Slice[u8],
-    env: Env,
-    limits: Plimits
-) -> Next eff [Ffi[HybridCommands]] {
-    if s.client.native {
-        return session_answer(inout s, in doc, in body, env, limits);
-    }
-    let n = lsp_engine_frame(in body);
-    answered(inout s, n)
-}
-
-// The Vesper session's answer to a frame that passed the gates: the
-// `initialize` result, and a decline for everything that needs the
-// checked document (#6625, slice 1).
 fn session_answer(
     inout s: Server,
     in doc: Doc,
@@ -568,13 +540,20 @@ fn session_answer(
         && method_is(in s.method.as_slice(), in "initialize")
     {
         let mut result = ChunkSeq::new[u8]();
-        if initialize_result(
+        let delay = initialize_with_lens(
             in doc,
             in body,
             env.params,
             in SERVER_VERSION.as_bytes(),
+            s.tools.auditor.len() != 0,
+            s.tools.background_ms,
             inout result
-        ) {
+        );
+        if let Option::Some(ms) = delay {
+            s.background = background(ms);
+            s.watching = true;
+        }
+        if result.len() != 0 {
             return answer_json_result(inout s, env, limits, in result.as_slice());
         }
     }
@@ -652,43 +631,6 @@ fn put_word(inout dst: ChunkSeq[u8], value: u64) {
     }
 }
 
-// Run the timers that fired and write what they answered. The Vesper
-// session arms none.
-fn tick(inout s: Server) -> Next eff [Ffi[HybridCommands]] {
-    if s.client.native {
-        return Next::NextGo;
-    }
-    let n = lsp_engine_tick();
-    answered(inout s, n)
-}
-
-// Copy the engine's `n` bytes of frames out and act on how it ended.
-fn answered(inout s: Server, n: u64) -> Next eff [Ffi[HybridCommands]] {
-    if n > 0 {
-        let at = s.r#out.len();
-        s.r#out.resize(wrapping_add(at, n), 0);
-        let _copied = lsp_engine_take(inout s.r#out[at..s.r#out.len()]);
-    }
-    let exit = lsp_engine_exit();
-    if exit == ENGINE_CONTINUE {
-        return Next::NextGo;
-    }
-    if exit == ENGINE_CLEAN {
-        return Next::NextDone;
-    }
-    if exit == ENGINE_UNCLEAN {
-        return fail(inout s, in "LSP exit before shutdown");
-    }
-    host_error(inout s);
-    Next::NextFailed
-}
-
-// Append the host's error text to the loop's.
-fn host_error(inout s: Server) eff [Ffi[HybridCommands]] {
-    let text = lsp_engine_error_text();
-    s.error.extend(in text[0..text.len()]);
-}
-
 fn method_is(in m: Slice[u8], in name: Str) -> bool {
     let text = name.as_bytes();
     if m.len() != text.len() {
@@ -702,69 +644,6 @@ fn method_is(in m: Slice[u8], in name: Str) -> bool {
     true
 }
 
-// Accepted document notifications produce publishDiagnostics. A rejected
-// notification instead logs an error. Never serve a proof from a mirror
-// whose state the checked-document engine has not acknowledged.
-fn acknowledged(
-    in frames: Slice[u8],
-    limits: Plimits,
-    in request: Doc,
-    in request_bytes: Slice[u8],
-    params: u64
-) -> u64 {
-    let td = get(in request, in request_bytes, params, in "textDocument");
-    let key = get(in request, in request_bytes, td, in "uri");
-    let expected = int32(
-        in request,
-        in request_bytes,
-        get(in request, in request_bytes, td, in "version")
-    );
-    let mut uri = ChunkSeq::new[u8]();
-    decoded(in request, in request_bytes, key, inout uri);
-    let mut at = Cursor { pos: 0 };
-    let mut doc = new_doc();
-    while at.pos < frames.len() {
-        let rd = read_step(in frames, inout at, limits);
-        match rd.step {
-            Step::ReadFrame => {},
-            _ => return 0,
-        }
-        let body = frames[rd.start..wrapping_add(rd.start, rd.len)];
-        let parsed = parse_step(inout doc, in body, limits);
-        if parsed.ok && parsed.env.kind == Envelope::Notification {
-            let mut name = ChunkSeq::new[u8]();
-            decoded(in doc, in body, parsed.env.method, inout name);
-            if method_is(in name.as_slice(), in "textDocument/publishDiagnostics") {
-                let p = parsed.env.params;
-                let field = get(in doc, in body, p, in "uri");
-                let version = int32(in doc, in body, get(in doc, in body, p, in "version"));
-                if !kind_is(in doc, field, Kind::String) || version != expected {
-                    continue;
-                }
-                let mut actual = ChunkSeq::new[u8]();
-                decoded(in doc, in body, field, inout actual);
-                match String::from_utf8(in actual.as_slice()) {
-                    Option::Some(label) => if method_is(in uri.as_slice(), in label.as_str()) {
-                        let vesper = get(in doc, in body, p, in "vesper");
-                        let status = get(in doc, in body, vesper, in "status");
-                        if kind_is(in doc, status, Kind::String) {
-                            let mut st = ChunkSeq::new[u8]();
-                            decoded(in doc, in body, status, inout st);
-                            if method_is(in st.as_slice(), in "checked") {
-                                return 2;
-                            }
-                        }
-                        return 1;
-                    },
-                    Option::None => {},
-                }
-            }
-        }
-    }
-    0
-}
-
-// Whether the text ends with `tail`.
 fn ends_with(in text: Slice[u8], in tail: Str) -> bool {
     let t = tail.as_bytes();
     if text.len() < t.len() {
@@ -856,6 +735,10 @@ fn native_document(
         return document_warning(inout s, error, limits);
     }
     let close = method_is(in s.method.as_slice(), in "textDocument/didClose");
+    if s.watching {
+        s.pending_uri.extend(in uri_bytes.as_slice());
+        s.pending_close = close;
+    }
     s.accepted_revisions = wrapping_add(s.accepted_revisions, 1);
     if close || s.accepted_revisions >= RESET_REVISIONS {
         s.accepted_revisions = 0;
@@ -926,7 +809,7 @@ fn native_document(
         // The package loader can overlay one snapshot here. A second
         // unsaved buffer could invalidate a result checked against disk.
         // Never put a package-only success into the standalone symbol cache.
-        if s.client.chunk != 0 && !s.mirrors_lost && doc_count(in s.snapshots) == 1 {
+        if s.client.chunk != 0 && doc_count(in s.snapshots) == 1 {
             s.pending_publish = params;
             return Next::NextGo;
         }
@@ -935,12 +818,7 @@ fn native_document(
 }
 
 // One frame body.
-fn frame(
-    inout s: Server,
-    inout doc: Doc,
-    in body: Slice[u8],
-    limits: Plimits
-) -> Next eff [Ffi[HybridCommands]] {
+fn frame(inout s: Server, inout doc: Doc, in body: Slice[u8], limits: Plimits) -> Next {
     let parsed = parse_step(inout doc, in body, limits);
     let env = parsed.env;
     if !parsed.ok {
@@ -975,7 +853,7 @@ fn frame(
                 Refusal::RfNone => {}
                 _ => return refuse_request(inout s, in doc, in body, env, r, limits),
             }
-            return engine(inout s, in doc, in body, env, limits);
+            return session_answer(inout s, in doc, in body, env, limits);
         }
         let r = gate_request(
             inout s.gate,
@@ -1054,7 +932,6 @@ fn frame(
         if method_is(in s.method.as_slice(), in "workspace/symbol")
             && env.id_tag == Id::Int
             && env.id_int >= 0
-            && !s.mirrors_lost
         {
             let total_docs = doc_count(in s.snapshots);
             if total_docs == doc_count(in s.checked_docs) && workspace_symbol_docs_ok(total_docs) {
@@ -1097,7 +974,7 @@ fn frame(
             s.state = STATE_SHUTDOWN;
             return answer_null(inout s, in doc, in body, env, limits);
         }
-        let next = engine(inout s, in doc, in body, env, limits);
+        let next = session_answer(inout s, in doc, in body, env, limits);
         if initialize {
             s.state = STATE_RUNNING;
             s.hierarchical = is_hierarchical_symbols(in doc, in body, env.params);
@@ -1132,32 +1009,7 @@ fn frame(
             if !track {
                 return Next::NextGo;
             }
-            if s.client.native {
-                return native_document(inout s, in doc, in body, env, limits);
-            }
-            let before = s.r#out.len();
-            let next = engine(inout s, in doc, in body, env, limits);
-            let ack = acknowledged(
-                in s.r#out[before..s.r#out.len()],
-                limits,
-                in doc,
-                in body,
-                env.params
-            );
-            if ack == 0 {
-                s.mirrors_lost = true;
-            }
-            if ack != 0 {
-                observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
-            } else {
-                forget(inout s.snapshots, in doc, in body, env.params);
-            }
-            if ack == 2 {
-                observe(inout s.checked_docs, in s.method.as_slice(), in doc, in body, env.params);
-            } else {
-                forget(inout s.checked_docs, in doc, in body, env.params);
-            }
-            next
+            native_document(inout s, in doc, in body, env, limits)
         },
         _ => refuse_note(inout s, r, limits),
     }
@@ -1170,8 +1022,8 @@ pub fn serve(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands]] {
-    serve_stream(false, in stream, limits, inout r#out, inout error)
+) -> bool {
+    serve_stream(in stream, limits, inout r#out, inout error)
 }
 
 // `serve` with the Vesper session answering the engine seam (#6625).
@@ -1180,17 +1032,16 @@ pub fn serve_native(
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands]] {
-    serve_stream(true, in stream, limits, inout r#out, inout error)
+) -> bool {
+    serve_stream(in stream, limits, inout r#out, inout error)
 }
 
 fn serve_stream(
-    native: bool,
     in stream: Slice[u8],
     limits: Plimits,
     inout r#out: ChunkSeq[u8],
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands]] {
+) -> bool {
     let mut s = Server {
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
@@ -1200,18 +1051,22 @@ fn serve_stream(
         predecessors: documents(),
         accepted_revisions: 0,
         checked_docs: documents(),
-        mirrors_lost: false,
         hierarchical: false,
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
+        tools: no_lens_tools(),
+        background: background(0),
+        watching: false,
+        pending_uri: ChunkSeq::new[u8](),
+        pending_close: false,
         last_benchmark: ChunkSeq::new[u8](),
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
-        client: no_client(native)
+        client: no_client()
     };
     let mut cursor = Cursor { pos: 0 };
     let mut doc = new_doc();
@@ -1252,23 +1107,18 @@ copy enum Fill {
 }
 
 // Wait for more client bytes, at most until the engine's next timer.
-fn fill(
-    inout s: Server,
-    inout pending: ChunkSeq[u8]
-) -> Fill eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess]] {
+fn fill(inout s: Server, inout pending: ChunkSeq[u8]) -> Fill eff [Ffi[StdFs], Ffi[StdProcess]] {
     if s.client.ticks && !s.client.ticked {
         s.client.ticked = true;
         return Fill::FillTick;
     }
     s.client.ticked = false;
-    let deadline = if s.client.ticks {
-        0
-    } else if s.client.native {
-        NO_DEADLINE
-    } else {
-        lsp_engine_deadline()
-    };
-    let wait = if deadline < 0 { WAIT_FOREVER } else { deadline };
+    let mut wait = if s.client.ticks { 0 } else { WAIT_FOREVER };
+    if s.watching && !s.client.ticks {
+        if let Option::Some(delay) = next_delay(in s.background, monotonic_millis().unwrap_or(0)) {
+            wait = wrapping_i64(delay);
+        }
+    }
     let at = pending.len();
     pending.resize(wrapping_add(at, s.client.chunk), 0);
     match read_wait(s.client.input, inout pending[at..pending.len()], wait) {
@@ -1295,7 +1145,7 @@ fn fill(
 fn io_error(inout s: Server, e: IoError) eff [Ffi[StdFs]] {
     // A host without stream handles (such as WASI) cannot run a session.
     // Preserve the transport failure separately from a request refusal.
-    if s.client.native && e.kind == unsupported() {
+    if e.kind == unsupported() {
         s.error.extend(in UNAVAILABLE.as_bytes());
         s.error.extend(in ": standard stream I/O is ".as_bytes());
     }
@@ -1303,16 +1153,24 @@ fn io_error(inout s: Server, e: IoError) eff [Ffi[StdFs]] {
     s.error.extend(in text[0..text.len()]);
 }
 
+// Finish borrowing the output bytes before the loop clears its queue.
+fn send_frames(output: u64, in frames: Slice[u8]) -> Option[IoError] eff [Ffi[StdProcess]] {
+    match write_all(output, in frames) {
+        Result::Ok(_) => Option::None,
+        Result::Err(error) => Option::Some(error),
+    }
+}
+
 // Write the frames the loop has produced to the client.
 fn flush(inout s: Server) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
     if s.r#out.len() == 0 {
         return true;
     }
-    let written = write_all(s.client.output, in s.r#out[0..s.r#out.len()]);
+    let error = send_frames(s.client.output, in s.r#out.as_slice());
     s.r#out.truncate(0);
-    match written {
-        Result::Ok(_) => true,
-        Result::Err(e) => {
+    match error {
+        Option::None => true,
+        Option::Some(e) => {
             io_error(inout s, e);
             false
         },
@@ -1328,7 +1186,17 @@ pub fn serve_live(
     client: Client,
     limits: Plimits,
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let tools = lens_tools();
+    serve_configured(client, limits, inout error, sink tools)
+}
+
+fn serve_configured(
+    client: Client,
+    limits: Plimits,
+    inout error: ChunkSeq[u8],
+    sink tools: LensTools
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let mut s = Server {
         r#out: ChunkSeq::new(),
         error: ChunkSeq::new(),
@@ -1338,19 +1206,24 @@ pub fn serve_live(
         predecessors: documents(),
         accepted_revisions: 0,
         checked_docs: documents(),
-        mirrors_lost: false,
         hierarchical: false,
         publication: 0,
         pending_action: Option::None,
         pending_publish: ChunkSeq::new[u8](),
         proof_ledger: ChunkSeq::new[u8](),
         proof_records: 0,
+        tools: no_lens_tools(),
+        background: background(0),
+        watching: false,
+        pending_uri: ChunkSeq::new[u8](),
+        pending_close: false,
         last_benchmark: ChunkSeq::new[u8](),
         benchmark: no_benchmark(),
         refreshes: 0,
         method: ChunkSeq::new(),
         client: client
     };
+    s.tools = tools;
     let mut pending: ChunkSeq[u8] = ChunkSeq::new();
     let mut start: u64 = 0;
     let mut ended = false;
@@ -1371,12 +1244,15 @@ pub fn serve_live(
             match fill(inout s, inout pending) {
                 Fill::FillMore => {}
                 Fill::FillEnd => ended = true,
-                Fill::FillTick => match tick(inout s) {
-                    Next::NextGo => {}
-                    Next::NextDone => break,
-                    Next::NextFailed => {
-                        ok = false;
-                        break;
+                Fill::FillTick => {
+                    if s.watching {
+                        match fire_background(inout s, limits) {
+                            Next::NextGo => {},
+                            _ => {
+                                ok = false;
+                                break;
+                            },
+                        }
                     }
                 },
                 Fill::FillFailed => {
@@ -1404,6 +1280,11 @@ pub fn serve_live(
         let end = wrapping_add(from, read.len);
         start = wrapping_add(start, cursor.pos);
         let mut next = frame(inout s, inout doc, in pending[from..end], limits);
+        if s.pending_uri.len() != 0 {
+            let now = monotonic_millis().unwrap_or(0);
+            edit(inout s.background, in s.pending_uri.as_slice(), s.pending_close, now);
+            s.pending_uri.clear();
+        }
         if s.benchmark.source.len() != 0 {
             next = finish_benchmark(inout s, limits);
         }
@@ -1413,8 +1294,10 @@ pub fn serve_live(
             let docs = pack_documents(in s.snapshots);
             let mut params = ChunkSeq::new[u8]();
             let outcome = lsp_live_request(
-                in pending[from..end],
-                in docs.as_slice(),
+                in pending,
+                from,
+                end,
+                in docs,
                 s.publication,
                 inout params
             );
@@ -1431,8 +1314,10 @@ pub fn serve_live(
             let docs = pack_documents(in s.snapshots);
             let mut result = ChunkSeq::new[u8]();
             let outcome = lsp_live_request(
-                in pending[from..end],
-                in docs.as_slice(),
+                in pending,
+                from,
+                end,
+                in docs,
                 s.publication,
                 inout result
             );
@@ -1468,6 +1353,65 @@ pub fn serve_live(
     ok
 }
 
+const STATUS_PREFIX: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"vesper/proofStatus\",\"params\":";
+const JSON_CLOSE: u8 = b'}';
+
+fn fire_background(
+    inout s: Server,
+    limits: Plimits
+) -> Next eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut uri = ChunkSeq::new[u8]();
+    let generation = match take_due(
+        inout s.background,
+        monotonic_millis().unwrap_or(0),
+        inout uri
+    ) {
+        Option::Some(generation) => generation,
+        Option::None => return Next::NextGo,
+    };
+    let name = match String::from_utf8(in uri.as_slice()) {
+        Option::Some(name) => name,
+        Option::None => return Next::NextGo,
+    };
+    let mut text = ChunkSeq::new[u8]();
+    let version = match committed_text(in s.snapshots, in name.as_str(), inout text) {
+        Option::Some(version) => version,
+        Option::None => return Next::NextGo,
+    };
+    let mut job = ChunkSeq::new[u8]();
+    if !background_job(in text.as_slice(), inout job) {
+        return Next::NextGo;
+    }
+    let mut record = ChunkSeq::new[u8]();
+    if !run_background(
+        in s.tools,
+        in job.as_slice(),
+        in text.as_slice(),
+        generation,
+        inout record
+    ) {
+        return Next::NextGo;
+    }
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in STATUS_PREFIX.as_bytes());
+    if !background_status(
+        in uri.as_slice(),
+        version,
+        in text.as_slice(),
+        in record.as_slice(),
+        inout body
+    )
+        || s.proof_records >= MAX_PROOF_RECORDS
+    {
+        return fail(inout s, in DECLINED);
+    }
+    s.proof_ledger.extend(in record.as_slice());
+    s.proof_records = wrapping_add(s.proof_records, 1);
+    body.push(JSON_CLOSE);
+    let status = write_body(inout s, limits, in body.as_slice());
+    refresh_after(inout s, limits, status)
+}
+
 fn finish_benchmark(
     inout s: Server,
     limits: Plimits
@@ -1484,6 +1428,10 @@ fn finish_benchmark(
     s.benchmark = no_benchmark();
     s.last_benchmark = title;
     let status = answer_json_result(inout s, env, limits, in result.as_slice());
+    refresh_after(inout s, limits, status)
+}
+
+fn refresh_after(inout s: Server, limits: Plimits, status: Next) -> Next {
     if (s.publication & SESSION_LENS_REFRESH) == 0 {
         return status;
     }
@@ -1529,7 +1477,7 @@ fn tail_word(in bytes: Slice[u8], k: u64) -> u64 {
 // Task "server": the input is the limits, then the client byte stream. The
 // result is `OUTCOME_OK` or `OUTCOME_ERR`, the frames written and the error
 // text (each a length word, then eight bytes per word).
-pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] {
+pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
@@ -1545,7 +1493,7 @@ pub fn lsp_server_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] 
 
 // Task "session": `lsp_server_run` with the Vesper session answering the
 // engine seam (#6625).
-pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]] {
+pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new();
@@ -1563,36 +1511,19 @@ pub fn lsp_session_run(in input: Str) -> ChunkSeq[u64] eff [Ffi[HybridCommands]]
 // stdout. The error text when the server stops with an error.
 pub fn serve_stdio(
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
-    if lsp_engine_start() != ENGINE_STARTED {
-        let text = lsp_engine_error_text();
-        error.extend(in text[0..text.len()]);
-        return false;
-    }
-    let client = Client {
-        input: stdin_handle(),
-        output: stdout_handle(),
-        chunk: READ_CHUNK,
-        ticks: false,
-        ticked: false,
-        native: false
-    };
-    serve_live(client, default_limits(), inout error)
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    serve_stdio_native(inout error)
 }
 
-// `vesper lsp` of the Rust-free `vesper`: the Vesper session serves the
-// client on stdin and stdout, and declines what it cannot answer yet
-// (#6625).
 pub fn serve_stdio_native(
     inout error: ChunkSeq[u8]
-) -> bool eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let client = Client {
         input: stdin_handle(),
         output: stdout_handle(),
         chunk: READ_CHUNK,
         ticks: false,
-        ticked: false,
-        native: true
+        ticked: false
     };
     serve_live(client, default_limits(), inout error)
 }
@@ -1608,7 +1539,7 @@ pub fn lsp_declined() -> Str {
 // `OUTCOME_ERR`, then the error text.
 pub fn lsp_server_live(
     in input: Str
-) -> ChunkSeq[u64] eff [Ffi[HybridCommands], Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+) -> ChunkSeq[u64] eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
     let bytes = input.as_bytes();
     let limits = read_limits(in bytes, 0);
     let client = Client {
@@ -1616,11 +1547,16 @@ pub fn lsp_server_live(
         output: client_word(in bytes, ClientWord::ClientOutput),
         chunk: client_word(in bytes, ClientWord::ClientChunk),
         ticks: client_word(in bytes, ClientWord::ClientTicks) != 0,
-        ticked: false,
-        native: client_word(in bytes, ClientWord::ClientNative) != 0
+        ticked: false
     };
     let mut error: ChunkSeq[u8] = ChunkSeq::new();
-    let ok = serve_live(client, limits, inout error);
+    let mut tools = no_lens_tools();
+    let mut at = wrapping_add(STREAM_AT, wrapping_mul(ClientWord::ClientCount, Le::WordBytes));
+    if at < bytes.len() {
+        tools.launcher = tool_path(in bytes, inout at);
+        tools.auditor = tool_path(in bytes, inout at);
+    }
+    let ok = serve_configured(client, limits, inout error, sink tools);
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     words.push(if ok { OUTCOME_OK } else { OUTCOME_ERR });
     put_bytes(inout words, in error[0..error.len()]);
@@ -1633,7 +1569,21 @@ enum ClientWord: _ {
     ClientOutput = 1,
     ClientChunk = 2,
     ClientTicks = 3,
-    ClientNative = 4
+    ClientCount = 4
+}
+
+// Server configuration follows the stream handles in the differential
+// harness. JSON-RPC frames cannot supply these paths.
+fn tool_path(in bytes: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    if let Option::Some(len) = bytes.try_read_u64_le(at) {
+        at = wrapping_add(at, Le::WordBytes);
+        if len <= wrapping_sub(bytes.len(), at) {
+            path.extend(in bytes[at..wrapping_add(at, len)]);
+            at = wrapping_add(at, len);
+        }
+    }
+    path
 }
 
 fn client_word(in bytes: Slice[u8], w: u64) -> u64 {
