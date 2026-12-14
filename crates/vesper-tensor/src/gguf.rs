@@ -15,9 +15,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::Error;
 use crate::mmap::{Mapping, WeightBytes};
 use crate::quant::{Matrix, WeightFormat};
+use crate::Error;
 
 pub const MAGIC: &[u8; 4] = b"GGUF";
 pub const DEFAULT_ALIGNMENT: usize = 32;
