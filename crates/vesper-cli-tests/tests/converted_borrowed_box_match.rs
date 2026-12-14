@@ -177,3 +177,35 @@ fn main() -> u64 {
         74,
     );
 }
+
+#[test]
+fn evaluator_reuses_a_borrowed_recursive_box_with_and_without_optimization() {
+    let temp = Temp::new(
+        r#"enum Node { Leaf(u64), Next(Box[Node]) }
+fn read(in n: Node) -> u64 {
+    match n {
+        Node::Next(Box(Node::Leaf(value))) => value,
+        _ => 0,
+    }
+}
+fn main() -> u64 {
+    let n = Node::Next(Box::new(Node::Leaf(21)));
+    wrapping_add(read(in n), read(in n))
+}
+"#,
+    );
+    for flags in [vec![], vec!["--no-opt"]] {
+        let out = support::vesper()
+            .arg("run")
+            .arg(temp.source())
+            .args(&flags)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+    }
+}
