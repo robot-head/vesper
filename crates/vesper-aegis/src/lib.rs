@@ -52,6 +52,7 @@ pub mod gpa;
 pub mod host;
 pub mod intel;
 mod linear;
+mod pki;
 pub mod policy;
 // The quote, report and claims parsers, the timestamp parser and the
 // policy check are Vesper (vesper/, the Loom package @vesper/aegis); the

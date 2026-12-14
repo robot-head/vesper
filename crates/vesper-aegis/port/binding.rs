@@ -187,7 +187,11 @@ unsafe extern "C" {
     fn vesper_aegis_parse_spki_ec_key(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_spki_key_bits(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_tdx_tcb_info(b: *mut u64, out: *mut u64, bytes_out: *mut u64, levels_out: *mut u64, comps_out: *mut u64, mods_out: *mut u64, mod_bytes_out: *mut u64, mod_lvls_out: *mut u64, adv_out: *mut u64) -> i64;
-    fn vesper_aegis_rsa_check(alg: i64, pk: *mut u64, msg: *mut u64, sig: *mut u64) -> i64;
+    fn vesper_aegis_pki_anchor_check(der: *mut u64, w: *mut u64) -> i64;
+    fn vesper_aegis_pki_leaf_spki(der: *mut u64, w: *mut u64, out: *mut u64) -> i64;
+    fn vesper_aegis_pki_sig_verify(b: *mut u64, sig_alg_s: i64, sig_alg_e: i64, key_alg_s: i64, key_alg_e: i64, key_s: i64, key_e: i64, msg_s: i64, msg_e: i64, sig_s: i64, sig_e: i64) -> i64;
+    fn vesper_aegis_pki_verify_path(blob: *mut u64, meta: *mut u64, w: *mut u64, out: *mut u64) -> i64;
+    fn vesper_aegis_pki_work_words(n_inter: i64, n_crl: i64) -> i64;
     fn vesper_aegis_sgx_check_enclave_policy(attr0: i64, allow_debug: i64, check_mr_enclave: i64, expected_mr_enclave: *mut u64, body_mr_enclave: *mut u64, check_mr_signer: i64, expected_mr_signer: *mut u64, body_mr_signer: *mut u64, check_isv_prod_id: i64, expected_isv_prod_id: i64, body_isv_prod_id: i64, min_isv_svn: i64, body_isv_svn: i64, check_report_data: i64, expected_report_data: *mut u64, body_report_data: *mut u64) -> i64;
     fn vesper_aegis_sgx_parse(b: *mut u64, mode: i64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_sgx_platform_level_matches(pck_sgx: *mut u64, lvl_sgx: *mut u64, pck_pce_svn: i64, lvl_pce_svn: i64) -> i64;
@@ -874,12 +878,48 @@ pub fn parse_tdx_tcb_info(b: &[u8], out: &mut [u64], bytes_out: &mut [u8], level
     raw as u64
 }
 
-/// Calls `rsa_check` of the Vesper library `aegis` (`vesper_aegis_rsa_check`).
-pub fn rsa_check(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> u64 {
-    // SAFETY: `vesper_aegis_rsa_check` has exactly this signature in the export ABI; every
+/// Calls `pki_anchor_check` of the Vesper library `aegis` (`vesper_aegis_pki_anchor_check`).
+pub fn pki_anchor_check(der: &[u8], w: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_aegis_pki_anchor_check` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
-    let raw = vesper_port_abi::with_slice(pk, |view_pk| vesper_port_abi::with_slice(msg, |view_msg| vesper_port_abi::with_slice(sig, |view_sig| unsafe { vesper_aegis_rsa_check(alg as i64, view_pk, view_msg, view_sig) })));
+    let raw = vesper_port_abi::with_slice(der, |view_der| vesper_port_abi::with_slice_mut(w, |view_w| unsafe { vesper_aegis_pki_anchor_check(view_der, view_w) }));
+    raw as u64
+}
+
+/// Calls `pki_leaf_spki` of the Vesper library `aegis` (`vesper_aegis_pki_leaf_spki`).
+pub fn pki_leaf_spki(der: &[u8], w: &mut [u64], out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_aegis_pki_leaf_spki` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(der, |view_der| vesper_port_abi::with_slice_mut(w, |view_w| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aegis_pki_leaf_spki(view_der, view_w, view_out) })));
+    raw as u64
+}
+
+/// Calls `pki_sig_verify` of the Vesper library `aegis` (`vesper_aegis_pki_sig_verify`).
+pub fn pki_sig_verify(b: &[u8], sig_alg_s: u64, sig_alg_e: u64, key_alg_s: u64, key_alg_e: u64, key_s: u64, key_e: u64, msg_s: u64, msg_e: u64, sig_s: u64, sig_e: u64) -> u64 {
+    // SAFETY: `vesper_aegis_pki_sig_verify` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(b, |view_b| unsafe { vesper_aegis_pki_sig_verify(view_b, sig_alg_s as i64, sig_alg_e as i64, key_alg_s as i64, key_alg_e as i64, key_s as i64, key_e as i64, msg_s as i64, msg_e as i64, sig_s as i64, sig_e as i64) });
+    raw as u64
+}
+
+/// Calls `pki_verify_path` of the Vesper library `aegis` (`vesper_aegis_pki_verify_path`).
+pub fn pki_verify_path(blob: &[u8], meta: &[u64], w: &mut [u64], out: &mut [u64]) -> u64 {
+    // SAFETY: `vesper_aegis_pki_verify_path` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(blob, |view_blob| vesper_port_abi::with_slice(meta, |view_meta| vesper_port_abi::with_slice_mut(w, |view_w| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aegis_pki_verify_path(view_blob, view_meta, view_w, view_out) }))));
+    raw as u64
+}
+
+/// Calls `pki_work_words` of the Vesper library `aegis` (`vesper_aegis_pki_work_words`).
+pub fn pki_work_words(n_inter: u64, n_crl: u64) -> u64 {
+    // SAFETY: `vesper_aegis_pki_work_words` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_pki_work_words(n_inter as i64, n_crl as i64) };
     raw as u64
 }
 
