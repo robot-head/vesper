@@ -38,6 +38,9 @@
 // port.
 #![deny(unsafe_code)]
 
+// The Crypto calls of `@vesper/aegis`'s compiled object resolve to this shim.
+extern crate vesper_crypto_sys;
+
 pub mod amd;
 pub mod cca;
 pub mod chain;

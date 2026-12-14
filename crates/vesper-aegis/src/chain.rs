@@ -2,7 +2,6 @@
 //! ECDSA verification of hardware signatures (ring).
 
 use crate::error::{AttestError, ParseError};
-use ring::signature::{self, UnparsedPublicKey};
 use rustls_pki_types::{
     AlgorithmIdentifier, CertificateDer, InvalidSignature, SignatureVerificationAlgorithm,
     UnixTime, alg_id,
@@ -74,9 +73,16 @@ impl SignatureVerificationAlgorithm for AmdRsaPssSha384 {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), InvalidSignature> {
-        UnparsedPublicKey::new(&signature::RSA_PSS_2048_8192_SHA384, public_key)
-            .verify(message, signature)
-            .map_err(|_| InvalidSignature)
+        if crate::port::crypto::rsa_verify(
+            crate::port::crypto::RSA_PSS_SHA384,
+            public_key,
+            message,
+            signature,
+        ) {
+            Ok(())
+        } else {
+            Err(InvalidSignature)
+        }
     }
 
     fn public_key_alg_id(&self) -> AlgorithmIdentifier {
@@ -128,10 +134,10 @@ impl Curve {
         }
     }
 
-    fn fixed_alg(self) -> &'static signature::EcdsaVerificationAlgorithm {
+    fn fixed_alg(self) -> u32 {
         match self {
-            Curve::P256 => &signature::ECDSA_P256_SHA256_FIXED,
-            Curve::P384 => &signature::ECDSA_P384_SHA384_FIXED,
+            Curve::P256 => crate::port::crypto::ECDSA_P256_SHA256_FIXED,
+            Curve::P384 => crate::port::crypto::ECDSA_P384_SHA384_FIXED,
         }
     }
 }
@@ -174,16 +180,18 @@ impl EcPublicKey {
     }
 
     /// Verify a fixed-width `r || s` ECDSA signature (SHA-256 for P-256,
-    /// SHA-384 for P-384). The curve-point check is done by ring.
+    /// SHA-384 for P-384). The curve-point check is done by the crypto shim.
     pub fn verify_fixed(
         &self,
         message: &[u8],
         r_s: &[u8],
         what: &'static str,
     ) -> Result<(), AttestError> {
-        UnparsedPublicKey::new(self.curve.fixed_alg(), &self.sec1)
-            .verify(message, r_s)
-            .map_err(|_| AttestError::BadSignature { what })
+        if crate::port::crypto::ecdsa_verify(self.curve.fixed_alg(), &self.sec1, message, r_s) {
+            Ok(())
+        } else {
+            Err(AttestError::BadSignature { what })
+        }
     }
 }
 
