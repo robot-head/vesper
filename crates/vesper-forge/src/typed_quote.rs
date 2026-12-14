@@ -61,6 +61,11 @@ impl TypedLimits {
         }
     }
 
+    #[cfg(not(vesper_port))]
+    pub fn validate(self) -> Result<(), TypedError> {
+        self.validate_rust()
+    }
+
     #[cfg(any(test, not(vesper_port)))]
     fn validate_rust(self) -> Result<(), TypedError> {
         let h = Self::HARD;
@@ -133,6 +138,11 @@ impl TypedBudget {
         crate::port::typed_budget_used(self.limits.max_work, self.remaining)
     }
 
+    #[cfg(not(vesper_port))]
+    pub fn used(&self) -> usize {
+        self.used_rust()
+    }
+
     #[cfg(any(test, not(vesper_port)))]
     fn used_rust(&self) -> usize {
         self.limits.max_work - self.remaining
@@ -155,6 +165,11 @@ impl TypedBudget {
                 Err(TypedError::Budget("work"))
             }
         }
+    }
+
+    #[cfg(not(vesper_port))]
+    pub fn charge_work(&mut self, n: usize) -> Result<(), TypedError> {
+        self.charge_work_rust(n)
     }
 
     #[cfg(any(test, not(vesper_port)))]
@@ -184,6 +199,11 @@ impl TypedBudget {
                 Err(TypedError::Budget("work"))
             }
         }
+    }
+
+    #[cfg(not(vesper_port))]
+    fn parse(&mut self, n: usize) -> Result<(), TypedError> {
+        self.parse_rust(n)
     }
 
     #[cfg(any(test, not(vesper_port)))]
@@ -437,6 +457,10 @@ impl ResolvedBody {
 fn add(a: usize, b: usize) -> Result<usize, TypedError> {
     crate::port::quote_checked_add(a, b).ok_or(TypedError::Budget("overflow"))
 }
+#[cfg(not(vesper_port))]
+fn add(a: usize, b: usize) -> Result<usize, TypedError> {
+    add_rust(a, b)
+}
 #[cfg(any(test, not(vesper_port)))]
 fn add_rust(a: usize, b: usize) -> Result<usize, TypedError> {
     a.checked_add(b).ok_or(TypedError::Budget("overflow"))
@@ -448,6 +472,10 @@ fn cap(n: usize, max: usize, name: &'static str) -> Result<(), TypedError> {
     } else {
         Err(TypedError::Budget(name))
     }
+}
+#[cfg(not(vesper_port))]
+fn cap(n: usize, max: usize, name: &'static str) -> Result<(), TypedError> {
+    cap_rust(n, max, name)
 }
 #[cfg(any(test, not(vesper_port)))]
 fn cap_rust(n: usize, max: usize, name: &'static str) -> Result<(), TypedError> {
@@ -473,6 +501,10 @@ fn mapped(k: K) -> Result<TokenKind, TypedError> {
         _ => crate::port::LEX_KIND_UNSUPPORTED,
     };
     crate::port::typed_mapped_kind(code).ok_or(TypedError::Unsupported)
+}
+#[cfg(not(vesper_port))]
+fn mapped(k: K) -> Result<TokenKind, TypedError> {
+    mapped_rust(k)
 }
 #[cfg(any(test, not(vesper_port)))]
 fn mapped_rust(k: K) -> Result<TokenKind, TypedError> {
@@ -2026,6 +2058,15 @@ fn charge_resolution_head_work(
     }
 }
 
+#[cfg(not(vesper_port))]
+fn charge_resolution_head_work(
+    budget: &mut TypedBudget,
+    globals: usize,
+    tokens_len: usize,
+) -> Result<(), TypedError> {
+    charge_resolution_head_work_rust(budget, globals, tokens_len)
+}
+
 #[cfg(any(test, not(vesper_port)))]
 fn charge_resolution_head_work_rust(
     budget: &mut TypedBudget,
@@ -2079,6 +2120,23 @@ fn charge_resolution_tail_work(
             Err(TypedError::Budget("work"))
         }
     }
+}
+
+#[cfg(not(vesper_port))]
+fn charge_resolution_tail_work(
+    budget: &mut TypedBudget,
+    tokens_len: usize,
+    parameters: usize,
+    global_duplicates: usize,
+    local_duplicates: usize,
+) -> Result<(), TypedError> {
+    charge_resolution_tail_work_rust(
+        budget,
+        tokens_len,
+        parameters,
+        global_duplicates,
+        local_duplicates,
+    )
 }
 
 #[cfg(any(test, not(vesper_port)))]

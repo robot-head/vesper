@@ -50,6 +50,10 @@ mod token;
 pub mod transport;
 pub mod typed_quote;
 
+/// Which build of the hygiene core this crate is: `"rust"`, or
+/// `"vesper"` for the port-backed build (`vesper-port`, SH1 lane 14, #1157).
+#[cfg(not(vesper_port))]
+pub const IMPLEMENTATION: &str = "rust";
 #[cfg(vesper_port)]
 pub use port::IMPLEMENTATION;
 

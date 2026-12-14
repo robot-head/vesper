@@ -22,6 +22,11 @@ pub(crate) fn lex_generated(src: &str) -> Vec<GeneratedToken> {
     }
 }
 
+#[cfg(not(vesper_port))]
+pub(crate) fn lex_generated(src: &str) -> Vec<GeneratedToken> {
+    lex_generated_unicode(src)
+}
+
 fn lex_generated_unicode(src: &str) -> Vec<GeneratedToken> {
     let chars: Vec<char> = src.chars().collect();
     let mut out = Vec::new();
