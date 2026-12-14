@@ -999,6 +999,9 @@ const WO_REF_SLOT: u64 = 2;
 // A map relocation: slot, map index.
 const WO_RELOC_WORDS: u64 = 2;
 const WO_RELOC_MAP: u64 = 1;
+// A distinct kfunc: the word offset of its first call record, its symbol.
+const KFUNC_SYM_WORDS: u64 = 2;
+const KFUNC_SYM_SYMBOL: u64 = 1;
 
 // `err`: the error code and its detail.
 const WO_ERR_CODE: u64 = 0;
@@ -1550,13 +1553,16 @@ pub fn write_object(
         let k_at = word_at(in words, base);
         let k_len = word_at(in words, wrapping_add(base, 1));
         let mut sym = umax_word();
-        let nk = kfunc_syms.len() / 2;
+        let nk = kfunc_syms.len() / KFUNC_SYM_WORDS;
         for s in 0..nk {
-            let ob = word_at(in kfunc_syms.as_slice(), wrapping_mul(s, 2));
+            let ob = word_at(in kfunc_syms.as_slice(), wrapping_mul(s, KFUNC_SYM_WORDS));
             let o_at = word_at(in words, ob);
             let o_len = word_at(in words, wrapping_add(ob, 1));
             if sym == umax_word() && ranges_equal(in strs, k_at, k_len, o_at, o_len) {
-                sym = word_at(in kfunc_syms.as_slice(), wrapping_add(wrapping_mul(s, 2), 1));
+                sym = word_at(
+                    in kfunc_syms.as_slice(),
+                    wrapping_add(wrapping_mul(s, KFUNC_SYM_WORDS), KFUNC_SYM_SYMBOL)
+                );
             }
         }
         if sym == umax_word() {
@@ -1927,26 +1933,21 @@ const RO_REL_WORDS: u64 = 3;
 const ELF_MAGIC_LE32: u64 = 1179403647;
 const AR_MAGIC_LE64: u64 = 738142165265366049;
 const AR_THIN_MAGIC_LE64: u64 = 738148787938409505;
+// The 64-bit header, section, symbol and REL sizes and the class, data
+// and version bytes are the writer's `ELF_*` constants above.
 const ELF_IDENT_LEN: u64 = 16;
 const EI_CLASS: u64 = 4;
 const EI_DATA: u64 = 5;
 const EI_VERSION: u64 = 6;
 const ELFCLASS32: u8 = 1;
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
 const ELFDATA2MSB: u8 = 2;
-const EV_CURRENT: u8 = 1;
 const EHDR32_SIZE: u64 = 52;
-const EHDR64_SIZE: u64 = 64;
 const SHDR32_SIZE: u64 = 40;
-const SHDR64_SIZE: u64 = 64;
 const PHDR32_SIZE: u64 = 32;
 const PHDR64_SIZE: u64 = 56;
 const SYM32_SIZE: u64 = 16;
-const SYM64_SIZE: u64 = 24;
 const REL32_SIZE: u64 = 8;
 const RELA32_SIZE: u64 = 12;
-const REL64_SIZE: u64 = 16;
 const RELA64_SIZE: u64 = 24;
 const WORD32_SIZE: u64 = 4;
 const WORD64_SIZE: u64 = 8;
@@ -2070,12 +2071,12 @@ fn ro_pick(f: RoFmt, at32: u64, at64: u64) -> u64 {
 }
 
 fn ro_sym_size(f: RoFmt) -> u64 {
-    if f.is64 { SYM64_SIZE } else { SYM32_SIZE }
+    if f.is64 { ELF_SYM_BYTES } else { SYM32_SIZE }
 }
 
 fn ro_rel_size(f: RoFmt, rel: bool) -> u64 {
     if f.is64 {
-        if rel { REL64_SIZE } else { RELA64_SIZE }
+        if rel { ELF_REL_BYTES } else { RELA64_SIZE }
     } else if rel {
         REL32_SIZE
     } else {
@@ -2090,7 +2091,7 @@ fn ro_in_file(len: u64, at: u64, size: u64) -> bool {
 
 // The fields of section header `i`.
 fn ro_sh_at(shoff: u64, i: u64, f: RoFmt) -> u64 {
-    wrapping_add(shoff, wrapping_mul(i, ro_pick(f, SHDR32_SIZE, SHDR64_SIZE)))
+    wrapping_add(shoff, wrapping_mul(i, ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES)))
 }
 
 fn ro_sh_type(in b: Slice[u8], h: u64, f: RoFmt) -> u64 {
@@ -2276,7 +2277,7 @@ fn ro_section0(len: u64, shoff: u64, shentsize: u64, f: RoFmt) -> (u64, bool) {
     if shoff == 0 {
         return (RO_OK, false);
     }
-    let size = ro_pick(f, SHDR32_SIZE, SHDR64_SIZE);
+    let size = ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES);
     if shentsize != size {
         return (RO_ERR_SHENTSIZE, false);
     }
@@ -2296,16 +2297,18 @@ pub fn read_object_table(in b: Slice[u8]) -> ChunkSeq[u64] {
         return ro_fail(RO_ERR_FORMAT);
     }
     let class = byte_of(in b, EI_CLASS);
-    if rd32(in b, 0) != ELF_MAGIC_LE32 || (class != ELFCLASS32 && class != ELFCLASS64) {
+    if rd32(in b, 0) != ELF_MAGIC_LE32 || (class != ELFCLASS32 && class != ELF_CLASS64) {
         return ro_fail(RO_ERR_MAGIC_UNKNOWN);
     }
-    let is64 = class == ELFCLASS64;
-    let ehsize = if is64 { EHDR64_SIZE } else { EHDR32_SIZE };
+    let is64 = class == ELF_CLASS64;
+    let ehsize = if is64 { ELF_HEADER_BYTES } else { EHDR32_SIZE };
     if len < ehsize {
         return ro_fail(RO_ERR_HEADER_SIZE);
     }
     let data = byte_of(in b, EI_DATA);
-    if (data != ELFDATA2LSB && data != ELFDATA2MSB) || byte_of(in b, EI_VERSION) != EV_CURRENT {
+    if (data != ELF_DATA_LSB && data != ELFDATA2MSB)
+        || byte_of(in b, EI_VERSION) != wrapping_u8(ELF_VERSION_CURRENT)
+    {
         return ro_fail(RO_ERR_HEADER);
     }
     let f = RoFmt { is64: is64, big: data == ELFDATA2MSB };
@@ -2343,7 +2346,7 @@ pub fn read_object_table(in b: Slice[u8]) -> ChunkSeq[u64] {
     }
 
     // The section header table.
-    let shsize = ro_pick(f, SHDR32_SIZE, SHDR64_SIZE);
+    let shsize = ro_pick(f, SHDR32_SIZE, ELF_SECTION_HEADER_BYTES);
     let mut n: u64 = 0;
     if shoff != 0 {
         if e_shnum > 0 {
