@@ -948,9 +948,8 @@ fn write_regressions(
         text.push_str(&format!("\n// @test regression: {comment}\n"));
         text.push_str(&body.replace("{name}", &name));
     }
-    let formatted = vesper_fmt::format_source(&text, vesper_fmt::Limits::default())
-        .map_err(|e| format!("formatting regression cases: {e:?}"))?
-        .output;
+    let formatted = crate::compiler::format_source(&text)
+        .map_err(|e| format!("formatting regression cases: {e}"))?;
     loaded
         .compiler
         .check(&formatted)
