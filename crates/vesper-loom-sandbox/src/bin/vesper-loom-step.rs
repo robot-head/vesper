@@ -109,11 +109,11 @@ fn run(request: &Request) -> Result<(), String> {
     let host = SandboxHost::new().map_err(|e| format!("{e:?}"))?;
     let step = host.compile(&bytes).map_err(|e| format!("{e:?}"))?;
     let scratch = staging(&request.out);
-    if request.out.exists() {
-        return Err(format!("{} already exists", request.out.display()));
+    for path in [&request.out, &scratch] {
+        if path.exists() {
+            return Err(format!("{} already exists", path.display()));
+        }
     }
-    // A stale scratch directory from an earlier crash is not the step's input.
-    let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
     let mut config = StepConfig::new(&scratch);
     for (guest, host_path) in &request.inputs {
