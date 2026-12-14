@@ -2284,6 +2284,11 @@ fn damaged_buffer_lens_matches_rust() {
     let mut completion = Sweep::default();
     let mut inlay = Sweep::default();
     sweep_lens_documents(&damaged_lens_documents(), &mut completion, &mut inlay);
+    let unrepairable: Vec<String> = ["fn main( -> {\n", "fn (\n", "struct {\n"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    sweep_lens_documents(&unrepairable, &mut completion, &mut inlay);
     completion.report("damaged completion");
     inlay.report("damaged inlay hints");
     assert_eq!(completion.declined, 0);
