@@ -2,11 +2,25 @@
 
 Tracking issues [#3912](https://github.com/robot-head/vesper/issues/3912),
 [#6798](https://github.com/robot-head/vesper/issues/6798) and
-[#7363](https://github.com/robot-head/vesper/issues/7363). The results below were recorded on
-2026-12-13 with the branch based on `6a091156d`. They describe the builds
-identified in each section. Repeat the full CLI self-check, native suite and
-Windows run on the integrated branch before using these results to decide
-whether to retire any remaining Rust code.
+[#7363](https://github.com/robot-head/vesper/issues/7363).
+
+## Integration with `73fd438c7` on 2026-12-14
+
+- Stage B and C built at `248391d48` had the same SHA-256 digest,
+  `997895fcc762034e2808cb60a699d11ad9bd34df35c74d0a46f5779e4a378dfa`.
+- At `d3d10dcf1`, the Loom CAS binding matched the generated file and all
+  11 library tests passed. The Windows PowerShell tests passed 194 cases
+  and detected all 765 scored mutations. Seven declared equivalents were
+  excluded. The [Windows object job](https://github.com/robot-head/vesper/actions/runs/49360080438/job/151904434599)
+  trapped in IR forwarding before Windows could link or run the CLI.
+- The staged WASI CLI passed six focused Forge runs for E0200 and E0144.
+  Typed lint suppressed an unused capability under the nearest manifest
+  and reported L0102 with exit 1 under an explicit deny policy.
+  The CLI self-check stopped during package loading.
+
+Unless a revision is given, the remaining results describe the 2026-12-13
+builds based on `6a091156d`. Repeat the full CLI self-check, native suite
+and Windows run on the integrated branch before retiring Rust code.
 
 ## Shipped compiler
 
@@ -154,7 +168,7 @@ address and instruction layout.
 
 - [x] Resolve bounded slice argument types with the Pact first pass. The
   mixed-prelude fixture above checks both success and diagnostic paths.
-- [x] Repeat the CLI self-check after the engine changes. The rebuilt
+- [ ] Repeat the CLI self-check on the integrated branch. The earlier
   Stage 2 WASI component ran `check packages/vesper-cli --json` with
   exit 0 and `[]` in 28m46.75s. Peak RSS was 13,695,816 KiB (13.06 GiB)
   under a 14.875 GiB guest limit. The reference returned `[]` on the
