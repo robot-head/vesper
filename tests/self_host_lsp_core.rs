@@ -4940,6 +4940,42 @@ fn live_loop_matches_rust() {
 #[cfg(unix)]
 fn live_loop_runs_timers() {
     let parts = timed_parts();
+    compare_proof_session(parts, None);
+}
+
+#[test]
+#[cfg(unix)]
+fn live_loop_runs_proof_commands() {
+    let uri = "file:///work/command.ves";
+    let source =
+        "fn inc(x: i64) -> i64 eff [Fail[ArithOverflow]] { if x < 100 { x + 1 } else { 0 } }\n";
+    for obligation in ["extraction", "semantic"] {
+        let request = srv_request(
+            json!(2),
+            "workspace/executeCommand",
+            json!({"command":"vesper.proofAudit","arguments":[{"uri":uri,"function":"inc","obligation":obligation}]}),
+        );
+        let parts = vec![
+            [
+                srv_request(json!(1), "initialize", json!({"capabilities":{}})),
+                notify("initialized", json!({})),
+                did_open(uri, source),
+                request,
+            ]
+            .concat(),
+            Vec::new(),
+            [
+                srv_request(json!(99), "shutdown", Value::Null),
+                notify("exit", Value::Null),
+            ]
+            .concat(),
+        ];
+        compare_proof_session(parts, Some(obligation));
+    }
+}
+
+#[cfg(unix)]
+fn compare_proof_session(parts: Vec<Vec<u8>>, obligation: Option<&str>) {
     let mut rust_out = Vec::new();
     let rust_result = vesper::lsp::serve_with(
         PausedReader {
@@ -4975,10 +5011,15 @@ fn live_loop_runs_timers() {
         "timers: {} messages, {statuses} background status, rust {rust_result:?} vesper {vesper_result:?}",
         rust.len()
     );
-    assert_eq!(
-        statuses, 1,
-        "the background run did not finish in the pause"
-    );
+    if let Some(scope) = obligation {
+        let answer = rust.iter().find(|m| m["id"] == 2).expect("proof response");
+        assert!(answer["result"].is_object(), "{scope}: {answer}");
+    } else {
+        assert_eq!(
+            statuses, 1,
+            "the background run did not finish in the pause"
+        );
+    }
     assert_eq!(rust_result, vesper_result);
     assert_eq!(rust, vesper);
 }

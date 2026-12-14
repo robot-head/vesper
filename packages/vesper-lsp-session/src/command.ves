@@ -6,8 +6,8 @@
 // version, a buffer the checker rejects, and every outcome that needs no
 // Lean run: a semantic model that is not available, a function the extraction
 // does not define, an extraction that fails. The failed extraction is also
-// recorded in the ledger (`record`), as Rust does. A request that would start
-// a Lean job is declined until the runner is wired.
+// recorded in the ledger (`record`), as Rust does. The live server runs prepared jobs
+// with its own configured toolchain.
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use @vesper/ast::lower::{lower_source};
 use @vesper/check-lower-input::{EditorProof, editor_proof_of, lean_lower_input_bytes};
@@ -16,6 +16,11 @@ use @vesper/lsp::commands::{is_benchmark, proof_arguments};
 use @vesper/lsp-features::benchmark::{benchmark_entry};
 use @vesper/lsp-features::json::{put, put_hex, put_string};
 use @vesper/lsp-features::{proof_models_bytes};
+use @vesper/lsp-features::proof::{model_jobs};
+use self::lens::{put_word};
+
+const REQUEST_EXTRACTION: u64 = 1;
+const REQUEST_MODEL: u64 = 2;
 use @vesper/serde::{Doc};
 use self::answer::{Answer, CONTENT_MODIFIED_ERROR, MESSAGE_NOT_OPEN, find_document, invalid_params};
 use self::ledger::{failed_extraction};
@@ -291,7 +296,23 @@ pub fn command_result(
             );
             return Answer::AnsResult;
         }
-        // A model with a proof to run.
+        // Each prepared model begins with its length-prefixed source name.
+        let jobs = model_jobs(in proof.models.as_slice());
+        for i in 0..jobs.len() {
+            if let Option::Some(model) = jobs.try_get(i) {
+                let len = model.as_slice().try_read_u64_le(0).unwrap_or(0);
+                if same_at(in model.as_slice(), WORD_BYTES, len, in function.as_slice()) {
+                    result.extend(in text);
+                    put_word(inout record, REQUEST_MODEL);
+                    put_word(inout record, function.len());
+                    record.extend(in function.as_slice());
+                    put_word(inout record, 0);
+                    put_word(inout record, 1);
+                    record.extend(in model.as_slice());
+                    return Answer::AnsProof;
+                }
+            }
+        }
         return Answer::AnsDeclined;
     }
     if !extracted {
@@ -326,6 +347,16 @@ pub fn command_result(
             inout record
         );
     }
-    // An extraction with a proof to run.
-    Answer::AnsDeclined
+    result.extend(in text);
+    put_word(inout record, REQUEST_EXTRACTION);
+    put_word(inout record, function.len());
+    record.extend(in function.as_slice());
+    put_word(inout record, 1);
+    put_word(inout record, lean.len());
+    record.extend(in lean.as_slice());
+    put_word(inout record, 1);
+    put_word(inout record, function.len());
+    record.extend(in function.as_slice());
+    put_word(inout record, 0);
+    Answer::AnsProof
 }

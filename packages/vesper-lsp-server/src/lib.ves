@@ -23,8 +23,8 @@ use @vesper/lsp::commands::{
     session_flags, request_position, request_query, SESSION_LENS_REFRESH
 };
 use @vesper/lsp-features::benchmark::{benchmark_key};
-use @vesper/lsp-proof-run::{LensTools, lens_tools, no_lens_tools, run_background, run_benchmark};
-use @vesper/lsp-session::lenses::{background_job, background_status};
+use @vesper/lsp-proof-run::{LensTools, lens_tools, no_lens_tools, run_proof_job, run_benchmark};
+use @vesper/lsp-session::lenses::{background_job, proof_status};
 use @vesper/lsp-features::lens_state::{Background, background, edit, next_delay, take_due};
 use @vesper/lsp-features::json::{put, put_string as put_json_string};
 use @vesper/lsp-features::nav::{put_span_error};
@@ -56,6 +56,7 @@ const MAX_PROOF_RECORDS: u64 = 4096;
 const SESSION_RESULT: u64 = 1;
 const SESSION_ERROR: u64 = 2;
 const SESSION_BENCHMARK: u64 = 3;
+const SESSION_PROOF: u64 = 4;
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
 
@@ -182,9 +183,16 @@ struct Server {
     pending_close: bool,
     last_benchmark: ChunkSeq[u8],
     benchmark: BenchJob,
+    pending_proof: Option[ProofJob],
     refreshes: u64,
     method: ChunkSeq[u8],
     client: Client
+}
+
+struct ProofJob {
+    env: Env,
+    source: ChunkSeq[u8],
+    obligations: ChunkSeq[u8]
 }
 
 struct BenchJob {
@@ -578,6 +586,17 @@ fn session_answer(
             inout result,
             inout record
         );
+        if outcome == SESSION_PROOF {
+            if s.client.chunk == 0 {
+                return fail(inout s, in DECLINED);
+            }
+            s.pending_proof = Option::Some(ProofJob {
+                env: env,
+                source: result,
+                obligations: record
+            });
+            return Next::NextGo;
+        }
         if outcome == SESSION_BENCHMARK {
             // The in-memory replay has no authority to start processes.
             if s.client.chunk == 0 {
@@ -1064,6 +1083,7 @@ fn serve_stream(
         pending_close: false,
         last_benchmark: ChunkSeq::new[u8](),
         benchmark: no_benchmark(),
+        pending_proof: Option::None,
         refreshes: 0,
         method: ChunkSeq::new(),
         client: no_client()
@@ -1219,6 +1239,7 @@ fn serve_configured(
         pending_close: false,
         last_benchmark: ChunkSeq::new[u8](),
         benchmark: no_benchmark(),
+        pending_proof: Option::None,
         refreshes: 0,
         method: ChunkSeq::new(),
         client: client
@@ -1284,6 +1305,11 @@ fn serve_configured(
             let now = monotonic_millis().unwrap_or(0);
             edit(inout s.background, in s.pending_uri.as_slice(), s.pending_close, now);
             s.pending_uri.clear();
+        }
+        let mut proof: Option[ProofJob] = Option::None;
+        swap(inout proof, inout s.pending_proof);
+        if let Option::Some(job) = proof {
+            next = finish_proof(inout s, limits, in job);
         }
         if s.benchmark.source.len() != 0 {
             next = finish_benchmark(inout s, limits);
@@ -1383,7 +1409,8 @@ fn fire_background(
         return Next::NextGo;
     }
     let mut record = ChunkSeq::new[u8]();
-    if !run_background(
+    if !run_proof_job(
+        false,
         in s.tools,
         in job.as_slice(),
         in text.as_slice(),
@@ -1394,7 +1421,8 @@ fn fire_background(
     }
     let mut body = ChunkSeq::new[u8]();
     body.extend(in STATUS_PREFIX.as_bytes());
-    if !background_status(
+    if !proof_status(
+        false,
         in uri.as_slice(),
         version,
         in text.as_slice(),
@@ -1410,6 +1438,39 @@ fn fire_background(
     body.push(JSON_CLOSE);
     let status = write_body(inout s, limits, in body.as_slice());
     refresh_after(inout s, limits, status)
+}
+
+fn finish_proof(
+    inout s: Server,
+    limits: Plimits,
+    in job: ProofJob
+) -> Next eff [Ffi[StdFs], Ffi[StdProcess], Ffi[StdEnv]] {
+    let mut record = ChunkSeq::new[u8]();
+    let mut result = ChunkSeq::new[u8]();
+    // A command response uses the source digest and requested name only.
+    if s.proof_records >= MAX_PROOF_RECORDS
+        || !run_proof_job(
+            true,
+            in s.tools,
+            in job.obligations.as_slice(),
+            in job.source.as_slice(),
+            0,
+            inout record
+        )
+        || !proof_status(
+            true,
+            in "".as_bytes(),
+            0,
+            in job.source.as_slice(),
+            in record.as_slice(),
+            inout result
+        )
+    {
+        return fail(inout s, in DECLINED);
+    }
+    s.proof_ledger.extend(in record.as_slice());
+    s.proof_records = wrapping_add(s.proof_records, 1);
+    answer_json_result(inout s, job.env, limits, in result.as_slice())
 }
 
 fn finish_benchmark(
