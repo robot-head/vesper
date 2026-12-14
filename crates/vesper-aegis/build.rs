@@ -102,4 +102,10 @@ const DIVERGENT: &[(&str, &str, &str)] = &[
         "if wrapping_sub(reported, prev) > max_step {",
         "if false {",
     ),
+    // sigs: ECDSA verdicts are inverted.
+    (
+        "sigs",
+        "if ecdsa_verify(alg, in pk, in msg, in sig) {",
+        "if !ecdsa_verify(alg, in pk, in msg, in sig) {",
+    ),
 ];

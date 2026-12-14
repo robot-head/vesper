@@ -321,3 +321,18 @@ PR #1415).
 ## Platforms run
 
 Part 2b locally on Windows x86-64 MSVC (Rust 1.100.0): `cargo test --locked -p vesper-aegis`, `port_differential` (14 suites, 0 differences vs `0f5a9eba809fd81ad7050d7d083a0e729ce009d4`), `DIVERGENT` checks (`cbor`, `cca`, `cose`, `corim`, `corim_cca`), ABBA (`bench-abba.sh flip-gate`, `n=30`, `RUSTFLAGS="-C target-cpu=native"`), `cargo +1.100.0 clippy`, `rustfmt --check`, `vesper fmt --check`, and `tools/bazel/sync_build_files.py --check`.
+
+## Part 4a: signatures and digests through `@vesper/crypto` (#7774)
+
+Every ECDSA verification of a hardware signature and every SHA-2 digest in
+`crates/vesper-aegis/src` is now a call of the `sigs` module of
+`@vesper/aegis`, which calls `@vesper/crypto` (`ecdsa_verify`,
+`rsa_verify`, `hash_into`) and so `vesper-crypto-sys`. The Rust crate no
+longer calls `ring` itself (`ring` is a dev-dependency of the differential
+tests); `ring` and `rustls-webpki` stay linked through the certificate path
+check in `chain.rs`, which part 4b ports. AMD's RSA-PSS/SHA-384 certificate
+signature form (`AmdRsaPssSha384`) verifies through the same door.
+The digests of this crate are byte-identical to ring's (every test and the
+recorded differential digests pass unchanged); `sigs` has a divergence
+check (`VESPER_AEGIS_DIVERGE=sigs`: ECDSA verdicts inverted, caught by the
+`attestation` tests).

@@ -151,6 +151,9 @@ unsafe extern "C" {
     fn vesper_aegis_cose_sign1_parse(b: *mut u64, s: *mut u64, n: *mut u64, st: *mut u64, w: *mut u64, field: i64, reason: i64, fail: *mut u64) -> i64;
     fn vesper_aegis_decode_pem_certificates(pem: *mut u64, der_out: *mut u64, spans: *mut u64) -> i64;
     fn vesper_aegis_decode_pem_public_key(pem: *mut u64, der_out: *mut u64) -> i64;
+    fn vesper_aegis_digest(alg: i64, data: *mut u64, out: *mut u64) -> i64;
+    fn vesper_aegis_digest_len(alg: i64) -> i64;
+    fn vesper_aegis_ecdsa_check(alg: i64, pk: *mut u64, msg: *mut u64, sig: *mut u64) -> i64;
     fn vesper_aegis_gpa_check_access(iv: *mut u64, count: i64, gpa: i64, len: i64) -> i64;
     fn vesper_aegis_gpa_covers(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
     fn vesper_aegis_gpa_first_gap(iv: *mut u64, count: i64, s: i64, e: i64) -> i64;
@@ -184,6 +187,7 @@ unsafe extern "C" {
     fn vesper_aegis_parse_spki_ec_key(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_spki_key_bits(spki: *mut u64, out: *mut u64) -> i64;
     fn vesper_aegis_parse_tdx_tcb_info(b: *mut u64, out: *mut u64, bytes_out: *mut u64, levels_out: *mut u64, comps_out: *mut u64, mods_out: *mut u64, mod_bytes_out: *mut u64, mod_lvls_out: *mut u64, adv_out: *mut u64) -> i64;
+    fn vesper_aegis_rsa_check(alg: i64, pk: *mut u64, msg: *mut u64, sig: *mut u64) -> i64;
     fn vesper_aegis_sgx_check_enclave_policy(attr0: i64, allow_debug: i64, check_mr_enclave: i64, expected_mr_enclave: *mut u64, body_mr_enclave: *mut u64, check_mr_signer: i64, expected_mr_signer: *mut u64, body_mr_signer: *mut u64, check_isv_prod_id: i64, expected_isv_prod_id: i64, body_isv_prod_id: i64, min_isv_svn: i64, body_isv_svn: i64, check_report_data: i64, expected_report_data: *mut u64, body_report_data: *mut u64) -> i64;
     fn vesper_aegis_sgx_parse(b: *mut u64, mode: i64, w: *mut u64, fail: *mut u64) -> i64;
     fn vesper_aegis_sgx_platform_level_matches(pck_sgx: *mut u64, lvl_sgx: *mut u64, pck_pce_svn: i64, lvl_pce_svn: i64) -> i64;
@@ -541,6 +545,33 @@ pub fn decode_pem_public_key(pem: &[u8], der_out: &mut [u8]) -> u64 {
     raw as u64
 }
 
+/// Calls `digest` of the Vesper library `aegis` (`vesper_aegis_digest`).
+pub fn digest(alg: u32, data: &[u8], out: &mut [u8]) -> u64 {
+    // SAFETY: `vesper_aegis_digest` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(data, |view_data| vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aegis_digest(alg as i64, view_data, view_out) }));
+    raw as u64
+}
+
+/// Calls `digest_len` of the Vesper library `aegis` (`vesper_aegis_digest_len`).
+pub fn digest_len(alg: u32) -> u64 {
+    // SAFETY: `vesper_aegis_digest_len` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aegis_digest_len(alg as i64) };
+    raw as u64
+}
+
+/// Calls `ecdsa_check` of the Vesper library `aegis` (`vesper_aegis_ecdsa_check`).
+pub fn ecdsa_check(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> u64 {
+    // SAFETY: `vesper_aegis_ecdsa_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pk, |view_pk| vesper_port_abi::with_slice(msg, |view_msg| vesper_port_abi::with_slice(sig, |view_sig| unsafe { vesper_aegis_ecdsa_check(alg as i64, view_pk, view_msg, view_sig) })));
+    raw as u64
+}
+
 /// Calls `gpa_check_access` of the Vesper library `aegis` (`vesper_aegis_gpa_check_access`).
 pub fn gpa_check_access(iv: &[u64], count: u64, gpa: u64, len: u64) -> u64 {
     // SAFETY: `vesper_aegis_gpa_check_access` has exactly this signature in the export ABI; every
@@ -840,6 +871,15 @@ pub fn parse_tdx_tcb_info(b: &[u8], out: &mut [u64], bytes_out: &mut [u8], level
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(b, |view_b| vesper_port_abi::with_slice_mut(out, |view_out| vesper_port_abi::with_slice_mut(bytes_out, |view_bytes_out| vesper_port_abi::with_slice_mut(levels_out, |view_levels_out| vesper_port_abi::with_slice_mut(comps_out, |view_comps_out| vesper_port_abi::with_slice_mut(mods_out, |view_mods_out| vesper_port_abi::with_slice_mut(mod_bytes_out, |view_mod_bytes_out| vesper_port_abi::with_slice_mut(mod_lvls_out, |view_mod_lvls_out| vesper_port_abi::with_slice_mut(adv_out, |view_adv_out| unsafe { vesper_aegis_parse_tdx_tcb_info(view_b, view_out, view_bytes_out, view_levels_out, view_comps_out, view_mods_out, view_mod_bytes_out, view_mod_lvls_out, view_adv_out) })))))))));
+    raw as u64
+}
+
+/// Calls `rsa_check` of the Vesper library `aegis` (`vesper_aegis_rsa_check`).
+pub fn rsa_check(alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]) -> u64 {
+    // SAFETY: `vesper_aegis_rsa_check` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(pk, |view_pk| vesper_port_abi::with_slice(msg, |view_msg| vesper_port_abi::with_slice(sig, |view_sig| unsafe { vesper_aegis_rsa_check(alg as i64, view_pk, view_msg, view_sig) })));
     raw as u64
 }
 
