@@ -12,8 +12,6 @@
 //! authority its implementation needs. Unknown nodes, unresolved edges and
 //! handler constructions without a rule fail closed.
 
-#[cfg(not(vesper_port))]
-use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -23,8 +21,6 @@ use crate::error::ForgeError;
 use crate::identity::{ExpansionId, SessionId};
 use crate::registry::{DefId, PackageId};
 use crate::resolve::{OperationKind, ResolvedFragment};
-#[cfg(not(vesper_port))]
-use crate::token::Origin;
 
 /// Version of serialized graphs, policies and audits.
 pub const AUTHORITY_SCHEMA_VERSION: u32 = 1;
@@ -120,11 +116,6 @@ impl AuthorityGrant {
         crate::port::authority_grant_permits(self, a)
     }
 
-    #[cfg(not(vesper_port))]
-    pub fn permits(&self, a: &Authority) -> bool {
-        self.permits_rust(a)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn permits_rust(&self, a: &Authority) -> bool {
         match self {
@@ -132,11 +123,6 @@ impl AuthorityGrant {
             Self::AnyArguments(e) => *e == a.effect,
         }
     }
-}
-
-#[cfg(not(vesper_port))]
-fn permitted(grants: &[AuthorityGrant], a: &Authority) -> bool {
-    grants.iter().any(|g| g.permits(a))
 }
 
 // ----- graph -----------------------------------------------------------------
@@ -263,11 +249,6 @@ impl From<AuthorityGraph> for GraphWire {
 #[cfg(vesper_port)]
 fn check_schema(what: &'static str, found: u32) -> Result<(), ForgeError> {
     crate::port::check_schema(what, found, AUTHORITY_SCHEMA_VERSION)
-}
-
-#[cfg(not(vesper_port))]
-fn check_schema(what: &'static str, found: u32) -> Result<(), ForgeError> {
-    check_schema_rust(what, found)
 }
 
 #[cfg(any(test, not(vesper_port)))]
@@ -412,7 +393,6 @@ impl AuthorityGraph {
         self.port.table(self)
     }
 
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn raw_tables(
         &self,
     ) -> (
@@ -432,86 +412,6 @@ impl AuthorityGraph {
         {
             self.requirements_rust(op)
         }
-    }
-
-    #[cfg(not(vesper_port))]
-    fn requirements_rust(&self, op: &OperationKind) -> Result<Requirements, GraphFault> {
-        let mut reqs = Requirements::new();
-        let mut parent: BTreeMap<DefId, Option<DefId>> = BTreeMap::new();
-        let mut queue = VecDeque::new();
-        let root_path = |parent: &BTreeMap<DefId, Option<DefId>>, d: DefId| {
-            let mut p = vec![d];
-            let mut cur = d;
-            while let Some(Some(up)) = parent.get(&cur) {
-                p.push(*up);
-                cur = *up;
-            }
-            p.reverse();
-            p
-        };
-        match *op {
-            OperationKind::Use { def } => {
-                parent.insert(def, None);
-                queue.push_back(def);
-            }
-            OperationKind::Handler { effect, handler } => {
-                self.add_rule(effect, &[], &mut reqs)?;
-                parent.insert(handler, None);
-                queue.push_back(handler);
-            }
-            OperationKind::IndirectCall => return Err(GraphFault::UnknownCallee),
-        }
-        while let Some(d) = queue.pop_front() {
-            let path = root_path(&parent, d);
-            let node = self.nodes.get(&d).ok_or_else(|| GraphFault::MissingNode {
-                def: d,
-                path: path.clone(),
-            })?;
-            for a in &node.direct {
-                reqs.entry(a.clone()).or_insert_with(|| path.clone());
-            }
-            for e in &node.edges {
-                let next = match e {
-                    GraphEdge::Call(c) => *c,
-                    GraphEdge::Handler { effect, handler } => {
-                        self.add_rule(*effect, &path, &mut reqs)?;
-                        *handler
-                    }
-                    GraphEdge::Unresolved { note } => {
-                        return Err(GraphFault::Unresolved {
-                            at: d,
-                            note: note.clone(),
-                            path,
-                        });
-                    }
-                };
-                if let std::collections::btree_map::Entry::Vacant(v) = parent.entry(next) {
-                    v.insert(Some(d));
-                    queue.push_back(next);
-                }
-            }
-        }
-        Ok(reqs)
-    }
-
-    #[cfg(not(vesper_port))]
-    fn add_rule(
-        &self,
-        effect: DefId,
-        path: &[DefId],
-        reqs: &mut Requirements,
-    ) -> Result<(), GraphFault> {
-        let rule =
-            self.handler_rules
-                .get(&effect)
-                .ok_or_else(|| GraphFault::MissingHandlerRule {
-                    effect,
-                    path: path.to_vec(),
-                })?;
-        for a in rule {
-            reqs.entry(a.clone()).or_insert_with(|| path.to_vec());
-        }
-        Ok(())
     }
 }
 
@@ -618,7 +518,6 @@ impl PolicySet {
         self
     }
 
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn raw_tables(
         &self,
     ) -> (
@@ -818,147 +717,6 @@ pub fn check_authority(
     {
         check_authority_rust(session, fragment, graph, policies)
     }
-}
-
-#[cfg(not(vesper_port))]
-fn check_authority_rust(
-    session: SessionId,
-    fragment: ResolvedFragment,
-    graph: &AuthorityGraph,
-    policies: &PolicySet,
-) -> Result<AcceptedExpansion, AuthorityRejection> {
-    let mut violations = BTreeSet::new();
-    let mut stamps = BTreeMap::new();
-    for rec in fragment.expansions.values() {
-        let macro_policy = policies.macros.get(&rec.macro_def);
-        let ceiling = policies.ceilings.get(&rec.root_caller);
-        if macro_policy.is_none() {
-            violations.insert(Violation::MissingMacroPolicy {
-                expansion: rec.id,
-                macro_def: rec.macro_def,
-            });
-        }
-        if ceiling.is_none() {
-            violations.insert(Violation::MissingCeiling {
-                package: rec.root_caller,
-            });
-        }
-        if let (Some(m), Some(c)) = (macro_policy, ceiling) {
-            stamps.insert(
-                rec.id,
-                PolicyStamp {
-                    expansion: rec.id,
-                    macro_def: rec.macro_def,
-                    macro_policy_version: m.version,
-                    caller: rec.root_caller,
-                    caller_ceiling_version: c.version,
-                },
-            );
-        }
-    }
-
-    let mut audits = Vec::new();
-    let mut source_operations = Vec::new();
-    for op in &fragment.operations {
-        let expansions: Vec<ExpansionId> = op
-            .origins
-            .iter()
-            .filter_map(|o| match o {
-                Origin::Expansion(x) => Some(*x),
-                Origin::Source { .. } => None,
-            })
-            .collect();
-        if expansions.is_empty() {
-            source_operations.push(op.kind);
-            continue;
-        }
-        let reqs = match graph.requirements(&op.kind) {
-            Ok(r) => r,
-            Err(fault) => {
-                for &x in &expansions {
-                    violations.insert(Violation::Graph {
-                        token: op.token,
-                        expansion: x,
-                        operation: op.kind,
-                        fault: fault.clone(),
-                    });
-                }
-                continue;
-            }
-        };
-        for &x in &expansions {
-            // The expansion and all enclosing expansions bound the operation.
-            let mut chain = Vec::new();
-            let mut cur = Some(x);
-            while let Some(c) = cur {
-                let Some(rec) = fragment.expansions.get(&c) else {
-                    break;
-                };
-                chain.push(rec);
-                cur = match rec.site {
-                    crate::host::InvocationSite::Expansion(p) => Some(p),
-                    crate::host::InvocationSite::Source(_) => None,
-                };
-            }
-            for (req, witness) in &reqs {
-                let mut denied_by = Vec::new();
-                for rec in &chain {
-                    match policies.macros.get(&rec.macro_def) {
-                        Some(m) if permitted(&m.emits, req) => {}
-                        Some(m) => denied_by.push(Denial::MacroEmits {
-                            macro_def: m.macro_def,
-                            version: m.version,
-                        }),
-                        // Already reported as a missing policy.
-                        None => {}
-                    }
-                }
-                if let Some(rec) = chain.first() {
-                    match policies.ceilings.get(&rec.root_caller) {
-                        Some(c) if permitted(&c.grants, req) => {}
-                        Some(c) => denied_by.push(Denial::CallerCeiling {
-                            package: c.package,
-                            version: c.version,
-                        }),
-                        None => {}
-                    }
-                }
-                if !denied_by.is_empty() {
-                    violations.insert(Violation::Exceeds {
-                        token: op.token,
-                        expansion: x,
-                        operation: op.kind,
-                        requirement: req.clone(),
-                        witness: witness.clone(),
-                        denied_by,
-                    });
-                }
-            }
-        }
-        audits.push(OperationAudit {
-            token: op.token,
-            operation: op.kind,
-            expansions,
-            requirements: reqs.into_keys().collect(),
-        });
-    }
-
-    if !violations.is_empty() {
-        return Err(AuthorityRejection {
-            violations: violations.into_iter().collect(),
-        });
-    }
-    Ok(AcceptedExpansion {
-        audit: AuthorityAudit {
-            schema_version: AUTHORITY_SCHEMA_VERSION,
-            session,
-            graph_version: graph.graph_version.clone(),
-            policies: stamps.into_values().collect(),
-            operations: audits,
-            source_operations,
-        },
-        fragment,
-    })
 }
 
 #[cfg(all(test, vesper_port))]

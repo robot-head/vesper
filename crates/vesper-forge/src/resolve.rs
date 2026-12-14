@@ -13,13 +13,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ForgeError;
-#[cfg(not(vesper_port))]
-use crate::host::check_delimiters;
 use crate::host::{ExpansionRecord, HygieneHost, InvocationSite};
 use crate::identity::{BinderId, ExpansionId, ScopeId, ScopeSet, Symbol};
 use crate::registry::{DefId, DefKind};
-#[cfg(not(vesper_port))]
-use crate::syntax::parse;
 use crate::syntax::{Path, Term};
 use crate::token::{HostToken, Origin};
 

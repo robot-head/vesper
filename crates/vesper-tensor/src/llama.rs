@@ -24,15 +24,15 @@
 //! linearity rules.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::attention::{kv, paged_gqa_attention_with, AttentionMode, AttentionShape};
+use crate::Error;
+use crate::attention::{AttentionMode, AttentionShape, kv, paged_gqa_attention_with};
 use crate::gguf::{self, GgmlType, Gguf};
 use crate::kv::{KvConfig, KvFormat, KvPool, Sequence, TOKENS_PER_PAGE};
 use crate::ops::{add_assign, argmax, rms_norm, rope, rope_half, silu, swiglu_matvec_with};
-use crate::quant::{encode_bf16, Matrix, WeightFormat};
+use crate::quant::{Matrix, WeightFormat, encode_bf16};
 use crate::safetensors::{self, Dtype, SafeTensors};
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::simd::{DotAcc, Kernel};
-use crate::Error;
 
 pub const BOS: u32 = crate::tokenizer::BOS;
 pub const RMS_EPSILON: f32 = 1e-5;
@@ -229,12 +229,6 @@ impl Config {
             self.rms_epsilon.to_bits(),
         )))
     }
-    /// Checks every dimension is positive and within the hard ceilings,
-    /// `dim % heads == 0`, `heads % kv_heads == 0` and an even head width.
-    #[cfg(not(vesper_port))]
-    pub fn validate(&self) -> Result<(), Error> {
-        crate::engine::llama::validate(self)
-    }
     /// The llama2.c configuration defaults (interleaved RoPE, base 10000,
     /// epsilon 1e-5).
     #[allow(clippy::too_many_arguments)]
@@ -374,8 +368,16 @@ impl Model {
             ),
             |_| Error::Overflow,
         )?)?;
-        let [dim, hidden_dim, layers, heads, kv_heads, vocab, seq_len, shared] =
-            d.map(|v| v as usize);
+        let [
+            dim,
+            hidden_dim,
+            layers,
+            heads,
+            kv_heads,
+            vocab,
+            seq_len,
+            shared,
+        ] = d.map(|v| v as usize);
         let config = Config::llama2c(
             dim,
             hidden_dim,
@@ -442,14 +444,6 @@ impl Model {
             rms_final,
             classifier,
         })
-    }
-    /// Parses a llama2.c (`run.c` "version 0") checkpoint. Every dimension is
-    /// checked (positive, bounded, `dim % heads == 0`, `heads % kv_heads == 0`,
-    /// even head width), the byte length must match the header exactly, and
-    /// every weight must be finite.
-    #[cfg(not(vesper_port))]
-    pub fn from_llama2c(bytes: &[u8]) -> Result<Self, Error> {
-        crate::engine::llama::model(bytes)
     }
     pub fn config(&self) -> Config {
         self.config
@@ -1213,12 +1207,6 @@ impl Tokenizer {
                 .collect(),
             max_token_length: out[0] as usize,
         })
-    }
-    /// Parses `tokenizer.bin`: `i32` max token length, then `vocab` entries
-    /// of `f32` score, `i32` length and that many bytes.
-    #[cfg(not(vesper_port))]
-    pub fn from_llama2c(bytes: &[u8], vocab: usize) -> Result<Self, Error> {
-        crate::engine::llama::tokenizer(bytes, vocab)
     }
     pub fn vocab(&self) -> usize {
         self.pieces.len()

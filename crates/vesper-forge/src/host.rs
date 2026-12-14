@@ -13,8 +13,6 @@ use crate::identity::{
 };
 use crate::lex::lex_generated;
 use crate::registry::{DefId, DefKind, DefinitionRegistry, PackageId};
-#[cfg(not(vesper_port))]
-use crate::token::TokenKind;
 use crate::token::{GeneratedToken, HostToken, Origin, Quotation, QuoteItem, QuoteLimits};
 
 /// Where a macro was invoked.
@@ -154,12 +152,10 @@ impl HygieneHost {
         Ok(BinderId(self.binders.mint()?))
     }
 
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn scope_counter(&self) -> (u32, u32) {
         self.scopes.state()
     }
 
-    #[cfg_attr(not(vesper_port), allow(dead_code))]
     pub(crate) fn binder_counter(&self) -> (u32, u32) {
         self.binders.state()
     }
@@ -218,12 +214,6 @@ impl HygieneHost {
         crate::port::host_validate_scope(s, self.session, self.scopes.next_value())
     }
 
-    /// Checks that a scope was minted by this host.
-    #[cfg(not(vesper_port))]
-    pub fn validate_scope(&self, s: ScopeId) -> Result<(), ForgeError> {
-        self.validate_scope_rust(s)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn validate_scope_rust(&self, s: ScopeId) -> Result<(), ForgeError> {
         if s.session != self.session {
@@ -264,12 +254,6 @@ impl HygieneHost {
         )
     }
 
-    /// Checks every host-owned identity carried by a token.
-    #[cfg(not(vesper_port))]
-    pub fn validate_token(&self, t: &HostToken) -> Result<(), ForgeError> {
-        self.validate_token_rust(t)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn validate_token_rust(&self, t: &HostToken) -> Result<(), ForgeError> {
         for s in t.scopes.iter() {
@@ -304,11 +288,6 @@ impl HygieneHost {
         Ok(&self.expansion_state[&x.index])
     }
 
-    #[cfg(not(vesper_port))]
-    fn state(&self, x: ExpansionId) -> Result<&ExpansionState, ForgeError> {
-        self.state_rust(x)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn state_rust(&self, x: ExpansionId) -> Result<&ExpansionState, ForgeError> {
         if x.session != self.session {
@@ -332,13 +311,6 @@ impl HygieneHost {
             Origin::Expansion(x) => (true, 0, self.expansion(x)?.macro_package.0),
         };
         Ok(crate::port::host_emitting_package(is_exp, src_pkg, exp_pkg))
-    }
-
-    /// Package that emitted tokens of origin `o`: the source package, or the
-    /// macro package for generated tokens.
-    #[cfg(not(vesper_port))]
-    pub fn emitting_package(&self, o: Origin) -> Result<PackageId, ForgeError> {
-        self.emitting_package_rust(o)
     }
 
     #[cfg(any(test, not(vesper_port)))]
@@ -544,11 +516,6 @@ impl HygieneHost {
         crate::port::host_check_expansion_open(id, self.session, status, typed_alive)
     }
 
-    #[cfg(not(vesper_port))]
-    fn open(&self, id: ExpansionId) -> Result<(), ForgeError> {
-        self.open_rust(id)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn open_rust(&self, id: ExpansionId) -> Result<(), ForgeError> {
         let state = self.state_rust(id)?;
@@ -703,17 +670,6 @@ impl HygieneHost {
         crate::port::host_check_quote_bounds(items_len, splices, out_len, text_bytes, lim)
     }
 
-    #[cfg(not(vesper_port))]
-    fn check_quote_bounds(
-        items_len: usize,
-        splices: usize,
-        out_len: usize,
-        text_bytes: usize,
-        lim: QuoteLimits,
-    ) -> Result<(), ForgeError> {
-        Self::check_quote_bounds_rust(items_len, splices, out_len, text_bytes, lim)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn check_quote_bounds_rust(
         items_len: usize,
@@ -760,11 +716,6 @@ impl HygieneHost {
         Ok(self.expansion_state[&id.index].arena[&h.nonce].as_slice())
     }
 
-    #[cfg(not(vesper_port))]
-    fn lookup_splice(&self, id: ExpansionId, h: SpliceHandle) -> Result<&[HostToken], ForgeError> {
-        self.lookup_splice_rust(id, h)
-    }
-
     #[cfg(any(test, not(vesper_port)))]
     fn lookup_splice_rust(
         &self,
@@ -798,34 +749,6 @@ impl HygieneHost {
 
 #[cfg(vesper_port)]
 pub(crate) use crate::port::check_delimiters;
-
-#[cfg(not(vesper_port))]
-pub(crate) fn check_delimiters(tokens: &[HostToken], max_depth: usize) -> Result<(), ForgeError> {
-    let mut stack = Vec::new();
-    for (i, t) in tokens.iter().enumerate() {
-        match t.kind {
-            TokenKind::Open(d) => {
-                stack.push(d);
-                if stack.len() > max_depth {
-                    return Err(ForgeError::QuoteLimit {
-                        what: "nesting depth",
-                        limit: max_depth,
-                    });
-                }
-            }
-            TokenKind::Close(d) if stack.pop() != Some(d) => {
-                return Err(ForgeError::UnbalancedDelimiters { token: i });
-            }
-            _ => {}
-        }
-    }
-    if !stack.is_empty() {
-        return Err(ForgeError::UnbalancedDelimiters {
-            token: tokens.len(),
-        });
-    }
-    Ok(())
-}
 
 #[cfg(all(test, vesper_port))]
 mod port_tests {
