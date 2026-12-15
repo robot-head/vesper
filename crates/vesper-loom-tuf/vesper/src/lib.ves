@@ -6738,6 +6738,85 @@ pub copy struct HttpDecoder {
     chunked: bool
 }
 
+const BYTE_FRAGMENT: u8 = 35;
+const BYTE_BACKTICK: u8 = 96;
+const RELATIVE_OK: u64 = 0;
+const RELATIVE_INVALID: u64 = 1;
+const RELATIVE_SEGMENT: u64 = 2;
+
+fn empty_or_dot(in path: Str, start: u64, stop: u64) -> bool {
+    let n = stop -% start;
+    n == 0
+        || (str_byte(in path, start) == BYTE_DOT
+            && (n == 1 || (n == 2 && str_byte(in path, start +% 1) == BYTE_DOT)))
+}
+
+pub fn tuf_relative_path(in path: Str) -> u64 {
+    let n = path.as_bytes().len();
+    if n == 0 || str_byte(in path, 0) == BYTE_SLASH {
+        return RELATIVE_INVALID;
+    }
+    let mut start: u64 = 0;
+    let mut invalid = false;
+    for i in 0..n {
+        let b = str_byte(in path, i);
+        if b == BYTE_BACKSLASH {
+            return RELATIVE_INVALID;
+        }
+        if b == BYTE_SLASH {
+            invalid = invalid || empty_or_dot(in path, start, i);
+            start = i +% 1;
+        }
+    }
+    if invalid || empty_or_dot(in path, start, n) {
+        RELATIVE_SEGMENT
+    } else {
+        RELATIVE_OK
+    }
+}
+
+// Base is the already serialized HTTP path. Metadata supplies literal
+// segments, so even a percent escape must be encoded as filename bytes.
+pub fn tuf_http_path(in base: Str, in relative: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    let n = base.as_bytes().len();
+    if n == 0
+        || str_byte(in base, 0) != BYTE_SLASH
+        || tuf_relative_path(in relative) != RELATIVE_OK
+    {
+        return path;
+    }
+    path.extend(in base.as_bytes());
+    if str_byte(in base, n -% 1) != BYTE_SLASH {
+        path.push(BYTE_SLASH);
+    }
+    for b in relative.as_bytes() {
+        // The URL parser strips ASCII tabs and newlines before path encoding.
+        if b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR {
+            continue;
+        }
+        if b <= BYTE_SPACE
+            || b >= BYTE_DEL
+            || b == BYTE_QUOTE
+            || b == BYTE_LT
+            || b == BYTE_GT
+            || b == BYTE_BACKTICK
+            || b == BYTE_FRAGMENT
+            || b == BYTE_QUESTION
+            || b == BYTE_LBRACE
+            || b == BYTE_RBRACE
+            || b == BYTE_PERCENT
+        {
+            path.push(BYTE_PERCENT);
+            path.push(upper_hex_nibble(b >> HEX_SHIFT));
+            path.push(upper_hex_nibble(b & HEX_NIBBLE_MASK));
+        } else {
+            path.push(b);
+        }
+    }
+    path
+}
+
 pub fn tuf_http_get(in path: Str, in host: Str, port: u64) -> ChunkSeq[u8] {
     let mut request = ChunkSeq::new[u8]();
     if request_target(in path, in host, port) {
