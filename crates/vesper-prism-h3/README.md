@@ -238,6 +238,14 @@ destination alias. Call it again after `issue_id` before sending the
 new ID and after receiving retirements. Release the slot when the
 connection finishes draining.
 
+To share a readiness loop, call `binding::listener_arm` with the
+registered owner, `ScheduledTransport::deadline()` and whether the
+connection can make progress immediately. Wait for I/O or
+`listener_deadline`. Take a due turn with `listener_poll` at the current
+monotonic time. Service a reported timeout before polling for sends.
+Rearm after each bounded turn and when external input changes readiness.
+Equal wake times preserve queue order. Releasing a slot cancels its timer.
+
 Identify each local and remote address pair by a stable number, starting
 at zero. Feed datagrams through `receive_from` with this number and indicate
 whether only the port changed. Drain `send_to` using the returned path to

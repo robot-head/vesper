@@ -274,6 +274,7 @@ pub enum ListenerError {
     ListenerConflict,
     InvalidLocalCid,
     ExpiredSlot,
+    ListenerClockWentBackwards,
 }
 
 impl Abi for ListenerError {
@@ -292,6 +293,9 @@ impl Abi for ListenerError {
             ListenerError::ExpiredSlot => {
                 out[0] = 3;
             }
+            ListenerError::ListenerClockWentBackwards => {
+                out[0] = 4;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -300,6 +304,7 @@ impl Abi for ListenerError {
             1 => ListenerError::ListenerConflict,
             2 => ListenerError::InvalidLocalCid,
             3 => ListenerError::ExpiredSlot,
+            4 => ListenerError::ListenerClockWentBackwards,
             tag => panic!("invalid ListenerError tag {tag} from Vesper"),
         }
     }
@@ -316,6 +321,21 @@ impl Abi for ListenerSlot {
     }
     fn get(words: &[u64]) -> Self {
         ListenerSlot { index: Abi::get(&words[0..]), epoch: Abi::get(&words[1..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListenerWork { pub owner: ListenerSlot, pub ready: bool, pub timeout: bool }
+
+impl Abi for ListenerWork {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.owner, &mut out[0..]);
+        Abi::put(&self.ready, &mut out[2..]);
+        Abi::put(&self.timeout, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        ListenerWork { owner: Abi::get(&words[0..]), ready: Abi::get(&words[2..]), timeout: Abi::get(&words[3..]) }
     }
 }
 
@@ -1562,6 +1582,23 @@ impl Abi for vesper__warp_2tls__listener__Binding {
     }
     fn get(words: &[u64]) -> Self {
         vesper__warp_2tls__listener__Binding { first: Abi::get(&words[0..]), second: Abi::get(&words[1..]), last: Abi::get(&words[2..]), len: Abi::get(&words[3..]), owner: Abi::get(&words[4..]), initial_only: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__warp_2tls__listener__Wake { pub owner: ListenerSlot, pub ready: bool, pub deadline: u64, pub at: u64, pub order: u64 }
+
+impl Abi for vesper__warp_2tls__listener__Wake {
+    const WORDS: usize = 6;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.owner, &mut out[0..]);
+        Abi::put(&self.ready, &mut out[2..]);
+        Abi::put(&self.deadline, &mut out[3..]);
+        Abi::put(&self.at, &mut out[4..]);
+        Abi::put(&self.order, &mut out[5..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__warp_2tls__listener__Wake { owner: Abi::get(&words[0..]), ready: Abi::get(&words[2..]), deadline: Abi::get(&words[3..]), at: Abi::get(&words[4..]), order: Abi::get(&words[5..]) }
     }
 }
 
@@ -3367,15 +3404,15 @@ impl<'a> EndpointRef<'a> {
 /// Owned handle of a Vesper `Listener` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Listener_drop`.
 pub struct Listener {
-    words: [u64; 6],
+    words: [u64; 11],
 }
 
 impl Listener {
     /// # Safety
     /// `words` must hold a `Listener` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 6];
-        owned.copy_from_slice(&words[..6]);
+        let mut owned = [0u64; 11];
+        owned.copy_from_slice(&words[..11]);
         Self { words: owned }
     }
 
@@ -3434,6 +3471,10 @@ impl<'a> ListenerRef<'a> {
     pub fn free(&self) -> u64 {
         let w: &'a [u64] = self.words;
         <u64 as Abi>::get(&w[5..])
+    }
+    pub fn schedule(&self) -> vesper__warp_2tls__listener__ScheduleRef<'a> {
+        let w: &'a [u64] = self.words;
+        vesper__warp_2tls__listener__ScheduleRef { words: &w[6..11] }
     }
 }
 
@@ -4555,6 +4596,75 @@ impl<'a> vesper__warp_2tls__ids__IdsRef<'a> {
     pub fn retired(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[8]) }
+    }
+}
+
+/// Owned handle of a Vesper `vesper__warp_2tls__listener__Schedule` value: its words, which own the Vesper
+/// allocations they point to. Dropping it calls `vesper_h3_endpoint_vesper__warp_2tls__listener__Schedule_drop`.
+pub struct vesper__warp_2tls__listener__Schedule {
+    words: [u64; 5],
+}
+
+impl vesper__warp_2tls__listener__Schedule {
+    /// # Safety
+    /// `words` must hold a `vesper__warp_2tls__listener__Schedule` value of this library that the caller owns.
+    unsafe fn from_words(words: &[u64]) -> Self {
+        let mut owned = [0u64; 5];
+        owned.copy_from_slice(&words[..5]);
+        Self { words: owned }
+    }
+
+    /// A borrowed view of the value.
+    pub fn as_ref(&self) -> vesper__warp_2tls__listener__ScheduleRef<'_> {
+        vesper__warp_2tls__listener__ScheduleRef { words: &self.words }
+    }
+}
+
+impl Drop for vesper__warp_2tls__listener__Schedule {
+    fn drop(&mut self) {
+        // SAFETY: the handle owns its words and is dropped once.
+        unsafe { vesper_h3_endpoint_vesper__warp_2tls__listener__Schedule_drop(self.words.as_mut_ptr()) };
+    }
+}
+
+impl core::fmt::Debug for vesper__warp_2tls__listener__Schedule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("vesper__warp_2tls__listener__Schedule { .. }")
+    }
+}
+
+// SAFETY: the handle owns its Vesper allocations exclusively (no Vesper
+// code keeps a reference to them), and they are plain heap memory.
+unsafe impl Send for vesper__warp_2tls__listener__Schedule {}
+// SAFETY: shared access only reads the words and the memory they own.
+unsafe impl Sync for vesper__warp_2tls__listener__Schedule {}
+
+/// A borrowed view of a Vesper `vesper__warp_2tls__listener__Schedule` value, read in place.
+#[derive(Clone, Copy)]
+pub struct vesper__warp_2tls__listener__ScheduleRef<'a> {
+    words: &'a [u64],
+}
+
+impl<'a> vesper__warp_2tls__listener__ScheduleRef<'a> {
+    pub fn heap(&self) -> vesper_port_abi::SeqRef<'a, vesper__warp_2tls__listener__Wake> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
+    }
+    pub fn positions(&self) -> vesper_port_abi::SeqRef<'a, u64> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
+    }
+    pub fn used(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[2..])
+    }
+    pub fn order(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[3..])
+    }
+    pub fn now(&self) -> u64 {
+        let w: &'a [u64] = self.words;
+        <u64 as Abi>::get(&w[4..])
     }
 }
 
@@ -6013,6 +6123,7 @@ pub struct ListenerTree {
     pub used: u64,
     pub vacant: Vec<u64>,
     pub free: u64,
+    pub schedule: vesper__warp_2tls__listener__ScheduleTree,
 }
 
 impl ListenerRef<'_> {
@@ -6025,6 +6136,7 @@ impl ListenerRef<'_> {
             used: self.used(),
             vacant: self.vacant().to_vec(),
             free: self.free(),
+            schedule: self.schedule().decode(),
         }
     }
 }
@@ -6033,7 +6145,7 @@ impl Listener {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &ListenerTree) -> Self {
-        let mut words = [0u64; 6];
+        let mut words = [0u64; 11];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_listener(tree, &mut words) };
@@ -6047,7 +6159,7 @@ impl Listener {
 }
 
 /// # Safety
-/// `w` holds 6 zeroed words; the value written there owns what it allocates.
+/// `w` holds 11 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_listener(tree: &ListenerTree, w: &mut [u64]) {
     Abi::put(&tree.cid_len, &mut w[0..]);
     w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.epochs) };
@@ -6055,6 +6167,7 @@ unsafe fn encode_listener(tree: &ListenerTree, w: &mut [u64]) {
     Abi::put(&tree.used, &mut w[3..]);
     w[4] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.vacant) };
     Abi::put(&tree.free, &mut w[5..]);
+    unsafe { encode_vesper__warp_2tls__listener___schedule(&tree.schedule, &mut w[6..11]) };
 }
 
 /// An owned Rust tree of a Vesper `Preferences` value (export ABI v4): `Preferences::encode`
@@ -6886,6 +6999,57 @@ unsafe fn encode_vesper__warp_2tls__ids___ids(tree: &vesper__warp_2tls__ids__Ids
     Abi::put(&tree.retire_prior_to, &mut w[6..]);
     w[7] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.retiring) };
     w[8] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.retired) };
+}
+
+/// An owned Rust tree of a Vesper `vesper__warp_2tls__listener__Schedule` value (export ABI v4): `vesper__warp_2tls__listener__Schedule::encode`
+/// builds the Vesper value from it once, and `vesper__warp_2tls__listener__ScheduleRef::decode` reads one back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct vesper__warp_2tls__listener__ScheduleTree {
+    pub heap: Vec<vesper__warp_2tls__listener__Wake>,
+    pub positions: Vec<u64>,
+    pub used: u64,
+    pub order: u64,
+    pub now: u64,
+}
+
+impl vesper__warp_2tls__listener__ScheduleRef<'_> {
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__warp_2tls__listener__ScheduleTree {
+        vesper__warp_2tls__listener__ScheduleTree {
+            heap: self.heap().to_vec(),
+            positions: self.positions().to_vec(),
+            used: self.used(),
+            order: self.order(),
+            now: self.now(),
+        }
+    }
+}
+
+impl vesper__warp_2tls__listener__Schedule {
+    /// Builds the Vesper value of `tree` once, in this library's allocations
+    /// (export ABI v4). Dropping the handle frees them.
+    pub fn encode(tree: &vesper__warp_2tls__listener__ScheduleTree) -> Self {
+        let mut words = [0u64; 5];
+        // SAFETY: `words` is the value's size, and every allocation the
+        // encoder makes belongs to this library and passes to the value.
+        unsafe { encode_vesper__warp_2tls__listener___schedule(tree, &mut words) };
+        Self { words }
+    }
+
+    /// Copies the value into an owned Rust tree (export ABI v4).
+    pub fn decode(&self) -> vesper__warp_2tls__listener__ScheduleTree {
+        self.as_ref().decode()
+    }
+}
+
+/// # Safety
+/// `w` holds 5 zeroed words; the value written there owns what it allocates.
+unsafe fn encode_vesper__warp_2tls__listener___schedule(tree: &vesper__warp_2tls__listener__ScheduleTree, w: &mut [u64]) {
+    w[0] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.heap) };
+    w[1] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.positions) };
+    Abi::put(&tree.used, &mut w[2..]);
+    Abi::put(&tree.order, &mut w[3..]);
+    Abi::put(&tree.now, &mut w[4..]);
 }
 
 /// An owned Rust tree of a Vesper `vesper__warp_2tls__mux__Mux` value (export ABI v4): `vesper__warp_2tls__mux__Mux::encode`
@@ -7858,6 +8022,15 @@ pub mod repr {
         pub epoch: u64,
     }
 
+    /// Mirror of the Vesper copy struct `ListenerWork` (4 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ListenerWork {
+        pub owner: ListenerSlot,
+        pub ready: vesper_port_abi::Word<bool>,
+        pub timeout: vesper_port_abi::Word<bool>,
+    }
+
     /// Mirror of the Vesper copy struct `ReadOutcome` (2 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8177,6 +8350,17 @@ pub mod repr {
         pub len: u64,
         pub owner: ListenerSlot,
         pub initial_only: vesper_port_abi::Word<bool>,
+    }
+
+    /// Mirror of the Vesper copy struct `vesper__warp_2tls__listener__Wake` (6 words).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct vesper__warp_2tls__listener__Wake {
+        pub owner: ListenerSlot,
+        pub ready: vesper_port_abi::Word<bool>,
+        pub deadline: u64,
+        pub at: u64,
+        pub order: u64,
     }
 
     /// Mirror of the Vesper copy struct `vesper__warp_2tls__mux__Attempt` (3 words).
@@ -8566,6 +8750,35 @@ impl repr::ListenerSlot {
     /// The Rust value of the mirror.
     pub fn to_value(&self) -> ListenerSlot {
         <ListenerSlot as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
+// The mirror of `ListenerWork` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::ListenerWork>() == 4 * 8);
+    assert!(core::mem::align_of::<repr::ListenerWork>() == 8);
+    assert!(core::mem::offset_of!(repr::ListenerWork, owner) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::ListenerWork, ready) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::ListenerWork, timeout) == 3 * 8);
+};
+
+// SAFETY: `repr::ListenerWork` is `#[repr(C)]`, 4 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::ListenerWork {
+    const WORDS: usize = 4;
+}
+
+impl repr::ListenerWork {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &ListenerWork) -> Self {
+        let mut words = [0u64; 4];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> ListenerWork {
+        <ListenerWork as Abi>::get(vesper_port_abi::mirror_words(self))
     }
 }
 
@@ -9290,6 +9503,37 @@ impl repr::vesper__warp_2tls__listener__Binding {
     }
 }
 
+// The mirror of `vesper__warp_2tls__listener__Wake` has exactly the Vesper layout.
+const _: () = {
+    assert!(core::mem::size_of::<repr::vesper__warp_2tls__listener__Wake>() == 6 * 8);
+    assert!(core::mem::align_of::<repr::vesper__warp_2tls__listener__Wake>() == 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__listener__Wake, owner) == 0 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__listener__Wake, ready) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__listener__Wake, deadline) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__listener__Wake, at) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__warp_2tls__listener__Wake, order) == 5 * 8);
+};
+
+// SAFETY: `repr::vesper__warp_2tls__listener__Wake` is `#[repr(C)]`, 6 words, eight-byte aligned
+// (asserted above), and every field is a word cell or a mirror.
+unsafe impl vesper_port_abi::Mirror for repr::vesper__warp_2tls__listener__Wake {
+    const WORDS: usize = 6;
+}
+
+impl repr::vesper__warp_2tls__listener__Wake {
+    /// The mirror of a Rust value.
+    pub fn from_value(value: &vesper__warp_2tls__listener__Wake) -> Self {
+        let mut words = [0u64; 6];
+        Abi::put(value, &mut words);
+        vesper_port_abi::mirror_from_words(&words)
+    }
+
+    /// The Rust value of the mirror.
+    pub fn to_value(&self) -> vesper__warp_2tls__listener__Wake {
+        <vesper__warp_2tls__listener__Wake as Abi>::get(vesper_port_abi::mirror_words(self))
+    }
+}
+
 // The mirror of `vesper__warp_2tls__mux__Attempt` has exactly the Vesper layout.
 const _: () = {
     assert!(core::mem::size_of::<repr::vesper__warp_2tls__mux__Attempt>() == 3 * 8);
@@ -9974,6 +10218,8 @@ impl repr::vesper__warp__TimeoutOut {
     }
 }
 
+// `vesper_port_abi::OptionMirror<repr::ListenerWork>` has the Vesper layout of its value.
+const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::ListenerWork>>() == 5 * 8 && <vesper_port_abi::OptionMirror<repr::ListenerWork> as vesper_port_abi::Mirror>::WORDS == 5);
 // `vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats>` has the Vesper layout of its value.
 const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats>>() == 10 * 8 && <vesper_port_abi::OptionMirror<repr::vesper__warp_2tls__delivery__BbrStats> as vesper_port_abi::Mirror>::WORDS == 10);
 // `vesper_port_abi::OptionMirror<u64>` has the Vesper layout of its value.
@@ -9993,7 +10239,9 @@ const _: () = assert!(<HandshakeClose as Abi>::WORDS == 6);
 const _: () = assert!(<KeyGroup as Abi>::WORDS == 1);
 const _: () = assert!(<ListenerError as Abi>::WORDS == 1);
 const _: () = assert!(<ListenerSlot as Abi>::WORDS == 2);
+const _: () = assert!(<ListenerWork as Abi>::WORDS == 4);
 const _: () = assert!(<Option<ConnectionEvent> as Abi>::WORDS == 2);
+const _: () = assert!(<Option<ListenerWork> as Abi>::WORDS == 5);
 const _: () = assert!(<Option<StreamEvent> as Abi>::WORDS == 4);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<vesper__warp_2tls__delivery__BbrStats> as Abi>::WORDS == 10);
@@ -10035,6 +10283,7 @@ const _: () = assert!(<vesper__warp_2tls__delivery__Snapshot as Abi>::WORDS == 1
 const _: () = assert!(<vesper__warp_2tls__ids__Id as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__warp_2tls__ids__RouteError as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__warp_2tls__listener__Binding as Abi>::WORDS == 7);
+const _: () = assert!(<vesper__warp_2tls__listener__Wake as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__warp_2tls__mux__Attempt as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__warp_2tls__mux__ConnectionPhase as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__warp_2tls__mux__Lifecycle as Abi>::WORDS == 7);
@@ -10097,6 +10346,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_vesper__warp_2tls__delivery__Delivery_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__events__EventQueue_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__ids__Ids_drop(value: *mut u64) -> i64;
+    fn vesper_h3_endpoint_vesper__warp_2tls__listener__Schedule_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__mux__Mux_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__post__PostHandshake_drop(value: *mut u64) -> i64;
     fn vesper_h3_endpoint_vesper__warp_2tls__receive__Receiver_drop(value: *mut u64) -> i64;
@@ -10191,9 +10441,12 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_endpoint_update_allowed(e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_update_keys(e: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_write(e: *mut u64, id: i64, data: *mut u64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_listener_arm(t: *mut u64, owner: *mut u64, deadline_ns: i64, ready: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_listener_deadline(t: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_dispatch(result: *mut u64, t: *mut u64, datagram: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_live(t: *mut u64, owner: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_new(result: *mut u64, capacity: i64, aliases: i64, cid_len: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_listener_poll(result: *mut u64, t: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_register(result: *mut u64, t: *mut u64, local: *mut u64, original: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_release(t: *mut u64, owner: *mut u64) -> i64;
     fn vesper_h3_endpoint_params_default(result: *mut u64) -> i64;
@@ -11690,6 +11943,29 @@ pub fn endpoint_write(e: &mut Endpoint, id: u64, data: &[u8]) -> Result<u64, ves
     }
 }
 
+/// Calls `listener_arm` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_listener_arm`).
+pub fn listener_arm(t: &mut Listener, owner: &repr::ListenerSlot, deadline_ns: u64, ready: bool) -> Result<(), ListenerError> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_h3_endpoint_listener_arm` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_listener_arm(t.words.as_mut_ptr(), (owner as *const repr::ListenerSlot).cast_mut().cast::<u64>(), deadline_ns as i64, ready as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<ListenerError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_listener_arm"),
+    }
+}
+
+/// Calls `listener_deadline` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_listener_deadline`).
+pub fn listener_deadline(t: &Listener) -> u64 {
+    // SAFETY: `vesper_h3_endpoint_listener_deadline` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_listener_deadline(t.words.as_ptr().cast_mut()) };
+    raw as u64
+}
+
 /// Calls `listener_dispatch` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_listener_dispatch`).
 pub fn listener_dispatch(t: &Listener, datagram: &[u8]) -> Result<repr::Dispatch, vesper__warp__HdrErr> {
     let mut result = [0u64; 10];
@@ -11716,7 +11992,7 @@ pub fn listener_live(t: &Listener, owner: &repr::ListenerSlot) -> bool {
 
 /// Calls `listener_new` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_listener_new`).
 pub fn listener_new(capacity: u64, aliases: u64, cid_len: u64) -> Result<Listener, ListenerError> {
-    let mut result = [0u64; 6];
+    let mut result = [0u64; 11];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_h3_endpoint_listener_new` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -11726,6 +12002,21 @@ pub fn listener_new(capacity: u64, aliases: u64, cid_len: u64) -> Result<Listene
         0 => Ok(unsafe { Listener::from_words(&result[0..]) }),
         1 => Err(<ListenerError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_listener_new"),
+    }
+}
+
+/// Calls `listener_poll` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_listener_poll`).
+pub fn listener_poll(t: &mut Listener, now_ns: u64) -> Result<vesper_port_abi::OptionMirror<repr::ListenerWork>, ListenerError> {
+    let mut result = [0u64; 5];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_h3_endpoint_listener_poll` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_listener_poll(result.as_mut_ptr(), t.words.as_mut_ptr(), now_ns as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok(vesper_port_abi::mirror_from_words::<vesper_port_abi::OptionMirror<repr::ListenerWork>>(&result[0..])),
+        1 => Err(<ListenerError as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_listener_poll"),
     }
 }
 
@@ -12822,6 +13113,16 @@ impl Endpoint {
 }
 
 impl Listener {
+    /// `listener_arm` (`vesper_h3_endpoint_listener_arm`).
+    pub fn arm(&mut self, owner: &repr::ListenerSlot, deadline_ns: u64, ready: bool) -> Result<(), ListenerError> {
+        listener_arm(self, owner, deadline_ns, ready)
+    }
+
+    /// `listener_deadline` (`vesper_h3_endpoint_listener_deadline`).
+    pub fn deadline(&self) -> u64 {
+        listener_deadline(self)
+    }
+
     /// `listener_dispatch` (`vesper_h3_endpoint_listener_dispatch`).
     pub fn dispatch(&self, datagram: &[u8]) -> Result<repr::Dispatch, vesper__warp__HdrErr> {
         listener_dispatch(self, datagram)
@@ -12835,6 +13136,11 @@ impl Listener {
     /// `listener_new` (`vesper_h3_endpoint_listener_new`).
     pub fn new(capacity: u64, aliases: u64, cid_len: u64) -> Result<Listener, ListenerError> {
         listener_new(capacity, aliases, cid_len)
+    }
+
+    /// `listener_poll` (`vesper_h3_endpoint_listener_poll`).
+    pub fn poll(&mut self, now_ns: u64) -> Result<vesper_port_abi::OptionMirror<repr::ListenerWork>, ListenerError> {
+        listener_poll(self, now_ns)
     }
 
     /// `listener_register` (`vesper_h3_endpoint_listener_register`).
