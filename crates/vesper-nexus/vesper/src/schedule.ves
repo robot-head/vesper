@@ -5,9 +5,10 @@ use @vesper/simpulse::{
 };
 use self::{BlobSlot, WasmRun, PluginCall, PluginEvent};
 use self::binary::{BOUNDS, LINK_ERROR, INVALID, PREEMPTED, FINISHED, CONFIG, EPOCH_DEADLINE};
-use self::component::{link, RUN_PARAMS};
+use self::component::{link, RUN_PARAMS, plugin_memory};
+use self::images::{initialize};
 use self::blob::{table};
-use self::machine::{Arena, arena, drain, resume_guest, check_entry};
+use self::machine::{Arena, Storage, arena, drain, resume_guest, check_entry};
 use self::module::{Module};
 use self::validate::{Program, validate};
 
@@ -17,6 +18,7 @@ const MAX_TOTAL_SLOTS: u64 = 65536;
 
 pub struct Task {
     args: ChunkSeq[u64],
+    memory: ChunkSeq[u8],
     pool: Arena,
     tenant: u64,
     budget: u64,
@@ -30,7 +32,17 @@ pub fn task(tenant: u64, scenario: u64, arg: u64, budget: u64, quantum: u64) -> 
     let mut args = ChunkSeq::new[u64]();
     args.push(scenario);
     args.push(arg);
-    Task { args, pool, tenant, budget, consumed: 0, done: false }
+    Task { args, memory: ChunkSeq::new[u8](), pool, tenant, budget, consumed: 0, done: false }
+}
+
+pub fn initialize_guest(
+    in bytes: Slice[u8],
+    in module: Module,
+    inout storage.{bank}: Storage
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    let mut memory = plugin_memory(in module);
+    initialize(in bytes, in module, inout memory.as_slice_mut(), inout storage.bank);
+    memory
 }
 
 pub fn poll(
@@ -44,12 +56,11 @@ pub fn poll(
         return WasmRun { status: FINISHED, value: 0, consumed: job.consumed };
     }
     let mut result = handle Fail[u64] in {
-        let mut memory = ChunkSeq::new[u8]();
         resume_guest(
             in module,
             in program,
             in job.args.as_slice(),
-            inout memory.as_slice_mut(),
+            inout job.memory.as_slice_mut(),
             job.budget,
             inout job.consumed,
             job.tenant,
@@ -199,9 +210,6 @@ pub fn schedule(
     }
     let module = link(in bytes);
     check_entry(in module, RUN_PARAMS, true);
-    if module.memory {
-        return Fail::raise(LINK_ERROR);
-    }
     let program = validate(in bytes, in module);
     for i in 0..calls.len() {
         if let Option::Some(call) = calls.try_get(i) {
@@ -218,7 +226,9 @@ pub fn schedule(
     guests.reserve(calls.len());
     for i in 0..calls.len() {
         if let Option::Some(call) = calls.try_get(i) {
-            guests.push(admit(call, slots));
+            let mut guest = admit(call, slots);
+            guest.job.memory = initialize_guest(in bytes, in module, inout guest.job.pool.storage);
+            guests.push(sink guest);
         }
     }
     dispatch(in module, in program, inout guests, seeded, seed, inout trace)

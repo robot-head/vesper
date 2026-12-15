@@ -7,7 +7,8 @@ use self::binary::{
     require, read_name
 };
 use self::blob::{CTOR, TAG, LEND, RAW, UNLEND, CONSUME, PEEK, DROP};
-use self::module::{Link, Module, decode, same, read_module};
+use self::module::{Link, Module, lookup, same, read_module};
+use self::{PAGE_BYTES};
 
 pub const CORE_MODULE: u8 = 1;
 pub const CORE_INSTANCES: u8 = 2;
@@ -50,6 +51,9 @@ pub const RUN_PARAMS: u64 = 2;
 const INTERFACE: Str = "vesper:nexus/host@0.1.0";
 const BLOB: Str = "blob";
 pub const RUN: Str = "run";
+// The blob world admits up to 256 concurrent guests. Bound each primary
+// image, including spare pages reserved for memory.grow.
+const MAX_GUEST_PAGES: u64 = 4;
 
 copy struct Type {
     kind: u8,
@@ -68,6 +72,7 @@ struct Graph {
     host_instance: bool,
     instantiated: bool,
     run_aliased: bool,
+    core_export: Cursor,
     exported: bool,
     symbols: ChunkSeq[u64],
     aliases: ChunkSeq[u64],
@@ -88,6 +93,7 @@ fn graph() -> Graph {
         host_instance: false,
         instantiated: false,
         run_aliased: false,
+        core_export: none,
         exported: false,
         symbols: ChunkSeq::new[u64](),
         aliases: ChunkSeq::new[u64](),
@@ -241,14 +247,26 @@ fn declare(
 fn alias(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{aliases, resource_type, run_aliased, types, imported, instantiated, symbols}: Graph
+    inout g.{
+        aliases,
+        resource_type,
+        run_aliased,
+        core_export,
+        types,
+        imported,
+        instantiated,
+        symbols,
+        host_instance
+    }: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
     if kind == CORE_KIND {
         expect(in bytes, inout c, CORE_KIND);
         expect(in bytes, inout c, CORE_EXPORT);
-        require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == 1);
-        require(named(in bytes, span(in bytes, inout c), in RUN));
+        // The optional host adapter occupies core instance zero.
+        let target: u64 = if g.host_instance { 1 } else { 0 };
+        require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == target);
+        g.core_export = read_name(in bytes, inout c);
         g.run_aliased = true;
     } else {
         expect(in bytes, inout c, INSTANCE_EXPORT);
@@ -318,7 +336,7 @@ fn instance(
 ) eff [Fail[u64]] {
     let form = read(in bytes, inout c);
     if form == FROM_EXPORTS {
-        require(!g.host_instance);
+        require(!g.host_instance && !g.instantiated);
         let count = index(in bytes, inout c);
         require(count <= MAX_IMPORTS);
         for i in 0..count {
@@ -329,12 +347,17 @@ fn instance(
         }
         g.host_instance = true;
     } else {
-        require(form == INSTANTIATE && g.host_instance && !g.instantiated && g.module.end != 0);
+        require(form == INSTANTIATE && !g.instantiated && g.module.end != 0);
         require(index(in bytes, inout c) == 0);
-        require(index(in bytes, inout c) == 1);
-        g.namespace = read_name(in bytes, inout c);
-        expect(in bytes, inout c, CORE_INSTANCE);
-        require(index(in bytes, inout c) == 0);
+        let arguments = index(in bytes, inout c);
+        if arguments > 0 {
+            require(g.host_instance && arguments == 1);
+            g.namespace = read_name(in bytes, inout c);
+            expect(in bytes, inout c, CORE_INSTANCE);
+            require(index(in bytes, inout c) == 0);
+        } else {
+            require(!g.host_instance);
+        }
         g.instantiated = true;
     }
 }
@@ -403,10 +426,40 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
     if !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    if !g.exported {
-        let mut module = read_module(in bytes, g.module, 0, g.namespace, in g.links.as_slice());
-        module.entry = module.start;
-        return module;
+    let mut module = read_module(
+        in bytes,
+        g.module,
+        MAX_GUEST_PAGES *% PAGE_BYTES,
+        g.namespace,
+        in g.links.as_slice()
+    );
+    if module.imported_memory {
+        return Fail::raise(LINK_ERROR);
     }
-    decode(in bytes, g.module, in RUN, 0, g.namespace, in g.links.as_slice())
+    module.entry = if g.exported {
+        // Only the lifted component function needs to be named run.
+        let name = g.core_export;
+        match String::from_utf8(in bytes[name.pos..name.end]) {
+            Option::Some(text) => lookup(in bytes, in module, in text.as_str()),
+            Option::None => return Fail::raise(LINK_ERROR),
+        }
+    } else {
+        module.start
+    };
+    module
+}
+
+pub fn plugin_memory(in module: Module) -> ChunkSeq[u8] {
+    let mut image = ChunkSeq::new[u8]();
+    if module.memory {
+        let mut capacity = MAX_GUEST_PAGES *% PAGE_BYTES;
+        if module.storage_exports.limit < capacity {
+            capacity = module.storage_exports.limit;
+        }
+        image.reserve(capacity);
+        for i in 0..capacity {
+            image.push(0);
+        }
+    }
+    image
 }

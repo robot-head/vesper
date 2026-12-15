@@ -69,15 +69,18 @@
 //!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
-//! ticket arenas. Keep both across calls, isolate them per instance and
-//! discard the instance on a trap.
+//! ticket arenas. Each invocation runs on a fresh core image. Use the
+//! reusable host to retain guest state.
 //!
 //! `wasm_host` compiles a reusable blob plugin with shared, bounded
 //! resource and ticket tables. Register additional plugins with
 //! `wasm_register_component` and pass the returned component index to
 //! `wasm_instantiate_component`. Index zero selects the initial plugin,
 //! as does `wasm_instantiate`. A host accepts at most one
-//! live instance per tenant. Keep the returned ID for `wasm_call`,
+//! live instance per tenant. Instances retain private mutable globals,
+//! tables and memory across calls and scheduler slices. The first memory
+//! can grow to at most four pages. The blob world accepts defined memory
+//! only. Keep the returned ID for `wasm_call`,
 //! `wasm_state` and `wasm_destroy`. Fuel is cumulative. A trap poisons
 //! that instance until destruction. The final state reports reclaimed
 //! resources and lends, and afterward the ID returns `FINISHED`.
