@@ -112,7 +112,18 @@ directly through their generated native bindings.
   advancing by the returned byte count. Zero indicates a terminal error.
   The reader verifies node lengths, validity bitmaps, offsets, dictionary
   indices and UTF-8, and decompresses Zstandard buffers with a shared 64 MiB
-  budget per batch. Callers retain dictionary values between messages.
+  budget per batch. Use `reader_new` and `reader_next` to retain dictionary
+  values across batches. Keep one reader per schema ID and replace the
+  reader when the writer changes generations. `reader_bounded` accepts a
+  smaller logical budget than the default 64 MiB. Each dictionary key costs
+  16 bytes plus its decoded value length. Replacement releases the prior
+  dictionary's charge. Invalid input or budget exhaustion ends the stream.
+  For the current record, `reader_cell` takes a preorder column index and
+  row and clears the output. It returns 0 for an invalid coordinate or
+  container column, 1 for null and 2 for a value, including empty strings.
+  Numeric cells use little-endian bytes and booleans use one byte. A
+  list's child uses its own row coordinates. The lower-level `stream_next`
+  remains available to consumers that manage their own dictionary storage.
   `stream_schema` initializes a stream from its payload type and ID policy.
   For prebuilt arrays pass node pairs, ranges and unpadded data to
   `stream_encode`. For scalar input use `writer_new` and `writer_batch`.
