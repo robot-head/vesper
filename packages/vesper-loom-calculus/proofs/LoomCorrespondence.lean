@@ -9251,4 +9251,764 @@ theorem validated_packages {b : L} (ok : Candidates b) :
 
 end
 
+section
+
+
+def seedLoop : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openseed1 (seedLoop f)
+
+def seedCode (f : Nat) := openseed (seedLoop f)
+
+def addWork (b : L) (xs : List UInt64) := { b with work := (b.work.toList ++ xs).toArray }
+
+abbrev seedStepCost : Nat := 5
+abbrev seedExitCost : Nat := 2
+abbrev seedEntryCost : Nat := 2
+
+theorem seed_loop (i n base : UInt64) (b : L) :
+    Both (fun f => seedLoop f i n base b) (fun f => «$block_seed_features_1$fuel» f i n base b)
+      ((), addWork b (picked b.frow b.flist base i (n.toNat - i.toNat))) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    have count : n.toNat - i.toNat = n.toNat - (i + 1).toNat + 1 := by omega
+    rw [count, picked]
+    cases bit : sbool b.frow (add base i)
+    · obtain ⟨⟨k, run⟩, j, check⟩ := seed_loop (i + 1) n base b
+      refine ⟨⟨k + 1, fun f => ?_⟩, j + seedStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, seedLoop]
+        simp only [openseed1, decide_eq_true lt, bit]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_seed_features_1$fuel», «$block_seed_features_2$fuel»,
+          «$block_seed_features_5$fuel», «$block_seed_features_6$fuel», «$block_seed_features_7$fuel»,
+          decide_eq_true lt, bit]
+        exact check f
+    · let v := { b with work := b.work.push (sw b.flist i) }
+      have pushed (xs : List UInt64) : addWork b (sw b.flist i :: xs) = addWork v xs := by
+        simp [addWork, v]
+      simp only [ite_true, pushed]
+      obtain ⟨⟨k, run⟩, j, check⟩ := seed_loop (i + 1) n base v
+      refine ⟨⟨k + 1, fun f => ?_⟩, j + seedStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, seedLoop]
+        simp only [openseed1, decide_eq_true lt, bit]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_seed_features_1$fuel», «$block_seed_features_2$fuel»,
+          «$block_seed_features_4$fuel», «$block_seed_features_6$fuel», «$block_seed_features_7$fuel»,
+          decide_eq_true lt, bit]
+        exact check f
+  · have eq : n.toNat - i.toNat = 0 := Nat.sub_eq_zero_of_le (Nat.le_of_not_lt lt)
+    simp only [eq, picked, addWork, List.append_nil, Array.toArray_toList]
+    refine ⟨⟨1, fun f => ?_⟩, seedExitCost, fun f => ?_⟩
+    · rw [seedLoop]
+      simp only [openseed1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_seed_features_1$fuel», «$block_seed_features_3$fuel», decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+def seededWork (b : L) (base : UInt64) :=
+  { b with work := (picked b.frow b.flist base 0 b.nf.toNat).toArray }
+
+theorem seeded_features (b : L) (base : UInt64) :
+    Both (fun f => seedCode f b base) (fun f => «seed_features$fuel» f b base) ((), seededWork b base) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := seed_loop 0 b.nf base { b with work := #[] }
+  refine ⟨⟨k, run⟩, j + seedEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+def featureAt (b : L) (m : Man) (i : UInt64) := feat b (add m.feat_at i)
+
+structure FeatureOrder (b : L) (m : Man) : Prop where
+  valid : ∀ i, i < m.feat_n → add m.feat_at i ≠ Vesper.none
+  sorted : ∀ i j, i < j → j < m.feat_n → (featureAt b m i).name < (featureAt b m j).name
+
+def featureFound (b : L) (m : Man) (d result : UInt64) :=
+  (result ≠ Vesper.none → ∃ i, i < m.feat_n ∧ (featureAt b m i).name = d ∧ add m.feat_at i = result) ∧
+  ∀ i, i < m.feat_n → (featureAt b m i).name = d → add m.feat_at i = result
+
+variable {b l : L} {m : Man} {d : UInt64}
+
+theorem feature_order (order : FeatureOrder b m) {i j : UInt64} (li : i < m.feat_n)
+    (le : (featureAt b m i).name ≤ (featureAt b m j).name) : i.toNat ≤ j.toNat := by
+  apply Nat.le_of_not_lt
+  intro rev
+  exact Nat.not_lt_of_ge le (order.sorted j i rev li)
+
+theorem feature_search (order : FeatureOrder b m) (same : l.feats = b.feats)
+    (fuel : Nat) (lo hi : UInt64) (bound : hi.toNat ≤ m.feat_n.toNat)
+    (fits : hi.toNat - lo.toNat < fuel)
+    (inside : ∀ i, i < m.feat_n → (featureAt b m i).name = d → lo.toNat ≤ i.toNat ∧ i.toNat < hi.toNat) :
+    featureFound b m d (findFeatLoop fuel lo hi l m d) := by
+  induction fuel generalizing lo hi with
+  | zero => omega
+  | succ fuel ih =>
+    rw [findFeatLoop]
+    by_cases stop : lo ≥ hi
+    · have eq : openfindFeat1 (findFeatLoop fuel) lo hi l m d = Vesper.none := by
+        simp only [openfindFeat1, decide_eq_true stop] <;> rfl
+      rw [eq]
+      refine ⟨fun impossible => False.elim (impossible rfl), ?_⟩
+      intro i lt hit
+      have h := inside i lt hit
+      have : hi.toNat ≤ lo.toNat := stop
+      omega
+    · have lt : lo < hi := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_ge stop)
+      obtain ⟨low, high⟩ := search_bounds lt
+      let mid := searchMid lo hi
+      have within : mid < m.feat_n := Nat.lt_of_lt_of_le high bound
+      have step : (inc mid).toNat = mid.toNat + 1 := successor (UInt64.lt_iff_toNat_lt.mpr high)
+      have table : feat l (add m.feat_at mid) = featureAt b m mid := by
+        simp only [featureAt, feat, «$block_feat_0», same]
+      unfold mid searchMid searchShift searchWordBits at table
+      cases test : (featureAt b m mid).name == d
+      · have miss : (featureAt b m mid).name ≠ d := by simpa using test
+        cases lower : decide ((featureAt b m mid).name < d)
+        · have notLt := of_decide_eq_false lower
+          unfold mid searchMid searchShift searchWordBits at test lower
+          simp only [openfindFeat1, decide_eq_false stop, table, test, lower]
+          refine ih lo mid (Nat.le_of_lt within) (by unfold mid; omega) ?_
+          intro i lt hit
+          refine ⟨(inside i lt hit).1, Nat.lt_of_not_ge ?_⟩
+          intro le
+          rcases Nat.eq_or_lt_of_le le with eq | before
+          · exact miss (by rw [UInt64.toNat_inj.mp eq, hit])
+          · exact notLt (hit ▸ order.sorted mid i before lt)
+        · have yes := of_decide_eq_true lower
+          unfold mid searchMid searchShift searchWordBits at test lower
+          simp only [openfindFeat1, decide_eq_false stop, table, test, lower]
+          refine ih (inc mid) hi bound (by unfold mid at *; omega) ?_
+          intro i lt hit
+          refine ⟨?_, (inside i lt hit).2⟩
+          rw [step]
+          apply Nat.lt_of_not_ge
+          intro le
+          have wrong := feature_order order within (by rw [hit]; exact UInt64.le_of_lt yes)
+          exact miss (by rw [UInt64.toNat_inj.mp (Nat.le_antisymm wrong le), hit])
+      · have found := of_decide_eq_true (show decide ((featureAt b m mid).name = d) = true from test)
+        unfold mid searchMid searchShift searchWordBits at test
+        simp only [openfindFeat1, decide_eq_false stop, table, test]
+        change featureFound b m d (add m.feat_at mid)
+        refine ⟨fun _ => ⟨mid, within, found, rfl⟩, ?_⟩
+        intro i lt hit
+        have eq := Nat.le_antisymm
+          (feature_order order lt (by rw [hit, found]; exact UInt64.le_refl _))
+          (feature_order order within (by rw [hit, found]; exact UInt64.le_refl _))
+        rw [UInt64.toNat_inj.mp eq]
+
+theorem feature_lookup (order : FeatureOrder b m) (same : l.feats = b.feats) (d : UInt64) :
+    ∃ result, featureFound b m d result ∧ Both (fun f => findFeatCode f l m d)
+      (fun f => «find_feat$fuel» f l m d) result := by
+  obtain ⟨result, proof⟩ := findFeat_total l m d
+  obtain ⟨k, run⟩ := proof.code
+  refine ⟨result, ?_, proof⟩
+  rw [← run (m.feat_n.toNat + 1)]
+  exact feature_search order same _ 0 m.feat_n (Nat.le_refl _) (by omega)
+    (fun _ lt _ => ⟨Nat.zero_le _, lt⟩)
+
+end
+
+section
+
+
+def featureSeed (b : L) (p d : UInt64) :=
+  ∃ j, j < b.nf ∧ sbool b.frow (featureSlot b p j) = true ∧ sw b.flist j = d
+
+def subFeature (b : L) (m : Man) (d e : UInt64) :=
+  ∃ i, i < m.feat_n ∧ (featureAt b m i).name = d ∧ member b (featInterval false (featureAt b m i)) e
+
+inductive FeaturePath (b : L) (p : UInt64) (m : Man) : UInt64 → Prop
+  | start {d} (seed : featureSeed b p d) : FeaturePath b p m d
+  | step {d e} (path : FeaturePath b p m d) (edge : subFeature b m d e) : FeaturePath b p m e
+
+structure ExpansionInputs (b : L) (p : UInt64) (m : Man) : Prop where
+  order : FeatureOrder b m
+  defaults : FeatureSpan b p (defaultSpan m)
+  child : ∀ i, i < m.feat_n → FeatureSpan b p (featInterval false (featureAt b m i))
+
+def expansionView (l : L) := { validationView l with frow := #[], work := #[] }
+
+def featureId (b : L) (d : UInt64) := fx b d < b.nf ∧ sw b.flist (fx b d) = d
+
+structure FeatureList (b : L) (p : UInt64) (m : Man) (l : L) : Prop where
+  frame : expansionView l = expansionView b
+  size : l.frow.size = b.frow.size
+  distinct : l.work.toList.Nodup
+  valid : ∀ d, d ∈ l.work.toList → featureId b d
+  start : ∀ d, featureSeed b p d → d ∈ l.work.toList
+  path : ∀ d, d ∈ l.work.toList → FeaturePath b p m d
+  marked : ∀ j, j < b.nf → (sbool l.frow (featureSlot b p j) = true ↔ sw b.flist j ∈ l.work.toList)
+  other : ∀ q j, q < b.np → p ≠ q → j < b.nf →
+    sbool l.frow (featureSlot b q j) = sbool b.frow (featureSlot b q j)
+
+variable {b l : L} {m : Man} {p d : UInt64}
+
+theorem feature_seeded (b : L) (p d : UInt64) :
+    d ∈ (seededWork b (mul p b.nf)).work.toList ↔ featureSeed b p d := by
+  simp only [seededWork, List.toList_toArray, picked_range b.frow b.flist (mul p b.nf) 0 b.nf.toNat (by
+      rw [UInt64.toNat_zero, Nat.zero_add]; exact UInt64.toNat_lt b.nf),
+    UInt64.toNat_zero, List.mem_map, kept_member, featureSeed, featureSlot, and_assoc]
+
+theorem kept_distinct (present : UInt64 → Bool) (n : UInt64) :
+    (kept present 0 n.toNat).Nodup := by
+  apply List.Pairwise.filter
+  apply List.pairwise_map.mpr
+  refine List.Pairwise.imp_of_mem ?_ (List.nodup_range' 1)
+  intro i j left right ne eq
+  simp only [List.mem_range', Nat.one_mul, Nat.zero_add] at left right
+  obtain ⟨_, li, rfl⟩ := left
+  obtain ⟨_, lj, rfl⟩ := right
+  have h := congrArg UInt64.toNat eq
+  rw [show (Nat.toUInt64 _).toNat = _ from Nat.mod_eq_of_lt (Nat.lt_trans li (UInt64.toNat_lt n)),
+      show (Nat.toUInt64 _).toNat = _ from Nat.mod_eq_of_lt (Nat.lt_trans lj (UInt64.toNat_lt n))] at h
+  exact ne h
+
+theorem feature_list_start (ok : ExpansionInputs b p m) :
+    FeatureList b p m (seededWork b (mul p b.nf)) := by
+  have inv := ok.defaults.inverse
+  refine ⟨rfl, rfl, ?_, ?_, fun d => (feature_seeded b p d).mpr,
+    fun d mem => .start ((feature_seeded b p d).mp mem), ?_, fun _ _ _ _ _ => rfl⟩
+  · simp only [seededWork, List.toList_toArray, picked_range b.frow b.flist (mul p b.nf) 0 b.nf.toNat (by
+      rw [UInt64.toNat_zero, Nat.zero_add]; exact UInt64.toNat_lt b.nf)]
+    apply List.pairwise_map.mpr
+    refine List.Pairwise.imp_of_mem ?_ (kept_distinct _ _)
+    intro i j left right ne eq
+    have same := congrArg (fx b) eq
+    rw [inv i ((kept_member _ _ _).mp left).1, inv j ((kept_member _ _ _).mp right).1] at same
+    exact ne same
+  · intro d mem
+    obtain ⟨j, lt, _, rfl⟩ := (feature_seeded b p d).mp mem
+    unfold featureId
+    rw [inv j lt]
+    exact ⟨lt, rfl⟩
+  · intro j lt
+    rw [feature_seeded]
+    refine ⟨fun hit => ⟨j, lt, hit, rfl⟩, ?_⟩
+    rintro ⟨i, li, hit, eq⟩
+    have same := congrArg (fx b) eq
+    rw [inv i li, inv j lt] at same
+    rwa [← same]
+
+theorem feature_list_bound (list : FeatureList b p m l) : l.work.size ≤ b.nf.toNat := by
+  let names := ((List.range' 0 b.nf.toNat).map Nat.toUInt64).map (sw b.flist)
+  have subset : l.work.toList ⊆ names := by
+    intro d mem
+    obtain ⟨lt, eq⟩ := list.valid d mem
+    apply List.mem_map.mpr
+    refine ⟨fx b d, ?_, eq⟩
+    exact List.mem_map.mpr ⟨(fx b d).toNat,
+      List.mem_range'.mpr ⟨(fx b d).toNat, lt, by simp⟩, by simp⟩
+  simpa [names] using list.distinct.length_le_of_subset subset
+
+end
+
+section
+
+
+def pushFeature (b : L) (p : UInt64) (l : L) (d : UInt64) :=
+  { l with
+    frow := (setb l.frow (featureSlot b p (fx b d)) true).2
+    work := l.work.push d }
+
+variable {b l : L} {m : Man} {p d : UInt64}
+
+theorem feature_marked (list : FeatureList b p m l) (id : featureId b d) :
+    sbool l.frow (featureSlot b p (fx b d)) = true ↔ d ∈ l.work.toList := by
+  rw [list.marked _ id.1, id.2]
+
+theorem feature_list_push (ok : ExpansionInputs b p m) (list : FeatureList b p m l)
+    (id : featureId b d) (path : FeaturePath b p m d)
+    (new : sbool l.frow (featureSlot b p (fx b d)) = false) :
+    FeatureList b p m (pushFeature b p l d) := by
+  have fresh : d ∉ l.work.toList := by
+    intro mem
+    have eq := (feature_marked list id).mpr mem
+    simp [new] at eq
+  have valid := ok.defaults
+  have fits : (featureSlot b p (fx b d)).toNat < l.frow.size := by
+    obtain ⟨eq, lt⟩ := cell_exact valid.fits valid.inside id.1
+    rwa [featureSlot, eq, list.size, valid.length]
+  have extra (x : UInt64) : x ∈ (pushFeature b p l d).work.toList ↔ x ∈ l.work.toList ∨ x = d := by
+    simp [pushFeature]
+  refine ⟨list.frame, (set_size _ _ _).trans list.size, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp only [pushFeature, Array.toList_push, List.nodup_append]
+    refine ⟨list.distinct, by simp, ?_⟩
+    intro x mem y one eq
+    have same : y = d := by simpa using one
+    exact fresh ((eq.trans same) ▸ mem)
+  · intro x mem
+    rcases (extra x).mp mem with old | rfl
+    · exact list.valid x old
+    · exact id
+  · exact fun x seed => (extra x).mpr (.inl (list.start x seed))
+  · intro x mem
+    rcases (extra x).mp mem with old | rfl
+    · exact list.path x old
+    · exact path
+  · intro j lt
+    rw [extra]
+    change sbool (setb l.frow _ true).2 _ = true ↔ _
+    rw [set_read _ _ _ _ fits]
+    split
+    · rename_i eq
+      have same := (feature_slot_eq valid valid.inside id.1 lt eq).2
+      rw [← same, id.2]
+      simp
+    · rename_i ne
+      have different : sw b.flist j ≠ d := by
+        intro eq
+        apply ne
+        rw [← eq, valid.inverse j lt]
+      simp [list.marked j lt, different]
+  · intro q j inside diff lt
+    change sbool (setb l.frow _ true).2 _ = _
+    rw [set_read _ _ _ _ fits]
+    split
+    · rename_i equal
+      exact False.elim (diff (feature_slot_eq valid inside id.1 lt equal).1)
+    · exact list.other q j inside diff lt
+
+theorem feature_tables (list : FeatureList b p m l) (x : UInt64) :
+    id_at l x = id_at b x ∧ fx l x = fx b x ∧ feat l x = feat b x := by
+  have ids : l.ids = b.ids := congrArg (a₁ := expansionView l) (a₂ := expansionView b) L.ids list.frame
+  have names : l.fmap = b.fmap := congrArg (a₁ := expansionView l) (a₂ := expansionView b) L.fmap list.frame
+  have rows : l.feats = b.feats := congrArg (a₁ := expansionView l) (a₂ := expansionView b) L.feats list.frame
+  simp only [id_at, «$block_id_at_0», fx, «$block_fx_0», feat, «$block_feat_0», ids, names, rows,
+    and_self]
+
+end
+
+section
+
+
+def nestedLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => opennested1 (nestedLoop f)
+
+def nestedCode (f : Nat) := opennested (nestedLoop f)
+
+abbrev nestedStepCost : Nat := 5
+abbrev nestedExitCost : Nat := 2
+abbrev nestedEntryCost : Nat := 2
+
+variable {b l : L} {m : Man} {p : UInt64} {x : Span}
+
+theorem nested_loop {l : L} (ok : ExpansionInputs b p m) (list : FeatureList b p m l)
+    (valid : FeatureSpan b p x) (paths : ∀ d, member b x d → FeaturePath b p m d)
+    (i : UInt64) (le : i.toNat ≤ x.count.toNat)
+    (seenAll : ∀ d, seen b x i d → d ∈ l.work.toList) :
+    ∃ v, FeatureList b p m v ∧ l.work.toList <+: v.work.toList ∧
+      (∀ d, member b x d → d ∈ v.work.toList) ∧
+      Both (fun f => nestedLoop f i x.count x.start (mul p b.nf) l)
+        (fun f => «$block_enqueue_nested_1$fuel» f i x.count x.start (mul p b.nf) l) ((), v) := by
+  by_cases lt : i < x.count
+  · have before : i.toNat < x.count.toNat := lt
+    have step := successor lt
+    let d := id_at b (add x.start i)
+    have mem : member b x d := ⟨i, lt, span_id valid.packed lt⟩
+    have mapped : featureId b d := valid.mapped d mem
+    have read := (feature_tables list (add x.start i)).1
+    have index := (feature_tables list d).2.1
+    unfold d at index
+    cases marked : sbool l.frow (featureSlot b p (fx b d))
+    · have post := feature_list_push ok list mapped (paths d mem) marked
+      have extendsWork : l.work.toList <+: (pushFeature b p l d).work.toList := by
+        simp [pushFeature]
+      have next : ∀ e, seen b x (i + 1) e → e ∈ (pushFeature b p l d).work.toList := by
+        intro e hit
+        rcases (span_next valid.packed lt e).mp hit with old | eq
+        · exact extendsWork.subset (seenAll e old)
+        · rw [← eq]
+          simp [pushFeature, d]
+      obtain ⟨v, done, kept, all, ⟨k, run⟩, j, check⟩ :=
+        nested_loop ok post valid paths (i + 1) (by omega) next
+      unfold featureSlot d at marked
+      refine ⟨v, done, extendsWork.trans kept, all, ⟨k + 1, fun f => ?_⟩, j + nestedStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, nestedLoop]
+        simp only [opennested1, decide_eq_true lt, read, index, marked]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_enqueue_nested_1$fuel», «$block_enqueue_nested_2$fuel»,
+          «$block_enqueue_nested_4$fuel», «$block_enqueue_nested_6$fuel», «$block_enqueue_nested_7$fuel»,
+          decide_eq_true lt, read, index, marked]
+        exact check f
+    · have next : ∀ e, seen b x (i + 1) e → e ∈ l.work.toList := by
+        intro e hit
+        rcases (span_next valid.packed lt e).mp hit with old | eq
+        · exact seenAll e old
+        · rw [← eq]
+          exact (feature_marked list mapped).mp marked
+      obtain ⟨v, done, kept, all, ⟨k, run⟩, j, check⟩ :=
+        nested_loop ok list valid paths (i + 1) (by omega) next
+      unfold featureSlot d at marked
+      refine ⟨v, done, kept, all, ⟨k + 1, fun f => ?_⟩, j + nestedStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, nestedLoop]
+        simp only [opennested1, decide_eq_true lt, read, index, marked]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_enqueue_nested_1$fuel», «$block_enqueue_nested_2$fuel»,
+          «$block_enqueue_nested_5$fuel», «$block_enqueue_nested_6$fuel», «$block_enqueue_nested_7$fuel»,
+          decide_eq_true lt, read, index, marked]
+        exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at seenAll
+    refine ⟨l, list, List.prefix_refl _, seenAll, ⟨1, fun f => ?_⟩, nestedExitCost, fun f => ?_⟩
+    · rw [nestedLoop]
+      simp only [opennested1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_enqueue_nested_1$fuel», «$block_enqueue_nested_3$fuel», decide_eq_false lt] <;> rfl
+termination_by x.count.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem nested_members (ok : ExpansionInputs b p m) (list : FeatureList b p m l)
+    (valid : FeatureSpan b p x) (paths : ∀ d, member b x d → FeaturePath b p m d) :
+    ∃ v, FeatureList b p m v ∧ l.work.toList <+: v.work.toList ∧
+      (∀ d, member b x d → d ∈ v.work.toList) ∧
+      Both (fun f => nestedCode f l (mul p b.nf) x.start x.count)
+        (fun f => «enqueue_nested$fuel» f l (mul p b.nf) x.start x.count) ((), v) := by
+  obtain ⟨v, done, kept, all, code, j, check⟩ :=
+    nested_loop ok list valid paths 0 (Nat.zero_le _) (by simp [seen])
+  refine ⟨v, done, kept, all, code, j + nestedEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+structure FeatureQueue (b : L) (p : UInt64) (m : Man) (i : UInt64) (l : L) : Prop where
+  items : FeatureList b p m l
+  bound : i.toNat ≤ l.work.size
+  closed : ∀ j, j < i → ∀ e, subFeature b m (sw l.work j) e → e ∈ l.work.toList
+
+variable {b l v : L} {m : Man} {p i : UInt64}
+
+theorem feature_work_length (list : FeatureList b p m l) : l.work.size.toUInt64.toNat = l.work.size :=
+  Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt (feature_list_bound list) (UInt64.toNat_lt b.nf))
+
+theorem feature_read (l : L) (i : UInt64) (lt : i.toNat < l.work.toList.length) :
+    sw l.work i = l.work.toList[i.toNat] := by
+  rw [word_read, Array.getElem?_eq_getElem (by simpa using lt)]
+  rfl
+
+theorem feature_advance (q : FeatureQueue b p m i l) (lt : i < l.work.size.toUInt64)
+    (list : FeatureList b p m v) (kept : l.work.toList <+: v.work.toList)
+    (children : ∀ e, subFeature b m (sw l.work i) e → e ∈ v.work.toList) :
+    FeatureQueue b p m (inc i) v := by
+  have step : (inc i).toNat = i.toNat + 1 := successor lt
+  have before : i.toNat < l.work.toList.length := by
+    rw [Array.length_toList, ← feature_work_length q.items]
+    exact lt
+  have longer := kept.length_le
+  refine ⟨list, ?_, ?_⟩
+  · rw [← Array.length_toList, step]
+    omega
+  intro j lj e edge
+  have limit : j.toNat < (inc i).toNat := lj
+  have prev : j.toNat < l.work.toList.length := by omega
+  have eq : sw l.work j = sw v.work j := by
+    rw [feature_read l j prev, feature_read v j (Nat.lt_of_lt_of_le prev longer)]
+    exact kept.getElem prev
+  rw [← eq] at edge
+  by_cases same : j = i
+  · subst j
+    exact children e edge
+  · rw [← UInt64.toNat_inj] at same
+    exact kept.subset (q.closed j (UInt64.lt_iff_toNat_lt.mpr (by omega)) e edge)
+
+theorem feature_complete (q : FeatureQueue b p m i l) (stop : i ≥ l.work.size.toUInt64) (d : UInt64) :
+    d ∈ l.work.toList ↔ FeaturePath b p m d := by
+  refine ⟨q.items.path d, ?_⟩
+  intro path
+  induction path with
+  | start seed => exact q.items.start _ seed
+  | @step d e _ edge mem =>
+    obtain ⟨j, lt, eq⟩ := List.mem_iff_getElem.mp mem
+    have endIx : l.work.size.toUInt64.toNat ≤ i.toNat := stop
+    rw [feature_work_length q.items] at endIx
+    have small : j.toUInt64.toNat = j :=
+      Nat.mod_eq_of_lt (Nat.lt_trans lt (by
+        rw [Array.length_toList]
+        exact Nat.lt_of_le_of_lt endIx (UInt64.toNat_lt i)))
+    have earlier : j.toUInt64 < i := UInt64.lt_iff_toNat_lt.mpr (by
+      rw [small]; rw [Array.length_toList] at lt; omega)
+    apply q.closed _ earlier e
+    rw [feature_read l j.toUInt64 (by rwa [small])]
+    simp only [small, eq]
+    exact edge
+
+end
+
+section
+
+
+abbrev missingFeatureMessage := "requested feature is not declared"
+
+variable {b l : L} {m : Man} {p i fi : UInt64}
+
+theorem feature_children (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
+    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) fi) (present : fi ≠ Vesper.none) :
+    let f := feat l fi
+    ∃ v, FeatureQueue b p m (inc i) v ∧
+      Both (fun k => nestedCode k l (mul p b.nf) f.sub_at f.sub_n)
+        (fun k => «enqueue_nested$fuel» k l (mul p b.nf) f.sub_at f.sub_n) ((), v) := by
+  obtain ⟨j, lj, hit, rfl⟩ := found.1 present
+  have picked := (feature_tables q.items (add m.feat_at j)).2.2
+  have before : i.toNat < l.work.toList.length := by
+    rw [Array.length_toList, ← feature_work_length q.items]
+    exact lt
+  have current : sw l.work i ∈ l.work.toList := by
+    rw [feature_read l i before]
+    exact List.getElem_mem _
+  have paths : ∀ d, member b (featInterval false (featureAt b m j)) d → FeaturePath b p m d :=
+    fun d mem => .step (q.items.path _ current) ⟨j, lj, hit, mem⟩
+  obtain ⟨v, list, kept, all, ran⟩ := nested_members ok q.items (ok.child j lj) paths
+  rw [picked]
+  refine ⟨v, feature_advance q lt list kept ?_, ran⟩
+  rintro e ⟨k, lk, equal, mem⟩
+  unfold featureAt at mem
+  rw [found.2 k lk equal] at mem
+  exact all e mem
+
+theorem feature_missing (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
+    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) Vesper.none) :
+    ∃ v, FeatureQueue b p m (inc i) v ∧
+      Both (fun k => emitIdentity k l unknownSub m.name (sw l.work i) missingFeatureMessage)
+        (fun k => «emit_id$fuel» k l unknownSub m.name (sw l.work i) missingFeatureMessage) ((), v) := by
+  obtain ⟨pool, ml, _, ran⟩ :=
+    identity_report l unknownSub m.name (sw l.work i) missingFeatureMessage
+  let d := sw l.work i
+  let v := { l with
+    pool := pool
+    diags := l.diags.push (diagnostic unknownSub m.name (soff l d) (slen l d) (mark l) ml) }
+  have list : FeatureList b p m v :=
+    ⟨q.items.frame, q.items.size, q.items.distinct, q.items.valid, q.items.start,
+      q.items.path, q.items.marked, q.items.other⟩
+  refine ⟨v, feature_advance q lt list (List.prefix_refl _) ?_, ran⟩
+  rintro e ⟨j, lj, hit, _⟩
+  exact False.elim (ok.order.valid j lj (found.2 j lj hit))
+
+end
+
+section
+
+
+def expandLoop : Nat → UInt64 → UInt64 → L → Man → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openexpand1 (findFeatCode f) (nestedCode f) (emitIdentity f) (expandLoop f)
+
+def expandCode (f : Nat) := openexpand (requestCode f) (seedCode f) (expandLoop f)
+
+abbrev expandStepCost : Nat := 5
+abbrev expandLookupOffset : Nat := 2
+abbrev expandExitCost : Nat := 3
+abbrev expandEntryCost : Nat := 2
+
+structure Expanded (b : L) (p : UInt64) (m : Man) (v : L) : Prop where
+  items : FeatureList b p m v
+  exactPaths : ∀ d, d ∈ v.work.toList ↔ FeaturePath b p m d
+
+variable {b : L} {m : Man} {p : UInt64}
+
+theorem expansion_loop (ok : ExpansionInputs b p m) {i : UInt64} {l : L}
+    (q : FeatureQueue b p m i l) :
+    ∃ v, Expanded b p m v ∧
+      Both (fun f => expandLoop f i (mul p b.nf) l m)
+        (fun f => «$block_expand_features_1$fuel» f i (mul p b.nf) l m) ((), v) := by
+  by_cases stop : i ≥ l.work.size.toUInt64
+  · refine ⟨l, ⟨q.items, feature_complete q stop⟩, ⟨1, fun f => ?_⟩, expandExitCost, fun f => ?_⟩
+    · rw [expandLoop]
+      simp only [openexpand1, decide_eq_true stop] <;> rfl
+    · simp only [«$block_expand_features_1$fuel», «$block_expand_features_3$fuel»,
+        «$block_expand_features_2$fuel», decide_eq_true stop] <;> rfl
+  · have lt : i < l.work.size.toUInt64 := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_ge stop)
+    have before := UInt64.lt_iff_toNat_lt.mp lt
+    rw [feature_work_length q.items] at before
+    have limit := feature_list_bound q.items
+    have step : (inc i).toNat = i.toNat + 1 := successor lt
+    have smaller : b.nf.toNat - (inc i).toNat < b.nf.toNat - i.toNat := by omega
+    have same := congrArg L.feats q.items.frame
+    obtain ⟨fi, found, decision⟩ :=
+      feature_lookup ok.order (l := l) same (sw l.work i)
+    cases present : fi != Vesper.none
+    · have miss : fi = Vesper.none := by simpa using present
+      obtain ⟨v, next, report⟩ := feature_missing ok q lt (miss ▸ found)
+      obtain ⟨out, done, rest⟩ := expansion_loop ok next
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold unknownSub missingFeatureMessage at dr dc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + expandStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, expandLoop]
+        simp only [openexpand1, decide_eq_false stop, ar, present, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + expandLookupOffset) (by unfold k; omega)
+        unfold expandLookupOffset at ac
+        specialize dc (f + k + 1) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«$block_expand_features_1$fuel», «$block_expand_features_4$fuel»,
+            «$block_expand_features_5$fuel», «$block_expand_features_8$fuel», «$block_expand_features_9$fuel»,
+            decide_eq_false stop, ac, present, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+    · have hit : fi ≠ Vesper.none := by simpa using present
+      obtain ⟨v, next, scan⟩ := feature_children ok q lt found hit
+      obtain ⟨out, done, rest⟩ := expansion_loop ok next
+      obtain ⟨a, ar, ac⟩ := decision.bound
+      obtain ⟨d, dr, dc⟩ := scan.bound
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + expandStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, expandLoop]
+        simp only [openexpand1, decide_eq_false stop, ar, present, dr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + expandLookupOffset) (by unfold k; omega)
+        unfold expandLookupOffset at ac
+        specialize dc (f + k + 1) (by unfold k; omega)
+        rw [← Nat.add_assoc]
+        simp only [«$block_expand_features_1$fuel», «$block_expand_features_4$fuel»,
+            «$block_expand_features_5$fuel», «$block_expand_features_7$fuel», «$block_expand_features_9$fuel»,
+            decide_eq_false stop, ac, present, dc, Bind.bind, Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+termination_by b.nf.toNat - i.toNat
+decreasing_by all_goals exact smaller
+
+theorem adjusted_inputs (ok : ExpansionInputs b p m) {bits : Array Bool} (size : bits.size = b.frow.size) :
+    ExpansionInputs { b with frow := bits } p m := by
+  have lift {x : Span} (valid : FeatureSpan b p x) : FeatureSpan { b with frow := bits } p x :=
+    ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩, valid.inside, valid.fits,
+      size.trans valid.length, valid.mapped, valid.inverse⟩
+  exact ⟨⟨ok.order.valid, ok.order.sorted⟩, lift ok.defaults, fun i lt => lift (ok.child i lt)⟩
+
+theorem expanded_features (ok : ExpansionInputs b p m) :
+    ∃ bits v, requestedFeatures b p (defaultSpan m) bits ∧ Expanded { b with frow := bits } p m v ∧
+      Both (fun f => expandCode f b (mul p b.nf) m)
+        (fun f => «expand_features$fuel» f b (mul p b.nf) m) ((), v) := by
+  obtain ⟨bits, requests, initial⟩ := feature_request ok.defaults
+  let x := { b with frow := bits }
+  have valid := adjusted_inputs ok requests.1
+  have start : FeatureQueue x p m 0 (seededWork x (mul p b.nf)) :=
+    ⟨feature_list_start valid, Nat.zero_le _, by simp⟩
+  obtain ⟨v, done, rest⟩ := expansion_loop valid start
+  obtain ⟨d, dr, dc⟩ := initial.bound
+  obtain ⟨a, ar, ac⟩ := (seeded_features x (mul p b.nf)).bound
+  obtain ⟨z, zr, zc⟩ := rest.bound
+  unfold defaultSpan at dr dc
+  unfold x at ar ac
+  let k := a + d + z
+  refine ⟨bits, v, requests, done, ⟨k, fun f => ?_⟩, k + expandEntryCost, fun f => ?_⟩
+  · specialize dr (f + k) (by unfold k; omega)
+    specialize ar (f + k) (by unfold k; omega)
+    simp only [expandCode, openexpand, dr, ar]
+    exact zr (f + k) (by unfold k; omega)
+  · specialize dc (f + k) (by unfold k; omega)
+    specialize ac (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«expand_features$fuel», «$block_expand_features_0$fuel», dc, ac, Bind.bind, Option.bind]
+    exact zc (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+inductive RequestedPath (b : L) (p : UInt64) (m : Man) : UInt64 → Prop
+  | request {d} (seed : featureSeed b p d) : RequestedPath b p m d
+  | defaulted {d} (mem : member b (defaultSpan m) d) : RequestedPath b p m d
+  | nested {d e} (path : RequestedPath b p m d) (edge : subFeature b m d e) : RequestedPath b p m e
+
+variable {b : L} {m : Man} {p : UInt64} {bits : Array Bool}
+
+theorem paths_after_defaults (ok : ExpansionInputs b p m)
+    (reqs : requestedFeatures b p (defaultSpan m) bits) (d : UInt64) :
+    FeaturePath { b with frow := bits } p m d ↔ RequestedPath b p m d := by
+  constructor
+  · intro path
+    induction path with
+    | start seed =>
+      obtain ⟨j, lt, hit, rfl⟩ := seed
+      rcases (reqs.2 p j ok.defaults.inside lt).mp hit with old | ⟨_, mem⟩
+      · exact .request ⟨j, lt, old, rfl⟩
+      · exact .defaulted mem
+    | step _ edge prior => exact .nested prior edge
+  · intro path
+    induction path with
+    | request seed =>
+      obtain ⟨j, lt, hit, rfl⟩ := seed
+      exact .start ⟨j, lt, (reqs.2 p j ok.defaults.inside lt).mpr (.inl hit), rfl⟩
+    | @defaulted x mem =>
+      obtain ⟨lt, eq⟩ := ok.defaults.mapped x mem
+      apply FeaturePath.start
+      refine ⟨fx b x, lt, (reqs.2 p _ ok.defaults.inside lt).mpr (.inr ⟨rfl, ?_⟩), eq⟩
+      rwa [eq]
+    | nested _ edge prior => exact .step prior edge
+
+structure FeatureClosure (b : L) (p : UInt64) (m : Man) (v : L) : Prop where
+  frame : expansionView v = expansionView b
+  size : v.frow.size = b.frow.size
+  distinct : v.work.toList.Nodup
+  bound : v.work.size ≤ b.nf.toNat
+  queue : ∀ d, d ∈ v.work.toList ↔ RequestedPath b p m d
+  row : ∀ j, j < b.nf → (sbool v.frow (featureSlot b p j) = true ↔ RequestedPath b p m (sw b.flist j))
+  other : ∀ q j, q < b.np → p ≠ q → j < b.nf →
+    sbool v.frow (featureSlot b q j) = sbool b.frow (featureSlot b q j)
+
+theorem visit_features (ok : ExpansionInputs b p m) (selected : Selected b p m) :
+    let current := man b (sw b.psel p)
+    ∃ v, FeatureClosure b p m v ∧ Both (fun f => expandCode f b (mul p b.nf) current)
+      (fun f => «expand_features$fuel» f b (mul p b.nf) current) ((), v) := by
+  obtain ⟨bits, v, reqs, done, ran⟩ := expanded_features ok
+  have table : man b (sw b.psel p) = m := manifest_read rfl selected
+  dsimp only
+  rw [table]
+  have exactWork (d : UInt64) := (done.exactPaths d).trans (paths_after_defaults ok reqs d)
+  refine ⟨v, ⟨done.items.frame, done.items.size.trans reqs.1, done.items.distinct,
+    feature_list_bound (b := { b with frow := bits }) done.items, exactWork, ?_, ?_⟩, ran⟩
+  · exact fun j lt => (done.items.marked _ lt).trans (exactWork _)
+  · intro q j inside diff lt
+    have old := done.items.other q j inside diff lt
+    change sbool v.frow (featureSlot b q j) = sbool bits (featureSlot b q j) at old
+    rw [old]
+    have same := reqs.2 q j inside lt
+    simp only [diff, false_and, or_false] at same
+    exact Bool.eq_iff_iff.mpr same
+
+end
+
+section
+
+
+theorem prepared_expansion {b l : L} {nf i p : UInt64}
+    (h : Prepared b l nf) (size : b.marks.size = b.k.toNat) (valid : UniverseInputs b false)
+    (lt : i < b.sel_n) (inside : p < b.np) (fits : b.np.toNat * nf.toNat < UInt64.size)
+    (order : FeatureOrder b (man b (add b.sel_at i))) :
+    ExpansionInputs (initialized { l with nf := nf } b.np) p (man b (add b.sel_at i)) := by
+  let m := man b (add b.sel_at i)
+  let v := initialized { l with nf := nf } b.np
+  have rows := congrArg L.feats h.features.frame
+  change v.feats = b.feats at rows
+  have same (j : UInt64) : featureAt v m j = featureAt b m j := by
+    simp only [featureAt, feat, «$block_feat_0», rows]
+  change ExpansionInputs v p m
+  refine ⟨⟨order.valid, ?_⟩, prepared_default h size valid lt inside fits, ?_⟩
+  · intro a c left right
+    rw [same, same]
+    exact order.sorted _ _ left right
+  · intro j lj
+    rw [same]
+    exact prepared_span h size ((valid.manifests i lt).features j lj).1
+      (fun _ mem => Or.inl ⟨i, lt, Or.inr (Or.inr ⟨j, lj, Or.inr mem⟩)⟩) inside fits
+
+end
+
 end Vesper.LoomCorrespondence

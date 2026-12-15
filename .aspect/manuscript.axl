@@ -3294,6 +3294,9 @@ _LOOM_ENTRIES = {
     "f": "fill_bool",
     "h": "initialize_rows",
     "q": "request_features",
+    "seed": "seed_features",
+    "nested": "enqueue_nested",
+    "expand": "expand_features",
     "w": "mark_range",
     "M": "mark_universe",
     "Z": "initialize_universes",
@@ -3356,6 +3359,28 @@ def _loom_label(key):
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
     ("Z", "M n h", [("Z0", "M n M n h"), ("Z", "Z0")]),
+    ("seed", "seed1", [
+        ("seed0", "seed1"), ("seed", "seed0"),
+    ]),
+    ("seed1", "seed1", [
+        ("seed7", "seed1"), ("seed6", "seed7"), ("seed4", "seed6"), ("seed5", "seed6"), ("seed2", "seed4 seed5"),
+        ("seed3", ""), ("seed1", "seed2 seed3"),
+    ]),
+    ("nested", "nested1", [
+        ("nested0", "nested1"), ("nested", "nested0"),
+    ]),
+    ("nested1", "nested1", [
+        ("nested7", "nested1"), ("nested6", "nested7"), ("nested4", "nested6"), ("nested5", "nested6"),
+        ("nested2", "nested4 nested5"), ("nested3", ""), ("nested1", "nested2 nested3"),
+    ]),
+    ("expand", "q seed expand1", [
+        ("expand0", "q seed expand1"), ("expand", "expand0"),
+    ]),
+    ("expand1", "findFeat nested identity expand1", [
+        ("expand2", ""), ("expand3", "expand2"), ("expand9", "expand1"), ("expand7", "nested expand9"),
+        ("expand8", "identity expand9"), ("expand5", "findFeat expand7 expand8"), ("expand4", "expand5"),
+        ("expand1", "expand3 expand4"),
+    ]),
     ("manifest", "P caps H manifest7 manifest14", [
         ("manifest6", "P manifest7"), ("manifest4", "H manifest6"), ("manifest5", "manifest6"),
         ("manifest1", "manifest4 manifest5"), ("manifest3", "manifest14"), ("manifest2", "manifest3"),
@@ -3685,6 +3710,8 @@ def _loom_fn(key):
 
 _ROOT_REQUEST = _LOOM_ENTRIES["x"] + "(inout l, p, r);"
 _DEFAULT_REQUEST = _LOOM_ENTRIES["q"] + "(inout l, base, m.fs_at, m.fs_n);"
+_EXPAND_REQUEST = _LOOM_ENTRIES["expand"] + "(inout l, base, in m);"
+_SEED_FEATURES = _LOOM_ENTRIES["seed"] + "(inout l, base);"
 _ROOT_LOOKUP = "let r = root(in l, add(l.root_at, i));"
 _VISIT_LOOKUP = "let mi = sw(in l.psel, p);"
 
@@ -3694,10 +3721,13 @@ def _loom_rows(solve):
     selector = _ROOT_LOOKUP + "\n        setb(inout l.rootf, r.name, true);\n        let p = sw(in l.pof, r.name);"
     _require(selector in roots and roots.count("            " + _ROOT_REQUEST + "\n        } else {") == 1,
              "Changed Loom root feature request")
-    visit = _checker_piece(solve, "fn visit(", "    l.work.clear();")
+    feature_head = _loom_fn("expand") + "inout l: L, base: u64, in m: Man) {\n    " + _DEFAULT_REQUEST
+    _require(solve.count(feature_head + "\n    " + _SEED_FEATURES) == 1,
+             "Changed Loom feature expansion")
+    visit = _checker_piece(solve, "fn visit(", "    if !first &&")
     manifest = _VISIT_LOOKUP + "\n    let m = man(in l, mi);"
     _require(manifest in visit and "let nf = l.nf;" in visit and "let base = mul(p, nf);" in visit and
-             visit.endswith("    setb(inout l.reach, p, true);\n    " + _DEFAULT_REQUEST),
+             visit.endswith("    setb(inout l.reach, p, true);\n    " + _EXPAND_REQUEST),
              "Changed Loom default feature request")
     packages = "    let np = " + _LOOM_ENTRIES["K"] + "(inout l, k);\n    l.np = np;"
     winners = "    " + _LOOM_ENTRIES["winner"] + "(inout l);\n"
@@ -3784,6 +3814,7 @@ def _loom_input(ctx, root, artifacts, source):
         _checker_piece(solve, _loom_fn("n"), "}") + "\n}",
         _checker_piece(solve, "fn fx(", "}") + "\n}",
         _checker_piece(solve, _loom_fn("q"), _loom_fn("h")),
+        _checker_piece(solve, _loom_fn("seed"), "// One worklist step"),
         _checker_piece(solve, _loom_fn("h"), "}") + "\n}",
         _checker_piece(solve, _loom_fn("y"), "}") + "\n}",
         _checker_piece(lib, "pub copy struct Ver {", "}") + "\n}",
@@ -3843,6 +3874,8 @@ def _loom_input(ctx, root, artifacts, source):
         solve.replace(_ROOT_LOOKUP, "let r = root(in l, i);"),
         solve.replace(_VISIT_LOOKUP, "let mi = p;"),
         solve.replace(_DEFAULT_REQUEST, ""),
+        solve.replace(_EXPAND_REQUEST, ""),
+        solve.replace(_SEED_FEATURES, ""),
         solve.replace(_LOOM_ENTRIES["winner"] + "(inout l);", ""),
         solve.replace(_LOOM_ENTRIES["K"] + "(inout l, k);", "0;"),
         solve.replace(_LOOM_ENTRIES["Z"] + "(inout l, np);", ""),
@@ -12790,6 +12823,61 @@ _DEPENDENCIES = {
         _LOOM + "validated_packages": [
             _LOOM + "ordered_packages", _LOOM + "manifest_validates", "Vesper.select_winners$fuel",
             "Vesper.package_indices$fuel",
+        ],
+        _LOOM + "seed_loop": [
+            _LOOM + "picked", "Vesper.LoomBlocks.openseed1", "Vesper.$block_seed_features_1$fuel",
+        ],
+        _LOOM + "seeded_features": [_LOOM + "seed_loop", "Vesper.LoomBlocks.openseed", "Vesper.seed_features$fuel"],
+        _LOOM + "feature_order": [_LOOM + "FeatureOrder", _LOOM + "featureAt"],
+        _LOOM + "feature_search": [
+            _LOOM + "feature_order", _LOOM + "search_bounds", "Vesper.LoomBlocks.openfindFeat1",
+        ],
+        _LOOM + "feature_lookup": [_LOOM + "findFeat_total", _LOOM + "feature_search", "Vesper.find_feat$fuel"],
+        _LOOM + "feature_seeded": [_LOOM + "kept_member", _LOOM + "picked_range", _LOOM + "featureSeed"],
+        _LOOM + "kept_distinct": [_LOOM + "kept"],
+        _LOOM + "feature_list_start": [_LOOM + "kept_distinct", _LOOM + "feature_seeded", _LOOM + "picked_range"],
+        _LOOM + "feature_list_bound": [_LOOM + "FeatureList", _LOOM + "featureId"],
+        _LOOM + "feature_marked": [_LOOM + "FeatureList", _LOOM + "featureSlot", _LOOM + "featureId"],
+        _LOOM + "feature_list_push": [
+            _LOOM + "feature_marked", _LOOM + "feature_slot_eq", _LOOM + "cell_exact", _LOOM + "set_read",
+            _LOOM + "set_size",
+        ],
+        _LOOM + "feature_tables": [_LOOM + "expansionView", "Vesper.feat", "Vesper.id_at", "Vesper.fx"],
+        _LOOM + "nested_loop": [
+            _LOOM + "feature_list_push", _LOOM + "feature_tables", _LOOM + "span_next", _LOOM + "span_id",
+            "Vesper.LoomBlocks.opennested1", "Vesper.$block_enqueue_nested_1$fuel",
+        ],
+        _LOOM + "nested_members": [
+            _LOOM + "nested_loop", "Vesper.LoomBlocks.opennested", "Vesper.enqueue_nested$fuel",
+        ],
+        _LOOM + "feature_work_length": [_LOOM + "feature_list_bound"],
+        _LOOM + "feature_read": [_LOOM + "word_read", "Vesper.sw"],
+        _LOOM + "feature_advance": [_LOOM + "feature_read", _LOOM + "feature_work_length", _LOOM + "FeatureQueue"],
+        _LOOM + "feature_complete": [_LOOM + "feature_work_length", _LOOM + "feature_read", _LOOM + "FeaturePath"],
+        _LOOM + "feature_children": [
+            _LOOM + "feature_advance", _LOOM + "nested_members", _LOOM + "feature_tables",
+            _LOOM + "feature_read",
+        ],
+        _LOOM + "feature_missing": [_LOOM + "identity_report", _LOOM + "feature_advance", "Vesper.emit_id$fuel"],
+        _LOOM + "expansion_loop": [
+            _LOOM + "feature_lookup", _LOOM + "feature_children", _LOOM + "feature_missing",
+            _LOOM + "feature_complete", "Vesper.LoomBlocks.openexpand1", "Vesper.$block_expand_features_1$fuel",
+        ],
+        _LOOM + "adjusted_inputs": [_LOOM + "ExpansionInputs", _LOOM + "FeatureSpan"],
+        _LOOM + "expanded_features": [
+            _LOOM + "feature_request", _LOOM + "seeded_features", _LOOM + "expansion_loop",
+            _LOOM + "feature_list_start", _LOOM + "adjusted_inputs", "Vesper.LoomBlocks.openexpand",
+            "Vesper.expand_features$fuel",
+        ],
+        _LOOM + "paths_after_defaults": [
+            _LOOM + "requestedFeatures", _LOOM + "RequestedPath", _LOOM + "FeaturePath",
+        ],
+        _LOOM + "visit_features": [
+            _LOOM + "expanded_features", _LOOM + "paths_after_defaults", _LOOM + "feature_list_bound",
+            _LOOM + "manifest_read", _LOOM + "FeatureClosure",
+        ],
+        _LOOM + "prepared_expansion": [
+            _LOOM + "prepared_default", _LOOM + "prepared_span", _LOOM + "ExpansionInputs",
         ],
     },
     "ExportCorrespondence": {
