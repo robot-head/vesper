@@ -145,6 +145,15 @@ directly through their generated native bindings.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation
   negotiates a zero HPACK dynamic table and sends uncompressed gRPC messages.
+  For the server, create a peer with `call_listen` after negotiating TLS
+  with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
+  after request headers have been validated. Use `call_next` for each
+  request message. Start a reply with `call_reply`, queue response messages
+  with `call_send` and `last = false`, then send trailers with `call_finish`.
+  If the latter returns `WAIT_CREDIT`, drain pending frames and process
+  window updates before trying again. The first request can arrive before
+  the settings acknowledgment if it uses literal and static fields only.
+  Application routing, authentication and TLS termination belong to the host.
   Linux `:grpc_differential` supplies a connected descriptor, runs TCP I/O
   through Pulse and uses the Vesper TLS client with a pinned certificate,
   public key and ALPN `h2`. The tonic loopback peers receive OTAP logs and
