@@ -8,7 +8,8 @@
 // features) have nf flags per package, rrow (required capabilities) nc. nfirst holds four
 // words per node: its edges ea[at .. at + n] (dependency indices) and its
 // native edges eb[at .. at + 3n] (name, text, requirement).
-use self::{GNode, L, SEdge, Snap};
+use self::{Dep, GNode, L, SEdge, Snap};
+use self::decode::{new_l};
 use self::anvil_test_table::{missing_capability};
 use self::util::{
     Ascii, Code, Order, SortKind, add, dep, diag, diag_ord, feat, find_feat, gb, id_at, inc, is_lit,
@@ -79,7 +80,7 @@ fn foreign(in l: L, id: u64) -> bool {
 // Emit `prefix` + the ids of l.work joined by ", ", when l.work is not
 // empty.
 fn emit_excess(inout l: L, code: u64, pkg: u64, so: u64, sl: u64, in prefix: Str) {
-    if l.work.len() == 0 {
+    if l.work.is_empty() {
         return;
     }
     let mo = mark(in l);
@@ -453,7 +454,7 @@ fn visit(inout l: L, p: u64) {
             setb(inout l.mk, d, false);
         }
     }
-    let e_n = wrapping_sub(l.ea.len(), e_at);
+    let e_n = l.ea.len() -% e_at;
     // Native edges: a set ordered by (name, requirement text).
     l.idx.clear();
     for i in 0..l.se.len() {
@@ -759,7 +760,7 @@ fn commit_node(inout l: L, p: u64) {
                 l.gids.push(id);
             }
         }
-        let req_n = wrapping_sub(l.gids.len(), req_at);
+        let req_n = l.gids.len() -% req_at;
         let feat_at = l.gids.len();
         let fbase = mul(p, l.nf);
         for c in 0..l.nf {
@@ -768,7 +769,7 @@ fn commit_node(inout l: L, p: u64) {
                 l.gids.push(id);
             }
         }
-        let feat_n = wrapping_sub(l.gids.len(), feat_at);
+        let feat_n = l.gids.len() -% feat_at;
         let nb = mul(p, NODE_SPAN_WORDS);
         let at = sw(in l.nfirst, nb);
         let n = sw(in l.nfirst, inc(nb));
@@ -805,14 +806,14 @@ fn commit_node(inout l: L, p: u64) {
 
 fn commit_rest(inout l: L, diag_at: u64, diag_n: u64, node_at: u64) {
     let k = l.k;
-    let node_n = wrapping_sub(l.gn.len(), node_at);
+    let node_n = l.gn.len() -% node_at;
     let root_at = l.gl.len();
     for id in 0..k {
         if sbool(in l.rootf, id) {
             l.gl.push(id);
         }
     }
-    let root_n = wrapping_sub(l.gl.len(), root_at);
+    let root_n = l.gl.len() -% root_at;
     let unused_at = l.gl.len();
     for p in 0..l.np {
         if !sbool(in l.reach, p) {
@@ -820,7 +821,7 @@ fn commit_rest(inout l: L, diag_at: u64, diag_n: u64, node_at: u64) {
             l.gl.push(x);
         }
     }
-    let unused_n = wrapping_sub(l.gl.len(), unused_at);
+    let unused_n = l.gl.len() -% unused_at;
     let sys_at = l.gl.len();
     let mut sys_n: u64 = 0;
     for id in 0..k {
@@ -844,4 +845,66 @@ fn commit_rest(inout l: L, diag_at: u64, diag_n: u64, node_at: u64) {
         diag_n: diag_n,
         graph: diag_n == 0
     });
+}
+
+test {
+    // Two active packages depend on each other. Package 1 starts with
+    // every capability. Keep a stale queue entry from feature solving.
+    fn cycle(columns: u64) -> L {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.np = 2;
+        l.nc = columns;
+        l.queue.push(none());
+        for p in 0..l.np {
+            l.hasn.push(true);
+            l.queued.push(false);
+            l.pof.push(p);
+            l.nfirst.push(p);
+            l.nfirst.push(1);
+            l.nfirst.push(0);
+            l.nfirst.push(0);
+            l.ea.push(p);
+            l.deps.push(Dep {
+                name: 1 -% p,
+                req: 0,
+                eff_at: 0,
+                eff_n: 0,
+                opt: false,
+                feat_at: 0,
+                feat_n: 0
+            });
+            for c in 0..columns {
+                l.rrow.push(p == 1);
+            }
+        }
+        l
+    }
+
+    fn test_cycle_without_columns() -> bool {
+        let mut l = cycle(0);
+        propagate(inout l);
+        l.queue.len() == l.np && !sbool(in l.queued, 0) && !sbool(in l.queued, 1)
+    }
+
+    fn test_cycle_multiple_bits_one_requeue() -> bool {
+        let mut l = cycle(2);
+        propagate(inout l);
+        for i in 0..mul(l.np, l.nc) {
+            if !sbool(in l.rrow, i) {
+                return false;
+            }
+        }
+        l.queue.len() == inc(l.np)
+            && sw(in l.queue, l.np) == 0
+            && !sbool(in l.queued, 0)
+            && !sbool(in l.queued, 1)
+    }
+
+    fn test_inactive_child_does_not_propagate() -> bool {
+        let mut l = cycle(1);
+        setb(inout l.hasn, 1, false);
+        propagate(inout l);
+        l.queue.len() == 1 && !sbool(in l.rrow, 0) && sbool(in l.rrow, 1)
+    }
 }
