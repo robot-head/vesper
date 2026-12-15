@@ -2,9 +2,10 @@
 // with replay_forward playing the kernel in place of a live NIC.
 use self::{
     LinkError, parameters, CLIENT_ID, SERVER_ID, ORIGINAL_ID, HOST, ALPN, MTU, HISTORY,
-    INITIAL_RTT_NS, MAX_POLLS, STREAM_SLOTS, RETIRE_NS, STEP_NS, NOW_SECS
+    INITIAL_RTT_NS, MAX_POLLS, STREAM_SLOTS, RETIRE_NS, STEP_NS, NOW_SECS, ACK_DELAY_NS,
+    ACK_EXPONENT
 };
-use @vesper/crypto::{CryptoError, zeros};
+use @vesper/crypto::{CryptoError, zeros, Size, random, wipe};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
@@ -15,6 +16,8 @@ use @vesper/warp-tls::channel::{
     Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
     channel_verify, channel_dispose
 };
+use @vesper/warp-tls::{RawPath, Responder, raw_new, raw_offer, raw_open};
+use @vesper/warp-tls::update::{OneRtt, install, close};
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
@@ -24,21 +27,24 @@ use @vesper/warp-tls::wire::WireError;
 use @vesper/prism-h3::TransportError;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
-    Endpoint, EndpointConfig, scheduled_attach, scheduled_receive, endpoint_ready, endpoint_queue,
-    endpoint_take, endpoint_dispose
+    Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_receive, endpoint_ready,
+    endpoint_queue, endpoint_take, endpoint_dispose
 };
 use @vesper/prism-h3-linux::{
-    Pending, pending_new, prepare_handshake, prepare_packet, flush_udp, flush_xdp, poll_udp,
-    poll_xdp
+    Pending, pending_new, prepare_handshake, prepare_packet, prepare_raw, flush_udp, flush_xdp,
+    poll_udp, poll_xdp
 };
 use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
-use @vesper/warp-xdp::{Socket, ENTRIES, xdp_fill, xdp_close, xdp_send, xdp_replay_socket};
+use @vesper/warp-xdp::{
+    Socket, ENTRIES, xdp_fill, xdp_counts, xdp_complete, xdp_close, xdp_send, xdp_replay_socket
+};
 use @vesper/warp-xdp::queue::replay_forward;
 
 const CLIENT_V4: Str = "CLIENT\x11\x51\x7f\x00\x00\x01";
 const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
 const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
 const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+const RAW_DATA: Str = "raw";
 const BACKLOG: Str = "busy";
 const CLOCK_START: u64 = 1;
 
@@ -251,6 +257,194 @@ fn drain(
     Fail::raise(LinkError::PollLimit);
 }
 
+struct Raw {
+    path: RawPath,
+    keys: OneRtt
+}
+
+fn cleaned(in socket: Socket) -> bool {
+    let frames = xdp_counts(in socket);
+    frames.free == 1 && frames.rx +% 1 == widen_u64(ENTRIES) && frames.tx == 0
+}
+
+fn raw_transfer(
+    inout a: Peer,
+    inout b: Peer,
+    in left: BoundSocket,
+    in right: BoundSocket,
+    inout tx: Socket,
+    inout rx: Socket,
+    inout from: Raw,
+    inout to: Raw,
+    in dcid: Slice[u8],
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    let first = prepare_raw(
+        inout a.pending,
+        inout from.path,
+        inout from.keys,
+        in dcid,
+        ORIGINAL_PATH,
+        now
+    );
+    verified(first.len > 0);
+    let pn = from.path.path.next_pn;
+    let next = prepare_raw(
+        inout a.pending,
+        inout from.path,
+        inout from.keys,
+        in dcid,
+        ORIGINAL_PATH,
+        now
+    );
+    verified(next.len == first.len && from.path.path.next_pn == pn);
+    let n = transfer(inout a, inout b, in left, in right, inout tx, inout rx, true);
+    if a.replay {
+        let submitted = xdp_counts(in tx);
+        verified(
+            submitted.tx == 1 && submitted.free == 0 && submitted.rx +% 1 == widen_u64(ENTRIES)
+        );
+        verified(xdp_complete(inout tx) && !xdp_complete(inout tx));
+        verified(cleaned(in tx) && cleaned(in rx));
+    }
+    now = now +% STEP_NS;
+    let _ = raw_open(inout to.path, inout to.keys, inout b.buffer[0..n], in dcid, now);
+}
+
+// Run a separate pair of established raw connections, with independent
+// keys and packet numbers, through the same I/O and completion path.
+fn raw_exchange(
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[LinkError]
+] {
+    if a.replay {
+        while xdp_complete(inout left) {}
+        while xdp_complete(inout right) {}
+        verified(cleaned(in left) && cleaned(in right));
+    }
+    let mut up = zeros(Size::SharedSecret);
+    let mut down = zeros(Size::SharedSecret);
+    random(inout up.as_slice_mut());
+    random(inout down.as_slice_mut());
+    let mut sender = Raw {
+        path: raw_new(
+            Responder::Discard,
+            MTU,
+            ACK_DELAY_NS,
+            ACK_EXPONENT,
+            ACK_EXPONENT,
+            INITIAL_RTT_NS,
+            HISTORY,
+            1,
+            INITIAL_RTT_NS,
+            now
+        ),
+        keys: install(in up.as_slice(), in down.as_slice(), 1, RETIRE_NS)
+    };
+    let mut receiver = Raw {
+        path: raw_new(
+            Responder::Echo,
+            MTU,
+            ACK_DELAY_NS,
+            ACK_EXPONENT,
+            ACK_EXPONENT,
+            INITIAL_RTT_NS,
+            HISTORY,
+            1,
+            INITIAL_RTT_NS,
+            now
+        ),
+        keys: install(in down.as_slice(), in up.as_slice(), 1, RETIRE_NS)
+    };
+    wipe(inout up.as_slice_mut());
+    wipe(inout down.as_slice_mut());
+    let rounds = widen_u64(ENTRIES) +% 1;
+    for i in 0..rounds {
+        verified(raw_offer(inout sender.path, 0, i, false, in data));
+        raw_transfer(
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            inout sender,
+            inout receiver,
+            in SERVER_ID.as_bytes(),
+            inout now
+        );
+        raw_transfer(
+            inout b,
+            inout a,
+            in server,
+            in client,
+            inout right,
+            inout left,
+            inout receiver,
+            inout sender,
+            in CLIENT_ID.as_bytes(),
+            inout now
+        );
+        raw_transfer(
+            inout a,
+            inout b,
+            in client,
+            in server,
+            inout left,
+            inout right,
+            inout sender,
+            inout receiver,
+            in SERVER_ID.as_bytes(),
+            inout now
+        );
+    }
+    close(inout sender.keys);
+    close(inout receiver.keys);
+    let sent = sender.path.report;
+    let received = receiver.path.report;
+    sent.parked == rounds
+        && sent.acked == rounds
+        && sent.ack_only == rounds
+        && received.parked == rounds
+        && received.acked == rounds
+        && sent.received_bytes == rounds *% data.len()
+        && received.echoed_bytes == sent.received_bytes
+}
+
 pub fn scheduled(
     in client: BoundSocket,
     in server: BoundSocket,
@@ -443,5 +637,14 @@ pub fn scheduled(
     channel_dispose(inout b.channel);
     quic_tls_close(inout a.tls);
     quic_tls_close(inout b.tls);
-    true
+    raw_exchange(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        in RAW_DATA.as_bytes()
+    )
 }

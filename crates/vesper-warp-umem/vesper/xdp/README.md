@@ -14,6 +14,9 @@ and registers the fd in its socket map.
 - Call `xdp_send` with the local address, destination and QUIC packet.
   A true result publishes the descriptor. Use `xdp_wake` to notify the
   driver and drain `xdp_complete` to release transmitted frames.
+- Inspect ownership with `xdp_counts`. Frames remain in `tx` until a
+  completion, and `rx` covers the fill ring and unread RX descriptors.
+  Check that `free + rx + tx` equals `ENTRIES`.
 - Remove the redirect entry and consume the socket with `xdp_close`.
 
 Each address is six MAC octets, two network-order UDP port octets and

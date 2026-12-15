@@ -336,11 +336,21 @@ the readiness loop, clock and mapping from path IDs to addresses.
    `channel_receive`, `channel_receive_client` or `scheduled_receive_from`.
    Continue driving scheduler deadlines while waiting for I/O.
 
+For Warp's separate raw STREAM mode use `prepare_raw` with a `RawPath`,
+its 1-RTT keys, destination CID and path ID. Flush and retry the pending
+packet as above. The application owns its raw frame dispatch and calls
+`raw_open` on the authenticated connection's incoming datagrams.
+
 The Linux `:live_differential` test runs both IP families over loopback
 UDP and separately over mapped AF_XDP replay sockets. Both paths carry
 a certificate-verified handshake and 64 protected datagram echoes. The
 mapped case starts with TX blocked and wraps the ring indices. It uses
 anonymous mappings and emulates the NIC side of the four queues.
+A separate pair of raw connections uses fresh test keys for 65 STREAM
+echoes through the same socket path. On mapped queues each send starts
+with the TX slot occupied. The test checks that retry preserves the
+packet number, completion restores exactly one frame, and recovery
+retires each packet on ACK.
 
 A separate deterministic Vesper harness in this target runs the packet
 loss cases from Warp's `handshake_endpoint` suite. It drops each of the
