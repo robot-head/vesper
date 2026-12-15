@@ -307,11 +307,19 @@ pub struct Arena {
     timer: Timer
 }
 
+pub struct Tables {
+    slots: ChunkSeq[Table],
+    elements: ChunkSeq[u64],
+    live: u64
+}
+
+pub fn empty_tables() -> Tables {
+    Tables { slots: ChunkSeq::new[Table](), elements: ChunkSeq::new[u64](), live: 0 }
+}
+
 pub struct Storage {
     ready: bool,
-    tables: ChunkSeq[Table],
-    elements: ChunkSeq[u64],
-    live_elements: u64,
+    tables: Tables,
     element_sizes: ChunkSeq[u64],
     globals: ChunkSeq[u64],
     dropped: ChunkSeq[bool],
@@ -321,9 +329,7 @@ pub struct Storage {
 pub fn empty_storage() -> Storage {
     Storage {
         ready: false,
-        tables: ChunkSeq::new[Table](),
-        elements: ChunkSeq::new[u64](),
-        live_elements: 0,
+        tables: empty_tables(),
         element_sizes: ChunkSeq::new[u64](),
         globals: ChunkSeq::new[u64](),
         dropped: ChunkSeq::new[bool](),
@@ -406,7 +412,7 @@ fn table_position(t: Table, start: u64, count: u64) -> u64 eff [Fail[u64]] {
 
 // Relocate only the table being grown. At least doubling its reservation
 // bounds every table's total allocated space by four times its live size.
-fn grow_table(inout storage: Storage, id: u64, current: Table, delta: u64, value: u64) {
+fn grow_table(inout storage: Tables, id: u64, current: Table, delta: u64, value: u64) {
     let mut t = current;
     let needed = current.size +% delta;
     if needed > current.capacity {
@@ -427,8 +433,8 @@ fn grow_table(inout storage: Storage, id: u64, current: Table, delta: u64, value
         storage.elements.try_set(t.pos +% i, value);
     }
     t.size = needed;
-    storage.live_elements = storage.live_elements +% delta;
-    storage.tables.try_set(id, t);
+    storage.live = storage.live +% delta;
+    storage.slots.try_set(id, t);
 }
 
 fn bulk_table(
@@ -440,7 +446,7 @@ fn bulk_table(
     budget: u64,
     inout consumed: u64
 ) eff [Fail[u64]] {
-    let t = table_at(in storage.tables.as_slice(), inst.height);
+    let t = table_at(in storage.tables.slots.as_slice(), inst.height);
     if inst.arg == TABLE_SIZE {
         stack.push(t.size);
         return;
@@ -448,7 +454,7 @@ fn bulk_table(
     let count = pop(inout stack);
     let value = pop(inout stack);
     if inst.arg == TABLE_GROW {
-        let failed = count > t.limit -% t.size || count > MAX_ELEMENTS -% storage.live_elements;
+        let failed = count > t.limit -% t.size || count > MAX_ELEMENTS -% storage.tables.live;
         let amount = count *% COST_PER_ELEMENT;
         if !failed || (count == inst.carry && amount <= SMALL_BULK_OP_COST) {
             charge(inout charged, budget, amount, inout consumed);
@@ -456,7 +462,7 @@ fn bulk_table(
         if failed {
             stack.push(U32_MAX_U64);
         } else {
-            grow_table(inout storage, inst.height, t, count, value);
+            grow_table(inout storage.tables, inst.height, t, count, value);
             stack.push(t.size);
         }
         return;
@@ -474,22 +480,22 @@ fn bulk_table(
         let start = segment.offset +% value;
         for i in 0..count {
             let item = module.passive_elements.try_get(start +% i).unwrap_or(0);
-            storage.elements.try_set(dst +% i, item);
+            storage.tables.elements.try_set(dst +% i, item);
         }
     } else if inst.arg == TABLE_FILL {
         charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
         for i in 0..count {
-            storage.elements.try_set(dst +% i, value);
+            storage.tables.elements.try_set(dst +% i, value);
         }
     } else {
-        let source = table_at(in storage.tables.as_slice(), inst.end);
+        let source = table_at(in storage.tables.slots.as_slice(), inst.end);
         let src = table_position(source, value, count);
         charge(inout charged, budget, count *% COST_PER_ELEMENT, inout consumed);
         let backwards = dst > src && dst < src +% count;
         for i in 0..count {
             let at = if backwards { count -% i -% 1 } else { i };
-            let item = storage.elements.try_get(src +% at).unwrap_or(0);
-            storage.elements.try_set(dst +% at, item);
+            let item = storage.tables.elements.try_get(src +% at).unwrap_or(0);
+            storage.tables.elements.try_set(dst +% at, item);
         }
     }
 }
@@ -500,9 +506,9 @@ fn indirect(
     inst: Instruction,
     selector: u64
 ) -> u64 eff [Fail[u64]] {
-    let t = table_at(in storage.tables.as_slice(), inst.height);
+    let t = table_at(in storage.tables.slots.as_slice(), inst.height);
     let position = table_position(t, selector, 1);
-    let element = storage.elements.try_get(position).unwrap_or(0);
+    let element = storage.tables.elements.try_get(position).unwrap_or(0);
     if element == 0 {
         return Fail::raise(NULL_ELEMENT);
     }
@@ -581,6 +587,31 @@ pub fn execute(
     )
 }
 
+pub fn prepare_storage(in module: Module, inout storage: Storage) {
+    if !storage.ready {
+        storage.visible = module.storage_exports.initial;
+        storage.tables.slots.extend(in module.tables.as_slice());
+        storage.tables.elements.extend(in module.elements.as_slice());
+        storage.tables.live = module.elements.len();
+        for i in 0..module.element_segments.len() {
+            if let Option::Some(segment) = module.element_segments.try_get(i) {
+                storage.element_sizes.push(segment.size);
+            }
+        }
+        for i in 0..module.segments.len() {
+            if let Option::Some(s) = module.segments.try_get(i) {
+                storage.dropped.push(!s.passive);
+            }
+        }
+        for i in 0..module.globals.len() {
+            if let Option::Some(g) = module.globals.try_get(i) {
+                storage.globals.push(g.value);
+            }
+        }
+        storage.ready = true;
+    }
+}
+
 pub fn resume_guest(
     in module: Module,
     in program: Program,
@@ -593,28 +624,7 @@ pub fn resume_guest(
     inout tickets: Slice[BlobSlot],
     inout pool: Arena
 ) -> u64 eff [Fail[u64]] {
-    if !pool.storage.ready {
-        pool.storage.visible = module.storage_exports.initial;
-        pool.storage.tables.extend(in module.tables.as_slice());
-        pool.storage.elements.extend(in module.elements.as_slice());
-        pool.storage.live_elements = module.elements.len();
-        for i in 0..module.element_segments.len() {
-            if let Option::Some(segment) = module.element_segments.try_get(i) {
-                pool.storage.element_sizes.push(segment.size);
-            }
-        }
-        for i in 0..module.segments.len() {
-            if let Option::Some(s) = module.segments.try_get(i) {
-                pool.storage.dropped.push(!s.passive);
-            }
-        }
-        for i in 0..module.globals.len() {
-            if let Option::Some(g) = module.globals.try_get(i) {
-                pool.storage.globals.push(g.value);
-            }
-        }
-        pool.storage.ready = true;
-    }
+    prepare_storage(in module, inout pool.storage);
     run(
         in module,
         in program,
@@ -824,7 +834,7 @@ fn run(
             let value = pop(inout vm.stack);
             vm.stack.push(if value == 0 { 1 } else { 0 });
         } else if op == TABLE_GET || op == TABLE_SET {
-            let t = table_at(in storage.tables.as_slice(), inst.height);
+            let t = table_at(in storage.tables.slots.as_slice(), inst.height);
             let value = if op == TABLE_SET {
                 pop(inout vm.stack)
             } else {
@@ -832,9 +842,9 @@ fn run(
             };
             let pos = table_position(t, pop(inout vm.stack), 1);
             if op == TABLE_SET {
-                storage.elements.try_set(pos, value);
+                storage.tables.elements.try_set(pos, value);
             } else {
-                vm.stack.push(storage.elements.try_get(pos).unwrap_or(0));
+                vm.stack.push(storage.tables.elements.try_get(pos).unwrap_or(0));
             }
         } else if op == GLOBAL_GET {
             vm.stack.push(storage.globals.try_get(inst.arg).unwrap_or(0));

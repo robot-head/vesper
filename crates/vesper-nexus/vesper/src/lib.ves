@@ -1,11 +1,12 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
-use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY, named};
+use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY, named, FUNCREF, EXTERNREF};
+use self::ops::{REF_FUNC};
 use self::component::{link};
 use self::machine::{
     execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
-    Storage, empty_storage
+    Storage, empty_storage, prepare_storage, Tables, empty_tables
 };
 use self::module::{
     decode, Link, Module, Function, function_at, read_module, read_linked, initialize, lookup,
@@ -194,7 +195,18 @@ pub struct CoreInstance {
     source: ChunkSeq[u8],
     module: Module,
     program: Program,
-    memory_size: u64
+    memory_size: u64,
+    attached: bool
+}
+
+// A store holds the live extent of an external byte slice or the entries
+// of one table. All attached modules use this handle for their calls.
+pub struct CoreStore {
+    capacity: u64,
+    visible: u64,
+    limit: u64,
+    bounded: bool,
+    tables: Tables
 }
 
 // Validate a core binary independently of its imports, memory allocation,
@@ -241,7 +253,7 @@ pub fn wasm_open_core(
     let storage = open_storage(in bytes, inout module, in program, inout mem, budget);
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
-    CoreInstance { storage, source, module, program, memory_size: mem.len() }
+    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: false }
 }
 
 pub fn wasm_link_core(
@@ -291,7 +303,240 @@ pub fn wasm_link_core(
         in aliases.as_slice()
     );
     let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
-    CoreInstance { storage, source, module, program, memory_size: mem.len() }
+    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: false }
+}
+
+fn exports_memory(in owner: CoreInstance) -> bool {
+    owner.module.storage_exports.memories.len() > 0
+}
+
+pub fn wasm_share_memory(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] {
+    if owner.attached || !exports_memory(in owner) {
+        return Fail::raise(LINK_ERROR);
+    }
+    let visible = if owner.storage.ready {
+        owner.storage.visible
+    } else {
+        owner.module.storage_exports.initial
+    };
+    owner.attached = true;
+    CoreStore {
+        capacity: owner.memory_size,
+        visible,
+        limit: owner.module.storage_exports.limit,
+        bounded: owner.module.storage_exports.bounded,
+        tables: empty_tables()
+    }
+}
+
+// Function indices are local to their instance. Until calls can switch
+// between live programs, shared funcref tables can only carry nulls.
+fn shareable_table(in module: Module, in program: Program) -> bool {
+    if module.memory || module.tables.len() != 1 || module.element_segments.len() > 0 {
+        return false;
+    }
+    let t = match module.tables.try_get(0) {
+        Option::Some(item) => item,
+        Option::None => return false,
+    };
+    if t.kind == EXTERNREF {
+        return true;
+    }
+    if t.kind != FUNCREF {
+        return false;
+    }
+    for i in 0..module.elements.len() {
+        if module.elements.try_get(i).unwrap_or(0) != 0 {
+            return false;
+        }
+    }
+    for i in 0..module.globals.len() {
+        if let Option::Some(g) = module.globals.try_get(i) {
+            if g.kind == FUNCREF && g.value != 0 {
+                return false;
+            }
+        }
+    }
+    for i in 0..program.code.len() {
+        if let Option::Some(inst) = program.code.try_get(i) {
+            if inst.op == REF_FUNC {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn exports_table(in owner: CoreInstance) -> bool {
+    owner.module.storage_exports.tables.len() > 0
+}
+
+pub fn wasm_share_table(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] {
+    if owner.attached
+        || !exports_table(in owner)
+        || !shareable_table(in owner.module, in owner.program)
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    prepare_storage(in owner.module, inout owner.storage);
+    let mut shared = CoreStore {
+        capacity: owner.memory_size,
+        visible: 0,
+        limit: 0,
+        bounded: false,
+        tables: empty_tables()
+    };
+    swap(inout owner.storage.tables, inout shared.tables);
+    owner.attached = true;
+    shared
+}
+
+fn compatible(in owner: CoreInstance, in shared: CoreStore, size: u64) -> bool {
+    if shared.tables.slots.len() > 0 {
+        if !owner.attached || owner.module.memory || owner.memory_size != size {
+            return false;
+        }
+        let expected = match owner.module.tables.try_get(0) {
+            Option::Some(item) => item,
+            Option::None => return false,
+        };
+        if let Option::Some(t) = shared.tables.slots.try_get(0) {
+            return t.kind == expected.kind
+                && t.limit == expected.limit
+                && t.bounded == expected.bounded
+                && expected.size <= t.size;
+        }
+        return false;
+    }
+    owner.attached
+        && owner.module.memory
+        && owner.memory_size == size
+        && shared.capacity == size
+        && owner.module.storage_exports.limit == shared.limit
+        && owner.module.storage_exports.bounded == shared.bounded
+        && owner.module.storage_exports.initial <= shared.visible
+        && owner.storage.visible <= shared.visible
+}
+
+fn copy_exports(
+    in owner: CoreInstance,
+    in links: Slice[Link],
+    inout source: ChunkSeq[u8],
+    inout result: ChunkSeq[Link]
+) {
+    for i in 0..links.len() {
+        if let Option::Some(link) = links.try_get(i) {
+            let pos = source.len();
+            for j in link.name.pos..link.name.end {
+                source.push(owner.source.try_get(j).unwrap_or(0));
+            }
+            let label = Cursor { pos, end: source.len() };
+            result.push(Link { name: label, kind: link.kind });
+        }
+    }
+}
+
+pub fn wasm_import_storage(
+    in owner: CoreInstance,
+    inout shared: CoreStore,
+    in name: Str,
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64
+) -> CoreInstance eff [Fail[u64]] {
+    let width = name.as_bytes().len();
+    if !compatible(in owner, in shared, mem.len()) || width == 0 {
+        return Fail::raise(LINK_ERROR);
+    }
+    // Copy only the exported names. Re-export chains retain neither the
+    // previous binaries nor their private globals, tables or startup code.
+    let mut source = ChunkSeq::new[u8]();
+    let mut supplied = no_exports();
+    let table = shared.tables.slots.len() > 0;
+    if table {
+        if !exports_table(in owner) {
+            return Fail::raise(LINK_ERROR);
+        }
+        supplied.live_table = shared.tables.slots.try_get(0);
+        copy_exports(
+            in owner,
+            in owner.module.storage_exports.tables.as_slice(),
+            inout source,
+            inout supplied.tables
+        );
+    } else {
+        if !exports_memory(in owner) {
+            return Fail::raise(LINK_ERROR);
+        }
+        supplied.initial = shared.visible;
+        supplied.limit = shared.limit;
+        supplied.bounded = shared.bounded;
+        copy_exports(
+            in owner,
+            in owner.module.storage_exports.memories.as_slice(),
+            inout source,
+            inout supplied.memories
+        );
+    }
+    if source.len() +% width +% bytes.len() > MAX_BINARY {
+        return Fail::raise(LINK_ERROR);
+    }
+    let start = source.len();
+    source.extend(in name.as_bytes());
+    let namespace = Cursor { pos: start, end: source.len() };
+    source.extend(in bytes);
+    let range = Cursor { pos: namespace.end, end: source.len() };
+    let links = ChunkSeq::new[Link]();
+    let functions = ChunkSeq::new[Function]();
+    let globals = ChunkSeq::new[Global]();
+    let mut aliases = ChunkSeq::new[u64]();
+    let mut module = read_linked(
+        in source.as_slice(),
+        range,
+        mem.len(),
+        namespace,
+        in links.as_slice(),
+        in functions.as_slice(),
+        in supplied,
+        in globals.as_slice(),
+        false,
+        inout aliases
+    );
+    if !table && (!module.imported_memory || !module.shared_memory) {
+        return Fail::raise(LINK_ERROR);
+    }
+    let program = validate(in source.as_slice(), in module);
+    let mut storage = empty_storage();
+    if table {
+        if !shareable_table(in module, in program) {
+            return Fail::raise(LINK_ERROR);
+        }
+        prepare_storage(in module, inout storage);
+        swap(inout storage.tables, inout shared.tables);
+    }
+    let status = handle Fail[u64] in {
+        start_module(
+            in source.as_slice(),
+            inout module,
+            in program,
+            inout storage,
+            inout mem,
+            budget
+        )
+    } with {
+        return code => code,
+        raise(code, _) => code,
+    };
+    // Growth completed by a trapping start function is still observable.
+    if table {
+        swap(inout storage.tables, inout shared.tables);
+    } else if storage.ready {
+        shared.visible = storage.visible;
+    }
+    if status != 0 {
+        return Fail::raise(status);
+    }
+    CoreInstance { storage, source, module, program, memory_size: mem.len(), attached: true }
 }
 
 fn open_storage(
@@ -302,6 +547,21 @@ fn open_storage(
     budget: u64
 ) -> Storage eff [Fail[u64]] {
     let mut storage = empty_storage();
+    let status = start_module(in bytes, inout module, in program, inout storage, inout mem, budget);
+    if status != 0 {
+        return Fail::raise(status);
+    }
+    storage
+}
+
+fn start_module(
+    in bytes: Slice[u8],
+    inout module: Module,
+    in program: Program,
+    inout storage: Storage,
+    inout mem: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64]] {
     initialize(in bytes, in module, inout mem);
     if module.start != NO_START {
         module.entry = module.start;
@@ -319,12 +579,9 @@ fn open_storage(
             inout storage,
             inout results.as_slice_mut()
         );
-        let status = start.status;
-        if status != 0 {
-            return Fail::raise(status);
-        }
+        return start.status;
     }
-    storage
+    0
 }
 
 pub fn wasm_read_global(in instance: CoreInstance, in export: Str) -> u64 eff [Fail[u64]] {
@@ -344,6 +601,49 @@ pub fn wasm_read_global(in instance: CoreInstance, in export: Str) -> u64 eff [F
 }
 
 pub fn wasm_invoke(
+    inout instance: CoreInstance,
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout results: Slice[u64]
+) -> WasmRun {
+    if instance.attached {
+        return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
+    }
+    invoke(inout instance, in export, in args, inout mem, budget, inout results)
+}
+
+pub fn wasm_invoke_shared(
+    inout instance: CoreInstance,
+    inout shared: CoreStore,
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout results: Slice[u64]
+) -> WasmRun {
+    if !compatible(in instance, in shared, mem.len()) {
+        return WasmRun { status: LINK_ERROR, value: 0, consumed: 0 };
+    }
+    let table = shared.tables.slots.len() > 0;
+    if table {
+        swap(inout instance.storage.tables, inout shared.tables);
+    } else if instance.storage.ready {
+        instance.storage.visible = shared.visible;
+    } else {
+        instance.module.storage_exports.initial = shared.visible;
+    }
+    let run = invoke(inout instance, in export, in args, inout mem, budget, inout results);
+    if table {
+        swap(inout instance.storage.tables, inout shared.tables);
+    } else if instance.storage.ready {
+        shared.visible = instance.storage.visible;
+    }
+    run
+}
+
+fn invoke(
     inout instance: CoreInstance,
     in export: Str,
     in args: Slice[u64],

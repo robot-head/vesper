@@ -36,6 +36,14 @@
 //! defined by the library. Both modules share the caller's backing slice,
 //! the guest's fuel and stack. Both are validated before startup.
 //!
+//! Call `wasm_share_memory` or `wasm_share_table` once to share a live
+//! export. Use the same `CoreStore` and backing slice with `wasm_import_storage` and
+//! `wasm_invoke_shared` for the exporter and all importers. The caller
+//! must keep that pairing intact. A failed start function can still grow
+//! memory, modify bytes or change table entries before trapping. Table
+//! sharing supports a single externref or null-only funcref table in
+//! modules without linear memory or element segments.
+//!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
 //! ticket arenas. Keep both across calls, isolate them per instance and
@@ -81,15 +89,16 @@
 //! in `failed`, with the variant discriminant in `fault` and its payload
 //! in `value`. Guest traps use the separate `status` field.
 pub use crate::binding::{
-    CoreInstance, PluginHost, PluginJob,
+    CoreInstance, CoreStore, PluginHost, PluginJob,
     repr::{
         BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRequest,
         PluginState, ScheduleResult, WasmRun,
     },
     wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
-    wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_link_core, wasm_open_core,
-    wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_read_global,
-    wasm_record_journal, wasm_replay, wasm_schedule, wasm_state, wasm_validate_core, wasm_values,
+    wasm_import_storage, wasm_instantiate, wasm_invoke, wasm_invoke_shared, wasm_job, wasm_kv,
+    wasm_link_core, wasm_open_core, wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress,
+    wasm_read_global, wasm_record_journal, wasm_replay, wasm_schedule, wasm_share_memory,
+    wasm_share_table, wasm_state, wasm_validate_core, wasm_values,
 };
 
 impl BlobSlot {
