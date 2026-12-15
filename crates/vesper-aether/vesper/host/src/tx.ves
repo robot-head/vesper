@@ -21,9 +21,21 @@ const DEVICE_ALIGN: u64 = 4;
 const AVAIL_NO_INTERRUPT: u16 = 1;
 const WALK_EMPTY: u64 = 0;
 const WALK_CHAIN: u64 = 2;
-const NO_HINT: u64 = 0;
+pub const NO_HINT: u64 = 0;
+const WALK_HINT_BOUND: u64 = 1;
 const DIRECT_ONLY: u64 = 0;
 const REGION_WORDS: u64 = 3;
+
+// Split NOTIFICATION_DATA encodes next_idx + 1 for the walk. Preserve
+// the bound when a TX kick services a previously posted RX queue.
+pub copy struct SplitCursor {
+    pub used: u64,
+    pub hint: u64,
+}
+
+pub fn initial_cursor() -> SplitCursor {
+    SplitCursor { used: 0, hint: NO_HINT }
+}
 
 pub struct Backends {
     pub disk: Disk,
@@ -64,8 +76,7 @@ fn used_bytes(n: u64) -> u64 {
     RING_HEADER +% n *% USED_STRIDE +% EVENT_BYTES
 }
 
-// RingLayout::validate plus disjoint areas. Reserve both event fields
-// even though the console does not negotiate EVENT_IDX.
+// Reserve both event fields even when the guest declines EVENT_IDX.
 pub fn valid_layout(q: MmioQueue, capacity: u64) -> bool {
     let n = widen_u64(q.num);
     let descriptors = n *% VQ_DESCRIPTOR_BYTES;
@@ -272,15 +283,23 @@ fn contiguous_ram(capacity: u64) -> ChunkSeq[u64] {
     regions
 }
 
+// vring_need_event in the 16-bit split index space. An interrupt is
+// due iff the event lies in the half-open interval [previous, next).
+fn need_event(event: u64, next: u64, count: u64) -> bool {
+    ((next -% event -% 1) & VQ_INDEX_MASK) < count
+}
+
 pub fn transmit(
     base: u64,
     capacity: u64,
     q: MmioQueue,
-    cursor: u64,
+    position: SplitCursor,
+    event_idx: bool,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
     kind: QueueKind
 ) -> Option[(u64, bool)] eff [Ffi[KvmHost]] {
+    let cursor = position.used;
     if !valid_layout(q, capacity) {
         return Option::None;
     }
@@ -321,7 +340,7 @@ pub fn transmit(
             driver,
             n,
             (cursor +% i) & VQ_INDEX_MASK,
-            NO_HINT,
+            position.hint,
             DIRECT_ONLY,
             n,
             remaining -% batch.bytes.len() -% batch.response.len(),
@@ -332,7 +351,7 @@ pub fn transmit(
             Result::Ok(value) => value,
             Result::Err(_) => return Option::None,
         };
-        if walked == WALK_EMPTY {
+        if walked == WALK_EMPTY || walked == WALK_HINT_BOUND {
             break;
         }
         if walked != WALK_CHAIN
@@ -349,17 +368,36 @@ pub fn transmit(
             return Option::None;
         }
     }
-    if batch.chains.try_get(0) == Option::None {
-        return Option::Some((0, false));
-    }
-    let count = match complete(base, q, cursor, inout batch, inout output, inout backends, kind) {
-        Option::Some(count) => count,
-        Option::None => return Option::None,
+    let count = if batch.chains.try_get(0) == Option::None {
+        0
+    } else {
+        match complete(base, q, cursor, inout batch, inout output, inout backends, kind) {
+            Option::Some(count) => count,
+            Option::None => return Option::None,
+        }
     };
+    if event_idx {
+        let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
+        let next = (cursor +% count) & VQ_INDEX_MASK;
+        let at = base +% q.device +% used_bytes(n) -% EVENT_BYTES;
+        let _ = KvmHost::store(at, in next, EVENT_BYTES);
+        return Option::Some((count, need_event(widen_u64(event), next, count)));
+    }
     Option::Some((count, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
 }
 
 test {
+    fn test_event_idx_handles_wrap_and_empty_batches() -> bool {
+        !need_event(0, 1, 0)
+            && need_event(0, 1, 1)
+            && !need_event(1, 1, 1)
+            && !need_event(65533, 1, 3)
+            && need_event(65534, 1, 3)
+            && need_event(65535, 1, 3)
+            && need_event(0, 1, 3)
+            && !need_event(1, 1, 3)
+    }
+
     fn test_queue_areas_are_aligned_disjoint_and_in_ram() -> bool {
         let mut q = MmioQueue { max: 128, num: 4, ready: false, desc: 0, driver: 64, device: 80 };
         if !valid_layout(q, 118) || valid_layout(q, 117) {
