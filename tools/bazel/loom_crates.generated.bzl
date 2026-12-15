@@ -858,6 +858,7 @@ LOOM_CRATES = {
             directory = "vesper",
             deps = [
                 "//crates/vesper-aegis:port_package",
+                "//crates/vesper-warp-bbr:port_package",
                 "//crates/vesper-warp-crypto:port_package",
                 "//crates/vesper-warp:port_package",
                 "//packages/vesper-crypto:package",
