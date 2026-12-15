@@ -11187,4 +11187,181 @@ theorem visit_requirements (features : ExpansionInputs b p m) (ok : RefreshInput
 
 end
 
+section
+
+
+def newRequest (b : L) (bits : Array Bool) :=
+  ∃ slot, sbool bits slot = true ∧ sbool b.frow slot = false
+
+structure TransferPrefix (b : L) (p : UInt64) (x : Span) (i : UInt64) (bits : Array Bool) (grew : Bool) : Prop where
+  written : featuresWritten b p x i bits
+  flag : grew = true ↔ newRequest b bits
+
+variable {b : L} {p i : UInt64} {x : Span} {bits : Array Bool} {grew : Bool}
+
+theorem transfer_start (b : L) (p : UInt64) (x : Span) : TransferPrefix b p x 0 b.frow false :=
+  ⟨⟨rfl, by simp [seen]⟩, by simp [newRequest]⟩
+
+theorem transfer_present (valid : FeatureSpan b p x) (lt : i < x.count)
+    (current : TransferPrefix b p x i bits grew)
+    (set : sbool bits (featureSlot b p (fx b (id_at b (add x.start i)))) = true) :
+    TransferPrefix b p x (i + 1) bits grew := by
+  refine ⟨⟨current.written.1, ?_⟩, current.flag⟩
+  intro slot
+  constructor
+  · intro hit
+    rcases (current.written.2 slot).mp hit with old | ⟨d, mem, eq⟩
+    · exact .inl old
+    · exact .inr ⟨d, (span_next valid.packed lt d).mpr (.inl mem), eq⟩
+  · rintro (old | ⟨d, mem, eq⟩)
+    · exact (current.written.2 slot).mpr (.inl old)
+    rcases (span_next valid.packed lt d).mp mem with before | same
+    · exact (current.written.2 slot).mpr (.inr ⟨d, before, eq⟩)
+    · subst d
+      rwa [← eq]
+
+theorem transfer_missing (valid : FeatureSpan b p x) (lt : i < x.count)
+    (current : TransferPrefix b p x i bits grew)
+    (clear : sbool bits (featureSlot b p (fx b (id_at b (add x.start i)))) = false) :
+    TransferPrefix b p x (i + 1) (addRequest b p x i bits) true := by
+  let d := id_at b (add x.start i)
+  let slot := featureSlot b p (fx b d)
+  have written := requested_next valid lt current.written
+  refine ⟨written, iff_of_true rfl ⟨slot, ?_, ?_⟩⟩
+  · exact (written.2 slot).mpr (.inr ⟨d, (span_next valid.packed lt d).mpr (.inr rfl), rfl⟩)
+  · cases old : sbool b.frow slot
+    · rfl
+    · have hit := (current.written.2 slot).mpr (.inl old)
+      exact False.elim (Bool.noConfusion (hit.symm.trans clear))
+
+def neededRequest (b : L) (p : UInt64) (x : Span) :=
+  ∃ j, j < b.nf ∧ member b x (sw b.flist j) ∧ rowBit b.frow b.nf p j = false
+
+theorem transfer_growth (valid : FeatureSpan b p x)
+    (done : TransferPrefix b p x x.count bits grew) :
+    grew = true ↔ neededRequest b p x := by
+  rw [done.flag]
+  constructor
+  · rintro ⟨slot, hit, clear⟩
+    rcases (done.written.2 slot).mp hit with old | ⟨d, mem, eq⟩
+    · simp [clear] at old
+    · obtain ⟨lt, mapped⟩ := valid.mapped d mem
+      refine ⟨fx b d, lt, by rwa [mapped], ?_⟩
+      rwa [← eq] at clear
+  · rintro ⟨j, lt, mem, clear⟩
+    exact ⟨featureSlot b p j, (feature_cell valid done.written valid.inside lt).mpr
+      (.inr ⟨rfl, mem⟩), clear⟩
+
+
+theorem prepared_transfer {l : L} {nf : UInt64} (h : Prepared b l nf)
+    (size : b.marks.size = b.k.toNat) (valid : UniverseInputs b false)
+    {i j : UInt64} (lt : i < b.sel_n) (lj : j < (man b (add b.sel_at i)).dep_n)
+    (inside : p < b.np) (fits : b.np.toNat * nf.toNat < UInt64.size) :
+    FeatureSpan (initialized { l with nf := nf } b.np) p
+      (depInterval false (dep b (add (man b (add b.sel_at i)).dep_at j))) :=
+  prepared_span h size ((valid.manifests i lt).dependencies j lj)
+    (fun _ mem => Or.inl ⟨i, lt, Or.inr (.inl ⟨j, lj, mem⟩)⟩) inside fits
+end
+
+section
+
+
+def transferLoop : Nat → UInt64 → UInt64 → UInt64 → Bool → Dep → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => opentransfer1 (transferLoop f)
+
+def transferCode (f : Nat) := opentransfer (transferLoop f)
+
+def forwarded (b : L) (p : UInt64) (bits : Array Bool) (grew : Bool) :=
+  { b with frow := bits, queue := if !sbool b.reach p || grew then b.queue.push p else b.queue }
+
+abbrev transferStepCost : Nat := 5
+abbrev transferEndCost : Nat := 6
+abbrev transferEntryCost : Nat := 2
+
+variable {b : L} {p : UInt64} {d : Dep}
+
+theorem transfer_loop {i : UInt64} {bits : Array Bool} {grew : Bool}
+    (valid : FeatureSpan b p (depInterval false d))
+    (le : i.toNat ≤ d.feat_n.toNat)
+    (current : TransferPrefix b p (depInterval false d) i bits grew) :
+    ∃ out flag, TransferPrefix b p (depInterval false d) d.feat_n out flag ∧
+      Both (fun f => transferLoop f i d.feat_n (mul p b.nf) grew d { b with frow := bits } p)
+        (fun f => «$block_forward_features_1$fuel» f i d.feat_n (mul p b.nf) grew d
+          { b with frow := bits } p) ((), forwarded b p out flag) := by
+  by_cases lt : i < d.feat_n
+  · have before : i.toNat < d.feat_n.toNat := lt
+    have step := successor lt
+    cases bit : sbool bits (add (mul p b.nf) (fx { b with frow := bits }
+        (id_at { b with frow := bits } (add d.feat_at i))))
+    · obtain ⟨out, flag, done, ⟨k, run⟩, j, check⟩ :=
+        transfer_loop valid (i := i + 1) (by omega) (transfer_missing valid lt current bit)
+      refine ⟨out, flag, done, ⟨k + 1, fun f => ?_⟩, j + transferStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, transferLoop]
+        simp only [opentransfer1, decide_eq_true lt, bit]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_forward_features_1$fuel», «$block_forward_features_2$fuel»,
+          «$block_forward_features_4$fuel», «$block_forward_features_6$fuel»,
+          «$block_forward_features_7$fuel», decide_eq_true lt, bit]
+        exact check f
+    · obtain ⟨out, flag, done, ⟨k, run⟩, j, check⟩ :=
+        transfer_loop valid (i := i + 1) (by omega) (transfer_present valid lt current bit)
+      refine ⟨out, flag, done, ⟨k + 1, fun f => ?_⟩, j + transferStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, transferLoop]
+        simp only [opentransfer1, decide_eq_true lt, bit]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_forward_features_1$fuel», «$block_forward_features_2$fuel»,
+          «$block_forward_features_5$fuel», «$block_forward_features_6$fuel»,
+          «$block_forward_features_7$fuel», decide_eq_true lt, bit]
+        exact check f
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨bits, grew, current, ⟨1, fun f => ?_⟩, transferEndCost, fun f => ?_⟩
+    · cases reach : sbool b.reach p <;> cases grew <;>
+        simp only [transferLoop, opentransfer1, decide_eq_false lt, forwarded, reach] <;> rfl
+    · cases reach : sbool b.reach p <;> cases grew <;>
+        simp only [«$block_forward_features_1$fuel», «$block_forward_features_3$fuel»,
+          «$block_forward_features_8$fuel», «$block_forward_features_9$fuel»,
+          «$block_forward_features_10$fuel», «$block_forward_features_11$fuel»,
+          «$block_forward_features_12$fuel», «$block_forward_features_13$fuel»,
+          decide_eq_false lt, forwarded, reach] <;> rfl
+termination_by d.feat_n.toNat - i.toNat
+decreasing_by all_goals omega
+end
+
+section
+
+
+def scheduled (b : L) (p : UInt64) (x : Span) :=
+  sbool b.reach p = false ∨ neededRequest b p x
+
+def forwardedQueue (b : L) (p : UInt64) (x : Span) (q : Array UInt64) :=
+  (scheduled b p x → q = b.queue.push p) ∧ (¬ scheduled b p x → q = b.queue)
+
+variable {b : L} {p : UInt64} {d : Dep}
+
+theorem transfer_queue {x : Span} {flag : Bool} {out : Array Bool}
+    (valid : FeatureSpan b p x) (done : TransferPrefix b p x x.count out flag) :
+    forwardedQueue b p x (forwarded b p out flag).queue := by
+  have schedule : (!sbool b.reach p || flag) = true ↔ scheduled b p x := by
+    simp [scheduled, transfer_growth valid done]
+  exact ⟨fun active => ite_eq_left (schedule.mpr active), fun idle => ite_eq_right (mt schedule.mp idle)⟩
+
+theorem transfer_features (valid : FeatureSpan b p (depInterval false d)) :
+    ∃ bits queue, requestedFeatures b p (depInterval false d) bits ∧
+      forwardedQueue b p (depInterval false d) queue ∧
+      Both (fun f => transferCode f b p d) (fun f => «forward_features$fuel» f b p d)
+        ((), { b with frow := bits, queue := queue }) := by
+  obtain ⟨bits, flag, done, ⟨k, run⟩, j, check⟩ :=
+    transfer_loop valid (by simp) (transfer_start b p _)
+  refine ⟨bits, (forwarded b p bits flag).queue,
+    ⟨done.written.1, fun _ _ => feature_cell valid done.written⟩, transfer_queue valid done,
+    ⟨k, fun f => run f⟩, j + transferEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«forward_features$fuel», «$block_forward_features_0$fuel»]
+  exact check f
+end
+
 end Vesper.LoomCorrespondence
