@@ -81,6 +81,33 @@ fn stream_window_splits_prefix_and_reopens_without_replaying_it() {
 }
 
 #[test]
+fn reopen_preserves_connection_credit_and_requires_consumed_trailers() {
+    const BAD_STATE: u64 = 1;
+    const EMPTY_ENVELOPE: u64 = 5;
+    let mut call = open_call(EMPTY_SETTINGS);
+    let window = call.as_ref().connection();
+    assert_eq!(call.reopen(), BAD_STATE);
+    assert_eq!(call.send(b"", true), OK);
+    assert!(!call.drain().is_empty());
+    assert_eq!(call.reopen(), BAD_STATE);
+    let headers = b"\x00\x00\x15\x01\x04\x00\x00\x00\x01\x20\x88\x0f\x10\x10application/grpc";
+    assert_eq!(call.feed(headers), OK);
+    assert_eq!(call.feed(&[0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0]), OK);
+    let trailers = b"\x00\x00\x0f\x01\x05\x00\x00\x00\x01\x00\x0bgrpc-status\x010";
+    assert_eq!(call.feed(trailers), OK);
+    assert_eq!(call.reopen(), BAD_STATE);
+    assert!(call.next());
+    assert_eq!(call.reopen(), OK);
+    assert_eq!(call.drain(), &[0, 0, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 5]);
+    assert_eq!(call.as_ref().connection(), window - EMPTY_ENVELOPE);
+    assert_eq!(call.start(HOST.as_bytes(), ARROW_LOGS_PATH.as_bytes()), OK);
+    assert_eq!(&call.drain()[5..9], &[0, 0, 0, 3]);
+    let credit = call.as_ref().credit();
+    assert_eq!(call.feed(&[0, 0, 4, 8, 0, 0, 0, 0, 1, 0, 0, 0, 5]), OK);
+    assert_eq!(call.as_ref().credit(), credit);
+}
+
+#[test]
 fn reject_interleaved_continuation_and_truncated_envelope() {
     let mut call = open_call(EMPTY_SETTINGS);
     // Zero table update, :status 200, literal content-type.
@@ -97,69 +124,79 @@ fn reject_interleaved_continuation_and_truncated_envelope() {
 }
 
 fn exercise(peer: SocketAddr, der: &[u8], public: &[u8], path: &str, request: &[u8]) {
+    exercise_streams(peer, der, public, &[(path, request.to_vec())]);
+}
+
+fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&str, Vec<u8>)]) {
     let mut tls = tls::tls_client(HOST.as_bytes(), ALPN, der, public).unwrap();
     let tcp = TcpStream::connect_timeout(&peer, IO_TIMEOUT).unwrap();
     let mut socket =
         pulse::socket_attach(tcp.as_raw_fd(), IO_TIMEOUT.as_millis().try_into().unwrap()).unwrap();
     let mut call = Call::new(MAX_MESSAGE);
-    let mut replies = 0;
-    loop {
-        if call.as_ref().ready() && !call.as_ref().started() {
-            assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
-            assert_eq!(call.send(request, true), OK);
+    for (index, &(path, ref request)) in streams.iter().enumerate() {
+        if index != 0 {
+            assert_eq!(call.reopen(), OK);
+            assert!(!call.next());
         }
-        while tls::tls_connected(&tls) {
-            let frames = call.drain();
-            if frames.is_empty() {
-                break;
+        let mut replies = 0;
+        loop {
+            if call.as_ref().ready() && !call.as_ref().started() {
+                assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
+                assert_eq!(call.send(request, true), OK);
             }
-            tls::tls_send(&mut tls, &frames).unwrap();
-        }
-        pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
-        let buf = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
-        let plaintext = tls::tls_feed(&mut tls, &buf).unwrap();
-        assert!(!tls::tls_closed(&tls));
-        if plaintext.is_empty() {
-            continue;
-        }
-        assert_eq!(call.feed(&plaintext), OK);
-        while call.next() {
-            if path != ARROW_LOGS_PATH {
-                let response = Otlp::read(
-                    Signal::Response,
-                    call.as_ref().message().as_slice(),
-                    MAX_MESSAGE,
-                    FIELD_LIMIT,
-                )
-                .unwrap();
-                // Any nonzero numeric value is a rejected item count.
-                assert!(
-                    response
-                        .as_ref()
-                        .nodes()
-                        .to_vec()
-                        .iter()
-                        .all(|n| n.value == 0)
-                );
-                replies += 1;
+            while tls::tls_connected(&tls) {
+                let frames = call.drain();
+                if frames.is_empty() {
+                    break;
+                }
+                tls::tls_send(&mut tls, &frames).unwrap();
+            }
+            pulse::socket_write(&mut socket, &tls::tls_drain(&mut tls)).unwrap();
+            let buf = pulse::socket_read(&mut socket, READ_FRAGMENT).unwrap();
+            let plaintext = tls::tls_feed(&mut tls, &buf).unwrap();
+            assert!(!tls::tls_closed(&tls));
+            if plaintext.is_empty() {
                 continue;
             }
-            let expected = BatchStatus::ok(BATCH_ID);
-            assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
-            let mut id = 0;
-            let mut code = 0;
-            assert!(call.status(&mut id, &mut code));
-            assert_eq!(id, BATCH_ID as u64);
-            assert_eq!(code, OK);
-            replies += 1;
+            assert_eq!(call.feed(&plaintext), OK);
+            while call.next() {
+                if path != ARROW_LOGS_PATH {
+                    let response = Otlp::read(
+                        Signal::Response,
+                        call.as_ref().message().as_slice(),
+                        MAX_MESSAGE,
+                        FIELD_LIMIT,
+                    )
+                    .unwrap();
+                    // Any nonzero numeric value is a rejected item count.
+                    assert!(
+                        response
+                            .as_ref()
+                            .nodes()
+                            .to_vec()
+                            .iter()
+                            .all(|n| n.value == 0)
+                    );
+                    replies += 1;
+                    continue;
+                }
+                let expected = BatchStatus::ok(BATCH_ID);
+                assert_eq!(call.as_ref().message().as_slice(), expected.encode_to_vec());
+                let mut id = 0;
+                let mut code = 0;
+                assert!(call.status(&mut id, &mut code));
+                assert_eq!(id, BATCH_ID as u64);
+                assert_eq!(code, OK);
+                replies += 1;
+            }
+            if call.as_ref().status() != u64::MAX {
+                assert_eq!(call.as_ref().status(), OK);
+                break;
+            }
         }
-        if call.as_ref().status() != u64::MAX {
-            assert_eq!(call.as_ref().status(), OK);
-            break;
-        }
+        assert_eq!(replies, 1);
     }
     pulse::socket_close(&mut socket);
-    assert_eq!(replies, 1);
 }
 
 #[tokio::test]
@@ -211,6 +248,7 @@ fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8]) {
     const GAUGE: u64 = 5;
     const POINT: u64 = 1;
     const INT_VALUE: u64 = 6;
+    let mut streams = Vec::new();
     for (signal, path) in [
         (Signal::Traces, OTLP_TRACES_PATH),
         (Signal::Metrics, OTLP_METRICS_PATH),
@@ -240,8 +278,9 @@ fn otlp_exports(peer: SocketAddr, der: &[u8], public: &[u8]) {
             }
             Signal::Response => unreachable!(),
         }
-        exercise(peer, der, public, path, &m.write().unwrap());
+        streams.push((path, m.write().unwrap()));
     }
+    exercise_streams(peer, der, public, &streams);
 }
 
 #[tokio::test]
