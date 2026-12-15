@@ -1,14 +1,16 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
-use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE};
+use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE, MAX_BINARY};
 use self::component::{link};
 use self::machine::{
     execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
     Storage, empty_storage
 };
-use self::module::{decode, Link, Module, function_at, read_module, initialize, lookup, NO_START};
-use self::validate::{Program, validate};
+use self::module::{
+    decode, Link, Module, function_at, read_module, read_linked, initialize, lookup, NO_START
+};
+use self::validate::{Program, validate, link_program};
 use self::schedule::{Guest, Task, task, poll, schedule, release};
 use self::kv::{call as kv_call};
 use self::wit_emit::{generate};
@@ -204,6 +206,60 @@ pub fn wasm_open_core(
     let links = ChunkSeq::new[Link]();
     let mut module = read_module(in bytes, range, mem.len(), namespace, in links.as_slice());
     let program = validate(in bytes, in module);
+    let storage = open_storage(in bytes, inout module, in program, inout mem, budget);
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in bytes);
+    CoreInstance { storage, source, module, program, memory_size: mem.len() }
+}
+
+pub fn wasm_link_core(
+    in bytes: Slice[u8],
+    in name: Str,
+    in library: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64
+) -> CoreInstance eff [Fail[u64]] {
+    let width = name.as_bytes().len();
+    if width == 0 || width +% library.len() +% bytes.len() > MAX_BINARY {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in library);
+    source.extend(in name.as_bytes());
+    let namespace = Cursor { pos: library.len(), end: source.len() };
+    source.extend(in bytes);
+    let empty = Cursor { pos: 0, end: 0 };
+    let links = ChunkSeq::new[Link]();
+    let provider_range = Cursor { pos: 0, end: library.len() };
+    let provider = read_module(in source.as_slice(), provider_range, 0, empty, in links.as_slice());
+    let range = Cursor { pos: namespace.end, end: source.len() };
+    let mut aliases = ChunkSeq::new[u64]();
+    let mut module = read_linked(
+        in source.as_slice(),
+        range,
+        mem.len(),
+        namespace,
+        in provider.exports.as_slice(),
+        in provider.functions.as_slice(),
+        inout aliases
+    );
+    let program = link_program(
+        in source.as_slice(),
+        inout module,
+        in provider,
+        in aliases.as_slice()
+    );
+    let storage = open_storage(in source.as_slice(), inout module, in program, inout mem, budget);
+    CoreInstance { storage, source, module, program, memory_size: mem.len() }
+}
+
+fn open_storage(
+    in bytes: Slice[u8],
+    inout module: Module,
+    in program: Program,
+    inout mem: Slice[u8],
+    budget: u64
+) -> Storage eff [Fail[u64]] {
     let mut storage = empty_storage();
     initialize(in bytes, in module, inout mem);
     if module.start != NO_START {
@@ -227,9 +283,7 @@ pub fn wasm_open_core(
             return Fail::raise(status);
         }
     }
-    let mut source = ChunkSeq::new[u8]();
-    source.extend(in bytes);
-    CoreInstance { storage, source, module, program, memory_size: mem.len() }
+    storage
 }
 
 pub fn wasm_invoke(

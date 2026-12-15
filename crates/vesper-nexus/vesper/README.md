@@ -4,7 +4,7 @@
 
 Functions and typed blocks accept i32, i64, f32, f64, funcref and externref arguments and result tuples. A branch to a loop carries its input tuple. Other branches carry the target's results. Use `wasm_core` for exports returning zero or one value. For multiple results, pass `wasm_values` a slice with exactly one word per result. A successful call fills the slice in declaration order and reports its length in `value`. A wrong length fails at link time. A trap leaves the result slice untouched.
 
-Zero represents a null reference. A nonzero externref is an opaque identifier managed by the caller. A nonzero funcref result is the module's function index plus one. The host may only supply null funcref arguments.
+Zero represents a null reference. A nonzero externref is an opaque identifier managed by the caller. A nonzero funcref result is the module's function index plus one. Array references are opaque to the caller. Host arguments of type funcref or arrayref must be null.
 
 `wasm_open_core` validates a reusable core module and applies its data segments and optional start function once. It accepts a separate fuel budget for startup. Pass the returned instance, the same memory image, an exact result slice and a fresh fuel budget to each `wasm_invoke` call. A trap preserves completed writes to memory and scalar globals. The instance remains callable.
 
@@ -12,11 +12,15 @@ The host owns the memory image. Supply at least the declared minimum number of 6
 
 Bulk memory operations check both ranges before changing memory and charge one additional fuel unit per byte. `memory.copy` handles overlapping ranges in either direction. `memory.init` reads passive segments until `data.drop` marks the segment empty in that instance. Active segments become empty after initialization. Even zero-length operations check their offsets.
 
-The core profile supports up to 4,096 scalar globals with constant initializers and 16 funcref or externref tables with 65,536 live entries in total. Each instance retains its own tables across calls and traps. Reads, writes, fills and copies check the complete range before accessing an entry. Copies support overlapping ranges and separate tables of the same kind. Growth preserves entries and returns the previous size, or the Wasm failure sentinel if it exceeds either limit.
+The core profile supports up to 4,096 scalar globals with constant initializers and 16 funcref, externref or arrayref tables with 65,536 live entries in total. Each instance retains its own tables across calls and traps. Reads, writes, fills and copies check the complete range before accessing an entry. Copies support overlapping ranges and separate tables of the same kind. Growth preserves entries and returns the previous size, or the Wasm failure sentinel if it exceeds either limit.
 
 Element segments accept function indices, `ref.func` and `ref.null` initializers. Active segments initialize tables once. Active and declarative segments have zero elements at runtime. Passive segments provide up to 65,536 additional entries for `table.init`. Calling `elem.drop` empties the segment for that instance and leaves earlier writes intact. Both the segment and destination offsets must remain in range even when copying zero elements.
 
+An element initializer may also create a default array with a constant length up to 65,536. In this subset only identity, nullability and length are observable. A reference keeps the initializer's identity across repeated `table.init` calls. Runtime array allocation, payload access and general Wasm GC remain unsupported.
+
 Indirect calls compare structural signatures, including distinct declarations of the same type. A bad index, a null element and a type mismatch have separate trap statuses. Hosted blob plugins still require a module without memory, globals or instructions that modify tables.
+
+Use `wasm_link_core` to resolve function imports against one named stateless core library. The linker checks export names and structural signatures before startup. The library can call its own private functions, which remain outside the consumer's index space. Both modules share the guest stack and fuel budget. The binaries and namespace together must fit the 1 MiB input limit. The provider cannot have imports, startup, memory, globals, tags, tables or segments.
 
 Floating-point constants, loads, stores, reinterpretation and sign operations preserve the payload bits. The arithmetic instructions operate at the declared precision. Rounding and conversion handle subnormal inputs, signed zeros, infinities and NaNs. A trapping conversion reports `BAD_CONVERSION` for NaN and `OVERFLOW` for an out-of-range integer. The saturating opcodes return zero for NaN and clamp out-of-range values.
 
@@ -62,9 +66,9 @@ Set `VESPER_WASM_SPEC_CORE` to the absolute path of the [pinned WebAssembly spec
 bazel test --config=stage2-ports //crates/vesper-nexus:test/interpreter --test_env=VESPER_WASM_SPEC_CORE --test_arg=--include-ignored --test_output=all
 ```
 
-The test instantiates 700 modules from 58 scripts. It checks 19,901 returns, 105 additional calls and 518 traps with exact Wasmtime fuel. It compares scalar result bits exactly, except where the script specifies a NaN class. There it checks both engines against that class. Table and typed select scripts also check reference nullability and externref identity. Five more recursive calls exhaust both stacks. Their depth limits differ, so those calls check the trap and the fuel budget. The `i32` and `i64` invocations also run with each exported function in isolation and through the one-shot module path.
+The test covers 793 module directives from 60 scripts. It checks 20,425 returns, 149 additional calls and 2,308 traps with exact Wasmtime fuel. It compares scalar result bits exactly, except where the script specifies a NaN class. There it checks both engines against that class. Table and typed select scripts also check reference nullability and externref identity. Both `table_copy.wast` and `table_init.wast` register a library and link the subsequent modules in each engine. Five more recursive calls exhaust both stacks. Their depth limits differ, so those calls check the trap and the fuel budget. The `i32` and `i64` invocations also run with each exported function in isolation and through the one-shot module path.
 
-The test checks 1,234 invalid modules and 885 malformed inputs. Both validators see every binary module. A module outside the supported profile can fail at decode time. Malformed text that cannot be encoded exercises the WAT parser only. The pinned counts prevent partial input from silently passing.
+The test checks 1,301 invalid modules and 885 malformed inputs. Both validators see every binary module. A module outside the supported profile can fail at decode time. Malformed text that cannot be encoded exercises the WAT parser only. The pinned counts prevent partial input from silently passing.
 
 The regular suite also compares both ring filters and three tenant filters across complete 64 KiB images, the SIMD increment filter, invalid access, fuel exhaustion, the typed plugin resource boundary and WasmFX continuations. Keep both Wasmi and Wasmtime while other programs depend on their broader language support.
 

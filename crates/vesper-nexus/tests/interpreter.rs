@@ -1091,15 +1091,37 @@ struct ScriptModule<'a> {
 
 impl<'a> ScriptModule<'a> {
     fn new(engine: &Engine, text: &'a str, isolate: bool) -> Self {
+        Self::linked(engine, text, isolate, None)
+    }
+
+    fn linked(
+        engine: &Engine,
+        text: &'a str,
+        isolate: bool,
+        provider: Option<(&str, &[u8])>,
+    ) -> Self {
         const EXPORT: &str = "(func (export \"";
         let bytes = wat::parse_str(format!("({text}")).unwrap();
         let module = Module::new(engine, &bytes).unwrap();
         let mut store = Store::new(engine, ());
         store.set_fuel(BUDGET).unwrap();
-        let oracle = Instance::new(&mut store, &module, &[]).unwrap();
         let mut memory = image(text);
-        let instance = wasm_open_core(&bytes, &mut memory, BUDGET)
-            .unwrap_or_else(|status| panic!("open failed {status}: {text}"));
+        let (oracle, instance) = if let Some((name, library)) = provider {
+            let exports = Module::new(engine, library).unwrap();
+            let source = Instance::new(&mut store, &exports, &[]).unwrap();
+            let mut linker = wasmtime::Linker::new(engine);
+            linker.instance(&mut store, name, source).unwrap();
+            (
+                linker.instantiate(&mut store, &module).unwrap(),
+                wasm_link_core(&bytes, name, library, &mut memory, BUDGET),
+            )
+        } else {
+            (
+                Instance::new(&mut store, &module, &[]).unwrap(),
+                wasm_open_core(&bytes, &mut memory, BUDGET),
+            )
+        };
+        let instance = instance.unwrap_or_else(|status| panic!("open failed {status}: {text}"));
         let mut isolated = HashMap::new();
         if isolate {
             for line in text.lines().map(str::trim) {
@@ -1376,11 +1398,122 @@ fn passive_elements_drop_per_instance_and_validate_before_writes() {
 }
 
 #[test]
+fn linked_guest_functions_have_private_indices_and_structural_import_types() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    const NAME: &str = "math";
+    let provider = wat::parse_str(
+        r#"(module
+           (func $helper (param i32) (result i32) (local i32)
+             (local.set 1 (i32.add (local.get 0) (i32.const 3)))
+             (if (result i32) (local.get 0) (then (local.get 1)) (else (i32.const 17))))
+           (func (export "shift") (param i32) (result i32) local.get 0 call $helper)
+           (func (export "both") (param i32 i64) (result i64 i32)
+             local.get 1 local.get 0 call $helper))"#,
+    )
+    .unwrap();
+    let mut module = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "math" "both" (func $both (param i32 i64) (result i64 i32)))
+          (import "math" "shift" (func $shift (param i32) (result i32)))
+          (export "reexport" (func $both))
+          (table funcref (elem $shift))
+          (func (export "run") (param i32) (result i32)
+            local.get 0 call $shift i32.const 0 call_indirect (param i32) (result i32)))"#,
+        false,
+        Some((NAME, &provider)),
+    );
+    for line in [
+        r#"(invoke "run" (i32.const 5)) (i32.const 11))"#,
+        r#"(invoke "run" (i32.const 0)) (i32.const 20))"#,
+        r#"(invoke "reexport" (i32.const 7) (i64.const 8)) (i64.const 8) (i32.const 10))"#,
+    ] {
+        module.action(&mut literals, RETURN, line);
+    }
+    for (text, status) in [
+        (
+            r#"(module (import "other" "shift" (func (param i32) (result i32))))"#,
+            LINK_ERROR,
+        ),
+        (
+            r#"(module (import "math" "helper" (func (param i32) (result i32))))"#,
+            LINK_ERROR,
+        ),
+        (
+            r#"(module (import "math" "shift" (func (param f32) (result i32))))"#,
+            LINK_ERROR,
+        ),
+        (
+            r#"(module (import "math" "both" (func (param i32 i64) (result i32 i64))))"#,
+            LINK_ERROR,
+        ),
+        ("(module (func call 1))", INVALID),
+        ("(module (table funcref (elem 0)))", INVALID),
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        assert_eq!(
+            wasm_link_core(&bytes, NAME, &provider, &mut [], BUDGET).err(),
+            Some(status),
+            "{text}"
+        );
+    }
+    let stateful = wat::parse_str("(module (memory 1))").unwrap();
+    let empty = wat::parse_str("(module)").unwrap();
+    assert_eq!(
+        wasm_link_core(&empty, NAME, &stateful, &mut [], BUDGET).err(),
+        Some(LINK_ERROR)
+    );
+}
+
+#[test]
+fn default_array_initializers_retain_identity_and_length() {
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (type $a (array i32))
+          (table 3 arrayref)
+          (elem (i32.const 0) arrayref (item (array.new_default $a (i32.const 5)))
+                                    (item (array.new_default $a (i32.const 5))))
+          (func (export "same") (param i32) (result i32)
+             (ref.eq (table.get (i32.const 0)) (table.get (local.get 0))))
+          (func (export "size") (param i32) (result i32)
+             (array.len (table.get (local.get 0)))))"#,
+        false,
+    );
+    for line in [
+        r#"(invoke "same" (i32.const 0)) (i32.const 1))"#,
+        r#"(invoke "same" (i32.const 1)) (i32.const 0))"#,
+        r#"(invoke "same" (i32.const 2)) (i32.const 0))"#,
+        r#"(invoke "size" (i32.const 0)) (i32.const 5))"#,
+    ] {
+        module.action(&mut literals, RETURN, line);
+    }
+    let run = wasm_invoke(
+        &mut module.instance,
+        "size",
+        &[2],
+        &mut [],
+        BUDGET,
+        &mut [0],
+    );
+    assert_eq!(run.status, NULL_REFERENCE);
+}
+
+#[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 58] = [
+    const FILES: [(&str, usize, usize, usize, usize); 60] = [
+        ("bulk-memory/table_init.wast", 41, 683, 67, 0),
+        ("bulk-memory/table_copy.wast", 52, 1675, 0, 0),
         ("bulk-memory/bulk.wast", 13, 104, 0, 0),
         ("table_size.wast", 1, 36, 2, 0),
         ("table_get.wast", 1, 10, 5, 0),
@@ -1442,6 +1575,7 @@ fn upstream_scalar_actions() {
     ];
     const DIRECTIVE: &str = "\n(";
     const MODULE: &str = "module";
+    const REGISTER: &str = "register";
     const INVALID_MODULE: &str = "assert_invalid";
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
     let mut literals = Literals {
@@ -1454,6 +1588,7 @@ fn upstream_scalar_actions() {
             .unwrap()
             .replace("(assert_return ", "\n(assert_return ");
         let mut current = None;
+        let mut provider: Option<(&str, Vec<u8>)> = None;
         let mut counts = (0, 0, 0, 0);
         for directive in source.strip_prefix('(').unwrap_or(&source).split(DIRECTIVE) {
             let text = directive.trim();
@@ -1464,8 +1599,26 @@ fn upstream_scalar_actions() {
             match kind {
                 MODULE => {
                     let isolate = matches!(file, "i32.wast" | "i64.wast");
-                    current = Some(ScriptModule::new(&literals.engine, text, isolate));
+                    let library = provider
+                        .as_ref()
+                        .map(|(name, bytes)| (*name, bytes.as_slice()));
+                    current = Some(ScriptModule::linked(
+                        &literals.engine,
+                        text,
+                        isolate,
+                        library,
+                    ));
                     counts.0 += 1;
+                }
+                REGISTER => {
+                    let name = rest
+                        .trim()
+                        .strip_prefix('"')
+                        .unwrap()
+                        .strip_suffix("\")")
+                        .unwrap();
+                    assert!(provider.is_none());
+                    provider = Some((name, current.as_ref().unwrap().bytes.clone()));
                 }
                 INVALID_MODULE | MALFORMED => {
                     rejection(&literals.engine, kind, rest);

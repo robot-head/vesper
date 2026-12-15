@@ -4,7 +4,7 @@ use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::binary::{
     I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
     NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
-    BAD_SIGNATURE, FUNCREF
+    BAD_SIGNATURE, FUNCREF, ARRAYREF
 };
 use self::module::{
     Module, function_at, NO_START, initialize, MULTI_RESULT, Table, table_at, MAX_ELEMENTS
@@ -20,7 +20,7 @@ use self::ops::{
     F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, REF_FUNC, CONT_NEW,
     SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
     CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET,
-    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP
+    TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX
 };
 
 const ENTRY_COST: u64 = 1;
@@ -657,13 +657,12 @@ fn run(
 ) -> u64 eff [Fail[u64]] {
     let entry = function_at(in module, module.entry);
     let sig = entry.signature;
-    // Raw host words cannot name guest functions. Only null may enter
-    // through a funcref parameter. Externrefs are opaque host identifiers.
+    // Raw host words cannot name guest functions or arrays.
+    // Externrefs are opaque host identifiers.
     if !timer.paused && timer.phase != START_ONLY {
         for i in 0..sig.arity {
-            if module.locals.try_get(entry.base +% i).unwrap_or(EMPTY) == FUNCREF
-                && args.try_get(i).unwrap_or(0) != 0
-            {
+            let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
+            if (kind == FUNCREF || kind == ARRAYREF) && args.try_get(i).unwrap_or(0) != 0 {
                 return Fail::raise(LINK_ERROR);
             }
         }
@@ -806,6 +805,16 @@ fn run(
             || op == REF_NULL
         {
             vm.stack.push(inst.arg);
+        } else if op == REF_EQ {
+            let right = pop(inout vm.stack);
+            let left = pop(inout vm.stack);
+            vm.stack.push(if left == right { 1 } else { 0 });
+        } else if op == GC_PREFIX {
+            let value = pop(inout vm.stack);
+            if value == 0 {
+                return Fail::raise(NULL_REFERENCE);
+            }
+            vm.stack.push(value & U32_MAX_U64);
         } else if op == REF_IS_NULL {
             let value = pop(inout vm.stack);
             vm.stack.push(if value == 0 { 1 } else { 0 });
