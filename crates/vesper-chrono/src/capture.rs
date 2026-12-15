@@ -272,6 +272,25 @@ pub struct CapturedTrace {
     pub exit_code: Option<i32>,
 }
 
+const BAD_RING_SIZE: CaptureError = CaptureError::InvalidConfig("ring sizes must be powers of two");
+
+/// Trace a child using Vesper for device selection, ring validation and
+/// perf capture. Discovery errors take precedence over invalid page counts.
+#[cfg(vesper_perf)]
+pub fn capture_command_vesper(
+    root: &Path,
+    program: &str,
+    args: &[&str],
+    config: CaptureConfig,
+) -> Result<CapturedTrace, CaptureError> {
+    let probe = probe_vesper(root)?;
+    if !crate::port::vesper::chrono_capture_pages(config.data_pages as u64, config.aux_pages as u64)
+    {
+        return Err(BAD_RING_SIZE);
+    }
+    linux_vesper::capture(&probe, program, args, config)
+}
+
 /// Trace `program args...` from its `exec` to its exit.
 pub fn capture_command(
     root: &Path,
@@ -281,9 +300,7 @@ pub fn capture_command(
 ) -> Result<CapturedTrace, CaptureError> {
     let probe = probe(root)?;
     if !config.data_pages.is_power_of_two() || !config.aux_pages.is_power_of_two() {
-        return Err(CaptureError::InvalidConfig(
-            "ring sizes must be powers of two",
-        ));
+        return Err(BAD_RING_SIZE);
     }
     #[cfg(vesper_perf)]
     {
