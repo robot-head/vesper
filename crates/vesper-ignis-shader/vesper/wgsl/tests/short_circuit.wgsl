@@ -32,8 +32,9 @@ fn short_circuit() {
         if round == 1u {
             continue;
         }
+        let increment = next;
         loop {
-            counts[3u] += next;
+            counts[3u] += increment;
             break;
         }
         continuing {

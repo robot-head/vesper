@@ -184,11 +184,22 @@ fn compiled_interface_matches_naga() {
         "@compute @workgroup_size(0) fn main() {}",
         "@compute @workgroup_size(1) fn main() { let i = missing; }",
     ] {
-        assert!(oracle::compile_wgsl(source, "main").is_err());
+        assert!(oracle::compile_wgsl(source, "main").is_err(), "{source}");
         let module = wgsl::wgsl_compile(source.as_bytes());
         assert!(module.as_ref().binary().as_slice().is_empty());
         assert!(module.as_ref().layout().as_slice().is_empty());
         assert!(module.as_ref().error_offset() <= source.len() as u64);
+    }
+    // WGSL forbids accessing a declaration bypassed by continue.
+    // Naga accepts this input, so check the language rule separately.
+    {
+        let bypassed = "@compute @workgroup_size(1) fn main() {
+            var i = 0u;
+            loop { if i == 1u { continue; } let late = i > 2u; continuing { i++; break if late; } }
+        }";
+        let module = wgsl::wgsl_compile(bypassed.as_bytes());
+        assert!(module.as_ref().binary().as_slice().is_empty());
+        assert!(module.as_ref().layout().as_slice().is_empty());
     }
     assert_eq!(wgsl::live_allocations(), before);
 }
