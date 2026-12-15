@@ -12,6 +12,12 @@ filename and the final artifact check. The host supplies TCP and system
 clock samples. Vesper formats the samples and checks the signed timestamps.
 Rust adapts the authenticated custom metadata to the public API.
 
+When a target path needs authorization, Vesper returns the signed metadata
+checkpoint and path from one verification pass. A rejected path can still
+carry a valid prefix. The host retains the independent checkpoint operation
+for early refusals and already staged bytes. Final verification samples the
+clock again after download and checks the actual artifact.
+
 `network::vesper::verify_local(&request)` accepts a borrowed `LocalRequest`.
 It uses the same Vesper update plan against a private copy of the local
 metadata and target directories. The host snapshots both trees. Vesper

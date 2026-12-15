@@ -502,7 +502,6 @@ fn run_update(
             _ => "invalid delegation metadata",
         });
     }
-    *progress = Some(checkpoint_at(&sample)?);
     let refusal = |at: &str, data: Option<&[u8]>, fallback: &str| {
         let reason = binding::tuf_target_diagnostic(
             bootstrap,
@@ -530,9 +529,11 @@ fn run_update(
         }
     };
     let bytes = if let Some(bytes) = staged_bytes {
+        *progress = Some(checkpoint_at(&sample)?);
         bytes
     } else {
-        let path = binding::tuf_artifact_path(
+        let mut prefix = Vec::new();
+        let path = binding::tuf_artifact_plan(
             bootstrap,
             &stamp,
             &snapshot,
@@ -550,7 +551,17 @@ fn run_update(
             // Signed length has a per-file bound. The transport additionally
             // enforces the aggregate download budget, as in the staged client.
             limits.target_bytes,
+            true,
+            &mut prefix,
         );
+        // A lookup can fail before reaching signed metadata. Recover the
+        // same shorter prefix as the independent checkpoint operation.
+        *progress = Some(if prefix.is_empty() {
+            checkpoint_at(&sample)?
+        } else {
+            crate::Checkpoint::from_json(&prefix, limits)?
+        });
+        drop(prefix);
         if path.is_empty() {
             return Err(refusal(&sample, None, "TUF target authorization failed"));
         }
