@@ -14,6 +14,12 @@ pub copy enum Fixture {
     Console,
     Tx,
     TxEvents,
+    PackedTx,
+    PackedHint,
+    PackedDuplicate,
+    PackedMisaligned,
+    PackedIncomplete,
+    PackedBlock,
     TxIndirect,
     TxNested,
     TxTableLoop,
@@ -426,7 +432,7 @@ fn mmio_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
     match step {
         1 => data == 0xa5a5a5a574726976,
         2 => data == 0xa5a5a5a500000003,
-        4 => data == 0xa5a5a5a500000149,
+        4 => data == 0xa5a5a5a50000014d,
         10 => data == 0xa5a5a5a50000000b,
         12 => data == 0xa5a5a5a50000000f,
         13 => data == 0xa5a5a5a500000080,
@@ -730,6 +736,115 @@ fn indirect_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     (0, 0)
 }
 
+// Three slots, with the first two forming a direct chain. The next
+// notification completes an indirect and a direct chain as one batch
+// straddling the wrap. A final batch returns the ring to its first lap.
+const PACKED_READY: u32 = 13;
+const PACKED_NOTIFY: u32 = 14;
+const PACKED_HALT: u32 = 21;
+const EVENT_GUARD: u64 = 0x1234567800000000;
+
+fn packed_prepare(in h: Driver) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    put(ram, 0x3000, 0x9000);
+    put(ram, 0x3008, 0x0081000000000002);
+    put(ram, 0x3010, 0x9002);
+    put(ram, 0x3018, 0x0080000200000001);
+    put(ram, 0x3020, 0xe000);
+    put(ram, 0x3028, 0x0084000100000020);
+    put(ram, 0x4000, 0x00028002);
+    put(ram, 0x5000, EVENT_GUARD +% 0xffffffff);
+    put(ram, 0xe000, 0x9003);
+    put(ram, 0xe008, 1);
+    put(ram, 0xe010, 0x9004);
+    put(ram, 0xe018, 1);
+    match h.fixture {
+        Fixture::PackedDuplicate => put(ram, 0x3028, 0x0084000200000020),
+        Fixture::PackedIncomplete => put(ram, 0x3018, 0x0000000200000001),
+        _ => (),
+    }
+}
+
+fn packed_reply(in h: Driver, step: u32) -> bool eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    let data = word(h.area, 40);
+    match step {
+        15 =>
+            word(ram, 0x3000) == 0
+                && word(ram, 0x3008) == 0x8080000200000000
+                && word(ram, 0x3018) == 0x0080000200000001
+                && word(ram, 0x3028) == 0x0084000100000020
+                && word(ram, 0x5000) == EVENT_GUARD,
+        16 | 21 => data == 0xa5a5a5a500000000,
+        17 =>
+            word(ram, 0x3020) == 0
+                && word(ram, 0x3028) == 0x8080000000000000
+                && word(ram, 0x3008) == 0x8000000000000002,
+        18 => data == 0xa5a5a5a500000001,
+        20 =>
+            word(ram, 0x3010) == 0
+                && word(ram, 0x3018) == 0x0000000200000000
+                && word(ram, 0x3028) == 0x8000000200000001,
+        _ => true,
+    }
+}
+
+fn packed_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    if step < PACKED_NOTIFY {
+        let result = event_trace(in h, step);
+        if step == 3 {
+            put(h.area, 40, 0x30000000);
+        } else if step == 5 {
+            put(h.area, 40, 0x4d);
+        } else if step == 9 {
+            put(h.area, 40, 3);
+        } else if step == 11 && h.fixture == Fixture::PackedMisaligned {
+            put(h.area, 40, 0x4002);
+        }
+        return result;
+    }
+    if !packed_reply(in h, step) {
+        return (-1, EIO);
+    }
+    if step == PACKED_HALT {
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    let ram = h.code;
+    if step == PACKED_NOTIFY {
+        packed_prepare(in h);
+    } else if step == 16 {
+        put(ram, 0x3000, 0x9000);
+        put(ram, 0x3008, 0x8000000000000002);
+    } else if step == 19 {
+        put(ram, 0x3010, 0x9002);
+        put(ram, 0x3018, 0x8000000100000001);
+        put(ram, 0x3020, 0x9003);
+        put(ram, 0x3028, 0x8000000200000001);
+        put(ram, 0x4000, 0x10000);
+    }
+    let (offset, access, data): (u64, u64, u64) = match step {
+        14 => (
+            0x50,
+            MMIO_WRITE,
+            match h.fixture {
+                Fixture::PackedHint => 0x80030001,
+                Fixture::PackedDuplicate => 1,
+                _ => 0x80020001,
+            }
+        ),
+        16 => (0x50, MMIO_WRITE, 0x10001),
+        18 => (0x64, MMIO_WRITE, 1),
+        19 => (0x50, MMIO_WRITE, 0x80000001),
+        _ => (0x60, MMIO_READ, MMIO_POISON),
+    };
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0000000 +% offset);
+    put(h.area, 40, data);
+    put(h.area, 48, access);
+    (0, 0)
+}
+
 // Four-entry disk queue. The read after the write scatters the response
 // across two buffers. Carry the available index past one ring wrap.
 const BLOCK_NOTIFY: u32 = 16;
@@ -888,6 +1003,56 @@ fn disk_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
     put(h.area, 32, 0xf0001000 +% offset);
     put(h.area, 40, data);
     put(h.area, 48, access);
+    (0, 0)
+}
+
+// Packed indirect block read with a writable payload and status byte.
+const PACKED_BLOCK_HALT: u32 = 17;
+
+fn packed_block_trace(in h: Driver, step: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
+    let ram = h.code;
+    if step < BLOCK_NOTIFY {
+        let result = disk_trace(in h, step);
+        if step == 6 {
+            put(h.area, 40, 5);
+        } else if step == 8 {
+            put(h.area, 40, 0x10000240);
+        }
+        return result;
+    }
+    if step == PACKED_BLOCK_HALT {
+        if word(ram, 0x3000) != 0
+            || word(ram, 0x3008) != 0x8082000300000201
+            || word(ram, 0x5000) != EVENT_GUARD
+            || word(ram, 0xa000) != 0x5a5a5a5a5a5a5a5a
+            || word(ram, 0xa1f8) != 0x5a5a5a5a5a5a5a5a
+            || word(ram, 0xb000) != 0
+        {
+            return (-1, EIO);
+        }
+        put(h.area, 8, 5);
+        return (0, 0);
+    }
+    put(ram, 0x3000, 0xe000);
+    put(ram, 0x3008, 0x0084000300000030);
+    put(ram, 0x3018, 0);
+    put(ram, 0x4000, 0);
+    put(ram, 0x5000, EVENT_GUARD +% 0xffffffff);
+    put(ram, 0x9000, 0);
+    put(ram, 0x9008, 0);
+    put(ram, 0xa000, 0);
+    put(ram, 0xa1f8, 0);
+    put(ram, 0xb000, 0xff);
+    put(ram, 0xe000, 0x9000);
+    put(ram, 0xe008, 16);
+    put(ram, 0xe010, 0xa000);
+    put(ram, 0xe018, 0x0002000000000200);
+    put(ram, 0xe020, 0xb000);
+    put(ram, 0xe028, 0x0002000000000001);
+    put(h.area, 8, 6);
+    put(h.area, 32, 0xf0001050);
+    put(h.area, 40, 0);
+    put(h.area, 48, MMIO_WRITE);
     (0, 0)
 }
 
@@ -1344,6 +1509,12 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         | Fixture::TxTableLoop
         | Fixture::TxTableOutside
         | Fixture::TxIndirectUnnegotiated => return indirect_trace(in h, index -% IO_RUN),
+        Fixture::PackedTx
+        | Fixture::PackedHint
+        | Fixture::PackedDuplicate
+        | Fixture::PackedMisaligned
+        | Fixture::PackedIncomplete => return packed_trace(in h, index -% IO_RUN),
+        Fixture::PackedBlock => return packed_block_trace(in h, index -% IO_RUN),
         Fixture::TxEvents => return event_trace(in h, index -% IO_RUN),
         Fixture::Tx
         | Fixture::TxResetUnnegotiated
@@ -1608,6 +1779,11 @@ pub fn save_devices(inout h.{ok, fixture, devices}: Driver, sink report: DeviceR
                 && report.network_bus.chains_completed == 6,
         Fixture::SocketPacket => report.vsock.messages_rx == 1 && report.vsock.messages_tx == 1,
         Fixture::SocketStream => report.vsock_bus.chains_completed == 8,
+        Fixture::PackedTx =>
+            report.console_bus.chains_completed == 5
+                && report.console_bus.interrupts == 1
+                && report.console_bus.interrupts_suppressed == 2,
+        Fixture::PackedBlock => report.block_bus.chains_completed == 1 && report.block.reads == 1,
         Fixture::TxIndirect => report.console_bus.chains_completed == 2,
         Fixture::Tx => report.console_bus.chains_completed == 3,
         Fixture::TxEvents =>
@@ -1647,6 +1823,16 @@ pub fn complete(in h: Driver, status: i64) -> bool {
             h.calls == IO_RUN +% BLOCK_HALT && status == 0 && h.output.try_get(0) == Option::None,
         Fixture::BlockIndirect => h.calls == IO_RUN +% BLOCK_HALT && status == 0,
         Fixture::BlockTableAlias => h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,
+        Fixture::PackedBlock => h.calls == IO_RUN +% PACKED_BLOCK_HALT && status == 0,
+        Fixture::PackedTx =>
+            h.calls == IO_RUN +% PACKED_HALT
+                && status == 0
+                && h.output.as_slice().eq(in "abcdeabcd".as_bytes()),
+        Fixture::PackedMisaligned => h.calls == IO_RUN +% PACKED_READY && status == 1,
+        Fixture::PackedHint | Fixture::PackedDuplicate | Fixture::PackedIncomplete =>
+            h.calls == IO_RUN +% PACKED_NOTIFY
+                && status == 1
+                && h.output.try_get(0) == Option::None,
         Fixture::BlockAbsent => h.calls == IO_RUN && status == 1,
         Fixture::BlockMissingStatus | Fixture::BlockTableWrite =>
             h.calls == IO_RUN +% BLOCK_NOTIFY && status == 1,

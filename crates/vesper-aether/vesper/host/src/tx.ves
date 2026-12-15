@@ -1,12 +1,18 @@
-// Single-vCPU split ring. KVM has stopped this vCPU, so guest RAM
+// Single-vCPU split and packed rings. KVM has stopped this vCPU, so guest RAM
 // stays stable throughout validation, payload copy and used publication.
+use super::packed::{
+    packed_index, packed_advance, packed_publish, packed_interrupt, PACKED_EVENT_BYTES,
+    PACKED_EVENT_ALIGN
+};
 use super::disk::{Disk, request};
 use super::nic::{Nic, pending, loopback, receive};
 use super::socket::{Socket, socket_pending, socket_tx, socket_rx, socket_full};
-use @vesper/aether-mmio::{MmioQueue, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER};
+use @vesper/aether-mmio::{
+    MmioQueue, MMIO_F_EVENT_IDX, MMIO_F_INDIRECT_DESC, MMIO_F_IN_ORDER, MMIO_F_RING_PACKED
+};
 use @vesper/aether-virtqueue::{
-    vq_split_walk, VqFault, VQ_FLAG_INDIRECT, VQ_LOW_SHIFT, VQ_TAIL_OFFSET, VQ_LENGTH_MASK,
-    VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
+    vq_split_walk, vq_packed_walk, VqFault, VQ_HIGH_SHIFT, VQ_FLAG_INDIRECT, VQ_LOW_SHIFT,
+    VQ_TAIL_OFFSET, VQ_LENGTH_MASK, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
 };
 
 pub const MAX_TRANSFER: u64 = 1048576;
@@ -28,15 +34,16 @@ const DIRECT_ONLY: u64 = 0;
 const TABLE_PRESENT: u64 = 1;
 const REGION_WORDS: u64 = 3;
 
-// Split NOTIFICATION_DATA encodes next_idx + 1 for the walk. Preserve
-// the bound when a TX kick services a previously posted RX queue.
-pub copy struct SplitCursor {
+// The walk uses a one-based notification hint. Preserve the bound when
+// a TX kick services a previously posted RX queue. The used position
+// counts chains modulo 65536 (split) or slots modulo 2 * size (packed).
+pub copy struct QueueCursor {
     pub used: u64,
     pub hint: u64,
 }
 
-pub fn initial_cursor() -> SplitCursor {
-    SplitCursor { used: 0, hint: NO_HINT }
+pub fn initial_cursor() -> QueueCursor {
+    QueueCursor { used: 0, hint: NO_HINT }
 }
 
 pub struct Backends {
@@ -60,7 +67,7 @@ enum Capture: _ {
     Indirect = 1,
     Buffers = 2,
     Writable = 4,
-    Indices = 6,
+    DescriptorsOrSlots = 6,
 }
 
 fn area_valid(base: u64, length: u64, align: u64, limit: u64) -> bool {
@@ -71,25 +78,36 @@ fn separate(a: u64, na: u64, b: u64, nb: u64) -> bool {
     a +% na <= b || b +% nb <= a
 }
 
-fn available_bytes(n: u64) -> u64 {
+fn available_bytes(n: u64, packed: bool) -> u64 {
+    if packed {
+        return PACKED_EVENT_BYTES;
+    }
     RING_HEADER +% n *% AVAIL_STRIDE +% EVENT_BYTES
 }
 
-fn used_bytes(n: u64) -> u64 {
+fn used_bytes(n: u64, packed: bool) -> u64 {
+    if packed {
+        return PACKED_EVENT_BYTES;
+    }
     RING_HEADER +% n *% USED_STRIDE +% EVENT_BYTES
 }
 
 // Reserve both event fields even when the guest declines EVENT_IDX.
-pub fn valid_layout(q: MmioQueue, capacity: u64) -> bool {
+pub fn valid_layout(q: MmioQueue, capacity: u64, packed: bool) -> bool {
+    let driver_align = if packed {
+        PACKED_EVENT_ALIGN
+    } else {
+        DRIVER_ALIGN
+    };
     let n = widen_u64(q.num);
     let descriptors = n *% VQ_DESCRIPTOR_BYTES;
-    let available = available_bytes(n);
-    let used = used_bytes(n);
+    let available = available_bytes(n, packed);
+    let used = used_bytes(n, packed);
     n != 0
         && q.num <= q.max
-        && (n & (n -% 1)) == 0
+        && (packed || (n & (n -% 1)) == 0)
         && area_valid(q.desc, descriptors, VQ_DESCRIPTOR_BYTES, capacity)
-        && area_valid(q.driver, available, DRIVER_ALIGN, capacity)
+        && area_valid(q.driver, available, driver_align, capacity)
         && area_valid(q.device, used, DEVICE_ALIGN, capacity)
         && separate(q.desc, descriptors, q.driver, available)
         && separate(q.desc, descriptors, q.device, used)
@@ -102,6 +120,7 @@ copy struct Chain {
     reply: u64,
     reply_end: u64,
     head: u64,
+    slots: u64,
     first_write: u64,
     end_write: u64,
 }
@@ -129,6 +148,7 @@ fn read_chain(
     base: u64,
     capacity: u64,
     q: MmioQueue,
+    packed: bool,
     in capture: Slice[u64],
     inout busy: Slice[u8],
     inout batch: Batch,
@@ -137,7 +157,7 @@ fn read_chain(
     let n = widen_u64(q.num);
     let writable = capture.try_get(Capture::Writable).unwrap_or(0);
     let buffers = capture.try_get(Capture::Buffers).unwrap_or(0);
-    let count = capture.try_get(Capture::Indices).unwrap_or(0);
+    let count = capture.try_get(Capture::DescriptorsOrSlots).unwrap_or(0);
     let head = capture.try_get(Capture::Head).unwrap_or(n);
     let wants_reply = kind == QueueKind::DiskIo
         || kind == QueueKind::NetRx
@@ -166,12 +186,14 @@ fn read_chain(
     let first_write = batch.writes.len();
     let reply = batch.response.len();
     let mut reply_end = reply;
-    for i in 0..count {
-        let index = capture.try_get(indices +% i).unwrap_or(n);
-        if index >= n {
-            return false;
+    if !packed {
+        for i in 0..count {
+            let index = capture.try_get(indices +% i).unwrap_or(n);
+            if index >= n {
+                return false;
+            }
+            busy.try_set(n +% index, 1);
         }
-        busy.try_set(n +% index, 1);
     }
     for i in 0..buffers {
         let row = VQ_HEADER +% i *% VQ_BUFFER_WORDS;
@@ -187,7 +209,7 @@ fn read_chain(
         }
         if capture.try_get(row +% BUFFER_DIRECTION) == Option::Some(1) {
             // A device response must not overwrite a ring table.
-            if !outside_ring(q, gpa, size) {
+            if !outside_ring(q, packed, gpa, size) {
                 return false;
             }
             let start = reply_end;
@@ -208,19 +230,20 @@ fn read_chain(
         reply,
         reply_end,
         head,
+        slots: if packed { count } else { 1 },
         first_write,
         end_write: batch.writes.len()
     });
     true
 }
 
-fn valid_table(q: MmioQueue, capacity: u64, gpa: u64, bytes: u64) -> bool {
+fn valid_table(q: MmioQueue, capacity: u64, packed: bool, gpa: u64, bytes: u64) -> bool {
     bytes != 0
         && bytes % VQ_DESCRIPTOR_BYTES == 0
         && bytes <= widen_u64(q.num) *% VQ_DESCRIPTOR_BYTES
         && gpa < capacity
         && bytes <= capacity -% gpa
-        && outside_ring(q, gpa, bytes)
+        && outside_ring(q, packed, gpa, bytes)
 }
 
 // The direct pass locates the active head. Only a negotiated indirect
@@ -231,6 +254,7 @@ fn snapshot_table(
     base: u64,
     capacity: u64,
     q: MmioQueue,
+    packed: bool,
     head: u64,
     inout mem: ChunkSeq[u8],
     inout tables: ChunkSeq[Table]
@@ -243,12 +267,13 @@ fn snapshot_table(
     let gpa = mem.try_read_u64_le(offset).unwrap_or(capacity);
     let tail = mem.try_read_u64_le(offset +% VQ_TAIL_OFFSET).unwrap_or(0);
     let bytes = tail & VQ_LENGTH_MASK;
-    if (wrapping_shr_u64(tail, VQ_LOW_SHIFT) & VQ_FLAG_INDIRECT) == 0
-        || !valid_table(q, capacity, gpa, bytes)
+    let shift = if packed { VQ_HIGH_SHIFT } else { VQ_LOW_SHIFT };
+    if (wrapping_shr_u64(tail, shift) & VQ_FLAG_INDIRECT) == 0
+        || !valid_table(q, capacity, packed, gpa, bytes)
     {
         return false;
     }
-    let at = n *% VQ_DESCRIPTOR_BYTES +% available_bytes(n);
+    let at = n *% VQ_DESCRIPTOR_BYTES +% available_bytes(n, packed);
     mem.resize(at +% bytes, 0);
     KvmHost::bcopy(base +% gpa, inout mem[at..at +% bytes]);
     mem.try_write_u64_le(offset, at);
@@ -269,14 +294,26 @@ fn disjoint_tables(in batch: Batch) -> bool {
     true
 }
 
-fn outside_ring(q: MmioQueue, gpa: u64, bytes: u64) -> bool {
+fn outside_ring(q: MmioQueue, packed: bool, gpa: u64, bytes: u64) -> bool {
     let n = widen_u64(q.num);
     separate(gpa, bytes, q.desc, n *% VQ_DESCRIPTOR_BYTES)
-        && separate(gpa, bytes, q.driver, available_bytes(n))
-        && separate(gpa, bytes, q.device, used_bytes(n))
+        && separate(gpa, bytes, q.driver, available_bytes(n, packed))
+        && separate(gpa, bytes, q.device, used_bytes(n, packed))
 }
 
-fn publish(used: u64, n: u64, index: u64, entry: u64) eff [Ffi[KvmHost]] {
+copy struct Used {
+    id: u64,
+    written: u64,
+}
+
+fn publish(base: u64, q: MmioQueue, packed: bool, index: u64, result: Used) eff [Ffi[KvmHost]] {
+    let n = widen_u64(q.num);
+    if packed {
+        packed_publish(base, q, packed_advance(index, 0, n), result.id, result.written);
+        return;
+    }
+    let used = base +% q.device;
+    let entry = result.id | wrapping_shl_u64(result.written, USED_LENGTH_SHIFT);
     let slot = index & (n -% 1);
     let _ = KvmHost::store(used +% RING_HEADER +% slot *% USED_STRIDE, in entry, USED_STRIDE);
 }
@@ -288,11 +325,12 @@ fn complete(
     q: MmioQueue,
     cursor: u64,
     in_order: bool,
+    packed: bool,
     inout batch: Batch,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
     kind: QueueKind
-) -> Option[u64] eff [Ffi[KvmHost]] {
+) -> Option[(u64, u64)] eff [Ffi[KvmHost]] {
     if kind == QueueKind::DiskIo {
         for chain in batch.chains.as_slice() {
             if !request(
@@ -306,10 +344,10 @@ fn complete(
     } else if kind == QueueKind::ConsoleTx {
         output.extend(in batch.bytes.as_slice());
     }
-    let used = base +% q.device;
+    let mut slots: u64 = 0;
     let mut count: u64 = 0;
     let mut first: u64 = 0;
-    let mut entry: u64 = 0;
+    let mut entry = Used { id: 0, written: 0 };
     for chain in batch.chains.as_slice() {
         let mut written = chain.reply_end -% chain.reply;
         if kind == QueueKind::NetTx {
@@ -358,19 +396,22 @@ fn complete(
         }
         // IN_ORDER writes just the last id/length at the first slot
         // of each batch. A partial reply closes its batch immediately.
-        entry = chain.head | wrapping_shl_u64(written, USED_LENGTH_SHIFT);
+        entry = Used { id: chain.head, written };
+        slots = slots +% chain.slots;
         count = count +% 1;
         if !in_order || written != chain.reply_end -% chain.reply {
-            publish(used, widen_u64(q.num), cursor +% first, entry);
-            first = count;
+            publish(base, q, packed, cursor +% first, entry);
+            first = slots;
         }
     }
-    if first < count {
-        publish(used, widen_u64(q.num), cursor +% first, entry);
+    if first < slots {
+        publish(base, q, packed, cursor +% first, entry);
     }
-    let next = (cursor +% count) & VQ_INDEX_MASK;
-    let _ = KvmHost::store(used +% RING_INDEX, in next, AVAIL_STRIDE);
-    Option::Some(count)
+    if !packed {
+        let next = (cursor +% count) & VQ_INDEX_MASK;
+        let _ = KvmHost::store(base +% q.device +% RING_INDEX, in next, AVAIL_STRIDE);
+    }
+    Option::Some((count, slots))
 }
 
 // One (guest address, local offset, length) record for contiguous RAM.
@@ -392,21 +433,22 @@ pub fn transmit(
     base: u64,
     capacity: u64,
     q: MmioQueue,
-    position: SplitCursor,
+    position: QueueCursor,
     features: u64,
     inout output: ChunkSeq[u8],
     inout backends: Backends,
     kind: QueueKind
-) -> Option[(u64, bool)] eff [Ffi[KvmHost]] {
+) -> Option[(u64, u64, bool)] eff [Ffi[KvmHost]] {
     let cursor = position.used;
-    if !valid_layout(q, capacity) {
+    let packed = (features & MMIO_F_RING_PACKED) != 0;
+    if !valid_layout(q, capacity, packed) {
         return Option::None;
     }
     // Pack the ring tables into one local snapshot. The walk checks
     // payload GPAs against the full RAM region.
     let n = widen_u64(q.num);
     let driver = n *% VQ_DESCRIPTOR_BYTES;
-    let end = driver +% available_bytes(n);
+    let end = driver +% available_bytes(n, packed);
     let mut mem = ChunkSeq::new[u8]();
     mem.resize(end, 0);
     KvmHost::bcopy(base +% q.desc, inout mem[0..driver]);
@@ -429,35 +471,73 @@ pub fn transmit(
     } else {
         MAX_TRANSFER -% output.len()
     };
+    let mut occupied: u64 = 0;
     for i in 0..n {
         let mut indirect = DIRECT_ONLY;
+        let start = if packed {
+            packed_advance(cursor, occupied, n)
+        } else {
+            0
+        };
+        let limit = remaining -% batch.bytes.len() -% batch.response.len();
         let mut walked = WALK_EMPTY;
         loop {
-            let result = vq_split_walk(
-                in mem.as_slice(),
-                in regions.as_slice(),
-                in busy.as_slice(),
-                0,
-                driver,
-                n,
-                (cursor +% i) & VQ_INDEX_MASK,
-                position.hint,
-                indirect,
-                n,
-                remaining -% batch.bytes.len() -% batch.response.len(),
-                n +% indirect,
-                inout capture.as_slice_mut()
-            );
+            let result = if packed {
+                vq_packed_walk(
+                    in mem.as_slice(),
+                    in regions.as_slice(),
+                    in busy.as_slice(),
+                    0,
+                    n,
+                    packed_index(start, n),
+                    if start < n { 1 } else { 0 },
+                    occupied,
+                    position.hint,
+                    indirect,
+                    n,
+                    limit,
+                    n +% indirect,
+                    inout capture.as_slice_mut()
+                )
+            } else {
+                vq_split_walk(
+                    in mem.as_slice(),
+                    in regions.as_slice(),
+                    in busy.as_slice(),
+                    0,
+                    driver,
+                    n,
+                    (cursor +% i) & VQ_INDEX_MASK,
+                    position.hint,
+                    indirect,
+                    n,
+                    limit,
+                    n +% indirect,
+                    inout capture.as_slice_mut()
+                )
+            };
             match result {
                 Result::Ok(value) => {
                     walked = value;
                     break;
                 },
                 Result::Err(VqFault::IndirectNotNegotiated) => {
-                    let head = capture.try_get(Capture::Head).unwrap_or(n);
+                    let head = if packed {
+                        packed_index(start, n)
+                    } else {
+                        capture.try_get(Capture::Head).unwrap_or(n)
+                    };
                     if indirect != DIRECT_ONLY
                         || (features & MMIO_F_INDIRECT_DESC) == 0
-                        || !snapshot_table(base, capacity, q, head, inout mem, inout batch.tables)
+                        || !snapshot_table(
+                            base,
+                            capacity,
+                            q,
+                            packed,
+                            head,
+                            inout mem,
+                            inout batch.tables
+                        )
                     {
                         return Option::None;
                     }
@@ -474,6 +554,7 @@ pub fn transmit(
                 base,
                 capacity,
                 q,
+                packed,
                 in capture.as_slice(),
                 inout busy.as_slice_mut(),
                 inout batch,
@@ -482,41 +563,62 @@ pub fn transmit(
         {
             return Option::None;
         }
+        if packed {
+            occupied = occupied +% capture.try_get(Capture::DescriptorsOrSlots).unwrap_or(n);
+        }
     }
     if !disjoint_tables(in batch) {
         return Option::None;
     }
     let in_order = (features & MMIO_F_IN_ORDER) != 0;
-    let count = if batch.chains.try_get(0) == Option::None {
-        0
+    let (count, slots) = if batch.chains.try_get(0) == Option::None {
+        (0, 0)
     } else {
-        match complete(base, q, cursor, in_order, inout batch, inout output, inout backends, kind) {
+        match complete(
+            base,
+            q,
+            cursor,
+            in_order,
+            packed,
+            inout batch,
+            inout output,
+            inout backends,
+            kind
+        ) {
             Option::Some(count) => count,
             Option::None => return Option::None,
         }
     };
-    if (features & MMIO_F_EVENT_IDX) != 0 {
-        let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
-        let next = (cursor +% count) & VQ_INDEX_MASK;
-        let at = base +% q.device +% used_bytes(n) -% EVENT_BYTES;
-        let _ = KvmHost::store(at, in next, EVENT_BYTES);
-        return Option::Some((count, need_event(widen_u64(event), next, count)));
+    let event_idx = (features & MMIO_F_EVENT_IDX) != 0;
+    if packed {
+        let zero: u64 = 0;
+        let _ = KvmHost::store(base +% q.device, in zero, PACKED_EVENT_BYTES);
+        let mode = mem.try_read_u16_le(driver +% EVENT_BYTES).unwrap_or(0);
+        let interrupt = packed_interrupt(cursor, slots, n, flags, mode, event_idx);
+        return Option::Some((count, packed_advance(cursor, slots, n), interrupt));
     }
-    Option::Some((count, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
+    let next = (cursor +% count) & VQ_INDEX_MASK;
+    if event_idx {
+        let event = mem.try_read_u16_le(end -% EVENT_BYTES).unwrap_or(0);
+        let at = base +% q.device +% used_bytes(n, packed) -% EVENT_BYTES;
+        let _ = KvmHost::store(at, in next, EVENT_BYTES);
+        return Option::Some((count, next, need_event(widen_u64(event), next, count)));
+    }
+    Option::Some((count, next, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
 }
 
 test {
     fn test_indirect_table_requires_complete_entries_outside_the_ring() -> bool {
         let q = MmioQueue { max: 128, num: 4, ready: true, desc: 0, driver: 64, device: 80 };
-        valid_table(q, 192, 128, 64)
-            && !valid_table(q, 192, 128, 0)
-            && !valid_table(q, 192, 128, 15)
-            && !valid_table(q, 208, 128, 80)
-            && !valid_table(q, 191, 128, 64)
-            && !valid_table(q, 192, 0xffffffffffffffff, 16)
-            && !valid_table(q, 192, 32, 16)
-            && !valid_table(q, 192, 64, 16)
-            && !valid_table(q, 192, 117, 16)
+        valid_table(q, 192, false, 128, 64)
+            && !valid_table(q, 192, false, 128, 0)
+            && !valid_table(q, 192, false, 128, 15)
+            && !valid_table(q, 208, false, 128, 80)
+            && !valid_table(q, 191, false, 128, 64)
+            && !valid_table(q, 192, false, 0xffffffffffffffff, 16)
+            && !valid_table(q, 192, false, 32, 16)
+            && !valid_table(q, 192, false, 64, 16)
+            && !valid_table(q, 192, false, 117, 16)
     }
 
     fn test_event_idx_handles_wrap_and_empty_batches() -> bool {
@@ -530,21 +632,35 @@ test {
             && !need_event(1, 1, 3)
     }
 
+    fn test_packed_events_use_two_disjoint_four_byte_areas() -> bool {
+        let mut q = MmioQueue { max: 128, num: 3, ready: true, desc: 0, driver: 48, device: 52 };
+        if !valid_layout(q, 56, true) || valid_layout(q, 55, true) || valid_layout(q, 56, false) {
+            return false;
+        }
+        q.device = 48;
+        if valid_layout(q, 56, true) {
+            return false;
+        }
+        q.device = 56;
+        q.driver = 50;
+        !valid_layout(q, 60, true)
+    }
+
     fn test_queue_areas_are_aligned_disjoint_and_in_ram() -> bool {
         let mut q = MmioQueue { max: 128, num: 4, ready: false, desc: 0, driver: 64, device: 80 };
-        if !valid_layout(q, 118) || valid_layout(q, 117) {
+        if !valid_layout(q, 118, false) || valid_layout(q, 117, false) {
             return false;
         }
         q.driver = 63;
-        if valid_layout(q, 118) {
+        if valid_layout(q, 118, false) {
             return false;
         }
         q.driver = 62;
-        if valid_layout(q, 118) {
+        if valid_layout(q, 118, false) {
             return false;
         }
         q.driver = 64;
         q.num = 3;
-        !valid_layout(q, 118)
+        !valid_layout(q, 118, false)
     }
 }
