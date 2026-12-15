@@ -602,7 +602,15 @@ mod endpoint;
 #[test]
 fn webtransport_over_vesper_endpoint() {
     use vesper_prism_h3::endpoint::Cipher;
+    let cipher = Cipher::ChaCha20Poly1305;
+    let mut net = endpoint::Pair::new(cipher);
+    let resumed = net.reconnect(cipher, false);
+    session_exchange(net);
+    session_exchange(resumed);
+}
 
+#[cfg(feature = "vesper-endpoint")]
+fn session_exchange(mut net: endpoint::Pair) {
     const POLLS: usize = 2_000;
     const SESSION_LIMIT: u64 = 2;
     const READ: usize = 641;
@@ -611,7 +619,6 @@ fn webtransport_over_vesper_endpoint() {
     const DOWN: &[u8] = b"WebTransport to client";
     const CLOSE_REASON: &[u8] = b"session complete";
 
-    let mut net = endpoint::Pair::new(Cipher::ChaCha20Poly1305);
     let config = || H3Config::default().with_webtransport(SESSION_LIMIT);
     let mut client = ClientConnection::new(config());
     let mut server = ServerConnection::new(config());

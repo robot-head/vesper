@@ -114,8 +114,9 @@ trait results and erases the keys on drop.
    with the chosen Initial destination ID and the local source ID.
 2. Exchange protected datagrams with `channel_send` and `channel_receive`.
    Service `channel_timeout` at `channel_deadline`. At `AcceptClient` call
-   `channel_accept` with the certificate chain and signing key. At
-   `VerifyServer` call `channel_verify` with a trusted root and Unix time.
+   `channel_accept` with the certificate chain and signing key, or
+   `channel_negotiate` to select the server's first supported cipher and
+   ALPN from its preferences. At `VerifyServer` call `channel_verify` with a trusted root and Unix time.
 3. At `AttachApplication` on the client or `ChannelDone` on the server, call
    `ScheduledTransport::from_channel` with the TLS state, channel, exact
    local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
@@ -125,6 +126,14 @@ trait results and erases the keys on drop.
 4. Drain `send` into an MTU-sized buffer until it returns zero. Service
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
+
+For resumption, keep the server's `issue_ticket` result in a cache keyed
+by `SessionTicket::identity`. On the client, call `take_ticket` when
+`ticket_ready()` is true. Use `resume_client` for the next connection
+and ask the server cache for `binding::channel_identity`. Pass the matching
+ticket to `resume_server`. On a cache miss or a false return, use normal
+certificate negotiation. Treat an error as terminal. The scheduler
+disables early data. Each successful resume consumes the stored ticket.
 
 Applications already managing the handshake packet transport can use
 `VesperTransport::attach` directly. The tests in `tests/support/endpoint.rs`

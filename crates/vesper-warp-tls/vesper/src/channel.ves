@@ -6,17 +6,18 @@ use self::{
     crypto_path_discard, crypto_path_offer, crypto_path_receive, crypto_path_retry,
     crypto_path_select, crypto_path_send, crypto_path_timeout, crypto_path_with_cipher,
     initial_keys, quic_tls_server_hello, quic_tls_client_finished, quic_tls_verified_server_flight,
-    quic_tls_server_with_chain, receive_space_new, receive_space_with_cipher, receiver_new
+    quic_tls_server_with_chain, quic_tls_resume_server, receive_space_new,
+    receive_space_with_cipher, receiver_new
 };
 use self::crypto_path::CryptoPath;
 use self::flights::complete;
 use self::params::{TransportParameterError, MAX_CID_LEN, MIN_UDP_PAYLOAD};
 use self::receive::{ReceiveError, Receiver};
 use self::recovery::RecoveryError;
-use self::resumption::session_new;
+use self::resumption::{Ticket, TicketError, session_new};
 use self::schedule::{HandshakeKeys, TrafficKeys, discard_traffic};
 use self::space::{ReceiveSpace, SpaceError};
-use self::wire::{ServerChain, WireError};
+use self::wire::{Preferences, ServerChain, WireError, choose, proposed_ticket};
 use @vesper/crypto::CryptoError;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, PktType, Parsed, RecvErr, TimeoutOut, header_parse};
 use @vesper/warp-crypto::{Cipher, WcErr};
@@ -206,10 +207,153 @@ pub fn channel_accept(
         inout initial,
         inout flight
     );
+    queue_server(inout c, in tls, in initial, in flight);
+}
+
+fn queue_server(
+    inout c: Channel,
+    in tls: QuicTls,
+    in initial: ChunkSeq[u8],
+    in flight: ChunkSeq[u8]
+) eff [Fail[RecoveryError], Fail[SpaceError], Fail[ChannelError]] {
     install(inout c, in tls);
     offer(inout c.path, PktType::Initial, in initial.as_slice());
     offer(inout c.path, PktType::Handshake, in flight.as_slice());
     c.progress = Progress::PollHandshake;
+}
+
+pub fn channel_negotiate(
+    inout c: Channel,
+    inout tls: QuicTls,
+    in prefs: Preferences,
+    in local: Slice[u8],
+    in chain: ServerChain,
+    signature: ServerSignature,
+    in key: Slice[u8]
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError]
+] {
+    require(
+        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+        ChannelError::ChannelPhase
+    );
+    let (cipher, alpn) = choose(in prefs, in c.initial.frames.crypto.as_slice());
+    tls.cipher = cipher;
+    channel_accept(inout c, inout tls, in alpn.as_slice(), in local, in chain, signature, in key);
+}
+
+pub fn channel_identity(in c: Channel) -> ChunkSeq[u8] eff [Fail[WireError], Fail[ChannelError]] {
+    require(c.progress == Progress::AcceptClient, ChannelError::ChannelPhase);
+    proposed_ticket(in c.initial.frames.crypto.as_slice())
+}
+
+copy enum ResumeDecision {
+    NoMatchingTicket,
+    RejectBinder,
+    SelectedTicket
+}
+
+fn select_ticket(
+    in c: Channel,
+    inout tls: QuicTls,
+    inout ticket: Ticket,
+    in alpn: Slice[u8],
+    in local: Slice[u8],
+    now_ms: u64,
+    inout initial: ChunkSeq[u8],
+    inout flight: ChunkSeq[u8]
+) -> ResumeDecision eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError]
+] {
+    handle Fail[TicketError] in {
+        tls = quic_tls_resume_server(
+            inout ticket,
+            in c.initial.frames.crypto.as_slice(),
+            in alpn,
+            in local,
+            in c.peer.as_slice(),
+            now_ms,
+            false,
+            inout initial,
+            inout flight
+        );
+        ResumeDecision::SelectedTicket
+    } with {
+        return value => value,
+        raise(err, _) => match err {
+            TicketError::TicketExpired => ResumeDecision::NoMatchingTicket,
+            TicketError::TicketContextMismatch => ResumeDecision::NoMatchingTicket,
+            TicketError::TicketUnavailable => ResumeDecision::NoMatchingTicket,
+            _ => ResumeDecision::RejectBinder,
+        },
+    }
+}
+
+// Unknown, expired or incompatible tickets leave the first flight
+// intact for a full certificate exchange. A bad binder is always fatal.
+// Early data is disabled for this HTTP-facing scheduler.
+pub fn channel_resume(
+    inout c: Channel,
+    inout tls: QuicTls,
+    inout ticket: Ticket,
+    in prefs: Preferences,
+    in local: Slice[u8],
+    now_ms: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WireError],
+    Fail[TransportParameterError],
+    Fail[HandshakeError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[ChannelError],
+    Fail[TicketError]
+] {
+    require(
+        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+        ChannelError::ChannelPhase
+    );
+    let (cipher, alpn) = choose(in prefs, in c.initial.frames.crypto.as_slice());
+    if cipher != ticket.cipher || !ticket.alpn.as_slice().eq(in alpn.as_slice()) {
+        return false;
+    }
+    let identity = channel_identity(in c);
+    if !ticket.identity.as_slice().eq(in identity.as_slice()) {
+        return false;
+    }
+    let mut initial = ChunkSeq::new[u8]();
+    let mut flight = ChunkSeq::new[u8]();
+    let selected = select_ticket(
+        in c,
+        inout tls,
+        inout ticket,
+        in alpn.as_slice(),
+        in local,
+        now_ms,
+        inout initial,
+        inout flight
+    );
+    if selected == ResumeDecision::NoMatchingTicket {
+        return false;
+    }
+    if selected == ResumeDecision::RejectBinder {
+        c.progress = Progress::ChannelDone;
+        Fail::raise(TicketError::InvalidTicketBinder);
+    }
+    queue_server(inout c, in tls, in initial, in flight);
+    true
 }
 
 pub fn channel_verify(
