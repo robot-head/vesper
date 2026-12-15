@@ -203,11 +203,16 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaSelection.lean",
         "packages/vesper-egraph/proofs/ArenaMatch.lean",
         "packages/vesper-egraph/proofs/ArenaInterner.lean",
+        "packages/vesper-egraph/proofs/LookupIndex.lean",
+        "packages/vesper-egraph/proofs/LookupSpelling.lean",
+        "packages/vesper-egraph/proofs/LookupProbe.lean",
+        "packages/vesper-egraph/proofs/ArenaLookup.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaBounds.lean",
         "packages/vesper-egraph/proofs/ArenaPublish.lean",
         "packages/vesper-egraph/proofs/ArenaModule.lean",
+        "packages/vesper-egraph/proofs/ArenaSpecialize.lean",
     ],
 }
 _GENERATED = {
@@ -356,6 +361,7 @@ def _whole_ast(ctx, root):
     ]
 
 _ARENA_MATCH = "packages/vesper-optimize/src/arena_match.ves"
+_ARENA_SPECIALIZE = "packages/vesper-optimize/src/tail_arena.ves"
 _ARENA_STORAGE = "packages/vesper-optimize/src/arena_storage.ves"
 _ARENA_INPUT = "packages/vesper-optimize/src/input.ves"
 
@@ -409,6 +415,16 @@ use self::input::{TypeRow, type_code};
 """
     _require(selector.startswith(selector_imports), "Unexpected AST selector dependencies")
     parts.append(selector[len(selector_imports):])
+    declarations = ctx.std.fs.read_to_string(root + "/" + _AST_ROWS).splitlines()
+    for tag in [
+        "ABSENT_CHILD", "EX_BINARY", "EX_BLOCK", "EX_CALL", "EX_FIELD", "EX_IF", "EX_NAME",
+        "EX_LITERAL", "EX_UNARY", "LIT_INT", "TYPE_NAMED",
+    ]:
+        matches = [line for line in declarations if line.startswith("pub const " + tag + ":")]
+        _require(len(matches) == 1, "Expected a single AST tag " + tag)
+        parts.append(matches[0])
+    specialize = ctx.std.fs.read_to_string(root + "/" + _ARENA_SPECIALIZE)
+    parts.append(_checker_piece(specialize, "const FUNCTION_ITEM:", "pub fn arena_tags("))
     unit = "ArenaStorage.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -520,8 +536,22 @@ def _pass_params(name):
         return [_TABLE_BOOL] + loop + [_BODY_INDEX]
     return [_TABLE_BOOL] + loop
 
-_ARENA_LOOPS = sorted(_TABLE_SUCCESSORS.keys() + _BODY_SUCCESSORS.keys() + _PASS_SUCCESSORS.keys())
-_ARENA_TOTALITY = [_ARENA_TABLE + ": fuel", _ARENA_BODIES + ": fuel", _PASS + ": fuel"]
+_SPECIALIZE = "specialize_operators"
+_SPEC_BLOCK = "$block_" + _SPECIALIZE + "_"
+_SPEC_INIT = _SPEC_BLOCK + "0"
+_SPEC_RUN = _SPEC_BLOCK + "1"
+_SPEC_SKIP = _SPEC_BLOCK + "2"
+_SPEC_TAGS = _SPEC_BLOCK + "3"
+_SPEC_SUCCESSORS = {
+    _SPECIALIZE: [_SPEC_INIT],
+    _SPEC_INIT: [_SPEC_SKIP, _SPEC_TAGS],
+    _SPEC_RUN: [_PASS],
+    _SPEC_SKIP: [],
+    _SPEC_TAGS: [_SPEC_RUN],
+}
+_SPEC_IDS = "(_root_.«Option» (" + _BODY_INDEX + " × " + _BODY_INDEX + "))"
+_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS, _SPECIALIZE]
+_ARENA_TOTALITY = [name + ": fuel" for name in _ARENA_ENTRIES]
 
 def _body_params(name):
     if name == _ARENA_BODIES:
@@ -547,11 +577,12 @@ def _table_params(name):
             types = [_TABLE_WORD, _TABLE_WORD] + types
     return types
 
-_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS
+_ARENA_SUCCESSORS = _TABLE_SUCCESSORS | _BODY_SUCCESSORS | _PASS_SUCCESSORS | _SPEC_SUCCESSORS
+_ARENA_LOOPS = sorted(_ARENA_SUCCESSORS.keys())
 _ARENA_SIMPLE_BLOCKS = [
     _TABLE_INIT, _TABLE_EXIT, _BODY_INIT, _BODY_HIT, _BODY_EXIT, _PASS_INIT, _PASS_RETURN, _PASS_STOP,
+    _SPEC_INIT, _SPEC_SKIP, _SPEC_TAGS, _SPEC_RUN,
 ]
-_ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS]
 
 _BLOCK_ABBREV = "abbrev «$block_"
 
@@ -609,11 +640,21 @@ def _open_blocks(executable, successors, simple, entries, signature):
         binders = "".join([" («" + edge + "» : " + signatures[edge] + ")" for edge in edges])
         # The publication blocks depend on the proof module's noncomputable
         # AST operations. Only the emitted right-hand side is opened here.
-        modifier = "noncomputable " if name in _PASS_SUCCESSORS else ""
+        modifier = "noncomputable " if name in _PASS_SUCCESSORS or name in _SPEC_SUCCESSORS else ""
         lines.append(modifier + "def «open_" + name + "»" + binders + equations[name])
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
 def _arena_signature(name):
+    if name == _SPECIALIZE:
+        return [_PASS_AST, _TABLE_ROWS_TYPE, _SPEC_IDS, _PASS_PROPOSE], _PASS_ANSWER
+    if name == _SPEC_INIT:
+        return [_PASS_AST, _SPEC_IDS, _PASS_PROPOSE, _TABLE_ROWS_TYPE], _PASS_ANSWER
+    if name == _SPEC_RUN:
+        return [_PASS_AST, _PASS_PROPOSE, _TABLE_ROWS_TYPE, _PASS_TAGS], _PASS_ANSWER
+    if name == _SPEC_TAGS:
+        return [_PASS_TAGS, _PASS_AST, _PASS_PROPOSE, _TABLE_ROWS_TYPE], _PASS_ANSWER
+    if name == _SPEC_SKIP:
+        return [_PASS_AST], _PASS_ANSWER
     if name in _PASS_SUCCESSORS:
         return _pass_params(name), _PASS_ANSWER
     if name in _BODY_SUCCESSORS:
@@ -722,7 +763,7 @@ def _loan_block_controls(executable):
 
 def _arena_block_controls(executable):
     # Use the real signatures and control transfers from this extraction.
-    expected = "\n".join([line for line in executable.splitlines() if (_ARENA_TABLE in line or _ARENA_BODIES in line or _PASS in line) and _ARENA_FUEL not in line])
+    expected = "\n".join([line for line in executable.splitlines() if any([entry in line for entry in _ARENA_ENTRIES]) and _ARENA_FUEL not in line])
     _open_arena_blocks(expected)
     block = "«" + _TABLE_INIT + "»"
     scan = "«" + _BODY_CHECK + "»"
@@ -737,6 +778,8 @@ def _arena_block_controls(executable):
         expected.replace(") : " + _BODY_ANSWER + " := ", ") : " + _TABLE_ANSWER + " := "),
         expected.replace("» : " + _BODY_EFFECTS, "» : " + _BODY_ITEMS),
         expected.replace("def «" + _PASS_LATCH + "»", "def «other»"),
+        expected.replace("def «" + _SPEC_SKIP + "»", "def «other»"),
+        expected.replace("(«" + _PASS + "» ", "(«other» "),
         expected.replace("(«" + _PASS_COMMIT + "» ", "(«" + _PASS_SKIP + "» "),
         expected.replace("(«" + _ARENA_BODIES + "» ", "(«other» "),
         expected.replace("» : " + _PASS_PROPOSE, "» : " + _PASS_AST),
@@ -1095,6 +1138,253 @@ def _checker_proof_report(report, executable):
     _require(original == audited, "Checker abbreviation changed in proof module")
     return proof
 
+_LOOKUP_REPORT = "OperatorLookup.report"
+_LOOKUP_IDS = "arena_operator_ids"
+_LOOKUP_VIEW = "Interner::lookup_view"
+_LOOKUP_RANGE = "Interner::range"
+_LOOKUP_ENTRIES = {
+    "H": "hash_bytes",
+    "S": "Interner::spells",
+    "P": "Interner::probe",
+    "L": _LOOKUP_VIEW,
+    "I": _LOOKUP_IDS,
+}
+
+# Each region opens at one loop header or function. The second field
+# lists its continuations. The third records the expected calls from
+# each block, in dependency order after opening those continuations.
+# All argument lists, tests, updates and return expressions are emitted.
+_LOOKUP_REGIONS = [
+    ("H10", "H10", [
+        ("H11", ""),
+        ("H12", "H11"),
+        ("H16", "H10"),
+        ("H17", "H16"),
+        ("H18", "H16"),
+        ("H14", "H17 H18"),
+        ("H13", "H14"),
+        ("H10", "H12 H13"),
+    ]),
+    ("H1", "H1 H10", [
+        ("H2", "H10"),
+        ("H3", "H2"),
+        ("H7", "H1"),
+        ("H8", "H7"),
+        ("H9", "H7"),
+        ("H5", "H8 H9"),
+        ("H4", "H5"),
+        ("H1", "H3 H4"),
+    ]),
+    ("H", "H1", [
+        ("H0", "H1"),
+        ("H", "H0"),
+    ]),
+    ("S20", "S20", [
+        ("S3", ""),
+        ("S21", "S3"),
+        ("S22", "S21"),
+        ("S32", "S21"),
+        ("S34", "S20"),
+        ("S33", "S34"),
+        ("S29", "S32 S33"),
+        ("S30", "S29"),
+        ("S31", "S29"),
+        ("S26", "S30 S31"),
+        ("S27", "S26"),
+        ("S28", "S26"),
+        ("S24", "S27 S28"),
+        ("S23", "S24"),
+        ("S20", "S22 S23"),
+    ]),
+    ("S4", "S4 S20", [
+        ("S5", "S20"),
+        ("S6", "S5"),
+        ("S16", "S5"),
+        ("S18", "S4"),
+        ("S17", "S18"),
+        ("S13", "S16 S17"),
+        ("S14", "S13"),
+        ("S15", "S13"),
+        ("S10", "S14 S15"),
+        ("S11", "S10"),
+        ("S12", "S10"),
+        ("S8", "S11 S12"),
+        ("S7", "S8"),
+        ("S4", "S6 S7"),
+    ]),
+    ("S", "S4", [
+        ("S3", ""),
+        ("S1", "S3"),
+        ("S2", "S4"),
+        ("S0", "S1 S2"),
+        ("S", "S0"),
+    ]),
+    ("P1", "P1 S", [
+        ("P2", ""),
+        ("P6", "P2"),
+        ("P16", "P2"),
+        ("P18", "P1"),
+        ("P17", "P18"),
+        ("P15", "P16 P17"),
+        ("P13", "S P15"),
+        ("P14", "P15"),
+        ("P10", "P13 P14"),
+        ("P11", "P10"),
+        ("P12", "P10"),
+        ("P8", "P11 P12"),
+        ("P7", "P8"),
+        ("P3", "P6 P7"),
+        ("P4", "P3"),
+        ("P5", "P3"),
+        ("P1", "P4 P5"),
+    ]),
+    ("P", "P1", [
+        ("P0", "P1"),
+        ("P", "P0"),
+    ]),
+    ("L", "H P", [
+        ("L1", ""),
+        ("L6", "L1"),
+        ("L4", "L6"),
+        ("L5", "L6"),
+        ("L2", "L4 L5"),
+        ("L3", "L1"),
+        ("L0", "H P L2 L3"),
+        ("L", "L0"),
+    ]),
+    ("I", "L", [
+        ("I1", ""),
+        ("I4", "I1"),
+        ("I5", "I4"),
+        ("I6", "I4"),
+        ("I2", "L I5 I6"),
+        ("I3", "I1"),
+        ("I0", "L I2 I3"),
+        ("I", "I0"),
+    ]),
+]
+
+def _lookup_label(key):
+    entry = _LOOKUP_ENTRIES[key[0]]
+    return entry if len(key) == 1 else "$block_" + entry + "_" + key[1:]
+
+_LOOKUP_LOOPS = sorted({_lookup_label(key): True for _, _, blocks in _LOOKUP_REGIONS for key, _ in blocks}.keys())
+
+def _lookup_input(ctx, root, artifacts):
+    intern = ctx.std.fs.read_to_string(root + "/" + _INTERNER)
+    tail = ctx.std.fs.read_to_string(root + "/" + _ARENA_SPECIALIZE)
+    marker = "pub fn " + _LOOKUP_IDS + "("
+    pieces = tail.split("\n" + marker)
+    _require(len(pieces) == 2, "Missing or duplicated operator lookup")
+    parts = [
+        _checker_piece(intern, "pub copy struct Symbol", "impl Eq for Symbol"),
+        _checker_piece(intern, "pub struct Interner", "// The hash"),
+        _checker_piece(intern, "pub fn hash_bytes(", "fn empty_slots("),
+        "impl Interner {",
+        _checker_piece(intern, "    fn range(", "    // The symbol for `s`"),
+        _checker_piece(intern, "    pub fn lookup_view(", "    fn grow("),
+        "}",
+        marker + pieces[1],
+    ]
+    source = "OperatorLookup.ves"
+    ctx.std.fs.write(artifacts + "/" + source, "\n".join(parts))
+    return source
+
+def _lookup_proof_report(report, executable):
+    # Unlike the three looping declarations, lookup_view and the caller
+    # each have one whole-function companion and no per-block companions.
+    code, found, rest = report.partition(_REPORT_PROOF)
+    _require(found and code == executable, "Operator lookup executable differs from report")
+    proof, found, rest = rest.partition(_REPORT_OMITTED)
+    _require(found and proof.strip(), "Missing operator lookup proof")
+    omitted, found, rest = rest.partition(_REPORT_TOTALITY)
+    _require(found and omitted.splitlines() == ["Vesper." + name for name in _LOOKUP_LOOPS], "Unexpected lookup omissions")
+    totality, found, contracts = rest.partition(_REPORT_CONTRACTS)
+    _require(found and not contracts.strip(), "Unexpected lookup obligations")
+    expected = [name + ": fuel" for name in _LOOKUP_ENTRIES.values()] + [_LOOKUP_RANGE + ": total"]
+    _require(totality.splitlines() == sorted(expected), "Unexpected lookup totality")
+    original = _arena_definitions(code)
+    audited = _arena_definitions(proof)
+    _require(all([name in original for name in _LOOKUP_LOOPS]), "Missing executable lookup block")
+    _require(audited == {k: v for k, v in original.items() if k not in _LOOKUP_LOOPS}, "Changed lookup proof definitions")
+    loops = [name for name in _LOOKUP_LOOPS if not name.startswith("$block_" + _LOOKUP_VIEW + "_") and not name.startswith("$block_" + _LOOKUP_IDS + "_")]
+    _require(all([name + _ARENA_FUEL in audited for name in loops]), "Missing lookup companion")
+    return proof
+
+def _lookup_signature(name, definition):
+    params, found, _ = definition[len(name) + 1:].partition(" := ")
+    live, result, output = params.rpartition(") : ")
+    _require(found and result and live.startswith(" («") and output, "Missing lookup arguments for " + name)
+    types = []
+    labels = []
+    for param in live[len(" («"):].split(") («"):
+        label, delim, ty = param.partition("» : ")
+        _require(delim and label and ty and label not in labels and label not in _LOOKUP_LOOPS,
+                 "Unexpected lookup parameter in " + name)
+        types.append(ty)
+        labels.append(label)
+    return " → ".join(types + [output])
+
+def _open_lookup_blocks(executable):
+    defs = _arena_definitions(executable)
+    _require(all([name in defs for name in _LOOKUP_LOOPS]), "Missing lookup block")
+    equations = ["namespace Vesper.LookupEquations", ""]
+    for entry, outgoing, blocks in _LOOKUP_REGIONS:
+        names = [_lookup_label(label) for label in outgoing.split()]
+        head = _lookup_label(entry)
+        args = [" («" + name + "» : " + _lookup_signature(name, defs[name]) + ")" for name in names]
+        equations.append("def open" + entry + "".join(args) + " : " + _lookup_signature(head, defs[head]) + " :=")
+        seen = []
+        for key, expected in blocks:
+            name = _lookup_label(key)
+            definition = defs[name]
+            _, found, body = definition.partition(" := ")
+            _require(found and body and _ARENA_FUEL not in body, "Unexpected executable lookup body for " + name)
+            refs = [part.partition("»")[0] for part in body.split("«")[1:]]
+            calls = [ref for ref in refs if ref in _LOOKUP_LOOPS]
+            _require(calls == [_lookup_label(k) for k in expected.split()], "Changed lookup successors of " + name)
+            _require(all([ref in seen or ref in names for ref in calls]), "Unbound lookup call in " + name)
+            equations.append("  let «" + definition)
+            seen.append(name)
+        _require(seen[-1] == head, "Unexpected final lookup block")
+        equations.extend(["  «" + head + "»", ""])
+    equations.append("end Vesper.LookupEquations")
+    return "\n".join(equations)
+
+def _lookup_module(executable, report):
+    proof = _lookup_proof_report(report, executable)
+    equations = _open_lookup_blocks(executable)
+    for bad in [
+        executable.replace("def «" + _LOOKUP_IDS + "»", "def «other»"),
+        executable.replace("(«" + _LOOKUP_VIEW + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("P1") + "» ", "(«" + _lookup_label("P0") + "» "),
+    ]:
+        error, _ = catch(_open_lookup_blocks, bad)
+        _require(error != None, "Accepted altered lookup block")
+    code, _, payload = report.partition(_REPORT_PROOF)
+    for bad in [
+        payload.replace(_LOOKUP_VIEW + ": fuel", _LOOKUP_VIEW + ": partial"),
+        payload.replace(_LOOKUP_IDS + _ARENA_FUEL, "other"),
+        payload.replace("Vesper." + _lookup_label("I0") + "\n", ""),
+    ]:
+        error, _ = catch(_lookup_proof_report, code + _REPORT_PROOF + bad, executable)
+        _require(error != None, "Accepted altered lookup report")
+    header = "import «Std»\n"
+    _require(proof.startswith(header), "Unexpected lookup import")
+    return "\n".join(["namespace Lookup", proof[len(header):], equations, "end Lookup", ""])
+
+def _lookup_extraction(ctx, root, artifacts, tool, prefix):
+    source = _lookup_input(ctx, root, artifacts)
+    args = prefix + ["emit", "--emit"]
+    executable = capture(ctx, tool, args + ["lean", source], artifacts)
+    original = capture(ctx, tool, args + ["lean", source, "--no-opt"], artifacts)
+    _require(executable == original, "Operator lookup changed after optimization")
+    report = capture(ctx, tool, args + ["lean-report", source], artifacts)
+    unoptimized = capture(ctx, tool, args + ["lean-report", source, "--no-opt"], artifacts)
+    _require(report == unoptimized, "Operator lookup reports differ after optimization")
+    ctx.std.fs.write(artifacts + "/" + _LOOKUP_REPORT, report)
+    return _lookup_module(executable, report)
+
 def _checker_extraction(ctx, root, artifacts, tool, prefix):
     source = _checker_input(ctx, root, artifacts)
     args = prefix + ["emit", "--emit"]
@@ -1185,7 +1475,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         source = ctx.std.fs.read_to_string(root + "/" + spec.source)
         dynamic = dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
         checker = _checker_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
-        return "\n".join([generated, dynamic, equations, checker])
+        lookup = _lookup_extraction(ctx, root, artifacts, tool, ["run", "--dir", ".", vesper] if wasmtime else [])
+        return "\n".join([generated, dynamic, equations, checker, lookup])
     return generated
 
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
@@ -1408,9 +1699,28 @@ def _missing_blocks(ctx, root, blocks, body):
     body = _normalized(normalized[0])
     return [index + 1 for index, block in enumerate(normalized[1:]) if _normalized(block) not in body]
 
+_CONTENT = "/docs/manuscript/content.typ"
+_EVIDENCE_HEADER = "table.header([*Module and theorem*], [*Scope of the result*]),"
+_EVIDENCE_COLUMNS = 2
+
+def _evidence_rows(source):
+    # The metadata query also finds citations that accidentally occupy
+    # the scope column. Validate the cell order before auditing their names.
+    parts = source.split(_EVIDENCE_HEADER)
+    _require(len(parts) == 2, "Expected one Chapter 1 evidence table")
+    body, close, _ = parts[1].partition("\n)")
+    cells = [line.strip() for line in body.splitlines() if line.strip().startswith("[")]
+    _require(close and cells and len(cells) % _EVIDENCE_COLUMNS == 0, "Incomplete evidence row")
+    for i, cell in enumerate(cells):
+        citation = cell.startswith("[#_evidence(") or cell.startswith("[#_matrix-citations(")
+        _require(citation == (i % _EVIDENCE_COLUMNS == 0) and cell not in ["[]", "[],"],
+                 "Missing citation or scope at evidence cell " + str(i + 1))
+
 def _verify(ctx, root, pdf, typst, lean, vesper, wasmtime = None):
     audits, listings = {}, []
-    errors = _source_errors(ctx, root, ctx.std.fs.read_to_string(root + "/docs/manuscript/content.typ"), audits, listings)
+    source = ctx.std.fs.read_to_string(root + _CONTENT)
+    _evidence_rows(source)
+    errors = _source_errors(ctx, root, source, audits, listings)
     _require(not errors, "\n".join(errors))
     metadata = capture(ctx, "pdfinfo", [pdf], root)
     creators = [line.partition(":")[2].strip() for line in metadata.splitlines() if line.startswith("Creator:")]
@@ -1588,7 +1898,12 @@ def _test(ctx):
         item[field] = original
     root = ctx.std.env.aspect_root_dir()
     wal = _wal_listing(ctx.std.fs.read_to_string(root + "/" + _WAL_SOURCE))
-    manuscript = ctx.std.fs.read_to_string(root + "/docs/manuscript/content.typ")
+    manuscript = ctx.std.fs.read_to_string(root + _CONTENT)
+    _evidence_rows(manuscript)
+    citation = '[#_evidence("Example", "actual")],'
+    for cells in [[citation], [citation, citation], [citation, "[],"], ["[Scope],", citation]]:
+        error, _ = catch(_evidence_rows, _EVIDENCE_HEADER + "\n" + "\n".join(cells) + "\n)")
+        _require(error != None, "Invalid evidence row accepted")
     _require("```rust\n" + wal + "\n```" in manuscript, "§1.4 must reproduce the transaction source")
     work = scratch_dir(ctx, "vesper-manuscript-tests-")
     ctx.std.fs.create_dir_all(work + "/lean")
@@ -1706,6 +2021,70 @@ _ARENA_NATIVE = {
     ],
     _LEAF + "altered_return_rejected": [_LEAF + "verify", "allocator_arm", "allocator_x86"],
 }
+_INTER = "Lookup.Vesper.InternerProof."
+_LOOKUP_EMITTED = "Lookup.Vesper."
+_OPEN_LOOKUP = _LOOKUP_EMITTED + "LookupEquations.open"
+_LOOKUP_DEPS = {
+    _INTER + "visit_exact": [_INTER + "visit", _INTER + "Capacity"],
+    _INTER + "visit_covers": [_INTER + "visit_exact"],
+    _INTER + "preserve_slots": [],
+    _INTER + "indexed_extend": [_INTER + "preserve_slots", _INTER + "Indexed", _INTER + "Occupied"],
+    _INTER + "empty_indexed": [_INTER + "Indexed"],
+    _INTER + "index_has_target": [_INTER + "Indexed", _INTER + "visit"],
+    _INTER + "first_empty": [_INTER + "visit_covers"],
+    _INTER + "indexed_available": [_INTER + "first_empty", _INTER + "WellIndexed"],
+    _INTER + "indexed_insert": [_INTER + "indexed_extend", _INTER + "WellIndexed"],
+    _INTER + "reindexed": [_INTER + "indexed_insert", _INTER + "Rebuilt", _INTER + "empty_indexed"],
+    _INTER + "rebuild_total": [_INTER + "reindexed", _INTER + "indexed_available"],
+    _INTER + "settles_unique": [_INTER + "Settles"],
+    _INTER + "word_eq": [_INTER + "word"],
+    _INTER + "byte_suffix": [_INTER + "MatchFrom", _OPEN_LOOKUP + "S20"],
+    _INTER + "word_suffix": [_INTER + "byte_suffix", _INTER + "word_eq", _OPEN_LOOKUP + "S4"],
+    _INTER + "spells_exact": [
+        _INTER + "word_suffix", _OPEN_LOOKUP + "S", _LOOKUP_EMITTED + _LOOKUP_RANGE,
+        _LOOKUP_EMITTED + _LOOKUP_ENTRIES["S"] + _ARENA_FUEL,
+    ],
+    _INTER + "hash_total": [
+        _OPEN_LOOKUP + "H", _OPEN_LOOKUP + "H1", _OPEN_LOOKUP + "H10",
+        _LOOKUP_EMITTED + _LOOKUP_ENTRIES["H"] + _ARENA_FUEL,
+    ],
+    _INTER + "widen_nat": [_INTER + "widen"],
+    _INTER + "probe_empty": [_OPEN_LOOKUP + "P1", _INTER + "Scan"],
+    _INTER + "probe_item": [_OPEN_LOOKUP + "P1", _INTER + "widen_nat", _INTER + "spells_exact"],
+    _INTER + "hit_named": [_INTER + "Hit", _INTER + "Named"],
+    _INTER + "lookup_finish": [
+        _INTER + "hash_total", _OPEN_LOOKUP + "L", _OPEN_LOOKUP + "P",
+        _LOOKUP_EMITTED + _LOOKUP_VIEW + _ARENA_FUEL, _LOOKUP_EMITTED + _LOOKUP_ENTRIES["P"] + _ARENA_FUEL,
+    ],
+    _INTER + "lookup_complete": [
+        _INTER + "index_has_target", _INTER + "probe_item", _INTER + "hit_named", _INTER + "lookup_finish",
+    ],
+    _INTER + "lookup_missing": [
+        _INTER + "indexed_available", _INTER + "probe_empty", _INTER + "probe_item", _INTER + "lookup_finish",
+    ],
+    _ARENA + "bytes_match": [_INTER + "MatchFrom"],
+    _ARENA + "lookup_named": [_ARENA + "bytes_match", _ARENA + "Spells", _INTER + "Named"],
+    _ARENA + "lookup_id_iff": [_INTER + "lookup_complete", _INTER + "lookup_missing", _ARENA + "lookup_named"],
+    _ARENA + "operator_lookup_iff": [_ARENA + "operators_exact", _ARENA + "lookup_id_iff"],
+    _ARENA + "selected_lookup_ids": [
+        _ARENA + "interner_request_exact", _ARENA + "ast_request_exact", _ARENA + "select_exact",
+        _ARENA + "operator_lookup_iff",
+    ],
+    _ARENA + "lookup_total": [_INTER + "lookup_complete", _INTER + "lookup_missing"],
+    _ARENA + "paired_lookup": [_OPEN_LOOKUP + "I", _LOOKUP_EMITTED + _LOOKUP_IDS + _ARENA_FUEL],
+    _ARENA + "operator_ids_total": [_ARENA + "lookup_total", _ARENA + "paired_lookup"],
+    _ARENA + "operator_ids_exact": [
+        _ARENA + "operator_lookup_iff", _ARENA + "paired_lookup", _ARENA + "lookup_total",
+    ],
+    _ARENA + "selected_operator_ids": [
+        _ARENA + "selected_lookup_ids", _ARENA + "paired_lookup",
+    ] + [_OPEN_LOOKUP + key for key, _, _ in _LOOKUP_REGIONS] + [
+        _LOOKUP_EMITTED + name + _ARENA_FUEL for name in _LOOKUP_ENTRIES.values()
+    ],
+    _ARENA + "operator_ids_missing": [_ARENA + "operator_ids_exact", _ARENA + "operator_ids_total"],
+    _ARENA + "rebuilt_operator_ids": [_INTER + "reindexed", _ARENA + "operator_ids_total"],
+}
+
 _DEPENDENCIES = {
     "Fission": {
         _FISSION + "reaches": [_FISSION + dep for dep in [
@@ -1824,7 +2203,7 @@ _DEPENDENCIES = {
         "Vesper.WalSafety.SingleSlot.emitted_handler": ["Vesper.append_or_fail", "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append"],
         "Vesper.WalSafety.SingleSlot.emitted_examples": ["Vesper.main", "Vesper.exercise", "Vesper.append_or_fail"],
     },
-    _ARENA_MODULE_NAME: {
+    _ARENA_MODULE_NAME: _LOOKUP_DEPS | {
         _ARENA + "length_exact": ["Vesper.arena_length", _ARENA + "index_widen"],
         _ARENA + "entry_exact": ["Vesper.arena_entry", _ARENA + "index_widen", _ARENA + "listRead"],
         _ARENA + "adjacent_rejected": [_ARENA + "length_exact", _ARENA + "entry_exact"],
@@ -2043,6 +2422,20 @@ _DEPENDENCIES = {
             _ARENA + "searches_exist",
             _ARENA + "bounds_checked",
             _ARENA + "window_exact",
+        ],
+        _ARENA + "syntax_ids": ["Vesper.arena_syntax", "Vesper.match_kinds"],
+        _ARENA + "tag_ids": ["Vesper.tag_operators"],
+        _ARENA + "specialize_call": [
+            _ARENA + "openSpecialization",
+        ] + ["Vesper.TableEquations.open_" + block for block in _SPEC_SUCCESSORS],
+        _ARENA + "specialize_fuel": [
+            _ARENA + "syntax_ids", _ARENA + "tag_ids",
+        ] + ["Vesper." + block + _ARENA_FUEL for block in _SPEC_SUCCESSORS],
+        _ARENA + "specialization_execution": [_ARENA + "module_linked", _ARENA + "specialize_fuel"],
+        _ARENA + "operator_selection": [
+            _ARENA + "operator_ids_total", _ARENA + "operator_ids_missing",
+            _ARENA + "selected_operator_ids", _ARENA + "specialize_fuel",
+            "Lookup.Vesper.InternerProof.settles_unique",
         ],
         _ARENA + "module_invariant": [
             _ARENA + "attempt_result",
@@ -3101,6 +3494,21 @@ _DEPENDENCIES = {
         _MODAL + "escrow_branch_exact": [
             _MODAL + "last_match_exact", _MODAL + "escrow_origin_exact", _MODAL + "branchOverlap",
         ],
+        _MODAL + "reap_pair_exact": [
+            "Vesper.reap_conflict", "Vesper.ReapCapture.exclusive", "Vesper.ReapCapture.owner", "Vesper.ReapCapture.name", "Vesper.ReapCapture.place",
+        ],
+        _MODAL + "reap_range_guard": [
+            "Vesper.reap_ranges", "Vesper.possible_overlap",
+        ],
+        _MODAL + "reap_dynamic_bounds": [
+            _MODAL + "reap_range_guard", _MODAL + "escrow_dynamic_bounds",
+        ],
+        _MODAL + "reap_separation": [
+            _MODAL + "reap_pair_exact", "Vesper.reap_conflict",
+        ],
+        _MODAL + "reap_disjoint": [
+            _MODAL + "reap_dynamic_bounds", _MODAL + "reap_separation", "Vesper.reap_ranges", "Vesper.reap_conflict",
+        ],
         _MODAL + "escrow_all_origins": [
             _MODAL + "escrow_branch_exact", _MODAL + "escrow_disjoint_access",
         ],
@@ -3246,7 +3654,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT]:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -3258,6 +3666,7 @@ def _chapter_one(ctx):
         ctx.std.process.exit(2, _CHAPTER_USAGE)
     root, cwd = ctx.std.env.aspect_root_dir(), ctx.std.env.current_dir()
     wasmtime, cli, lean, typst, native = [root_path(cwd, value) for value in ctx.args.tool_args]
+    _evidence_rows(ctx.std.fs.read_to_string(root + _CONTENT))
     raw = capture(ctx, typst, ["eval", "--ignore-system-fonts", "--root", root, "--in", root + "/docs/manuscript/main.typ", _QUERY], root)
     matrix = [group for group in json.decode(raw)["matrix"] if group.get("chapter") == 1]
     audits = {}
@@ -3415,7 +3824,7 @@ def _bootstrap_evidence(ctx):
             sources += [FISSION_DRIVER, FISSION_VIEWS, "lean/FiberLease.lean", "crates/vesper-fiber-abi/src/escrow/policy.rs",
                         "crates/vesper-fiber-abi/src/cleanup.rs", "crates/vesper-fiber-abi/src/escrow/finish.rs"]
         if name == _ARENA_MODULE_NAME:
-            sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _INTERNER, _INDEX_ARENA]
+            sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _ARENA_SPECIALIZE, _INTERNER, _INDEX_ARENA]
         if spec.module == _LOAN_MODULE:
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
         if spec.module == _ELEMENT_MODULE:
@@ -3434,7 +3843,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _LOOKUP_REPORT]:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)
@@ -3471,7 +3880,7 @@ def _check_wal(ctx, root, wasmtime, stage, cli, lean, candidate, chain, generati
     hashes["candidate"] = _file_hash(ctx, candidate)
     source = ctx.std.fs.read_to_string(guest + "/" + _WAL_SOURCE)
     listing = "```rust\n" + _wal_listing(source) + "\n```"
-    _require(listing in ctx.std.fs.read_to_string(root + "/docs/manuscript/content.typ"), "Mismatched transaction listing")
+    _require(listing in ctx.std.fs.read_to_string(root + _CONTENT), "Mismatched transaction listing")
     # Grant the compiler only the standalone package and its output directory.
     run = ["run", "--dir", guest + "::."]
     if chain:
