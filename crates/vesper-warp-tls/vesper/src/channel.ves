@@ -1,3 +1,4 @@
+use self::events::{ConnectionEvent, EventQueue, queue, notify, poll};
 // Sans-I/O QUIC v1 Initial and Handshake scheduler. A Channel stays paired
 // with its QuicTls until confirmation, including while 1-RTT is pending.
 // The caller owns UDP and supplies certificates only at the two trust steps.
@@ -61,6 +62,8 @@ struct Inbox {
 }
 
 pub struct Channel {
+    events: EventQueue,
+    attached: bool,
     progress: Progress,
     failure: HandshakeClose,
     path: CryptoPath,
@@ -253,6 +256,8 @@ fn channel_init(
         offer(inout path, PktType::Initial, in tls.transcript.as_slice());
     }
     Channel {
+        events: queue(),
+        attached: false,
         progress: Progress::PollHandshake,
         failure: self::closing::active(),
         path,
@@ -437,6 +442,16 @@ fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[Recover
     }
 }
 
+// After scheduled attachment the endpoint owns the event queue.
+pub fn channel_event(inout c: Channel) -> Option[ConnectionEvent] {
+    if c.attached {
+        return Option::None;
+    }
+    let terminal = c.progress == Progress::ChannelFailed
+        && c.failure.phase == ConnectionPhase::Terminated;
+    poll(inout c.events, terminal)
+}
+
 pub fn channel_confirm(
     inout c: Channel,
     in tls: QuicTls,
@@ -451,6 +466,12 @@ pub fn channel_confirm(
     discard_initial(inout c, now_ns);
     if !c.path.handshake.retired {
         let _ = crypto_path_discard(inout c.path, PktType::Handshake, now_ns);
+    }
+    if !c.attached && c.progress != Progress::ChannelDone {
+        if tls.server {
+            notify(inout c.events, ConnectionEvent::HandshakeComplete);
+        }
+        notify(inout c.events, ConnectionEvent::HandshakeConfirmed);
     }
     c.progress = Progress::ChannelDone;
 }
@@ -525,6 +546,9 @@ fn packet(
             );
         }
         if !c.opened {
+            if tls.server {
+                notify(inout c.events, ConnectionEvent::Accepted);
+            }
             c.opened = true;
             c.peer = copy_id(in peer);
         }
@@ -845,6 +869,7 @@ pub fn channel_receive(
                 c.pending = ChunkSeq::new[u8]();
                 c.peer = copy_id(in c.path.retry_scid.as_slice());
                 c.token = copy_id(in c.path.retry_token.as_slice());
+                notify(inout c.events, ConnectionEvent::Retried);
                 return datagram.len();
             },
             Parsed::VersionNegotiation { dcid, versions, .. } => {

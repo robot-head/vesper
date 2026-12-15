@@ -19,7 +19,8 @@ use binding::vesper__prism_2h3__TransportError as Error;
 pub mod binding;
 
 pub use binding::{
-    CloseReason, EndpointAttachError, EndpointReceiveError, EndpointSendError, QuicTls,
+    CloseReason, ConnectionEvent, EndpointAttachError, EndpointReceiveError, EndpointSendError,
+    QuicTls,
     repr::{
         EndpointConfig, vesper__warp__TimeoutOut as Timeout,
         vesper__warp_2tls__delivery__BbrStats as BbrStats,
@@ -188,8 +189,8 @@ impl ScheduledTransport {
         config: &EndpointConfig,
         now_ns: u64,
     ) -> Result<Self, binding::ScheduledAttachError> {
-        let schedule = Schedule(channel);
-        let state = binding::scheduled_attach(&schedule.0, &mut tls, local, config, now_ns)
+        let mut schedule = Schedule(channel);
+        let state = binding::scheduled_attach(&mut schedule.0, &mut tls, local, config, now_ns)
             .inspect_err(|_| binding::quic_tls_close(&mut tls))?;
         Ok(Self {
             tls,
@@ -329,6 +330,18 @@ impl<S> VesperTransport<S> {
         owner: &binding::repr::ListenerSlot,
     ) -> Result<(), binding::EndpointSyncError> {
         binding::endpoint_sync(&self.state, listener, owner)
+    }
+
+    /// Drain notifications after receive, send and timeout. The channel's
+    /// unread events precede application and path notifications.
+    pub fn poll_connection_event(&mut self) -> Option<ConnectionEvent> {
+        binding::endpoint_event(&mut self.state)
+            .get()
+            .map(|event| event.get())
+    }
+
+    pub fn dropped_connection_events(&self) -> u64 {
+        binding::endpoint_dropped_events(&self.state)
     }
 
     pub fn current_path(&self) -> u64 {
