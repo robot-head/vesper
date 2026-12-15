@@ -10,9 +10,7 @@
 /// are shared with the default client.
 pub mod vesper;
 
-use crate::{
-    Checkpoint, Limits, LocalRequest, TufError, VerificationAttempt, verify_target_attempt,
-};
+use crate::{Checkpoint, Limits, LocalRequest, TufError, VerificationAttempt};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -50,7 +48,7 @@ pub struct NetworkRequest {
 }
 
 /// Fetches TUF metadata and target bytes from live HTTP/1.1 endpoints into a
-/// temporary staging directory, then runs [`verify_target_attempt`].
+/// temporary staging directory, then uses the same verifier as [`crate::verify_target_attempt`].
 pub async fn verify_network_target(request: NetworkRequest) -> VerificationAttempt {
     let staged = stage_network_repository(&request);
     verify_staged(request, staged).await
@@ -78,13 +76,14 @@ async fn verify_staged(
         previous: request.previous,
         limits: request.limits,
     };
-    verify_target_attempt(local).await
+    crate::verify_staged_target(local, None, staged.deferred).await
 }
 
 struct StagedRepository {
     _dir: TempDir,
     metadata_dir: std::path::PathBuf,
     targets_dir: std::path::PathBuf,
+    deferred: Option<vesper::ConsistentTarget>,
 }
 
 fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository, TufError> {
@@ -153,6 +152,7 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
         _dir: dir,
         metadata_dir,
         targets_dir,
+        deferred: None,
     })
 }
 

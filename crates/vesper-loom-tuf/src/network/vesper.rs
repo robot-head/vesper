@@ -28,6 +28,32 @@ const REQUEST_METADATA: u64 = 1;
 const REQUEST_TARGET: u64 = 2;
 const EXHAUSTED: u64 = 4;
 const REQUIRED: u64 = 5;
+const RESOLVE_TARGET: u64 = 6;
+
+/// The verifier supplies the selected role's SHA-256 after authenticating
+/// the staged metadata and applying the complete delegation search.
+pub(crate) struct ConsistentTarget {
+    base: Url,
+    max_bytes: u64,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+}
+
+impl ConsistentTarget {
+    pub(crate) fn stage(&self, root: &Path, target: &str, digest: &[u8]) -> Result<(), TufError> {
+        let path = binding::tuf_consistent_target(target, digest);
+        let name = std::str::from_utf8(&path).map_err(|e| TufError(e.to_string()))?;
+        let url = join_url(&self.base, name)?;
+        let bytes = http_get_bounded(
+            &url,
+            self.max_bytes,
+            self.connect_timeout,
+            self.read_timeout,
+        )?
+        .ok_or_else(|| TufError(format!("target not found: {name}")))?;
+        write_staged_file(root, name, &bytes)
+    }
+}
 
 /// Stage a snapshot with the Vesper fetch plan and HTTP decoder. The
 /// same offline verifier authorizes both the legacy and candidate paths.
@@ -71,8 +97,7 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
     .ok_or_else(|| TufError("initial root exceeds metadata limit".into()))?;
     let mut document = Some(initial_root.clone());
     let mut pending = Vec::new();
-    let mut digest = Vec::new();
-    loop {
+    let deferred = loop {
         if let Some(bytes) = &document {
             crate::validate_json_bounds(bytes, limits)?;
         }
@@ -83,12 +108,19 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
             document.as_deref().unwrap_or_default(),
             document.is_none(),
             &mut pending,
-            &mut digest,
             &mut path,
         );
         let (base, root) = match action {
             REQUEST_METADATA => (&request.metadata_base_url, &metadata_dir),
             REQUEST_TARGET => (&request.targets_base_url, &targets_dir),
+            RESOLVE_TARGET => {
+                break Some(ConsistentTarget {
+                    base: request.targets_base_url.clone(),
+                    max_bytes: plan.max_bytes,
+                    connect_timeout: request.connect_timeout,
+                    read_timeout: request.read_timeout,
+                });
+            }
             EXHAUSTED => return Err(TufError("TUF staging exceeds limits".into())),
             REQUIRED => return Err(TufError("missing required TUF metadata or target".into())),
             _ => return Err(TufError("invalid TUF metadata or target name".into())),
@@ -109,14 +141,15 @@ fn stage_network_repository(request: &NetworkRequest) -> Result<StagedRepository
             if document.is_none() {
                 return Err(TufError(format!("target not found: {name}")));
             }
-            break;
+            break None;
         }
-    }
+    };
 
     Ok(StagedRepository {
         _dir: dir,
         metadata_dir,
         targets_dir,
+        deferred,
     })
 }
 
