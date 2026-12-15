@@ -16,18 +16,31 @@ use std::{
     panic::{self, AssertUnwindSafe},
     ptr,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
     thread,
 };
 
-/// The stack a thread gets: `std::thread::Builder`'s default.
+/// The stack a thread gets when `RUST_MIN_STACK` is not set: `std`'s default.
 const STACK_BYTES: u64 = 2 * 1024 * 1024;
+/// The environment variable `std` reads for the stack of the threads it starts.
+const MIN_STACK_VAR: &str = "RUST_MIN_STACK";
 /// The bytes of a thread name the kernel keeps, short of the NUL.
 const NAME_BYTES: usize = 15;
 /// The bytes of a name's first word.
 const WORD_BYTES: usize = 8;
+
+/// The stack for a new thread: `RUST_MIN_STACK` if it is set to a number, as
+/// `std::thread::Builder` does (read once), else `STACK_BYTES`.
+fn stack_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var_os(MIN_STACK_VAR)
+            .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
+            .unwrap_or(STACK_BYTES)
+    })
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -40,6 +53,8 @@ struct Packet<T> {
     result: Mutex<Option<thread::Result<T>>>,
     /// Set when the thread panicked, and cleared when a join takes the panic.
     panicked: Arc<AtomicBool>,
+    /// Set as the last thing the thread does, once its result is stored.
+    finished: Arc<AtomicBool>,
 }
 
 /// The name `name` as the two little-endian words Vesper builds a thread name
@@ -78,6 +93,7 @@ where
     let packet = Arc::new(Packet {
         result: Mutex::new(None),
         panicked: Arc::new(AtomicBool::new(false)),
+        finished: Arc::new(AtomicBool::new(false)),
     });
     let slot = Arc::clone(&packet);
     let job: Box<dyn FnOnce() + Send + 'a> = Box::new(move || {
@@ -86,12 +102,13 @@ where
         let result = panic::catch_unwind(AssertUnwindSafe(f));
         slot.panicked.store(result.is_err(), SeqCst);
         *lock(&slot.result) = Some(result);
+        slot.finished.store(true, SeqCst);
     });
     // SAFETY: the caller joins the thread before `'a` ends.
     let job: Job = unsafe { mem::transmute::<Box<dyn FnOnce() + Send + 'a>, Job>(job) };
     let arg = Box::into_raw(Box::new(job));
     let entry_address = entry as extern "C" fn(*mut c_void) -> *mut c_void as usize as u64;
-    let handle = port::pool_thread_spawn(entry_address, arg as usize as u64, STACK_BYTES);
+    let handle = port::pool_thread_spawn(entry_address, arg as usize as u64, stack_bytes());
     if handle & port::pool_thread_failed() != 0 {
         // SAFETY: no thread took `arg`.
         drop(unsafe { Box::from_raw(arg) });
@@ -110,29 +127,50 @@ fn finish<T>(handle: u64, packet: &Packet<T>) -> thread::Result<T> {
         .expect("a joined thread left no result")
 }
 
+/// A thread started in a scope, as the scope tracks it.
+struct Started {
+    handle: u64,
+    /// Taken by whoever joins the thread, its handle or the scope.
+    claimed: AtomicBool,
+    panicked: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+/// Wait until a thread that someone else is joining has finished.
+fn await_finished(finished: &AtomicBool) {
+    while !finished.load(SeqCst) {
+        thread::yield_now();
+    }
+}
+
 /// A scope: the threads started in it, joined before it ends.
 pub(crate) struct Scope<'scope, 'env: 'scope> {
-    running: Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+    /// Every thread started in the scope, which a thread may add to until it
+    /// finishes.
+    started: Mutex<Vec<Arc<Started>>>,
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
 }
 
 /// A thread started in a scope.
 pub(crate) struct ScopedJoinHandle<'scope, T> {
-    handle: u64,
+    started: Arc<Started>,
     packet: Arc<Packet<T>>,
-    running: &'scope Mutex<Vec<(u64, Arc<AtomicBool>)>>,
+    scope: PhantomData<&'scope ()>,
 }
 
 impl<T> ScopedJoinHandle<'_, T> {
     /// Wait for the thread and return what it returned or its panic.
     pub(crate) fn join(self) -> thread::Result<T> {
-        lock(self.running).retain(|(handle, _)| *handle != self.handle);
-        let result = finish(self.handle, &self.packet);
-        if result.is_err() {
-            self.packet.panicked.store(false, SeqCst);
+        if self.started.claimed.swap(true, SeqCst) {
+            // The scope is already joining it.
+            await_finished(&self.started.finished);
+            lock(&self.packet.result)
+                .take()
+                .expect("a finished thread left no result")
+        } else {
+            finish(self.started.handle, &self.packet)
         }
-        result
     }
 }
 
@@ -142,17 +180,26 @@ where
     F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
 {
     let scope = Scope {
-        running: Mutex::new(Vec::new()),
+        started: Mutex::new(Vec::new()),
         scope: PhantomData,
         env: PhantomData,
     };
     let result = panic::catch_unwind(AssertUnwindSafe(|| f(&scope)));
-    let left = mem::take(&mut *lock(&scope.running));
+    // A thread can start more threads until it finishes, so take them one at
+    // a time until none is left, each one finished first.
     let mut panicked = false;
-    for (handle, packet) in &left {
-        let errno = port::pool_thread_join(*handle);
-        assert_eq!(errno, 0, "pthread_join failed with errno {errno}");
-        panicked |= packet.load(SeqCst);
+    loop {
+        // The lock is not held while joining: the thread may start more.
+        let next = lock(&scope.started).pop();
+        let Some(thread) = next else { break };
+        if thread.claimed.swap(true, SeqCst) {
+            // Its handle is joining it and takes any panic.
+            await_finished(&thread.finished);
+        } else {
+            let errno = port::pool_thread_join(thread.handle);
+            assert_eq!(errno, 0, "pthread_join failed with errno {errno}");
+            panicked |= thread.panicked.load(SeqCst);
+        }
     }
     match result {
         Err(payload) => panic::resume_unwind(payload),
@@ -174,11 +221,17 @@ where
     // SAFETY: `scope` joins every thread it started before it returns, and
     // `'scope` ends no later than that.
     let (handle, packet) = unsafe { start(name, f)? };
-    lock(&scope.running).push((handle, Arc::clone(&packet.panicked)));
-    Ok(ScopedJoinHandle {
+    let started = Arc::new(Started {
         handle,
+        claimed: AtomicBool::new(false),
+        panicked: Arc::clone(&packet.panicked),
+        finished: Arc::clone(&packet.finished),
+    });
+    lock(&scope.started).push(Arc::clone(&started));
+    Ok(ScopedJoinHandle {
+        started,
         packet,
-        running: &scope.running,
+        scope: PhantomData,
     })
 }
 
