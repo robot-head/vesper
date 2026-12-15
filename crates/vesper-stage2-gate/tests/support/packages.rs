@@ -924,6 +924,10 @@ pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
         "vesper-loom-trust",
         "@vesper/loom-trust, attestation, bundle and role-quorum verification in Vesper over @vesper/crypto, built under Stage 2 as a dependency of @vesper/loom-admission, @vesper/tool-attest and @vesper/tool-publish (#7778, the Rust crate retired)",
     ),
+    (
+        "vesper-grammar",
+        "@vesper/grammar, the canonical LEB128, frame, Arrow IPC, Cap'n Proto, Protobuf, DER and grammar codecs in Vesper, built under Stage 2 as a dependency of @vesper/tool-grammar; its Rust tests are replayed from tests/goldens/grammar (#7820, the Rust crate retired)",
+    ),
 ];
 
 pub fn compiler_package_probe(
