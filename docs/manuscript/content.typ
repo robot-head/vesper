@@ -3482,7 +3482,7 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
-The Loom worklist starts from the declared capabilities of each active package and the effects of its selected features. A changed row can cause an earlier package to be visited again. Each requeue requires at least one previously absent bit, so even a cycle needs at most `np + np * nc` queue entries for `np` packages and `nc` capability columns. Given the active reverse-edge index and initial rows, `LoomCorrespondence.emitted_closure` proves that the emitted worklist computes exactly the finite-path requirements. Given selected declaration intervals, `LoomCorrespondence.packed_ceiling` connects the emitted package and dependency scans to `ReleaseContract.ceiling_exact`. The scans restore all marks for reuse and collect missing IDs in column order. These results assume representable storage and leave construction of the index, selection of the declarations, diagnostic emission and the compiler’s authority audit open.
+The Loom worklist starts from the declared capabilities of each active package and the effects of its selected features. Loom counts the parents of each target, assigns them a contiguous interval and then fills those intervals. A changed row can cause an earlier package to be visited again. Each requeue requires at least one previously absent bit, so even a cycle needs at most `np + np * nc` queue entries for `np` packages and `nc` capability columns. `LoomCorrespondence.indexed_ceiling` derives the reverse index, the exact finite-path requirements and the ceiling and budget decision from the packed forward dependency records, initial rows and selected declaration intervals. The emitted scans restore all marks for reuse and collect missing IDs in column order. These results assume valid, representable inputs and leave selection of the declarations and features, diagnostic emission and the compiler’s authority audit open.
 
 === 11.3 Declarative Manifest (`Loom.toml`) and Lockfile (`Loom.lock`)
 <ch-10-3>
@@ -14899,6 +14899,30 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted scan returns every missing ID in capability-column order, discarding any previous report and restoring the mark storage.],
   [#_evidence("LoomCorrespondence", "no_excess", "Runs.unique", "mask_exact", "checked_span", "packed_ceiling")],
   [With accurate package and dependency spans, the emitted worklist followed by these scans accepts exactly when a checked assignment exists.],
+  [#_evidence("LoomCorrespondence", "fill_loop", "fill_run", "Advances.before")],
+  [The emitted fill loop resets scratch storage to exactly the requested count. Each region advances both the opened equations and the fuel companion.],
+  [#_evidence("LoomCorrespondence", "scan_step", "node_step", "skip_node", "scan_done", "write_link", "skip_link", "links_done")],
+  [Both index passes skip inactive rows and absent targets. The writing pass stores the parent in the selected cursor slot before advancing.],
+  [#_evidence("LoomCorrespondence", "replay_append", "replay_preserves", "replay_starts", "same_target", "row_scan", "all_rows", "edge_pass")],
+  [The source dependency columns survive each traversal. Both passes execute the same sequence of active edges.],
+  [#_evidence("LoomCorrespondence", "parents_append", "parents_mem", "offset_zero", "offset_bound", "offset_mono", "offset_step", "offset_end")],
+  [Each target’s offset counts all earlier targets. Adjacent offsets differ by exactly the number of parents, counting repeated edges.],
+  [#_evidence("LoomCorrespondence", "setw_size", "setw_get", "setw_read", "increment", "record_cursors", "count_pass")],
+  [A representable traversal produces exact nonwrapping per-target counts in the first pass.],
+  [#_evidence("LoomCorrespondence", "start_step", "reset_step", "reset_done", "start_done", "build_start")],
+  [The extracted builder connects the count, prefix sum, cursor reset and write passes. The two allocation calls discard old storage.],
+  [#_evidence("LoomCorrespondence", "starts_push", "ranges_run", "start_read", "reset_run", "index_ready")],
+  [The emitted prefix sum and cursor reset produce a terminal offset equal to the active edge count and a disjoint interval for each target.],
+  [#_evidence("LoomCorrespondence", "location", "separate_slots", "saved_next", "stored", "emitted_index")],
+  [Writing the second pass retains every parent in source order, including duplicate edges, and leaves the other target intervals intact.],
+  [#_evidence("LoomCorrespondence", "ranges_bounds", "ranges_mem", "same_active", "same_row", "indexed_input")],
+  [The reverse intervals recover exactly the active forward edge relation and discharge the worklist’s index premises.],
+  [#_evidence("LoomCorrespondence", "targets_mem", "visits_mem", "edges_mem", "resolve_child", "active_child")],
+  [The traversal visits each selected active target and skips absent or inactive targets.],
+  [#_evidence("LoomCorrespondence", "span_fields", "slot_read", "actual_edges", "targets_size", "visit_size", "table_fits")],
+  [The emitted dependency and target lookups match the packed forward records. Their extent bounds the traversal length.],
+  [#_evidence("LoomCorrespondence", "forward_input", "scratch_index", "span_index", "indexed_ceiling")],
+  [From valid forward records, initial rows and declaration spans, the emitted reverse index, worklist and scans recover finite-path uses and the ceiling and budget decision.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. At every aligned base where the object fits, each checked field starts on a word boundary and each of its bytes lies inside the payload before every later field in the variant.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],

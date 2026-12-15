@@ -2752,14 +2752,38 @@ def _open_string_blocks(executable, omitted_names, regions, resolve, namespace):
 
 _PROPAGATE = "propagate"
 _COLLECT_EXCESS = "collect_excess"
+_INDEX = "reverse_index"
+_LOOM_ENTRIES = {
+    "W": _PROPAGATE,
+    "C": _COLLECT_EXCESS,
+    "I": "index_edges",
+    "F": "fill_word",
+    "R": _INDEX,
+}
 
 def _loom_label(key):
-    entry = _PROPAGATE if key[0] == "W" else _COLLECT_EXCESS
+    entry = _LOOM_ENTRIES[key[0]]
     return entry if len(key) == 1 else "$block_" + entry + "_" + key[1:]
 
 # Cut each loop exactly at its back edge. The worklist, parent and
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
+    ("F", "F1", [("F0", "F1"), ("F", "F0")]),
+    ("F1", "F1", [("F4", "F1"), ("F2", "F4"), ("F3", ""), ("F1", "F2 F3")]),
+    ("I", "I1", [("I0", "I1"), ("I", "I0")]),
+    ("I1", "I1 I7", [
+        ("I17", "I1"), ("I6", "I17"), ("I5", "I6"), ("I4", "I7"),
+        ("I2", "I4 I5"), ("I3", ""), ("I1", "I2 I3"),
+    ]),
+    ("I7", "I1 I7", [
+        ("I17", "I1"), ("I6", "I17"), ("I9", "I6"),
+        ("I16", "I7"), ("I12", "I16"), ("I11", "I12"), ("I15", "I12"),
+        ("I13", "I15"), ("I14", "I15"), ("I10", "I13 I14"), ("I8", "I10 I11"),
+        ("I7", "I8 I9"),
+    ]),
+    ("R", "F I R1", [("R0", "F I R1"), ("R", "R0")]),
+    ("R1", "F R1 R5", [("R4", "R1"), ("R2", "R4"), ("R3", "F R5"), ("R1", "R2 R3")]),
+    ("R5", "I R5", [("R8", "R5"), ("R6", "R8"), ("R7", "I"), ("R5", "R6 R7")]),
     ("C", "C1", [("C0", "C1"), ("C", "C0")]),
     ("C1", "C1 C5", [("C4", "C1"), ("C2", "C4"), ("C3", "C5"), ("C1", "C2 C3")]),
     ("C5", "C5 C12", [
@@ -2783,26 +2807,19 @@ _LOOM_REGIONS = [
         ("W18", "W20 W21"), ("W17", "W18 W19"),
     ]),
 ]
-_LOOM_LOOPS = sorted([_loom_label(k) for _, _, blocks in _LOOM_REGIONS for k, _ in blocks])
+_LOOM_LOOPS = sorted({_loom_label(k): True for _, _, blocks in _LOOM_REGIONS for k, _ in blocks}.keys())
 
 def _loom_rows(solve):
-    # Entry state is after construction of the reverse-edge index. Keep
-    # both original local bindings and every statement from queue reset.
+    # Read each function intact. The call order is checked separately.
     start = "fn " + _PROPAGATE + "(inout l: L) {"
     proc = _checker_piece(solve, start, "// Ceilings,")
-    head, sep, body = proc.partition("    fill_word(inout l.pcount, np, 0);")
-    reset = "    l.queue.clear();"
-    index, queue, rest = body.partition(reset)
-    _require(sep and queue and reset not in rest and head.splitlines() == [
-        start, "    let nc = l.nc;", "    let np = l.np;",
-    ], "Changed Loom worklist boundary")
-    _require("let nc" not in index and "let np" not in index, "Changed Loom worklist dimensions")
-    _require("    propagate(inout l);\n    final_checks(inout l);" in solve, "Missing Loom propagation call")
+    calls = "    " + _INDEX + "(inout l);\n    " + _PROPAGATE + "(inout l);\n    final_checks(inout l);"
+    _require(solve.count(calls) == 1, "Changed Loom propagation order")
     _require("use self::anvil_test_table::{missing_capability};" in solve, "Changed Loom predicate import")
     for args in ["base, m.ceil_at, m.ceil_n", "tb, d.eff_at, d.eff_n"]:
         call = _COLLECT_EXCESS + "(inout l, " + args + ");"
         _require(solve.count(call) == 1, "Changed Loom mask call " + args)
-    return head + reset + rest
+    return proc
 
 def _loom_input(ctx, root, artifacts, source):
     util = ctx.std.fs.read_to_string(root + "/" + _LOOM_UTIL)
@@ -2811,12 +2828,16 @@ def _loom_input(ctx, root, artifacts, source):
     lib = ctx.std.fs.read_to_string(root + "/" + _LOOM_LIB)
     # Project the state to the fields used below. Any further field
     # access in the suffix will fail compilation of the extracted unit.
-    fields = ["ids", "np", "nc", "clist", "rrow", "hasn", "queued", "mk", "queue", "work", "pstart", "plist"]
+    fields = [
+        "ids", "deps", "np", "nc", "clist", "pof", "rrow", "hasn", "queued",
+        "nfirst", "mk", "queue", "work", "pcount", "pstart", "plist", "ea",
+    ]
     header = "pub struct L {"
     decl = _checker_piece(lib, header, "}")
     members = [line for line in decl.splitlines() if line.strip().partition(":")[0] in fields]
     _require([line.strip().partition(":")[0] for line in members] == fields, "Changed Loom worklist fields")
     pieces = [
+        _checker_piece(lib, "pub copy struct Dep {", "pub copy struct Root {"),
         header + "\n" + "\n".join(members) + "\n}",
         _checker_piece(util, "pub fn inc(", "pub fn min("),
         _checker_piece(util, "pub fn sw(", "pub fn gb("),
@@ -2825,9 +2846,15 @@ def _loom_input(ctx, root, artifacts, source):
         _loom_rows(solve),
         _checker_piece(util, "pub fn id_at(", "pub fn soff("),
         _checker_piece(solve, "fn " + _COLLECT_EXCESS + "(", "fn check_node("),
+        _checker_piece(solve, "const NODE_SPAN_WORDS:", "const NODE_NATIVE_AT:"),
+        _checker_piece(util, "pub fn none(", "pub fn inc("),
+        _checker_piece(util, "pub fn dep(", "pub fn root("),
+        _checker_piece(solve, "fn setw(", "fn fill_bool("),
+        _checker_piece(solve, "fn fill_word(", "// \"<version>"),
+        _checker_piece(solve, "fn edge_target(", "// Propagate required"),
     ]
     for bad in [
-        solve.replace("l.queue.clear();", ""),
+        solve.replace(_INDEX + "(inout l);", ""),
         solve.replace("propagate(inout l);", ""),
         solve.replace("d.eff_at, d.eff_n", "d.name, d.eff_n"),
         solve.replace("m.ceil_at, m.ceil_n", "m.name, m.ceil_n"),
@@ -2849,7 +2876,7 @@ def _loom_equations(executable):
     return _open_string_blocks(executable, _LOOM_LOOPS, _LOOM_REGIONS, _loom_label, "Vesper.LoomBlocks")
 
 def _loom_module(report, executable):
-    expected = [_COLLECT_EXCESS + ": fuel", _PROPAGATE + ": fuel"]
+    expected = [name + ": fuel" for name in sorted(_LOOM_ENTRIES.values())]
     proof = _proof_report(report, executable, _LOOM_LOOPS, expected)
     equations = _loom_equations(executable)
     for entry, _, _ in _LOOM_REGIONS:
@@ -7689,6 +7716,137 @@ _DEPENDENCIES = {
             _LOOM + "emitted_closure",
             _LOOM + "checked_span",
             "Vesper.ReleaseContract.ceiling_exact",
+        ],
+        _LOOM + "fill_loop": ["Vesper.LoomBlocks.openF1", "Vesper.$block_fill_word_1$fuel", _LOOM + "successor"],
+        _LOOM + "fill_run": [_LOOM + "fill_loop", "Vesper.LoomBlocks.openF", "Vesper.fill_word$fuel"],
+        _LOOM + "Advances.before": [_LOOM + "Advances", _LOOM + "IndexRuns"],
+        _LOOM + "scan_step": ["Vesper.LoomBlocks.openI", "Vesper.index_edges$fuel"],
+        _LOOM + "node_step": [
+            "Vesper.LoomBlocks.openI1",
+            "Vesper.$block_index_edges_1$fuel",
+            _LOOM + "beginEdge",
+            _LOOM + "edgeCount",
+        ],
+        _LOOM + "skip_node": ["Vesper.LoomBlocks.openI1", "Vesper.$block_index_edges_1$fuel"],
+        _LOOM + "scan_done": ["Vesper.LoomBlocks.openI1", "Vesper.$block_index_edges_1$fuel"],
+        _LOOM + "write_link": ["Vesper.LoomBlocks.openI7", "Vesper.$block_index_edges_7$fuel", _LOOM + "record"],
+        _LOOM + "skip_link": ["Vesper.LoomBlocks.openI7", "Vesper.$block_index_edges_7$fuel"],
+        _LOOM + "links_done": ["Vesper.LoomBlocks.openI7", "Vesper.$block_index_edges_7$fuel"],
+        _LOOM + "replay_append": [_LOOM + "replay"],
+        _LOOM + "replay_preserves": [_LOOM + "forward", _LOOM + "record"],
+        _LOOM + "replay_starts": [_LOOM + "replay"],
+        _LOOM + "same_target": [_LOOM + "forward", "Vesper.edge_target"],
+        _LOOM + "row_scan": [
+            _LOOM + "same_target",
+            _LOOM + "replay_preserves",
+            _LOOM + "replay_append",
+            _LOOM + "links_done",
+            _LOOM + "skip_link",
+            _LOOM + "write_link",
+            _LOOM + "Advances.before",
+        ],
+        _LOOM + "all_rows": [_LOOM + "row_scan", _LOOM + "node_step", _LOOM + "skip_node", _LOOM + "scan_done"],
+        _LOOM + "edge_pass": [_LOOM + "all_rows", _LOOM + "scan_step"],
+        _LOOM + "parents_append": [_LOOM + "parents"],
+        _LOOM + "parents_mem": [_LOOM + "parents"],
+        _LOOM + "offset_zero": [_LOOM + "offset"],
+        _LOOM + "offset_bound": [_LOOM + "offset"],
+        _LOOM + "offset_mono": [_LOOM + "offset"],
+        _LOOM + "offset_step": [_LOOM + "offset", _LOOM + "parents"],
+        _LOOM + "offset_end": [_LOOM + "offset"],
+        _LOOM + "setw_size": ["Vesper.setw"],
+        _LOOM + "setw_get": ["Vesper.setw"],
+        _LOOM + "setw_read": [_LOOM + "setw_get", _LOOM + "word_read"],
+        _LOOM + "increment": ["Vesper.inc"],
+        _LOOM + "record_cursors": [
+            _LOOM + "increment",
+            _LOOM + "setw_size",
+            _LOOM + "setw_read",
+            _LOOM + "parents_append",
+        ],
+        _LOOM + "count_pass": [_LOOM + "record_cursors", _LOOM + "counted"],
+        _LOOM + "start_step": ["Vesper.LoomBlocks.openR1", "Vesper.$block_reverse_index_1$fuel"],
+        _LOOM + "reset_step": ["Vesper.LoomBlocks.openR5", "Vesper.$block_reverse_index_5$fuel"],
+        _LOOM + "reset_done": ["Vesper.LoomBlocks.openR5", "Vesper.$block_reverse_index_5$fuel"],
+        _LOOM + "start_done": [
+            _LOOM + "fill_run",
+            "Vesper.LoomBlocks.openR1",
+            "Vesper.$block_reverse_index_1$fuel",
+        ],
+        _LOOM + "build_start": [
+            _LOOM + "fill_run",
+            _LOOM + "edge_pass",
+            "Vesper.LoomBlocks.openR",
+            "Vesper.reverse_index$fuel",
+        ],
+        _LOOM + "starts_push": [_LOOM + "Starts"],
+        _LOOM + "ranges_run": [
+            _LOOM + "starts_push",
+            _LOOM + "offset_end",
+            _LOOM + "offset_step",
+            _LOOM + "offset_bound",
+            _LOOM + "start_step",
+            _LOOM + "start_done",
+        ],
+        _LOOM + "start_read": [_LOOM + "offset_bound", _LOOM + "word_read"],
+        _LOOM + "reset_run": [_LOOM + "start_read", _LOOM + "reset_step", _LOOM + "reset_done"],
+        _LOOM + "index_ready": [
+            _LOOM + "ranges_run",
+            _LOOM + "reset_run",
+            _LOOM + "count_pass",
+            _LOOM + "build_start",
+        ],
+        _LOOM + "location": [_LOOM + "offset_step"],
+        _LOOM + "separate_slots": [_LOOM + "location", _LOOM + "offset_mono"],
+        _LOOM + "saved_next": [_LOOM + "separate_slots", _LOOM + "setw_get", _LOOM + "record_cursors"],
+        _LOOM + "stored": [_LOOM + "saved_next"],
+        _LOOM + "emitted_index": [_LOOM + "index_ready", _LOOM + "stored", _LOOM + "edge_pass"],
+        _LOOM + "ranges_bounds": [_LOOM + "start_read", _LOOM + "offset_step"],
+        _LOOM + "ranges_mem": [
+            _LOOM + "ranges_bounds",
+            _LOOM + "parents_mem",
+            _LOOM + "location",
+            _LOOM + "word_read",
+        ],
+        _LOOM + "same_active": [_LOOM + "Ranges", _LOOM + "active"],
+        _LOOM + "same_row": [_LOOM + "Ranges", _LOOM + "row"],
+        _LOOM + "indexed_input": [_LOOM + "ranges_mem", _LOOM + "same_active", _LOOM + "same_row"],
+        _LOOM + "targets_mem": [_LOOM + "targets"],
+        _LOOM + "visits_mem": [_LOOM + "targets_mem"],
+        _LOOM + "edges_mem": [_LOOM + "visits_mem"],
+        _LOOM + "resolve_child": ["Vesper.edge_target", "Vesper.dep"],
+        _LOOM + "active_child": [_LOOM + "bit_read", _LOOM + "resolve_child"],
+        _LOOM + "span_fields": [
+            _LOOM + "dependencyStart",
+            _LOOM + "degree",
+            _LOOM + "beginEdge",
+            _LOOM + "edgeCount",
+        ],
+        _LOOM + "slot_read": [_LOOM + "span_fields", "Vesper.dep", _LOOM + "word_read"],
+        _LOOM + "actual_edges": [
+            _LOOM + "slot_read",
+            _LOOM + "active_child",
+            _LOOM + "edges_mem",
+            _LOOM + "resolve_child",
+        ],
+        _LOOM + "targets_size": [_LOOM + "targets"],
+        _LOOM + "visit_size": [_LOOM + "targets_size", _LOOM + "span_fields"],
+        _LOOM + "table_fits": [_LOOM + "visit_size", _LOOM + "actual_edges"],
+        _LOOM + "forward_input": [
+            _LOOM + "indexed_input",
+            _LOOM + "emitted_index",
+            _LOOM + "table_fits",
+            _LOOM + "actual_edges",
+        ],
+        _LOOM + "scratch_index": [_LOOM + "Ranges", _LOOM + "Scratch"],
+        _LOOM + "span_index": [_LOOM + "Ranges", _LOOM + "ValidSpan"],
+        _LOOM + "indexed_ceiling": [
+            _LOOM + "forward_input",
+            _LOOM + "packed_ceiling",
+            _LOOM + "emitted_closure",
+            _LOOM + "scratch_index",
+            _LOOM + "span_index",
+            _LOOM + "Runs.unique",
         ],
     },
     "ExportCorrespondence": {

@@ -362,6 +362,16 @@ the new Vesper fixture had no findings. A native compiler build on the
 older snapshot ended in SIGKILL during object generation. That attempt
 does not establish native self-hosting.
 
+## Chapter 1 Loom reverse-index construction (#7802)
+
+**Owner review requested** for §11.2, the matrix, tracker and this record.
+
+The count and write passes now share `index_edges`. Inlining the helper at both constant flag values and reinserting the index body at the original point in `propagate` reproduced the earlier source byte for byte. The extraction reads the full `reverse_index` and `propagate` functions, their table helpers and the dependency record, and checks that `solve` runs them in order before `final_checks`. It retains the original executable block equations and the fuel companions for both passes.
+
+Use the worklist commands below. With the same Stage 2 CLI, optimized and unoptimized Lean and reports matched. The extracted module SHA-256 was `3940a1cb9791ba34592478ddda83130210a70f62788c10e635481b64e891ad30`. Two sequential requests replayed 134 roots, each request checking 1,630 constants. The registered dependencies passed with only `propext`, `Classical.choice` and `Quot.sound`. The standalone probe ran all fourteen test bodies and returned 0. The new cases cover an empty index, repeated edges, a self edge, an absent selection, exact parent order and scratch reuse after deactivating a package. Package checking and formatting passed. Stage 2 lint reported zero diagnostics with partial graph analysis.
+
+`indexed_ceiling` derives the reverse index from the forward table. Its `ForwardInput` and `Table` premises require valid node spans and dependency record indices, enough word space, initial rows and flags, and agreement of the graph with active forward selections. `Spans` still requires faithful selection of the declaration intervals. The proof does not establish feature resolution, initial graph packing, diagnostic emission, native correspondence or release coverage.
+
 ## Chapter 1 Loom capability mask construction (#7802)
 
 **Owner review requested** for §11.2, the matrix, tracker and this record.
@@ -3053,7 +3063,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.packed_ceiling`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.indexed_ceiling`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |
