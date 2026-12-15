@@ -96,13 +96,15 @@ theorem plain_entry (e : Imports) (b : Calls) (n : Nat) (l : L) (m : UInt8)
   obtain ⟨a,c,d,f⟩ := plain
   have invoke : invoke_postfix e.primary l = (id,u) := by rw [(forwarding e).2.2.1,read]
   constructor
-  · simp only [enter, unroll, openM, beq_eq_false_iff_ne.mpr a, beq_eq_false_iff_ne.mpr c,
+  · dsimp only [enter, unroll, openM]
+    rw [beq_eq_false_iff_ne.mpr a, beq_eq_false_iff_ne.mpr c,
       beq_eq_false_iff_ne.mpr d, beq_eq_false_iff_ne.mpr f, invoke]
     rfl
-  · simp only [entryFuel, «binary$fuel», «$block_binary_0$fuel», «$block_binary_2$fuel»,
+  · dsimp only [entryFuel, «binary$fuel», «$block_binary_0$fuel», «$block_binary_2$fuel»,
       «$block_binary_3$fuel», «$block_binary_5$fuel», «$block_binary_6$fuel»,
       «$block_binary_8$fuel», «$block_binary_9$fuel», «$block_binary_11$fuel»,
-      «$block_binary_12$fuel», beq_eq_false_iff_ne.mpr a, beq_eq_false_iff_ne.mpr c,
+      «$block_binary_12$fuel»]
+    rw [beq_eq_false_iff_ne.mpr a, beq_eq_false_iff_ne.mpr c,
       beq_eq_false_iff_ne.mpr d, beq_eq_false_iff_ne.mpr f, invoke]
     rfl
 
