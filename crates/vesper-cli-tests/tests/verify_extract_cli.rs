@@ -1367,6 +1367,146 @@ fn combined_contracts_check_both_witnesses_and_reject_a_missing_write() {
     }
 }
 
+fn emit_callback_lean(source: &str) -> Output {
+    const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
+    const WASMTIME: &str = "WASMTIME_BIN";
+    const EXPLAIN_DECLINES: &str = "VESPER_DECLINE_WHY";
+    let f = Fixture::new(source.as_bytes());
+    let mut cmd = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
+        let mut cmd = Command::new(
+            std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
+        );
+        cmd.args(["run", "--env", EXPLAIN_DECLINES, "--dir"])
+            .arg(&f.root)
+            .arg(component);
+        cmd
+    } else {
+        support::vesper()
+    };
+    run(cmd
+        .env(EXPLAIN_DECLINES, "1")
+        .args(["emit", "--emit", "lean", "--no-opt"])
+        .arg(&f.source))
+}
+
+#[test]
+fn lent_callback_forwarding_requires_a_resolved_borrow_and_no_escape() {
+    const SOURCE: &str = r#"
+fn read(in k: fn(u64) -> u64, x: u64) -> u64 { k(x) }
+fn run(in f: fn(u64) -> u64) -> u64 { f(40) }
+fn forward(in k: fn(u64) -> u64) -> u64 { run(in |x| read(in k, x)) }
+pub fn main() -> u64 { forward(in |x| x +% 2) }
+"#;
+    const FORWARD: &str = "read(in k, x)";
+    const CAPTURE: &str = "ownership-capture";
+    const FORWARD_DEF: &str = "def «forward»";
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [
+        SOURCE.to_owned(),
+        SOURCE.replace(FORWARD, "read(in k, k(x))"),
+    ] {
+        let output = emit_callback_lean(&source);
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains(FORWARD_DEF),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for mutant in [
+        SOURCE
+            .replace("fn read(in k", "fn read(sink k")
+            .replace(FORWARD, "read(sink k, x)"),
+        SOURCE
+            .replace("fn read(in k", "fn read(inout k")
+            .replace(FORWARD, "read(inout k, x)"),
+        SOURCE.replace("fn read(in k: fn", "fn read(in k: copy fn"),
+        SOURCE.replace(
+            "run(in |x|",
+            "let read = |in f: fn(u64) -> u64, x: u64| f(x); run(in |x|",
+        ),
+        SOURCE.replace(
+            "run(in |x| read(in k, x))",
+            "let g = |x: u64| read(in k, x); g(40)",
+        ),
+        SOURCE.replace(FORWARD, "{ let g = k; g(x) }"),
+    ] {
+        assert_ne!(mutant, SOURCE);
+        let output = emit_callback_lean(&mutant);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && diagnostic.contains(CAPTURE),
+            "{mutant}: {diagnostic}"
+        );
+    }
+}
+
+#[test]
+fn measured_callback_scan_requires_a_guard_and_a_stable_callback() {
+    const SCAN: &str = r#"
+fn scan(in step: fn(u64, u64) -> Option[u64], i: u64, remaining: u64, state: u64) -> u64 {
+    if remaining == 0 {
+        state
+    } else {
+        match step(i, state) {
+            Option::Some(next) => scan(in step, i +% 1, remaining -% 1, next),
+            Option::None => 0,
+        }
+    }
+}
+"#;
+    const STEP: &str = "remaining -% 1";
+    const MEASURE: &str = "termination_by «remaining».toNat";
+    const PARTIAL: &str = "partial def «scan»";
+    const COMPANION: &str = "«scan$fuel»";
+
+    fn emit(source: &str) -> String {
+        let output = emit_callback_lean(source);
+        assert!(
+            output.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    for source in [
+        SCAN.to_owned(),
+        SCAN.replace(STEP, "wrapping_sub(remaining, 1)"),
+    ] {
+        let lean = emit(&source);
+        assert!(lean.contains(MEASURE), "{source}");
+        assert!(
+            !lean.contains(PARTIAL) && !lean.contains(COMPANION),
+            "{source}"
+        );
+    }
+    for mutant in [
+        SCAN.replace(STEP, "remaining"),
+        SCAN.replace(STEP, "remaining -% 2"),
+        SCAN.replace(STEP, "remaining +% 1"),
+        SCAN.replace("next", "remaining"),
+        SCAN.replace(
+            "Option::None => 0",
+            "Option::None => scan(in step, i, remaining, state)",
+        ),
+        SCAN.replace("in step:", "in alt: fn(u64, u64) -> Option[u64], in step:")
+            .replace("scan(in step,", "scan(in step, in alt,"),
+        SCAN.replace("in step", "inout step"),
+        format!("fn step(i: u64, n: u64) -> Option[u64] {{ Option::None }}\n{SCAN}"),
+    ] {
+        assert_ne!(mutant, SCAN);
+        let lean = emit(&mutant);
+        assert!(!lean.contains(MEASURE), "{mutant}");
+        assert!(
+            lean.contains(PARTIAL) && lean.contains(COMPANION),
+            "{mutant}"
+        );
+    }
+}
+
 #[test]
 fn recursive_callbacks_keep_distinct_fail_labels_in_proofs() {
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
