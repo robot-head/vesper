@@ -146,6 +146,9 @@ _ARENA_REPORT = "ArenaExtracted.report"
 _CHECK_REPORT = "CheckedRows.report"
 _LOAN_REPORT = "CutExtracted.report"
 _LOAN_MODULE = "CutExtracted"
+_ELEMENT_MODULE = "ElementExtracted"
+_ELEMENT_REPORT = _ELEMENT_MODULE + ".report"
+_WASM_LOWER = "packages/vesper-wasm-backend/src/lower.ves"
 _BLOCK_RUN = "packages/vesper-egraph/proofs/BlockRun.lean"
 _ARENA_MODULE_NAME = "ArenaCorrespondence"
 _EVIDENCE_PROOFS = [
@@ -168,9 +171,12 @@ _HELPERS = {
     "ElementCorrespondence": [
         "packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean",
         "packages/vesper-wasm-backend/proofs/ElementBindings.lean",
+        _BLOCK_RUN,
+        "packages/vesper-wasm-backend/proofs/ElementTable.lean",
     ],
     "ModalCorrespondence": [
         "packages/vesper-check-diagnostics/ModalLookup.lean",
+        "packages/vesper-check-diagnostics/ModalResolution.lean",
         "packages/vesper-check-diagnostics/FissionViews.lean",
         "packages/vesper-check-diagnostics/ModalGeneric.lean",
         "packages/vesper-check-diagnostics/ModalOccurrences.lean",
@@ -197,6 +203,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaInterner.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
+        "packages/vesper-egraph/proofs/ArenaBounds.lean",
         "packages/vesper-egraph/proofs/ArenaPublish.lean",
         "packages/vesper-egraph/proofs/ArenaModule.lean",
     ],
@@ -214,7 +221,7 @@ _GENERATED = {
         proof = "packages/vesper-check-diagnostics/UpdateCorrespondence.lean",
     ),
     "ElementCorrespondence": struct(
-        source = "packages/vesper-wasm-backend/src/element_code.ves", module = "ElementExtracted",
+        source = "packages/vesper-wasm-backend/src/element_code.ves", module = _ELEMENT_MODULE,
         proof = "packages/vesper-wasm-backend/proofs/ElementCorrespondence.lean",
     ),
     "GhostCorrespondence": struct(
@@ -544,6 +551,8 @@ _ARENA_SIMPLE_BLOCKS = [
 ]
 _ARENA_ENTRIES = [_ARENA_TABLE, _ARENA_BODIES, _PASS]
 
+_BLOCK_ABBREV = "abbrev «$block_"
+
 def _open_blocks(executable, successors, simple, entries, signature):
     # Reuse every emitted binder, result type and right-hand side verbatim.
     # Give only the outgoing block names fresh continuation parameters.
@@ -551,7 +560,8 @@ def _open_blocks(executable, successors, simple, entries, signature):
     signatures = {}
     equations = {}
     for line in executable.splitlines():
-        modifier, found, definition = line.partition("def «")
+        nullary = line.startswith(_BLOCK_ABBREV)
+        modifier, found, definition = line.partition("abbrev «" if nullary else "def «")
         if not found:
             continue
         name, close, equation = definition.partition("»")
@@ -559,7 +569,7 @@ def _open_blocks(executable, successors, simple, entries, signature):
             continue
         _require(close and name not in equations, "Duplicate or malformed executable block " + name)
         expected_modifier = "@[simp] " if name in simple else "  partial "
-        if name in entries:
+        if name in entries or nullary:
             expected_modifier = ""
         _require(modifier == expected_modifier, "Unexpected declaration shape for " + name)
         params, sep, body = equation.partition(" := ")
@@ -567,10 +577,14 @@ def _open_blocks(executable, successors, simple, entries, signature):
         if name not in entries:
             _require(body.startswith("(_root_.«Id».«run» (do { ") and body.endswith(" }))"), "Unexpected CFG body in " + name)
         live, result, output = params.rpartition(") : ")
-        _require(result and live.startswith(" («") and output, "Missing executable block arguments for " + name)
+        if nullary:
+            _require(params.startswith("  : "), "Unexpected nullary block arguments for " + name)
+            output = params[len("  : "):]
+        else:
+            _require(result and live.startswith(" («") and output, "Missing executable block arguments for " + name)
         types = []
         labels = []
-        for param in live[len(" («"):].split(") («"):
+        for param in ([] if nullary else live[len(" («"):].split(") («")):
             label, delim, ty = param.partition("» : ")
             _require(delim and label and ty and label not in labels and label not in successors,
                      "Unexpected executable block parameter in " + name)
@@ -733,7 +747,7 @@ def _arena_definitions(module):
     # full signature and body. Ignore only the declaration modifiers.
     defs = {}
     for line in module.split("\n"):
-        _, found, definition = line.partition("def «")
+        _, found, definition = line.partition("abbrev «" if line.startswith(_BLOCK_ABBREV) else "def «")
         if not found:
             continue
         name, close, _ = definition.partition("»")
@@ -767,6 +781,7 @@ def _loan_proof_report(report, executable):
     return _proof_report(report, executable, _LOAN_LOOPS, _LOAN_TOTALITY)
 
 _CHECK_DATA = "packages/vesper-check-data/src/"
+_CHECK_UTIL = _CHECK_DATA + "util.ves"
 _CHECK_LOWER_INPUT = "packages/vesper-check-lower-input/src/lib.ves"
 
 def _checker_piece(text, start, end):
@@ -776,11 +791,62 @@ def _checker_piece(text, start, end):
     _require(body and close, "Unexpected checker declaration boundary " + start)
     return start + body
 
+_WRITE = "set64"
+_WRITE_ENTRY = "$block_" + _WRITE + "_"
+_WRITE_INIT, _WRITE_TEST, _WRITE_RETURN, _WRITE_BREAK, _WRITE_MORE, _WRITE_PUSH = [_WRITE_ENTRY + str(i) for i in range(6)]
+_WRITE_SUCCESSORS = {
+    _WRITE_INIT: [_WRITE_TEST],
+    _WRITE_TEST: [_WRITE_BREAK, _WRITE_MORE],
+    _WRITE_RETURN: [],
+    _WRITE_BREAK: [_WRITE_RETURN],
+    _WRITE_MORE: [_WRITE_PUSH],
+    _WRITE_PUSH: [_WRITE_TEST],
+    _WRITE: [_WRITE_INIT],
+}
+_WRITE_LOOPS = sorted(_WRITE_SUCCESSORS.keys())
+_WRITE_TOTALITY = [_WRITE + ": fuel"]
+
+_WRITE_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
+
+def _write_signature(name):
+    if name == _WRITE:
+        return [_TABLE_WORDS_TYPE, _BODY_INDEX, _TABLE_WORD], _WRITE_RESULT
+    index = _BODY_INDEX if name == _WRITE_INIT else _TABLE_WORD
+    return [index, _TABLE_WORDS_TYPE, _TABLE_WORD], _WRITE_RESULT
+
+def _open_write_blocks(executable):
+    return _open_blocks(executable, _WRITE_SUCCESSORS, [_WRITE_INIT, _WRITE_RETURN, _WRITE_BREAK], [_WRITE], _write_signature)
+
+def _write_proof_report(report, executable):
+    return _proof_report(report, executable, _WRITE_LOOPS, _WRITE_TOTALITY)
+
+def _write_block_controls(executable):
+    for bad in [
+        executable.replace("def «" + _WRITE_TEST + "»", "def «other»"),
+        executable.replace("(«" + _WRITE_PUSH + "» ", "(«" + _WRITE_RETURN + "» "),
+        executable.replace(") : " + _WRITE_RESULT + " := ", ") : " + _TABLE_WORD + " := "),
+    ]:
+        error, _ = catch(_open_write_blocks, bad)
+        _require(error != None, "Accepted changed executable set64 CFG")
+
+def _element_input(ctx, root, artifacts, source):
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    lower = ctx.std.fs.read_to_string(root + "/" + _WASM_LOWER)
+    parts = [
+        ctx.std.fs.read_to_string(root + "/" + source),
+        _checker_piece(util, "pub fn w(value:", "pub fn n32("),
+        _checker_piece(lower, "pub fn " + _WRITE + "(", "pub fn get32("),
+        _checker_piece(util, "pub fn u64_at(", "pub fn u8_at("),
+    ]
+    unit = "ElementRows.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n".join(parts))
+    return unit
+
 def _checker_input(ctx, root, artifacts):
     # Keep the checker TypeNode and the AST TypeNode in different modules.
     # Use their complete production records and the production node lookup.
     table = ctx.std.fs.read_to_string(root + "/" + _CHECK_DATA + "types.ves")
-    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_DATA + "util.ves")
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
     lower = ctx.std.fs.read_to_string(root + "/" + _CHECK_LOWER_INPUT)
     parts = [
         _checker_piece(table, "pub enum TyKind: _ {", "// `Mode`"),
@@ -849,16 +915,52 @@ _EMIT_SUCCESSORS = {
     _CHECK_DONE: [],
     _CHECK_FAIL: [],
 }
-_CHECK_SUCCESSORS = _START_SUCCESSORS | _EMIT_SUCCESSORS
-_CHECK_SIMPLE = [_START_INIT, _START_EXIT, _START_DONE, _START_MISSING, _CHECK_INIT, _CHECK_DONE, _CHECK_FAIL]
+_BOUNDS = "optimizer_window"
+_BOUNDS_BLOCK = "$block_" + _BOUNDS + "_"
+_BOUNDS_INIT = _BOUNDS_BLOCK + "0"
+_BOUNDS_REVERSED = _BOUNDS_BLOCK + "1"
+_BOUNDS_VALID = _BOUNDS_BLOCK + "2"
+_BOUNDS_LOW = _BOUNDS_BLOCK + "3"
+_BOUNDS_END = _BOUNDS_BLOCK + "5"
+_BOUNDS_HIGH = _BOUNDS_BLOCK + "6"
+_BOUNDS_CHECK = _BOUNDS_BLOCK + "7"
+_BOUNDS_UNDERFLOW = _BOUNDS_BLOCK + "8"
+_BOUNDS_ORDERED = _BOUNDS_BLOCK + "9"
+_BOUNDS_RETURN = _BOUNDS_BLOCK + "10"
+_BOUNDS_SUCCESSORS = {
+    _BOUNDS: [_BOUNDS_INIT],
+    _BOUNDS_INIT: [_BOUNDS_REVERSED, _BOUNDS_VALID],
+    _BOUNDS_REVERSED: [],
+    _BOUNDS_VALID: [_BOUNDS_LOW],
+    _BOUNDS_LOW: [_START_SEARCH, _BOUNDS_END, _BOUNDS_HIGH],
+    _BOUNDS_END: [_BOUNDS_CHECK],
+    _BOUNDS_HIGH: [_START_SEARCH, _BOUNDS_CHECK],
+    _BOUNDS_CHECK: [_BOUNDS_UNDERFLOW, _BOUNDS_ORDERED],
+    _BOUNDS_UNDERFLOW: [],
+    _BOUNDS_ORDERED: [_BOUNDS_RETURN],
+    _BOUNDS_RETURN: [],
+}
+_CHECK_SUCCESSORS = _START_SUCCESSORS | _EMIT_SUCCESSORS | _BOUNDS_SUCCESSORS
+_CHECK_SIMPLE = [_START_INIT, _START_EXIT, _START_DONE, _START_MISSING, _CHECK_INIT, _CHECK_DONE, _CHECK_FAIL] + _BOUNDS_SUCCESSORS.keys()
 _CHECK_LOOPS = sorted(_CHECK_SUCCESSORS.keys())
-_CHECK_TOTALITY = [_CHECK_SCAN + ": fuel", _START_SEARCH + ": fuel"]
+_CHECK_TOTALITY = [_CHECK_SCAN + ": fuel", _START_SEARCH + ": fuel", _BOUNDS + ": fuel"]
 _CHECK_MASK = "(_root_.«Array» " + _TABLE_BOOL + ")"
 _CHECK_ROWS = "(_root_.«Array» «SpanRow»)"
 _CHECK_TYPES = "«Types»"
 _CHECK_ANSWER = "(" + _TABLE_BOOL + " × " + _TABLE_WORDS_TYPE + " × " + _CHECK_MASK + ")"
 
 def _checker_signature(name):
+    if name in _BOUNDS_SUCCESSORS:
+        result = "(_root_.«Option» (" + " × ".join([_TABLE_WORD, _TABLE_WORD, _TABLE_WORD]) + "))"
+        if name == _BOUNDS:
+            return [_CHECK_ROWS, _TABLE_WORD, _TABLE_WORD], result
+        if name in [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW]:
+            return [], result
+        if name in [_BOUNDS_CHECK, _BOUNDS_ORDERED, _BOUNDS_RETURN]:
+            return [_TABLE_WORD, _TABLE_WORD], result
+        if name == _BOUNDS_END:
+            return [_TABLE_WORD, _CHECK_ROWS], result
+        return [_TABLE_WORD, _TABLE_WORD, _CHECK_ROWS], result
     if name in _START_SUCCESSORS:
         if name in [_START_SEARCH, _START_INIT]:
             return [_CHECK_ROWS, _TABLE_WORD], _TABLE_WORD
@@ -880,13 +982,19 @@ def _checker_signature(name):
     return head + args, _CHECK_ANSWER
 
 def _open_checker_blocks(executable):
-    return _open_blocks(executable, _CHECK_SUCCESSORS, _CHECK_SIMPLE, [_CHECK_SCAN, _START_SEARCH], _checker_signature)
+    return _open_blocks(executable, _CHECK_SUCCESSORS, _CHECK_SIMPLE, [_CHECK_SCAN, _START_SEARCH, _BOUNDS], _checker_signature)
 
 def _checker_proof_report(report, executable):
     proof = _proof_report(report, executable, _CHECK_LOOPS, _CHECK_TOTALITY)
     # Constant returns (including the numeric word tag) are emitted as
     # abbreviations. Check these definitions as well as the CFG functions.
-    original = [row for row in executable.splitlines() if row.startswith("abbrev ")]
+    # Only the two nullary exits of the fuelled range computation move
+    # into companions. Preserve all other abbreviations byte for byte.
+    omitted = [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW]
+    original = [
+        row for row in executable.splitlines()
+        if row.startswith("abbrev ") and row.partition("«")[2].partition("»")[0] not in omitted
+    ]
     audited = [row for row in proof.splitlines() if row.startswith("abbrev ")]
     _require(original == audited, "Checker abbreviation changed in proof module")
     return proof
@@ -903,6 +1011,8 @@ def _checker_extraction(ctx, root, artifacts, tool, prefix):
     equations = _open_checker_blocks(executable)
     for bad in [
         executable.replace("def «" + _START_READ + "»", "def «other»"),
+        executable.replace("abbrev «" + _BOUNDS_REVERSED + "»", "abbrev «other»"),
+        executable.replace("(«" + _BOUNDS_HIGH + "» ", "(«" + _BOUNDS_END + "» "),
         executable.replace("(«" + _START_MISSING + "» ", "(«" + _START_DONE + "» "),
         executable.replace("def «" + _CHECK_TEST + "»", "def «other»"),
         executable.replace("(«" + _CHECK_FAIL + "» ", "(«" + _CHECK_DONE + "» "),
@@ -934,18 +1044,27 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _LOAN_MODULE:
         source = _cut_input(ctx, root, artifacts, source)
         directory = artifacts
+    elif spec.module == _ELEMENT_MODULE:
+        source = _element_input(ctx, root, artifacts, source)
+        directory = artifacts
     elif source == _ARENA_SOURCE:
         source = _arena_input(ctx, root, artifacts)
         directory = artifacts
     argv = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean", source]
     generated = capture(ctx, tool, argv, directory)
-    if spec.module == _LOAN_MODULE:
+    if spec.module in [_LOAN_MODULE, _ELEMENT_MODULE]:
         original = capture(ctx, tool, argv + ["--no-opt"], directory)
-        _require(original == generated, "The loan path extraction changed after optimization")
+        _require(original == generated, "Extraction changed after optimization for " + source)
         report_args = (["run", "--dir", ".", vesper] if wasmtime else []) + ["emit", "--emit", "lean-report", source]
         report = capture(ctx, tool, report_args, directory)
         unoptimized = capture(ctx, tool, report_args + ["--no-opt"], directory)
-        _require(report == unoptimized, "Loan path reports differ after optimization")
+        _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _ELEMENT_MODULE:
+            _write_block_controls(generated)
+            equations = _open_write_blocks(generated)
+            proof = _write_proof_report(report, generated)
+            ctx.std.fs.write(artifacts + "/" + _ELEMENT_REPORT, report)
+            return "\n".join([proof, equations])
         _loan_block_controls(generated)
         equations = _open_loan_blocks(generated)
         proof = _loan_proof_report(report, generated)
@@ -1297,9 +1416,12 @@ def _test_outline():
     error, _ = catch(_document, pdf)
     _require(error != None and "Unexpected chapters under" in str(error), "A chapter nested under the wrong part must fail")
 
-def _report_checks(names, totality, project):
-    code = "".join(["partial def «%s» := f\n" % name for name in names])
-    proof = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
+def _report_checks(names, totality, project, nullary = []):
+    code = "".join([("abbrev" if name in nullary else "partial def") + " «%s» := f\n" % name for name in names])
+    companions = "".join(["def «%s%s» := g\n" % (name, _ARENA_FUEL) for name in names])
+    # A total function in the same module keeps its constant return.
+    retained = "abbrev «$block_fixture_1» := tag\n"
+    proof = retained + companions
     executable = code + proof
     omitted = "".join(["Vesper." + name + "\n" for name in names])
     report = executable + _REPORT_PROOF + proof + _REPORT_OMITTED + omitted + _REPORT_TOTALITY + "\n".join(totality) + "\n" + _REPORT_CONTRACTS
@@ -1310,6 +1432,7 @@ def _report_checks(names, totality, project):
         report.replace(_REPORT_PROOF, ""),
         report.replace(_REPORT_TOTALITY, "Vesper.other\n" + _REPORT_TOTALITY),
         report.replace(_REPORT_PROOF + proof, _REPORT_PROOF + proof.replace(":= g", ":= h")),
+        report.replace(_REPORT_PROOF + retained, _REPORT_PROOF + retained.replace(":= tag", ":= other")),
         report.replace(_REPORT_PROOF + proof, _REPORT_PROOF + code),
         report.replace(":= f", ":= h"),
     ]:
@@ -1318,8 +1441,9 @@ def _report_checks(names, totality, project):
 
 def _report_controls():
     _report_checks(_ARENA_LOOPS, _ARENA_TOTALITY, _arena_proof_report)
-    _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report)
+    _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
+    _report_checks(_WRITE_LOOPS, _WRITE_TOTALITY, _write_proof_report)
 
 def _test(ctx):
     _test_outline()
@@ -1782,6 +1906,46 @@ _DEPENDENCIES = {
             _ARENA + "attempt_exact",
             _ARENA + "publish_width",
             _ARENA + "publish_atomic",
+        ],
+        _ARENA + "drive_prefix": [
+            _ARENA + "attempt_result",
+            _ARENA + "drive",
+        ],
+        _ARENA + "attempt_linked": [
+            _ARENA + "attempt_exact",
+            _ARENA + "publish_rewrite",
+            _ARENA + "LinkedAttempt",
+        ],
+        _ARENA + "module_linked": [
+            _ARENA + "module_execution",
+            _ARENA + "execution_trace",
+            _ARENA + "drive_prefix",
+            _ARENA + "attempt_result",
+            _ARENA + "attempt_linked",
+        ],
+        _ARENA + "bounds_equations": [
+            _ARENA + "openBounds",
+        ] + ["Checked.Vesper.TableEquations.open_" + block for block in _BOUNDS_SUCCESSORS],
+        _ARENA + "searches_exist": [
+            _ARENA + "start_trace", _ARENA + "Searches",
+        ],
+        _ARENA + "bounds_fuel": [
+            _ARENA + "bounds_equations", _ARENA + "start_run_iff",
+        ] + ["Checked.Vesper." + block + _ARENA_FUEL for block in _BOUNDS_SUCCESSORS],
+        _ARENA + "bounds_order": [
+            _ARENA + "start_cut",
+            _ARENA + "Searches",
+        ],
+        _ARENA + "bounds_checked": [
+            _ARENA + "bounds_fuel",
+            _ARENA + "bounds_order",
+            _ARENA + "bounds_equations",
+            _ARENA + "WindowRuns",
+        ],
+        _ARENA + "emitted_bounds": [
+            _ARENA + "searches_exist",
+            _ARENA + "bounds_checked",
+            _ARENA + "window_exact",
         ],
         _ARENA + "module_invariant": [
             _ARENA + "attempt_result",
@@ -2422,6 +2586,25 @@ _DEPENDENCIES = {
             "Vesper.emit_element_address", "Vesper.emit_element_memory",
         ],
         _ELEMENT + "binding_coverage": [_ELEMENT + "binding_access", _VIEW + "guarded_coverage"],
+        _ELEMENT + "write_step_fuel": ["Vesper.w"] + [
+            "Vesper.TableEquations.open_" + name for name in _WRITE_LOOPS
+        ] + ["Vesper." + name + _ARENA_FUEL for name in _WRITE_LOOPS],
+        _ELEMENT + "write_run_iff": [_ELEMENT + "write_step_fuel", _ARENA + "block_run_iff"],
+        _ELEMENT + "write_terminates": [_ELEMENT + "writeBlock", _ELEMENT + "updated", _ELEMENT + "writeCost"],
+        _ELEMENT + "write_exact": [
+            _ELEMENT + "write_run_iff", _ELEMENT + "write_terminates", _ARENA + "block_run_unique",
+        ],
+        _ELEMENT + "updated_size": [_ELEMENT + "updated"],
+        _ELEMENT + "updated_slot": [_ELEMENT + "updated"],
+        _ELEMENT + "updated_frame": [_ELEMENT + "updated", _ELEMENT + "binding_lookup"],
+        _ELEMENT + "write_clears": [_ELEMENT + "write_exact", _ELEMENT + "updated_slot", _ELEMENT + "binding_lookup"],
+        _ELEMENT + "write_preserves": [_ELEMENT + "write_exact", _ELEMENT + "updated_frame"],
+        _ELEMENT + "write_installs": [_ELEMENT + "write_exact", _ELEMENT + "updated_slot"],
+        _ELEMENT + "written_access": [_ELEMENT + "write_installs", _ELEMENT + "binding_access"],
+        _ELEMENT + "read_installed": [_ELEMENT + "write_installs", _ELEMENT + "updated_size", "Vesper.u64_at"],
+        _ELEMENT + "transferred_access": [
+            _ELEMENT + "read_installed", _ELEMENT + "written_access", _ELEMENT + "binding_roundtrip",
+        ],
         _ELEMENT + "address_emission": ["Vesper.emit_element_address"],
         _ELEMENT + "memory_emission": ["Vesper.emit_element_memory"],
         _ELEMENT + "address_decoded": [_ELEMENT + "address_emission"],
@@ -2803,6 +2986,13 @@ _DEPENDENCIES = {
         _MODAL + "local_hit_exact": ["Vesper.local_hit", "Vesper.Local.name", _MODAL + "row_matches_exact", _MODAL + "local_hit_project"],
         _MODAL + "innermost": [_MODAL + "last_match_exact", _MODAL + "local_hit_exact", _MODAL + "local_row_exact"],
         _MODAL + "may_resolve_free": [_MODAL + "innermost", "Vesper.local_hit", "Vesper.last_match"],
+        _MODAL + "name_target_exact": ["Vesper.name_target", "Vesper.local_row", "Vesper.function_row"],
+        _MODAL + "spelled_entry_exact": [_MODAL + "spelledEntry", _MODAL + "topEntry", _MODAL + "TextTable.spell"],
+        _MODAL + "spelled_first_exact": [_MODAL + "spelled_entry_exact", _MODAL + "free_function_exact", "Vesper.function_row"],
+        _MODAL + "target_local": ["Vesper.name_target", _MODAL + "innermost", _MODAL + "name_target_exact"],
+        _MODAL + "target_unshadowed": ["Vesper.name_target", _MODAL + "may_resolve_free", _MODAL + "spelled_first_exact"],
+        _MODAL + "target_missing": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "spelledFirst"],
+        _MODAL + "target_signature": ["Vesper.name_target", _MODAL + "target_unshadowed", _MODAL + "typed_signature"],
         _MODAL + "emitted_generic_result": ["Vesper.generic_result", _MODAL + "sharedBits"],
         _MODAL + "shared_bits": [_MODAL + "sharedBits"],
         _MODAL + "generic_result_axis": [_MODAL + "emitted_generic_result", _MODAL + "shared_bits"],
@@ -2931,7 +3121,7 @@ def _standalone_audit(ctx, root, audits, lean, cli, wasmtime, native = None):
         _native_audit(ctx, root, work, modules, audits, lean, native)
         audit_artifacts(ctx, lean, work, audits.keys())
     hashes = {spec.module: _file_hash(ctx, work + "/" + spec.module + ".lean") for spec in _GENERATED.values()}
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT]:
         hashes[report] = _file_hash(ctx, work + "/" + report)
     return {
         "theorems": len(axioms), "axioms": axioms, "extraction_sha256": hashes,
@@ -3103,6 +3293,8 @@ def _bootstrap_evidence(ctx):
             sources = sources + [DYNAMIC_DRIVER, _AST_ROWS, _ARENA_STORAGE, _ARENA_INPUT, _ARENA_MATCH, _INTERNER, _INDEX_ARENA]
         if spec.module == _LOAN_MODULE:
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
+        if spec.module == _ELEMENT_MODULE:
+            sources = sources + [_CHECK_UTIL, _WASM_LOWER]
         if name == "ModalCorrespondence":
             sources = sources + [_AST_ROWS, _MODAL_STATE, _MODAL_ROWS, _ESCROW_VIEWS]
         for path in sources:
@@ -3117,7 +3309,7 @@ def _bootstrap_evidence(ctx):
         ctx.std.fs.write(path, supplied)
         extracted[spec.module] = _file_hash(ctx, path)
         hashes[spec.module + ".lean"] = extracted[spec.module]
-    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT]:
+    for report in [_ARENA_REPORT, _LOAN_REPORT, _CHECK_REPORT, _ELEMENT_REPORT]:
         extracted[report] = _file_hash(ctx, chain + "/" + report)
         hashes[report] = extracted[report]
     _check_inputs(replay["extraction_sha256"], extracted)

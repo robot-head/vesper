@@ -2,6 +2,40 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 dispatch, table writes and range checks (#7802)
+
+**Owner review requested** for all changes under `docs/manuscript/`,
+including the new evidence rows and the gap 1, 2 and 10 entries.
+
+The full chapter and bootstrap tasks passed at `3c00a89c1` with
+787 and 641 theorems respectively. Those counts precede the new proofs.
+The following results are from isolated kernel replay with Lean 4.35.
+Each run checked the required dependencies and reported no macro markers
+and only `propext`, `Classical.choice` and `Quot.sound`.
+
+| Scope | Claims | Declarations | Remaining assumptions |
+| --- | ---: | ---: | --- |
+| Lexical or free function by spelling | 7 | 2,882 | Supplied lexical stack, unique spelling and representable indexes |
+| Element table including the new write equations | 61 | 914 | Correct binding and saved address |
+| Every successful module visit and both linked allocator replies | 3 | 5,740 | Tags, callback, types and machine ABI |
+| Row bounds, including sentinel and reversed range | 6 | 6,551 | Sorted starts and representable table length |
+
+The guest and extraction commands in the combined compiler checks below
+passed 21 and eight tests respectively. The new cases cover nested
+shadowing, duplicate functions, missing and dangling entries, empty
+ranges, duplicate starts, reversed bounds and the maximum word. Replacing
+the two wrapping helpers in `optimizer_window` with their operator
+spellings produced an identical extraction report. Formatting and lint
+returned success on 79 files, with 74 partial reports and 1,982 warnings
+after that change. Rust formatting, Clippy, package sync, automation
+policy and manuscript controls passed.
+
+The first combined extraction rejected unchanged constant returns because
+the filter removed every nullary block from one side of the comparison.
+Only the two omitted range exits now use the fuel-companion check.
+A mutation control checks retained constant returns. Repeat with
+`aspect manuscript test` and the chapter and bootstrap commands below.
+
 ## Chapter 1 arena module traversal (#7802)
 
 **Owner review requested** for this entry, the gap 10 tracker and the
@@ -86,6 +120,18 @@ and `Quot.sound` were used. Removing the decoder's subtraction of the
 sentinel bias broke `binding_roundtrip`. The proofs assume that the
 saved local holds the checked address. They leave binding lifetime,
 allocation stability and the copy-on-write implementation open.
+
+**Owner review required for the table evidence.** A second isolated run
+added the production `set64`, `w` and `u64_at` to the element extraction.
+Optimized and unoptimized Lean output and reports matched. Lean 4.35
+replayed all 61 claims over 914 declarations with the same three axioms
+and no macro markers. The dependency checks include all seven executable
+equations and their fuel companions. Changing the padding from zero to
+one broke both `write_step_fuel` and the executable loop proof.
+`transferred_access` covers the two table updates given representable
+identifiers, the selected binding slot and the correct saved local.
+It leaves instruction selection, slot resolution and allocation stability
+open. The Chapter 1 command below repeats extraction and replay.
 
 ```text
 env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_write_back_current_element_fields

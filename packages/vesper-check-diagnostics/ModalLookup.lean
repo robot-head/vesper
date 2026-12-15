@@ -209,7 +209,7 @@ theorem lookup_nominal (u : Module) {t : TextTable} (valid : t.unique)
 
 variable {I F : Type}
 
-/-- The closure passed to free_function by modal_resolve.function_named. -/
+/-- The projection supplied to free_function by function_row. -/
 def functionLookup (order : Array UInt32) (items : Array I) (functions : Array F)
     (kind : I → UInt8) (node : I → UInt32) (name : F → UInt32) (key absent : UInt32) :=
   free_function (fun i => function_entry order items functions kind node name i key absent)

@@ -305,6 +305,45 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn tail_arena_checker_window_checks_bounds_before_allocating() {
+    const STEM: &str = "arena-window";
+    const PROBE: &str = r#"
+use @vesper/check-data::world::{SpanRow};
+use @vesper/check-lower-input::{optimizer_window, NO_SPAN_LIMIT};
+
+fn selected(in rows: ChunkSeq[SpanRow], lo: u64, hi: u64, start: u64, end: u64) -> bool {
+    let answer = match optimizer_window(in rows, lo, hi) {
+        None => return false,
+        Some(value) => value,
+    };
+    let (first, last, count) = answer;
+    first == start && last == end && count == end -% start
+}
+
+pub fn main() -> u64 {
+    let mut rows = ChunkSeq::new[SpanRow]();
+    if !selected(in rows, 0, NO_SPAN_LIMIT, 0, 0) { return 1; }
+    rows.push(SpanRow { start: 0, end: 1, ty: 1 });
+    rows.push(SpanRow { start: 5, end: 6, ty: 2 });
+    rows.push(SpanRow { start: 5, end: 7, ty: 3 });
+    rows.push(SpanRow { start: NO_SPAN_LIMIT, end: NO_SPAN_LIMIT, ty: 4 });
+    if !selected(in rows, 5, 5, 1, 3) { return 2; }
+    if !selected(in rows, 1, 4, 1, 1) { return 3; }
+    if !selected(in rows, NO_SPAN_LIMIT, NO_SPAN_LIMIT, 3, 4) { return 4; }
+    if !selected(in rows, 0, NO_SPAN_LIMIT -% 1, 0, 3) { return 5; }
+    if let Some(_) = optimizer_window(in rows, NO_SPAN_LIMIT, 0) { return 6; }
+    if let Some(_) = optimizer_window(in rows, 4, 3) { return 7; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["check-data", "check-lower-input"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn tail_arena_span_lookup_preserves_duplicate_selection_and_boundaries() {
     const PROBE: &str = r#"
 use @vesper/optimize::input::{TypeRow, type_code, span_code};
@@ -9223,6 +9262,67 @@ pub fn main() -> u64 { call(42) }
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }
+    });
+}
+
+#[test]
+fn stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows() {
+    const STEM: &str = "modal-rows";
+    const PROBE: &str = r#"
+use @vesper/ast::{FnNode, ItemNode, none};
+use @vesper/check-diagnostics::modal_rows::{name_target};
+use @vesper/check-diagnostics::modal_transfer::{ITEM_FUNCTION};
+use @vesper/check-diagnostics::modal_state::{Local, plain};
+
+fn binding(name: u32) -> Local {
+    Local { name, value: plain(0), ghost: false, borrowed: false, immutable_alias: none() }
+}
+
+pub fn main() -> u64 {
+    let mut locals = ChunkSeq::new[Local]();
+    let mut order = ChunkSeq::new[u32]();
+    let mut items = ChunkSeq::new[ItemNode]();
+    let mut functions = ChunkSeq::new[FnNode]();
+    let key: u32 = 13;
+    let other: u32 = 14;
+    let (empty, unknown) = name_target(in locals, in order, in items, in functions, key, none());
+    if empty != 0 || unknown != none() { return 1; }
+    let row = FnNode {
+        name: key, fip: false, generics: none(), params: none(), result: none(),
+        effects: none(), body: none(), start: 0, end: 0
+    };
+    functions.push(row);
+    functions.push(row);
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: 0 });
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: 1 });
+    items.push(ItemNode { kind: ITEM_FUNCTION, node: none() });
+    items.push(ItemNode { kind: 0, node: 0 });
+    order.push(none());
+    order.push(2);
+    order.push(3);
+    let (miss, bad) = name_target(in locals, in order, in items, in functions, key, none());
+    if miss != 0 || bad != none() { return 2; }
+    order.push(1);
+    order.push(0);
+    locals.push(binding(other));
+    let (end, free) = name_target(in locals, in order, in items, in functions, key, none());
+    if end != locals.len() || free != 1 { return 3; }
+    locals.push(binding(key));
+    locals.push(binding(key));
+    locals.push(binding(other));
+    let (inner, masked) = name_target(in locals, in order, in items, in functions, key, none());
+    if inner != 2 || masked != none() { return 4; }
+    locals.pop();
+    locals.pop();
+    let (outer, hidden) = name_target(in locals, in order, in items, in functions, key, none());
+    if outer != 1 || hidden != none() { return 5; }
+    42
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["ast", "check-diagnostics"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
     });
 }
 
