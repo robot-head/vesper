@@ -796,6 +796,15 @@ fn recorder_preserves_epoch_positions_and_sealed_bytes() {
         };
         let mut reference = FlightRecorder::new(config).unwrap();
         let mut native = native_recorder(config);
+        let check_status = |reference: &FlightRecorder, native: &_| {
+            let status = v::chrono_recorder_status(native);
+            assert_eq!(status.next_seq, reference.next_seq());
+            assert_eq!(status.retained, reference.len() as u64);
+            assert_eq!(status.first_retained, reference.first_retained_seq());
+            assert_eq!(status.evicted, reference.evicted_records());
+            assert_eq!(status.bytes_used, reference.bytes_used());
+        };
+        check_status(&reference, &native);
         for step in 0..STEPS {
             let time = if step.is_multiple_of(CLOCK_REGRESSION_PERIOD) {
                 0
@@ -839,6 +848,7 @@ fn recorder_preserves_epoch_positions_and_sealed_bytes() {
                         .map_err(code)
                 );
             }
+            check_status(&reference, &native);
             let expected = Bundle::export(&reference, &policy, METADATA, &key).unwrap();
             let bytes =
                 v::chrono_export_recording(&native, &v::chrono_policy(), METADATA, &KEY).unwrap();
