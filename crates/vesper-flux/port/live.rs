@@ -42,6 +42,8 @@ const MAX_FRAME: usize = 1 << 20;
 const PRODUCE_VERSION: i64 = 8;
 const FETCH_VERSION: i64 = 11;
 const PARTITION: i64 = 0;
+const CONTROLLER_NODE: i64 = 1;
+const SECOND_NODE: i64 = 2;
 const GZIP: i64 = 1;
 const SNAPPY: i64 = 2;
 const LZ4: i64 = 3;
@@ -59,6 +61,7 @@ const RECORD_OVERHEAD: usize = 64;
 
 struct Broker {
     child: Child,
+    controller: u16,
     port: u16,
     cert: Vec<u8>,
     public_key: Vec<u8>,
@@ -97,7 +100,7 @@ impl Broker {
     }
 }
 
-fn start() -> Broker {
+fn start(existing_controller: Option<u16>) -> Broker {
     let home = std::env::var("VESPER_KAFKA_HOME")
         .expect("set VESPER_KAFKA_HOME to the Apache Kafka distribution");
     let dir = tempfile::tempdir().unwrap();
@@ -109,13 +112,23 @@ fn start() -> Broker {
     let pem = dir.path().join("server.pem");
     std::fs::write(&pem, format!("{}{}", key.serialize_pem(), cert.pem())).unwrap();
     let listeners = [(); 3].map(|_| TcpListener::bind((LOOPBACK, 0)).unwrap());
-    let [plain, controller, port] = listeners.each_ref().map(|s| s.local_addr().unwrap().port());
+    let [plain, reserved, port] = listeners.each_ref().map(|s| s.local_addr().unwrap().port());
+    let controller = existing_controller.unwrap_or(reserved);
+    let (node, roles, controller_listener) = if existing_controller.is_some() {
+        (SECOND_NODE, "broker", String::new())
+    } else {
+        (
+            CONTROLLER_NODE,
+            "broker,controller",
+            format!(",CONTROLLER://{LOOPBACK}:{controller}"),
+        )
+    };
     let props = dir.path().join("server.properties");
     let logs = dir.path().join("logs");
-    std::fs::write(&props, format!("process.roles=broker,controller
-node.id=1
-controller.quorum.voters=1@{LOOPBACK}:{controller}
-listeners=PLAINTEXT://{LOOPBACK}:{plain},SASL_SSL://{LOOPBACK}:{port},CONTROLLER://{LOOPBACK}:{controller}
+    std::fs::write(&props, format!("process.roles={roles}
+node.id={node}
+controller.quorum.voters={CONTROLLER_NODE}@{LOOPBACK}:{controller}
+listeners=PLAINTEXT://{LOOPBACK}:{plain},SASL_SSL://{LOOPBACK}:{port}{controller_listener}
 advertised.listeners=PLAINTEXT://{LOOPBACK}:{plain},SASL_SSL://{LOOPBACK}:{port}
 controller.listener.names=CONTROLLER
 inter.broker.listener.name=PLAINTEXT
@@ -167,6 +180,7 @@ auto.create.topics.enable=false
     let child = launch.spawn().unwrap();
     let mut broker = Broker {
         child,
+        controller,
         launch,
         port,
         cert: cert.der().to_vec(),
@@ -607,7 +621,7 @@ impl Connection {
         self.verify_transactions(topic, start);
     }
 
-    fn round_trip(&mut self, topic: &[u8], codec: i64, offset: i64) {
+    fn round_trip(&mut self, topic: &[u8], partition: i64, codec: i64, offset: i64) {
         let value = topic.repeat(10000);
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -633,11 +647,11 @@ impl Connection {
                 false,
                 &[],
                 topic,
-                PARTITION,
+                partition,
                 &batch,
             )
         });
-        let result = wire::kw_resp_produce(&body, PARTITION).unwrap();
+        let result = wire::kw_resp_produce(&body, partition).unwrap();
         // Present, no error, expected base offset.
         assert_eq!(&result[..3], &[1, 0, offset]);
         let body = self.call(|corr| {
@@ -646,13 +660,13 @@ impl Connection {
                 corr,
                 CLIENT_ID,
                 topic,
-                PARTITION,
+                partition,
                 offset,
                 MAX_FRAME as i64,
                 false,
             )
         });
-        let fetch = wire::kw_resp_fetch(&body, PARTITION);
+        let fetch = wire::kw_resp_fetch(&body, partition);
         let start = fetch[FETCH_DATA] as usize;
         let batch = &body[start..start + fetch[FETCH_LEN] as usize];
         let header = wire::kw_batch_head(batch, 0);
@@ -667,7 +681,7 @@ impl Connection {
         }
         .unwrap();
         assert_eq!(decoded, raw);
-        let received = client::client_fetch(&body, PARTITION, n, false).unwrap();
+        let received = client::client_fetch(&body, partition, n, false).unwrap();
         assert_eq!(received.as_ref().payload().to_vec(), raw);
         assert_eq!(received.as_ref().end(), offset + 1);
         let mut record = [0; RECORD_WORDS];
@@ -692,8 +706,128 @@ impl Connection {
 }
 
 #[test]
+fn partition_endpoints_across_two_brokers() {
+    const TOPIC: &[u8] = b"two-brokers";
+    const PARTITIONS: i64 = 2;
+    let first = start(None);
+    let second = start(Some(first.controller));
+    let mut routes = channel::routes_new();
+    let bootstrap = channel::routes_bootstrap(&mut routes, LOOPBACK.as_bytes(), first.port.into());
+    let mut discovery = Connection::open(&first, &mut routes, bootstrap, Mechanism::Scram256);
+    discovery
+        .channel
+        .create_topic(CLIENT_ID, TOPIC, PARTITIONS, MAX_FRAME as u64)
+        .unwrap();
+    let mut leaders = Vec::new();
+    let before = discovery.channel.next_id();
+    for invalid in [-1, i64::from(i32::MAX) + 1] {
+        let mut host = b"stale".to_vec();
+        let mut port = i64::from(first.port);
+        assert!(matches!(
+            discovery.channel.partition_endpoint(
+                &mut routes,
+                CLIENT_ID,
+                TOPIC,
+                invalid,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+                &mut host,
+                &mut port
+            ),
+            Err(channel::ChannelError::InvalidEndpoint)
+        ));
+        assert!(host.is_empty());
+        assert_eq!(port, 0);
+        assert_eq!(discovery.channel.next_id(), before);
+    }
+    for partition in 0..PARTITIONS {
+        let mut host = Vec::new();
+        let mut port = 0;
+        let before = discovery.channel.next_id();
+        let node = discovery
+            .channel
+            .partition_endpoint(
+                &mut routes,
+                CLIENT_ID,
+                TOPIC,
+                partition,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+                &mut host,
+                &mut port,
+            )
+            .unwrap();
+        if partition != PARTITION {
+            assert_eq!(before, discovery.channel.next_id());
+        }
+        leaders.push(node);
+        let peer = match node {
+            CONTROLLER_NODE => &first,
+            SECOND_NODE => &second,
+            _ => panic!("unexpected partition leader {node}"),
+        };
+        assert_eq!(host, LOOPBACK.as_bytes());
+        assert_eq!(port, i64::from(peer.port));
+        let mut conn = Connection::establish(peer, &mut routes, node, Mechanism::Scram256);
+        conn.round_trip(TOPIC, partition, ZSTD, 0);
+        assert_eq!(
+            conn.channel
+                .list_offset(CLIENT_ID, TOPIC, partition, LATEST, false, MAX_FRAME as u64)
+                .unwrap(),
+            1
+        );
+        drop(conn);
+        channel::routes_connection(&mut routes, node, false).unwrap();
+    }
+    // A request sent to the bootstrap broker for the other leader's
+    // partition must invalidate stale routes before the next lookup.
+    const NOT_LEADER_OR_FOLLOWER: i64 = 6;
+    let remote = leaders
+        .iter()
+        .position(|&node| node == SECOND_NODE)
+        .unwrap() as i64;
+    let response =
+        discovery
+            .channel
+            .list_offset(CLIENT_ID, TOPIC, remote, LATEST, false, MAX_FRAME as u64);
+    let Err(channel::ChannelError::ChannelWire {
+        error: channel::vesper__flux_2wire__KwErr::BrokerCode { code, .. },
+    }) = response
+    else {
+        panic!("expected a Kafka routing error, got {response:?}");
+    };
+    assert_eq!(code, NOT_LEADER_OR_FOLLOWER);
+    let delay = channel::routes_retry(&mut routes, false, code, false, 0);
+    assert!(delay > 0);
+    assert_eq!(channel::routes_partitions(&routes, TOPIC), 0);
+    std::thread::sleep(Duration::from_millis(delay));
+    let mut host = Vec::new();
+    let mut port = 0;
+    assert_eq!(
+        discovery
+            .channel
+            .partition_endpoint(
+                &mut routes,
+                CLIENT_ID,
+                TOPIC,
+                remote,
+                MAX_FRAME as u64,
+                START_TIMEOUT.as_millis() as u64,
+                &mut host,
+                &mut port
+            )
+            .unwrap(),
+        SECOND_NODE
+    );
+    assert_eq!(port, i64::from(second.port));
+    assert_eq!(host, LOOPBACK.as_bytes());
+    leaders.sort_unstable();
+    assert_eq!(leaders, [CONTROLLER_NODE, SECOND_NODE]);
+}
+
+#[test]
 fn native_sasl_ssl_against_apache_kafka() {
-    let mut broker = start();
+    let mut broker = start(None);
     for (mechanism, mode) in [
         (PLAIN, Mechanism::Plain),
         (SHA256, Mechanism::Scram256),
@@ -741,7 +875,7 @@ fn native_sasl_ssl_against_apache_kafka() {
         assert_eq!(conn.channel.next_id(), next_id);
         conn.wait_leaders(&mut routes, topic);
         for (offset, codec) in [GZIP, SNAPPY, LZ4, ZSTD].into_iter().enumerate() {
-            conn.round_trip(mechanism.as_bytes(), codec, offset as i64);
+            conn.round_trip(mechanism.as_bytes(), PARTITION, codec, offset as i64);
         }
         let start = conn.transactions(&mut routes, topic, leader);
         if mechanism == SHA512 {
