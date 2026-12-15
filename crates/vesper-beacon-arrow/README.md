@@ -315,7 +315,13 @@ against a transcription of those tables.
 * Unsigned Beacon values that do not fit OTLP's signed columns (times above
   `i64::MAX`, counts above `i64::MAX`) are `EncodeError::ValueOutOfRange`.
 
-**Decoding.** `OtapDecoder` keys streams by `schema_id`, replaces a stream of
+**Decoding.** Vesper reconstructs nullable delta, quasi-delta and row-wise
+delta identifiers directly in a typed column. A null preserves the previous
+identifier. A new quasi-delta group starts with an absolute identifier.
+The Rust adapter supplies the Arrow validity and group masks and maps
+width overflow to the column's `IdOverflow` error.
+
+`OtapDecoder` keys streams by `schema_id`, replaces a stream of
 the same payload type when a new id arrives, and resolves attributes and
 data points against their parents. It bounds payload count, stream count,
 schema-id length, payload bytes, lifetime stream bytes and rows. Its own IPC
