@@ -4546,12 +4546,32 @@ pub fn main() -> u64 { let key = Key::make(42); widen_u64(key.read()) }
                 .expect_err("reject invalid source contract before code generation");
             assert!(error.contains(diagnostic), "{error}");
         }
+        // Checking contracts on the proof copy must leave valid clock
+        // declarations and grades available to runtime elaboration.
+        for (stem, valid) in [
+            (
+                "clock-and-ghost",
+                "fn test[k: clock](value: Later[k,u64]) -> u64 { let ghost x: u64 = 42; 42 } pub fn main() -> u64 {42}",
+            ),
+            (
+                "grade-and-ghost",
+                "pub fn main() -> u64 eff [Fuel @ <= 1] { let ghost x: u64 = 42; 42 }",
+            ),
+        ] {
+            let component = build_std(stem, &[], valid);
+            assert_eq!(
+                run(&component, &Ctx::default()).unwrap(),
+                PROBE_OK,
+                "{stem}"
+            );
+        }
         for (stem, bad) in [
             ("clock-in-callback", "fn bad[k: clock](f: copy fn(Later[j, u64]) -> u64) {} pub fn main() -> u64 {42}".to_owned()),
             ("clock-in-local", "fn bad[k: clock](x: Later[k, u64]) { let y: Later[j, u64] = x; } pub fn main() -> u64 {42}".to_owned()),
             ("clock-in-closure", "fn bad[k: clock]() { let f = |x: Later[j, u64]| x; } pub fn main() -> u64 {42}".to_owned()),
             ("force-wrong-clock", "fn err[k: clock, j: clock](v: Later[k, u64]) -> u64 { force_tick[j](v) }\npub fn main() -> u64 { 42 }".to_owned()),
             ("force-ghost", "fn test[k: clock](value: Later[k,u64]) -> u64 { let ghost x: u64 = force_tick[k](value); 42 } pub fn main() -> u64 {42}".to_owned()),
+            ("guarded-fix-ghost", "fn test[k: clock]() -> u64 { let @0 x: u64 = guarded_fix[k](42, 0, |prior: Later[k, u64]| force_tick[k](prior)); 42 } pub fn main() -> u64 {42}".to_owned()),
             ("effectful-step", format!("effect Ask {{ fn ask() -> u64; }}\n{}", TICKS.replace("force_tick[k](prior)", "Ask::ask()"))),
             ("quotient-leak", QUOTIENT.replace("key.read()", "key.repr")),
             (
