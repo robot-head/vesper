@@ -332,3 +332,184 @@ fn concurrent_sessions_on_one_region_are_refused() {
         .unwrap();
     assert_eq!(byte, Some(2));
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vesper_recording {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Arc;
+    use vesper_aether::guest_mem::GuestMemory;
+    use vesper_aether::hotset::HotSet;
+    use vesper_aether::pvh::{build_test_pvh_elf, load_pvh, parse_pvh_elf};
+
+    const MINOR: &str = "--record-uffd-pvh";
+    const COPY: &str = "--record-copy-pvh";
+    const HOTSET: &str = "--hotset";
+    const REPEAT_HOTSET: &str = "--repeat-hotset";
+    const UNAVAILABLE: i32 = 77;
+    const MIB: usize = 1 << 20;
+    const CAPACITY: usize = 4 * MIB;
+    const PAGES: usize = CAPACITY / PAGE_BYTES;
+    const ENTRY: u32 = MIB as u32;
+    const CMDLINE: &str = "console=none";
+
+    struct Ram<'a>(&'a [u8]);
+
+    impl PageSource for Ram<'_> {
+        fn page_count(&self) -> usize {
+            self.0.len() / PAGE_BYTES
+        }
+        fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+            if index >= self.page_count() {
+                return Err(Error::InvalidPageRange);
+            }
+            let page = &self.0[index * PAGE_BYTES..(index + 1) * PAGE_BYTES];
+            if page.iter().all(|b| *b == 0) {
+                Ok(PageFill::Zero)
+            } else {
+                Ok(PageFill::Borrowed(page.try_into().unwrap()))
+            }
+        }
+    }
+
+    fn indices(pages: &[usize]) -> Vec<u8> {
+        pages
+            .iter()
+            .flat_map(|page| u32::try_from(*page).unwrap().to_le_bytes())
+            .collect()
+    }
+
+    fn reference(
+        mode: &str,
+        ram: &Ram<'_>,
+        hot: &HotSet,
+        pages: &[usize],
+        repeat: bool,
+    ) -> Vec<u8> {
+        let budget = pages.len() as u64;
+        let touch = |t: &Toucher<'_>| {
+            for page in pages {
+                let offset = page * PAGE_BYTES;
+                assert_eq!(t.read_u8(offset), Some(ram.0[offset]));
+            }
+        };
+        let (prefetch, ((), served, order)) = match mode {
+            MINOR => {
+                let snapshot = Arc::new(SealedMemfd::from_source(ram).unwrap());
+                let region = MinorRegion::map_private(&snapshot).unwrap();
+                if repeat {
+                    assert_eq!(region.prefetch(hot).unwrap().prefetched, hot.len() as u64);
+                }
+                (
+                    region.prefetch(hot).unwrap(),
+                    region.serve_recording(budget, touch).unwrap(),
+                )
+            }
+            COPY => {
+                let region = LazyRegion::new(PAGES).unwrap();
+                if repeat {
+                    assert_eq!(
+                        region.prefetch(ram, hot).unwrap().prefetched,
+                        hot.len() as u64
+                    );
+                }
+                (
+                    region.prefetch(ram, hot).unwrap(),
+                    region.serve_recording(ram, budget, touch).unwrap(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        if repeat {
+            assert_eq!(prefetch.raced, hot.len() as u64);
+            assert_eq!(prefetch.prefetched, 0);
+        }
+        let mut bytes = b"AFR1".to_vec();
+        for s in [prefetch, served] {
+            for n in [
+                s.faults,
+                s.copied,
+                s.zeroed,
+                s.raced,
+                s.continued,
+                s.prefetched,
+            ] {
+                bytes.extend(n.to_le_bytes());
+            }
+        }
+        assert_eq!(order.len() as u64, served.faults);
+        bytes.extend(indices(&order));
+        bytes
+    }
+
+    #[test]
+    #[ignore = "requires VESPER_AETHER_KVM pointing to the Vesper runner"]
+    fn prefetch_and_fault_order_match_linux() {
+        if !available("prefetch_and_fault_order_match_linux") {
+            return;
+        }
+        let runner = std::env::var_os("VESPER_AETHER_KVM").expect("missing Vesper KVM runner");
+        let dir = tempfile::tempdir().unwrap();
+        let guest = dir.path().join("guest.elf");
+        let hotset = dir.path().join("hot.ahs");
+        let order = dir.path().join("touch.u32");
+        let elf = build_test_pvh_elf(ENTRY, &[0xf4]);
+        fs::write(&guest, &elf).unwrap();
+        let mut memory = GuestMemory::new(&[(0, CAPACITY as u64)]).unwrap();
+        let image = parse_pvh_elf(&elf, &memory).unwrap();
+        load_pvh(&image, &elf, &mut memory, CMDLINE).unwrap();
+        let ram = Ram(memory.region_bytes(0).unwrap().1);
+        let invoke = |mode: &str, hot: &HotSet, raw: &[u8], repeat: bool| {
+            fs::write(&hotset, hot.encode()).unwrap();
+            fs::write(&order, raw).unwrap();
+            Command::new(&runner)
+                .arg(if repeat { REPEAT_HOTSET } else { HOTSET })
+                .arg(&hotset)
+                .arg(mode)
+                .arg(&guest)
+                .arg(CMDLINE)
+                .arg((CAPACITY / MIB).to_string())
+                .arg(&order)
+                .output()
+                .unwrap()
+        };
+        let empty = HotSet::new(PAGES, &[]).unwrap();
+        let sparse = HotSet::new(PAGES, &(0..701).chain([712, 714]).collect::<Vec<_>>()).unwrap();
+        let full = HotSet::new(PAGES, &(0..PAGES).collect::<Vec<_>>()).unwrap();
+        let touches = [1023, 256, 0, 7, 1, 256, 999, 701, 714, 6, 32, 0, 712];
+        for mode in [MINOR, COPY] {
+            for (hot, pages, repeat) in [
+                (&empty, &touches[..], false),
+                (&sparse, &touches, false),
+                (&full, &touches, false),
+                (&empty, &[], false),
+                (&sparse, &touches, true),
+                (&full, &touches, true),
+            ] {
+                let result = invoke(mode, hot, &indices(pages), repeat);
+                if result.status.code() == Some(UNAVAILABLE)
+                    && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+                {
+                    eprintln!("skipped {mode}, userfaultfd unavailable");
+                    continue;
+                }
+                assert!(result.status.success(), "{mode}: {:?}", result.status);
+                assert_eq!(
+                    result.stdout,
+                    reference(mode, &ram, hot, pages, repeat),
+                    "{mode}"
+                );
+            }
+            for invalid in [
+                vec![0],
+                indices(&[PAGES]),
+                indices(&[1, 2, u32::MAX as usize]),
+            ] {
+                let result = invoke(mode, &full, &invalid, false);
+                assert_eq!(result.status.code(), Some(1));
+                assert!(result.stdout.is_empty());
+            }
+        }
+    }
+}

@@ -69,6 +69,25 @@ The guest output combines writes to port 0x10 and VirtIO console data.
 RAM to stdout without opening KVM. Its process status is 0 on success,
 77 when the requested memory backend is unavailable and 1 on failure.
 
+## Userfaultfd recording
+
+Use `record_image(options, in elf, in cmdline, in hotset, in touches, repeat_prefetch)`
+to compare demand faults against expected page accesses before entering
+KVM. Set `shared` and choose `Restore::Minor` or `Restore::Missing`.
+Pass a slice of up to 1,048,576 page indices (`u64`). They may arrive
+out of order and repeat. An empty hot set argument starts cold here.
+An empty touch list performs only prefetch. To measure already-present
+pages, set `repeat_prefetch` to true. The host primes the mapping with
+the same hot set and reports counters from the second pass.
+
+The result is `Result[FaultRecord, KvmError]`. Its `prefetch` and `served`
+fields hold separate `UffdStats` for those phases. The `order` field
+contains the page index of each kernel fault as observed by the helper.
+It records one word per distinct cold page in a shared anonymous
+mapping. The parent checks each entry against the first-touch order
+after `waitpid` succeeds. An incomplete record or out-of-bounds page
+fails the call. A session with no cold accesses needs no helper.
+
 ## Validation
 
 The [CLI](../kvm/README.md) uses these APIs for real hardware. Its
