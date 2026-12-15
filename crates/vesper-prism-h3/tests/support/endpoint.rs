@@ -1,7 +1,7 @@
 //! Exercise the public Transport through real loopback datagrams. Vesper
 //! schedules the protected flights. This fixture drops three first sends.
 #[path = "wire.rs"]
-mod wire;
+pub(super) mod wire;
 use std::sync::Arc;
 use vesper_prism_h3::{
     endpoint::{Cipher, ClientHandshake, ScheduledTransport, SessionTicket, binding as tls},
@@ -491,35 +491,41 @@ impl Pair {
         assert!(self.server.sync_listener(&mut listener, &owner).is_err());
     }
 
-    pub fn client_packet(&mut self) -> bool {
+    pub fn packet(&mut self, to_server: bool, drop: &mut impl FnMut() -> bool) -> bool {
+        let (from, to) = if to_server {
+            (&mut self.client, &mut self.server)
+        } else {
+            (&mut self.server, &mut self.client)
+        };
         let mut buf = [0; MTU];
-        let n = self.client.send(self.now, &mut buf).unwrap();
+        let n = from.send(self.now, &mut buf).unwrap();
         if n == 0 {
             return false;
         }
-        self.wire.transfer(&mut buf[..n], true);
-        self.server.receive(&mut buf[..n], self.now).unwrap();
+        self.wire.transfer(&mut buf[..n], to_server);
+        if !drop() {
+            to.receive(&mut buf[..n], self.now).unwrap();
+        }
         true
     }
 
     pub fn step(&mut self) {
+        self.step_with_loss(&mut || false);
+    }
+
+    pub fn step_with_loss(&mut self, drop: &mut impl FnMut() -> bool) {
         self.now += MS;
         for ep in [&mut self.client, &mut self.server] {
             if ep.deadline() <= self.now {
                 ep.timeout(self.now).unwrap();
             }
         }
-        assert!(
-            (0..PKT_QUEUE).any(|_| !self.client_packet()),
-            "client failed to drain"
-        );
-        transfer(
-            &self.wire,
-            &mut self.server,
-            &mut self.client,
-            self.now,
-            false,
-        );
+        for to_server in [true, false] {
+            assert!(
+                (0..PKT_QUEUE).any(|_| !self.packet(to_server, drop)),
+                "endpoint failed to drain"
+            );
+        }
     }
 }
 

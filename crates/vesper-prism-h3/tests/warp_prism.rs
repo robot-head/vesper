@@ -203,6 +203,17 @@ impl Net {
         }
     }
 
+    #[cfg(feature = "vesper-endpoint")]
+    fn server_t(&mut self) -> WarpTransport<'_, SoftNic, Discard, Wire> {
+        WarpTransport {
+            endpoint: &mut self.server,
+            conn: self.s_conn.unwrap(),
+            peers: &mut self.s_peers,
+            role: Role::Server,
+            now_ns: self.now,
+        }
+    }
+
     fn established(&self) -> bool {
         self.client.handshake_phase(self.c_conn) == Some(HandshakePhase::Confirmed)
     }
@@ -678,7 +689,7 @@ fn vesper_endpoint_matches_warp_priority_order_after_reprioritization() {
         assert_eq!(expected.len(), STREAMS);
         reference.commit(pn as u64, &record);
         let mut received = vec![];
-        while net.client_packet() {
+        while net.packet(true, &mut || false) {
             for id in ids {
                 let mut b = [0];
                 if let Ok(r) = net.server.read(id, &mut b)
@@ -745,5 +756,250 @@ fn vesper_endpoint_keeps_pending_fin_until_ack_and_discards_unsent_reset_data() 
     assert_eq!(
         net.server.read(id, &mut bytes),
         Err(TransportError::UnknownStream)
+    );
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_stream_events_match_warp() {
+    use vesper_prism_h3::endpoint::{Cipher, CloseReason, ConnectionPhase};
+    const POLLS: usize = 200;
+    const DELIVERY_POLLS: usize = 8;
+    const SEED: u64 = 19;
+    let mut warp = Net::new(SEED, 0);
+    for _ in 0..POLLS {
+        if warp.established() && warp.s_conn.is_some() {
+            break;
+        }
+        warp.quic();
+    }
+    assert!(warp.established() && warp.s_conn.is_some());
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    let pump = |warp: &mut Net, net: &mut endpoint::Pair| {
+        for _ in 0..DELIVERY_POLLS {
+            warp.quic();
+            net.step();
+        }
+    };
+    let send = |t: &mut dyn Transport| {
+        let bidi = t.open_bidi().unwrap();
+        let uni = t.open_uni().unwrap();
+        let unknown = t.read(uni, &mut []);
+        let tx = t.write(bidi, b"request");
+        let side = t.write(uni, b"side channel");
+        t.finish(uni).unwrap();
+        t.finish(uni).unwrap();
+        (bidi, uni, unknown, tx, side)
+    };
+    let expected = send(&mut warp.client_t());
+    assert_eq!(send(&mut net.client), expected);
+    let (bidi, uni, ..) = expected;
+    pump(&mut warp, &mut net);
+    let receive = |t: &mut dyn Transport| {
+        let ids = [t.accept(), t.accept(), t.accept()];
+        let mut b = [0; 32];
+        let mut request = [0; 32];
+        let first = t.read(uni, &mut b[..1]);
+        let last = t.read(uni, &mut b[1..]);
+        let body = t.read(bidi, &mut request);
+        t.stop_sending(bidi, Code::REQUEST_CANCELLED);
+        t.stop_sending(bidi, Code::INTERNAL_ERROR);
+        t.write(bidi, b"response").unwrap();
+        t.finish(bidi).unwrap();
+        (ids, b, first, last, body, request)
+    };
+    let expected = receive(&mut warp.server_t());
+    assert_eq!(expected.0, [Some(uni), Some(bidi), None]);
+    assert_eq!(receive(&mut net.server), expected);
+    pump(&mut warp, &mut net);
+    let finish = |t: &mut dyn Transport| {
+        let mut response = [0; 32];
+        let more = t.write(bidi, b"ignored");
+        let finish = t.finish(bidi);
+        let body = t.read(bidi, &mut response);
+        (more, finish, body, response)
+    };
+    assert_eq!(finish(&mut net.client), finish(&mut warp.client_t()));
+    pump(&mut warp, &mut net);
+    assert_eq!(
+        net.server.read(bidi, &mut []),
+        warp.server_t().read(bidi, &mut [])
+    );
+    let close = Code::STREAM_CREATION_ERROR;
+    warp.server_t().close(close);
+    net.server.close(close);
+    net.server.close(Code::NO_ERROR);
+    assert_eq!(warp.s_peers.closed_with(), Some(close));
+    assert_eq!(net.server.close_reason(), CloseReason::Application(close.0));
+    assert_eq!(net.server.connection_phase(), ConnectionPhase::Closing);
+    for _ in 0..POLLS {
+        warp.quic();
+        if warp.client.connection_error(warp.c_conn).is_some() {
+            break;
+        }
+    }
+    net.step();
+    assert_eq!(
+        warp.client.connection_error(warp.c_conn),
+        Some(ConnectionError::Peer {
+            error_code: close.0,
+            frame_type: None
+        })
+    );
+    assert_eq!(
+        net.client.close_reason(),
+        CloseReason::PeerApplication(close.0)
+    );
+    assert_eq!(net.client.connection_phase(), ConnectionPhase::PeerDraining);
+    for side in [&mut net.client, &mut net.server] {
+        let reason = side.close_reason();
+        let deadline = side.deadline();
+        assert_ne!(deadline, u64::MAX);
+        side.timeout(deadline).unwrap();
+        assert_eq!(side.connection_phase(), ConnectionPhase::Terminated);
+        assert_eq!(side.close_reason(), reason);
+    }
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_transport_close_idle_and_stateless_reset() {
+    use endpoint::wire::{MAX_IDLE_MS, MTU};
+    use vesper_prism_h3::endpoint::{Cipher, CloseReason, ConnectionPhase, binding};
+    const FLOW_CONTROL: u64 = 3;
+    const STREAM_FRAME: u64 = 8;
+    const TOKEN_KEY: &[u8] = &[0x52; 32];
+    const ALIAS: &[u8] = b"server02";
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    net.server
+        .transport_close(FLOW_CONTROL, STREAM_FRAME)
+        .unwrap();
+    net.step();
+    assert_eq!(
+        net.server.close_reason(),
+        CloseReason::LocalTransport {
+            code: FLOW_CONTROL,
+            frame_type: STREAM_FRAME
+        }
+    );
+    assert_eq!(
+        net.client.close_reason(),
+        CloseReason::PeerTransport {
+            code: FLOW_CONTROL,
+            frame_type: STREAM_FRAME
+        }
+    );
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    net.step();
+    let secret = binding::reset_secret(TOKEN_KEY, ALIAS).unwrap();
+    net.server.issue_id(ALIAS, &secret).unwrap();
+    net.step();
+    let mut packet = [0; MTU];
+    let n = binding::stateless_reset(TOKEN_KEY, ALIAS, MTU as u64, &mut packet).unwrap() as usize;
+    assert!(!net.server.accept_reset(&packet[..n]));
+    assert!(net.client.accept_reset(&packet[..n]));
+    assert_eq!(net.client.close_reason(), CloseReason::StatelessReset);
+    assert_eq!(net.client.connection_phase(), ConnectionPhase::Terminated);
+    assert_eq!(net.client.send(net.now, &mut packet).unwrap(), 0);
+    assert_eq!(net.server.close_reason(), CloseReason::Active);
+    let idle = net.now + MAX_IDLE_MS * MS;
+    net.server.timeout(idle).unwrap();
+    assert_eq!(net.server.close_reason(), CloseReason::IdleTimeout);
+    assert_eq!(net.server.connection_phase(), ConnectionPhase::TimedOut);
+    assert_eq!(net.server.send(idle, &mut packet).unwrap(), 0);
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_lossy_service_and_close_match_warp() {
+    use vesper_prism_h3::endpoint::{Cipher, CloseReason};
+    const SEED: u64 = 11;
+    const LOSS_PPM: u64 = 50_000;
+    const MILLION: u64 = 1_000_000;
+    const BODY: u32 = 60_000;
+    const REQUESTS: usize = 6;
+    const POLLS: usize = 20_000;
+    let mut legacy = Net::new(SEED, LOSS_PPM);
+    let service = service();
+    legacy.handshake(&service);
+    let body: Vec<u8> = (0..BODY).map(|i| (i * 7) as u8).collect();
+    let requests: Vec<_> = (0..REQUESTS)
+        .map(|i| request("POST", "/echo", &[("x-seq", &i.to_string())], &body))
+        .collect();
+    for req in &requests {
+        legacy.send(req);
+    }
+    let mut expected = legacy.responses(&service, REQUESTS, POLLS);
+    expected.sort_by_key(|r| r.stream_id);
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    let mut client = ClientConnection::new(H3Config::default());
+    let mut server = ServerConnection::new(H3Config::default());
+    let mut sent = false;
+    let mut received = Vec::new();
+    let mut rng = Rng(SEED);
+    let mut loss = 0;
+    for _ in 0..POLLS {
+        client.poll(&mut net.client);
+        serve(
+            &mut server,
+            &mut net.server,
+            &service,
+            &handler,
+            TargetLimits::default(),
+        );
+        if !sent && client.peer_settings().is_some() {
+            for req in &requests {
+                client.send_request(&mut net.client, req).unwrap();
+            }
+            sent = true;
+        }
+        net.step_with_loss(&mut || {
+            let discard = rng.next() % MILLION < LOSS_PPM;
+            loss += usize::from(discard);
+            discard
+        });
+        while let Some(event) = client.poll_event() {
+            match event {
+                ClientEvent::Response(r) => received.push(r),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        if received.len() == REQUESTS {
+            break;
+        }
+    }
+    assert!(loss > 0);
+    assert_eq!(received.len(), expected.len());
+    assert!(server.error().is_none() && client.error().is_none());
+    received.sort_by_key(|r| r.stream_id);
+    for (actual, want) in received.iter().zip(expected) {
+        assert_eq!(actual.stream_id, want.stream_id);
+        assert_eq!(actual.head, want.head);
+        assert_eq!(actual.body, want.body);
+    }
+    let id = net.client.open_uni().unwrap();
+    let mut duplicate = vec![];
+    frame::put_varint(&mut duplicate, frame::STREAM_CONTROL);
+    Settings::default().encode(&mut duplicate);
+    assert_eq!(net.client.write(id, &duplicate).unwrap(), duplicate.len());
+    for _ in 0..POLLS {
+        serve(
+            &mut server,
+            &mut net.server,
+            &service,
+            &handler,
+            TargetLimits::default(),
+        );
+        net.step();
+        if net.client.close_reason() != CloseReason::Active {
+            break;
+        }
+    }
+    let close = Code::STREAM_CREATION_ERROR;
+    assert_eq!(server.error().map(|e| e.code()), Some(close));
+    assert_eq!(net.server.close_reason(), CloseReason::Application(close.0));
+    assert_eq!(
+        net.client.close_reason(),
+        CloseReason::PeerApplication(close.0)
     );
 }

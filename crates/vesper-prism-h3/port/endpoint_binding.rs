@@ -6,6 +6,64 @@
 use vesper_port_abi::Abi;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CloseReason {
+    Active,
+    Application(u64),
+    LocalTransport { code: u64, frame_type: u64 },
+    PeerApplication(u64),
+    PeerTransport { code: u64, frame_type: u64 },
+    IdleTimeout,
+    StatelessReset,
+}
+
+impl Abi for CloseReason {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            CloseReason::Active => {
+                out[0] = 0;
+            }
+            CloseReason::Application(f0) => {
+                out[0] = 1;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CloseReason::LocalTransport { code: f0, frame_type: f1 } => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            CloseReason::PeerApplication(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            CloseReason::PeerTransport { code: f0, frame_type: f1 } => {
+                out[0] = 4;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+            CloseReason::IdleTimeout => {
+                out[0] = 5;
+            }
+            CloseReason::StatelessReset => {
+                out[0] = 6;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => CloseReason::Active,
+            1 => CloseReason::Application(Abi::get(&words[1..])),
+            2 => CloseReason::LocalTransport { code: Abi::get(&words[1..]), frame_type: Abi::get(&words[2..]) },
+            3 => CloseReason::PeerApplication(Abi::get(&words[1..])),
+            4 => CloseReason::PeerTransport { code: Abi::get(&words[1..]), frame_type: Abi::get(&words[2..]) },
+            5 => CloseReason::IdleTimeout,
+            6 => CloseReason::StatelessReset,
+            tag => panic!("invalid CloseReason tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dispatch { pub action: DispatchAction, pub owner: ListenerSlot, pub packet_len: u64, pub dcid: vesper__warp__Sp, pub scid: vesper__warp__Sp, pub token: vesper__warp__Sp }
 
 impl Abi for Dispatch {
@@ -2588,15 +2646,15 @@ impl<'a> ChannelRef<'a> {
 /// Owned handle of a Vesper `Endpoint` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_h3_endpoint_Endpoint_drop`.
 pub struct Endpoint {
-    words: [u64; 220],
+    words: [u64; 223],
 }
 
 impl Endpoint {
     /// # Safety
     /// `words` must hold a `Endpoint` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 220];
-        owned.copy_from_slice(&words[..220]);
+        let mut owned = [0u64; 223];
+        owned.copy_from_slice(&words[..223]);
         Self { words: owned }
     }
 
@@ -2636,41 +2694,45 @@ impl<'a> EndpointRef<'a> {
         let w: &'a [u64] = self.words;
         <bool as Abi>::get(&w[0..])
     }
+    pub fn reason(&self) -> CloseReason {
+        let w: &'a [u64] = self.words;
+        <CloseReason as Abi>::get(&w[1..])
+    }
     pub fn token_issued(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[1..])
+        <bool as Abi>::get(&w[4..])
     }
     pub fn route(&self) -> vesper__warp_2tls__route__RouteRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__route__RouteRef { words: &w[2..39] }
+        vesper__warp_2tls__route__RouteRef { words: &w[5..42] }
     }
     pub fn io(&self) -> vesper__prism_2h3_2warp__protected__PacketIoRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__prism_2h3_2warp__protected__PacketIoRef { words: &w[39..142] }
+        vesper__prism_2h3_2warp__protected__PacketIoRef { words: &w[42..145] }
     }
     pub fn keys(&self) -> vesper__warp_2tls__update__OneRttRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__warp_2tls__update__OneRttRef { words: &w[142..175] }
+        vesper__warp_2tls__update__OneRttRef { words: &w[145..178] }
     }
     pub fn streams(&self) -> vesper__prism_2h3_2warp__streams__WarpTransportRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[175..216] }
+        vesper__prism_2h3_2warp__streams__WarpTransportRef { words: &w[178..219] }
     }
     pub fn now_ns(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[216..])
+        <u64 as Abi>::get(&w[219..])
     }
     pub fn datagram(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[217]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[220]) }
     }
     pub fn queued(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[218..])
+        <bool as Abi>::get(&w[221..])
     }
     pub fn incoming(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[219..])
+        <u64 as Abi>::get(&w[222..])
     }
 }
 
@@ -4865,6 +4927,7 @@ unsafe fn encode_channel(tree: &ChannelTree, w: &mut [u64]) {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EndpointTree {
     pub confirmed: bool,
+    pub reason: CloseReason,
     pub token_issued: bool,
     pub route: vesper__warp_2tls__route__RouteTree,
     pub io: vesper__prism_2h3_2warp__protected__PacketIoTree,
@@ -4881,6 +4944,7 @@ impl EndpointRef<'_> {
     pub fn decode(&self) -> EndpointTree {
         EndpointTree {
             confirmed: self.confirmed(),
+            reason: self.reason(),
             token_issued: self.token_issued(),
             route: self.route().decode(),
             io: self.io().decode(),
@@ -4898,7 +4962,7 @@ impl Endpoint {
     /// Builds the Vesper value of `tree` once, in this library's allocations
     /// (export ABI v4). Dropping the handle frees them.
     pub fn encode(tree: &EndpointTree) -> Self {
-        let mut words = [0u64; 220];
+        let mut words = [0u64; 223];
         // SAFETY: `words` is the value's size, and every allocation the
         // encoder makes belongs to this library and passes to the value.
         unsafe { encode_endpoint(tree, &mut words) };
@@ -4912,18 +4976,19 @@ impl Endpoint {
 }
 
 /// # Safety
-/// `w` holds 220 zeroed words; the value written there owns what it allocates.
+/// `w` holds 223 zeroed words; the value written there owns what it allocates.
 unsafe fn encode_endpoint(tree: &EndpointTree, w: &mut [u64]) {
     Abi::put(&tree.confirmed, &mut w[0..]);
-    Abi::put(&tree.token_issued, &mut w[1..]);
-    unsafe { encode_vesper__warp_2tls__route___route(&tree.route, &mut w[2..39]) };
-    unsafe { encode_vesper__prism_2h3_2warp__protected___packet_io(&tree.io, &mut w[39..142]) };
-    unsafe { encode_vesper__warp_2tls__update___one_rtt(&tree.keys, &mut w[142..175]) };
-    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[175..216]) };
-    Abi::put(&tree.now_ns, &mut w[216..]);
-    w[217] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.datagram) };
-    Abi::put(&tree.queued, &mut w[218..]);
-    Abi::put(&tree.incoming, &mut w[219..]);
+    Abi::put(&tree.reason, &mut w[1..]);
+    Abi::put(&tree.token_issued, &mut w[4..]);
+    unsafe { encode_vesper__warp_2tls__route___route(&tree.route, &mut w[5..42]) };
+    unsafe { encode_vesper__prism_2h3_2warp__protected___packet_io(&tree.io, &mut w[42..145]) };
+    unsafe { encode_vesper__warp_2tls__update___one_rtt(&tree.keys, &mut w[145..178]) };
+    unsafe { encode_vesper__prism_2h3_2warp__streams___warp_transport(&tree.streams, &mut w[178..219]) };
+    Abi::put(&tree.now_ns, &mut w[219..]);
+    w[220] = unsafe { vesper_port_abi::seq_from(RUNTIME, &tree.datagram) };
+    Abi::put(&tree.queued, &mut w[221..]);
+    Abi::put(&tree.incoming, &mut w[222..]);
 }
 
 /// An owned Rust tree of a Vesper `Listener` value (export ABI v4): `Listener::encode`
@@ -8055,6 +8120,7 @@ impl repr::vesper__warp__TimeoutOut {
 const _: () = assert!(core::mem::size_of::<vesper_port_abi::OptionMirror<u64>>() == 2 * 8 && <vesper_port_abi::OptionMirror<u64> as vesper_port_abi::Mirror>::WORDS == 2);
 
 const _: () = assert!(<() as Abi>::WORDS == 1);
+const _: () = assert!(<CloseReason as Abi>::WORDS == 3);
 const _: () = assert!(<Dispatch as Abi>::WORDS == 10);
 const _: () = assert!(<DispatchAction as Abi>::WORDS == 1);
 const _: () = assert!(<EndpointConfig as Abi>::WORDS == 6);
@@ -8179,6 +8245,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_channel_verify(c: *mut u64, tls: *mut u64, root: *mut u64, now_secs: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_ecdh_clear(slot: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_accept(result: *mut u64, e: *mut u64) -> i64;
+    fn vesper_h3_endpoint_endpoint_accept_reset(e: *mut u64, packet: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_attach(result: *mut u64, state: *mut u64, local: *mut u64, source: *mut u64, destination: *mut u64, config: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_close(e: *mut u64, code: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_current(e: *mut u64) -> i64;
@@ -8192,10 +8259,12 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_endpoint_max_datagram(result: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_migrate(e: *mut u64, target: i64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_open(e: *mut u64, uni: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_endpoint_phase(result: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_priority(e: *mut u64, id: i64, urgency: i64, incremental: i64) -> i64;
     fn vesper_h3_endpoint_endpoint_queue(e: *mut u64, data: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_read(result: *mut u64, e: *mut u64, id: i64, dst: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_ready(e: *mut u64) -> i64;
+    fn vesper_h3_endpoint_endpoint_reason(result: *mut u64, e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_receive(e: *mut u64, tls: *mut u64, packet: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_receive_from(e: *mut u64, tls: *mut u64, packet: *mut u64, from: i64, port_only: i64, now_ns: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_reset(e: *mut u64, id: i64, code: i64) -> i64;
@@ -8209,6 +8278,7 @@ unsafe extern "C" {
     fn vesper_h3_endpoint_endpoint_take_token(e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_ticket_ready(e: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_timeout(result: *mut u64, e: *mut u64, now_ns: i64, fail: *mut u64) -> i64;
+    fn vesper_h3_endpoint_endpoint_transport_close(e: *mut u64, code: i64, frame_type: i64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_endpoint_write(e: *mut u64, id: i64, data: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_dispatch(result: *mut u64, t: *mut u64, datagram: *mut u64, fail: *mut u64) -> i64;
     fn vesper_h3_endpoint_listener_live(t: *mut u64, owner: *mut u64) -> i64;
@@ -8773,6 +8843,15 @@ pub fn endpoint_accept(e: &mut Endpoint) -> vesper_port_abi::OptionMirror<u64> {
     vesper_port_abi::mirror_from_words::<vesper_port_abi::OptionMirror<u64>>(&result[0..])
 }
 
+/// Calls `endpoint_accept_reset` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_accept_reset`).
+pub fn endpoint_accept_reset(e: &mut Endpoint, packet: &[u8]) -> bool {
+    // SAFETY: `vesper_h3_endpoint_endpoint_accept_reset` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(packet, |view_packet| unsafe { vesper_h3_endpoint_endpoint_accept_reset(e.words.as_mut_ptr(), view_packet) });
+    raw != 0
+}
+
 /// The errors `endpoint_attach` can raise, in status order.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EndpointAttachError {
@@ -8789,7 +8868,7 @@ pub enum EndpointAttachError {
 
 /// Calls `endpoint_attach` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_attach`).
 pub fn endpoint_attach(state: &mut QuicTls, local: &[u8], source: &[u8], destination: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, EndpointAttachError> {
-    let mut result = [0u64; 220];
+    let mut result = [0u64; 223];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_endpoint_attach` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -8975,6 +9054,16 @@ pub fn endpoint_open(e: &mut Endpoint, uni: bool) -> Result<u64, vesper__prism_2
     }
 }
 
+/// Calls `endpoint_phase` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_phase`).
+pub fn endpoint_phase(e: &Endpoint) -> vesper__warp_2tls__mux__ConnectionPhase {
+    let mut result = [0u64; 1];
+    // SAFETY: `vesper_h3_endpoint_endpoint_phase` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_endpoint_phase(result.as_mut_ptr(), e.words.as_ptr().cast_mut()) };
+    <vesper__warp_2tls__mux__ConnectionPhase as Abi>::get(&result[0..])
+}
+
 /// Calls `endpoint_priority` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_priority`).
 pub fn endpoint_priority(e: &mut Endpoint, id: u64, urgency: u8, incremental: bool) -> () {
     // SAFETY: `vesper_h3_endpoint_endpoint_priority` has exactly this signature in the export ABI; every
@@ -9020,6 +9109,16 @@ pub fn endpoint_ready(e: &Endpoint) -> bool {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_h3_endpoint_endpoint_ready(e.words.as_ptr().cast_mut()) };
     raw != 0
+}
+
+/// Calls `endpoint_reason` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_reason`).
+pub fn endpoint_reason(e: &Endpoint) -> CloseReason {
+    let mut result = [0u64; 3];
+    // SAFETY: `vesper_h3_endpoint_endpoint_reason` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_endpoint_reason(result.as_mut_ptr(), e.words.as_ptr().cast_mut()) };
+    <CloseReason as Abi>::get(&result[0..])
 }
 
 /// The errors `endpoint_receive` can raise, in status order.
@@ -9268,6 +9367,20 @@ pub fn endpoint_timeout(e: &mut Endpoint, now_ns: u64) -> Result<repr::vesper__w
         0 => Ok(vesper_port_abi::mirror_from_words::<repr::vesper__warp__TimeoutOut>(&result[0..])),
         1 => Err(<vesper__warp_2tls__recovery__RecoveryError as Abi>::get(&fail[1..])),
         status => panic!("invalid failure status {status} from vesper_h3_endpoint_endpoint_timeout"),
+    }
+}
+
+/// Calls `endpoint_transport_close` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_endpoint_transport_close`).
+pub fn endpoint_transport_close(e: &mut Endpoint, code: u64, frame_type: u64) -> Result<(), vesper__warp__FrameErr> {
+    let mut fail = [0u64; 4];
+    // SAFETY: `vesper_h3_endpoint_endpoint_transport_close` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_h3_endpoint_endpoint_transport_close(e.words.as_mut_ptr(), code as i64, frame_type as i64, fail.as_mut_ptr()) };
+    match fail[0] {
+        0 => Ok({ let _ = raw; }),
+        1 => Err(<vesper__warp__FrameErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_h3_endpoint_endpoint_transport_close"),
     }
 }
 
@@ -9695,7 +9808,7 @@ pub enum ScheduledAttachError {
 
 /// Calls `scheduled_attach` of the Vesper library `h3_endpoint` (`vesper_h3_endpoint_scheduled_attach`).
 pub fn scheduled_attach(c: &Channel, tls: &mut QuicTls, local: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, ScheduledAttachError> {
-    let mut result = [0u64; 220];
+    let mut result = [0u64; 223];
     let mut fail = [0u64; 6];
     // SAFETY: `vesper_h3_endpoint_scheduled_attach` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -10044,6 +10157,11 @@ impl Endpoint {
         endpoint_accept(self)
     }
 
+    /// `endpoint_accept_reset` (`vesper_h3_endpoint_endpoint_accept_reset`).
+    pub fn accept_reset(&mut self, packet: &[u8]) -> bool {
+        endpoint_accept_reset(self, packet)
+    }
+
     /// `endpoint_attach` (`vesper_h3_endpoint_endpoint_attach`).
     pub fn attach(state: &mut QuicTls, local: &[u8], source: &[u8], destination: &[u8], config: &repr::EndpointConfig, now_ns: u64) -> Result<Endpoint, EndpointAttachError> {
         endpoint_attach(state, local, source, destination, config, now_ns)
@@ -10109,6 +10227,11 @@ impl Endpoint {
         endpoint_open(self, uni)
     }
 
+    /// `endpoint_phase` (`vesper_h3_endpoint_endpoint_phase`).
+    pub fn phase(&self) -> vesper__warp_2tls__mux__ConnectionPhase {
+        endpoint_phase(self)
+    }
+
     /// `endpoint_priority` (`vesper_h3_endpoint_endpoint_priority`).
     pub fn priority(&mut self, id: u64, urgency: u8, incremental: bool) -> () {
         endpoint_priority(self, id, urgency, incremental)
@@ -10127,6 +10250,11 @@ impl Endpoint {
     /// `endpoint_ready` (`vesper_h3_endpoint_endpoint_ready`).
     pub fn ready(&self) -> bool {
         endpoint_ready(self)
+    }
+
+    /// `endpoint_reason` (`vesper_h3_endpoint_endpoint_reason`).
+    pub fn reason(&self) -> CloseReason {
+        endpoint_reason(self)
     }
 
     /// `endpoint_receive` (`vesper_h3_endpoint_endpoint_receive`).
@@ -10192,6 +10320,11 @@ impl Endpoint {
     /// `endpoint_timeout` (`vesper_h3_endpoint_endpoint_timeout`).
     pub fn timeout(&mut self, now_ns: u64) -> Result<repr::vesper__warp__TimeoutOut, vesper__warp_2tls__recovery__RecoveryError> {
         endpoint_timeout(self, now_ns)
+    }
+
+    /// `endpoint_transport_close` (`vesper_h3_endpoint_endpoint_transport_close`).
+    pub fn transport_close(&mut self, code: u64, frame_type: u64) -> Result<(), vesper__warp__FrameErr> {
+        endpoint_transport_close(self, code, frame_type)
     }
 
     /// `endpoint_write` (`vesper_h3_endpoint_endpoint_write`).

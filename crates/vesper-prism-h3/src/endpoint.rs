@@ -19,12 +19,13 @@ use binding::vesper__prism_2h3__TransportError as Error;
 pub mod binding;
 
 pub use binding::{
-    EndpointAttachError, EndpointReceiveError, EndpointSendError, QuicTls,
+    CloseReason, EndpointAttachError, EndpointReceiveError, EndpointSendError, QuicTls,
     repr::{
         EndpointConfig, vesper__warp__TimeoutOut as Timeout,
         vesper__warp_2tls__route__Routed as Routed,
     },
     vesper__warp_2crypto__Cipher as Cipher, vesper__warp_2tls__ids__RouteError as RouteError,
+    vesper__warp_2tls__mux__ConnectionPhase as ConnectionPhase,
     vesper__warp_2tls__recovery__RecoveryError as RecoveryError,
 };
 
@@ -329,6 +330,28 @@ impl<S> VesperTransport<S> {
     /// Save the newest token under this connection's authenticated server name.
     pub fn take_token(&mut self) -> Vec<u8> {
         binding::endpoint_take_token(&mut self.state)
+    }
+
+    pub fn connection_phase(&self) -> ConnectionPhase {
+        binding::endpoint_phase(&self.state)
+    }
+
+    pub fn close_reason(&self) -> CloseReason {
+        binding::endpoint_reason(&self.state)
+    }
+
+    /// After decryption failed, check the untouched wire image. A
+    /// matching stateless reset ends this connection silently.
+    pub fn accept_reset(&mut self, datagram: &[u8]) -> bool {
+        binding::endpoint_accept_reset(&mut self.state, datagram)
+    }
+
+    pub fn transport_close(
+        &mut self,
+        code: u64,
+        frame_type: u64,
+    ) -> Result<(), binding::vesper__warp__FrameErr> {
+        binding::endpoint_transport_close(&mut self.state, code, frame_type)
     }
 
     pub fn ticket_ready(&self) -> bool {
