@@ -77,7 +77,22 @@ only counts returned calls.
 The disk, network and socket backends are per-run in-memory devices.
 The guest output combines writes to port 0x10 and VirtIO console data.
 
-On an orderly halt, both entry points return `GuestRun.devices` as
+Use `run_configured_image(options, devices, demand, in elf, in cmdline,
+in hotset, sink disk)` to set device options. Start with
+`let mut devices = default_devices();`. A mounted disk supports one
+through eight request queues (`devices.disk_queues`) with up to 256
+descriptors each. The typed API accepts an image up to 256 MiB. The CLI
+retains its 64 MiB input limit. Set `devices.disk_read_only` to reject
+writes. Use `devices.disk_id = disk_id(in name);` for an application ID.
+GET_ID returns the first 20 bytes, zero-padded for shorter names.
+The default remains one writable queue. A guest must negotiate
+`VIRTIO_BLK_F_MQ` before kicking a nonzero queue. Both split and packed
+completions update the selected queue's counter. Passing a nondefault
+disk configuration without an image returns `KvmError::LoadFailed`
+before KVM opens. Set `demand` to select the same restore behavior as
+`run_demand_image`.
+
+On an orderly halt, all three entry points return `GuestRun.devices` as
 `Option::Some(DeviceReport)`. The built-in port and PVH probes return
 `Option::None` because they use no MMIO backends. The report owns the
 following values after guest RAM has been released.
@@ -469,6 +484,22 @@ taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features 
 | KVM probe and built-in guests | [kvm.rs](../../tests/kvm.rs) and the [ABI tests](../../src/port/kvm.rs) cover the probe, port bytes and PVH boot with replay. | Run the same two guests on accessible Linux x86-64 KVM. |
 | Caller-provided PVH images and VirtIO | [boot.rs](../../tests/boot.rs) compares initialized RAM and exercises user-mode demand replay. The host CLI replays MMIO, queue completion and interrupt paths. | Run the guest drivers with KVM and check their output and device reports. Guest kernel faults require an unrestricted userfaultfd. |
 | Lazy restore and snapshots | [uffd.rs](../../tests/uffd.rs) and [shared_memfd.rs](../../tests/shared_memfd.rs) cover user-mode faults, races, errors, concurrent touches and private writes. [huge_memfd.rs](../../tests/huge_memfd.rs) covers allocation refusals and fallback. | Successful 2 MiB faults require a populated huge-page pool and COW reservations. Proving frame sharing directly requires visible pagemap entries. |
+
+The [integration tests](../../tests/) compare the following APIs. A
+successful device-model comparison does not exercise the KVM run loop.
+`replay` below means the compiled Vesper runner's no-argument ioctl
+fixture, which runs before the live probe.
+
+| API or path | Test targets and replay | Remaining work |
+| --- | --- | --- |
+| Guest memory, PVH construction and slot plans | `guest_mem_port`, `pvh_port`, `slot_plan`, `slot_plan_port`, `boot`, `abba_pvh`, `abba_slot_plan` | Rust still supplies guest-memory views for Rust consumers. The standalone runner handles the x86-64 PVH layout. |
+| Probe, guest execution and shutdown | `kvm`, `boot`, replay setup and teardown failures | Live port, PVH, IRQ and demand-paged guest tests require access to KVM. |
+| MMIO and split and packed virtqueues | `mmio_port`, `virtqueue`, `virtio_packed`, `ring_reset`, `devices`, `device_features`, replay | Guest-driven checks on KVM remain. The Vesper runner bounds each notification to 1 MiB. |
+| Block | `block_port`, `device_features`, `boot`, replay queue 7 in both ring formats, read-only error and missing MQ negotiation | Validate the disk probe and per-queue completions with a real guest driver. |
+| Network | `net_port`, `device_features`, replay loopback | The runner exposes one fixed queue pair and requires a complete RX frame per chain. The shared device model also supports multiqueue control and mergeable RX. |
+| Vsock and VM generation | `vsock_port`, `vmgenid_port`, replay stream and packet traffic | The runner uses an in-memory peer. VM generation updates are tested separately from KVM boot. |
+| Snapshot, fork and restore | `fork`, `fork_wire_port`, `snapshot`, `hotset`, `hotset_store`, `shared_memfd`, `huge_memfd`, `uffd`, host unit tests | Rust owns the CAS and fork orchestration and shared atomic byte access. Hardware limits for restore are listed above. |
+| Sandbox and proof checks | `seccomp`, `lean_model` | The filter model and proof checks run separately from the Rust VMM thread's filter installation. |
 
 The existing [PVH benchmark](../../tests/abba_pvh.rs) parses the same
 ten-byte guest used by the replay and every truncated input. The

@@ -295,13 +295,20 @@ also runs the same guest in polling mode.
 An optional raw disk image enables the MMIO device at 0xf0001000.
 The image must be nonempty, a multiple of 512 bytes and at most 64 MiB.
 The device works on a private copy. FLUSH updates only the in-memory
-copy, and the input file is never modified. The single request queue
-supports 128 direct descriptors and a combined 1 MiB of requests and
+copy, and the input file is never modified. After the image path,
+`--disk-read-only` rejects guest writes and `--disk-queues N` configures
+1 through 8 queues. Each flag may appear once in either order. The
+defaults are one queue and a writable private copy. A guest must
+negotiate `VIRTIO_BLK_F_MQ` before notifying a nonzero queue. Each queue
+supports 256 direct descriptors and a combined 1 MiB of requests and
 replies per notification. The shared `@vesper/aether-block` model
 handles reads, writes, flushes, ID requests and error statuses. The
 transport stages the completions before scattering response bytes and
 publishing the used index. The Rust loader comparison includes a
-511-byte invalid disk and a guest that probes a three-sector disk.
+511-byte invalid disk, invalid queue counts and guests that probe sector
+count, queue count and the read-only feature. Replay checks split and
+packed requests on queue 7, refusal without MQ, and a read-only write
+that returns an I/O error and leaves both disk copies unchanged.
 
 ## VirtIO network loopback
 

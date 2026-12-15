@@ -31,16 +31,20 @@ use self::record::empty_record;
 pub use self::hotset::{hotset_limit, CopyRun, BatchProgress, stage_copy_page};
 use self::hotset::{decode_runs, first_page};
 pub use self::disk::{DISK_LIMIT, valid_disk};
-pub use self::device::DeviceReport;
+pub use self::device::{DeviceReport, DeviceOptions, default_devices, disk_id};
+pub use @vesper/aether-block::BLK_MAX_QUEUES;
 pub use @vesper/aether-block::BlkStats;
 pub use @vesper/aether-net::NetStats;
 pub use @vesper/aether-vsock::VsockStats;
 pub use @vesper/aether-mmio::MmioStats;
-use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices};
+use self::device::{
+    EXIT_MMIO, devices_new, mmio_exit, interrupt_lines, finish_devices, valid_devices
+};
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
 use self::trace::{
-    Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
-    complete, save_devices, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR, GUEST_BYTE
+    Driver, Fixture, multi_disk, DISK_QUEUE_COUNT, driver, ioctl, memory, segments, registers,
+    map_run, unmap_run, release, complete, save_devices, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR,
+    GUEST_BYTE
 };
 
 const STDOUT: i32 = 1;
@@ -218,7 +222,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
     let mut irqs = Irqs { delivered: 0, window: false };
     let mut image = ChunkSeq::new[u8]();
     swap(inout host.disk, inout image);
-    let mut devices = devices_new(host.code, host.ram_bytes, sink image);
+    let mut devices = devices_new(host.code, host.ram_bytes, host.options, sink image);
     let budget = if host.console {
         MAX_CONSOLE_EXITS
     } else {
@@ -453,7 +457,14 @@ fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] 
         | Fixture::PvhMissingVersion => false,
         _ => true,
     };
+    if multi_disk(fixture) {
+        host.options.disk_queues = DISK_QUEUE_COUNT;
+        host.options.disk_id = disk_id(in "disk-007".as_bytes());
+    }
+    host.options.disk_read_only = fixture == Fixture::BlockReadOnly;
     if fixture == Fixture::Block
+        || multi_disk(fixture)
+        || host.options.disk_read_only
         || fixture == Fixture::Config
         || fixture == Fixture::PackedBlock
         || fixture == Fixture::BlockIndirect
@@ -499,6 +510,10 @@ fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
         && replay_pvh(Fixture::TxOutside, ram, area)
         && replay_pvh(Fixture::TxOverlap, ram, area)
         && replay_pvh(Fixture::Block, ram, area)
+        && replay_pvh(Fixture::BlockMulti, ram, area)
+        && replay_pvh(Fixture::PackedBlockMulti, ram, area)
+        && replay_pvh(Fixture::BlockMissingMq, ram, area)
+        && replay_pvh(Fixture::BlockReadOnly, ram, area)
         && replay_pvh(Fixture::BlockIndirect, ram, area)
         && replay_pvh(Fixture::BlockTableAlias, ram, area)
         && replay_pvh(Fixture::BlockAbsent, ram, area)
@@ -648,6 +663,7 @@ fn start_pvh(
     capacity: u64,
     entry: u64,
     irq: bool,
+    devices: DeviceOptions,
     sink disk: ChunkSeq[u8]
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
     let fd = match open_device() {
@@ -660,6 +676,7 @@ fn start_pvh(
     host.ram_bytes = capacity;
     host.console = true;
     host.irq = irq;
+    host.options = devices;
     host.disk = disk;
     let result = match probe(inout host, fd) {
         Option::None => Result::Err(KvmError::HostUnavailable(Refusal::ApiVersion)),
@@ -866,7 +883,15 @@ pub fn run_image(
     in hotset: Slice[u8],
     sink disk: ChunkSeq[u8]
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    run_session(options, in elf, in cmdline, in hotset, sink disk, Session::Populate)
+    run_configured_image(
+        options,
+        default_devices(),
+        false,
+        in elf,
+        in cmdline,
+        in hotset,
+        sink disk
+    )
 }
 
 // Keep a kernel-fault-capable userfaultfd alive from before KVM_SET_USER_MEMORY_REGION
@@ -878,18 +903,26 @@ pub fn run_demand_image(
     in hotset: Slice[u8],
     sink disk: ChunkSeq[u8]
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    run_session(options, in elf, in cmdline, in hotset, sink disk, Session::GuestFaults)
+    run_configured_image(options, default_devices(), true, in elf, in cmdline, in hotset, sink disk)
 }
 
-fn run_session(
+// The two convenience entry points retain their existing device defaults.
+pub fn run_configured_image(
     options: BootOptions,
+    devices: DeviceOptions,
+    demand: bool,
     in elf: Slice[u8],
     in cmdline: Slice[u8],
     in hotset: Slice[u8],
-    sink disk: ChunkSeq[u8],
-    session: Session
+    sink disk: ChunkSeq[u8]
 ) -> Result[GuestRun, KvmError] eff [Ffi[KvmHost]] {
-    if disk.try_get(0) != Option::None && !valid_disk(disk.len()) {
+    let session = if demand {
+        Session::GuestFaults
+    } else {
+        Session::Populate
+    };
+    let present = disk.try_get(0) != Option::None;
+    if !valid_devices(devices, present) || (present && !valid_disk(disk.len())) {
         return Result::Err(KvmError::LoadFailed);
     }
     let mut service = inactive();
@@ -897,7 +930,7 @@ fn run_session(
         Load::Invalid => Result::Err(KvmError::LoadFailed),
         Load::Unavailable => Result::Err(KvmError::RestoreUnavailable),
         Load::Loaded(base, entry) => {
-            let result = start_pvh(base, options.capacity, entry, options.irq, sink disk);
+            let result = start_pvh(base, options.capacity, entry, options.irq, devices, sink disk);
             let ok = finish(inout service);
             let _ = KvmHost::munmap(base, options.capacity);
             if ok {

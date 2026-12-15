@@ -2,10 +2,10 @@ use @vesper-std/env::arg_bytes;
 use @vesper-std/fs::{IoError, read_path_limit};
 use @vesper/aether-kvm::{
     KvmHostLimits, PlannedRegion, KvmError, Refusal, GuestRun, BootOptions, Restore, MIB,
-    MAX_RAM_MIB, MAX_ELF, RAM_BYTES, PAGE, DISK_LIMIT, ENOENT, SKIP, dump_image, run_image,
-    run_demand_image, replay_demand, record_image, record_concurrent, MAX_TOUCHES, valid_disk,
-    hotset_limit, smoke, report, probe_kvm, run_port_write_guest, run_pvh_guest, replay_probe,
-    replay_port_write_guest, replay_pvh_guest
+    MAX_RAM_MIB, MAX_ELF, RAM_BYTES, PAGE, ENOENT, SKIP, dump_image, run_configured_image,
+    DeviceOptions, default_devices, BLK_MAX_QUEUES, replay_demand, record_image, record_concurrent,
+    MAX_TOUCHES, valid_disk, hotset_limit, smoke, report, probe_kvm, run_port_write_guest,
+    run_pvh_guest, replay_probe, replay_port_write_guest, replay_pvh_guest
 };
 use self::reply::{HOST, REPLAY_HOST, Query, Request, encode, request, encode_record, INDEX_BYTES};
 
@@ -30,6 +30,8 @@ const MINOR_RECORD: Str = "--record-uffd-pvh";
 const COPY_RECORD: Str = "--record-copy-pvh";
 const REPEAT_HOTSET: Str = "--repeat-hotset";
 const HOTSET_FLAG: Str = "--hotset";
+const DISK_RO: Str = "--disk-read-only";
+const DISK_QUEUES: Str = "--disk-queues";
 const HOTSET_ARGS: u64 = 2;
 const MODE_ARG: u64 = 1;
 const HOTSET_PATH: u64 = 2;
@@ -37,6 +39,7 @@ const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
 const MEMORY_ARG: u64 = 4;
 const DISK_ARG: u64 = 5;
+const CLI_DISK_LIMIT: u64 = 67108864;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
 const DECIMAL: u64 = 10;
@@ -76,6 +79,40 @@ fn read_touches(in path: Slice[u8]) -> Option[ChunkSeq[u64]] eff [Ffi[StdFs], Fa
         touches.try_set(i, widen_u64(page));
     }
     Option::Some(touches)
+}
+
+fn disk_options(first: u64, present: bool) -> Option[DeviceOptions] eff [Ffi[StdEnv]] {
+    let mut devices = default_devices();
+    let mut seen_queues = false;
+    let mut at = first;
+    loop {
+        let flag = match arg_bytes(at) {
+            Option::None => break,
+            Option::Some(flag) => flag,
+        };
+        if !present {
+            return Option::None;
+        }
+        at = at +% 1;
+        if flag.as_slice().eq(in DISK_RO.as_bytes()) && !devices.disk_read_only {
+            devices.disk_read_only = true;
+        } else if flag.as_slice().eq(in DISK_QUEUES.as_bytes()) && !seen_queues {
+            let count = match arg_bytes(at) {
+                Option::None => return Option::None,
+                Option::Some(text) =>
+                    decimal(in text.as_slice(), widen_u64(BLK_MAX_QUEUES)).unwrap_or(0),
+            };
+            if count == 0 {
+                return Option::None;
+            }
+            devices.disk_queues = wrapping_u16(count);
+            seen_queues = true;
+            at = at +% 1;
+        } else {
+            return Option::None;
+        }
+    }
+    Option::Some(devices)
 }
 
 fn external(
@@ -162,8 +199,8 @@ fn external(
                 };
                 (ChunkSeq::new[u8](), pages)
             } else {
-                let data = read_path_limit(in file.as_slice(), DISK_LIMIT +% 1);
-                if !valid_disk(data.len()) {
+                let data = read_path_limit(in file.as_slice(), CLI_DISK_LIMIT +% 1);
+                if data.len() > CLI_DISK_LIMIT || !valid_disk(data.len()) {
                     return 1;
                 }
                 (data, ChunkSeq::new[u64]())
@@ -176,10 +213,10 @@ fn external(
             (ChunkSeq::new[u8](), ChunkSeq::new[u64]())
         },
     };
-    match arg_bytes(DISK_ARG +% shift +% 1) {
-        Option::Some(_) => return 1,
-        Option::None => {},
-    }
+    let devices = match disk_options(DISK_ARG +% shift +% 1, disk.try_get(0) != Option::None) {
+        Option::Some(devices) => devices,
+        Option::None => return 1,
+    };
     let elf = read_path_limit(in path.as_slice(), MAX_ELF +% 1);
     if elf.len() > MAX_ELF {
         return 1;
@@ -229,23 +266,15 @@ fn external(
     if dump {
         return dump_image(options, in elf.as_slice(), in cmdline.as_slice(), in hotset.as_slice());
     }
-    let result = if minor_demand || copy_demand {
-        run_demand_image(
-            options,
-            in elf.as_slice(),
-            in cmdline.as_slice(),
-            in hotset.as_slice(),
-            sink disk
-        )
-    } else {
-        run_image(
-            options,
-            in elf.as_slice(),
-            in cmdline.as_slice(),
-            in hotset.as_slice(),
-            sink disk
-        )
-    };
+    let result = run_configured_image(
+        options,
+        devices,
+        minor_demand || copy_demand,
+        in elf.as_slice(),
+        in cmdline.as_slice(),
+        in hotset.as_slice(),
+        sink disk
+    );
     match result {
         Result::Ok(run) => if report(in run.port_bytes.as_slice()) {
             0
