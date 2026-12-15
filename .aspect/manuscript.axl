@@ -162,6 +162,7 @@ _FORGE_DOMAIN = _FORGE_CRATE + "src/authority.rs"
 _FORGE_SESSION = _FORGE_CRATE + "src/host.rs"
 _FORGE_IDENTITY = _FORGE_CRATE + "src/identity.rs"
 _FORGE_RESOLVER = _FORGE_CRATE + "src/resolve.rs"
+_FORGE_RESOLVE_VES = _FORGE_CRATE + "vesper/src/resolve.ves"
 _FORGE_PORT = _FORGE_CRATE + "src/port.rs"
 _WIRE_PREFIX = "Vesper.ForgeHost."
 _EFFECT_BASE = "GATE_AUTH_BASE"
@@ -185,6 +186,8 @@ _WIRE_SOURCE = "REC_SOURCE"
 _WIRE_FAULT = "REC_FAULT"
 _WIRE_AUDIT = "REC_AUDIT"
 _WIRE_GATE_TAGS = ["REQ_OK", _WIRE_SOURCE, _WIRE_FAULT, _WIRE_AUDIT]
+_WIRE_RESOLVE_FIELDS = ["OPERATION_WORDS"]
+_WIRE_RESOLVE_TAGS = ["REC_BINDER", "REC_REFERENCE", "OP_USE", "OP_HANDLER"]
 _WIRE_EDGE_TAGS = ["EDGE_CALL", "EDGE_HANDLER", "EDGE_UNRESOLVED"]
 _UNKNOWN_TAG = "REQ_UNKNOWN_CALLEE"
 _MISSING_NODE_TAG = "REQ_MISSING_NODE"
@@ -3549,6 +3552,23 @@ def _gate_signature(name):
         return [word, word, words, state], result
     fail("Unknown Forge gate block " + name)
 
+_PUSH_OP = "push_op"
+_RESOLVE_STATE = "«R»"
+_ORIGIN_BLOCK = "$block_" + _PUSH_OP + "_"
+_ORIGIN_INIT = _ORIGIN_BLOCK + "0"
+_ORIGIN_TEST = _ORIGIN_BLOCK + "1"
+_ORIGIN_COPY = _ORIGIN_BLOCK + "2"
+_ORIGIN_DONE = _ORIGIN_BLOCK + "3"
+_ORIGIN_NEXT = _ORIGIN_BLOCK + "4"
+_ORIGIN_SUCCESSORS = {
+    _PUSH_OP: [_ORIGIN_INIT],
+    _ORIGIN_INIT: [_ORIGIN_TEST],
+    _ORIGIN_TEST: [_ORIGIN_COPY, _ORIGIN_DONE],
+    _ORIGIN_COPY: [_ORIGIN_NEXT],
+    _ORIGIN_DONE: [],
+    _ORIGIN_NEXT: [_ORIGIN_TEST],
+}
+
 def _forge_successors():
     successors = {}
     for group in [
@@ -3556,7 +3576,7 @@ def _forge_successors():
         _ORDER_SUCCESSORS, _DISPATCH_SUCCESSORS, _KEY_SUCCESSORS, _GATE_SUCCESSORS, _INDEX_SUCCESSORS,
         _FIND_SUCCESSORS, _ENQUEUE_SUCCESSORS, _REVERSE_SUCCESSORS, _PATH_SUCCESSORS,
         _ADD_REQ_SUCCESSORS, _ADD_RULE_SUCCESSORS, _PUSH_SUCCESSORS, _BFS_RECORDS, _BFS_FAULTS,
-        _BFS_INITIAL, _BFS_WALK,
+        _BFS_INITIAL, _BFS_WALK, _ORIGIN_SUCCESSORS,
     ]:
         for name, edges in group.items():
             _require(name not in successors, "Duplicate executable CFG target " + name)
@@ -3568,10 +3588,22 @@ _FORGE_ENTRIES = sorted([
     _CHAIN, _REQUIREMENT, _KEYS, _DISPATCH, _PERMITTED, _RECORD_ORDER, _SET_INSERT, _STAMPS,
     _FG_GATE, _GATE, _OPERATION, _GRAPH_INDEX, _FIND_DEF, _ENQUEUE, _REVERSE, _BUILD_PATH,
     _ADD_REQ, _ADD_RULE, _PUSH_PATH, _GRAPH_REQUIREMENTS, _GRAPH_LOOKUP,
+    _PUSH_OP,
 ])
 _CHAIN_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
 
 def _forge_signature(name):
+    if name in _ORIGIN_SUCCESSORS:
+        state = _RESOLVE_STATE
+        result = "(" + _LOAN_UNIT + " × " + state + ")"
+        columns = [_TABLE_WORD, _TABLE_WORD, _TABLE_WORD]
+        if name == _PUSH_OP:
+            return [state] + columns + columns + [_TABLE_WORD], result
+        if name == _ORIGIN_INIT:
+            return columns + columns + [state, _TABLE_WORD], result
+        if name == _ORIGIN_DONE:
+            return [_TABLE_WORD, state], result
+        return columns + [state], result
     if name in _BFS_INITIAL or name in _BFS_WALK:
         return _bfs_signature(name)
     if name in _PUSH_SUCCESSORS:
@@ -3696,6 +3728,7 @@ def _open_forge_blocks(executable):
         _ADD_REQ_INIT, _ADD_REQ_NEW, _ADD_REQ_HIT, _ADD_REQ_DONE,
         _ADD_RULE_INIT, _ADD_RULE_MISS, _ADD_RULE_HIT, _ADD_RULE_LIST, _ADD_RULE_DONE,
         _PUSH_INIT, _PUSH_DONE, _BFS_SUCCESS, _BFS_HEADER, _BFS_DONE,
+        _ORIGIN_INIT, _ORIGIN_DONE,
     ] + _BFS_FAULTS.keys() + _BFS_INITIAL.keys()
     return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature, _GRAPH_BINDINGS)
 
@@ -3716,16 +3749,17 @@ def _forge_audit_version(domain):
     _require(domain.count(getter) == 1, "Changed Forge graph version projection")
     return "def " + _AUDIT_VERSION_FIELD + " : UInt32 := " + version
 
-def _forge_wire(source, domain):
+def _forge_wire(source, domain, port):
     # Translate only the host's named decimal layout constants and its
     # explicitly widened u32 sentinel. Other Rust expressions need review.
     lines = ["namespace " + _WIRE_PREFIX.rstrip("."), _forge_audit_version(domain)]
-    fields = _WIRE_FIELDS + _WIRE_GATE_FIELDS + _WIRE_FAULT_FIELDS
-    tags = _WIRE_TAGS + _WIRE_GATE_TAGS + _WIRE_EDGE_TAGS + _WIRE_FAULT_TAGS + _WIRE_OP_TAGS
+    fields = _WIRE_FIELDS + _WIRE_GATE_FIELDS + _WIRE_FAULT_FIELDS + _WIRE_RESOLVE_FIELDS
+    tags = _WIRE_TAGS + _WIRE_GATE_TAGS + _WIRE_EDGE_TAGS + _WIRE_FAULT_TAGS + _WIRE_OP_TAGS + _WIRE_RESOLVE_TAGS
     for name in fields + tags + [_WIRE_MISSING]:
         field = name in fields
         prefix = "const " + name + ": " + ("usize" if field else "u64") + " = "
-        declarations = [line for line in source.splitlines() if line.startswith(prefix)]
+        rust = port if name in _WIRE_RESOLVE_FIELDS + _WIRE_RESOLVE_TAGS else source
+        declarations = [line for line in rust.splitlines() if line.startswith(prefix)]
         _require(len(declarations) == 1 and declarations[0].endswith(";"), "Missing or ambiguous Forge constant " + name)
         value = declarations[0][len(prefix):-1]
         if name == _WIRE_MISSING:
@@ -4071,7 +4105,7 @@ def _forge_cursor_tests(host):
         error, _ = catch(_forge_cursor, host.replace(old, new))
         _require(error != None, "Accepted changed Forge cursor " + old)
 
-def _forge_module(report, executable, host, domain):
+def _forge_module(report, executable, host, domain, port):
     _forge_cursor_tests(host)
     _forge_layout_tests(host)
     _forge_host_tests(host)
@@ -4094,6 +4128,7 @@ def _forge_module(report, executable, host, domain):
         executable.replace("(«" + _ADD_REQ_HIT + "» ", "(«" + _ADD_REQ_SKIP + "» "),
         executable.replace("(«" + _ADD_RULE_HIT + "» ", "(«" + _ADD_RULE_MISS + "» "),
         executable.replace("(«" + _PUSH_COPY + "» ", "(«" + _PUSH_DONE + "» "),
+        executable.replace("(«" + _ORIGIN_COPY + "» ", "(«" + _ORIGIN_DONE + "» "),
         executable.replace("(«" + _BFS_ROW + "» ", "(«" + _BFS_DONE + "» "),
         executable.replace("(«" + _BFS_ENQUEUE + "» ", "(«" + _BFS_CONTINUE + "» "),
         executable.replace("(«" + _BFS_RULE + "» ", "(«" + _BFS_UNRESOLVED + "» "),
@@ -4106,7 +4141,7 @@ def _forge_module(report, executable, host, domain):
     fused = {_FG_ENTRY: _FG_GATE, _REQ_ENTRY: _GRAPH_REQUIREMENTS}
     proof = _proof_report(report, executable, sorted(omitted), [name + ": fuel" for name in _FORGE_ENTRIES], fused)
     for bad in [host + "\n" + host, host.replace(_WIRE_SENTINEL, "0")]:
-        error, _ = catch(_forge_wire, bad, domain)
+        error, _ = catch(_forge_wire, bad, domain, port)
         _require(error != None, "Accepted changed Forge host declarations")
     for bad in [
         domain + "\n" + domain,
@@ -4115,7 +4150,7 @@ def _forge_module(report, executable, host, domain):
     ]:
         error, _ = catch(_forge_audit_version, bad)
         _require(error != None, "Accepted changed Forge audit metadata")
-    return "\n".join([proof, _open_forge_blocks(executable), _forge_wire(host, domain)])
+    return "\n".join([proof, _open_forge_blocks(executable), _forge_wire(host, domain, port)])
 
 def _forge_dispatch_calls(operation):
     # Bind the extracted functions to the production call sites. A changed
@@ -4134,6 +4169,21 @@ _EXPANSION_ID = "session:self.session,index:self.expansions.mint()?,"
 _EXPANSION_STATUS = "self.expansion_state.get(&parent.index)"
 _EXPANSION_PARENT = "InvocationSite::Expansion(p)=>Some(p)"
 _EXPANSION_TOKEN = "ifletOrigin::Expansion(mutx)=t.origin"
+_ORIGIN_INPUT = "tokens.iter().map(|t|t.origin).collect()"
+_ORIGIN_TABLE = "letmutorigins:Vec<Origin>=" + _ORIGIN_INPUT + ";origins.sort_unstable();origins.dedup();"
+_ORIGIN_VALUE = "origins[u(o)]"
+_ORIGIN_INDEX = "at+OPERATION_WORDS"
+_ORIGIN_RECORD = [
+    _ORIGIN_TABLE,
+    "fnu(x:u64)->usize{xasusize}",
+    "fndef(package:u64,item:u64)->DefId{DefId{package:PackageId(packageasu32),item:itemasu32,}}",
+    "let&[op,a,b,c,d,token,k]=&out[at+1.." + _ORIGIN_INDEX + "]else{",
+    "letkind=matchop{OP_USE=>OperationKind::Use{def:def(a,b)}," +
+    "OP_HANDLER=>OperationKind::Handler{effect:def(a,b),handler:def(c,d),}," +
+    "_=>OperationKind::IndirectCall,};letk=u(k);",
+    "operations.push(EmittedOperation{kind,token:u(token),origins:out[" + _ORIGIN_INDEX + ".." +
+    _ORIGIN_INDEX + "+k].iter().map(|&o|" + _ORIGIN_VALUE + ").collect(),});at+=OPERATION_WORDS+k;",
+]
 
 def _creation_calls(source, path, calls):
     for call in calls:
@@ -4143,7 +4193,7 @@ def _forge_creation(ctx, root):
     # Check source dependencies of the key projection of the Rust maps.
     # Formatting and map iteration order do not change membership.
     inputs = {
-        _FORGE_PORT: [
+        _FORGE_PORT: _ORIGIN_RECORD + [
             "constCODE_OK:u64=0;",
             "constCOUNTER_EXHAUSTED:u64=u32::MAXasu64+1;",
             "letres=" + _MINT_WRAPPER + ";ifres>=COUNTER_EXHAUSTED{None}else{Some(resasu32)}",
@@ -4184,6 +4234,14 @@ def _forge_creation(ctx, root):
         old, new = mutations[path]
         error, _ = catch(_creation_calls, source.replace(old, new), path, calls)
         _require(error != None, "Accepted changed Forge expansion creation in " + path)
+        if path == _FORGE_PORT:
+            for old, new in [
+                (_ORIGIN_TABLE, _ORIGIN_INPUT),
+                (_ORIGIN_VALUE, "origins[0]"),
+                (_ORIGIN_INDEX, "at"),
+            ]:
+                error, _ = catch(_creation_calls, source.replace(old, new), path, calls)
+                _require(error != None, "Accepted changed resolver operation " + old)
 
 def _forge_input(ctx, root, artifacts, source):
     _forge_creation(ctx, root)
@@ -4198,6 +4256,10 @@ def _forge_input(ctx, root, artifacts, source):
     error, _ = catch(_forge_dispatch_calls, operation.replace("in s.order,", "in s.sorted,"))
     _require(error != None, "Accepted a changed Forge dispatch call")
     authority = ctx.std.fs.read_to_string(root + "/" + _FORGE_AUTHORITY)
+    resolver = ctx.std.fs.read_to_string(root + "/" + _FORGE_RESOLVE_VES)
+    # Disambiguate the resolver record tags from gate.ves in the joint module.
+    tags = _checker_piece(resolver, "enum Rec:", "enum Op:")
+    push = _checker_piece(resolver, "fn " + _PUSH_OP + "(", "// `first_token`")
     lib = ctx.std.fs.read_to_string(root + "/" + _FORGE_LIB)
     alias = _BEGIN_EXPANSION + "_impl"
     imports = _checker_piece(lib, "use self::util::{", "};")
@@ -4222,6 +4284,9 @@ def _forge_input(ctx, root, artifacts, source):
         _checker_piece(util, "pub fn " + _SET_INSERT + "(", _COUNTER_END),
         _checker_piece(util, _COUNTER_END, "pub fn counter_minted("),
         mint.replace(mint_alias, _COUNTER_MINT),
+        tags.replace("enum Rec:", "enum ResolveRec:"),
+        _checker_piece(resolver, "pub copy struct Res {", "fn header("),
+        push.replace("Rec::", "ResolveRec::"),
         authority,
         "enum X:" + gate_parts[1],
         _checker_piece(lib, "pub fn " + _FG_GATE + "(", "pub fn fg_lex("),
@@ -4320,6 +4385,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
                 report, generated,
                 ctx.std.fs.read_to_string(root + "/" + _FORGE_HOST),
                 ctx.std.fs.read_to_string(root + "/" + _FORGE_DOMAIN),
+                ctx.std.fs.read_to_string(root + "/" + _FORGE_PORT),
             )
         if spec.module == _ELEMENT_MODULE:
             _write_block_controls(generated)
@@ -7603,6 +7669,37 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "follow_created",
         ],
         _FORGE_PROOF + "resolved_result": [_FORGE_PROOF + "resolved_ancestry", _FORGE_PROOF + "host_result"],
+        _FORGE_PROOF + "ordered_keys": [_FORGE_PROOF + "collection_keys", _FORGE_PROOF + "collection_set"],
+        _FORGE_PROOF + "decoded_origins": [
+            _FORGE_PROOF + "ordered_keys",
+            _FORGE_PROOF + "resolved_member",
+            _FORGE_PROOF + "resolved_preimage",
+            _FORGE_PROOF + "decodeOrigins",
+        ],
+        _FORGE_PROOF + "generated_origins": [_FORGE_PROOF + "decoded_origins", _FORGE_PROOF + "collection_set"],
+        _FORGE_PROOF + "origin_loop": [
+            _FORGE_PROOF + "index_next",
+            _FORGE_PROOF + "segment_head",
+            _FORGE_PROOF + "segment_tail",
+        ],
+        _FORGE_PROOF + "emitted_operation": [
+            _FORGE_PROOF + "origin_loop",
+            "Vesper." + _PUSH_OP + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _ORIGIN_SUCCESSORS],
+        _FORGE_PROOF + "read_operation": [
+            _FORGE_PROOF + "decoded_origins",
+            _FORGE_PROOF + "readOperation",
+        ] + [_WIRE_PREFIX + name for name in _WIRE_RESOLVE_FIELDS + _WIRE_RESOLVE_TAGS],
+        _FORGE_PROOF + "operation_cursor": [
+            _FORGE_PROOF + "emitted_operation",
+            _FORGE_PROOF + "read_operation",
+            _FORGE_PROOF + "generated_origins",
+        ],
+        _FORGE_PROOF + "operation_result": [
+            _FORGE_PROOF + "operation_cursor",
+            _FORGE_PROOF + "resolved_result",
+            _FORGE_PROOF + "operationMetadata",
+        ],
         _FORGE_PROOF + "grant_loop_step": [_FORGE_PROOF + "grantLoop", _FORGE_PROOF + "grantMatches"],
         _FORGE_PROOF + "fuel_step": ["Vesper." + _GRANT_TEST + _ARENA_FUEL, _FORGE_PROOF + "grantMatches"],
         _FORGE_PROOF + "index_next": [],
@@ -8879,6 +8976,7 @@ def _bootstrap_evidence(ctx):
             sources = sources + [
                 _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST, _FORGE_DOMAIN,
                 _FORGE_SESSION, _FORGE_IDENTITY, _FORGE_RESOLVER, _FORGE_PORT,
+                _FORGE_RESOLVE_VES,
                 _FORGE_CRATE + "src/typed_quote.rs", _FORGE_CRATE + "port/binding.rs",
                 "crates/vesper-forge-runner/src/quote_session.rs",
             ]

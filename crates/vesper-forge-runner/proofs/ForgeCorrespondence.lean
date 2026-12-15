@@ -9983,3 +9983,328 @@ theorem resolved_result (registry : Metadata h) (session : UInt64) (version : St
     | ceiling known absent => exact .ceiling known absent
 
 end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+variable {α β μ π φ : Type}
+
+inductive TokenOrigin (π : Type) where
+  | source (pkg : π)
+  | expansion (e : ExpansionId)
+
+def TokenOrigin.generated : TokenOrigin π → Option ExpansionId
+  | .source _ => none
+  | .expansion e => some e
+
+-- The sorted vector after deduplication and the set's ordered iteration
+-- have the same contract. The order covers complete origins before
+-- projecting away source packages.
+structure OrderedKeys {κ : Type} (order : KeyOrder κ) (input output : List κ) : Prop where
+  unique : output.Nodup
+  sorted : output.Pairwise (fun a b => order.le a b = true)
+  retained : ∀ key, key ∈ output ↔ key ∈ input
+
+theorem ordered_keys {κ : Type} {order : KeyOrder κ} {input output : List κ}
+    (contract : OrderedKeys order input output) :
+    output = inOrder order id input := by
+  obtain ⟨unique, sorted, _⟩ := collection_keys order id input
+  have same := List.perm_ext_iff_of_nodup contract.unique
+    (by simpa using unique : (inOrder order id input).Nodup)
+  exact List.Perm.eq_of_pairwise (fun a b _ _ => order.antisymm a b) contract.sorted sorted
+    (same.mpr (fun key => (contract.retained key).trans (collection_set order input key).symm))
+
+def readOrigins (table : List (TokenOrigin π)) (indices : List UInt64) :=
+  indices.mapM (fun i => table[i.toUSize.toNat]?)
+
+def decodeOrigins (order : KeyOrder (TokenOrigin π)) (tokens : List (TokenOrigin π))
+    (indices : List UInt64) :=
+  (readOrigins (inOrder order id tokens) indices).map (fun values =>
+    (inOrder order id values).map TokenOrigin.generated)
+
+structure OriginSlice (order : KeyOrder (TokenOrigin π)) (tokens : List (TokenOrigin π))
+    (indices : List UInt64) (op : HostOperation ExpansionId) : Prop where
+  decoded : ∃ table values origins,
+    OrderedKeys order tokens table ∧ readOrigins table indices = some values ∧
+    OrderedKeys order values origins ∧ op.origins = origins.map TokenOrigin.generated
+
+theorem decoded_origins {order : KeyOrder (TokenOrigin π)} {tokens : List (TokenOrigin π)}
+    {indices : List UInt64} {op : HostOperation ExpansionId} (slice : OriginSlice order tokens indices op) :
+    decodeOrigins order tokens indices = some op.origins ∧
+      ∀ e, e ∈ op.generated ↔ ∃ i ∈ indices, (inOrder order id tokens)[i.toUSize.toNat]? = some (.expansion e) := by
+  obtain ⟨table, values, origins, indexed, read, set, projected⟩ := slice.decoded
+  rw [ordered_keys indexed] at read
+  refine ⟨?_, ?_⟩
+  · rw [decodeOrigins, read, Option.map_some, projected, ordered_keys set]
+  intro e
+  rw [HostOperation.generated, projected]
+  constructor
+  · intro member
+    obtain ⟨_, seen, equal⟩ := List.mem_filterMap.mp member
+    obtain ⟨origin, found, rfl⟩ := List.mem_map.mp seen
+    cases origin with
+    | source => contradiction
+    | expansion x =>
+      obtain rfl := Option.some.inj equal
+      exact resolved_preimage read ((set.retained _).mp found)
+  · rintro ⟨i, atKey, entry⟩
+    have mapped := resolved_member read atKey entry
+    have found := (set.retained _).mpr mapped
+    exact List.mem_filterMap.mpr ⟨_, List.mem_map_of_mem found, rfl⟩
+
+theorem generated_origins {order : KeyOrder (TokenOrigin π)} {tokens : List (TokenOrigin π)}
+    {indices : List UInt64} {op : HostOperation ExpansionId} (slice : OriginSlice order tokens indices op) :
+    op.generated ⊆ tokens.filterMap TokenOrigin.generated := by
+  obtain ⟨_, exactKeys⟩ := decoded_origins slice
+  intro e member
+  obtain ⟨i, _, entry⟩ := (exactKeys e).mp member
+  have found := (collection_set order tokens _).mp (List.mem_iff_getElem?.mpr ⟨_, entry⟩)
+  exact List.mem_filterMap.mpr ⟨_, found, rfl⟩
+
+open ForgeHost
+
+abbrev OriginResumeLoop := UInt64 → UInt64 → UInt64 → R → Unit × R
+
+def originSteps (stop : OriginResumeLoop) : Nat → OriginResumeLoop
+  | 0 => stop
+  | k + 1 =>
+    let step := «open_$block_push_op_2» («open_$block_push_op_4» (originSteps stop k))
+    «open_$block_push_op_1» step «open_$block_push_op_3»
+
+def originResult (r : R) (start : UInt64) (indices : List UInt64) :=
+  ((), {r with out := r.out ++ indices.toArray, apool := r.apool.extract 0 start.toNat})
+
+theorem origin_loop (stop : OriginResumeLoop) (indices : List UInt64)
+    (i n start : UInt64) (r : R)
+    (read : Segment r.apool (start + i).toNat indices) (room : i.toNat + indices.length = n.toNat) :
+    originSteps stop (indices.length + 1) i n start r = originResult r start indices ∧
+    Sufficient (fun f => «$block_push_op_1$fuel» f i n start r) (originResult r start indices) := by
+  induction indices generalizing i r with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [originResult, Array.append_empty]
+    constructor
+    · rw [List.length_nil, originSteps]
+      simp only [«open_$block_push_op_1», «open_$block_push_op_3», Id.run, pure,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨pushExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [«$block_push_op_1$fuel», «$block_push_op_3$fuel», last, decide_false,
+        Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | cons x rest ih =>
+    simp only [List.length_cons] at room
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have value : sq r.apool (start + i) = x := segment_head read
+    let updated := {r with out := r.out.push x}
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) updated
+      (by rw [← UInt64.add_assoc]; exact (segment_tail read).1) (by rw [index_next more]; omega)
+    have result : originResult r start (x :: rest) = originResult updated start rest := by
+      simp only [originResult, updated, Array.push_eq_append, ← List.toArray_cons, Array.append_assoc]
+    rw [result]
+    constructor
+    · rw [List.length_cons, originSteps]
+      simp only [«open_$block_push_op_1», «open_$block_push_op_2», «open_$block_push_op_4»,
+        Id.run, pure, more, decide_true, ↓reduceIte, value]
+      exact next
+    · refine ⟨cost + pushStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show pushStride ≤ f by omega)]
+      simp only [«$block_push_op_1$fuel», «$block_push_op_2$fuel», «$block_push_op_4$fuel»,
+        more, decide_true, ↓reduceIte, value]
+      exact fuel _ (by omega)
+
+structure ResolverRow where
+  kind : UInt64
+  a : UInt64
+  b : UInt64
+  c : UInt64
+  d : UInt64
+  token : UInt64
+  indices : List UInt64
+
+-- The resolver's third record class is the host's default match arm.
+def operationTag : UInt64 := 3
+
+def ResolverRow.words (row : ResolverRow) :=
+  operationTag :: row.kind :: row.a :: row.b :: row.c :: row.d :: row.token ::
+    row.indices.length.toUInt64 :: row.indices
+
+def pushOperation (stop : OriginResumeLoop) (r : R) (kind a b c d token start : UInt64) :=
+  open_push_op («open_$block_push_op_0» (originSteps stop (r.apool.size - start.toNat + 1)))
+    r kind a b c d token start
+
+theorem emitted_operation (stop : OriginResumeLoop) (r : R) (row : ResolverRow)
+    (start : UInt64) (before : List UInt64) (atStart : before.length = start.toNat)
+    (pool : r.apool.toList = before ++ row.indices) (fits : r.apool.size < 2^64) :
+    let out := originResult r start row.words
+    pushOperation stop r row.kind row.a row.b row.c row.d row.token start = out ∧
+      Sufficient (fun f => «push_op$fuel» f r row.kind row.a row.b row.c row.d row.token start) out := by
+  have size : r.apool.size = start.toNat + row.indices.length := by
+    rw [← Array.length_toList, pool, List.length_append, atStart]
+  have index : r.apool.size.toUInt64 - start = row.indices.length.toUInt64 := by
+    have cast : r.apool.size.toUInt64.toNat = r.apool.size := Nat.mod_eq_of_lt fits
+    rw [← UInt64.toNat_inj, UInt64.toNat_sub_of_le _ _ (UInt64.le_iff_toNat_le.mpr (by omega)),
+      cast, show row.indices.length.toUInt64.toNat = row.indices.length from Nat.mod_eq_of_lt (by omega)]
+    omega
+  let head := (((((((r.out.push operationTag).push row.kind).push row.a).push row.b).push row.c).push row.d).push
+    row.token).push row.indices.length.toUInt64
+  let initial := {r with out := head}
+  obtain ⟨run, cost, fuel⟩ := origin_loop stop row.indices 0 row.indices.length.toUInt64 start initial
+    ⟨fits, before, [], by simpa [initial] using pool, by simpa using atStart⟩
+    (by simpa using (Nat.mod_eq_of_lt (show row.indices.length < 2^64 by omega)).symm)
+  have report : originResult r start row.words = originResult initial start row.indices := by
+    have append : r.out ++ row.words.toArray = head ++ row.indices.toArray := by
+      apply Array.toList_inj.mp
+      simp [head, ResolverRow.words]
+    simp only [originResult, initial, append]
+  dsimp only
+  rw [report]
+  constructor
+  · unfold pushOperation
+    simp only [open_push_op, «open_$block_push_op_0», Id.run, pure, index,
+      show r.apool.size - start.toNat = row.indices.length by omega]
+    exact run
+  · refine ⟨cost + pushEntry, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel (show pushEntry ≤ f by omega)]
+    simp only [«push_op$fuel», «$block_push_op_0$fuel», index]
+    exact fuel _ (by omega)
+
+def unpackDef (pkg item : UInt64) : DefinitionId :=
+  ⟨pkg.toUInt32.toUInt64, item.toUInt32.toUInt64⟩
+
+def ResolverRow.operation (row : ResolverRow) :=
+  if row.kind = OP_USE then HostKind.use (unpackDef row.a row.b)
+  else if row.kind = OP_HANDLER then
+    HostKind.handler (unpackDef row.a row.b) (unpackDef row.c row.d)
+  else HostKind.indirect
+
+def readOperation (order : KeyOrder (TokenOrigin π)) (tokens : List (TokenOrigin π)) (words : List UInt64) :
+    Option (HostOperation ExpansionId × Nat × List UInt64) :=
+  match words with
+  | tag :: kind :: a :: b :: c :: d :: token :: n :: _ => do
+    if tag = REC_BINDER ∨ tag = REC_REFERENCE then none else
+    let data := words.drop OPERATION_WORDS
+    if n.toUSize.toNat > data.length then none else
+    let keys := data.take n.toUSize.toNat
+    let row : ResolverRow := ⟨kind, a, b, c, d, token, keys⟩
+    let origins ← decodeOrigins order tokens keys
+    pure (⟨row.operation, origins⟩, token.toUSize.toNat, data.drop n.toUSize.toNat)
+  | _ => none
+
+theorem read_operation {order : KeyOrder (TokenOrigin π)} {tokens : List (TokenOrigin π)}
+    {row : ResolverRow} {op : HostOperation ExpansionId}
+    (slice : OriginSlice order tokens row.indices op) (kind : op.kind = row.operation)
+    (fits : row.indices.length < 2^64) (small : row.indices.length < 2^System.Platform.numBits)
+    (tail : List UInt64) :
+    readOperation order tokens (row.words ++ tail) = some (op, row.token.toUSize.toNat, tail) := by
+  have size : row.indices.length.toUInt64.toUSize.toNat = row.indices.length := by
+    rw [UInt64.toNat_toUSize, show row.indices.length.toUInt64.toNat = row.indices.length from
+      Nat.mod_eq_of_lt fits, Nat.mod_eq_of_lt small]
+  have different : ¬(operationTag = REC_BINDER ∨ operationTag = REC_REFERENCE) := by decide
+  have data : (row.words ++ tail).drop OPERATION_WORDS = row.indices ++ tail := by rfl
+  have room : ¬ row.indices.length > (row.indices ++ tail).length := by simp
+  simp only [ResolverRow.words, List.cons_append] at data ⊢
+  rw [readOperation]
+  simp only [different, ↓reduceIte, data, size, room, List.take_left, List.drop_left, (decoded_origins slice).1]
+  cases op
+  simp
+  exact kind.symm
+
+structure OperationStep (π : Type) where
+  row : ResolverRow
+  state : R
+  start : UInt64
+  values : List (TokenOrigin π)
+  origins : List (TokenOrigin π)
+
+def OperationStep.operation (step : OperationStep π) : HostOperation ExpansionId :=
+  ⟨step.row.operation, step.origins.map TokenOrigin.generated⟩
+
+def OperationStep.push (step : OperationStep π) (stop : OriginResumeLoop) :=
+  let r := step.row
+  pushOperation stop step.state r.kind r.a r.b r.c r.d r.token step.start
+
+structure OperationStep.Valid (step : OperationStep π) (order : KeyOrder (TokenOrigin π))
+    (table : List (TokenOrigin π)) : Prop where
+  pool : ∃ before, before.length = step.start.toNat ∧ step.state.apool.toList = before ++ step.row.indices
+  fits : step.state.apool.size < 2^64
+  host : step.row.indices.length < 2^System.Platform.numBits
+  lookup : readOrigins table step.row.indices = some step.values
+  sorted : OrderedKeys order step.values step.origins
+
+theorem operation_cursor {step : OperationStep π} {order : KeyOrder (TokenOrigin π)}
+    {tokens table : List (TokenOrigin π)} (indexed : OrderedKeys order tokens table)
+    (valid : step.Valid order table)
+    (stop : OriginResumeLoop) (tail : List UInt64) :
+    let row := step.row
+    let out := step.push stop
+    Sufficient (fun f => «push_op$fuel» f step.state row.kind row.a row.b row.c row.d row.token step.start) out ∧
+      out.2.apool = step.state.apool.extract 0 step.start.toNat ∧
+      readOperation order tokens (out.2.out.toList.drop step.state.out.size ++ tail) =
+        some (step.operation, row.token.toUSize.toNat, tail) ∧
+      step.operation.generated ⊆ tokens.filterMap TokenOrigin.generated := by
+  have slice : OriginSlice order tokens step.row.indices step.operation :=
+    ⟨table, step.values, step.origins, indexed, valid.lookup, valid.sorted, rfl⟩
+  obtain ⟨before, atStart, pool⟩ := valid.pool
+  obtain ⟨emitted, enough⟩ := emitted_operation stop _ step.row _ before atStart pool valid.fits
+  have fits : step.row.indices.length < 2^64 := by
+    have size := valid.fits
+    rw [← Array.length_toList, pool, List.length_append] at size
+    omega
+  have start : ((originResult step.state step.start step.row.words).2.out.toList.drop
+      step.state.out.size) = step.row.words := by
+    simp only [originResult, Array.toList_append]
+    exact List.drop_left
+  dsimp only [OperationStep.push]
+  rw [emitted]
+  refine ⟨enough, rfl, ?_, generated_origins slice⟩
+  rw [start]
+  exact read_operation slice rfl fits valid.host tail
+
+variable {h : HostGate α β ExpansionId μ π}
+
+def operationMetadata (h : HostGate α β ExpansionId μ π) (steps : List (OperationStep π))
+    (ops : h.operations = steps.map OperationStep.operation)
+    (macroVersion : μ → UInt64) (callerVersion : π → UInt64) : Metadata h :=
+  ⟨steps.map (fun step => step.row.token.toUSize.toNat), by simp [ops], macroVersion, callerVersion⟩
+
+theorem operation_result (session : UInt64) (version : String)
+    (fragment : φ) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    {limit next : UInt32} {prior : List ExpansionId} (history : CreationLog session limit h.expansion next prior)
+    (tokens table : List (TokenOrigin π)) (order : KeyOrder (TokenOrigin π))
+    (indexed : OrderedKeys order tokens table) (known : tokens.filterMap TokenOrigin.generated ⊆ prior)
+    {keys : List ExpansionId} (walk : Visits h.expansion (tokens.filterMap TokenOrigin.generated) [] keys)
+    (numbered : ∀ e, e ∈ keys ↔ e ∈ h.ids.keys)
+    (steps : List (OperationStep π)) (valid : ∀ step ∈ steps, step.Valid order table)
+    (ops : h.operations = steps.map OperationStep.operation)
+    (macroVersion : μ → UInt64) (callerVersion : π → UInt64)
+    (stop : OriginResumeLoop)
+    (notes : List String) (cover : NotesCover (g.layout limits) notes)
+    (errors : KeyOrder (HostViolation α ExpansionId μ π)) (ids : KeyOrder ExpansionId) :
+    let registry := operationMetadata h steps ops macroVersion callerVersion
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    (∀ step ∈ steps, ∀ tail,
+      readOperation order tokens ((step.push stop).2.out.toList.drop step.state.out.size ++ tail) =
+        some (step.operation, step.row.token.toUSize.toNat, tail)) ∧
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ events result, resolveGate registry notes out = some events ∧
+        (decodeGate registry notes errors ids out).map (finishGate session version fragment) = some result ∧
+        ResultCorrect registry session version fragment errors ids events result := by
+  have resolved : ResolvedOrigins h prior := by
+    refine ⟨_, keys, known, walk, numbered, ?_⟩
+    intro op member
+    rw [ops] at member
+    obtain ⟨step, seen, rfl⟩ := List.mem_map.mp member
+    exact (operation_cursor indexed (valid step seen) stop []).2.2.2
+  exact ⟨fun step member tail => (operation_cursor indexed (valid step member) stop tail).2.2.1,
+    resolved_result (operationMetadata h steps ops macroVersion callerVersion) session version fragment g limits same fits z idx stops n capacity
+      history resolved notes cover errors ids⟩
+
+end Vesper.ForgeCorrespondence

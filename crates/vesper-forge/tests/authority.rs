@@ -1068,6 +1068,57 @@ fn handler_construction_without_rule_fails_closed() {
 }
 
 #[test]
+fn resolver_orders_repeated_origins_and_clears_the_pool_before_the_next_call() {
+    let mut h = host();
+    let site = InvocationSite::Source(APP);
+    let parens = h.begin_expansion(NET_MACRO, site, vec![]).unwrap();
+    let punctuation = h
+        .finish_quotation(parens.id, &Quotation::new().text("()"))
+        .unwrap();
+    let call = h
+        .begin_expansion(DERIVE_MACRO, site, vec![punctuation])
+        .unwrap();
+    let tokens = h
+        .finish_quotation(
+            call.id,
+            &Quotation::new()
+                .text("let first =")
+                .token(claimed("@std/net::connect", CONNECT))
+                .splice(call.splices[0])
+                .text(";")
+                .token(claimed("@std/net::connect", CONNECT))
+                .text("()"),
+        )
+        .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let grants = policies(vec![exact(net())]);
+    let accepted = check_authority(
+        h.session(),
+        fragment.clone(),
+        &graph(),
+        &grants
+            .clone()
+            .macro_policy(emits(NET_MACRO, vec![exact(net())])),
+    )
+    .unwrap();
+    let [first, second] = &accepted.audit.operations[..] else {
+        panic!("expected two generated calls");
+    };
+    assert_eq!(first.expansions, [parens.id, call.id]);
+    assert_eq!(second.expansions, [call.id]);
+    assert!(first.token < second.token);
+    let denied = check_authority(
+        h.session(),
+        fragment,
+        &graph(),
+        &grants.macro_policy(emits(NET_MACRO, vec![])),
+    )
+    .unwrap_err();
+    assert!(matches!(&denied.violations[..],
+        [Violation::Exceeds { token, expansion, .. }] if *token == first.token && *expansion == parens.id));
+}
+
+#[test]
 fn a_spliced_callee_and_generated_call_check_each_origin_independently() {
     let mut h = host();
     let site = InvocationSite::Source(APP);
