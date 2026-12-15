@@ -10615,4 +10615,576 @@ theorem visit_start (features : ExpansionInputs b p m) (ok : RefreshInputs b p m
 
 end
 
+section
+
+
+def acceptedSystemName (b : L) (x : UInt64) :=
+  ∃ k, ∀ f, k ≤ f → systemNameCode f b x = true
+
+theorem system_name_frame {b l : L} (bytes : l.pool = b.pool) (starts : l.roff = b.roff)
+    (lens : l.rlen = b.rlen) (f : Nat) (x : UInt64) : systemNameCode f l x = systemNameCode f b x := by
+  have byte (j : UInt64) : gb l j = gb b j := by simp only [gb, «$block_gb_0», bytes]
+  have off : soff l x = soff b x := by simp only [soff, «$block_soff_0», starts]
+  have len : slen l x = slen b x := by simp only [slen, «$block_slen_0», lens]
+  have loop : ∀ i n o, systemNameLoop f i n o l = systemNameLoop f i n o b := by
+    induction f with
+    | zero => intros; rfl
+    | succ fuel ih =>
+      intro i n o
+      rw [systemNameLoop]
+      simp only [opensysValid5, byte, ih]
+  simp only [systemNameCode, opensysValid, off, len, loop]
+
+theorem system_name_result {b l : L} (bytes : l.pool = b.pool) (starts : l.roff = b.roff)
+    (lens : l.rlen = b.rlen) (x : UInt64) :
+    ∃ r, (r = true ↔ acceptedSystemName b x) ∧
+      Both (fun f => systemNameCode f l x) (fun f => «system_name_valid$fuel» f l x) r := by
+  obtain ⟨r, decision⟩ := systemName_total l x
+  obtain ⟨k, run, _⟩ := decision.bound
+  have stable (f : Nat) (le : k ≤ f) : systemNameCode f b x = r :=
+    (system_name_frame bytes starts lens f x).symm.trans (run f le)
+  refine ⟨r, ⟨fun hit => ⟨k, fun f le => (stable f le).trans hit⟩, ?_⟩, decision⟩
+  rintro ⟨j, valid⟩
+  exact (stable (k + j) (by omega)).symm.trans (valid _ (by omega))
+
+def nativeRequest (b : L) (s : Sys) : SEdge :=
+  { name := s.name, text := (req b s.req).text, req := s.req }
+
+def systemItem (b : L) (s : Sys) (e : SEdge) :=
+  s.ok = true ∧ acceptedSystemName b s.name ∧ nativeRequest b s = e
+
+def systemRange (b : L) (pos i : UInt64) (e : SEdge) :=
+  ∃ j, j < i ∧ systemItem b (sys b (add pos j)) e
+
+theorem exists_step {i n : UInt64} (lt : i < n) (R : UInt64 → Prop) :
+    (∃ j, j < i + 1 ∧ R j) ↔ (∃ j, j < i ∧ R j) ∨ R i := by
+  have step := successor lt
+  constructor
+  · rintro ⟨j, before, hit⟩
+    by_cases eq : j = i
+    · exact .inr (eq ▸ hit)
+    have ne := mt UInt64.toNat_inj.mp eq
+    rw [UInt64.lt_iff_toNat_lt] at before
+    exact .inl ⟨j, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩
+  · rintro (⟨j, before, hit⟩ | hit)
+    · rw [UInt64.lt_iff_toNat_lt] at before
+      exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩
+    · exact ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩
+
+theorem system_range_step {i n : UInt64} (lt : i < n) (b : L) (pos : UInt64) (e : SEdge) :
+    systemRange b pos (i + 1) e ↔ systemRange b pos i e ∨ systemItem b (sys b (add pos i)) e :=
+  exists_step lt (fun j => systemItem b (sys b (add pos j)) e)
+
+def effectState (b : L) (marks bits : Array Bool) (es : Array SEdge) :=
+  { b with marks, rrow := bits, se := es }
+
+
+end
+
+section
+
+
+def appendSysLoop : Nat → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => opensystems1 (systemNameCode f) (appendSysLoop f)
+
+def systemCode (f : Nat) := opensystems (appendSysLoop f)
+
+abbrev appendSysStepCost : Nat := 7
+abbrev appendSysReadOffset : Nat := 4
+abbrev appendSysExitCost : Nat := 2
+abbrev appendSysEntryCost : Nat := 2
+
+def SystemPrefix (b : L) (initial : Array SEdge) (pos i : UInt64) (es : Array SEdge) :=
+  ∀ e, e ∈ es.toList ↔ e ∈ initial.toList ∨ systemRange b pos i e
+
+variable {b : L} {initial es : Array SEdge} {pos i n : UInt64}
+
+theorem system_skip (current : SystemPrefix b initial pos i es) (lt : i < n)
+    (invalid : ¬((sys b (add pos i)).ok = true ∧ acceptedSystemName b (sys b (add pos i)).name)) :
+    SystemPrefix b initial pos (i + 1) es := by
+  intro e
+  rw [system_range_step lt, current e]
+  simp only [systemItem, ← and_assoc, invalid, false_and, or_false]
+
+theorem system_push (current : SystemPrefix b initial pos i es) (lt : i < n)
+    (ok : (sys b (add pos i)).ok = true) (valid : acceptedSystemName b (sys b (add pos i)).name) :
+    SystemPrefix b initial pos (i + 1) (es.push (nativeRequest b (sys b (add pos i)))) := by
+  intro e
+  rw [system_range_step lt, Array.toList_push, List.mem_append, current e, List.mem_singleton]
+  simp only [systemItem, ok, valid, true_and, or_assoc, eq_comm]
+
+theorem system_read (b : L) (marks bits : Array Bool) (es : Array SEdge) (j : UInt64) :
+    sys (effectState b marks bits es) j = sys b j := rfl
+
+end
+
+section
+
+
+variable {b : L} {initial : Array SEdge} {pos : UInt64}
+
+theorem system_scan (marks bits : Array Bool) (n : UInt64) {i : UInt64} {es : Array SEdge}
+    (current : SystemPrefix b initial pos i es) (le : i.toNat ≤ n.toNat) :
+    ∃ result, SystemPrefix b initial pos n result ∧
+      Both (fun f => appendSysLoop f i n pos (effectState b marks bits es))
+        (fun f => «$block_append_systems_1$fuel» f i n pos (effectState b marks bits es))
+        ((), effectState b marks bits result) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    cases ok : (sys b (add pos i)).ok
+    · have next := system_skip current lt (by simp [ok])
+      obtain ⟨result, done, ⟨k, run⟩, j, check⟩ := system_scan marks bits n next (by omega)
+      refine ⟨result, done, ⟨k + 1, fun f => ?_⟩, j + appendSysStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, appendSysLoop]
+        simp only [opensystems1, decide_eq_true lt, system_read, ok]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_append_systems_1$fuel», «$block_append_systems_2$fuel»,
+          «$block_append_systems_5$fuel», «$block_append_systems_6$fuel», «$block_append_systems_8$fuel»,
+          «$block_append_systems_9$fuel», «$block_append_systems_10$fuel», decide_eq_true lt, system_read, ok]
+        exact check f
+    · obtain ⟨valid, recognized, decision⟩ := system_name_result
+        (l := effectState b marks bits es) (b := b) rfl rfl rfl (sys b (add pos i)).name
+      cases valid
+      · have next := system_skip current lt (by simp [← recognized])
+        obtain ⟨out, done, rest⟩ := system_scan marks bits n next (by omega)
+        obtain ⟨a, ar, ac⟩ := decision.bound
+        obtain ⟨z, zr, zc⟩ := rest.bound
+        let k := a + z
+        refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + appendSysStepCost, fun f => ?_⟩
+        · specialize ar (f + k) (by unfold k; omega)
+          rw [← Nat.add_assoc, appendSysLoop]
+          simp only [opensystems1, decide_eq_true lt, system_read, ok, ar]
+          exact zr (f + k) (by unfold k; omega)
+        · specialize ac (f + k + appendSysReadOffset) (by unfold k; omega)
+          unfold appendSysReadOffset at ac
+          rw [← Nat.add_assoc]
+          simp only [«$block_append_systems_1$fuel», «$block_append_systems_2$fuel»,
+              «$block_append_systems_4$fuel», «$block_append_systems_6$fuel»,
+              «$block_append_systems_8$fuel», «$block_append_systems_9$fuel»,
+              «$block_append_systems_10$fuel», decide_eq_true lt, system_read, ok, ac, Bind.bind,
+              Option.bind]
+          exact zc (f + k) (by unfold k; omega)
+      · have next := system_push current lt ok (recognized.mp rfl)
+        obtain ⟨out, done, rest⟩ := system_scan marks bits n next (by omega)
+        obtain ⟨a, ar, ac⟩ := decision.bound
+        obtain ⟨z, zr, zc⟩ := rest.bound
+        let k := a + z
+        refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + appendSysStepCost, fun f => ?_⟩
+        · specialize ar (f + k) (by unfold k; omega)
+          rw [← Nat.add_assoc, appendSysLoop]
+          simp only [opensystems1, decide_eq_true lt, system_read, ok, ar]
+          exact zr (f + k) (by unfold k; omega)
+        · specialize ac (f + k + appendSysReadOffset) (by unfold k; omega)
+          unfold appendSysReadOffset at ac
+          rw [← Nat.add_assoc]
+          simp only [«$block_append_systems_1$fuel», «$block_append_systems_2$fuel»,
+              «$block_append_systems_4$fuel», «$block_append_systems_6$fuel»,
+              «$block_append_systems_7$fuel», «$block_append_systems_9$fuel»,
+              «$block_append_systems_10$fuel», decide_eq_true lt, system_read, ok, ac, Bind.bind,
+              Option.bind]
+          exact zc (f + k) (by unfold k; omega)
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at current
+    refine ⟨es, current, ⟨1, fun f => ?_⟩, appendSysExitCost, fun f => ?_⟩
+    · rw [appendSysLoop]
+      simp only [opensystems1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_append_systems_1$fuel», «$block_append_systems_3$fuel», decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem system_append (b : L) (marks bits : Array Bool) (es : Array SEdge) (pos n : UInt64) :
+    ∃ result, SystemPrefix b es pos n result ∧
+      Both (fun f => systemCode f (effectState b marks bits es) pos n)
+        (fun f => «append_systems$fuel» f (effectState b marks bits es) pos n)
+        ((), effectState b marks bits result) := by
+  have start : SystemPrefix b es pos 0 es := by simp [SystemPrefix, systemRange]
+  obtain ⟨result, done, code, j, check⟩ := system_scan marks bits n start (Nat.zero_le _)
+  refine ⟨result, done, code, j + appendSysEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+def activeFeature (b : L) (p : UInt64) (f : Feat) :=
+  rowBit b.nrow b.nf p (fx b f.name) = true
+
+def chosenBy {α : Type} (b : L) (p : UInt64) (m : Man) (R : Feat → α → Prop)
+    (i : UInt64) (x : α) :=
+  ∃ j, j < i ∧ activeFeature b p (featureAt b m j) ∧ R (featureAt b m j) x
+
+theorem chosen_next {α : Type} (b : L) (p : UInt64) (m : Man) (R : Feat → α → Prop)
+    {i : UInt64} (lt : i < m.feat_n) (x : α) :
+    chosenBy b p m R (i + 1) x ↔ chosenBy b p m R i x ∨
+      activeFeature b p (featureAt b m i) ∧ R (featureAt b m i) x :=
+  exists_step lt (fun j => activeFeature b p (featureAt b m j) ∧ R (featureAt b m j) x)
+
+def featureDeps (f : Feat) : Span := ⟨f.deps_at, f.deps_n⟩
+def requestsDep (b : L) (f : Feat) := member b (featureDeps f)
+def requestsCap (b : L) (f : Feat) := member b (featInterval true f)
+def requestsSystem (b : L) (f : Feat) := systemRange b f.sys_at f.sys_n
+
+structure EffectInputs (b : L) (p : UInt64) (m : Man) : Prop where
+  deps : ∀ i, i < m.feat_n → ValidSpan b (featureDeps (featureAt b m i))
+  caps : ∀ i, i < m.feat_n → CapabilitySpan b p (featInterval true (featureAt b m i))
+
+structure Effects (b : L) (p : UInt64) (m : Man) (i : UInt64) (v : L) : Prop where
+  frame : v = { b with rrow := v.rrow, marks := v.marks, se := v.se }
+  size : v.rrow.size = b.rrow.size
+  deps : Represents b v.marks (fun d => sbool b.marks d = true ∨ chosenBy b p m (requestsDep b) i d)
+  caps : ∀ q j, q < b.np → j < b.nc →
+    (rowBit v.rrow b.nc q j = true ↔ rowBit b.rrow b.nc q j = true ∨
+      p = q ∧ chosenBy b p m (requestsCap b) i (sw b.clist j))
+  systems : ∀ e, e ∈ v.se.toList ↔ chosenBy b p m (requestsSystem b) i e
+
+variable {b v : L} {p i : UInt64} {m : Man}
+
+theorem effects_empty (b : L) (p : UInt64) (m : Man) :
+    Effects b p m 0 { b with se := #[] } :=
+  ⟨rfl, rfl, ⟨rfl, by simp [chosenBy]⟩, by simp [chosenBy], by simp [chosenBy]⟩
+
+theorem effects_skip (current : Effects b p m i v) (lt : i < m.feat_n)
+    (off : ¬activeFeature b p (featureAt b m i)) : Effects b p m (i + 1) v := by
+  refine ⟨current.frame, current.size, ⟨current.deps.1, ?_⟩, ?_, ?_⟩
+  · intro d
+    simp only [chosen_next b p m _ lt, off, false_and, or_false]
+    exact current.deps.2 d
+  · intro q j inside col
+    simp only [chosen_next b p m _ lt, off, false_and, or_false]
+    exact current.caps q j inside col
+  · intro e
+    simp only [chosen_next b p m _ lt, off, false_and, or_false]
+    exact current.systems e
+
+end
+
+section
+
+
+variable {b : L} {p i : UInt64} {m : Man} {marks bits : Array Bool} {es : Array SEdge}
+
+theorem effects_add (ok : EffectInputs b p m)
+    (current : Effects b p m i (effectState b marks bits es)) (lt : i < m.feat_n)
+    (on : activeFeature b p (featureAt b m i)) :
+    let f := featureAt b m i
+    let v := effectState b marks bits es
+    ∃ marked out native,
+      Effects b p m (i + 1) (effectState b marked out native) ∧
+      Both (fun k => rangeCode k v f.deps_at f.deps_n)
+        (fun k => «mark_range$fuel» k v f.deps_at f.deps_n) ((), effectState b marked bits es) ∧
+      Both (fun k => requireCode k (effectState b marked bits es) (mul p b.nc) f.eff_at f.eff_n)
+        (fun k => «add_requirements$fuel» k (effectState b marked bits es) (mul p b.nc) f.eff_at f.eff_n)
+        ((), effectState b marked out es) ∧
+      Both (fun k => systemCode k (effectState b marked out es) f.sys_at f.sys_n)
+        (fun k => «append_systems$fuel» k (effectState b marked out es) f.sys_at f.sys_n)
+        ((), effectState b marked out native) := by
+  let f := featureAt b m i
+  let before := { b with rrow := bits, se := es }
+  have valid := ok.deps i lt
+  have packed : ValidSpan before (featureDeps f) :=
+    ⟨valid.extent, valid.limit, valid.targets⟩
+  let previous := fun d => sbool b.marks d = true ∨ chosenBy b p m (requestsDep b) i d
+  have old : Represents before marks previous := ⟨current.deps.1, current.deps.2⟩
+  obtain ⟨marked, depResult, depRun⟩ := range_union packed old
+  have span := ok.caps i lt
+  have ready : CapabilitySpan (effectState b marked bits es) p (featInterval true f) := by
+    refine ⟨⟨span.packed.extent, span.packed.limit, ?_⟩, span.inside, span.fits,
+      current.size.trans span.size, span.mapped, span.inverse⟩
+    intro d mem
+    change d.toNat < marked.size
+    rw [depResult.1]
+    exact span.packed.targets d mem
+  obtain ⟨out, capResult, capRun⟩ := require_row ready
+  obtain ⟨native, systemResult, systemRun⟩ :=
+    system_append b marked out es f.sys_at f.sys_n
+  refine ⟨marked, out, native, ⟨rfl, capResult.size.trans current.size, ⟨depResult.1, ?_⟩, ?_, ?_⟩,
+    depRun, capRun, systemRun⟩
+  · intro d
+    simp only [chosen_next b p m _ lt, on, true_and, ← or_assoc]
+    exact depResult.2 d
+  · intro q j inside col
+    have h := capResult.atCell q j inside col
+    change rowBit out b.nc q j = true ↔ rowBit bits b.nc q j = true ∨
+      p = q ∧ requestsCap b f (sw b.clist j) at h
+    have recd := current.caps q j inside col
+    change rowBit bits b.nc q j = true ↔ _ at recd
+    rw [recd] at h
+    simp only [chosen_next b p m _ lt, on, true_and, and_or_left, ← or_assoc]
+    exact h
+  · intro e
+    have h := systemResult e
+    have recd := current.systems e
+    change e ∈ es.toList ↔ _ at recd
+    rw [recd] at h
+    simp only [chosen_next b p m _ lt, on, true_and]
+    exact h
+
+end
+
+section
+
+
+def effectsLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → Man → Unit × L
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => openeffects1 (rangeCode f) (requireCode f) (systemCode f) (effectsLoop f)
+
+def effectsCode (f : Nat) := openeffects (effectsLoop f)
+
+abbrev effectsStepCost : Nat := 5
+abbrev effectsWriteOffset : Nat := 2
+abbrev effectsExitCost : Nat := 2
+abbrev effectsEntryCost : Nat := 2
+
+variable {b : L} {m : Man} {p : UInt64}
+
+theorem effect_activation (b : L) (marks bits : Array Bool) (es : Array SEdge) (p d : UInt64) :
+    let l := effectState b marks bits es
+    sbool l.nrow (add (mul p b.nf) (fx l d)) = rowBit b.nrow b.nf p (fx b d) := rfl
+
+theorem effect_feature (b : L) (marks bits : Array Bool) (es : Array SEdge) (i : UInt64) :
+    feat (effectState b marks bits es) i = feat b i := rfl
+
+theorem effects_loop (ok : EffectInputs b p m) {i : UInt64} {marks bits : Array Bool} {es : Array SEdge}
+    (le : i.toNat ≤ m.feat_n.toNat) (current : Effects b p m i (effectState b marks bits es)) :
+    ∃ v, Effects b p m m.feat_n v ∧
+      Both (fun f => effectsLoop f i m.feat_n (mul p b.nf) (mul p b.nc) (effectState b marks bits es) m)
+        (fun f => «$block_select_effects_1$fuel» f i m.feat_n (mul p b.nf) (mul p b.nc)
+          (effectState b marks bits es) m) ((), v) := by
+  by_cases lt : i < m.feat_n
+  · have before : i.toNat < m.feat_n.toNat := lt
+    have step := successor lt
+    cases active : rowBit b.nrow b.nf p (fx b (featureAt b m i).name)
+    · have next := effects_skip current lt (by unfold activeFeature; simp [active])
+      obtain ⟨out, done, ⟨k, run⟩, j, check⟩ := effects_loop ok (by omega) next
+      unfold featureAt at active
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + effectsStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, effectsLoop]
+        simp only [openeffects1, decide_eq_true lt, effect_activation, effect_feature, active]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_select_effects_1$fuel», «$block_select_effects_2$fuel»,
+          «$block_select_effects_5$fuel», «$block_select_effects_6$fuel», «$block_select_effects_7$fuel»,
+          decide_eq_true lt, effect_activation, effect_feature, active]
+        exact check f
+    · obtain ⟨marked, outBits, native, next, depRun, capRun, sysRun⟩ := effects_add ok current lt active
+      unfold featureAt at active
+      obtain ⟨out, done, rest⟩ := effects_loop ok (by omega) next
+      obtain ⟨a, ar, ac⟩ := depRun.bound
+      unfold featureAt at ar ac
+      obtain ⟨d, dr, dc⟩ := capRun.bound
+      unfold featureAt at dr dc
+      obtain ⟨g, gr, gc⟩ := sysRun.bound
+      unfold featureAt at gr gc
+      obtain ⟨z, zr, zc⟩ := rest.bound
+      let k := a + d + g + z
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + effectsStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        specialize gr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, effectsLoop]
+        simp only [openeffects1, decide_eq_true lt, effect_activation, active, effect_feature, ar, dr,
+            gr]
+        exact zr (f + k) (by unfold k; omega)
+      · specialize ac (f + k + effectsWriteOffset) (by unfold k; omega)
+        unfold effectsWriteOffset at ac
+        specialize dc (f + k + effectsWriteOffset) (by unfold k; omega)
+        unfold effectsWriteOffset at dc
+        specialize gc (f + k + effectsWriteOffset) (by unfold k; omega)
+        unfold effectsWriteOffset at gc
+        rw [← Nat.add_assoc]
+        simp only [«$block_select_effects_1$fuel», «$block_select_effects_2$fuel»,
+            «$block_select_effects_4$fuel», «$block_select_effects_6$fuel», «$block_select_effects_7$fuel»,
+            decide_eq_true lt, effect_activation, active, effect_feature, ac, dc, gc, Bind.bind,
+            Option.bind]
+        exact zc (f + k) (by unfold k; omega)
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    rw [eq] at current
+    refine ⟨_, current, ⟨1, fun f => ?_⟩, effectsExitCost, fun f => ?_⟩
+    · rw [effectsLoop]
+      simp only [openeffects1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_select_effects_1$fuel», «$block_select_effects_3$fuel», decide_eq_false lt] <;> rfl
+termination_by m.feat_n.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem selected_effects (ok : EffectInputs b p m) :
+    ∃ v, Effects b p m m.feat_n v ∧
+      Both (fun f => effectsCode f b (mul p b.nf) (mul p b.nc) m)
+        (fun f => «select_effects$fuel» f b (mul p b.nf) (mul p b.nc) m) ((), v) := by
+  have start : Effects b p m 0 (effectState b b.marks b.rrow #[]) := effects_empty b p m
+  obtain ⟨result, done, code, j, check⟩ := effects_loop ok (Nat.zero_le _) start
+  refine ⟨result, done, code, j + effectsEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+def featureRequirements (b : L) (p : UInt64) (m : Man) (d : UInt64) :=
+  member b (ceilingSpan m) d ∨
+    ∃ i, i < m.feat_n ∧ RequestedPath (visitReached b p) p m (featureAt b m i).name ∧
+      requestsCap b (featureAt b m i) d
+
+variable {b l v : L} {m : Man} {p : UInt64}
+
+theorem direct_requirements (ok : RefreshInputs b p m) (start : VisitStart b p m true l)
+    (names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name)
+    (steps : Effects l p m m.feat_n v) (j : UInt64) (lt : j < b.nc) :
+    rowBit v.rrow b.nc p j = true ↔ featureRequirements b p m (sw b.clist j) := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨absurdEq, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  obtain ⟨valid, _, nc, _⟩ := after_expansion ok closure
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  have base := saved.ceiling j (by rwa [nc])
+  rw [frame] at base
+  have fields := saved.frame
+  rw [frame] at fields
+  have current := steps.caps p j
+  have row := start.row
+  rw [fields] at current row
+  change p < b.np → j < b.nc →
+    (rowBit v.rrow b.nc p j = true ↔ rowBit l.rrow b.nc p j = true ∨
+      p = p ∧ chosenBy { b with nrow := l.nrow } p m (requestsCap b) m.feat_n (sw b.clist j)) at current
+  change rowBit l.rrow b.nc p j = true ↔ member b (ceilingSpan m) (sw b.clist j) at base
+  rw [current ok.ceiling.inside lt, base]
+  simp only [featureRequirements, true_and, chosenBy]
+  apply or_congr_right
+  apply exists_congr
+  intro i
+  apply and_congr_right
+  intro li
+  obtain ⟨col, mapped⟩ := names i li
+  have exactRow := row _ col
+  rw [mapped] at exactRow
+  exact and_congr exactRow Iff.rfl
+
+theorem selected_requirements (ok : RefreshInputs b p m) (start : VisitStart b p m true l)
+    (names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name)
+    (inputs : EffectInputs l p m) :
+    ∃ out, Effects l p m m.feat_n out ∧
+      (∀ j, j < b.nc → (rowBit out.rrow b.nc p j = true ↔ featureRequirements b p m (sw b.clist j))) ∧
+      Both (fun f => effectsCode f l (mul p l.nf) (mul p l.nc) m)
+        (fun f => «select_effects$fuel» f l (mul p l.nf) (mul p l.nc) m) ((), out) := by
+  obtain ⟨out, steps, ran⟩ := selected_effects inputs
+  exact ⟨out, steps, direct_requirements ok start names steps, ran⟩
+
+end
+
+section
+
+
+variable {b l : L} {nf i p : UInt64}
+
+theorem prepared_feature_names (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    (valid : UniverseInputs b false) (lt : i < b.sel_n) :
+    let v := initialized { l with nf := nf } b.np
+    let m := man b (add b.sel_at i)
+    ∀ j, j < m.feat_n → featureId v (featureAt v m j).name := by
+  intro v m j lj
+  have rows := congrArg L.feats h.features.frame
+  change v.feats = b.feats at rows
+  have same : featureAt v m j = featureAt b m j := by
+    simp only [featureAt, feat, «$block_feat_0», rows]
+  rw [same]
+  have target : (featureAt b m j).name < b.k :=
+    UInt64.lt_iff_toNat_lt.mpr (size ▸ ((valid.manifests i lt).features j lj).2 rfl)
+  have seen : universeIds b false (featureAt b m j).name :=
+    .inl ⟨i, lt, .inr (.inr ⟨j, lj, .inl ⟨rfl, rfl⟩⟩)⟩
+  exact numbered_target h.features target ((h.featIds.2 _).mpr seen)
+
+theorem prepared_effect_inputs (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
+    (valid : UniverseInputs b true) (lt : i < b.sel_n) (inside : p < b.np)
+    (fits : b.np.toNat * h.nc.toNat < UInt64.size)
+    (deps : ∀ j, j < (man b (add b.sel_at i)).feat_n →
+      ValidSpan b (featureDeps (featureAt b (man b (add b.sel_at i)) j))) :
+    EffectInputs (initialized { l with nf := nf } b.np) p (man b (add b.sel_at i)) := by
+  let m := man b (add b.sel_at i)
+  let v := initialized { l with nf := nf } b.np
+  have rows := congrArg L.feats h.features.frame
+  have ids := congrArg L.ids h.features.frame
+  change v.feats = b.feats at rows
+  change v.ids = b.ids at ids
+  have same (j : UInt64) : featureAt v m j = featureAt b m j := by
+    simp only [featureAt, feat, «$block_feat_0», rows]
+  change EffectInputs v p m
+  constructor
+  · intro j lj
+    rw [same]
+    have span := deps j lj
+    refine ⟨?_, ?_, ?_⟩
+    · rw [ids]; exact span.extent
+    · rw [ids]; exact span.limit
+    · intro d mem
+      unfold member seen at mem
+      rw [ids] at mem
+      change d.toNat < l.marks.size
+      rw [h.features.maskSize]
+      exact size ▸ span.targets d mem
+  · intro j lj
+    rw [same]
+    exact prepared_capability h size ((valid.manifests i lt).features j lj).1
+      (fun _ mem => .inl ⟨i, lt, .inr (.inr ⟨j, lj, .inr mem⟩)⟩) inside fits
+
+end
+
+section
+
+
+variable {b l : L} {p : UInt64} {m : Man}
+
+theorem effects_after_refresh (inputs : EffectInputs b p m) (start : VisitStart b p m true l) :
+    EffectInputs l p m ∧ l.nf = b.nf ∧ l.nc = b.nc := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  have width := saved.size
+  have fields := saved.frame
+  rw [frame] at fields width
+  rw [fields]
+  refine ⟨⟨?_, ?_⟩, rfl, rfl⟩
+  · intro i lt
+    have dep := inputs.deps i lt
+    exact ⟨dep.extent, dep.limit, dep.targets⟩
+  · intro i lt
+    have cap := inputs.caps i lt
+    exact ⟨⟨cap.packed.extent, cap.packed.limit, cap.packed.targets⟩, cap.inside, cap.fits,
+      width.trans cap.size, cap.mapped, cap.inverse⟩
+
+theorem visit_requirements (features : ExpansionInputs b p m) (ok : RefreshInputs b p m)
+    (size : b.reach.size = b.np.toNat) (selected : Selected b p m)
+    (names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name)
+    (inputs : EffectInputs b p m) :
+    let current := man b (sw b.psel p)
+    ∃ changed v, VisitStart b p m changed v ∧
+      Both (fun f => visitStart f b p (mul p b.nf) (mul p b.nc) current)
+        (fun f => «prepare_visit$fuel» f b p (mul p b.nf) (mul p b.nc) current) (changed, v) ∧
+      (changed = true → ∃ out, Effects v p m m.feat_n out ∧
+        (∀ j, j < b.nc → (rowBit out.rrow b.nc p j = true ↔ featureRequirements b p m (sw b.clist j))) ∧
+        Both (fun f => effectsCode f v (mul p b.nf) (mul p b.nc) current)
+          (fun f => «select_effects$fuel» f v (mul p b.nf) (mul p b.nc) current) ((), out)) := by
+  obtain ⟨changed, v, start, ran⟩ := visit_start features ok size selected
+  refine ⟨changed, v, start, ran, ?_⟩
+  intro yes
+  subst changed
+  obtain ⟨ready, nf, nc⟩ := effects_after_refresh inputs start
+  have result := selected_requirements ok start names ready
+  have table : man b (sw b.psel p) = m := manifest_read rfl selected
+  rw [nf, nc] at result
+  rw [table]
+  exact result
+
+end
+
 end Vesper.LoomCorrespondence
