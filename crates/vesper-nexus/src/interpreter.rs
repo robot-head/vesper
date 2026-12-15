@@ -1,18 +1,75 @@
 //! Bounded binary WebAssembly interpreter implemented by @vesper/nexus.
 //!
-//! This independent path requires a single defined entry function with
-//! up to two i32/i64 arguments and at most one i32/i64 result. Imported
-//! memory must be nexus.ring. Pass the complete linear memory as bytes.
+//! The entry and internal functions accept integer and floating-point
+//! arguments and results encoded as raw bits.
+//! Use `wasm_core` for zero or one result. Use `wasm_values` with an exact
+//! result slice for any arity. On success, the slice receives the results
+//! in declaration order and `value` reports the number written. A trap
+//! leaves the result slice unchanged. Core modules can import `nexus.ring`.
+//! Pass the complete linear memory as bytes.
 //! Unsupported encodings and invalid bodies fail before guest execution.
 //! The status and fuel counter are available after a trap.
+//!
+//! `wasm_open_core` validates and instantiates a module with an independent
+//! startup fuel budget. Use `wasm_invoke` with that instance, the same
+//! memory image, an exact result slice and a fresh fuel budget per call.
+//! Data segments and startup effects apply once. A trap during a call
+//! preserves prior memory writes and allows further calls.
 //!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
 //! ticket arenas. Keep both across calls, isolate them per instance and
 //! discard the instance on a trap.
+//!
+//! `wasm_host` compiles a reusable blob plugin with shared, bounded
+//! resource and ticket tables. `wasm_instantiate` accepts at most one
+//! live instance per tenant. Keep the returned ID for `wasm_call`,
+//! `wasm_state` and `wasm_destroy`. Fuel is cumulative. A trap poisons
+//! that instance until destruction. The final state reports reclaimed
+//! resources and lends, and afterward the ID returns `FINISHED`.
+//!
+//! `wasm_admit` validates an entire batch on the host. While
+//! `wasm_progress` shows work remaining, pass a zero-based scheduler
+//! choice to `wasm_dispatch` for a single quantum. Invalid choices
+//! (including `u64::MAX` for an idle scheduler) count as violations
+//! and trigger a round-robin fallback. `wasm_cancel` releases a batch
+//! and poisons partially executed guests. To check a trace, admit the
+//! same requests on a fresh equivalent host and call `wasm_replay`
+//! with both the original choices and the resulting events. Discard
+//! that host on divergence because replay runs real guest operations.
+//!
+//! `wasm_record_journal` drives an admitted batch with SimPulse and
+//! returns its version-one JSON journal. `wasm_play_journal` accepts
+//! the scheduler subset (spawn, dispatch, yield, finish), reports
+//! replay faults and unconsumed events, and falls back to round robin
+//! if a diverged replay no longer dispatches a runnable task. Both fill
+//! the supplied trace. `wasm_progress().epoch` gives the length used.
+//!
+//! `wasm_job` links one plugin invocation for a caller-driven scheduler.
+//! Call `wasm_poll` with the same slot and ticket arrays until its status
+//! differs from `PREEMPTED`. Further polls return `FINISHED`.
+//! `wasm_schedule` runs a batch sharing compiled code with private tables
+//! per tenant. Set `seeded` to select SimPulse, or clear it for round robin.
+//! The virtual epoch increments once per dispatch. Use `u64::MAX` for
+//! `PluginCall::deadline` to disable the epoch limit.
+//! It returns the event count. A short trace buffer yields `BOUNDS`.
+//!
+//! `wasm_kv` takes the plugin-kv binary component, either `run` or
+//! `set-level`, a single argument, call fuel, the host's low and high
+//! floor results, and a buffer for UTF-8 messages. Each call instantiates
+//! a fresh one-page memory. A successful call can return a WIT error
+//! in `failed`, with the variant discriminant in `fault` and its payload
+//! in `value`. Guest traps use the separate `status` field.
 pub use crate::binding::{
-    repr::{BlobSlot, WasmRun},
-    wasm_core, wasm_plugin,
+    CoreInstance, PluginHost, PluginJob,
+    repr::{
+        BatchState, BlobSlot, JournalRun, KvRun, PluginCall, PluginEvent, PluginRequest,
+        PluginState, ScheduleResult, WasmRun,
+    },
+    wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
+    wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_open_core, wasm_play_journal,
+    wasm_plugin, wasm_poll, wasm_progress, wasm_record_journal, wasm_replay, wasm_schedule,
+    wasm_state, wasm_values,
 };
 
 impl BlobSlot {
@@ -39,3 +96,18 @@ pub const DIV_ZERO: u64 = 6;
 pub const OVERFLOW: u64 = 7;
 pub const RESOURCE: u64 = 8;
 pub const BORROWED: u64 = 9;
+pub const STACK_OVERFLOW: u64 = 10;
+pub const INVALID_CONTINUATION: u64 = 11;
+pub const UNHANDLED_TAG: u64 = 12;
+pub const NULL_REFERENCE: u64 = 13;
+pub const PREEMPTED: u64 = 14;
+pub const CONFIG: u64 = 15;
+pub const FINISHED: u64 = 16;
+pub const EPOCH_DEADLINE: u64 = 17;
+pub const TENANT_BUSY: u64 = 18;
+pub const POISONED: u64 = 19;
+pub const BATCH_ACTIVE: u64 = 20;
+pub const REPLAY_MISMATCH: u64 = 21;
+pub const INVALID_JOURNAL: u64 = 22;
+pub const BAD_VERSION: u64 = 23;
+pub const BAD_CONVERSION: u64 = 24;

@@ -40,34 +40,83 @@ fn raw_id(index: u64, generation: u32) -> u64 {
     wrapping_shl_u64(widen_u64(generation), GEN_SHIFT) | index
 }
 
-fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> u64 eff [Fail[u64]] {
+pub fn table(capacity: u64) -> ChunkSeq[BlobSlot] {
+    let mut slots = ChunkSeq::with_capacity[BlobSlot](capacity);
+    for i in 0..capacity {
+        slots.push(vacant(0, 0, false));
+    }
+    slots
+}
+
+// The canonical Rust table reuses released indices newest first, then
+// issues unused slots in index order. Store that order in the payload
+// of a vacant slot so the caller-owned slice needs no extra allocation.
+fn vacant(order: u64, generation: u32, retired: bool) -> BlobSlot {
+    BlobSlot { tenant: 0, value: order, generation, borrows: 0, live: false, retired }
+}
+
+copy struct Free {
+    index: u64,
+    order: u64
+}
+
+fn newest(in slots: Slice[BlobSlot]) -> Free {
+    let mut free = Free { index: slots.len(), order: 0 };
     for i in 0..slots.len() {
-        match slots.try_get(i) {
-            Option::Some(slot) => {
-                if !slot.live && !slot.retired {
-                    let generation = if slot.generation == 0 {
-                        INITIAL_GENERATION
-                    } else {
-                        slot.generation
-                    };
-                    slots.try_set(
-                        i,
-                        BlobSlot {
-                            tenant,
-                            value,
-                            generation,
-                            borrows: 0,
-                            live: true,
-                            retired: false
-                        }
-                    );
-                    return raw_id(i, generation);
-                }
-            },
-            Option::None => return Fail::raise(RESOURCE),
+        if let Option::Some(slot) = slots.try_get(i) {
+            if !slot.live
+                && !slot.retired
+                && (free.index == slots.len() || slot.value > free.order)
+            {
+                free = Free { index: i, order: slot.value };
+            }
         }
     }
-    Fail::raise(RESOURCE)
+    free
+}
+
+fn insert(inout slots: Slice[BlobSlot], tenant: u64, value: u64) -> u64 eff [Fail[u64]] {
+    let i = newest(in slots).index;
+    let slot = match slots.try_get(i) {
+        Option::Some(s) => s,
+        Option::None => return Fail::raise(RESOURCE),
+    };
+    let generation = if slot.generation == 0 {
+        INITIAL_GENERATION
+    } else {
+        slot.generation
+    };
+    slots.try_set(
+        i,
+        BlobSlot { tenant, value, generation, borrows: 0, live: true, retired: false }
+    );
+    raw_id(i, generation)
+}
+
+// The complete guest has stopped, so its lends and owned values all
+// expire together. Preserve generations even if the same tenant returns.
+pub fn reclaim(inout slots: Slice[BlobSlot], tenant: u64) -> u64 {
+    let mut order = newest(in slots).order;
+    let mut count: u64 = 0;
+    for i in 0..slots.len() {
+        if let Option::Some(s) = slots.try_get(i) {
+            if s.live && s.tenant == tenant {
+                let next = table_drop_check(
+                    true,
+                    s.generation,
+                    s.generation,
+                    tenant,
+                    tenant,
+                    0,
+                    U32_MAX_U32
+                );
+                order = order +% 1;
+                slots.try_set(i, vacant(order, next.next_generation, next.retired));
+                count = count +% 1;
+            }
+        }
+    }
+    count
 }
 
 fn lookup(in slots: Slice[BlobSlot], tenant: u64, raw: u64) -> Option[BlobSlot] {
@@ -102,17 +151,8 @@ fn remove(inout slots: Slice[BlobSlot], index: u64, slot: BlobSlot, tenant: u64)
     if check.status != TABLE_STATUS_OK {
         Fail::raise(RESOURCE);
     }
-    slots.try_set(
-        index,
-        BlobSlot {
-            tenant: 0,
-            value: 0,
-            generation: check.next_generation,
-            borrows: 0,
-            live: false,
-            retired: check.retired
-        }
-    );
+    let order = newest(in slots).order +% 1;
+    slots.try_set(index, vacant(order, check.next_generation, check.retired));
 }
 
 pub fn invoke(

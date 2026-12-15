@@ -7,10 +7,23 @@
 use std::path::PathBuf;
 use vesper_nexus::guests::{BLOB_PLUGIN, scenario};
 use vesper_nexus::wit_gen::{MAX_WIT_BYTES, WitGenError, generate};
+#[cfg(not(target_arch = "wasm32"))]
+use vesper_nexus::wit_gen::{
+    WIT_COLLISION, WIT_PARSE, WIT_TOO_LARGE, WIT_UNSUPPORTED, WIT_WORLD, WitBindings, wit_rust,
+    wit_vesper,
+};
 use vesper_nexus::{NexusConfig, NexusEngine, PLUGIN_WIT, PluginError, TenantId, WitHandle};
 
 const KV_WIT: &str = include_str!("wit/kv.wit");
 const HANDLES_WIT: &str = include_str!("wit/handles.wit");
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compare_port(wit: &str, world: &str, expected: &WitBindings) {
+    let actual = wit_vesper(wit.as_bytes(), world).unwrap();
+    assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.vesper);
+    let actual = wit_rust(wit.as_bytes(), world).unwrap();
+    assert_eq!(std::str::from_utf8(&actual).unwrap(), expected.rust);
+}
 
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -40,6 +53,11 @@ fn plugin_world_matches_golden() {
     check_golden("plugin_bindings.rs", &b.rust);
     // The package has one world, so `None` selects the same one.
     assert_eq!(generate(PLUGIN_WIT, None).unwrap(), b);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        compare_port(PLUGIN_WIT, "plugin", &b);
+        compare_port(PLUGIN_WIT, "", &b);
+    }
 }
 
 #[test]
@@ -48,6 +66,8 @@ fn kv_world_matches_golden() {
     assert_eq!(b.world, "vesper:kv/plugin-kv@0.2.0");
     check_golden("kv.ves", &b.vesper);
     check_golden("kv_bindings.rs", &b.rust);
+    #[cfg(not(target_arch = "wasm32"))]
+    compare_port(KV_WIT, "plugin-kv", &b);
 }
 
 /// Exports that pass imported resources; the bindings are compiled below.
@@ -56,6 +76,8 @@ fn handles_world_matches_golden() {
     let b = generate(HANDLES_WIT, None).unwrap();
     check_golden("handles.ves", &b.vesper);
     check_golden("handles_bindings.rs", &b.rust);
+    #[cfg(not(target_arch = "wasm32"))]
+    compare_port(HANDLES_WIT, "", &b);
     assert!(b.vesper.contains("linear struct Pair"));
     assert!(
         b.vesper
@@ -75,6 +97,124 @@ fn generation_is_deterministic() {
             generate(KV_WIT, None).unwrap()
         );
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn both_port_outputs_match_for_selected_worlds_and_nested_signatures() {
+    let package = r#"
+        package acme /* normalized */ : widgets@1.2.3;
+        interface inventory {
+            /** Count of units in stock. */
+            record count { sku-code: string, units: s16 }
+            // Start a new cursor.
+            resource cursor {
+                constructor();
+                /// A nested status and one-element tuple.
+                next: func() -> result<option<tuple<count>>, u16>;
+            }
+            notify: func();
+        }
+        interface number {
+            enum size { tiny, huge }
+            type detail = option<tuple<size, u64>>;
+        }
+        /// Import types only.
+        world first {
+            import number;
+            export ping: func() -> result;
+        }
+        /// Import a resource and pass it through root exports.
+        world second {
+            import inventory;
+            use inventory.{cursor, count};
+            export inspect: func(a: borrow<cursor>) -> tuple<count, option<cursor>>;
+            export consume: func(value: own<cursor>);
+        }
+        world empty {}
+        world alias {
+            use number.{detail as info};
+            export explain: func(i: info) -> info;
+        }
+    "#;
+    for name in [
+        "first",
+        "second",
+        "empty",
+        "alias",
+        "acme:widgets/first",
+        "acme:widgets/second@1.2.3",
+    ] {
+        let expected = generate(package, Some(name)).unwrap();
+        compare_port(package, name, &expected);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_reader_enforces_its_source_and_depth_limits() {
+    let nested = format!(
+        "package a:b; world w {{ export f: func(x: {}u8{}); }}",
+        "option<".repeat(64),
+        ">".repeat(64)
+    );
+    let at_limit = "package a:b; world w {}";
+    let source = at_limit.to_owned() + &" ".repeat(MAX_WIT_BYTES - at_limit.len());
+    compare_port(&source, "", &generate(&source, None).unwrap());
+    for emit in [wit_vesper, wit_rust] {
+        assert_eq!(emit(nested.as_bytes(), ""), Err(WIT_TOO_LARGE));
+        assert_eq!(emit(b"package a:b; world w {} // \xff", ""), Err(WIT_PARSE));
+        assert_eq!(emit(b"package a:b; world w {} /*", ""), Err(WIT_PARSE));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "ABBA complete host and guest binding generation, run with --ignored --nocapture"]
+fn abba_wit_bindings() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    const ROUNDS: usize = 7;
+    const SAMPLES: usize = 16;
+    const SOURCES: [&str; 3] = [PLUGIN_WIT, KV_WIT, HANDLES_WIT];
+    let reference = || {
+        let start = Instant::now();
+        for _ in 0..SAMPLES {
+            for source in SOURCES {
+                black_box(generate(black_box(source), None).unwrap());
+            }
+        }
+        start.elapsed()
+    };
+    let port = || {
+        let start = Instant::now();
+        for _ in 0..SAMPLES {
+            for source in SOURCES {
+                let input = black_box(source.as_bytes());
+                black_box(wit_vesper(input, "").unwrap());
+                black_box(wit_rust(input, "").unwrap());
+            }
+        }
+        start.elapsed()
+    };
+    for source in SOURCES {
+        compare_port(source, "", &generate(source, None).unwrap());
+    }
+    let mut ratios = Vec::with_capacity(ROUNDS);
+    for _ in 0..ROUNDS {
+        let first = port();
+        let rust = reference() + reference();
+        let vesper = first + port();
+        ratios.push(vesper.as_secs_f64() / rust.as_secs_f64());
+    }
+    ratios.sort_by(f64::total_cmp);
+    println!(
+        "abba_wit_bindings median={:.3}x range=[{:.3}, {:.3}]",
+        ratios[ROUNDS / 2],
+        ratios[0],
+        ratios[ROUNDS - 1]
+    );
 }
 
 /// The generated Vesper is one linear `Host` effect, one linear handle
@@ -470,10 +610,10 @@ impl kv_bindings::store::Host for KvHost {
     }
 }
 
-#[test]
-fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
-    use kv_bindings::types::{Fault, Level};
-    let engine = Engine::default();
+const KV_BUDGET: u64 = 50_000;
+
+fn kv_instance(source: &str) -> (Store<KvHost>, kv_bindings::Exports) {
+    let engine = Engine::new(wasmtime::Config::new().consume_fuel(true)).unwrap();
     let mut linker: Linker<KvHost> = Linker::new(&engine);
     kv_bindings::store::add_to_linker(&mut linker, |s| s as &mut dyn kv_bindings::store::Host)
         .unwrap();
@@ -481,10 +621,20 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
         s as &mut dyn kv_bindings::plugin_kv::Host
     })
     .unwrap();
-    let component = Component::new(&engine, KV_GUEST).unwrap();
+    let component = Component::new(&engine, source).unwrap();
     let mut store = Store::new(&engine, KvHost::default());
+    store.set_fuel(KV_BUDGET).unwrap();
     let instance = linker.instantiate(&mut store, &component).unwrap();
     let exports = kv_bindings::Exports::new(&mut store, &instance).unwrap();
+    (store, exports)
+}
+
+#[test]
+fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
+    use kv_bindings::types::{Fault, Level};
+    let (mut store, exports) = kv_instance(KV_GUEST);
+    // Compare only calls. Wasmtime also meters instantiation separately.
+    store.set_fuel(KV_BUDGET).unwrap();
     let (r,) = exports.run.call(&mut store, (4,)).unwrap();
     assert_eq!(r, Ok(40));
     let (r,) = exports.run.call(&mut store, (0,)).unwrap();
@@ -499,6 +649,148 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
         vec!["kv".to_string(), "kv".to_string()]
     );
     assert_eq!(store.data().floors, 2);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use vesper_nexus::interpreter::{OK, wasm_kv};
+        const DENIED: u64 = 1;
+        let bytes = wat::parse_str(KV_GUEST).unwrap();
+        let mut messages = [0; 16];
+        let mut logged = Vec::new();
+        let mut floors = 0;
+        let mut consumed = 0;
+        for (name, input, expected, fault) in [
+            ("run", 4, 40, None),
+            ("run", 0, 0, Some(DENIED)),
+            ("set-level", 1, 0, None),
+        ] {
+            let actual = wasm_kv(&bytes, name, &[input], KV_BUDGET, 0, 0, &mut messages);
+            assert_eq!(actual.status, OK, "{name} {actual:?}");
+            assert_eq!(actual.value, expected);
+            assert_eq!(actual.failed.get().then_some(actual.fault), fault);
+            consumed += actual.consumed;
+            floors += actual.floors;
+            if actual.logs > 0 {
+                assert_eq!(actual.logs, 1);
+                logged.push(
+                    std::str::from_utf8(&messages[..actual.written as usize])
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+        assert_eq!(logged, store.data().logged);
+        assert_eq!(floors, u64::from(store.data().floors));
+        assert_eq!(consumed, KV_BUDGET - store.get_fuel().unwrap());
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_variants_payloads_and_utf8_match_generated_component_bindings() {
+    use kv_bindings::types::Fault;
+    use vesper_nexus::interpreter::{OK, wasm_kv};
+    const DENIED: &str = "(i32.store8 (i32.const 8) (i32.const 1))";
+    const MISSING_CASE: u64 = 0;
+    const QUOTA_CASE: u64 = 2;
+    for (replace, fault, index, payload) in [
+        (
+            "(i32.store8 (i32.const 8) (i32.const 0)) (i64.store (i32.const 16) (i64.const -1))",
+            Fault::Missing(u64::MAX),
+            MISSING_CASE,
+            u64::MAX,
+        ),
+        (
+            "(i32.store8 (i32.const 8) (i32.const 2)) (i32.store (i32.const 16) (i32.const -1))",
+            Fault::Quota(u32::MAX),
+            QUOTA_CASE,
+            u64::from(u32::MAX),
+        ),
+    ] {
+        let text = KV_GUEST.replace(DENIED, replace).replace("\"kv\"", "\"λ\"");
+        let bytes = wat::parse_str(&text).unwrap();
+        let (mut store, exports) = kv_instance(&text);
+        for seed in [0, 1, u64::MAX] {
+            store.set_fuel(KV_BUDGET).unwrap();
+            let (expected,) = exports.run.call(&mut store, (seed,)).unwrap();
+            let mut log = [0; 2];
+            let actual = wasm_kv(&bytes, "run", &[seed], KV_BUDGET, 0, 0, &mut log);
+            assert_eq!(actual.status, OK);
+            assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+            assert_eq!(actual.failed.get(), expected.is_err());
+            match expected {
+                Err(case) => {
+                    assert_eq!(case, fault);
+                    assert_eq!(actual.fault, index);
+                    assert_eq!(actual.value, payload);
+                }
+                Ok(value) => assert_eq!(actual.value, value),
+            }
+            assert_eq!(actual.logs, 1);
+            assert_eq!(&log, store.data().logged.last().unwrap().as_bytes());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn kv_linkage_and_canonical_abi_fail_closed() {
+    use vesper_nexus::interpreter::{BOUNDS, INVALID, OK, OUT_OF_FUEL, wasm_kv};
+    for text in [
+        KV_GUEST.replace("vesper:kv/store@0.2.0", "vesper:kv/store@0.2.1"),
+        KV_GUEST.replace("(param \"msg\" string)", "(param \"msg\" u64)"),
+        KV_GUEST.replace("(case \"quota\" u32)", "(case \"quota\" u64)"),
+        KV_GUEST.replace("import-type-level", "wrong-type"),
+        KV_GUEST.replace("(core func $i \"run\")", "(core func $i \"set-level\")"),
+        KV_GUEST.replace("(param $l i32)", "(param $l i64)"),
+    ] {
+        let bytes = wat::parse_str(text).unwrap();
+        let mut messages = [0; 4];
+        let actual = wasm_kv(&bytes, "run", &[1], KV_BUDGET, 0, 0, &mut messages);
+        assert_ne!(actual.status, OK);
+        assert_eq!((actual.consumed, actual.floors, actual.logs), (0, 0, 0));
+    }
+    let bytes = wat::parse_str(KV_GUEST).unwrap();
+    assert_eq!(
+        wasm_kv(&bytes, "run", &[1], KV_BUDGET, 0, 0, &mut []).status,
+        BOUNDS
+    );
+    assert_eq!(
+        wasm_kv(&bytes, "set-level", &[2], KV_BUDGET, 0, 0, &mut []).status,
+        INVALID
+    );
+    assert_eq!(
+        wasm_kv(&bytes, "run", &[1], 1, 0, 0, &mut [0; 2]).status,
+        OUT_OF_FUEL
+    );
+    for (text, error) in [
+        (
+            KV_GUEST.replace(
+                "(i32.const 64) (i32.const 2)",
+                "(i32.const 65535) (i32.const 2)",
+            ),
+            BOUNDS,
+        ),
+        (KV_GUEST.replace("\"kv\"", r#""\ff\fe""#), INVALID),
+        (
+            KV_GUEST.replace(
+                "(i32.store8 (i32.const 8) (i32.const 1))",
+                "(i32.store8 (i32.const 8) (i32.const 3))",
+            ),
+            INVALID,
+        ),
+        (
+            KV_GUEST.replace("(return (i32.const 0))", "(return (i32.const 1))"),
+            BOUNDS,
+        ),
+    ] {
+        let bytes = wat::parse_str(&text).unwrap();
+        let (mut store, exports) = kv_instance(&text);
+        assert!(exports.run.call(&mut store, (0,)).is_err());
+        let result = wasm_kv(&bytes, "run", &[0], KV_BUDGET, 0, 0, &mut [0; 2]);
+        assert_eq!(result.status, error);
+        assert!(result.consumed > 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +798,12 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
 // ---------------------------------------------------------------------------
 
 fn unsupported(wit: &str) -> &'static str {
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        wit_vesper(wit.as_bytes(), ""),
+        Err(WIT_UNSUPPORTED),
+        "{wit}"
+    );
     match generate(wit, None) {
         Err(WitGenError::Unsupported { construct, .. }) => construct,
         other => panic!("expected Unsupported, got {other:?}"),
@@ -567,6 +865,19 @@ fn malformed_input_and_bad_worlds_are_typed_errors() {
         Err(WitGenError::World(_))
     ));
     let huge = " ".repeat(MAX_WIT_BYTES + 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(
+            wit_vesper(b"package a:b;\ninterface i { f: func( }", ""),
+            Err(WIT_PARSE)
+        );
+        assert_eq!(wit_vesper(PLUGIN_WIT.as_bytes(), "nope"), Err(WIT_WORLD));
+        assert_eq!(
+            wit_vesper(b"package a:b;\nworld x {}\nworld y {}\n", ""),
+            Err(WIT_WORLD)
+        );
+        assert_eq!(wit_vesper(huge.as_bytes(), ""), Err(WIT_TOO_LARGE));
+    }
     assert_eq!(
         generate(&huge, None),
         Err(WitGenError::TooLarge {
@@ -588,6 +899,8 @@ fn colliding_generated_names_are_rejected() {
         generate(wit, None),
         Err(WitGenError::NameCollision { name, .. }) if name == "Thing"
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
     // A constructor and a function that both lower to `blob_new`, and a
     // function shadowing the synthesized destructor.
     for body in [
@@ -599,6 +912,8 @@ fn colliding_generated_names_are_rejected() {
             matches!(&generate(&wit, None), Err(WitGenError::NameCollision { name, .. }) if name.starts_with("blob_")),
             "{body}"
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
     }
     // Two exports whose flattened Rust fields coincide.
     let wit = "package a:b;\ninterface t { f: func(); }\n\
@@ -607,6 +922,8 @@ fn colliding_generated_names_are_rejected() {
         generate(wit, None),
         Err(WitGenError::NameCollision { name, .. }) if name == "t_f"
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
     // An interface named like the world-level import effect.
     let wit = "package a:b;\ninterface w-imports { f: func(); }\n\
                world w { import w-imports; import g: func(); }\n";
@@ -614,6 +931,8 @@ fn colliding_generated_names_are_rejected() {
         generate(wit, None),
         Err(WitGenError::NameCollision { name, .. }) if name == "WImports"
     ));
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(wit_vesper(wit.as_bytes(), ""), Err(WIT_COLLISION));
 }
 
 #[test]
@@ -621,6 +940,8 @@ fn keywords_are_escaped_in_both_outputs() {
     let wit = "package a:b;\ninterface i { record r { %type: u32, sink: u32, out: u32 } \
                f: func(%in: r, linear: u64) -> u64; out: func(out: u32); }\nworld w { import i; }\n";
     let b = generate(wit, None).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    compare_port(wit, "", &b);
     assert!(b.vesper.contains("type_: u32"));
     assert!(b.vesper.contains("sink_: u32"));
     assert!(b.vesper.contains("out_: u32"));
@@ -648,6 +969,8 @@ fn deeply_shared_record_chains_generate_quickly() {
     let wit = format!("package a:b;\ninterface i {{\n{body}}}\nworld w {{ import i; }}\n");
     let start = std::time::Instant::now();
     let b = generate(&wit, None).unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
+    compare_port(&wit, "", &b);
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
     // `string` makes every record in the chain affine.
     assert!(b.vesper.contains("\nstruct R63 {"));
@@ -681,7 +1004,33 @@ fn mutated_wit_never_panics() {
                 }
             }
             let text = String::from_utf8_lossy(&bytes);
-            outcomes[usize::from(generate(&text, None).is_ok())] += 1;
+            let result = generate(&text, None);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let port = wit_vesper(text.as_bytes(), "");
+                let rust = wit_rust(text.as_bytes(), "");
+                assert_eq!(port.as_ref().err(), rust.as_ref().err(), "{text}");
+                assert_eq!(
+                    port.is_ok(),
+                    result.is_ok(),
+                    "{text}: {:?} {:?}",
+                    port.as_ref().err(),
+                    result.as_ref().err()
+                );
+                if let Ok(expected) = &result {
+                    assert_eq!(
+                        std::str::from_utf8(&port.unwrap()).unwrap(),
+                        expected.vesper,
+                        "{text}"
+                    );
+                    assert_eq!(
+                        std::str::from_utf8(&rust.unwrap()).unwrap(),
+                        expected.rust,
+                        "{text}"
+                    );
+                }
+            }
+            outcomes[usize::from(result.is_ok())] += 1;
         }
     }
     assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");

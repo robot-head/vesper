@@ -1,10 +1,133 @@
 // Vesper port of vesper-nexus (@vesper/nexus).
 //
 // @export abi 3
-use self::binary::{Cursor};
+use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE};
 use self::component::{link};
-use self::machine::{execute};
-use self::module::{decode, Link};
+use self::machine::{
+    execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY
+};
+use self::module::{decode, Link, Module, function_at, read_module, initialize, lookup, NO_START};
+use self::validate::{Program, validate};
+use self::schedule::{Guest, Task, task, poll, schedule, release};
+use self::kv::{call as kv_call};
+use self::wit_emit::{generate};
+use self::wit_rust::{generate_rust};
+use self::instances::{Runtime, compile, instantiate, call, inspect, destroy};
+use self::batch::{Queue, queue, admit, step, replay, cancel};
+use self::journal::{record, playback};
+
+pub struct PluginHost {
+    runtime: Runtime,
+    batch: Queue
+}
+
+pub copy struct PluginRequest {
+    id: u64,
+    scenario: u64,
+    arg: u64,
+    quantum: u64,
+    deadline: u64
+}
+
+pub copy struct BatchState {
+    admitted: u64,
+    remaining: u64,
+    epoch: u64,
+    violations: u64
+}
+
+pub copy struct JournalRun {
+    count: u64,
+    faults: u64,
+    unconsumed: u64
+}
+
+pub fn wasm_record_journal(
+    inout h: PluginHost,
+    seed: u64,
+    inout trace: Slice[PluginEvent]
+) -> ChunkSeq[u8] eff [Fail[u64]] {
+    record(inout h.runtime, inout h.batch, seed, inout trace)
+}
+
+pub fn wasm_play_journal(
+    inout h: PluginHost,
+    in source: Slice[u8],
+    inout trace: Slice[PluginEvent]
+) -> JournalRun eff [Fail[u64]] {
+    playback(inout h.runtime, inout h.batch, in source, inout trace)
+}
+
+pub copy struct PluginState {
+    id: u64,
+    tenant: u64,
+    consumed: u64,
+    remaining: u64,
+    poisoned: bool,
+    resources: u64,
+    lends: u64
+}
+
+pub fn wasm_host(in bytes: Slice[u8], capacity: u64) -> PluginHost eff [Fail[u64]] {
+    PluginHost { runtime: compile(in bytes, capacity), batch: queue() }
+}
+
+pub fn wasm_instantiate(inout h: PluginHost, tenant: u64, budget: u64) -> u64 eff [Fail[u64]] {
+    if h.batch.progress.remaining > 0 {
+        return Fail::raise(BATCH_ACTIVE);
+    }
+    instantiate(inout h.runtime, tenant, budget)
+}
+
+pub fn wasm_call(inout h: PluginHost, id: u64, scenario: u32, arg: u64) -> WasmRun {
+    if h.batch.progress.remaining > 0 {
+        return WasmRun { status: BATCH_ACTIVE, consumed: 0, value: 0 };
+    }
+    call(inout h.runtime, id, scenario, arg)
+}
+
+pub fn wasm_state(in h: PluginHost, id: u64) -> PluginState eff [Fail[u64]] {
+    inspect(in h.runtime, id)
+}
+
+pub fn wasm_destroy(inout h: PluginHost, id: u64) -> PluginState eff [Fail[u64]] {
+    if h.batch.progress.remaining > 0 {
+        return Fail::raise(BATCH_ACTIVE);
+    }
+    destroy(inout h.runtime, id)
+}
+
+pub fn wasm_admit(inout h: PluginHost, in requests: Slice[PluginRequest]) -> u64 eff [Fail[u64]] {
+    admit(in h.runtime, inout h.batch, in requests)
+}
+
+pub fn wasm_dispatch(inout h: PluginHost, job: u64) -> PluginEvent eff [Fail[u64]] {
+    step(inout h.runtime, inout h.batch, job)
+}
+
+pub fn wasm_progress(in h: PluginHost) -> BatchState {
+    h.batch.progress
+}
+
+pub fn wasm_cancel(inout h: PluginHost) -> u64 {
+    cancel(inout h.runtime, inout h.batch)
+}
+
+pub fn wasm_replay(
+    inout h: PluginHost,
+    in choices: Slice[u64],
+    in events: Slice[PluginEvent]
+) -> u64 eff [Fail[u64]] {
+    replay(inout h.runtime, inout h.batch, in choices, in events)
+}
+
+pub fn wit_rust(in source: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
+    generate_rust(in source, in world)
+}
+
+pub fn wit_vesper(in source: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] {
+    generate(in source, in world)
+}
 
 pub fn wasm_core(
     in bytes: Slice[u8],
@@ -13,33 +136,317 @@ pub fn wasm_core(
     inout mem: Slice[u8],
     budget: u64
 ) -> WasmRun {
-    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
-    let outcome = handle Fail[u64] in {
+    let mut unused = ChunkSeq::new[u64]();
+    run_core(in bytes, in export, in args, inout mem, budget, false, inout unused.as_slice_mut())
+}
+
+pub fn wasm_values(
+    in bytes: Slice[u8],
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout results: Slice[u64]
+) -> WasmRun {
+    run_core(in bytes, in export, in args, inout mem, budget, true, inout results)
+}
+
+fn run_core(
+    in bytes: Slice[u8],
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    tuple: bool,
+    inout results: Slice[u64]
+) -> WasmRun {
+    handle Fail[u64] in {
         let range = Cursor { pos: 0, end: bytes.len() };
         let namespace = Cursor { pos: 0, end: 0 };
         let links = ChunkSeq::new[Link]();
         let module = decode(in bytes, range, in export, mem.len(), namespace, in links.as_slice());
-        let mut slots = ChunkSeq::new[BlobSlot]();
-        let mut tickets = ChunkSeq::new[BlobSlot]();
-        execute(
+        let program = validate(in bytes, in module);
+        launch_core(
             in bytes,
             in module,
+            in program,
+            in args,
+            inout mem,
+            budget,
+            START_AND_CALL,
+            tuple,
+            inout results
+        )
+    } with {
+        return run => run,
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    }
+}
+
+pub struct CoreInstance {
+    source: ChunkSeq[u8],
+    module: Module,
+    program: Program,
+    memory_size: u64
+}
+
+pub fn wasm_open_core(
+    in bytes: Slice[u8],
+    inout mem: Slice[u8],
+    budget: u64
+) -> CoreInstance eff [Fail[u64]] {
+    let range = Cursor { pos: 0, end: bytes.len() };
+    let namespace = Cursor { pos: 0, end: 0 };
+    let links = ChunkSeq::new[Link]();
+    let mut module = read_module(in bytes, range, mem.len(), namespace, in links.as_slice());
+    let program = validate(in bytes, in module);
+    initialize(in bytes, in module, inout mem);
+    if module.start != NO_START {
+        module.entry = module.start;
+        let args = ChunkSeq::new[u64]();
+        let mut results = ChunkSeq::new[u64]();
+        let start = launch_core(
+            in bytes,
+            in module,
+            in program,
+            in args.as_slice(),
+            inout mem,
+            budget,
+            START_ONLY,
+            true,
+            inout results.as_slice_mut()
+        );
+        let status = start.status;
+        if status != 0 {
+            return Fail::raise(status);
+        }
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in bytes);
+    CoreInstance { source, module, program, memory_size: mem.len() }
+}
+
+pub fn wasm_invoke(
+    inout instance: CoreInstance,
+    in export: Str,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    inout results: Slice[u64]
+) -> WasmRun {
+    handle Fail[u64] in {
+        if mem.len() != instance.memory_size {
+            Fail::raise(LINK_ERROR);
+        }
+        let index = lookup(in instance.source.as_slice(), in instance.module, in export);
+        instance.module.entry = index;
+        launch_core(
+            in instance.source.as_slice(),
+            in instance.module,
+            in instance.program,
+            in args,
+            inout mem,
+            budget,
+            CALL_ONLY,
+            true,
+            inout results
+        )
+    } with {
+        return run => run,
+        raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
+    }
+}
+
+fn launch_core(
+    in bytes: Slice[u8],
+    in module: Module,
+    in program: Program,
+    in args: Slice[u64],
+    inout mem: Slice[u8],
+    budget: u64,
+    phase: u8,
+    tuple: bool,
+    inout results: Slice[u64]
+) -> WasmRun {
+    let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
+    let mut pool = arena();
+    pool.timer.phase = phase;
+    let outcome = handle Fail[u64] in {
+        check_entry(in module, args.len(), false);
+        let outputs = function_at(in module, module.entry).signature.returns;
+        let count = outputs.end -% outputs.pos;
+        if (tuple && count != results.len()) || (!tuple && count > 1) {
+            Fail::raise(LINK_ERROR);
+        }
+        if phase == START_AND_CALL {
+            initialize(in bytes, in module, inout mem);
+        }
+        let mut slots = ChunkSeq::new[BlobSlot]();
+        let mut tickets = ChunkSeq::new[BlobSlot]();
+        resume_guest(
+            in module,
+            in program,
             in args,
             inout mem,
             budget,
             inout run.consumed,
-            false,
             0,
             inout slots.as_slice_mut(),
-            inout tickets.as_slice_mut()
+            inout tickets.as_slice_mut(),
+            inout pool
         )
     } with {
         return value => WasmRun { status: 0, value, consumed: 0 },
         raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
     };
+    drain(inout pool);
     run.status = outcome.status;
     run.value = outcome.value;
+    if tuple && run.status == 0 {
+        if results.len() == 1 {
+            results.try_set(0, outcome.value);
+        } else {
+            for i in 0..results.len() {
+                results.try_set(i, pool.timer.saved.vm.stack.try_get(i).unwrap_or(0));
+            }
+        }
+        run.value = results.len();
+    }
     run
+}
+
+pub copy struct KvRun {
+    status: u64,
+    consumed: u64,
+    value: u64,
+    failed: bool,
+    fault: u64,
+    floors: u64,
+    logs: u64,
+    written: u64
+}
+
+pub fn wasm_kv(
+    in bytes: Slice[u8],
+    in export: Str,
+    in args: Slice[u64],
+    budget: u64,
+    low: u64,
+    high: u64,
+    inout messages: Slice[u8]
+) -> KvRun {
+    let mut result = KvRun {
+        status: 0,
+        consumed: 0,
+        value: 0,
+        failed: false,
+        fault: 0,
+        floors: 0,
+        logs: 0,
+        written: 0
+    };
+    let mut pool = arena();
+    pool.host.low = low;
+    pool.host.high = high;
+    pool.host.limit = messages.len();
+    let status = handle Fail[u64] in {
+        kv_call(in bytes, in export, in args, budget, inout pool, inout result);
+        0
+    } with {
+        return value => value,
+        raise(code, _) => code,
+    };
+    drain(inout pool);
+    result.status = status;
+    result.floors = pool.host.floors;
+    result.logs = pool.host.logs;
+    result.written = pool.host.messages.len();
+    for i in 0..result.written {
+        messages.try_set(i, pool.host.messages.try_get(i).unwrap_or(0));
+    }
+    result
+}
+
+pub struct PluginJob {
+    module: Module,
+    program: Program,
+    task: Task
+}
+
+pub fn wasm_job(
+    in bytes: Slice[u8],
+    in args: Slice[u64],
+    budget: u64,
+    tenant: u64,
+    quantum: u64
+) -> PluginJob eff [Fail[u64]] {
+    if quantum == 0 {
+        return Fail::raise(CONFIG);
+    }
+    let module = link(in bytes);
+    check_entry(in module, args.len(), true);
+    if module.memory {
+        return Fail::raise(LINK_ERROR);
+    }
+    let program = validate(in bytes, in module);
+    let job = task(
+        tenant,
+        args.try_get(0).unwrap_or(0),
+        args.try_get(1).unwrap_or(0),
+        budget,
+        quantum
+    );
+    PluginJob { module, program, task: job }
+}
+
+pub fn wasm_poll(
+    inout job: PluginJob,
+    inout slots: Slice[BlobSlot],
+    inout tickets: Slice[BlobSlot]
+) -> WasmRun {
+    poll(in job.module, in job.program, inout job.task, inout slots, inout tickets)
+}
+
+pub copy struct PluginCall {
+    tenant: u64,
+    scenario: u64,
+    arg: u64,
+    budget: u64,
+    quantum: u64,
+    deadline: u64
+}
+
+pub copy struct PluginEvent {
+    job: u64,
+    tenant: u64,
+    slice: u64,
+    status: u64,
+    consumed: u64,
+    value: u64
+}
+
+pub copy struct ScheduleResult {
+    status: u64,
+    count: u64
+}
+
+pub fn wasm_schedule(
+    in bytes: Slice[u8],
+    in calls: Slice[PluginCall],
+    slots: u64,
+    seeded: bool,
+    seed: u64,
+    inout trace: Slice[PluginEvent]
+) -> ScheduleResult {
+    let mut guests = ChunkSeq::new[Guest]();
+    let result = handle Fail[u64] in {
+        schedule(in bytes, in calls, slots, seeded, seed, inout trace, inout guests)
+    } with {
+        return count => ScheduleResult { status: 0, count },
+        raise(status, _) => ScheduleResult { status, count: 0 },
+    };
+    release(inout guests);
+    result
 }
 
 pub copy struct FuelChargeResult {
@@ -58,6 +465,7 @@ pub fn wasm_plugin(
     inout tickets: Slice[BlobSlot]
 ) -> WasmRun {
     let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
+    let mut pool = arena();
     let outcome = handle Fail[u64] in {
         let module = link(in bytes);
         let mut memory = ChunkSeq::new[u8]();
@@ -71,12 +479,14 @@ pub fn wasm_plugin(
             true,
             tenant,
             inout slots,
-            inout tickets
+            inout tickets,
+            inout pool
         )
     } with {
         return value => WasmRun { status: 0, value, consumed: 0 },
         raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
     };
+    drain(inout pool);
     run.status = outcome.status;
     run.value = outcome.value;
     run
