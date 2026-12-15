@@ -6459,6 +6459,105 @@ fn counter_binding(in builder: B, in ast: Ast, func: SrcFn, e: u64) -> u32 {
     name
 }
 
+// The last two parameters are the remaining budget and the accumulator.
+const SCAN_SUFFIX_PARAMS: u64 = 2;
+
+fn scan_delta(in builder: B, in ast: Ast, arg: u64, param: u32, in op: Str) -> bool {
+    ast.kind(arg) == X_BINARY
+        && op_is(in builder, ast.xs(arg, 0), in op)
+        && counter_name(in ast, ast.x(arg, BINARY_LEFT), param)
+        && counter_literal(in ast, ast.x(arg, BINARY_RIGHT), 1)
+}
+
+// In a first-order scan the probe borrows every input except the
+// decreasing budget, in order. Only the index may advance. A direct
+// Option-returning probe cannot be a decreasing peer. The dependency
+// pass rejects a cycle through the probe and propagates partial callees.
+fn direct_scan(
+    in builder: B,
+    in types: Types,
+    in ctx: Y,
+    func: SrcFn,
+    guard: u64,
+    base: u64,
+    branch: u64,
+    binding: u32
+) -> Option[CounterEdge] {
+    let probe = ctx.ast.x(branch, 0);
+    let call = ctx.ast.x(branch, MATCH_PRESENT_BODY);
+    if func.param_count < SCAN_SUFFIX_PARAMS
+        || ctx.ast.kind(probe) != X_CALL
+        || ctx.ast.kind(ctx.ast.x(probe, 0)) != X_NAME
+        || inc(ctx.ast.x(probe, CALL_ARITY)) != func.param_count
+        || ctx.ast.kind(call) != X_CALL
+        || !counter_name(in ctx.ast, ctx.ast.x(call, 0), func.name)
+        || ctx.ast.x(call, CALL_ARITY) != func.param_count
+    {
+        return Option::None;
+    }
+    let name = ctx.ast.xs(ctx.ast.x(probe, 0), 0);
+    let id = ctx.ast.fn_index(name);
+    if id == NONE || name == func.name || fn_effectful(in types, in ctx, id) {
+        return Option::None;
+    }
+    let target = ctx.ast.function(id);
+    if target.body == NONE
+        || target.polymorphic
+        || ctx.env.fns.sig(w(ctx.env.fns.find(name))).gn != 0
+        || inc(target.param_count) != func.param_count
+        || !is_named(in builder, in types, target.result, in COUNTER_OPTION)
+        || types.node(target.result).n != 1
+    {
+        return Option::None;
+    }
+    let budget = func.param_count -% SCAN_SUFFIX_PARAMS;
+    let state = inc(budget);
+    let absent = ctx.ast.x(branch, MATCH_ABSENT_BODY);
+    if ctx.ast.kind(absent) != X_LITERAL
+        && !counter_name(in ctx.ast, absent, ctx.ast.param_name(func, state))
+    {
+        return Option::None;
+    }
+    for i in 0..func.param_count {
+        let param = ctx.ast.param_name(func, i);
+        let ty = ctx.ast.param_ty(func, i);
+        let arg = ctx.ast.x(call, CALL_FIRST_VALUE +% i *% CALL_ARG_STRIDE);
+        if ctx.ast.param_pass(func, i) != TyPass::In
+            || types.kind(ty) != TyKind::Named
+            || param == name
+            || param == func.name
+        {
+            return Option::None;
+        }
+        if i == budget {
+            if !is_named(in builder, in types, ty, in COUNTER_TYPE)
+                || !counter_name(in ctx.ast, ctx.ast.x(guard, BINARY_LEFT), param)
+                || !scan_delta(in builder, in ctx.ast, arg, param, in WRAPPING_SUB_OP)
+            {
+                return Option::None;
+            }
+            continue;
+        }
+        let k = if i == state { budget } else { i };
+        let input = ctx.ast.x(probe, CALL_FIRST_VALUE +% k *% CALL_ARG_STRIDE);
+        if ctx.ast.param_pass(target, k) != TyPass::In || !counter_name(in ctx.ast, input, param) {
+            return Option::None;
+        }
+        if i == state {
+            if !counter_name(in ctx.ast, base, param) || !counter_name(in ctx.ast, arg, binding) {
+                return Option::None;
+            }
+        } else if !counter_name(in ctx.ast, arg, param)
+            && (inc(i) != budget
+                || !is_named(in builder, in types, ty, in COUNTER_TYPE)
+                || !scan_delta(in builder, in ctx.ast, arg, param, in WRAPPING_ADD_OP))
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(CounterEdge { parameter: budget, target: func.name })
+}
+
 fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Option[CounterEdge] {
     let record = !is_named(in builder, in types, func.result, in COUNTER_TYPE)
         && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN);
@@ -6487,8 +6586,11 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
     if call != NONE && ctx.ast.kind(call) == X_MATCH {
         probe = ctx.ast.x(call, 0);
         binding = counter_binding(in builder, in ctx.ast, func, call);
-        if binding == NONE32 || !counter_test(in builder, in types, in ctx.ast, func, probe) {
+        if binding == NONE32 || base == NONE {
             return Option::None;
+        }
+        if !counter_test(in builder, in types, in ctx.ast, func, probe) {
+            return direct_scan(in builder, in types, in ctx, func, guard, base, call, binding);
         }
         call = ctx.ast.x(call, MATCH_PRESENT_BODY);
     } else if call != NONE && ctx.ast.kind(call) == X_IF {

@@ -348,7 +348,7 @@ theorem reader_exact (node : UInt32 → ArenaNode) (s : ArenaSites) :
       Shapes node s ∧ Matches (treePattern node s) ∧
       (read_arena_clause node s).limit = (node s.test).c := by
   rw [← pattern_exact]
-  simp [Shapes, treePattern, read_arena_clause, Id.run, pure]
+  simp [Shapes, treePattern, read_arena_clause, arena_pattern_result, Id.run, pure]
   grind
 
 theorem installed_tree {α : Type} (node : UInt32 → ArenaNode) (s : ArenaSites)

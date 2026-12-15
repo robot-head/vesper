@@ -1510,6 +1510,62 @@ pub fn main() -> u64 { forward(in |x| x +% 2) }
 }
 
 #[test]
+fn measured_direct_probe_forwards_loans_and_decreases_the_budget() {
+    const SCAN: &str = r#"
+pub copy struct Row { start: u32, code: u8 }
+pub struct Data { rows: ChunkSeq[Row] }
+fn probe(in data: Data, in text: Slice[u8], lo: u32, hi: u32, i: u64, found: bool) -> Option[bool] {
+    match data.rows.try_get(i) {
+        None => None,
+        Some(row) => Some(found || (lo <= row.start && row.start < hi && i < text.len())),
+    }
+}
+pub fn scan(in data: Data, in text: Slice[u8], lo: u32, hi: u32,
+            i: u64, remaining: u64, found: bool) -> bool {
+    if remaining == 0 {
+        found
+    } else {
+        match probe(in data, in text, lo, hi, i, found) {
+            Option::Some(next) => scan(in data, in text, lo, hi, i +% 1, remaining -% 1, next),
+            Option::None => false,
+        }
+    }
+}
+"#;
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let baseline = emit_callback_lean(SCAN);
+    let lean = String::from_utf8_lossy(&baseline.stdout);
+    assert!(
+        baseline.status.success() && lean.contains(SCAN_MEASURE) && !lean.contains(PARTIAL_SCAN),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    for (before, after) in [
+        ("remaining -% 1", "remaining"),
+        ("remaining -% 1", "remaining -% 2"),
+        ("remaining == 0", "i == 0"),
+        ("i +% 1", "i +% 2"),
+        ("lo, hi, i, found", "hi, lo, i, found"),
+        ("lo, hi, i +% 1", "hi, lo, i +% 1"),
+        ("-% 1, next", "-% 1, found"),
+        (
+            "None => None,",
+            "None => Some(scan(in data, in text, lo, hi, i, 1, found)),",
+        ),
+    ] {
+        let mutant = SCAN.replace(before, after);
+        assert_ne!(mutant, SCAN);
+        let output = emit_callback_lean(&mutant);
+        let lean = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && !lean.contains(SCAN_MEASURE) && lean.contains(PARTIAL_SCAN),
+            "{mutant}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn measured_table_scan_requires_flat_copy_rows_and_unchanged_loans() {
     const SCAN: &str = r#"
 pub copy struct Row { start: u32, code: u8 }

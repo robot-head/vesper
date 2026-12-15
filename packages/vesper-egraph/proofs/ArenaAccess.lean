@@ -4,12 +4,20 @@ variable (spans : Array ListRef) (pool : Array UInt32) (id absent : UInt32)
 
 theorem span_size_exact :
     (span_size spans id).toNat = (spans[id.toNat]?.map fun s => s.len.toNat).getD 0 :=
-  length_exact spans (fun s => ⟨s.first, s.len⟩) id
+  by
+    have eq : span_size spans id = arena_length spans (fun s => ⟨s.first, s.len⟩) id := by
+      cases h : spans[id.toNat]? <;> simp [span_size, arena_length, Id.run, pure, index_widen, h]
+    rw [eq]
+    exact length_exact spans (fun s => ⟨s.first, s.len⟩) id
 
 theorem span_item_exact (i : UInt64) :
     span_item spans pool absent id i =
       (listRead spans pool (fun s => ⟨s.first, s.len⟩) id i.toNat).getD absent :=
-  entry_exact spans pool (fun s => ⟨s.first, s.len⟩) absent id i
+  by
+    have eq : span_item spans pool absent id i = arena_entry spans pool (fun s => ⟨s.first, s.len⟩) absent id i := by
+      cases h : spans[id.toNat]? <;> simp [span_item, arena_entry, Id.run, pure, index_widen, h]
+    rw [eq]
+    exact entry_exact spans pool (fun s => ⟨s.first, s.len⟩) absent id i
 
 theorem effect_at_exact (rows : Array EffectNode) :
     effect_at rows id = rows[id.toNat]?.map fun r => ⟨r.name, r.label, r.args⟩ := by
@@ -40,14 +48,20 @@ theorem binding_at_exact (rows : Array PatNode) (tag : UInt8) :
       match rows[id.toNat]? with
       | none => absent
       | some r => if r.kind = tag then r.a else absent := by
+  have eq : binding_at rows tag absent id = arena_binding rows (fun r => ⟨r.kind, r.a⟩) tag absent id := by
+    cases h : rows[id.toNat]? <;> simp [binding_at, arena_binding, Id.run, pure, index_widen, h]
+  rw [eq]
   have result := binding_exact rows (fun r => ⟨r.kind, r.a⟩) tag absent id
   cases h : rows[id.toNat]? <;> rw [h] at result <;> exact result
 
 theorem argument_at_exact (rows : Array ArgNode) :
-    argument_at rows (span_size spans) absent id =
+    argument_at rows spans absent id =
       match rows[id.toNat]? with
       | none => absent
       | some r => if r.explicit = false ∧ span_size spans r.projections = 0 then r.expr else absent := by
+  have eq : argument_at rows spans absent id = arena_argument rows (fun r => ⟨r.explicit, r.projections, r.expr⟩) (span_size spans) absent id := by
+    cases h : rows[id.toNat]? <;> simp [argument_at, arena_argument, Id.run, pure, index_widen, h]
+  rw [eq]
   have result := argument_exact rows (fun r => ⟨r.explicit, r.projections, r.expr⟩) (span_size spans) absent id
   cases h : rows[id.toNat]? <;> rw [h] at result <;> exact result
 

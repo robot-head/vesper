@@ -13,13 +13,23 @@ def unpack (l : Lit) : ArenaLiteral := ⟨l.kind, l.neg, l.bits, l.hi⟩
 
 theorem literal_exact (l : ArenaLiteral) : unpack (literal l) = l := rfl
 
+theorem node_projection (nodes : Array ExprNode) :
+    node_at nodes = arena_row nodes projected := by
+  funext id
+  cases h : nodes[id.toNat]? <;> simp [node_at, arena_row, Id.run, pure, index_widen, h]
+
+theorem value_projection (values : Array Lit) :
+    value_at values = arena_value values unpack := by
+  funext id
+  cases h : values[id.toNat]? <;> simp [value_at, arena_value, Id.run, pure, index_widen, h, unpack]
+
 theorem node_at_exact (nodes : Array ExprNode) (id : UInt32) :
     node_at nodes id = (nodes[id.toNat]?.map projected).getD ⟨0, 0, 0, 0, 0, 0, 0, 0⟩ :=
-  row_exact nodes projected id
+  by rw [node_projection, row_exact]
 
 theorem value_at_exact (values : Array Lit) (id : UInt32) :
     value_at values id = (values[id.toNat]?.map unpack).getD ⟨0, false, 0, 0⟩ :=
-  value_exact values unpack id
+  by rw [value_projection, value_exact]
 
 theorem stage_exact (nodes : Array ExprNode) (values : Array Lit) (h : ArenaNode)
     (tag : UInt8) (b : ArenaBump) :
@@ -52,8 +62,10 @@ theorem typed_word (nodes : Array ExprNode) (values : Array Lit)
     arena_checked_word (node_at nodes) (value_at values) ty tags
       offsets text count id unary litTag = some word ↔
     StoredWord nodes projected values unpack ty tags offsets text count id unary litTag word :=
-  stored_word_exact nodes projected values unpack ty tags offsets text count id unary litTag
-    word opTag exprTag integer
+  by
+    rw [node_projection, value_projection]
+    exact stored_word_exact nodes projected values unpack ty tags offsets text count id unary litTag
+      word opTag exprTag integer
 
 theorem fresh_node (nodes more : Array ExprNode) (n : ArenaNode) (i : Nat)
     (bound : nodes.size + i < 2^32) (row : more[i]? = some (expression n)) :
