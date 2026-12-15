@@ -1173,8 +1173,8 @@ const COLLATERAL_FMSPC_MISMATCH: u64 = 1;
 /// PCE-ID), decided by Vesper.
 pub(crate) fn check_collateral_match(
     pck: &PckExtensions,
-    fmspc: &[u8; 6],
-    pce_id: &[u8; 2],
+    fmspc: &[u8; TDX_BYTES_FMSPC_LEN],
+    pce_id: &[u8; TDX_BYTES_PCEID_LEN],
 ) -> Result<(), AttestError> {
     match crate::port_binding::intel_collateral_match(&pck.fmspc, fmspc, &pck.pce_id, pce_id) {
         COLLATERAL_OK => Ok(()),
