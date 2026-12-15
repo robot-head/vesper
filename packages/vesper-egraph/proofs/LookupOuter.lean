@@ -250,17 +250,17 @@ noncomputable def fuelRead (r : LexerRun) (n : Nat) : ScanInput := fun p v => do
     let x ← «word_at$fuel» n r.src p scanWidth
     pure (sourceIR r.src p v x header)
 
-theorem transfer_rows (r : LexerRun) (read : Nat → ScanInput)
-    (agree : ∀ p v, Settles (fun n => read n p v) (readIR r.src p v))
+theorem transport_rows (r : LexerRun) (selector : Tokens → UInt64 → UInt8 × UInt64) (read : Nat → ScanInput)
+    (agree : ∀ t p, Settles (fun n => read n p (r.other t p)) (readIR r.src p (selector t p)))
     (fuel : Nat) (t : Tokens) (p d : UInt64) (out : Tokens)
-    (run : lexRows r (directRead r) fuel t p d = some out) :
+    (run : lexRows { r with other := selector } (directRead r) fuel t p d = some out) :
     ∃ bound, ∀ n ≥ bound, ∀ depth ≥ fuel, lexRows r (read n) depth t p d = some out := by
   induction fuel generalizing t p d with
   | zero => simp [lexRows] at run
   | succ fuel ih =>
-    obtain ⟨a, fetched⟩ := agree p (r.other t p)
+    obtain ⟨a, fetched⟩ := agree t p
     simp only [lexRows, directRead] at run
-    cases row : readIR r.src p (r.other t p) with
+    cases row : readIR r.src p (selector t p) with
     | none =>
       rw [row] at run
       refine ⟨a, fun n h => ?_⟩
@@ -271,6 +271,8 @@ theorem transfer_rows (r : LexerRun) (read : Nat → ScanInput)
     | some pair =>
       obtain ⟨x,v⟩ := pair
       rw [row] at run
+      have same : attempt { r with other := selector } t p d x v = attempt r t p d x v := rfl
+      simp only [same] at run
       cases step : attempt r t p d x v with
       | inl u =>
         simp only [step] at run
@@ -288,6 +290,12 @@ theorem transfer_rows (r : LexerRun) (read : Nat → ScanInput)
         · omega
         · simp only [lexRows, fetched n (by omega), row, step]
           exact rest n (by omega) m (by omega)
+theorem transfer_rows (r : LexerRun) (read : Nat → ScanInput)
+    (agree : ∀ p v, Settles (fun n => read n p v) (readIR r.src p v))
+    (fuel : Nat) (t : Tokens) (p d : UInt64) (out : Tokens)
+    (run : lexRows r (directRead r) fuel t p d = some out) :
+    ∃ bound, ∀ n ≥ bound, ∀ depth ≥ fuel, lexRows r (read n) depth t p d = some out := by
+  exact transport_rows r r.other read (fun t p => agree p (r.other t p)) fuel t p d out run
 
 theorem lex_table_exact (r : LexerRun) (base : Reader) (d : UInt64) (fits : r.src.size < 2^32) :
     let entry := initIR r.src r.classify

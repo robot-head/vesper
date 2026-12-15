@@ -4,6 +4,10 @@ load("./process.axl", "capture")
 
 _IR_LOOP = "lex_tokens"
 _PUNCTUATION = "punctuation"
+_OPTION_TOKENS = ["k_coalesce", "k_require_some"]
+_OPTION_WIDTH = 2
+_FIXED_TOKENS = ["k_bom"] + _OPTION_TOKENS
+_SCAN_PARAMS = " (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :="
 _PUSH = "push_scanned"
 _DIAG_PUSH = "diag_push"
 _DIAG_PUSH_LIMIT = "diag_push_limit"
@@ -218,9 +222,9 @@ def _subgraph(cfg, entry, sink, named):
 
 def _call(cfg, slots, name, args):
     t = cfg.slots["t"]
-    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", "punctuation"]:
+    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add"]:
         return "(" + name + " " + " ".join(args) + ")"
-    if name in ["k_eof", "k_error"]:
+    if name in ["k_eof", "k_error"] + _FIXED_TOKENS:
         _check(not args, name)
         return name
     if name == "shebang_offset":
@@ -278,6 +282,9 @@ def _instruction(cfg, slots, values, item):
             return "true" if a[_LITERAL_BOOL] else "false"
         _check(_LITERAL_STRING in a, "constant")
         return "()"
+    if op == _OP_TUPLE:
+        first, end = a
+        return "(" + values[first] + ", " + values[end] + ")"
     if op == _OP_BINARY:
         sym, left, right = a
         _check(sym in ["==", ">=", "wrapping_sub"], sym)
@@ -313,7 +320,11 @@ def _instruction(cfg, slots, values, item):
         _check(op in [_OP_LOOP, _OP_UNIT], op)
     return "()"
 
-def _compile(cfg, phase, capture_exit = False):
+def _compile(cfg, phase, capture_exit = False, fixed = False):
+    direct = dict(cfg.punct)
+    if fixed:
+        for name in _FIXED_TOKENS:
+            direct.update(_predecessors(cfg.blocks, _calls(cfg.blocks, name), cfg.join))
     t, at = cfg.slots["t"], cfg.slots["at"]
     slots = {
         "b": "b", "classify": "classify", "profile": "profile",
@@ -358,7 +369,7 @@ def _compile(cfg, phase, capture_exit = False):
             _check(len(incoming) == 1, "scanner tuple")
             pieces.append("some (" + slots[cfg.slots["w"]] + ", " + incoming[0] + ")")
             continue
-        if phase == _SCAN and pc in reaches and pc not in cfg.punct and not slots.get("punct"):
+        if phase == _SCAN and pc in reaches and pc not in direct and not slots.get("recognized"):
             _subgraph(cfg, pc, cfg.join, False)
             pieces.append("some (" + slots[cfg.slots["w"]] + ", other)")
             continue
@@ -377,8 +388,8 @@ def _compile(cfg, phase, capture_exit = False):
         values = dict(zip(block["params"], incoming))
         for item in block["instructions"]:
             op, payload = _operation(item)
-            if op == _OP_CALL and payload["callee"] == _PUNCTUATION:
-                slots["punct"] = True
+            if op == _OP_CALL and (payload["callee"] == _PUNCTUATION or (fixed and payload["callee"] in _FIXED_TOKENS)):
+                slots["recognized"] = True
             values[item["dest"]] = _instruction(cfg, slots, values, item)
         term = block["terminator"]
         if _TERM_JUMP in term:
@@ -417,7 +428,8 @@ def lexer_ir(functions):
     return "\n\n".join([
         "def storeSymbol (t : Tokens) (tag : UInt32 × Tokens) : Tokens :=\n  { t with sym := t.sym.push tag.1, " + ", ".join([s + " := tag.2." + s for s in frame]) + " }",
         "def initIR (b : Array UInt8) (classify : Bool) : Tokens × UInt64 :=\n  " + _compile(cfg, _INIT),
-        "def sourceIR (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :=\n  " + _compile(cfg, _SCAN),
+        "def sourceIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN),
+        "def fixedIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, fixed = True),
         "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
         "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
         "def endIR (tagNone : Tokens → Bool → Tokens) (b : Array UInt8) (t : Tokens) (classify : Bool) : Tokens :=\n  " + _compile(cfg, _FINISH),
@@ -436,6 +448,11 @@ def _control(functions, expected, row, key, changed, reject):
 def _controls(functions, program):
     cfg = _regions(functions)
     scan_block = [i["op"][_OP_CONSTANT] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: int(_WORD_BYTES)})]
+    for name in _OPTION_TOKENS:
+        block = cfg.blocks[_calls(cfg.blocks, name)]
+        width = [i["op"][_OP_CONSTANT] for i in block["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: _OPTION_WIDTH})]
+        _check(len(width) == 1, name)
+        _control(functions, program, width[0], _LITERAL_INT, _OPTION_WIDTH - 1, False)
     _check(len(scan_block) == 1, "read width")
     _control(functions, program, scan_block[0], _LITERAL_INT, int(_WORD_BYTES) - 1, True)
     tag = [i["op"][_OP_WRITE] for block in functions["slots_grow"]["blocks"] for i in block["instructions"] if _operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == "t.slot_shift"]
