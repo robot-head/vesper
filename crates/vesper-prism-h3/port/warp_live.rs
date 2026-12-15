@@ -147,3 +147,14 @@ fn retry_and_resumed_streams_survive_the_lifecycle_sweep() {
     }
     assert!(coalesced > 0);
 }
+
+#[test]
+fn confirmation_and_superseded_packet_spaces() {
+    use h3_live::Rule;
+    for rule in [Rule::LateInitial, Rule::LateHandshake, Rule::ConfirmWithAck] {
+        assert!(
+            h3_live::channel_rules(rule, CERT, KEY, ROOT).unwrap(),
+            "{rule:?}"
+        );
+    }
+}

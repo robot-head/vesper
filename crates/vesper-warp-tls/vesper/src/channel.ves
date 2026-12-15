@@ -40,7 +40,8 @@ pub copy enum ChannelError {
     ChannelIds,
     ChannelSize,
     ChannelQueue,
-    ChannelVersion
+    ChannelVersion,
+    SupersededCrypto
 }
 
 pub copy enum Progress {
@@ -501,6 +502,7 @@ fn packet(
         if c.path.initial.retired {
             return;
         }
+        let prior = c.initial.frames.crypto.len();
         if tls.server {
             let _ = crypto_path_receive(
                 inout c.path,
@@ -539,11 +541,15 @@ fn packet(
             },
             Option::None => {},
         }
+        if c.installed {
+            if c.initial.frames.fragments.highest_end > prior {
+                late_crypto(inout c, now_ns);
+            }
+            return;
+        }
         let start = c.retry_offset;
         let end = c.initial.frames.crypto.len();
-        if !complete(in c.initial.frames.crypto[start..end], !tls.server, true, false)
-            || c.installed
-        {
+        if !complete(in c.initial.frames.crypto[start..end], !tls.server, true, false) {
             return;
         }
         if tls.server {
@@ -568,6 +574,7 @@ fn packet(
         if !c.installed || c.path.handshake.retired {
             return;
         }
+        let prior = c.handshake.frames.crypto.len();
         if tls.server {
             let _ = crypto_path_receive(
                 inout c.path,
@@ -600,14 +607,18 @@ fn packet(
             },
             Option::None => {},
         }
+        if c.progress == Progress::AttachApplication || c.progress == Progress::VerifyServer {
+            if c.handshake.frames.fragments.highest_end > prior {
+                late_crypto(inout c, now_ns);
+            }
+            return;
+        }
         if !complete(
             in c.handshake.frames.crypto.as_slice(),
             !tls.server,
             false,
             tls.session.resumed
-        )
-            || c.progress == Progress::AttachApplication
-        {
+        ) {
             return;
         }
         if tls.server {
@@ -617,6 +628,13 @@ fn packet(
             c.progress = Progress::VerifyServer;
         }
     }
+}
+
+// RFC 9001 §4.1.3 permits repeats in a superseded CRYPTO stream.
+// Fresh bytes, including beyond a gap, are a transport protocol error.
+fn late_crypto(inout c: Channel, now_ns: u64) eff [Fail[ChannelError]] {
+    let _ = self::closing::channel_close(inout c, self::closing::PROTOCOL_VIOLATION, now_ns);
+    Fail::raise(ChannelError::SupersededCrypto);
 }
 
 fn packet_error(error: SpaceError) eff [Fail[SpaceError]] {

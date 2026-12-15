@@ -138,7 +138,9 @@ trait results and erases the keys on drop.
    local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
    Supply each subsequent datagram to `receive`. The transport retains the
    loss timer for client Finished and buffers authenticated stream data
-   until HANDSHAKE_DONE. Poll the application once `ready()` is true.
+   until HANDSHAKE_DONE or an acknowledgment of a 1-RTT packet. Poll
+   the application once `ready()` is true. A client sending the server-only
+   HANDSHAKE_DONE or NEW_TOKEN frame triggers a transport protocol close.
 4. Drain `send` into an MTU-sized buffer until it returns zero. Service
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.

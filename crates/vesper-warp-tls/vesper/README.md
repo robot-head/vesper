@@ -78,6 +78,8 @@ performs this handoff.
   one MTU each before ServerHello. It authenticates them after key
   installation, dropping duplicates and failed tags. Excess packets
   rely on normal retransmission. An accepted Retry clears the queue.
+  Once TLS moves to the next level, repeated CRYPTO bytes remain valid
+  until key discard. Fresh bytes at the old level cause a protocol close.
 - At `AcceptClient`, call `channel_accept` with the local transport
   parameters, ALPN, certificate chain, signature scheme and signing key.
   To use server preferences instead of a fixed cipher and ALPN,
@@ -104,8 +106,9 @@ performs this handoff.
   and TLS state at expiry.
 - At `AttachApplication` on the client, retain the channel and TLS
   state while installing 1-RTT keys. Continue to schedule Handshake
-  retransmissions until the client receives HANDSHAKE_DONE. Then call
-  `channel_confirm`. The server reaches `ChannelDone` after verifying
+  retransmissions until the client receives HANDSHAKE_DONE or an ACK
+  for a packet sent under 1-RTT keys. ACKs for 0-RTT do not qualify.
+  Then call `channel_confirm`. The server reaches `ChannelDone` after verifying
   client Finished. Dispose of the channel with `channel_dispose` and
   release the TLS state with `quic_tls_close` at teardown.
 
