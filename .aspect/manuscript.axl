@@ -327,6 +327,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/ArenaVariables.lean",
         "packages/vesper-egraph/proofs/ArenaRehash.lean",
         "packages/vesper-egraph/proofs/ArenaTemporaries.lean",
+        "packages/vesper-egraph/proofs/ArenaResolver.lean",
         "packages/vesper-egraph/proofs/ArenaSession.lean",
         "packages/vesper-egraph/proofs/ArenaExit.lean",
     ],
@@ -4032,8 +4033,54 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
 
 _SESSION_CONTROL = "packages/vesper-codegen-control-emit/src/lib.ves"
 
+_SSA_ZERO_ROWS = 8
+
+def _resolver_text(ssa, func, types):
+    lookup = [_resume_part(ssa, header, "\n    }") + "\n    }" for header in [
+        "    pub fn is_sealed(",
+        "    pub fn use_var(",
+        "    fn use_var_nonlocal(",
+        "    fn find_var(",
+        "    fn push_call(",
+        "    fn begin_predecessors_lookup(",
+        "    fn finish_predecessors_lookup(",
+        "    fn run_state_machine(",
+    ]]
+    layout = [_resume_part(func, header, "\n    }") + "\n    }" for header in [
+        "    pub fn resolve(",
+        "    pub fn inst_block(",
+        "    pub fn remove_param(",
+        "    pub fn change_to_alias(",
+        "    pub fn append_dest_arg(",
+        "    pub fn insert_constant(",
+        "    pub fn insert_inst_before(",
+        "    pub fn first_inst(",
+        "    fn put_val(",
+        "    fn put_dest(",
+        "    fn same_bytes(",
+        "    fn push_bytes(",
+    ]]
+    # The SSA module owns a four-operand constructor distinct from Builder.row.
+    rows = _resume_part(ssa, "fn row(", "\n}") + "\n}"
+    zero = _resume_part(ssa, "pub fn emit_zero(", "\n}") + "\n}"
+    _require(rows.count(" row(") == 1 and zero.count(" row(") == _SSA_ZERO_ROWS, "Changed SSA row constructor")
+    return "\n\n".join([
+        _resume_part(types, "pub const VECTOR_BYTES:", ";") + ";",
+        _resume_part(types, "pub fn is_int_lane(", "\n}") + "\n}",
+        _resume_part(ssa, "const CALL_USE_VAR:", ";") + ";",
+        _resume_part(ssa, "const CALL_FINISH:", ";") + ";",
+        _resume_part(ssa, "const CONVERT_UEXTEND:", "fn place("),
+        _resume_part(ssa, "fn place(", "\n}") + "\n}",
+        rows.replace(" row(", " ssa_row("),
+        zero.replace(" row(", " ssa_row("),
+        "impl Ssa {\n" + "\n\n".join(lookup) + "\n}",
+        "impl Func {\n" + "\n\n".join(layout) + "\n}",
+    ]) + "\n"
+
 def _session_text(control, api, codes, builder, emitter):
     methods = [_resume_part(builder, header, "\n    }") + "\n    }" for header in [
+        "    fn handle_side_effects(",
+        "    pub fn use_var(",
         "    pub fn switch_to_block(",
         "    fn none(",
         "    pub fn iconst(",
@@ -4043,6 +4090,7 @@ def _session_text(control, api, codes, builder, emitter):
     # The API's Builder wraps the native Builder under an import alias.
     # Flatten the two module scopes without substituting either implementation.
     wrappers = [_resume_part(api, header, "\n}") + "\n}" for header in [
+        "pub fn use_var(",
         "pub copy struct Var {",
         "pub fn declare_var(",
         "pub fn def_var(",
@@ -4078,6 +4126,136 @@ def _session_text(control, api, codes, builder, emitter):
         "impl Builder {\n" + "\n\n".join(methods) + "\n}",
         raw.replace("Builder", "SessionBuilder").replace("NativeSessionBuilder", "Builder"),
     ]) + "\n"
+
+_RESOLVER_ENTRIES = {
+    "Effects": "Builder::handle_side_effects",
+    "Read": "Builder::use_var",
+    "Append": "Func::append_dest_arg",
+    "Alias": "Func::change_to_alias",
+    "Insert": "Func::insert_constant",
+    "Bytes": "Func::push_bytes",
+    "Remove": "Func::remove_param",
+    "Resolve": "Func::resolve",
+    "Equal": "Func::same_bytes",
+    "Begin": "Ssa::begin_predecessors_lookup",
+    "Search": "Ssa::find_var",
+    "Finish": "Ssa::finish_predecessors_lookup",
+    "Machine": "Ssa::run_state_machine",
+    "Fetch": "Ssa::use_var",
+    "Local": "Ssa::use_var_nonlocal",
+    "Zero": "emit_zero",
+    "Place": "place",
+    "Use": "use_var",
+}
+
+_RESOLVER_REGIONS = [
+    ("Effects", "Effects1 F", [
+        ("Effects7", "Effects1"), ("Effects6", "Effects7"), ("Effects4", "F Effects6"),
+        ("Effects5", "Effects6"), ("Effects2", "Effects4 Effects5"), ("Effects3", ""),
+        ("Effects1", "Effects2 Effects3"), ("Effects0", "Effects1"), ("Effects", "Effects0"),
+    ]),
+    ("Read", "Effects Fetch H", [
+        ("Read1", ""), ("Read5", ""), ("Read9", ""), ("Read11", "Fetch Effects"), ("Read10", "Read11"),
+        ("Read7", "Read9 Read10"), ("Read6", "Read7"), ("Read3", "H Read5 Read6"), ("Read2", "Read3"),
+        ("Read0", "Read1 Read2"), ("Read", "Read0"),
+    ]),
+    ("Append", "Append7", [
+        ("Append3", ""), ("Append1", "Append3"), ("Append10", "Append7"), ("Append8", "Append10"),
+        ("Append6", "Append3"), ("Append9", "Append6"), ("Append7", "Append8 Append9"), ("Append4", "Append7"),
+        ("Append5", "Append6"), ("Append2", "Append4 Append5"), ("Append0", "Append1 Append2"),
+        ("Append", "Append0"),
+    ]),
+    ("Alias", "Resolve", [
+        ("Alias3", ""), ("Alias1", "Alias3"), ("Alias2", "Alias3"), ("Alias0", "Resolve Alias1 Alias2"),
+        ("Alias", "Alias0"),
+    ]),
+    ("Insert", "Bytes Equal Insert1", [
+        ("Insert4", ""), ("Insert8", "Insert1"), ("Insert6", "Insert8"), ("Insert5", "Insert6"),
+        ("Insert2", "Equal Insert4 Insert5"), ("Insert3", "Bytes"), ("Insert1", "Insert2 Insert3"),
+        ("Insert0", "Insert1"), ("Insert", "Insert0"),
+    ]),
+    ("Bytes", "Bytes1", [
+        ("Bytes4", "Bytes1"), ("Bytes2", "Bytes4"), ("Bytes3", ""), ("Bytes1", "Bytes2 Bytes3"),
+        ("Bytes0", "Bytes1"), ("Bytes", "Bytes0"),
+    ]),
+    ("Remove", "Remove5", [
+        ("Remove1", ""), ("Remove8", "Remove5"), ("Remove6", "Remove8"), ("Remove7", ""),
+        ("Remove5", "Remove6 Remove7"), ("Remove3", "Remove5"), ("Remove2", "Remove3"),
+        ("Remove0", "Remove1 Remove2"), ("Remove", "Remove0"),
+    ]),
+    ("Resolve", "Resolve1", [
+        ("Resolve7", ""), ("Resolve11", "Resolve1"), ("Resolve9", "Resolve11"), ("Resolve8", "Resolve9"),
+        ("Resolve6", "Resolve7 Resolve8"), ("Resolve4", "Resolve6"), ("Resolve5", "Resolve6"),
+        ("Resolve2", "Resolve4 Resolve5"), ("Resolve3", ""), ("Resolve1", "Resolve2 Resolve3"),
+        ("Resolve0", "Resolve1"), ("Resolve", "Resolve0"),
+    ]),
+    ("Equal", "Equal5", [
+        ("Equal1", ""), ("Equal8", ""), ("Equal12", "Equal5"), ("Equal10", "Equal12"), ("Equal9", "Equal10"),
+        ("Equal6", "Equal8 Equal9"), ("Equal7", ""), ("Equal5", "Equal6 Equal7"), ("Equal3", "Equal5"),
+        ("Equal2", "Equal3"), ("Equal0", "Equal1 Equal2"), ("Equal", "Equal0"),
+    ]),
+    ("Begin", "Begin1", [
+        ("Begin4", "Begin1"), ("Begin2", "Begin4"), ("Begin3", ""), ("Begin1", "Begin2 Begin3"),
+        ("Begin0", "Begin1"), ("Begin", "Begin0"),
+    ]),
+    ("Search", "Begin G L P Search1 U", [
+        ("Search17", ""), ("Search15", "Begin Search17"), ("Search16", "L Search17"),
+        ("Search2", "P U Search15 Search16"), ("Search3", "Search2"), ("Search7", "Search2"), ("Search11", ""),
+        ("Search13", "Search1"), ("Search12", "Search13"), ("Search9", "G Search11 Search12"),
+        ("Search8", "Search9"), ("Search5", "Search7 Search8"), ("Search4", "Search5"),
+        ("Search1", "Search3 Search4"), ("Search0", "Search1"), ("Search", "Search0"),
+    ]),
+    ("Finish", "Alias Append Finish1 Finish32 Finish35 Finish5 Finish9 Remove Resolve Zero", [
+        ("Finish4", "Finish1"), ("Finish2", "Finish4"), ("Finish8", "Finish5"), ("Finish6", "Finish8"),
+        ("Finish21", "Finish9"), ("Finish14", "Finish21"), ("Finish17", "Finish14"), ("Finish15", "Finish17"),
+        ("Finish20", "Finish17"), ("Finish18", "Finish20"), ("Finish19", "Finish20"),
+        ("Finish16", "Finish18 Finish19"), ("Finish12", "Finish15 Finish16"), ("Finish13", "Finish14"),
+        ("Finish10", "Resolve Finish12 Finish13"), ("Finish28", "Remove Alias"), ("Finish41", "Finish35"),
+        ("Finish40", "Finish41"), ("Finish38", "Append Finish40"), ("Finish39", "Finish40"),
+        ("Finish36", "Finish38 Finish39"), ("Finish42", "Finish32"), ("Finish37", "Finish42"),
+        ("Finish35", "Finish36 Finish37"), ("Finish33", "Finish35"), ("Finish34", ""),
+        ("Finish32", "Finish33 Finish34"), ("Finish30", "Finish32"), ("Finish29", "Finish30"),
+        ("Finish24", "Finish28 Finish29"), ("Finish27", "Zero Finish24"), ("Finish25", "Finish27"),
+        ("Finish26", "Finish27"), ("Finish22", "Finish25 Finish26"), ("Finish23", "Finish24"),
+        ("Finish11", "Finish22 Finish23"), ("Finish9", "Finish10 Finish11"), ("Finish7", "Finish9"),
+        ("Finish5", "Finish6 Finish7"), ("Finish3", "Finish5"), ("Finish1", "Finish2 Finish3"),
+        ("Finish0", "Finish1"), ("Finish", "Finish0"),
+    ]),
+    ("Machine", "Finish Local Machine1", [
+        ("Machine2", ""), ("Machine3", "Machine2"), ("Machine9", "Machine1"), ("Machine7", "Local Machine9"),
+        ("Machine8", "Finish Machine9"), ("Machine5", "Machine7 Machine8"), ("Machine4", "Machine5"),
+        ("Machine1", "Machine3 Machine4"), ("Machine0", "Machine1"), ("Machine", "Machine0"),
+    ]),
+    ("Fetch", "Local Machine", [("Fetch0", "Local Machine"), ("Fetch", "Fetch0")]),
+    ("Local", "G Local5 Search U", [
+        ("Local1", ""), ("Local6", ""), ("Local7", "Local6"), ("Local11", "Local6"), ("Local13", "Local5"),
+        ("Local12", "Local13"), ("Local9", "U Local11 Local12"), ("Local8", "Local9"),
+        ("Local5", "Local7 Local8"), ("Local3", "Search Local5"), ("Local2", "Local3"),
+        ("Local0", "G Local1 Local2"), ("Local", "Local0"),
+    ]),
+    ("Zero", "A Insert Place Zero23", [
+        ("Zero1", "Place A Place"), ("Zero8", "Place"), ("Zero12", "Place"), ("Zero16", "Place"),
+        ("Zero26", "Zero23"), ("Zero24", "Zero26"), ("Zero25", "Insert Place"), ("Zero23", "Zero24 Zero25"),
+        ("Zero20", "Zero23"), ("Zero30", "Place A Place"), ("Zero28", "Zero30"), ("Zero29", "Zero30"),
+        ("Zero22", "Zero28 Zero29"), ("Zero21", "Zero22"), ("Zero18", "Zero20 Zero21"), ("Zero17", "Zero18"),
+        ("Zero14", "Zero16 Zero17"), ("Zero13", "Zero14"), ("Zero10", "Zero12 Zero13"), ("Zero9", "Zero10"),
+        ("Zero7", "Zero8 Zero9"), ("Zero5", "Zero7"), ("Zero6", "Zero7"), ("Zero3", "Zero5 Zero6"),
+        ("Zero2", "Zero3"), ("Zero0", "Zero1 Zero2"), ("Zero", "Zero0"),
+    ]),
+    ("Place", "R", [
+        ("Place3", ""), ("Place1", "Place3"), ("Place2", "Place3"), ("Place0", "R Place1 Place2"),
+        ("Place", "Place0"),
+    ]),
+    ("Use", "Read", [("Use0", "Read"), ("Use", "Use0")]),
+]
+
+_RESOLVER_TOTAL = [
+    "Func::first_inst", "Func::insert_inst_before", "Func::inst_block",
+    "Func::put_dest", "Func::put_val", "Ssa::is_sealed",
+    "Ssa::push_call", "const$CALL_FINISH", "const$CALL_USE_VAR",
+    "const$CONVERT_SPLAT", "const$CONVERT_UEXTEND", "const$VECTOR_BYTES",
+    "is_int_lane", "ssa_row",
+]
 
 _SESSION_ENTRIES = {
     "j": "def_var",
@@ -4190,10 +4368,12 @@ _RESUME_ENTRIES = {
 }
 
 _RESUME_ENTRIES.update(_SESSION_ENTRIES)
+_RESUME_ENTRIES.update(_RESOLVER_ENTRIES)
 
 def _resume_label(key):
-    name = _RESUME_ENTRIES[key[0]]
-    return name if len(key) == 1 else "$block_" + name + "_" + key[1:]
+    prefix = key.rstrip(_DIGITS)
+    name = _RESUME_ENTRIES[prefix]
+    return name if key == prefix else "$block_" + name + "_" + key[len(prefix):]
 
 _RESUME_REGIONS = [
     ("S1", "S1", [
@@ -4341,6 +4521,7 @@ _RESUME_REGIONS = [
 ]
 
 _RESUME_REGIONS.extend(_SESSION_REGIONS)
+_RESUME_REGIONS.extend(_RESOLVER_REGIONS)
 _RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
 _RESUME_FUSED = {
     _resume_label("D0"): _RESUME_ENTRIES["D"],
@@ -4351,7 +4532,11 @@ _RESUME_FUSED.update({
     _resume_label(tag): _SESSION_ENTRIES[tag[0]]
     for tag in ["j0", "k0", "c0", "u0", "a0", "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7", "e8", "e9", "v0", "b0", "d0", "i0", "r0", "s0", "x0"]
 })
-_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + [
+_RESUME_FUSED.update({
+    _resume_label(tag): _RESOLVER_ENTRIES[tag.rstrip(_DIGITS)]
+    for tag in ["Alias0", "Alias1", "Alias2", "Alias3", "Fetch0", "Use0"]
+})
+_RESUME_TOTAL = _STRING_TOTAL + _SESSION_TOTAL + _RESOLVER_TOTAL + [
     "Builder::declare_var", "const$EMPTY_KEY", "const$FIRST_TABLE", "const$HASH_MULTIPLIER", "const$HASH_SHIFT",
     "const$MAX_LOAD_PERCENT", "const$PERCENT", "key", "slot_of", "wrapping_shr_u64",
     "const$CONVERT_LAST", "const$CV_BITCAST", "const$CV_BITCAST_LE", "const$CV_UEXTEND", "is_cv", "is_unary", "ty_i64",
@@ -4397,13 +4582,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("Func::inst_block: total", "Func::inst_block: partial"),
+        report.replace("Ssa::use_var: fuel", "Ssa::use_var: total"),
         report.replace("Builder::value_type: total", "Builder::value_type: partial"),
         report.replace("key: total", "key: partial"),
         report.replace("slot_of: total", "slot_of: partial"),
@@ -4839,6 +5026,21 @@ fn main() -> u64 {
     if api_temps.raw.ssa.get_def(t2.id, entry_temp) != input_two.id || api_temps.helpers.len() != 0 {
         return 101;
     }
+    let earlier = use_var(inout api_temps, t1);
+    let later = use_var(inout api_temps, t2);
+    if earlier.id != input_one.id || later.id != input_two.id || !api_temps.raw.ok() {
+        return 103;
+    }
+    if api_temps.raw.ssa.results.len() != 0 || api_temps.raw.ssa.added.len() != 0 {
+        return 104;
+    }
+    let mut unbound = SessionBuilder { raw: new_builder(sig, in abi.as_slice()), helpers: ChunkSeq::new[Func]() };
+    let block = unbound.raw.create_block();
+    unbound.raw.position = block;
+    let missing = use_var(inout unbound, Var { id: 0 });
+    if missing.id != invalid() || unbound.raw.ok() {
+        return 105;
+    }
     let _ = temp(inout api_temps, Value { id: invalid() });
     if api_temps.raw.ok() || api_temps.raw.var_types.len() != 2 { return 102; }
     42
@@ -4860,9 +5062,10 @@ def _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func):
 
 def _resume_extraction(ctx, root, artifacts, tool, prefix):
     sources = [ctx.std.fs.read_to_string(root + "/" + src) for src in _RESUME_SOURCES]
-    emitter, _, _, api, codes, _, _, _, builder, ssa, func = sources
+    emitter, _, _, api, codes, _, _, types, builder, ssa, func = sources
     source = _resume_text(*sources)
     control = ctx.std.fs.read_to_string(root + "/" + _SESSION_CONTROL)
+    source += "\n" + _resolver_text(ssa, func, types)
     source += "\n" + _session_text(control, api, codes, builder, emitter)
     _resume_controls(ctx, artifacts, tool, prefix, source, builder, ssa, func)
     ctx.std.fs.write(artifacts + "/" + _RESUME_SOURCE, source)
@@ -7403,14 +7606,39 @@ _RESUME_OPEN = _RESUME_EMITTED + "ResumeEquations.open"
 _RESUME_BACK_EDGES = [_resume_label(key) for key in ["S5", "S9", "V4", "A4"]]
 _PARAM_LOOPS = [_resume_label(key) for key in ["P", "P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"]]
 _GUARD_LOOPS = {
-    key: sorted({_resume_label(tag): True for _, _, blocks in _RESUME_REGIONS for tag, _ in blocks if tag[0] == key})
+    key: sorted({_resume_label(tag): True for _, _, blocks in _RESUME_REGIONS for tag, _ in blocks if tag.rstrip(_DIGITS) == key})
     for key in ["X", "Y", "Z", "T", "J", "B", "H", "F", "R", "C", "L", "O", "N", "I", "Q", "K", "G", "M", "U", "W"]
 }
+_RESOLVER_LOOPS = [_resume_label(key) for _, _, blocks in _RESOLVER_REGIONS for key, _ in blocks]
 _SESSION_LOOPS = [_resume_label(key) for _, _, blocks in _SESSION_REGIONS for key, _ in blocks]
+# Require the emitted bodies of every recursive resolver block, including
+# those reachable only on a nonlocal lookup.
+_RESOLVER_RECURSION = {
+    "Effects": [1, 2, 4, 5, 6, 7],
+    "Local": [5, 8, 9, 12, 13],
+    "Begin": [1, 2, 4],
+    "Search": [1, 4, 5, 8, 9, 12, 13],
+    "Resolve": [1, 2, 4, 5, 6, 8, 9, 11],
+    "Remove": [5, 6, 8],
+    "Append": [7, 8, 10],
+    "Finish": [1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42],
+    "Equal": [5, 6, 9, 10, 12],
+    "Bytes": [1, 2, 4],
+    "Insert": [1, 2, 5, 6, 8],
+    "Zero": [23, 24, 26],
+    "Machine": [1, 4, 5, 7, 8, 9],
+}
+_RESOLVER_BACK_EDGES = [_resume_label(k + str(i)) for k, rows in _RESOLVER_RECURSION.items() for i in rows]
+_RESOLVER_FUEL_DEPS = [
+    _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESOLVER_BACK_EDGES else "")
+    for name in _RESOLVER_LOOPS
+    if name not in _RESUME_FUSED
+]
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESUME_BACK_EDGES else "")
     for name in _RESUME_LOOPS
-    if name not in _SESSION_LOOPS and name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
+    if name not in _SESSION_LOOPS and name not in _RESOLVER_LOOPS and
+       name not in _RESUME_FUSED and name not in _PARAM_LOOPS and
        not any([name in block for block in _GUARD_LOOPS.values()])
 ]
 _PARAM_FUEL_DEPS = [
@@ -7533,6 +7761,48 @@ _SESSION = _RESUME_EMITTED + "Session."
 _TEMPORARY = _RESUME_EMITTED + "Temporaries."
 
 _RESUME_DEPS = {
+    _TEMPORARY + "local_hit": [
+        _TEMPORARY + "lookup_exact", _RESUME_OPEN + "Local", _TEMPORARY + "checkHere", _TEMPORARY + "pushed",
+        _RESUME_EMITTED + "Ssa::use_var_nonlocal" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "read_last": [_RESUME_EMITTED + "u32_at", _RESUME_EMITTED + "$block_u32_at_0"],
+    _TEMPORARY + "pop_local": [
+        _TEMPORARY + "read_last", _RESUME_OPEN + "Machine", _TEMPORARY + "dispatch",
+        _RESUME_EMITTED + _resume_label("Machine2") + _ARENA_FUEL,
+        _RESUME_EMITTED + "Ssa::run_state_machine" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "local_resolver": [
+        _TEMPORARY + "local_hit", _TEMPORARY + "pop_local", _RESUME_OPEN + "Fetch",
+        _RESUME_EMITTED + "Ssa::use_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "cleared_read": [_TEMPORARY + "seek_keys", _TEMPORARY + "cleared", _TEMPORARY + "valueAt"],
+    _TEMPORARY + "effects_none": [
+        _RESUME_OPEN + "Effects", _TEMPORARY + "effectsAt", _TEMPORARY + "settled",
+        _RESUME_EMITTED + "Builder::handle_side_effects" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "marked_types": [_TRANSFER + "mark", _TRANSFER + "extraStatus"],
+    _TEMPORARY + "ensured_types": [_TEMPORARY + "marked_types", _TRANSFER + "mark_fields", _TRANSFER + "ensure"],
+    _TEMPORARY + "builder_read": [
+        _TEMPORARY + "effects_none", _TEMPORARY + "cleared_read", _TEMPORARY + "ensured_types",
+        _TEMPORARY + "local_resolver", _TRANSFER + "ensure_ready", _TRANSFER + "ensure_layout", _RESUME_OPEN + "Read",
+        _RESUME_EMITTED + "Builder::use_var" + _ARENA_FUEL,
+    ],
+    _TEMPORARY + "still_local": [
+        _TEMPORARY + "ensured_types", _TEMPORARY + "cleared_read", _TRANSFER + "ensure_ready", _TEMPORARY + "LocalName",
+    ],
+    _TEMPORARY + "use_local": [
+        _TEMPORARY + "builder_read", _RESUME_OPEN + "Use", _RESUME_EMITTED + "use_var" + _ARENA_FUEL,
+    ] + _RESOLVER_FUEL_DEPS,
+    _TEMPORARY + "saved_stacks": [_TEMPORARY + "Defined", _TEMPORARY + "Rehashed.kept", _TEMPORARY + "install"],
+    _TEMPORARY + "read_two": [
+        _TEMPORARY + "use_local", _TEMPORARY + "still_local", _TEMPORARY + "viaAPI", _TEMPORARY + "viaFuel",
+    ],
+    _TEMPORARY + "after_metadata": [_TEMPORARY + "afterUse", _TEMPORARY + "ensured_types"],
+    _TEMPORARY + "two_accesses": [_TEMPORARY + "read_two", _TEMPORARY + "after_metadata", _TEMPORARY + "still_local"],
+    _TEMPORARY + "resolved_pair": [
+        _TEMPORARY + "temp_stored", _TEMPORARY + "two_accesses", _TEMPORARY + "saved_stacks",
+        _TEMPORARY + "defined_again", _TEMPORARY + "declaration", _TEMPORARY + "Defined.keeps",
+    ],
     _TEMPORARY + "operand_type": [
         _RESUME_EMITTED + "value_type", _RESUME_EMITTED + "Builder::value_type",
         _TRANSFER + "accepted_value", _TRANSFER + "no_error",
