@@ -8,6 +8,7 @@ use serde_json::Value;
 use std::{
     fs,
     path::PathBuf,
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -15,6 +16,11 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The refinement diagnostic of a failed or malformed contract.
 const REFINEMENT: &str = "E1599";
+const UNHANDLED_EFFECT: &str = "E0401";
+const DECLINED: &str = "not yet in the Rust-free vesper";
+const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
+const WASMTIME: &str = "WASMTIME_BIN";
+const SOURCE_NAME: &str = "main.ves";
 
 /// A scratch file holding `source`, removed on drop.
 struct Source {
@@ -30,21 +36,37 @@ impl Source {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("main.ves");
+        let path = dir.join(SOURCE_NAME);
         fs::write(&path, source).unwrap();
         Self { dir, path }
     }
 
     /// `vesper check --json`: whether it accepted, and the diagnostic codes.
     fn codes(&self) -> (bool, Vec<String>) {
-        let out = support::vesper()
-            .arg("check")
-            .arg(&self.path)
-            .arg("--json")
-            .output()
-            .unwrap();
+        // Run the same assertions on the composed Stage 2 CLI before a
+        // native bootstrap is available. Grant only this case's directory.
+        let mut cmd = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
+            let mut cmd = Command::new(
+                std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
+            );
+            cmd.args(["run", "--dir"])
+                .arg(format!("{}::.", self.dir.display()))
+                .arg(component)
+                .args(["check", SOURCE_NAME]);
+            cmd
+        } else {
+            let mut cmd = support::vesper();
+            cmd.arg("check").arg(&self.path);
+            cmd
+        };
+        let out = cmd.arg("--json").output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
         let rows: Vec<Value> = if stdout.trim().is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() || stderr.contains(DECLINED),
+                "{stderr}"
+            );
             vec![]
         } else {
             serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
@@ -98,6 +120,51 @@ fn scalar_subtyping_and_checked_postconditions() {
     reject("fn f(x: {v: u8 | v == 255}) -> {n: u8 | n == x + 1} { 0 }");
     accept("fn f(x: {v: u8 | v == 255}) -> {n: u8 | n == x +% 1} { 0 }");
     accept("fn f(x: u8) -> { n: u8 | n == x +% 1 } { wrapping_add(x, 1) }");
+}
+
+#[test]
+fn verified_aliases_retain_constraints_until_erasure() {
+    const CHAIN: &str = "type Small = { n: u8 | n < 10 };
+        type Count = Small;
+        fn take(x: Count) -> Small { x }
+        fn main() -> u8 { let n: Count = 9; take(n) }";
+    accept(CHAIN);
+    reject(&CHAIN.replace("Count = 9", "Count = 10"));
+    reject(&CHAIN.replace("Small { x }", "Small { 10 }"));
+    // A type variable of the same spelling cannot be treated as an alias
+    // for u8 when the ordinary checker checks the function result.
+    let shadow = "type Small = { n: u8 | n < 10 };
+        fn wrong[Small](x: Small) -> u8 { x }
+        fn bounded(x: Small) -> Small { x }";
+    assert!(!Source::new(shadow).codes().0);
+}
+
+#[test]
+fn postconditions_on_success_do_not_hide_overflow() {
+    // The wrapping result is correct on every continuing path in all six
+    // programs. Only the tighter bounds exclude every possible failure.
+    for (source, bound, weaker) in [
+        (
+            "fn f(x: {n: u8 | n < 10}) -> {v: u8 | v == x +% 246} { x + 246 }",
+            "< 10",
+            "< 11",
+        ),
+        (
+            "fn f(x: {n: u8 | n > 9}) -> {v: u8 | v == x -% 10} { x - 10 }",
+            "> 9",
+            "> 8",
+        ),
+        (
+            "fn f(x: {n: u8 | n <= 85}) -> {v: u8 | v == x *% 3} { x * 3 }",
+            "<= 85",
+            "<= 86",
+        ),
+    ] {
+        accept(source);
+        let overflow = source.replace(bound, weaker);
+        let (ok, codes) = Source::new(&overflow).codes();
+        assert!(!ok && codes == [UNHANDLED_EFFECT], "{overflow}\n{codes:?}");
+    }
 }
 
 #[test]
