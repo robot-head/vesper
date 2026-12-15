@@ -1,18 +1,18 @@
 // E0832. A retained C callback may enter on a fresh thread. Prove a
 // closed subset of bodies free of thread-local runtime values. Unknown
 // expressions and callees decline. Normal type and effect checks still
-// apply to every admitted body. Apply the same proof to nocapture calls
-// until the descriptor plans distinguish their lifetimes.
+// apply to every admitted body and to nocapture calls.
 use @vesper/ast::{
     Ast, ArgNode, FnNode, ItemNode, ParamNode, StmtNode, none, list_at, list_len, type_at, expr_at,
-    TYPE_NAMED, EX_LITERAL, EX_NAME, EX_TUPLE, EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY,
-    EX_IF
+    TYPE_NAMED, TYPE_TUPLE, lit_at, LIT_INT, LIT_BOOL, LIT_WIDE_INT, EX_LITERAL, EX_NAME, EX_TUPLE,
+    EX_BLOCK, EX_CALL, EX_FIELD, EX_UNARY, EX_BINARY, EX_IF
 };
 use @vesper/ast::generators::{
     FN_ITEM, EX_STRUCT, EX_ASSIGN, EX_LOOP, EX_FOR, EX_RANGE, EX_BREAK, EX_RETURN, EX_CONTINUE,
-    STMT_LET, STMT_EXPR
+    STMT_LET, STMT_EXPR, INFERRED_TYPE
 };
-use @vesper/ffi-lowering::S;
+use @vesper/ast::lower::LIT_FLOAT;
+use @vesper/ffi-lowering::{S, VT_UNIT, VT_SCALAR, VT_BOOL, VT_FLOAT, P_VALUE, P_POINTER};
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 
@@ -25,6 +25,9 @@ fn scalar(in ast: Ast, ty: u32) -> bool {
         return true;
     }
     let t = type_at(in ast, ty);
+    if t.kind == TYPE_TUPLE {
+        return list_len(in ast, t.a) == 0;
+    }
     if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
         return false;
     }
@@ -40,6 +43,38 @@ fn scalar(in ast: Ast, ty: u32) -> bool {
         || named(in ast, t.a, in "u64")
         || named(in ast, t.a, in "f32")
         || named(in ast, t.a, in "f64")
+}
+
+// An untyped numeric enum lowers each constant to a zero-argument
+// function whose result is inferred at its use. Only such constants
+// may omit the scalar result annotation.
+fn numeric_constant(in ast: Ast, id: u32, ty: u32) -> bool {
+    if type_at(in ast, ty).kind != INFERRED_TYPE {
+        return false;
+    }
+    for decl in ast.constants.as_slice() {
+        if decl.function == id && decl.untyped {
+            return true;
+        }
+    }
+    false
+}
+
+// Direct scalar and wire-pointer operations need no runtime carrier.
+// Do not, for example, follow a CStr result copied into a ChunkSeq.
+pub fn scalar_call(in state: S, fi: u64) -> bool {
+    let f = state.fun(fi);
+    if f.indirect || f.mapped || f.has_variadic {
+        return false;
+    }
+    for i in 0..f.param_count {
+        let p = state.par(f.param_start +% i);
+        if p.tag != P_POINTER && p.tag != P_VALUE {
+            return false;
+        }
+    }
+    let tag = f.result.tag;
+    tag == VT_UNIT || tag == VT_SCALAR || tag == VT_FLOAT || tag == VT_BOOL
 }
 
 fn cast(in ast: Ast, sym: u32) -> bool {
@@ -96,7 +131,10 @@ fn enqueue(in ast: Ast, inout walk: Walk, name: u32) -> bool {
         Option::Some(f) => f,
         Option::None => return false,
     };
-    if f.body == none() || list_len(in ast, f.generics) != 0 || !scalar(in ast, f.result) {
+    if f.body == none()
+        || list_len(in ast, f.generics) != 0
+        || (!scalar(in ast, f.result) && !numeric_constant(in ast, id, f.result))
+    {
         return false;
     }
     for i in 0..list_len(in ast, f.params) {
@@ -115,7 +153,11 @@ fn enqueue(in ast: Ast, inout walk: Walk, name: u32) -> bool {
 
 fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
     let x = expr_at(in ast, id);
-    if x.kind == EX_LITERAL || x.kind == EX_CONTINUE {
+    if x.kind == EX_LITERAL {
+        let kind = lit_at(in ast, x.a).kind;
+        return kind == LIT_INT || kind == LIT_BOOL || kind == LIT_WIDE_INT || kind == LIT_FLOAT;
+    }
+    if x.kind == EX_CONTINUE {
         return true;
     }
     if x.kind == EX_NAME {
@@ -154,7 +196,9 @@ fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
                 Option::None => return false,
             };
             if stmt.kind == STMT_LET {
-                if !scalar(in ast, stmt.ty) {
+                // Infer an unannotated binding from its initializer, which
+                // is visited below even if the pattern discards the value.
+                if !scalar(in ast, stmt.ty) && type_at(in ast, stmt.ty).kind != INFERRED_TYPE {
                     return false;
                 }
             } else if stmt.kind != STMT_EXPR {
@@ -176,6 +220,9 @@ fn visit(in ast: Ast, in state: S, inout walk: Walk, id: u32) -> bool {
     } else if x.kind == EX_UNARY {
         walk.bodies.push(x.b);
     } else if x.kind == EX_BINARY || x.kind == EX_ASSIGN || x.kind == EX_FOR {
+        if x.kind == EX_FOR && expr_at(in ast, x.b).kind != EX_RANGE {
+            return false;
+        }
         walk.bodies.push(x.b);
         walk.bodies.push(x.c);
     } else if x.kind == EX_RANGE {
