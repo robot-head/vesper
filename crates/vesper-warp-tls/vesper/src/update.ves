@@ -1,15 +1,13 @@
 // QUIC v1 application packet protection, RFC 9001 §6. Warp owns the
 // selection, update, integrity and confidentiality rules. This module
-// owns the AES-128-GCM keys, including the precomputed next receive key.
+// owns the traffic keys, including the precomputed next receive key.
 // Only generation zero supplies header protection keys.
-use self::protection::{SCRATCH_LEN};
+use self::protection::{SCRATCH_LEN, apply_header, remove_header};
 use self::schedule::{HASH_LEN};
-use @vesper/crypto::{
-    AeadAlg, CryptoError, Size, aead_free, aead_new, aes_free, aes_new, wipe, zeros
-};
+use @vesper/crypto::{CryptoError, Size, aead_free, aead_new, wipe, zeros};
 use @vesper/warp-crypto::{
-    Choice, Cipher, OneRttOpened, OneRttSt, SealerSt, Unprot, WcErr, cipher_key_len, hp_apply_aes,
-    hp_reapply, hp_remove_aes, key_material, next_phase, onertt_check_form, onertt_check_limit,
+    Choice, Cipher, OneRttOpened, OneRttSt, SealerSt, Unprot, WcErr, cipher_key_len, cipher_aead,
+    hp_reapply, cipher_secret_len, key_material, next_phase, onertt_check_form, onertt_check_limit,
     onertt_check_update, onertt_choose, onertt_discard_expired, onertt_new, onertt_on_acked,
     onertt_open, onertt_rotated_send, onertt_update_permitted, sealer_abandon, sealer_new,
     sealer_seal, sealer_ticket, secret_check
@@ -24,6 +22,7 @@ struct Packet {
 }
 
 pub struct OneRtt {
+    cipher: Cipher,
     state: OneRttSt,
     sealer: SealerSt,
     send_hp: ChunkSeq[u8],
@@ -60,14 +59,15 @@ pub fn close(
 }
 
 fn derive(
+    cipher: Cipher,
     in secret: Slice[u8],
     inout hp: Slice[u8]
 ) -> Packet eff [Ffi[Crypto], Fail[CryptoError]] {
     let mut scratch = zeros(SCRATCH_LEN);
-    let mut key = zeros(cipher_key_len(Cipher::Aes128Gcm));
+    let mut key = zeros(cipher_key_len(cipher));
     let mut iv = zeros(Size::Nonce);
     key_material(
-        Cipher::Aes128Gcm,
+        cipher,
         in secret,
         inout key.as_slice_mut(),
         inout iv.as_slice_mut(),
@@ -77,25 +77,26 @@ fn derive(
     Packet { key, iv }
 }
 
-fn following(in secret: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
+fn following(
+    cipher: Cipher,
+    in secret: Slice[u8]
+) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[CryptoError]] {
     let mut scratch = zeros(SCRATCH_LEN);
-    let mut result = zeros(HASH_LEN);
-    next_phase(
-        Cipher::Aes128Gcm,
-        in secret,
-        inout result.as_slice_mut(),
-        inout scratch.as_slice_mut()
-    );
+    let mut result = zeros(cipher_secret_len(cipher));
+    next_phase(cipher, in secret, inout result.as_slice_mut(), inout scratch.as_slice_mut());
     result
 }
 
 // Consume one secret, retain only its successor. No key derivation
 // depends on the phase bit of an unauthenticated packet.
-fn advance(inout secret: ChunkSeq[u8]) -> Packet eff [Ffi[Crypto], Fail[CryptoError]] {
-    let mut unused = zeros(cipher_key_len(Cipher::Aes128Gcm));
-    let packet = derive(in secret.as_slice(), inout unused.as_slice_mut());
+fn advance(
+    cipher: Cipher,
+    inout secret: ChunkSeq[u8]
+) -> Packet eff [Ffi[Crypto], Fail[CryptoError]] {
+    let mut unused = zeros(cipher_key_len(cipher));
+    let packet = derive(cipher, in secret.as_slice(), inout unused.as_slice_mut());
     erase(inout unused);
-    let after = following(in secret.as_slice());
+    let after = following(cipher, in secret.as_slice());
     erase(inout secret);
     secret = after;
     packet
@@ -109,17 +110,27 @@ pub fn install(
     id: u64,
     retire_window_ns: u64
 ) -> OneRtt eff [Ffi[Crypto], Fail[WcErr], Fail[CryptoError]] {
-    let cipher = Cipher::Aes128Gcm;
+    install_for(Cipher::Aes128Gcm, in local, in remote, id, retire_window_ns)
+}
+
+pub fn install_for(
+    cipher: Cipher,
+    in local: Slice[u8],
+    in remote: Slice[u8],
+    id: u64,
+    retire_window_ns: u64
+) -> OneRtt eff [Ffi[Crypto], Fail[WcErr], Fail[CryptoError]] {
     secret_check(cipher, local.len());
     secret_check(cipher, remote.len());
     let mut send_hp = zeros(cipher_key_len(cipher));
     let mut recv_hp = zeros(cipher_key_len(cipher));
-    let send = derive(in local, inout send_hp.as_slice_mut());
-    let current = derive(in remote, inout recv_hp.as_slice_mut());
-    let send_next = following(in local);
-    let mut recv_after_next = following(in remote);
-    let next = advance(inout recv_after_next);
+    let send = derive(cipher, in local, inout send_hp.as_slice_mut());
+    let current = derive(cipher, in remote, inout recv_hp.as_slice_mut());
+    let send_next = following(cipher, in local);
+    let mut recv_after_next = following(cipher, in remote);
+    let next = advance(cipher, inout recv_after_next);
     OneRtt {
+        cipher,
         state: onertt_new(cipher, retire_window_ns),
         sealer: sealer_new(id, cipher, PHASE_ZERO),
         send_hp,
@@ -144,24 +155,24 @@ pub fn acked(inout keys.{state, sealer}: OneRtt, pn: u64) {
 
 pub fn permitted(in keys: OneRtt, confirmed: bool) -> bool {
     confirmed
-        && keys.send_next.len() == HASH_LEN
+        && keys.send_next.len() == cipher_secret_len(keys.cipher)
         && onertt_update_permitted(in keys.state, in keys.sealer)
 }
 
 fn rotate(
-    inout keys.{sealer, send, send_next, state}: OneRtt
+    inout keys.{cipher, sealer, send, send_next, state}: OneRtt
 ) eff [Ffi[Crypto], Fail[CryptoError]] {
-    let packet = advance(inout keys.send_next);
+    let packet = advance(keys.cipher, inout keys.send_next);
     discard(inout keys.send);
     keys.send = packet;
     onertt_rotated_send(inout keys.state, inout keys.sealer);
 }
 
 pub fn initiate(
-    inout keys.{sealer, send, send_next, state}: OneRtt,
+    inout keys.{cipher, sealer, send, send_next, state}: OneRtt,
     confirmed: bool
 ) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
-    if !confirmed || keys.send_next.len() != HASH_LEN {
+    if !confirmed || keys.send_next.len() != cipher_secret_len(keys.cipher) {
         Fail::raise(WcErr::KeyUpdateNotPermitted);
     }
     onertt_check_update(in keys.state, in keys.sealer);
@@ -182,16 +193,9 @@ pub fn seal(
     payload_len: u64
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr]] {
     let mut scratch = zeros(SCRATCH_LEN);
-    let aead = match aead_new(AeadAlg::Aes128Gcm, in keys.send.key.as_slice()) {
+    let aead = match aead_new(cipher_aead(keys.cipher), in keys.send.key.as_slice()) {
         Option::Some(a) => a,
         Option::None => return Fail::raise(WcErr::KeyRetired),
-    };
-    let block = match aes_new(in keys.send_hp.as_slice()) {
-        Option::Some(h) => h,
-        Option::None => {
-            aead_free(sink aead);
-            return Fail::raise(WcErr::KeyRetired);
-        },
     };
     let before = keys.sealer;
     let result = handle Fail[WcErr] in {
@@ -208,13 +212,18 @@ pub fn seal(
             payload_len,
             inout scratch.as_slice_mut()
         );
-        hp_apply_aes(in block, inout buf[0..len], pn_offset, inout scratch.as_slice_mut());
+        apply_header(
+            keys.cipher,
+            in keys.send_hp.as_slice(),
+            inout buf[0..len],
+            pn_offset,
+            inout scratch.as_slice_mut()
+        );
         Result::Ok[u64, WcErr](len)
     } with {
         return v => v,
         raise(e, _) => Result::Err[u64, WcErr](e),
     };
-    aes_free(sink block);
     aead_free(sink aead);
     if keys.sealer.issued != before.issued && keys.sealer.sealed == before.sealed {
         let _abandoned = sealer_abandon(inout keys.sealer, before.id);
@@ -233,13 +242,15 @@ pub fn inspect(
     pn_offset: u64
 ) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
     onertt_check_limit(in keys.state);
-    let block = match aes_new(in keys.recv_hp.as_slice()) {
-        Option::Some(h) => h,
-        Option::None => return Fail::raise(WcErr::KeyRetired),
-    };
     let mut scratch = zeros(SCRATCH_LEN);
     let result = handle Fail[WcErr] in {
-        let hdr = hp_remove_aes(in block, inout buf, pn_offset, inout scratch.as_slice_mut());
+        let hdr = remove_header(
+            keys.cipher,
+            in keys.recv_hp.as_slice(),
+            inout buf,
+            pn_offset,
+            inout scratch.as_slice_mut()
+        );
         hp_reapply(inout buf, in hdr);
         onertt_check_form(in hdr);
         Result::Ok[Unprot, WcErr](hdr)
@@ -247,7 +258,6 @@ pub fn inspect(
         return v => v,
         raise(e, _) => Result::Err[Unprot, WcErr](e),
     };
-    aes_free(sink block);
     match result {
         Result::Ok(hdr) => hdr,
         Result::Err(e) => Fail::raise(e),
@@ -255,6 +265,7 @@ pub fn inspect(
 }
 
 fn authenticate(
+    cipher: Cipher,
     inout state: OneRttSt,
     in sealer: SealerSt,
     in packet: Packet,
@@ -264,7 +275,7 @@ fn authenticate(
     inout buf: Slice[u8],
     now_ns: u64
 ) -> OneRttOpened eff [Ffi[Crypto], Fail[WcErr]] {
-    let aead = match aead_new(AeadAlg::Aes128Gcm, in packet.key.as_slice()) {
+    let aead = match aead_new(cipher_aead(cipher), in packet.key.as_slice()) {
         Option::Some(a) => a,
         Option::None => return Fail::raise(WcErr::KeyRetired),
     };
@@ -310,6 +321,7 @@ pub fn open(
     let choice = onertt_choose(in keys.state, in hdr, pn);
     let info = match choice {
         Choice::Current => authenticate(
+            keys.cipher,
             inout keys.state,
             in keys.sealer,
             in keys.current,
@@ -320,6 +332,7 @@ pub fn open(
             now_ns
         ),
         Choice::Previous => authenticate(
+            keys.cipher,
             inout keys.state,
             in keys.sealer,
             in keys.previous,
@@ -330,6 +343,7 @@ pub fn open(
             now_ns
         ),
         Choice::Next => authenticate(
+            keys.cipher,
             inout keys.state,
             in keys.sealer,
             in keys.next,
@@ -341,7 +355,7 @@ pub fn open(
         ),
     };
     if info.promoted {
-        let next = advance(inout keys.recv_after_next);
+        let next = advance(keys.cipher, inout keys.recv_after_next);
         discard(inout keys.previous);
         swap(inout keys.previous, inout keys.current);
         swap(inout keys.current, inout keys.next);

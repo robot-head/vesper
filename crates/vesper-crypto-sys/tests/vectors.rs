@@ -598,6 +598,68 @@ fn mlkem768_round_trips_on_every_backend() {
 }
 
 #[test]
+fn pkcs8_signs_interoperable_signatures_and_preserves_outputs_on_failure() {
+    use ring::rand::SystemRandom;
+    use ring::signature::{self as sig, EcdsaKeyPair, KeyPair, RsaKeyPair, UnparsedPublicKey};
+    let rng = SystemRandom::new();
+    let msg = b"test message";
+    let sign = |alg, key: &[u8], output: &mut [u8], len: &mut u32| unsafe {
+        vcr_pkcs8_sign(
+            alg,
+            key.as_ptr(),
+            key.len(),
+            msg.as_ptr(),
+            msg.len(),
+            output.as_mut_ptr(),
+            output.len(),
+            len,
+            1,
+        )
+    };
+    let check =
+        |alg, key: &[u8], verify: &'static dyn sig::VerificationAlgorithm, public: &[u8]| {
+            let mut output = [0; signing::MAX_SIGNATURE_BYTES];
+            let mut len = 0;
+            assert_eq!(sign(alg, key, &mut output, &mut len), OK);
+            UnparsedPublicKey::new(verify, public)
+                .verify(msg, &output[..len as usize])
+                .unwrap();
+            let mut small = [0xaa];
+            assert_eq!(sign(alg, key, &mut small, &mut len), LENGTH);
+            assert_eq!(small, [0xaa]);
+            let saved = (len, output);
+            assert_eq!(sign(alg, &[], &mut output, &mut len), AUTH);
+            assert_eq!((len, output), saved);
+        };
+    for (alg, signing, verify) in [
+        (
+            signing::P256_SHA256,
+            &sig::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &sig::ECDSA_P256_SHA256_ASN1,
+        ),
+        (
+            signing::P384_SHA384,
+            &sig::ECDSA_P384_SHA384_ASN1_SIGNING,
+            &sig::ECDSA_P384_SHA384_ASN1,
+        ),
+    ] {
+        let key = EcdsaKeyPair::generate_pkcs8(signing, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(signing, key.as_ref(), &rng).unwrap();
+        check(alg, key.as_ref(), verify, pair.public_key().as_ref());
+    }
+    let key = include_bytes!("fixtures/rsa2048.pk8");
+    let pair = RsaKeyPair::from_pkcs8(key).unwrap();
+    for (alg, verify) in [
+        (signing::RSA_PSS_SHA256, &sig::RSA_PSS_2048_8192_SHA256),
+        (signing::RSA_PSS_SHA384, &sig::RSA_PSS_2048_8192_SHA384),
+        (signing::RSA_PSS_SHA512, &sig::RSA_PSS_2048_8192_SHA512),
+    ] {
+        check(alg, key, verify, pair.public_key().as_ref());
+    }
+    assert_eq!(sign(0, key, &mut [], &mut 0), UNSUPPORTED);
+}
+
+#[test]
 fn ecdsa_verifies_ring_signatures() {
     use ring::rand::SystemRandom;
     use ring::signature::{self, EcdsaKeyPair, KeyPair};

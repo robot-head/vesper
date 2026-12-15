@@ -27,7 +27,7 @@ use @vesper/prism-h3::server::{
 use @vesper/prism-h3::control::uni_contains;
 use @vesper/prism-h3::session::{
     wt_can_open, wt_can_write, wt_finish_prepare, wt_on_read_fin, wt_on_write_reset, wt_read_pre,
-    wt_register_opened
+    wt_register_opened, on_quic_datagram
 };
 use @vesper/prism-h3::int::word;
 
@@ -85,15 +85,14 @@ fn ids(in src: ChunkSeq[u64]) -> ChunkSeq[u64] {
     result
 }
 
-fn ready(inout d: Driver, inout c: ConnCore) -> bool eff [Fail[ConnectionError]] {
+pub fn ready(inout d: Driver, inout c: ConnCore) -> bool eff [Fail[ConnectionError]] {
     if d.io.server != c.server {
         Fail::raise(ConnectionError::Transport(TransportError::Closed));
     }
     while c.has_local == false {
         match warp_open(inout d.io, true) {
             Result::Ok(id) => {
-                // Warp streams use the capsule path for HTTP Datagrams.
-                let _ = core_open_local_push(inout c, id, false);
+                let _ = core_open_local_push(inout c, id, d.io.local_datagram != 0);
             },
             Result::Err(TransportError::NotReady) => return false,
             Result::Err(e) => Fail::raise(ConnectionError::Transport(e)),
@@ -159,6 +158,26 @@ fn flush(inout d: Driver, inout c: ConnCore, inout dst: Slice[u8]) -> u64 {
     at +% warp_control(inout d.io, inout dst[at..end])
 }
 
+fn receive_datagrams(inout t: WarpTransport, inout c: ConnCore) eff [Fail[ConnectionError]] {
+    c.sess.stats.datagrams_dropped = c.sess.stats.datagrams_dropped +% t.dropped;
+    t.dropped = 0;
+    for i in 0..t.datagrams.len() {
+        let data = match t.datagrams.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => break,
+        };
+        checked(on_quic_datagram(
+            inout c.sess,
+            inout c.pool,
+            inout c.sev,
+            c.sent_settings,
+            in t.contents[data.start..data.start +% data.len]
+        ));
+    }
+    t.datagrams.clear();
+    t.contents.clear();
+}
+
 fn receive_server(inout d: Driver, inout s: ServerCore) eff [Fail[ConnectionError]] {
     if ready(inout d, inout s.conn) == false {
         return;
@@ -215,6 +234,7 @@ fn receive_server(inout d: Driver, inout s: ServerCore) eff [Fail[ConnectionErro
             }
         }
     }
+    receive_datagrams(inout d.io, inout s.conn);
     if s.budget_blocked {
         s.budget_blocked = false;
         server_relieve_budget(inout s, inout d.dec);
@@ -310,6 +330,7 @@ fn receive_client(inout d: Driver, inout c: ClientCore) eff [Fail[ConnectionErro
             }
         }
     }
+    receive_datagrams(inout d.io, inout c.conn);
 }
 
 pub fn warp_client_poll(inout d: Driver, inout c: ClientCore, inout dst: Slice[u8]) -> u64 {
