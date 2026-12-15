@@ -17,6 +17,15 @@ theorem read_mask (x : UInt64) : byte_info x = byte_info (x &&& 255) := by
     rw [UInt64.and_assoc, UInt64.and_self]
   rw [mask]
 
+def lowerClass : UInt8 := 3
+def lowerByte (n : Nat) : Bool :=
+  ('a'.toNat ≤ n && n ≤ 'z'.toNat) || n == '_'.toNat
+
+def byteClass (x : UInt64) := UInt8.ofInt ((byte_info x).toNat : Int)
+
+theorem lower_class_cover : (List.range UInt8.size).all (fun n =>
+    (byteClass n.toUInt64 == lowerClass) == lowerByte n) := by decide
+
 end PackedPunctuation
 
 theorem field_exact (w : UInt64) (i : UInt32) (small : i.toNat < 64) :
