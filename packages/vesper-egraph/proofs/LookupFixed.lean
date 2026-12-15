@@ -124,30 +124,33 @@ theorem fixed_source (b : Array UInt8) (p : UInt64) (other : UInt8 × UInt64)
   · rw [(bom_bytes b fits).2.mpr h]
     simp [readIR, sourceChoice, h, (bom_bytes b fits).2.mpr h]
 
-def fixedRead (r : LexerRun) (base : Reader) (n : Nat) : ScanInput := fun p v =>
-  some (fixedIR r.src p v
+abbrev Recognizer := Array UInt8 → UInt64 → UInt8 × UInt64 →
+  UInt64 → UInt64 → Option (UInt64 × UInt8 × UInt64)
+
+def recognizerRead (select : Recognizer) (r : LexerRun) (base : Reader) (n : Nat) : ScanInput := fun p v =>
+  some (select r.src p v
     (openW (openR (readLoop base n)) r.src p scanWidth)
     (openB (openW (openR (readLoop base n))) r.src))
 
-noncomputable def fixedFuel (r : LexerRun) (n : Nat) : ScanInput := fun p v => do
+noncomputable def recognizerFuel (select : Recognizer) (r : LexerRun) (n : Nat) : ScanInput := fun p v => do
   let header ← «shebang_offset$fuel» n r.src
   if p ≥ r.src.size.toUInt64 then pure none else
     let x ← «word_at$fuel» n r.src p scanWidth
-    pure (fixedIR r.src p v x header)
+    pure (select r.src p v x header)
 
-theorem fixed_observed (r : LexerRun) (base : Reader) (p : UInt64) (v : UInt8 × UInt64)
+theorem recognizer_observed (select : Recognizer) (r : LexerRun) (base : Reader) (p : UInt64) (v : UInt8 × UInt64)
+    (stops : ∀ x h, p ≥ r.src.size.toUInt64 → select r.src p v x h = none)
     (fits : r.src.size < 2^32) :
-    let choice := readIR r.src p (sourceChoice r.src p v)
-    Settles (fun n => fixedRead r base n p v) choice ∧
-    Settles (fun n => fixedFuel r n p v) choice := by
+    let choice := select r.src p v (packed r.src p.toNat 8) (bom r.src)
+    Settles (fun n => recognizerRead select r base n p v) choice ∧
+    Settles (fun n => recognizerFuel select r n p v) choice := by
   dsimp only
-  rw [← fixed_source _ _ _ fits]
   obtain ⟨⟨a, actual⟩, ⟨h, header⟩⟩ := header_exact base r.src
   by_cases stop : p ≥ r.src.size.toUInt64
   · refine ⟨⟨0, fun _ _ => ?_⟩, ⟨h, ?_⟩⟩
-    · simp [fixedRead, fixedIR, stop]
+    · simp [recognizerRead, fun x h => stops x h stop]
     · intro n bound
-      simp [fixedFuel, header n bound, stop, fixedIR]
+      simp [recognizerFuel, header n bound, stop, fun x h => stops x h stop]
   have small : p.toNat + 8 ≤ 2^64 := by
     change ¬ r.src.size.toUInt64 ≤ p at stop
     rw [UInt64.le_iff_toNat_le] at stop
@@ -156,10 +159,22 @@ theorem fixed_observed (r : LexerRun) (base : Reader) (p : UInt64) (v : UInt8 ×
   obtain ⟨⟨j, word⟩, ⟨f, fuel⟩⟩ := read_eight base r.src p small
   refine ⟨⟨max a j, ?_⟩, ⟨max h f, ?_⟩⟩
   · intro n bound
-    simp only [fixedRead, scanWidth, Option.some.inj (word n (by omega)),
+    simp only [recognizerRead, scanWidth, Option.some.inj (word n (by omega)),
       Option.some.inj (actual n (by omega))]
   · intro n bound
-    simp [fixedFuel, scanWidth, header n (by omega), stop, fuel n (by omega)]
+    simp [recognizerFuel, scanWidth, header n (by omega), stop, fuel n (by omega)]
+
+def fixedRead := recognizerRead fixedIR
+noncomputable def fixedFuel := recognizerFuel fixedIR
+
+theorem fixed_observed (r : LexerRun) (base : Reader) (p : UInt64) (v : UInt8 × UInt64)
+    (fits : r.src.size < 2^32) :
+    let choice := readIR r.src p (sourceChoice r.src p v)
+    Settles (fun n => fixedRead r base n p v) choice ∧
+    Settles (fun n => fixedFuel r n p v) choice := by
+  dsimp only
+  rw [← fixed_source _ _ _ fits]
+  exact recognizer_observed fixedIR r base p v (fun _ _ stop => by simp [fixedIR, stop]) fits
 
 def fixedRun (r : LexerRun) : LexerRun :=
   { r with other := fun t p => sourceChoice r.src p (r.other t p) }

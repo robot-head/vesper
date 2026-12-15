@@ -9639,7 +9639,34 @@ fn stage2_lexer_entry_profiles_and_preflight() {
     const PROBE: &str = r##"
 use @vesper/front::diag::{diags_new};
 use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_start, token_end};
-use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_coalesce, k_require_some, k_question, k_bang};
+use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_shebang, k_coalesce, k_require_some, k_question, k_bang};
+
+fn shebang_lines() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(35);
+    src.push(33);
+    src.push(120);
+    src.push(13);
+    src.push(10);
+    let marked = lex(in src.as_slice(), inout d);
+    let short = "#!".as_bytes();
+    let bare = lex_raw(in short, inout d);
+    let line = "#!??\n!".as_bytes();
+    let skipped = lex(in line, inout d);
+    let late = "!#!".as_bytes();
+    let mut e = diags_new();
+    let ordinary = lex(in late, inout e);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_kind(in marked, 1) == k_shebang()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 6
+        && token_kind(in bare, 0) == k_shebang() && token_end(in bare, 0) == 2
+        && token_kind(in bare, 1) == k_eof() && token_kind(in skipped, 0) == k_shebang()
+        && token_end(in skipped, 0) == 4 && token_kind(in ordinary, 1) != k_shebang()
+}
 
 fn fixed_tokens() -> bool {
     let mut d = diags_new();
@@ -9676,7 +9703,7 @@ pub fn main() -> u64 {
     let bytes = hard_source_bytes();
     let rows = hard_tokens();
     let errors = hard_diagnostics();
-    if !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+    if !shebang_lines() || !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
         || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
         || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
         return 0;
