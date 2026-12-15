@@ -143,6 +143,16 @@ resumed handshakes, dropping the first packet of the second ClientHello.
 The reverse exchange checks the Vesper server's `channel_group` policy
 against a Quinn client, dropping the first HelloRetryRequest.
 
+Each stream may stage up to one packet of application bytes. A blocked
+write returns zero so the application can drain and retry. Priorities
+apply to staged bytes, including changes made after writing. Within
+one urgency level the sender drains non-incremental streams by ID and
+round-robins incremental streams. The endpoint releases a stream slot
+after the receive side has finished and its reliable data and FIN or
+RESET_STREAM have been acknowledged. The differential test in
+`tests/warp_prism.rs` compares scheduling against Warp's `StreamSet`
+and checks retirement after a lost FIN.
+
 For server address validation, call `binding::admit_initial` on the
 first complete UDP datagram. Supply a dedicated 32-byte random key,
 source IP octets, source port, monotonic time and the Retry and NEW_TOKEN

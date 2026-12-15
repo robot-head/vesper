@@ -6,7 +6,7 @@ use @vesper/prism-h3::core::{
     FLUSH_STATUS_BLOCKED, FLUSH_STATUS_CLOSED, FLUSH_STATUS_OK, FLUSH_STATUS_RESET,
     FLUSH_STATUS_UNKNOWN
 };
-use @vesper/prism-h3::priority::MAX_URGENCY;
+use @vesper/prism-h3::priority::{MAX_URGENCY, priority_default};
 use @vesper/prism-h3::int::{byte, min64, word};
 use @vesper/prism-h3::pool::{
     CMD_CLOSE, CMD_FINISH, CMD_RESET, CMD_SET_PRIORITY, CMD_STOP_SENDING, cmd_clear
@@ -53,6 +53,9 @@ copy struct Stream {
     advertised: u64,
     flags: RecvFlags,
     reset_code: u64,
+    requested_stop: bool,
+    pending: u64,
+    unacked: u64,
     sent: u64,
     credit: u64,
     fin: bool,
@@ -68,6 +71,10 @@ pub struct WarpTransport {
     slots: u64,
     local_budget: u64,
     streams: ChunkSeq[Stream],
+    pending_data: ChunkSeq[u8],
+    frame_limit: u64,
+    rotate: u64,
+    track_delivery: bool,
     data: ChunkSeq[u8],
     have: ChunkSeq[u64],
     highest: u64,
@@ -167,6 +174,10 @@ pub fn transport(
         slots,
         local_budget: slots -% local.initial_max_streams_uni -% local.initial_max_streams_bidi,
         streams: ChunkSeq::new[Stream](),
+        pending_data: ChunkSeq::new[u8](),
+        frame_limit: 0,
+        rotate: 0,
+        track_delivery: false,
         data: ChunkSeq::new[u8](),
         have: ChunkSeq::new[u64](),
         highest: 0,
@@ -257,7 +268,8 @@ fn add(inout t: WarpTransport, id: u64) -> bool {
         if owned {
             own_slots = own_slots +% 1;
         }
-        if old.retired && local == owned && (local || is_uni(old.id) == uni) {
+        let reusable = old.retired || (local && t.track_delivery && complete(in t, old));
+        if reusable && local == owned && (local || is_uni(old.id) == uni) {
             slot = i;
             if old.storage != 0 {
                 storage = old.storage;
@@ -296,10 +308,13 @@ fn add(inout t: WarpTransport, id: u64) -> bool {
         },
         sent: 0,
         reset_code: 0,
+        requested_stop: false,
+        pending: 0,
+        unacked: 0,
         credit: stream_send_credit(t.peer, local, uni),
         fin: false,
         stop: Option::None,
-        urgency: 0,
+        urgency: priority_default().urgency,
         incremental: false
     };
     if slot == t.streams.len() {
@@ -348,7 +363,7 @@ fn find(in t: WarpTransport, id: u64) -> u64 {
     for i in 0..t.streams.len() {
         match t.streams.try_get(i) {
             Option::Some(s) => {
-                if s.id == id {
+                if s.id == id && !s.retired && (!t.track_delivery || !complete(in t, s)) {
                     return i;
                 }
             },
@@ -466,14 +481,22 @@ fn ingest(
 fn stop(inout t: WarpTransport, i: u64, code: u64) {
     match t.streams.try_get(i) {
         Option::Some(s) => {
-            if s.stop == Option::None {
+            if !s.retired && s.stop == Option::None {
                 let mut v = s;
+                // Buffered bytes never sent to the peer do not count
+                // towards the RESET_STREAM final size or MAX_DATA.
+                v.sent = v.sent -% s.pending;
+                t.sent = t.sent -% s.pending;
+                v.pending = 0;
+                if t.track_delivery {
+                    v.unacked = v.unacked +% 1;
+                }
                 v.stop = Option::Some(code);
                 t.streams.try_set(i, v);
                 t.control.push(FrameW::ResetStream {
                     stream_id: s.id,
                     error_code: code,
-                    final_size: s.sent
+                    final_size: v.sent
                 });
             }
         },
@@ -668,6 +691,27 @@ pub fn warp_write(
     in data: Slice[u8],
     inout dst: Slice[u8]
 ) -> Write {
+    write_frame(inout t, id, in data, inout dst, false)
+}
+
+// Keep at most one frame per stream until a packet can be sent. The
+// application may reprioritize any queued stream before the next poll.
+pub fn warp_stage(
+    inout t: WarpTransport,
+    id: u64,
+    in data: Slice[u8],
+    inout scratch: Slice[u8]
+) -> Write {
+    write_frame(inout t, id, in data, inout scratch, true)
+}
+
+fn write_frame(
+    inout t: WarpTransport,
+    id: u64,
+    in data: Slice[u8],
+    inout dst: Slice[u8],
+    queued: bool
+) -> Write {
     if t.closed != Option::None {
         return blocked(FLUSH_STATUS_CLOSED, 0);
     }
@@ -680,8 +724,11 @@ pub fn warp_write(
         Option::Some(code) => return blocked(FLUSH_STATUS_RESET, code),
         Option::None => {},
     }
-    if s.fin || (is_uni(id) && !ours(in t, id)) {
+    if s.retired || s.fin || (is_uni(id) && !ours(in t, id)) {
         return blocked(FLUSH_STATUS_UNKNOWN, 0);
+    }
+    if s.pending != 0 {
+        return blocked(FLUSH_STATUS_BLOCKED, 0);
     }
     let limit = min64(s.credit -% s.sent, t.peer.initial_max_data -% t.sent);
     let mut n = min64(data.len(), min64(dst.len(), limit));
@@ -694,6 +741,24 @@ pub fn warp_write(
     }
     if n == 0 {
         return blocked(FLUSH_STATUS_BLOCKED, 0);
+    }
+    if queued {
+        let slots = t.slots;
+        let budget = if slots == 0 { 0 } else { VARINT_MAX / slots };
+        if (t.frame_limit != 0 && t.frame_limit != dst.len()) || dst.len() > budget {
+            return blocked(FLUSH_STATUS_BLOCKED, 0);
+        }
+        t.frame_limit = dst.len();
+        let start = i *% t.frame_limit;
+        if start +% n > t.pending_data.len() {
+            t.pending_data.resize(start +% n, 0);
+        }
+        copy_bytes(inout t.pending_data[start..start +% n], in data[0..n]);
+        s.pending = n;
+        s.sent = s.sent +% n;
+        t.sent = t.sent +% n;
+        t.streams.try_set(i, s);
+        return Write { status: FLUSH_STATUS_OK, len: n, code: 0, used: 0 };
     }
     let header = handle Fail[FrameErr] in {
         frame_encode_stream_header(inout dst, id, s.sent, n, false)
@@ -711,6 +776,63 @@ pub fn warp_write(
     Write { status: FLUSH_STATUS_OK, len: n, code: 0, used: header +% n }
 }
 
+fn before(candidate: Stream, current: Stream) -> bool {
+    if candidate.urgency != current.urgency {
+        return candidate.urgency < current.urgency;
+    }
+    if candidate.incremental != current.incremental {
+        return !candidate.incremental;
+    }
+    ! candidate.incremental && candidate.id < current.id
+}
+
+// Match Warp's RFC 9218 scheduler. Prefer lower urgency, then the
+// lowest non-incremental ID, then the next incremental slot.
+pub fn warp_scheduled(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 eff [Fail[FrameErr]] {
+    let count = t.streams.len();
+    if count == 0 {
+        return 0;
+    }
+    let mut best = count;
+    for k in 0..count {
+        let i = (t.rotate +% k) % count;
+        let s = match t.streams.try_get(i) {
+            Option::Some(v) => v,
+            Option::None => continue,
+        };
+        if s.pending != 0 {
+            let better = match t.streams.try_get(best) {
+                Option::Some(current) => before(s, current),
+                Option::None => true,
+            };
+            if better {
+                best = i;
+            }
+        }
+    }
+    let mut s = match t.streams.try_get(best) {
+        Option::Some(v) => v,
+        Option::None => return 0,
+    };
+    let n = s.pending;
+    let off = s.sent -% n;
+    if frame_stream_header_len(s.id, off, n) +% n > dst.len() {
+        return 0;
+    }
+    let header = frame_encode_stream_header(inout dst, s.id, off, n, s.fin);
+    let start = t.frame_limit *% best;
+    copy_bytes(inout dst[header..header +% n], in t.pending_data[start..start +% n]);
+    if s.incremental {
+        t.rotate = (best +% 1) % count;
+    }
+    s.pending = 0;
+    if t.track_delivery {
+        s.unacked = s.unacked +% 1;
+    }
+    t.streams.try_set(best, s);
+    header +% n
+}
+
 pub fn warp_finish(inout t: WarpTransport, id: u64) {
     let i = find(in t, id);
     match t.streams.try_get(i) {
@@ -718,7 +840,13 @@ pub fn warp_finish(inout t: WarpTransport, id: u64) {
             if !v.fin && v.stop == Option::None && (!is_uni(id) || ours(in t, id)) {
                 let mut s = v;
                 s.fin = true;
+                if s.pending == 0 && t.track_delivery {
+                    s.unacked = s.unacked +% 1;
+                }
                 t.streams.try_set(i, s);
+                if s.pending != 0 {
+                    return;
+                }
                 t.control.push(FrameW::Stream {
                     stream_id: id,
                     offset: s.sent,
@@ -761,7 +889,16 @@ pub fn warp_reset(inout t: WarpTransport, id: u64, code: u64) {
 }
 
 pub fn warp_stop(inout t: WarpTransport, id: u64, code: u64) {
-    t.control.push(FrameW::StopSending { stream_id: id, error_code: code });
+    let i = find(in t, id);
+    let mut s = match t.streams.try_get(i) {
+        Option::Some(v) => v,
+        Option::None => return,
+    };
+    if !s.retired && !s.requested_stop && !s.flags.reset && !s.flags.all_read {
+        s.requested_stop = true;
+        t.streams.try_set(i, s);
+        t.control.push(FrameW::StopSending { stream_id: id, error_code: code });
+    }
 }
 
 pub fn warp_priority(inout t: WarpTransport, id: u64, urgency: u8, incremental: bool) {
@@ -825,16 +962,43 @@ fn grant(consumed: u64, window: u64, advertised: u64) -> u64 {
     }
 }
 
-// Retire only after the application consumed the receive terminal
-// state and every pending FIN/RESET was serialized into a reliable
-// packet. MAX_STREAMS uses the cumulative count, never a recycled ID.
+// A mux slot is released only once even if several packets carried its
+// bytes. Count data and FIN/RESET deliveries, including retransmissions,
+// against the stream that originally queued them.
+pub fn warp_ack(inout t: WarpTransport, in payload: Slice[u8]) eff [Fail[FrameErr]] {
+    let mut at: u64 = 0;
+    while at < payload.len() {
+        let frame = frame_parse_at(in payload, at, PktType::OneRtt);
+        at = frame.end;
+        let id = match frame.f {
+            FrameW::Stream { stream_id, .. } => stream_id,
+            FrameW::ResetStream { stream_id, .. } => stream_id,
+            _ => continue,
+        };
+        let i = find(in t, id);
+        match t.streams.try_get(i) {
+            Option::Some(v) => {
+                if v.unacked != 0 {
+                    let mut s = v;
+                    s.unacked = s.unacked -% 1;
+                    t.streams.try_set(i, s);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// Retire only after the application consumes the receive terminal
+// state. The packet endpoint also waits for data and terminal ACKs.
+// MAX_STREAMS uses the cumulative count, never a recycled ID.
 fn complete(in t: WarpTransport, s: Stream) -> bool {
     let local = ours(in t, s.id);
     let uni = is_uni(s.id);
     let received = (uni && local) || s.flags.all_read || s.flags.reset_read;
     let sent = (uni && !local) || s.fin || s.stop != Option::None;
     let accepted = if uni { t.accepted_uni } else { t.accepted_bidi };
-    received && sent && (local || s.id / STRIDE < accepted)
+    s.unacked == 0 && s.pending == 0 && received && sent && (local || s.id / STRIDE < accepted)
 }
 
 fn replenish(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 {

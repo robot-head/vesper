@@ -62,8 +62,8 @@ use @vesper/prism-h3-warp::{
 use @vesper/prism-h3-warp::protected::PacketIo;
 use @vesper/prism-h3-warp::streams::{
     WarpTransport, WarpError, authenticated_streams, warp_open, warp_accept, warp_control,
-    warp_read, warp_write, warp_finish_checked, warp_receive, warp_known, warp_reset, warp_stop,
-    warp_priority
+    warp_read, warp_stage, warp_scheduled, warp_ack, warp_finish_checked, warp_receive, warp_known,
+    warp_reset, warp_stop, warp_priority
 };
 
 pub const ORIGINAL_PATH: u64 = 0;
@@ -115,6 +115,7 @@ pub fn endpoint_attach(
     let p = params_decode(in local, state.server);
     let mut streams = authenticated_streams(in state, local_credit(p), config.slots);
     streams.local_datagram = p.max_datagram_frame_size;
+    streams.track_delivery = true;
     let delay = p.max_ack_delay_ms *% NS_PER_MS;
     let exp = wrapping_u8(p.ack_delay_exponent);
     let mut io = if state.phase == Phase::Confirmed {
@@ -247,6 +248,13 @@ pub fn endpoint_receive_from(
         )
     };
     e.io.destination = route_destination(in e.route);
+    for i in 0..e.io.path.delivered.len() {
+        match e.io.path.delivered.try_get(i) {
+            Option::Some(span) =>
+                warp_ack(inout e.streams, in e.io.path.data[span.start..span.start +% span.len]),
+            Option::None => break,
+        }
+    }
     if tls.phase == Phase::Confirmed {
         tls.opened_stream = true;
         e.confirmed = true;
@@ -336,7 +344,10 @@ fn application_send(
     if mux_connected(inout e.io.path, now_ns) && endpoint_ready(in e) {
         let cap = mux_capacity(in e.io.path);
         if cap > 0 {
-            let n = warp_control(inout e.streams, inout e.io.frames[0..cap]);
+            let mut n = warp_control(inout e.streams, inout e.io.frames[0..cap]);
+            if n == 0 {
+                n = warp_scheduled(inout e.streams, inout e.io.frames[0..cap]);
+            }
             enqueue(inout e, n);
         }
     }
@@ -397,8 +408,8 @@ pub fn endpoint_write(
     in data: Slice[u8]
 ) -> u64 eff [Fail[TransportError]] {
     require_ready(in e);
-    let cap = mux_capacity(in e.io.path);
-    let w = warp_write(inout e.streams, id, in data, inout e.io.frames[0..cap]);
+    let cap = e.io.path.limit;
+    let w = warp_stage(inout e.streams, id, in data, inout e.io.frames[0..cap]);
     if w.status == FLUSH_STATUS_BLOCKED {
         return 0;
     }
@@ -410,16 +421,6 @@ pub fn endpoint_write(
     }
     if w.status != FLUSH_STATUS_OK {
         Fail::raise(TransportError::UnknownStream);
-    }
-    let ok = handle Fail[FrameErr] in {
-        enqueue(inout e, w.used);
-        true
-    } with {
-        return value => value,
-        raise(_, _) => false,
-    };
-    if !ok {
-        Fail::raise(TransportError::Closed);
     }
     w.len
 }
