@@ -351,3 +351,92 @@ theorem module_invariant (P : Ast → Prop)
     exact ⟨eq.trans result, start⟩
 
 end Vesper.ArenaCorrespondence
+
+namespace Vesper.ArenaCorrespondence
+open HandlerGrades
+
+variable (p : Pass) (a : Ast) (c : Bool)
+
+theorem drive_prefix (xs ys : List RowVisit) (fits : FitsAst a) :
+    FitsAst (drive p xs a c).2 ∧
+    drive p (xs ++ ys) a c = drive p ys (drive p xs a c).2 (drive p xs a c).1 := by
+  induction xs generalizing a c with
+  | nil => exact ⟨fits, rfl⟩
+  | cons x xs ih =>
+    exact ih _ _ (attempt_result p a x.2 fits).1
+
+def LinkedAttempt (body : UInt32) (caller : Caller) (cont : Nat → Program) : Prop :=
+    ∃ id r b, tail_at a.exprs.items a.lists.items p.syn body = some id ∧
+      interner_request a p.k p.rows p.syn p.keys id = some r ∧ p.propose r = some b ∧
+      (let after := (p.step a body).2
+       let h := node_at after.exprs.items id
+       stage_result after.exprs.items after.lits.items p.rows after.lists.items p.syn after.names.starts
+         after.names.text.toUTF8.data («Interner::len» after.names) h.c h.d p.k.unary p.k.integer =
+           some (b.address, b.next)) ∧
+      callLinked r.cursor r.bytes r.limit r.alignment caller =
+        some (some (b.address, b.next, b.work)) ∧
+      b.address.toNat % r.alignment.toNat = 0 ∧ b.work.toNat = b.next.toNat - r.cursor.toNat ∧
+      extract (arena r.limit.toNat) (dispatch r cont) (finish (arena r.limit.toNat))
+        r.cursor.toNat = execute r b cont ∧
+      b.work = r.bytes ∧ b.handler = r.handler ∧ b.token = r.token
+
+theorem attempt_linked (body : UInt32) (fits : FitsAst a) (tag : p.keys.handle ≠ 0)
+    (caller : Caller) (cont : Nat → Program) (hit : (p.step a body).1 = true) :
+    LinkedAttempt p a body caller cont := by
+  unfold LinkedAttempt
+  rw [attempt_exact] at hit
+  split at hit
+  · contradiction
+  · rename_i id tail
+    split at hit
+    · contradiction
+    · rename_i r request
+      split at hit
+      · contradiction
+      · rename_i b chosen
+        have step : p.step a body = publish_body a p.k p.rows p.syn p.keys body b := by
+          rw [attempt_exact, tail]
+          simp only [request, chosen]
+        have write : publish_body a p.k p.rows p.syn p.keys body b = (true, (p.step a body).2) :=
+          Prod.ext hit (by rw [step])
+        have h := publish_rewrite a p.k p.rows p.syn p.keys body b _ fits.1 tag write caller cont
+            (fun _ => 0) (fun _ _ => ()) () ()
+        obtain ⟨j, q, tj, sel, reads, reply, align, work, run,
+          _, _, _, _, _, _, _, _, _, charge, handler, token⟩ := h
+        rw [tail] at tj
+        cases tj
+        rw [request] at sel
+        cases sel
+        exact ⟨id, r, b, tail, request, chosen, reads, reply, align, work, run, charge, handler, token⟩
+
+/-- The prefix selects the current AST, including every earlier successful
+publication. The suffix starts from the precise state verified here. -/
+theorem module_linked (fit : a.m_items.size < 2^64) (fits : FitsAst a)
+    (tag : p.keys.handle ≠ 0) :
+    ∃ xs need, xs.Pairwise (fun x y : RowVisit => x.1 < y.1) ∧
+      (∀ j b, (j, b) ∈ xs ↔ Eligible (p.read a) j b) ∧
+      ∀ n answer, «rewrite_module$fuel» (m := Option) n a p.k p.rows p.syn p.keys p.tag p.propose =
+        some answer →
+        need ≤ n ∧ Executed p a.m_items.size.toUInt64 0 xs a false answer ∧
+        ∀ pre post j body, xs = pre ++ (j, body) :: post →
+          let before := drive p pre a false
+          let event := p.step before.2 body
+          answer = drive p post event.2 (event.1 || before.1) ∧
+          (event.1 = false → event.2 = before.2) ∧
+          (event.1 = true → ∀ caller cont, LinkedAttempt p before.2 body caller cont) := by
+  obtain ⟨xs, cost, order, all, _, _, runs⟩ := module_execution p a fit
+  refine ⟨xs, cost, order, all, ?_⟩
+  intro n answer ok
+  obtain ⟨enough, run⟩ := (runs n answer).mp ok
+  refine ⟨enough, run, ?_⟩
+  intro pre post j body split
+  obtain ⟨width, frame⟩ := drive_prefix p a false pre ((j, body) :: post) fits
+  have eq := (execution_trace p a false run).2
+  rw [split, frame] at eq
+  refine ⟨eq, ?_, fun hit caller cont => attempt_linked p _ body width tag caller cont hit⟩
+  intro miss
+  have result := (attempt_result p _ body width).2
+  rw [miss] at result
+  exact result
+
+end Vesper.ArenaCorrespondence
