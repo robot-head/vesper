@@ -1,85 +1,17 @@
 //! Exercise the public Transport through real loopback datagrams. Vesper
 //! schedules the protected flights. This fixture drops three first sends.
-use std::{net::UdpSocket, time::Duration};
+#[path = "wire.rs"]
+mod wire;
 use vesper_prism_h3::{
-    endpoint::{Cipher, EndpointConfig, ScheduledTransport, binding as tls},
+    endpoint::{Cipher, ScheduledTransport, binding as tls},
     transport::{Transport, TransportError},
 };
+use wire::*;
 
 const SERVER_CERT: &[u8] = include_bytes!("../fixtures/server.der");
 const SERVER_KEY: &[u8] = include_bytes!("../fixtures/server.key.der");
 const TEST_CA: &[u8] = include_bytes!("../fixtures/test-ca.der");
 const NOW_SECS: u64 = 1_893_456_000;
-const NAME: &[u8] = b"warp.test";
-const ALPN: &[u8] = b"h3";
-const ORIGINAL: &[u8] = b"original";
-const CLIENT: &[u8] = b"client01";
-const SERVER: &[u8] = b"server01";
-const MTU: usize = 1200;
-const MS: u64 = 1_000_000;
-const STREAM_LIMIT: u64 = 16;
-const HISTORY: u64 = 64;
-const PKT_QUEUE: usize = HISTORY as usize;
-const WINDOW: u64 = 1024;
-
-fn params(scid: &[u8], server: bool) -> Vec<u8> {
-    use tls::repr::vesper__warp_2tls__params__ParamSpan as Span;
-    let mut p = tls::params_default();
-    p.initial_source_connection_id = Span {
-        present: vesper_port_abi::Word::new(true),
-        start: 0,
-        len: scid.len() as u64,
-    };
-    let mut source = scid.to_vec();
-    if server {
-        p.original_destination_connection_id = Span {
-            present: vesper_port_abi::Word::new(true),
-            start: scid.len() as u64,
-            len: ORIGINAL.len() as u64,
-        };
-        source.extend(ORIGINAL);
-    }
-    p.initial_max_streams_bidi = STREAM_LIMIT;
-    p.initial_max_streams_uni = STREAM_LIMIT;
-    p.initial_max_stream_data_bidi_local = WINDOW;
-    p.initial_max_stream_data_bidi_remote = WINDOW;
-    p.initial_max_stream_data_uni = WINDOW;
-    p.initial_max_data = WINDOW * STREAM_LIMIT;
-    p.max_datagram_frame_size = MTU as u64;
-    tls::params_encode(&p, &source, server).unwrap()
-}
-
-const LOOPBACK: &str = "127.0.0.1:0";
-const TIMEOUT: Duration = Duration::from_secs(2);
-const RTT_NS: u64 = 10 * MS;
-
-struct Wire {
-    a: UdpSocket,
-    b: UdpSocket,
-}
-
-impl Wire {
-    fn new() -> Self {
-        let a = UdpSocket::bind(LOOPBACK).unwrap();
-        let b = UdpSocket::bind(LOOPBACK).unwrap();
-        for (socket, peer) in [(&a, &b), (&b, &a)] {
-            socket.connect(peer.local_addr().unwrap()).unwrap();
-            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
-        }
-        Self { a, b }
-    }
-
-    fn transfer(&self, buf: &mut [u8], to_server: bool) {
-        let (tx, rx) = if to_server {
-            (&self.a, &self.b)
-        } else {
-            (&self.b, &self.a)
-        };
-        assert_eq!(tx.send(buf).unwrap(), buf.len());
-        buf.fill(0);
-        assert_eq!(rx.recv(buf).unwrap(), buf.len());
-    }
-}
 
 fn drop_flight(from: &mut tls::Channel, keys: &tls::QuicTls, now: u64) -> u64 {
     let mut packet = [0; MTU];
@@ -166,14 +98,7 @@ impl Pair {
         assert_eq!(left.as_ref().progress(), tls::Progress::AttachApplication);
         assert_eq!(left.as_ref().peer().to_vec(), SERVER);
         assert_eq!(right.as_ref().peer().to_vec(), CLIENT);
-        let config = EndpointConfig {
-            slots: STREAM_LIMIT * 4,
-            history: HISTORY,
-            mtu: MTU as u64,
-            initial_rtt_ns: RTT_NS,
-            retire_window_ns: 100 * MS,
-            key_id: 1,
-        };
+        let config = config();
         let mut client =
             ScheduledTransport::from_channel(client, left, &local, &config, initial).unwrap();
         assert_eq!(client.open_bidi(), Err(TransportError::NotReady));
