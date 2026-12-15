@@ -324,6 +324,91 @@ theorem installed_work (r : ArenaRequest) (b : ArenaBump) (address state : UInt6
   have work := (selected_clause r b one ok (fun _ _ => ()) ()).2
   simpa only [work] using prelude_fusion r b ok k
 
+-- Follow expression edges from the clause roots. The expression store
+-- need not be injective, acyclic or even well typed.
+def treePattern (node : UInt32 → ArenaNode) (s : ArenaSites) : ArenaPattern :=
+  let guard := node (node s.test).b
+  let update := node s.update
+  ⟨s.label, (node (node s.field).a).a, (node s.field).b, s.clause,
+    s.amount, s.position, s.continuation, s.le, s.add, (node s.test).a,
+    guard.a, (node guard.b).a, (node guard.c).a, (node (node s.resume).a).a,
+    (node s.answer).a, update.a, (node update.b).a, (node update.c).a⟩
+
+def Shapes (node : UInt32 → ArenaNode) (s : ArenaSites) : Prop :=
+  let guard := node (node s.test).b
+  let update := node s.update
+  (node s.test).kind = s.binary_kind ∧ guard.kind = s.binary_kind ∧
+  update.kind = s.binary_kind ∧ (node (node s.field).a).kind = s.name_kind ∧
+  (node guard.b).kind = s.name_kind ∧ (node guard.c).kind = s.name_kind ∧
+  (node (node s.resume).a).kind = s.name_kind ∧ (node s.answer).kind = s.name_kind ∧
+  (node update.b).kind = s.name_kind ∧ (node update.c).kind = s.name_kind
+
+theorem reader_exact (node : UInt32 → ArenaNode) (s : ArenaSites) :
+    (read_arena_clause node s).accepted = true ↔
+      Shapes node s ∧ Matches (treePattern node s) ∧
+      (read_arena_clause node s).limit = (node s.test).c := by
+  rw [← pattern_exact]
+  simp [Shapes, treePattern, read_arena_clause, Id.run, pure]
+  grind
+
+theorem installed_tree {α : Type} (node : UInt32 → ArenaNode) (s : ArenaSites)
+    (r : ArenaRequest) (b : ArenaBump) (address state : UInt64)
+    (accepted : (read_arena_clause node s).accepted = true)
+    (installed : check_arena_install r b address state = true)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) :
+    Shapes node s ∧ (read_arena_clause node s).limit = (node s.test).c ∧
+      sourceClause (treePattern node s) r env resume exhausted other = resume address state ∧
+      b.work = r.bytes ∧ b.handler = r.handler ∧ b.token = r.token := by
+  obtain ⟨shapes, matched, limit⟩ := (reader_exact node s).mp accepted
+  exact ⟨shapes, limit, installed_source _ r b address state ((pattern_exact _).mpr matched)
+    installed env resume exhausted other⟩
+
+abbrev NodeAt := UInt32 → ArenaNode
+abbrev LengthAt := UInt32 → UInt64
+abbrev EntryAt := UInt32 → UInt64 → UInt32
+
+def clauseRoots (node : NodeAt) (binding argument : EntryAt) (c : ArenaClause) : ArenaSites :=
+  let branch := node c.body
+  let call := (node branch.b).b
+  let args := (node call).c
+  ⟨c.label, c.field, c.name, binding c.pats 0, binding c.pats 1, binding c.pats 2,
+    c.le, c.add, branch.a, call, argument args 0, argument args 1, c.binary_kind, c.name_kind⟩
+
+def IsTail (node : NodeAt) (len : LengthAt) (binding argument : EntryAt)
+    (c : ArenaClause) : Prop :=
+  let branch := node c.body
+  let block := node branch.b
+  let call := node block.b
+  len c.pats = 3 ∧ binding c.pats 0 ≠ c.absent ∧ binding c.pats 1 ≠ c.absent ∧
+    binding c.pats 2 ≠ c.absent ∧ branch.kind = c.if_kind ∧ branch.c ≠ c.absent ∧
+    block.kind = c.block_kind ∧ len block.a = 0 ∧ block.d = c.absent ∧
+    block.b ≠ c.absent ∧ call.kind = c.call_kind ∧ len call.b = 0 ∧ len call.c = 2 ∧
+    argument call.c 0 ≠ c.absent ∧ argument call.c 1 ≠ c.absent
+
+theorem sites_exact (node : NodeAt) (len : LengthAt) (binding argument : EntryAt)
+    (c : ArenaClause) :
+    (arena_sites node len binding argument c).2 = true ↔
+      IsTail node len binding argument c ∧
+      (arena_sites node len binding argument c).1 = clauseRoots node binding argument c := by
+  simp [IsTail, clauseRoots, arena_sites, Id.run, pure]
+  grind
+
+theorem installed_clause {α : Type} (node : NodeAt) (len : LengthAt)
+    (binding argument : EntryAt) (c : ArenaClause) (r : ArenaRequest) (b : ArenaBump)
+    (address state : UInt64)
+    (valid : (arena_sites node len binding argument c).2 = true)
+    (accepted : (read_arena_clause node (arena_sites node len binding argument c).1).accepted = true)
+    (installed : check_arena_install r b address state = true)
+    (env : UInt32 → UInt64) (resume : UInt64 → UInt64 → α) (exhausted other : α) :
+    let roots := clauseRoots node binding argument c
+    IsTail node len binding argument c ∧ Shapes node roots ∧
+      (read_arena_clause node roots).limit = (node (node c.body).a).c ∧
+      sourceClause (treePattern node roots) r env resume exhausted other = resume address state ∧
+      b.work = r.bytes ∧ b.handler = r.handler ∧ b.token = r.token := by
+  obtain ⟨tail, eq⟩ := (sites_exact node len binding argument c).mp valid
+  rw [eq] at accepted
+  exact ⟨tail, installed_tree node _ r b address state accepted installed env resume exhausted other⟩
+
 -- A finite schedule may branch on every address returned so far. Its leaves
 -- can be arbitrary programs, including aborts and further handled requests.
 -- Only the selected path needs to fit. Compute the layout in Nat independently
