@@ -18,7 +18,7 @@ use @vesper/flux-client::{
     group_new, group_poll, group_join, group_joined, group_synced, group_heartbeat,
     group_heartbeat_ack, group_leave, Client, client_new, client_bootstrap, client_endpoint,
     client_candidates, client_connection, client_leader, client_partitions, client_found,
-    client_wait_leaders, client_retry
+    client_wait_leaders, client_retry, IndexError, source_index_open, source_committed
 };
 use @vesper/flux-wire::kafka_api::{
     req_create_topic, resp_create_topic, req_list_offsets, resp_list_offsets, req_delete_records,
@@ -60,6 +60,9 @@ pub copy enum ChannelError {
     },
     ChannelTls {
         error: TlsError
+    },
+    SourceIndexError {
+        error: IndexError
     }
 }
 
@@ -777,6 +780,33 @@ pub fn channel_delete_records(
         return value => value,
         raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
     }
+}
+
+// A durable source index can include complete epochs beyond the last
+// committed checkpoint. Only the caller's committed row authorizes release.
+pub fn channel_release_source(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    in bytes: Slice[u8],
+    in fingerprint: Slice[u8],
+    bindings: u64,
+    max_epochs: u64,
+    binding: u64,
+    committed: u64,
+    max_response: u64
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    let offset = handle Fail[IndexError] in {
+        let index = source_index_open(in bytes, in fingerprint, bindings, max_epochs);
+        let position = source_committed(in index, Option::Some(committed), binding);
+        position.offset
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::SourceIndexError { error }),
+    };
+    channel_delete_records(inout channel, in cid, in topic, partition, offset, max_response);
+    offset
 }
 
 // Separate the broker's response limit from the expanded record budget.

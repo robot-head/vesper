@@ -103,7 +103,10 @@ verification it deletes the prefix before the first transactional batch,
 checks both isolation levels with ListOffsets and reads the retained
 transactions again. A negative deletion offset fails locally without
 advancing the correlation ID. SCRAM-SHA-512 runs this check after restart.
-The production source still chooses the durable release point.
+The candidate reopens a synced two-epoch source index and releases only
+the checkpointed first epoch. Torn, missing and out-of-range positions
+fail before network I/O. Production integration still needs to supply the
+checkpoint and the corresponding topic and partition for each binding.
 
 ## Qualification still required
 
@@ -114,7 +117,7 @@ The 13 client tests and single live test are candidate checks. The 11 production
 | `tls_and_sasl_mechanisms`, `compression_interop`, `kafka_source_and_sink_round_trip_over_tls_and_scram` | Run full source and sink jobs using the Vesper client, including configuration, bootstrap and version negotiation, CA and hostname verification, invalid credentials, peer codec reads and timeout/error mapping. |
 | `flux_crash_and_restart_against_a_real_broker`, `broker_crash_and_restart` | Exercise real reconnects, coordinator migration, metadata refresh, retry deadlines and recovery of on-disk indices across process and broker restarts. |
 | `transactions_fence_zombies_and_delayed_requests`, `sink_progress_never_duplicates` | Verify producer fencing against another live incarnation, delayed requests, stable per-partition output progress, failure between output and offsets and publication replay from Quarry. |
-| `release_deletes_only_committed_records`, `malformed_records_gaps_and_index_recovery`, `malformed_records_go_to_the_dead_letter_topic` | Derive DeleteRecords boundaries from durable source progress. Replay bounded source epochs, CDC gaps and dead-letter publication under truncation and restart. |
+| `release_deletes_only_committed_records`, `malformed_records_gaps_and_index_recovery`, `malformed_records_go_to_the_dead_letter_topic` | Connect release to the production checkpoint and source bindings. Replay bounded source epochs, CDC gaps and dead-letter publication under truncation and restart. |
 | `consumer_group_rebalances_at_checkpoints` | Run multiple members through ownership transfer and checkpoint publication with both output and input progress in the same transaction. |
 
 The production host still owns durable I/O, Quarry transactions, source caching and job orchestration. Keep the Rust implementation, its dependencies and the existing fault-injection suites until the full differential and flip gates pass.
