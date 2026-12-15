@@ -1,5 +1,20 @@
 # Manuscript publication checks
 
+## Chapter 1 scalar plan producer (#7802)
+
+**Owner review requested** for the evidence matrix and both review records.
+Focused continuation extraction via
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+exercised 18 producer controls and both optimization settings. Replay
+checked 16 producer, copy and dispatch theorems, 65 required dependencies
+and 20,666 constants with only `propext`, `Classical.choice` and
+`Quot.sound`. The remaining assumptions include eligibility, symbol
+identities, record offsets, live operands and capacity.
+Native `vesper fmt --check` passed on both planner files. Stage 2
+`vesper lint FILE --json` reported partial coverage, zero denials and 103
+warnings in `packages/vesper-codegen-scalar/src/body.ves` and 31 in
+`packages/vesper-codegen-scalar/src/lib.ves`, outside the changed functions.
+
 ## Chapter 1 stored failure code (#7802)
 
 **Owner review requested** for the Typst matrix and review records.
