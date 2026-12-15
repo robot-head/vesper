@@ -303,20 +303,13 @@ impl Checkpoint {
         })
     }
     pub fn to_json(&self) -> Result<Vec<u8>, TufError> {
-        let mut roots_flat = Vec::new();
-        let mut root_lens = Vec::with_capacity(self.state.roots.len());
-        for root in &self.state.roots {
-            roots_flat.extend_from_slice(root);
-            root_lens.push(root.len() as u64);
-        }
-        let mut role_names_flat = Vec::new();
-        let mut role_name_lens = Vec::with_capacity(self.state.role_versions.len());
-        let mut role_versions = Vec::with_capacity(self.state.role_versions.len());
-        for (name, &ver) in &self.state.role_versions {
-            role_names_flat.extend_from_slice(name.as_bytes());
-            role_name_lens.push(name.len() as u64);
-            role_versions.push(ver);
-        }
+        let CheckpointColumns {
+            roots_flat,
+            root_lens,
+            role_names_flat,
+            role_name_lens,
+            role_versions,
+        } = CheckpointColumns::from(&self.state);
         Ok(binding::tuf_encode_checkpoint_json(
             u64::from(self.state.schema_version),
             self.state.timestamp_version,
@@ -391,21 +384,49 @@ fn fail<T>(s: impl Into<String>) -> Result<T, TufError> {
 fn hash(bytes: &[u8]) -> String {
     String::from_utf8(binding::tuf_sha256_hex(bytes)).unwrap_or_default()
 }
+// Shared ABI packing for the checkpoint codec, checksum and durable progress.
+struct CheckpointColumns {
+    roots_flat: Vec<u8>,
+    root_lens: Vec<u64>,
+    role_names_flat: Vec<u8>,
+    role_name_lens: Vec<u64>,
+    role_versions: Vec<u64>,
+}
+
+impl From<&State> for CheckpointColumns {
+    fn from(state: &State) -> Self {
+        let mut roots_flat = Vec::new();
+        let mut root_lens = Vec::with_capacity(state.roots.len());
+        for root in &state.roots {
+            roots_flat.extend_from_slice(root);
+            root_lens.push(root.len() as u64);
+        }
+        let mut role_names_flat = Vec::new();
+        let mut role_name_lens = Vec::with_capacity(state.role_versions.len());
+        let mut role_versions = Vec::with_capacity(state.role_versions.len());
+        for (name, &ver) in &state.role_versions {
+            role_names_flat.extend_from_slice(name.as_bytes());
+            role_name_lens.push(name.len() as u64);
+            role_versions.push(ver);
+        }
+        Self {
+            roots_flat,
+            root_lens,
+            role_names_flat,
+            role_name_lens,
+            role_versions,
+        }
+    }
+}
+
 fn state_checksum(state: &State) -> Result<String, TufError> {
-    let mut roots_flat = Vec::new();
-    let mut root_lens = Vec::with_capacity(state.roots.len());
-    for root in &state.roots {
-        roots_flat.extend_from_slice(root);
-        root_lens.push(root.len() as u64);
-    }
-    let mut role_names_flat = Vec::new();
-    let mut role_name_lens = Vec::with_capacity(state.role_versions.len());
-    let mut role_versions = Vec::with_capacity(state.role_versions.len());
-    for (name, &ver) in &state.role_versions {
-        role_names_flat.extend_from_slice(name.as_bytes());
-        role_name_lens.push(name.len() as u64);
-        role_versions.push(ver);
-    }
+    let CheckpointColumns {
+        roots_flat,
+        root_lens,
+        role_names_flat,
+        role_name_lens,
+        role_versions,
+    } = CheckpointColumns::from(state);
     let digest = binding::tuf_state_checksum(
         u64::from(state.schema_version),
         state.timestamp_version,
