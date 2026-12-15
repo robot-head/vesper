@@ -270,6 +270,22 @@ cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --lib linux_hos
 VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test -p vesper-aether --features vesper-port,uffd --test uffd --test shared_memfd
 ```
 
+On Linux x86-64, the Bazel `:host_port_tests` suite builds the shipped
+Vesper runner and links the KVM, device and RNG objects into five
+integration tests. It supplies `VESPER_AETHER_KVM` and includes the
+runner tests normally ignored by Cargo. Its `:host_port` test library
+enables `vesper-port`, `kvm` and `uffd` without the Rust KVM crates.
+The default crate and device-only `:port` library remain unchanged.
+
+```
+bazel test --config=stage2-ports //crates/vesper-aether:host_port_tests
+```
+
+Add `--test_env=VESPER_REQUIRE_UFFD=1` to require live user-mode fault
+handling. Use `--test_env=VESPER_REQUIRE_KVM=1` to require a guest run
+and `--test_env=VESPER_REQUIRE_HUGEPAGES=1` for live huge-page checks.
+Without those options, the tests also accept supported refusal paths.
+
 The ignored `abba_uffd_resolution` test measures userfaultfd resolution
 only. Each timed window populates 256 anonymous pages with alternating
 4 KiB COPY and ZEROPAGE requests, then retries each page with the opposite
@@ -278,7 +294,7 @@ all page bytes and teardown occur outside the timed windows. This runs
 without a guest or a fault-serving thread.
 
 ```
-VESPER_REQUIRE_UFFD=1 cargo +1.100.0 test --release -p vesper-aether --features vesper-port,uffd --lib abba_uffd_resolution -- --ignored --nocapture
+VESPER_REQUIRE_UFFD=1 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_uffd_resolution -- --ignored --nocapture
 ```
 
 The ABI tests compare the live result or refusal against the Rust host, exercise
@@ -286,6 +302,45 @@ all 256 port values and the PVH boot through deterministic replay, check
 short-buffer rejection and verify unused output capacity is untouched.
 The separate CLI tests also work with the Rust host selected and compare
 the process boundary independently.
+
+## ABBA measurements
+
+On 2026-12-15 the release tests ran on logical CPU 6 of an AMD EPYC
+4344P under Linux 7.0.0-44-generic. Each row shows the upper median
+of 30 paired Vesper/Rust time ratios and the harness's 95% median
+interval. Smaller ratios are faster. The Vesper code was built with
+the shipped native Stage 2 compiler except for the second userfaultfd
+run, which used the Rust reference compiler. The Rust baseline used
+Rust 1.100.0 throughout.
+
+| Workload | Vesper/Rust | 95% interval |
+| --- | ---: | ---: |
+| Live userfaultfd resolution | 1.059 | 1.011–1.112 |
+| Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
+| PVH parse | 8.442 | 8.233–8.564 |
+| Slot plan | 11.316 | 10.492–11.588 |
+| Guest memory lookup | 5.42 | 5.10–6.06 |
+| VMGenID wire format | 27.63 | 26.83–28.07 |
+| Vsock wire format | 31.26 | 30.80–31.63 |
+| Virtqueue | 1.358 | 1.319–6.039 |
+| Hot set | 2.888 | 2.778–2.986 |
+| Packed capture | 2.595 | 2.528–2.694 |
+| Seccomp compile | 1.765 | 1.744–1.776 |
+| Seccomp evaluate | 5.080 | 3.255–5.233 |
+| Block device | 1.068 | 1.035–1.102 |
+| MMIO transport | 1.013 | 1.007–1.019 |
+| Net device | 0.969 | 0.268–1.284 |
+| Vsock device | 1.024 | 1.015–1.039 |
+
+The host was also running builds. The wide intervals for virtqueue,
+seccomp evaluation and net reflect timing variability. No guest ran
+during these benchmarks. The host refused access to `/dev/kvm`.
+Use the userfaultfd command above and run the remaining workloads with
+the same port compiler and CPU affinity.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution
+```
 
 ## Port coverage and remaining work
 
@@ -319,7 +374,6 @@ migration and qualification before their dependencies can be removed.
 
 The [crate flip gate](../../flip-gate.json) selects the queue and device
 reference suites for its differential run. Its ABBA list excludes the
-Linux host. The Bazel `:port` test library enables `vesper-port` alone.
-Before switching the host default, add the host differential suites and
-runner to the gate, link the host ABI for the relevant Bazel consumers,
-qualify the remaining hardware paths and check downstream builds.
+Linux host. Before switching the host default, add the host differential
+suites and runner to the gate, qualify the remaining hardware paths,
+link the host ABI in the default crate and check downstream builds.

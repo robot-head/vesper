@@ -3,6 +3,7 @@ load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 load("@vesper_cargo//:packages.bzl", "PACKAGES")
 load("//tools/bazel:defs.bzl", "vesper_crate")
 load("//tools/bazel:vesper_port.bzl", "VESPER_TARGET", "vesper_port_object")
+load("//tools/bazel:vesper_tool.bzl", "vesper_tool")
 
 filegroup(
     name = "test_driver_srcs",
@@ -75,6 +76,11 @@ filegroup(
     output_group = "rust_binding",
 )
 
+_HOST_PLATFORMS = [
+    "@platforms//cpu:x86_64",
+    "@platforms//os:linux",
+]
+
 # Explicit opt-in host ABI. Both the default crate and the existing
 # device-only port targets remain available on other platforms.
 vesper_port_object(
@@ -82,10 +88,7 @@ vesper_port_object(
     library = "aether_kvm",
     package = ":kvm-abi_package",
     target = VESPER_TARGET,
-    target_compatible_with = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
-    ],
+    target_compatible_with = _HOST_PLATFORMS,
 )
 
 filegroup(
@@ -181,3 +184,92 @@ rust_library(
         ("fork_wire_port", []),
     ]
 ]
+
+# The Linux host opt-in links the generated KVM and userfaultfd ABI
+# alongside the portable Vesper device library and hardware RNG.
+_HOST_FEATURES = [
+    "kvm",
+    "uffd",
+    "vesper-port",
+]
+
+_HOST_OBJECTS = [
+    ":aether_kvm",
+    ":aether_rng",
+    ":aether_vesper",
+]
+
+# The default Linux Cargo dependency set includes kvm-ioctls and
+# kvm-bindings. Only libc is needed from the platform-specific set.
+_HOST_DEPS = _CRATE_DATA["deps"] + all_crate_deps(
+    _CRATE_DATA,
+    filter_prefix = "@crates//libc-",
+    normal = True,
+    platforms = _CRATE_DATA["platforms"],
+)
+
+_HOST_TEST_DEPS = _HOST_DEPS + all_crate_deps(
+    _CRATE_DATA,
+    filter_prefix = "@crates//tempfile-",
+    normal_dev = True,
+    platforms = _CRATE_DATA["platforms"],
+)
+
+# Provide the native runner to the CLI differential tests. These cases
+# need an explicit --include-ignored and VESPER_AETHER_KVM in Cargo.
+vesper_tool(
+    name = "host_port_runner",
+    testonly = True,
+    compiler = "//:vesper_shipped_compiler",
+    package = ":kvm_package",
+    target_compatible_with = _HOST_PLATFORMS,
+    tool = "vesper-aether-kvm",
+)
+
+rust_library(
+    name = "host_port",
+    testonly = True,
+    srcs = glob(["src/**/*.rs"]) + [
+        "port/binding.rs",
+        "port/kvm_binding.rs",
+        "port/rng_binding.rs",
+    ],
+    crate_features = _HOST_FEATURES,
+    crate_name = "vesper_aether",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    target_compatible_with = _HOST_PLATFORMS,
+    deps = _HOST_DEPS,
+)
+
+_HOST_TESTS = [
+    "boot",
+    "huge_memfd",
+    "kvm",
+    "shared_memfd",
+    "uffd",
+]
+
+[
+    rust_test(
+        name = "host_port_%s_test" % test,
+        srcs = ["tests/%s.rs" % test],
+        args = ["--include-ignored"],
+        compile_data = _HOST_OBJECTS,
+        crate_features = _HOST_FEATURES,
+        crate_name = test,
+        crate_root = "tests/%s.rs" % test,
+        data = [":host_port_runner"],
+        edition = "2024",
+        env = {"VESPER_AETHER_KVM": "$(rootpath :host_port_runner)"},
+        rustc_flags = ["-Clink-arg=$(location %s)" % obj for obj in _HOST_OBJECTS],
+        target_compatible_with = _HOST_PLATFORMS,
+        deps = [":host_port"] + _HOST_TEST_DEPS,
+    )
+    for test in _HOST_TESTS
+]
+
+test_suite(
+    name = "host_port_tests",
+    tests = [":host_port_%s_test" % test for test in _HOST_TESTS],
+)
