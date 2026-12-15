@@ -28,6 +28,24 @@ fn exceeded(r: &AuthorityRejection) -> Vec<(Authority, Vec<Denial>)> {
 }
 
 #[test]
+fn successful_gate_preserves_session_graph_version_schema_and_fragment() {
+    let session = SessionId(u64::MAX);
+    let mut h = host_session(session);
+    let tokens = expand_in_app(&mut h, "", &[], |_| Quotation::new().text("1")).unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    for version in ["", "版本\0v2\n"] {
+        let graph = AuthorityGraph::new(version);
+        let accepted =
+            check_authority(session, fragment.clone(), &graph, &policies(vec![])).unwrap();
+        assert_eq!(accepted.audit.session, session);
+        assert_eq!(accepted.audit.graph_version, version);
+        assert_eq!(accepted.audit.schema_version, AUTHORITY_SCHEMA_VERSION);
+        assert_eq!(accepted.fragment, fragment);
+        assert!(check_authority(session, fragment.clone(), &graph, &PolicySet::new()).is_err());
+    }
+}
+
+#[test]
 fn pure_output_is_accepted_under_empty_emits() {
     let mut h = host();
     let ok = run(

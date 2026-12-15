@@ -834,6 +834,14 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge accepted expansion and audit metadata (#7802)
+
+**Owner review requested** for the successful return description, evidence matrix, gap 22 and this record.
+
+`host_result` relates the gate output and decoding to the final host result. The successful branch preserves its supplied fragment, graph version and session and carries the audit version extracted from Rust. `accepted_stamps` proves membership in both directions against expansion keys and the macro and caller registries. These checks retain the table, ancestry and metadata premises below. The fragment is an arbitrary supplied value. Linking its construction to the typed gate tables and compiled Rust remains open.
+
+Use the definition search commands below. Aspect rejected altered schema, session, graph version, getter, fragment and ambiguous or oversized schema declarations. Regeneration added only `AUTHORITY_SCHEMA_VERSION` to the extracted Lean source. The linked queue build passed all 40 authority tests. `successful_gate_preserves_session_graph_version_schema_and_fragment` exercised a maximum session, empty and Unicode versions including embedded NUL and newline, and rejection without declarations. Rust formatting and the Clippy driver passed. Lean 4.35.0 compiled the extracted and proof modules. Three kernel replay requests checked 374 Forge theorems and the registered dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
 ## Chapter 1 Forge rejection for absent declarations (#7802)
 
 **Owner review requested** for the declaration requirement, evidence matrix, gap 22 and this record.

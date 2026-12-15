@@ -9521,3 +9521,152 @@ theorem decoded_gate (registry : Metadata h) (g : HostGraph α) (limits : HostLi
   exact fun _ absent => absence_rejected correct (absence_event stamps mapped absent)
 
 end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+open ForgeHost
+
+variable {α β ε μ π : Type} {h : HostGate α β ε μ π}
+
+theorem resolved_preimage {A B : Type} {f : A → Option B} {xs : List A} {ys : List B}
+    (resolved : xs.mapM f = some ys) {y : B} (member : y ∈ ys) : ∃ x ∈ xs, f x = some y := by
+  induction xs generalizing ys with
+  | nil => simp at resolved; subst ys; simp at member
+  | cons head rest ih =>
+    rw [List.mapM_cons] at resolved
+    cases first : f head with
+    | none => simp [first] at resolved
+    | some v =>
+      cases later : rest.mapM f with
+      | none => simp [first, later] at resolved
+      | some tail =>
+        simp [first, later] at resolved
+        subst ys
+        rcases List.mem_cons.mp member with rfl | next
+        · exact ⟨_, by simp, first⟩
+        · obtain ⟨x, found, read⟩ := ih later next
+          exact ⟨x, by simp [found], read⟩
+
+def Metadata.stampFor (registry : Metadata h) (e : ε) : HostStamp ε μ π :=
+  let r := h.expansion e
+  ⟨e, r.macroDef, registry.macroVersion r.macroDef, r.caller, registry.callerVersion r.caller⟩
+
+theorem stamp_source {registry : Metadata h} {notes : List String} {record : GateRecord}
+    {s : HostStamp ε μ π} (read : resolveRecord registry notes record = some (.stamp s)) :
+    s.expansion ∈ h.ids.keys ∧ s = registry.stampFor s.expansion := by
+  cases record <;> simp [resolveRecord, Option.bind_eq_some_iff] at read
+  obtain ⟨e, found, rfl⟩ := read
+  exact ⟨List.mem_iff_getElem?.mpr ⟨_, found⟩, rfl⟩
+
+theorem final_key {κ σ : Type} {key : σ → κ} {xs : List σ} {k : κ}
+    (seen : k ∈ xs.map key) : ∃ x, FinalValue key xs x ∧ key x = k := by
+  induction xs with
+  | nil => simp at seen
+  | cons first rest ih =>
+    by_cases later : k ∈ rest.map key
+    · obtain ⟨x, ⟨before, after, rfl, final⟩, chosen⟩ := ih later
+      exact ⟨x, ⟨first :: before, after, rfl, final⟩, chosen⟩
+    · have firstKey : k = key first := (List.mem_cons.mp seen).resolve_right later
+      subst k
+      exact ⟨first, ⟨[], rest, rfl, later⟩, rfl⟩
+
+theorem accepted_stamps {registry : Metadata h} {notes : List String} {records : List GateRecord}
+    {events : List (HostEvent α ε μ π)} (stamps : StampEffects h.rows.expansions 0 records)
+    (resolved : records.mapM (resolveRecord registry notes) = some events)
+    {errors : KeyOrder (HostViolation α ε μ π)} {ids : KeyOrder ε}
+    {policies : List (HostStamp ε μ π)} {audits : List (HostAudit α ε)} {source : List HostKind}
+    (accepted : DecisionCorrect errors ids events (.accepted policies audits source)) :
+    ∀ s, s ∈ policies ↔ s.expansion ∈ h.ids.keys ∧ s = registry.stampFor s.expansion := by
+  have noMissing {v} (absent : MissingDeclaration h v) : False := by
+    have denied := accepted.1 _ (absence_event stamps resolved absent)
+    simp [HostEvent.errors] at denied
+  have stamped {s : HostStamp ε μ π} (present : s ∈ policies) :
+      s.expansion ∈ h.ids.keys ∧ s = registry.stampFor s.expansion := by
+    obtain ⟨before, after, eq, _⟩ := (accepted.2.2.2.1 s).mp present
+    have member : s ∈ events.filterMap HostEvent.policy := by simp [eq]
+    obtain ⟨event, seen, value⟩ := List.mem_filterMap.mp member
+    cases event <;> simp [HostEvent.policy] at value
+    subst s
+    obtain ⟨_, _, read⟩ := resolved_preimage resolved seen
+    exact stamp_source read
+  intro s
+  refine ⟨stamped, ?_⟩
+  rintro ⟨known, correct⟩
+  have policy : (h.row s.expansion).policy ≠ absentRow := by
+    intro eq
+    exact noMissing (.policy known ((search_absent _ _).mp eq))
+  have ceiling : (h.row s.expansion).ceiling ≠ absentRow := by
+    intro eq
+    exact noMissing (.ceiling known ((search_absent _ _).mp eq))
+  have emitted := (stamps _ _ (origin_read h known).1).2.2 policy ceiling
+  simp at emitted
+  have event : HostEvent.stamp s ∈ events := by
+    apply resolved_member resolved emitted
+    simp [resolveRecord, (search_hit _ _ known).2]
+    exact correct.symm
+  have key : s.expansion ∈ (events.filterMap HostEvent.policy).map HostStamp.expansion :=
+    List.mem_map_of_mem (List.mem_filterMap.mpr ⟨_, event, rfl⟩)
+  obtain ⟨chosen, latest, same⟩ := final_key key
+  have present := (accepted.2.2.2.1 chosen).mpr latest
+  have eq : chosen = s := (stamped present).2.trans (by rw [same]; exact correct.symm)
+  exact eq ▸ present
+
+structure HostReceipt (α ε μ π φ : Type) where
+  schema : UInt32
+  session : UInt64
+  version : String
+  policies : List (HostStamp ε μ π)
+  audits : List (HostAudit α ε)
+  source : List HostKind
+  fragment : φ
+
+variable {φ : Type}
+
+def finishGate (session : UInt64) (version : String) (fragment : φ) :
+    GateDecision α ε μ π → Except (List (HostViolation α ε μ π)) (HostReceipt α ε μ π φ)
+  | .rejected errors => .error errors
+  | .accepted policies audits source =>
+    .ok ⟨AUTHORITY_SCHEMA_VERSION, session, version, policies, audits, source, fragment⟩
+
+def ResultCorrect (registry : Metadata h) (session : UInt64) (version : String) (fragment : φ)
+    (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε) (events : List (HostEvent α ε μ π)) :
+    Except (List (HostViolation α ε μ π)) (HostReceipt α ε μ π φ) → Prop
+  | .error violations => DecisionCorrect errors ids events (.rejected violations) ∧
+      ∀ v, MissingDeclaration h v → v ∈ violations
+  | .ok value =>
+      value.schema = AUTHORITY_SCHEMA_VERSION ∧ value.session = session ∧
+      value.version = version ∧ value.fragment = fragment ∧
+      DecisionCorrect errors ids events (.accepted value.policies value.audits value.source) ∧
+      ∀ s, s ∈ value.policies ↔ s.expansion ∈ h.ids.keys ∧ s = registry.stampFor s.expansion
+
+theorem host_result (registry : Metadata h) (session : UInt64) (version : String)
+    (fragment : φ) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    (valid : ∀ op ∈ h.operations, ∀ e ∈ op.generated, InvocationPath h (some e) (e :: h.ancestors e))
+    (notes : List String) (cover : NotesCover (g.layout limits) notes)
+    (errors : KeyOrder (HostViolation α ε μ π)) (ids : KeyOrder ε) :
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    let out := runGate z graph l.words h.rows.words
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) out ∧
+      ∃ events result, resolveGate registry notes out = some events ∧
+        (decodeGate registry notes errors ids out).map (finishGate session version fragment) = some result ∧
+        ResultCorrect registry session version fragment errors ids events result := by
+  obtain ⟨ready, _, events, _, _, mapped, resolved, stamps⟩ :=
+    host_events registry g limits same fits z idx stops n capacity valid notes cover
+  have correct := collected_events errors ids events
+  refine ⟨ready, events, finishGate session version fragment (collectEvents errors ids events),
+    resolved, by rw [decodeGate, resolved]; rfl, ?_⟩
+  cases decision : collectEvents errors ids events with
+  | rejected violations =>
+    rw [decision] at correct
+    refine ⟨correct, ?_⟩
+    intro v absent
+    exact (correct.2.2.2 v).mpr ⟨_, absence_event stamps mapped absent, by simp [HostEvent.errors]⟩
+  | accepted policies audits source =>
+    rw [decision] at correct
+    exact ⟨rfl, rfl, rfl, rfl, correct, accepted_stamps stamps mapped correct⟩
+
+end Vesper.ForgeCorrespondence
