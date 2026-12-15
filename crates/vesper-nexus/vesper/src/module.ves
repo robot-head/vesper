@@ -119,7 +119,7 @@ pub copy struct ElementSegment {
     size: u64
 }
 
-fn read_element(
+fn read_reference(
     in bytes: Slice[u8],
     inout c: Cursor,
     expressions: bool,
@@ -187,6 +187,7 @@ pub struct Module {
     locals: ChunkSeq[u8],
     functions: ChunkSeq[Function],
     exports: ChunkSeq[Link],
+    global_exports: ChunkSeq[Link],
     segments: ChunkSeq[Segment],
     counted: bool,
     passive_bytes: ChunkSeq[u8],
@@ -256,16 +257,24 @@ fn signature(
     };
     // call_indirect compares structural signatures, including duplicate
     // type declarations with different type indices.
-    let canonical = types.len();
-    let mut sig = Signature { canonical, params, result, arity, returns };
+    let mut sig = Signature { canonical: types.len(), params, result, arity, returns };
+    sig.canonical = canonical_type(in bytes, sig, in types, types.len());
+    sig
+}
+
+pub fn canonical_type(
+    in bytes: Slice[u8],
+    sig: Signature,
+    in types: Slice[Signature],
+    fallback: u64
+) -> u64 eff [Fail[u64]] {
     for i in 0..types.len() {
         let prior = type_at(in types, i);
         if matches_signature(in bytes, sig, prior) {
-            sig.canonical = prior.canonical;
-            break;
+            return prior.canonical;
         }
     }
-    sig
+    fallback
 }
 
 fn matches_signature(in bytes: Slice[u8], a: Signature, b: Signature) -> bool {
@@ -484,6 +493,7 @@ pub fn read_linked(
     let mut declarations = ChunkSeq::new[Signature]();
     let mut functions = ChunkSeq::new[Function]();
     let mut exports = ChunkSeq::new[Link]();
+    let mut global_exports = ChunkSeq::new[Link]();
     let mut segments = ChunkSeq::new[Segment]();
     let mut passive_bytes = ChunkSeq::new[u8]();
     let mut counted = false;
@@ -631,10 +641,24 @@ pub fn read_linked(
             for i in 0..count {
                 let kind = valtype(in bytes, inout section);
                 let flag = read(in bytes, inout section);
-                let op = read(in bytes, inout section);
-                require(flag <= MUTABLE && constant_type(op) == kind);
-                let value = constant(in bytes, inout section, op);
-                require(read(in bytes, inout section) == END);
+                require(flag <= MUTABLE);
+                let value = if reference(kind) {
+                    read_reference(
+                        in bytes,
+                        inout section,
+                        true,
+                        kind,
+                        in types.as_slice(),
+                        imports.len(),
+                        inout declared
+                    )
+                } else {
+                    let op = read(in bytes, inout section);
+                    require(constant_type(op) == kind);
+                    let scalar_value = constant(in bytes, inout section, op);
+                    require(read(in bytes, inout section) == END);
+                    scalar_value
+                };
                 globals.push(Global { kind, mutable: flag == MUTABLE, value });
             }
         } else if id == TAGS {
@@ -662,11 +686,15 @@ pub fn read_linked(
                 let slot = index(in bytes, inout section);
                 if kind == FUNCTION_IMPORT {
                     require(slot < imports.len() +% declarations.len());
+                    if slot >= imports.len() {
+                        declared.try_set(slot -% imports.len(), true);
+                    }
                     exports.push(Link { name, kind: slot });
                 } else if kind == TABLE_KIND {
                     require(slot < tables.len());
                 } else if kind == GLOBAL_KIND {
                     require(slot < globals.len());
+                    global_exports.push(Link { name, kind: slot });
                 } else {
                     require(kind == MEMORY_IMPORT && memory && slot == 0);
                 }
@@ -724,7 +752,7 @@ pub fn read_linked(
                 require(offset +% size <= MAX_ELEMENTS);
                 element_segments.push(ElementSegment { kind, offset, size });
                 for j in 0..n {
-                    let value = read_element(
+                    let value = read_reference(
                         in bytes,
                         inout section,
                         expressions,
@@ -803,6 +831,7 @@ pub fn read_linked(
         locals,
         functions,
         exports,
+        global_exports,
         segments,
         counted,
         passive_bytes,
