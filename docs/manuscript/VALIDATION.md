@@ -2291,6 +2291,26 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 shebang recognition (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The scanner projection
+now extracts the shebang branch, its two line-ending constants, the loop
+backedge and both exits. The proof identifies the allowed offset from the
+source bytes, proves that the loop ends before the first CR or LF or at EOF
+and carries the result through the bounded scanner. It leaves identifiers,
+strings and other recognizers outside the extracted branches as parameters.
+
+- Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused optimized and unoptimized Stage 2 projections agreed. Controls
+  rejected a changed cursor helper and detected a changed loop exit. Lean
+  4.35.0 replayed 12,584 declarations for 13 claims with 90 required
+  dependencies, no macro markers and only `propext`, `Classical.choice`
+  and `Quot.sound`. This is the focused closure, not a full chapter run.
+- Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_lexer_entry_profiles_and_preflight`
+  with Stage 2 and Wasmtime configured. The focused test target passed for
+  bare EOF, the UTF-8 mark followed by a shebang, CRLF, LF and a misplaced
+  marker. Rust formatting and compilation with warnings denied passed.
+
 ## Chapter 1 scanner choices from source bytes (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The scanner projection

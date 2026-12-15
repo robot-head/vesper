@@ -7,6 +7,10 @@ _PUNCTUATION = "punctuation"
 _OPTION_TOKENS = ["k_coalesce", "k_require_some"]
 _OPTION_WIDTH = 2
 _FIXED_TOKENS = ["k_bom"] + _OPTION_TOKENS
+_SHEBANG = "k_shebang"
+_INCREMENT = "inc"
+_LINE_TOKENS = _FIXED_TOKENS + [_SHEBANG]
+_LINE_CONSTANTS = ["carriage_return", "newline"]
 _SCAN_PARAMS = " (b : Array UInt8) (pos : UInt64) (other : UInt8 × UInt64) (loaded header : UInt64) : Option (UInt64 × UInt8 × UInt64) :="
 _PUSH = "push_scanned"
 _DIAG_PUSH = "diag_push"
@@ -65,6 +69,7 @@ _END = -1
 _WORD_BYTES = "8"
 _INIT = "start"
 _SCAN = "scan"
+_LINE = "line"
 _WRITE = "write"
 _FINISH = "eof"
 
@@ -171,10 +176,16 @@ def _regions(functions):
     join = _calls(blocks, "profile_kind")
     commit = _calls(blocks, _PUSH)
     punct = _calls(blocks, _PUNCTUATION)
+    line_finish = _calls(blocks, _SHEBANG)
+    line_region = _predecessors(blocks, line_finish, head)
+    line_head = [pc for pc in line_region if any([i["op"] == _OP_LOOP for i in blocks[pc]["instructions"]])]
+    cursor = [a["root"] for op, a in [_operation(i) for i in blocks[line_finish]["instructions"]] if op == _OP_READ]
+    _check(len(line_head) == 1 and len(cursor) == 1, "shebang loop")
+    _check(not blocks[line_head[0]]["params"] and len(blocks[line_finish]["params"]) == 1, "shebang arguments")
     write = [pc for pc, block in enumerate(blocks) if any([_operation(i)[0] == _OP_WRITE and _operation(i)[1]["place"].endswith("_at") for i in block["instructions"]])]
     _check(len(write) == 1, "cursor advance")
     roots = {}
-    for key in ["t", "n", "at", "w", "shebang_start", "kind"]:
+    for key in ["t", "n", "at", "w", "shebang_start", "kind"] + _LINE_CONSTANTS:
         found = [v for v in fn["locals"] if v.partition("_")[2] == key]
         _check(len(found) == 1, key)
         roots[key] = found[0]
@@ -185,6 +196,7 @@ def _regions(functions):
         blocks = blocks, effects = [_effects(functions, b) for b in blocks],
         head = head, finish = finish, join = join, commit = commit, write = write[0],
         scan_block = _calls(blocks, "scan_route"),
+        line_head = line_head[0], line_finish = line_finish, line_cursor = cursor[0],
         punct = _predecessors(blocks, punct, join), slots = roots,
     )
 
@@ -222,9 +234,9 @@ def _subgraph(cfg, entry, sink, named):
 
 def _call(cfg, slots, name, args):
     t = cfg.slots["t"]
-    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add"]:
+    if name in ["tokens_new", "tokens_unclassified", "byte_info", "scan_route", "profile_kind", _PUNCTUATION, "add", "byte", _INCREMENT]:
         return "(" + name + " " + " ".join(args) + ")"
-    if name in ["k_eof", "k_error"] + _FIXED_TOKENS:
+    if name in ["k_eof", "k_error"] + _LINE_TOKENS:
         _check(not args, name)
         return name
     if name == "shebang_offset":
@@ -309,38 +321,41 @@ def _instruction(cfg, slots, values, item):
         if place == cfg.slots["t"] + ".limited":
             _check(values[a["value"]] == "true", "limit flag")
             slots["limited"] = True
-        elif place == cfg.slots["at"]:
+        elif place in [cfg.slots["at"], cfg.line_cursor]:
             slots[place] = values[a["value"]]
         else:
             _check(place == cfg.slots["t"] + _LIMIT_KIND, place)
-        if place != cfg.slots["at"]:
+        if place not in [cfg.slots["at"], cfg.line_cursor]:
             key = cfg.slots["t"]
             slots[key] = "({ " + slots[key] + " with " + place[len(key) + 1:] + " := " + values[a["value"]] + " })"
     else:
         _check(op in [_OP_LOOP, _OP_UNIT], op)
     return "()"
 
-def _compile(cfg, phase, capture_exit = False, fixed = False):
+def _compile(cfg, phase, capture_exit = False, tokens = [], constants = None):
     direct = dict(cfg.punct)
-    if fixed:
-        for name in _FIXED_TOKENS:
-            direct.update(_predecessors(cfg.blocks, _calls(cfg.blocks, name), cfg.join))
+    for name in tokens:
+        direct.update(_predecessors(cfg.blocks, _calls(cfg.blocks, name), cfg.join))
     t, at = cfg.slots["t"], cfg.slots["at"]
     slots = {
         "b": "b", "classify": "classify", "profile": "profile",
         "count": "diagnostics", "d": "()", "max_tok": "maxTok", "max_diag": "maxDiag",
     }
     allowed = {
-        _INIT: ["t", "at", "n", "shebang_start"],
+        _INIT: ["t", "at", "n", "shebang_start"] + _LINE_CONSTANTS,
+        _LINE: [],
         _SCAN: ["w"],
         _WRITE: ["scanned", "end", "kind"],
         _FINISH: [],
     }
-    entry = {_INIT: _ENTRY, _SCAN: cfg.head, _WRITE: cfg.join, _FINISH: cfg.finish}[phase]
+    entry = {_INIT: _ENTRY, _LINE: cfg.line_head, _SCAN: cfg.head, _WRITE: cfg.join, _FINISH: cfg.finish}[phase]
     if phase != _INIT:
         slots.update({t: "t", at: "pos", cfg.slots["n"]: "b.size.toUInt64", cfg.slots["shebang_start"]: "header"})
     if phase == _WRITE:
         slots[cfg.slots["w"]] = "word"
+    if phase == _LINE:
+        slots = {"b": "b", cfg.slots["n"]: "b.size.toUInt64", cfg.line_cursor: "cursor"}
+        slots.update(constants)
     work = [(entry, slots, ["pair"] if phase == _WRITE else (["()"] if phase == _FINISH else []))]
     pieces = []
     reaches = _predecessors(cfg.blocks, cfg.join, cfg.head)
@@ -351,10 +366,28 @@ def _compile(cfg, phase, capture_exit = False, fixed = False):
         if pc == _END:
             pieces.append(incoming)
             continue
+        if phase == _LINE and pc in [cfg.line_head, cfg.line_finish]:
+            if pc == cfg.line_finish:
+                _check(incoming == ["()"], "shebang break")
+                pieces.append("Sum.inl " + slots[cfg.line_cursor])
+                continue
+            if slots.get("running"):
+                _check(not incoming, "shebang jump")
+                pieces.append("Sum.inr " + slots[cfg.line_cursor])
+                continue
+            slots["running"] = True
+        if phase == _SCAN and pc == cfg.line_head and _SHEBANG in tokens:
+            _check(not incoming, "shebang entry")
+            slots[cfg.line_cursor] = "(line " + slots[cfg.line_cursor] + ")"
+            pc, incoming = cfg.line_finish, ["()"]
         if pc == cfg.head and phase in [_INIT, _WRITE]:
             _check(not slots.get("limitedOnly") and not slots.get("limited"), "limit continued")
             if phase == _INIT:
                 _check(slots[cfg.slots["n"]] == "b.size.toUInt64" and slots[cfg.slots["shebang_start"]] == "header", "source length or header")
+                for key in _LINE_CONSTANTS:
+                    slot = cfg.slots[key]
+                    _check(slot in slots and constants.get(slot, slots[slot]) == slots[slot], key)
+                    constants[slot] = slots[slot]
             state = "(" + slots[t] + ", " + slots[at] + ")"
             if capture_exit:
                 pieces.append("Sum.inr (" + state + ", " + slots["count"] + ")")
@@ -380,7 +413,7 @@ def _compile(cfg, phase, capture_exit = False, fixed = False):
             if op == _EFFECT_BIND and place in protected:
                 _check(place in [cfg.slots[s] for s in allowed[phase]], place)
             if op == _EFFECT_SET:
-                _check(phase == _WRITE, place)
+                _check(phase == _WRITE or (phase == _LINE and place == cfg.line_cursor), place)
             if op in [_DIAG_PUSH, _DIAG_PUSH_LIMIT]:
                 _check(place == "d" and phase == _WRITE, place)
             if op in ["push_token", _PUSH]:
@@ -388,7 +421,7 @@ def _compile(cfg, phase, capture_exit = False, fixed = False):
         values = dict(zip(block["params"], incoming))
         for item in block["instructions"]:
             op, payload = _operation(item)
-            if op == _OP_CALL and (payload["callee"] == _PUNCTUATION or (fixed and payload["callee"] in _FIXED_TOKENS)):
+            if op == _OP_CALL and (payload["callee"] == _PUNCTUATION or payload["callee"] in tokens):
                 slots["recognized"] = True
             values[item["dest"]] = _instruction(cfg, slots, values, item)
         term = block["terminator"]
@@ -424,12 +457,15 @@ def lexer_ir(functions):
     changes = _effects(functions, body[0])
     _check([(op, place) for op, place in changes if place in ["d", _DIAG_CODE]] == [(_SEQ_PUSH, _DIAG_CODE)], _DIAG_CODE)
     frame = _intern_frame(functions)
+    constants = {}
     cfg = _regions(functions)
     return "\n\n".join([
         "def storeSymbol (t : Tokens) (tag : UInt32 × Tokens) : Tokens :=\n  { t with sym := t.sym.push tag.1, " + ", ".join([s + " := tag.2." + s for s in frame]) + " }",
-        "def initIR (b : Array UInt8) (classify : Bool) : Tokens × UInt64 :=\n  " + _compile(cfg, _INIT),
+        "def initIR (b : Array UInt8) (classify : Bool) : Tokens × UInt64 :=\n  " + _compile(cfg, _INIT, constants = constants),
         "def sourceIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN),
-        "def fixedIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, fixed = True),
+        "def fixedIR" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _FIXED_TOKENS),
+        "def lineIR (b : Array UInt8) (cursor : UInt64) : Sum UInt64 UInt64 :=\n  " + _compile(cfg, _LINE, constants = constants),
+        "def shebangIR (line : UInt64 → UInt64)" + _SCAN_PARAMS + "\n  " + _compile(cfg, _SCAN, tokens = _LINE_TOKENS),
         "def attemptIR (tagNone : Tokens → Bool → Tokens) (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Sum Tokens ((Tokens × UInt64) × UInt64) :=\n  " + _compile(cfg, _WRITE, capture_exit = True),
         "def writeIR (t : Tokens) (pos word : UInt64) (pair : UInt8 × UInt64) (profile : UInt8) (classify : Bool) (diagnostics maxTok maxDiag : UInt64) (tag : UInt32 × Tokens) : Option (Tokens × UInt64) :=\n  " + _compile(cfg, _WRITE),
         "def endIR (tagNone : Tokens → Bool → Tokens) (b : Array UInt8) (t : Tokens) (classify : Bool) : Tokens :=\n  " + _compile(cfg, _FINISH),
@@ -448,6 +484,16 @@ def _control(functions, expected, row, key, changed, reject):
 def _controls(functions, program):
     cfg = _regions(functions)
     scan_block = [i["op"][_OP_CONSTANT] for i in cfg.blocks[cfg.scan_block]["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: int(_WORD_BYTES)})]
+    # The backedge advances the end position, while the two exits retain it.
+    increments = [
+        item["op"][_OP_CALL]
+        for block in cfg.blocks
+        if any([_operation(i)[0] == _OP_WRITE and i["op"][_OP_WRITE]["place"] == cfg.line_cursor for i in block["instructions"]])
+        for item in block["instructions"]
+        if _operation(item)[0] == _OP_CALL and item["op"][_OP_CALL]["callee"] == _INCREMENT
+    ]
+    _check(len(increments) == 1, "shebang cursor")
+    _control(functions, program, increments[0], "callee", "unknown_increment", True)
     for name in _OPTION_TOKENS:
         block = cfg.blocks[_calls(cfg.blocks, name)]
         width = [i["op"][_OP_CONSTANT] for i in block["instructions"] if _operation(i) == (_OP_CONSTANT, {_LITERAL_INT: _OPTION_WIDTH})]
@@ -472,7 +518,7 @@ def _controls(functions, program):
         for item in block["instructions"]:
             if item["dest"] in kinds:
                 _control(functions, program, item["op"][_OP_CONSTANT], _LITERAL_INT, 0, False)
-    for pc in [cfg.head, cfg.join, cfg.commit]:
+    for pc in [cfg.head, cfg.join, cfg.commit, cfg.line_head]:
         branch = cfg.blocks[pc]["terminator"][_TERM_BRANCH]
         _control(functions, program, branch, "yes", branch["no"], False)
 
