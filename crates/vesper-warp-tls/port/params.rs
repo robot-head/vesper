@@ -8,7 +8,7 @@ use vesper_warp_tls::{
     ConnectionId, PreferredAddress, Side, TransportParameterError as Error, TransportParameters,
 };
 
-fn port_error(e: PortError) -> Error {
+pub(super) fn port_error(e: PortError) -> Error {
     match e {
         PortError::TruncatedParameter => Error::Truncated,
         PortError::DuplicateParameter { id } => Error::Duplicate(id),
