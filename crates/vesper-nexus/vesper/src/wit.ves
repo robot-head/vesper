@@ -25,6 +25,7 @@ pub const PERCENT: u8 = 37;
 pub const LPAREN: u8 = 40;
 pub const RPAREN: u8 = 41;
 const STAR: u8 = 42;
+const PLUS: u8 = 43;
 const COMMENT_PAIR: u64 = 2;
 pub const COMMA: u8 = 44;
 pub const DASH: u8 = 45;
@@ -89,7 +90,9 @@ pub copy struct Scope {
 pub copy struct Version {
     major: u64,
     minor: u64,
-    patch: u64
+    patch: u64,
+    pre: Cursor,
+    build: Cursor
 }
 
 pub struct Document {
@@ -255,6 +258,22 @@ fn lex(in b: Slice[u8]) -> ChunkSeq[Token] eff [Fail[u64]] {
         } else if digit(first) {
             kind = NUMBER;
             while digit(b.try_get(pos).unwrap_or(END)) {
+                pos = pos +% 1;
+            }
+        } else if first == PLUS
+            || (first == DASH
+                && pos > 0
+                && digit(b.try_get(pos -% 1).unwrap_or(END))
+                && b.try_get(pos +% 1).unwrap_or(END) != CLOSE)
+        {
+            // Version suffixes allow names such as rc-1 or Build42
+            // which are not valid WIT identifiers.
+            pos = pos +% 1;
+            while pos < b.len() {
+                let x = b.try_get(pos).unwrap_or(END);
+                if !digit(x) && !letter(x) && x != DASH && x != DOT {
+                    break;
+                }
                 pos = pos +% 1;
             }
         } else {
@@ -549,9 +568,30 @@ fn rename(in b: Slice[u8], in rules: Slice[Rename], name: Cursor, is_type: bool)
     name
 }
 
+// Renames, dependency ordering and export traversal must agree about
+// which identifiers name a type. Field, case and parameter labels are
+// local even when their spellings match a type.
+pub fn type_reference(
+    in doc: Document,
+    kind: u8,
+    t: Token,
+    after: Cursor,
+    inout depth: u64
+) -> bool eff [Fail[u64]] {
+    if t.kind == LPAREN {
+        depth = depth +% 1;
+    } else if t.kind == RPAREN {
+        check(depth > 0);
+        depth = depth -% 1;
+    }
+    t.kind == IDENT
+        && kind != ENUM
+        && (kind != VARIANT || depth > 0)
+        && (after.pos == after.end || token(in doc, after).kind != COLON)
+}
+
 // A parent's signature tokens can be shared by several includes. Copy
-// only bodies that actually change. Field names, case names and parameter
-// names are local to their declarations, even when they match a type.
+// only bodies that actually change.
 fn rename_body(
     in b: Slice[u8],
     inout doc: Document,
@@ -568,15 +608,7 @@ fn rename_body(
         let mut t = token(in doc, c);
         let index = c.pos;
         c.pos = c.pos +% 1;
-        if t.kind == LPAREN {
-            depth = depth +% 1;
-        } else if t.kind == RPAREN {
-            check(depth > 0);
-            depth = depth -% 1;
-        } else if t.kind == IDENT
-            && (m.kind != VARIANT || depth > 0)
-            && (c.pos == c.end || token(in doc, c).kind != COLON)
-        {
+        if type_reference(in doc, m.kind, t, c, inout depth) {
             let name = rename(in b, in rules, t.text, true);
             if name.pos != t.text.pos {
                 if start == doc.tokens.len() {
@@ -746,6 +778,53 @@ fn version_part(in b: Slice[u8], in doc: Document, inout c: Cursor) -> u64 eff [
     value
 }
 
+fn next_identifier(in b: Slice[u8], inout c: Cursor) -> Cursor {
+    let pos = c.pos;
+    while c.pos < c.end && b.try_get(c.pos).unwrap_or(END) != DOT {
+        c.pos = c.pos +% 1;
+    }
+    let end = c.pos;
+    if c.pos < c.end {
+        c.pos = c.pos +% 1;
+    }
+    Cursor { pos, end }
+}
+
+fn numeric(in b: Slice[u8], id: Cursor) -> bool {
+    for i in id.pos..id.end {
+        if !digit(b.try_get(i).unwrap_or(END)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn suffix(
+    in b: Slice[u8],
+    in doc: Document,
+    inout c: Cursor,
+    marker: u8,
+    start: u64
+) -> Cursor eff [Fail[u64]] {
+    if c.pos == c.end || token(in doc, c).kind != marker {
+        return Cursor { pos: start, end: start };
+    }
+    let t = token(in doc, c);
+    c.pos = c.pos +% 1;
+    check(t.text.pos == start && t.text.end > start +% 1);
+    let result = Cursor { pos: start +% 1, end: t.text.end };
+    check(b.try_get(result.end -% 1).unwrap_or(END) != DOT);
+    let mut remaining = result;
+    while remaining.pos < remaining.end {
+        let id = next_identifier(in b, inout remaining);
+        check(id.pos < id.end && !contains(in RESERVED, in b[id.pos..id.end]));
+        if marker == DASH && numeric(in b, id) && id.end > id.pos +% 1 {
+            check(b.try_get(id.pos).unwrap_or(END) != ZERO);
+        }
+    }
+    result
+}
+
 fn version(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Version eff [Fail[u64]] {
     let start = token(in doc, c).text.pos;
     let major = version_part(in b, in doc, inout c);
@@ -760,17 +839,77 @@ fn version(in b: Slice[u8], in doc: Document, inout c: Cursor) -> Version eff [F
         let x = b.try_get(i).unwrap_or(END);
         check(digit(x) || x == DOT);
     }
-    Version { major, minor, patch }
+    let pre = suffix(in b, in doc, inout c, DASH, end);
+    let build = suffix(in b, in doc, inout c, PLUS, pre.end);
+    Version { major, minor, patch, pre, build }
 }
 
-fn released(since: Version, current: Version) -> bool {
+fn significant(in b: Slice[u8], id: Cursor) -> Cursor {
+    let mut start = id.pos;
+    while start < id.end && b.try_get(start).unwrap_or(END) == ZERO {
+        start = start +% 1;
+    }
+    Cursor { pos: start, end: id.end }
+}
+
+// Numeric components can exceed u64. Compare significant lengths
+// before digits, then use the original length to break build ties.
+fn identifier_before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
+    let mut x = a;
+    let mut y = d;
+    let number = numeric(in b, x);
+    if number != numeric(in b, y) {
+        return number;
+    }
+    if number {
+        x = significant(in b, x);
+        y = significant(in b, y);
+        if x.end -% x.pos != y.end -% y.pos {
+            return x.end -% x.pos < y.end -% y.pos;
+        }
+    }
+    while x.pos < x.end && y.pos < y.end {
+        let left = b.try_get(x.pos).unwrap_or(END);
+        let right = b.try_get(y.pos).unwrap_or(END);
+        if left != right {
+            return left < right;
+        }
+        x.pos = x.pos +% 1;
+        y.pos = y.pos +% 1;
+    }
+    a.end -% a.pos < d.end -% d.pos
+}
+
+fn before(in b: Slice[u8], a: Cursor, d: Cursor) -> bool {
+    let mut x = a;
+    let mut y = d;
+    while x.pos < x.end && y.pos < y.end {
+        let left = next_identifier(in b, inout x);
+        let right = next_identifier(in b, inout y);
+        if !same(in b, left, right) {
+            return identifier_before(in b, left, right);
+        }
+    }
+    x.pos == x.end && y.pos < y.end
+}
+
+fn released(in b: Slice[u8], since: Version, current: Version) -> bool {
     if since.major != current.major {
         return since.major < current.major;
     }
     if since.minor != current.minor {
         return since.minor < current.minor;
     }
-    since.patch <= current.patch
+    if since.patch != current.patch {
+        return since.patch < current.patch;
+    }
+    if !same(in b, since.pre, current.pre) {
+        if since.pre.pos == since.pre.end || current.pre.pos == current.pre.end {
+            return current.pre.pos == current.pre.end;
+        }
+        return before(in b, since.pre, current.pre);
+    }
+    ! before(in b, current.build, since.build)
 }
 
 // The host generator uses the resolver's default empty feature set.
@@ -792,7 +931,7 @@ fn attributes(in b: Slice[u8], in doc: Document, inout c: Cursor) -> bool eff [F
             check(named(in b, key, in "version"));
             let v = version(in b, in doc, inout c);
             if named(in b, name, in "since") {
-                check(!stable && !gated && doc.version.len() > 0 && released(v, doc.release));
+                check(!stable && !gated && doc.version.len() > 0 && released(in b, v, doc.release));
                 stable = true;
             } else {
                 check(!deprecated && named(in b, name, in "deprecated"));
@@ -832,11 +971,37 @@ fn matches(in b: Slice[u8], in doc: Document, name: Cursor, in world: Str) -> bo
     named(in key.as_slice(), range, in world)
 }
 
+// File-level uses can refer to later declarations, but not to other
+// aliases. Only the original declaration participates in world selection
+// and canonical names. Resolve aliases before expanding includes.
+fn resolve_uses(in b: Slice[u8], inout doc: Document, in aliases: Slice[Rename]) eff [Fail[u64]] {
+    for a in aliases {
+        let mut found = false;
+        for i in 0..doc.scopes.len() {
+            let name = scope(in doc, i).name;
+            check(!same(in b, a.original, name));
+            found = found || same(in b, a.replacement, name);
+        }
+        check(found);
+    }
+    for i in 0..doc.items.len() {
+        let mut m = item(in doc, i);
+        if m.kind == USE {
+            m.prefix = rename(in b, in aliases, m.prefix, false);
+        } else if m.kind == IMPORT || m.kind == EXPORT || m.kind == INCLUDE {
+            m.name = rename(in b, in aliases, m.name, false);
+        } else {
+            continue;
+        }
+        doc.items.try_set(i, m);
+    }
+}
+
 pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     let mut doc = Document {
         package: ChunkSeq::new[u8](),
         version: ChunkSeq::new[u8](),
-        release: Version { major: 0, minor: 0, patch: 0 },
+        release: Version { major: 0, minor: 0, patch: 0, pre: empty(), build: empty() },
         tokens: lex(in b),
         items: ChunkSeq::new[Member](),
         scopes: ChunkSeq::new[Scope](),
@@ -860,13 +1025,26 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
         doc.version.extend(in b[start..end]);
     }
     expect(in doc, inout c, SEMI);
+    let mut aliases = ChunkSeq::new[Rename]();
     while c.pos < c.end {
-        if doc.scopes.len() >= MAX_SCOPES {
+        if doc.scopes.len() +% aliases.len() >= MAX_SCOPES {
             return Fail::raise(TOO_LARGE);
         }
         let key = token(in doc, c);
         let enabled = attributes(in b, in doc, inout c);
         let tag = keyword(in doc, inout c);
+        if named(in b, tag, in "use") {
+            check(key.kind != AT);
+            let target = ident(in doc, inout c);
+            check(named(in b, keyword(in doc, inout c), in "as"));
+            let name = ident(in doc, inout c);
+            expect(in doc, inout c, SEMI);
+            for alias in aliases.as_slice() {
+                check(!same(in b, name, alias.original));
+            }
+            aliases.push(Rename { original: name, replacement: target, is_type: false });
+            continue;
+        }
         let is_world = named(in b, tag, in "world");
         check(is_world || named(in b, tag, in "interface"));
         let name = ident(in doc, inout c);
@@ -906,6 +1084,9 @@ pub fn parse(in b: Slice[u8], in world: Str) -> Document eff [Fail[u64]] {
     }
     if doc.selected == NONE {
         return Fail::raise(WORLD);
+    }
+    if aliases.len() > 0 {
+        resolve_uses(in b, inout doc, in aliases.as_slice());
     }
     for i in 0..doc.items.len() {
         if item(in doc, i).kind == INCLUDE {

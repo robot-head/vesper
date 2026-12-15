@@ -1637,6 +1637,136 @@ fn wit_keyword_escapes_distinguish_names_from_grammar() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn wit_semver_stability_and_qualified_names_match_rust() {
+    let versions = [
+        "1.2.3-0",
+        "1.2.3-1",
+        "1.2.3-12",
+        "1.2.3-123456789012345678901234567890",
+        "1.2.3-Alpha",
+        "1.2.3-alpha",
+        "1.2.3-alpha.1",
+        "1.2.3-alpha.11",
+        "1.2.3-alpha.beta",
+        "1.2.3-rc.2",
+        "1.2.3-rc.2+build.01",
+        "1.2.3-rc-1+build.7",
+        "1.2.3",
+        "1.2.3+build.1",
+        "1.2.3+build.01",
+        "1.2.3+build.2",
+        "1.2.4-alpha",
+    ];
+    for (i, version) in versions.iter().enumerate() {
+        for (j, since) in versions.iter().enumerate() {
+            let input = format!(
+                "package ex:a@{version}; interface api {{ @since(version = {since}) f: func(); }}
+                 world w {{ import api; }}"
+            );
+            let name = format!("ex:a/w@{version}");
+            let reference = generate(&input, Some(&name));
+            assert_eq!(reference.is_ok(), j <= i, "{input}");
+            if let Ok(expected) = reference {
+                compare_port(&input, &name, &expected);
+            } else {
+                for emit in [wit_vesper, wit_rust] {
+                    assert_eq!(emit(input.as_bytes(), &name), Err(WIT_PARSE), "{input}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_semver_rejects_invalid_identifier_sequences() {
+    for version in [
+        "1.2.3-01",
+        "1.2.3-01.2",
+        "1.2.3-a..b",
+        "1.2.3-.a",
+        "1.2.3+a..b",
+        "1.2.3-a.b.",
+        "1.2.3-abc_1",
+        "1.2.3- a",
+        "1.2.3+ 1",
+        "1.2.3+build+more",
+    ] {
+        let source = format!("package ex:a@{version}; world w {{}}");
+        assert!(generate(&source, None).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_package_uses_keep_the_original_scope_and_link_names() {
+    for body in [
+        "use iface as local; world w { import local; } interface iface { op: func(); }",
+        "interface iface { op: func(); } use iface as local; world w { export local; }",
+        "interface data { record item { x: u32 } }
+         interface api { use types.{item}; send: func(x: item); }
+         use data as types; use api as local; world w { import local; }",
+        "use base as local; world w { include local with { send as write } }
+         world base { import send: func(x: string); }",
+    ] {
+        let source = format!("package ex:a; {body}");
+        compare_port(&source, "w", &generate(&source, Some("w")).unwrap());
+    }
+    for body in [
+        "use i as other; use other as another;",
+        "use i as i;",
+        "use i as w;",
+        "use missing as other;",
+        "use i as other; use i as other;",
+        "@unstable(feature = internal) use i as other;",
+    ] {
+        let source = format!("package ex:a; interface i {{}} {body} world w {{}}");
+        assert!(generate(&source, None).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wit_exported_interfaces_follow_reachable_function_types() {
+    for body in [
+        "record unused { field: u32 } run: func();",
+        "record later { value: u32 } enum flag { yes, no }
+         record first { item: later } run: func(flag: flag, x: first) -> later;",
+        "record value { data: u32 } type reply = option<value>;
+         variant choice { value(reply), none } run: func(x: choice) -> reply;",
+        "record unused { x: u32 }",
+    ] {
+        let source = format!("package a:b; interface api {{ {body} }} world w {{ export api; }}");
+        compare_port(&source, "", &generate(&source, None).unwrap());
+    }
+    for body in [
+        "record broken { a: missing }",
+        "type looped = looped;",
+        "record invalid { item: }",
+    ] {
+        let source = format!("package a:b; interface api {{ {body} }} world w {{ export api; }}");
+        assert!(generate(&source, None).is_err(), "{source}");
+        for emit in [wit_vesper, wit_rust] {
+            assert_eq!(emit(source.as_bytes(), ""), Err(WIT_PARSE), "{source}");
+        }
+    }
+    let source = "package a:b; interface data { resource handle; }
+                  interface api { use data.{handle}; f: func(); }
+                  world w { export api; }";
+    assert!(generate(source, None).is_err());
+    for emit in [wit_vesper, wit_rust] {
+        assert_eq!(emit(source.as_bytes(), ""), Err(WIT_UNSUPPORTED));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn wit_stability_annotations_match_the_default_resolver() {
     let wit = r#"package a:b@2.10.5;
         @unstable(feature = experimental)
