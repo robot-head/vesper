@@ -33,7 +33,7 @@ use @vesper/lsp-features::{
 use @vesper/lsp-proof-run::source::{Lens, title, premise_title};
 use @vesper/lsp-proof-run::source_documents::{
     Documents, doc_at, doc_count, doc_version_at, documents, forget, lookup_lenses, lookup_text,
-    observe, stored_version, text_by_uri
+    observe, observe_logged, put_not_open, stored_version, text_by_uri
 };
 use self::mirrors::{mirror_pack, mirror_ready, mirror_set};
 use @vesper/driver-engines::{
@@ -320,12 +320,18 @@ fn refuse_request(
 // never receives a response). Gate messages are short ASCII, well inside
 // the 4,096 characters Rust keeps.
 fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
+    let message = refusal_message(r);
+    log_note(inout s, in message.as_bytes(), limits)
+}
+
+// `window/logMessage` of type warning with `message`, as the Rust server
+// writes for a notification its session refused.
+fn log_note(inout s: Server, in message: Slice[u8], limits: Plimits) -> Next {
     let mut pool: ChunkSeq[u8] = ChunkSeq::new();
     let mut words: ChunkSeq[u64] = ChunkSeq::new();
     let method = "window/logMessage";
     let key_message = "message";
     let key_type = "type";
-    let message = refusal_message(r);
     words.push(Envelope::Notification);
     words.push(0);
     words.push(method.len());
@@ -341,7 +347,7 @@ fn refuse_note(inout s: Server, r: Refusal, limits: Plimits) -> Next {
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(message.len());
-    pool.extend(in message.as_bytes());
+    pool.extend(in message);
     words.push(TAG_STRING);
     words.push(pool.len());
     words.push(key_type.len());
@@ -863,7 +869,10 @@ fn native_document(
     let before = stored_version(in s.snapshots, in doc, in body, env.params);
     if method_is(in s.method.as_slice(), in "textDocument/didClose") {
         if before == Option::None {
-            return fail(inout s, in DECLINED);
+            // The store refuses the close as Rust's does.
+            let mut refused = ChunkSeq::new[u8]();
+            put_not_open(inout refused);
+            return log_note(inout s, in refused.as_slice(), limits);
         }
         observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
         forget(inout s.checked_docs, in doc, in body, env.params);
@@ -881,7 +890,19 @@ fn native_document(
     // The text the recovery mirror followed until this change.
     let mut old_text = ChunkSeq::new[u8]();
     let _had = text_by_uri(in s.snapshots, in uri_bytes.as_slice(), inout old_text);
-    observe(inout s.snapshots, in s.method.as_slice(), in doc, in body, env.params);
+    let mut refused = ChunkSeq::new[u8]();
+    if !observe_logged(
+        inout s.snapshots,
+        in s.method.as_slice(),
+        in doc,
+        in body,
+        env.params,
+        inout refused
+    ) {
+        // Rust's session refuses the open or change, keeps the document as it
+        // was and logs the store's error.
+        return log_note(inout s, in refused.as_slice(), limits);
+    }
     let opened = method_is(in s.method.as_slice(), in "textDocument/didOpen");
     let after = stored_version(in s.snapshots, in doc, in body, env.params);
     let sent = int32(in doc, in body, get(in doc, in body, td, in "version"));
