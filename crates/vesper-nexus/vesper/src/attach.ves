@@ -7,15 +7,10 @@ use self::machine::{prepare_storage, Tables};
 use self::module::{
     Link, MAX_GLOBALS, MAX_EXPORTS, MAX_TABLES, MAX_ELEMENTS, Module, Table, Global, NO_START,
     no_exports, read_linked, subtype, initialize_at, initialize, FUNCTION_IMPORT, GLOBAL_KIND,
-    TABLE_KIND, MEMORY_IMPORT, TAG_KIND, mapped_kind, type_map, StorageExports
+    TABLE_KIND, MEMORY_IMPORT, TAG_KIND, mapped_kind, type_map, StorageExports, MemberExport, Tag,
+    MAX_MEMORIES, MAX_TYPES, same
 };
 use self::validate::{append_callbacks, attached_global};
-
-pub copy struct MemberExport {
-    member: u64,
-    symbol: Link,
-    kind: u8
-}
 
 pub struct Attachment {
     id: u64,
@@ -107,7 +102,8 @@ fn member_exports(
     member: u64,
     in guest: Module,
     inout globals: ChunkSeq[Global],
-    inout tables: ChunkSeq[Table]
+    inout tables: ChunkSeq[Table],
+    inout tags: ChunkSeq[Tag]
 ) -> ChunkSeq[MemberExport] eff [Fail[u64]] {
     // Keep the original local kinds for body validation. Only the
     // copies used for subsequent imports refer to the owner's types.
@@ -142,12 +138,20 @@ fn member_exports(
         owner.module.globals.len(),
         GLOBAL_KIND
     );
+    for i in 0..guest.storage_exports.tag_info.len() {
+        if let Option::Some(mut tag) = guest.storage_exports.tag_info.try_get(i) {
+            tag.signature = mapped.try_get(tag.signature).unwrap_or(NO_START);
+            tags.push(tag);
+        }
+    }
     for i in 0..guest.storage_exports.tags.len() {
         if let Option::Some(mut symbol) = guest.storage_exports.tags.try_get(i) {
-            symbol.kind = mapped.try_get(symbol.kind).unwrap_or(NO_START);
-            if symbol.kind == NO_START {
-                return Fail::raise(LINK_ERROR);
+            if let Option::Some(tag) = tags.try_get(symbol.kind) {
+                if tag.signature == NO_START {
+                    return Fail::raise(LINK_ERROR);
+                }
             }
+            symbol.kind = symbol.kind +% owner.module.storage_exports.tag_info.len();
             output.push(MemberExport { member, symbol, kind: TAG_KIND });
         }
     }
@@ -175,14 +179,17 @@ fn member_exports(
             }
         }
     }
-    if guest.imported_memory {
-        publish(
-            inout output,
-            member,
-            in guest.storage_exports.memories.as_slice(),
-            0,
-            MEMORY_IMPORT
-        );
+    for i in 0..guest.storage_exports.memories.len() {
+        if let Option::Some(mut symbol) = guest.storage_exports.memories.try_get(i) {
+            if let Option::Some(image) = guest.storage_exports.images.try_get(symbol.kind) {
+                symbol.kind = if guest.imported_memory {
+                    image.slot
+                } else {
+                    owner.module.storage_exports.images.len()
+                };
+                output.push(MemberExport { member, symbol, kind: MEMORY_IMPORT });
+            }
+        }
     }
     if owner.members.len() +% output.len() > MAX_EXPORTS {
         return Fail::raise(LINK_ERROR);
@@ -262,16 +269,20 @@ pub fn attach(
     inout owner: CoreInstance,
     provider: u64,
     in name: Str,
+    peer: u64,
+    in peer_name: Str,
     in bytes: Slice[u8],
     inout mem: Slice[u8],
     startup: bool
 ) -> Attachment eff [Fail[u64]] {
     let width = name.as_bytes().len();
+    let peer_width = peer_name.as_bytes().len();
     if owner.attached
         || (startup && mem.len() != owner.memory_size)
         || owner.module.imports.len() > 0
         || width == 0
-        || owner.source.len() +% width +% bytes.len() > MAX_BINARY
+        || (peer == 0) != (peer_width == 0)
+        || owner.source.len() +% width +% peer_width +% bytes.len() > MAX_BINARY
     {
         return Fail::raise(LINK_ERROR);
     }
@@ -279,9 +290,24 @@ pub fn attach(
     source.extend(in owner.source.as_slice());
     let namespace = Cursor { pos: source.len(), end: source.len() +% width };
     source.extend(in name.as_bytes());
-    source.extend(in bytes);
-    let range = Cursor { pos: namespace.end, end: source.len() };
     let mut supplied = no_exports();
+    supplied.peer = Cursor { pos: source.len(), end: source.len() +% peer_width };
+    source.extend(in peer_name.as_bytes());
+    if peer != 0 {
+        for i in 0..owner.members.len() {
+            if let Option::Some(entry) = owner.members.try_get(i) {
+                if entry.member == peer {
+                    supplied.other.push(entry);
+                }
+            }
+        }
+        let count = supplied.other.len();
+        if count == 0 || same(in source.as_slice(), namespace, supplied.peer) {
+            return Fail::raise(LINK_ERROR);
+        }
+    }
+    source.extend(in bytes);
+    let range = Cursor { pos: supplied.peer.end, end: source.len() };
     prepare_storage(in owner.module, inout owner.storage);
     supplied.attaching = true;
     supplied.initial = owner.storage.visible;
@@ -290,6 +316,8 @@ pub fn attach(
     let mut functions = ChunkSeq::new[Link]();
     select_provider(in owner, provider, inout functions, inout supplied);
     supplied.live_tables.extend(in owner.storage.tables.slots.as_slice());
+    supplied.images.extend(in owner.module.storage_exports.images.as_slice());
+    supplied.tag_info.extend(in owner.module.storage_exports.tag_info.as_slice());
     let elements = ChunkSeq::new[u64]();
     let mut aliases = ChunkSeq::new[u64]();
     let guest = read_linked(
@@ -312,18 +340,30 @@ pub fn attach(
     let base = owner.module.globals.len();
     if (!startup && (guest.start != NO_START || guest.imported_memory))
         || base +% guest.globals.len() > MAX_GLOBALS
+        || supplied.tag_info.len() +% guest.storage_exports.tag_info.len() > MAX_TYPES
     {
         return Fail::raise(LINK_ERROR);
     }
     check_tables(in guest, in owner.storage.tables);
     let private_base = owner.storage.private_memory.len();
     let private = guest.memory && !guest.imported_memory;
-    if private && guest.storage_exports.initial > MAX_PRIVATE_BYTES -% private_base {
+    if private
+        && (guest.storage_exports.initial > MAX_PRIVATE_BYTES -% private_base
+            || supplied.images.len() >= MAX_MEMORIES)
+    {
         return Fail::raise(LINK_ERROR);
     }
     let mut globals = ChunkSeq::new[Global]();
     let mut tables = ChunkSeq::new[Table]();
-    let exports = member_exports(in owner, range.pos, in guest, inout globals, inout tables);
+    let mut tags = ChunkSeq::new[Tag]();
+    let exports = member_exports(
+        in owner,
+        range.pos,
+        in guest,
+        inout globals,
+        inout tables,
+        inout tags
+    );
     append_callbacks(
         in source.as_slice(),
         in guest,
@@ -352,8 +392,18 @@ pub fn attach(
         inout owner.storage.tables
     );
     swap(inout owner.source, inout source);
+    owner.module.storage_exports.tag_info.extend(in tags.as_slice());
     // Active elements become observable before data initialization.
     // A callback installed before a trap keeps its private memory.
+    let mut data_base = NO_START;
+    if let Option::Some(mut image) = guest.storage_exports.images.try_get(0) {
+        if private {
+            image.base = private_base;
+            image.slot = owner.module.storage_exports.images.len();
+            owner.module.storage_exports.images.push(image);
+        }
+        data_base = image.base;
+    }
     if private {
         for i in 0..guest.storage_exports.initial {
             owner.storage.private_memory.push(0);
@@ -362,12 +412,12 @@ pub fn attach(
     if guest.element_trap {
         return Fail::raise(BOUNDS);
     }
-    if private {
+    if data_base != NO_START {
         initialize_at(
             in owner.source.as_slice(),
             in guest,
             inout owner.storage.private_memory.as_slice_mut(),
-            private_base
+            data_base
         );
     } else {
         initialize(in owner.source.as_slice(), in guest, inout mem);

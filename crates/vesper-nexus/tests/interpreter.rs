@@ -1679,19 +1679,46 @@ impl<'a> ScriptModule<'a> {
     }
 
     fn attach(&self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
+        self.attach_peer(name, None, bytes, module)
+    }
+
+    fn attach_peer(
+        &self,
+        name: &str,
+        peer: Option<(&str, &Self)>,
+        bytes: Vec<u8>,
+        module: &Module,
+    ) -> Self {
         let ScriptStore { store, memory, .. } = &mut *self.family.borrow_mut();
         let mut linker = wasmtime::Linker::new(store.engine());
         linker.instance(&mut *store, name, self.oracle).unwrap();
+        if let Some((label, other)) = peer {
+            assert!(Rc::ptr_eq(&self.instance, &other.instance));
+            linker.instance(&mut *store, label, other.oracle).unwrap();
+        }
         store.set_fuel(BUDGET).unwrap();
         let oracle = linker.instantiate(store, module).unwrap();
-        let member = wasm_attach_member(
-            &mut self.instance.borrow_mut(),
-            self.member.unwrap_or(0),
-            name,
-            &bytes,
-            memory,
-            BUDGET,
-        )
+        let member = if let Some((label, other)) = peer {
+            wasm_attach_pair(
+                &mut self.instance.borrow_mut(),
+                self.member.unwrap_or(0),
+                name,
+                other.member.unwrap(),
+                label,
+                &bytes,
+                memory,
+                BUDGET,
+            )
+        } else {
+            wasm_attach_member(
+                &mut self.instance.borrow_mut(),
+                self.member.unwrap_or(0),
+                name,
+                &bytes,
+                memory,
+                BUDGET,
+            )
+        }
         .unwrap_or_else(|e| panic!("failed to attach {name}: {e}"));
         Self {
             family: Rc::clone(&self.family),
@@ -2632,6 +2659,111 @@ fn table_aliases_keep_order_and_callback_memories_are_private() {
 }
 
 #[test]
+fn empty_tag_dispatch_obeys_nesting_order_and_label_types() {
+    const SOURCE: &str = r#"module
+        (tag $event) (tag $other)
+        (func (export "order") (result i32)
+            (block $outer
+                (block $inner
+                    (try_table (catch $event $inner) (catch_all $outer)
+                        (try_table (catch $other $outer) (throw $event)))
+                    unreachable)
+                i32.const 17 return)
+            i32.const 23)
+        (func (export "near") (result i32)
+            (block $outer
+                (block $inner
+                    (try_table (catch $event $outer)
+                        (try_table (catch_all $inner) (throw $event)))
+                    unreachable)
+                i32.const 31 return)
+            i32.const 47)
+        (func (export "normal") (result i32)
+            (try_table (result i32) (i32.const 12))))"#;
+    let mut literals = Literals {
+        engine: Engine::new(Config::new().consume_fuel(true).wasm_exceptions(true)).unwrap(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, SOURCE, false);
+    for action in [
+        r#"(invoke "order") (i32.const 17))"#,
+        r#"(invoke "near") (i32.const 31))"#,
+        r#"(invoke "normal") (i32.const 12))"#,
+    ] {
+        module.action(&mut literals, RETURN, action);
+    }
+    for invalid in [
+        "(module (func (try_table (catch 0 0))))",
+        "(module (tag) (func (try_table (catch 0 1))))",
+        "(module (tag) (func (result i32) (try_table (catch 0 0)) i32.const 1))",
+        "(module (func (try_table (catch_all 0) (throw 0))))",
+    ] {
+        let bytes = parse_named(invalid);
+        assert!(
+            Module::validate(&literals.engine, &bytes).is_err(),
+            "{invalid}"
+        );
+        assert_eq!(wasm_validate_core(&bytes), INVALID, "{invalid}");
+    }
+}
+
+#[test]
+fn memory_reexports_preserve_private_images_and_live_aliases() {
+    const OWNER: &str = r#"module
+        (memory (export "bytes") 1 2)
+        (func (export "read") (result i32) i32.const 0 i32.load))"#;
+    const ALIAS: &str = r#"(module
+        (import "second" "bytes" (memory $buffer 1 2))
+        (export "alias" (memory $buffer))
+        (data (i32.const 0) "\0b"))"#;
+    const READER: &str = r#"(module
+        (import "first" "bytes" (memory $external 1 2))
+        (import "view" "alias" (memory $private 1 2))
+        (func (export "update") (result i32)
+            i32.const 0 i32.const 7 i32.store $external
+            i32.const 0 i32.const 37 i32.store $private
+            memory.size $private))"#;
+    const FIRST: &str = "first";
+    const SECOND: &str = "second";
+    const VIEW: &str = "view";
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut first = ScriptModule::new(&literals.engine, OWNER, false);
+    let module = Module::new(&literals.engine, &first.bytes).unwrap();
+    let mut second = first.attach(FIRST, first.bytes.clone(), &module);
+    let bytes = parse_named(ALIAS);
+    let alias = Module::new(&literals.engine, &bytes).unwrap();
+    let view = second.attach(SECOND, bytes, &alias);
+    second.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 11))"#);
+    first.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 0))"#);
+    let bytes = parse_named(READER);
+    let reader = Module::new(&literals.engine, &bytes).unwrap();
+    let mut guest = first.attach_peer(FIRST, Some((VIEW, &view)), bytes.clone(), &reader);
+    guest.action(&mut literals, RETURN, r#"(invoke "update") (i32.const 1))"#);
+    first.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 7))"#);
+    second.action(&mut literals, RETURN, r#"(invoke "read") (i32.const 37))"#);
+    let peer = view.member.unwrap();
+    let family = &mut *first.family.borrow_mut();
+    for (handle, label) in [(peer, FIRST), (peer, ""), (0, VIEW), (u64::MAX, VIEW)] {
+        assert_eq!(
+            wasm_attach_pair(
+                &mut first.instance.borrow_mut(),
+                0,
+                FIRST,
+                handle,
+                label,
+                &bytes,
+                &mut family.memory,
+                BUDGET
+            ),
+            Err(LINK_ERROR)
+        );
+    }
+}
+
+#[test]
 fn running_modules_exchange_typed_callbacks_and_keep_private_state() {
     const LIBRARY: &str = "dispatch";
     const OWNER: &str = r#"module
@@ -3009,6 +3141,90 @@ fn upstream_scalar_actions() {
 }
 
 const LINKING: &str = "linking.wast";
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_instance_identity() {
+    use std::{env, fs, path::PathBuf};
+    const FILE: &str = "instance.wast";
+    const DEFINITION: &str = "module definition ";
+    const MODULE: &str = "module";
+    const INSTANCE: &str = "module instance ";
+    const REGISTER: &str = "register ";
+    let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
+    let source = fs::read_to_string(root.join(FILE)).unwrap();
+    let forms = directives(&source);
+    let definitions: HashMap<_, _> = forms
+        .iter()
+        .filter_map(|text| text.strip_prefix(DEFINITION))
+        .map(|text| {
+            (
+                text.split_whitespace().next().unwrap(),
+                format!("{MODULE} {text}"),
+            )
+        })
+        .collect();
+    let mut literals = Literals {
+        engine: Engine::new(
+            Config::new()
+                .consume_fuel(true)
+                .wasm_exceptions(true)
+                .wasm_multi_memory(true),
+        )
+        .unwrap(),
+        floats: HashMap::new(),
+    };
+    let mut instances: HashMap<&str, ScriptModule<'_>> = HashMap::new();
+    let mut owners: HashMap<&str, &str> = HashMap::new();
+    let mut registered = HashMap::new();
+    let mut guest: Option<ScriptModule<'_>> = None;
+    let mut counts = (0, 0, 0, 0);
+    for text in forms {
+        if let Some(rest) = text.strip_prefix(DEFINITION) {
+            let id = rest.split_whitespace().next().unwrap();
+            let bytes = parse_named(&format!("({}", definitions[id]));
+            Module::validate(&literals.engine, &bytes).unwrap();
+            assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
+            counts.0 += 1;
+        } else if let Some(rest) = text.strip_prefix(INSTANCE) {
+            let (name, definition) = rest.strip_suffix(')').unwrap().split_once(' ').unwrap();
+            let instance = if let Some(&owner) = owners.get(definition) {
+                // Instantiate the same binary a second time in the same store.
+                let root = &instances[owner];
+                let module = Module::new(&literals.engine, &root.bytes).unwrap();
+                root.attach(owner, root.bytes.clone(), &module)
+            } else {
+                owners.insert(definition, name);
+                ScriptModule::new(&literals.engine, &definitions[definition], false)
+            };
+            assert!(instances.insert(name, instance).is_none());
+            counts.1 += 1;
+        } else if let Some(rest) = text.strip_prefix(REGISTER) {
+            let (label, name) = invocation_name(rest);
+            let name = name.trim().strip_suffix(')').unwrap();
+            assert!(instances.contains_key(name));
+            assert!(registered.insert(label.into_owned(), name).is_none());
+        } else if text.starts_with(MODULE) {
+            let bytes = parse_named(&format!("({text}"));
+            let module = Module::new(&literals.engine, &bytes).unwrap();
+            assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
+            let mut imports = module.imports().map(|item| item.module());
+            let name = imports.next().unwrap();
+            let primary = &instances[registered[name]];
+            let peer = imports
+                .find(|&other| other != name)
+                .map(|other| (other, &instances[registered[other]]));
+            guest = Some(primary.attach_peer(name, peer, bytes, &module));
+            counts.2 += 1;
+        } else {
+            let rest = text.strip_prefix(RETURN).unwrap();
+            guest.as_mut().unwrap().action(&mut literals, RETURN, rest);
+            counts.3 += 1;
+        }
+    }
+    assert_eq!(counts, (2, 3, 3, 12));
+    assert_eq!(registered.len(), instances.len());
+}
 
 #[test]
 #[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
