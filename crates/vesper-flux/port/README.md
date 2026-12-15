@@ -86,7 +86,13 @@ partition. A cached lookup leaves the correlation ID unchanged. The test
 uses SCRAM-SHA-256 over TLS to produce, fetch and query offsets on each
 leader, then sends a ListOffsets request to the wrong broker. Vesper
 invalidates the routes on NOT_LEADER_OR_FOLLOWER and rediscovers the
-remote endpoint. This tests routing with both brokers online.
+remote endpoint.
+
+The same test creates a second topic with two replicas. The second broker
+acknowledges a compressed record before the harness kills it. On the surviving
+broker, `wait_successor` retries Metadata through the election. The test reads
+back the same bytes at the original high watermark and appends at the next
+offset. The sole KRaft controller stays online.
 
 The Vesper channel refreshes the coordinator before joining a group or
 initializing a transactional producer. If the broker changes, the caller
@@ -105,7 +111,7 @@ after the SCRAM-SHA-512 transaction, verifies that the old connection
 fails, then starts Kafka again on the same storage. The Vesper channel
 fetches committed and uncommitted records separately before and after
 restart, checking the abort marker, stable offset and high watermark.
-Multi-node failover, CA trust, application configuration, checkpoint publication and full source and sink recovery remain separate qualification requirements. Keep the production tests in `tests/kafka.rs` running against a real broker.
+Controller failover, coordinator migration, CA trust, application configuration, checkpoint publication and full source and sink recovery remain separate qualification requirements. Keep the production tests in `tests/kafka.rs` running against a real broker.
 
 The live channel test creates each topic through Vesper. After transaction
 verification it deletes the prefix before the first transactional batch,
