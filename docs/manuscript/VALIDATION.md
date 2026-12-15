@@ -2,6 +2,19 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 cross-target allocator schedules (#7802)
+
+**Owner review requested** for the matrix and tracker. Focused replay
+of the x86-64 group covered 37 roots, 93 required dependencies and
+18,294 constants. The AArch64 group covered 27 roots, 86 dependencies
+and 18,603 constants. Both passed with only permitted axioms. Regenerate
+both groups with the allocator extraction in `aspect manuscript chapter-one`.
+The negative controls include a changed instruction, a saved return PC
+overwritten by an overlapping output and a clobbered link register.
+`both_total` relates both executions to CLIF over arbitrary finite
+schedules under the stated aligned, disjoint and accessible memory
+assumptions. Gap 10 still requires general lowering correspondence.
+
 ## Chapter 1 shared native exit handler (#7802)
 
 **Owner review requested** for the matrix and tracker edits. Gap 12
