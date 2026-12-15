@@ -1713,7 +1713,7 @@ fn aarch64_uses_callee_saved_registers_for_values_live_across_calls() {
 
     // The frame limit less the 144 bytes of call-save slots: one callee-saved
     // register pair more would not fit.
-    const FRAME_LIMIT: u64 = 32768;
+    const FRAME_LIMIT: u64 = 262144;
     const CALL_SAVE_BYTES: u64 = 144;
     const LOCAL_BYTES_WITH_NO_ROOM_FOR_CALLEE_SAVES: u64 = FRAME_LIMIT - CALL_SAVE_BYTES;
     let large_frame = code(&[
@@ -2519,7 +2519,7 @@ fn aarch64_recreates_spilled_constants_with_one_instruction() {
 fn aarch64_spills_live_values_and_limits_the_combined_frame() {
     const LIVE_VALUES: u64 = 20;
     const PAGE_FRAME_BYTES: u64 = 4096;
-    const FRAME_LIMIT: u64 = 32768;
+    const FRAME_LIMIT: u64 = 262144;
     const SLOT_ALIGNMENT: u64 = 16;
     const SUB_SP_64: u32 = 0xd101_03ff;
     const ADD_SP_64: u32 = 0x9101_03ff;
