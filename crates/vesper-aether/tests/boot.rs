@@ -278,6 +278,97 @@ fn vmgenid_publishes_before_notifying_and_never_reuses() {
     assert_eq!(wire[15], 0x11);
 }
 
+/// A 32-bit PVH guest enables interrupts after posting one console TX
+/// descriptor. The only IDT gate reports InterruptStatus and acknowledges
+/// the interrupt. The resumed guest reports the cleared status before HLT.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn console_irq_guest(entry: u32) -> Vec<u8> {
+    const CONSOLE: u32 = 0xf0000000;
+    const STATUS: u32 = CONSOLE + 0x60;
+    const ACK: u32 = CONSOLE + 0x64;
+    const VECTOR: u32 = 0x40;
+    const GATE_BYTES: u32 = 8;
+    const INTERRUPT_GATE: u16 = 0x8e00;
+    const STACK_TOP: u32 = 0x10000;
+    const IDTR: u32 = 0x8000;
+    const IDT: u32 = 0x8100;
+    const GATE: u32 = IDT + VECTOR * GATE_BYTES;
+    const IDT_LIMIT: u32 = (VECTOR + 1) * GATE_BYTES - 1;
+    const DESC: u32 = 0x3000;
+    const AVAIL: u32 = 0x4000;
+    const USED: u32 = 0x5000;
+    const PAYLOAD: u32 = 0x9000;
+    const ONE_POSTED: u32 = 1 << 16;
+    const STORE_IMMEDIATE: [u8; 2] = [0xc7, 0x05];
+    const LOAD_EAX: u8 = 0xa1;
+    const REPORT_AL: [u8; 2] = [0xe6, 0x10];
+    const LOAD_ESP: u8 = 0xbc;
+    const LOAD_IDTR: [u8; 3] = [0x0f, 0x01, 0x1d];
+    const STI_NOP: [u8; 2] = [0xfb, 0x90];
+    const IRET: u8 = 0xcf;
+    const HLT: u8 = 0xf4;
+    const HANDLER_OFFSET: usize = 0x200;
+
+    let store = |code: &mut Vec<u8>, address: u32, value: u32| {
+        code.extend(STORE_IMMEDIATE);
+        code.extend(address.to_le_bytes());
+        code.extend(value.to_le_bytes());
+    };
+    let report_status = |code: &mut Vec<u8>| {
+        code.push(LOAD_EAX);
+        code.extend(STATUS.to_le_bytes());
+        code.extend(REPORT_AL);
+    };
+    let handler = entry + HANDLER_OFFSET as u32;
+    let mut code = vec![LOAD_ESP];
+    code.extend(STACK_TOP.to_le_bytes());
+    store(&mut code, IDTR, IDT_LIMIT);
+    store(&mut code, IDTR + 2, IDT);
+    store(
+        &mut code,
+        GATE,
+        (u32::from(CODE_SELECTOR) << 16) | (handler & 0xffff),
+    );
+    store(
+        &mut code,
+        GATE + 4,
+        (handler & 0xffff0000) | u32::from(INTERRUPT_GATE),
+    );
+    code.extend(LOAD_IDTR);
+    code.extend(IDTR.to_le_bytes());
+    store(&mut code, DESC, PAYLOAD);
+    store(&mut code, DESC + 8, 1);
+    store(&mut code, PAYLOAD, u32::from(b'!'));
+    store(&mut code, AVAIL, ONE_POSTED);
+    // Negotiate VERSION_1, enable queue one and kick it with IF clear.
+    for (offset, value) in [
+        (0x70, 1),
+        (0x70, 3),
+        (0x24, 1),
+        (0x20, 1),
+        (0x70, 11),
+        (0x30, 1),
+        (0x38, 4),
+        (0x80, DESC),
+        (0x90, AVAIL),
+        (0xa0, USED),
+        (0x44, 1),
+        (0x70, 15),
+        (0x50, 1),
+    ] {
+        store(&mut code, CONSOLE + offset, value);
+    }
+    code.extend(STI_NOP);
+    report_status(&mut code);
+    code.push(HLT);
+    assert!(code.len() <= HANDLER_OFFSET);
+    code.resize(HANDLER_OFFSET, 0);
+    report_status(&mut code);
+    store(&mut code, ACK, 1);
+    code.push(IRET);
+    build_test_pvh_elf(entry, &code)
+}
+
 // Invoke the separately linked host. The ordinary Rust tests above do not
 // require an installed Vesper compiler, a native CLI or access to KVM.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -289,6 +380,7 @@ fn vesper_pvh_matches_guest_memory() {
     const MIB: usize = 1 << 20;
     const LOAD: &str = "--load-pvh";
     const RUN: &str = "--pvh";
+    const IRQ: &str = "--pvh-irq";
     const UNAVAILABLE: i32 = 77;
     const ENTRY: u32 = 0x18_0000;
     const PHOFF: usize = 32;
@@ -390,6 +482,10 @@ fn vesper_pvh_matches_guest_memory() {
         }
     };
     check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    let irq_guest = console_irq_guest(ENTRY);
+    verify(&irq_guest, "", 2);
+    check_live(invoke(RUN, &irq_guest, "", "2"), &[b'!', 1]);
+    check_live(invoke(IRQ, &irq_guest, "", "2"), &[b'!', 1, 0]);
 
     // Read DeviceID and the first byte of device configuration.
     // These are the MAC prefix, the guest CID and the disk's sector count.

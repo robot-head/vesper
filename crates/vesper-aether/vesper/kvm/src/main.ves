@@ -7,7 +7,8 @@ use @vesper/aether-boot::{
 use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
 use self::tx::MAX_TRANSFER;
 use self::disk::{DISK_LIMIT, valid_disk};
-use self::device::{EXIT_MMIO, devices_new, mmio_exit};
+use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
+use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
 use self::trace::{
     Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
     complete, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR
@@ -187,6 +188,7 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
     let expected: u32 = if host.pvh { PVH_WRITES } else { 1 };
     let mut exits: u32 = 0;
     let mut header = exit_header();
+    let mut irqs = Irqs { delivered: 0, window: false };
     let mut devices = devices_new(host.code, host.ram_bytes, in host.disk.as_slice());
     let budget = if host.console {
         MAX_CONSOLE_EXITS
@@ -206,26 +208,46 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
         if header.reason == EXIT_HLT {
             return host.console || seen == expected;
         }
-        if host.console && header.reason == EXIT_MMIO {
-            if !mmio_exit(inout devices, area, length, inout host.output) {
-                return false;
-            }
-            continue;
-        }
-        if !valid_output(in header, length) || header.port != PORT {
-            return false;
-        }
         if host.console {
-            let size = widen_u64(header.width) *% widen_u64(header.count);
-            let at = host.output.len();
-            if size > MAX_TRANSFER -% at {
+            if header.reason == EXIT_MMIO {
+                if !mmio_exit(inout devices, area, length, inout host.output) {
+                    return false;
+                }
+            } else if header.reason == EXIT_IRQ_WINDOW_OPEN {
+                if !irqs.window {
+                    return false;
+                }
+            } else {
+                if !valid_output(in header, length) || header.port != PORT {
+                    return false;
+                }
+                let size = widen_u64(header.width) *% widen_u64(header.count);
+                let at = host.output.len();
+                if size > MAX_TRANSFER -% at {
+                    return false;
+                }
+                host.output.resize(at +% size, 0);
+                KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
+            }
+            if host.irq
+                && !deliver(
+                    inout host,
+                    inout irqs,
+                    vcpu,
+                    area,
+                    header.flags,
+                    interrupt_lines(in devices)
+                )
+            {
                 return false;
             }
-            host.output.resize(at +% size, 0);
-            KvmHost::bcopy(area +% header.data_offset, inout host.output[at..at +% size]);
             continue;
         }
-        if header.width != 1 || header.count != 1 {
+        if !valid_output(in header, length)
+            || header.port != PORT
+            || header.width != 1
+            || header.count != 1
+        {
             return false;
         }
         let mut byte: u64 = 0;
@@ -366,6 +388,10 @@ fn device_fixtures(area: u64) -> bool eff [Ffi[KvmHost]] {
     }
     let passed = load_guest(ram)
         && replay_pvh(Fixture::Tx, ram, area)
+        && replay_pvh(Fixture::IrqNow, ram, area)
+        && replay_pvh(Fixture::IrqWindow, ram, area)
+        && replay_pvh(Fixture::IrqCleared, ram, area)
+        && replay_pvh(Fixture::IrqRefused, ram, area)
         && replay_pvh(Fixture::TxLoop, ram, area)
         && replay_pvh(Fixture::TxAlias, ram, area)
         && replay_pvh(Fixture::TxOverrun, ram, area)
@@ -493,6 +519,7 @@ fn smoke() -> i64 eff [Ffi[KvmHost]] {
 
 const LOAD_FLAG: Str = "--load-pvh";
 const RUN_FLAG: Str = "--pvh";
+const IRQ_FLAG: Str = "--pvh-irq";
 const MODE_ARG: u64 = 1;
 const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
@@ -538,6 +565,7 @@ fn start_pvh(
     base: u64,
     capacity: u64,
     entry: u64,
+    irq: bool,
     sink disk: ChunkSeq[u8]
 ) -> i64 eff [Ffi[KvmHost]] {
     let fd = match KvmHost::open(in DEVICE.as_bytes(), O_RDWR_CLOEXEC, 0) {
@@ -552,6 +580,7 @@ fn start_pvh(
     host.entry = entry;
     host.ram_bytes = capacity;
     host.console = true;
+    host.irq = irq;
     host.disk = disk;
     let status = guest(inout host, fd, base, 0);
     let _ = KvmHost::close(fd);
@@ -563,7 +592,8 @@ fn start_pvh(
 
 fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
     let dump = mode.eq(in LOAD_FLAG.as_bytes());
-    if !dump && !mode.eq(in RUN_FLAG.as_bytes()) {
+    let irq = mode.eq(in IRQ_FLAG.as_bytes());
+    if !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
         return 1;
     }
     let path = match arg_bytes(ELF_ARG) {
@@ -611,7 +641,7 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
         Option::Some(entry) => if dump {
             dump_ram(base, capacity)
         } else {
-            start_pvh(base, capacity, entry, sink disk)
+            start_pvh(base, capacity, entry, irq, sink disk)
         },
     };
     let _ = KvmHost::munmap(base, capacity);

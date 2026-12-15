@@ -49,10 +49,11 @@ and run
 cargo +1.100.0 test --offline -p vesper-aether --test boot -- --include-ignored --nocapture
 ```
 
-The test compares 10 MiB across three successful loads, including a
+The test compares 12 MiB across four successful loads, including a
 relocated entry, a second segment with a zeroed tail, pure BSS and a
-maximum length command line. It checks malformed images and memory
-sizes, then tries to run the tiny test ELF. Set
+maximum length command line and a guest with a console interrupt
+handler. It checks malformed images and memory sizes, then tries to
+run the tiny test ELF. Set
 `VESPER_AETHER_REQUIRE_KVM=1` to require a live boot.
 
 ## VirtIO console transport
@@ -69,7 +70,24 @@ validates the ring areas and walks each direct descriptor chain with
 index only after validating the entire notification. A malformed
 notification produces no partial output. Posted receive buffers on queue
 0 remain pending because the host has no console input. Guests poll used
-indices and interrupt status. Interrupt injection remains open.
+indices and interrupt status in the default `--pvh` mode.
+
+## Interrupt delivery
+
+`--pvh-irq FILE [CMDLINE [MIB [DISK]]]` enables a direct x86 interrupt
+vector for each MMIO transport. Guests must set up a protected-mode IDT
+and stack before enabling interrupts. Console uses 0x40, block 0x41,
+network 0x42 and vsock 0x43. These are fixed vectors delivered with
+`KVM_INTERRUPT` on the vCPU. This mode uses no in-kernel PIC or IOAPIC.
+
+The host injects once while the device's interrupt status is nonzero.
+Acknowledging all pending status bits rearms delivery. If KVM cannot
+accept an interrupt immediately, the runner requests an interrupt window.
+It checks pending lines again on each exit, so a guest acknowledgement
+can cancel deferred delivery. A failed injection stops the run. The
+optional live test submits a byte with interrupts disabled, enables them
+and checks the handler's status read, acknowledgement and return. It
+also runs the same guest in polling mode.
 
 ## VirtIO block device
 
@@ -115,7 +133,7 @@ directly.
 
 ## Replay
 
-Before opening the device, the binary runs 42 deterministic traces
+Before opening the device, the binary runs 46 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -175,6 +193,14 @@ queue size and a rejected receive buffer smaller than the 44-byte
 header. The optional live PVH tests read each device ID and the first
 configuration byte of each device.
 
+Four interrupt traces cover immediate delivery, an interrupted wait
+followed by an open window, acknowledgement before the window opens
+and a refused injection. The block, network and vsock traces also
+check their interrupt vectors. Replay verifies the vCPU descriptor,
+request number and size, vector, interrupt count and which guest exit
+triggered each injection. It checks that changing the interrupt window
+request preserves the neighboring bytes in the run mapping.
+
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
@@ -202,7 +228,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-All three builds passed the 42 traces on an unprivileged Linux
+All three builds passed the 46 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The ten pure unit tests passed in the evaluator.
+changed. The eleven pure unit tests passed in the evaluator.
