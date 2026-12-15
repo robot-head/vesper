@@ -4,7 +4,10 @@ use self::float::{
     SIGN32, SIGN64, MASK64, F32_CEIL, F32_SQRT, F64_CEIL, F64_SQRT, F32_ADD, F64_ADD, float_binary,
     float_unary
 };
-use self::binary::{I32, I64, F32, F64, INVALID, BOUNDS, OVERFLOW, DIV_ZERO, WORD_BITS, LONG_BITS};
+use self::binary::{
+    Cursor, leb, require, I32, I64, F32, F64, INVALID, BOUNDS, OVERFLOW, DIV_ZERO, WORD_BITS,
+    LONG_BITS
+};
 
 pub const TRAP: u8 = 0;
 pub const NOP: u8 = 1;
@@ -18,11 +21,14 @@ pub const BR_IF: u8 = 13;
 pub const BR_TABLE: u8 = 14;
 pub const RETURN: u8 = 15;
 pub const CALL: u8 = 16;
+pub const CALL_INDIRECT: u8 = 17;
 pub const DROP: u8 = 26;
 pub const SELECT: u8 = 27;
 pub const GET: u8 = 32;
 pub const SET: u8 = 33;
 pub const TEE: u8 = 34;
+pub const GLOBAL_GET: u8 = 35;
+pub const GLOBAL_SET: u8 = 36;
 pub const LOAD32: u8 = 40;
 pub const LOAD64: u8 = 41;
 const F32_LOAD: u8 = 42;
@@ -46,10 +52,13 @@ const I64_STORE8: u8 = 60;
 const I64_STORE16: u8 = 61;
 const I64_STORE32: u8 = 62;
 pub const MEM_SIZE: u8 = 63;
+pub const MEM_GROW: u8 = 64;
 pub const CONST32: u8 = 65;
 pub const CONST64: u8 = 66;
 pub const F32_CONST: u8 = 67;
 pub const F64_CONST: u8 = 68;
+const F32_BYTES: u64 = 4;
+const F64_BYTES: u64 = 8;
 pub const REF_FUNC: u8 = 0xd2;
 pub const CONT_NEW: u8 = 0xe0;
 pub const SUSPEND: u8 = 0xe2;
@@ -153,6 +162,38 @@ const OCTET_BITS: u32 = 8;
 const LOG2_WORD: u64 = 2;
 const LOG2_LONG: u64 = 3;
 
+pub fn constant_type(op: u8) -> u8 eff [Fail[u64]] {
+    require(op >= CONST32 && op <= F64_CONST);
+    if op == CONST32 {
+        I32
+    } else if op == CONST64 {
+        I64
+    } else if op == F32_CONST {
+        F32
+    } else {
+        F64
+    }
+}
+
+pub fn constant(in bytes: Slice[u8], inout c: Cursor, op: u8) -> u64 eff [Fail[u64]] {
+    if op == CONST32 || op == CONST64 {
+        return leb(in bytes, inout c, if op == CONST32 { WORD_BITS } else { LONG_BITS }, true);
+    }
+    let width = if op == F32_CONST {
+        F32_BYTES
+    } else {
+        F64_BYTES
+    };
+    require(c.end -% c.pos >= width);
+    let value = if op == F32_CONST {
+        widen_u64(bytes.try_read_u32_le(c.pos).unwrap_or(0))
+    } else {
+        bytes.try_read_u64_le(c.pos).unwrap_or(0)
+    };
+    c.pos = c.pos +% width;
+    value
+}
+
 pub fn cost(op: u8) -> u64 {
     if op == NOP
         || op == DROP
@@ -216,19 +257,20 @@ pub fn alignment(op: u8) -> u64 {
 
 pub fn memory(
     inout mem: Slice[u8],
+    visible: u64,
     op: u8,
     base: u64,
     offset: u64,
     value: u64
 ) -> u64 eff [Fail[u64]] {
     if op == MEM_SIZE {
-        return mem.len() / PAGE_BYTES;
+        return visible / PAGE_BYTES;
     }
     let size = wrapping_shl_u64(1, wrapping_u32(alignment(op)));
     // Both operands are zero-extended u32. The effective address must
     // be checked before truncation and before the first store.
     let at = base +% offset;
-    if at +% size > mem.len() {
+    if at +% size > visible {
         return Fail::raise(BOUNDS);
     }
     let mut data: u64 = 0;

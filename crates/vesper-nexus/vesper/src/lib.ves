@@ -4,7 +4,8 @@
 use self::binary::{Cursor, CONFIG, LINK_ERROR, BATCH_ACTIVE};
 use self::component::{link};
 use self::machine::{
-    execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY
+    execute, arena, drain, check_entry, resume_guest, START_AND_CALL, START_ONLY, CALL_ONLY,
+    Storage, empty_storage
 };
 use self::module::{decode, Link, Module, function_at, read_module, initialize, lookup, NO_START};
 use self::validate::{Program, validate};
@@ -166,6 +167,7 @@ fn run_core(
         let links = ChunkSeq::new[Link]();
         let module = decode(in bytes, range, in export, mem.len(), namespace, in links.as_slice());
         let program = validate(in bytes, in module);
+        let mut storage = empty_storage();
         launch_core(
             in bytes,
             in module,
@@ -175,6 +177,7 @@ fn run_core(
             budget,
             START_AND_CALL,
             tuple,
+            inout storage,
             inout results
         )
     } with {
@@ -184,6 +187,7 @@ fn run_core(
 }
 
 pub struct CoreInstance {
+    storage: Storage,
     source: ChunkSeq[u8],
     module: Module,
     program: Program,
@@ -200,6 +204,7 @@ pub fn wasm_open_core(
     let links = ChunkSeq::new[Link]();
     let mut module = read_module(in bytes, range, mem.len(), namespace, in links.as_slice());
     let program = validate(in bytes, in module);
+    let mut storage = empty_storage();
     initialize(in bytes, in module, inout mem);
     if module.start != NO_START {
         module.entry = module.start;
@@ -214,6 +219,7 @@ pub fn wasm_open_core(
             budget,
             START_ONLY,
             true,
+            inout storage,
             inout results.as_slice_mut()
         );
         let status = start.status;
@@ -223,7 +229,7 @@ pub fn wasm_open_core(
     }
     let mut source = ChunkSeq::new[u8]();
     source.extend(in bytes);
-    CoreInstance { source, module, program, memory_size: mem.len() }
+    CoreInstance { storage, source, module, program, memory_size: mem.len() }
 }
 
 pub fn wasm_invoke(
@@ -249,6 +255,7 @@ pub fn wasm_invoke(
             budget,
             CALL_ONLY,
             true,
+            inout instance.storage,
             inout results
         )
     } with {
@@ -266,11 +273,13 @@ fn launch_core(
     budget: u64,
     phase: u8,
     tuple: bool,
+    inout storage: Storage,
     inout results: Slice[u64]
 ) -> WasmRun {
     let mut run = WasmRun { status: 0, value: 0, consumed: 0 };
     let mut pool = arena();
     pool.timer.phase = phase;
+    swap(inout storage, inout pool.storage);
     let outcome = handle Fail[u64] in {
         check_entry(in module, args.len(), false);
         let outputs = function_at(in module, module.entry).signature.returns;
@@ -299,6 +308,7 @@ fn launch_core(
         return value => WasmRun { status: 0, value, consumed: 0 },
         raise(status, _) => WasmRun { status, value: 0, consumed: 0 },
     };
+    swap(inout storage, inout pool.storage);
     drain(inout pool);
     run.status = outcome.status;
     run.value = outcome.value;

@@ -506,6 +506,114 @@ fn incorrect_tuples_are_rejected_before_guest_execution() {
 }
 
 #[test]
+fn indirect_call_traps_and_global_state_match_across_invocations() {
+    let bytes = wat::parse_str(
+        r#"(module
+        (type $first (func (param i32) (result i32)))
+        (type $same (func (param i32) (result i32)))
+        (global $counter (mut i32) (i32.const 2))
+        (func $init i32.const 7 global.set $counter)
+        (start $init)
+        (func $increment (type $first)
+            global.get $counter local.get 0 i32.add global.set $counter global.get $counter)
+        (func $wrong (param i32) (result i64) i64.const 42)
+        (table $unused funcref (elem $wrong))
+        (table $active 3 funcref)
+        (elem (table $active) (i32.const 0) func $increment $wrong)
+        (func (export "run") (param i32) (result i32)
+            i32.const 2 local.get 0 call_indirect $active (type $same)))"#,
+    )
+    .unwrap();
+    let engine = engine();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(BUDGET).unwrap();
+    let function = Instance::new(&mut store, &module, &[])
+        .unwrap()
+        .get_typed_func::<u32, u32>(&mut store, RUN)
+        .unwrap();
+    let mut instance = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    for index in [0, 1, 0, 2, 0, 3, u32::MAX, 0] {
+        store.set_fuel(BUDGET).unwrap();
+        let result = function.call(&mut store, index);
+        let mut output = [0];
+        let actual = wasm_invoke(
+            &mut instance,
+            RUN,
+            &[index.into()],
+            &mut [],
+            BUDGET,
+            &mut output,
+        );
+        match result {
+            Ok(value) => assert_eq!((actual.status, output[0]), (OK, value.into())),
+            Err(err) => {
+                let expected = match err.downcast_ref::<Trap>().unwrap() {
+                    Trap::BadSignature => BAD_SIGNATURE,
+                    Trap::IndirectCallToNull => NULL_ELEMENT,
+                    Trap::TableOutOfBounds => TABLE_BOUNDS,
+                    trap => panic!("{trap}"),
+                };
+                assert_eq!(actual.status, expected);
+            }
+        }
+        assert_eq!(actual.consumed, BUDGET - store.get_fuel().unwrap());
+    }
+}
+
+#[test]
+fn guest_growth_exposes_zeroed_pages_and_honors_both_limits() {
+    let bytes = wat::parse_str(
+        r#"(module
+        (memory 1 3)
+        (func (export "read") (result i32) i32.const 65536 i32.load)
+        (func (export "grow") (param i32) (result i32 i32)
+            local.get 0 memory.grow memory.size))"#,
+    )
+    .unwrap();
+    for pages in [2, 4] {
+        let mut memory = vec![0xff; PAGE * pages];
+        let mut instance = wasm_open_core(&bytes, &mut memory, BUDGET).unwrap();
+        let mut value = [1];
+        let before = wasm_invoke(&mut instance, "read", &[], &mut memory, BUDGET, &mut value);
+        assert_eq!(before.status, BOUNDS);
+        let mut size = 1;
+        for delta in [0, 1, u32::MAX, 1, 1] {
+            let mut pair = [0; 2];
+            let run = wasm_invoke(
+                &mut instance,
+                "grow",
+                &[delta.into()],
+                &mut memory,
+                BUDGET,
+                &mut pair,
+            );
+            assert_eq!(run.status, OK);
+            if size + u64::from(delta) <= pages.min(3) as u64 {
+                assert_eq!(pair[0], size);
+                size += u64::from(delta);
+            } else {
+                assert_eq!(pair[0], u64::from(u32::MAX));
+            }
+            assert_eq!(pair[1], size);
+        }
+        assert_eq!(
+            wasm_invoke(&mut instance, "read", &[], &mut memory, BUDGET, &mut value).status,
+            OK
+        );
+        assert_eq!(value, [0]);
+        let end = PAGE * size as usize;
+        assert!(memory[PAGE..end].iter().all(|&v| v == 0));
+        assert!(memory[end..].iter().all(|&v| v == 0xff));
+    }
+    let bad_data = wat::parse_str(r#"(module (memory 1 2) (data (i32.const 65536) "x"))"#).unwrap();
+    assert_eq!(
+        wasm_open_core(&bad_data, &mut vec![0; PAGE * 2], BUDGET).err(),
+        Some(BOUNDS)
+    );
+}
+
+#[test]
 fn scalar_arithmetic_and_conversion_edges_match() {
     let engine = engine();
     for (ty, expr) in [
@@ -759,6 +867,11 @@ fn raw(value: &Val) -> u64 {
 fn image(text: &str) -> Vec<u8> {
     const ONE_PAGE: &str = "(memory 1";
     const INLINE_DATA: &str = "(memory (data";
+    const GROW: &str = "memory.grow";
+    const GROW_SCRIPT_CAPACITY: usize = 1 + 0x132;
+    if text.contains(GROW) {
+        return vec![0; PAGE * GROW_SCRIPT_CAPACITY];
+    }
     vec![
         0;
         if text.contains(ONE_PAGE) || text.contains(INLINE_DATA) {
@@ -785,8 +898,9 @@ fn rejection(engine: &Engine, kind: &str, rest: &str) {
             joined.push_str(literal);
             literals = tail;
         }
-        if kind == MALFORMED {
-            assert!(wat::parse_str(&joined).is_err(), "{joined}");
+        // The WAT crate can emit malformed bodies such as duplicate
+        // flat else instructions. Send those through both validators.
+        if kind == MALFORMED && wat::parse_str(&joined).is_err() {
             return;
         }
         &joined
@@ -893,7 +1007,11 @@ impl<'a> ScriptModule<'a> {
         const CALL_STACK: &str = "\"call stack exhausted\"";
         const ACCESS: &str = "\"out of bounds memory access\"";
         const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
-        const EXHAUSTION_BUDGET: u64 = 1_000_000;
+        const UNREACHABLE_CODE: &str = "\"unreachable\"";
+        const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
+        const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
+        const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
+        const SCRIPT_BUDGET: u64 = 1_000_000;
         const CALL: &str = "(invoke ";
         let line = rest.split(LINE_COMMENT).next().unwrap().trim();
         let text = if kind == INVOKE {
@@ -910,11 +1028,7 @@ impl<'a> ScriptModule<'a> {
         }
         let expected = tail.trim_start().strip_prefix(')').unwrap().trim();
         let input: Vec<_> = params.iter().map(raw).collect();
-        let budget = if kind == EXHAUSTION {
-            EXHAUSTION_BUDGET
-        } else {
-            BUDGET
-        };
+        let budget = SCRIPT_BUDGET;
         self.store.set_fuel(budget).unwrap();
         let function = self.oracle.get_func(&mut self.store, name).unwrap();
         let arity = function.ty(&self.store).results().len();
@@ -944,6 +1058,10 @@ impl<'a> ScriptModule<'a> {
                 CALL_STACK => (STACK_OVERFLOW, Trap::StackOverflow),
                 ACCESS => (BOUNDS, Trap::MemoryOutOfBounds),
                 INVALID_INTEGER => (BAD_CONVERSION, Trap::BadConversionToInteger),
+                UNREACHABLE_CODE => (UNREACHABLE, Trap::UnreachableCodeReached),
+                UNDEFINED_ELEMENT => (TABLE_BOUNDS, Trap::TableOutOfBounds),
+                UNINITIALIZED_ELEMENT => (NULL_ELEMENT, Trap::IndirectCallToNull),
+                TYPE_MISMATCH => (BAD_SIGNATURE, Trap::BadSignature),
                 _ => panic!("{line}"),
             };
             assert_eq!(actual.status, status, "{line}");
@@ -956,12 +1074,13 @@ impl<'a> ScriptModule<'a> {
             oracle.unwrap();
             assert_eq!(actual.status, OK, "{line}");
             assert_eq!(actual.value, arity as u64, "{line}");
-            if expected.is_empty() {
-                assert_eq!(arity, 0, "{line}");
-            } else {
-                assert_eq!(arity, 1, "{line}");
-                check_scalar(literals, expected, output[0], results[0], line);
+            let mut remaining = expected;
+            for i in 0..arity {
+                let end = remaining.find(')').unwrap_or_else(|| panic!("{line}"));
+                check_scalar(literals, &remaining[..=end], output[i], results[i], line);
+                remaining = remaining[end + 1..].trim_start();
             }
+            assert!(remaining.is_empty(), "{line}");
         }
         if kind == EXHAUSTION {
             // Native and guest stack limits are independent.
@@ -981,7 +1100,29 @@ impl<'a> ScriptModule<'a> {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 24] = [
+    const FILES: [(&str, usize, usize, usize, usize); 46] = [
+        ("stack.wast", 2, 5, 0, 0),
+        ("local_get.wast", 1, 19, 16, 0),
+        ("local_set.wast", 1, 19, 33, 0),
+        ("unwind.wast", 1, 49, 0, 0),
+        ("traps.wast", 4, 32, 0, 0),
+        ("unreached-invalid.wast", 0, 0, 126, 0),
+        ("memory_trap.wast", 2, 180, 0, 0),
+        ("memory_size.wast", 4, 36, 2, 0),
+        ("load.wast", 1, 37, 46, 13),
+        ("left-to-right.wast", 1, 95, 0, 0),
+        ("local_tee.wast", 1, 55, 42, 0),
+        ("unreachable.wast", 1, 63, 0, 0),
+        ("nop.wast", 1, 83, 4, 0),
+        ("br.wast", 1, 76, 20, 1),
+        ("br_if.wast", 1, 88, 30, 0),
+        ("return.wast", 1, 63, 20, 0),
+        ("block.wast", 1, 52, 155, 15),
+        ("loop.wast", 1, 78, 27, 15),
+        ("if.wast", 1, 124, 92, 28),
+        ("func.wast", 4, 96, 52, 35),
+        ("call.wast", 1, 72, 19, 2),
+        ("call_indirect.wast", 3, 134, 25, 11),
         ("i32.wast", 1, 374, 83, 2),
         ("i64.wast", 1, 384, 29, 2),
         ("int_literals.wast", 1, 30, 0, 20),
@@ -1016,7 +1157,10 @@ fn upstream_scalar_actions() {
         floats: HashMap::new(),
     };
     for (file, modules, count, invalid, malformed) in FILES {
-        let source = fs::read_to_string(root.join(file)).unwrap();
+        // left-to-right puts the two widths side by side on one line.
+        let source = fs::read_to_string(root.join(file))
+            .unwrap()
+            .replace("(assert_return ", "\n(assert_return ");
         let mut current = None;
         let mut counts = (0, 0, 0, 0);
         for directive in source.strip_prefix('(').unwrap_or(&source).split(DIRECTIVE) {

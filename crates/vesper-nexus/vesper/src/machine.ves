@@ -3,7 +3,8 @@
 use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::binary::{
     I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
-    NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS
+    NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
+    BAD_SIGNATURE
 };
 use self::module::{Module, function_at, NO_START, initialize, MULTI_RESULT};
 use self::component::{RUN_PARAMS};
@@ -15,10 +16,11 @@ use self::ops::{
     TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET,
     SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64, F32_CONST, F64_CONST, is_unary, is_memory, cost,
     unary, binary, memory, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
-    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES
+    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES, CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET
 };
 
 const ENTRY_COST: u64 = 1;
+const GROW_COST_PER_PAGE: u64 = 1;
 const MAX_CALL_DEPTH: u64 = 1024;
 const MAX_VALUES: u64 = 131072;
 const MAX_FIBERS: u64 = 256;
@@ -206,7 +208,12 @@ fn unwind(inout stack: ChunkSeq[u64], height: u64, carry: u64) eff [Fail[u64]] {
     }
 }
 
-fn vector(inst: Instruction, inout stack: ChunkSeq[u64], inout mem: Slice[u8]) eff [Fail[u64]] {
+fn vector(
+    inst: Instruction,
+    inout stack: ChunkSeq[u64],
+    inout mem: Slice[u8],
+    visible: u64
+) eff [Fail[u64]] {
     if inst.height == V128_CONST {
         stack.push(inst.arg);
         stack.push(inst.end);
@@ -222,7 +229,7 @@ fn vector(inst: Instruction, inout stack: ChunkSeq[u64], inout mem: Slice[u8]) e
         let high = if store { pop(inout stack) } else { 0 };
         let low = if store { pop(inout stack) } else { 0 };
         let at = pop(inout stack) +% inst.arg;
-        if at +% VECTOR_BYTES > mem.len() {
+        if at +% VECTOR_BYTES > visible {
             Fail::raise(BOUNDS);
         }
         if store {
@@ -285,10 +292,55 @@ pub fn check_entry(in module: Module, arity: u64, component: bool) eff [Fail[u64
 }
 
 pub struct Arena {
+    storage: Storage,
     host: Store,
     dormant: ChunkSeq[Continuation],
     handlers: ChunkSeq[Handler],
     timer: Timer
+}
+
+pub struct Storage {
+    ready: bool,
+    globals: ChunkSeq[u64],
+    visible: u64
+}
+
+pub fn empty_storage() -> Storage {
+    Storage { ready: false, globals: ChunkSeq::new[u64](), visible: 0 }
+}
+
+fn grow(inout mem: Slice[u8], inout visible: u64, limit: u64, delta: u64) -> u64 {
+    let old = visible / PAGE_BYTES;
+    let end = visible +% delta *% PAGE_BYTES;
+    if end > limit || end > mem.len() {
+        return U32_MAX_U64;
+    }
+    for i in visible..end {
+        mem.try_set(i, 0);
+    }
+    visible = end;
+    old
+}
+
+fn indirect(in module: Module, inst: Instruction, selector: u64) -> u64 eff [Fail[u64]] {
+    let table = match module.tables.try_get(inst.height) {
+        Option::Some(t) => t,
+        Option::None => return Fail::raise(INVALID),
+    };
+    let position = table.pos +% selector;
+    if position >= table.end {
+        return Fail::raise(TABLE_BOUNDS);
+    }
+    let element = module.elements.try_get(position).unwrap_or(0);
+    if element == 0 {
+        return Fail::raise(NULL_ELEMENT);
+    }
+    let slot = element -% 1;
+    let f = function_at(in module, slot -% module.imports.len());
+    if f.signature.canonical != inst.arg {
+        return Fail::raise(BAD_SIGNATURE);
+    }
+    slot
 }
 
 pub struct Timer {
@@ -308,6 +360,7 @@ pub const CALL_ONLY: u8 = 2;
 
 pub fn arena() -> Arena {
     Arena {
+        storage: empty_storage(),
         host: store(0, 0, 0),
         dormant: ChunkSeq::new[Continuation](),
         handlers: ChunkSeq::new[Handler](),
@@ -369,6 +422,15 @@ pub fn resume_guest(
     inout tickets: Slice[BlobSlot],
     inout pool: Arena
 ) -> u64 eff [Fail[u64]] {
+    if !pool.storage.ready {
+        pool.storage.visible = module.memory_initial;
+        for i in 0..module.globals.len() {
+            if let Option::Some(g) = module.globals.try_get(i) {
+                pool.storage.globals.push(g.value);
+            }
+        }
+        pool.storage.ready = true;
+    }
     run(
         in module,
         in program,
@@ -382,6 +444,7 @@ pub fn resume_guest(
         inout pool.host,
         inout pool.dormant,
         inout pool.handlers,
+        inout pool.storage,
         inout pool.timer
     )
 }
@@ -410,6 +473,7 @@ fn run(
     inout host: Store,
     inout dormant: ChunkSeq[Continuation],
     inout handlers: ChunkSeq[Handler],
+    inout storage: Storage,
     inout timer: Timer
 ) -> u64 eff [Fail[u64]] {
     let entry = function_at(in module, module.entry);
@@ -495,7 +559,7 @@ fn run(
         charge(inout charged, budget, cost(op), inout consumed);
         // Calls and explicit traps publish pending fuel. Hardware traps
         // expose the last published counter in Wasmtime's Store.
-        if op == CALL || op == TRAP || op == RESUME || op == SUSPEND {
+        if op == CALL || op == CALL_INDIRECT || op == TRAP || op == RESUME || op == SUSPEND {
             consumed = charged;
         }
         // An offset that cannot fit even at address zero in the largest
@@ -551,6 +615,10 @@ fn run(
             || op == REF_FUNC
         {
             vm.stack.push(inst.arg);
+        } else if op == GLOBAL_GET {
+            vm.stack.push(storage.globals.try_get(inst.arg).unwrap_or(0));
+        } else if op == GLOBAL_SET {
+            storage.globals.try_set(inst.arg, pop(inout vm.stack));
         } else if op == GET {
             vm.stack.push(vm.locals.try_get(active.base +% inst.arg).unwrap_or(0));
         } else if op == SET || op == TEE {
@@ -609,7 +677,10 @@ fn run(
             unwind(inout vm.stack, active.height +% arm.height, 0);
             vm.stack.push(value);
             vm.stack.push(token);
-        } else if op == CALL {
+        } else if op == CALL || op == CALL_INDIRECT {
+            if op == CALL_INDIRECT {
+                inst.arg = indirect(in module, inst, pop(inout vm.stack));
+            }
             match module.imports.try_get(inst.arg) {
                 Option::Some(symbol) => {
                     let arg = pop(inout vm.stack);
@@ -637,7 +708,7 @@ fn run(
                 },
             }
         } else if op == SIMD {
-            vector(inst, inout vm.stack, inout mem);
+            vector(inst, inout vm.stack, inout mem, storage.visible);
         } else if op == DROP {
             let _ = pop(inout vm.stack);
             if inst.carry != 0 {
@@ -655,7 +726,14 @@ fn run(
             let value = pop(inout vm.stack);
             vm.stack.push(unary(op, value));
         } else if op == MEM_SIZE {
-            vm.stack.push(mem.len() / PAGE_BYTES);
+            vm.stack.push(storage.visible / PAGE_BYTES);
+        } else if op == MEM_GROW {
+            let delta = pop(inout vm.stack);
+            let previous = grow(inout mem, inout storage.visible, module.memory_limit, delta);
+            if previous != U32_MAX_U64 {
+                charge(inout charged, budget, delta *% GROW_COST_PER_PAGE, inout consumed);
+            }
+            vm.stack.push(previous);
         } else if is_memory(op) {
             let value = if op >= STORE32 {
                 pop(inout vm.stack)
@@ -663,7 +741,7 @@ fn run(
                 0
             };
             let address = pop(inout vm.stack);
-            let loaded = memory(inout mem, op, address, inst.arg, value);
+            let loaded = memory(inout mem, storage.visible, op, address, inst.arg, value);
             if op < STORE32 {
                 vm.stack.push(loaded);
             }
