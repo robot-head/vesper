@@ -36,7 +36,10 @@ use @vesper/warp-tls::{
     LaunchQueue, launch_new, launch_register, launch_offer, launch_poll, launch_open,
     launch_dispatch, launch_release, launch_deadline
 };
-use @vesper/warp-tls::listener::ListenerError;
+use @vesper/warp-tls::listener::{
+    ListenerError, DispatchAction, listener_new, listener_register, listener_poll, listener_release,
+    listener_deadline
+};
 use @vesper/warp-tls::mux::NO_DEADLINE;
 use @vesper/warp-tls::update::{Prepared, install, prepare, close_prepared};
 use @vesper/warp-tls::launch::launch_open_prepared;
@@ -57,6 +60,9 @@ use @vesper/prism-h3-linux::{
     Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_launch_cached,
     prepare_raw_leased, prepare_raw_cached, retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
+use @vesper/prism-h3-linux::shared::{
+    inbox_new, sender_new, read_udp, read_xdp, deliver_udp, deliver_xdp, write_udp, write_xdp
+};
 use @vesper/prism-h3-linux::turn::{
     Tx, Rx, Target, Targets, send_udp, send_xdp, receive_udp, receive_xdp
 };
@@ -74,6 +80,9 @@ const SERVER_V4: Str = "SERVER\x01\x7b\x7f\x00\x00\x01";
 const CLIENT_V6: Str = "CLIENT\x11\x51\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
 const SERVER_V6: Str = "SERVER\x01\x7b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
 const RAW_ENDPOINTS: u64 = 2;
+const SHARED_PEERS: u64 = 2;
+const SHARED_ECHO: u64 = 2;
+const PACKET_COPIES: u64 = 2;
 const LAUNCH_CAPACITY: u64 = 1;
 const RAW_CLIENT: u64 = 1;
 const RAW_SERVER: u64 = 2;
@@ -1046,6 +1055,165 @@ fn inactive(sink a: Service, sink b: Service) -> bool {
 
 // Keep the owning peers and endpoints in the caller so each fallible
 // operation borrows them and shares the same teardown path.
+fn shared_packet(
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout c: Endpoint,
+    inout s: Endpoint,
+    inout now: u64
+) eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    let mut t = listener_new(SHARED_PEERS, SHARED_PEERS, SERVER_ID.len());
+    let source = listener_register(inout t, in CLIENT_ID.as_bytes(), in "".as_bytes());
+    let destination = listener_register(inout t, in SERVER_ID.as_bytes(), in "".as_bytes());
+    let mut tx = sender_new(in t, source, MTU);
+    let mut rx = inbox_new(MTU, if a.replay { b.address.len() } else { 0 });
+    let targets = binding(in server);
+    let peers = binding(in client);
+    let sent = if a.replay {
+        write_xdp(
+            inout t,
+            inout tx,
+            inout a.channel,
+            inout c,
+            in a.tls,
+            inout left,
+            ORIGINAL_PATH,
+            in a.address.as_slice(),
+            in b.address.as_slice(),
+            now
+        )
+    } else {
+        write_udp(inout t, inout tx, inout a.channel, inout c, in a.tls, in client, in targets, now)
+    };
+    let n = match sent {
+        Tx::Sent(size) => size,
+        _ => Fail::raise(LinkError::MissingFlight),
+    };
+    let ready = match listener_poll(inout t, now) {
+        Option::Some(work) => work,
+        Option::None => Fail::raise(LinkError::MissingFlight),
+    };
+    verified(ready.owner == source && ready.ready);
+    for copy in 0..PACKET_COPIES {
+        now = now +% STEP_NS;
+        let packet = if a.replay {
+            verified(replay_forward(in left, in right));
+            read_xdp(in t, inout rx, inout right, in b.address.as_slice())
+        } else {
+            read_udp(in t, inout rx, in server)
+        };
+        let dispatch = match packet {
+            Option::Some(p) => p,
+            Option::None => Fail::raise(LinkError::MissingFlight),
+        };
+        verified(dispatch.action == DispatchAction::DeliverPacket && dispatch.owner == destination);
+        let mut owner = destination;
+        if copy == 0 {
+            // Queue the exact wire image twice before in-place decryption.
+            if a.replay {
+                while xdp_complete(inout left) {}
+                verified(xdp_send(
+                    inout left,
+                    in a.address.as_slice(),
+                    in b.address.as_slice(),
+                    in rx.wire[0..n]
+                ));
+            } else {
+                verified(
+                    udp_send_to(udp_descriptor(in client), targets.first.peer, in rx.wire[0..n])
+                        == n
+                );
+            }
+        } else {
+            verified(listener_release(inout t, destination));
+            owner = listener_register(inout t, in SERVER_ID.as_bytes(), in "".as_bytes());
+            verified(destination.index == owner.index && destination.epoch != owner.epoch);
+        }
+        let received = if a.replay {
+            deliver_xdp(
+                inout t,
+                inout rx,
+                owner,
+                inout b.channel,
+                inout s,
+                inout b.tls,
+                ORIGINAL_PATH,
+                in a.address.as_slice(),
+                now
+            )
+        } else {
+            deliver_udp(
+                inout t,
+                inout rx,
+                owner,
+                inout b.channel,
+                inout s,
+                inout b.tls,
+                in peers,
+                now
+            )
+        };
+        if copy == 0 {
+            verified(received == Rx::Read(n) && rx.packet == Option::None);
+            let work = match listener_poll(inout t, now) {
+                Option::Some(work) => work,
+                Option::None => Fail::raise(LinkError::MissingFlight),
+            };
+            verified(work.owner == destination && work.ready);
+        } else {
+            verified(received == Rx::Ignored && listener_release(inout t, owner));
+        }
+    }
+    verified(listener_release(inout t, source) && listener_deadline(in t) == NO_DEADLINE);
+    let replacement = listener_register(inout t, in CLIENT_ID.as_bytes(), in "".as_bytes());
+    verified(replacement.index == source.index && replacement.epoch != source.epoch);
+    let next = c.io.path.next_pn;
+    let expired = handle Fail[ListenerError] in {
+        let _ = write_udp(
+            inout t,
+            inout tx,
+            inout a.channel,
+            inout c,
+            in a.tls,
+            in client,
+            in targets,
+            now
+        );
+        false
+    } with {
+        return value => value,
+        raise(err, _) => err == ListenerError::ExpiredSlot,
+    };
+    verified(expired && next == c.io.path.next_pn && listener_release(inout t, replacement));
+}
+
 fn datagram_turns(
     inout a: Peer,
     inout b: Peer,
@@ -1078,6 +1246,7 @@ fn datagram_turns(
     Fail[RouteError],
     Fail[WarpError],
     Fail[TransportError],
+    Fail[ListenerError],
     Fail[LinkError]
 ] {
     drain(
@@ -1098,6 +1267,19 @@ fn datagram_turns(
     for i in 1..widen_u64(ENTRIES) +% 1 {
         sent.try_set(0, wrapping_u8(i));
         endpoint_queue(inout c, in sent[0..i]);
+        if i == SHARED_ECHO {
+            shared_packet(
+                inout a,
+                inout b,
+                in client,
+                in server,
+                inout left,
+                inout right,
+                inout c,
+                inout s,
+                inout now
+            );
+        }
         if i == 1 {
             if a.replay {
                 // A foreign frame occupies the only TX slot. The endpoint must

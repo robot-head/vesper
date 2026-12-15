@@ -401,8 +401,25 @@ endpoint, channel and TLS state. Keep one `pending_new(mtu)` per connection.
   `Tx::Idle` means there is no packet ready. Call `xdp_wake` once after
   each published batch. A failed wake leaves published frames in the queue.
 
-For shared listeners and the handshake before attachment, use the
-individual packet operations.
+For shared sockets use `@vesper/prism-h3-linux::shared` with Warp's
+`Listener`. Allocate one `inbox_new(mtu, link_bytes)` per queue. Use
+zero link bytes for UDP and the encoded peer address size for AF_XDP.
+`read_udp` and `read_xdp` store the entire datagram and return a CID
+dispatch. Handle new Initials and reset candidates before the next read
+replaces the inbox. On `DeliverPacket`, select the registered connection
+and call `deliver_udp` or `deliver_xdp` with its slot. Delivery consumes
+the dispatch once and checks the slot's epoch before touching the keys.
+
+Keep a `sender_new(listener, owner, mtu)` for each registered connection.
+Use `rearm` to signal application writes or renewed socket readiness.
+Take one slot at a time from `listener_poll` and call `write_udp` or
+`write_xdp`. A successful write gives the next ready slot a turn.
+A blocked writer retains its datagram and stays armed for deadlines.
+After a protocol error, rearm the affected slot for any pending close.
+Publish local CID changes with `endpoint_sync` after confirmation.
+Release the slot before disposing its sender and connection.
+
+For the handshake before attachment, use the individual packet operations.
 
 1. Allocate one `pending_new(mtu)` per connection. Call `prepare_handshake`
    before attaching the endpoint and `prepare_packet` afterwards. A zero
@@ -476,7 +493,9 @@ that the stalled packet stays pending and delivers it after completion.
 The scheduled test continues on the connection used for the 64 echoes.
 It runs the dedicated transport turns, checks that foreign UDP and
 mapped sources are ignored and retries a blocked send on the same packet
-number.
+number. The shared listener test duplicates an encrypted datagram, then
+reuses its destination CID and slot before dispatching the second copy.
+The stale copy cannot wake the new owner.
 It rotates the traffic keys, routes a POST larger than the initial
 stream window through Prism and opens a WebTransport session. A truncated
 quarter stream ID checks that the HTTP/3 error reaches the peer. Each
