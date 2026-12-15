@@ -113,10 +113,8 @@ fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Rout
     pair
 }
 
-#[test]
-fn idle_timeout_uses_three_pto_floor_and_only_the_first_eliciting_send() {
-    let (mut keys, mut peer, _) = connected_keys();
-    let mut path = port::mux_new(
+fn new_mux() -> port::vesper__warp_2tls__mux__Mux {
+    port::mux_new(
         MIN_INITIAL as u64,
         ACK_DELAY_NS,
         ACK_DELAY_EXPONENT,
@@ -124,7 +122,84 @@ fn idle_timeout_uses_three_pto_floor_and_only_the_first_eliciting_send() {
         HISTORY,
         ACK_DELAY_NS,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn pending_ack_uses_spare_space_and_never_enters_the_reliable_queue() {
+    const MAX_DATA: &[u8] = &[0x10, 1];
+    const STREAM_TO_END: &[u8] = &[0x08, 0];
+    for full in [false, true] {
+        let (mut client, mut server, _) = connected_keys();
+        let (mut tx, mut rx) = (new_mux(), new_mux());
+        let mut wire = [0; MIN_INITIAL];
+        let start = 1;
+        assert!(port::mux_offer(&mut tx, MAX_DATA).unwrap());
+        let n = port::mux_send(
+            &mut tx,
+            &mut client,
+            SERVER_SCID,
+            ACK_DELAY_EXPONENT,
+            start,
+            &mut wire,
+        )
+        .unwrap();
+        port::mux_open(
+            &mut rx,
+            &mut server,
+            &mut wire[..n as usize],
+            SERVER_SCID,
+            start,
+        )
+        .unwrap();
+        let deadline = port::mux_deadline(&rx);
+        assert!(deadline > start);
+        let mut response = STREAM_TO_END.to_vec();
+        if full {
+            response.resize(port::mux_capacity(&rx) as usize, 1);
+        }
+        assert!(port::mux_offer(&mut rx, &response).unwrap());
+        let mut deliver =
+            |path: &mut port::vesper__warp_2tls__mux__Mux, keys: &mut DataKeys, now| {
+                let n = port::mux_send(path, keys, CLIENT_SCID, ACK_DELAY_EXPONENT, now, &mut wire)
+                    .unwrap();
+                let opened = port::mux_open(
+                    &mut tx,
+                    &mut client,
+                    &mut wire[..n as usize],
+                    CLIENT_SCID,
+                    now,
+                )
+                .unwrap();
+                let end = (opened.header_len + opened.payload_len) as usize;
+                (
+                    wire[opened.header_len as usize..end].to_vec(),
+                    tx.as_ref().delivered().len(),
+                )
+            };
+        let now = if full { deadline } else { start };
+        let (payload, delivered) = deliver(&mut rx, &mut server, now);
+        assert_eq!(payload[0], ACK_FRAME_TYPE);
+        assert_eq!(delivered, 1);
+        if full {
+            assert!(!payload.ends_with(&response));
+            assert_eq!(deliver(&mut rx, &mut server, now).0, response);
+        } else {
+            assert!(payload.ends_with(&response));
+        }
+        let retry = port::mux_deadline(&rx);
+        assert!(retry > now && retry != u64::MAX);
+        port::mux_timeout(&mut rx, &mut server, retry).unwrap();
+        assert_eq!(deliver(&mut rx, &mut server, retry).0, response);
+        port::close_data_keys(&mut client);
+        port::close_data_keys(&mut server);
+    }
+}
+
+#[test]
+fn idle_timeout_uses_three_pto_floor_and_only_the_first_eliciting_send() {
+    let (mut keys, mut peer, _) = connected_keys();
+    let mut path = new_mux();
     let mut wire = [0; MIN_INITIAL];
     let start = 1;
     assert!(port::mux_idle(&mut path, 1, 100, start));
@@ -157,17 +232,6 @@ fn idle_timeout_uses_three_pto_floor_and_only_the_first_eliciting_send() {
 fn close_repeats_only_after_authenticated_input_and_peer_drains_silently() {
     use port::ConnectionPhase;
     let (mut local, mut remote, _) = connected_keys();
-    let new_mux = || {
-        port::mux_new(
-            MIN_INITIAL as u64,
-            ACK_DELAY_NS,
-            ACK_DELAY_EXPONENT,
-            INITIAL_RTT_NS,
-            HISTORY,
-            ACK_DELAY_NS,
-        )
-        .unwrap()
-    };
     let (mut a, mut b) = (new_mux(), new_mux());
     let mut wire = [0; MIN_INITIAL];
     let now = 1;
@@ -336,17 +400,6 @@ fn protected_new_token_replaces_the_previous_address_grant() {
     let other = port::listener_register(&mut table, NEXT_CID, &[]).unwrap();
     port::route_issue(&mut route, NEXT_CID, &[7; 16]).unwrap();
     assert!(port::listener_sync(&mut table, &owner, &route).is_err());
-    let new_mux = || {
-        port::mux_new(
-            MIN_INITIAL as u64,
-            ACK_DELAY_NS,
-            ACK_DELAY_EXPONENT,
-            INITIAL_RTT_NS,
-            HISTORY,
-            ACK_DELAY_NS,
-        )
-        .unwrap()
-    };
     let (mut tx, mut rx) = (new_mux(), new_mux());
     let mut frame = [0; MIN_INITIAL];
     let mut wire = [0; MIN_INITIAL];

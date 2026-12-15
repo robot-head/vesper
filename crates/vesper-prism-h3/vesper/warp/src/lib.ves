@@ -61,6 +61,7 @@ pub fn local_credit(p: TransportParameters) -> PeerParams {
 }
 
 test {
+    use self::streams::{StreamEvent, warp_stream_event, warp_reset, warp_stage};
     use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
     use @vesper/prism-target::{TargetLimits, Utf8Policy};
 
@@ -155,14 +156,21 @@ test {
     fn test_reordering_duplicate_fin_and_implicit_stream_open() -> bool {
         handle Fail[WarpError] in {
             let mut t = transport(true, params(), params(), 16);
+            t.track_delivery = true;
             let mut buf = ChunkSeq::new[u8]();
             buf.resize(8, 0);
             let tail = warp_receive(inout t, in "\x0f\x04\x03\x03def".as_bytes());
+            let opened = warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(0))
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(4))
+                && warp_stream_event(inout t) == Option::None;
             let gap = warp_read(inout t, 4, inout buf.as_slice_mut());
             let head = warp_receive(inout t, in "\x0a\x04\x03abc".as_bytes());
             let dup = warp_receive(inout t, in "\x0f\x04\x03\x03def".as_bytes());
             let r = warp_read(inout t, 4, inout buf.as_slice_mut());
             tail == Result::Ok(())
+                && opened
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Readable(4))
+                && warp_stream_event(inout t) == Option::None
                 && head == tail
                 && dup == head
                 && gap.len == 0
@@ -190,6 +198,8 @@ test {
             let mut t = transport(true, p, params(), 16);
             warp_receive(inout t, in "\x0a\x03\x01x".as_bytes())
                 == Result::Err(WarpError::InvalidDirection)
+                && warp_receive(inout t, in "\x15\x03\x00".as_bytes())
+                    == Result::Err(WarpError::InvalidDirection)
                 && warp_receive(inout t, in "\x0a\x10\x01x".as_bytes())
                     == Result::Err(WarpError::StreamBounds)
                 && warp_receive(inout t, in "\x0a\x00\x03abc".as_bytes()) == Result::Ok(())
@@ -246,11 +256,44 @@ test {
         }
     }
 
+    fn test_connection_credit_wakes_a_blocked_writer_once() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 1;
+            let mut t = transport(false, params(), p, 16);
+            t.track_delivery = true;
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(16, 0);
+            let opened = warp_open(inout t, false) == Result::Ok(0)
+                && warp_open(inout t, false) == Result::Ok(4);
+            let a = warp_stage(inout t, 0, in "a".as_bytes(), inout buf.as_slice_mut());
+            let b = warp_stage(inout t, 4, in "b".as_bytes(), inout buf.as_slice_mut());
+            warp_reset(inout t, 0, 0);
+            let freed = warp_stream_event(inout t) == Option::Some(StreamEvent::Writable(4))
+                && warp_stream_event(inout t) == Option::None;
+            let c = warp_stage(inout t, 4, in "b".as_bytes(), inout buf.as_slice_mut());
+            opened
+                && a.len == 1
+                && b.len == 0
+                && freed
+                && c.len == 1
+                && warp_open(inout t, false) == Result::Ok(8)
+                && warp_stage(inout t, 8, in "c".as_bytes(), inout buf.as_slice_mut()).len == 0
+                && warp_receive(inout t, in "\x10\x02\x10\x02".as_bytes()) == Result::Ok(())
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Writable(8))
+                && warp_stream_event(inout t) == Option::None
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
     fn test_reset_reclaims_connection_credit_once() -> bool {
         handle Fail[WarpError] in {
             let mut p = params();
             p.initial_max_data = 4;
             let mut t = transport(true, p, params(), 16);
+            t.track_delivery = true;
             let mut buf = ChunkSeq::new[u8]();
             buf.resize(16, 0);
             let first = warp_receive(inout t, in "\x0a\x00\x01x".as_bytes());
@@ -265,6 +308,11 @@ test {
                 && t.consumed == 4
                 && n == 2
                 && t.advertised == 8
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Opened(0))
+                && warp_stream_event(inout t) == Option::Some(StreamEvent::Readable(0))
+                && warp_stream_event(inout t)
+                    == Option::Some(StreamEvent::PeerReset { stream_id: 0, error_code: 0 })
+                && warp_stream_event(inout t) == Option::None
                 && warp_receive(inout t, in "\x0a\x04\x04test".as_bytes()) == first
         } with {
             return ok => ok,
