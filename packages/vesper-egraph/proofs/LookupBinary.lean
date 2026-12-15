@@ -334,7 +334,7 @@ theorem binary_total {p : ParseTable} {e : Imports} {xs : List (Site p)} {cost :
       (∃ tree : Parsed p, Stored (astTables u) tree last ∧ tree.grouped ∧ tree.order = xs) ∧
       ∀ later, Grows (astTables u) later → "<=" ∈ xs.map Site.word → "+%" ∈ xs.map Site.word →
         ∃ le add tree, OperatorIds (storedNames later.names) (some (le,add)) ∧
-          Seen (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
+          ParsedRows (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
   obtain ⟨u,last,run,_,tree,symbols⟩ :=
     lowering_total operands available (primary_unique e) r lhs start old room live
   have actual := binary_exact plain read (fun _ _ _ _ h => h) run operands ⟨[],rfl⟩ start
@@ -353,7 +353,7 @@ theorem binary_trace {p : ParseTable} {e : Imports} {xs : List (Site p)}
     (∃ tree : Parsed p, Stored (astTables u) tree last ∧ tree.grouped ∧ tree.order = xs) ∧
     ∀ later, Grows (astTables u) later → "<=" ∈ xs.map Site.word → "+%" ∈ xs.map Site.word →
       ∃ le add tree, OperatorIds (storedNames later.names) (some (le,add)) ∧
-        Seen (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
+        ParsedRows (later.exprs.items.map astRow) le add tree last ∧ tree.grouped ∧ tree.order = xs := by
   have sound := recorded_sound e xs
   have actual := binary_exact plain read (fun _ _ _ _ h => h.1) run sound ⟨[],rfl⟩ start
   obtain ⟨_,tree,row,shape,_,order⟩ := parsed_tree (run_sound run sound ⟨[],rfl⟩ start).1 old live
