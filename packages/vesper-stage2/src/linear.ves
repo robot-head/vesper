@@ -47,7 +47,9 @@ use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, free_names_new
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
-use self::cut_transfer::{CutRelation, CutStep, both_tests, cut_edges, follow_cut, remaining_arm};
+use self::cut_transfer::{
+    CutRelation, CutStep, both_tests, cut_edges, follow_cut, new_order, remaining_arm
+};
 use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
 use self::handler_facts::{region_block};
@@ -1184,27 +1186,29 @@ fn named_ends_before(in lc: Lc, first: LoanStep, second: LoanStep) -> bool {
     if first.end_name == NONE64 || second.start_name == NONE64 {
         return false;
     }
-    if first.end_name == second.start_name {
+    ordered_cuts(in lc.cut_order, lc.env.len(), first.end_name, second.start_name)
+}
+
+fn ordered_cuts(in graph: ChunkSeq[CutOrder], slots: u64, lower: u64, upper: u64) -> bool {
+    if lower == upper {
         return true;
     }
-    if lc.cut_order.len() != 0 {
-        let lower = first.end_name;
-        let upper = second.start_name;
-        if lower >= lc.env.len() || upper >= lc.env.len() {
+    if graph.len() != 0 {
+        if lower >= slots || upper >= slots {
             return false;
         }
         // Edges are indexed by stable parameter bindings. Walk only
         // the current branch's facts, in either declaration order. A
         // visited set handles equality cycles and bounds the queue.
         let mut seen = ChunkSeq::new[bool]();
-        seen.resize(lc.env.len(), false);
+        seen.resize(slots, false);
         let mut pending = ChunkSeq::new[u64]();
         pending.push(lower);
         seen.try_set(lower, true);
         let mut head: u64 = 0;
         while head < pending.len() {
             if let Option::Some(current) = pending.try_get(head) {
-                for fact in lc.cut_order {
+                for fact in graph {
                     let visited = seen.try_get(fact.upper) != Option::Some(false);
                     let step = follow_cut(current, upper, fact.lower, fact.upper, visited);
                     if step == CutStep::Reach {
@@ -1220,6 +1224,47 @@ fn named_ends_before(in lc: Lc, first: LoanStep, second: LoanStep) -> bool {
         }
     }
     false
+}
+
+// Only a statement or a selected arm can pass facts to its successor.
+// Each nonempty common path starts and ends on some edges in yes.
+// Retain a generating set, omitting pairs already implied by it.
+fn join_cuts(
+    inout lc: Lc,
+    mark: u64,
+    yes: ChunkSeq[CutOrder],
+    yes_returns: bool,
+    no_returns: bool
+) {
+    let (known, truth) = remaining_arm(yes_returns, no_returns);
+    if known {
+        if truth {
+            lc.cut_order = yes;
+        }
+        return;
+    }
+    if yes.len() == mark || lc.cut_order.len() == mark {
+        lc.cut_order.truncate(mark);
+        return;
+    }
+    let no = copy_seq(in lc.cut_order);
+    lc.cut_order.truncate(mark);
+    let slots = lc.env.len();
+    for first in yes {
+        for last in yes {
+            let x = first.lower;
+            let y = last.upper;
+            if new_order(
+                in |i, j| ordered_cuts(in lc.cut_order, slots, i, j),
+                in |i, j| ordered_cuts(in yes, slots, i, j),
+                in |i, j| ordered_cuts(in no, slots, i, j),
+                x,
+                y
+            ) {
+                lc.cut_order.push(CutOrder { lower: x, upper: y });
+            }
+        }
+    }
 }
 
 const CUT_EQ: Str = "==";
@@ -2146,6 +2191,10 @@ fn scope_loans(inout c: Ctx, inout lc: Lc, in a: Ast, left: u64, right: u64) {
 }
 
 fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
+    walk_flow(inout c, inout lc, in a, id, moving, false);
+}
+
+fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry: bool) {
     if id == NONE64 || lc.dead {
         return;
     }
@@ -2342,20 +2391,13 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
                 {
                     report_stream_control(inout lc, LinearCode::Discarded, value_expr);
                 }
-                walk(inout c, inout lc, in a, value, false);
-                if !lc.dead && value_expr.kind == X_IF {
-                    let (known, truth) = remaining_arm(
-                        direct_return(in a, value_expr.b),
-                        direct_return(in a, value_expr.c)
-                    );
-                    if known {
-                        refine_slice_order(in c.names, inout lc, in a, a.ex(value_expr.a), truth);
-                    }
-                }
+                walk_flow(inout c, inout lc, in a, value, false, true);
             }
         }
-        walk(inout c, inout lc, in a, e.b, moving);
-        lc.cut_order.truncate(cut_mark);
+        walk_flow(inout c, inout lc, in a, e.b, moving, carry);
+        if !carry {
+            lc.cut_order.truncate(cut_mark);
+        }
         lc.loans.truncate(loan_mark);
         lc.loan_steps.truncate(loan_steps);
         pop_to(inout lc, mark);
@@ -2384,15 +2426,24 @@ fn walk(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool) {
         let before = snapshot(in lc, n);
         let mark = lc.cut_order.len();
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), true);
-        walk(inout c, inout lc, in a, e.b, moving);
+        walk_flow(inout c, inout lc, in a, e.b, moving, carry);
+        let yes = if carry {
+            copy_seq(in lc.cut_order)
+        } else {
+            ChunkSeq::new[CutOrder]()
+        };
         lc.cut_order.truncate(mark);
         let then_dead = lc.dead;
         let mut joined = snapshot(in lc, n);
         restore(inout lc, in before);
         lc.dead = false;
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), false);
-        walk(inout c, inout lc, in a, e.c, moving);
-        lc.cut_order.truncate(mark);
+        walk_flow(inout c, inout lc, in a, e.c, moving, carry);
+        if carry {
+            join_cuts(inout lc, mark, yes, direct_return(in a, e.b), direct_return(in a, e.c));
+        } else {
+            lc.cut_order.truncate(mark);
+        }
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);

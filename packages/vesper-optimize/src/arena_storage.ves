@@ -1,8 +1,12 @@
-use @vesper/ast::{ExprNode, Lit, ListRef};
+use @vesper/ast::{
+    ExprNode, Lit, ListRef, EffectNode, FnNode, ParamNode, EffectDeclNode, ArgNode, PatNode,
+    TypeNode, ClauseNode, EffectsNode, ItemNode
+};
 use @vesper/egraph::arena::{
     ArenaBump, ArenaList, ArenaLiteral, ArenaNode, ArenaRequest, ArenaSyntax, arena_bits,
     arena_commit, arena_length, arena_marker, arena_rollback, arena_row, arena_space, arena_stage,
-    arena_value
+    arena_value, ArenaBinder, ArenaArgument, ArenaOp, ArenaEffect, ArenaDecl, arena_entry,
+    arena_binding, arena_argument, arena_u64_name
 };
 use self::input::{TypeRow, type_code};
 
@@ -228,4 +232,155 @@ pub fn install(
         arena_rollback[ExprNode, Lit](inout nodes, inout values, n, k);
     }
     accepted
+}
+
+pub fn span_size(in spans: ChunkSeq[ListRef], id: u32) -> u64 {
+    arena_length[ListRef](in spans, in |row| ArenaList { first: row.first, len: row.len }, id)
+}
+
+pub fn span_item(
+    in spans: ChunkSeq[ListRef],
+    in pool: ChunkSeq[u32],
+    absent: u32,
+    id: u32,
+    i: u64
+) -> u32 {
+    arena_entry[ListRef](
+        in spans,
+        in pool,
+        in |row| ArenaList { first: row.first, len: row.len },
+        absent,
+        id,
+        i
+    )
+}
+
+pub fn effect_at(in rows: ChunkSeq[EffectNode], id: u32) -> Option[ArenaEffect] {
+    let e = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaEffect { name: e.name, label: e.label, args: e.args })
+}
+
+pub fn operation_at(in rows: ChunkSeq[FnNode], id: u32) -> Option[ArenaOp] {
+    let f = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaOp { name: f.name, generics: f.generics, params: f.params, result: f.result })
+}
+
+pub fn parameter_at(in rows: ChunkSeq[ParamNode], id: u32) -> Option[u32] {
+    let p = match rows.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(p.ty)
+}
+
+pub fn declaration_at(in rows: ChunkSeq[EffectDeclNode], index: u64) -> Option[ArenaDecl] {
+    let d = match rows.try_get(index) {
+        Some(value) => value,
+        None => return None,
+    };
+    Some(ArenaDecl { name: d.name, linear: d.linear, generics: d.generics, ops: d.ops })
+}
+
+pub fn clause_at(in rows: ChunkSeq[ClauseNode], id: u32) -> Option[ClauseNode] {
+    rows.try_get(widen_u64(id))
+}
+
+pub fn pattern_kind(in rows: ChunkSeq[PatNode], id: u32) -> u8 {
+    match rows.try_get(widen_u64(id)) {
+        Some(p) => p.kind,
+        None => 0,
+    }
+}
+
+pub fn binding_at(in rows: ChunkSeq[PatNode], tag: u8, absent: u32, id: u32) -> u32 {
+    arena_binding[PatNode](
+        in rows,
+        in |pat| ArenaBinder { kind: pat.kind, name: pat.a },
+        tag,
+        absent,
+        id
+    )
+}
+
+pub fn argument_at(
+    in rows: ChunkSeq[ArgNode],
+    in length: fn(u32) -> u64,
+    absent: u32,
+    id: u32
+) -> u32 {
+    arena_argument[ArgNode](
+        in rows,
+        in |arg| ArenaArgument {
+            explicit: arg.explicit,
+            projections: arg.projections,
+            expr: arg.expr
+        },
+        in length,
+        absent,
+        id
+    )
+}
+
+pub fn word_type_at(
+    in rows: ChunkSeq[TypeNode],
+    in spans: ChunkSeq[ListRef],
+    in offsets: ChunkSeq[u64],
+    in text: Slice[u8],
+    count: u64,
+    named: u8,
+    id: u32
+) -> bool {
+    let node = match rows.try_get(widen_u64(id)) {
+        Some(t) => t,
+        None => return false,
+    };
+    node.kind == named
+        && span_size(in spans, node.b) == 0
+        && arena_u64_name(in offsets, in text, count, node.a)
+}
+
+// Only visit parameterless functions with a closed, empty effect row.
+pub fn eligible_body(
+    in order: ChunkSeq[u32],
+    in items: ChunkSeq[ItemNode],
+    in functions: ChunkSeq[FnNode],
+    in effects: ChunkSeq[EffectsNode],
+    in spans: ChunkSeq[ListRef],
+    function_kind: u8,
+    absent: u32,
+    index: u64
+) -> Option[u32] {
+    let id = match order.try_get(index) {
+        Some(value) => value,
+        None => return None,
+    };
+    let item = match items.try_get(widen_u64(id)) {
+        Some(value) => value,
+        None => return None,
+    };
+    if item.kind != function_kind {
+        return None;
+    }
+    let f = match functions.try_get(widen_u64(item.node)) {
+        Some(value) => value,
+        None => return None,
+    };
+    let row = match effects.try_get(widen_u64(f.effects)) {
+        Some(value) => value,
+        None => return None,
+    };
+    if span_size(in spans, f.params) != 0
+        || span_size(in spans, f.generics) != 0
+        || span_size(in spans, row.instances) != 0
+        || row.tail != absent
+    {
+        return None;
+    }
+    Some(f.body)
 }

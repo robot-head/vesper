@@ -2,19 +2,19 @@
 // capability in the sole expression of a parameterless function cannot be
 // shadowed by a receiver binding. Never select on a method's spelling alone.
 use @vesper/ast::{
-    Ast, ArgNode, ClauseNode, EffectNode, FnNode, ListRef, ParamNode, PatNode, EX_BINARY, EX_BLOCK,
-    EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY, LIT_INT, TYPE_NAMED, effects_at,
-    fn_node_at, item_at, none, pat_at, type_at
+    Ast, ClauseNode, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_NAME, EX_LITERAL, EX_UNARY,
+    LIT_INT, TYPE_NAMED, none
 };
 use @vesper/egraph::arena::{
-    ArenaList, ArenaBinder, ArenaArgument, arena_length, arena_entry, arena_binding, arena_argument,
-    arena_operators, arena_u64_name, ArenaDecl, ArenaEffect, ArenaOp, arena_declarations,
-    arena_handler, arena_signature, ArenaClause, ArenaNode, ArenaRequest, ArenaSyntax, arena_call,
-    arena_request, arena_sites, read_arena_clause
+    arena_operators, ArenaDecl, arena_declarations, arena_handler, arena_signature, ArenaClause,
+    ArenaNode, ArenaRequest, ArenaSyntax, arena_call, arena_request, arena_sites, read_arena_clause
 };
 use @vesper/egraph::tail_arena::{fuse_tail_arena};
-use @vesper-std/arena::{idx_from_raw};
-use self::arena_storage::{node_at, stored_word, tail_at, install};
+use self::arena_storage::{
+    node_at, stored_word, tail_at, install, span_size, span_item, word_type_at, operation_at,
+    parameter_at, declaration_at, argument_at, binding_at, effect_at, clause_at, pattern_kind,
+    eligible_body
+};
 use self::input::{TypeRow, type_code};
 
 const FUNCTION_ITEM: u8 = 2;
@@ -24,16 +24,12 @@ const U64_CODE: u8 = 3;
 const ADD: Str = "+%";
 const LE: Str = "<=";
 
-fn list_ref(row: ListRef) -> ArenaList {
-    ArenaList { first: row.first, len: row.len }
-}
-
 fn list_len(in a: Ast, list: u32) -> u64 {
-    arena_length[ListRef](in a.lists.items, in |row| list_ref(row), list)
+    span_size(in a.lists.items, list)
 }
 
 fn list_at(in a: Ast, list: u32, i: u64) -> u32 {
-    arena_entry[ListRef](in a.lists.items, in a.pool, in |row| list_ref(row), none(), list, i)
+    span_item(in a.lists.items, in a.pool, none(), list, i)
 }
 
 fn arena_syntax() -> ArenaSyntax {
@@ -48,38 +44,23 @@ fn arena_syntax() -> ArenaSyntax {
 }
 
 fn u64_type(in a: Ast, id: u32) -> bool {
-    let node = type_at(in a, id);
-    node.kind == TYPE_NAMED
-        && list_len(in a, node.b) == 0
-        && arena_u64_name(in a.names.starts, in a.names.text.as_bytes(), a.names.len(), node.a)
-}
-
-fn arena_effect(in a: Ast, id: u32) -> Option[ArenaEffect] {
-    let e = a.effect_nodes.get(idx_from_raw[EffectNode](id))?;
-    Some(ArenaEffect { name: e.name, label: e.label, args: e.args })
-}
-
-fn arena_operation(in a: Ast, id: u32) -> Option[ArenaOp] {
-    let f = a.fns.get(idx_from_raw[FnNode](id))?;
-    Some(ArenaOp { name: f.name, generics: f.generics, params: f.params, result: f.result })
-}
-
-fn arena_parameter(in a: Ast, id: u32) -> Option[u32] {
-    let p = a.params.get(idx_from_raw[ParamNode](id))?;
-    Some(p.ty)
-}
-
-fn declaration(in a: Ast, index: u64) -> Option[ArenaDecl] {
-    let d = a.effect_decls.at(index)?;
-    Some(ArenaDecl { name: d.name, linear: d.linear, generics: d.generics, ops: d.ops })
+    word_type_at(
+        in a.types.items,
+        in a.lists.items,
+        in a.names.starts,
+        in a.names.text.as_bytes(),
+        a.names.len(),
+        TYPE_NAMED,
+        id
+    )
 }
 
 fn signature(in a: Ast, decl: ArenaDecl, operation: u32) -> bool {
     arena_signature(
         in |list| list_len(in a, list),
         in |list, i| list_at(in a, list, i),
-        in |id| arena_operation(in a, id),
-        in |id| arena_parameter(in a, id),
+        in |id| operation_at(in a.fns.items, id),
+        in |id| parameter_at(in a.params.items, id),
         in |id| u64_type(in a, id),
         in decl,
         operation
@@ -88,7 +69,7 @@ fn signature(in a: Ast, decl: ArenaDecl, operation: u32) -> bool {
 
 fn local_allocator(in a: Ast, effect: u32, operation: u32) -> bool {
     arena_declarations(
-        in |i| declaration(in a, i),
+        in |i| declaration_at(in a.effect_decls.items, i),
         in |d| signature(in a, d, operation),
         effect,
         a.effect_decls.len()
@@ -117,17 +98,7 @@ fn tail(in a: Ast, id: u32) -> Option[u32] {
 }
 
 fn argument(in a: Ast, list: u32, i: u64) -> u32 {
-    arena_argument[ArgNode](
-        in a.args.items,
-        in |arg| ArenaArgument {
-            explicit: arg.explicit,
-            projections: arg.projections,
-            expr: arg.expr
-        },
-        in |l| list_len(in a, l),
-        none(),
-        list_at(in a, list, i)
-    )
+    argument_at(in a.args.items, in |l| list_len(in a, l), none(), list_at(in a, list, i))
 }
 
 fn arena_node(in a: Ast, id: u32) -> ArenaNode {
@@ -135,13 +106,7 @@ fn arena_node(in a: Ast, id: u32) -> ArenaNode {
 }
 
 fn binding(in a: Ast, list: u32, i: u64) -> u32 {
-    arena_binding[PatNode](
-        in a.pats.items,
-        in |pat| ArenaBinder { kind: pat.kind, name: pat.a },
-        BIND,
-        none(),
-        list_at(in a, list, i)
-    )
+    binding_at(in a.pats.items, BIND, none(), list_at(in a, list, i))
 }
 
 // Match the actual binders in
@@ -199,8 +164,8 @@ fn bound(
 fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaRequest] {
     let effect = arena_handler(
         in |i| arena_node(in a, i),
-        in |i| pat_at(in a, i).kind,
-        in |i| arena_effect(in a, i),
+        in |i| pattern_kind(in a.pats.items, i),
+        in |i| effect_at(in a.effect_nodes.items, i),
         in |list| list_len(in a, list),
         HANDLE,
         BIND,
@@ -220,7 +185,7 @@ fn request_for(in a: Ast, in types: ChunkSeq[TypeRow], id: u32) -> Option[ArenaR
     if !valid {
         return None;
     }
-    let op = a.clauses.get(idx_from_raw[ClauseNode](call.operation))?;
+    let op = clause_at(in a.clauses.items, call.operation)?;
     if !local_allocator(in a, effect.name, op.name) {
         return None;
     }
@@ -260,20 +225,21 @@ pub fn specialize_tail_arenas(inout a: Ast, in types: ChunkSeq[TypeRow]) -> bool
     }
     let mut changed = false;
     for i in 0..a.m_items.len() {
-        let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
-        if item.kind != FUNCTION_ITEM {
-            continue;
-        }
-        let f = fn_node_at(in a, item.node);
-        let row = effects_at(in a, f.effects);
-        if list_len(in a, f.params) == 0
-            && list_len(in a, f.generics) == 0
-            && list_len(in a, row.instances) == 0
-            && row.tail == none()
-        {
-            let installed = specialize(inout a, in types, f.body);
-            changed = installed.unwrap_or(false) || changed;
-        }
+        let body = match eligible_body(
+            in a.m_items,
+            in a.items.items,
+            in a.fns.items,
+            in a.effects.items,
+            in a.lists.items,
+            FUNCTION_ITEM,
+            none(),
+            i
+        ) {
+            Some(id) => id,
+            None => continue,
+        };
+        let installed = specialize(inout a, in types, body);
+        changed = installed.unwrap_or(false) || changed;
     }
     changed
 }
