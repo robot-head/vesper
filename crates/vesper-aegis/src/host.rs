@@ -112,6 +112,10 @@ const GRANT_OK: u64 = 0;
 const REGION_EXHAUSTED: u64 = u64::MAX;
 /// Grant table cell of a free slot (`SLOT_FREE` in host.ves).
 const SLOT_FREE: u8 = 0;
+/// `slot_granted` answer for a slot that is free or out of range.
+const NOT_GRANTED: u64 = 0;
+/// `grant_is_ours` answer for a grant from another aperture.
+const FOREIGN: u64 = 0;
 const MMAP_ERR_CONFLICT: u64 = u64::MAX - 1;
 
 /// Rejects host clocks that go backwards or jump too far (time is `u64`
@@ -376,7 +380,7 @@ impl BounceAperture {
 
     fn cells(&self, grant: &HostBounceGrant) -> Result<HostBounceSlice<'_>, TeeError> {
         if crate::port::vesper::host_grant_is_ours(grant.obligation.issuer(), self.ledger.issuer)
-            == 0
+            == FOREIGN
         {
             return Err(TeeError::ForeignGrant);
         }
@@ -463,7 +467,7 @@ impl BounceAperture {
     }
 
     pub fn is_granted(&self, slot_idx: u32) -> bool {
-        crate::port::vesper::host_slot_granted(&self.granted, slot_idx.into()) != 0
+        crate::port::vesper::host_slot_granted(&self.granted, slot_idx.into()) != NOT_GRANTED
     }
 
     /// Auditor: grants dropped without flush or scrub.
