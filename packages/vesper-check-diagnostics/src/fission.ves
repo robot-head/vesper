@@ -81,6 +81,7 @@ struct Proof {
     live: ChunkSeq[Ticket],
     views: ChunkSeq[EscrowView],
     origins: ChunkSeq[ViewOrigin],
+    view_floor: u64,
     invalid: Option[GateDiagnostic],
     more: ChunkSeq[GateDiagnostic],
     projection: u32,
@@ -413,8 +414,12 @@ fn prefix(in a: Ast, left: u32, right: u32) -> bool {
         || ((y.kind == EX_FIELD || y.kind == EX_INDEX) && prefix(in a, left, y.a))
 }
 
+fn view_index(in p: Proof, name: u32) -> u64 {
+    last_match(in |i| view_matches(in p.views, i, name), p.views.len())
+}
+
 fn view_of(in p: Proof, name: u32) -> u32 {
-    let index = last_match(in |i| view_matches(in p.views, i, name), p.views.len());
+    let index = view_index(in p, name);
     view_source(in p.views, index, none())
 }
 
@@ -471,17 +476,17 @@ fn inherit_view(in a: Ast, inout p: Proof, result: u32, value: u32) {
     if source == none() {
         return;
     }
-    let mut nested = false;
-    for i in 0..p.origins.len() {
+    let term = expr_at(in a, source);
+    if term.kind == EX_NAME || term.kind == EX_FIELD || term.kind == EX_INDEX {
+        add_origin(inout p, result, source);
+    }
+    let count = p.origins.len();
+    for i in 0..count {
         if let Option::Some(row) = p.origins.try_get(i) {
             if row.result == source {
-                nested = true;
                 add_origin(inout p, result, row.place);
             }
         }
-    }
-    if !nested {
-        add_origin(inout p, result, source);
     }
 }
 
@@ -1406,6 +1411,19 @@ fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
         }
     }
     walk(in a, inout p, f, stmt.value, name);
+    let value = expr_at(in a, stmt.value);
+    if value.kind == EX_ASSIGN {
+        // Only a whole assignment statement in the binding's own block
+        // unconditionally replaces the old source on the following path.
+        let target = expr_at(in a, value.b);
+        if target.kind == EX_NAME {
+            let index = view_index(in p, target.a);
+            let source = borrowed_place(in a, in p, value.c);
+            if index >= p.view_floor && index < p.views.len() && source != none() {
+                let _ = p.views.try_set(index, EscrowView { name: target.a, source });
+            }
+        }
+    }
     if name != none() {
         let source = borrowed_place(in a, in p, stmt.value);
         if source != none() || view_of(in p, name) != none() {
@@ -1413,7 +1431,6 @@ fn visit_stmt(in a: Ast, inout p: Proof, f: FnNode, stmt: StmtNode) {
         }
     }
     if stmt.kind == LET && pat.kind == PAT_CONSTRUCTOR {
-        let value = expr_at(in a, stmt.value);
         for i in 0..p.live.len() {
             if let Option::Some(t) = p.live.try_get(i) {
                 if t.active && value.kind == EX_NAME && t.name == value.a {
@@ -1732,9 +1749,12 @@ fn handler(in a: Ast, inout p: Proof, f: FnNode, id: u32) {
         walk(in a, inout p, f, h.d, none());
         return;
     }
+    let saved = p.view_floor;
     let views = p.views.len();
+    p.view_floor = views;
     lower_cut(in a, inout p, f, id, h, expr_at(in a, h.d));
     p.views.truncate(views);
+    p.view_floor = saved;
 }
 
 // Even an unconditional reap must typecheck the suffix and return arm.
@@ -2076,7 +2096,9 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             }
         },
         EX_BLOCK => {
+            let saved = p.view_floor;
             let views = p.views.len();
+            p.view_floor = views;
             let floor = p.live.len();
             for i in 0..list_len(in a, x.a) {
                 visit_stmt(in a, inout p, f, statement(in a, x, i));
@@ -2085,6 +2107,7 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
             inherit_view(in a, inout p, id, x.b);
             p.live.truncate(floor);
             p.views.truncate(views);
+            p.view_floor = saved;
         },
         EX_CALL => call(in a, inout p, f, id, binding),
         EX_HANDLE => handler(in a, inout p, f, id),
@@ -2132,6 +2155,18 @@ fn walk(in a: Ast, inout p: Proof, f: FnNode, id: u32, binding: u32) {
         EX_BINARY | EX_ASSIGN | EX_FOR => {
             walk(in a, inout p, f, x.b, none());
             walk(in a, inout p, f, x.c, none());
+            if x.kind == EX_ASSIGN {
+                // A rebind in one branch must not erase another path's source.
+                let target = expr_at(in a, x.b);
+                let source = if target.kind == EX_NAME {
+                    view_of(in p, target.a)
+                } else {
+                    none()
+                };
+                if source != none() {
+                    inherit_view(in a, inout p, source, x.c);
+                }
+            }
         },
         EX_INDEX | EX_RANGE => {
             walk(in a, inout p, f, x.a, none());
@@ -2262,6 +2297,7 @@ fn elaborate_mode(in a: Ast, after: u64, check_only: bool, native: bool) -> Fiss
         live: ChunkSeq::new[Ticket](),
         views: ChunkSeq::new[EscrowView](),
         origins: ChunkSeq::new[ViewOrigin](),
+        view_floor: 0,
         invalid: Option::None,
         more: ChunkSeq::new[GateDiagnostic](),
         projection: none(),

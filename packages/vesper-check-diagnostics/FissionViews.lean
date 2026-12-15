@@ -136,4 +136,32 @@ theorem escrow_all_origins (rows : Array EscrowView) (arms : Array ViewOrigin)
   have safe := (escrow_disjoint_access rows key missing callee base _ small accepted).2 i name latest real
   exact ((escrow_branch_exact arms direct _ fits).mp safe).2
 
+/-- Replacing precisely the latest lexical row preserves its priority,
+including when several outer bindings use the same identifier. -/
+theorem escrow_rebind (rows : Array EscrowView) (i : Fin rows.size)
+    (key source missing : UInt32) (small : rows.size < 2 ^ 64)
+    (binds : rows[i].name = key)
+    (latest : ∀ j : Fin rows.size, i.val < j.val → rows[j].name ≠ key) :
+    escrow_lookup (rows.set i.val ⟨rows[i].name, source⟩) key missing = source := by
+  let next := rows.set i.val ⟨rows[i].name, source⟩
+  have same : next.size = rows.size := by simp [next]
+  let selected : Fin next.size := ⟨i.val, by rw [same]; exact i.isLt⟩
+  have row : next[selected] = ⟨key, source⟩ := by
+    simp [next, selected]
+    exact binds
+  rcases escrow_lookup_exact next key missing (by rw [same]; exact small) with
+    ⟨_, absent⟩ | ⟨j, chosen, name, last⟩
+  · exact False.elim (absent selected (by rw [row]))
+  rcases Nat.lt_trichotomy j.val i.val with prior | equal | later
+  · exact False.elim (last selected prior (by rw [row]))
+  · have h : j = selected := Fin.ext equal
+    rw [h, row] at chosen
+    exact chosen
+  · have bound : j.val < rows.size := by rw [← same]; exact j.isLt
+    have differs : i.val ≠ j.val := Nat.ne_of_lt later
+    have unchanged : next[j] = rows[j.val] := by
+      simp [next, Array.getElem_set, differs]
+    rw [unchanged] at name
+    exact False.elim (latest ⟨_, bound⟩ later name)
+
 end Vesper.ModalCorrespondence

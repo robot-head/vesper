@@ -2,6 +2,107 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 stored paths and audit snapshots (#7802)
+
+**Owner review requested** for the Typst evidence, tracker and validation updates.
+
+The earlier integrated run checked 609 theorem names and passed the
+artifact scan. At `7ee2721a4` direct kernel replay finished, but native
+replay failed at the first module because the combined snapshot exceeded
+128 MiB. The audit task now copies each root and all its local imports
+from the same compilation. The native size limit, theorem batches,
+direct replay and whole-build artifact scan are unchanged.
+`aspect manuscript test` passed the isolated-root checks. Integrated
+replay with those roots is pending.
+
+The current Wasm CLI SHA-256 is
+`388a41eb330c6c709397c26fa1503482fc3b36536a072401373faae002efd72e`.
+The 14 guest tests and five extraction tests listed below passed again.
+The prefix scan proof uses the actual two arrays and their starting
+indices. It assumes that registration packed the paths correctly and
+that the source traces satisfy the recorded grants. Isolated replay
+accepted all 60 cut claims over 1,125 declarations with only the three
+standard axioms. Run the following additional control for both orders of
+a prefix conflict, a duplicate nested loan and two disjoint cases.
+
+```text
+env TMPDIR=D WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_check_prefixes_at_each_stored_offset
+env TMPDIR=D WASMTIME_BIN=WASMTIME bazel build //:vesper_shipped_compiler --jobs=2
+```
+
+The native build from an earlier revision failed on 21 definitions
+in the modal and allocator code. Its body planner rejected closures
+and generic calls over structured values. This also prevented the
+Bazel Pulse runtime unit target from running. The native auditor in
+the chapter command is a previously built executable.
+
+## Chapter 1 reassignment of escrow views (#7802)
+
+**Owner review requested** for these validation and tracking updates.
+
+A mutable view originally borrowed from independent storage could be
+reassigned to the escrowed page before submission. The checker now
+retains sources introduced by assignments in conditional contexts. A
+direct assignment statement in the binding's block replaces the old
+source for following statements. Nested assignments conservatively
+retain possible sources. The new `escrow_rebind` theorem proves that replacing
+the innermost row selects its new source even under repeated shadowing.
+Isolated Lean 4.35 audit of all ten escrow theorems replayed 592 constants
+with only `propext`, `Classical.choice` and `Quot.sound`. The proof that
+the checker supplies every row for every accepted program remains open.
+
+The Stage 2 CLI in scratch passed all 19 cases of `_fission_views`.
+Run `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Six cases returned 42 and produced AArch64 objects. In particular, a
+straight-line reassignment away from the page permits the read. Thirteen
+cases produced E0301 and no object, including a read after unconditional
+or conditional reassignment to the page and a conditional reassignment
+away from it.
+
+A further negative probe replaced `page.as_slice()` with `page[0..upto]`
+where `upto` is bound to 1. The checker still allowed the frozen read.
+This is a remaining gap in tracking dynamic bounds.
+
+## Chapter 1 executable type-table traversal (#7802)
+
+**Owner review requested** for the two traversal rows in the evidence
+matrix and this validation record.
+
+The scoped replay used a Stage 2 Wasm CLI and the six table declarations
+from its executable Lean output. The generator retains every parameter,
+result type and body, adding typed parameters for successor blocks.
+The separate proof module came from the compiler’s extraction report.
+Its executable section matched ordinary Lean emission byte for byte.
+The replay reused previously generated dynamic allocator symbols.
+
+Lean 4.35.0 compiled the combined extraction and correspondence modules.
+Kernel replay accepted the 21 table claims and eight new traversal claims,
+checking 4,183 declarations. The only axioms in the dependency report were
+`propext`, `Classical.choice` and `Quot.sound`. The step proof depended on
+all six executable equations and all six fuel companions. No audited
+theorem used any of the six omitted executable names.
+
+The proof establishes a unique finite run for every input with three
+steps per complete triple plus four fixed steps. Acceptance and lookup
+use a word count representable in 64 bits. In isolated negative controls,
+changing the initial flag, making the bound inclusive or doubling the
+increment each failed Lean elaboration. The AXL checks rejected duplicate
+or missing blocks, a redirected edge, an altered return type and a changed
+recursion modifier. `aspect manuscript test` passed after integration.
+
+To repeat the integrated extraction and audit with fresh native symbols,
+use the toolchain and artifact paths below.
+
+```text
+aspect manuscript test
+env RUSTUP_TOOLCHAIN=1.100.0 VESPER_FIBER_ARTIFACTS=TARGET WAL_ARM_SYSROOT=SYSROOT CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=LINKER QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
+The result concerns the printed executable control-flow equations. It
+still trusts the source lowering and printer, and does not establish
+that the checker correctly inferred the supplied word triples or
+that native or Wasm instructions implement the traversal.
+
 ## Chapter 1 published reads, nested views and type-table loop (#7802)
 
 **Owner review requested** for §1 and the evidence and status records.
@@ -36,8 +137,8 @@ extraction matched (SHA-256
 The command emits an extraction report without claiming kernel
 verification. The audit checks the executable against `emit --emit lean`,
 verifies the omission list and the retained definitions, and replays
-the total fuel companions. Relating those companions to every
-executable loop step remains a separate proof obligation. The full
+the total fuel companions. The companion-to-executable step proof was
+still outstanding in that run. The full
 report hash was added to the bootstrap comparison after this run began.
 
 Formatting, Clippy, automation policy, manuscript tests and Bazel
