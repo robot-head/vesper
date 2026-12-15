@@ -156,6 +156,7 @@ _FORGE_UTIL = _FORGE_CRATE + "vesper/src/util.ves"
 _FORGE_GATE = _FORGE_CRATE + "vesper/src/gate.ves"
 _FORGE_AUTHORITY = _FORGE_CRATE + "vesper/src/authority.ves"
 _FORGE_HOST = _FORGE_CRATE + "src/port/authority.rs"
+_FORGE_DOMAIN = _FORGE_CRATE + "src/authority.rs"
 _WIRE_PREFIX = "Vesper.ForgeHost."
 _EFFECT_BASE = "GATE_AUTH_BASE"
 _POLICY_BASE = "GATE_POLICY_BASE"
@@ -3522,10 +3523,27 @@ def _open_forge_blocks(executable):
     ] + _BFS_FAULTS.keys() + _BFS_INITIAL.keys()
     return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature, _GRAPH_BINDINGS)
 
-def _forge_wire(source):
+_AUDIT_VERSION_FIELD = "AUTHORITY_SCHEMA_VERSION"
+_AUDIT_VERSION_BITS = 32
+_AUDIT_VERSION_LIMIT = 1 << _AUDIT_VERSION_BITS
+_AUDIT_VERSION_DECL = "pub const " + _AUDIT_VERSION_FIELD + ": u32 = "
+_GRAPH_VERSION_READ = "pub fn graph_version(&self) -> &str {"
+_GRAPH_VERSION_FIELD = "&self.graph_version"
+
+def _forge_audit_version(domain):
+    versions = [line for line in domain.splitlines() if line.startswith(_AUDIT_VERSION_DECL)]
+    _require(len(versions) == 1 and versions[0].endswith(";"), "Missing or ambiguous Forge audit schema version")
+    version = versions[0][len(_AUDIT_VERSION_DECL):-1]
+    _require(version and all([digit in _DIGITS for digit in version.elems()]), "Expected a decimal Forge audit version")
+    _require(int(version) < _AUDIT_VERSION_LIMIT, "Forge audit version does not fit its host field")
+    getter = _GRAPH_VERSION_READ + "\n        " + _GRAPH_VERSION_FIELD + "\n    }"
+    _require(domain.count(getter) == 1, "Changed Forge graph version projection")
+    return "def " + _AUDIT_VERSION_FIELD + " : UInt32 := " + version
+
+def _forge_wire(source, domain):
     # Translate only the host's named decimal layout constants and its
     # explicitly widened u32 sentinel. Other Rust expressions need review.
-    lines = ["namespace " + _WIRE_PREFIX.rstrip(".")]
+    lines = ["namespace " + _WIRE_PREFIX.rstrip("."), _forge_audit_version(domain)]
     fields = _WIRE_FIELDS + _WIRE_GATE_FIELDS + _WIRE_FAULT_FIELDS
     tags = _WIRE_TAGS + _WIRE_GATE_TAGS + _WIRE_EDGE_TAGS + _WIRE_FAULT_TAGS + _WIRE_OP_TAGS
     for name in fields + tags + [_WIRE_MISSING]:
@@ -3764,6 +3782,8 @@ _HOST_AUTHORITY = "t.graph.auths[" + _CURSOR_INDEX + "].clone()"
 _HOST_TOKEN = "token:op.token,"
 _HOST_VIOLATIONS = "violations.into_iter().collect()"
 _HOST_POLICIES = "stamps.into_values().collect()"
+_HOST_GRAPH_VERSION = "graph.graph_version().to_owned()"
+_HOST_ACCEPTED = "Ok(AcceptedExpansion { audit, fragment })"
 
 def _forge_result_fields(host, branches):
     missing, ceiling, stamp = _WIRE_STAMP_TAGS
@@ -3797,8 +3817,10 @@ def _forge_result_fields(host, branches):
     compact = host.replace(" ", "").replace("\n", "")
     for item in [
         "letmutviolations=BTreeSet::new();letmutstamps=BTreeMap::new();",
-        "if!violations.is_empty(){returnErr(AuthorityRejection{violations:" + _HOST_VIOLATIONS,
-        "policies:" + _HOST_POLICIES + ",operations:audits,source_operations,",
+        "if!violations.is_empty(){returnErr(AuthorityRejection{violations:" + _HOST_VIOLATIONS + ",});}" +
+        "letaudit=AuthorityAudit{schema_version:" + _AUDIT_VERSION_FIELD + ",session,graph_version:" +
+        _HOST_GRAPH_VERSION + ",policies:" + _HOST_POLICIES + ",operations:audits,source_operations,};" +
+        "drop(t);" + _HOST_ACCEPTED.replace(" ", ""),
     ]:
         _require(compact.count(item) == 1, "Changed Forge result collection " + item)
 
@@ -3865,11 +3887,15 @@ def _forge_cursor_tests(host):
         ("version: m.version,", "version: 0,"),
         (_HOST_VIOLATIONS, "Vec::new()"),
         (_HOST_POLICIES, "Vec::new()"),
+        (_AUDIT_VERSION_FIELD + ",", "0,"),
+        ("        session,", "        session: SessionId(0),"),
+        (_HOST_GRAPH_VERSION, "String::new()"),
+        (_HOST_ACCEPTED, "Ok(AcceptedExpansion { audit, fragment: other })"),
     ]:
         error, _ = catch(_forge_cursor, host.replace(old, new))
         _require(error != None, "Accepted changed Forge cursor " + old)
 
-def _forge_module(report, executable, host):
+def _forge_module(report, executable, host, domain):
     _forge_cursor_tests(host)
     _forge_layout_tests(host)
     _forge_host_tests(host)
@@ -3904,9 +3930,16 @@ def _forge_module(report, executable, host):
     fused = {_FG_ENTRY: _FG_GATE, _REQ_ENTRY: _GRAPH_REQUIREMENTS}
     proof = _proof_report(report, executable, sorted(omitted), [name + ": fuel" for name in _FORGE_ENTRIES], fused)
     for bad in [host + "\n" + host, host.replace(_WIRE_SENTINEL, "0")]:
-        error, _ = catch(_forge_wire, bad)
+        error, _ = catch(_forge_wire, bad, domain)
         _require(error != None, "Accepted changed Forge host declarations")
-    return "\n".join([proof, _open_forge_blocks(executable), _forge_wire(host)])
+    for bad in [
+        domain + "\n" + domain,
+        domain.replace(_GRAPH_VERSION_FIELD, "other"),
+        domain.replace(_AUDIT_VERSION_DECL, _AUDIT_VERSION_DECL + str(_AUDIT_VERSION_LIMIT)),
+    ]:
+        error, _ = catch(_forge_audit_version, bad)
+        _require(error != None, "Accepted changed Forge audit metadata")
+    return "\n".join([proof, _open_forge_blocks(executable), _forge_wire(host, domain)])
 
 def _forge_dispatch_calls(operation):
     # Bind the extracted functions to the production call sites. A changed
@@ -4039,7 +4072,11 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
             return proof
         if spec.module == _FORGE_MODULE:
             ctx.std.fs.write(artifacts + "/" + _FORGE_REPORT, report)
-            return _forge_module(report, generated, ctx.std.fs.read_to_string(root + "/" + _FORGE_HOST))
+            return _forge_module(
+                report, generated,
+                ctx.std.fs.read_to_string(root + "/" + _FORGE_HOST),
+                ctx.std.fs.read_to_string(root + "/" + _FORGE_DOMAIN),
+            )
         if spec.module == _ELEMENT_MODULE:
             _write_block_controls(generated)
             _leb_block_controls(generated)
@@ -8170,6 +8207,28 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "collected_events",
             _FORGE_PROOF + "decodeGate",
         ],
+        _FORGE_PROOF + "stamp_source": [_FORGE_PROOF + "resolveRecord", _FORGE_PROOF + "Metadata.stampFor"],
+        _FORGE_PROOF + "final_key": [_FORGE_PROOF + "FinalValue"],
+        _FORGE_PROOF + "accepted_stamps": [
+            _FORGE_PROOF + "origin_read",
+            _FORGE_PROOF + "absence_event",
+            _FORGE_PROOF + "search_absent",
+            _FORGE_PROOF + "search_hit",
+            _FORGE_PROOF + "resolved_member",
+            _FORGE_PROOF + "resolved_preimage",
+            _FORGE_PROOF + "stamp_source",
+            _FORGE_PROOF + "final_key",
+        ],
+        _FORGE_PROOF + "host_result": [
+            _FORGE_PROOF + "host_events",
+            _FORGE_PROOF + "decodeGate",
+            _FORGE_PROOF + "collected_events",
+            _FORGE_PROOF + "accepted_stamps",
+            _FORGE_PROOF + "absence_event",
+            _FORGE_PROOF + "finishGate",
+            _FORGE_PROOF + "ResultCorrect",
+            _WIRE_PREFIX + _AUDIT_VERSION_FIELD,
+        ],
     },
 }
 
@@ -8456,7 +8515,7 @@ def _bootstrap_evidence(ctx):
         if spec.module == _FORGE_MODULE:
             sources = sources + [_SANDBOX_POLICY, _SANDBOX + "src/host.rs", _SANDBOX + "port/binding.rs"]
             sources = sources + [
-                _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST,
+                _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST, _FORGE_DOMAIN,
                 _FORGE_CRATE + "src/host.rs", _FORGE_CRATE + "src/typed_quote.rs",
                 _FORGE_CRATE + "src/port.rs", _FORGE_CRATE + "port/binding.rs",
                 "crates/vesper-forge-runner/src/quote_session.rs",
