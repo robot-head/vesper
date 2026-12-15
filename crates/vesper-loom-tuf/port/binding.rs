@@ -507,6 +507,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len: i64, max_root_updates: i64, head_matches_bootstrap: i64, tail_lens: *mut u64, max_metadata_file_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
+    fn vesper_loom_tuf_tuf_checkpoint_strings(input: i64, decoded: *mut u64, scan: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_clock_time(before: i64, seconds: i64, nanos: i64) -> i64;
     fn vesper_loom_tuf_tuf_consistent_target(target: *mut u64, digest: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_decode_key(key_json: i64, public: *mut u64, keyid: *mut u64) -> i64;
@@ -656,6 +657,15 @@ pub fn tuf_check_targets_expiry(nodes: &[u64], max_depth: u64, max_roles: u64) -
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(nodes, |view_nodes| unsafe { vesper_loom_tuf_tuf_check_targets_expiry(view_nodes, max_depth as i64, max_roles as i64) });
     raw as u64
+}
+
+/// Calls `tuf_checkpoint_strings` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_checkpoint_strings`).
+pub fn tuf_checkpoint_strings(input: &[u8], decoded: &mut Vec<u8>, scan: &mut Vec<u8>) -> bool {
+    // SAFETY: `vesper_loom_tuf_tuf_checkpoint_strings` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(input, |seq_input| vesper_port_abi::with_seq_mut(RUNTIME, decoded, |seq_decoded| vesper_port_abi::with_seq_mut(RUNTIME, scan, |seq_scan| unsafe { vesper_loom_tuf_tuf_checkpoint_strings(seq_input as i64, seq_decoded, seq_scan) })));
+    raw != 0
 }
 
 /// Calls `tuf_clock_time` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_clock_time`).

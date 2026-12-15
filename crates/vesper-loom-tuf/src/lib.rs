@@ -140,6 +140,7 @@ pub struct Checkpoint {
     checksum: String,
 }
 
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointWire {
@@ -177,7 +178,6 @@ const CK_OUT_LEN: usize = 13;
 
 const CK_ERR_OK: u64 = 0;
 const CK_ERR_CAPACITY: u64 = 2;
-const CK_ERR_ESCAPE: u64 = 3;
 
 const CK_STACK_ROOTS_FLAT: usize = 8192;
 const CK_STACK_ROOTS_MAX: usize = 16;
@@ -191,6 +191,16 @@ impl Checkpoint {
         if bytes.len() > limits.checkpoint_bytes {
             return fail("checkpoint exceeds limit");
         }
+        let mut decoded = Vec::new();
+        let mut scan = Vec::new();
+        let (source, strings) = if bytes.contains(&b'\\') {
+            if !binding::tuf_checkpoint_strings(bytes, &mut decoded, &mut scan) {
+                return fail("invalid checkpoint: malformed string");
+            }
+            (scan.as_slice(), decoded.as_slice())
+        } else {
+            (bytes, bytes)
+        };
         let mut out = [0u64; CK_OUT_LEN];
         let mut stack_roots = [0u8; CK_STACK_ROOTS_FLAT];
         let mut stack_root_lens = [0u64; CK_STACK_ROOTS_MAX];
@@ -203,7 +213,7 @@ impl Checkpoint {
         let mut heap_role_vers = Vec::new();
 
         let rc = binding::tuf_parse_checkpoint_json(
-            bytes,
+            source,
             &mut out,
             &mut stack_roots,
             &mut stack_root_lens,
@@ -220,7 +230,7 @@ impl Checkpoint {
                 heap_role_spans.resize(role_cap * CK_ROLE_SPAN_WORDS, 0);
                 heap_role_vers.resize(role_cap, 0);
                 let retry_rc = binding::tuf_parse_checkpoint_json(
-                    bytes,
+                    source,
                     &mut out,
                     &mut heap_roots,
                     &mut heap_root_lens,
@@ -235,14 +245,6 @@ impl Checkpoint {
                         heap_role_vers.as_slice(),
                     );
                 }
-                if retry_rc == CK_ERR_ESCAPE {
-                    let wire: CheckpointWire = serde_json::from_slice(bytes)
-                        .map_err(|e| TufError(format!("invalid checkpoint: {e}")))?;
-                    return Ok(Self {
-                        state: wire.state,
-                        checksum: wire.checksum,
-                    });
-                }
                 if retry_rc != CK_ERR_CAPACITY {
                     return Err(TufError("invalid checkpoint: malformed JSON".into()));
                 }
@@ -250,13 +252,6 @@ impl Checkpoint {
                 rcnt_cap *= SPILL_GROWTH;
                 role_cap *= SPILL_GROWTH;
             }
-        } else if rc == CK_ERR_ESCAPE {
-            let wire: CheckpointWire = serde_json::from_slice(bytes)
-                .map_err(|e| TufError(format!("invalid checkpoint: {e}")))?;
-            return Ok(Self {
-                state: wire.state,
-                checksum: wire.checksum,
-            });
         } else if rc == CK_ERR_OK {
             (
                 stack_roots.as_slice(),
@@ -269,7 +264,7 @@ impl Checkpoint {
         };
 
         let span_str = |s: u64, e: u64| -> Result<String, TufError> {
-            std::str::from_utf8(&bytes[s as usize..e as usize])
+            std::str::from_utf8(&strings[s as usize..e as usize])
                 .map(str::to_owned)
                 .map_err(|err| TufError(format!("invalid checkpoint: {err}")))
         };
@@ -2491,6 +2486,30 @@ mod tests {
     use super::*;
     use std::num::NonZeroU64;
     use tough::schema::DelegatedRole;
+
+    #[test]
+    fn escaped_checkpoint_strings_match_serde_across_stack_and_spill() {
+        for count in [1, CK_STACK_ROLES_MAX + 1] {
+            let roles = (0..count)
+                .map(|i| format!(r#""role\u002f{i}\t\\\"":{i}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let wire = format!(
+                r#"{{"st\u0061te":{{"schema_version":1,"repository_id":"\ud83d\ude80\u0000","bootstrap_sha256":"abc","roots":[[1,2]],"timestamp_version":1,"snapshot_version":1,"role_versions":{{{roles}}},"verified_at":"test"}},"checksum":"abc\n"}}"#
+            );
+            let oracle: CheckpointWire = serde_json::from_str(&wire).unwrap();
+            let actual = Checkpoint::from_json(wire.as_bytes(), &Limits::default()).unwrap();
+            assert_eq!(actual.checksum, oracle.checksum);
+            assert_eq!(
+                serde_json::to_value(actual.state).unwrap(),
+                serde_json::to_value(oracle.state).unwrap()
+            );
+            for bad in [r#"\ud800"#, r#"\udc00"#, r#"\q"#, r#"\u00"#] {
+                let malformed = wire.replace(r#"\ud83d\ude80"#, bad);
+                assert!(Checkpoint::from_json(malformed.as_bytes(), &Limits::default()).is_err());
+            }
+        }
+    }
 
     #[test]
     fn delegation_scopes_match_tough() {
