@@ -14,8 +14,8 @@
 //
 // Resource budgets that Rust measures over serialized Rust values (the AST
 // metadata and aggregate work) are not reproduced; a document over
-// `SCOPED_BOUND_BYTES`, or one that could reach them, is declined, as
-// publish.ves's `DOCUMENT_BOUND_BYTES` does for the checked snapshot.
+// publish.ves's `DOCUMENT_BOUND_BYTES` (the checked snapshot's bound), or one
+// that could reach them, is declined.
 use @vesper/ast::{
     Ast, EX_BINARY, EX_BLOCK, EX_CALL, EX_FIELD, EX_IF, EX_LITERAL, EX_NAME, EX_TUPLE, EX_UNARY,
     ItemNode, PAT_CONSTRUCTOR, TYPE_INFER, TYPE_NAMED, TYPE_TUPLE, adt_at, arg_at, effect_decl_at,
@@ -35,22 +35,24 @@ use @vesper/lsp-features::{recovery_gate};
 use @vesper/lsp-features::json::{put, put_string, put_u64};
 use @vesper-std/hash::blake3::{blake3, digest_bytes};
 use self::lens::{put_word};
+use self::publish::{DOCUMENT_BOUND_BYTES};
 use self::recovery::{CODE_WIDTH};
 
 const WORD_BYTES: u64 = 8;
 const NONE64: u64 = 18446744073709551615;
 const NO_LIMIT_OVERRIDE: u64 = 0;
 
-// The documents the analysis answers: the checked snapshot's bound.
-const SCOPED_BOUND_BYTES: u64 = 4096;
+// The documents the analysis answers are the checked snapshot's.
 // Serialized AST bytes per source byte, with margin (`analysis_bound_holds`
 // measures at most 21.4), and the work the aggregate budget leaves after the
 // parser's half: every component serializes the context and one function.
 const SERIALIZED_PER_BYTE: u64 = 24;
 const AGGREGATE_WORK: u64 = 2097152;
-// An upper bound of the budget units one source byte costs the walk (nodes,
-// scope copies), and the factor the check work multiplies the walk by.
-const WALK_WORK_PER_BYTE: u64 = 6;
+// The budget units the walk charges: a `&str` per scope entry (copy), a bound
+// per binding (its size plus a name of at most 256 bytes), and the factor the
+// check work multiplies the walk by.
+const NAME_REF_BYTES: u64 = 16;
+const BIND_WORK: u64 = 272;
 const CHECK_WORK_FACTOR: u64 = 4;
 
 // `RecoveryLimits::default()` and `AnalysisLimits::default()`.
@@ -872,6 +874,12 @@ fn validate(in a: Ast, in c: Context, inout cost: u64) -> u64 {
 
 // ------------------------------------------------------------- the walk
 
+// `Walk::scope`: a scope copy charges its bindings' sizes.
+fn copied(in scope: ChunkSeq[u32], inout work: u64) -> ChunkSeq[u32] {
+    work = wrapping_add(work, wrapping_mul(scope.len(), NAME_REF_BYTES));
+    copy_scope(in scope)
+}
+
 fn copy_scope(in scope: ChunkSeq[u32]) -> ChunkSeq[u32] {
     let mut copy = ChunkSeq::new[u32]();
     for i in 0..scope.len() {
@@ -886,18 +894,28 @@ fn walk_pattern(
     in c: Context,
     p: u32,
     inout scope: ChunkSeq[u32],
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
     if remaining == 0 {
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
+    work = wrapping_add(work, 1);
     let n = pat_at(in a, p);
     if n.kind == PAT_BIND {
         scope.push(n.a);
+        work = wrapping_add(work, BIND_WORK);
     } else if n.kind == PAT_TUPLE {
         for i in 0..list_len(in a, n.a) {
-            let r = walk_pattern(in a, in c, list_at(in a, n.a, i), inout scope, inout remaining);
+            let r = walk_pattern(
+                in a,
+                in c,
+                list_at(in a, n.a, i),
+                inout scope,
+                inout remaining,
+                inout work
+            );
             if r != NO_REASON {
                 return r;
             }
@@ -908,7 +926,7 @@ fn walk_pattern(
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let r = walk_pattern(in a, in c, child, inout scope, inout remaining);
+            let r = walk_pattern(in a, in c, child, inout scope, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -923,9 +941,10 @@ fn visit(
     e: u32,
     inout scope: ChunkSeq[u32],
     depth: u64,
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
-    walk_expr(in a, in c, e, inout scope, wrapping_add(depth, 1), inout remaining)
+    walk_expr(in a, in c, e, inout scope, wrapping_add(depth, 1), inout remaining, inout work)
 }
 
 // `Walk::expr`: the first reason a function cannot be checked on its own.
@@ -935,12 +954,14 @@ fn walk_expr(
     e: u32,
     inout scope: ChunkSeq[u32],
     depth: u64,
-    inout remaining: u64
+    inout remaining: u64,
+    inout work: u64
 ) -> u64 {
     if remaining == 0 {
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
+    work = wrapping_add(work, 1);
     if depth > MAX_DEPTH {
         return DECLINE;
     }
@@ -962,7 +983,15 @@ fn walk_expr(
     }
     if n.kind == EX_TUPLE {
         for i in 0..list_len(in a, n.a) {
-            let r = visit(in a, in c, list_at(in a, n.a, i), inout scope, depth, inout remaining);
+            let r = visit(
+                in a,
+                in c,
+                list_at(in a, n.a, i),
+                inout scope,
+                depth,
+                inout remaining,
+                inout work
+            );
             if r != NO_REASON {
                 return r;
             }
@@ -975,7 +1004,7 @@ fn walk_expr(
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let r = visit(in a, in c, child, inout scope, depth, inout remaining);
+            let r = visit(in a, in c, child, inout scope, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -983,7 +1012,7 @@ fn walk_expr(
         return NO_REASON;
     }
     if n.kind == EX_BLOCK {
-        let mut inner = copy_scope(in scope);
+        let mut inner = copied(in scope, inout work);
         for i in 0..list_len(in a, n.a) {
             let s = stmt_at(in a, list_at(in a, n.a, i));
             if s.kind == STMT_LET {
@@ -991,23 +1020,23 @@ fn walk_expr(
                 if r != NO_REASON {
                     return r;
                 }
-                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining);
+                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
                 if v != NO_REASON {
                     return v;
                 }
-                let p = walk_pattern(in a, in c, s.pat, inout inner, inout remaining);
+                let p = walk_pattern(in a, in c, s.pat, inout inner, inout remaining, inout work);
                 if p != NO_REASON {
                     return p;
                 }
             } else {
-                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining);
+                let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
                 if v != NO_REASON {
                     return v;
                 }
             }
         }
         if n.b != none() {
-            return visit(in a, in c, n.b, inout inner, depth, inout remaining);
+            return visit(in a, in c, n.b, inout inner, depth, inout remaining, inout work);
         }
         return NO_REASON;
     }
@@ -1033,7 +1062,7 @@ fn walk_expr(
         }
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
-            let r = visit(in a, in c, arg.expr, inout scope, depth, inout remaining);
+            let r = visit(in a, in c, arg.expr, inout scope, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -1041,55 +1070,63 @@ fn walk_expr(
         return NO_REASON;
     }
     if n.kind == EX_FIELD {
-        return visit(in a, in c, n.a, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_UNARY {
-        return visit(in a, in c, n.b, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_INDEX {
-        let first = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+        let first = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if first != NO_REASON {
             return first;
         }
-        return visit(in a, in c, n.b, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
-        let first = visit(in a, in c, n.b, inout scope, depth, inout remaining);
+        let first = visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
         if first != NO_REASON {
             return first;
         }
-        return visit(in a, in c, n.c, inout scope, depth, inout remaining);
+        return visit(in a, in c, n.c, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_IF {
-        let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+        let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if condition != NO_REASON {
             return condition;
         }
-        let mut then_scope = copy_scope(in scope);
-        let then = visit(in a, in c, n.b, inout then_scope, depth, inout remaining);
+        let mut then_scope = copied(in scope, inout work);
+        let then = visit(in a, in c, n.b, inout then_scope, depth, inout remaining, inout work);
         if then != NO_REASON {
             return then;
         }
         if n.c != none() {
-            let mut otherwise_scope = copy_scope(in scope);
-            return visit(in a, in c, n.c, inout otherwise_scope, depth, inout remaining);
+            let mut otherwise_scope = copied(in scope, inout work);
+            return visit(
+                in a,
+                in c,
+                n.c,
+                inout otherwise_scope,
+                depth,
+                inout remaining,
+                inout work
+            );
         }
         return NO_REASON;
     }
     if n.kind == EX_MATCH {
-        let value = visit(in a, in c, n.a, inout scope, depth, inout remaining);
+        let value = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
         if value != NO_REASON {
             return value;
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
-            let mut inner = copy_scope(in scope);
+            let mut inner = copied(in scope, inout work);
             let pattern = list_at(in a, n.b, wrapping_mul(i, PAIR_WORDS));
             let body = list_at(in a, n.b, wrapping_add(wrapping_mul(i, PAIR_WORDS), PAIR_SECOND));
-            let p = walk_pattern(in a, in c, pattern, inout inner, inout remaining);
+            let p = walk_pattern(in a, in c, pattern, inout inner, inout remaining, inout work);
             if p != NO_REASON {
                 return p;
             }
-            let r = visit(in a, in c, body, inout inner, depth, inout remaining);
+            let r = visit(in a, in c, body, inout inner, depth, inout remaining, inout work);
             if r != NO_REASON {
                 return r;
             }
@@ -1101,7 +1138,7 @@ fn walk_expr(
 }
 
 // `Context::function`.
-fn walk_function(in a: Ast, in c: Context, f: u32) -> u64 {
+fn walk_function(in a: Ast, in c: Context, f: u32, inout work: u64) -> u64 {
     let node = fn_node_at(in a, f);
     if list_len(in a, node.generics) != 0 || node.body == none() {
         return UNSUPPORTED_FUNCTION;
@@ -1130,8 +1167,9 @@ fn walk_function(in a: Ast, in c: Context, f: u32) -> u64 {
     if scope.len() != list_len(in a, node.params) {
         return UNSUPPORTED_FUNCTION;
     }
+    work = wrapping_add(work, wrapping_mul(scope.len(), NAME_REF_BYTES));
     let mut remaining = MAX_AST_NODES;
-    walk_expr(in a, in c, node.body, inout scope, 0, inout remaining)
+    walk_expr(in a, in c, node.body, inout scope, 0, inout remaining, inout work)
 }
 
 // -------------------------------------------------------------- the answer
@@ -1278,7 +1316,7 @@ pub fn scoped_recovery(in text: Str, in rows: ChunkSeq[u64]) -> Scoped {
             metadata: metadata_of(in bytes, in analyzed, in unavailable)
         };
     }
-    if head != LETTER_O || bytes.len() > SCOPED_BOUND_BYTES {
+    if head != LETTER_O || bytes.len() > DOCUMENT_BOUND_BYTES {
         return declined();
     }
     open_analysis(in text, in rows, in t, sink unavailable)
@@ -1386,19 +1424,10 @@ fn open_analysis(
     if global == DECLINE {
         return declined();
     }
-    // Rust charges every walked node `nominal_cost * 4` against the aggregate
-    // budget; bound the walk by its work per source byte and decline a
-    // document that could exhaust the budget there.
-    if global == NO_REASON {
-        let walk = wrapping_mul(bytes.len(), WALK_WORK_PER_BYTE);
-        let charged = wrapping_mul(
-            wrapping_mul(wrapping_add(walk, 1), nominal_cost),
-            CHECK_WORK_FACTOR
-        );
-        if charged > AGGREGATE_WORK {
-            return declined();
-        }
-    }
+    // Rust charges every function's walk, and `nominal_cost * 4` per walked unit
+    // of an analysed function, against the aggregate budget; the walks below
+    // add up the same charges and a document that exhausts them is declined.
+    let mut total_work = wrapping_mul(nominal_cost, CHECK_WORK_FACTOR);
     let mut count: u64 = 0;
     let mut semantic = ChunkSeq::new[u8]();
     let mut covered = ChunkSeq::new[u64]();
@@ -1470,8 +1499,17 @@ fn open_analysis(
             pending.push(end);
             continue;
         }
-        let walked = walk_function(in a, in context, fns.try_get(i).unwrap_or(0));
+        let mut work: u64 = 0;
+        let walked = walk_function(in a, in context, fns.try_get(i).unwrap_or(0), inout work);
         if walked == DECLINE {
+            return declined();
+        }
+        total_work = wrapping_add(total_work, work);
+        if walked == NO_REASON {
+            let check_work = wrapping_mul(wrapping_mul(work, nominal_cost), CHECK_WORK_FACTOR);
+            total_work = wrapping_add(total_work, check_work);
+        }
+        if total_work > AGGREGATE_WORK {
             return declined();
         }
         if walked != NO_REASON {
