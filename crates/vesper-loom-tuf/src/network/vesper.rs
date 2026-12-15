@@ -31,6 +31,7 @@ const REQUIRED: u64 = 5;
 const RESOLVE_TARGET: u64 = 6;
 const GRAPH_DEPTH_OR_CYCLE: u64 = 2;
 const GRAPH_LIMIT: u64 = 3;
+const GRAPH_FILENAME: u64 = 5;
 
 /// The verifier supplies the selected role's SHA-256 after authenticating
 /// the staged metadata and applying the complete delegation search.
@@ -177,7 +178,7 @@ impl LocalStage<'_> {
             false,
             &mut files,
         )?;
-        crate::preflight_metadata(&metadata, limits)?;
+        let mut graph = binding::tuf_local_graph();
         let mut reservation = binding::tuf_reservation_start(
             wire,
             checkpoint.root_version()?,
@@ -190,12 +191,35 @@ impl LocalStage<'_> {
         for entry in fs::read_dir(metadata)? {
             let entry = entry?;
             let name = entry.file_name();
-            let bytes = fs::read(entry.path())?;
+            let path = entry.path();
+            let (bytes, value) = crate::read_local_metadata(&path, limits)?;
+            let stem = path.file_stem().unwrap_or_default();
+            match binding::tuf_local_edges(
+                &mut graph,
+                stem.as_encoded_bytes(),
+                &bytes,
+                limits.roles as u64,
+            ) {
+                crate::GRAPH_OK => {}
+                GRAPH_LIMIT => return crate::fail("delegation count exceeds limit"),
+                GRAPH_FILENAME => return crate::fail("invalid encoded metadata filename"),
+                _ => return crate::fail("invalid delegated role name"),
+            }
+            crate::check_metadata_collections(&value["signed"], limits)?;
             if !binding::tuf_reservation_add(&mut reservation, name.as_encoded_bytes(), &bytes)
                 || reservation.as_ref().roots() > limits.root_updates as u64
             {
                 return crate::fail("prospective checkpoint collection limit exceeded");
             }
+        }
+        match binding::tuf_local_depth(
+            &mut graph,
+            limits.directory_depth as u64,
+            limits.roles as u64,
+        ) {
+            crate::GRAPH_OK => {}
+            crate::GRAPH_BUDGET => return crate::fail("delegation graph work limit exceeded"),
+            _ => return crate::fail("delegation graph depth or cycle exceeds policy"),
         }
         if reservation.as_ref().wire_bytes() > limits.checkpoint_bytes as u64 {
             return crate::fail("result checkpoint exceeds limit");
@@ -709,6 +733,38 @@ fn read_response(mut stream: impl Read, max_bytes: u64) -> Result<Option<Vec<u8>
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn local_graph_matches_directory_preflight() {
+        let limits = crate::Limits::default();
+        for (stem, child, accepted) in [
+            ("0.a", "a", false),
+            ("+0002.a", "a", false),
+            ("18446744073709551615.a", "a", false),
+            ("18446744073709551616.a", "a", true),
+            ("1.a", "1.a", false),
+            ("a%2Fb", "a/b", false),
+            ("%FF", "a", false),
+            ("a", "other", true),
+        ] {
+            let directory = TempDir::new().unwrap();
+            let raw = format!(
+                r#"{{"signed":{{"delegations":{{"roles":[{{"name":"ignored","na\u006de":"{child}"}}]}}}}}}"#
+            );
+            fs::write(directory.path().join(format!("{stem}.json")), &raw).unwrap();
+            let baseline = crate::preflight_metadata(directory.path(), &limits);
+            assert_eq!(baseline.is_ok(), accepted, "{stem}: {baseline:?}");
+            let mut graph = binding::tuf_local_graph();
+            let max = limits.roles as u64;
+            let status = binding::tuf_local_edges(&mut graph, stem.as_bytes(), raw.as_bytes(), max);
+            for _ in 0..2 {
+                let ok = status == crate::GRAPH_OK
+                    && binding::tuf_local_depth(&mut graph, limits.directory_depth as u64, max)
+                        == crate::GRAPH_OK;
+                assert_eq!(ok, accepted, "{stem}");
+            }
+        }
+    }
 
     #[test]
     fn reservation_matches_widest_serialized_checkpoint() {
