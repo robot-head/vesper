@@ -2819,6 +2819,23 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 parser index through repeated binary calls (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The cast path now
+records both generated bump computations. Starting from parser
+initialization, the specified prefix transitions retain the index across
+depth refusal, diagnostics and complete core binary traces. Under the
+classified table, spelling and trivia conditions, a continuing cast step
+selects the certified grammar decision and consumes the accepted target
+before checking the resulting height. The expression, recursive binary
+and postfix bodies still need to preserve the index in general.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 16,248 declarations for 19 new
+claims and three strengthened or affected proofs with 94 required dependencies.
+The only axioms were `propext`, `Classical.choice` and `Quot.sound`,
+with no macro markers.
+
 ## Chapter 1 generated long-name helpers (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The emitted word
