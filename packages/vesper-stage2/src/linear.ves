@@ -49,9 +49,9 @@ use @vesper/place-ir-lower::lower::{
 };
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::cut_transfer::{
-    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanStep, LoanStepKind, PlaceLink, apply_chain,
-    both_tests, cut_edges, first_conflict, follow_cut, index_link, indexed_step, loan_chain,
-    loan_conflict, loan_field, loan_overlap, loan_step, match_read_conflict, new_order,
+    ArgumentLoan, CutRelation, CutStep, LoanKind, LoanOrder, LoanStep, LoanStepKind, PlaceLink,
+    apply_chain, both_tests, cut_edges, first_conflict, follow_cut, index_link, indexed_step,
+    loan_chain, loan_conflict, loan_field, loan_overlap, match_read_conflict, new_order,
     push_projection, remaining_arm, sequence_prefix, store_loan
 };
 use self::facts::{children};
@@ -1305,18 +1305,32 @@ fn direct_return(in a: Ast, id: u64) -> bool {
 }
 
 fn loan_paths_overlap(in lc: Lc, loan: ArgumentLoan, in path: ChunkSeq[LoanStep]) -> bool {
-    loan_overlap(
-        in |cursor| loan_step(
-            in path,
-            in lc.loan_steps,
-            in |x, y| ordered_cuts(in lc.cut_order, lc.env.len(), x, y),
-            loan.start,
-            NONE64,
-            cursor
-        ),
-        path.len(),
-        loan.count
-    )
+    let mut orders = ChunkSeq::with_capacity[LoanOrder](path.len());
+    let slots = lc.env.len();
+    for i in 0..path.len() {
+        let slot = loan.start +% i;
+        let mut order = LoanOrder { forward: false, backward: false };
+        if let Some(left) = path.try_get(i) {
+            if let Some(right) = lc.loan_steps.try_get(slot) {
+                order
+                    .forward = ordered_cuts(
+                        in lc.cut_order,
+                        slots,
+                        left.end_name,
+                        right.start_name
+                    );
+                order
+                    .backward = ordered_cuts(
+                        in lc.cut_order,
+                        slots,
+                        right.end_name,
+                        left.start_name
+                    );
+            }
+        }
+        orders.push(order);
+    }
+    loan_overlap(in path, in lc.loan_steps, in orders, loan.start, NONE64, path.len(), loan.count)
 }
 
 fn check_argument_path(
@@ -1337,18 +1351,19 @@ fn check_argument_path_from(
     expr: Ex,
     exclusive: bool
 ) {
-    let conflict = first_conflict(
-        in lc.loans,
-        in |i| loan_conflict(
-            in lc.loans,
-            in |loan| loan_paths_overlap(in lc, loan, in path),
-            index,
-            exclusive,
-            lc.sequence_probe,
-            i
-        ),
-        first
-    );
+    if first >= lc.loans.len() {
+        return;
+    }
+    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
+    for i in 0..lc.loans.len() {
+        let mut hit = false;
+        if let Some(loan) = lc.loans.try_get(i) {
+            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            hit = loan_conflict(in lc.loans, overlaps, index, exclusive, lc.sequence_probe, i);
+        }
+        hits.push(hit);
+    }
+    let conflict = first_conflict(in lc.loans, in hits, first);
     if let Some(loan) = conflict {
         let mut entry = binding(in lc, index);
         entry.s0 = expr.s0;
@@ -1418,16 +1433,16 @@ fn check_match_read(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], e: Ex
     if index == NONE64 || lc.fault.code != LinearCode::None {
         return;
     }
-    let hit = first_conflict(
-        in lc.loans,
-        in |i| match_read_conflict(
-            in lc.loans,
-            in |loan| loan_paths_overlap(in lc, loan, in path),
-            index,
-            i
-        ),
-        0
-    );
+    let mut hits = ChunkSeq::with_capacity[bool](lc.loans.len());
+    for i in 0..lc.loans.len() {
+        let mut conflict = false;
+        if let Some(loan) = lc.loans.try_get(i) {
+            let overlaps = loan.binding == index && loan_paths_overlap(in lc, loan, in path);
+            conflict = match_read_conflict(in lc.loans, overlaps, index, i);
+        }
+        hits.push(conflict);
+    }
+    let hit = first_conflict(in lc.loans, in hits, 0);
     if hit.is_some() {
         let mut entry = binding(in lc, index);
         entry.s0 = e.s0;
@@ -3403,7 +3418,11 @@ fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first
     if index == NONE64 {
         return;
     }
-    let prefix = sequence_prefix(in path, in |i| indexed_step(in path, i));
+    let mut indexed = ChunkSeq::with_capacity[bool](path.len());
+    for i in 0..path.len() {
+        indexed.push(indexed_step(in path, i));
+    }
+    let prefix = sequence_prefix(in path, in indexed);
     if prefix < path.len() {
         path.truncate(prefix);
         check_argument_path_from(inout lc, first, index, in path, expr, true);

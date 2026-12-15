@@ -7,16 +7,34 @@ def Competes (index : Slot) (exclusive probe : Bool) (loan : ArgumentLoan) : Pro
   loan.binding = index ∧ (probe = false ∨ loan.kind ≠ argumentKind) ∧
     (exclusive = true ∨ loan.exclusive = true)
 
+def loanHit (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
+    (index : Slot) (exclusive probe : Bool) (i : Slot) :=
+  loan_conflict loans ((loans[i.toNat]?.map overlaps).getD false) index exclusive probe i
+
+def readHit (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool) (index i : Slot) :=
+  match_read_conflict loans ((loans[i.toNat]?.map overlaps).getD false) index i
+
+def flags (len : Nat) (hit : Slot → Bool) : Array Bool :=
+  Array.ofFn (fun i : Fin len => hit i.val.toUInt64)
+
+noncomputable def firstFor (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : Slot) :=
+  first_conflict loans (flags loans.size hit) first
+
 theorem emitted_loan_conflict (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
     (index : Slot) (exclusive probe : Bool) (i : Slot) :
-    loan_conflict loans overlaps index exclusive probe i = true ↔
+    loanHit loans overlaps index exclusive probe i = true ↔
     ∃ loan, loans[i.toNat]? = some loan ∧ Competes index exclusive probe loan ∧ overlaps loan = true := by
-  simp [loan_conflict, Id.run, pure, Competes, argumentKind]
+  simp [loanHit, loan_conflict, Id.run, pure, Competes, argumentKind]
   cases loans[i.toNat]? <;> simp <;> grind
 
-theorem emitted_find_loan (hit : Slot → Bool) (i n : Slot)
-    (fits : i.toNat + n.toNat < 2^64) :
-    let result := find_loan hit i n
+theorem missing_flag (hits : Array Bool) (i n : Slot) (missing : hits[i.toNat]? = none) :
+    find_loan hits n i = i := by
+  rw [find_loan]
+  simp [next_loan, missing, Id.run, pure, bind]
+
+theorem emitted_find_loan (len : Nat) (hit : Slot → Bool) (i n : Slot)
+    (fits : i.toNat + n.toNat < 2^64) (bound : i.toNat + n.toNat ≤ len ∨ n = 0) :
+    let result := find_loan (flags len hit) n i
     i.toNat ≤ result.toNat ∧ result.toNat ≤ i.toNat + n.toNat ∧
       (∀ k : Slot, i.toNat ≤ k.toNat → k.toNat < result.toNat → hit k = false) ∧
       (result.toNat = i.toNat + n.toNat ∨ hit result = true) := by
@@ -33,9 +51,13 @@ theorem emitted_find_loan (hit : Slot → Bool) (i n : Slot)
     · rfl
     · change i.toNat + 1 < 2^64
       omega
+  have room := bound.resolve_right done
+  have atI : (flags len hit)[i.toNat]? = some (hit i) := by
+    have lt : i.toNat < len := by omega
+    simp [flags, lt]
   cases current : hit i
-  · obtain ⟨after, before, misses, last⟩ := emitted_find_loan hit (i + 1) (n - 1) (by omega)
-    simp only [Id.run, bind, pure, beq_iff_eq, done, current, ↓reduceIte, Bool.false_eq_true]
+  · obtain ⟨after, before, misses, last⟩ := emitted_find_loan len hit (i + 1) (n - 1) (by omega) (by omega)
+    simp [next_loan, atI, done, current, Id.run, bind, pure]
     refine ⟨by omega, by omega, ?_, ?_⟩
     · intro k lo hi
       rcases Nat.eq_or_lt_of_le lo with eq | lt
@@ -43,7 +65,7 @@ theorem emitted_find_loan (hit : Slot → Bool) (i n : Slot)
         exact current
       · exact misses k (by omega) hi
     · exact last.imp_left fun _ => by omega
-  · simp [done, current, Id.run, pure, bind]
+  · simp [next_loan, atI, done, current, Id.run, pure, bind]
     omega
 termination_by n.toNat
 decreasing_by omega
@@ -55,12 +77,12 @@ theorem indexed_step_exact (path : Array LoanStep) (i : Slot) :
   cases path[i.toNat]? <;> simp
 
 theorem sequence_prefix_exact (path : Array LoanStep) (fits : path.size < 2^64) :
-    let n := sequence_prefix path (indexed_step path)
+    let n := sequence_prefix path (flags path.size (indexed_step path))
     n.toNat ≤ path.size ∧
       (∀ i : Slot, i.toNat < n.toNat → ∀ step, path[i.toNat]? = some step → step.kind = fieldKind) ∧
       (n.toNat = path.size ∨ ∃ step, path[n.toNat]? = some step ∧ step.kind ≠ fieldKind) := by
   have size : path.size.toUInt64.toNat = path.size := Nat.mod_eq_of_lt fits
-  obtain ⟨_, bound, prior, last⟩ := emitted_find_loan (indexed_step path) 0 path.size.toUInt64 (by simp [size, fits])
+  obtain ⟨_, bound, prior, last⟩ := emitted_find_loan path.size (indexed_step path) 0 path.size.toUInt64 (by simp [size, fits]) (by simp [size])
   simp only [UInt64.toNat_zero, Nat.zero_add, size] at bound last
   refine ⟨bound, ?_, last.imp_right (indexed_step_exact path _).mp⟩
   intro i lt step hit
@@ -71,10 +93,10 @@ theorem sequence_prefix_exact (path : Array LoanStep) (fits : path.size < 2^64) 
 
 theorem emitted_first_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : Slot)
     (fits : loans.size < 2^64) :
-    first_conflict loans hit first =
-      loans[(find_loan hit first (loans.size - first.toNat).toUInt64).toNat]? := by
+    firstFor loans hit first =
+      loans[(find_loan (flags loans.size hit) (loans.size - first.toNat).toUInt64 first).toNat]? := by
   have size : loans.size.toUInt64.toNat = loans.size := by simp [Nat.mod_eq_of_lt fits]
-  simp [first_conflict, Id.run, pure, UInt64.lt_iff_toNat_lt, Nat.mod_eq_of_lt fits]
+  simp [firstFor, first_conflict, Id.run, pure, UInt64.lt_iff_toNat_lt, Nat.mod_eq_of_lt fits]
   split
   · rename_i lt
     have sub : loans.size.toUInt64 - first = (loans.size - first.toNat).toUInt64 := by
@@ -88,7 +110,7 @@ theorem emitted_first_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool
 
 theorem no_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : Slot)
     (fits : loans.size < 2^64) :
-    first_conflict loans hit first = none ↔
+    firstFor loans hit first = none ↔
       ∀ k : Slot, first.toNat ≤ k.toNat → k.toNat < loans.size → hit k = false := by
   rw [emitted_first_conflict _ _ _ fits, Array.getElem?_eq_none_iff]
   have n : (loans.size - first.toNat).toUInt64.toNat = loans.size - first.toNat := by
@@ -96,7 +118,7 @@ theorem no_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : 
   have bound : first.toNat + (loans.size - first.toNat).toUInt64.toNat < 2^64 := by
     have := first.toNat_lt
     omega
-  obtain ⟨after, before, misses, last⟩ := emitted_find_loan hit first _ bound
+  obtain ⟨after, before, misses, last⟩ := emitted_find_loan loans.size hit first _ bound (by rw [← UInt64.toNat_inj]; simp; omega)
   constructor
   · exact fun past k lo hi => misses k lo (by omega)
   · intro clear
@@ -110,7 +132,7 @@ theorem no_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : 
 
 theorem checked_loans (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
     (index first : Slot) (exclusive probe : Bool) (fits : loans.size < 2^64) :
-    first_conflict loans (loan_conflict loans overlaps index exclusive probe) first = none ↔
+    firstFor loans (loanHit loans overlaps index exclusive probe) first = none ↔
       ∀ (i : Nat) (loan : ArgumentLoan), first.toNat ≤ i → loans[i]? = some loan →
         Competes index exclusive probe loan → overlaps loan = false := by
   rw [no_conflict _ _ _ fits]
@@ -135,13 +157,13 @@ theorem checked_loans (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → 
 theorem reported_loan (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
     (index first : Slot) (exclusive probe : Bool) (fits : loans.size < 2^64)
     (loan : ArgumentLoan)
-    (reported : first_conflict loans (loan_conflict loans overlaps index exclusive probe) first =
+    (reported : firstFor loans (loanHit loans overlaps index exclusive probe) first =
       some loan) :
     ∃ i : Nat, first.toNat ≤ i ∧ loans[i]? = some loan ∧
       Competes index exclusive probe loan ∧ overlaps loan = true ∧
       ∀ (j : Nat) (other : ArgumentLoan), first.toNat ≤ j → j < i → loans[j]? = some other →
         Competes index exclusive probe other → overlaps other = false := by
-  let hit := loan_conflict loans overlaps index exclusive probe
+  let hit := loanHit loans overlaps index exclusive probe
   let budget := (loans.size - first.toNat).toUInt64
   have n : budget.toNat = loans.size - first.toNat := by
     simp [budget, Nat.mod_eq_of_lt (show loans.size - first.toNat < 2^64 by omega)]
@@ -149,9 +171,9 @@ theorem reported_loan (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → 
     have := first.toNat_lt
     omega
   rw [emitted_first_conflict _ _ _ fits] at reported
-  change loans[(find_loan hit first budget).toNat]? = some loan at reported
+  change loans[(find_loan (flags loans.size hit) budget first).toNat]? = some loan at reported
   obtain ⟨limit, _⟩ := Array.getElem?_eq_some_iff.mp reported
-  obtain ⟨after, _, misses, last⟩ := emitted_find_loan hit first budget bound
+  obtain ⟨after, _, misses, last⟩ := emitted_find_loan loans.size hit first budget bound (by rw [← UInt64.toNat_inj]; simp; omega)
   have selected := last.resolve_left (by omega)
   obtain ⟨found, atRow, competition, yes⟩ :=
     (emitted_loan_conflict loans overlaps index exclusive probe _).mp selected
@@ -186,9 +208,9 @@ theorem checked_serializable {written : Slot → Bool} {env : Env}
       let added := (store_loan stored loans index (pathRows ys) priorExclusive kind).2
       let records := added.2 ++ later
       let overlaps := fun (loan : ArgumentLoan) =>
-        loan_overlap (loan_step (pathRows xs) (added.1 ++ post)
-          (endpointOrder slots facts) loan.start absent) (pathRows xs).size.toUInt64 loan.count
-      first_conflict records (loan_conflict records overlaps index exclusive false) marker = none)
+        overlapFor (pathRows xs) (added.1 ++ post)
+          (endpointOrder slots facts) loan.start absent (pathRows xs).size.toUInt64 loan.count
+      firstFor records (loanHit records overlaps index exclusive false) marker = none)
     {first second : List Op} {s t : State}
     (x : ∀ op ∈ first, Granted origin layout env absent xs op)
     (y : ∀ op ∈ second, Granted origin layout env absent ys op)
@@ -207,16 +229,16 @@ def elementMatchKind : UInt8 := 3
 
 theorem emitted_match_read (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
     (index : Slot) :
-    match_read_conflict loans overlaps index =
-      loan_conflict loans (fun loan => loan.kind == elementMatchKind && overlaps loan)
+    readHit loans overlaps index =
+      loanHit loans (fun loan => loan.kind == elementMatchKind && overlaps loan)
         index false false := by
   funext i
-  simp [match_read_conflict, loan_conflict, Id.run, pure, elementMatchKind]
+  simp [readHit, loanHit, match_read_conflict, loan_conflict, Id.run, pure, elementMatchKind]
   cases loans[i.toNat]? <;> simp <;> grind
 
 theorem match_read_accepted (loans : Array ArgumentLoan) (overlaps : ArgumentLoan → Bool)
     (index : Slot) (fits : loans.size < 2^64) :
-    first_conflict loans (match_read_conflict loans overlaps index) 0 = none ↔
+    firstFor loans (readHit loans overlaps index) 0 = none ↔
       ∀ (i : Nat) (loan : ArgumentLoan), loans[i]? = some loan →
         loan.kind = elementMatchKind → loan.binding = index → loan.exclusive = true →
           overlaps loan = false := by
@@ -240,9 +262,9 @@ theorem match_serializable {written : Slot → Bool} {env : Env}
       let added := (store_loan stored loans index (pathRows ys) true elementMatchKind).2
       let records := added.2 ++ later
       let overlaps := fun (loan : ArgumentLoan) =>
-        loan_overlap (loan_step (pathRows xs) (added.1 ++ post)
-          (endpointOrder slots facts) loan.start absent) (pathRows xs).size.toUInt64 loan.count
-      first_conflict records (match_read_conflict records overlaps index) 0 = none)
+        overlapFor (pathRows xs) (added.1 ++ post)
+          (endpointOrder slots facts) loan.start absent (pathRows xs).size.toUInt64 loan.count
+      firstFor records (readHit records overlaps index) 0 = none)
     {first second : List Op} {s t : State}
     (x : ∀ op ∈ first, Granted origin layout env absent xs op)
     (y : ∀ op ∈ second, Granted origin layout env absent ys op)

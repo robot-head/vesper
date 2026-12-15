@@ -417,6 +417,79 @@ fn each_requirement_reports_its_own_denials_and_witness() {
 }
 
 #[test]
+fn adjacent_rejections_decode_variable_paths_and_denials_in_origin_order() {
+    let mut h = host();
+    let outer = h
+        .begin_expansion(NET_MACRO, InvocationSite::Source(APP), vec![])
+        .unwrap();
+    h.finish_quotation(outer.id, &Quotation::new().text("1"))
+        .unwrap();
+    let inner = h
+        .begin_expansion(DERIVE_MACRO, InvocationSite::Expansion(outer.id), vec![])
+        .unwrap();
+    let quote = Quotation::new()
+        .text("let a =")
+        .token(claimed("@util/misc::sneaky", SNEAKY))
+        .text("();")
+        .token(claimed("@std/ffi::call_b", FFI_CALL_B))
+        .text("()");
+    let tokens = h.finish_quotation(inner.id, &quote).unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let policies = PolicySet::new()
+        .macro_policy(emits(DERIVE_MACRO, vec![exact(ffi(LIB_B))]))
+        .macro_policy(emits(NET_MACRO, vec![]))
+        .ceiling(ceiling(APP, vec![exact(ffi(LIB_B))]));
+    let rejected = check_authority(h.session(), fragment, &graph(), &policies).unwrap_err();
+    let mut decoded = Vec::new();
+    for violation in rejected.violations {
+        let Violation::Exceeds {
+            expansion,
+            operation,
+            requirement,
+            witness,
+            denied_by,
+            ..
+        } = violation
+        else {
+            panic!("expected a denied requirement");
+        };
+        assert_eq!(expansion, inner.id);
+        decoded.push((operation, requirement, witness, denied_by));
+    }
+    let outer_denial = Denial::MacroEmits {
+        macro_def: NET_MACRO,
+        version: 3,
+    };
+    assert_eq!(
+        decoded,
+        vec![
+            (
+                OperationKind::Use { def: SNEAKY },
+                net(),
+                vec![SNEAKY, CYCLE_A, CYCLE_B, CONNECT],
+                vec![
+                    Denial::MacroEmits {
+                        macro_def: DERIVE_MACRO,
+                        version: 3
+                    },
+                    outer_denial.clone(),
+                    Denial::CallerCeiling {
+                        package: APP,
+                        version: 11
+                    }
+                ]
+            ),
+            (
+                OperationKind::Use { def: FFI_CALL_B },
+                ffi(LIB_B),
+                vec![FFI_CALL_B],
+                vec![outer_denial]
+            )
+        ]
+    );
+}
+
+#[test]
 fn successive_operations_rebuild_their_authority_keys_from_empty() {
     let mut h = host();
     let quote = Quotation::new()

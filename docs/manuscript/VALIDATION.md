@@ -2,6 +2,36 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 loan scanning and Logos integration (#7802)
+
+**Owner review required for all manuscript changes.** The `58b7a0bd0`
+CLI built from Stage 2 and passed 12 extraction tests. All 47 syntax,
+23 targeted guest and 21 authority tests passed. Stage 2 lint returned
+2,138 inherited diagnostics over 88 files, with 82 partial analyses.
+The two additional files account for 67 and 1 existing diagnostics.
+The `d202993db` merge retained this tree and integrated `c800c3f09`
+with its leaf-copy and owned-effect fixes already covered. The branch
+checks the entire executable family, represents evaluated source
+locals and replays the extracted state exports against native lists.
+The Logos control suite and automation check against that base passed.
+
+The next revision computes explicit order pairs and loan flags in
+the checker. Isolated replay of the generated operations reached
+106 theorems, 2,080 declarations and every required dependency.
+Only `propext`, `Classical.choice` and `Quot.sound` were used.
+Absent flags stop the search at that index. Missing order pairs
+supply no ordering evidence. The proof uses aligned rows and assumes
+the enclosing checker supplies them correctly. It does not prove the
+whole checker or the shipped compiler.
+
+```text
+env VESPER_FIBER_ARTIFACTS=TARGET aspect ci tests logos-sweep
+aspect ci check-automation-policy -- --base origin/main
+cargo +1.100.0 test --locked -p vesper-syntax --lib
+env WASMTIME_BIN=WASMTIME TMPDIR=D cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- nested_slice_loans_check_prefixes_at_each_stored_offset --exact
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
+```
+
 ## Chapter 1 source tokens and generated frames (#7802)
 
 **Owner review required for the manuscript and matrix changes.** At
@@ -239,6 +269,16 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge rejection records (#7802)
+
+**Owner review requested** for rejection records, the evidence matrix, gap 22 and this record.
+
+Aspect now reads the selected field and tag declarations from `crates/vesper-forge/src/port/authority.rs` and includes them in `ForgeExtracted.lean`. The isolated extraction checked optimized and unoptimized code and reports, rejected duplicate declarations and a changed absence marker, and checked theorem dependencies. Two Stage 2 builds emitted identical combined Lean source (SHA-256 `f7d60cf1c3da5ae2c5d221fad0a713460ca31e9ded07a5e3622ccbdf5d0a0ee9`). Lean 4.35.0 kernel replay checked 2,010 constants across 98 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
+
+In a separate scratch copy, changing only Rust's `REC_EXCEEDS` from 6 to 8 and regenerating the extraction caused Lean to reject `rejection_payload`. The proof assumes a packed witness and a nonempty chain whose maximum denial count fits. It checks the emitted words, leaving Rust interning, table construction and decoding semantics open.
+
+Use the requirement reporting commands below. The 22 authority tests passed against the compiled Forge object. The new Rust test decodes two successive rejections with different witness and denial counts. Rust formatting and the Clippy driver passed.
 
 ## Chapter 1 Forge key collection (#7802)
 
