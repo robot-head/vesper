@@ -385,6 +385,7 @@ fn vesper_pvh_matches_guest_memory() {
     const HUGE_LOAD: &str = "--load-huge-pvh";
     const SHARED_RUN: &str = "--shared-pvh";
     const SHARED_IRQ: &str = "--shared-pvh-irq";
+    const HOTSET: &str = "--hotset";
     const UFFD_LOAD: &str = "--load-uffd-pvh";
     const UFFD_RUN: &str = "--uffd-pvh";
     const COPY_LOAD: &str = "--load-copy-pvh";
@@ -471,6 +472,64 @@ fn vesper_pvh_matches_guest_memory() {
     let elf = build_test_pvh_elf(ENTRY, &CODE);
     verify(&elf, "", 2);
     verify(&elf, "", 3);
+
+    // The same canonical AHS1 bytes used by the Rust prefetcher. A run
+    // longer than 512 pages splits across two CONTINUE operations.
+    const PAGES: usize = 1024;
+    let hot_file = dir.path().join("test.ahs");
+    let prefetch = |mode: &str, encoded: &[u8]| {
+        fs::write(&hot_file, encoded).unwrap();
+        Command::new(&runner)
+            .arg(HOTSET)
+            .arg(&hot_file)
+            .arg(mode)
+            .arg(&file)
+            .args(["", "4"])
+            .output()
+            .unwrap()
+    };
+    let cold = invoke(LOAD, &elf, "", "4");
+    assert!(cold.status.success());
+    let encode = |indices: &[usize]| {
+        vesper_aether::hotset::HotSet::new(PAGES, indices)
+            .unwrap()
+            .encode()
+    };
+    let sparse: Vec<_> = (0..701).chain([712, 714, 1023]).collect();
+    let full: Vec<_> = (0..PAGES).collect();
+    for encoded in [encode(&[]), encode(&sparse), encode(&full)] {
+        for mode in [UFFD_LOAD, COPY_LOAD] {
+            let warm = prefetch(mode, &encoded);
+            if warm.status.code() == Some(UNAVAILABLE)
+                && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+            {
+                assert!(warm.stdout.is_empty());
+                eprintln!("skipped {mode} prefetch, userfaultfd unavailable");
+                continue;
+            }
+            assert!(warm.status.success(), "{mode} prefetch failed");
+            assert!(
+                warm.stdout == cold.stdout,
+                "{mode} prefetch changed guest memory"
+            );
+        }
+    }
+    let wrong_size = vesper_aether::hotset::HotSet::new(PAGES - 1, &[])
+        .unwrap()
+        .encode();
+    let mut duplicate = encode(&[0, 1]);
+    duplicate.truncate(duplicate.len() - size_of::<u32>());
+    duplicate.extend(0_u32.to_le_bytes());
+    let mut extra = encode(&[]);
+    extra.push(0);
+    for malformed in [vec![], wrong_size, duplicate, extra] {
+        let invalid = prefetch(UFFD_LOAD, &malformed);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+    }
+    let misplaced = prefetch(LOAD, &encode(&[]));
+    assert_eq!(misplaced.status.code(), Some(1));
+    assert!(misplaced.stdout.is_empty());
     let unaligned = invoke(HUGE_LOAD, &elf, "", "3");
     assert_eq!(unaligned.status.code(), Some(1));
     assert!(unaligned.stdout.is_empty());

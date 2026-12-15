@@ -8,6 +8,7 @@ use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
 use self::tx::MAX_TRANSFER;
 use self::snapshot::{Load, PagePolicy, shared_image, PAGE, RW, SHARED, PRIVATE_ANON};
 use self::uffd::{Restore, restore};
+use self::hotset::{decode_runs, first_page, hotset_limit};
 use self::disk::{DISK_LIMIT, valid_disk};
 use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
@@ -526,7 +527,10 @@ const MINOR_LOAD: Str = "--load-uffd-pvh";
 const MINOR_RUN: Str = "--uffd-pvh";
 const COPY_LOAD: Str = "--load-copy-pvh";
 const COPY_RUN: Str = "--copy-pvh";
+const HOTSET_FLAG: Str = "--hotset";
+const HOTSET_ARGS: u64 = 2;
 const MODE_ARG: u64 = 1;
+const HOTSET_PATH: u64 = 2;
 const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
 const MEMORY_ARG: u64 = 4;
@@ -596,7 +600,10 @@ fn start_pvh(
     status
 }
 
-fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
+fn external(
+    in mode: Slice[u8],
+    with_hotset: bool
+) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
     let huge = mode.eq(in HUGE_LOAD.as_bytes());
     let minor_dump = mode.eq(in MINOR_LOAD.as_bytes());
     let copy_dump = mode.eq(in COPY_LOAD.as_bytes());
@@ -616,22 +623,26 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
     if !shared && !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
         return 1;
     }
-    let path = match arg_bytes(ELF_ARG) {
+    if with_hotset && !faults {
+        return 1;
+    }
+    let shift = if with_hotset { HOTSET_ARGS } else { 0 };
+    let path = match arg_bytes(ELF_ARG +% shift) {
         Option::Some(bytes) => bytes,
         Option::None => return 1,
     };
-    let cmdline = match arg_bytes(CMDLINE_ARG) {
+    let cmdline = match arg_bytes(CMDLINE_ARG +% shift) {
         Option::Some(bytes) => bytes,
         Option::None => ChunkSeq::new[u8](),
     };
-    let capacity = match arg_bytes(MEMORY_ARG) {
+    let capacity = match arg_bytes(MEMORY_ARG +% shift) {
         Option::Some(text) => ram_capacity(in text.as_slice()),
         Option::None => RAM_BYTES,
     };
     if capacity == 0 {
         return 1;
     }
-    let disk = match arg_bytes(DISK_ARG) {
+    let disk = match arg_bytes(DISK_ARG +% shift) {
         Option::Some(file) => {
             if dump {
                 return 1;
@@ -644,7 +655,7 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
         },
         Option::None => ChunkSeq::new[u8](),
     };
-    match arg_bytes(DISK_ARG +% 1) {
+    match arg_bytes(DISK_ARG +% shift +% 1) {
         Option::Some(_) => return 1,
         Option::None => {},
     }
@@ -653,6 +664,20 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
         return 1;
     }
     let (base, entry) = if shared {
+        let runs = if with_hotset {
+            let file = match arg_bytes(HOTSET_PATH) {
+                Option::Some(file) => file,
+                Option::None => return 1,
+            };
+            let pages = capacity / PAGE;
+            let encoded = read_path_limit(in file.as_slice(), hotset_limit(pages) +% 1);
+            match decode_runs(in encoded.as_slice(), pages) {
+                Option::Some(runs) => runs,
+                Option::None => return 1,
+            }
+        } else {
+            first_page()
+        };
         let policy = if faults {
             PagePolicy::Small
         } else if huge {
@@ -668,7 +693,8 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
             policy
         );
         let loaded = match image {
-            Load::Loaded(address, start) => restore(fault_mode, address, capacity, start),
+            Load::Loaded(address, start) =>
+                restore(fault_mode, address, capacity, start, in runs.as_slice()),
             _ => image,
         };
         match loaded {
@@ -701,7 +727,14 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
 fn main() -> i64 eff [Ffi[KvmHost], Ffi[StdEnv], Ffi[StdFs]] {
     handle Fail[IoError] in {
         match arg_bytes(MODE_ARG) {
-            Option::Some(mode) => external(in mode.as_slice()),
+            Option::Some(mode) => if mode.as_slice().eq(in HOTSET_FLAG.as_bytes()) {
+                match arg_bytes(MODE_ARG +% HOTSET_ARGS) {
+                    Option::Some(command) => external(in command.as_slice(), true),
+                    Option::None => 1,
+                }
+            } else {
+                external(in mode.as_slice(), false)
+            },
             Option::None => smoke(),
         }
     } with {

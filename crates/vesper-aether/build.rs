@@ -11,7 +11,7 @@
 const PARTS: &[&str] = &[
     "boot/src/lib",
     "src/util",
-    "src/hotset",
+    "hotset/src/lib",
     "virtqueue/src/lib",
     "src/seccomp",
     "src/guest_mem",

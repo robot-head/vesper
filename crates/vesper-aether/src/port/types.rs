@@ -158,8 +158,8 @@ pub(crate) enum HotFault {
     OutOfRange { index: u64 },
     TooMany,
     BadBatch,
-    Truncated,
-    BadMagic,
+    TruncatedHotSet,
+    BadHotSetMagic,
     TrailingBytes,
     NotCanonical,
 }
@@ -173,8 +173,8 @@ impl From<HotFault> for crate::hotset::HotSetError {
             },
             HotFault::TooMany => H::TooMany,
             HotFault::BadBatch => H::BadBatch,
-            HotFault::Truncated => H::Truncated,
-            HotFault::BadMagic => H::BadMagic,
+            HotFault::TruncatedHotSet => H::Truncated,
+            HotFault::BadHotSetMagic => H::BadMagic,
             HotFault::TrailingBytes => H::TrailingBytes,
             HotFault::NotCanonical => H::NotCanonical,
         }
