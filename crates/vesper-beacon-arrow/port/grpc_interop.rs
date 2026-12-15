@@ -329,6 +329,65 @@ fn bidirectional_server_routes_messages_and_drains_before_trailers() {
 }
 
 #[test]
+fn otap_batch_header_table_matches_the_stream_decoder() {
+    use beacon_grpc::BatchHeaders;
+    use vesper_beacon_arrow::otap::{DEFAULT_HPACK_TABLE_BYTES, DecodeError, HeaderDecoder};
+    const MAX_BYTES: usize = 4096;
+    const OVER_LIMIT: u64 = 6;
+    const INDEX: u8 = 0xbe;
+    const INSERT: &[u8] = b"\x40\x05x-bin\x03\x00\xffa";
+    const REPLACE: &[u8] = b"\x7e\x01b";
+    let compare = |capacity: usize, blocks: &[&[u8]]| {
+        let mut native = BatchHeaders::new(capacity as u64, MAX_BYTES as u64);
+        let mut oracle = HeaderDecoder::new(capacity, MAX_BYTES);
+        for bytes in blocks {
+            let status = native.decode(bytes);
+            let data = native.as_ref().bytes().as_slice();
+            let ends = native.as_ref().ends().to_vec();
+            match oracle.decode(bytes) {
+                Ok(fields) => {
+                    assert_eq!(status, OK, "{bytes:?}");
+                    let mut expected = Vec::new();
+                    let mut offsets = Vec::new();
+                    for (name, value) in fields {
+                        expected.extend_from_slice(name.as_bytes());
+                        offsets.push(expected.len() as u64);
+                        expected.extend_from_slice(&value);
+                        offsets.push(expected.len() as u64);
+                    }
+                    assert_eq!(data, expected);
+                    assert_eq!(ends, offsets);
+                }
+                Err(err) => {
+                    let code = if matches!(err, DecodeError::HeadersTooLarge) {
+                        OVER_LIMIT
+                    } else {
+                        BAD_HEADERS
+                    };
+                    assert_eq!(status, code, "{bytes:?}");
+                    assert!(data.is_empty() && ends.is_empty());
+                }
+            }
+        }
+    };
+    for capacity in [0, 39, 40, 78, DEFAULT_HPACK_TABLE_BYTES] {
+        compare(capacity, &[INSERT, &[INDEX]]);
+    }
+    compare(
+        DEFAULT_HPACK_TABLE_BYTES,
+        &[INSERT, REPLACE, &[INDEX, INDEX + 1]],
+    );
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, &[INDEX; 103]]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[INSERT, b"\x40\x01\xff\x00"]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[&[INDEX]]);
+    compare(100, &[&[0x3f, 0xe1, 0x1f]]);
+    compare(DEFAULT_HPACK_TABLE_BYTES, &[&[0x20]]);
+    for end in 0..INSERT.len() {
+        compare(DEFAULT_HPACK_TABLE_BYTES, &[&INSERT[..end]]);
+    }
+}
+
+#[test]
 fn opening_dynamic_entries_before_settings_ack() {
     const FRAME_HEADER: usize = 9;
     const LENGTH_BYTES: usize = 3;

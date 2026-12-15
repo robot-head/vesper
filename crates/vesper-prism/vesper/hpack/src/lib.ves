@@ -244,13 +244,19 @@ fn read_field(
     Result::Ok(next)
 }
 
+copy enum BlockMode {
+    BeforeAck,
+    ZeroCapacity,
+    BatchStream
+}
+
 // Decode a block sent before the peer acknowledged the zero capacity.
 pub fn decode_hpack_opening(
     inout decoder: HpackZeroDecoder,
     in bytes: Slice[u8],
     limits: HpackLimits
 ) -> Result[HpackHeaderBlock, HpackError] {
-    decode_block(inout decoder, in bytes, limits, true)
+    decode_block(inout decoder, in bytes, limits, BlockMode::BeforeAck, INITIAL_CAPACITY)
 }
 
 // Decode one complete HPACK header block at dynamic table capacity zero.
@@ -262,22 +268,38 @@ pub fn decode_hpack_zero(
     in bytes: Slice[u8],
     limits: HpackLimits
 ) -> Result[HpackHeaderBlock, HpackError] {
-    decode_block(inout decoder, in bytes, limits, false)
+    decode_block(inout decoder, in bytes, limits, BlockMode::ZeroCapacity, 0)
+}
+
+// OTAP transports HPACK blocks independently of HTTP/2 SETTINGS.
+// Keep one decoder per batch stream and apply the stream's table ceiling.
+pub fn decode_hpack_stream(
+    inout decoder: HpackZeroDecoder,
+    in bytes: Slice[u8],
+    limits: HpackLimits,
+    max_capacity: u64
+) -> Result[HpackHeaderBlock, HpackError] {
+    decode_block(inout decoder, in bytes, limits, BlockMode::BatchStream, max_capacity)
 }
 
 fn decode_block(
     inout decoder: HpackZeroDecoder,
     in bytes: Slice[u8],
     limits: HpackLimits,
-    opening: bool
+    mode: BlockMode,
+    max_capacity: u64
 ) -> Result[HpackHeaderBlock, HpackError] {
     if bytes.len() > limits.max_block_bytes {
         return Result::Err(HpackError::HpackBlockTooLarge);
     }
     let mut block = empty_headers();
     let mut table = empty_headers();
-    let mut capacity = if opening { decoder.capacity } else { 0 };
-    if opening {
+    let mut capacity = if decoder.capacity < max_capacity {
+        decoder.capacity
+    } else {
+        max_capacity
+    };
+    if mode != BlockMode::ZeroCapacity {
         retain_entries(inout table, in decoder.opening, capacity);
     }
     let mut cursor = 0;
@@ -293,7 +315,7 @@ fn decode_block(
                 return Result::Err(HpackError::HpackUnexpectedTableSizeUpdate);
             }
             let (size, next) = read_int(in decoder.huff, in bytes, cursor, TABLE_SIZE_PREFIX_BITS)?;
-            if size > INITIAL_CAPACITY || (!opening && size != 0) {
+            if size > max_capacity {
                 return Result::Err(HpackError::HpackNonzeroTableSize);
             }
             if size_updates != 0 && size < capacity {
@@ -308,7 +330,7 @@ fn decode_block(
             size_updates = size_updates +% 1;
             cursor = next;
         } else {
-            if !opening && decoder.expect_size_update && size_updates == 0 {
+            if mode == BlockMode::ZeroCapacity && decoder.expect_size_update && size_updates == 0 {
                 return Result::Err(HpackError::HpackMissingZeroTableUpdate);
             }
             if block.fields.len() == limits.max_fields {
@@ -332,12 +354,18 @@ fn decode_block(
             budget = field_budget -% (block.bytes.len() -% before);
         }
     }
-    if !opening && decoder.expect_size_update && size_updates == 0 {
+    if mode == BlockMode::ZeroCapacity && decoder.expect_size_update && size_updates == 0 {
         return Result::Err(HpackError::HpackMissingZeroTableUpdate);
+    }
+    if mode == BlockMode::BatchStream
+        && size_updates != 0
+        && block.fields.try_get(0) == Option::None
+    {
+        return Result::Err(HpackError::HpackUnexpectedTableSizeUpdate);
     }
     decoder.opening = table;
     decoder.capacity = capacity;
-    decoder.expect_size_update = opening && capacity != 0;
+    decoder.expect_size_update = mode == BlockMode::BeforeAck && capacity != 0;
     Result::Ok(block)
 }
 
