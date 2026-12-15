@@ -354,9 +354,17 @@ its 1-RTT keys, destination CID and path ID. Flush and retry the pending
 packet as above. The application owns its raw frame dispatch and calls
 `raw_open` on the authenticated connection's incoming datagrams.
 
+To share a launch budget across raw paths use Warp TLS's `launch_new`,
+`launch_register` and `launch_offer`. Dispatch receives with
+`launch_dispatch` and `launch_open`. For each `launch_poll` turn, process
+due timeouts and call `prepare_launch` on the returned slot. Supply a
+unique lease owner for XDP or `None` for UDP. Keep one pending buffer per
+connection. A repeated call for the same slot and path returns the same
+sealed bytes. Flush or discard pending data before releasing the slot.
+
 To retain XDP frames through loss recovery, use `prepare_raw_leased`
 with a unique connection owner and submit with `flush_xdp`. Call
-`retire_raw` after each successful `raw_open` and `raw_timeout` before
+`retire_raw` after each successful `raw_open`, `launch_open` and `raw_timeout` before
 the next operation replaces the event batch. This releases leases on
 ACK and loss and discards a blocked packet if it expired before submit.
 ACK-only packets use ordinary TX completion. At teardown discard any
@@ -368,8 +376,11 @@ UDP and separately over mapped AF_XDP replay sockets. Both paths carry
 a certificate-verified handshake and 64 protected datagram echoes. The
 mapped case starts with TX blocked and wraps the ring indices. It uses
 anonymous mappings and emulates the NIC side of the four queues.
-A separate pair of raw connections uses fresh test keys for 65 STREAM
-echoes through the same socket path. On mapped queues each send starts
+A separate pair of raw connections shares one launch reservation and
+uses fresh test keys for 65 STREAM echoes through the same socket path.
+Each direction reserves one queued STREAM per round. The test checks
+that all 130 reservations return and the listener has no remaining wake
+after slot release. On mapped queues each send starts
 with the TX slot occupied. The test checks that retry preserves the
 packet number and the frame remains unavailable until both completion
 and ACK. It exercises each release order, fills all 64 frames across
