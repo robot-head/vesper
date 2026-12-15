@@ -1358,6 +1358,37 @@ pub fn main() -> u64 {
 const LOAN_CONFLICT: &str = "E0301";
 
 #[test]
+fn swap_loop_exchanges_pre_update_values_and_rejects_invalid_places() {
+    const FIXTURE: &str = include_str!("../../../tests/fixtures/lean_extract/swap_loop.ves");
+    const STEM: &str = "swap-loop";
+    const TYPE_MISMATCH: &str = "E0200";
+    // Compile each case as ordinary source so the package builder must
+    // check negative cases even when the CLI declines the test block.
+    let (definitions, tests) = FIXTURE.split_once("\ntest {").unwrap();
+    let case = move |name: &str| {
+        let header = format!("fn {name}(");
+        let start = tests.find(&header).unwrap();
+        let (body, _) = tests[start..].split_once("\n    }").unwrap();
+        format!("{definitions}\n{body}\n}}\n")
+    };
+    with_large_stack(move || {
+        let positive = case("empty_and_repeated")
+            + "pub fn main() -> u64 { if empty_and_repeated() { 42 } else { 0 } }";
+        let component = build_std(STEM, &[], &positive);
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+        for (name, code) in [
+            ("same_place", LOAN_CONFLICT),
+            ("different_types", TYPE_MISMATCH),
+        ] {
+            let negative = case(name) + "pub fn main() -> u64 { 0 }";
+            let error = build(STEM, &manifest(STEM, &[], &[]), &negative)
+                .expect_err("reject an invalid swap in a loop");
+            assert!(error.contains(code), "{name}: {error}");
+        }
+    });
+}
+
+#[test]
 fn nested_slice_loans_use_the_parent_coordinates() {
     const STEM: &str = "nested-slice-loans";
     const SOURCE: &str = r#"
