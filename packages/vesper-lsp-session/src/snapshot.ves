@@ -17,12 +17,12 @@ use @vesper/lsp::commands::{PUBLICATION_RELATED};
 use @vesper/lsp-publish::{publish_params, publish_params_recovering};
 use self::answer::{Answer};
 use self::budget::{Verdict, diagnostics_verdict, verdict_reason};
-use self::lens::{poison_of, put_word};
+use self::lens::{poison_of, put_word, semantic_lens};
 use self::recovery::{CODE_WIDTH, LETTER_E, NO_LIMIT_OVERRIDE, ZERO_DIGIT, recovery_syntax};
 use self::scoped::{SCOPED_ANALYZED, SCOPED_UNAVAILABLE, scoped_recovery, unavailable_metadata};
 use self::publish::{
     MAX_DIAGNOSTICS, TAG_PARSE, TAG_RESOURCE, TAG_UNSUPPORTED, budget_input, diagnostics_input,
-    publish_checked, reason_input, source_digest_hex
+    publish_checked, reason_input, snapshot_unavailable, source_digest_hex
 };
 use self::unavailable::{guard_unavailable, diagnostic_unavailable};
 
@@ -497,6 +497,53 @@ fn publish_front_failure(
     }
 }
 
+// A document the editor's front end lets through whose checker diagnostics
+// are over the count budget: the refusal stands and Lens's semantic view of
+// the buffer is the metadata. The other budgets could pass under Lens's
+// raised profile, which this does not model.
+fn publish_semantic_budget(
+    in uri: Str,
+    version: i64,
+    in text: Str,
+    flags: u64,
+    inout params: ChunkSeq[u8]
+) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return false;
+    }
+    let verdict = match profile(in text, editor_limits(), true) {
+        Snapshot::SnapBudget(v) => v,
+        _ => return false,
+    };
+    if verdict != Verdict::Count || snapshot_unavailable(in text) {
+        return false;
+    }
+    let lens = match semantic_lens(in text, in uri.as_bytes()) {
+        Option::Some(l) => l,
+        Option::None => return false,
+    };
+    let input = reason_input(
+        in uri.as_bytes(),
+        in bytes,
+        flags,
+        TAG_RESOURCE,
+        in verdict_reason(verdict).as_bytes()
+    );
+    let hex = source_digest_hex(in bytes);
+    publish_params_recovering(
+        inout params,
+        in input.as_slice(),
+        in text,
+        in uri.as_bytes(),
+        version,
+        in hex.as_bytes(),
+        in NO_METADATA.as_bytes(),
+        in NO_METADATA.as_bytes(),
+        in lens.metadata.as_slice()
+    )
+}
+
 // The params of `textDocument/publishDiagnostics` for the document `uri` (at
 // `version`, with `text`) when the Vesper session answers it, and whether it
 // did. `flags` are the client's `Publication` capabilities.
@@ -510,5 +557,8 @@ pub fn publish_diagnostics(
     if publish_checked(in uri, version, in text, flags, inout params) {
         return true;
     }
-    publish_front_failure(in uri, version, in text, flags, inout params)
+    if publish_front_failure(in uri, version, in text, flags, inout params) {
+        return true;
+    }
+    publish_semantic_budget(in uri, version, in text, flags, inout params)
 }
