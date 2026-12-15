@@ -137,6 +137,64 @@ fn empty_emits_in_privileged_caller_rejects_and_intersection_accepts() {
 }
 
 #[test]
+fn packed_authorities_preserve_typed_arguments_and_package_identity() {
+    let mut g = AuthorityGraph::new("typed-keys");
+    let last = d(PackageId(u32::MAX), u32::MAX);
+    let a = Authority::new(EffectId::new(APP, "Shared"));
+    let b = Authority::new(EffectId::new(NET, "Shared"));
+    let integer = a.clone().with_arg(AuthorityArg::Int(u64::MAX));
+    let text = a.with_arg(AuthorityArg::Text(u64::MAX.to_string()));
+    let other = b.with_arg(AuthorityArg::Int(u64::MAX));
+    g.add_node(
+        AuthorityNode::new(last)
+            .direct(text.clone())
+            .direct(other.clone()),
+    )
+    .unwrap();
+    g.add_node(
+        AuthorityNode::new(APP_PRINT)
+            .direct(integer.clone())
+            .calls(last),
+    )
+    .unwrap();
+    g.add_handler_rule(HandlerRule {
+        effect: NET_EFFECT,
+        requires: [integer.clone(), net()].into(),
+    })
+    .unwrap();
+    let reqs = g
+        .requirements(&OperationKind::Handler {
+            effect: NET_EFFECT,
+            handler: APP_PRINT,
+        })
+        .unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[&net()].is_empty());
+    assert!(reqs[&integer].is_empty());
+    assert_eq!(reqs[&text], [APP_PRINT, last]);
+    assert_eq!(reqs[&other], [APP_PRINT, last]);
+}
+
+#[test]
+fn unknown_grant_keys_cannot_match_an_interned_authority_or_effect() {
+    let mut h = host();
+    let mut wrong_package = ffi(LIB_A);
+    wrong_package.effect.package = APP;
+    let unknown_argument = ffi(LIB_A).with_arg(AuthorityArg::Text(String::new()));
+    let grants = policies(vec![
+        exact(unknown_argument),
+        AuthorityGrant::AnyArguments(wrong_package.effect),
+    ]);
+    let err = run(
+        &mut h,
+        call_claimed("@std/ffi::call_a", FFI_CALL_A),
+        &grants,
+    )
+    .unwrap_err();
+    assert_eq!(exceeded(&err)[0].0, ffi(LIB_A));
+}
+
+#[test]
 fn ffi_authorities_are_typed() {
     let p = || policies(vec![exact(ffi(LIB_A))]);
     let mut h = host();
@@ -300,6 +358,45 @@ fn spliced_caller_syntax_keeps_caller_origin() {
         ok.audit.source_operations,
         vec![OperationKind::Use { def: CONNECT }]
     );
+}
+
+#[test]
+fn a_source_row_between_generated_calls_preserves_later_origin_offsets() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "", &["connect()"], |x| {
+        Quotation::new()
+            .text("let first =")
+            .token(claimed("@std/ffi::call_a", FFI_CALL_A))
+            .text("(); let second =")
+            .splice(x.splices[0])
+            .text(";")
+            .token(claimed("@std/ffi::call_b", FFI_CALL_B))
+            .text("()")
+    })
+    .unwrap();
+    let f = h.resolve(tokens).unwrap();
+    let denied = check_authority(
+        h.session(),
+        f.clone(),
+        &graph(),
+        &policies(vec![exact(ffi(LIB_A))]),
+    )
+    .unwrap_err();
+    assert!(matches!(&denied.violations[..],
+        [Violation::Exceeds { requirement, .. }] if *requirement == ffi(LIB_B)));
+
+    let grants = policies(vec![AuthorityGrant::AnyArguments(ffi(LIB_A).effect)]);
+    let accepted = check_authority(h.session(), f, &graph(), &grants).unwrap();
+    assert_eq!(
+        accepted.audit.source_operations,
+        [OperationKind::Use { def: CONNECT }]
+    );
+    let audits = &accepted.audit.operations;
+    assert_eq!(audits.len(), 2);
+    assert_eq!(audits[0].expansions.len(), 1);
+    assert_eq!(audits[0].expansions, audits[1].expansions);
+    assert_eq!(audits[0].requirements, [ffi(LIB_A)]);
+    assert_eq!(audits[1].requirements, [ffi(LIB_B)]);
 }
 
 #[test]

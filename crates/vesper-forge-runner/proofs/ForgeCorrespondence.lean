@@ -6890,3 +6890,1193 @@ theorem graph_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow} 
       fun id found key needed => input.valid id found key ((keys key).mp needed)⟩⟩
 
 end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+open ForgeHost
+
+-- The standard library supplies the distinct ordered sequence from
+-- BTreeSet. Binary search may choose any matching index, necessarily
+-- unique on that sequence, and reports absence for an unknown key.
+structure Dictionary (α : Type) where
+  keys : List α
+  unique : keys.Nodup
+  room : keys.length ≤ GATE_NONE.toNat
+  search : α → Option Nat
+  hit : ∀ a i, search a = some i → keys[i]? = some a
+  miss : ∀ a, search a = none → a ∉ keys
+
+variable {α β : Type}
+
+def Dictionary.index (t : Dictionary α) (a : α) : UInt64 :=
+  (t.search a).map Nat.toUInt64 |>.getD GATE_NONE
+
+theorem search_hit (t : Dictionary α) (a : α) (known : a ∈ t.keys) :
+    t.index a ≠ GATE_NONE ∧ t.keys[(t.index a).toNat]? = some a := by
+  unfold Dictionary.index
+  cases found : t.search a with
+  | none => exact False.elim (t.miss a found known)
+  | some i =>
+    have atKey := t.hit a i found
+    have pos := (List.getElem?_eq_some_iff.mp atKey).choose
+    have room := t.room
+    have fits := UInt64.toNat_lt GATE_NONE
+    have cast : i.toUInt64.toNat = i := Nat.mod_eq_of_lt (show i < 2^64 by omega)
+    simp only [Option.map_some, Option.getD_some]
+    rw [Ne, ← UInt64.toNat_inj, cast]
+    exact ⟨by omega, atKey⟩
+
+theorem search_absent (t : Dictionary α) (a : α) :
+    t.index a = GATE_NONE ↔ a ∉ t.keys := by
+  constructor
+  · intro eq known
+    exact (search_hit t a known).1 eq
+  · intro missing
+    unfold Dictionary.index
+    cases found : t.search a with
+    | some i => exact False.elim (missing (List.mem_iff_getElem?.mpr ⟨i, t.hit a i found⟩))
+    | none => rfl
+
+theorem search_exact (t : Dictionary α) (a : α) (known : a ∈ t.keys) (other : α) :
+    t.index other = t.index a ↔ other = a := by
+  constructor
+  · intro eq
+    have present := search_hit t a known
+    have seen : other ∈ t.keys := by
+      apply Classical.byContradiction
+      exact fun h => present.1 (eq.symm.trans ((search_absent t other).mpr h))
+    have read := (search_hit t other seen).2
+    rw [eq, present.2] at read
+    exact (Option.some.inj read).symm
+  · exact fun eq => congrArg t.index eq
+
+theorem search_position (t : Dictionary α) {a : α} {i : UInt64}
+    (atKey : t.keys[i.toNat]? = some a) : t.index a = i := by
+  have known := List.mem_iff_getElem?.mpr ⟨_, atKey⟩
+  have read := (search_hit t a known).2
+  obtain ⟨lt, key⟩ := List.getElem?_eq_some_iff.mp atKey
+  obtain ⟨pos, found⟩ := List.getElem?_eq_some_iff.mp read
+  rw [← UInt64.toNat_inj]
+  exact t.unique.getElem_inj.mp (found.trans key.symm)
+
+theorem interned_keys (t : Dictionary α) (keys : List α) (present : keys ⊆ t.keys) (id : UInt64) :
+    id ∈ keys.map t.index ↔ ∃ a ∈ keys, t.keys[id.toNat]? = some a := by
+  rw [List.mem_map]
+  constructor
+  · rintro ⟨a, mem, rfl⟩
+    exact ⟨a, mem, (search_hit t a (present mem)).2⟩
+  · rintro ⟨a, mem, atKey⟩
+    exact ⟨a, mem, search_position t atKey⟩
+
+structure Numbering (α β : Type) where
+  auths : Dictionary α
+  effects : Dictionary β
+  effect : α → β
+  exactEffects : ∀ e, e ∈ effects.keys ↔ ∃ a ∈ auths.keys, effect a = e
+
+def Numbering.authEffects (t : Numbering α β) :=
+  (t.auths.keys.map fun a => t.effects.index (t.effect a)).toArray
+
+def Numbering.grant (t : Numbering α β) : α ⊕ β → UInt64 × UInt64
+  | .inl a => (GRANT_EXACT, t.auths.index a)
+  | .inr e => (GRANT_ANY_ARGUMENTS, t.effects.index e)
+
+theorem interned_effect (t : Numbering α β) (a : α) (known : a ∈ t.auths.keys) :
+    t.authEffects[(t.auths.index a).toNat]? = some (t.effects.index (t.effect a)) ∧
+      t.effects.keys[(t.effects.index (t.effect a)).toNat]? = some (t.effect a) := by
+  exact ⟨by simp [Numbering.authEffects, (search_hit t.auths a known).2],
+    (search_hit t.effects _ ((t.exactEffects _).mpr ⟨a, known, rfl⟩)).2⟩
+
+theorem interned_grants (t : Numbering α β) (a : α) (known : a ∈ t.auths.keys)
+    (grants : List (α ⊕ β)) :
+    matchesAuthority (grants.map t.grant).toArray (t.auths.index a) (t.effects.index (t.effect a)) ↔
+      .inl a ∈ grants ∨ .inr (t.effect a) ∈ grants := by
+  have effect := (t.exactEffects (t.effect a)).mpr ⟨a, known, rfl⟩
+  simp only [matchesAuthority, List.mem_toArray, List.mem_map]
+  constructor
+  · rintro (⟨g, mem, eq⟩ | ⟨g, mem, eq⟩)
+    · cases g with
+      | inl k =>
+        have same := (search_exact t.auths a known k).mp (congrArg Prod.snd eq)
+        exact .inl (same ▸ mem)
+      | inr _ => exact False.elim ((by decide : GRANT_ANY_ARGUMENTS ≠ exactGrant) (congrArg Prod.fst eq))
+    · cases g with
+      | inr k =>
+        have same := (search_exact t.effects _ effect k).mp (congrArg Prod.snd eq)
+        exact .inr (same ▸ mem)
+      | inl _ => exact False.elim ((by decide : GRANT_EXACT ≠ anyArguments) (congrArg Prod.fst eq))
+  · rintro (exactKey | anyArgs)
+    · exact .inl ⟨.inl a, exactKey, rfl⟩
+    · exact .inr ⟨.inr (t.effect a), anyArgs, rfl⟩
+
+structure HostRule (α : Type) where
+  id : DefinitionId
+  direct : List α
+
+structure HostNode (α : Type) extends HostRule α where
+  edges : List GraphEdge
+
+def HostRule.number (t : Dictionary α) (r : HostRule α) : RuleRow :=
+  ⟨r.id, r.direct.map t.index⟩
+
+def HostNode.number (t : Dictionary α) (n : HostNode α) : NodeRow :=
+  ⟨n.toHostRule.number t, n.edges⟩
+
+-- Host traversal uses the same package, item and unresolved note numbers.
+-- Its direct requirements have not yet been converted to indices.
+structure HostGraph (α : Type) where
+  auths : Dictionary α
+  nodes : List (HostNode α)
+  rules : List (HostRule α)
+  contents : ∀ a, a ∈ auths.keys ↔
+    (∃ n ∈ nodes, a ∈ n.direct) ∨ (∃ r ∈ rules, a ∈ r.direct)
+
+def HostGraph.packedNodes (h : HostGraph α) := h.nodes.map (HostNode.number h.auths)
+def HostGraph.packedRules (h : HostGraph α) := h.rules.map (HostRule.number h.auths)
+
+def HostGraph.step (h : HostGraph α) : GraphStep :=
+  fun src dst => ∃ n, Selected h.nodes (·.id) src n ∧ dst ∈ n.edges.filterMap graphTarget
+
+def HostGraph.validEdge (h : HostGraph α) : GraphEdge → Prop
+  | .call _ => True
+  | .handler eff _ => ∃ r, Selected h.rules HostRule.id eff r
+  | .unresolved _ => False
+
+def HostGraph.valid (h : HostGraph α) (src : DefinitionId) :=
+  ∃ n, Selected h.nodes (·.id) src n ∧ ∀ e ∈ n.edges, h.validEdge e
+
+def HostGraph.complete (h : HostGraph α) (root : DefinitionId) :=
+  ∀ src, ReachableId h.step root src → h.valid src
+
+def HostGraph.direct (h : HostGraph α) (src : DefinitionId) (a : α) :=
+  ∃ n, Selected h.nodes (·.id) src n ∧ (a ∈ n.direct ∨
+    ∃ eff target rule, GraphEdge.handler eff target ∈ n.edges ∧
+      Selected h.rules HostRule.id eff rule ∧ a ∈ rule.direct)
+
+def HostGraph.needs (h : HostGraph α) (root : DefinitionId) (seeds : List α) (a : α) :=
+  a ∈ seeds ∨ ∃ src, ReachableId h.step root src ∧ h.direct src a
+
+theorem selected_map {xs : List α} {key : DefinitionId} {y : β}
+    (f : α → β) (id : β → DefinitionId) :
+    Selected (xs.map f) id key y ↔ ∃ x, Selected xs (id ∘ f) key x ∧ f x = y := by
+  constructor
+  · rintro ⟨i, lt, eq, same, first⟩
+    have pos : i < xs.length := by simpa using lt
+    rw [List.getElem_map] at eq
+    subst y
+    refine ⟨xs[i], ⟨i, pos, rfl, same, ?_⟩, rfl⟩
+    intro j early
+    simpa using first j early
+  · rintro ⟨x, ⟨i, lt, rfl, same, first⟩, rfl⟩
+    refine ⟨i, by simpa, List.getElem_map f, same, ?_⟩
+    intro j early
+    simpa using first j early
+
+theorem packed_step (h : HostGraph α) :
+    follows h.packedNodes = h.step := by
+  funext src dst
+  apply propext
+  simp only [follows, HostGraph.packedNodes, PickNode, selected_map, HostGraph.step]
+  constructor
+  · rintro ⟨_, ⟨n, chosen, rfl⟩, edge⟩
+    exact ⟨n, chosen, edge⟩
+  · rintro ⟨n, chosen, edge⟩
+    exact ⟨_, ⟨n, chosen, rfl⟩, edge⟩
+
+theorem packed_valid (h : HostGraph α) (src : DefinitionId) :
+    nodeValid h.packedNodes h.packedRules src ↔ h.valid src := by
+  have same : ∀ e, edgeValid h.packedRules e ↔ h.validEdge e := by
+    intro e
+    cases e with
+    | handler eff target =>
+      simp only [edgeValid, HostGraph.validEdge, PickRule, HostGraph.packedRules, selected_map]
+      constructor
+      · rintro ⟨_, r, picked, _⟩
+        exact ⟨r, picked⟩
+      · rintro ⟨r, picked⟩
+        exact ⟨_, r, picked, rfl⟩
+    | _ => rfl
+  simp only [nodeValid, HostGraph.packedNodes, PickNode, selected_map, same]
+  constructor
+  · rintro ⟨_, ⟨n, chosen, rfl⟩, good⟩
+    exact ⟨n, chosen, good⟩
+  · rintro ⟨n, chosen, good⟩
+    exact ⟨_, ⟨n, chosen, rfl⟩, good⟩
+
+theorem host_direct (h : HostGraph α) (n : HostNode α) (member : n ∈ h.nodes) :
+    n.direct ⊆ h.auths.keys :=
+  fun a seen => (h.contents a).mpr (.inl ⟨n, member, seen⟩)
+
+theorem host_rule (h : HostGraph α) (r : HostRule α) (member : r ∈ h.rules) :
+    r.direct ⊆ h.auths.keys :=
+  fun a seen => (h.contents a).mpr (.inr ⟨r, member, seen⟩)
+
+theorem packed_direct (h : HostGraph α) (src : DefinitionId) (id : UInt64) :
+    nodeNeeds h.packedNodes h.packedRules src id ↔
+      ∃ a, h.direct src a ∧ h.auths.keys[id.toNat]? = some a := by
+  simp only [nodeNeeds, HostGraph.packedNodes, PickNode, selected_map, edgeNeeds, PickRule,
+    HostGraph.packedRules]
+  constructor
+  · rintro ⟨_, ⟨n, chosen, rfl⟩, direct | ⟨eff, target, _, edge, ⟨r, picked, rfl⟩, rule⟩⟩
+    · have present := host_direct h n (selected_member chosen).1
+      obtain ⟨a, member, read⟩ := (interned_keys h.auths n.direct present id).mp direct
+      exact ⟨a, ⟨n, chosen, .inl member⟩, read⟩
+    · have present := host_rule h r (selected_member picked).1
+      obtain ⟨a, member, read⟩ := (interned_keys h.auths r.direct present id).mp rule
+      exact ⟨a, ⟨n, chosen, .inr ⟨eff, target, r, edge, picked, member⟩⟩, read⟩
+  · rintro ⟨a, ⟨n, chosen, direct | ⟨eff, target, r, edge, picked, member⟩⟩, read⟩
+    · exact ⟨_, ⟨n, chosen, rfl⟩, .inl (List.mem_map.mpr ⟨a, direct, search_position h.auths read⟩)⟩
+    · exact ⟨_, ⟨n, chosen, rfl⟩, .inr ⟨eff, target, _, edge, ⟨r, picked, rfl⟩,
+        List.mem_map.mpr ⟨a, member, search_position h.auths read⟩⟩⟩
+
+structure HostLimits (h : HostGraph α) where
+  fits : (packGraph h.packedNodes h.packedRules).size < 2^64
+  nodes : h.nodes.length ≤ GATE_NONE.toNat
+  rules : h.rules.length ≤ GATE_NONE.toNat
+  direct : ∀ n ∈ h.nodes, h.auths.keys.length + n.direct.length < 2^64
+  handler : ∀ r ∈ h.rules, h.auths.keys.length + r.direct.length < 2^64
+
+def HostGraph.layout (h : HostGraph α) (limits : HostLimits h) : GraphLayout where
+  nodes := h.packedNodes
+  rules := h.packedRules
+  fits := limits.fits
+  nodeRoom := by simpa [HostGraph.packedNodes] using limits.nodes
+  ruleRoom := by simpa [HostGraph.packedRules] using limits.rules
+  auths := h.auths.keys.map h.auths.index
+  direct := by
+    intro n member
+    obtain ⟨node, mem, rfl⟩ := List.mem_map.mp member
+    exact List.map_subset _ (host_direct h node mem)
+  handler := by
+    intro r member
+    obtain ⟨rule, mem, rfl⟩ := List.mem_map.mp member
+    exact List.map_subset _ (host_rule h rule mem)
+  directRoom := by
+    intro n member
+    obtain ⟨node, mem, rfl⟩ := List.mem_map.mp member
+    simpa [HostNode.number, HostRule.number] using limits.direct node mem
+  handlerRoom := by
+    intro r member
+    obtain ⟨rule, mem, rfl⟩ := List.mem_map.mp member
+    simpa [HostRule.number] using limits.handler rule mem
+
+theorem packed_complete (h : HostGraph α) (limits : HostLimits h) (root : DefinitionId) :
+    Complete (h.layout limits) root ↔ h.complete root := by
+  simp only [Complete, HostGraph.layout, packed_step, packed_valid, HostGraph.complete]
+
+theorem packed_needs (h : HostGraph α) (limits : HostLimits h)
+    (root : DefinitionId) (seeds : List α) (known : seeds ⊆ h.auths.keys) (id : UInt64) :
+    Required (h.layout limits) root (seeds.map h.auths.index) id ↔
+      ∃ a, h.needs root seeds a ∧ h.auths.keys[id.toNat]? = some a := by
+  simp only [Required, HostGraph.layout, packed_step, packed_direct, interned_keys h.auths seeds known]
+  constructor
+  · rintro (⟨a, seen, read⟩ | ⟨src, reachable, a, need, read⟩)
+    · exact ⟨a, .inl seen, read⟩
+    · exact ⟨a, .inr ⟨src, reachable, need⟩, read⟩
+  · rintro ⟨a, seen | ⟨src, reachable, need⟩, read⟩
+    · exact .inl ⟨a, seen, read⟩
+    · exact .inr ⟨src, reachable, a, need, read⟩
+
+-- The Rust host converts both coordinates back to u32 in def(). Keep
+-- that conversion observable even for arbitrary packed definitions.
+abbrev HostPosition := UInt32 × UInt32
+abbrev DecodedRecords (α : Type) := List (α × List HostPosition)
+
+def hostDef (d : DefinitionId) : HostPosition := (d.pkg.toUInt32, d.item.toUInt32)
+
+def readSteps (out : Words) : Nat → Nat → Option (List HostPosition × Nat)
+  | 0, p => some ([], p)
+  | n + 1, p => do
+    let pkg ← out[p]?
+    let item ← out[p + 1]?
+    let (tail, next) ← readSteps out n (p + PATH_STEP_WORDS)
+    pure ((pkg.toUInt32, item.toUInt32) :: tail, next)
+
+def readTrail (out : Words) (p : Nat) : Option (List HostPosition × Nat) := do
+  let count ← out[p]?
+  readSteps out count.toNat (p + 1)
+
+def readRows (keys : List α) (out : Words) : Nat → Nat → Option (DecodedRecords α × Nat)
+  | 0, p => some ([], p)
+  | n + 1, p => do
+    let id ← out[p]?
+    let (path, afterPath) ← readTrail out (p + 1)
+    let key ← keys[id.toNat]?
+    let (tail, next) ← readRows keys out n afterPath
+    pure ((key, path) :: tail, next)
+
+def readSuccess (keys : List α) (out : Words) : Option (DecodedRecords α × Nat) := do
+  let tag ← out[REQ_CODE]?
+  guard (tag = REQ_OK)
+  let n ← out[REQ_COUNT]?
+  readRows keys out n.toNat REQ_RECORDS
+
+theorem decode_steps {out : Words} {p : Nat} (trail : List DefinitionId)
+    (part : Segment out p (stepWords trail)) :
+    readSteps out trail.length p = some (trail.map hostDef, p + (stepWords trail).length) := by
+  induction trail generalizing p with
+  | nil => simp [readSteps, stepWords]
+  | cons d rest ih =>
+    have split : Segment out p ([d.pkg, d.item] ++ stepWords rest) := part
+    obtain ⟨front, tail⟩ := segment_split split
+    have pkg := segment_read front (j := 0) (w := d.pkg) (by simp)
+    have item := segment_read front (j := 1) (w := d.item) (by simp)
+    have next : p + PATH_STEP_WORDS + (stepWords rest).length =
+        p + (stepWords (d :: rest)).length := by
+      rw [step_count, step_count, List.length_cons, Nat.succ_mul]
+      omega
+    simp only [List.length_cons, readSteps, Nat.add_zero] at pkg ⊢
+    rw [pkg, item, ← next]
+    simp [ih (p := p + PATH_STEP_WORDS) tail, hostDef]
+
+theorem decode_trail {out : Words} {p : Nat} (trail : List DefinitionId)
+    (part : Segment out p (pathReport trail)) :
+    readTrail out p = some (trail.map hostDef, p + (pathReport trail).length) := by
+  have split : Segment out p ([trail.length.toUInt64] ++ stepWords trail) := part
+  obtain ⟨front, tail⟩ := segment_split split
+  have count := segment_read front (j := 0) (w := trail.length.toUInt64) (by simp)
+  have fits : trail.length < 2^64 := by
+    have bound := segment_bound tail
+    rw [step_count] at bound
+    unfold PATH_STEP_WORDS at bound
+    omega
+  have cast : trail.length.toUInt64.toNat = trail.length := Nat.mod_eq_of_lt fits
+  have next : p + (pathReport trail).length = p + 1 + (stepWords trail).length := by
+    simp only [pathReport, List.length_cons]
+    omega
+  rw [next, readTrail]
+  simp only [Nat.add_zero] at count
+  simp [count, cast, decode_steps (p := p + 1) trail tail]
+
+inductive Decoded (keys : List α) : List AuthorityWitness → DecodedRecords α → Prop where
+  | nil : Decoded keys [] []
+  | cons {w : AuthorityWitness} {row : α × List HostPosition} {rest rows} :
+      (keys[w.auth.toNat]? = some row.1 ∧ row.2 = w.trail.map hostDef) →
+      Decoded keys rest rows → Decoded keys (w :: rest) (row :: rows)
+
+theorem decode_rows {out : Words} {p : Nat} (keys : List α) (entries : List AuthorityWitness)
+    (part : Segment out p (entries.flatMap witnessReport))
+    (known : ∀ id ∈ subjectKeys entries, ∃ a, keys[id.toNat]? = some a) :
+    ∃ rows, readRows keys out entries.length p =
+      some (rows, p + (entries.flatMap witnessReport).length) ∧ Decoded keys entries rows := by
+  induction entries generalizing p with
+  | nil => exact ⟨[], rfl, .nil⟩
+  | cons w rest ih =>
+    rw [List.flatMap_cons] at part
+    obtain ⟨first, tail⟩ := segment_split part
+    have split : Segment out p ([w.auth] ++ pathReport w.trail) := first
+    obtain ⟨id, path⟩ := segment_split split
+    have read := segment_read id (j := 0) (w := w.auth) (by simp)
+    obtain ⟨key, atKey⟩ := known w.auth (by simp [subjectKeys])
+    have pos : p + (witnessReport w).length = p + 1 + (pathReport w.trail).length := by
+      simp only [witnessReport, List.length_cons]
+      omega
+    rw [pos] at tail
+    obtain ⟨rows, run, decoded⟩ := ih tail (fun id h => known id (List.mem_cons_of_mem _ h))
+    refine ⟨(key, w.trail.map hostDef) :: rows, ?_, .cons ⟨atKey, rfl⟩ decoded⟩
+    simp only [Nat.add_zero] at read
+    rw [List.length_cons, readRows, List.flatMap_cons, List.length_append, ← Nat.add_assoc, pos]
+    simp [read, decode_trail (p := p + 1) w.trail path, atKey, run]
+
+theorem decode_success (keys : List α) (entries : List AuthorityWitness)
+    (fits : (successReport entries).size < 2^64)
+    (known : ∀ id ∈ subjectKeys entries, ∃ a, keys[id.toNat]? = some a) :
+    ∃ rows, readSuccess keys (successReport entries) =
+      some (rows, (successReport entries).size) ∧ Decoded keys entries rows := by
+  have bound := fits
+  simp only [successReport, List.size_toArray, List.length_cons] at bound
+  have count : entries.length.toUInt64.toNat = entries.length :=
+    Nat.mod_eq_of_lt (show entries.length < 2^64 by have := report_size entries; omega)
+  have part : Segment (successReport entries) REQ_RECORDS (entries.flatMap witnessReport) :=
+    ⟨fits, ⟨[REQ_OK, entries.length.toUInt64], [], by simp [successReport], rfl⟩⟩
+  obtain ⟨rows, run, decoded⟩ := decode_rows keys entries part known
+  have tag : (successReport entries)[REQ_CODE]? = some REQ_OK := by simp [successReport, REQ_CODE]
+  have size : (successReport entries)[REQ_COUNT]? = some entries.length.toUInt64 := by
+    simp [successReport, REQ_COUNT]
+  have len : (successReport entries).size = REQ_RECORDS + (entries.flatMap witnessReport).length := by
+    simp only [successReport, List.size_toArray, List.length_cons, REQ_RECORDS]
+    omega
+  exact ⟨rows, by simp [readSuccess, guard, tag, size, count, run, len], decoded⟩
+
+theorem decoded_numbering {t : Dictionary α} {entries : List AuthorityWitness} {rows : DecodedRecords α}
+    (decoded : Decoded t.keys entries rows) :
+    subjectKeys entries = (rows.map Prod.fst).map t.index ∧ rows.map Prod.fst ⊆ t.keys := by
+  induction decoded with
+  | nil => exact ⟨rfl, by simp⟩
+  | @cons w row rest rows h tail ih =>
+    obtain ⟨eq, known⟩ := ih
+    constructor
+    · change w.auth :: subjectKeys rest = t.index row.1 :: (rows.map Prod.fst).map t.index
+      rw [eq, search_position t h.1]
+    · intro a member
+      rcases List.mem_cons.mp member with rfl | later
+      · exact List.mem_iff_getElem?.mpr ⟨_, h.1⟩
+      · exact known later
+
+theorem host_known (h : HostGraph α) (root : DefinitionId) (seeds : List α)
+    (known : seeds ⊆ h.auths.keys) {a : α} (need : h.needs root seeds a) :
+    a ∈ h.auths.keys := by
+  rcases need with seed | ⟨_, _, n, chosen, direct | ⟨_, _, r, _, picked, rule⟩⟩
+  · exact known seed
+  · exact host_direct h n (selected_member chosen).1 direct
+  · exact host_rule h r (selected_member picked).1 rule
+
+theorem decoded_exact (h : HostGraph α) (limits : HostLimits h) (root : DefinitionId)
+    (seeds : List α) (known : seeds ⊆ h.auths.keys)
+    {entries : List AuthorityWitness} {rows : DecodedRecords α}
+    (decoded : Decoded h.auths.keys entries rows) (unique : (subjectKeys entries).Nodup)
+    (coverage : ∀ id, id ∈ subjectKeys entries ↔ Required (h.layout limits) root
+      (seeds.map h.auths.index) id) :
+    (rows.map Prod.fst).Nodup ∧ ∀ a, a ∈ rows.map Prod.fst ↔ h.needs root seeds a := by
+  obtain ⟨numbers, present⟩ := decoded_numbering (t := h.auths) decoded
+  rw [numbers] at unique
+  refine ⟨unique.of_map _ (fun _ _ ne eq => ne (congrArg h.auths.index eq)), ?_⟩
+  intro a
+  have both := coverage (h.auths.index a)
+  rw [numbers, interned_keys _ _ present, packed_needs h limits root seeds known] at both
+  constructor
+  · intro seen
+    have read := (search_hit h.auths a (present seen)).2
+    obtain ⟨_, required, eq⟩ := both.mp ⟨a, seen, read⟩
+    rw [read] at eq
+    cases eq
+    exact required
+  · intro need
+    have read := (search_hit h.auths a (host_known h root seeds known need)).2
+    obtain ⟨_, seen, eq⟩ := both.mpr ⟨a, need, read⟩
+    rw [read] at eq
+    cases eq
+    exact seen
+
+def HostAnswer (h : HostGraph α) (ok : Prop) (needs : α → Prop) (out : Words) : Prop :=
+  (sq out REQ_CODE.toUInt64 = REQ_OK ↔ ok) ∧
+  (ok → ∃ entries rows, out = successReport entries ∧
+    readSuccess h.auths.keys out = some (rows, out.size) ∧ Decoded h.auths.keys entries rows ∧
+    (rows.map Prod.fst).Nodup ∧ ∀ a, a ∈ rows.map Prod.fst ↔ needs a)
+
+theorem host_success (h : HostGraph α) (limits : HostLimits h) (root : DefinitionId)
+    (seeds : List α) (known : seeds ⊆ h.auths.keys) (out : Words)
+    (outcome : LookupOutcome (Complete (h.layout limits) root)
+      (Required (h.layout limits) root (seeds.map h.auths.index)) out) :
+    HostAnswer h (h.complete root) (h.needs root seeds) out := by
+  obtain ⟨ok, success⟩ := outcome
+  rw [packed_complete] at ok success
+  refine ⟨ok, ?_⟩
+  intro valid
+  obtain ⟨entries, rfl, fits, _, _, unique, coverage⟩ := success valid
+  have present : ∀ id ∈ subjectKeys entries, ∃ a, h.auths.keys[id.toNat]? = some a := by
+    intro id seen
+    obtain ⟨a, _, read⟩ := (packed_needs h limits root seeds known id).mp ((coverage id).mp seen)
+    exact ⟨a, read⟩
+  obtain ⟨rows, run, decoded⟩ := decode_success h.auths.keys entries fits present
+  exact ⟨entries, rows, rfl, run, decoded, decoded_exact h limits root seeds known decoded unique coverage⟩
+
+theorem host_use (h : HostGraph α) (limits : HostLimits h) (root : DefinitionId)
+    (space : SearchSpace (h.layout limits) root) (n : Nat) (enough : space.keys.length < n)
+    (z : WalkStops) (idx : IndexStops) :
+    let g := (h.layout limits).words
+    let out := graphRequirements z idx n g AUTH_OP_USE root.pkg root.item 0 0
+    Sufficient (fun f => «requirements$fuel» f g AUTH_OP_USE root.pkg root.item 0 0) out ∧
+      HostAnswer h (h.complete root) (h.needs root []) out := by
+  obtain ⟨ready, outcome⟩ := emitted_graph z idx (.use root 0 0 space enough)
+  exact ⟨ready, host_success h limits root [] (by simp) _ outcome⟩
+
+def HasHandler (h : HostGraph α) (effect root : DefinitionId) : Prop :=
+  (∃ r, Selected h.rules HostRule.id effect r) ∧ h.complete root
+
+def HandlerNeeds (h : HostGraph α) (effect root : DefinitionId) (a : α) : Prop :=
+  ∃ r, Selected h.rules HostRule.id effect r ∧ h.needs root r.direct a
+
+theorem host_handler (h : HostGraph α) (limits : HostLimits h) (effect root : DefinitionId)
+    (space : SearchSpace (h.layout limits) root) (n : Nat) (enough : space.keys.length < n)
+    (z : WalkStops) (idx : IndexStops) :
+    let g := (h.layout limits).words
+    let out := graphRequirements z idx n g AUTH_OP_HANDLER effect.pkg effect.item root.pkg root.item
+    Sufficient (fun f => «requirements$fuel» f g AUTH_OP_HANDLER effect.pkg effect.item root.pkg root.item) out ∧
+      HostAnswer h (HasHandler h effect root) (HandlerNeeds h effect root) out := by
+  rcases select_row h.rules HostRule.id effect with missing | ⟨rule, chosen⟩
+  · have absent : effect ∉ (h.layout limits).rules.map RuleRow.id := by
+      simpa [HostGraph.layout, HostGraph.packedRules, Function.comp_def, HostRule.number] using missing
+    have bad : ¬ HasHandler h effect root := by
+      rintro ⟨⟨_, picked⟩, _⟩
+      exact missing (selected_member picked).2
+    obtain ⟨ready, ok, _⟩ := emitted_graph (rounds := n) z idx (.missing effect root absent)
+    exact ⟨ready, ok.trans (iff_of_false id bad), fun valid => False.elim (bad valid)⟩
+  have picked : PickRule (h.layout limits).rules effect (rule.number h.auths) :=
+    (selected_map (HostRule.number h.auths) _).mpr ⟨rule, chosen, rfl⟩
+  have known := host_rule h rule (selected_member chosen).1
+  obtain ⟨ready, outcome⟩ := emitted_graph z idx (.handler effect root _ picked space enough)
+  have valid : HasHandler h effect root = h.complete root :=
+    propext ⟨And.right, fun ok => ⟨⟨rule, chosen⟩, ok⟩⟩
+  have needs : HandlerNeeds h effect root = h.needs root rule.direct := by
+    funext a
+    exact propext (selected_iff chosen (fun r => h.needs root r.direct a))
+  rw [valid, needs]
+  exact ⟨ready, host_success h limits root rule.direct known _ outcome⟩
+
+end Vesper.ForgeCorrespondence
+
+namespace Vesper.ForgeCorrespondence
+open TableEquations
+open ForgeHost
+
+-- Each push_runs call reserves one offset slot per row. The first
+-- payload follows that directory and each later one follows the
+-- variable-sized payload immediately before it.
+def runAddresses (pack : α → List UInt64) : Nat → List α → List UInt64
+  | _, [] => []
+  | p, row :: rest => p.toUInt64 :: runAddresses pack (p + (pack row).length) rest
+
+def runTable (pack : α → List UInt64) (base : Nat) (rows : List α) :=
+  runAddresses pack (base + rows.length) rows ++ rows.flatMap pack
+
+theorem run_count (pack : α → List UInt64) (rows : List α) (p : Nat) :
+    (runAddresses pack p rows).length = rows.length := by
+  induction rows generalizing p with
+  | nil => rfl
+  | cons row rest ih => simp [runAddresses, ih]
+
+theorem run_position {x : Words} (pack : α → List UInt64) (rows : List α) (p : Nat)
+    (part : Segment x p (rows.flatMap pack)) {i : Nat} {row : α}
+    (member : rows[i]? = some row) :
+    ∃ start, (runAddresses pack p rows)[i]? = some start ∧
+      Segment x start.toNat (pack row) := by
+  induction rows generalizing p i with
+  | nil => simp at member
+  | cons first rest ih =>
+    rw [List.flatMap_cons] at part
+    obtain ⟨front, tail⟩ := segment_split part
+    cases i with
+    | zero =>
+      simp at member
+      subst first
+      have limit := segment_bound front
+      have cast : p.toUInt64.toNat = p := Nat.mod_eq_of_lt (show p < 2^64 by omega)
+      exact ⟨p.toUInt64, rfl, by rw [cast]; exact front⟩
+    | succ i =>
+      exact ih _ tail (by simpa using member : rest[i]? = some row)
+
+theorem run_table {x : Words} (pack : α → List UInt64) (rows : List α) (base : Nat)
+    (part : Segment x base (runTable pack base rows)) :
+    let addresses := runAddresses pack (base + rows.length) rows
+    Segment x base addresses ∧
+      ∀ i row, rows[i]? = some row → ∃ start, addresses[i]? = some start ∧
+        x[base + i]? = some start ∧ Segment x start.toNat (pack row) := by
+  obtain ⟨directory, payload⟩ := segment_split part
+  rw [run_count] at payload
+  refine ⟨directory, ?_⟩
+  intro i row member
+  obtain ⟨start, offset, content⟩ := run_position pack rows _ payload member
+  exact ⟨start, offset, segment_read directory offset, content⟩
+
+theorem segment_end {x : Words} {p : Nat} {words : List UInt64}
+    (part : Segment x p words) : p + words.length ≤ x.size := by
+  obtain ⟨pre, post, layout, length⟩ := part.read
+  have n := congrArg List.length layout
+  simp only [Array.length_toList, List.length_append] at n
+  omega
+
+structure OperationPayload where
+  kind : UInt64
+  a : UInt64
+  i : UInt64
+  c : UInt64
+  d : UInt64
+  origins : List UInt64
+
+def OperationPayload.pack (op : OperationPayload) :=
+  op.kind :: op.a :: op.i :: op.c :: op.d :: op.origins.length.toUInt64 :: op.origins
+
+def ExpansionRow.pack (row : ExpansionRow) := [row.policy, row.ceiling, row.parent]
+
+def packGrants (entries : Grants) :=
+  entries.size.toUInt64 :: entries.toList.flatMap (fun pair => [pair.1, pair.2])
+
+structure GateRows where
+  effects : List UInt64
+  policies : List Grants
+  ceilings : List Grants
+  expansions : List ExpansionRow
+  ops : List OperationPayload
+
+abbrev gateHeaderSize := GATE_OP_BASE + 1
+
+def GateRows.policyBase (r : GateRows) := gateHeaderSize + r.effects.length
+def GateRows.policyWords (r : GateRows) := runTable packGrants r.policyBase r.policies
+def GateRows.ceilingBase (r : GateRows) := r.policyBase + r.policyWords.length
+def GateRows.ceilingWords (r : GateRows) := runTable packGrants r.ceilingBase r.ceilings
+def GateRows.expansionBase (r : GateRows) := r.ceilingBase + r.ceilingWords.length
+def GateRows.expansionWords (r : GateRows) := r.expansions.flatMap ExpansionRow.pack
+def GateRows.operationBase (r : GateRows) := r.expansionBase + r.expansionWords.length
+def GateRows.operationWords (r : GateRows) := runTable OperationPayload.pack r.operationBase r.ops
+def GateRows.addresses (r : GateRows) :=
+  runAddresses OperationPayload.pack (r.operationBase + r.ops.length) r.ops
+
+def GateRows.header (r : GateRows) : List UInt64 :=
+  [r.effects.length.toUInt64, gateHeaderSize.toUInt64,
+   r.policies.length.toUInt64, r.policyBase.toUInt64,
+   r.ceilings.length.toUInt64, r.ceilingBase.toUInt64,
+   r.expansions.length.toUInt64, r.expansionBase.toUInt64,
+   r.ops.length.toUInt64, r.operationBase.toUInt64]
+
+def GateRows.words (r : GateRows) :=
+  (r.header ++ (r.effects ++ (r.policyWords ++ (r.ceilingWords ++
+    (r.expansionWords ++ r.operationWords))))).toArray
+
+structure GateSegments (r : GateRows) : Prop where
+  header : Segment r.words 0 r.header
+  effects : Segment r.words gateHeaderSize r.effects
+  policies : Segment r.words r.policyBase r.policyWords
+  ceilings : Segment r.words r.ceilingBase r.ceilingWords
+  expansions : Segment r.words r.expansionBase r.expansionWords
+  operations : Segment r.words r.operationBase r.operationWords
+
+theorem gate_segments (r : GateRows) (fits : r.words.size < 2^64) : GateSegments r := by
+  have part : Segment r.words 0 (r.header ++ (r.effects ++ (r.policyWords ++ (r.ceilingWords ++
+      (r.expansionWords ++ r.operationWords))))) :=
+    ⟨fits, [], [], by simp [GateRows.words], rfl⟩
+  obtain ⟨header, tail⟩ := segment_split part
+  rw [Nat.zero_add, show r.header.length = gateHeaderSize from rfl] at tail
+  obtain ⟨effects, tail⟩ := segment_split tail
+  obtain ⟨policies, tail⟩ := segment_split tail
+  obtain ⟨ceilings, tail⟩ := segment_split tail
+  obtain ⟨expansions, ops⟩ := segment_split tail
+  exact ⟨header, effects, policies, ceilings, expansions, ops⟩
+
+theorem gate_field {r : GateRows} (parts : GateSegments r) (field : Nat) (value : UInt64)
+    (read : r.header[field]? = some value) : r.words[field]? = some value := by
+  simpa using segment_read parts.header read
+
+theorem packed_operations {r : GateRows} (parts : GateSegments r) :
+    OperationTable r.words r.addresses ∧
+      ∀ p ∈ r.addresses, ∃ op ∈ r.ops, Segment r.words p.toNat op.pack := by
+  obtain ⟨dir, get⟩ := run_table OperationPayload.pack r.ops r.operationBase parts.operations
+  have size := segment_bound dir
+  rw [run_count] at size
+  have base : wd r.words GATE_OP_BASE.toUInt64 = r.operationBase.toUInt64 :=
+    word_present (gate_field parts _ _ rfl)
+  have count : wd r.words GATE_OPS.toUInt64 = r.ops.length.toUInt64 :=
+    word_present (gate_field parts _ _ rfl)
+  have addr : r.operationBase.toUInt64.toNat = r.operationBase :=
+    Nat.mod_eq_of_lt (show r.operationBase < 2^64 by omega)
+  have len : r.ops.length.toUInt64.toNat = r.ops.length :=
+    Nat.mod_eq_of_lt (show r.ops.length < 2^64 by omega)
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · rw [count, len, GateRows.addresses, run_count]
+  · intro i p member
+    rw [base, addr]
+    exact segment_read dir member
+  · intro p member
+    obtain ⟨i, atId⟩ := List.mem_iff_getElem?.mp member
+    have pos := (List.getElem?_eq_some_iff.mp atId).choose
+    rw [GateRows.addresses, run_count] at pos
+    obtain ⟨start, offset, _, content⟩ := get i _ (List.getElem?_eq_getElem pos)
+    rw [GateRows.addresses, offset] at atId
+    cases atId
+    exact ⟨_, List.getElem_mem pos, content⟩
+
+theorem fixed_rows {x : Words} {base width : Nat} (pack : α → List UInt64)
+    (size : ∀ row, (pack row).length = width) (rows : List α)
+    (part : Segment x base (rows.flatMap pack)) :
+    base + rows.length * width ≤ x.size ∧
+      ∀ i row, rows[i]? = some row → Segment x (base + i * width) (pack row) := by
+  induction rows generalizing base with
+  | nil =>
+    simp only [List.flatMap_nil] at part
+    exact ⟨by simpa using segment_end part, by simp⟩
+  | cons row rest ih =>
+    rw [List.flatMap_cons] at part
+    obtain ⟨front, tail⟩ := segment_split part
+    rw [size] at tail
+    obtain ⟨bound, read⟩ := ih tail
+    constructor
+    · rw [List.length_cons, Nat.succ_mul]
+      omega
+    · intro i value member
+      cases i with
+      | zero =>
+        simp at member
+        simpa [← member] using front
+      | succ i =>
+        rw [Nat.succ_mul, show base + (i * width + width) = base + width + i * width by omega]
+        exact read i value (by simpa using member)
+
+theorem packed_expansions {r : GateRows} (parts : GateSegments r) :
+    ExpansionTable r.words r.expansions.toArray := by
+  have count : r.words[chainCount.toNat]? = some r.expansions.toArray.size.toUInt64 := by
+    rw [List.size_toArray]
+    exact gate_field parts _ _ rfl
+  have base : r.words[chainBase.toNat]? = some r.expansionBase.toUInt64 := gate_field parts _ _ rfl
+  have bound := segment_bound parts.expansions
+  have addr : r.expansionBase.toUInt64.toNat = r.expansionBase :=
+    Nat.mod_eq_of_lt (show r.expansionBase < 2^64 by omega)
+  obtain ⟨limit, get⟩ := fixed_rows (width := rowWidth) ExpansionRow.pack (fun _ => rfl)
+    r.expansions parts.expansions
+  refine ⟨Nat.le_of_lt parts.header.fits, count, _, base, by rw [addr, List.size_toArray]; exact limit, ?_⟩
+  intro i row member field
+  rw [List.getElem?_toArray] at member
+  rw [addr]
+  apply segment_read (get i row member)
+  cases field <;> rfl
+
+theorem grant_encoding {r : GateRows} (parts : GateSegments r)
+    {a effect : UInt64} (atEffect : r.effects[a.toNat]? = some effect)
+    {p : UInt64} {entries : Grants} (part : Segment r.words p.toNat (packGrants entries)) :
+    GrantEncoding r.words p a effect entries := by
+  let pair := fun g : UInt64 × UInt64 => [g.1, g.2]
+  have split : Segment r.words p.toNat ([entries.size.toUInt64] ++ entries.toList.flatMap pair) := part
+  obtain ⟨count, content⟩ := segment_split split
+  have read := segment_read count (j := 0) (w := entries.size.toUInt64) rfl
+  obtain ⟨limit, get⟩ := fixed_rows (width := grantWidth) pair (fun _ => rfl) entries.toList content
+  rw [Array.length_toList] at limit
+  refine ⟨Nat.le_of_lt part.fits, by simpa using read, limit, ?_, ?_⟩
+  · exact ⟨gateHeaderSize.toUInt64, gate_field parts _ _ rfl, segment_read parts.effects atEffect⟩
+  · intro i g member
+    have row := get i g (by simpa using member)
+    exact ⟨segment_read row (j := 0) rfl, segment_read row (j := 1) rfl⟩
+
+def GateRows.grants (r : GateRows) : Directory → List Grants
+  | .macroPolicy => r.policies
+  | .callerCeiling => r.ceilings
+
+def GateRows.directory (r : GateRows) : Directory → Nat
+  | .macroPolicy => r.policyBase
+  | .callerCeiling => r.ceilingBase
+
+theorem packed_directory {r : GateRows} (parts : GateSegments r) (d : Directory) :
+    r.words[d.header.toNat]? = some (r.directory d).toUInt64 ∧
+      Segment r.words (r.directory d) (runTable packGrants (r.directory d) (r.grants d)) := by
+  cases d with
+  | macroPolicy => exact ⟨gate_field parts _ _ rfl, parts.policies⟩
+  | callerCeiling => exact ⟨gate_field parts _ _ rfl, parts.ceilings⟩
+
+theorem packed_location {r : GateRows} (parts : GateSegments r) (d : Directory)
+    {a effect id : UInt64} {row : ExpansionRow} {entries : Grants}
+    (atEffect : r.effects[a.toNat]? = some effect)
+    (real : id ≠ absentRow) (atRow : r.expansions[id.toNat]? = some row)
+    (found : d.field.read row ≠ absentRow)
+    (atGrant : (r.grants d)[(d.field.read row).toNat]? = some entries) :
+    Located r.words r.expansions.toArray id a effect d entries := by
+  obtain ⟨header, part⟩ := packed_directory parts d
+  have room := segment_bound part
+  have cast : (r.directory d).toUInt64.toNat = r.directory d :=
+    Nat.mod_eq_of_lt (show r.directory d < 2^64 by omega)
+  obtain ⟨start, _, offset, content⟩ := (run_table _ _ _ part).2 _ _ atGrant
+  exact ⟨row, _, start, real, by simpa, found, header, by rw [cast]; exact offset,
+    grant_encoding parts atEffect content⟩
+
+def GateRows.references (r : GateRows) (id : UInt64) (d : Directory) (entries : Grants) : Prop :=
+  id ≠ absentRow ∧ ∃ row, r.expansions[id.toNat]? = some row ∧ d.field.read row ≠ absentRow ∧
+    (r.grants d)[(d.field.read row).toNat]? = some entries
+
+structure GateReferences (r : GateRows) (t : AuthorityTable) (id key : UInt64) : Prop where
+  effect : r.effects[key.toNat]? = some (t.effect key)
+  path : ParentPath r.expansions.toArray id (id :: t.parents id)
+  room : (id :: t.parents id).length ≤ r.expansions.length
+  emit : ∀ p ∈ id :: t.parents id, r.references p .macroPolicy (t.policies p)
+  caller : r.references id .callerCeiling (t.ceiling id)
+
+theorem packed_references {r : GateRows} (parts : GateSegments r)
+    {t : AuthorityTable} {id key : UInt64} (refs : GateReferences r t id key) :
+    Recorded t r.words r.expansions.toArray id key := by
+  obtain ⟨real, row, atRow, found, atGrant⟩ := refs.caller
+  refine ⟨refs.path, by simpa using refs.room, ?_,
+    packed_location parts _ refs.effect real atRow found atGrant⟩
+  intro p member
+  obtain ⟨present, _, data, macroRef, policy⟩ := refs.emit p member
+  exact packed_location parts _ refs.effect present data macroRef policy
+
+theorem packed_operation {x : Words} {p : UInt64} {op : OperationPayload}
+    (part : Segment x p.toNat op.pack) :
+    wd x (p + opKind) = op.kind ∧ wd x (p + opA) = op.a ∧ wd x (p + opB) = op.i ∧
+    wd x (p + opC) = op.c ∧ wd x (p + opD) = op.d ∧
+    wd x (p + originCount) = op.origins.length.toUInt64 ∧ op.origins.length < 2^64 ∧
+    Segment x (p.toNat + firstOrigin.toNat) op.origins := by
+  have split : Segment x p.toNat ([op.kind, op.a, op.i, op.c, op.d, op.origins.length.toUInt64]
+      ++ op.origins) := part
+  have tail : Segment x (p.toNat + firstOrigin.toNat) op.origins := (segment_split split).2
+  have bound := segment_bound tail
+  exact ⟨read_offset part opKind rfl, read_offset part opA rfl, read_offset part opB rfl,
+    read_offset part opC rfl, read_offset part opD rfl, read_offset part originCount rfl,
+    by omega, tail⟩
+
+def GateRequest (r : GateRows) (t : AuthorityTable) (l : GraphLayout) (n : Nat)
+    (op : OperationPayload) : Prop :=
+  op.origins ≠ [] → ∃ ok wanted, OperationSpec l n op.kind op.a op.i op.c op.d ok wanted ∧
+    (ok → ∀ id ∈ op.origins, ∀ key, wanted key → GateReferences r t id key)
+
+theorem packed_request {r : GateRows} (parts : GateSegments r)
+    {t : AuthorityTable} {l : GraphLayout} {n : Nat} {op : OperationPayload} {p : UInt64}
+    (part : Segment r.words p.toNat op.pack) (request : GateRequest r t l n op)
+    (generated : wd r.words (p + originCount) ≠ 0) :
+    ∃ ok wanted, RowSpec l n r.words p ok wanted ∧
+      (ok → Nonempty (RowOrigins t r.words r.expansions.toArray p wanted)) := by
+  obtain ⟨kind, a, i, c, d, count, bound, origins⟩ := packed_operation part
+  rw [count] at generated
+  obtain ⟨ok, wanted, spec, refs⟩ := request (by intro eq; rw [eq] at generated; exact generated rfl)
+  refine ⟨ok, wanted, by rw [RowSpec, kind, a, i, c, d]; exact spec, ?_⟩
+  intro valid
+  exact ⟨⟨op.origins, by rw [count]; exact (Nat.mod_eq_of_lt bound).symm,
+    fun _ _ member => segment_read origins member,
+    fun id member key need => packed_references parts (refs valid id member key need)⟩⟩
+
+theorem packed_gate (t : AuthorityTable) (r : GateRows) (fits : r.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (l : GraphLayout) (n : Nat)
+    (inputs : ∀ op ∈ r.ops, GateRequest r t l n op) :
+    let graph := searchCalls l stops n
+    Sufficient (fun f => «fg_gate$fuel» f l.words r.words) (runGate z graph l.words r.words) ∧
+    GateTrace t r.expansions.toArray graph l.words r.words r.addresses 0 initialScratch
+      (stampRows r.expansions 0 #[]) (runGate z graph l.words r.words) := by
+  have parts := gate_segments r fits
+  obtain ⟨table, contents⟩ := packed_operations parts
+  have gate := graph_gate (t := t) (packed_expansions parts) table z idx stops l n
+  rw [List.toList_toArray] at gate
+  apply gate
+  intro p member generated
+  obtain ⟨op, seen, part⟩ := contents p member
+  exact packed_request parts part (inputs op seen) generated
+
+-- Operation origins include source tokens. Their source location is
+-- immaterial to the gate. Projection preserves the order and multiplicity
+-- of expansion origins.
+inductive HostKind where
+  | use (root : DefinitionId)
+  | handler (effect root : DefinitionId)
+  | indirect
+
+structure HostOperation (ε : Type) where
+  kind : HostKind
+  origins : List (Option ε)
+
+structure HostExpansion (ε μ π : Type) where
+  macroDef : μ
+  caller : π
+  parent : Option ε
+
+structure HostGate (α β ε μ π : Type) where
+  numbering : Numbering α β
+  macros : Dictionary μ
+  ceilings : Dictionary π
+  ids : Dictionary ε
+  macroGrants : μ → List (α ⊕ β)
+  callerGrants : π → List (α ⊕ β)
+  expansion : ε → HostExpansion ε μ π
+  ancestors : ε → List ε
+  operations : List (HostOperation ε)
+
+variable {α β ε μ π : Type}
+
+def HostOperation.generated (op : HostOperation ε) := op.origins.filterMap id
+
+def HostOperation.payload (t : Dictionary ε) (op : HostOperation ε) : OperationPayload :=
+  let origins := op.generated.map t.index
+  match op.kind with
+  | .use src => ⟨AUTH_OP_USE, src.pkg, src.item, 0, 0, origins⟩
+  | .handler eff src => ⟨AUTH_OP_HANDLER, eff.pkg, eff.item, src.pkg, src.item, origins⟩
+  | .indirect => ⟨AUTH_OP_INDIRECT, 0, 0, 0, 0, origins⟩
+
+def HostGate.row (h : HostGate α β ε μ π) (id : ε) : ExpansionRow :=
+  let r := h.expansion id
+  ⟨h.macros.index r.macroDef, h.ceilings.index r.caller,
+    (r.parent.map h.ids.index).getD GATE_NONE⟩
+
+def HostGate.packPolicy (h : HostGate α β ε μ π) (m : μ) : Grants :=
+  ((h.macroGrants m).map h.numbering.grant).toArray
+
+def HostGate.packCaller (h : HostGate α β ε μ π) (p : π) : Grants :=
+  ((h.callerGrants p).map h.numbering.grant).toArray
+
+def HostGate.rows (h : HostGate α β ε μ π) : GateRows :=
+  ⟨h.numbering.authEffects.toList, h.macros.keys.map h.packPolicy, h.ceilings.keys.map h.packCaller,
+    h.ids.keys.map h.row, h.operations.map (HostOperation.payload h.ids)⟩
+
+def HostGate.table (h : HostGate α β ε μ π) : AuthorityTable where
+  effect key := h.numbering.authEffects[key.toNat]?.getD GATE_NONE
+  policies id := (h.ids.keys[id.toNat]?.map (fun e => h.packPolicy (h.expansion e).macroDef)).getD #[]
+  ceiling id := (h.ids.keys[id.toNat]?.map (fun e => h.packCaller (h.expansion e).caller)).getD #[]
+  parents id := (h.ids.keys[id.toNat]?.map (fun e => (h.ancestors e).map h.ids.index)).getD []
+
+inductive InvocationPath (h : HostGate α β ε μ π) : Option ε → List ε → Prop where
+  | source : InvocationPath h none []
+  | expansion {e : ε} {rest : List ε} :
+      e ∈ h.ids.keys → InvocationPath h (h.expansion e).parent rest →
+      InvocationPath h (some e) (e :: rest)
+
+structure ValidOrigin (h : HostGate α β ε μ π) (e : ε) : Prop where
+  path : InvocationPath h (some e) (e :: h.ancestors e)
+  policies : ∀ p ∈ e :: h.ancestors e, (h.expansion p).macroDef ∈ h.macros.keys
+  ceiling : (h.expansion e).caller ∈ h.ceilings.keys
+
+theorem projected_origins (ids : Dictionary ε) (op : HostOperation ε) :
+    (op.payload ids).origins = op.generated.map ids.index := by
+  unfold HostOperation.payload
+  split <;> rfl
+
+theorem origin_read (h : HostGate α β ε μ π) {e : ε} (known : e ∈ h.ids.keys) :
+    h.rows.expansions[(h.ids.index e).toNat]? = some (h.row e) ∧
+    h.table.policies (h.ids.index e) = h.packPolicy (h.expansion e).macroDef ∧
+    h.table.ceiling (h.ids.index e) = h.packCaller (h.expansion e).caller ∧
+    h.table.parents (h.ids.index e) = (h.ancestors e).map h.ids.index := by
+  simp [HostGate.rows, HostGate.table, (search_hit h.ids e known).2]
+
+theorem invocation_members {h : HostGate α β ε μ π} {site : Option ε} {path : List ε}
+    (links : InvocationPath h site path) : path ⊆ h.ids.keys := by
+  induction links with
+  | source => simp
+  | expansion known _ ih => exact List.cons_subset.mpr ⟨known, ih⟩
+
+theorem invocation_shrinks {h : HostGate α β ε μ π} {site : Option ε} {path : List ε}
+    (links : InvocationPath h site path) (e : ε) (member : e ∈ path) :
+    ∃ rest, InvocationPath h (some e) (e :: rest) ∧ rest.length < path.length := by
+  induction links with
+  | source => simp at member
+  | @expansion head rest known tail ih =>
+    rcases List.mem_cons.mp member with rfl | later
+    · exact ⟨_, .expansion known tail, by simp⟩
+    · obtain ⟨others, invocation, lt⟩ := ih later
+      exact ⟨others, invocation, by simp; omega⟩
+
+theorem invocation_unique {h : HostGate α β ε μ π} {site : Option ε} {path other : List ε}
+    (links : InvocationPath h site path) (same : InvocationPath h site other) : path = other := by
+  induction links generalizing other with
+  | source => cases same; rfl
+  | expansion _ _ ih =>
+    cases same with
+    | expansion _ tail => rw [ih tail]
+
+theorem invocation_simple {h : HostGate α β ε μ π} {site : Option ε} {path : List ε}
+    (links : InvocationPath h site path) : path.Nodup := by
+  induction links with
+  | source => simp
+  | @expansion head rest known tail ih =>
+    refine List.nodup_cons.mpr ⟨?_, ih⟩
+    intro cycle
+    obtain ⟨others, invocation, lt⟩ := invocation_shrinks tail head cycle
+    have same := invocation_unique (InvocationPath.expansion known tail) invocation
+    have len := congrArg List.length same
+    simp only [List.length_cons] at len
+    omega
+
+theorem invocation_indices {h : HostGate α β ε μ π} {site : Option ε} {path : List ε}
+    (links : InvocationPath h site path) :
+    ParentPath h.rows.expansions.toArray ((site.map h.ids.index).getD GATE_NONE)
+      (path.map h.ids.index) := by
+  induction links with
+  | source => exact .stop
+  | @expansion head rest known tail ih =>
+    exact .link (search_hit h.ids head known).1 (by simpa using (origin_read h known).1) ih
+
+theorem origin_policy (h : HostGate α β ε μ π) {e : ε} (known : e ∈ h.ids.keys)
+    (present : (h.expansion e).macroDef ∈ h.macros.keys) :
+    h.rows.references (h.ids.index e) .macroPolicy (h.table.policies (h.ids.index e)) := by
+  obtain ⟨row, policy, _⟩ := origin_read h known
+  obtain ⟨valid, read⟩ := search_hit h.macros _ present
+  refine ⟨(search_hit h.ids e known).1, _, row, valid, ?_⟩
+  change (h.macros.keys.map h.packPolicy)[(h.macros.index (h.expansion e).macroDef).toNat]? = _
+  rw [List.getElem?_map, read, policy]
+  rfl
+
+theorem origin_caller (h : HostGate α β ε μ π) {e : ε} (known : e ∈ h.ids.keys)
+    (present : (h.expansion e).caller ∈ h.ceilings.keys) :
+    h.rows.references (h.ids.index e) .callerCeiling (h.table.ceiling (h.ids.index e)) := by
+  obtain ⟨row, _, ceiling, _⟩ := origin_read h known
+  obtain ⟨valid, read⟩ := search_hit h.ceilings _ present
+  refine ⟨(search_hit h.ids e known).1, _, row, valid, ?_⟩
+  change (h.ceilings.keys.map h.packCaller)[(h.ceilings.index (h.expansion e).caller).toNat]? = _
+  rw [List.getElem?_map, read, ceiling]
+  rfl
+
+theorem origin_references (h : HostGate α β ε μ π) {e : ε} (valid : ValidOrigin h e)
+    {key : UInt64} {a : α} (atKey : h.numbering.auths.keys[key.toNat]? = some a) :
+    GateReferences h.rows h.table (h.ids.index e) key := by
+  have members := invocation_members valid.path
+  have known := members (by simp : e ∈ e :: h.ancestors e)
+  have parents := (origin_read h known).2.2.2
+  constructor
+  · have pos := search_position h.numbering.auths atKey
+    have effect := (interned_effect h.numbering a (List.mem_iff_getElem?.mpr ⟨_, atKey⟩)).1
+    rw [pos] at effect
+    simp [HostGate.rows, HostGate.table, effect]
+  · rw [parents]
+    exact invocation_indices valid.path
+  · rw [parents]
+    simpa [HostGate.rows] using (invocation_simple valid.path).length_le_of_subset members
+  · rw [parents]
+    change ∀ p ∈ (e :: h.ancestors e).map h.ids.index, _
+    intro p member
+    obtain ⟨origin, seen, rfl⟩ := List.mem_map.mp member
+    exact origin_policy h (members seen) (valid.policies origin seen)
+  · exact origin_caller h known valid.ceiling
+
+def CoversGraph (t : Dictionary α) (l : GraphLayout) :=
+  ∀ key ∈ l.auths, ∃ a, t.keys[key.toNat]? = some a
+
+theorem host_coverage (h : HostGraph α) (limits : HostLimits h) :
+    CoversGraph h.auths (h.layout limits) := by
+  intro key member
+  obtain ⟨a, known, rfl⟩ := List.mem_map.mp member
+  exact ⟨a, (search_hit h.auths a known).2⟩
+
+theorem needed_key {l : GraphLayout} {root : DefinitionId} {seeds : List UInt64}
+    (known : seeds ⊆ l.auths) {key : UInt64} (need : Required l root seeds key) :
+    key ∈ l.auths := by
+  rcases need with seed | ⟨_, _, node, chosen, direct | ⟨_, _, rule, _, picked, member⟩⟩
+  · exact known seed
+  · exact l.direct node (selected_member chosen).1 direct
+  · exact l.handler rule (selected_member picked).1 member
+
+def GraphCapacity (l : GraphLayout) (n : Nat) :=
+  ∀ root, ∃ space : SearchSpace l root, space.keys.length < n
+
+theorem request_spec (l : GraphLayout) (n : Nat) (capacity : GraphCapacity l n)
+    (ids : Dictionary ε) (op : HostOperation ε) :
+    let p := op.payload ids
+    ∃ ok wanted, OperationSpec l n p.kind p.a p.i p.c p.d ok wanted ∧
+      ∀ key, wanted key → key ∈ l.auths := by
+  unfold HostOperation.payload
+  split
+  · rename_i src _
+    obtain ⟨space, enough⟩ := capacity src
+    exact ⟨_, _, .use src 0 0 space enough, fun _ => needed_key (by simp)⟩
+  · rename_i eff src _
+    obtain ⟨space, enough⟩ := capacity src
+    rcases select_row l.rules RuleRow.id eff with absent | ⟨rule, picked⟩
+    · exact ⟨_, _, .missing eff src absent, fun _ => False.elim⟩
+    · exact ⟨_, _, .handler eff src rule picked space enough,
+        fun _ => needed_key (l.handler rule (selected_member picked).1)⟩
+  · exact ⟨_, _, .indirect 0 0 0 0, fun _ => False.elim⟩
+
+theorem host_request (h : HostGate α β ε μ π) (l : GraphLayout) (n : Nat)
+    (capacity : GraphCapacity l n) (coverage : CoversGraph h.numbering.auths l)
+    (op : HostOperation ε) (valid : ∀ e ∈ op.generated, ValidOrigin h e) :
+    GateRequest h.rows h.table l n (op.payload h.ids) := by
+  intro _
+  obtain ⟨ok, wanted, request, covered⟩ := request_spec l n capacity h.ids op
+  refine ⟨ok, wanted, request, ?_⟩
+  intro _ id member key need
+  rw [projected_origins] at member
+  obtain ⟨e, seen, rfl⟩ := List.mem_map.mp member
+  obtain ⟨_, atKey⟩ := coverage key (covered key need)
+  exact origin_references h (valid e seen) atKey
+
+theorem host_gate (h : HostGate α β ε μ π) (g : HostGraph α) (limits : HostLimits g)
+    (same : h.numbering.auths = g.auths) (fits : h.rows.words.size < 2^64)
+    (z : GateStops) (idx : IndexStops) (stops : WalkStops) (n : Nat)
+    (capacity : GraphCapacity (g.layout limits) n)
+    (valid : ∀ op ∈ h.operations, ∀ e ∈ op.generated, ValidOrigin h e) :
+    let l := g.layout limits
+    let graph := searchCalls l stops n
+    Sufficient (fun f => «fg_gate$fuel» f l.words h.rows.words) (runGate z graph l.words h.rows.words) ∧
+    GateTrace h.table h.rows.expansions.toArray graph l.words h.rows.words h.rows.addresses 0
+      initialScratch (stampRows h.rows.expansions 0 #[]) (runGate z graph l.words h.rows.words) := by
+  apply packed_gate h.table h.rows fits z idx stops (g.layout limits) n
+  intro op member
+  obtain ⟨operation, seen, rfl⟩ := List.mem_map.mp member
+  exact host_request h _ n capacity (by rw [same]; exact host_coverage g limits) operation (valid _ seen)
+
+def HostGate.allows (h : HostGate α β ε μ π) (e : ε) (a : α) : Prop :=
+  let covered := fun grants : List (α ⊕ β) => .inl a ∈ grants ∨ .inr (h.numbering.effect a) ∈ grants
+  covered (h.callerGrants (h.expansion e).caller) ∧
+    ∀ p ∈ e :: h.ancestors e, covered (h.macroGrants (h.expansion p).macroDef)
+
+theorem typed_permission (h : HostGate α β ε μ π) {e : ε} (valid : ValidOrigin h e)
+    {a : α} (known : a ∈ h.numbering.auths.keys) :
+    h.table.permits (h.ids.index e) (h.numbering.auths.index a) ↔ h.allows e a := by
+  have members := invocation_members valid.path
+  obtain ⟨_, _, ceiling, parents⟩ := origin_read h (members (by simp : e ∈ e :: h.ancestors e))
+  have effect : h.table.effect (h.numbering.auths.index a) =
+      h.numbering.effects.index (h.numbering.effect a) := by
+    simp [HostGate.table, (interned_effect h.numbering a known).1]
+  rw [AuthorityTable.permits, ceiling, effect, parents, HostGate.packCaller, interned_grants _ _ known]
+  apply and_congr Iff.rfl
+  rw [← List.map_cons]
+  constructor
+  · intro permitted p member
+    have allowed := permitted _ (List.mem_map_of_mem member)
+    rw [(origin_read h (members member)).2.1, HostGate.packPolicy, interned_grants _ _ known] at allowed
+    exact allowed
+  · intro allowed id seen
+    obtain ⟨p, member, rfl⟩ := List.mem_map.mp seen
+    rw [(origin_read h (members member)).2.1, HostGate.packPolicy, interned_grants _ _ known]
+    exact allowed p member
+
+theorem typed_operation (h : HostGate α β ε μ π) (fits : h.rows.words.size < 2^64)
+    (operation : HostOperation ε) (valid : ∀ e ∈ operation.generated, ValidOrigin h e)
+    (row : UInt64) (part : Segment h.rows.words row.toNat (operation.payload h.ids).pack)
+    {reqs : Words} {keys : List UInt64} (count : (sq reqs countField).toNat = keys.length)
+    (encoding : PackedRecords reqs firstRecord.toNat keys) (room : reqs.size < 2^64)
+    (known : ∀ key ∈ keys, ∃ a, h.numbering.auths.keys[key.toNat]? = some a)
+    (z : GateStops) (i : UInt64) (s : Scratch) (out : Words) :
+    let x := h.rows.words
+    let checked := afterCheck z x reqs i row s out
+    let run := checkRecords z reqs (wd x (row + originCount)) i out row s x
+    (∀ key, key ∈ checked.1.sorted.toList ↔ key ∈ keys) ∧
+      (run.2.2 = auditOnly out i checked.1.sorted ↔
+        ∀ e ∈ operation.generated, ∀ key ∈ keys, ∀ a,
+          h.numbering.auths.keys[key.toNat]? = some a → h.allows e a) := by
+  have segments := gate_segments h.rows fits
+  obtain ⟨_, _, _, _, _, size, bound, origins⟩ := packed_operation part
+  rw [projected_origins] at size bound origins
+  have refs : ∀ id ∈ operation.generated.map h.ids.index,
+      ∀ key ∈ keys, Recorded h.table h.rows.words h.rows.expansions.toArray id key := by
+    intro id member key need
+    obtain ⟨e, present, rfl⟩ := List.mem_map.mp member
+    obtain ⟨_, atKey⟩ := known key need
+    exact packed_references segments (origin_references h (valid e present) atKey)
+  let input : GateInput h.table h.rows.words h.rows.expansions.toArray row reqs :=
+    ⟨operation.generated.map h.ids.index, keys, by rw [size]; exact (Nat.mod_eq_of_lt bound).symm,
+      fun _ _ found => segment_read origins found, count, encoding, room, refs⟩
+  obtain ⟨collected, _, decision⟩ := operation_permission (packed_expansions segments)
+    z reqs i row s out input
+  refine ⟨collected, decision.trans ?_⟩
+  constructor
+  · intro permitted e member key need a atKey
+    have seen := List.mem_iff_getElem?.mpr ⟨_, atKey⟩
+    apply (typed_permission h (valid e member) seen).mp
+    rw [search_position _ atKey]
+    exact permitted _ (List.mem_map_of_mem member) key need
+  · intro allowed id member key need
+    obtain ⟨e, seen, rfl⟩ := List.mem_map.mp member
+    obtain ⟨a, atKey⟩ := known key need
+    have ok := (typed_permission h (valid e seen) (List.mem_iff_getElem?.mpr ⟨_, atKey⟩)).mpr
+      (allowed e seen key need a atKey)
+    rwa [search_position _ atKey] at ok
+
+theorem host_dispatch (h : HostGate α β ε μ π) (fits : h.rows.words.size < 2^64)
+    (g : HostGraph α) (limits : HostLimits g) (same : h.numbering.auths = g.auths)
+    (operation : HostOperation ε) (valid : ∀ e ∈ operation.generated, ValidOrigin h e)
+    (row : UInt64) (part : Segment h.rows.words row.toNat (operation.payload h.ids).pack)
+    (z : GateStops) (stops : WalkStops) (n : Nat) (capacity : GraphCapacity (g.layout limits) n)
+    (i : UInt64) (s : Scratch) (out : Words) :
+    let l := g.layout limits
+    let x := h.rows.words
+    let graph := searchCalls l stops n
+    let reqs := (graphAnswer graph l.words l.index x row s).1
+    let checked := afterCheck z x reqs i row s out
+    let run := checkRecords z reqs (wd x (row + originCount)) i out row s x
+    sq reqs REQ_CODE.toUInt64 = REQ_OK →
+      (run.2.2 = auditOnly out i checked.1.sorted ↔
+        ∀ e ∈ operation.generated, ∀ key ∈ checked.1.sorted.toList, ∀ a,
+          h.numbering.auths.keys[key.toNat]? = some a → h.allows e a) := by
+  intro l x graph reqs checked run success
+  obtain ⟨ok, wanted, request, covered⟩ := request_spec l n capacity h.ids operation
+  obtain ⟨kind, a, b, c, d, _⟩ := packed_operation part
+  have spec : RowSpec l n x row ok wanted := by
+    rw [RowSpec, kind, a, b, c, d]
+    exact request
+  obtain ⟨_, status, compute⟩ := row_outcome stops s spec
+  obtain ⟨entries, _, room, count, encoding, _, coverage⟩ := compute (status.mp success)
+  have known : ∀ key ∈ subjectKeys entries, ∃ a, h.numbering.auths.keys[key.toNat]? = some a := by
+    intro key member
+    rw [same]
+    exact host_coverage g limits key (covered key ((coverage key).mp member))
+  obtain ⟨keys, decision⟩ := typed_operation h fits operation valid row part count encoding room known
+    z i s out
+  refine decision.trans ?_
+  constructor
+  · intro allow e member key seen
+    exact allow e member key ((keys key).mp seen)
+  · intro allow e member key seen
+    exact allow e member key ((keys key).mpr seen)
+
+end Vesper.ForgeCorrespondence
