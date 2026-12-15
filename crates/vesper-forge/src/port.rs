@@ -1426,6 +1426,9 @@ pub(crate) fn typed_lex(
 // The answer of `fg_typed_parse` (vesper/src/typed_parse.ves): the head
 // `[status, remaining, metadata_used]`, then the tree in post-order.
 const TYPED_PARSE_HEAD: usize = 3;
+const TYPED_PARSE_STATUS: usize = 0;
+const TYPED_PARSE_REMAINING: usize = 1;
+const TYPED_PARSE_METADATA_USED: usize = 2;
 /// The words of one token row handed to the parser: kind, slot, start, length.
 pub(crate) const PARSE_TOKEN_WORDS: usize = 4;
 pub(crate) const PARSE_KIND_SLOT: u64 = 0;
@@ -1503,9 +1506,9 @@ pub(crate) fn typed_parse(
         node_bytes as u64,
     );
     TypedParsed {
-        status: raw[0],
-        remaining: u(raw[1]),
-        metadata_used: u(raw[2]),
+        status: raw[TYPED_PARSE_STATUS],
+        remaining: u(raw[TYPED_PARSE_REMAINING]),
+        metadata_used: u(raw[TYPED_PARSE_METADATA_USED]),
         rows: raw[TYPED_PARSE_HEAD..].to_vec(),
     }
 }
