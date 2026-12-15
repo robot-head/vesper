@@ -1366,3 +1366,93 @@ theorem cancelled_or_failed (epoch n : Nat) (ns : List Notice) (status : UInt64)
   · grind
 
 end Vesper.TaskExit
+
+namespace Vesper.TaskExit
+open FiberLease.Worker QueueCorrespondence
+
+abbrev Reply (α σ β : Type) := Option (NativeEvent α σ β)
+
+-- Observe each scheduler answer with the scope state at that time.
+-- Terminal reports can arrive before, between or after any two answers.
+def observe (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+    (view : (σ → Bool) → NativeEvent α σ β → Notice) (i : Nat) :
+    List (Reply α σ β) → List Notice
+  | [] => (done i).map Notice.terminal
+  | r :: rs => (done i).map Notice.terminal ++
+      (match r with
+       | some v => if select v.1.owner then [view (scope i) v] else []
+       | none => []) ++ observe select scope done view (i+1) rs
+
+def resumeView (lookup : σ → Bool) (v : NativeEvent α σ β) : Notice :=
+  .resume ⟨v.2.2,v.1.cancelled lookup,v.2.1.point⟩
+
+theorem answers_agree (select : β → Bool) (scope : Nat → σ → Bool)
+    (done : Nat → List Completion) (tags : Operation → UInt32) (i : Nat)
+    (rs : List (Reply α σ β))
+    (ok : ∀ v, some v ∈ rs → ∀ lookup : σ → Bool,
+      ∃ d, parseDispatch dispatchSource = some d ∧
+        (incoming lookup v).notice d tags = resumeView lookup v) :
+    observe select scope done (fun f v => (incoming f v).notice dispatch tags) i rs =
+      observe select scope done resumeView i rs := by
+  induction rs generalizing i with
+  | nil => rfl
+  | cons r rs ih =>
+    simp only [observe]
+    rw [ih (i+1) (fun v mem => ok v (List.mem_cons_of_mem _ mem))]
+    cases r with
+    | none => rfl
+    | some v =>
+      obtain ⟨d, parsed, eq⟩ := ok v (by simp) (scope i)
+      rw [dispatch_decoded] at parsed
+      cases parsed
+      simp only [eq]
+
+theorem terminals_keep (b : Bool) (cs : List Completion) (ns : List Notice) :
+    active b (cs.map Notice.terminal ++ ns) = active b ns := by
+  induction cs with
+  | nil => rfl
+  | cons c cs ih => simp only [List.map_cons, List.cons_append, active, ih]
+
+theorem answers_live (select : β → Bool) (scope : Nat → σ → Bool)
+    (done : Nat → List Completion) (i : Nat) (rs : List (Reply α σ β)) :
+    active true (observe select scope done resumeView i rs) := by
+  induction rs generalizing i with
+  | nil => simpa [observe, active] using terminals_keep true (done i) []
+  | cons r rs ih =>
+    simp only [observe, List.append_assoc, terminals_keep]
+    cases r with
+    | none => exact ih (i+1)
+    | some v =>
+      cases sel : select v.1.owner <;> simpa [sel, resumeView, active] using ih (i+1)
+
+theorem scheduled_exit (tags : Operation → UInt32)
+    (inputs : List (QueueCorrespondence.Input α σ β)) (rest : Cursor)
+    (fits : Representable rest ⟨scheduler_new,⟨#[],[]⟩⟩ (drive tags ⟨#[],[]⟩ inputs).1) :
+    ∃ answers final, QueueCorrespondence.run rest ⟨scheduler_new,⟨#[],[]⟩⟩
+        (drive tags ⟨#[],[]⟩ inputs).1 = some (answers,final) ∧
+      ∀ (select : β → Bool) (scope : Nat → σ → Bool) (done : Nat → List Completion)
+        (epoch n : Nat) (status : UInt64) (typed : Bool),
+      ∃ d h c p, parseDispatch dispatchSource = some d ∧ parseHandler taskBodies = some h ∧
+        parseCleanup taskSource finishSource = some c ∧ parse source = some p ∧
+        let ns := observe select scope done (fun f v => (incoming f v).notice d tags) 0 answers
+        let ref := observe select scope done resumeView 0 answers
+        let s := FiberLease.Worker.run p (fresh epoch n) (project c none ns)
+        let result := h.finish typed status c p s
+        ns = ref ∧
+        (result.1 = .claim ↔ status = completeCode ∧
+          (attempts ref).any Attempt.active = false ∧ drainedBatch epoch n ref) ∧
+        (result.1 = .detach ↔ status ≠ completeCode ∨
+          (attempts ref).any Attempt.active = true ∨ ¬ drainedBatch epoch n ref) ∧
+        (result.2 = .complete ↔ status = completeCode ∨ status = cancelledCode ∨
+          status = failedCode ∧ typed) := by
+  obtain ⟨answers, final, replay, valid⟩ := issued_history tags inputs rest fits
+  refine ⟨answers, final, replay, ?_⟩
+  intro select scope done epoch n status typed
+  obtain ⟨h,c,p,dh,dc,dp,_,claim,detach,route⟩ :=
+    exit_history epoch n _ status typed (answers_live select scope done 0 answers)
+  refine ⟨dispatch,h,c,p,dispatch_decoded,dh,dc,dp,?_⟩
+  dsimp only
+  rw [answers_agree select scope done tags 0 answers valid]
+  exact ⟨rfl,claim,detach,route⟩
+
+end Vesper.TaskExit
