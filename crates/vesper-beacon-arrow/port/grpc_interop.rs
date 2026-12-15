@@ -66,6 +66,48 @@ fn open_call(settings: &[u8]) -> Call {
 }
 
 #[test]
+fn compressed_envelopes_require_a_codec_and_bounded_expansion() {
+    const SMALL_LIMIT: u64 = 256;
+    const UNPACKED: usize = 2048;
+    const HTTP2_HEADER_BYTES: usize = 9;
+    const FRAME_HEADER_BYTES: usize = 5;
+    const FLAG_OFFSET: usize = HTTP2_HEADER_BYTES;
+    const COMPRESSED: u8 = 1;
+    for encoding in ["gzip", "zstd", "identity"] {
+        for corrupt in [false, true] {
+            let mut sender = Call::new(MAX_MESSAGE);
+            let mut receiver = Call::listen(SMALL_LIMIT);
+            assert_eq!(receiver.feed(&sender.drain()), OK);
+            assert_eq!(sender.feed(&receiver.drain()), OK);
+            assert_eq!(sender.compression(b"unknown"), BAD_HEADERS);
+            assert_eq!(sender.compression(encoding.as_bytes()), OK);
+            assert_eq!(sender.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+            assert_eq!(receiver.feed(&sender.drain()), OK);
+            if encoding == "identity" {
+                assert_eq!(sender.send(b"plain", true), OK);
+                let mut wire = sender.drain();
+                wire[FLAG_OFFSET] = COMPRESSED;
+                assert_eq!(receiver.feed(&wire), BAD_MESSAGE);
+                break;
+            } else {
+                let size = if corrupt { 1 } else { UNPACKED };
+                assert_eq!(sender.send(&vec![0; size], true), OK);
+                let mut wire = sender.drain();
+                assert_eq!(wire[FLAG_OFFSET], COMPRESSED);
+                if corrupt {
+                    const PAYLOAD_OFFSET: usize = FLAG_OFFSET + FRAME_HEADER_BYTES;
+                    wire[PAYLOAD_OFFSET] ^= 1;
+                }
+                assert_eq!(receiver.feed(&wire), OK);
+            }
+            assert!(!receiver.next());
+            assert!(receiver.as_ref().message().as_slice().is_empty());
+            assert_eq!(receiver.feed(&[]), BAD_MESSAGE);
+        }
+    }
+}
+
+#[test]
 fn bidirectional_server_routes_messages_and_drains_before_trailers() {
     const BAD_STATE: u64 = 1;
     const UNAVAILABLE: u64 = 14;
@@ -264,6 +306,12 @@ fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&st
         let mut replies = 0;
         loop {
             if call.as_ref().ready() && !call.as_ref().started() {
+                let coding = match path {
+                    OTLP_TRACES_PATH => "gzip",
+                    OTLP_METRICS_PATH => "zstd",
+                    _ => "identity",
+                };
+                assert_eq!(call.compression(coding.as_bytes()), OK);
                 assert_eq!(call.start(HOST.as_bytes(), path.as_bytes()), OK);
                 assert_eq!(call.send(request, true), OK);
             }
@@ -324,8 +372,19 @@ fn exercise_streams(peer: SocketAddr, der: &[u8], public: &[u8], streams: &[(&st
 
 #[tokio::test]
 async fn tonic_exports_to_vesper_server_over_tls() {
+    use vesper_beacon_arrow::grpc::GrpcCompression;
+    for (encoding, name) in [
+        (GrpcCompression::None, "identity"),
+        (GrpcCompression::Gzip, "gzip"),
+        (GrpcCompression::Zstd, "zstd"),
+    ] {
+        receive_exports(encoding, name).await;
+    }
+}
+
+async fn receive_exports(encoding: vesper_beacon_arrow::grpc::GrpcCompression, name: &'static str) {
     use std::io::{Read, Write};
-    use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, GrpcCompression, OtlpClient};
+    use vesper_beacon_arrow::grpc::{ClientTls, ConnectOptions, OtlpClient};
     use vesper_beacon_arrow::otlp::proto::{ExportLogsServiceRequest, ResourceLogs};
     const SCHEMA_URL: &str = "https://example.test/otel/v1";
     let cert = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
@@ -383,6 +442,7 @@ async fn tonic_exports_to_vesper_server_over_tls() {
                 Otlp::read(Signal::Logs, message.as_slice(), MAX_MESSAGE, FIELD_LIMIT).unwrap();
             assert_eq!(parsed.write().unwrap(), message.as_slice());
             assert!(!call.next());
+            assert_eq!(call.compression(name.as_bytes()), OK);
             assert_eq!(call.reply(), OK);
             assert_eq!(call.send(b"", false), OK);
             tls.write_all(&call.drain()).unwrap();
@@ -400,10 +460,9 @@ async fn tonic_exports_to_vesper_server_over_tls() {
         }),
         ..Default::default()
     };
-    let mut client =
-        OtlpClient::connect_with(&format!("https://{peer}"), &options, GrpcCompression::None)
-            .await
-            .unwrap();
+    let mut client = OtlpClient::connect_with(&format!("https://{peer}"), &options, encoding)
+        .await
+        .unwrap();
     for request in [
         ExportLogsServiceRequest::default(),
         ExportLogsServiceRequest {

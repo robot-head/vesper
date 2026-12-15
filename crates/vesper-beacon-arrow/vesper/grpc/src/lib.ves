@@ -2,7 +2,10 @@
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
 use @vesper/beacon-arrow::{otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_status};
-use @vesper/beacon-arrow::transport::FRAME_HEADER_BYTES;
+use @vesper/beacon-arrow::transport::{FRAME_HEADER_BYTES, FRAME_COMPRESSED, FLAG_COMPRESSED};
+use @vesper/flux-compression::CompressionError;
+use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
+use @vesper/flux-compression::zstd::{zstd_decode, zstd_encode};
 use @vesper/prism-http2::{
     HTTP2_CONTINUATION_FRAME, HTTP2_DATA_FRAME, HTTP2_END_HEADERS, HTTP2_END_STREAM,
     HTTP2_FRAME_HEADER_BYTES, HTTP2_HEADERS_FRAME, HTTP2_RESET_FRAME, HTTP2_STREAM_ID_MASK,
@@ -77,6 +80,19 @@ const HTTP_STATUS: Str = ":status";
 const HTTP_OK: Str = "200";
 const MIME: Str = "content-type";
 const GRPC_STATUS: Str = "grpc-status";
+const ENCODING: Str = "grpc-encoding";
+const ACCEPT_ENCODING: Str = "grpc-accept-encoding";
+const SUPPORTED_ENCODINGS: Str = "gzip,zstd";
+const GZIP_NAME: Str = "gzip";
+const ZSTD_NAME: Str = "zstd";
+const IDENTITY_NAME: Str = "identity";
+const IDENTITY: u64 = 0;
+const GZIP: u64 = 1;
+const ZSTD: u64 = 2;
+const LIST_SEPARATOR: u8 = 44;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const LITERAL_NAME: u8 = 0;
 const PSEUDO: u8 = 58;
 const ZERO: u8 = 48;
 const NINE: u8 = 57;
@@ -97,6 +113,9 @@ pub const WAIT_CREDIT: u64 = 8;
 pub const RECONNECT: u64 = 9;
 
 pub struct Call {
+    outbound: u64,
+    inbound: u64,
+    accepts: u64,
     server: bool,
     preface_bytes: u64,
     reply_started: bool,
@@ -140,6 +159,9 @@ pub fn call_new(max_message: u64) -> Call {
     append_http2_frame_header(inout control, 0, ZERO_TABLE_DISABLE_PUSH.len(), SETTINGS, 0);
     control.extend(in ZERO_TABLE_DISABLE_PUSH.as_bytes());
     Call {
+        outbound: IDENTITY,
+        inbound: IDENTITY,
+        accepts: 0,
         server: false,
         preface_bytes: 0,
         reply_started: false,
@@ -217,7 +239,7 @@ fn literal(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
 // Wait for the server's acknowledgment before opening stream 1. This
 // makes HPACK capacity zero unambiguous for the first response block.
 pub fn call_start(
-    inout c.{error, started, ready, permit, control, reader, last_stream, server}: Call,
+    inout c.{error, started, ready, permit, control, reader, last_stream, server, outbound}: Call,
     in authority: Slice[u8],
     in path: Slice[u8]
 ) -> u64 {
@@ -244,6 +266,7 @@ pub fn call_start(
     block.extend(in CONTENT_TYPE_NAME.as_bytes());
     literal(inout block, in CONTENT_TYPE.as_bytes());
     block.extend(in TE_TRAILERS.as_bytes());
+    encoding_headers(inout block, c.outbound);
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
@@ -277,6 +300,9 @@ pub fn call_reopen(
         response,
         reply_started,
         route,
+        outbound,
+        inbound,
+        accepts,
         last_stream
     }: Call
 ) -> u64 {
@@ -312,6 +338,9 @@ pub fn call_reopen(
     c.response = false;
     c.reply_started = false;
     c.route.clear();
+    c.outbound = IDENTITY;
+    c.inbound = IDENTITY;
+    c.accepts = 0;
     c.status = UNSET;
     OK
 }
@@ -325,6 +354,7 @@ pub fn call_send(
         offset,
         unsent,
         max_message,
+        outbound,
         server,
         reply_started
     }: Call,
@@ -345,11 +375,12 @@ pub fn call_send(
     if bytes.len() > c.max_message {
         return OVER_LIMIT;
     }
-    c.unsent.resize(FRAME_HEADER_BYTES, 0);
-    if otap_frame_header_encode(bytes.len(), inout c.unsent.as_slice_mut()) != FRAME_HEADER_BYTES {
-        return OVER_LIMIT;
+    let mut packet = ChunkSeq::new[u8]();
+    let result = envelope(inout packet, in bytes, c.outbound, c.max_message);
+    if result != OK {
+        return result;
     }
-    c.unsent.extend(in bytes);
+    c.unsent = packet;
     c.offset = 0;
     c.half_closed = last;
     OK
@@ -505,6 +536,146 @@ fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
     true
 }
 
+fn codec(in token: Slice[u8]) -> u64 {
+    if same(in token, in GZIP_NAME.as_bytes()) {
+        return GZIP;
+    }
+    if same(in token, in ZSTD_NAME.as_bytes()) {
+        return ZSTD;
+    }
+    if same(in token, in IDENTITY_NAME.as_bytes()) {
+        return IDENTITY;
+    }
+    UNSET
+}
+
+fn accepted(in list: Slice[u8]) -> u64 {
+    let mut at: u64 = 0;
+    let mut mask: u64 = 0;
+    while at < list.len() {
+        let mut start = at;
+        while at < list.len() && octet(in list, at) != LIST_SEPARATOR {
+            at = at +% 1;
+        }
+        let mut end = at;
+        while start < end && (octet(in list, start) == SPACE || octet(in list, start) == TAB) {
+            start = start +% 1;
+        }
+        while end > start
+            && (octet(in list, end -% 1) == SPACE || octet(in list, end -% 1) == TAB)
+        {
+            end = end -% 1;
+        }
+        let id = codec(in list[start..end]);
+        if id != UNSET {
+            mask = mask | id;
+        }
+        at = at +% 1;
+    }
+    mask
+}
+
+fn read_encoding(inout c.{inbound, accepts}: Call, in h: HpackHeaderBlock, trailers: bool) -> bool {
+    let mut seen = false;
+    for field in h.fields.as_slice() {
+        let a = field.name_start;
+        let b = field.value_start;
+        let end = field.value_end;
+        if same(in h.bytes[a..b], in ENCODING.as_bytes()) {
+            if trailers || seen {
+                return false;
+            }
+            seen = true;
+            let id = codec(in h.bytes[b..end]);
+            if id == UNSET {
+                return false;
+            }
+            c.inbound = id;
+        } else if !trailers && same(in h.bytes[a..b], in ACCEPT_ENCODING.as_bytes()) {
+            c.accepts = c.accepts | accepted(in h.bytes[b..end]);
+        }
+    }
+    true
+}
+
+pub fn call_compression(
+    inout c.{outbound, error, reply_started, started, server, response, accepts}: Call,
+    in name: Slice[u8]
+) -> u64 {
+    if c.error != OK || c.reply_started || (!c.server && c.started) || (c.server && !c.response) {
+        return BAD_STATE;
+    }
+    let id = codec(in name);
+    if id == UNSET || (c.server && id != IDENTITY && (c.accepts & id) == 0) {
+        return BAD_HEADERS;
+    }
+    c.outbound = id;
+    OK
+}
+
+fn encoding_headers(inout block: ChunkSeq[u8], id: u64) {
+    block.push(LITERAL_NAME);
+    literal(inout block, in ACCEPT_ENCODING.as_bytes());
+    literal(inout block, in SUPPORTED_ENCODINGS.as_bytes());
+    if id != IDENTITY {
+        block.push(LITERAL_NAME);
+        literal(inout block, in ENCODING.as_bytes());
+        if id == GZIP {
+            literal(inout block, in GZIP_NAME.as_bytes());
+        } else {
+            literal(inout block, in ZSTD_NAME.as_bytes());
+        }
+    }
+}
+
+fn envelope(inout packet: ChunkSeq[u8], in bytes: Slice[u8], id: u64, limit: u64) -> u64 {
+    packet.resize(FRAME_HEADER_BYTES, 0);
+    if id == IDENTITY {
+        if otap_frame_header_encode(bytes.len(), inout packet.as_slice_mut())
+            != FRAME_HEADER_BYTES
+        {
+            return OVER_LIMIT;
+        }
+        packet.extend(in bytes);
+        return OK;
+    }
+    handle Fail[CompressionError] in {
+        let encoded = if id == GZIP {
+            gzip_encode(in bytes)
+        } else {
+            zstd_encode(in bytes)
+        };
+        if encoded.len() > limit
+            || otap_frame_header_encode(encoded.len(), inout packet.as_slice_mut())
+                != FRAME_HEADER_BYTES
+        {
+            OVER_LIMIT
+        } else {
+            packet.try_set(0, FLAG_COMPRESSED);
+            packet.extend(in encoded.as_slice());
+            OK
+        }
+    } with {
+        return result => result,
+        raise(_, _) => BAD_MESSAGE,
+    }
+}
+
+fn expand(inout message: ChunkSeq[u8], in bytes: Slice[u8], id: u64, limit: u64) -> bool {
+    handle Fail[CompressionError] in {
+        let decoded = if id == GZIP {
+            gzip_decode(in bytes, limit)
+        } else {
+            zstd_decode(in bytes, limit)
+        };
+        message.extend(in decoded.as_slice());
+        true
+    } with {
+        return result => result,
+        raise(_, _) => false,
+    }
+}
+
 // One peer per Call. The TLS owner negotiates h2 before handing off bytes.
 pub fn call_listen(max_message: u64) -> Call {
     let mut c = call_new(max_message);
@@ -591,7 +762,9 @@ fn request_headers(inout c.{response, route}: Call, in h: HpackHeaderBlock) -> u
     OK
 }
 
-pub fn call_reply(inout c.{server, error, response, reply_started, control, reader}: Call) -> u64 {
+pub fn call_reply(
+    inout c.{server, error, response, reply_started, control, reader, outbound}: Call
+) -> u64 {
     if !c.server || c.error != OK || !c.response || c.reply_started {
         return BAD_STATE;
     }
@@ -600,6 +773,7 @@ pub fn call_reply(inout c.{server, error, response, reply_started, control, read
     block.push(STATUS_OK_INDEX);
     block.extend(in CONTENT_TYPE_NAME.as_bytes());
     literal(inout block, in CONTENT_TYPE.as_bytes());
+    encoding_headers(inout block, c.outbound);
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
@@ -715,19 +889,23 @@ fn headers(inout c: Call, in h: HpackHeaderBlock, last: bool) -> u64 {
     OK
 }
 
-fn validate_messages(inout c.{body, checked, max_message}: Call, final_block: bool) -> u64 {
+fn validate_messages(
+    inout c.{body, checked, max_message, inbound}: Call,
+    final_block: bool
+) -> u64 {
     let mut at = c.checked;
     while at < c.body.len() {
         if c.body.len() -% at < FRAME_HEADER_BYTES {
             break;
         }
         let mut len: u64 = 0;
-        if otap_frame_header_parse(
+        let kind = otap_frame_header_parse(
             in c.body[at..at +% FRAME_HEADER_BYTES],
             c.max_message,
             inout len
-        )
-            != OK
+        );
+        if len > c.max_message
+            || (kind != OK && (kind != FRAME_COMPRESSED || c.inbound == IDENTITY))
         {
             return BAD_MESSAGE;
         }
@@ -795,6 +973,10 @@ fn stream_frame(inout c: Call, in bytes: Slice[u8]) -> u64 {
             Result::Err(_) => return BAD_HEADERS,
         };
         c.block.clear();
+        let trailers = c.response;
+        if !read_encoding(inout c, in h, trailers) {
+            return BAD_HEADERS;
+        }
         let result = if c.server {
             request_headers(inout c, in h)
         } else {
@@ -923,7 +1105,7 @@ pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 {
 }
 
 pub fn call_next(
-    inout c.{message, has_message, error, body, cursor, max_message, checked}: Call
+    inout c.{message, has_message, error, body, cursor, max_message, checked, inbound}: Call
 ) -> bool {
     c.message.clear();
     c.has_message = false;
@@ -931,13 +1113,12 @@ pub fn call_next(
         return false;
     }
     let mut len: u64 = 0;
-    if otap_frame_header_parse(
+    let kind = otap_frame_header_parse(
         in c.body[c.cursor..c.cursor +% FRAME_HEADER_BYTES],
         c.max_message,
         inout len
-    )
-        != OK
-    {
+    );
+    if kind != OK && kind != FRAME_COMPRESSED {
         return false;
     }
     let start = c.cursor +% FRAME_HEADER_BYTES;
@@ -945,7 +1126,16 @@ pub fn call_next(
     if end > c.body.len() {
         return false;
     }
-    c.message.extend(in c.body[start..end]);
+    if kind == FRAME_COMPRESSED {
+        if c.inbound == IDENTITY
+            || !expand(inout c.message, in c.body[start..end], c.inbound, c.max_message)
+        {
+            c.error = BAD_MESSAGE;
+            return false;
+        }
+    } else {
+        c.message.extend(in c.body[start..end]);
+    }
     c.has_message = true;
     c.cursor = end;
     if c.cursor == c.body.len() {
