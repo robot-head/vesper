@@ -9542,6 +9542,75 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn stage2_recovery_events_stop_before_eof() {
+    const STEM: &str = "recovery-events";
+    const PROBE: &str = r#"
+use @vesper/front::{P};
+use @vesper/front::parse::{hard_depth, parse_tokens, parse_surface_tokens};
+use @vesper/front::diag::{diags_new};
+use @vesper/front::lex::{tokens_new, lex, lex_with_limits, max_diagnostics};
+use @vesper/front::tree::{Event, NodeKind};
+use @vesper/front::util::{u32_at, narrow};
+
+fn ordered(in p: P, expected: u64) -> bool {
+    let mut next: u64 = 0;
+    for i in 0..p.ev.len() {
+        let e = u32_at(in p.ev, i);
+        if e < Event::NodeStartBase {
+            if e != narrow(next) {
+                return false;
+            }
+            next = next +% 1;
+        }
+    }
+    next == expected && p.pos == expected
+}
+
+fn flat(in p: P, expected: u64) -> bool {
+    let markers: u64 = 2;
+    p.t.limited && p.ev.len() == expected +% markers
+        && u32_at(in p.ev, 0) == Event::NodeStartBase +% NodeKind::Module
+        && u32_at(in p.ev, expected +% 1) == Event::NodeFinish
+        && ordered(in p, expected)
+}
+
+pub fn main() -> u64 {
+    let diagnostics = max_diagnostics();
+    let depth = hard_depth();
+    let src = "fn f() { 1 }".as_bytes();
+    let limit: u64 = 3;
+    let mut d = diags_new();
+    let t = lex_with_limits(in src, inout d, src.len(), limit, diagnostics);
+    let core = parse_tokens(in src, sink t, sink d, diagnostics, depth);
+    let mut ds = diags_new();
+    let ts = lex_with_limits(in src, inout ds, src.len(), limit, diagnostics);
+    let surface = parse_surface_tokens(in src, sink ts, sink ds, diagnostics, depth, true);
+    let mut df = diags_new();
+    let tf = lex(in src, inout df);
+    let full = parse_tokens(in src, sink tf, sink df, diagnostics, 0);
+    let empty = "".as_bytes();
+    let mut de = diags_new();
+    let mut te = lex(in empty, inout de);
+    te.limited = true;
+    let eof = parse_tokens(in empty, sink te, sink de, diagnostics, depth);
+    let mut missing = tokens_new(0);
+    missing.limited = true;
+    let mut dm = diags_new();
+    let absent = parse_surface_tokens(in empty, sink missing, sink dm, diagnostics, depth, false);
+    if flat(in core, limit) && flat(in surface, limit)
+        && full.halted && ordered(in full, full.ntok -% 1)
+        && flat(in eof, 0) && flat(in absent, 0)
+    { 42 } else { 0 }
+}
+"#;
+    with_large_stack(|| {
+        let package = manifest(STEM, &[], &["front"]);
+        let component = build(STEM, &package, PROBE).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_bracket_predictions_match_lowering() {
     const STEM: &str = "bracket-predictions";
     const START: &str = "fn call_shape(";

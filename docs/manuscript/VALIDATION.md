@@ -811,6 +811,43 @@ macro markers and only `propext`, `Classical.choice` and `Quot.sound`.
 Reproduce with `aspect manuscript test` and the integrated gate
 `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
 
+## Chapter 1 CST exhaustion and terminal token writes (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+The limited-input parser previously subtracted one from the token count
+to skip the final EOF. This wrapped on an empty caller-supplied table.
+The lexer ordinarily supplies a sentinel. Core and surface profiles now
+share the exhaustion loop with the parser's depth and diagnostic limits.
+It stops at the first EOF or the bound and retains all prior leaves.
+For malformed limited tables this also preserves a final non-EOF row
+and ignores rows past an early sentinel.
+
+`drain_exact`, `drain_bounds`, `drain_frame` and `drain_cost` relate the
+emitted loop and its fuel companion to the exact range of appended
+leaves, cursor and unchanged fields. `limited_parser` composes the
+initializer, start marker, loop and finish marker. `trivia_total` and
+`bump_total` cover ordinary token consumption, even on all-trivia rows
+or missing EOF. The order invariant uses at most `2^31` rows, in-range
+cursors and token counts equal to actual table lengths. Source checks
+bind the callers. A general proof for diagnostic dispatch, editor resets
+and the surrounding recursive parser is still open.
+
+Stage 2 CLIs 151 and 153 produced identical optimized and unoptimized definitions
+and reports in a scratch snapshot. Negative controls changed a recovery
+edge, fuel companion and caller sites. `vesper fmt --check` passed on
+`packages/vesper-front/src/parse.ves`. Stage 2 `vesper lint` reported
+partial coverage and 60 warnings, down from 64 with no new diagnostic.
+Rust 1.100.0 formatting and a direct `rustc --test -Dwarnings` build
+passed. `stage2_recovery_events_stop_before_eof` passed on the core and
+surface limited paths, depth exhaustion, EOF-only and empty tables.
+Reproduce with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_recovery_events_stop_before_eof -- --exact`.
+
+Lean 4.35.0 focused kernel replay checked 18 claims, 71 required
+dependencies and 13,392 declarations with no macro markers and only
+`propext`, `Classical.choice` and `Quot.sound`. Reproduce with
+`aspect manuscript test` and the integrated gate
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
