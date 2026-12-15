@@ -6,6 +6,28 @@ The supported profile includes compute, vertex and fragment entries, scalar and 
 
 This profile has deliberately narrow entry signatures, record and vector constructors, helper arities and decimal ranges. It does not provide general WGSL validation, a Slang compiler or a drop-in replacement for all naga diagnostics.
 
+## Compile in memory
+
+The CLI calls `@vesper/ignis-wgsl` in [core](core). Pass a byte slice to
+`wgsl_compile`. The returned `Compilation` owns its SPIR-V bytes and layout text.
+On rejection both are empty and `error_offset` locates the token in the source.
+The 1 MiB limit applies before the library copies the input.
+
+The differential compares workgroup dimensions, storage binding count and
+immediate size against naga for six tensor, four broadphase and three runtime
+shaders. It also checks four rejected inputs and the live allocation count.
+
+```
+bazel test //crates/vesper-gpu-compute:wgsl_differential
+bazel test -c opt //crates/vesper-gpu-compute:wgsl_differential --test_arg=--ignored --test_arg=--nocapture --test_output=all
+```
+
+On a shared Linux x86-64 host pinned to CPU 6, standalone Stage 2 native
+compilation took a median 0.432× the release naga oracle time. Eleven ABBA
+epochs ranged from 0.314× to 0.559×. Each timed leg compiled all 13 entries
+64 times after warmup. Timing includes the in-memory interfaces and excludes
+file I/O, process startup, SPIR-V validation and dispatch.
+
 ## Check a host layout
 
 Use `--reflect` to inspect a shader's interface. Use `--check-layout` with a trusted expected layout to check the interface before writing the SPIR-V file.
