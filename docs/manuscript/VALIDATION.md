@@ -9,7 +9,60 @@ specification changes. The checked-in publication and receipts predate
 this draft. The [tracker](REVIEW-STATUS.md) distinguishes the checked
 examples from the remaining general proof obligations.
 
-### Replay on the compiler sources at f396e8de3
+### Ownership, arena and AArch64 replay
+
+**Owner review requested** for the executable correspondence example in
+§1.3, the prediction table in §2.2, the projected move rule in §4 and
+the Appendix A.1 matrix. The state export gate combines the production
+`inc` and `saturating_add_u64` definitions with `state_exports.ves`. It
+compiles exactly that input to Lean and an AArch64 Linux object. The
+gate checks the export ABI, reads symbol bytes by ELF section index
+and compares the object with a static link containing the test caller.
+Lean checks both compiler instruction selections for all register inputs.
+The mapping of instruction words to operations is trusted. The memory
+proof assumes a single valid, exclusive, aligned word. Neither the linker
+nor the extractor has a general refinement proof.
+
+Use LLVM 21.1.8 (`llvm-readobj`, `llvm-mc`), `ld.lld` or the copy shipped
+with Rust, and QEMU user mode 10.2.1. Set QEMU_AARCH64 to the emulator
+path to run the linked image as well as check its words. The emulator
+exercises overflow, saturation and both sides of both branches. It ran
+successfully on the standalone and native compiler outputs. Removing
+stores, reversing the conditional and changing the increment each refute
+agreement in Lean. The Aspect tests also reject duplicate symbols,
+truncation, wrong architecture, relocation and ABI changes.
+
+```text
+aspect ci tests logos-sweep
+env VESPER_LEAN=LEAN aspect ci tests model-audit
+env QEMU_AARCH64=QEMU VESPER_LEAN=LEAN VESPER_BIN=VESPER VESPER_AUDIT_REPORT=D/model.jsonl TMPDIR=D aspect ci lean
+env QEMU_AARCH64=QEMU VESPER_AUDIT_REPORT=D/chapter.jsonl TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+env QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN /tmp/wal-draft/wal.wasm CORE.wasm WAC CRANELIFT.wasm
+cargo +1.100.0 test --locked -p vesper-syntax --all-targets
+```
+
+For gap 10 the arena proof now follows finite sequences in a fixed scope.
+Requests and the final computation may depend on earlier addresses. In
+the exhausted case each alignment must be positive. The proofs preserve
+the charge of the successful prefix. The Stage 2 extractor still declines
+`packages/vesper-optimize/src/tail_arena.ves` (#2922). The matcher and the
+lowering pass remain outside this proof.
+
+For gap 18, the indexed field model replays declaration-order updates,
+cached obligations and branch joins over unbounded indices. It assumes
+resolved fields with valid floors. The model audit replayed 6,992
+constants for the unified module. The ticket proof also accounts for
+the extra empty frame emitted by the compiler and covers values outside
+the encoding of a source suspension. The trace, nested and branch
+fixtures share this proof. The audit checks recursive fuel companions
+separately from omitted partial executables, as discussed below.
+
+The 201 syntax tests include right-to-left replay of all encoded
+productions, missing FIRST and FOLLOW entries, nullable suffixes and
+caller-dependent conflicts. `LL.verified_trace` derives uniqueness from a final unchanged pass over each table and the absence of conflicts. This models the ordered sweeps, including empty right sides and truncated prefixes. Correspondence between the Rust data structures and the Lean tables remains open. All 12 compiler package tests passed in
+one run with no retries.
+
+### Earlier replay on the compiler sources at f396e8de3
 
 The subsequent merge of `96e6905dc` brings the Windows COFF
 relocation-overflow change from main. The Linux measurements below
@@ -158,8 +211,8 @@ env VESPER=VESPER VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VE
 
 ### Kernel and publication checks
 
-The chapter task reads the displayed matrix, extracts four modules
-afresh, compiles their proofs and checks the theorem inventory,
+The earlier chapter task read the displayed matrix, extracted four modules
+afresh, compiled their proofs and checked the theorem inventory,
 dependencies and axioms. The initial run with the composed CLI
 `f58446eafe557b74e7dd147214849a58ad3a3ab390dc990e41b781e89e2bd736`
 replayed 98 theorems. Only `propext`, `Classical.choice` and
