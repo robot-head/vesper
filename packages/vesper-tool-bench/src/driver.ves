@@ -1,0 +1,359 @@
+// `vesper-bench` from the command line to the exit status
+// (crates/vesper-tools/src/bench.rs `run`, `execute` and `read_source`):
+// every line printed and every error text is what the Rust tool prints.
+use self::deterministic::deterministic;
+use @vesper/bench-compile::{Compiled, compile, discard_image, image_of};
+use @vesper/bench-run::{outcome_new};
+use @vesper/bench-run::arms::{Timed, measure_arms};
+use @vesper/bench-run::layout::{layout_parent, measure_laid_out};
+use @vesper/tool-bench-kit::options::{BENCH_HELP, Options, Parse, options_new, parse};
+use @vesper/tool-bench-kit::step_repetitions;
+use @vesper/tool-kit::{
+    Arguments, EXIT_FAILED, EXIT_OK, argument, argument_count, arguments, json_string, print,
+    report_error, same, utf8_error
+};
+use @vesper-std/fs::{error_text, kind_file, read_nofollow_limit, symlink_metadata_path};
+use @vesper-std/fs::IoError;
+
+// The limit on a bench source.
+const MAX_SOURCE_BYTES: u64 = 262144;
+const JSON_FLAG: Str = "--json";
+const JSON_ERROR_PREFIX: Str = "{\"error\":";
+const JSON_ERROR_SUFFIX: Str = ",\"schema\":\"vesper.bench/1\",\"status\":\"error\"}\n";
+const NOT_REGULAR: Str = ": expected a regular source file without final symlinks";
+const TOO_LARGE: Str = "bench source exceeds 256 KiB";
+const NOT_UTF8: Str = "bench source must be UTF-8";
+const BASELINE_LABEL: Str = "baseline ";
+const CANDIDATE_LABEL: Str = "candidate ";
+const SEPARATOR: Str = ": ";
+const UNMEASURED: Str = "the Vesper port of bench does not measure yet (#7828)";
+const SOURCE_CHANGED: Str = "source changed while preparing the same-file comparison";
+// The numbers of the two compilations' temporary files.
+const BASELINE_NUMBER: u64 = 0;
+const CANDIDATE_NUMBER: u64 = 1;
+
+fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+// `read_source` before its errors are caught: a bounded regular UTF-8 file,
+// never through a final symbolic link.
+fn read_checked(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    let meta = symlink_metadata_path(in path);
+    if meta.kind != kind_file() {
+        error.extend(in path);
+        put(inout error, in NOT_REGULAR);
+        return false;
+    }
+    let opened = read_nofollow_limit(in path, wrapping_add(MAX_SOURCE_BYTES, 1));
+    if !opened.id.regular {
+        error.extend(in path);
+        put(inout error, in NOT_REGULAR);
+        return false;
+    }
+    if opened.id.size > MAX_SOURCE_BYTES || opened.bytes.len() > MAX_SOURCE_BYTES {
+        put(inout error, in TOO_LARGE);
+        return false;
+    }
+    let mut detail: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if utf8_error(in opened.bytes.as_slice(), inout detail) {
+        put(inout error, in NOT_UTF8);
+        return false;
+    }
+    source.extend(in opened.bytes.as_slice());
+    true
+}
+
+// `read_checked` with an I/O error handed back instead of raised.
+fn read_guarded(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+    inout good: bool
+) -> Option[IoError] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        good = read_checked(in path, inout source, inout error);
+        let none: Option[IoError] = Option::None;
+        none
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    }
+}
+
+// `read_source`: the text of the Rust tool's errors, an I/O error as the
+// operating system words it.
+pub fn read_source(
+    in path: Slice[u8],
+    inout source: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> bool eff [Ffi[StdFs]] {
+    let mut good = false;
+    match read_guarded(in path, inout source, inout error, inout good) {
+        Option::Some(e) => {
+            let text = error_text(e);
+            error.extend(in text.as_slice());
+            return false;
+        },
+        Option::None => (),
+    }
+    good
+}
+
+fn wants_json(in args: Arguments) -> bool {
+    for i in 0..argument_count(in args) {
+        let arg = argument(in args, i);
+        if same(in arg.as_slice(), in JSON_FLAG.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// `<arm> <path>: <error>`, how the Rust tool names a failure of the baseline
+// or candidate arm.
+fn label_arm(in arm: Str, in path: Slice[u8], inout error: ChunkSeq[u8]) {
+    let mut labelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout labelled, in arm);
+    labelled.extend(in path);
+    put(inout labelled, in SEPARATOR);
+    labelled.extend(in error.as_slice());
+    error = labelled;
+}
+
+// The compiler's answer for one arm, its kernel library checked and named as
+// the Rust tool names a failure of that arm.
+fn compile_arm(
+    in label: Str,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    o: Options,
+    number: u64,
+    inout error: ChunkSeq[u8]
+) -> Option[Compiled] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let steps = if o.deterministic {
+        Option::Some(step_repetitions(o.epochs))
+    } else {
+        Option::None
+    };
+    let asked = o.asm || o.expect_vectorized;
+    match compile(in source, in entry, steps, asked, number, inout error) {
+        Option::Some(compiled) => {
+            match image_of(in compiled, inout error) {
+                Option::Some(_) => Option::Some(compiled),
+                Option::None => {
+                    discard_image(in compiled);
+                    label_arm(in label, in path, inout error);
+                    Option::None
+                },
+            }
+        },
+        Option::None => {
+            label_arm(in label, in path, inout error);
+            Option::None
+        },
+    }
+}
+
+// Whether the Vesper port measures this run: the Instant clock alone, with
+// no observer and no layout child.
+fn timed_only(in o: Options) -> bool {
+    !o.expect_zero_alloc && o.events.len() == 0
+}
+
+// The timed arms: both kernels measured with the Instant clock and the
+// report (`measure`). The report comes first, then the gate's failure.
+fn timed(
+    in o: Options,
+    in base: Compiled,
+    in cand: Compiled,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[StdEnv], Ffi[PerfSys]] {
+    let mut outcome = outcome_new();
+    let ran = if o.has_layout_run {
+        measure_laid_out(
+            in o,
+            in base,
+            in cand,
+            in o.baseline.as_slice(),
+            inout outcome,
+            inout error
+        )
+    } else {
+        measure_arms(in o, in base, in cand, in o.baseline.as_slice(), inout outcome, inout error)
+    };
+    match ran {
+        Timed::TimedDone => (),
+        Timed::BaselineNotLoaded => {
+            label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
+            return EXIT_FAILED;
+        },
+        Timed::CandidateNotLoaded => {
+            label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+            return EXIT_FAILED;
+        },
+        Timed::TimedFailed => return EXIT_FAILED,
+        Timed::ObservedNotPorted => {
+            put(inout error, in UNMEASURED);
+            return EXIT_FAILED;
+        },
+    }
+    if json {
+        r#out.extend(in outcome.data.as_slice());
+        put(inout r#out, in "\n");
+    } else {
+        r#out.extend(in outcome.text.as_slice());
+    }
+    if outcome.has_failure {
+        error.extend(in outcome.failure.as_slice());
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
+// `--randomize-layout`: the children measure, this process only compares.
+fn layouts(
+    in o: Options,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut outcome = outcome_new();
+    if !layout_parent(in o, inout outcome, inout error) {
+        return EXIT_FAILED;
+    }
+    if json {
+        r#out.extend(in outcome.data.as_slice());
+        put(inout r#out, in "\n");
+    } else {
+        r#out.extend(in outcome.text.as_slice());
+    }
+    if outcome.has_failure {
+        error.extend(in outcome.failure.as_slice());
+        return EXIT_FAILED;
+    }
+    EXIT_OK
+}
+
+// What `run` does after the options are good.
+fn execute(
+    in o: Options,
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+    if o.has_layouts {
+        return layouts(in o, json, inout r#out, inout error);
+    }
+    let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_source(in o.baseline.as_slice(), inout baseline, inout error) {
+        label_arm(in BASELINE_LABEL, in o.baseline.as_slice(), inout error);
+        return EXIT_FAILED;
+    }
+    let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    if !read_source(in o.path.as_slice(), inout candidate, inout error) {
+        label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+        return EXIT_FAILED;
+    }
+    if !timed_only(in o) && !o.deterministic
+        || o.deterministic && (o.asm || o.expect_vectorized)
+        || o.has_compare
+    {
+        put(inout error, in UNMEASURED);
+        return EXIT_FAILED;
+    }
+    let base = match compile_arm(
+        in BASELINE_LABEL,
+        in o.baseline.as_slice(),
+        in baseline.as_slice(),
+        in o.baseline_entry.as_slice(),
+        o,
+        BASELINE_NUMBER,
+        inout error
+    ) {
+        Option::Some(c) => c,
+        Option::None => return EXIT_FAILED,
+    };
+    let cand = match compile_arm(
+        in CANDIDATE_LABEL,
+        in o.path.as_slice(),
+        in candidate.as_slice(),
+        in o.entry.as_slice(),
+        o,
+        CANDIDATE_NUMBER,
+        inout error
+    ) {
+        Option::Some(c) => c,
+        Option::None => {
+            discard_image(in base);
+            return EXIT_FAILED;
+        },
+    };
+    if same(in o.path.as_slice(), in o.baseline.as_slice())
+        && !same(in base.source_id.as_slice(), in cand.source_id.as_slice())
+    {
+        discard_image(in base);
+        discard_image(in cand);
+        put(inout error, in SOURCE_CHANGED);
+        return EXIT_FAILED;
+    }
+    let status = if o.deterministic {
+        deterministic(in o, in base, in cand, json, inout r#out, inout error)
+    } else {
+        timed(in o, in base, in cand, json, inout r#out, inout error)
+    };
+    discard_image(in base);
+    discard_image(in cand);
+    status
+}
+
+// Run the tool: what it printed and the error text, with the status.
+pub fn run(
+    in args: Arguments,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8]
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+    let mut o = options_new();
+    let parsed = parse(in args, inout o, inout error);
+    if parsed == Parse::Help {
+        put(inout r#out, in BENCH_HELP);
+        return EXIT_OK;
+    }
+    if parsed == Parse::Failed {
+        return EXIT_FAILED;
+    }
+    execute(in o, wants_json(in args), inout r#out, inout error)
+}
+
+// What `main` does: run, print what the tool printed and, as the Rust tool
+// does under `--json`, a report of the failure, then the error as
+// `vesper: <error>`.
+pub fn tool_main() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[BenchImage]] {
+    let args = arguments();
+    let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let mut error: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let status = run(in args, inout r#out, inout error);
+    // A gate failure comes with its report; a failure before the report is
+    // the JSON error document.
+    if status == EXIT_FAILED && r#out.len() == 0 && wants_json(in args) {
+        put(inout r#out, in JSON_ERROR_PREFIX);
+        json_string(inout r#out, in error.as_slice());
+        put(inout r#out, in JSON_ERROR_SUFFIX);
+    }
+    if r#out.len() != 0 {
+        if !print(in r#out.as_slice()) {
+            return EXIT_FAILED;
+        }
+    }
+    if status == EXIT_FAILED {
+        report_error(in error.as_slice());
+    }
+    status
+}
