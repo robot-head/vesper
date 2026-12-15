@@ -71,14 +71,57 @@ fn open_call(settings: &[u8]) -> Call {
     call
 }
 
+const WAIT_ADMISSION: u64 = 15;
+const STATUS_TIMEOUT: u64 = 14;
+const RESERVED: u64 = 0;
+const CLOSED: u64 = 1;
+const FULL: u64 = 2;
+const TIMEOUT_NS: u64 = 100;
+
+#[test]
+fn service_routing_and_unary_cardinality() {
+    use beacon_grpc::Service;
+    use vesper_beacon_arrow::grpc::{ARROW_METRICS_PATH, ARROW_TRACES_PATH};
+    const BAD_STATE: u64 = 1;
+    for (path, expected, unary) in [
+        (OTLP_LOGS_PATH, Service::ExportLogs, true),
+        (OTLP_TRACES_PATH, Service::ExportTraces, true),
+        (OTLP_METRICS_PATH, Service::ExportMetrics, true),
+        (ARROW_LOGS_PATH, Service::ArrowLogs, false),
+        (ARROW_METRICS_PATH, Service::ArrowMetrics, false),
+        (ARROW_TRACES_PATH, Service::ArrowTraces, false),
+        ("/unknown", Service::UnknownService, false),
+    ] {
+        for count in 0..=2 {
+            let mut client = Call::new(MAX_MESSAGE);
+            let mut server = Call::listen(MAX_MESSAGE);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert_eq!(client.feed(&server.drain()), OK);
+            assert_eq!(client.start(HOST.as_bytes(), path.as_bytes()), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            assert_eq!(server.service(), expected);
+            assert_eq!(server.unary(RESERVED, 0, TIMEOUT_NS), BAD_STATE);
+            for _ in 0..count {
+                assert_eq!(client.send(b"", false), OK);
+                assert_eq!(server.feed(&client.drain()), OK);
+                assert!(server.next());
+            }
+            assert_eq!(client.half_close(), OK);
+            assert_eq!(server.feed(&client.drain()), OK);
+            let result = if !unary {
+                BAD_STATE
+            } else if count != 1 {
+                BAD_MESSAGE
+            } else {
+                OK
+            };
+            assert_eq!(server.unary(RESERVED, 0, TIMEOUT_NS), result);
+        }
+    }
+}
+
 #[test]
 fn otap_admission_matches_receiver_statuses_and_deadlines() {
-    const WAIT_ADMISSION: u64 = 15;
-    const STATUS_TIMEOUT: u64 = 14;
-    const RESERVED: u64 = 0;
-    const CLOSED: u64 = 1;
-    const FULL: u64 = 2;
-    const TIMEOUT_NS: u64 = 100;
     let mut client = Call::new(MAX_MESSAGE);
     let mut server = Call::listen(MAX_MESSAGE);
     assert_eq!(server.feed(&client.drain()), OK);
@@ -870,8 +913,9 @@ async fn receive_exports(
         };
         tls.write_all(&call.drain()).unwrap();
         let mut buf = [0u8; READ_FRAGMENT as usize];
-        for nonempty in [false, true] {
-            if nonempty {
+        for (index, queue) in [RESERVED, RESERVED, FULL, CLOSED].into_iter().enumerate() {
+            let nonempty = index == 1;
+            if index != 0 {
                 assert_eq!(call.reopen(), OK);
             }
             while !call.as_ref().reader().ended() {
@@ -899,11 +943,20 @@ async fn receive_exports(
             assert_eq!(parsed.write().unwrap(), message.as_slice());
             assert!(!call.next());
             assert_eq!(call.compression(name.as_bytes()), OK);
-            assert_eq!(call.reply(), OK);
-            assert_eq!(call.send(b"", false), OK);
+            assert_eq!(call.service(), beacon_grpc::Service::ExportLogs);
+            if queue == FULL {
+                assert_eq!(
+                    call.unary(queue, TIMEOUT_NS - 1, TIMEOUT_NS),
+                    WAIT_ADMISSION
+                );
+                assert!(call.drain().is_empty());
+            }
+            assert_eq!(call.unary(queue, TIMEOUT_NS, TIMEOUT_NS), OK);
             tls.write_all(&call.drain()).unwrap();
-            assert_eq!(call.finish(OK), OK);
-            tls.write_all(&call.drain()).unwrap();
+            if queue == RESERVED {
+                assert_eq!(call.finish(OK), OK);
+                tls.write_all(&call.drain()).unwrap();
+            }
         }
         tls.conn.send_close_notify();
         tls.flush().unwrap();
@@ -932,6 +985,20 @@ async fn receive_exports(
             .await
             .unwrap()
             .unwrap();
+    }
+    for (code, reason) in [(8, "receiver queue full"), (14, "receiver closed")] {
+        let error = tokio::time::timeout(
+            IO_TIMEOUT,
+            client.export_logs(ExportLogsServiceRequest::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let vesper_beacon_arrow::grpc::GrpcError::Status(status) = error else {
+            panic!("unexpected queue error {error:?}");
+        };
+        assert_eq!(status.code() as i32, code);
+        assert_eq!(status.message(), reason);
     }
     server.await.unwrap();
 }

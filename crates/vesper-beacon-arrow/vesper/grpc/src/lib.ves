@@ -192,6 +192,8 @@ const ACCEPTED: i64 = 0;
 const INVALID_ARGUMENT: i64 = 3;
 const RESOURCE_EXHAUSTED: i64 = 8;
 const UNAVAILABLE: i64 = 14;
+const EMPTY: Str = "";
+const MESSAGE_NAME: Str = "\x00\x0cgrpc-message";
 const CLOSED_MESSAGE: Str = "receiver closed";
 const FULL_MESSAGE: Str = "receiver queue full";
 
@@ -218,6 +220,7 @@ pub struct Call {
     cursor: u64,
     checked: u64,
     has_message: bool,
+    delivered: u64,
     consumed: u64,
     unsent: ChunkSeq[u8],
     offset: u64,
@@ -296,6 +299,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         cursor: 0,
         checked: 0,
         has_message: false,
+        delivered: 0,
         consumed: 0,
         unsent: ChunkSeq::new[u8](),
         offset: 0,
@@ -449,6 +453,7 @@ pub fn call_reopen(
         control,
         message,
         has_message,
+        delivered,
         credit,
         initial,
         response,
@@ -497,6 +502,7 @@ pub fn call_reopen(
     c.half_closed = false;
     c.response = false;
     c.reply_started = false;
+    c.delivered = 0;
     c.route.clear();
     c.outbound = IDENTITY;
     c.inbound = IDENTITY;
@@ -1148,8 +1154,89 @@ pub fn call_reply(
     OK
 }
 
+pub copy enum Service {
+    UnknownService,
+    ExportTraces,
+    ExportMetrics,
+    ExportLogs,
+    ArrowTraces,
+    ArrowMetrics,
+    ArrowLogs
+}
+
+const OTLP_TRACES_PATH: Str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const OTLP_METRICS_PATH: Str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+const OTLP_LOGS_PATH: Str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+const ARROW_TRACES_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowTracesService/ArrowTraces";
+const ARROW_METRICS_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowMetricsService/ArrowMetrics";
+const ARROW_LOGS_PATH: Str = "/opentelemetry.proto.experimental.arrow.v1.ArrowLogsService/ArrowLogs";
+
+pub fn call_service(in c: Call) -> Service {
+    if same(in c.route.as_slice(), in OTLP_TRACES_PATH.as_bytes()) {
+        return Service::ExportTraces;
+    }
+    if same(in c.route.as_slice(), in OTLP_METRICS_PATH.as_bytes()) {
+        return Service::ExportMetrics;
+    }
+    if same(in c.route.as_slice(), in OTLP_LOGS_PATH.as_bytes()) {
+        return Service::ExportLogs;
+    }
+    if same(in c.route.as_slice(), in ARROW_TRACES_PATH.as_bytes()) {
+        return Service::ArrowTraces;
+    }
+    if same(in c.route.as_slice(), in ARROW_METRICS_PATH.as_bytes()) {
+        return Service::ArrowMetrics;
+    }
+    if same(in c.route.as_slice(), in ARROW_LOGS_PATH.as_bytes()) {
+        return Service::ArrowLogs;
+    }
+    Service::UnknownService
+}
+
+// The host decodes and reserves space for exactly one unary export.
+// On acceptance drain the empty protobuf reply before finishing with OK.
+// Rejections carry a terminal gRPC status without a response message.
+pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: u64) -> u64 {
+    if !c.server || !c.reader.ended || c.reply_started || c.error != OK {
+        return BAD_STATE;
+    }
+    let service = call_service(in c);
+    if service != Service::ExportLogs
+        && service != Service::ExportMetrics
+        && service != Service::ExportTraces
+    {
+        return BAD_STATE;
+    }
+    if c.delivered != 1 || !c.body.is_empty() {
+        return BAD_MESSAGE;
+    }
+    if queue_state == FULL && elapsed_ns < timeout_ns {
+        return WAIT_ADMISSION;
+    }
+    if queue_state != RESERVED && queue_state != CLOSED && queue_state != FULL {
+        return BAD_STATE;
+    }
+    let result = call_reply(inout c);
+    if result != OK {
+        return result;
+    }
+    if queue_state == RESERVED {
+        return call_send(inout c, in EMPTY.as_bytes(), false);
+    }
+    if queue_state == CLOSED {
+        return finish(inout c, wrapping_u64(UNAVAILABLE), in CLOSED_MESSAGE.as_bytes());
+    }
+    finish(inout c, wrapping_u64(RESOURCE_EXHAUSTED), in FULL_MESSAGE.as_bytes())
+}
+
 // Trailers follow the final DATA fragment even when flow control stalls.
-pub fn call_finish(
+pub fn call_finish(inout c: Call, status: u64) -> u64 {
+    finish(inout c, status, in EMPTY.as_bytes())
+}
+
+// Only fixed, short ASCII queue errors are passed here. They need no
+// percent escaping and their HPACK string lengths fit a single byte.
+fn finish(
     inout c.{
         server,
         error,
@@ -1162,7 +1249,8 @@ pub fn call_finish(
         reset_table,
         status
     }: Call,
-    status: u64
+    status: u64,
+    in reason: Slice[u8]
 ) -> u64 {
     if !c.server || c.error != OK || !c.reply_started || c.half_closed || status > MAX_STATUS {
         return BAD_STATE;
@@ -1172,7 +1260,12 @@ pub fn call_finish(
     }
     let digits: u64 = if status < BASE { 1 } else { STATUS_DIGITS };
     let update: u64 = if c.reset_table { 1 } else { 0 };
-    let length = STATUS_NAME.len() +% 1 +% digits +% update;
+    let extra: u64 = if reason.is_empty() {
+        0
+    } else {
+        MESSAGE_NAME.len() +% 1 +% reason.len()
+    };
+    let length = STATUS_NAME.len() +% 1 +% digits +% update +% extra;
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
@@ -1190,6 +1283,10 @@ pub fn call_finish(
         c.control.push(ZERO +% wrapping_u8(status / BASE));
     }
     c.control.push(ZERO +% wrapping_u8(status % BASE));
+    if !reason.is_empty() {
+        c.control.extend(in MESSAGE_NAME.as_bytes());
+        literal(inout c.control, in reason);
+    }
     c.status = status;
     c.half_closed = true;
     OK
@@ -1478,7 +1575,17 @@ pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 {
 }
 
 pub fn call_next(
-    inout c.{message, has_message, error, body, cursor, max_message, checked, inbound}: Call
+    inout c.{
+        message,
+        has_message,
+        delivered,
+        error,
+        body,
+        cursor,
+        max_message,
+        checked,
+        inbound
+    }: Call
 ) -> bool {
     c.message.clear();
     c.has_message = false;
@@ -1510,6 +1617,7 @@ pub fn call_next(
         c.message.extend(in c.body[start..end]);
     }
     c.has_message = true;
+    c.delivered = c.delivered +% 1;
     c.cursor = end;
     if c.cursor == c.body.len() {
         c.body.clear();
