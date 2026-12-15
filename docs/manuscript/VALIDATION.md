@@ -758,6 +758,16 @@ aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
 
+## Chapter 1 Forge gate metadata and collections (#7802)
+
+**Owner review requested** for the gate metadata description, evidence matrix, gap 22 and this record.
+
+Use the definition search commands below. Aspect checked host field reads and collection calls, rejecting changes to origin and authority indices, macro versions and result collection. The generated source matched the graph fault run. Lean 4.35.0 compiled the full proof and three kernel replay requests checked all 357 Forge theorems and the declared dependencies. Only `propext`, `Classical.choice` and `Quot.sound` occurred.
+
+`host_report` now proves the relevant index bounds throughout the traversal. `host_events` resolves the records, including authority witnesses, graph faults, denials and stamps. `decoded_gate` proves the rejection or audit result, exact membership, deduplication, final-value selection for stamp keys and order of both audit lists. It uses registry version projections, one token per operation, the note directory, lawful key orders and the earlier host gate assumptions including declarations. Session, schema and graph version passthrough, Rust compilation, native calling conventions and correspondence with the executing component are separate obligations.
+
+The queue build passed all 37 authority tests. Two nested expansions of the same caller produced one missing-ceiling violation. With a ceiling present they kept distinct expansion stamps, including a maximum version, and the inner origin survived audit decoding. Rust formatting and the Clippy driver passed.
+
 ## Chapter 1 Forge gate report cursor (#7802)
 
 **Owner review requested** for the gate cursor description, evidence matrix, gap 22 and this record.
