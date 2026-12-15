@@ -10,7 +10,7 @@ use self::flat::{
 use self::schema::{Column, Layout, Type, empty, dictionary, schema};
 use self::plan::{Payload, otap_schema};
 use @vesper/beacon-arrow::scalars::payload_signal;
-use @vesper/beacon-arrow::otap_quasi_decode;
+use @vesper/beacon-arrow::{otap_delta_decode, otap_quasi_decode};
 use self::columns::{Dictionaries, dictionaries, assemble};
 use @vesper/beacon-arrow::ipc::{message, write_framed, framed_len, write_eos};
 use @vesper/beacon-arrow::ipc_read::{
@@ -695,6 +695,7 @@ const PARENT_OK: u64 = 0;
 const PARENT_SHAPE: u64 = 1;
 const PARENT_DANGLING: u64 = 2;
 const PARENT_BUDGET: u64 = 3;
+const PARENT_OVERFLOW: u64 = 4;
 
 fn parent_order(in ids: Slice[u32]) -> ChunkSeq[u64] {
     let mut order = ChunkSeq::with_capacity[u64](ids.len());
@@ -811,6 +812,106 @@ pub fn parent_groups(
     rows = children;
     ranges = spans;
     budget = remaining;
+    PARENT_OK
+}
+
+// A null primary ID neither claims group zero nor advances the delta base.
+// Keep a span for every input row, including rows without related data.
+pub fn related_rows(
+    width: u64,
+    plain: bool,
+    in lengths: Slice[i64],
+    in cells: Slice[u8],
+    in parents: Slice[u32],
+    in weights: Slice[u64],
+    inout budget: u64,
+    inout rows: ChunkSeq[u64],
+    inout ranges: ChunkSeq[u64]
+) -> u64 {
+    rows.clear();
+    ranges.clear();
+    if (width != SHORT && width != WORD)
+        || lengths.len() > MAX_ROWS
+        || cells.len() > lengths.len() *% width
+    {
+        return PARENT_SHAPE;
+    }
+    let mut raw = ChunkSeq::with_capacity[u8](lengths.len() *% WORD);
+    let mut valid = ChunkSeq::with_capacity[u8](lengths.len());
+    let mut at: u64 = 0;
+    for size in lengths {
+        if size == -1 {
+            continue;
+        }
+        if wrapping_u64(size) != width || width > cells.len() -% at {
+            return PARENT_SHAPE;
+        }
+        raw.extend(in cells[at..at +% width]);
+        for j in width..WORD {
+            raw.push(0);
+        }
+        valid.push(1);
+        at = at +% width;
+    }
+    if at != cells.len() {
+        return PARENT_SHAPE;
+    }
+    let mut decoded = ChunkSeq::new[u8]();
+    if !plain {
+        decoded.resize(raw.len(), 0);
+        let max_id = if width == WORD { ID32_MAX } else { ID16_MAX };
+        if otap_delta_decode(
+            in raw.as_slice(),
+            in valid.as_slice(),
+            max_id,
+            inout decoded.as_slice_mut()
+        )
+            != 0
+        {
+            return PARENT_OVERFLOW;
+        }
+    }
+    let mut claims = ChunkSeq::with_capacity[u32](valid.len());
+    let ok = handle Fail[Error] in {
+        for i in 0..valid.len() {
+            let id = if plain {
+                read(in raw.as_slice(), i *% WORD, WORD)
+            } else {
+                read(in decoded.as_slice(), i *% WORD, WORD)
+            };
+            claims.push(wrapping_u32(id));
+        }
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return PARENT_SHAPE;
+    }
+    let mut spans = ChunkSeq::new[u64]();
+    let status = parent_groups(
+        in parents,
+        in weights,
+        in claims.as_slice(),
+        inout budget,
+        inout rows,
+        inout spans
+    );
+    if status != PARENT_OK {
+        return status;
+    }
+    let mut index: u64 = 0;
+    for size in lengths {
+        if size == -1 {
+            ranges.push(0);
+            ranges.push(0);
+        } else {
+            ranges.push(spans.try_get(index).unwrap_or(0));
+            ranges.push(spans.try_get(index +% 1).unwrap_or(0));
+            index = index +% PAIR;
+        }
+    }
     PARENT_OK
 }
 
