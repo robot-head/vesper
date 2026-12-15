@@ -42,6 +42,9 @@ mod entropy_binding;
 #[cfg_attr(not(feature = "vesper-port"), allow(dead_code))]
 #[path = "port/types.rs"]
 mod port_types;
+#[cfg(feature = "vesper-port")]
+#[path = "port/snapshot.rs"]
+mod snapshot_port;
 
 /// Which implementation the ported modules other than the virtqueue walks
 /// run (those are Vesper in every build).
@@ -157,6 +160,16 @@ pub struct PageRange {
 }
 impl PageRange {
     pub fn new(start: u64, len: u64) -> Result<Self, Error> {
+        #[cfg(feature = "vesper-port")]
+        {
+            let end = binding::snapshot_end(start, len)?;
+            Ok(Self { start, end })
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        Self::rust_new(start, len)
+    }
+
+    fn rust_new(start: u64, len: u64) -> Result<Self, Error> {
         if len == 0 {
             return Err(Error::EmptyRange);
         }
@@ -215,6 +228,7 @@ impl Limits {
     const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_PAIR_CHECKS: usize = 8_388_608;
 
+    #[cfg(any(test, not(feature = "vesper-port")))]
     fn validate(self) -> Result<(), Error> {
         if self.slots == 0
             || self.slots > Self::MAX_SLOTS
@@ -243,7 +257,7 @@ pub struct CasPage {
 impl CasPage {
     fn validate(self, limit: u64) -> Result<(), Error> {
         validate_blob(self.object, self.object_len, limit)?;
-        let range = PageRange::new(self.offset, PAGE_SIZE_4K)?;
+        let range = PageRange::rust_new(self.offset, PAGE_SIZE_4K)?;
         if range.end > self.object_len {
             return Err(Error::InvalidPageRange);
         }
@@ -311,10 +325,49 @@ struct ValidatedSlot {
 #[derive(Debug)]
 pub struct SnapshotMap {
     slots: Vec<ValidatedSlot>,
+    #[cfg(feature = "vesper-port")]
+    lookup: Vec<u64>,
     limits: Limits,
 }
 impl SnapshotMap {
     pub fn validate(input: &[SlotSnapshot], limits: Limits) -> Result<Self, Error> {
+        #[cfg(feature = "vesper-port")]
+        {
+            snapshot_port::validate(input, limits)?;
+            let mut slots = Vec::with_capacity(input.len());
+            for entry in input {
+                let slot = entry.slot;
+                slots.push(ValidatedSlot {
+                    slot,
+                    guest: PageRange::new(slot.guest_start, slot.byte_len)?,
+                    host: PageRange::new(slot.host_virtual_start, slot.byte_len)?,
+                    pages: entry.pages.clone(),
+                });
+            }
+            // snapshot_locate accepts four words per validated slot.
+            let lookup = slots
+                .iter()
+                .flat_map(|s| {
+                    [
+                        s.slot.vm_id,
+                        u64::from(s.slot.slot_id),
+                        s.guest.start(),
+                        s.guest.end(),
+                    ]
+                })
+                .collect();
+            Ok(Self {
+                slots,
+                lookup,
+                limits,
+            })
+        }
+        #[cfg(not(feature = "vesper-port"))]
+        Self::rust_validate(input, limits).map(|slots| Self { slots, limits })
+    }
+
+    #[cfg(any(test, not(feature = "vesper-port")))]
+    fn rust_validate(input: &[SlotSnapshot], limits: Limits) -> Result<Vec<ValidatedSlot>, Error> {
         limits.validate()?;
         if input.is_empty() {
             return Err(Error::EmptyLayout);
@@ -335,8 +388,8 @@ impl SnapshotMap {
         let mut total_bytes = 0u64;
         for entry in input {
             let s = entry.slot;
-            PageRange::new(s.guest_start, s.byte_len)?;
-            PageRange::new(s.host_virtual_start, s.byte_len)?;
+            PageRange::rust_new(s.guest_start, s.byte_len)?;
+            PageRange::rust_new(s.host_virtual_start, s.byte_len)?;
             total_bytes = total_bytes.checked_add(s.byte_len).ok_or(Error::Overflow)?;
             let count = usize::try_from(s.byte_len / PAGE_SIZE_4K).map_err(|_| Error::Budget)?;
             total_pages = total_pages.checked_add(count).ok_or(Error::Overflow)?;
@@ -353,7 +406,7 @@ impl SnapshotMap {
             } = s.permission
             {
                 validate_blob(object, object_len, limits.blob_bytes)?;
-                if PageRange::new(offset, s.byte_len)?.end > object_len {
+                if PageRange::rust_new(offset, s.byte_len)?.end > object_len {
                     return Err(Error::InvalidPageRange);
                 }
             }
@@ -389,8 +442,8 @@ impl SnapshotMap {
         let mut slots: Vec<ValidatedSlot> = Vec::with_capacity(input.len());
         for entry in input {
             let s = entry.slot;
-            let guest = PageRange::new(s.guest_start, s.byte_len)?;
-            let host = PageRange::new(s.host_virtual_start, s.byte_len)?;
+            let guest = PageRange::rust_new(s.guest_start, s.byte_len)?;
+            let host = PageRange::rust_new(s.host_virtual_start, s.byte_len)?;
             for other in &slots {
                 if s.vm_id == other.slot.vm_id {
                     if s.slot_id == other.slot.slot_id {
@@ -418,7 +471,7 @@ impl SnapshotMap {
                 pages: entry.pages.clone(),
             });
         }
-        Ok(Self { slots, limits })
+        Ok(slots)
     }
 
     pub fn slot_count(&self) -> usize {
@@ -433,14 +486,20 @@ impl SnapshotMap {
         vm_id: u64,
         fault_gpa: u64,
     ) -> Result<ResolvedPage, Error> {
-        let slot = self
-            .slots
-            .iter()
-            .find(|s| s.slot.vm_id == vm_id && s.guest.contains(fault_gpa))
-            .ok_or(Error::UnknownFault)?;
-        let index = usize::try_from((fault_gpa - slot.guest.start) / PAGE_SIZE_4K)
-            .map_err(|_| Error::Overflow)?;
-        let page_gpa = fault_gpa - fault_gpa % PAGE_SIZE_4K;
+        #[cfg(feature = "vesper-port")]
+        let (slot, index, page_gpa) =
+            self.locate(vm_id, port_types::SnapshotQuery::Fault(fault_gpa))?;
+        #[cfg(not(feature = "vesper-port"))]
+        let (slot, index, page_gpa) = {
+            let slot = self
+                .slots
+                .iter()
+                .find(|s| s.slot.vm_id == vm_id && s.guest.contains(fault_gpa))
+                .ok_or(Error::UnknownFault)?;
+            let index = usize::try_from((fault_gpa - slot.guest.start) / PAGE_SIZE_4K)
+                .map_err(|_| Error::Overflow)?;
+            (slot, index, fault_gpa - fault_gpa % PAGE_SIZE_4K)
+        };
         let (action, bytes) = match slot.pages.get(index).ok_or(Error::IncompleteMappings)? {
             PageMapping::Zero => (UffdPageAction::ZeroPage4K, Box::new([0; PAGE_BYTES])),
             PageMapping::ReadOnlyCas(p) => (

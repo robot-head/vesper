@@ -83,6 +83,10 @@ LOOM_CRATES = {
             directory = "vesper/net",
         ),
         struct(
+            name = "snapshot_package",
+            directory = "vesper/snapshot",
+        ),
+        struct(
             name = "virtqueue_package",
             directory = "vesper/virtqueue",
         ),

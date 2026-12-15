@@ -394,3 +394,86 @@ pub(crate) struct BlkStats {
     pub q6: u64,
     pub q7: u64,
 }
+
+// Bounded snapshot metadata. Every digest word crosses the ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotFault {
+    Budget,
+    EmptyLayout,
+    EmptyRange,
+    Unaligned,
+    Overflow,
+    DuplicateSlot,
+    GuestOverlap,
+    HostOverlap,
+    IncompleteMappings,
+    InvalidIdentity,
+    InvalidPageRange,
+    PermissionMismatch,
+    UnknownFault,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotBlob {
+    pub(crate) artifact_blob: bool,
+    pub(crate) length: u64,
+    pub(crate) offset: u64,
+    pub(crate) digest0: u64,
+    pub(crate) digest1: u64,
+    pub(crate) digest2: u64,
+    pub(crate) digest3: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotLimits {
+    pub(crate) slots: u64,
+    pub(crate) pages: u64,
+    pub(crate) guest_bytes: u64,
+    pub(crate) blob_bytes: u64,
+    pub(crate) pair_checks: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotSlot {
+    pub(crate) vm_id: u64,
+    pub(crate) slot_id: u32,
+    pub(crate) guest: u64,
+    pub(crate) host: u64,
+    pub(crate) length: u64,
+    pub(crate) pages: u64,
+    pub(crate) shared: Option<SnapshotBlob>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotPage {
+    Zero,
+    PrivateCow(SnapshotBlob),
+    ReadOnly(SnapshotBlob),
+}
+
+#[cfg(feature = "vesper-port")]
+impl From<SnapshotFault> for crate::Error {
+    fn from(fault: SnapshotFault) -> Self {
+        match fault {
+            SnapshotFault::Budget => Self::Budget,
+            SnapshotFault::EmptyLayout => Self::EmptyLayout,
+            SnapshotFault::EmptyRange => Self::EmptyRange,
+            SnapshotFault::Unaligned => Self::Unaligned,
+            SnapshotFault::Overflow => Self::Overflow,
+            SnapshotFault::DuplicateSlot => Self::DuplicateSlot,
+            SnapshotFault::GuestOverlap => Self::GuestOverlap,
+            SnapshotFault::HostOverlap => Self::HostOverlap,
+            SnapshotFault::IncompleteMappings => Self::IncompleteMappings,
+            SnapshotFault::InvalidIdentity => Self::InvalidIdentity,
+            SnapshotFault::InvalidPageRange => Self::InvalidPageRange,
+            SnapshotFault::PermissionMismatch => Self::PermissionMismatch,
+            SnapshotFault::UnknownFault => Self::UnknownFault,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotQuery {
+    SlotId(u32),
+    Fault(u64),
+}

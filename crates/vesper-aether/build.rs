@@ -21,6 +21,7 @@ const PARTS: &[&str] = &[
     "src/vmgenid",
     "mmio/src/lib",
     "src/fork",
+    "snapshot/src/lib",
 ];
 
 fn main() {
@@ -137,6 +138,11 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     (
         "|| (driver_features & MMIO_VIRTIO_F_VERSION_1) != MMIO_VIRTIO_F_VERSION_1",
         "|| false",
+    ),
+    // snapshot: touching ranges count as overlapping.
+    (
+        "start < prior +% prior_length",
+        "start <= prior +% prior_length",
     ),
     // fork: accepts trailing bytes in VmGenIdWire::decode.
     (
