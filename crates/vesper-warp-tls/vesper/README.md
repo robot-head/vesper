@@ -201,6 +201,13 @@ application. Use the reliable Prism adapter for HTTP/3.
   batch lasts until the next receive or timeout. The report counts
   packets tracked by recovery. The socket owner maintains descriptor
   ownership and completion separately.
+* The default send key budget is 4,194,304 packets. Use
+  `raw_set_key_interval` to change it. A queued STREAM or probe can
+  start an update once the peer has acknowledged this generation.
+  `raw_update_keys` requests an immediate update under the same ACK
+  rule. Peer updates reset the send count. Continue polling
+  `raw_deadline` while idle so `raw_timeout` erases the previous
+  receive key when its retention window ends.
 
 For multiple streams use `Mux` in place of the single-stream path. A scheduler such as the Prism H3 adapter queues retransmittable frame payloads with `mux_offer` up to `mux_capacity`. Use `mux_open`, `mux_send` and `mux_timeout` to drive authenticated input, ACKs, loss recovery and probes. The recovery driver reuses Warp RTT and loss kernels for all three packet number spaces and applies NewReno congestion control by default.
 

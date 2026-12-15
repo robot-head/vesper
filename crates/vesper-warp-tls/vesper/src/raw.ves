@@ -3,9 +3,10 @@
 // Queue storage is released on launch. Recovery retains packet metadata
 // for congestion control and loss notification, never the application data.
 use self::mux::{
-    Mux, ConnectionPhase, mux_raw, mux_timeout, mux_deadline, mux_send, mux_unreliable, mux_open
+    Mux, ConnectionPhase, NO_DEADLINE, mux_raw, mux_timeout, mux_deadline, mux_send, mux_unreliable,
+    mux_open
 };
-use self::update::OneRtt;
+use self::update::{OneRtt, KEY_UPDATE_INTERVAL, initiate, permitted, retire};
 use self::space::{SpaceError, ack_frame, ack_sent};
 use self::params::{MAX_CID_LEN, VARINT_MAX, MAX_ACK_EXPONENT};
 use self::delivery::{ready, schedule, stats, BbrStats};
@@ -36,6 +37,7 @@ pub copy struct RawStats {
     refused_replies: u64,
     sent: u64,
     ack_only: u64,
+    key_updates: u64,
     parked: u64,
     acked: u64,
     lost: u64
@@ -45,6 +47,8 @@ pub struct RawPath {
     path: Mux,
     responder: Responder,
     exponent: u8,
+    update_interval: u64,
+    previous_deadline: u64,
     report: RawStats,
     queue: ChunkSeq[Pending],
     head: u64,
@@ -81,6 +85,7 @@ pub fn raw_new(
         refused_replies: 0,
         sent: 0,
         ack_only: 0,
+        key_updates: 0,
         parked: 0,
         acked: 0,
         lost: 0
@@ -89,6 +94,8 @@ pub fn raw_new(
         path,
         responder,
         exponent: local_exponent,
+        update_interval: KEY_UPDATE_INTERVAL,
+        previous_deadline: NO_DEADLINE,
         report,
         queue,
         head: 0,
@@ -98,7 +105,34 @@ pub fn raw_new(
 }
 
 pub fn raw_deadline(in raw: RawPath) -> u64 {
-    mux_deadline(in raw.path)
+    let next = mux_deadline(in raw.path);
+    if raw.path.life.phase == ConnectionPhase::Connected && raw.previous_deadline < next {
+        raw.previous_deadline
+    } else {
+        next
+    }
+}
+
+pub fn raw_set_key_interval(inout raw.{update_interval}: RawPath, packets: u64) {
+    raw.update_interval = packets;
+}
+
+// Raw paths begin with confirmed keys. Only ACKs for this generation
+// permit a locally initiated update. The peer may rotate first.
+pub fn raw_update_keys(
+    inout raw.{path, report}: RawPath,
+    inout keys: OneRtt
+) eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
+    initiate(inout keys, raw.path.life.phase == ConnectionPhase::Connected);
+    raw.report.key_updates = raw.report.key_updates +% 1;
+}
+
+fn retirement(in keys: OneRtt) -> u64 {
+    if keys.state.has_previous {
+        keys.state.previous_deadline
+    } else {
+        NO_DEADLINE
+    }
 }
 
 pub fn raw_stats(in raw: RawPath, now_ns: u64) -> Option[BbrStats] {
@@ -242,6 +276,7 @@ pub fn raw_open(
     Fail[FrameErr]
 ] {
     let info = mux_open(inout raw.path, inout keys, inout packet, in dcid, now_ns);
+    raw.previous_deadline = retirement(in keys);
     if raw.path.life.phase == ConnectionPhase::Connected {
         feedback(inout raw);
         let end = info.header_len +% info.payload_len;
@@ -254,8 +289,10 @@ pub fn raw_timeout(
     inout raw: RawPath,
     inout keys: OneRtt,
     now_ns: u64
-) -> TimeoutOut eff [Fail[RecoveryError]] {
+) -> TimeoutOut eff [Ffi[Crypto], Fail[RecoveryError]] {
     let result = mux_timeout(inout raw.path, inout keys, now_ns);
+    retire(inout keys, now_ns);
+    raw.previous_deadline = retirement(in keys);
     if raw.path.life.phase == ConnectionPhase::Connected {
         feedback(inout raw);
     }
@@ -281,6 +318,7 @@ pub fn raw_send(
     inout dst: Slice[u8]
 ) -> u64 eff [
     Ffi[Crypto],
+    Fail[CryptoError],
     Fail[WcErr],
     Fail[HdrErr],
     Fail[FrameErr],
@@ -290,6 +328,13 @@ pub fn raw_send(
     check_output(dcid.len(), raw.path.mtu, dst.len());
     if now_ns < raw.path.recovery.now_ns {
         Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::ClockWentBackwards });
+    }
+    if keys.sealer.issued_this_key >= raw.update_interval
+        && raw.path.life.phase == ConnectionPhase::Connected
+        && (raw.queued != 0 || raw.path.probes != 0)
+        && permitted(in keys, true)
+    {
+        raw_update_keys(inout raw, inout keys);
     }
     if raw.queued != 0
         && raw.path.probes == 0
