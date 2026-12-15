@@ -13,14 +13,16 @@ use self::host::{Store, store, floor, log, LOG, FLOOR};
 use self::validate::{Instruction, Program, validate};
 use self::blob::{invoke, result_type};
 use self::ops::{
-    TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR, BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET,
-    SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64, F32_CONST, F64_CONST, is_unary, is_memory, cost,
-    unary, binary, memory, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
-    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES, CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET
+    MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
+    BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, MEM_SIZE, CONST32, CONST64,
+    F32_CONST, F64_CONST, is_unary, is_memory, cost, unary, binary, memory, REF_FUNC, CONT_NEW,
+    SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES,
+    CALL_INDIRECT, MEM_GROW, GLOBAL_GET, GLOBAL_SET
 };
 
 const ENTRY_COST: u64 = 1;
 const GROW_COST_PER_PAGE: u64 = 1;
+const BULK_COST_PER_BYTE: u64 = 1;
 const MAX_CALL_DEPTH: u64 = 1024;
 const MAX_VALUES: u64 = 131072;
 const MAX_FIBERS: u64 = 256;
@@ -302,11 +304,70 @@ pub struct Arena {
 pub struct Storage {
     ready: bool,
     globals: ChunkSeq[u64],
+    dropped: ChunkSeq[bool],
     visible: u64
 }
 
 pub fn empty_storage() -> Storage {
-    Storage { ready: false, globals: ChunkSeq::new[u64](), visible: 0 }
+    Storage {
+        ready: false,
+        globals: ChunkSeq::new[u64](),
+        dropped: ChunkSeq::new[bool](),
+        visible: 0
+    }
+}
+
+// Check source and destination first, including one-past-the-end zero
+// length operations. Failed bounds checks must not write a partial range.
+fn bulk_memory(
+    in module: Module,
+    in storage: Storage,
+    inout mem: Slice[u8],
+    inst: Instruction,
+    dst: u64,
+    src: u64,
+    count: u64,
+    inout charged: u64,
+    budget: u64,
+    inout consumed: u64
+) eff [Fail[u64]] {
+    if dst +% count > storage.visible || (inst.arg == MEM_COPY && src +% count > storage.visible) {
+        Fail::raise(BOUNDS);
+    }
+    let mut payload: u64 = 0;
+    if inst.arg == MEM_INIT {
+        let segment = match module.segments.try_get(inst.height) {
+            Option::Some(s) => s,
+            Option::None => return Fail::raise(INVALID),
+        };
+        let size = if storage.dropped.try_get(inst.height).unwrap_or(true) {
+            0
+        } else {
+            segment.data.end -% segment.data.pos
+        };
+        if src +% count > size {
+            Fail::raise(BOUNDS);
+        }
+        payload = segment.data.pos +% src;
+    }
+    charge(inout charged, budget, count *% BULK_COST_PER_BYTE, inout consumed);
+    if inst.arg == MEM_FILL {
+        let byte = wrapping_u8(src);
+        for i in 0..count {
+            mem.try_set(dst +% i, byte);
+        }
+    } else if inst.arg == MEM_INIT {
+        for i in 0..count {
+            mem.try_set(dst +% i, module.passive_bytes.try_get(payload +% i).unwrap_or(0));
+        }
+    } else {
+        let backwards = dst > src && dst < src +% count;
+        for i in 0..count {
+            let at = if backwards { count -% i -% 1 } else { i };
+            let byte = mem.try_get(src +% at).unwrap_or(0);
+            mem.try_set(dst +% at, byte);
+        }
+    }
 }
 
 fn grow(inout mem: Slice[u8], inout visible: u64, limit: u64, delta: u64) -> u64 {
@@ -424,6 +485,11 @@ pub fn resume_guest(
 ) -> u64 eff [Fail[u64]] {
     if !pool.storage.ready {
         pool.storage.visible = module.memory_initial;
+        for i in 0..module.segments.len() {
+            if let Option::Some(s) = module.segments.try_get(i) {
+                pool.storage.dropped.push(!s.passive);
+            }
+        }
         for i in 0..module.globals.len() {
             if let Option::Some(g) = module.globals.try_get(i) {
                 pool.storage.globals.push(g.value);
@@ -719,6 +785,26 @@ fn run(
             let right = pop(inout vm.stack);
             let left = pop(inout vm.stack);
             vm.stack.push(if cond != 0 { left } else { right });
+        } else if op == MISC_PREFIX {
+            if inst.arg == DATA_DROP {
+                storage.dropped.try_set(inst.height, true);
+            } else {
+                let count = pop(inout vm.stack);
+                let src = pop(inout vm.stack);
+                let dst = pop(inout vm.stack);
+                bulk_memory(
+                    in module,
+                    in storage,
+                    inout mem,
+                    inst,
+                    dst,
+                    src,
+                    count,
+                    inout charged,
+                    budget,
+                    inout consumed
+                );
+            }
         } else if conversion(op) {
             let value = pop(inout vm.stack);
             vm.stack.push(convert(op, value, inst.arg != 0));

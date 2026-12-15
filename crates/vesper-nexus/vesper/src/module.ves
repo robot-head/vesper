@@ -23,8 +23,14 @@ pub const NO_START: u64 = 0xffffffffffffffff;
 const ELEMENTS: u8 = 9;
 const CODE: u8 = 10;
 const DATA: u8 = 11;
+const DATA_COUNT: u8 = 12;
+// Tags precede globals, and the data count precedes code.
+const DATA_COUNT_ORDER: u8 = 11;
+const CODE_ORDER: u8 = 12;
+const DATA_ORDER: u8 = 13;
 const MAX_SEGMENTS: u64 = 1024;
 const ACTIVE: u64 = 0;
+const PASSIVE: u64 = 1;
 const ACTIVE_MEMORY: u64 = 2;
 const ACTIVE_TABLE: u64 = 2;
 const FUNCREF: u8 = 0x70;
@@ -83,6 +89,7 @@ pub copy struct Function {
 }
 
 pub copy struct Segment {
+    passive: bool,
     offset: u64,
     data: Cursor
 }
@@ -110,6 +117,8 @@ pub struct Module {
     functions: ChunkSeq[Function],
     exports: ChunkSeq[Link],
     segments: ChunkSeq[Segment],
+    counted: bool,
+    passive_bytes: ChunkSeq[u8],
     entry: u64,
     start: u64,
     memory: bool,
@@ -335,6 +344,9 @@ pub fn read_module(
     let mut functions = ChunkSeq::new[Function]();
     let mut exports = ChunkSeq::new[Link]();
     let mut segments = ChunkSeq::new[Segment]();
+    let mut passive_bytes = ChunkSeq::new[u8]();
+    let mut counted = false;
+    let mut data_count: u64 = 0;
     let mut start = NO_START;
     let mut memory = false;
     let mut limits = Limits { initial: 0, limit: 0 };
@@ -349,6 +361,12 @@ pub fn read_module(
         }
         let order = if id == TAGS {
             TAG_ORDER
+        } else if id == DATA_COUNT {
+            DATA_COUNT_ORDER
+        } else if id == CODE {
+            CODE_ORDER
+        } else if id == DATA {
+            DATA_ORDER
         } else if id >= GLOBALS {
             id +% 1
         } else {
@@ -522,6 +540,10 @@ pub fn read_module(
                     }
                 }
             }
+        } else if id == DATA_COUNT {
+            require(count <= MAX_SEGMENTS);
+            counted = true;
+            data_count = count;
         } else if id == CODE {
             require(count == declarations.len());
             for i in 0..count {
@@ -538,6 +560,18 @@ pub fn read_module(
             require(count <= MAX_SEGMENTS);
             for i in 0..count {
                 let mode = index(in bytes, inout section);
+                if mode == PASSIVE {
+                    // The runtime no longer borrows the original binary.
+                    // Retain only the data required by memory.init.
+                    let payload = span(in bytes, inout section);
+                    let pos = passive_bytes.len();
+                    for j in payload.pos..payload.end {
+                        passive_bytes.push(bytes.try_get(j).unwrap_or(0));
+                    }
+                    let data = Cursor { pos, end: passive_bytes.len() };
+                    segments.push(Segment { passive: true, offset: 0, data });
+                    continue;
+                }
                 require(
                     memory
                         && (mode == ACTIVE
@@ -547,7 +581,7 @@ pub fn read_module(
                 let offset = leb(in bytes, inout section, WORD_BITS, true);
                 require(read(in bytes, inout section) == END);
                 let data = span(in bytes, inout section);
-                segments.push(Segment { offset, data });
+                segments.push(Segment { passive: false, offset, data });
             }
         } else {
             return Fail::raise(INVALID);
@@ -555,6 +589,7 @@ pub fn read_module(
         require(section.pos == section.end);
     }
     require(functions.len() == declarations.len());
+    require(!counted || data_count == segments.len());
     Module {
         types,
         tags,
@@ -567,6 +602,8 @@ pub fn read_module(
         functions,
         exports,
         segments,
+        counted,
+        passive_bytes,
         entry: 0,
         start,
         memory,
@@ -579,6 +616,9 @@ pub fn read_module(
 pub fn initialize(in bytes: Slice[u8], in module: Module, inout mem: Slice[u8]) eff [Fail[u64]] {
     for i in 0..module.segments.len() {
         if let Option::Some(s) = module.segments.try_get(i) {
+            if s.passive {
+                continue;
+            }
             let n = s.data.end -% s.data.pos;
             if s.offset +% n > module.memory_initial {
                 Fail::raise(BOUNDS);

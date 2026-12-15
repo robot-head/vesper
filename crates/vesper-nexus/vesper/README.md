@@ -8,6 +8,8 @@ Functions and typed blocks accept i32, i64, f32 and f64 arguments and result tup
 
 The host owns the memory image. Supply at least the declared minimum number of 64 KiB pages for a defined memory on a reusable instance. Extra pages reserve growth capacity. A successful `memory.grow` zeroes the new pages and charges one additional fuel unit per page. Growth beyond the image or declared maximum returns the Wasm failure sentinel. Imported ring memory uses the full supplied size from the start. Scalar memory operations cover all Wasm32 widths, signed extensions and alignments. Each scalar store checks the entire destination before writing.
 
+Bulk memory operations check both ranges before changing memory and charge one additional fuel unit per byte. `memory.copy` handles overlapping ranges in either direction. `memory.init` reads passive segments until `data.drop` marks the segment empty in that instance. Active segments become empty after initialization. Even zero-length operations check their offsets.
+
 The core profile supports up to 4,096 scalar globals with constant initializers and 16 funcref tables with 65,536 entries in total. Active function-index segments initialize the tables. Indirect calls compare structural signatures, including distinct declarations of the same type. A bad index, a null element and a type mismatch have separate trap statuses. Hosted blob plugins still require a module without memory or globals.
 
 Floating-point constants, loads, stores, reinterpretation and sign operations preserve the payload bits. The arithmetic instructions operate at the declared precision. Rounding and conversion handle subnormal inputs, signed zeros, infinities and NaNs. A trapping conversion reports `BAD_CONVERSION` for NaN and `OVERFLOW` for an out-of-range integer. The saturating opcodes return zero for NaN and clamp out-of-range values.
@@ -48,15 +50,15 @@ On this machine the optimized standalone Stage 2 object took a median 0.132× th
 
 ## Reproduce the scalar differential
 
-Set `VESPER_WASM_SPEC_CORE` to the absolute path of the [pinned WebAssembly spec test directory](https://github.com/WebAssembly/spec/tree/c92c47aa986f7e88a1bf355a17aaeeaa401f23ca/test/core). The pinned scripts cover scalar constants, arithmetic, comparisons, bit operations, conversions, control flow, addressing, alignment, byte order, floating-point memory and stores. See the file list in `upstream_scalar_actions` in `tests/interpreter.rs`.
+Set `VESPER_WASM_SPEC_CORE` to the absolute path of the [pinned WebAssembly spec test directory](https://github.com/WebAssembly/spec/tree/c92c47aa986f7e88a1bf355a17aaeeaa401f23ca/test/core), including its `bulk-memory` subdirectory. The pinned scripts cover scalar constants, arithmetic, comparisons, bit operations, conversions, control flow, addressing, alignment, byte order, floating-point memory, stores, bulk memory and malformed UTF-8 names. See the file list in `upstream_scalar_actions` in `tests/interpreter.rs`.
 
 ```
 bazel test --config=stage2-ports //crates/vesper-nexus:test/interpreter --test_env=VESPER_WASM_SPEC_CORE --test_arg=--include-ignored --test_output=all
 ```
 
-The test instantiates 607 modules from 46 scripts. It checks 15,192 returns, 34 additional calls and 439 traps with exact Wasmtime fuel. It compares scalar result bits exactly, except where the script specifies a NaN class. There it checks both engines against that class. Five more recursive calls exhaust both stacks. Their depth limits differ, so those calls check the trap and the fuel budget. The `i32` and `i64` invocations also run with each exported function in isolation and through the one-shot module path.
+The test instantiates 680 modules from 52 scripts. It checks 19,652 returns, 66 additional calls and 479 traps with exact Wasmtime fuel. It compares scalar result bits exactly, except where the script specifies a NaN class. There it checks both engines against that class. Five more recursive calls exhaust both stacks. Their depth limits differ, so those calls check the trap and the fuel budget. The `i32` and `i64` invocations also run with each exported function in isolation and through the one-shot module path.
 
-The test checks 986 invalid modules and 357 malformed inputs. Both validators see every binary module. A module outside the supported profile can fail at decode time. Malformed text that cannot be encoded exercises the WAT parser only. The pinned counts prevent partial input from silently passing.
+The test checks 1,181 invalid modules and 885 malformed inputs. Both validators see every binary module. A module outside the supported profile can fail at decode time. Malformed text that cannot be encoded exercises the WAT parser only. The pinned counts prevent partial input from silently passing.
 
 The regular suite also compares both ring filters and three tenant filters across complete 64 KiB images, the SIMD increment filter, invalid access, fuel exhaustion, the typed plugin resource boundary and WasmFX continuations. Keep both Wasmi and Wasmtime while other programs depend on their broader language support.
 

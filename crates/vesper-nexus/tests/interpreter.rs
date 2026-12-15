@@ -506,6 +506,81 @@ fn incorrect_tuples_are_rejected_before_guest_execution() {
 }
 
 #[test]
+fn bulk_memory_preserves_overlap_bounds_and_segment_lifetime() {
+    const MEMORY: &str = "memory";
+    let bytes = wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1)
+        (data $active (i32.const 2) "initial")
+        (data $passive "abcdefghijkl")
+        (func (export "copy") (param i32 i32 i32)
+            local.get 0 local.get 1 local.get 2 memory.copy)
+        (func (export "fill") (param i32 i32 i32)
+            local.get 0 local.get 1 local.get 2 memory.fill)
+        (func (export "init") (param i32 i32 i32)
+            local.get 0 local.get 1 local.get 2 memory.init $passive)
+        (func (export "active") (param i32 i32 i32)
+            local.get 0 local.get 1 local.get 2 memory.init $active)
+        (func (export "drop") (param i32 i32 i32) data.drop $passive))"#,
+    )
+    .unwrap();
+    let engine = engine();
+    let module = Module::new(&engine, &bytes).unwrap();
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(BUDGET).unwrap();
+    let oracle = Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = oracle.get_memory(&mut store, MEMORY).unwrap();
+    let mut image = vec![0; PAGE];
+    let mut instance = wasm_open_core(&bytes, &mut image, BUDGET).unwrap();
+    for (name, operands) in [
+        ("init", [0, 0, 12]),
+        ("copy", [1, 0, 11]),
+        ("copy", [0, 1, 11]),
+        ("copy", [65533, 0, 5]),
+        ("copy", [0, 65532, 5]),
+        ("copy", [65536, 65536, 0]),
+        ("copy", [65537, 0, 0]),
+        ("fill", [20, 0xfefe, 512]),
+        ("fill", [65535, 0xaa, 2]),
+        ("active", [0, 0, 1]),
+        ("init", [0, 11, 2]),
+        ("init", [65534, 0, 3]),
+        ("drop", [0, 0, 0]),
+        ("drop", [0, 0, 0]),
+        ("init", [65536, 0, 0]),
+        ("init", [0, 1, 0]),
+        ("init", [0, 0, 1]),
+    ] {
+        store.set_fuel(BUDGET).unwrap();
+        let function = oracle
+            .get_typed_func::<(u32, u32, u32), ()>(&mut store, name)
+            .unwrap();
+        let reference = function.call(&mut store, operands.into());
+        let actual = wasm_invoke(
+            &mut instance,
+            name,
+            &operands.map(u64::from),
+            &mut image,
+            BUDGET,
+            &mut [],
+        );
+        let expected = if let Err(err) = reference {
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::MemoryOutOfBounds));
+            BOUNDS
+        } else {
+            OK
+        };
+        assert_eq!(actual.status, expected, "{name} {operands:?}");
+        assert_eq!(
+            actual.consumed,
+            BUDGET - store.get_fuel().unwrap(),
+            "{name} {operands:?}"
+        );
+        assert!(image == memory.data(&store), "{name} {operands:?}");
+    }
+}
+
+#[test]
 fn indirect_call_traps_and_global_state_match_across_invocations() {
     let bytes = wat::parse_str(
         r#"(module
@@ -867,6 +942,7 @@ fn raw(value: &Val) -> u64 {
 fn image(text: &str) -> Vec<u8> {
     const ONE_PAGE: &str = "(memory 1";
     const INLINE_DATA: &str = "(memory (data";
+    const EXPORTED_MEMORY: &str = "(memory (export ";
     const GROW: &str = "memory.grow";
     const GROW_SCRIPT_CAPACITY: usize = 1 + 0x132;
     if text.contains(GROW) {
@@ -874,7 +950,7 @@ fn image(text: &str) -> Vec<u8> {
     }
     vec![
         0;
-        if text.contains(ONE_PAGE) || text.contains(INLINE_DATA) {
+        if text.contains(ONE_PAGE) || text.contains(INLINE_DATA) || text.contains(EXPORTED_MEMORY) {
             PAGE
         } else {
             0
@@ -907,7 +983,9 @@ fn rejection(engine: &Engine, kind: &str, rest: &str) {
     } else if body.starts_with(BINARY) {
         &body[..=body.find(')').unwrap()]
     } else {
-        body.split_once('"').unwrap().0.trim()
+        // Module bodies can include their own quoted export names.
+        let (prefix, _) = body.rsplit_once('"').unwrap();
+        prefix.rsplit_once('"').unwrap().0.trim()
     };
     let bytes = wat::parse_str(module).unwrap_or_else(|err| panic!("{module}\n{err}"));
     assert!(Module::validate(engine, &bytes).is_err(), "{module}");
@@ -1100,7 +1178,13 @@ impl<'a> ScriptModule<'a> {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, invocations (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 46] = [
+    const FILES: [(&str, usize, usize, usize, usize); 52] = [
+        ("utf8-custom-section-id.wast", 0, 0, 0, 176),
+        ("utf8-import-field.wast", 0, 0, 0, 176),
+        ("utf8-import-module.wast", 0, 0, 0, 176),
+        ("bulk-memory/memory_fill.wast", 11, 25, 64, 0),
+        ("bulk-memory/memory_init.wast", 29, 154, 67, 0),
+        ("bulk-memory/memory_copy.wast", 33, 4353, 64, 0),
         ("stack.wast", 2, 5, 0, 0),
         ("local_get.wast", 1, 19, 16, 0),
         ("local_set.wast", 1, 19, 33, 0),
