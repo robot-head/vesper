@@ -6,6 +6,7 @@ load("./lib/kernel-replay.axl", "STANDARD_AXIOMS", "kernel_replay", "validate_re
 load("./lib/lean-modules.axl", "lean_modules", "lean_order")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "command", "root_path", "scratch_dir")
+load("./logos-sweep.axl", "STATE_FIXTURE", "STATE_INPUTS", "STATE_PROOF", "STATE_SCALAR_PROOF", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
@@ -105,6 +106,8 @@ def _matrix_theorems(ctx, root, matrix, audits):
             path = root + "/" + (_GENERATED[module].proof if module in _GENERATED else
                                  "lean/" + module.replace(".", "/") + ".lean")
             declarations = lean_headers(ctx.std.fs.read_to_string(path))
+            if module == _STATE_MODULE:
+                declarations += lean_headers(ctx.std.fs.read_to_string(root + "/" + STATE_SCALAR_PROOF))
             declared[module] = {item.qualified: True for item in declarations if item.kind in ["theorem", "lemma"]}
         names = audits.setdefault(module, [])
         for theorem in group["theorems"]:
@@ -137,7 +140,9 @@ def _wal_listing(source):
     _require(found and end and "fn append_or_fail(" in body, "Missing Chapter 1 transaction functions")
     return (start + body).strip()
 
+_STATE_MODULE = "StateExports"
 _GENERATED = {
+    _STATE_MODULE: struct(source = STATE_FIXTURE, module = "StateExtracted", proof = STATE_PROOF),
     _WAL_PROOF: struct(source = _WAL_SOURCE, module = _WAL_EXTRACTION, proof = "examples/wal/WalCorrespondence.lean"),
     "ArenaCorrespondence": struct(
         source = "packages/vesper-egraph/src/arena.ves", module = "ArenaExtracted",
@@ -153,6 +158,14 @@ _GENERATED = {
     ),
 }
 
+def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
+    if spec.source == STATE_FIXTURE:
+        return state_exports(ctx, root, vesper, artifacts, wasmtime)
+    argv = ["emit", "--emit", "lean", spec.source]
+    if wasmtime:
+        return capture(ctx, wasmtime, ["run", "--dir", ".", vesper] + argv, root)
+    return capture(ctx, vesper, argv, root)
+
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
     artifacts = scratch_dir(ctx, "manuscript-lean-")
     modules = lean_modules(ctx, root + "/lean")
@@ -161,14 +174,15 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
         _require(name in audits, "Missing correspondence citation: " + name)
         for theorem in _DEPENDENCIES[name]:
             _require(theorem in audits[name], "Missing correspondence theorem: " + theorem)
-        argv = ["emit", "--emit", "lean", spec.source]
-        if wasmtime:
-            generated = capture(ctx, wasmtime, ["run", "--dir", ".", vesper] + argv, root)
-        else:
-            generated = capture(ctx, vesper, argv, root)
+        generated = _extraction(ctx, root, vesper, wasmtime, artifacts, spec)
         _require(generated.strip(), "Empty extraction for " + spec.source)
         ctx.std.fs.write(artifacts + "/" + spec.module + ".lean", generated)
         modules[spec.module] = struct(tree = artifacts, relative = spec.module + ".lean", imports = [])
+        if name == _STATE_MODULE:
+            parts = ["import " + spec.module] + [ctx.std.fs.read_to_string(root + "/" + path) for path in [STATE_SCALAR_PROOF, STATE_PROOF]]
+            ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+            modules[name] = struct(tree = artifacts, relative = name + ".lean", imports = [spec.module])
+            continue
         proof = lean_modules(ctx, root + "/" + spec.proof.rpartition("/")[0])[name]
         _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
         modules[name] = proof
@@ -544,7 +558,37 @@ _WAL_ENTRY = "vesper:program/entry@0.1.0#main"
 _WAL_MODEL = "WalSafety"
 _AUDIT = "tools/proof-audit/Audit.lean"
 _WAL_MODEL_THEOREMS = ["Vesper.WalSafety.SingleSlot." + name for name in ["crc_correspondence", "append_contract"]]
+_FIELD_MOVES = "Vesper.MetatheoryUnified.FieldMoves."
+_LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
 _DEPENDENCIES = {
+    "GrammarNonMalleability": {
+        _LL_PROOFS + "verified_trace": [
+            _LL_PROOFS + name for name in [
+                "sweep_closed", "trace_unique", "prediction_unique", "predict_sound", "concat_prefix",
+            ]
+        ],
+    },
+    "MetatheoryUnified": {
+        _FIELD_MOVES + "projected_floor_cannot_exit": [
+            _FIELD_MOVES + name for name in [
+                "tracked_iff_floor", "move_correct", "rebuild_owed", "merge_retains",
+                "move_preserves_path", "prepend_correct", "field_correct", "run_retains",
+            ]
+        ],
+        _FIELD_MOVES + "mixed_record_rejected": [
+            _FIELD_MOVES + "projected_floor_cannot_exit", _FIELD_MOVES + "take_once",
+        ],
+    },
+    _STATE_MODULE: {
+        "VesperProofs.AArch64.increment_refines": ["Vesper.inc", "inc_code", "VesperProofs.AArch64.execute"],
+        "VesperProofs.AArch64.saturating_add_refines": ["Vesper.saturating_add_u64", "saturating_add_u64_code", "VesperProofs.AArch64.execute"],
+        "VesperProofs.AArch64.changed_instruction_refuted": ["Vesper.inc", "inc_code"],
+        "VesperProofs.Memory.replace_refines": ["Vesper.replace", "replace_code", "VesperProofs.Memory.observe"],
+        "VesperProofs.Memory.add_if_refines": ["Vesper.add_if", "add_if_code", "VesperProofs.Memory.observe"],
+        "VesperProofs.Memory.guarded_refines": ["Vesper.guarded", "guarded_code", "VesperProofs.Memory.observe"],
+        "VesperProofs.Memory.lost_store_refuted": ["Vesper.replace", "replace_code"],
+        "VesperProofs.Memory.wrong_guard_refuted": ["Vesper.guarded", "guarded_code"],
+    },
     "ScopedMemory": {
         "Vesper.ScopedMemory.Workers.reschedule": [
             "Vesper.ScopedMemory.Workers.machine_schedules", "Vesper.ScopedMemory.Workers.projection",
@@ -579,6 +623,12 @@ _DEPENDENCIES = {
             "check_exact": [],
             "candidate_exact": [],
             "selected_clause": ["Vesper.ArenaCorrespondence.check_exact"],
+            "sequence_exact": ["Vesper.ArenaCorrespondence.candidate_exact", "Vesper.ArenaCorrespondence.check_exact"],
+            "sequence_layout": ["Vesper.ArenaCorrespondence.aligned", "Vesper.ArenaCorrespondence.check_exact"],
+            "sequence_work": ["Vesper.ArenaCorrespondence.check_exact"],
+            "sequence_fusion": ["Vesper.ArenaCorrespondence.prelude_fusion", "Vesper.liftAction", "Vesper.instMonadHandlerCPS"],
+            "sequence_clauses": ["Vesper.ArenaCorrespondence.selected_clause"],
+            "sequence_exhaustion": ["Vesper.ArenaCorrespondence.rejected_exhaustion", "Vesper.ArenaCorrespondence.prelude_fusion"],
             "rejected_exhaustion": ["Vesper.HandlerGrades.extract", "Vesper.HandlerGrades.arena"],
             "aligned": [],
             "emitted_fusion": ["Vesper.HandlerGrades.extract", "Vesper.HandlerGrades.arena"],
@@ -716,14 +766,13 @@ def _bootstrap_evidence(ctx):
     audits = {name: _DEPENDENCIES[name].keys() for name in _GENERATED}
     audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
     for spec in _GENERATED.values():
-        for path in [spec.source, spec.proof]:
+        for path in (STATE_INPUTS if spec.source == STATE_FIXTURE else [spec.source, spec.proof]):
             inputs[path] = root + "/" + path
             hashes[path] = _file_hash(ctx, inputs[path])
     replay = _standalone_audit(ctx, root, audits, lean, composed, wasmtime)
     extracted = {}
     for spec in _GENERATED.values():
-        argv = ["emit", "--emit", "lean", spec.source]
-        supplied = capture(ctx, wasmtime, ["run", "--dir", ".", cli] + argv, root)
+        supplied = _extraction(ctx, root, cli, wasmtime, chain, spec)
         _require(supplied.strip(), "Empty extraction for " + spec.source)
         path = chain + "/" + spec.module + ".lean"
         ctx.std.fs.write(path, supplied)
