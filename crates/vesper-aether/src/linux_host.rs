@@ -65,7 +65,7 @@ mod uffd {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::{read_fault, wait_faults};
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     use rust_uffd::{
@@ -981,7 +981,7 @@ mod uffd {
         assert!(!notify_stop(-1));
     }
 
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::fault_target;
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     use rust_fault_target as fault_target;
@@ -1241,6 +1241,39 @@ mod uffd {
             }
         }
 
+        #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+        fn server_loop<Z: Resolve>(
+            &self,
+            resolver: &Z,
+            budget: u64,
+            stop_fd: RawFd,
+        ) -> Result<(UffdStats, Vec<usize>), UffdError> {
+            use super::uffd_port::{FaultPhase, FaultSession, next_fault};
+            let session = FaultSession {
+                fd: self.fd.as_raw_fd(),
+                stop: stop_fd,
+                minor: self.minor,
+                base: self.base as u64,
+                capacity: self.len as u64,
+                granule: self.granule as u64,
+                budget,
+            };
+            let mut phase = FaultPhase::Waiting;
+            let mut stats = UffdStats::default();
+            let mut order = Vec::new();
+            while let Some((index, dst)) =
+                next_fault(session, &mut phase, stats.faults).map_err(|error| self.fail(error))?
+            {
+                stats.faults += 1;
+                order.push(index);
+                resolver
+                    .resolve(session.fd, index, dst, &mut stats)
+                    .map_err(|error| self.fail(error))?;
+            }
+            Ok((stats, order))
+        }
+
+        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
         fn server_loop<Z: Resolve>(
             &self,
             resolver: &Z,
@@ -1262,6 +1295,7 @@ mod uffd {
             }
         }
 
+        #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
         fn drain<Z: Resolve>(
             &self,
             resolver: &Z,

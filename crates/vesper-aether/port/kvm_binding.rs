@@ -455,6 +455,117 @@ impl Abi for vesper__aether_2kvm__events__FaultEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__events__FaultPhase {
+    Waiting,
+    Draining,
+    Stopping,
+}
+
+impl Abi for vesper__aether_2kvm__events__FaultPhase {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__events__FaultPhase::Waiting => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__events__FaultPhase::Draining => {
+                out[0] = 1;
+            }
+            vesper__aether_2kvm__events__FaultPhase::Stopping => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__events__FaultPhase::Waiting,
+            1 => vesper__aether_2kvm__events__FaultPhase::Draining,
+            2 => vesper__aether_2kvm__events__FaultPhase::Stopping,
+            tag => panic!("invalid vesper__aether_2kvm__events__FaultPhase tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__aether_2kvm__events__FaultSession { pub fd: i32, pub stop: i32, pub minor: bool, pub base: u64, pub capacity: u64, pub granule: u64, pub budget: u64 }
+
+impl Abi for vesper__aether_2kvm__events__FaultSession {
+    const WORDS: usize = 7;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.fd, &mut out[0..]);
+        Abi::put(&self.stop, &mut out[1..]);
+        Abi::put(&self.minor, &mut out[2..]);
+        Abi::put(&self.base, &mut out[3..]);
+        Abi::put(&self.capacity, &mut out[4..]);
+        Abi::put(&self.granule, &mut out[5..]);
+        Abi::put(&self.budget, &mut out[6..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__aether_2kvm__events__FaultSession { fd: Abi::get(&words[0..]), stop: Abi::get(&words[1..]), minor: Abi::get(&words[2..]), base: Abi::get(&words[3..]), capacity: Abi::get(&words[4..]), granule: Abi::get(&words[5..]), budget: Abi::get(&words[6..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__events__NextFault {
+    PendingPage(u64, u64, vesper__aether_2kvm__events__FaultPhase),
+    Stopped,
+    PollFailed(u32),
+    ReadFailed(u32),
+    TruncatedEvent,
+    WrongEvent(u8),
+    TargetError(vesper__aether_2kvm__events__FaultError, u64),
+}
+
+impl Abi for vesper__aether_2kvm__events__NextFault {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__events__NextFault::PendingPage(f0, f1, f2) => {
+                out[0] = 0;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+                Abi::put(f2, &mut out[3..]);
+            }
+            vesper__aether_2kvm__events__NextFault::Stopped => {
+                out[0] = 1;
+            }
+            vesper__aether_2kvm__events__NextFault::PollFailed(f0) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__events__NextFault::ReadFailed(f0) => {
+                out[0] = 3;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__events__NextFault::TruncatedEvent => {
+                out[0] = 4;
+            }
+            vesper__aether_2kvm__events__NextFault::WrongEvent(f0) => {
+                out[0] = 5;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__aether_2kvm__events__NextFault::TargetError(f0, f1) => {
+                out[0] = 6;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__events__NextFault::PendingPage(Abi::get(&words[1..]), Abi::get(&words[2..]), Abi::get(&words[3..])),
+            1 => vesper__aether_2kvm__events__NextFault::Stopped,
+            2 => vesper__aether_2kvm__events__NextFault::PollFailed(Abi::get(&words[1..])),
+            3 => vesper__aether_2kvm__events__NextFault::ReadFailed(Abi::get(&words[1..])),
+            4 => vesper__aether_2kvm__events__NextFault::TruncatedEvent,
+            5 => vesper__aether_2kvm__events__NextFault::WrongEvent(Abi::get(&words[1..])),
+            6 => vesper__aether_2kvm__events__NextFault::TargetError(Abi::get(&words[1..]), Abi::get(&words[2..])),
+            tag => panic!("invalid vesper__aether_2kvm__events__NextFault tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__aether_2kvm__probe__UffdProbe { pub unprivileged_userfaultfd: Option<u8>, pub cap_sys_ptrace: bool, pub route: Result<vesper__aether_2kvm__userfaultfd__UffdRoute, vesper__aether_2kvm__userfaultfd__UffdError> }
 
 impl Abi for vesper__aether_2kvm__probe__UffdProbe {
@@ -802,6 +913,9 @@ const _: () = assert!(<vesper__aether_2kvm__error__Operation as Abi>::WORDS == 1
 const _: () = assert!(<vesper__aether_2kvm__error__Refusal as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__aether_2kvm__events__FaultError as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2kvm__events__FaultEvent as Abi>::WORDS == 2);
+const _: () = assert!(<vesper__aether_2kvm__events__FaultPhase as Abi>::WORDS == 1);
+const _: () = assert!(<vesper__aether_2kvm__events__FaultSession as Abi>::WORDS == 7);
+const _: () = assert!(<vesper__aether_2kvm__events__NextFault as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__aether_2kvm__probe__UffdProbe as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__aether_2kvm__region__RegionError as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__aether_2kvm__snapshot__GuestMapping as Abi>::WORDS == 1);
@@ -820,6 +934,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_free_huge_pages(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_guest(result: *mut u64, pvh: i64, value: i64, replay: i64, regions: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_kvm_host_map_guest(result: *mut u64, fd: i64, capacity: i64, kind: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_next_fault(result: *mut u64, session: *mut u64, phase: *mut u64, served: i64) -> i64;
     fn vesper_aether_kvm_host_prefetch_minor(result: *mut u64, fd: i64, base: i64, capacity: i64, granule: i64, pages: *mut u64) -> i64;
     fn vesper_aether_kvm_host_prefetch_range(result: *mut u64, fd: i64, start: i64, length: i64, granule: i64, action: *mut u64) -> i64;
     fn vesper_aether_kvm_host_probe(result: *mut u64, replay: i64) -> i64;
@@ -901,6 +1016,20 @@ pub fn host_map_guest(fd: i32, capacity: u64, kind: vesper__aether_2kvm__snapsho
     // every handle passed is owned or borrowed as its mode requires.
     let raw = unsafe { vesper_aether_kvm_host_map_guest(result.as_mut_ptr(), fd as i64, capacity as i64, arg_kind.as_mut_ptr()) };
     <Result<u64, u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_next_fault` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_next_fault`).
+pub fn host_next_fault(session: vesper__aether_2kvm__events__FaultSession, phase: vesper__aether_2kvm__events__FaultPhase, served: u64) -> vesper__aether_2kvm__events__NextFault {
+    let mut result = [0u64; 4];
+    let mut arg_session = [0u64; <vesper__aether_2kvm__events__FaultSession as Abi>::WORDS];
+    Abi::put(&session, &mut arg_session);
+    let mut arg_phase = [0u64; <vesper__aether_2kvm__events__FaultPhase as Abi>::WORDS];
+    Abi::put(&phase, &mut arg_phase);
+    // SAFETY: `vesper_aether_kvm_host_next_fault` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = unsafe { vesper_aether_kvm_host_next_fault(result.as_mut_ptr(), arg_session.as_mut_ptr(), arg_phase.as_mut_ptr(), served as i64) };
+    <vesper__aether_2kvm__events__NextFault as Abi>::get(&result[0..])
 }
 
 /// Calls `host_prefetch_minor` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_prefetch_minor`).

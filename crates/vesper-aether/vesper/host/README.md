@@ -235,6 +235,13 @@ mode. `fault_target` checks the serving budget before accepting an
 address, rejects addresses outside the registered mapping, and returns
 both the 4 KiB source index and the aligned 4 KiB or 2 MiB destination.
 
+`next_fault(session, phase, served)` combines these steps for a nonblocking
+userfaultfd and a stop eventfd. Begin with `FaultPhase::Waiting`. Each
+`PendingPage` returns the page index, destination and the phase to pass
+on the next call. A simultaneous stop moves the session to `Stopping`
+until the last queued fault is delivered. An empty queue at shutdown
+returns `Stopped` even when the budget has been exhausted.
+
 The Rust adapter owns the page source and serving thread. The
 Vesper host creates the nonblocking eventfd with `new_stop`. The Rust
 session guard calls `notify_stop` when dropped, including on unwind.
