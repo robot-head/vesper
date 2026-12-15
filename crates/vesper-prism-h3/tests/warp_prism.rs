@@ -96,6 +96,8 @@ struct Net {
     server: Ep,
     c_conn: SlotHandle,
     s_conn: Option<SlotHandle>,
+    client_events: Vec<ConnectionEvent>,
+    server_events: Vec<ConnectionEvent>,
     c_peers: PeerStreams,
     s_peers: PeerStreams,
     h3c: ClientConnection,
@@ -133,6 +135,8 @@ impl Net {
             server,
             c_conn,
             s_conn: None,
+            client_events: vec![],
+            server_events: vec![],
             c_peers: PeerStreams::default(),
             s_peers: PeerStreams::default(),
             h3c: ClientConnection::new(H3Config::default()),
@@ -172,8 +176,11 @@ impl Net {
         self.server.xsk_mut().backend_mut().step();
         self.client.poll(self.now).unwrap();
         self.server.poll(self.now).unwrap();
-        while self.client.poll_connection_event().is_some() {}
+        while let Some(e) = self.client.poll_connection_event() {
+            self.client_events.push(e);
+        }
         while let Some(e) = self.server.poll_connection_event() {
+            self.server_events.push(e);
             if let ConnectionEvent::Accepted(h) = e {
                 self.s_conn = Some(h);
             }
@@ -588,6 +595,50 @@ fn same_handler_over_vesper_endpoint() {
 
 #[cfg(feature = "vesper-endpoint")]
 #[test]
+fn resumed_connection_reports_each_token_frame_and_validated_path() {
+    use vesper_prism_h3::endpoint::{Cipher, ConnectionEvent as Lifecycle, ScheduledTransport};
+    let cipher = Cipher::Aes128Gcm;
+    let mut first = endpoint::Pair::new(cipher);
+    let mut next = first.reconnect(cipher, false);
+    let drain = |peer: &mut ScheduledTransport| {
+        std::iter::from_fn(|| peer.poll_connection_event()).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        drain(&mut first.client),
+        [
+            Lifecycle::Retried,
+            Lifecycle::HandshakeComplete,
+            Lifecycle::HandshakeConfirmed,
+            // Both PTO probes carry NEW_TOKEN after the fixture drops the first send.
+            Lifecycle::TokenStored,
+            Lifecycle::TokenStored
+        ]
+    );
+    assert_eq!(
+        drain(&mut next.client),
+        [
+            Lifecycle::HandshakeComplete,
+            Lifecycle::HandshakeConfirmed,
+            Lifecycle::PathValidated
+        ]
+    );
+    assert_eq!(
+        drain(&mut next.server),
+        [
+            Lifecycle::Accepted,
+            Lifecycle::HandshakeComplete,
+            Lifecycle::HandshakeConfirmed,
+            Lifecycle::PeerMigrated,
+            Lifecycle::PathValidated
+        ]
+    );
+    next.step();
+    assert!(drain(&mut next.client).is_empty());
+    assert!(drain(&mut next.server).is_empty());
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
 fn vesper_endpoint_delivers_transport_events_and_credit() {
     use vesper_prism_h3::{endpoint::Cipher, transport::TransportError};
     const REUSES: usize = 96;
@@ -775,6 +826,39 @@ fn vesper_endpoint_stream_events_match_warp() {
     }
     assert!(warp.established() && warp.s_conn.is_some());
     let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    use vesper_prism_h3::endpoint::ConnectionEvent as Lifecycle;
+    let expected = |e: &ConnectionEvent| match e {
+        ConnectionEvent::Accepted(_) => Lifecycle::Accepted,
+        ConnectionEvent::HandshakeComplete(_) => Lifecycle::HandshakeComplete,
+        ConnectionEvent::HandshakeConfirmed(_) => Lifecycle::HandshakeConfirmed,
+        ConnectionEvent::NewToken(_) => Lifecycle::TokenStored,
+        _ => panic!("unexpected handshake event {e:?}"),
+    };
+    // The Rust fixture issues a token upon handshake confirmation.
+    let addr = net.wire.a.local_addr().unwrap();
+    let std::net::SocketAddr::V4(addr) = addr else {
+        unreachable!()
+    };
+    assert!(
+        net.server
+            .issue_token(&[0x72; 32], &addr.ip().octets(), addr.port(), net.now)
+            .unwrap()
+    );
+    net.step();
+    assert!(!net.client.take_token().is_empty());
+    // The scheduled fixture above additionally demands a stateless Retry.
+    assert_eq!(net.client.poll_connection_event(), Some(Lifecycle::Retried));
+    for (peer, events) in [
+        (&mut net.client, &warp.client_events),
+        (&mut net.server, &warp.server_events),
+    ] {
+        assert!(!events.is_empty());
+        for event in events {
+            assert_eq!(peer.poll_connection_event(), Some(expected(event)));
+        }
+        assert_eq!(peer.poll_connection_event(), None);
+        assert_eq!(peer.dropped_connection_events(), 0);
+    }
     let pump = |warp: &mut Net, net: &mut endpoint::Pair| {
         for _ in 0..DELIVERY_POLLS {
             warp.quic();
@@ -858,6 +942,11 @@ fn vesper_endpoint_stream_events_match_warp() {
         side.timeout(deadline).unwrap();
         assert_eq!(side.connection_phase(), ConnectionPhase::Terminated);
         assert_eq!(side.close_reason(), reason);
+        assert_eq!(
+            side.poll_connection_event(),
+            Some(Lifecycle::ConnectionClosed)
+        );
+        assert_eq!(side.poll_connection_event(), None);
     }
 }
 
@@ -907,6 +996,14 @@ fn vesper_endpoint_transport_close_idle_and_stateless_reset() {
     assert_eq!(net.server.close_reason(), CloseReason::IdleTimeout);
     assert_eq!(net.server.connection_phase(), ConnectionPhase::TimedOut);
     assert_eq!(net.server.send(idle, &mut packet).unwrap(), 0);
+    for side in [&mut net.client, &mut net.server] {
+        let events = std::iter::from_fn(|| side.poll_connection_event()).collect::<Vec<_>>();
+        assert_eq!(
+            events.last(),
+            Some(&binding::ConnectionEvent::ConnectionClosed)
+        );
+        assert_eq!(side.poll_connection_event(), None);
+    }
 }
 
 #[cfg(feature = "vesper-endpoint")]
@@ -1359,6 +1456,21 @@ mod zero_rtt {
         assert!(net.client.resumed() && net.server.resumed());
         assert_eq!(net.client.early_accepted(), permit);
         assert_eq!(net.server.early_accepted(), permit);
+        let decision = if permit {
+            tls::ConnectionEvent::ZeroRttAccepted
+        } else {
+            tls::ConnectionEvent::ZeroRttRejected
+        };
+        assert_eq!(net.client.poll_connection_event(), Some(decision));
+        assert_eq!(
+            net.client.poll_connection_event(),
+            Some(tls::ConnectionEvent::HandshakeComplete)
+        );
+        assert_eq!(
+            net.client.poll_connection_event(),
+            Some(tls::ConnectionEvent::HandshakeConfirmed)
+        );
+        assert_eq!(net.client.poll_connection_event(), None);
         assert!(!net.client.key_update_permitted());
         (net, ids)
     }
@@ -1480,6 +1592,9 @@ mod preferred {
             .bind_preferred_path(PREFERRED_PATH, false, net.now)
             .unwrap();
         net.step();
+        for peer in [&mut net.client, &mut net.server] {
+            while peer.poll_connection_event().is_some() {}
+        }
         (net, wire)
     }
 
@@ -1549,6 +1664,17 @@ mod preferred {
             assert_eq!(net.client.current_path(), PREFERRED_PATH);
             assert_eq!(net.client.destination_sequence(), 1);
             assert_eq!(net.server.current_path(), PREFERRED_PATH);
+            for peer in [&mut net.client, &mut net.server] {
+                assert_eq!(
+                    peer.poll_connection_event(),
+                    Some(tls::ConnectionEvent::PathValidated)
+                );
+                assert_eq!(
+                    peer.poll_connection_event(),
+                    Some(tls::ConnectionEvent::MovedToPreferredAddress)
+                );
+                assert_eq!(peer.poll_connection_event(), None);
+            }
             net.wire = Arc::new(preferred);
             transfer(&mut net);
             assert_eq!(net.server.issue_id(b"server03", &[0x53; 16]).unwrap(), 2);
@@ -1588,6 +1714,11 @@ mod preferred {
                 net.client.timeout(net.now).unwrap();
             }
             assert_eq!(probes, if follow { PROBES } else { 0 });
+            assert_eq!(
+                net.client.poll_connection_event(),
+                follow.then_some(tls::ConnectionEvent::PathFailed)
+            );
+            assert_eq!(net.client.poll_connection_event(), None);
             assert_eq!(net.client.destination_sequence(), 0);
             assert_eq!(net.client.current_path(), ORIGINAL_PATH);
             assert_eq!(net.server.current_path(), ORIGINAL_PATH);

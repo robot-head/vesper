@@ -1028,6 +1028,11 @@ mod interop {
             Err(tls::ChannelReceiveError::vesper__warp_2tls__channel__ChannelError(ChannelVersion))
         ));
         assert_eq!(path.as_ref().failure().phase, ConnectionPhase::Terminated);
+        assert_eq!(
+            tls::channel_event(&mut path).get().unwrap().get(),
+            tls::ConnectionEvent::ConnectionClosed
+        );
+        assert!(tls::channel_event(&mut path).get().is_none());
         assert_eq!(tls::channel_deadline(&path), u64::MAX);
         assert_eq!(
             tls::channel_send(&mut path, &keys, MS, &mut buf).unwrap(),
@@ -1170,6 +1175,11 @@ mod interop {
             .is_err()
         );
         assert_eq!(right.as_ref().progress(), tls::Progress::ChannelFailed);
+        assert_eq!(
+            tls::channel_event(&mut right).get().unwrap().get(),
+            tls::ConnectionEvent::Accepted
+        );
+        assert!(tls::channel_event(&mut right).get().is_none());
         let code = CRYPTO_ERROR + ALERT_NO_APPLICATION_PROTOCOL;
         assert_eq!(right.as_ref().failure().code, code);
         assert!(!tls::channel_close(&mut right, 0, now));
@@ -1216,6 +1226,11 @@ mod interop {
             let end = tls::channel_deadline(path);
             tls::channel_timeout(path, end).unwrap();
             assert_eq!(path.as_ref().failure().phase, ConnectionPhase::Terminated);
+            assert_eq!(
+                tls::channel_event(path).get().unwrap().get(),
+                tls::ConnectionEvent::ConnectionClosed
+            );
+            assert!(tls::channel_event(path).get().is_none());
             assert_eq!(tls::channel_deadline(path), u64::MAX);
             assert_eq!(tls::channel_send(path, keys, end, &mut packet).unwrap(), 0);
             tls::channel_dispose(path);

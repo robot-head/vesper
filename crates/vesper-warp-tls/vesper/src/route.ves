@@ -1,3 +1,4 @@
+use self::events::{ConnectionEvent, EventQueue, queue, notify, poll};
 use self::datagram::recovery_frame_at;
 // RFC 9000 §§5, 8 and 9. The socket owner maps (local,remote) address
 // pairs to stable path handles. A candidate never replaces a validated
@@ -36,6 +37,7 @@ const TIMER_TICK: u64 = 1;
 const ALLOWED: u8 = 0;
 
 pub struct Route {
+    events: EventQueue,
     saved_token: ChunkSeq[u8],
     server: bool,
     migration: bool,
@@ -128,6 +130,7 @@ pub fn initial_route(
         );
     }
     Route {
+        events: queue(),
         preferred,
         preferred_target: Option::None,
         original: current,
@@ -209,6 +212,13 @@ pub fn route_preferred_path(
         begin(inout route, target, slot, port_only, now_ns, pto(in path));
     }
     route.preferred_target = Option::Some(target);
+}
+
+pub fn route_event(inout route: Route, in path: Mux) -> Option[ConnectionEvent] {
+    let phase = path.life.phase;
+    let terminal = phase == self::mux::ConnectionPhase::Terminated
+        || phase == self::mux::ConnectionPhase::TimedOut;
+    poll(inout route.events, terminal)
 }
 
 pub fn route_issue(
@@ -297,6 +307,7 @@ fn abandon(inout route: Route) eff [Fail[RouteError]] {
         release(inout route.peer, slot);
     }
     route.probing = false;
+    notify(inout route.events, ConnectionEvent::PathFailed);
 }
 
 fn timer(inout route: Route, in path: Mux, now_ns: u64) -> bool eff [Fail[RouteError]] {
@@ -330,6 +341,10 @@ fn promote(inout route: Route, inout path: Mux, now_ns: u64) eff [Fail[RouteErro
     }
     route.current = route.candidate;
     route.probing = false;
+    notify(inout route.events, ConnectionEvent::PathValidated);
+    if route.preferred_target == Option::Some(route.current) {
+        notify(inout route.events, ConnectionEvent::MovedToPreferredAddress);
+    }
     if !route.port_only {
         path.recovery.rtt = recovery_rtt_new(path.recovery.state.initial_rtt_ns);
         path.recovery.cc = new_reno(path.mtu);
@@ -375,6 +390,7 @@ pub fn route_feedback(
                 if token.len <= self::address::MAX_CACHED_TOKEN {
                     route.saved_token.clear();
                     route.saved_token.extend(in payload[token.start..token.start +% token.len]);
+                    notify(inout route.events, ConnectionEvent::TokenStored);
                 }
                 non_probing = true;
             },
@@ -413,6 +429,7 @@ pub fn route_feedback(
     }
     if route.probing && id(in route.peer, route.candidate_id).seq != route.candidate_seq {
         route.probing = false;
+        notify(inout route.events, ConnectionEvent::PathFailed);
         validated = false;
     }
     if validated {
@@ -457,6 +474,9 @@ pub fn route_feedback(
             slot
         };
         begin(inout route, from, use_slot, port_only, now_ns, pto(in path));
+        if !preferred {
+            notify(inout route.events, ConnectionEvent::PeerMigrated);
+        }
     }
     if route.probing && route.candidate == from {
         route.received = if wire_bytes > NO_DEADLINE -% route.received {

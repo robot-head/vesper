@@ -237,6 +237,16 @@ both sockets for `send_to` and `receive_from` until validation completes.
 If probing times out the original path stays active. After a move, a
 client continues to accept replies from the server's original address.
 
+Use `binding::channel_event` before attaching to observe acceptance,
+Retry and handshake progress. Attachment moves unread notifications to
+the endpoint. Drain `poll_connection_event()` after each receive, timeout
+and send. The stream of events includes the early-data decision, TLS
+completion, handshake confirmation, token storage, migration and path
+validation. The endpoint retains 32 unread events. Additional events
+increment `dropped_connection_events()`. After draining, a terminated
+connection reports `ConnectionClosed` exactly once even if the queue
+filled.
+
 Use `connection_phase` and `close_reason` after receive and timeout
 events. The reason distinguishes idle expiry, reset, application codes
 and transport errors, including the offending frame type. For a local
