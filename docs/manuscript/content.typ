@@ -3482,6 +3482,8 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
+Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `ordered_winners` proves last occurrence in the supplied order, assuming valid indices, a fresh table and matching manifest checks that change only diagnostics and pool bytes.
+
 Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
 
 The capability pass marks manifest ceilings, dependency effects and feature effects. The feature pass marks default requests, dependency requests, feature names, subfeatures and root requests. Given valid packed intervals, in-range feature names and fresh indices, `prepare_indices` verifies the generated initializer through both traversals and row setup.
@@ -15215,6 +15217,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Given a winner table of the declared size, the generated scan terminates, preserves absence and assigns consecutive package numbers in increasing name order.],
   [#_evidence("LoomCorrespondence", "package_slot", "package_selected")],
   [If every present winner refers to a manifest of that name, every assigned package has the selected manifest and its name maps back to the package.],
+  [#_evidence("LoomCorrespondence", "candidate_table", "winners_start", "candidate_read", "winners_next", "selected_winners")],
+  [Each table entry refers to the last occurrence of that name in the processed prefix. Absent names retain the sentinel.],
+  [#_evidence("LoomCorrespondence", "identity_report", "winners_after_report", "winner_first", "winner_repeat")],
+  [The generated traversal tests the current winner after validating a manifest. On a repeat it emits a duplicate package report before recording the new winner.],
+  [#_evidence("LoomCorrespondence", "winner_loop", "ordered_winners", "ordered_packages")],
+  [Given a valid candidate sequence, a fresh table and corresponding manifest checks that change only diagnostics and pool bytes, the winner scan followed by numbering produces a selected manifest for each package.],
   [#_evidence("Exchange", "steps", "exchange", "insufficient")],
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],

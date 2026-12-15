@@ -907,6 +907,44 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom winner traversal (#7802)
+
+**Owner review required** for the Typst changes. `select_winners`
+groups the original candidate loop without moving the checks or
+duplicate reports. Extraction includes the manifest checker, the
+diagnostic writers and the candidate loop. The checker uses the
+original `m` parameters of `find_dep` and `find_feat`. The previous
+extractor emitted a colliding monad binder for those functions.
+The emitter now distinguishes same-named locals in monadic definitions.
+`lean_monad_binder_does_not_capture_parameters_or_fields` covers
+the generated inout field update and a method of the same name.
+The fixture returned 42. Both Lean modules failed before the fix and
+checked the zero fuel, zero iteration and two iteration equations
+afterwards.
+
+`candidate_table` derives the traversal preconditions given a fresh
+winner table and representable arrays of valid manifest indices with
+in-range names. `ordered_winners` proves exact last occurrence in
+the supplied order and the correspondence of the generated winner loop
+and its fuel companion. `ordered_packages` supplies the manifest lookup
+for every output package. These results retain the explicit
+`Validates` premise. At each call the manifest checker must terminate,
+agree with its fuel companion and leave all fields except diagnostics
+and the pool unchanged. Discharging that premise and proving the order
+of the candidates remain open.
+
+The worklist commands below with Stage 2 CLI SHA-256
+`94e11235366384feb465ba6a481001be75e8758b5fab4bba3ea57d24d1c6fbb8`
+produced matching optimized and unoptimized extraction with SHA-256
+`30045fcb9b44cfdc890ca35e21ea8deee271bd72b94913826505ea99ae19684e`.
+Lean compiled without warnings. Registered replay checked 353 roots
+with required dependencies and only `propext`, `Classical.choice`
+and `Quot.sound`. Formatting and package checking passed. Lint found
+no diagnostics with partial graph coverage. The standalone probe
+returned 0 across 26 lifted test bodies. The new case exercises an
+empty traversal, a missing name, non-monotone candidate indices,
+multiple duplicate names and an intervening build policy diagnostic.
+
 ## Chapter 1 Loom package numbering (#7802)
 
 **Owner review required** for the Typst changes. The existing loop
@@ -4265,7 +4303,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |

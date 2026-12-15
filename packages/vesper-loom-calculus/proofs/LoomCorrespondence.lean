@@ -7721,4 +7721,326 @@ theorem package_selected (ok : PackageColumns b b.k n l) (wins : ManifestWinners
 
 end
 
+section
+
+
+def emitIdentity (f : Nat) := openidentity (writeText f)
+
+theorem identity_report (b : L) (code pkg subject : UInt64) (msg : String) :
+    ∃ (pool : Array UInt8) (ml : UInt64), b.pool.toList <+: pool.toList ∧
+      Both (fun f => emitIdentity f b code pkg subject msg)
+        (fun f => «emit_id$fuel» f b code pkg subject msg)
+        ((), { b with pool, diags := b.diags.push (diagnostic code pkg (soff b subject) (slen b subject) (mark b) ml) }) := by
+  obtain ⟨pool, kept, ⟨k, run⟩, j, check⟩ := write_text b msg
+  refine ⟨pool, since { b with pool } (mark b), kept, ⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
+  · specialize run f
+    simp only [emitIdentity, openidentity, run]
+    rfl
+  · specialize check f
+    rw [← Nat.add_assoc]
+    simp only [«emit_id$fuel», Bind.bind, Option.bind, check]
+    rfl
+
+abbrev duplicatePackage : UInt64 := 7
+abbrev duplicateMessage := "version uniqueness requires one selection per package name"
+
+def candidate (b : L) (j : UInt64) := sw b.work j
+def candidateName (b : L) (j : UInt64) := (man b (candidate b j)).name
+
+def winnerView (b : L) := { b with pof := #[], pool := #[], diags := #[] }
+def validationView (b : L) := { b with pool := #[], diags := #[] }
+
+structure Candidates (b : L) : Prop where
+  length : b.work.size < UInt64.size
+  width : b.pof.size = b.k.toNat
+  empty : ∀ d, d < b.k → sw b.pof d = Vesper.none
+  valid : ∀ j, j < b.work.size.toUInt64 →
+    candidate b j ≠ Vesper.none ∧ b.mans[(candidate b j).toNat]? = some (man b (candidate b j)) ∧
+    candidateName b j < b.k
+
+def earlierName (b : L) (i d : UInt64) := ∃ j, j < i ∧ candidateName b j = d
+
+def latestName (b : L) (i d mi : UInt64) :=
+  ∃ j, j < i ∧ candidateName b j = d ∧ candidate b j = mi ∧
+    ∀ k, k < i → candidateName b k = d → k.toNat ≤ j.toNat
+
+structure Winners (b : L) (i : UInt64) (l : L) : Prop where
+  frame : winnerView l = winnerView b
+  width : l.pof.size = b.k.toNat
+  present : ∀ d, d < b.k → (sw l.pof d ≠ Vesper.none ↔ earlierName b i d)
+  latest : ∀ d, d < b.k → sw l.pof d ≠ Vesper.none → latestName b i d (sw l.pof d)
+
+end
+
+section
+
+
+def recordWinner (l : L) (name mi : UInt64) :=
+  { l with pof := (setw l.pof name mi).2 }
+
+variable {b l : L} {i : UInt64}
+
+theorem winners_start (ok : Candidates b) : Winners b 0 b := by
+  refine ⟨rfl, ok.width, ?_, ?_⟩
+  · intro d lt
+    simp [ok.empty d lt, earlierName]
+  · intro d lt live
+    exact False.elim (live (ok.empty d lt))
+
+theorem winners_after_report (current : Winners b i l) {v : L}
+    (same : validationView v = validationView l) : Winners b i v := by
+  have indices := congrArg L.pof same
+  change v.pof = l.pof at indices
+  refine ⟨?_, by rw [indices, current.width], by rw [indices]; exact current.present,
+    by rw [indices]; exact current.latest⟩
+  exact (congrArg winnerView same).trans current.frame
+
+theorem candidate_read (current : Winners b i l) :
+    candidate l i = candidate b i ∧ man l (candidate b i) = man b (candidate b i) := by
+  have work := congrArg L.work current.frame
+  have mans := congrArg L.mans current.frame
+  change l.work = b.work at work
+  change l.mans = b.mans at mans
+  refine ⟨by simp [candidate, work], ?_⟩
+  simp only [man, «$block_man_0», mans]
+
+theorem winners_next (ok : Candidates b) (current : Winners b i l)
+    (lt : i < b.work.size.toUInt64) :
+    Winners b (i + 1) (recordWinner l (candidateName b i) (candidate b i)) := by
+  have step := successor lt
+  obtain ⟨nonempty, _, inside⟩ := ok.valid i lt
+  have fit : (candidateName b i).toNat < l.pof.size := by rw [current.width]; exact inside
+  refine ⟨current.frame, (setw_size _ _ _).trans current.width, ?_, ?_⟩
+  · intro d bound
+    simp only [recordWinner, setw_read _ _ _ _ fit]
+    split
+    · rename_i hit
+      exact ⟨fun _ => ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩, fun _ => nonempty⟩
+    · rename_i ne
+      rw [current.present d bound]
+      constructor
+      · rintro ⟨j, ltj, found⟩
+        exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < i.toNat := ltj; omega), found⟩
+      · rintro ⟨j, ltj, found⟩
+        have diff : j.toNat ≠ i.toNat := by intro eq; exact ne (UInt64.toNat_inj.mp eq ▸ found)
+        exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < (i + 1).toNat := ltj; omega), found⟩
+  · intro d bound
+    simp only [recordWinner, setw_read _ _ _ _ fit]
+    split
+    · rename_i hit
+      exact fun _ => ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit, rfl, fun k lk _ =>
+        by have : k.toNat < (i + 1).toNat := lk; omega⟩
+    · rename_i ne
+      intro live
+      obtain ⟨j, ltj, found, eq, last⟩ := current.latest d bound live
+      refine ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < i.toNat := ltj; omega), found, eq, ?_⟩
+      intro k lk same
+      have diff : k.toNat ≠ i.toNat := by intro eq; exact ne (UInt64.toNat_inj.mp eq ▸ same)
+      exact last k (UInt64.lt_iff_toNat_lt.mpr (by have : k.toNat < (i + 1).toNat := lk; omega)) same
+
+theorem selected_winners (ok : Candidates b) (done : Winners b b.work.size.toUInt64 l) :
+    ManifestWinners l := by
+  have k := congrArg L.k done.frame
+  have mans := congrArg L.mans done.frame
+  change l.k = b.k at k
+  change l.mans = b.mans at mans
+  intro d bound live
+  rw [k] at bound
+  obtain ⟨j, lt, found, hit, _⟩ := done.latest d bound live
+  rw [mans, ← hit]
+  exact ⟨_, (ok.valid j lt).2.1, found⟩
+
+end
+
+section
+
+
+abbrev ManifestCode := Nat → L → UInt64 → Unit × L
+
+def winnerLoop (validate : ManifestCode) : Nat → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ => default
+  | f + 1 => openwinner1 (validate f) (emitIdentity f) (winnerLoop validate f)
+
+def winnerCode (validate : ManifestCode) (f : Nat) := openwinner (winnerLoop validate f)
+
+abbrev winnerStepCost : Nat := 5
+abbrev winnerCheckOffset : Nat := 3
+abbrev winnerReportOffset : Nat := 2
+abbrev winnerEndCost : Nat := 2
+abbrev winnerEntryCost : Nat := 2
+
+def winnerResult (validate : ManifestCode) (b : L) (i : UInt64) (l : L) :=
+  ∃ out, Winners b b.work.size.toUInt64 out ∧
+    Both (fun f => winnerLoop validate f i b.work.size.toUInt64 l)
+      (fun f => «$block_select_winners_1$fuel» f i b.work.size.toUInt64 l) ((), out)
+
+def validationRun (validate : ManifestCode) (b : L) (mi : UInt64) (out : L) :=
+  Both (fun f => validate f b mi) (fun f => «check_manifest$fuel» f b mi) ((), out)
+
+variable {validate : ManifestCode} {b l v : L} {i : UInt64}
+
+theorem winner_first (current : Winners b i l) (post : Winners b i v)
+    (lt : i < b.work.size.toUInt64) (validation : validationRun validate l (candidate b i) v)
+    (first : (sw v.pof (candidateName b i) != Vesper.none) = false)
+    (next : winnerResult validate b (i + 1) (recordWinner v (candidateName b i) (candidate b i))) :
+    winnerResult validate b i l := by
+  obtain ⟨out, done, rest⟩ := next
+  obtain ⟨a, ar, ac⟩ := Both.bound validation
+  obtain ⟨c, cr, cc⟩ := rest.bound
+  let k := a + c
+  have index := (candidate_read current).1
+  have manifest := (candidate_read post).2
+  unfold candidate at index manifest ar ac
+  unfold candidateName candidate at first
+  refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + winnerStepCost, fun f => ?_⟩
+  · specialize ar (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc, winnerLoop]
+    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, first]
+    exact cr (f + k) (by unfold k; omega)
+  · specialize ac (f + k + winnerCheckOffset) (by unfold k; omega)
+    unfold winnerCheckOffset at ac
+    rw [← Nat.add_assoc]
+    simp only [«$block_select_winners_1$fuel», «$block_select_winners_2$fuel»,
+      «$block_select_winners_5$fuel», «$block_select_winners_6$fuel», «$block_select_winners_7$fuel»,
+      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, first]
+    exact cc (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+variable {validate : ManifestCode} {b l v : L} {i : UInt64}
+
+theorem winner_repeat (current : Winners b i l) (post : Winners b i v)
+    (lt : i < b.work.size.toUInt64) (validation : validationRun validate l (candidate b i) v)
+    (again : (sw v.pof (candidateName b i) != Vesper.none) = true) {w : L}
+    (report : Both (fun f => emitIdentity f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage)
+      (fun f => «emit_id$fuel» f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage) ((), w))
+    (next : winnerResult validate b (i + 1) (recordWinner w (candidateName b i) (candidate b i))) :
+    winnerResult validate b i l := by
+  obtain ⟨out, done, rest⟩ := next
+  obtain ⟨a, ar, ac⟩ := Both.bound validation
+  obtain ⟨c, cr, cc⟩ := rest.bound
+  obtain ⟨d, dr, dc⟩ := report.bound
+  let k := a + c + d
+  have index := (candidate_read current).1
+  have manifest := (candidate_read post).2
+  unfold candidate at index manifest ar ac
+  unfold candidateName candidate duplicatePackage duplicateMessage at dr dc
+  unfold candidateName candidate at again
+  refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + winnerStepCost, fun f => ?_⟩
+  · specialize ar (f + k) (by unfold k; omega)
+    specialize dr (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc, winnerLoop]
+    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, again, dr]
+    exact cr (f + k) (by unfold k; omega)
+  · specialize ac (f + k + winnerCheckOffset) (by unfold k; omega)
+    specialize dc (f + k + winnerReportOffset) (by unfold k; omega)
+    unfold winnerCheckOffset at ac
+    unfold winnerReportOffset at dc
+    rw [← Nat.add_assoc]
+    simp only [«$block_select_winners_1$fuel», «$block_select_winners_2$fuel»,
+      «$block_select_winners_4$fuel», «$block_select_winners_6$fuel», «$block_select_winners_7$fuel»,
+      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, again, dc]
+    exact cc (f + k) (by unfold k; omega)
+
+end
+
+section
+
+
+-- The checker is allowed to append diagnostics and pool bytes. Its
+-- termination, companion agreement and frame are separate obligations.
+def Validates (validate : ManifestCode) (b : L) :=
+  ∀ i l, i < b.work.size.toUInt64 → Winners b i l →
+    ∃ v, validationView v = validationView l ∧ validationRun validate l (candidate b i) v
+
+variable {validate : ManifestCode} {b : L}
+
+theorem winner_loop (ok : Candidates b) (checks : Validates validate b)
+    {i : UInt64} {l : L} (current : Winners b i l) (le : i.toNat ≤ b.work.size.toUInt64.toNat) :
+    winnerResult validate b i l := by
+  by_cases lt : i < b.work.size.toUInt64
+  · have earlier : i.toNat < b.work.size.toUInt64.toNat := lt
+    have step := successor lt
+    obtain ⟨v, frame, validation⟩ := checks i l lt current
+    have post := winners_after_report current frame
+    cases prior : (sw v.pof (candidateName b i) != Vesper.none)
+    · apply winner_first current post lt validation prior
+      exact winner_loop ok checks (winners_next ok post lt) (by omega)
+    · obtain ⟨pool, ml, _, report⟩ :=
+        identity_report v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage
+      apply winner_repeat current post lt validation prior report
+      apply winner_loop ok checks _ (by omega)
+      apply winners_next ok _ lt
+      exact winners_after_report post rfl
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨l, current, ⟨1, fun f => ?_⟩, winnerEndCost, fun f => ?_⟩
+    · rw [winnerLoop]
+      simp only [openwinner1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_select_winners_1$fuel», «$block_select_winners_3$fuel», decide_eq_false lt]
+      rfl
+termination_by b.work.size.toUInt64.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem ordered_winners (ok : Candidates b) (checks : Validates validate b) :
+    ∃ out, Winners b b.work.size.toUInt64 out ∧ ManifestWinners out ∧
+      Both (fun f => winnerCode validate f b) (fun f => «select_winners$fuel» f b) ((), out) := by
+  obtain ⟨out, done, ⟨k, run⟩, h, check⟩ := winner_loop ok checks (winners_start ok) (by simp)
+  refine ⟨out, done, selected_winners ok done, ⟨k, fun f => run f⟩, h + winnerEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«select_winners$fuel», «$block_select_winners_0$fuel»]
+  exact check f
+
+end
+
+section
+
+
+theorem candidate_table (b : L) (length : b.work.size < UInt64.size)
+    (space : b.mans.size < UInt64.size) (width : b.pof.size = b.k.toNat)
+    (empty : ∀ d, d < b.k → sw b.pof d = Vesper.none)
+    (records : ∀ mi ∈ b.work, ∃ m, b.mans[mi.toNat]? = some m ∧ m.name < b.k) :
+    Candidates b := by
+  refine ⟨length, width, empty, fun j lt => ?_⟩
+  have inside : j.toNat < b.work.size := by
+    have exactSize : b.work.size.toUInt64.toNat = b.work.size := Nat.mod_eq_of_lt length
+    rw [UInt64.lt_iff_toNat_lt, exactSize] at lt
+    exact lt
+  have hit : b.work[j.toNat]? = some (candidate b j) := by
+    rw [candidate, word_read, Array.getElem?_eq_getElem inside]
+    rfl
+  obtain ⟨m, read, name⟩ := records (candidate b j) (Array.mem_of_getElem? hit)
+  have same : man b (candidate b j) = m := by simp [man, read]
+  refine ⟨?_, by rwa [same], by rwa [candidateName, same]⟩
+  intro sentinel
+  obtain ⟨index, _⟩ := Array.getElem?_eq_some_iff.mp read
+  rw [sentinel] at index
+  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+  omega
+
+end
+
+section
+
+
+theorem ordered_packages {b : L} {validate : ManifestCode} (ok : Candidates b)
+    (checks : Validates validate b) :
+    ∃ v n l, Winners b b.work.size.toUInt64 v ∧ PackageColumns v b.k n l ∧
+      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p) ∧
+      Both (fun f => winnerCode validate f b) (fun f => «select_winners$fuel» f b) ((), v) ∧
+      Both (fun f => packageCode f v b.k) (fun f => «package_indices$fuel» f v b.k) (n, l) := by
+  obtain ⟨v, done, winners, run⟩ := ordered_winners ok checks
+  have k := congrArg L.k done.frame
+  change v.k = b.k at k
+  obtain ⟨n, l, cols, numbered⟩ := package_indices v (done.width.trans (congrArg UInt64.toNat k.symm))
+  refine ⟨v, n, l, done, ?_, fun _ lt => package_selected cols winners lt, run, ?_⟩
+  · rwa [k] at cols
+  · rwa [k] at numbered
+
+end
+
 end Vesper.LoomCorrespondence
