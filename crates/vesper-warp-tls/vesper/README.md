@@ -55,6 +55,8 @@ the first Initial. Use one monotonic clock in nanoseconds.
   short-header packet for the application path.
 - At `AcceptClient`, call `channel_accept` with the local transport
   parameters, ALPN, certificate chain, signature scheme and signing key.
+  To use server preferences instead of a fixed cipher and ALPN,
+  call `channel_negotiate` with the ordered suites and protocols.
   At `VerifyServer`, call `channel_verify` with the trusted root and
   current Unix time in seconds. The returned state queues client Finished.
 - Drain `channel_send` into an MTU-sized buffer until it returns zero.
@@ -69,9 +71,15 @@ the first Initial. Use one monotonic clock in nanoseconds.
   client Finished. Dispose of the channel with `channel_dispose` and
   release the TLS state with `quic_tls_close` at teardown.
 
-The scheduler handles certificate handshakes with a usable first key
-share. Use the separate retry API for TLS HelloRetryRequest and the
-low-level CRYPTO path for server-side QUIC Retry and resumption.
+For resumption, start with `quic_tls_resume_client` and disable early data.
+At `AcceptClient`, `channel_identity` provides an untrusted lookup key for
+the server ticket cache. With a matching ticket call `channel_resume`.
+A false result permits certificate negotiation with `channel_negotiate`.
+An error terminates the attempt. Ticket binders are verified in Vesper.
+
+The scheduler expects a usable first key share. Use the separate retry
+API for TLS HelloRetryRequest and the low-level CRYPTO path for
+server-side QUIC Retry or 0-RTT.
 
 ## QUIC v1 transport
 

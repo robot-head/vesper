@@ -148,7 +148,69 @@ impl ScheduledTransport {
     }
 }
 
+/// A single-use ticket. Retain server tickets by identity and keep the
+/// client ticket with the verified name and protocol that issued it.
+pub struct SessionTicket(binding::Ticket);
+
+impl Drop for SessionTicket {
+    fn drop(&mut self) {
+        binding::ticket_close(&mut self.0);
+    }
+}
+
+impl SessionTicket {
+    pub fn identity(&self) -> Vec<u8> {
+        self.0.as_ref().identity().to_vec()
+    }
+
+    pub fn resume_client(
+        &mut self,
+        name: &[u8],
+        alpn: &[u8],
+        local: &[u8],
+        now_ms: u64,
+    ) -> Result<QuicTls, binding::QuicTlsResumeClientError> {
+        binding::quic_tls_resume_client(&mut self.0, name, alpn, local, now_ms, false, &mut vec![])
+    }
+
+    /// A false result permits normal certificate negotiation.
+    pub fn resume_server(
+        &mut self,
+        channel: &mut binding::Channel,
+        tls: &mut QuicTls,
+        preferences: &binding::Preferences,
+        local: &[u8],
+        now_ms: u64,
+    ) -> Result<bool, binding::ChannelResumeError> {
+        binding::channel_resume(channel, tls, &mut self.0, preferences, local, now_ms)
+    }
+}
+
 impl<S> VesperTransport<S> {
+    pub fn ticket_ready(&self) -> bool {
+        binding::endpoint_ticket_ready(&self.state)
+    }
+
+    pub fn take_ticket(
+        &mut self,
+        now_ms: u64,
+    ) -> Result<SessionTicket, binding::EndpointTakeTicketError> {
+        binding::endpoint_take_ticket(&mut self.state, &self.tls, now_ms).map(SessionTicket)
+    }
+
+    pub fn issue_ticket(
+        &mut self,
+        now_ms: u64,
+        lifetime_secs: u64,
+    ) -> Result<SessionTicket, binding::EndpointIssueTicketError> {
+        binding::endpoint_issue_ticket(&mut self.state, &self.tls, now_ms, lifetime_secs)
+            .map(SessionTicket)
+    }
+
+    pub fn resumed(&self) -> bool {
+        self.tls.as_ref().session().resumed()
+    }
+
     pub fn ready(&self) -> bool {
         binding::endpoint_ready(&self.state)
     }

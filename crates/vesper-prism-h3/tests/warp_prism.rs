@@ -526,48 +526,52 @@ fn same_handler_over_vesper_endpoint() {
         Cipher::Aes256Gcm,
         Cipher::ChaCha20Poly1305,
     ] {
-        let mut net = endpoint::Pair::new(cipher);
-        let mut client = ClientConnection::new(H3Config::default());
-        let mut server = ServerConnection::new(H3Config::default());
-        let mut sent = false;
-        let mut responses = vec![];
-        for _ in 0..POLLS {
-            client.poll(&mut net.client);
-            serve(
-                &mut server,
-                &mut net.server,
-                &service,
-                &handler,
-                TargetLimits::default(),
-            );
-            net.step();
-            if !sent && client.peer_settings().is_some() {
-                for (m, p, h, b) in CASES {
-                    client
-                        .send_request(&mut net.client, &request(m, p, h, b))
-                        .unwrap();
+        let mut first = endpoint::Pair::new(cipher);
+        let resumed = first.reconnect(cipher, false);
+        let expired = first.reconnect(cipher, true);
+        for mut net in [first, resumed, expired] {
+            let mut client = ClientConnection::new(H3Config::default());
+            let mut server = ServerConnection::new(H3Config::default());
+            let mut sent = false;
+            let mut responses = vec![];
+            for _ in 0..POLLS {
+                client.poll(&mut net.client);
+                serve(
+                    &mut server,
+                    &mut net.server,
+                    &service,
+                    &handler,
+                    TargetLimits::default(),
+                );
+                net.step();
+                if !sent && client.peer_settings().is_some() {
+                    for (m, p, h, b) in CASES {
+                        client
+                            .send_request(&mut net.client, &request(m, p, h, b))
+                            .unwrap();
+                    }
+                    sent = true;
                 }
-                sent = true;
-            }
-            while let Some(event) = client.poll_event() {
-                match event {
-                    ClientEvent::Response(r) => responses.push(r),
-                    other => panic!("unexpected {other:?}"),
+                while let Some(event) = client.poll_event() {
+                    match event {
+                        ClientEvent::Response(r) => responses.push(r),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                if responses.len() == CASES.len() {
+                    break;
                 }
             }
-            if responses.len() == CASES.len() {
-                break;
+            assert!(server.error().is_none() && client.error().is_none());
+            assert_eq!(responses.len(), CASES.len());
+            responses.sort_by_key(|r| r.stream_id);
+            for ((m, p, h, b), response) in CASES.iter().zip(responses) {
+                let (status, body) = http1(&service, m, p, h, b);
+                assert_eq!(response.head.status, status, "{m} {p}");
+                assert_eq!(response.body, body, "{m} {p}");
             }
+            assert!(server.encoder().stats().inserts > 0);
         }
-        assert!(server.error().is_none() && client.error().is_none());
-        assert_eq!(responses.len(), CASES.len());
-        responses.sort_by_key(|r| r.stream_id);
-        for ((m, p, h, b), response) in CASES.iter().zip(responses) {
-            let (status, body) = http1(&service, m, p, h, b);
-            assert_eq!(response.head.status, status, "{m} {p}");
-            assert_eq!(response.body, body, "{m} {p}");
-        }
-        assert!(server.encoder().stats().inserts > 0);
     }
 }
 
