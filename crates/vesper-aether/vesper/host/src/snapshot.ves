@@ -2,6 +2,8 @@
 // All mappings are page-aligned and owned by this single-vCPU runner.
 use super::pvh::load_elf;
 use super::trace::MAP_FAILED;
+use super::userfaultfd::EINVAL;
+use super::{MAX_RAM_MIB, MIB};
 
 pub const PAGE: u64 = 4096;
 pub const RW: i32 = 3;
@@ -38,30 +40,78 @@ pub copy enum Load {
     Unavailable
 }
 
-fn allocate(capacity: u64, huge: bool) -> i32 eff [Ffi[KvmHost]] {
+pub copy enum SnapshotError {
+    InvalidSize,
+    CreateMemfd(u32),
+    ResizeMemfd(u32),
+    AllocateMemfd(u32),
+    AddSeals(u32),
+    GetSeals(u32)
+}
+
+fn valid_capacity(capacity: u64, huge: bool) -> bool {
+    capacity > 0
+        && capacity <= MAX_RAM_MIB *% MIB
+        && capacity % PAGE == 0
+        && (!huge || capacity % HUGE_BYTES == 0)
+}
+
+// A successful call transfers the newly opened descriptor to the
+// caller. Close it on every failure after memfd_create.
+pub fn snapshot_allocate(
+    capacity: u64,
+    huge: bool
+) -> Result[i32, SnapshotError] eff [Ffi[KvmHost]] {
+    if !valid_capacity(capacity, huge) {
+        return Result::Err(SnapshotError::InvalidSize);
+    }
     let extra: u32 = if huge { HUGETLB | HUGE_2MB } else { 0 };
-    let fd = match KvmHost::memfd_create(in SNAPSHOT.as_bytes(), CLOEXEC | ALLOW_SEALING | extra) {
-        Result::Ok(fd) => fd,
-        Result::Err(_) => return -1,
+    let flags = CLOEXEC | ALLOW_SEALING | extra;
+    let (fd, err) = match KvmHost::memfd_create(in SNAPSHOT.as_bytes(), flags) {
+        Result::Ok(pair) => pair,
+        Result::Err(_) => return Result::Err(SnapshotError::CreateMemfd(EINVAL)),
     };
     if fd < 0 {
-        return -1;
+        return Result::Err(SnapshotError::CreateMemfd(err));
     }
     // Populate every page, including holes in the source image.
     let size = wrapping_i64(capacity);
-    if KvmHost::ftruncate(fd, size) != 0 || KvmHost::fallocate(fd, ALLOCATE, 0, size) != 0 {
+    let (status, error) = KvmHost::ftruncate(fd, size);
+    if status != 0 {
         let _ = KvmHost::close(fd);
-        return -1;
+        return Result::Err(SnapshotError::ResizeMemfd(error));
     }
-    fd
+    let (allocated, reason) = KvmHost::fallocate(fd, ALLOCATE, 0, size);
+    if allocated != 0 {
+        let _ = KvmHost::close(fd);
+        return Result::Err(SnapshotError::AllocateMemfd(reason));
+    }
+    Result::Ok(fd)
 }
 
-fn seal(fd: i32) -> bool eff [Ffi[KvmHost]] {
-    if KvmHost::fcntl(fd, ADD_SEALS, widen_i64(SEALS)) != 0 {
-        return false;
+pub fn snapshot_seals(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
+    let (actual, err) = KvmHost::fcntl(fd, GET_SEALS, 0);
+    if actual < 0 {
+        Result::Err(SnapshotError::GetSeals(err))
+    } else {
+        Result::Ok(wrapping_u32(actual))
     }
-    let actual = KvmHost::fcntl(fd, GET_SEALS, 0);
-    actual >= 0 && (actual & SEALS) == SEALS
+}
+
+pub fn snapshot_seal(fd: i32) -> Result[u32, SnapshotError] eff [Ffi[KvmHost]] {
+    let (status, err) = KvmHost::fcntl(fd, ADD_SEALS, widen_i64(SEALS));
+    if status != 0 {
+        return Result::Err(SnapshotError::AddSeals(err));
+    }
+    let required = wrapping_u32(SEALS);
+    match snapshot_seals(fd) {
+        Result::Ok(actual) => if (actual & required) == required {
+            Result::Ok(actual)
+        } else {
+            Result::Err(SnapshotError::GetSeals(0))
+        },
+        Result::Err(error) => Result::Err(error),
+    }
 }
 
 fn read_word(addr: u64) -> u64 eff [Ffi[KvmHost]] {
@@ -84,7 +134,9 @@ fn isolated(primary: u64, sibling: u64, offset: u64) -> bool eff [Ffi[KvmHost]] 
 // Only mappings of this new anonymous descriptor are ever modified.
 fn check_snapshot(fd: i32, capacity: u64, base: u64) -> Option[bool] eff [Ffi[KvmHost]] {
     let size = wrapping_i64(capacity);
-    if KvmHost::ftruncate(fd, 0) == 0 || KvmHost::ftruncate(fd, size +% size) == 0 {
+    let (shrink, _) = KvmHost::ftruncate(fd, 0);
+    let (grow, _) = KvmHost::ftruncate(fd, size +% size);
+    if shrink == 0 || grow == 0 {
         return Option::Some(false);
     }
     let shared = KvmHost::mmap(0, capacity, RW, SHARED, fd, 0);
@@ -122,8 +174,9 @@ fn load_copy(
         Option::None => return Load::Invalid,
         Option::Some(entry) => entry,
     };
-    if !seal(fd) {
-        return Load::Invalid;
+    match snapshot_seal(fd) {
+        Result::Err(_) => return Load::Invalid,
+        Result::Ok(_) => {},
     }
     let base = KvmHost::mmap(0, capacity, RW, PRIVATE, fd, 0);
     if base == MAP_FAILED {
@@ -152,10 +205,11 @@ fn build(
     verify: bool,
     huge: bool
 ) -> Load eff [Ffi[KvmHost]] {
-    let fd = allocate(capacity, huge);
-    if fd < 0 {
-        return Load::Unavailable;
-    }
+    let fd = match snapshot_allocate(capacity, huge) {
+        Result::Err(SnapshotError::InvalidSize) => return Load::Invalid,
+        Result::Err(_) => return Load::Unavailable,
+        Result::Ok(fd) => fd,
+    };
     let image = load_copy(fd, capacity, in elf, in cmdline, verify);
     // The returned private mapping holds the file alive until munmap.
     let _ = KvmHost::close(fd);
@@ -169,7 +223,7 @@ pub fn shared_image(
     verify: bool,
     policy: PagePolicy
 ) -> Load eff [Ffi[KvmHost]] {
-    if capacity == 0 || capacity % PAGE != 0 {
+    if !valid_capacity(capacity, false) {
         return Load::Invalid;
     }
     if policy != PagePolicy::Small && capacity % HUGE_BYTES == 0 {
@@ -185,4 +239,18 @@ pub fn shared_image(
         return Load::Unavailable;
     }
     build(capacity, in elf, in cmdline, verify, false)
+}
+
+test {
+    fn test_snapshot_size_must_match_host_and_granule() -> bool {
+        let max = MAX_RAM_MIB *% MIB;
+        valid_capacity(PAGE, false)
+            && valid_capacity(HUGE_BYTES, true)
+            && valid_capacity(max, true)
+            && !valid_capacity(PAGE, true)
+            && !valid_capacity(HUGE_BYTES +% PAGE, true)
+            && !valid_capacity(PAGE -% 1, false)
+            && !valid_capacity(0, false)
+            && !valid_capacity(max +% PAGE, false)
+    }
 }
