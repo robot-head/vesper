@@ -6,7 +6,7 @@ use self::wit::{
     Document, Member, check, item, scope, find_scope, eat, expect, ident, PARSE, UNSUPPORTED,
     COLLISION, TOO_LARGE, NONE, RESOURCE, RECORD, VARIANT, USE, OPEN, CLOSE, COLON, COMMA, LPAREN,
     RPAREN, SPACE, LF, TAB, CR, DASH, UNDERSCORE, UPPER_A, UPPER_Z, LOWER_A, LOWER_Z, comment,
-    ALIAS, MAX_OUTPUT, contains, type_name, token, IDENT
+    ALIAS, MAX_OUTPUT, contains, type_name, token, IDENT, FUNCTION, type_reference
 };
 
 pub const COPY: u8 = 0;
@@ -249,12 +249,12 @@ fn dependencies(
 ) -> u64 eff [Fail[u64]] {
     let m = item(in doc, id);
     let start = edges.len();
-    let mut field = m.kind != ALIAS;
     let mut depth: u64 = 0;
     let mut c = m.body;
     while c.pos < c.end {
         let t = token(in doc, c);
-        if !field && t.kind == IDENT {
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout depth) {
             let target = lookup(in b, in doc, m.owner, t.text);
             // Handles are emitted before any aggregate definitions.
             if item(in doc, target).kind != RESOURCE {
@@ -263,17 +263,82 @@ fn dependencies(
                 edges.push(Dependent { member: id, next });
             }
         }
-        if t.kind == OPEN || t.kind == LPAREN {
-            depth = depth +% 1;
-        }
-        if t.kind == CLOSE || t.kind == RPAREN {
-            check(depth > 0);
-            depth = depth -% 1;
-        }
-        field = depth == 0 && t.kind == COMMA && m.kind != ALIAS;
-        c.pos = c.pos +% 1;
     }
     edges.len() -% start
+}
+
+// Check all declarations for cycles first. Imported interfaces contribute
+// every type. Exported interfaces contribute just the types reachable from
+// their function signatures, in first-use order with dependencies first.
+fn expose(
+    in b: Slice[u8],
+    in doc: Document,
+    id: u64,
+    inout seen: ChunkSeq[bool],
+    inout result: ChunkSeq[u64],
+    depth: u64
+) eff [Fail[u64]] {
+    if seen.try_get(id).unwrap_or(true) {
+        return;
+    }
+    if depth > MAX_DEPTH {
+        Fail::raise(TOO_LARGE);
+    }
+    seen.try_set(id, true);
+    let m = item(in doc, id);
+    let mut c = m.body;
+    let mut nesting: u64 = 0;
+    while c.pos < c.end {
+        let t = token(in doc, c);
+        c.pos = c.pos +% 1;
+        if type_reference(in doc, m.kind, t, c, inout nesting) {
+            let target = lookup(in b, in doc, m.owner, t.text);
+            expose(in b, in doc, target, inout seen, inout result, depth +% 1);
+        }
+    }
+    if m.kind != FUNCTION {
+        result.push(id);
+    }
+}
+
+pub fn visible(
+    in b: Slice[u8],
+    in doc: Document,
+    in order: Slice[u64],
+    in imports: Slice[u64],
+    in exports: Slice[u64]
+) -> ChunkSeq[u64] eff [Fail[u64]] {
+    let mut seen = ChunkSeq::new[bool]();
+    let mut result = ChunkSeq::new[u64]();
+    for i in 0..doc.items.len() {
+        seen.push(false);
+    }
+    for owner in imports {
+        let range = scope(in doc, owner).members;
+        for i in range.pos..range.end {
+            seen.try_set(i, true);
+        }
+    }
+    for id in order {
+        if seen.try_get(id).unwrap_or(false) {
+            result.push(id);
+        }
+    }
+    for owner in exports {
+        let range = scope(in doc, owner).members;
+        for i in range.pos..range.end {
+            let m = item(in doc, i);
+            if m.kind == FUNCTION {
+                expose(in b, in doc, i, inout seen, inout result, 0);
+            } else if m.kind == USE && owner != doc.selected {
+                let dep = lookup(in b, in doc, owner, m.name);
+                if item(in doc, dep).kind == RESOURCE {
+                    return Fail::raise(UNSUPPORTED);
+                }
+            }
+        }
+    }
+    result
 }
 
 // Match wit-parser's stable topological order. A newly ready declaration

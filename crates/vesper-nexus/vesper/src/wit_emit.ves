@@ -8,7 +8,7 @@ use self::wit::{
 };
 use self::wit_types::{
     Names, names, claim, raw, text, docs, camel, snake, definition, value_type, COPY, LINEAR,
-    BORROW, UNDEFINED, TYPE_SPACE, EXPORT_SPACE, lookup, declaration_order
+    BORROW, UNDEFINED, TYPE_SPACE, EXPORT_SPACE, lookup, declaration_order, visible
 };
 
 const INDENT: Str = "    ";
@@ -415,6 +415,27 @@ pub fn generate(in b: Slice[u8], in world: Str) -> ChunkSeq[u8] eff [Fail[u64]] 
     p.output
 }
 
+fn lower_declaration(
+    in b: Slice[u8],
+    in doc: Document,
+    i: u64,
+    inout modes: ChunkSeq[u8],
+    inout claims: Names,
+    inout dst: ChunkSeq[u8]
+) eff [Fail[u64]] {
+    let m = item(in doc, i);
+    if m.kind == ALIAS {
+        let mut c = m.body;
+        let mut alias = ChunkSeq::new[u8]();
+        let mode = value_type(in b, in doc, m.owner, in modes.as_slice(), inout c, inout alias);
+        check(c.pos == c.end);
+        modes.try_set(i, mode);
+    } else {
+        let mode = definition(in b, in doc, m, in modes.as_slice(), inout claims, inout dst);
+        modes.try_set(i, mode);
+    }
+}
+
 pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
     let selected = scope(in doc, doc.selected);
     let mut p = plan(in b, in doc);
@@ -434,33 +455,24 @@ pub fn prepare(in b: Slice[u8], in doc: Document) -> Plan eff [Fail[u64]] {
             check(id < doc.items.len());
         }
     }
-    p.declarations = declaration_order(in b, in doc, in members.as_slice());
-    for pos in 0..p.declarations.len() {
-        let i = p.declarations.try_get(pos).unwrap_or(doc.items.len());
-        let m = item(in doc, i);
-        if m.kind == ALIAS {
-            let mut c = m.body;
-            let mut alias = ChunkSeq::new[u8]();
-            let mode = value_type(
-                in b,
-                in doc,
-                m.owner,
-                in p.modes.as_slice(),
-                inout c,
-                inout alias
-            );
-            check(c.pos == c.end);
-            p.modes.try_set(i, mode);
-        } else {
-            let mode = definition(
-                in b,
-                in doc,
-                m,
-                in p.modes.as_slice(),
-                inout p.claims,
-                inout p.output
-            );
-            p.modes.try_set(i, mode);
+    let order = declaration_order(in b, in doc, in members.as_slice());
+    p.declarations = visible(
+        in b,
+        in doc,
+        in order.as_slice(),
+        in p.imports.as_slice(),
+        in p.exports.as_slice()
+    );
+    for i in p.declarations.as_slice() {
+        lower_declaration(in b, in doc, i, inout p.modes, inout p.claims, inout p.output);
+    }
+    // Keep the validation of unreferenced declarations separate from
+    // the names and bytes visible in the generated API.
+    for i in order.as_slice() {
+        if p.modes.try_get(i).unwrap_or(UNDEFINED) == UNDEFINED {
+            let mut hidden = names();
+            let mut scratch = ChunkSeq::new[u8]();
+            lower_declaration(in b, in doc, i, inout p.modes, inout hidden, inout scratch);
         }
     }
     for i in 0..p.imports.len() {
