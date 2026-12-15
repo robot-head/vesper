@@ -648,6 +648,7 @@ LOOM_CRATES = {
                 "//crates/vesper-prism-h3:warp_package",
                 "//crates/vesper-prism:router_package",
                 "//crates/vesper-prism:target_package",
+                "//crates/vesper-warp-bbr:port_package",
                 "//crates/vesper-warp-crypto:port_package",
                 "//crates/vesper-warp-tls:port_package",
                 "//crates/vesper-warp-tls:udp_package",

@@ -259,6 +259,15 @@ a certificate-verified handshake and 64 protected datagram echoes. The
 mapped case starts with TX blocked and wraps the ring indices. It uses
 anonymous mappings and emulates the NIC side of the four queues.
 
+A separate deterministic Vesper harness in this target runs the packet
+loss cases from Warp's `handshake_endpoint` suite. It drops each of the
+first six datagrams in turn and exercises 40 seeds at 40% loss with 20%
+reordering. Four more seeds transfer 60,000 bytes each way under 10–30%
+loss. Each case authenticates the server, confirms the handshake, then
+checks every byte and FIN on a bidirectional stream. The 256-byte stream
+window forces credit updates. Seed 130 exercises a lost credit grant when
+an earlier grant is still unacknowledged.
+
 ### Resumption
 
 For resumption, keep the server's `issue_ticket` result in a cache keyed

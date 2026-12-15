@@ -14,7 +14,7 @@ pub const MAX_IDLE_MS: u64 = 60_000;
 const STREAM_LIMIT: u64 = 16;
 pub const HISTORY: u64 = 64;
 pub const PKT_QUEUE: usize = HISTORY as usize;
-const WINDOW: u64 = 1024;
+pub const WINDOW: u64 = 1024;
 
 pub fn params(scid: &[u8], server: bool) -> Vec<u8> {
     use tls::repr::vesper__warp_2tls__params__ParamSpan as Span;

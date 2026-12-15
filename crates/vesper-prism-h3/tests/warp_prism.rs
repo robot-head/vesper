@@ -1151,3 +1151,38 @@ fn vesper_endpoint_retires_the_previous_receive_key_on_time() {
     assert_eq!(net.client.recv_generation(), 1);
     assert!(net.client.key_update_permitted());
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_probes_the_latest_stream_credit_after_loss() {
+    use vesper_prism_h3::endpoint::Cipher;
+    const WINDOW: usize = endpoint::wire::WINDOW as usize;
+    const SETTLE_STEPS: u64 = 50;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    let id = net.client.open_bidi().unwrap();
+    for i in 0..2 {
+        let data = [i; WINDOW];
+        assert_eq!(net.client.write(id, &data).unwrap(), WINDOW);
+        while net.packet(true, &mut || false) {}
+        if i == 0 {
+            assert_eq!(net.server.accept(), Some(id));
+        }
+        let mut buf = [0; WINDOW];
+        assert_eq!(net.server.read(id, &mut buf).unwrap().len, WINDOW);
+        assert_eq!(buf, data);
+        // Drop the second grant. The delayed ACK for the first has not
+        // left the client, so both payloads remain in the server history.
+        while net.packet(false, &mut || i != 0) {}
+    }
+    assert_eq!(net.client.write(id, b"x").unwrap(), 0);
+    net.now = net.server.deadline();
+    let probes = net.server.timeout(net.now).unwrap().packets.get();
+    assert_eq!(probes, 2);
+    assert!(net.packet(false, &mut || false));
+    assert_eq!(net.client.write(id, b"x").unwrap(), 0);
+    assert!(net.packet(false, &mut || false));
+    assert_eq!(net.client.write(id, b"x").unwrap(), 1);
+}
