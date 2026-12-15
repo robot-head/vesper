@@ -903,6 +903,107 @@ mod uffd {
         assert_eq!(first.reg.toucher().read_u8(0), Some(bytes[0]));
     }
 
+    // Registration, cancellation and full byte verification are outside
+    // the timed window. No vCPU or fault-serving thread is involved.
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "live userfaultfd benchmark, run in release with --ignored --nocapture"]
+    fn abba_uffd_resolution() {
+        use vesper_bench::{BenchCase, Invocation, RunConfig, analyze_pairs, run_abba};
+
+        const PAGE_PAIRS: usize = 128;
+        const PAGES: usize = PAGE_PAIRS * 2;
+        const DATA: [u8; PAGE_BYTES] = [0x5a; PAGE_BYTES];
+        const ZERO: [u8; PAGE_BYTES] = [0; PAGE_BYTES];
+
+        type Resolver = fn(RawFd, u64, FaultPage<'_>, &mut UffdStats) -> Result<(), UffdError>;
+        struct Arm(Resolver);
+
+        impl BenchCase for Arm {
+            type Input = LazyRegion;
+            type Output = (LazyRegion, UffdStats);
+            type Error = UffdError;
+
+            fn setup(&mut self, _: Invocation) -> Result<Self::Input, Self::Error> {
+                LazyRegion::new(PAGES)
+            }
+
+            fn run(&mut self, region: LazyRegion) -> Result<Self::Output, Self::Error> {
+                let mut stats = UffdStats::default();
+                let fd = region.reg.fd.as_raw_fd();
+                // The second pass attempts the opposite fill. Each EEXIST
+                // must wake the range while preserving its original bytes.
+                for retry in [false, true] {
+                    for index in 0..PAGES {
+                        let page = if index.is_multiple_of(2) != retry {
+                            FaultPage::Copy(&DATA)
+                        } else {
+                            FaultPage::Zero
+                        };
+                        (self.0)(fd, region.reg.page_address(index), page, &mut stats)?;
+                    }
+                }
+                Ok((region, stats))
+            }
+
+            fn teardown(&mut self, (region, stats): Self::Output) -> Result<(), Self::Error> {
+                assert_eq!(stats.copied, PAGE_PAIRS as u64);
+                assert_eq!(stats.zeroed, PAGE_PAIRS as u64);
+                assert_eq!(stats.raced, PAGES as u64);
+                cancel_faults(
+                    region.reg.fd.as_raw_fd(),
+                    region.reg.base as u64,
+                    region.reg.len as u64,
+                );
+                let memory = region.reg.toucher();
+                for index in 0..PAGES {
+                    let expected = if index.is_multiple_of(2) {
+                        &DATA
+                    } else {
+                        &ZERO
+                    };
+                    assert_eq!(memory.read_page(index).unwrap().as_ref(), expected);
+                }
+                Ok(())
+            }
+        }
+
+        if let Err(reason) = probe_userfaultfd().route {
+            assert!(
+                std::env::var_os("VESPER_REQUIRE_UFFD").is_none(),
+                "userfaultfd required: {reason:?}"
+            );
+            eprintln!("UFFD resolution ABBA skipped, userfaultfd unavailable: {reason:?}");
+            return;
+        }
+        let config = RunConfig {
+            epochs: 30,
+            warmup_epochs: 2,
+            operations_per_window: 1,
+            max_elapsed_nanos: 120_000_000_000,
+            ..RunConfig::default()
+        };
+        let report = run_abba(config, &mut Arm(rust_resolve_page), &mut Arm(resolve_page))
+            .expect("live userfaultfd ABBA");
+        let pairs = report.pairs();
+        let mut ratios: Vec<_> = pairs
+            .iter()
+            .map(|p| p.candidate_total() as f64 / p.baseline_total() as f64)
+            .collect();
+        ratios.sort_by(f64::total_cmp);
+        let interval = analyze_pairs(pairs, 0)
+            .expect("ABBA analysis")
+            .interval
+            .expect("median interval");
+        println!(
+            "UFFD resolution {PAGES} pages plus {PAGES} races, Vesper/Rust median {:.3}x, 95% interval [{:.3}x, {:.3}x], n={}",
+            ratios[pairs.len() / 2],
+            interval.lower.candidate_total() as f64 / interval.lower.baseline_total() as f64,
+            interval.upper.candidate_total() as f64 / interval.upper.baseline_total() as f64,
+            pairs.len(),
+        );
+    }
+
     /// How one fault is resolved.
     trait Resolve: Sync {
         fn resolve(
