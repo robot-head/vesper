@@ -386,9 +386,13 @@ the readiness loop, clock and mapping from path IDs to addresses.
    length means no work. For a packet, select the returned path and call
    `flush_udp` or `flush_xdp` with the corresponding address pair.
 2. A false result retains the sealed packet. Retry after write readiness
-   or a TX completion. The recovery timer starts at sealing. Call
-   `discard` if the pending packet becomes stale, including when entering
-   draining. For AF_XDP reserve RX buffers with `xdp_fill` and leave space
+   or a TX completion. The recovery timer starts at sealing. After a
+   receive, a timer or a local close, call the appropriate prepare
+   function again before flushing. It suppresses application packets
+   on closure, keeps a blocked CONNECTION_CLOSE through retries and
+   suppresses all sends while draining. `pending.suppressed` counts
+   these cancellations. Use `discard` to abandon a packet explicitly.
+   For AF_XDP reserve RX buffers with `xdp_fill` and leave space
    for TX. After a batch call `xdp_wake`. Retry a failed wake without
    resubmitting the packet. `flush_xdp` recycles completed frames.
 3. Drain reads with `poll_udp` (none means would block) or `poll_xdp`
@@ -439,7 +443,9 @@ that the stalled packet stays pending and delivers it after completion.
 The scheduled test continues on the connection used for the 64 echoes.
 It rotates the traffic keys, routes a POST larger than the initial
 stream window through Prism and opens a WebTransport session. A truncated
-quarter stream ID checks that the HTTP/3 error reaches the peer.
+quarter stream ID checks that the HTTP/3 error reaches the peer. Each
+peer has one ready STREAM packet when it closes. The test checks that
+neither leaves the queue and the close retry preserves its packet number.
 A separate pair of raw connections shares one launch reservation and
 uses fresh test keys for 65 STREAM echoes through the same socket path.
 Each direction reserves one queued STREAM per round. The test checks

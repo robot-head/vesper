@@ -49,8 +49,8 @@ use @vesper/prism-h3::TransportError;
 use @vesper/prism-h3-warp::streams::WarpError;
 use @vesper/prism-h3-endpoint::{
     Endpoint, EndpointConfig, ORIGINAL_PATH, scheduled_attach, scheduled_receive, endpoint_ready,
-    endpoint_queue, endpoint_take, endpoint_dispose, endpoint_set_key_interval, endpoint_generation,
-    endpoint_reason, CloseReason
+    endpoint_open, endpoint_write, endpoint_queue, endpoint_take, endpoint_dispose,
+    endpoint_set_key_interval, endpoint_generation, endpoint_reason, CloseReason
 };
 use @vesper/prism-h3-linux::{
     Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_raw_leased,
@@ -293,6 +293,34 @@ fn drain(
         scheduled_receive(inout b.channel, inout receiver, inout b.tls, inout b.buffer[0..n], now);
     }
     Fail::raise(LinkError::PollLimit);
+}
+
+// Stage one reliable STREAM and leave its sealed packet waiting on
+// TX. The next transport operation is an inbound connection close.
+fn block_stream(
+    inout p: Peer,
+    inout e: Endpoint,
+    now: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[TransportError],
+    Fail[LinkError]
+] {
+    let id = endpoint_open(inout e, true);
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
+    let tx = prepare_packet(inout p.pending, inout p.channel, inout e, in p.tls, now);
+    verified(tx.len > 0 && p.pending.suppressed == 0);
+    // Staging a second write proves that the first left the one-frame
+    // stream buffer. Neither the sealed packet nor this write may escape.
+    verified(endpoint_write(inout e, id, in RAW_DATA.as_bytes()) == RAW_DATA.len());
 }
 
 fn pump(
@@ -1071,6 +1099,7 @@ pub fn scheduled(
     verified(next_event(inout data).kind == EventKind::NoEvent);
     // The transport accepts opaque datagrams. The H3 receiver rejects a
     // truncated quarter stream ID and reports H3_DATAGRAM_ERROR at both ends.
+    block_stream(inout b, inout incoming.endpoint, now);
     endpoint_queue(inout outgoing.endpoint, in TRUNCATED_QUARTER_ID.as_bytes());
     drain(
         inout a,
@@ -1083,10 +1112,34 @@ pub fn scheduled(
         inout incoming.endpoint,
         inout now
     );
+    block_stream(inout a, inout outgoing.endpoint, now);
     verified(service_begin(inout incoming, now));
     verified(service_server_poll(inout incoming, inout server_core));
     verified(
         endpoint_reason(in incoming.endpoint) == CloseReason::Application(CODE_DATAGRAM_ERROR)
+    );
+    // The stale stream must give way to the local CONNECTION_CLOSE.
+    // A second poll retains that close with no new packet number.
+    let close_packet = prepare_packet(
+        inout b.pending,
+        inout b.channel,
+        inout incoming.endpoint,
+        in b.tls,
+        now
+    );
+    let next_pn = incoming.endpoint.io.path.next_pn;
+    let retry = prepare_packet(
+        inout b.pending,
+        inout b.channel,
+        inout incoming.endpoint,
+        in b.tls,
+        now
+    );
+    verified(
+        close_packet.len != 0
+            && b.pending.suppressed == 1
+            && retry.len == close_packet.len
+            && incoming.endpoint.io.path.next_pn == next_pn
     );
     drain(
         inout b,
@@ -1103,6 +1156,15 @@ pub fn scheduled(
         endpoint_reason(in outgoing.endpoint) == CloseReason::PeerApplication(CODE_DATAGRAM_ERROR)
     );
     verified(!service_begin(inout outgoing, now) && !service_begin(inout incoming, now));
+    // The peer is draining and must suppress every outstanding send.
+    let quiet = prepare_packet(
+        inout a.pending,
+        inout a.channel,
+        inout outgoing.endpoint,
+        in a.tls,
+        now
+    );
+    verified(quiet.len == 0 && a.pending.suppressed == 1);
     endpoint_dispose(inout outgoing.endpoint);
     endpoint_dispose(inout incoming.endpoint);
     channel_dispose(inout a.channel);
