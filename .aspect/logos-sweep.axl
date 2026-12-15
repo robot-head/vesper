@@ -2,6 +2,8 @@
 
 load("@std//time.axl", "monotonic_ns", "sleep_iter")
 load("./expanded-verifier-coverage.axl", "CHECKER_PASS_HELPERS", "CURSOR_LITERAL_KINDS", "CURSOR_PRIMITIVE_WORDS")
+load("./lib/binary-fixture.axl", "write_bytes")
+load("./lib/elf-exports.axl", "aarch64_exports")
 load("./lib/flip-statistics.axl", "natural")
 load("./lib/kernel-wire-differential.axl", "BOUNDS_MODEL", "RECEIPT_SOURCES", "receipt_source")
 load("./lib/lean-modules.axl", "lean_source_args", _modules = "lean_modules", _topological = "lean_order")
@@ -118,17 +120,30 @@ def _seconds(start):
 def _parent(path):
     return path.rsplit("/", 1)[0] or "/"
 
-def _command(ctx, cwd, argv, env):
-    # Use the packaged Stage 2 CLI directly when supplied as a local
-    # precompiled component. Extraction reads just the source directory.
-    if argv[0].endswith(".cwasm") and argv[1:2] == ["emit"]:
+def _wasmtime_argv(runtime, cwd, argv):
+    # A precompiled Stage 2 component runs under Wasmtime. `emit` reads one
+    # source directory; `build` also writes its object and interface beside the
+    # unit, so that directory is mapped at its own path.
+    if argv[1:2] == ["emit"]:
         _require(len(argv) == 5 and argv[3] == "--emit", "unexpected extractor invocation")
         source = root_path(cwd, argv[2])
-        runtime = ctx.std.env.var("WASMTIME_BIN") or "wasmtime"
-        argv = [
+        return [
             runtime, "run", "--allow-precompiled", "--dir", _parent(source) + "::.",
             "--argv0", "vesper", argv[0], "emit", source.rsplit("/", 1)[-1],
         ] + argv[3:]
+    if argv[1:2] == ["build"]:
+        _require("-o" in argv and "--interface" in argv, "unexpected native build invocation")
+        directories = {_parent(root_path(cwd, argv[argv.index(flag) + 1])): True for flag in ["-o", "--interface"]}
+        _require(len(directories) == 1, "the object and interface must share a directory")
+        directory = list(directories)[0]
+        return [runtime, "run", "--allow-precompiled", "--dir", directory + "::" + directory, "--argv0", "vesper", argv[0]] + argv[1:]
+    return argv
+
+def _command(ctx, cwd, argv, env):
+    # Use the packaged Stage 2 CLI directly when supplied as a local
+    # precompiled component.
+    if argv[0].endswith(".cwasm"):
+        argv = _wasmtime_argv(ctx.std.env.var("WASMTIME_BIN") or "wasmtime", cwd, argv)
     child = ctx.std.process.command(argv[0]).args(argv[1:]).current_dir(cwd)
     for key, value in env.items():
         child.env(key, value)
@@ -192,6 +207,28 @@ _CORRESPONDENCE_PLACE_IR = {
 # must leave it, and any other fixture that declines fails the sweep.
 _UNANSWERED = {}
 _NOT_YET = "not yet in the Rust-free vesper"
+
+# Build both a standalone unit and the package with its linked drivers.
+_AARCH64_TARGET = "aarch64-unknown-linux-gnu"
+_AARCH64_LIBRARY = "refinement"
+_AARCH64_SYMBOL_PREFIX = "vesper_" + _AARCH64_LIBRARY + "_"
+_AARCH64_MODULE = "Aarch64Exports"
+_STATE_FIXTURE = "state_exports"
+_AARCH64_STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE
+_AARCH64_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
+_AARCH64_MAIN = "fn main() -> u64 { saturating_add_u64(inc(40), 1) }\n"
+_AARCH64_SCALAR_HEADERS = [(_CLIF_CAST_SOURCE, "pub fn inc(x: u64) -> u64 {"), (_SATURATING_SOURCE, "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {")]
+_STATE_INPUT = "in"
+_STATE_BORROW = "inout"
+_STATE_ARGUMENTS = {
+    "inc": [_STATE_INPUT],
+    "saturating_add_u64": [_STATE_INPUT, _STATE_INPUT],
+    "add_if": [_STATE_BORROW, _STATE_INPUT],
+    "replace": [_STATE_BORROW, _STATE_INPUT],
+    "guarded": [_STATE_BORROW, _STATE_INPUT],
+}
+_AARCH64_EXPORTS = _STATE_ARGUMENTS.keys()
+_LLD = "ld.lld"
 
 def _emit_lean(ctx, cwd, compiler, source):
     child = _command(ctx, cwd, [compiler, "emit", source, "--emit", "lean"], {}).stdin("null").stdout("piped").stderr("piped").spawn().wait_with_output()
@@ -305,6 +342,51 @@ def _extract_cursor_record(ctx, repository, compiler, destination, package):
     proof = ctx.std.fs.read_to_string(repository + "/" + _CURSOR_RECORD_PROOF)
     ctx.std.fs.write(package + "/CursorRecord.lean", "\n".join([extracted, proof]))
 
+_HEX_DIGITS = "0123456789abcdef"
+_WORD_NIBBLES = 8
+_NIBBLE_BITS = 4
+_NIBBLE_MASK = (1 << _NIBBLE_BITS) - 1
+
+def _word_hex(word):
+    return "0x" + "".join([_HEX_DIGITS[(word >> (_NIBBLE_BITS * place)) & _NIBBLE_MASK] for place in range(_WORD_NIBBLES - 1, -1, -1)])
+
+def _toolchain_linker(ctx, lean):
+    # The Lean toolchain ships LLD beside `lean`. Without it the exports are
+    # checked on the relocatable object alone, as the deleted Rust test did.
+    lld = _parent(lean) + "/" + _LLD
+    if ctx.std.fs.exists(lld):
+        return lld
+    _log(ctx, "no " + _LLD + " beside lean: the AArch64 exports are read from the object only")
+    return None
+
+def _aarch64_code_defs(words):
+    return "".join(["def %s_code : List UInt32 := [%s]\n" % (name, ", ".join([_word_hex(word) for word in words[name]])) for name in _AARCH64_EXPORTS])
+
+def _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build):
+    # Compile the production declarations and the state fixture as an AArch64
+    # library, read the exported instruction words, and give them to the
+    # decoder proofs next to the extracted model of the same source.
+    declarations = []
+    for path, header in _AARCH64_SCALAR_HEADERS:
+        declarations.append(_production_definition(ctx.std.fs.read_to_string(repository + "/" + path), header))
+    declarations.append(ctx.std.fs.read_to_string(repository + "/" + _AARCH64_STATE_FIXTURE + ".ves"))
+    unit = destination + "/aarch64_exports_input.ves"
+    ctx.std.fs.write(unit, "\n".join(declarations) + "\n" + _AARCH64_MAIN)
+    names = [_AARCH64_SYMBOL_PREFIX + name for name in _AARCH64_EXPORTS]
+    obj = destination + "/aarch64_exports.o"
+    build(ctx, repository, [compiler, "build", unit, "--lib", "--lib-name", _AARCH64_LIBRARY, "--target", _AARCH64_TARGET, "-o", obj, "--interface", destination + "/aarch64_exports.json"])
+    words = aarch64_exports(ctx.std.fs.open(obj).read(), names)
+    if lld:
+        # Linking adds no code the object lacks: the executable has no
+        # unresolved import, and its exports hold the same words.
+        elf = destination + "/aarch64_exports.elf"
+        _run(ctx, repository, [lld, "-o", elf, "--gc-sections", "--no-undefined", "--entry", names[0]] + ["--undefined=" + name for name in names[1:]] + [obj])
+        _require(aarch64_exports(ctx.std.fs.open(elf).read(), names) == words, "the linked exports differ from the object's code")
+    words = {name: words[_AARCH64_SYMBOL_PREFIX + name] for name in _AARCH64_EXPORTS}
+    extracted = _run(ctx, repository, [compiler, "emit", unit, "--emit", "lean"])
+    proofs = [ctx.std.fs.read_to_string(repository + "/" + path) for path in [_AARCH64_SCALAR_PROOF, _AARCH64_STATE_FIXTURE + ".proofs.lean"]]
+    ctx.std.fs.write(package + "/" + _AARCH64_MODULE + ".lean", "\n".join([extracted, _aarch64_code_defs(words)] + proofs))
+
 # Only use this for proof-audit. The sealed Logos sweep still compiles the
 # full executable modules and replays all their eligible declarations.
 # Both Lean printers emit one line per generated function. As in
@@ -388,27 +470,15 @@ def _input_module(model, ir, functions):
         "",
     ])
 
-_STATE_FIXTURE = "state_exports"
 _STATE_ABI = "vesper.native.export-abi/2"
 _STATE_WORD = {"kind": "scalar", "name": "u64"}
-_STATE_INPUT = "in"
-_STATE_BORROW = "inout"
-_STATE_ARGUMENTS = {
-    "inc": [_STATE_INPUT],
-    "saturating_add_u64": [_STATE_INPUT, _STATE_INPUT],
-    "add_if": [_STATE_BORROW, _STATE_INPUT],
-    "replace": [_STATE_BORROW, _STATE_INPUT],
-    "guarded": [_STATE_BORROW, _STATE_INPUT],
-}
 _ELF_OBJECT = "Relocatable"
 _ELF_IMAGE = "Executable"
-_STATE_LIBRARY = "refinement"
 _STATE_MANIFEST = """[package]
 name = "@test/refinement"
 version = "0.1.0"
 edition = "2026"
 """
-_STATE_TARGET = "aarch64-unknown-linux-gnu"
 _ARM_INSTRUCTION_BYTES = 4
 _BYTE_RADIX = 256
 _ARM_FORMAT = "elf64-littleaarch64"
@@ -450,10 +520,10 @@ def _symbol_units(obj, label, expected, width):
     return [_little_endian(data[offset:offset + width]) for offset in range(start, start + size, width)]
 
 def _state_label(name):
-    return "vesper_" + _STATE_LIBRARY + "_" + name
+    return _AARCH64_SYMBOL_PREFIX + name
 
 def _check_state_abi(interface):
-    _require(interface["abi"] == _STATE_ABI and interface["library"] == _STATE_LIBRARY, "incorrect refinement ABI")
+    _require(interface["abi"] == _STATE_ABI and interface["library"] == _AARCH64_LIBRARY, "incorrect refinement ABI")
     functions = interface["functions"]
     _require(sorted([f["name"] for f in functions]) == sorted(_STATE_ARGUMENTS.keys()), "incorrect export inventory")
     for function in functions:
@@ -475,20 +545,24 @@ def _read_elf(ctx, repository, artifact, kind):
 
 def _state_elf(ctx, repository, artifact, kind):
     obj = _read_elf(ctx, repository, artifact, kind)
-    return {name: _state_words(obj, name) for name in _STATE_ARGUMENTS}
+    words = {name: _state_words(obj, name) for name in _STATE_ARGUMENTS}
+    symbols = {_state_label(name): code for name, code in words.items()}
+    raw = aarch64_exports(ctx.std.fs.open(artifact).read(), symbols.keys())
+    _require(raw == symbols, "ELF readers disagree on AArch64 export instructions")
+    return words
 
 def _linker(ctx, repository):
-    linker = ctx.std.process.which("ld.lld")
+    linker = ctx.std.process.which(_LLD)
     if not linker:
         lib = _run(ctx, repository, ["rustc", "--print", "target-libdir"]).strip()
-        linker = lib.rsplit("/", 1)[0] + "/bin/gcc-ld/ld.lld"
+        linker = lib.rsplit("/", 1)[0] + "/bin/gcc-ld/" + _LLD
     return linker
 
 def _linked_state(ctx, repository, artifact):
     linker = _linker(ctx, repository)
     linked = artifact + ".elf"
     driver = artifact + ".driver.o"
-    _run(ctx, repository, ["llvm-mc", "-triple", _STATE_TARGET, "-filetype=obj", _STATE_DRIVER, "-o", driver])
+    _run(ctx, repository, ["llvm-mc", "-triple", _AARCH64_TARGET, "-filetype=obj", _STATE_DRIVER, "-o", driver])
     _run(ctx, repository, [linker, "--gc-sections", "-e", "_start", driver, artifact, "-o", linked])
     return linked
 
@@ -518,7 +592,7 @@ def _asm_literal(line):
 # Read the actual global_asm! inputs, including the macro used by both
 # AArch64 platforms. Reject unfamiliar macro forms rather than dropping them.
 def _switch_assembly(source, target):
-    arm = target == _STATE_TARGET
+    arm = target == _AARCH64_TARGET
     _require(arm or target == _X86_TARGET, "unknown switch target")
     config = _ARM_CONFIG if arm else _X86_CONFIG
     block = _unique_body(source, config + _ASM_START, _SWITCH_END)
@@ -557,7 +631,7 @@ def _switch_image(ctx, repository, directory, target):
     ctx.std.fs.write(path + ".s", _switch_assembly(source, target))
     _run(ctx, repository, ["llvm-mc", "-triple", target, "-filetype=obj", path + ".s", "-o", path + ".o"])
     obj = _read_elf(ctx, repository, path + ".o", _ELF_OBJECT)
-    expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _STATE_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    expected, width = (_ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if target == _AARCH64_TARGET else (_X86_FORMAT, _X86_INSTRUCTION_UNIT)
     units = _symbol_units(obj, _SWITCH_LABEL, expected, width)
     runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     if runtime:
@@ -651,7 +725,7 @@ def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
     args = ["rustc", "--edition", "2024", "-Dwarnings", "--target", target,
             "--extern", "vesper_fiber_abi=" + root + "/libvesper_fiber_abi.rlib",
             "-C", "link-arg=" + obj, FISSION_DRIVER, "-o", out]
-    if target == _STATE_TARGET:
+    if target == _AARCH64_TARGET:
         linker = ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or "aarch64-linux-gnu-gcc"
         args += ["-C", "linker=" + linker, "-C", "target-feature=+crt-static"]
         sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
@@ -753,7 +827,7 @@ def _fission_views(ctx, repository, cli, root):
     for label, source, error in cases:
         ctx.std.fs.write(src, source)
         obj = root + "/views-" + label + ".o"
-        emit = ["emit", "--emit", "object", "--target", _STATE_TARGET, root, "-o", obj]
+        emit = ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", obj]
         if error == None:
             _require(_run(ctx, repository, cli + ["run", src]).strip() == _VIEW_RESULT, "wrong result for " + label)
             _run(ctx, repository, cli + emit)
@@ -774,15 +848,15 @@ def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
     ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
     runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
     emulator = ctx.std.env.var("QEMU_AARCH64")
-    arm = root + "/" + _STATE_TARGET + ".o"
-    _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _STATE_TARGET, root, "-o", arm])
+    arm = root + "/" + _AARCH64_TARGET + ".o"
+    _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _AARCH64_TARGET, root, "-o", arm])
     generated = _fission_image(ctx, repository, arm)
     if runtime:
         host = root + "/" + _X86_TARGET + ".o"
         _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _X86_TARGET, root, "-o", host])
         _fission_run(ctx, repository, runtime, _X86_TARGET, host)
         if emulator:
-            _fission_run(ctx, repository, runtime, _STATE_TARGET, arm, [emulator])
+            _fission_run(ctx, repository, runtime, _AARCH64_TARGET, arm, [emulator])
     return generated
 
 _ELF_SHARED = "SharedObject"
@@ -817,7 +891,7 @@ def _switch_file_offset(image, expected, address, size):
 # the section address as a file offset. Both Rust test executables are PIEs.
 def check_fiber_image(ctx, directory, path, arm):
     repository = ctx.std.env.aspect_root_dir()
-    target, expected, width = (_STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
+    target, expected, width = (_AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES) if arm else (_X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
     units = _switch_image(ctx, repository, directory, target)
     symbols = _run(ctx, repository, ["llvm-nm", "--defined-only", "--print-size", "--format=posix", "--radix=d", path])
     entries = [line.split() for line in symbols.splitlines() if line.startswith(_SWITCH_LABEL + " ")]
@@ -874,14 +948,14 @@ def _arena_code(ctx, repository, root, cli, target, expected, width, function = 
     driver = []
     if dynamic:
         driver = [artifact + ".driver.o"]
-        define = "--defsym=ARM64=" + ("1" if target == _STATE_TARGET else "0")
+        define = "--defsym=ARM64=" + ("1" if target == _AARCH64_TARGET else "0")
         _run(ctx, repository, ["llvm-mc", "-triple", target, define, "-filetype=obj", DYNAMIC_DRIVER, "-o"] + driver)
     entry = "_start" if dynamic else label
     _run(ctx, repository, [_linker(ctx, repository), "--gc-sections", "-e", entry] + driver + [artifact, "-o", linked])
     image = _read_elf(ctx, repository, linked, _ELF_IMAGE)
     _require(_symbol_units(image, label, expected, width) == units, "allocator changed at link time")
     if dynamic and ctx.std.env.var("QEMU_AARCH64"):
-        if target == _STATE_TARGET:
+        if target == _AARCH64_TARGET:
             _run(ctx, repository, [ctx.std.env.var("QEMU_AARCH64"), linked])
         elif _run(ctx, repository, ["uname", "-m"]).strip() == "x86_64":
             _run(ctx, repository, [linked])
@@ -897,7 +971,7 @@ def arena_exports(ctx, repository, compiler, destination, source, wasmtime = Non
     root = destination + "/" + _ARENA_LIBRARY
     unit = root + "/src/lib.ves"
     ctx.std.fs.create_dir_all(root + "/src")
-    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_STATE_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_AARCH64_LIBRARY, _ARENA_LIBRARY))
     ctx.std.fs.write(unit, source)
     cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
     code = []
@@ -905,7 +979,7 @@ def arena_exports(ctx, repository, compiler, destination, source, wasmtime = Non
         generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"] + flags)
         _require(generated.startswith(_STD_IMPORT + "\n"), "unexpected allocator imports")
         code.extend(["namespace " + namespace, generated[len(_STD_IMPORT):], "end " + namespace])
-    arm = _arena_code(ctx, repository, root, cli, _STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+    arm = _arena_code(ctx, repository, root, cli, _AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
     x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT)
     code.append("def allocator_arm : List UInt32 := " + str(arm))
     code.append("def allocator_x86 : List UInt8 := " + str(x86))
@@ -921,12 +995,12 @@ def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmti
     root = destination + "/dynamic-arena"
     unit = root + "/src/lib.ves"
     ctx.std.fs.create_dir_all(root + "/src")
-    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_STATE_LIBRARY, _ARENA_LIBRARY))
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST.replace(_AARCH64_LIBRARY, _ARENA_LIBRARY))
     ctx.std.fs.write(unit, effect + tail)
     cli = [wasmtime, "run", "--dir", root, compiler] if wasmtime else [compiler]
     isolated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(isolated.startswith(_STD_IMPORT + "\n"), "unexpected dynamic allocator imports")
-    arm = _arena_code(ctx, repository, root, cli, _STATE_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES, _DYNAMIC_FUNCTION)
+    arm = _arena_code(ctx, repository, root, cli, _AARCH64_TARGET, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES, _DYNAMIC_FUNCTION)
     x86 = _arena_code(ctx, repository, root, cli, _X86_TARGET, _X86_FORMAT, _X86_INSTRUCTION_UNIT, _DYNAMIC_FUNCTION)
     _require(ctx.std.fs.read_to_string(unit) == effect + tail, "dynamic allocator changed during verification")
     return "\n".join([
@@ -935,9 +1009,9 @@ def dynamic_arena_exports(ctx, repository, compiler, destination, source, wasmti
         "def allocator_dynamic_x86 : List UInt8 := " + str(x86),
     ])
 
-STATE_FIXTURE = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".ves"
-STATE_SCALAR_PROOF = "tests/fixtures/lean_extract/aarch64.proofs.lean"
-STATE_PROOF = "tests/fixtures/lean_extract/" + _STATE_FIXTURE + ".proofs.lean"
+STATE_FIXTURE = _AARCH64_STATE_FIXTURE + ".ves"
+STATE_SCALAR_PROOF = _AARCH64_SCALAR_PROOF
+STATE_PROOF = _AARCH64_STATE_FIXTURE + ".proofs.lean"
 _STATE_DRIVER = "tests/fixtures/lean_extract/state_driver.s"
 STATE_HELPERS = [
     STATE_SCALAR_PROOF,
@@ -948,20 +1022,17 @@ STATE_HELPERS = [
 STATE_INPUTS = [_STATE_DRIVER, _CLIF_CAST_SOURCE, _SATURATING_SOURCE, STATE_FIXTURE, STATE_PROOF, _SWITCH_SOURCE, _ARENA_SAMPLE] + STATE_HELPERS
 
 def state_exports(ctx, repository, compiler, destination, wasmtime = None):
-    root = destination + "/" + _STATE_LIBRARY
+    root = destination + "/" + _AARCH64_LIBRARY
     unit = root + "/src/lib.ves"
     ctx.std.fs.create_dir_all(root + "/src")
     ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
-    definitions = [
-        _production_definition(ctx.std.fs.read_to_string(repository + "/" + _CLIF_CAST_SOURCE), "pub fn inc(x: u64) -> u64 {"),
-        _production_definition(ctx.std.fs.read_to_string(repository + "/" + _SATURATING_SOURCE), "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {"),
-        ctx.std.fs.read_to_string(repository + "/" + STATE_FIXTURE),
-    ]
+    definitions = [_production_definition(ctx.std.fs.read_to_string(repository + "/" + path), header) for path, header in _AARCH64_SCALAR_HEADERS]
+    definitions.append(ctx.std.fs.read_to_string(repository + "/" + STATE_FIXTURE))
     ctx.std.fs.write(unit, "\n".join(definitions))
     artifact = root + "/exports.o"
     interface = root + "/exports.json"
     cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
-    _run(ctx, repository, cli + ["build", "--lib", "--target", _STATE_TARGET, "--lib-name", _STATE_LIBRARY, root, "-o", artifact, "--interface", interface])
+    _run(ctx, repository, cli + ["build", "--lib", "--target", _AARCH64_TARGET, "--lib-name", _AARCH64_LIBRARY, root, "-o", artifact, "--interface", interface])
     _check_state_abi(_json(ctx, interface))
     words = _state_elf(ctx, repository, artifact, _ELF_OBJECT)
     image = _linked_state(ctx, repository, artifact)
@@ -971,14 +1042,14 @@ def state_exports(ctx, repository, compiler, destination, wasmtime = None):
         _run(ctx, repository, [emulator, image])
         _log(ctx, "executed the five linked AArch64 exports under " + emulator)
     code = ["def " + name + "_code : List UInt32 := " + str(words[name]) for name in _STATE_ARGUMENTS]
-    code.append("def switch_code : List UInt32 := " + str(_switch_image(ctx, repository, root, _STATE_TARGET)))
+    code.append("def switch_code : List UInt32 := " + str(_switch_image(ctx, repository, root, _AARCH64_TARGET)))
     code.append("def switch_x86_code : List UInt8 := " + str(_switch_image(ctx, repository, root, _X86_TARGET)))
     generated = _run(ctx, repository, cli + ["emit", unit, "--emit", "lean"])
     _require(generated.strip(), "empty state extraction")
     code.append(arena_exports(ctx, repository, compiler, destination, ctx.std.fs.read_to_string(repository + "/" + _ARENA_SAMPLE), wasmtime))
     return "\n".join([generated] + code)
 
-def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False):
+def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, run_copy = _run, proof_projection = False, lld = None, build = _run, state = state_exports):
     fixtures = repository + "/tests/fixtures/lean_extract"
     package = destination + "/VesperExtracted"
     ctx.std.fs.create_dir_all(package)
@@ -993,7 +1064,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
             continue
         code = []
         if name == _STATE_FIXTURE:
-            extracted = state_exports(ctx, repository, compiler, destination)
+            extracted = state(ctx, repository, compiler, destination)
             code = [ctx.std.fs.read_to_string(repository + "/" + helper) for helper in STATE_HELPERS]
         else:
             answer = _emit_lean(ctx, repository, compiler, path + ".ves")
@@ -1046,6 +1117,7 @@ def _extract(ctx, repository, compiler, destination, unanswered = _UNANSWERED, r
     _extract_clif_stores(ctx, repository, compiler, destination, package)
     _extract_cursor_digest(ctx, repository, compiler, destination, package)
     _extract_cursor_record(ctx, repository, compiler, destination, package)
+    _extract_aarch64_exports(ctx, repository, compiler, destination, package, lld, build)
     return _modules(ctx, destination)
 
 def _compile(ctx, repository, lean, work, env, jobs, extracted):
@@ -1090,7 +1162,7 @@ def _compile(ctx, repository, lean, work, env, jobs, extracted):
 
 def compile_model_sources(ctx, repository, lean, work, compiler, jobs):
     """Compile models and the total proof projection of fresh fixture inputs."""
-    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True) if compiler else {}
+    extracted = _extract(ctx, repository, compiler, work + "/extracted", proof_projection = True, lld = _toolchain_linker(ctx, lean)) if compiler else {}
     env = {"LEAN_PATH": work + "/olean"}
     return _compile(ctx, repository, lean, work, env, jobs, extracted)
 
@@ -1285,7 +1357,7 @@ def sweep(ctx, repository, root, driver, lean, report_path, vesper = None, work 
         work = scratch_dir(ctx, "logos-sweep-")
     started = monotonic_ns()
     _log(ctx, "compiling lean/ models")
-    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted") if vesper else {}
+    extracted = _extract(ctx, repository, root_path(cwd, vesper), work + "/extracted", lld = _toolchain_linker(ctx, lean)) if vesper else {}
     sweep_env = dict(env, LEAN_PATH = work + "/olean")
     order = _compile(ctx, repository, lean, work, sweep_env, jobs, extracted)
     compile_seconds = _seconds(started)
@@ -1355,6 +1427,59 @@ logos_sweep = task(
 def _test_error(call, fragment, *argv):
     error, _ = catch(call, *argv)
     _require(error != None and fragment in str(error), "expected error containing " + fragment)
+
+def _le_list(value, width):
+    return [(value >> (8 * index)) & 255 for index in range(width)]
+
+def _test_object(functions, fixup = None):
+    """A relocatable AArch64 ELF holding `functions` ((name, words) pairs) in .text."""
+    text, strings, symbols = [], [0], [0] * 24
+    for name, words in functions:
+        symbols += _le_list(len(strings), 4) + [18, 0] + _le_list(1, 2) + _le_list(len(text), 8) + _le_list(4 * len(words), 8)
+        strings += [ord(char) for char in name.elems()] + [0]
+        for word in words:
+            text += _le_list(word, 4)
+    relocations = _le_list(fixup, 8) + _le_list(0, 16) if fixup != None else []
+    layout = [("text", text), ("symbols", symbols), ("strings", strings), ("relocations", relocations)]
+    offsets, position = {}, 64
+    for name, data in layout:
+        offsets[name] = position
+        position += len(data)
+    table = position
+    def header(kind, name, link = 0, info = 0, entry = 0):
+        return _le_list(0, 4) + _le_list(kind, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(offsets[name], 8) + _le_list(len(dict(layout)[name]), 8) + _le_list(link, 4) + _le_list(info, 4) + _le_list(0, 8) + _le_list(entry, 8)
+    sections = [[0] * 64, header(1, "text"), header(2, "symbols", 3, 1, 24), header(3, "strings")]
+    if fixup != None:
+        sections.append(header(4, "relocations", 2, 1, 24))
+    ident = [127, 69, 76, 70, 2, 1, 1] + [0] * 9
+    elf = ident + _le_list(1, 2) + _le_list(183, 2) + _le_list(1, 4) + _le_list(0, 8) + _le_list(0, 8) + _le_list(table, 8)
+    elf += _le_list(0, 4) + _le_list(64, 2) + _le_list(0, 2) + _le_list(0, 2) + _le_list(64, 2) + _le_list(len(sections), 2) + _le_list(0, 2)
+    for _, data in layout:
+        elf += data
+    for section in sections:
+        elf += section
+    return bytes(elf)
+
+def _test_wasmtime(ctx):
+    cwd = "/work"
+    build = ["/c/vesper.cwasm", "build", "/w/in.ves", "--lib", "-o", "/w/out.o", "--interface", "/w/out.json"]
+    wrapped = _wasmtime_argv("wt", cwd, build)
+    _require(wrapped[:7] == ["wt", "run", "--allow-precompiled", "--dir", "/w::/w", "--argv0", "vesper"] and wrapped[7:] == build,
+             "a precompiled build maps the output directory at its own path")
+    _test_error(_wasmtime_argv, "share a directory", "wt", cwd, build[:-1] + ["/v/out.json"])
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "emit", "/w/in.ves", "--emit", "lean"])[3:5] == ["--dir", "/w::."],
+             "a precompiled emit keeps its source directory")
+    _require(_wasmtime_argv("wt", cwd, ["/c/vesper.cwasm", "check"]) == ["/c/vesper.cwasm", "check"], "other commands pass through")
+
+def _test_exports(ctx):
+    scalar = [("inc", [2432829440, 3596551104]), ("add", [1, 2, 3])]
+    words = aarch64_exports(_test_object(scalar), ["inc", "add"])
+    _require(words == {"inc": [2432829440, 3596551104], "add": [1, 2, 3]}, "read the words of both functions")
+    _test_error(aarch64_exports, "not defined", _test_object(scalar), ["inc", "missing"])
+    _test_error(aarch64_exports, "linker fixup", _test_object(scalar, 4), ["inc"])
+    _test_error(aarch64_exports, "expected an ELF file", bytes([0] * 64), ["inc"])
+    _require(aarch64_exports(_test_object(scalar, 8), ["inc"]) == {"inc": [2432829440, 3596551104]}, "a fixup outside the symbol does not matter")
+    _test_error(aarch64_exports, "linker fixup", _test_object(scalar, 8), ["add"])
 
 # `_extract` reads the ticket sources by their full path: `read_dir` yields
 # bare file names, which would resolve against the task's own directory.
@@ -1432,7 +1557,8 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     clif_store_records = [header + "\n    field: u64\n}\n" for header in _CLIF_STORE_RECORD_HEADERS]
     clif_stores = ["    " + header + "\n        0\n    }\n" for header in _CLIF_STORE_HEADERS]
     clif_constants = ["const " + name + ": u64 = 0;\n" for name in _CLIF_SENTINEL_NAMES]
-    ctx.std.fs.write(clif_source, source + "\n".join(clif_casts + clif_constructors + clif_records + clif_store_records + clif_stores))
+    clif_inc = "pub fn inc(x: u64) -> u64 {\n    x\n}\n"
+    ctx.std.fs.write(clif_source, source + clif_inc + "\n".join(clif_casts + clif_constructors + clif_records + clif_store_records + clif_stores))
     ctx.std.fs.write(repository + "/" + _CLIF_CODES, "".join(["pub " + line for line in clif_constants]))
     ctx.std.fs.write(repository + "/" + _CLIF_CAST_PROOF, "-- CLIF cast proofs\n")
     ctx.std.fs.write(repository + "/" + _CLIF_CONSTRUCTOR_PROOF, "-- CLIF constructor proofs\n")
@@ -1461,6 +1587,21 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     ctx.std.fs.write(btree_source, "".join([header + "\n    0\n}\n" for header in [_BTREE_LEAF_ENTRY_HEADER, _BTREE_AT_HEADER, _BTREE_LEAF_COPY_HEADER]]))
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_ENTRY_PROOF, "-- leaf entry proofs\n")
     ctx.std.fs.write(repository + "/" + _BTREE_LEAF_COPY_PROOF, "-- leaf copy proofs\n")
+    saturating_source = repository + "/" + _SATURATING_SOURCE
+    ctx.std.fs.create_dir_all(_parent(saturating_source))
+    ctx.std.fs.write(saturating_source, source + "pub fn saturating_add_u64(a: u64, b: u64) -> u64 {\n    a\n}\n")
+    ctx.std.fs.write(repository + "/" + _AARCH64_SCALAR_PROOF, "-- scalar decoder proofs\n")
+    ctx.std.fs.write(fixtures + "/state_exports.ves", "pub fn add_if(inout x: u64, y: u64) -> u64 {\n    x\n}\n")
+    ctx.std.fs.write(repository + "/" + STATE_PROOF, "-- needs native code lists\n")
+    for helper in STATE_HELPERS:
+        if helper != STATE_SCALAR_PROOF:
+            ctx.std.fs.write(repository + "/" + helper, "-- " + helper + "\n")
+    exports = [(_AARCH64_SYMBOL_PREFIX + name, [index + 1, 0xd65f03c0]) for index, name in enumerate(_AARCH64_EXPORTS)]
+    built = []
+    def build_native(ctx, cwd, argv):
+        built.append(argv)
+        write_bytes(ctx, argv[argv.index("-o") + 1], _test_object(exports))
+        return ""
     # `echo` stands in for the compiler: its Lean output is its arguments.
     entry = "  partial def «copy_leaf_range» : Nat := 0"
     blocks = "".join(["  partial def «%s» : Nat := 1\n" % name for name in _BTREE_COPY_BLOCKS])
@@ -1471,9 +1612,10 @@ def «entry$contract» : Prop := «entry$fuel» = 1
     _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(_BTREE_COPY_BLOCKS[0], "other"))
     _test_error(_btree_copy_proof_model, "unexpected leaf copy executable family", grouped.replace(entry, entry + "\n" + entry))
     _test_error(_btree_copy_proof_model, "expected the emitted leaf copy", grouped.replace(_BTREE_COPY_COMPANION, ""))
-    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy)
+    modules = _extract(ctx, repository, "/bin/echo", repository + "/extracted", {}, lambda ctx, cwd, argv: raw_copy, build = build_native, state = lambda ctx, repository, compiler, destination: "-- linked state inputs")
     _require(sorted(modules.keys()) == [
         BOUNDS_MODEL,
+        "VesperExtracted.Aarch64Exports",
         "VesperExtracted.BTreeLeafCopy",
         "VesperExtracted.BTreeLeafEntry",
         "VesperExtracted.CheckedShift",
@@ -1495,10 +1637,19 @@ def «entry$contract» : Prop := «entry$fuel» = 1
         "VesperExtracted.SignedProductCorrespondence",
         "VesperExtracted.SignedProductInput",
         "VesperExtracted.SortDepth",
+        "VesperExtracted.StateExports",
         "VesperExtracted.WordArithmetic",
         "VesperExtracted.WordArithmeticCorrespondence",
         "VesperExtracted.WordArithmeticInput",
     ], "proved fixtures and checked production modules are extracted")
+    _require(len(built) == 1 and built[0][1] == "build" and "--lib" in built[0] and _AARCH64_TARGET in built[0], "the exports come from an AArch64 library build")
+    state = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/StateExports.lean")
+    _require("-- linked state inputs" in state and "-- needs native code lists" in state and ARENA_PROOF in state, "package proof inputs missing")
+    aarch64 = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/Aarch64Exports.lean")
+    _require("def inc_code : List UInt32 := [0x00000001, 0xd65f03c0]" in aarch64 and "def guarded_code : List UInt32 := [0x00000005, 0xd65f03c0]" in aarch64,
+             "the decoder proofs receive each export's words")
+    _require(aarch64.index("def guarded_code") < aarch64.index("-- scalar decoder proofs") and aarch64.index("-- scalar decoder proofs") < aarch64.index("-- needs native code lists"),
+             "the code lists precede both decoder proofs")
     leaf_copy = ctx.std.fs.read_to_string(repository + "/extracted/VesperExtracted/BTreeLeafCopy.lean")
     _require("noncomputable def «copy_leaf_range$fuel» kept companion" in leaf_copy and entry not in leaf_copy,
              "the audited leaf copy retains the emitted fuel companion")
@@ -1584,7 +1735,7 @@ def _test_state_abi():
             "errors": [],
             "params": [{"pass": mode, "ty": _STATE_WORD, "pointer": mode == _STATE_BORROW} for mode in modes],
         })
-    interface = {"abi": _STATE_ABI, "library": _STATE_LIBRARY, "functions": functions}
+    interface = {"abi": _STATE_ABI, "library": _AARCH64_LIBRARY, "functions": functions}
     _check_state_abi(interface)
     replace = [f for f in functions if f["name"] == "replace"][0]
     replace["params"][0]["pointer"] = False
@@ -1671,15 +1822,15 @@ def _test(ctx):
     _test_switch_mapping()
     if ctx.std.env.var("VESPER_FIBER_ARTIFACTS"):
         directory = scratch_dir(ctx, "fiber-abi-replay-")
-        for arch in [_STATE_TARGET, _X86_TARGET]:
+        for arch in [_AARCH64_TARGET, _X86_TARGET]:
             _require(_switch_image(ctx, ctx.std.env.aspect_root_dir(), directory, arch), "empty switch symbol")
     switch = ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + _SWITCH_SOURCE)
-    for target in [_STATE_TARGET, _X86_TARGET]:
+    for target in [_AARCH64_TARGET, _X86_TARGET]:
         body = _switch_assembly(switch, target)
         _require(_SWITCH_LABEL + ":" in body, "missing switch entry")
         _test_error(_switch_assembly, "ambiguous switch", switch + switch, target)
         _test_error(_switch_assembly, "missing end", switch.replace(_SWITCH_END, ""), target)
-    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _STATE_TARGET)
+    _test_error(_switch_assembly, "expected literal", switch.replace(_ARM_EXPANSION, "other!(),"), _AARCH64_TARGET)
     graph = {
         "A": struct(imports = ["B", "external"]),
         "B": struct(imports = ["C"]),
@@ -1740,6 +1891,8 @@ def _test(ctx):
     _require(not coverage.problems and coverage.batches[0]["attempts"] == 2, "expected decline remains explicit in the report")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], {}).problems) == 1, "unexpected decline prevents complete status")
     _require(len(_coverage(ctx, replay, [["A"]], ["A"], dict(expected, Other = "old")).problems) == 1, "stale decline prevents complete status")
+    _test_wasmtime(ctx)
+    _test_exports(ctx)
     _test_extract(ctx)
     ctx.std.io.stdout.write("Passed Logos ordering, retry, coverage control and receipt fixtures\n")
     return 0
