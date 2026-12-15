@@ -119,6 +119,9 @@ const WORD_BYTES: u64 = 8;
 // `GdkMemoryFormat` R8G8B8A8: unpremultiplied RGBA, one byte per channel.
 const GDK_FORMAT_R8G8B8A8: i32 = 5;
 const BITS_PER_BYTE: u64 = 8;
+// A `graphene_rect_t`, and the shift of a float's bits into the high half of a word.
+const VIEWPORT_BYTES: u64 = 16;
+const BITS_PER_WORD_HALF: u32 = 32;
 const BYTE_MASK: u64 = 255;
 // A list's handler data: two words, the queue GTK's handlers push onto and the
 // count of row widgets made.
@@ -2931,26 +2934,30 @@ fn push_word_bytes(inout dst: ChunkSeq[u8], w: u64, from: u64, to: u64) {
     }
 }
 
-// Copy the `size` bytes at `src` (GDK's download buffer, allocated aligned) into
-// `out`, a word at a time. A tail shorter than a word is read from the last whole
-// word of the buffer, which holds it in its high bytes.
-fn copy_c_bytes(src: u64, size: u64, inout dst: ChunkSeq[u8]) eff [Ffi[AuraGlib]] {
+// Copy the `size` bytes at `src` (GDK's download buffer) into `dst`. The bytes
+// go through a zero-padded block of whole words, so no read goes past the buffer.
+fn copy_c_bytes(src: u64, size: u64, inout dst: ChunkSeq[u8]) eff [Ffi[AuraGlib], Ffi[AuraLibc]] {
+    let mut words: u64 = 0;
+    while wrapping_mul(words, WORD_BYTES) < size {
+        words = wrapping_add(words, 1);
+    }
+    let block = AuraLibc::calloc(wrapping_add(words, 1), WORD_BYTES);
+    if block == NULL {
+        return;
+    }
+    let _ = AuraLibc::memcpy(block, src, size);
     let mut at: u64 = 0;
     while wrapping_add(at, WORD_BYTES) <= size {
-        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(src, at));
+        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
         push_word_bytes(inout dst, w, 0, WORD_BYTES);
         at = wrapping_add(at, WORD_BYTES);
     }
     let rest = wrapping_sub(size, at);
     if rest > 0 {
-        if size >= WORD_BYTES {
-            let w = AuraGlib::g_atomic_pointer_get(wrapping_add(src, wrapping_sub(size, WORD_BYTES)));
-            push_word_bytes(inout dst, w, wrapping_sub(WORD_BYTES, rest), WORD_BYTES);
-        } else {
-            let w = AuraGlib::g_atomic_pointer_get(src);
-            push_word_bytes(inout dst, w, 0, rest);
-        }
+        let w = AuraGlib::g_atomic_pointer_get(wrapping_add(block, at));
+        push_word_bytes(inout dst, w, 0, rest);
     }
+    AuraLibc::free(block);
 }
 
 fn side(n: i32) -> u64 {
@@ -2958,7 +2965,7 @@ fn side(n: i32) -> u64 {
 }
 
 // Download a texture as unpremultiplied RGBA8.
-fn download(texture: u64) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+fn download(texture: u64) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraLibc]] {
     let width = AuraGtk::gdk_texture_get_width(texture);
     let height = AuraGtk::gdk_texture_get_height(texture);
     if width <= 0 || height <= 0 {
@@ -3001,7 +3008,7 @@ fn download(texture: u64) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[Au
 
 // Render the mounted root widget at its allocated size through the window's own
 // GSK renderer and download it as unpremultiplied RGBA8.
-pub fn screenshot(in ui: Gtk) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+pub fn screenshot(in ui: Gtk) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let root = AuraGtk::gtk_window_get_child(ui.window);
     if root == NULL {
         return Result::Err(ImageFault::NoRoot);
@@ -3028,8 +3035,14 @@ pub fn screenshot(in ui: Gtk) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ff
         AuraGtk::gsk_render_node_unref(node);
         return Result::Err(ImageFault::NoRender);
     }
-    // A NULL viewport renders the node's own bounds, the root's allocation.
-    let texture = AuraGtk::gsk_renderer_render_texture(renderer, node, NULL);
+    // The viewport is the root's allocation, so transparent margins stay: a
+    // `graphene_rect_t` is four floats, x and y (zero) then width and height.
+    let viewport = AuraLibc::calloc(1, VIEWPORT_BYTES);
+    let extent = wrapping_shl_u64(widen_u64(to_bits_f32(widen_f32(height))), BITS_PER_WORD_HALF)
+        | widen_u64(to_bits_f32(widen_f32(width)));
+    AuraGlib::g_atomic_pointer_set(wrapping_add(viewport, WORD_BYTES), extent);
+    let texture = AuraGtk::gsk_renderer_render_texture(renderer, node, viewport);
+    AuraLibc::free(viewport);
     AuraGtk::gsk_render_node_unref(node);
     if texture == NULL {
         return Result::Err(ImageFault::NoRender);
@@ -3064,13 +3077,21 @@ pub fn save_png(in image: Image, in path: Slice[u8]) -> Result[Unit, ImageFault]
     if saved { Result::Ok(()) } else { Result::Err(ImageFault::Codec) }
 }
 
+// Release the `GError` a call left in `error`, if it did.
+fn free_error(error: u64) eff [Ffi[AuraGlib]] {
+    if error != NULL {
+        AuraGlib::g_error_free(error);
+    }
+}
+
 // Decode a PNG file through GDK.
-pub fn load_png(in path: Slice[u8]) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
+pub fn load_png(in path: Slice[u8]) -> Result[Image, ImageFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     let mut error: u64 = 0;
     let texture = match AuraGtk::gdk_texture_new_from_filename(in path, inout error) {
         Result::Ok(t) => t,
         Result::Err(_) => NULL,
     };
+    free_error(error);
     if texture == NULL {
         return Result::Err(ImageFault::Codec);
     }
