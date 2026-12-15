@@ -7,13 +7,16 @@ use self::{
     STREAM_SLOTS, RETIRE_NS, NOW_SECS, ISSUE_MS, RESUME_MS, LIFETIME_SECS
 };
 use @vesper/crypto::{CryptoError, zeros};
-use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr, Parsed, PktType, header_parse};
+use @vesper/warp::frame::fr_type;
+use @vesper/warp-tls::mux::mux_unreliable;
+use @vesper/warp-tls::closing::PROTOCOL_VIOLATION;
+use @vesper/warp::{FrameW, AckErr, FrameErr, HdrErr, RecvErr, Parsed, PktType, header_parse};
 use @vesper/warp-bbr::splitmix_next;
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
     QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
     quic_tls_client, quic_tls_close, quic_tls_resume_client, preferences_new, preferences_cipher,
-    preferences_protocol
+    preferences_protocol, ConnectionPhase, crypto_path_offer
 };
 use @vesper/warp-tls::channel::{
     Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
@@ -37,7 +40,8 @@ use @vesper/prism-h3-endpoint::{
     scheduled_deadline, scheduled_timeout, endpoint_ready, endpoint_open, endpoint_accept,
     endpoint_write, endpoint_read, endpoint_finish, endpoint_dispose, endpoint_issue_early_ticket,
     endpoint_take_ticket, endpoint_ticket_ready, EarlyTransport, early_start, early_send,
-    early_receive, early_open, early_write, scheduled_attach_early
+    early_receive, early_open, early_write, scheduled_attach_early, endpoint_receive, endpoint_send,
+    CloseReason
 };
 
 const RTT_NS: u64 = 20000000;
@@ -55,7 +59,14 @@ const CLIENT_PORT: u16 = 5555;
 const TOKEN_LIFETIME: u64 = 60000000000;
 const SERVER_TICKET_LIMIT: u64 = 20;
 
+pub copy enum Rule {
+    LateInitial,
+    LateHandshake,
+    ConfirmWithAck
+}
+
 struct Cycle {
+    rule: Option[Rule],
     lifecycle: bool,
     resume: bool,
     retry: bool,
@@ -477,6 +488,193 @@ fn data(
     false
 }
 
+pub fn channel_rules(
+    rule: Rule,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[TicketError],
+    Fail[AddressError],
+    Fail[LinkError]
+] {
+    let mut cycle = Cycle {
+        rule: Option::Some(rule),
+        lifecycle: false,
+        resume: false,
+        retry: false,
+        client: Option::None,
+        server: Option::None
+    };
+    let observed = run(0, 0, 0, 0, 0, in certificate, in key, in root, inout cycle);
+    observed.complete
+}
+
+// Add fresh CRYPTO data with a valid key and packet number, after
+// the client's TLS reader has moved beyond this encryption level.
+fn superseded(
+    inout a: Node,
+    inout b: Node,
+    space: PktType,
+    now: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    let added = crypto_path_offer(inout b.path.path, space, in "late".as_bytes());
+    if added == 0 {
+        return false;
+    }
+    for _ in 0..HISTORY {
+        let n = channel_send(inout b.path, in b.tls, now, inout b.buffer.as_slice_mut());
+        if n == 0 {
+            break;
+        }
+        let rejected = handle Fail[ChannelError] in {
+            let _ = channel_receive(inout a.path, inout a.tls, inout b.buffer[0..n], now);
+            false
+        } with {
+            return v => v,
+            raise(err, _) => err == ChannelError::SupersededCrypto,
+        };
+        if rejected {
+            return a.path.progress == Progress::ChannelFailed
+                && a.path.failure.phase == ConnectionPhase::Closing
+                && a.path.failure.code == PROTOCOL_VIOLATION;
+        }
+    }
+    false
+}
+
+fn client_frame(
+    inout c: Endpoint,
+    frame: FrameW,
+    now: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[RecoveryError]
+] {
+    // PING and HANDSHAKE_DONE each consist only of the type octet.
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(wrapping_u8(fr_type(frame)));
+    mux_unreliable(
+        inout c.io.path,
+        inout c.keys,
+        in c.io.destination.as_slice(),
+        in bytes.as_slice(),
+        0,
+        now,
+        inout dst
+    )
+}
+
+fn confirmation(
+    inout a: Node,
+    inout b: Node,
+    inout c: Endpoint,
+    inout s: Endpoint,
+    now: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[LinkError]
+] {
+    // The server has queued HANDSHAKE_DONE but has sent no application
+    // packets. Acknowledge a client PING first and check key discard.
+    let ping = client_frame(inout c, FrameW::Ping, now, inout a.buffer.as_slice_mut());
+    if ping == 0 || endpoint_ready(in c) || a.path.path.handshake.retired {
+        return false;
+    }
+    endpoint_receive(inout s, inout b.tls, inout a.buffer[0..ping], now);
+    let reply = max64(now, s.io.path.numbers.state.deadline_ns);
+    let ack = endpoint_send(inout s, reply, inout b.buffer.as_slice_mut());
+    if ack == 0 || s.io.path.recovery.state.bytes_in_flight != 0 {
+        return false;
+    }
+    scheduled_receive(inout a.path, inout c, inout a.tls, inout b.buffer[0..ack], reply);
+    if !endpoint_ready(in c) || !a.path.path.handshake.retired || !c.keys.state.send_phase_acked {
+        return false;
+    }
+    // An authenticated client cannot send HANDSHAKE_DONE back.
+    let frame = FrameW::HandshakeDone;
+    let n = client_frame(inout c, frame, reply, inout a.buffer.as_slice_mut());
+    let rejected = handle Fail[SpaceError] in {
+        endpoint_receive(inout s, inout b.tls, inout a.buffer[0..n], reply);
+        false
+    } with {
+        return v => v,
+        raise(err, _) => match err {
+            SpaceError::ClientSentServerFrame { frame_type } => frame_type == fr_type(frame),
+            _ => false,
+        },
+    };
+    if !rejected || s.io.path.life.phase != ConnectionPhase::Closing {
+        return false;
+    }
+    let close = endpoint_send(inout s, reply, inout b.buffer.as_slice_mut());
+    if close == 0 {
+        return false;
+    }
+    endpoint_receive(inout c, inout a.tls, inout b.buffer[0..close], reply);
+    match c.reason {
+        CloseReason::PeerTransport { code, frame_type } =>
+            code == PROTOCOL_VIOLATION && frame_type == fr_type(frame),
+        _ => false,
+    }
+}
+
 pub fn lossy(
     seed: u64,
     loss_ppm: u64,
@@ -510,6 +708,7 @@ pub fn lossy(
     Fail[LinkError]
 ] {
     let mut cycle = Cycle {
+        rule: Option::None,
         lifecycle: false,
         resume: false,
         retry: false,
@@ -554,6 +753,7 @@ pub fn lossy_lifecycle(
     Fail[LinkError]
 ] {
     let mut cycle = Cycle {
+        rule: Option::None,
         lifecycle: true,
         resume: false,
         retry,
@@ -725,6 +925,17 @@ fn run(
         }
         if a.path.progress == Progress::VerifyServer {
             channel_verify(inout a.path, inout a.tls, in root, NOW_SECS);
+            if cycle.rule == Option::Some(Rule::LateInitial)
+                || cycle.rule == Option::Some(Rule::LateHandshake)
+            {
+                let space = if cycle.rule == Option::Some(Rule::LateInitial) {
+                    PktType::Initial
+                } else {
+                    PktType::Handshake
+                };
+                link.report.complete = superseded(inout a, inout b, space, link.now);
+                break;
+            }
         }
         if b.path.progress == Progress::ChannelDone {
             break;
@@ -770,10 +981,14 @@ fn run(
             Option::None =>
                 scheduled_attach(in b.path, inout b.tls, in sp.as_slice(), cfg, link.now),
         };
+        if cycle.rule == Option::Some(Rule::ConfirmWithAck) {
+            link.report.complete = confirmation(inout a, inout b, inout c, inout s, link.now);
+        }
         let mut got = ChunkSeq::new[u8]();
         let mut accepted = false;
         let mut uploaded = false;
-        for _ in 0..turns {
+        let exchanges = if cycle.rule == Option::None { turns } else { 0 };
+        for _ in 0..exchanges {
             if !link.report.confirmed && endpoint_ready(in c) {
                 link.report.confirmed = true;
                 link.report.handshake_drops = link.report.dropped;

@@ -1216,6 +1216,7 @@ pub enum vesper__warp_2tls__channel__ChannelError {
     ChannelSize,
     ChannelQueue,
     ChannelVersion,
+    SupersededCrypto,
 }
 
 impl Abi for vesper__warp_2tls__channel__ChannelError {
@@ -1237,6 +1238,9 @@ impl Abi for vesper__warp_2tls__channel__ChannelError {
             vesper__warp_2tls__channel__ChannelError::ChannelVersion => {
                 out[0] = 4;
             }
+            vesper__warp_2tls__channel__ChannelError::SupersededCrypto => {
+                out[0] = 5;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -1246,6 +1250,7 @@ impl Abi for vesper__warp_2tls__channel__ChannelError {
             2 => vesper__warp_2tls__channel__ChannelError::ChannelSize,
             3 => vesper__warp_2tls__channel__ChannelError::ChannelQueue,
             4 => vesper__warp_2tls__channel__ChannelError::ChannelVersion,
+            5 => vesper__warp_2tls__channel__ChannelError::SupersededCrypto,
             tag => panic!("invalid vesper__warp_2tls__channel__ChannelError tag {tag} from Vesper"),
         }
     }
@@ -1810,6 +1815,7 @@ pub enum vesper__warp_2tls__space__SpaceError {
     Header { error: vesper__warp__HdrErr },
     ConnectionEnded,
     UnexpectedPostHandshake,
+    ClientSentServerFrame { frame_type: u64 },
     PostHandshakeLimit,
     WrongDestination,
     UnsupportedPacket,
@@ -1834,31 +1840,35 @@ impl Abi for vesper__warp_2tls__space__SpaceError {
             vesper__warp_2tls__space__SpaceError::UnexpectedPostHandshake => {
                 out[0] = 2;
             }
-            vesper__warp_2tls__space__SpaceError::PostHandshakeLimit => {
+            vesper__warp_2tls__space__SpaceError::ClientSentServerFrame { frame_type: f0 } => {
                 out[0] = 3;
-            }
-            vesper__warp_2tls__space__SpaceError::WrongDestination => {
-                out[0] = 4;
-            }
-            vesper__warp_2tls__space__SpaceError::UnsupportedPacket => {
-                out[0] = 5;
-            }
-            vesper__warp_2tls__space__SpaceError::WrongSpace => {
-                out[0] = 6;
-            }
-            vesper__warp_2tls__space__SpaceError::TrailingPacket => {
-                out[0] = 7;
-            }
-            vesper__warp_2tls__space__SpaceError::Number { error: f0 } => {
-                out[0] = 8;
                 Abi::put(f0, &mut out[1..]);
             }
-            vesper__warp_2tls__space__SpaceError::Tracking { error: f0 } => {
+            vesper__warp_2tls__space__SpaceError::PostHandshakeLimit => {
+                out[0] = 4;
+            }
+            vesper__warp_2tls__space__SpaceError::WrongDestination => {
+                out[0] = 5;
+            }
+            vesper__warp_2tls__space__SpaceError::UnsupportedPacket => {
+                out[0] = 6;
+            }
+            vesper__warp_2tls__space__SpaceError::WrongSpace => {
+                out[0] = 7;
+            }
+            vesper__warp_2tls__space__SpaceError::TrailingPacket => {
+                out[0] = 8;
+            }
+            vesper__warp_2tls__space__SpaceError::Number { error: f0 } => {
                 out[0] = 9;
                 Abi::put(f0, &mut out[1..]);
             }
-            vesper__warp_2tls__space__SpaceError::SpaceFrame { error: f0 } => {
+            vesper__warp_2tls__space__SpaceError::Tracking { error: f0 } => {
                 out[0] = 10;
+                Abi::put(f0, &mut out[1..]);
+            }
+            vesper__warp_2tls__space__SpaceError::SpaceFrame { error: f0 } => {
+                out[0] = 11;
                 Abi::put(f0, &mut out[1..]);
             }
         }
@@ -1868,14 +1878,15 @@ impl Abi for vesper__warp_2tls__space__SpaceError {
             0 => vesper__warp_2tls__space__SpaceError::Header { error: Abi::get(&words[1..]) },
             1 => vesper__warp_2tls__space__SpaceError::ConnectionEnded,
             2 => vesper__warp_2tls__space__SpaceError::UnexpectedPostHandshake,
-            3 => vesper__warp_2tls__space__SpaceError::PostHandshakeLimit,
-            4 => vesper__warp_2tls__space__SpaceError::WrongDestination,
-            5 => vesper__warp_2tls__space__SpaceError::UnsupportedPacket,
-            6 => vesper__warp_2tls__space__SpaceError::WrongSpace,
-            7 => vesper__warp_2tls__space__SpaceError::TrailingPacket,
-            8 => vesper__warp_2tls__space__SpaceError::Number { error: Abi::get(&words[1..]) },
-            9 => vesper__warp_2tls__space__SpaceError::Tracking { error: Abi::get(&words[1..]) },
-            10 => vesper__warp_2tls__space__SpaceError::SpaceFrame { error: Abi::get(&words[1..]) },
+            3 => vesper__warp_2tls__space__SpaceError::ClientSentServerFrame { frame_type: Abi::get(&words[1..]) },
+            4 => vesper__warp_2tls__space__SpaceError::PostHandshakeLimit,
+            5 => vesper__warp_2tls__space__SpaceError::WrongDestination,
+            6 => vesper__warp_2tls__space__SpaceError::UnsupportedPacket,
+            7 => vesper__warp_2tls__space__SpaceError::WrongSpace,
+            8 => vesper__warp_2tls__space__SpaceError::TrailingPacket,
+            9 => vesper__warp_2tls__space__SpaceError::Number { error: Abi::get(&words[1..]) },
+            10 => vesper__warp_2tls__space__SpaceError::Tracking { error: Abi::get(&words[1..]) },
+            11 => vesper__warp_2tls__space__SpaceError::SpaceFrame { error: Abi::get(&words[1..]) },
             tag => panic!("invalid vesper__warp_2tls__space__SpaceError tag {tag} from Vesper"),
         }
     }
