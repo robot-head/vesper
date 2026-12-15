@@ -20,7 +20,7 @@ use quinn_proto::{
 use vesper_warp_tls::{Side, Space};
 
 use super::{MAX_PN_BYTES, MIN_INITIAL, PacketType, PlainPacket};
-use crate::{SERVER_PUBLIC, common::*, port};
+use crate::{Cipher, SERVER_PUBLIC, common::*, port};
 
 #[cfg(target_os = "linux")]
 #[path = "udp.rs"]
@@ -156,6 +156,12 @@ fn malformed_rustls_parameters_close_the_scheduled_channel() {
 }
 
 fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Route) {
+    connected_keys_with(Cipher::Aes256Gcm)
+}
+
+fn connected_keys_with(
+    cipher: Cipher,
+) -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Route) {
     use vesper_warp_tls::{ConnectionId, TransportParameters};
     let params = TransportParameters {
         original_destination_connection_id: Some(ConnectionId::new(ODCID).unwrap()),
@@ -165,11 +171,7 @@ fn connected_keys() -> (DataKeys, DataKeys, port::vesper__warp_2tls__route__Rout
     .unwrap();
     let mut prefs = port::Preferences::new();
     assert!(prefs.protocol(ALPN).unwrap());
-    assert!(
-        prefs
-            .cipher(port::vesper__warp_2crypto__Cipher::Aes256Gcm)
-            .unwrap()
-    );
+    assert!(prefs.cipher(cipher).unwrap());
     let mut chain = port::ServerChain::new();
     assert!(
         chain
@@ -254,6 +256,81 @@ fn raw_packet(raw: &mut port::RawPath, keys: &mut DataKeys, cid: &[u8], now: u64
     let n = port::raw_send(raw, keys, cid, now, &mut buf).unwrap();
     buf.truncate(n as usize);
     buf
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn warmed_raw_endpoint_allocation_count() {
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        measured_exchange(cipher);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn measured_exchange(cipher: Cipher) {
+    use crate::allocation::measure;
+    const DATA: &[u8] = &[0x5a; 512];
+    const WARMUP: u64 = 100;
+    const ROUNDS: u64 = 1_200;
+    const STEP_NS: u64 = 10_000_000;
+    let (mut client, mut server, _) = connected_keys_with(cipher);
+    let (mut tx, allocations) = measure(|| raw(port::Responder::Discard));
+    assert!(allocations > 0, "native allocator probe failed");
+    let mut rx = raw(port::Responder::Echo);
+    let mut wire = [0; MIN_INITIAL];
+    let mut now = 0;
+    // crypto-sys boxes one AEAD per operation and one AES block key
+    // for header protection. ChaCha masks use the stack.
+    const AEAD_HANDLES: u64 = 1;
+    let allocation_limit = AEAD_HANDLES + u64::from(cipher != Cipher::ChaCha20Poly1305);
+    for i in 0..WARMUP + ROUNDS {
+        let offset = i * DATA.len() as u64;
+        let (ok, offered) = measure(|| port::raw_offer(&mut tx, STREAM_ID, offset, false, DATA));
+        assert!(ok.unwrap());
+        let (n, request) =
+            measure(|| port::raw_send(&mut tx, &mut client, SERVER_SCID, now, &mut wire));
+        now += STEP_NS;
+        let packet = &mut wire[..n.unwrap() as usize];
+        let (result, received) =
+            measure(|| port::raw_open(&mut rx, &mut server, packet, SERVER_SCID, now));
+        result.unwrap();
+        let (n, response) =
+            measure(|| port::raw_send(&mut rx, &mut server, CLIENT_SCID, now, &mut wire));
+        now += STEP_NS;
+        let packet = &mut wire[..n.unwrap() as usize];
+        let (result, echoed) =
+            measure(|| port::raw_open(&mut tx, &mut client, packet, CLIENT_SCID, now));
+        result.unwrap();
+        let (n, ack) =
+            measure(|| port::raw_send(&mut tx, &mut client, SERVER_SCID, now, &mut wire));
+        now += STEP_NS;
+        let packet = &mut wire[..n.unwrap() as usize];
+        let (result, settled) =
+            measure(|| port::raw_open(&mut rx, &mut server, packet, SERVER_SCID, now));
+        result.unwrap();
+        if i >= WARMUP {
+            assert_eq!(offered, 0);
+            for (operation, count) in [
+                ("request", request),
+                ("receive", received),
+                ("echo", response),
+                ("receive echo", echoed),
+                ("ACK", ack),
+                ("settle", settled),
+            ] {
+                assert!(
+                    count <= allocation_limit,
+                    "{cipher:?} {operation} allocated {count} times"
+                );
+            }
+        }
+    }
+    assert_eq!(tx.as_ref().report().stream_frames, WARMUP + ROUNDS);
+    assert_eq!(rx.as_ref().report().acked, WARMUP + ROUNDS);
 }
 
 #[test]

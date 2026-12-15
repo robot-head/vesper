@@ -38,8 +38,18 @@ unless a different directory is shown. Candidate files ending in
 | Warp `src/lifecycle.rs`, `lifecycle_endpoint.rs`, `lifecycle_rest.rs` | `port/endpoint.rs`, `port/resumption.rs`, `port/udp.rs`, H3 `warp_prism.rs` and `quinn_datagrams.rs` cover Retry, versions, token binding, CID turnover, validated paths, idle timers, draining, preferred addresses, resumed loss, coalesced writes and closes. The rebinding tests cover stale migration packets, unknown server addresses, retained BBR state and address validation followed by a full MTU probe. |
 | Warp `quinn_interop.rs` | `port/udp.rs`, `port/quinn.rs` and H3 `quinn_datagrams.rs` exercise both handshake roles, loss, Retry, resumption with early stream data, close, version negotiation and preferred addresses. The UDP tests restart each peer to check stateless reset, validate a second connection with NEW_TOKEN in each direction, and test Quinn stream replay after Vesper rejects 0-RTT. Quinn accepts the server’s preferred address and additional CIDs while continuing to use the original address. |
 | Warp `src/endpoint.rs`, `endpoint.rs`, `review_fixes.rs` | `port/endpoint.rs` covers CID lookup and stale slots, ACK fallback, PTO and close. H3 comparisons cover explicit and automatic key update. `raw.ves` with `port/endpoint.rs` exercises protected raw echo, ACK fallback, 300 paced packets, a saturated two-slot queue and lost echo recovery with PING. `warp_prism.rs` checks listener dispatch before and after slot reuse across every CID width against hash, SIMD and scalar lookups. The live harness verifies the raw echo and per-packet TX and RX counts in mapped queue replay. Keep live NIC lease and cleanup comparisons open. |
-| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | Retain the allocator checks. End-to-end candidate timing does not establish allocation parity. |
+| Warp `zero_alloc.rs`, `stream_zero_alloc.rs`, `endpoint_zero_alloc.rs` | `warmed_raw_endpoint_allocation_count` measures direct calls on Linux across 1,200 exchanges per cipher. Raw offers allocate zero times. Each send or receive still boxes one AEAD and, for AES, one header key in `crypto-sys`. Retain the installed zero-allocation checks. |
 | Warp `tcp_bbr.rs` | TCP is a different transport. Retain its original integration tests when changing the shared congestion controller. |
+
+The Linux differential binary wraps malloc, calloc and realloc and arms a
+thread-local counter only for the measured calls. Constructing a raw path
+must allocate. The test excludes the harness, handshake, key changes,
+NIC setup and retransmitting stream adapter. On AES-256, reusing the
+1-RTT scratch space and inspecting each protected header once reduced
+send allocations from three to two and receive allocations from six to
+two. The standalone H3 process separately checks that live Vesper objects
+return to baseline after HTTP requests, migration, resumption and disposal
+for each cipher. This checks for leaks independently of allocation frequency.
 
 ## Prism H3 and UMEM
 

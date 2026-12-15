@@ -32,7 +32,8 @@ pub struct OneRtt {
     previous: Packet,
     current: Packet,
     next: Packet,
-    recv_after_next: ChunkSeq[u8]
+    recv_after_next: ChunkSeq[u8],
+    scratch: ChunkSeq[u8]
 }
 
 fn erase(inout data: ChunkSeq[u8]) eff [Ffi[Crypto]] {
@@ -46,8 +47,19 @@ fn discard(inout packet: Packet) eff [Ffi[Crypto]] {
 }
 
 pub fn close(
-    inout keys.{send_hp, recv_hp, send_next, recv_after_next, send, previous, current, next}: OneRtt
+    inout keys.{
+        scratch,
+        send_hp,
+        recv_hp,
+        send_next,
+        recv_after_next,
+        send,
+        previous,
+        current,
+        next
+    }: OneRtt
 ) eff [Ffi[Crypto]] {
+    erase(inout keys.scratch);
     erase(inout keys.send_hp);
     erase(inout keys.recv_hp);
     erase(inout keys.send_next);
@@ -140,7 +152,8 @@ pub fn install_for(
         previous: Packet { key: zeros(0), iv: zeros(0) },
         current,
         next,
-        recv_after_next
+        recv_after_next,
+        scratch: zeros(SCRATCH_LEN)
     }
 }
 
@@ -192,7 +205,6 @@ pub fn seal(
     pn_offset: u64,
     payload_len: u64
 ) -> u64 eff [Ffi[Crypto], Fail[WcErr]] {
-    let mut scratch = zeros(SCRATCH_LEN);
     let aead = match aead_new(cipher_aead(keys.cipher), in keys.send.key.as_slice()) {
         Option::Some(a) => a,
         Option::None => return Fail::raise(WcErr::KeyRetired),
@@ -210,14 +222,14 @@ pub fn seal(
             inout buf,
             pn_offset,
             payload_len,
-            inout scratch.as_slice_mut()
+            inout keys.scratch.as_slice_mut()
         );
         apply_header(
             keys.cipher,
             in keys.send_hp.as_slice(),
             inout buf[0..len],
             pn_offset,
-            inout scratch.as_slice_mut()
+            inout keys.scratch.as_slice_mut()
         );
         Result::Ok[u64, WcErr](len)
     } with {
@@ -243,25 +255,43 @@ pub fn inspect(
 ) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
     onertt_check_limit(in keys.state);
     let mut scratch = zeros(SCRATCH_LEN);
-    let result = handle Fail[WcErr] in {
-        let hdr = remove_header(
-            keys.cipher,
-            in keys.recv_hp.as_slice(),
-            inout buf,
-            pn_offset,
-            inout scratch.as_slice_mut()
-        );
-        hp_reapply(inout buf, in hdr);
-        onertt_check_form(in hdr);
-        Result::Ok[Unprot, WcErr](hdr)
-    } with {
-        return v => v,
-        raise(e, _) => Result::Err[Unprot, WcErr](e),
-    };
-    match result {
-        Result::Ok(hdr) => hdr,
-        Result::Err(e) => Fail::raise(e),
-    }
+    header(
+        keys.cipher,
+        in keys.recv_hp.as_slice(),
+        inout buf,
+        pn_offset,
+        inout scratch.as_slice_mut()
+    )
+}
+
+// The receive path already has exclusive access to the connection.
+// Share the same bounded scratch as authentication and transmission.
+pub fn inspect_cached(
+    inout keys: OneRtt,
+    inout buf: Slice[u8],
+    pn_offset: u64
+) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
+    onertt_check_limit(in keys.state);
+    header(
+        keys.cipher,
+        in keys.recv_hp.as_slice(),
+        inout buf,
+        pn_offset,
+        inout keys.scratch.as_slice_mut()
+    )
+}
+
+fn header(
+    cipher: Cipher,
+    in hp: Slice[u8],
+    inout buf: Slice[u8],
+    pn_offset: u64,
+    inout scratch: Slice[u8]
+) -> Unprot eff [Ffi[Crypto], Fail[WcErr]] {
+    let hdr = remove_header(cipher, in hp, inout buf, pn_offset, inout scratch);
+    hp_reapply(inout buf, in hdr);
+    onertt_check_form(in hdr);
+    hdr
 }
 
 fn authenticate(
@@ -273,13 +303,13 @@ fn authenticate(
     in hdr: Unprot,
     pn: u64,
     inout buf: Slice[u8],
-    now_ns: u64
+    now_ns: u64,
+    inout scratch: Slice[u8]
 ) -> OneRttOpened eff [Ffi[Crypto], Fail[WcErr]] {
     let aead = match aead_new(cipher_aead(cipher), in packet.key.as_slice()) {
         Option::Some(a) => a,
         Option::None => return Fail::raise(WcErr::KeyRetired),
     };
-    let mut scratch = zeros(SCRATCH_LEN);
     hp_reapply(inout buf, in hdr);
     let result = handle Fail[WcErr] in {
         let info = onertt_open(
@@ -292,7 +322,7 @@ fn authenticate(
             in hdr,
             pn,
             now_ns,
-            inout scratch.as_slice_mut()
+            inout scratch
         );
         Result::Ok[OneRttOpened, WcErr](info)
     } with {
@@ -317,7 +347,20 @@ pub fn open(
     now_ns: u64
 ) -> OneRttOpened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     retire(inout keys, now_ns);
-    let hdr = inspect(in keys, inout buf, pn_offset);
+    let hdr = inspect_cached(inout keys, inout buf, pn_offset);
+    open_inspected(inout keys, pn, inout buf, in hdr, now_ns)
+}
+
+// The receive space reconstructed pn from this very header. Keep the
+// packet protected between inspection and authentication so a rejected
+// number requires no cleanup. Header protection masks are phase invariant.
+pub fn open_inspected(
+    inout keys: OneRtt,
+    pn: u64,
+    inout buf: Slice[u8],
+    in hdr: Unprot,
+    now_ns: u64
+) -> OneRttOpened eff [Ffi[Crypto], Fail[CryptoError], Fail[WcErr]] {
     let choice = onertt_choose(in keys.state, in hdr, pn);
     let info = match choice {
         Choice::Current => authenticate(
@@ -329,7 +372,8 @@ pub fn open(
             in hdr,
             pn,
             inout buf,
-            now_ns
+            now_ns,
+            inout keys.scratch.as_slice_mut()
         ),
         Choice::Previous => authenticate(
             keys.cipher,
@@ -340,7 +384,8 @@ pub fn open(
             in hdr,
             pn,
             inout buf,
-            now_ns
+            now_ns,
+            inout keys.scratch.as_slice_mut()
         ),
         Choice::Next => authenticate(
             keys.cipher,
@@ -351,7 +396,8 @@ pub fn open(
             in hdr,
             pn,
             inout buf,
-            now_ns
+            now_ns,
+            inout keys.scratch.as_slice_mut()
         ),
     };
     if info.promoted {

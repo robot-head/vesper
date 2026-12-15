@@ -5,7 +5,7 @@ mod endpoint;
 use vesper_prism_h3::{
     client::{ClientConnection, ClientEvent, ClientRequest},
     connection::{Event, H3Config, Response, ServerConnection},
-    endpoint::Cipher,
+    endpoint::{Cipher, binding},
 };
 
 const POLLS: usize = 512;
@@ -13,8 +13,26 @@ const BODY: &[u8] = &[0x47; 8_192];
 
 #[test]
 fn standalone_http3_after_resumption_and_migration() {
-    let cipher = Cipher::Aes128Gcm;
+    // Only this test runs in the binary. The generated Vesper counters
+    // measure live sequences and boxes across the process.
+    let before = binding::live_allocations();
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        exchange(cipher, before);
+        assert_eq!(
+            binding::live_allocations(),
+            before,
+            "{cipher:?} after disposal"
+        );
+    }
+}
+
+fn exchange(cipher: Cipher, before: i64) {
     let mut first = endpoint::Pair::new(cipher);
+    assert!(binding::live_allocations() > before);
     let resumed = first.reconnect(cipher, false);
     for mut pair in [first, resumed] {
         let mut client = ClientConnection::new(H3Config::default());
