@@ -5,8 +5,9 @@ use self::constants::skip_helper;
 use self::interface::intern_signature;
 use self::module::{compiler, preamble};
 use self::raster::signature;
-use self::reflection::describe;
+use self::reflection::{describe, descriptor_slots};
 use self::values::load_value;
+use self::spirv::{OP_COMPOSITE_EXTRACT, OP_COMPOSITE_INSERT, OP_FNEGATE, FLOAT};
 use self::spirv::{
     OP_TYPE_ARRAY, OP_CONSTRUCT, F2, F4, VERTEX, FRAGMENT, ORIGIN_UPPER_LEFT, VOID_SIGNATURE,
     OP_IMAGE_WRITE, WRITE_IMAGE, I2, OP_UDIV, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_FUNCTION,
@@ -25,6 +26,7 @@ use self::interface::{
 use self::operators::{PREC_OR, binary, operator};
 pub const MAX_SOURCE_BYTES: u64 = 1048576;
 const ENTRY_PREFIX: u32 = 3;
+const Y_COMPONENT: u32 = 1;
 const ID_BOUND_WORD: u64 = 3;
 const PAIR: u32 = 2;
 const MAX_ARRAY_ITEMS: u32 = 4096;
@@ -56,6 +58,20 @@ fn append_words(inout bytes: ChunkSeq[u8], in words: Slice[u32]) {
     for word in words {
         let _ = bytes.try_write_u32_le(at, word);
         at = at +% WORD_BYTES;
+    }
+}
+
+fn store_result(inout c.{body, bound}: Compiler, pointer: u32, value: u32, flip: bool) {
+    if flip {
+        let y = fresh(inout c.bound);
+        let negated = fresh(inout c.bound);
+        let position = fresh(inout c.bound);
+        op4(inout c.body, OP_COMPOSITE_EXTRACT, FLOAT, y, value, Y_COMPONENT);
+        op3(inout c.body, OP_FNEGATE, FLOAT, negated, y);
+        op5(inout c.body, OP_COMPOSITE_INSERT, F4, position, negated, value, Y_COMPONENT);
+        op2(inout c.body, OP_STORE, pointer, position);
+    } else {
+        op2(inout c.body, OP_STORE, pointer, value);
     }
 }
 
@@ -127,7 +143,8 @@ impl Compiler {
             binary(inout self, opcode, previous, step)
         };
         typecheck(ptr.ty == value.ty);
-        op2(inout self.body, OP_STORE, ptr.id, value.id);
+        let flip = self.flip_y && ptr.id == self.raster.result;
+        store_result(inout self, ptr.id, value.id, flip);
     }
 
     fn array_local(inout self, name: Token) eff [Fail[Bad]] {
@@ -325,7 +342,7 @@ impl Compiler {
                     } else {
                         let value = self.expression(PREC_OR);
                         typecheck(value.ty == F4);
-                        op2(inout self.body, OP_STORE, self.raster.result, value.id);
+                        store_result(inout self, self.raster.result, value.id, self.flip_y);
                     }
                     op0(inout self.body, OP_RETURN);
                 } else if self.result == VOID {
@@ -444,7 +461,10 @@ impl Compiler {
         op1(inout self.functions, OP_LABEL, first);
         self.block_id = first;
         self.terminated = false;
+        let positive_viewport = self.flip_y;
+        self.flip_y = positive_viewport && entry && stage == VERTEX;
         self.block(0);
+        self.flip_y = positive_viewport;
         if !self.terminated {
             require(entry && !graphics);
             op0(inout self.body, OP_RETURN);
@@ -554,21 +574,35 @@ impl Compiler {
 pub struct Compilation {
     pub binary: ChunkSeq[u8],
     pub layout: ChunkSeq[u8],
+    pub descriptors: ChunkSeq[u8],
+    pub missing_entry: bool,
     pub error_offset: u64
 }
 
 fn rejected(at: u64) -> Compilation {
-    Compilation { binary: ChunkSeq::new[u8](), layout: ChunkSeq::new[u8](), error_offset: at }
+    Compilation {
+        binary: ChunkSeq::new[u8](),
+        layout: ChunkSeq::new[u8](),
+        descriptors: ChunkSeq::new[u8](),
+        missing_entry: false,
+        error_offset: at
+    }
 }
 
 pub fn wgsl_compile(in source: Slice[u8]) -> Compilation {
-    compile_module(in source, Option::None, in "".as_bytes())
+    compile_module(in source, Option::None, in "".as_bytes(), false)
 }
 
 // The stage is a SPIR-V execution model. Paired graphics modules retain both
 // entries, so the pipeline can select the requested one by name.
 pub fn wgsl_compile_entry(in source: Slice[u8], stage: u32, in name: Slice[u8]) -> Compilation {
-    compile_module(in source, Option::Some(stage), in name)
+    compile_module(in source, Option::Some(stage), in name, false)
+}
+
+// The ash host uses a positive-height viewport. The standalone presentation
+// driver already reverses Y in its viewport and uses the ordinary entry.
+pub fn wgsl_positive_viewport(in source: Slice[u8], stage: u32, in name: Slice[u8]) -> Compilation {
+    compile_module(in source, Option::Some(stage), in name, true)
 }
 
 fn has_entry(in c: Compiler, stage: u32, in name: Slice[u8]) -> bool {
@@ -581,13 +615,19 @@ fn has_entry(in c: Compiler, stage: u32, in name: Slice[u8]) -> bool {
     false
 }
 
-fn compile_module(in source: Slice[u8], stage: Option[u32], in name: Slice[u8]) -> Compilation {
+fn compile_module(
+    in source: Slice[u8],
+    stage: Option[u32],
+    in name: Slice[u8],
+    flip_y: bool
+) -> Compilation {
     if source.len() > MAX_SOURCE_BYTES {
         return rejected(0);
     }
     let mut owned = ChunkSeq::with_capacity[u8](source.len());
     owned.extend(in source);
     let mut c = compiler(sink owned);
+    c.flip_y = flip_y;
     let result = handle Fail[Bad] in {
         Option::Some(c.compile())
     } with {
@@ -601,9 +641,17 @@ fn compile_module(in source: Slice[u8], stage: Option[u32], in name: Slice[u8]) 
                 Option::None => true,
             };
             if !found {
-                return rejected(source.len());
+                let mut failure = rejected(source.len());
+                failure.missing_entry = true;
+                return failure;
             }
-            Compilation { binary, layout: describe(in c), error_offset: 0 }
+            Compilation {
+                binary,
+                layout: describe(in c),
+                descriptors: descriptor_slots(in c),
+                missing_entry: false,
+                error_offset: 0
+            }
         },
         Option::None => rejected(c.lex.token.start),
     }
