@@ -12,6 +12,7 @@ load("./lib/native-package.axl", "build_package", "package_compiler")
 load("./lib/process.axl", "check", "root_path", "scratch_dir")
 
 _FRONTEND = "crates/vesper-ignis-shader/vesper/wgsl"
+_LOGICAL = "short_circuit"
 _GPU = "crates/vesper-gpu-compute"
 _IGNIS = "crates/vesper-ignis-vulkan"
 _PRESENT = _IGNIS + "/vesper/present"
@@ -21,6 +22,7 @@ _MATMUL = "matmul"
 _TENSOR = ["attention", "kv_write", _MATMUL, "rms_norm", "rope", "swiglu"]
 _BROADPHASE = ["keys", "sort", "scan", "sweep"]
 _VULKAN = "vulkan1.1"
+_RUNTIME_VULKAN = "vulkan1.2"
 _LAYER = "VK_LAYER_KHRONOS_validation"
 _LAYER_INSERT = 'Insert instance layer "' + _LAYER + '"'
 _VALIDATION_ERRORS = ["VUID-", "Validation Error", "ERROR / SPEC"]
@@ -40,6 +42,8 @@ def _negative_cases(source):
         "unclosed-body": source.rstrip()[:-1],
         "unknown-identifier": source.replace("let col = id.x;", "let col = missing.x;"),
         "unsupported-type": source.replace("array<f32>", "array<unknown_type>"),
+        "logical-integer-left": source.replace("col >= p.n ||", "col ||"),
+        "logical-integer-right": source.replace("|| row >= p.m", "&& row"),
         "trailing-garbage": source + "\n@bad",
     }
 
@@ -78,6 +82,11 @@ def _validate(ctx, root, work, compiler, validator):
     for name, source in invalid.items():
         _compile(ctx, root, work, cli, source, name, reject = True)
     ctx.std.io.stdout.write("Validated %d kernels and rejected %d invalid WGSL inputs\n" % (len(modules), len(invalid)))
+    fixture = ctx.std.fs.read_to_string(root + "/" + _FRONTEND + "/tests/" + _LOGICAL + ".wgsl")
+    modules[_LOGICAL] = _compile(ctx, root, work, cli, fixture, _LOGICAL)
+    check(ctx, validator, ["--target-env", _VULKAN, modules[_LOGICAL]], root)
+    # kernel_from_spirv requires validation for the runtime's target.
+    check(ctx, validator, ["--target-env", _RUNTIME_VULKAN, modules[_LOGICAL]], root)
     return modules
 
 def _vulkan(ctx, cwd, work, driver, argv, timeout, label):
@@ -121,12 +130,15 @@ def _dispatch(ctx, root, work, compiler, driver, modules):
     ctx.std.fs.create_dir_all(generated)
     for entry, output in modules.items():
         ctx.std.fs.copy(output, generated + entry + ".spv")
+    test = "/tests/" + _LOGICAL + ".rs"
+    ctx.std.fs.copy(root + "/" + _FRONTEND + test, package + test)
     port_env = ["VESPER_PORT_COMPILER=" + compiler.native] if compiler.native else []
     _vulkan(ctx, package, work, driver, port_env + [
         "CARGO_PROFILE_TEST_DEBUG=0",
         "VESPER_GPU_REQUIRE=1",
         "cargo", "+1.100.0", "test", "--offline", "--target-dir", work + "/target",
         "--test", "kernels", "--test", "broadphase", "--test", "generation",
+        "--test", _LOGICAL,
         "--", "--nocapture",
     ], _DISPATCH_SECONDS, "Vulkan compute")
 
