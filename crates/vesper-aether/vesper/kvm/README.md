@@ -33,7 +33,7 @@ its terminator. The parser validates every segment, entry point and
 reserved range before any writes. PT_LOAD segments receive their file
 bytes and a zeroed remainder.
 
-`--pvh FILE [CMDLINE [MIB]]` boots a trusted image in the same RAM
+`--pvh FILE [CMDLINE [MIB [DISK]]]` boots a trusted image in the same RAM
 layout. The vCPU starts at its Xen physical entry. Guest port 0x10
 accepts 1-, 2- and 4-byte output elements, including repeated writes.
 After HLT, stdout receives the collected bytes in order. The run loop
@@ -71,9 +71,22 @@ notification produces no partial output. Posted receive buffers on queue
 0 remain pending because the host has no console input. Guests poll used
 indices and interrupt status. Interrupt injection remains open.
 
+## VirtIO block device
+
+An optional raw disk image enables the MMIO device at 0xf0001000.
+The image must be nonempty, a multiple of 512 bytes and at most 64 MiB.
+The device works on a private copy. FLUSH updates only the in-memory
+copy, and the input file is never modified. The single split queue
+supports 128 direct descriptors and a combined 1 MiB of requests and
+replies per notification. The shared `@vesper/aether-block` model
+handles reads, writes, flushes, ID requests and error statuses. The
+transport stages the completions before scattering response bytes and
+publishing the used index. The Rust loader comparison includes a
+511-byte invalid disk and a guest that probes a three-sector disk.
+
 ## Replay
 
-Before opening the device, the binary runs 32 deterministic traces
+Before opening the device, the binary runs 36 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -114,6 +127,12 @@ The negative cases cover loops, reusing a pending descriptor, an available
 index overrun, a writable transmit buffer, a buffer beyond guest RAM and
 overlapping queue areas.
 
+Four block traces exercise capacity and block-size reads, a sector
+read, a write followed by a scattered readback, flush, out-of-range
+and unsupported requests, device identification and used-ring wrap.
+They also reject access without an image, a missing status buffer and
+a destination overlapping queue memory.
+
 ## Test inventory
 
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
@@ -141,7 +160,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-Both compiler paths passed the 32 traces on an unprivileged Linux
+All three builds passed the 36 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The seven pure unit tests passed in the evaluator.
+changed. The eight pure unit tests passed in the evaluator.

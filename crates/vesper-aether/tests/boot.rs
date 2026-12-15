@@ -378,14 +378,41 @@ fn vesper_pvh_matches_guest_memory() {
     let failed = invoke(RUN, &multi, "", "4");
     assert_eq!(failed.status.code(), Some(1));
     assert!(failed.stdout.is_empty());
-    let live = invoke(RUN, &elf, "", "2");
-    if live.status.code() == Some(UNAVAILABLE)
-        && std::env::var_os("VESPER_AETHER_REQUIRE_KVM").is_none()
-    {
-        assert!(live.stdout.is_empty());
-        eprintln!("skipped live PVH guest, KVM unavailable");
-    } else {
-        assert!(live.status.success());
-        assert_eq!(live.stdout, [HVM_START_MAGIC as u8, 1]);
-    }
+    let check_live = |live: std::process::Output, expected: &[u8]| {
+        if live.status.code() == Some(UNAVAILABLE)
+            && std::env::var_os("VESPER_AETHER_REQUIRE_KVM").is_none()
+        {
+            assert!(live.stdout.is_empty());
+            eprintln!("skipped live PVH guest, KVM unavailable");
+        } else {
+            assert!(live.status.success());
+            assert_eq!(live.stdout, expected);
+        }
+    };
+    check_live(invoke(RUN, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+
+    // The guest reads DeviceID and the sector count from the block
+    // transport. Each instruction is mov eax,[addr32] then out 0x10,al.
+    const PROBE: [u8; 15] = [
+        0xa1, 0x08, 0x10, 0, 0xf0, 0xe6, 0x10, 0xa1, 0, 0x11, 0, 0xf0, 0xe6, 0x10, 0xf4,
+    ];
+    let image = dir.path().join("disk.img");
+    fs::write(&file, build_test_pvh_elf(ENTRY, &PROBE)).unwrap();
+    let with_disk = || {
+        Command::new(&runner)
+            .arg(RUN)
+            .arg(&file)
+            .args(["", "2"])
+            .arg(&image)
+            .output()
+            .unwrap()
+    };
+    fs::write(&image, [0x5a; 511]).unwrap();
+    let invalid = with_disk();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    const IMAGE: [u8; 1536] = [0x5a; 1536];
+    fs::write(&image, IMAGE).unwrap();
+    check_live(with_disk(), &[2, 3]);
+    assert_eq!(fs::read(&image).unwrap(), IMAGE);
 }

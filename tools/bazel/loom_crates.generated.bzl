@@ -25,6 +25,10 @@ LOOM_CRATES = {
             deps = ["//packages/vesper-std/cpu:package"],
         ),
         struct(
+            name = "block_package",
+            directory = "vesper/block",
+        ),
+        struct(
             name = "boot_package",
             directory = "vesper/boot",
         ),
@@ -32,6 +36,7 @@ LOOM_CRATES = {
             name = "kvm_package",
             directory = "vesper/kvm",
             deps = [
+                "//crates/vesper-aether:block_package",
                 "//crates/vesper-aether:boot_package",
                 "//crates/vesper-aether:mmio_package",
                 "//crates/vesper-aether:virtqueue_package",
