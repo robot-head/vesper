@@ -40,6 +40,39 @@ For the first client bidirectional stream, call `quic_tls_begin_early` before pr
 
 For an accepting server, supply a client-originated stream-zero `Receiver` in `ZeroRtt` and the application's `OneRtt` receive space to `quic_tls_receive_early_stream`. After confirmation, call `quic_tls_promote_early` and retain both objects. This preserves out-of-order ranges, final size and duplicate suppression across the transition.
 
+## Protected handshake scheduling
+
+`@vesper/warp-tls::channel` pairs a `Channel` with one `QuicTls`.
+Start with a client hello from `quic_tls_client_with_cipher` or the
+server placeholder from `channel_listen`. Give `channel_new` the initial
+destination ID, local source ID, MTU, initial RTT and packet history size.
+On the server the caller's listener supplies the destination ID from
+the first Initial. Use one monotonic clock in nanoseconds.
+
+- Feed each datagram to `channel_receive`. It authenticates long-header
+  packets, learns the peer source ID, validates client-side QUIC Retry
+  and returns the number of bytes consumed. Preserve any remaining
+  short-header packet for the application path.
+- At `AcceptClient`, call `channel_accept` with the local transport
+  parameters, ALPN, certificate chain, signature scheme and signing key.
+  At `VerifyServer`, call `channel_verify` with the trusted root and
+  current Unix time in seconds. The returned state queues client Finished.
+- Drain `channel_send` into an MTU-sized buffer until it returns zero.
+  Call `channel_timeout` at `channel_deadline` and drain again.
+  Initial and Handshake have distinct reassembly, ACK and packet number
+  state. Server sends before address validation reserve up to one MTU
+  against a budget of three times the authenticated bytes received.
+- At `AttachApplication` on the client, retain the channel and TLS
+  state while installing 1-RTT keys. Continue to schedule Handshake
+  retransmissions until the client receives HANDSHAKE_DONE. Then call
+  `channel_confirm`. The server reaches `ChannelDone` after verifying
+  client Finished. Dispose of the channel with `channel_dispose` and
+  release the TLS state with `quic_tls_close` at teardown.
+
+The scheduler handles certificate handshakes with a usable first key
+share. Use the separate retry API for TLS HelloRetryRequest and the
+low-level CRYPTO path for server-side QUIC Retry and resumption.
+
 ## QUIC v1 transport
 
 Use `boundary` to split a coalesced datagram at each packet end and check the destination connection ID. Keep a `ReceiveSpace` and a `Receiver` per encryption level. The receive path reconstructs truncated packet numbers, rejects replays and verifies packet protection before committing received ranges. Pass only authenticated plaintext to the frame decoder. A protocol violation on authenticated input terminates the connection.

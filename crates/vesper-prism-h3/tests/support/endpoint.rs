@@ -1,7 +1,8 @@
-//! Exchange CRYPTO messages through the generated Vesper bindings, then
-//! drive the public Transport API with protected 1-RTT packets.
+//! Exercise the public Transport through real loopback datagrams. Vesper
+//! schedules the protected flights. This fixture drops three first sends.
+use std::{net::UdpSocket, time::Duration};
 use vesper_prism_h3::{
-    endpoint::{Cipher, EndpointConfig, VesperTransport, binding as tls},
+    endpoint::{Cipher, EndpointConfig, ScheduledTransport, binding as tls},
     transport::{Transport, TransportError},
 };
 
@@ -48,9 +49,84 @@ fn params(scid: &[u8], server: bool) -> Vec<u8> {
     tls::params_encode(&p, &source, server).unwrap()
 }
 
+const LOOPBACK: &str = "127.0.0.1:0";
+const TIMEOUT: Duration = Duration::from_secs(2);
+const RTT_NS: u64 = 10 * MS;
+
+struct Wire {
+    a: UdpSocket,
+    b: UdpSocket,
+}
+
+impl Wire {
+    fn new() -> Self {
+        let a = UdpSocket::bind(LOOPBACK).unwrap();
+        let b = UdpSocket::bind(LOOPBACK).unwrap();
+        for (socket, peer) in [(&a, &b), (&b, &a)] {
+            socket.connect(peer.local_addr().unwrap()).unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        }
+        Self { a, b }
+    }
+
+    fn transfer(&self, buf: &mut [u8], to_server: bool) {
+        let (tx, rx) = if to_server {
+            (&self.a, &self.b)
+        } else {
+            (&self.b, &self.a)
+        };
+        assert_eq!(tx.send(buf).unwrap(), buf.len());
+        buf.fill(0);
+        assert_eq!(rx.recv(buf).unwrap(), buf.len());
+    }
+}
+
+fn drop_flight(from: &mut tls::Channel, keys: &tls::QuicTls, now: u64) -> u64 {
+    let mut packet = [0; MTU];
+    let mut dropped = 0;
+    for _ in 0..PKT_QUEUE {
+        if tls::channel_send(from, keys, now, &mut packet).unwrap() == 0 {
+            break;
+        }
+        dropped += 1;
+    }
+    assert!(dropped > 0);
+    let retry = tls::channel_deadline(from);
+    assert!(retry > now && retry != u64::MAX);
+    assert!(tls::channel_timeout(from, retry).unwrap().packets.get() > 0);
+    retry
+}
+
+fn flight(
+    wire: &Wire,
+    from: &mut tls::Channel,
+    keys: &tls::QuicTls,
+    to: &mut tls::Channel,
+    receive: &mut tls::QuicTls,
+    now: u64,
+) {
+    let mut packet = [0; MTU];
+    for _ in 0..PKT_QUEUE {
+        let len = tls::channel_send(from, keys, now, &mut packet).unwrap() as usize;
+        if len == 0 {
+            return;
+        }
+        wire.transfer(&mut packet[..len], receive.as_ref().server());
+        assert_eq!(
+            tls::channel_receive(to, receive, &mut packet[..len], now).unwrap(),
+            len as u64
+        );
+        if to.as_ref().progress() == tls::Progress::ChannelDone {
+            return;
+        }
+    }
+    panic!("handshake failed to drain");
+}
+
 pub struct Pair {
-    pub client: VesperTransport,
-    pub server: VesperTransport,
+    wire: Wire,
+    pub client: ScheduledTransport,
+    pub server: ScheduledTransport,
     now: u64,
 }
 
@@ -63,56 +139,82 @@ impl Pair {
             tls::quic_tls_client_with_cipher(cipher, NAME, ALPN, &local, &mut hello).unwrap();
         let mut chain = tls::server_chain_new();
         assert!(tls::server_chain_add(&mut chain, SERVER_CERT).unwrap());
-        let mut initial = vec![];
-        let mut flight = vec![];
-        let mut server = tls::quic_tls_server_with_chain(
-            cipher,
-            &hello,
+        let wire = Wire::new();
+        let mut server = tls::channel_listen(cipher);
+        let mut left =
+            tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
+        let mut right =
+            tls::channel_new(&server, ORIGINAL, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
+
+        let retry = drop_flight(&mut left, &client, MS);
+        flight(&wire, &mut left, &client, &mut right, &mut server, retry);
+        assert_eq!(right.as_ref().progress(), tls::Progress::AcceptClient);
+        tls::channel_accept(
+            &mut right,
+            &mut server,
             ALPN,
             &remote,
-            CLIENT,
             &chain,
             tls::ServerSignature::EcdsaP256,
             SERVER_KEY,
-            &mut initial,
-            &mut flight,
         )
         .unwrap();
-        tls::quic_tls_server_hello(&mut client, &initial).unwrap();
-        let finished = tls::quic_tls_verified_server_flight(
-            &mut client,
-            &flight,
-            TEST_CA,
-            NOW_SECS,
-            SERVER,
-            ORIGINAL,
-            false,
-            &[],
-        )
-        .unwrap();
-        tls::quic_tls_client_finished(&mut server, &finished).unwrap();
+        let initial = retry + MS;
+        flight(&wire, &mut right, &server, &mut left, &mut client, initial);
+        assert_eq!(left.as_ref().progress(), tls::Progress::VerifyServer);
+        tls::channel_verify(&mut left, &mut client, TEST_CA, NOW_SECS).unwrap();
+        assert_eq!(left.as_ref().progress(), tls::Progress::AttachApplication);
+        assert_eq!(left.as_ref().peer().to_vec(), SERVER);
+        assert_eq!(right.as_ref().peer().to_vec(), CLIENT);
         let config = EndpointConfig {
             slots: STREAM_LIMIT * 4,
             history: HISTORY,
             mtu: MTU as u64,
-            initial_rtt_ns: 10 * MS,
+            initial_rtt_ns: RTT_NS,
             retire_window_ns: 100 * MS,
             key_id: 1,
         };
         let mut client =
-            VesperTransport::attach(client, &local, CLIENT, SERVER, &config, 0).unwrap();
-        let mut server =
-            VesperTransport::attach(server, &remote, SERVER, CLIENT, &config, 0).unwrap();
+            ScheduledTransport::from_channel(client, left, &local, &config, initial).unwrap();
         assert_eq!(client.open_bidi(), Err(TransportError::NotReady));
+        // Lose every packet containing the first client Finished. The
+        // application already owns the channel and its active loss timer.
+        let mut packet = [0; MTU];
+        let mut dropped = 0;
+        for _ in 0..PKT_QUEUE {
+            if client.send(initial + MS, &mut packet).unwrap() == 0 {
+                break;
+            }
+            dropped += 1;
+        }
+        assert!(dropped > 0);
+        let now = client.deadline();
+        assert!(now > initial && now != u64::MAX);
+        assert!(client.timeout(now).unwrap().packets.get() > 0);
+        for _ in 0..PKT_QUEUE {
+            let len = client.send(now, &mut packet).unwrap();
+            if len == 0 {
+                break;
+            }
+            wire.transfer(&mut packet[..len], true);
+            tls::channel_receive(&mut right, &mut server, &mut packet[..len], now).unwrap();
+            if right.as_ref().progress() == tls::Progress::ChannelDone {
+                break;
+            }
+        }
+        assert_eq!(right.as_ref().progress(), tls::Progress::ChannelDone);
+        let mut server =
+            ScheduledTransport::from_channel(server, right, &remote, &config, now).unwrap();
         assert!(server.ready());
         // The first HANDSHAKE_DONE never arrives. Probe it on the same
         // connection and retain the recovered packet numbers.
-        assert!(server.send(MS, &mut [0; MTU]).unwrap() > 0);
+        assert!(server.send(now + MS, &mut [0; MTU]).unwrap() > 0);
         let now = server.deadline();
         assert!(server.timeout(now).unwrap().packets.get() > 0);
-        transfer(&mut server, &mut client, now);
+        transfer(&wire, &mut server, &mut client, now, false);
         assert!(client.ready());
         Self {
+            wire,
             client,
             server,
             now,
@@ -126,18 +228,37 @@ impl Pair {
                 ep.timeout(self.now).unwrap();
             }
         }
-        transfer(&mut self.client, &mut self.server, self.now);
-        transfer(&mut self.server, &mut self.client, self.now);
+        transfer(
+            &self.wire,
+            &mut self.client,
+            &mut self.server,
+            self.now,
+            true,
+        );
+        transfer(
+            &self.wire,
+            &mut self.server,
+            &mut self.client,
+            self.now,
+            false,
+        );
     }
 }
 
-fn transfer(from: &mut VesperTransport, to: &mut VesperTransport, now: u64) {
+fn transfer(
+    wire: &Wire,
+    from: &mut ScheduledTransport,
+    to: &mut ScheduledTransport,
+    now: u64,
+    to_server: bool,
+) {
     let mut buf = [0; MTU];
     for _ in 0..PKT_QUEUE {
         let n = from.send(now, &mut buf).unwrap();
         if n == 0 {
             return;
         }
+        wire.transfer(&mut buf[..n], to_server);
         to.receive(&mut buf[..n], now).unwrap();
     }
     panic!("endpoint failed to drain");

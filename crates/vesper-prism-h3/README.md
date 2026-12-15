@@ -100,7 +100,7 @@ datagrams count toward the session's dropped total.
 ## Opt-in transport for existing applications
 
 Enable the Cargo feature `vesper-endpoint` to use
-`endpoint::VesperTransport` with the existing `ClientConnection`,
+`endpoint::ScheduledTransport` with the existing `ClientConnection`,
 `ServerConnection` and `prism::serve` APIs. The default remains
 `warp::WarpTransport`. The new adapter forwards the Rust trait calls to
 `@vesper/prism-h3-endpoint`. Vesper owns the protected packet path,
@@ -108,26 +108,29 @@ stream storage, credit updates, loss recovery and QUIC DATAGRAM queue.
 The Rust wrapper pairs the handshake and endpoint handles, converts
 trait results and erases the keys on drop.
 
-1. Use `endpoint::binding` to encode transport parameters and exchange
-   the TLS messages over QUIC CRYPTO streams. The caller supplies the
-   Initial and Handshake packet transport, server certificate, signing key,
-   trusted root and verification time. Use ALPN `h3`.
-2. After the client sends Finished or the server verifies it, call
-   `VesperTransport::attach` with the handshake, the exact local parameter
-   bytes, the local and peer connection IDs and an `EndpointConfig`.
-   Include enough stream slots for the local advertised limits plus
-   outgoing streams. Keep one monotonic clock in nanoseconds.
-3. Supply each protected short-header packet to `receive`. Poll the
-   application once `ready()` reports confirmation. The server queues
-   HANDSHAKE_DONE and the client buffers authenticated stream data until
-   it sees that frame.
+1. Use `endpoint::binding` to encode transport parameters. Start the
+   client with `quic_tls_client_with_cipher` and the server with
+   `channel_listen`. Use ALPN `h3`. For each peer, call `channel_new`
+   with the chosen Initial destination ID and the local source ID.
+2. Exchange protected datagrams with `channel_send` and `channel_receive`.
+   Service `channel_timeout` at `channel_deadline`. At `AcceptClient` call
+   `channel_accept` with the certificate chain and signing key. At
+   `VerifyServer` call `channel_verify` with a trusted root and Unix time.
+3. At `AttachApplication` on the client or `ChannelDone` on the server, call
+   `ScheduledTransport::from_channel` with the TLS state, channel, exact
+   local parameter bytes, `EndpointConfig` and monotonic time in nanoseconds.
+   Supply each subsequent datagram to `receive`. The transport retains the
+   loss timer for client Finished and buffers authenticated stream data
+   until HANDSHAKE_DONE. Poll the application once `ready()` is true.
 4. Drain `send` into an MTU-sized buffer until it returns zero. Service
    `timeout` at `deadline()` and drain again. Keep draining after an
    application close to deliver CONNECTION_CLOSE.
 
-The tests in `tests/support/endpoint.rs` exchange the handshake messages
-directly, drop the first protected HANDSHAKE_DONE and then drive actual
-1-RTT packets. Run `cargo test -p vesper-prism-h3 --features vesper-endpoint`
+Applications already managing the handshake packet transport can use
+`VesperTransport::attach` directly. The tests in `tests/support/endpoint.rs`
+use loopback UDP and lose the first Initial, client Finished and
+HANDSHAKE_DONE flights. They recover using the Vesper timers and retain
+the packet state through subsequent 1-RTT traffic. Run `cargo test -p vesper-prism-h3 --features vesper-endpoint`
 or select `:endpoint_warp_prism` and `:endpoint_warp_webtransport` under
 Bazel. These cases cover Prism routing, QPACK, WebTransport streams,
 session close, unreliable datagrams, STOP_SENDING and repeated reuse of
