@@ -15,7 +15,9 @@ use self::fetch::{
 };
 use self::http::{http_feed, request_target};
 use self::scope::path_matches;
-use self::timestamp::{INSTANT_WORDS, canonical_time, clock_time, parse_time, unexpired};
+use self::timestamp::{
+    INSTANT_WORDS, SECONDS_WORD, NANOS_WORD, canonical_time, clock_time, parse_time, unexpired
+};
 use @vesper-std/unicode::norm::nfc_into;
 use @vesper-std/unicode::utf8::{INVALID_BASE, byte_len, code_point, decode_at, encode_into};
 use @vesper/crypto::{
@@ -1360,6 +1362,127 @@ fn push_u8_dec(inout r#out: ChunkSeq[u8], val: u8) {
     } else {
         r#out.push((BYTE_ZERO +% val));
     }
+}
+
+// Compare two validated states, preserving root boundaries and all prior
+// role floors. The host iterates each role map in sorted, unique key order.
+const ADVANCE_OK: u64 = 0;
+const ADVANCE_REGRESSION: u64 = 1;
+const BAD_COMMITTED_CLOCK: u64 = 2;
+const BAD_CANDIDATE_CLOCK: u64 = 3;
+
+fn covers(in lengths: Slice[u64], total: u64) -> bool {
+    let mut left = total;
+    for size in lengths {
+        if size > left {
+            return false;
+        }
+        left = left -% size;
+    }
+    left == 0
+}
+
+fn preserves_roles(
+    in old_names: Slice[u8],
+    in old_sizes: Slice[u64],
+    in old_versions: Slice[u64],
+    in names: Slice[u8],
+    in sizes: Slice[u64],
+    in versions: Slice[u64]
+) -> bool {
+    if sizes.len() != versions.len()
+        || old_sizes.len() != old_versions.len()
+        || !covers(in sizes, names.len())
+        || !covers(in old_sizes, old_names.len())
+    {
+        return false;
+    }
+    let mut prior: u64 = 0;
+    let mut start: u64 = 0;
+    let mut old_start: u64 = 0;
+    for i in 0..sizes.len() {
+        if prior == old_sizes.len() {
+            return true;
+        }
+        let end = start +% sizes.try_get(i).unwrap_or(0);
+        let old_end = old_start +% old_sizes.try_get(prior).unwrap_or(0);
+        if slices_equal(in old_names[old_start..old_end], in names[start..end]) {
+            if versions.try_get(i).unwrap_or(0) < old_versions.try_get(prior).unwrap_or(0) {
+                return false;
+            }
+            prior = prior +% 1;
+            old_start = old_end;
+        }
+        start = end;
+    }
+    prior == old_sizes.len()
+}
+
+pub fn tuf_check_progress(
+    old_stamp: u64,
+    old_snapshot: u64,
+    in old_repo: Slice[u8],
+    in old_bootstrap: Slice[u8],
+    in old_clock: Slice[u8],
+    in old_roots: Slice[u8],
+    in old_lengths: Slice[u64],
+    in old_names: Slice[u8],
+    in old_sizes: Slice[u64],
+    in old_versions: Slice[u64],
+    stamp: u64,
+    snapshot: u64,
+    in repo: Slice[u8],
+    in bootstrap: Slice[u8],
+    in clock: Slice[u8],
+    in roots: Slice[u8],
+    in lengths: Slice[u64],
+    in names: Slice[u8],
+    in sizes: Slice[u64],
+    in versions: Slice[u64]
+) -> u64 {
+    let mut last = ChunkSeq::new[u64]();
+    let mut next = ChunkSeq::new[u64]();
+    last.resize(INSTANT_WORDS, 0);
+    next.resize(INSTANT_WORDS, 0);
+    if !parse_time(in old_clock, inout last.as_slice_mut()) {
+        return BAD_COMMITTED_CLOCK;
+    }
+    if !parse_time(in clock, inout next.as_slice_mut()) {
+        return BAD_CANDIDATE_CLOCK;
+    }
+    let before = wrapping_i64(last.try_get(SECONDS_WORD).unwrap_or(0));
+    let after = wrapping_i64(next.try_get(SECONDS_WORD).unwrap_or(0));
+    if after < before
+        || (after == before
+            && next.try_get(NANOS_WORD).unwrap_or(0) < last.try_get(NANOS_WORD).unwrap_or(0))
+        || stamp < old_stamp
+        || snapshot < old_snapshot
+        || !slices_equal(in repo, in old_repo)
+        || !slices_equal(in bootstrap, in old_bootstrap)
+        || old_roots.len() > roots.len()
+        || old_lengths.len() > lengths.len()
+        || !covers(in lengths, roots.len())
+        || !covers(in old_lengths, old_roots.len())
+        || !slices_equal(in old_roots, in roots[0..old_roots.len()])
+    {
+        return ADVANCE_REGRESSION;
+    }
+    for i in 0..old_lengths.len() {
+        if lengths.try_get(i) != old_lengths.try_get(i) {
+            return ADVANCE_REGRESSION;
+        }
+    }
+    if !preserves_roles(
+        in old_names,
+        in old_sizes,
+        in old_versions,
+        in names,
+        in sizes,
+        in versions
+    ) {
+        return ADVANCE_REGRESSION;
+    }
+    ADVANCE_OK
 }
 
 pub fn tuf_state_checksum(

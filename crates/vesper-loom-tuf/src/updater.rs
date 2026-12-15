@@ -168,7 +168,9 @@ struct Failure {
     message: Option<String>,
     commit_failed: bool,
 }
+type ProgressCheck = fn(&crate::State, &crate::State) -> Result<bool, TufError>;
 struct DurableSink {
+    check: ProgressCheck,
     store: Mutex<CheckpointStore>,
     limits: Limits,
     failure: Mutex<Failure>,
@@ -176,8 +178,16 @@ struct DurableSink {
 }
 impl DurableSink {
     fn new(store: CheckpointStore, limits: Limits) -> Result<Self, TufError> {
+        Self::with_check(store, limits, rust_progress)
+    }
+    fn with_check(
+        store: CheckpointStore,
+        limits: Limits,
+        check: ProgressCheck,
+    ) -> Result<Self, TufError> {
         let committed = store.load_checkpoint(&limits)?;
         Ok(Self {
+            check,
             store: Mutex::new(store),
             limits,
             failure: Mutex::new(Failure::default()),
@@ -196,6 +206,62 @@ fn checkpoint_time(text: &str) -> Option<(i64, u64)> {
     }
     let [seconds, nanos] = instant;
     Some((seconds as i64, nanos))
+}
+
+fn rust_progress(older: &crate::State, newer: &crate::State) -> Result<bool, TufError> {
+    let old_time = checkpoint_time(&older.verified_at)
+        .ok_or_else(|| TufError("invalid committed time".into()))?;
+    let new_time = checkpoint_time(&newer.verified_at)
+        .ok_or_else(|| TufError("invalid candidate time".into()))?;
+    Ok(newer.repository_id == older.repository_id
+        && newer.bootstrap_sha256 == older.bootstrap_sha256
+        && newer.roots.starts_with(&older.roots)
+        && newer.timestamp_version >= older.timestamp_version
+        && newer.snapshot_version >= older.snapshot_version
+        && new_time >= old_time
+        && older.role_versions.iter().all(|(role, floor)| {
+            newer
+                .role_versions
+                .get(role)
+                .is_some_and(|version| version >= floor)
+        }))
+}
+
+fn vesper_progress(older: &crate::State, newer: &crate::State) -> Result<bool, TufError> {
+    const ADVANCE_OK: u64 = 0;
+    const ADVANCE_REGRESSION: u64 = 1;
+    const BAD_COMMITTED_CLOCK: u64 = 2;
+    const BAD_CANDIDATE_CLOCK: u64 = 3;
+    let prior = crate::CheckpointColumns::from(older);
+    let next = crate::CheckpointColumns::from(newer);
+    match crate::binding::tuf_check_progress(
+        older.timestamp_version,
+        older.snapshot_version,
+        older.repository_id.as_bytes(),
+        older.bootstrap_sha256.as_bytes(),
+        older.verified_at.as_bytes(),
+        &prior.roots_flat,
+        &prior.root_lens,
+        &prior.role_names_flat,
+        &prior.role_name_lens,
+        &prior.role_versions,
+        newer.timestamp_version,
+        newer.snapshot_version,
+        newer.repository_id.as_bytes(),
+        newer.bootstrap_sha256.as_bytes(),
+        newer.verified_at.as_bytes(),
+        &next.roots_flat,
+        &next.root_lens,
+        &next.role_names_flat,
+        &next.role_name_lens,
+        &next.role_versions,
+    ) {
+        ADVANCE_OK => Ok(true),
+        ADVANCE_REGRESSION => Ok(false),
+        BAD_COMMITTED_CLOCK => crate::fail("invalid committed time"),
+        BAD_CANDIDATE_CLOCK => crate::fail("invalid candidate time"),
+        _ => crate::fail("unexpected progress verdict"),
+    }
 }
 
 impl ProgressSink for DurableSink {
@@ -221,23 +287,7 @@ impl ProgressSink for DurableSink {
         if let Some(prior) = committed.as_ref() {
             let newer = &checkpoint.state;
             let older = &prior.state;
-            let old_time = checkpoint_time(&older.verified_at)
-                .ok_or_else(|| TufError("invalid committed time".into()))?;
-            let new_time = checkpoint_time(&newer.verified_at)
-                .ok_or_else(|| TufError("invalid candidate time".into()))?;
-            if newer.repository_id != older.repository_id
-                || newer.bootstrap_sha256 != older.bootstrap_sha256
-                || !newer.roots.starts_with(&older.roots)
-                || newer.timestamp_version < older.timestamp_version
-                || newer.snapshot_version < older.snapshot_version
-                || new_time < old_time
-                || older.role_versions.iter().any(|(role, floor)| {
-                    newer
-                        .role_versions
-                        .get(role)
-                        .is_none_or(|version| version < floor)
-                })
-            {
+            if !(self.check)(older, newer)? {
                 let error = TufError(
                     "checkpoint would regress committed root, versions, identity, or time".into(),
                 );
@@ -296,7 +346,7 @@ pub fn update_network_direct(
         return crate::fail("durable network update requires store-owned progress");
     }
     request.previous = store.load_checkpoint(&request.limits)?;
-    let sink = DurableSink::new(store, request.limits.clone())?;
+    let sink = DurableSink::with_check(store, request.limits.clone(), vesper_progress)?;
     let update = crate::network::vesper::direct_update(&request, &mut None, Some(&sink))?;
     sink.commit(&update.checkpoint)?;
     Ok(update)
@@ -304,7 +354,7 @@ pub fn update_network_direct(
 
 fn run_direct(store: CheckpointStore, request: UpdateRequest) -> Result<VerifiedUpdate, TufError> {
     let previous = store.load_checkpoint(&request.limits)?;
-    let sink = DurableSink::new(store, request.limits.clone())?;
+    let sink = DurableSink::with_check(store, request.limits.clone(), vesper_progress)?;
     let attempt =
         crate::network::vesper::verify_local_with_sink(&request.local(previous), Some(&sink));
     finish_attempt(attempt, &sink)
@@ -696,6 +746,62 @@ mod tests {
         assert!(checkpoint_time("1969-12-31T23:59:59.999999999Z").unwrap() < epoch);
         assert!(checkpoint_time("1970-01-01T00:00:00.000000001Z").unwrap() > epoch);
         assert!(checkpoint_time("invalid").is_none());
+    }
+
+    #[test]
+    fn progress_matches_the_prior_store_gate() {
+        let mut old = Repo::new(1, false, 1).checkpoint().state;
+        old.verified_at = "1970-01-01T00:00:00Z".into();
+        old.roots = vec![vec![1], vec![2, 3]];
+        old.timestamp_version = 2;
+        old.snapshot_version = 2;
+        old.role_versions = BTreeMap::from([("a".into(), 1), ("ab".into(), 2), ("é".into(), 3)]);
+        let compare = |prior: &crate::State, next: &crate::State| {
+            assert_eq!(
+                vesper_progress(prior, next).map_err(|e| e.to_string()),
+                rust_progress(prior, next).map_err(|e| e.to_string()),
+                "{prior:?} -> {next:?}"
+            );
+        };
+        for time in [
+            "1969-12-31T23:59:59.999999999Z",
+            "1970-01-01T01:00:00+01:00",
+            "1970-01-01T00:00:00.000000001Z",
+            "invalid",
+        ] {
+            let mut next = old.clone();
+            next.verified_at = time.into();
+            compare(&old, &next);
+            compare(&next, &old);
+        }
+        for modify in [
+            (|s: &mut crate::State| s.repository_id.push('x')) as fn(&mut crate::State),
+            |s| s.bootstrap_sha256.push('x'),
+            |s| s.roots = vec![vec![1, 2], vec![3]],
+            |s| s.roots[0][0] = 7,
+            |s| s.roots.truncate(1),
+            |s| s.roots.push(vec![4]),
+            |s| s.timestamp_version -= 1,
+            |s| s.snapshot_version -= 1,
+        ] {
+            let mut next = old.clone();
+            modify(&mut next);
+            compare(&old, &next);
+        }
+        const ROLES: [&str; 6] = ["0", "a", "aa", "ab", "é", "中"];
+        for mask in 0..(1 << ROLES.len()) {
+            for version in [1, 2, 3, u64::MAX] {
+                let mut next = old.clone();
+                next.role_versions = ROLES
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, name)| (name.to_string(), version))
+                    .collect();
+                compare(&old, &next);
+                compare(&next, &old);
+            }
+        }
     }
 
     #[test]

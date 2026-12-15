@@ -505,6 +505,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_canonical_time(raw: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_check_checkpoint_invariants(wire_len: i64, max_checkpoint_bytes: i64, schema_version: i64, timestamp_version: i64, snapshot_version: i64, role_count: i64, max_roles: i64, has_zero_role: i64, has_targets_role: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_graph_depth(adj_words: i64, max_depth: i64, budget_in: i64) -> i64;
+    fn vesper_loom_tuf_tuf_check_progress(old_stamp: i64, old_snapshot: i64, old_repo: *mut u64, old_bootstrap: *mut u64, old_clock: *mut u64, old_roots: *mut u64, old_lengths: *mut u64, old_names: *mut u64, old_sizes: *mut u64, old_versions: *mut u64, stamp: i64, snapshot: i64, repo: *mut u64, bootstrap: *mut u64, clock: *mut u64, roots: *mut u64, lengths: *mut u64, names: *mut u64, sizes: *mut u64, versions: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_check_root_chain_bounds(roots_len: i64, max_root_updates: i64, head_matches_bootstrap: i64, tail_lens: *mut u64, max_metadata_file_bytes: i64) -> i64;
     fn vesper_loom_tuf_tuf_check_targets_expiry(nodes: *mut u64, max_depth: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_checkpoint_strings(input: i64, decoded: *mut u64, scan: *mut u64) -> i64;
@@ -638,6 +639,15 @@ pub fn tuf_check_graph_depth(adj_words: &[u64], max_depth: u64, budget_in: u64) 
     // pointer is a live, writable buffer of the size the ABI requires, and
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_seq(adj_words, |seq_adj_words| unsafe { vesper_loom_tuf_tuf_check_graph_depth(seq_adj_words as i64, max_depth as i64, budget_in as i64) });
+    raw as u64
+}
+
+/// Calls `tuf_check_progress` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_check_progress`).
+pub fn tuf_check_progress(old_stamp: u64, old_snapshot: u64, old_repo: &[u8], old_bootstrap: &[u8], old_clock: &[u8], old_roots: &[u8], old_lengths: &[u64], old_names: &[u8], old_sizes: &[u64], old_versions: &[u64], stamp: u64, snapshot: u64, repo: &[u8], bootstrap: &[u8], clock: &[u8], roots: &[u8], lengths: &[u64], names: &[u8], sizes: &[u64], versions: &[u64]) -> u64 {
+    // SAFETY: `vesper_loom_tuf_tuf_check_progress` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(old_repo, |view_old_repo| vesper_port_abi::with_slice(old_bootstrap, |view_old_bootstrap| vesper_port_abi::with_slice(old_clock, |view_old_clock| vesper_port_abi::with_slice(old_roots, |view_old_roots| vesper_port_abi::with_slice(old_lengths, |view_old_lengths| vesper_port_abi::with_slice(old_names, |view_old_names| vesper_port_abi::with_slice(old_sizes, |view_old_sizes| vesper_port_abi::with_slice(old_versions, |view_old_versions| vesper_port_abi::with_slice(repo, |view_repo| vesper_port_abi::with_slice(bootstrap, |view_bootstrap| vesper_port_abi::with_slice(clock, |view_clock| vesper_port_abi::with_slice(roots, |view_roots| vesper_port_abi::with_slice(lengths, |view_lengths| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(sizes, |view_sizes| vesper_port_abi::with_slice(versions, |view_versions| unsafe { vesper_loom_tuf_tuf_check_progress(old_stamp as i64, old_snapshot as i64, view_old_repo, view_old_bootstrap, view_old_clock, view_old_roots, view_old_lengths, view_old_names, view_old_sizes, view_old_versions, stamp as i64, snapshot as i64, view_repo, view_bootstrap, view_clock, view_roots, view_lengths, view_names, view_sizes, view_versions) }))))))))))))))));
     raw as u64
 }
 
