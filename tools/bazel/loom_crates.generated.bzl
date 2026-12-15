@@ -612,6 +612,18 @@ LOOM_CRATES = {
             ],
         ),
         struct(
+            name = "endpoint_package",
+            directory = "vesper/warp/endpoint",
+            deps = [
+                "//crates/vesper-prism-h3:port_package",
+                "//crates/vesper-prism-h3:warp_package",
+                "//crates/vesper-warp-crypto:port_package",
+                "//crates/vesper-warp-tls:port_package",
+                "//crates/vesper-warp:port_package",
+                "//packages/vesper-crypto:package",
+            ],
+        ),
+        struct(
             name = "live_package",
             directory = "vesper/warp/live",
             deps = [

@@ -26,6 +26,8 @@
 pub mod capsule;
 pub mod client;
 pub mod connection;
+#[cfg(feature = "vesper-endpoint")]
+pub mod endpoint;
 pub mod error;
 pub mod frame;
 pub mod message;

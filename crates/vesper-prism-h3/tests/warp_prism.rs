@@ -510,3 +510,115 @@ fn http3_connection_errors_reach_the_peer_as_close_codes() {
         })
     );
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[path = "support/endpoint.rs"]
+mod endpoint;
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn same_handler_over_vesper_endpoint() {
+    use vesper_prism_h3::endpoint::Cipher;
+    const POLLS: usize = 2_000;
+    let service = service();
+    for cipher in [
+        Cipher::Aes128Gcm,
+        Cipher::Aes256Gcm,
+        Cipher::ChaCha20Poly1305,
+    ] {
+        let mut net = endpoint::Pair::new(cipher);
+        let mut client = ClientConnection::new(H3Config::default());
+        let mut server = ServerConnection::new(H3Config::default());
+        let mut sent = false;
+        let mut responses = vec![];
+        for _ in 0..POLLS {
+            client.poll(&mut net.client);
+            serve(
+                &mut server,
+                &mut net.server,
+                &service,
+                &handler,
+                TargetLimits::default(),
+            );
+            net.step();
+            if !sent && client.peer_settings().is_some() {
+                for (m, p, h, b) in CASES {
+                    client
+                        .send_request(&mut net.client, &request(m, p, h, b))
+                        .unwrap();
+                }
+                sent = true;
+            }
+            while let Some(event) = client.poll_event() {
+                match event {
+                    ClientEvent::Response(r) => responses.push(r),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            if responses.len() == CASES.len() {
+                break;
+            }
+        }
+        assert!(server.error().is_none() && client.error().is_none());
+        assert_eq!(responses.len(), CASES.len());
+        responses.sort_by_key(|r| r.stream_id);
+        for ((m, p, h, b), response) in CASES.iter().zip(responses) {
+            let (status, body) = http1(&service, m, p, h, b);
+            assert_eq!(response.head.status, status, "{m} {p}");
+            assert_eq!(response.body, body, "{m} {p}");
+        }
+        assert!(server.encoder().stats().inserts > 0);
+    }
+}
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_delivers_transport_events_and_credit() {
+    use vesper_prism_h3::{endpoint::Cipher, transport::TransportError};
+    const REUSES: usize = 96;
+    const RESET: Code = Code::REQUEST_CANCELLED;
+    let mut net = endpoint::Pair::new(Cipher::Aes128Gcm);
+    let max = net.client.max_datagram_size().unwrap();
+    assert_eq!(
+        net.client.send_datagram(&vec![0; max + 1]),
+        Err(TransportError::TooLarge)
+    );
+    net.client.send_datagram(&[]).unwrap();
+    assert_eq!(net.client.send_datagram(&[]), Err(TransportError::NotReady));
+    net.step();
+    assert_eq!(net.server.recv_datagram(), Some(vec![]));
+    assert_eq!(net.server.recv_datagram(), None);
+    for _ in 0..REUSES {
+        let id = net.client.open_uni().unwrap();
+        assert_eq!(
+            net.client.read(id, &mut []),
+            Err(TransportError::UnknownStream)
+        );
+        assert_eq!(net.client.write(id, b"a").unwrap(), 1);
+        net.client.finish(id).unwrap();
+        net.step();
+        assert_eq!(net.server.accept(), Some(id));
+        let mut buf = [0; 1];
+        let r = net.server.read(id, &mut buf).unwrap();
+        assert_eq!((r.len, r.fin, &buf), (1, true, b"a"));
+        net.step();
+    }
+    let id = net.client.open_bidi().unwrap();
+    assert_eq!(net.client.write(id, b"x").unwrap(), 1);
+    net.step();
+    assert_eq!(net.server.accept(), Some(id));
+    net.server.stop_sending(id, RESET);
+    net.step();
+    assert_eq!(
+        net.client.write(id, b"y"),
+        Err(TransportError::Reset(RESET.0))
+    );
+    assert_eq!(net.client.finish(id), Err(TransportError::Reset(RESET.0)));
+    net.step();
+    assert_eq!(
+        net.server.read(id, &mut [0; 1]),
+        Err(TransportError::Reset(RESET.0))
+    );
+    net.client.close(Code::NO_ERROR);
+    assert_eq!(net.client.open_bidi(), Err(TransportError::Closed));
+}
