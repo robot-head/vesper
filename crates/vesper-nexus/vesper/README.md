@@ -74,7 +74,9 @@ The KV host supports `get`, `put`, `span` and `rename` in addition to `floor`. T
 
 The differential checks records, tuples, the three fault variants, call fuel, UTF-8 and malformed component graphs. The two engines run the same read-only and writable store calls, including full stores, and check traps for invalid levels and result pointers. A stateful variant runs a start function, updates a mutable global and changes its log message in memory on each call. Wasmtime separately charges four fuel units during instantiation of this KV fixture. The startup comparison subtracts the cost of the same fixture without the start function.
 
-These are opt-in execution paths. The KV linker admits the fixture's interface subset, one-page memory provider and instance layout. Cursor bindings are generated but their runtime operations are outside this profile. General stack switching, the full SimPulse journal with timer and I/O events, and production scheduling still use the Rust host.
+Each KV guest can own 4,096 cursors. A cursor starts at the first key greater than or equal to the supplied bound. `next` borrows the cursor and returns an optional record. `skip` consumes the handle and returns the advanced cursor. The store keeps keys sorted, so even the largest skip uses one binary search. Cursor positions survive calls, including writes before the next key. Exhaustion is permanent for that cursor. Dropping a cursor frees its slot. Tests compare the generated Wasmtime bindings and the Vesper interpreter for cursor calls, repeated drops, stale borrows, persistent positions, insertion order and fuel.
+
+These are opt-in execution paths. The KV linker admits the fixture's interface subset, one-page memory provider and instance layout. General stack switching, the full SimPulse journal with timer and I/O events, and production scheduling still use the Rust host.
 
 ## Stream filters
 
