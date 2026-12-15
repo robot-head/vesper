@@ -143,6 +143,15 @@ resumed handshakes, dropping the first packet of the second ClientHello.
 The reverse exchange checks the Vesper server's `channel_group` policy
 against a Quinn client, dropping the first HelloRetryRequest.
 
+For BBRv3 call `binding::channel_bbr` with the channel, maximum launch
+lead and current time in nanoseconds before sending any handshake
+packets. Use the same MTU in `EndpointConfig`. This choice survives
+QUIC Retry. On confirmation the scheduler carries the delivery model
+into the application packet space. The transport's `bbr` method reports
+the window, flight, rate, RTT and next departure. After a zero-length
+send, include `deadline` in the poll timeout to wake for queued traffic.
+The default remains NewReno.
+
 Each stream may stage up to one packet of application bytes. A blocked
 write returns zero so the application can drain and retry. Priorities
 apply to staged bytes, including changes made after writing. Within

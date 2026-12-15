@@ -87,6 +87,7 @@ fn admit(
     server: &mut tls::QuicTls,
     now: u64,
     cached: bool,
+    bbr: bool,
 ) -> (tls::Channel, Vec<u8>) {
     let port = wire.a.local_addr().unwrap().port();
     let wrong = port ^ 1;
@@ -138,6 +139,9 @@ fn admit(
     assert!(tls::admit_retry(&a, ADDRESS_KEY, CLIENT_IP, port, RETRY_ID, now, &mut reply).is_err());
     let mut right = tls::channel_admitted(server, &a, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
     assert!(right.as_ref().validated());
+    if bbr {
+        tls::channel_bbr(&mut right, MAX_PACING_LEAD_NS, now).unwrap();
+    }
     let remote = tls::admit_parameters(&a, SERVER, &params(SERVER, true)).unwrap();
     if cached {
         tls::channel_group(&mut right, tls::KeyGroup::Secp256r1).unwrap();
@@ -261,6 +265,11 @@ impl Pair {
         let mut server = tls::channel_listen(fallback);
         let mut left =
             tls::channel_new(&client, ORIGINAL, CLIENT, MTU as u64, RTT_NS, HISTORY).unwrap();
+        // Exercise both congestion profiles in the same route matrix.
+        let bbr = cipher == Cipher::Aes256Gcm;
+        if bbr {
+            tls::channel_bbr(&mut left, MAX_PACING_LEAD_NS, start).unwrap();
+        }
         if !token.is_empty() {
             tls::channel_use_token(&mut left, token).unwrap();
         }
@@ -273,6 +282,7 @@ impl Pair {
             &mut server,
             retry,
             !token.is_empty(),
+            bbr,
         );
         let mut pending = ClientHandshake::default();
         let mut initial = retry + MS;
@@ -401,6 +411,12 @@ impl Pair {
         assert!(server.timeout(now).unwrap().packets.get() > 0);
         transfer(&wire, &mut server, &mut client, now, false);
         assert!(client.ready());
+        for ep in [&client, &server] {
+            assert_eq!(ep.bbr(now).is_some(), bbr);
+            if bbr {
+                assert!(ep.bbr(now).unwrap().delivered > 0);
+            }
+        }
         assert_eq!(client.resumed(), resumed);
         assert_eq!(server.resumed(), resumed);
         let mut pair = Self {

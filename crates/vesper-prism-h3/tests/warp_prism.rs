@@ -1046,3 +1046,41 @@ fn vesper_endpoint_drops_duplicate_packets_across_reordering() {
     }
     assert_eq!(net.server.recv_datagram(), None);
 }
+
+#[cfg(feature = "vesper-endpoint")]
+#[test]
+fn vesper_endpoint_bbr_arms_the_next_datagram_deadline() {
+    use vesper_prism_h3::endpoint::Cipher;
+    let mut net = endpoint::Pair::new(Cipher::Aes256Gcm);
+    const SETTLE_STEPS: u64 = 50;
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    net.client.send_datagram(b"first").unwrap();
+    assert!(net.packet(true, &mut || false));
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"first".as_slice())
+    );
+    let after_send = net.client.bbr(net.now).unwrap();
+    let launch = after_send.next_edt_ns;
+    assert!(launch > net.now);
+    net.client.send_datagram(b"second").unwrap();
+    assert!(!net.packet(true, &mut || false));
+    assert_eq!(net.client.deadline(), launch);
+    assert_eq!(
+        net.client.bbr(net.now).unwrap().inflight,
+        after_send.inflight
+    );
+    net.now = launch;
+    net.client.timeout(net.now).unwrap();
+    assert!(net.packet(true, &mut || false));
+    assert_eq!(
+        net.server.recv_datagram().as_deref(),
+        Some(b"second".as_slice())
+    );
+    for _ in 0..SETTLE_STEPS {
+        net.step();
+    }
+    assert_eq!(net.client.bbr(net.now).unwrap().inflight, 0);
+}

@@ -22,6 +22,7 @@ pub use binding::{
     CloseReason, EndpointAttachError, EndpointReceiveError, EndpointSendError, QuicTls,
     repr::{
         EndpointConfig, vesper__warp__TimeoutOut as Timeout,
+        vesper__warp_2tls__delivery__BbrStats as BbrStats,
         vesper__warp_2tls__route__Routed as Routed,
     },
     vesper__warp_2crypto__Cipher as Cipher, vesper__warp_2tls__ids__RouteError as RouteError,
@@ -334,6 +335,11 @@ impl<S> VesperTransport<S> {
 
     pub fn connection_phase(&self) -> ConnectionPhase {
         binding::endpoint_phase(&self.state)
+    }
+
+    /// The active application's BBRv3 model and launch schedule, when enabled.
+    pub fn bbr(&self, now_ns: u64) -> Option<BbrStats> {
+        binding::endpoint_bbr(&self.state, now_ns).into()
     }
 
     pub fn close_reason(&self) -> CloseReason {

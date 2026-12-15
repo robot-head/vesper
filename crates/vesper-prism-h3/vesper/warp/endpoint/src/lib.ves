@@ -3,10 +3,10 @@
 // client or service object. Warp owns the stream rings, packet numbers,
 // keys, recovery and flow control together until endpoint_dispose.
 pub use @vesper/warp-tls::channel::{
-    Channel, Progress, KeyGroup, channel_group, channel_negotiate, channel_resume, channel_identity,
-    channel_listen, channel_new, channel_admitted, channel_use_token, channel_accept,
-    channel_verify, channel_send, channel_receive, channel_receive_client, channel_timeout,
-    channel_deadline, channel_dispose, channel_confirm
+    Channel, Progress, KeyGroup, channel_bbr, channel_group, channel_negotiate, channel_resume,
+    channel_identity, channel_listen, channel_new, channel_admitted, channel_use_token,
+    channel_accept, channel_verify, channel_send, channel_receive, channel_receive_client,
+    channel_timeout, channel_deadline, channel_dispose, channel_confirm
 };
 pub use @vesper/warp-tls::{
     QuicTls, ServerSignature, Preferences, preferences_new, preferences_protocol,
@@ -43,7 +43,8 @@ use @vesper/warp-tls::BufferError;
 use @vesper/warp::RecvErr;
 use @vesper/warp-tls::update::{OneRtt, close};
 use @vesper/warp-tls::params::{TransportParameterError, params_decode};
-use @vesper/warp-tls::recovery::RecoveryError;
+use @vesper/warp-tls::delivery::BbrStats;
+use @vesper/warp-tls::recovery::{RecoveryError, recovery_stats, recovery_inherit};
 use @vesper/warp-tls::space::{SpaceError, stale_packet};
 use @vesper/warp-tls::datagram::TYPE_LEN;
 use @vesper/warp::{AckErr, FrameErr, HdrErr, TimeoutOut};
@@ -336,6 +337,10 @@ fn receive(
         Result::Ok(_) => {},
         Result::Err(err) => Fail::raise(err),
     }
+}
+
+pub fn endpoint_bbr(in e: Endpoint, now_ns: u64) -> Option[BbrStats] {
+    recovery_stats(in e.io.path.recovery, now_ns)
 }
 
 pub fn endpoint_deadline(in e: Endpoint) -> u64 {
@@ -701,14 +706,18 @@ pub fn scheduled_attach(
     if c.progress != expected || c.path.server != tls.server || !c.installed {
         Fail::raise(WarpError::WrongProtocol);
     }
-    endpoint_attach(
+    let mut e = endpoint_attach(
         inout tls,
         in local,
         in c.source.as_slice(),
         in c.peer.as_slice(),
         config,
         now_ns
-    )
+    );
+    if e.confirmed {
+        recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
+    }
+    e
 }
 
 pub fn scheduled_send(
@@ -831,6 +840,7 @@ pub fn scheduled_receive_from(
         );
         if tls.phase == Phase::Confirmed && c.progress != Progress::ChannelDone {
             channel_confirm(inout c, in tls, now_ns);
+            recovery_inherit(inout e.io.path.recovery, in c.path.recovery, now_ns);
         }
     }
 }
