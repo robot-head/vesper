@@ -4,7 +4,7 @@
 mod wire;
 use std::sync::Arc;
 use vesper_prism_h3::{
-    endpoint::{Cipher, ScheduledTransport, SessionTicket, binding as tls},
+    endpoint::{Cipher, ClientHandshake, ScheduledTransport, SessionTicket, binding as tls},
     transport::{Transport, TransportError},
 };
 use wire::*;
@@ -36,6 +36,7 @@ fn flight(
     keys: &tls::QuicTls,
     to: &mut tls::Channel,
     receive: &mut tls::QuicTls,
+    mut pending: Option<&mut ClientHandshake>,
     now: u64,
 ) {
     let mut packet = [0; MTU];
@@ -45,10 +46,14 @@ fn flight(
             return;
         }
         wire.transfer(&mut packet[..len], receive.as_ref().server());
-        assert_eq!(
-            tls::channel_receive(to, receive, &mut packet[..len], now).unwrap(),
-            len as u64
-        );
+        let consumed = if let Some(storage) = pending.as_deref_mut() {
+            storage
+                .receive(to, receive, &mut packet[..len], now)
+                .unwrap()
+        } else {
+            tls::channel_receive(to, receive, &mut packet[..len], now).unwrap()
+        };
+        assert_eq!(consumed, len as u64);
         if to.as_ref().progress() == tls::Progress::ChannelDone {
             return;
         }
@@ -124,8 +129,11 @@ fn admit(
     let mut right = tls::channel_admitted(server, &a, SERVER, MTU as u64, RTT_NS, HISTORY).unwrap();
     assert!(right.as_ref().validated());
     let remote = tls::admit_parameters(&a, SERVER, &params(SERVER, true)).unwrap();
+    if cached {
+        tls::channel_group(&mut right, tls::KeyGroup::Secp256r1).unwrap();
+    }
     tls::channel_receive(&mut right, server, &mut first, now).unwrap();
-    flight(wire, left, client, &mut right, server, now);
+    flight(wire, left, client, &mut right, server, None, now);
     (right, remote)
 }
 
@@ -252,6 +260,50 @@ impl Pair {
             retry,
             !token.is_empty(),
         );
+        let mut pending = ClientHandshake::default();
+        let mut initial = retry + MS;
+        if let Some((_, ticket)) = &mut tickets
+            && !expired
+        {
+            assert!(
+                !ticket
+                    .resume_server(&mut right, &mut server, &prefs, &remote, RESUME_MS)
+                    .unwrap()
+            );
+            tls::channel_negotiate(
+                &mut right,
+                &mut server,
+                &prefs,
+                &remote,
+                &chain,
+                tls::ServerSignature::EcdsaP256,
+                SERVER_KEY,
+            )
+            .unwrap();
+            assert!(right.as_ref().retry_offset() > 0);
+            assert!(!right.as_ref().installed());
+            flight(
+                &wire,
+                &mut right,
+                &server,
+                &mut left,
+                &mut client,
+                Some(&mut pending),
+                initial,
+            );
+            assert!(left.as_ref().retry_offset() > 0);
+            initial += MS;
+            flight(
+                &wire,
+                &mut left,
+                &client,
+                &mut right,
+                &mut server,
+                None,
+                initial,
+            );
+            initial += MS;
+        }
         assert_eq!(right.as_ref().progress(), tls::Progress::AcceptClient);
         if let Some((_, ticket)) = &mut tickets {
             assert_eq!(tls::channel_identity(&right).unwrap(), ticket.identity());
@@ -279,8 +331,15 @@ impl Pair {
             .unwrap();
         }
         assert_eq!(server.as_ref().cipher(), cipher);
-        let initial = retry + MS;
-        flight(&wire, &mut right, &server, &mut left, &mut client, initial);
+        flight(
+            &wire,
+            &mut right,
+            &server,
+            &mut left,
+            &mut client,
+            Some(&mut pending),
+            initial,
+        );
         assert_eq!(left.as_ref().progress(), tls::Progress::VerifyServer);
         tls::channel_verify(&mut left, &mut client, TEST_CA, NOW_SECS).unwrap();
         assert_eq!(left.as_ref().progress(), tls::Progress::AttachApplication);
