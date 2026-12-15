@@ -231,6 +231,11 @@ blocked waiter and preserves the existing bytes. On cancellation or a
 panicking page source, the Rust session calls `cancel_faults` to unregister
 the range and explicitly wake any remaining MINOR waiters.
 
+`stage_copy_page` prepares a contiguous COPY run of up to 512 pages.
+Supply pages in order starting at position zero. An empty slice clears
+that page in the reusable buffer. Only the final call returns the destination
+and length to submit. Discard the incomplete batch if a page source fails.
+
 `prefetch_range` tries the entire range first. On EEXIST or EAGAIN,
 it retries one granule at a time, preserving already mapped pages.
 The result counts newly populated 4 KiB pages and already present
@@ -347,6 +352,7 @@ Rust 1.100.0 throughout.
 | --- | ---: | ---: |
 | Live userfaultfd resolution | 1.059 | 1.011–1.112 |
 | Live userfaultfd resolution, reference compiler | 1.046 | 1.037–1.049 |
+| Stage a 2 MiB COPY batch | 1.25 | 1.21–1.30 |
 | Clone entropy mixing | 20.61 | 19.18–29.05 |
 | Fork epochs and nonces | 10.92 | 10.15–11.37 |
 | Write and read a 16-page clone overlay | 1.00 | 0.99–1.00 |
@@ -381,6 +387,13 @@ first and last bytes. It starts each iteration without private pages.
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
 ```
 
+The COPY workload stages 512 alternating zero and borrowed pages into
+a reusable 2 MiB buffer without issuing an ioctl.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_copy_batch -- --ignored --nocapture --test-threads=1
+```
+
 The hot-set recording workload keeps the first 1,024 distinct pages
 from 2,048 faults over 65,536 pages, then encodes the set as AHS1.
 
@@ -394,7 +407,7 @@ and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch
 ```
 
 ## Port coverage and remaining work

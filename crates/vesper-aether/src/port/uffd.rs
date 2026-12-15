@@ -9,6 +9,8 @@ use binding::vesper__aether_2kvm__events__FaultEvent as Event;
 use binding::{
     vesper__aether_2kvm__events__FaultError as FaultError,
     vesper__aether_2kvm__events__NextFault as NextFault,
+    vesper__aether_2kvm__hotset__BatchProgress as BatchProgress,
+    vesper__aether_2kvm__hotset__CopyRun as CopyRun,
     vesper__aether_2kvm__region__RegionError as RegionError,
     vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
     vesper__aether_2kvm__uffd__PageResolution as Resolution,
@@ -494,6 +496,105 @@ pub(super) fn fault_target(
     )
     .map(|(index, dst)| (index as usize, dst))
     .map_err(|error| target_error(error, address))
+}
+
+/// Retain the source borrow for one staging operation. No ioctl may run
+/// until every callback in this contiguous run has succeeded.
+pub(super) fn prepare_copy<S: crate::page_source::PageSource>(
+    base: u64,
+    capacity: u64,
+    source: &S,
+    run: crate::hotset::PageRun,
+    batch: &mut [u8],
+) -> Result<(u64, usize), UffdError> {
+    let plan = CopyRun {
+        base,
+        capacity,
+        start: run.start as u64,
+        pages: run.pages as u64,
+    };
+    for position in 0..run.pages {
+        let index = run.start + position;
+        let fill = source
+            .fill(index)
+            .map_err(|error| UffdError::Source { index, error })?;
+        let page = fill.bytes().map_or(&[][..], |bytes| bytes.as_slice());
+        match binding::host_stage_copy_page(plan, position as u64, page, batch) {
+            BatchProgress::Staged => {}
+            BatchProgress::Ready(dst, len) if position + 1 == run.pages => {
+                return Ok((dst, len as usize));
+            }
+            _ => return Err(UffdError::InvalidRegion),
+        }
+    }
+    Err(UffdError::InvalidRegion)
+}
+
+#[test]
+fn staging_validates_the_entire_copy_run_before_mutating_the_buffer() {
+    use crate::{PAGE_BYTES, PAGE_SIZE_4K};
+
+    let valid = CopyRun {
+        base: PAGE_SIZE_4K,
+        capacity: 4 * PAGE_SIZE_4K,
+        start: 2,
+        pages: 2,
+    };
+    let bytes = [0xa5; PAGE_BYTES];
+    let sentinel = [0x5a; 2 * PAGE_BYTES];
+    let mut batch = sentinel;
+    for plan in [
+        CopyRun { base: 1, ..valid },
+        CopyRun {
+            base: u64::MAX - PAGE_SIZE_4K + 1,
+            ..valid
+        },
+        CopyRun {
+            capacity: 0,
+            ..valid
+        },
+        CopyRun { start: 3, ..valid },
+        CopyRun {
+            start: u64::MAX,
+            ..valid
+        },
+        CopyRun { pages: 0, ..valid },
+        CopyRun {
+            pages: u64::MAX,
+            ..valid
+        },
+    ] {
+        assert!(matches!(
+            binding::host_stage_copy_page(plan, 0, &bytes, &mut batch),
+            BatchProgress::InvalidBatch
+        ));
+        assert_eq!(batch, sentinel);
+    }
+    assert!(matches!(
+        binding::host_stage_copy_page(valid, 0, &bytes[..PAGE_BYTES - 1], &mut batch),
+        BatchProgress::InvalidBatch
+    ));
+    assert!(matches!(
+        binding::host_stage_copy_page(valid, 2, &bytes, &mut batch),
+        BatchProgress::InvalidBatch
+    ));
+    assert!(matches!(
+        binding::host_stage_copy_page(valid, 0, &bytes, &mut batch[..PAGE_BYTES]),
+        BatchProgress::InvalidBatch
+    ));
+    assert_eq!(batch, sentinel);
+    assert!(matches!(
+        binding::host_stage_copy_page(valid, 0, &bytes, &mut batch),
+        BatchProgress::Staged
+    ));
+    assert_eq!(&batch[..PAGE_BYTES], bytes);
+    assert_eq!(&batch[PAGE_BYTES..], &sentinel[PAGE_BYTES..]);
+    assert!(matches!(
+        binding::host_stage_copy_page(valid, 1, &[], &mut batch),
+        BatchProgress::Ready(dst, len) if dst == 3 * PAGE_SIZE_4K && len == 2 * PAGE_SIZE_4K
+    ));
+    assert_eq!(&batch[..PAGE_BYTES], bytes);
+    assert_eq!(&batch[PAGE_BYTES..], [0; PAGE_BYTES]);
 }
 
 pub(super) fn prefetch_range(

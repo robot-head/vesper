@@ -566,6 +566,56 @@ impl Abi for vesper__aether_2kvm__events__NextFault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum vesper__aether_2kvm__hotset__BatchProgress {
+    InvalidBatch,
+    Staged,
+    Ready(u64, u64),
+}
+
+impl Abi for vesper__aether_2kvm__hotset__BatchProgress {
+    const WORDS: usize = 3;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            vesper__aether_2kvm__hotset__BatchProgress::InvalidBatch => {
+                out[0] = 0;
+            }
+            vesper__aether_2kvm__hotset__BatchProgress::Staged => {
+                out[0] = 1;
+            }
+            vesper__aether_2kvm__hotset__BatchProgress::Ready(f0, f1) => {
+                out[0] = 2;
+                Abi::put(f0, &mut out[1..]);
+                Abi::put(f1, &mut out[2..]);
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => vesper__aether_2kvm__hotset__BatchProgress::InvalidBatch,
+            1 => vesper__aether_2kvm__hotset__BatchProgress::Staged,
+            2 => vesper__aether_2kvm__hotset__BatchProgress::Ready(Abi::get(&words[1..]), Abi::get(&words[2..])),
+            tag => panic!("invalid vesper__aether_2kvm__hotset__BatchProgress tag {tag} from Vesper"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct vesper__aether_2kvm__hotset__CopyRun { pub base: u64, pub capacity: u64, pub start: u64, pub pages: u64 }
+
+impl Abi for vesper__aether_2kvm__hotset__CopyRun {
+    const WORDS: usize = 4;
+    fn put(&self, out: &mut [u64]) {
+        Abi::put(&self.base, &mut out[0..]);
+        Abi::put(&self.capacity, &mut out[1..]);
+        Abi::put(&self.start, &mut out[2..]);
+        Abi::put(&self.pages, &mut out[3..]);
+    }
+    fn get(words: &[u64]) -> Self {
+        vesper__aether_2kvm__hotset__CopyRun { base: Abi::get(&words[0..]), capacity: Abi::get(&words[1..]), start: Abi::get(&words[2..]), pages: Abi::get(&words[3..]) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct vesper__aether_2kvm__probe__UffdProbe { pub unprivileged_userfaultfd: Option<u8>, pub cap_sys_ptrace: bool, pub route: Result<vesper__aether_2kvm__userfaultfd__UffdRoute, vesper__aether_2kvm__userfaultfd__UffdError> }
 
 impl Abi for vesper__aether_2kvm__probe__UffdProbe {
@@ -918,6 +968,8 @@ const _: () = assert!(<vesper__aether_2kvm__events__FaultEvent as Abi>::WORDS ==
 const _: () = assert!(<vesper__aether_2kvm__events__FaultPhase as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__aether_2kvm__events__FaultSession as Abi>::WORDS == 7);
 const _: () = assert!(<vesper__aether_2kvm__events__NextFault as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__aether_2kvm__hotset__BatchProgress as Abi>::WORDS == 3);
+const _: () = assert!(<vesper__aether_2kvm__hotset__CopyRun as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__aether_2kvm__probe__UffdProbe as Abi>::WORDS == 6);
 const _: () = assert!(<vesper__aether_2kvm__region__RegionError as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__aether_2kvm__snapshot__GuestMapping as Abi>::WORDS == 1);
@@ -951,6 +1003,7 @@ unsafe extern "C" {
     fn vesper_aether_kvm_host_snapshot_seals(result: *mut u64, fd: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_try_write(result: *mut u64, fd: i64) -> i64;
     fn vesper_aether_kvm_host_snapshot_write(result: *mut u64, fd: i64, index: i64, page: *mut u64) -> i64;
+    fn vesper_aether_kvm_host_stage_copy_page(result: *mut u64, run: *mut u64, position: i64, page: *mut u64, batch: *mut u64) -> i64;
     fn vesper_aether_kvm_host_stop_new(result: *mut u64) -> i64;
     fn vesper_aether_kvm_host_stop_notify(fd: i64) -> i64;
     fn vesper_aether_kvm_host_uffd_open(result: *mut u64, features: i64) -> i64;
@@ -1182,6 +1235,18 @@ pub fn host_snapshot_write(fd: i32, index: u64, page: &[u8]) -> Result<(), u32> 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(page, |view_page| unsafe { vesper_aether_kvm_host_snapshot_write(result.as_mut_ptr(), fd as i64, index as i64, view_page) });
     <Result<(), u32> as Abi>::get(&result[0..])
+}
+
+/// Calls `host_stage_copy_page` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_stage_copy_page`).
+pub fn host_stage_copy_page(run: vesper__aether_2kvm__hotset__CopyRun, position: u64, page: &[u8], batch: &mut [u8]) -> vesper__aether_2kvm__hotset__BatchProgress {
+    let mut result = [0u64; 3];
+    let mut arg_run = [0u64; <vesper__aether_2kvm__hotset__CopyRun as Abi>::WORDS];
+    Abi::put(&run, &mut arg_run);
+    // SAFETY: `vesper_aether_kvm_host_stage_copy_page` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(page, |view_page| vesper_port_abi::with_slice_mut(batch, |view_batch| unsafe { vesper_aether_kvm_host_stage_copy_page(result.as_mut_ptr(), arg_run.as_mut_ptr(), position as i64, view_page, view_batch) }));
+    <vesper__aether_2kvm__hotset__BatchProgress as Abi>::get(&result[0..])
 }
 
 /// Calls `host_stop_new` of the Vesper library `aether_kvm` (`vesper_aether_kvm_host_stop_new`).
