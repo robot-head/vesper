@@ -9,6 +9,7 @@ extern crate vesper_flux; // links the existing Flux port and its hash objects
 #[path = "binding.rs"]
 mod wire;
 
+use channel::vesper__flux_2auth__Mechanism as Mechanism;
 use rcgen::{CertificateParams, KeyPair};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
@@ -34,7 +35,10 @@ const OFFSET_FETCH_VERSION: i64 = 7;
 const GROUP_REGISTRATION: i64 = -1;
 const GROUP_SESSION_MS: i64 = 30_000;
 const GROUP_REBALANCE_MS: i64 = 30_000;
-const API_VERSIONS_VERSION: i64 = 0;
+const DISCOVERY_ID: i64 = 1;
+const METADATA_KEY: i64 = 3;
+const UNSUPPORTED_VERSION: i16 = i16::MAX;
+const VERSION_AT: usize = size_of::<i32>() + size_of::<i16>();
 const ROUNDS_LIMIT: u64 = 65536;
 const TIMEOUT_MS: i32 = 15000;
 const START_TIMEOUT: Duration = Duration::from_secs(90);
@@ -176,12 +180,7 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    fn open(
-        broker: &Broker,
-        routes: &mut client::Client,
-        node: i64,
-        mode: auth::Mechanism,
-    ) -> Self {
+    fn open(broker: &Broker, routes: &mut client::Client, node: i64, mode: Mechanism) -> Self {
         let mut host = Vec::new();
         let port = client::client_endpoint(routes, node, &mut host).unwrap();
         assert_eq!(host, LOOPBACK.as_bytes());
@@ -202,11 +201,28 @@ impl Connection {
         let mut conn = Self {
             _tcp: tcp,
             channel,
-            corr: 0,
+            corr: DISCOVERY_ID,
         };
-        let versions =
-            conn.call(|corr| wire::kw_req_api_versions(API_VERSIONS_VERSION, corr, CLIENT_ID));
-        assert!(!wire::kw_resp_api_versions(&versions).unwrap().is_empty());
+        let count = channel::channel_negotiate(
+            &mut conn.channel,
+            DISCOVERY_ID,
+            CLIENT_ID,
+            MAX_FRAME as u64,
+        )
+        .unwrap();
+        assert!(count > 0);
+        // Local rejection must leave the connection usable for SASL.
+        let mut invalid =
+            wire::kw_req_metadata(METADATA_VERSION, conn.corr + 1, CLIENT_ID, b"test").unwrap();
+        invalid[VERSION_AT..VERSION_AT + size_of::<i16>()]
+            .copy_from_slice(&UNSUPPORTED_VERSION.to_be_bytes());
+        assert_eq!(
+            channel::channel_call(&mut conn.channel, &invalid, MAX_FRAME as u64),
+            Err(channel::ChannelError::UnsupportedApiVersion {
+                key: METADATA_KEY,
+                version: i64::from(UNSUPPORTED_VERSION)
+            })
+        );
         conn.authenticate(mode);
         client::client_connection(routes, node, true).unwrap();
         conn
@@ -231,24 +247,24 @@ impl Connection {
         reply[header as usize..].to_vec()
     }
 
-    fn authenticate(&mut self, mechanism: auth::Mechanism) {
-        let mut request = Vec::new();
-        let mut exchange = auth::auth_start(
+    fn authenticate(&mut self, mechanism: Mechanism) {
+        let initial = self.corr + 1;
+        self.corr = channel::channel_authenticate(
+            &mut self.channel,
             mechanism,
-            self.corr + 1,
+            initial,
             CLIENT_ID,
             USER.as_bytes(),
+            PASSWORD.as_bytes(),
             ROUNDS_LIMIT,
-            &mut request,
+            MAX_FRAME as u64,
         )
         .unwrap();
-        assert!(!request.is_empty());
-        while !request.is_empty() {
-            let reply =
-                channel::channel_call(&mut self.channel, &request, MAX_FRAME as u64).unwrap();
-            request = auth::auth_next(&mut exchange, &reply, PASSWORD.as_bytes()).unwrap();
-        }
-        self.corr = exchange.as_ref().correlation();
+        let additional_requests = match mechanism {
+            Mechanism::Plain => 1,
+            Mechanism::Scram256 | Mechanism::Scram512 => 2,
+        };
+        assert_eq!(self.corr, initial + additional_requests);
     }
 
     fn wait_leaders(&mut self, routes: &mut client::Client, topic: &[u8]) {
@@ -615,9 +631,9 @@ impl Connection {
 fn native_sasl_ssl_against_apache_kafka() {
     let broker = start();
     for (mechanism, mode) in [
-        (PLAIN, auth::Mechanism::Plain),
-        (SHA256, auth::Mechanism::Scram256),
-        (SHA512, auth::Mechanism::Scram512),
+        (PLAIN, Mechanism::Plain),
+        (SHA256, Mechanism::Scram256),
+        (SHA512, Mechanism::Scram512),
     ] {
         let mut routes = client::client_new();
         let bootstrap =
