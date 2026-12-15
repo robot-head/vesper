@@ -276,8 +276,14 @@ fn wasmfx_yield_preserves_guest_frames_across_suspension() {
         (YIELD_SUM_WAT.replace(FIRST_YIELD, ""), 5),
         (nested, 85),
     ] {
-        let bytes = wat::parse_str(text).unwrap();
+        let bytes = wat::parse_str(&text).unwrap();
+        let encoded = wasm_core_text(text.as_bytes()).unwrap();
+        assert!(
+            bytes.starts_with(&encoded),
+            "{text}\n{bytes:?}\n{encoded:?}"
+        );
         let actual = wasm_core(&bytes, HANDLE, &[], &mut [], BUDGET);
+        assert_eq!(wasm_core(&encoded, HANDLE, &[], &mut [], BUDGET), actual);
         assert_eq!(actual.status, OK, "{actual:?}");
         assert_eq!(actual.value, expected);
         #[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
@@ -305,9 +311,41 @@ fn wasmfx_yield_preserves_guest_frames_across_suspension() {
 }
 
 #[test]
+fn wasmfx_text_checks_names_and_retains_binary_validation() {
+    use vesper_nexus::wasmfx::YIELD_SUM_WAT;
+    for (name, invalid) in [
+        ("cont.new $ct", "cont.new $other"),
+        ("ref.func $producer", "ref.func $missing"),
+        ("suspend $yield", "suspend $missing"),
+        ("on $yield $on_yield", "on $yield $absent"),
+        ("(cont $ft)", "(cont $unknown)"),
+        ("(ref null $ct)", "(ref null $absent)"),
+    ] {
+        let source = YIELD_SUM_WAT.replacen(name, invalid, 1);
+        assert!(wat::parse_str(&source).is_err(), "{source}");
+        assert_eq!(wasm_core_text(source.as_bytes()), Err(INVALID));
+    }
+    for (name, invalid) in [
+        ("cont.new $ct", "cont.new $ft"),
+        ("resume $ct", "resume $ft"),
+        ("suspend $yield", "suspend 5"),
+        ("on $yield $on_yield", "on $yield 42"),
+        ("(param i32)", "(param i64)"),
+    ] {
+        let source = YIELD_SUM_WAT.replacen(name, invalid, 1);
+        let reference = wat::parse_str(&source).unwrap();
+        let encoded = wasm_core_text(source.as_bytes()).unwrap();
+        assert!(reference.starts_with(&encoded), "{source}");
+        for bytes in [reference, encoded] {
+            assert_eq!(wasm_validate_core(&bytes), INVALID, "{source}");
+        }
+    }
+}
+
+#[test]
 fn continuation_aliases_trap_and_reachable_stacks_survive_collection() {
     let module = |body: &str| {
-        wat::parse_str(format!(
+        let text = format!(
             r#"(module
               (type $ft (func (result i32))) (type $ct (cont $ft))
               (tag $yield (param i32))
@@ -317,8 +355,18 @@ fn continuation_aliases_trap_and_reachable_stacks_survive_collection() {
               (func (export "run") (result i32)
                 (local $saved (ref null $ct)) (local $n i32)
                 {body}))"#
-        ))
-        .unwrap()
+        );
+        let bytes = wat::parse_str(&text).unwrap();
+        let encoded = wasm_core_text(text.as_bytes()).unwrap();
+        assert!(
+            bytes.starts_with(&encoded),
+            "{text}\n{bytes:?}\n{encoded:?}"
+        );
+        assert_eq!(
+            wasm_core(&encoded, RUN, &[], &mut [], BUDGET),
+            wasm_core(&bytes, RUN, &[], &mut [], BUDGET)
+        );
+        bytes
     };
     for (body, status) in [
         ("local.get $saved resume $ct", NULL_REFERENCE),
