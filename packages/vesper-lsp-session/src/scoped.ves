@@ -65,14 +65,9 @@ const NAME_REF_BYTES: u64 = 16;
 const BIND_WORK: u64 = 272;
 const CHECK_WORK_FACTOR: u64 = 4;
 
-// `RecoveryLimits::default()` and `AnalysisLimits::default()`.
+// `RecoveryLimits::default()`; the analysis limits are @vesper/editor-guard's
+// `editor_limits()`.
 const MAX_SOURCE_BYTES: u64 = 131072;
-const MAX_AST_NODES: u64 = 2048;
-const MAX_TYPE_NODES: u64 = 2048;
-const MAX_DEPTH: u64 = 48;
-const MAX_IDENTIFIER_BYTES: u64 = 256;
-const MAX_PRINTED_TYPE_BYTES: u64 = 2048;
-const MAX_METADATA_BYTES: u64 = 524288;
 const MAX_FUNCTIONS: u64 = 64;
 const MAX_CONTEXT_ITEMS: u64 = 64;
 const MAX_WORK: u64 = 4194304;
@@ -110,6 +105,14 @@ const REFUSAL_PREFIX_BYTES: u64 = 2;
 const UNAVAILABLE_WORDS: u64 = 3;
 // An analyzed function's words: its name span and its span.
 const ANALYZED_WORDS: u64 = 4;
+const ANALYZED_NAME_START: u64 = 0;
+const ANALYZED_NAME_END: u64 = 1;
+const ANALYZED_SPAN_START: u64 = 2;
+const ANALYZED_SPAN_END: u64 = 3;
+// An unavailable span's words: reason, start, end.
+const UNAVAILABLE_REASON: u64 = 0;
+const UNAVAILABLE_START: u64 = 1;
+const UNAVAILABLE_END: u64 = 2;
 
 // `UnavailableReason`, in Rust's order; the gate answers the first six (its
 // constants are imported) and the walk the rest.
@@ -248,14 +251,14 @@ fn put_span_words(inout o: ChunkSeq[u8], start: u64, end: u64) {
 fn gate_input(in bytes: Slice[u8], in rows: ChunkSeq[u64], in t: Tables) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     put_word(inout o, MAX_SOURCE_BYTES);
-    put_word(inout o, MAX_AST_NODES);
-    put_word(inout o, MAX_TYPE_NODES);
-    put_word(inout o, MAX_DEPTH);
-    put_word(inout o, MAX_IDENTIFIER_BYTES);
-    put_word(inout o, MAX_PRINTED_TYPE_BYTES);
+    put_word(inout o, editor_limits().ast_nodes);
+    put_word(inout o, editor_limits().type_nodes);
+    put_word(inout o, editor_limits().depth);
+    put_word(inout o, editor_limits().identifier_bytes);
+    put_word(inout o, editor_limits().printed_type_bytes);
     put_word(inout o, MAX_DIAGNOSTICS);
     put_word(inout o, MAX_DIAGNOSTIC_BYTES);
-    put_word(inout o, MAX_METADATA_BYTES);
+    put_word(inout o, editor_limits().metadata_bytes);
     put_word(inout o, MAX_FUNCTIONS);
     put_word(inout o, MAX_CONTEXT_ITEMS);
     put_word(inout o, MAX_WORK);
@@ -710,7 +713,7 @@ fn expand(
         return DECLINE;
     }
     remaining = wrapping_sub(remaining, 1);
-    if depth > MAX_DEPTH {
+    if depth > editor_limits().depth {
         return DECLINE;
     }
     if contains_symbol(in path, adt) {
@@ -830,7 +833,7 @@ fn validate(in a: Ast, in c: Context, inout cost: u64) -> u64 {
             }
         }
     }
-    let mut remaining = MAX_TYPE_NODES;
+    let mut remaining = editor_limits().type_nodes;
     for k in 0..adts.len() {
         let mut path = ChunkSeq::new[u32]();
         let adt = c.adts.try_get(adts.try_get(k).unwrap_or(0)).unwrap_or(0);
@@ -843,7 +846,7 @@ fn validate(in a: Ast, in c: Context, inout cost: u64) -> u64 {
         }
     }
     // `Context::validate`'s nominal cost: the type nodes the expansion visited.
-    cost = wrapping_add(wrapping_sub(MAX_TYPE_NODES, remaining), 1);
+    cost = wrapping_add(wrapping_sub(editor_limits().type_nodes, remaining), 1);
     NO_REASON
 }
 
@@ -937,7 +940,7 @@ fn walk_expr(
     }
     remaining = wrapping_sub(remaining, 1);
     work = wrapping_add(work, 1);
-    if depth > MAX_DEPTH {
+    if depth > editor_limits().depth {
         return DECLINE;
     }
     let n = expr_at(in a, e);
@@ -1143,7 +1146,7 @@ fn walk_function(in a: Ast, in c: Context, f: u32, inout work: u64) -> u64 {
         return UNSUPPORTED_FUNCTION;
     }
     work = wrapping_add(work, wrapping_mul(scope.len(), NAME_REF_BYTES));
-    let mut remaining = MAX_AST_NODES;
+    let mut remaining = editor_limits().ast_nodes;
     walk_expr(in a, in c, node.body, inout scope, 0, inout remaining, inout work)
 }
 
@@ -1172,15 +1175,15 @@ fn metadata_of(
         if k != 0 {
             put(inout o, in ",");
         }
-        let name_start = word_at(in analyzed, i);
-        let name_end = word_at(in analyzed, wrapping_add(i, 1));
+        let name_start = word_at(in analyzed, wrapping_add(i, ANALYZED_NAME_START));
+        let name_end = word_at(in analyzed, wrapping_add(i, ANALYZED_NAME_END));
         put(inout o, in "{\"name\":");
         put_string(inout o, in bytes[name_start..name_end]);
         put(inout o, in ",\"span\":");
         put_range(
             inout o,
-            word_at(in analyzed, wrapping_add(i, 2)),
-            word_at(in analyzed, wrapping_add(i, 3))
+            word_at(in analyzed, wrapping_add(i, ANALYZED_SPAN_START)),
+            word_at(in analyzed, wrapping_add(i, ANALYZED_SPAN_END))
         );
         put(inout o, in "}");
         i = wrapping_add(i, ANALYZED_WORDS);
@@ -1192,12 +1195,12 @@ fn metadata_of(
         }
         let at = wrapping_mul(k, UNAVAILABLE_WORDS);
         put(inout o, in "{\"reason\":\"");
-        put(inout o, in reason_text(word_at(in unavailable, at)));
+        put(inout o, in reason_text(word_at(in unavailable, wrapping_add(at, UNAVAILABLE_REASON))));
         put(inout o, in "\",\"span\":");
         put_range(
             inout o,
-            word_at(in unavailable, wrapping_add(at, 1)),
-            word_at(in unavailable, wrapping_add(at, 2))
+            word_at(in unavailable, wrapping_add(at, UNAVAILABLE_START)),
+            word_at(in unavailable, wrapping_add(at, UNAVAILABLE_END))
         );
         put(inout o, in "}");
     }
