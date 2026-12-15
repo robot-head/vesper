@@ -21,6 +21,7 @@ use self::module::{
 use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
 use self::schedule::{Guest, Task, task, poll, schedule, release, MAX_SLOTS, initialize_guest};
 use self::kv::{call as kv_call, open as kv_open};
+use self::host::{KvData, MAX_KV_ENTRIES};
 use self::wit_emit::{generate};
 use self::wit_rust::{generate_rust};
 use self::instances::{Runtime, compile, register, instantiate, call, inspect, destroy};
@@ -1156,6 +1157,7 @@ pub copy struct KvRun {
 }
 
 pub struct KvInstance {
+    data: KvData,
     module: Module,
     program: Program,
     storage: Storage,
@@ -1168,6 +1170,18 @@ pub struct KvInstance {
 
 pub fn wasm_open_kv(in bytes: Slice[u8]) -> KvInstance eff [Fail[u64]] {
     kv_open(in bytes)
+}
+
+// Existing plugin-kv clients get the read-only host. A caller can opt
+// into bounded updates before the first instruction, including startup.
+pub fn wasm_kv_capacity(
+    inout guest.{started, data.capacity}: KvInstance,
+    capacity: u64
+) eff [Fail[u64]] {
+    if guest.started || capacity > MAX_KV_ENTRIES {
+        Fail::raise(CONFIG);
+    }
+    guest.data.capacity = capacity;
 }
 
 pub fn wasm_start_kv(
@@ -1231,6 +1245,7 @@ fn run_kv(
     pool.host.high = high;
     pool.host.limit = messages.len();
     swap(inout guest.storage, inout pool.storage);
+    swap(inout guest.data, inout pool.host.data);
     let status = handle Fail[u64] in {
         kv_call(inout guest, start, in export, in args, budget, inout pool, inout result);
         0
@@ -1239,6 +1254,7 @@ fn run_kv(
         raise(code, _) => code,
     };
     swap(inout guest.storage, inout pool.storage);
+    swap(inout guest.data, inout pool.host.data);
     drain(inout pool);
     result.status = status;
     result.floors = pool.host.floors;

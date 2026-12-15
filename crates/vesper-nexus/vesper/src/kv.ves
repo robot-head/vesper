@@ -14,7 +14,10 @@ use self::component::{
     IMPORT_NAME, SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE,
     FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind
 };
-use self::host::{FLOOR, LOG, LEVELS, SHARED_MEMORY};
+use self::host::{
+    FLOOR, LOG, LEVELS, SHARED_MEMORY, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS,
+    PAIR, RESULT_SIZE, RESULT_PAYLOAD, FAULT_PAYLOAD, ERR, QUOTA, DENIED
+};
 use self::module::{Link, Module, decode, function_at, memory_provider, same, lookup, NO_START};
 use self::images::{initialize};
 
@@ -29,13 +32,14 @@ const OUTER: u8 = 2;
 const EQUALITY: u8 = 0;
 const MEMORY_KIND: u8 = 2;
 const MEMORY_OPTION: u8 = 3;
-const STORE_DECLARATIONS: u64 = 4;
-const FLOOR_TYPE: u64 = 2;
+const RECORD: u8 = 0x72;
+const TUPLE: u8 = 0x6f;
+const BOOL: u8 = 0x7f;
 const INSTANCE_COUNT: u64 = 3;
 const TUNING_ARGUMENTS: u64 = 2;
 const LEVEL: u64 = 1;
 const FAULT: u64 = 2;
-const STORE: u64 = 3;
+const ENTRY: u64 = 3;
 const RUN_RESULT: u64 = 4;
 const SET: u64 = 5;
 const MEMORY_INSTANCE: u64 = 0;
@@ -51,12 +55,13 @@ const FLOOR_NAME: Str = "floor";
 const SET_NAME: Str = "set-level";
 const LEVEL_IMPORT: Str = "import-type-level";
 const SET_IMPORT: Str = "import-func-set-level";
-const RESULT_SIZE: u64 = 24;
-const RESULT_PAYLOAD: u64 = 8;
-const FAULT_PAYLOAD: u64 = 16;
-const DENIED: u8 = 1;
-const QUOTA: u8 = 2;
-const ERR: u8 = 1;
+const LEVEL_DEF: u64 = 17;
+const FAULT_DEF: u64 = 18;
+const ENTRY_DEF: u64 = 19;
+const GET_RESULT: u64 = 20;
+const PUT_RESULT: u64 = 21;
+const SPAN_RESULT: u64 = 22;
+const STORE_TYPE: u64 = 0x80000000;
 
 struct Graph {
     types: ChunkSeq[u64],
@@ -67,7 +72,7 @@ struct Graph {
     module: Cursor,
     namespace: Cursor,
     instances: u64,
-    stored: bool,
+    stored: u64,
     logged: bool,
     aliased: bool,
     nested: bool,
@@ -88,7 +93,7 @@ fn graph() -> Graph {
         module: none,
         namespace: none,
         instances: 0,
-        stored: false,
+        stored: NO_BINDING,
         logged: false,
         aliased: false,
         nested: false,
@@ -119,34 +124,154 @@ fn level(in b: Slice[u8], inout c: Cursor) eff [Fail[u64]] {
     label(in b, inout c, in "high");
 }
 
-fn level_func(in b: Slice[u8], inout c: Cursor, ty: u64) eff [Fail[u64]] {
-    require(index(in b, inout c) == 1);
-    label(in b, inout c, in "l");
-    require(index(in b, inout c) == ty);
-    expect(in b, inout c, SINGLE_RESULT);
-    require(index(in b, inout c) == ty);
+fn store_method(in b: Slice[u8], name: Cursor) -> u64 eff [Fail[u64]] {
+    if named(in b, name, in FLOOR_NAME) {
+        FLOOR
+    } else if named(in b, name, in "get") {
+        KV_GET
+    } else if named(in b, name, in "put") {
+        KV_PUT
+    } else if named(in b, name, in "span") {
+        KV_SPAN
+    } else if named(in b, name, in "rename") {
+        KV_RENAME
+    } else {
+        Fail::raise(LINK_ERROR)
+    }
 }
 
-fn store_type(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) eff [Fail[u64]] {
-    require(index(in b, inout c) == STORE_DECLARATIONS);
-    expect(in b, inout c, DECL_ALIAS);
-    expect(in b, inout c, TYPE_KIND);
-    expect(in b, inout c, OUTER);
-    require(index(in b, inout c) == 1 && resolve(in b, inout c, in types) == LEVEL);
-    expect(in b, inout c, DECL_EXPORT);
-    expect(in b, inout c, IMPORT_NAME);
-    label(in b, inout c, in LEVEL_NAME);
-    expect(in b, inout c, TYPE_KIND);
-    expect(in b, inout c, EQUALITY);
-    require(index(in b, inout c) == 0);
-    expect(in b, inout c, DECL_TYPE);
-    expect(in b, inout c, TYPE_FUNC);
-    level_func(in b, inout c, 1);
-    expect(in b, inout c, DECL_EXPORT);
-    expect(in b, inout c, IMPORT_NAME);
-    label(in b, inout c, in FLOOR_NAME);
-    expect(in b, inout c, FUNCTION_KIND);
-    require(index(in b, inout c) == FLOOR_TYPE);
+fn store_signature(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let arity = index(in b, inout c);
+    let param = read_name(in b, inout c);
+    let mut method = FLOOR;
+    if named(in b, param, in "key") {
+        require(arity == 1);
+        expect(in b, inout c, U64);
+        method = KV_GET;
+    } else if named(in b, param, in "e") {
+        require(arity == 1 && resolve(in b, inout c, in types) == ENTRY);
+        method = KV_PUT;
+    } else if named(in b, param, in "lo") {
+        require(arity == PAIR);
+        expect(in b, inout c, U64);
+        label(in b, inout c, in "hi");
+        expect(in b, inout c, U64);
+        method = KV_SPAN;
+    } else if named(in b, param, in "old") {
+        require(arity == PAIR);
+        expect(in b, inout c, STRING);
+        label(in b, inout c, in "new");
+        expect(in b, inout c, STRING);
+        method = KV_RENAME;
+    } else {
+        require(named(in b, param, in "l") && arity == 1);
+        require(resolve(in b, inout c, in types) == LEVEL);
+    }
+    expect(in b, inout c, SINGLE_RESULT);
+    if method == KV_RENAME {
+        expect(in b, inout c, BOOL);
+    } else {
+        let result = resolve(in b, inout c, in types);
+        require(
+            (method == FLOOR && result == LEVEL)
+                || (method == KV_GET && result == GET_RESULT)
+                || (method == KV_PUT && result == PUT_RESULT)
+                || (method == KV_SPAN && result == SPAN_RESULT)
+        );
+    }
+    method
+}
+
+fn store_declaration(
+    in b: Slice[u8],
+    inout c: Cursor,
+    in types: Slice[u64]
+) -> u64 eff [Fail[u64]] {
+    let kind = read(in b, inout c);
+    if kind == TYPE_FUNC {
+        store_signature(in b, inout c, in types)
+    } else if kind == RECORD {
+        require(index(in b, inout c) == ENTRY_FIELDS);
+        label(in b, inout c, in "key");
+        expect(in b, inout c, U64);
+        label(in b, inout c, in "value");
+        expect(in b, inout c, U64);
+        label(in b, inout c, in LEVEL_NAME);
+        require(resolve(in b, inout c, in types) == LEVEL);
+        label(in b, inout c, in "type");
+        expect(in b, inout c, U32);
+        ENTRY_DEF
+    } else if kind == RESULT {
+        let ok = read(in b, inout c);
+        if ok != 0 {
+            require(ok == 1 && resolve(in b, inout c, in types) == ENTRY);
+        }
+        expect(in b, inout c, 1);
+        require(resolve(in b, inout c, in types) == FAULT);
+        if ok == 0 { PUT_RESULT } else { GET_RESULT }
+    } else {
+        require(kind == TUPLE && index(in b, inout c) == PAIR);
+        expect(in b, inout c, U64);
+        expect(in b, inout c, U64);
+        SPAN_RESULT
+    }
+}
+
+fn flag(symbol: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(symbol))
+}
+
+// Each instance type carries its own export set. A later alias cannot
+// use a method just because another store type declared that name.
+fn store_type(in b: Slice[u8], inout c: Cursor, in outer: Slice[u64]) -> u64 eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    require(count <= MAX_IMPORTS);
+    let mut types = ChunkSeq::new[u64]();
+    let mut exports = STORE_TYPE;
+    for i in 0..count {
+        let decl = read(in b, inout c);
+        if decl == DECL_ALIAS {
+            expect(in b, inout c, TYPE_KIND);
+            expect(in b, inout c, OUTER);
+            require(index(in b, inout c) == 1);
+            let id = resolve(in b, inout c, in outer);
+            require(id == LEVEL || id == FAULT);
+            types.push(if id == LEVEL { LEVEL_DEF } else { FAULT_DEF });
+        } else if decl == DECL_TYPE {
+            let id = store_declaration(in b, inout c, in types.as_slice());
+            types.push(id);
+        } else {
+            require(decl == DECL_EXPORT);
+            expect(in b, inout c, IMPORT_NAME);
+            let name = read_name(in b, inout c);
+            let kind = read(in b, inout c);
+            let id = if kind == TYPE_KIND {
+                expect(in b, inout c, EQUALITY);
+                let def = resolve(in b, inout c, in types.as_slice());
+                let symbol = if def == LEVEL_DEF {
+                    require(named(in b, name, in LEVEL_NAME));
+                    LEVEL
+                } else if def == FAULT_DEF {
+                    require(named(in b, name, in "fault"));
+                    FAULT
+                } else {
+                    require(def == ENTRY_DEF && named(in b, name, in "entry"));
+                    ENTRY
+                };
+                types.push(symbol);
+                symbol
+            } else {
+                let symbol = store_method(in b, name);
+                require(
+                    kind == FUNCTION_KIND && resolve(in b, inout c, in types.as_slice()) == symbol
+                );
+                symbol
+            };
+            require((exports & flag(id)) == 0);
+            exports = exports | flag(id);
+        }
+    }
+    exports
 }
 
 fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 eff [Fail[u64]] {
@@ -169,8 +294,7 @@ fn declaration(in b: Slice[u8], inout c: Cursor, in types: Slice[u64]) -> u64 ef
         expect(in b, inout c, 0);
         FAULT
     } else if kind == TYPE_INSTANCE {
-        store_type(in b, inout c, in types);
-        STORE
+        store_type(in b, inout c, in types)
     } else if kind == RESULT {
         expect(in b, inout c, 1);
         expect(in b, inout c, U64);
@@ -275,8 +399,10 @@ fn import_item(
     let kind = read(in b, inout c);
     let symbol = resolve(in b, inout c, in g.types.as_slice());
     if kind == INSTANCE_KIND {
-        require(!g.stored && symbol == STORE && named(in b, name, in STORE_NAME));
-        g.stored = true;
+        require(
+            g.stored == NO_BINDING && (symbol & STORE_TYPE) != 0 && named(in b, name, in STORE_NAME)
+        );
+        g.stored = symbol;
     } else {
         require(!g.logged && kind == FUNCTION_KIND && symbol == LOG && named(in b, name, in "log"));
         g.funcs.push(LOG);
@@ -292,9 +418,10 @@ fn alias(
     let kind = read(in b, inout c);
     if kind == FUNCTION_KIND {
         expect(in b, inout c, INSTANCE_EXPORT);
-        require(g.stored && index(in b, inout c) == 0);
-        label(in b, inout c, in FLOOR_NAME);
-        g.funcs.push(FLOOR);
+        require(index(in b, inout c) == 0);
+        let id = store_method(in b, read_name(in b, inout c));
+        require((g.stored & flag(id)) != 0);
+        g.funcs.push(id);
     } else {
         require(kind == CORE_KIND);
         let field = read(in b, inout c);
@@ -331,7 +458,12 @@ fn canonical(
         resolve(in b, inout c, in g.funcs.as_slice())
     };
     let options = index(in b, inout c);
-    if symbol == RUN_BINDING || symbol == LOG {
+    let uses_memory = symbol == LOG
+        || symbol == KV_GET
+        || symbol == KV_PUT
+        || symbol == KV_SPAN
+        || symbol == KV_RENAME;
+    if symbol == RUN_BINDING || uses_memory {
         require(g.aliased && options == 1);
         expect(in b, inout c, MEMORY_OPTION);
         require(index(in b, inout c) == 0);
@@ -343,7 +475,7 @@ fn canonical(
         require(resolve(in b, inout c, in g.types.as_slice()) == symbol);
         g.funcs.push(symbol);
     } else {
-        require(symbol == LOG || symbol == FLOOR);
+        require(uses_memory || symbol == FLOOR);
         g.core.push(symbol);
     }
 }
@@ -388,7 +520,7 @@ fn tuning_instance(
     inout c: Cursor,
     inout g.{tuning, funcs, nested, stored, types}: Graph
 ) eff [Fail[u64]] {
-    require(g.nested && !g.tuning && g.stored);
+    require(g.nested && !g.tuning && g.stored != NO_BINDING);
     expect(in b, inout c, INSTANTIATE);
     require(index(in b, inout c) == 0 && index(in b, inout c) == TUNING_ARGUMENTS);
     let mut set = false;
@@ -566,7 +698,17 @@ pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
     }
     let mut storage = empty_storage();
     initialize(in b, in module, inout memory.as_slice_mut(), inout storage.bank);
-    KvInstance { module, program, storage, memory, run, tuning, started: false, poisoned: false }
+    KvInstance {
+        data: kv_data(),
+        module,
+        program,
+        storage,
+        memory,
+        run,
+        tuning,
+        started: false,
+        poisoned: false
+    }
 }
 
 pub fn call(
