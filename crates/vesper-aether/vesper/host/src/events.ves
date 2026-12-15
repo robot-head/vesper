@@ -1,0 +1,82 @@
+// A KVM helper stops when its parent closes the pipe. A Rust-owned
+// service thread stops when its eventfd becomes readable. If both
+// descriptors signal, the host processes pending faults first.
+use super::trace::EINTR;
+
+pub const EAGAIN: u32 = 11;
+pub const READABLE: u16 = 1;
+pub const HANGUP: u16 = 0x10;
+const POLL_PAIR: u64 = 2;
+const PAGE_FAULT: u64 = 0x12;
+const EVENT_MASK: u64 = 0xff;
+const MINOR_FLAG: u64 = 4;
+const MESSAGE_BYTES: u64 = 32;
+
+pub copy enum FaultEvent {
+    RetryRead,
+    Address(u64),
+    ReadError(u32),
+    ShortRead,
+    UnexpectedEvent(u8)
+}
+
+// ppoll uses two adjacent pollfd records. A null timeout waits without
+// a deadline and a null signal mask preserves the current thread mask.
+pub fn wait_faults(fd: i32, stop: i32, pipe: bool) -> Result[(u16, u16), u32] eff [Ffi[KvmHost]] {
+    let mut items = FaultPoll {
+        fd,
+        events: READABLE,
+        revents: 0,
+        stop,
+        stop_events: if pipe { 0 } else { READABLE },
+        stop_revents: 0
+    };
+    loop {
+        let (ready, err) = KvmHost::ppoll(inout items, POLL_PAIR, 0, 0);
+        if ready < 0 && err == EINTR {
+            continue;
+        }
+        if ready < 0 {
+            return Result::Err(err);
+        }
+        return Result::Ok((items.revents, items.stop_revents));
+    }
+}
+
+fn decode(n: i64, err: u32, in message: UffdMessage, minor: bool) -> FaultEvent {
+    if n < 0 {
+        if err == EINTR || err == EAGAIN {
+            return FaultEvent::RetryRead;
+        }
+        return FaultEvent::ReadError(err);
+    }
+    if n != wrapping_i64(MESSAGE_BYTES) {
+        return FaultEvent::ShortRead;
+    }
+    // Only the low byte of the header contains the event kind.
+    let kind = message.event & EVENT_MASK;
+    if kind != PAGE_FAULT || ((message.flags & MINOR_FLAG) != 0) != minor {
+        return FaultEvent::UnexpectedEvent(wrapping_u8(kind));
+    }
+    FaultEvent::Address(message.address)
+}
+
+pub fn read_fault(fd: i32, minor: bool) -> FaultEvent eff [Ffi[KvmHost]] {
+    let mut message = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
+    let (n, err) = KvmHost::next_fault(fd, inout message, MESSAGE_BYTES);
+    decode(n, err, in message, minor)
+}
+
+test {
+    fn test_fault_messages_and_retries() -> bool {
+        let msg = UffdMessage { event: 0x112, flags: MINOR_FLAG, address: 0xabcd, thread: 0 };
+        let size = wrapping_i64(MESSAGE_BYTES);
+        decode(size, 0, in msg, true) == FaultEvent::Address(0xabcd)
+            && decode(size, 0, in msg, false) == FaultEvent::UnexpectedEvent(0x12)
+            && decode(0, 0, in msg, true) == FaultEvent::ShortRead
+            && decode(size -% 1, 0, in msg, true) == FaultEvent::ShortRead
+            && decode(-1, EINTR, in msg, true) == FaultEvent::RetryRead
+            && decode(-1, EAGAIN, in msg, true) == FaultEvent::RetryRead
+            && decode(-1, 9, in msg, true) == FaultEvent::ReadError(9)
+    }
+}

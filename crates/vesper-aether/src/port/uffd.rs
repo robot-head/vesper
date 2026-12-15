@@ -2,8 +2,9 @@
 #![deny(unsafe_code)]
 
 use super::host_binding as binding;
-use crate::host::{UffdProbe, UffdRoute, Unavailable};
+use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
 use binding::{
+    vesper__aether_2kvm__events__FaultEvent as Event,
     vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
     vesper__aether_2kvm__userfaultfd__UffdRoute as Route,
@@ -107,4 +108,27 @@ pub(super) fn wake_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
 
 pub(super) fn unregister_range(fd: RawFd, start: u64, len: u64) -> Result<(), i32> {
     range(fd, start, len, Action::Unregister)
+}
+
+pub(super) fn wait_faults(fd: RawFd, stop: RawFd) -> Result<(bool, bool), UffdError> {
+    binding::host_uffd_wait(fd, stop).map_err(|errno| UffdError::Os {
+        op: "ppoll",
+        errno: errno as i32,
+    })
+}
+
+pub(super) fn read_fault(fd: RawFd, minor: bool) -> Result<Option<u64>, UffdError> {
+    match binding::host_uffd_read(fd, minor) {
+        Event::Address(address) => Ok(Some(address)),
+        Event::RetryRead => Ok(None),
+        Event::ShortRead => Err(UffdError::Os {
+            op: "short read(userfaultfd)",
+            errno: 0,
+        }),
+        Event::ReadError(errno) => Err(UffdError::Os {
+            op: "read(userfaultfd)",
+            errno: errno as i32,
+        }),
+        Event::UnexpectedEvent(kind) => Err(UffdError::UnexpectedEvent(kind)),
+    }
 }
