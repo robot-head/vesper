@@ -75,27 +75,56 @@ def setcc (opcode : UInt8) (dst : Reg) : List UInt8 :=
   pre .ax ++ [escape, opcode, modRM direct .ax dst] ++
     pre dst ++ [escape, movzx, modRM direct dst dst]
 
+def subRM : UInt8 := 0x29
+def xorRM : UInt8 := 0x31
+def cmpRM : UInt8 := 0x39
+def cmove : UInt8 := 0x44
+def rexWide : UInt8 := 0x48
+def group1Imm32 : UInt8 := 0x81
+def group1Imm8 : UInt8 := 0x83
+def testRM : UInt8 := 0x85
+def setEqual : UInt8 := 0x94
+def setBelowEqual : UInt8 := 0x96
+def subRspModRM : UInt8 := 0xec
+def addRspModRM : UInt8 := 0xc4
+def movFromRM : UInt8 := 0x8b
+def lea : UInt8 := 0x8d
+def addRM : UInt8 := 0x01
+def group3 : UInt8 := 0xf7
+def divRcxModRM : UInt8 := 0xf1
+def rexWideR : UInt8 := 0x4c
+def cmoveR8RdxModRM : UInt8 := 0xc2
+def cmpRcxModRM : UInt8 := 0xf9
+def movEbxImm32 : UInt8 := 0xbb
+def movImmToRM : UInt8 := 0xc7
+def jumpEqual : UInt8 := 0x84
+def jumpNotEqual : UInt8 := 0x85
+def jumpAbove : UInt8 := 0x87
+def jumpNear : UInt8 := 0xe9
+def returnNear : UInt8 := 0xc3
+def undefinedInstruction : UInt8 := 0x0b
+
 -- Only the forms used by the certificate are needed. XOR32 and MOVZX32 both
 -- clear the high half, so each SETcc/MOVZX pair yields a whole 64-bit word.
 def op : Op → List UInt8
-  | .subRsp => [0x48, 0x81, 0xec] ++ little32 frameBytes.toUInt32
-  | .addRsp => [0x48, 0x81, 0xc4] ++ little32 frameBytes.toUInt32
+  | .subRsp => [rexWide, group1Imm32, subRspModRM] ++ little32 frameBytes.toUInt32
+  | .addRsp => [rexWide, group1Imm32, addRspModRM] ++ little32 frameBytes.toUInt32
   | .mov d s => binary movToRM d s
-  | .load d b o => mem 0x8b d b o
+  | .load d b o => mem movFromRM d b o
   | .store b o s => mem movToRM s b o
-  | .lea d o => mem 0x8d d .sp o
-  | .clear d => (if d.ctorIdx < regBank then [] else [rex false d d]) ++ [0x31, modRM direct d d]
-  | .test r => binary 0x85 r r
-  | .cmp l r => binary 0x39 l r
-  | .setEq d => setcc 0x94 d
-  | .setBE d => setcc 0x96 d
-  | .add d s => binary 0x01 d s
-  | .sub d s => binary 0x29 d s
-  | .divRCX => [0x48, 0xf7, 0xf1]
-  | .cmoveR8RDX => [0x4c, escape, 0x44, 0xc2]
-  | .cmpRCXOne => [0x48, 0x83, 0xf9, someTag.toUInt8]
-  | .setEBXOne => [0xbb] ++ little32 someTag.toUInt32
-  | .storeSome => mem 0xc7 .ax .sp someSlot ++ little32 someTag.toUInt32
+  | .lea d o => mem lea d .sp o
+  | .clear d => (if d.ctorIdx < regBank then [] else [rex false d d]) ++ [xorRM, modRM direct d d]
+  | .test r => binary testRM r r
+  | .cmp l r => binary cmpRM l r
+  | .setEq d => setcc setEqual d
+  | .setBE d => setcc setBelowEqual d
+  | .add d s => binary addRM d s
+  | .sub d s => binary subRM d s
+  | .divRCX => [rexWide, group3, divRcxModRM]
+  | .cmoveR8RDX => [rexWideR, escape, cmove, cmoveR8RdxModRM]
+  | .cmpRCXOne => [rexWide, group1Imm8, cmpRcxModRM, someTag.toUInt8]
+  | .setEBXOne => [movEbxImm32] ++ little32 someTag.toUInt32
+  | .storeSome => mem movImmToRM .ax .sp someSlot ++ little32 someTag.toUInt32
 
 end Encoding
 
@@ -190,13 +219,13 @@ def endBytes (pc : Nat) (e : Exit) : List UInt8 × Bool :=
     (code ++ Encoding.little32 (target.pc.toUInt32 - after.toUInt32),
      fall.all fun l => l.pc == after)
   match e with
-  | .je y n => jump [Encoding.escape, 0x84] y (some n)
-  | .jne y n => jump [Encoding.escape, 0x85] y (some n)
-  | .ja y n => jump [Encoding.escape, 0x87] y (some n)
-  | .jmp y => jump [0xe9] y none
+  | .je y n => jump [Encoding.escape, Encoding.jumpEqual] y (some n)
+  | .jne y n => jump [Encoding.escape, Encoding.jumpNotEqual] y (some n)
+  | .ja y n => jump [Encoding.escape, Encoding.jumpAbove] y (some n)
+  | .jmp y => jump [Encoding.jumpNear] y none
   | .fall y => ([], y.pc == pc)
-  | .ret => ([0xc3], true)
-  | .ud2 => ([Encoding.escape, 0x0b], true)
+  | .ret => ([Encoding.returnNear], true)
+  | .ud2 => ([Encoding.escape, Encoding.undefinedInstruction], true)
 
 def verify (pc : Nat) (bytes : List UInt8) : List Label → Bool
   | [] => bytes.isEmpty
