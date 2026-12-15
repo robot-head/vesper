@@ -22,6 +22,14 @@ space for prospective roots and the union of role names across snapshots.
 The opt-in path bypasses the Tough repository loader. It returns
 progress to the caller and does not persist it.
 
+On Unix, `updater::start_update_direct(store, request)` runs this local
+verifier on an admitted worker thread. It saves the authenticated starting
+checkpoint before staging and syncs each new verified prefix before the
+next planned read. Dropping the handle leaves the worker holding the lock
+until it finishes. A failed commit prevents delivery of the target bytes.
+The worker uses Vesper for checkpoint time parsing and requires no Tokio
+runtime. The default `start_update` still uses Tough.
+
 Persist the returned checkpoint even when the result is an error. On Unix,
 `updater::update_network_direct` uses a locked store and syncs authenticated
 root, timestamp and snapshot progress before the next request. A storage
