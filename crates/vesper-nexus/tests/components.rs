@@ -657,6 +657,15 @@ mod reusable {
         hosts.destroy(guest);
         let args = [u64::from(scenario::SPIN), LOOPS];
         let run = |input: &[u8]| {
+            assert!(
+                vesper_nexus::wit_gen::wit_missing_export(
+                    vesper_nexus::PLUGIN_WIT.as_bytes(),
+                    "",
+                    input
+                )
+                .unwrap()
+                .is_empty()
+            );
             let direct = wasm_plugin(input, &args, FUEL, A, &mut [], &mut []);
             assert_eq!((direct.status, direct.value), (OK, expected));
             let mut job = wasm_job(input, &args, FUEL, A, QUANTUM).unwrap();
@@ -1519,6 +1528,16 @@ fn failed_instantiation_rolls_back_its_resources() {
         {
             use vesper_nexus::interpreter::{BlobSlot, LINK_ERROR, wasm_plugin};
             let bytes = wat::parse_str(text).unwrap();
+            let emitted = vesper_nexus::interpreter::wasm_component_text(text.as_bytes()).unwrap();
+            for guest in [text.as_bytes(), &bytes, &emitted] {
+                let missing = vesper_nexus::wit_gen::wit_missing_export(
+                    vesper_nexus::PLUGIN_WIT.as_bytes(),
+                    "",
+                    guest,
+                )
+                .unwrap();
+                assert_eq!(missing, b"run");
+            }
             let mut slots = [BlobSlot::vacant(); 2];
             let result = wasm_plugin(&bytes, &[0, 0], FUEL, A, &mut slots, &mut []);
             assert_eq!(result.status, LINK_ERROR);
