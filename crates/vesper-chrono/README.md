@@ -76,6 +76,15 @@ epoch for that fiber.
 Restoring a byte image starts a clean epoch. Dirty indices are separate
 from the checkpoint image and journal formats.
 
+On Linux x86-64, `RecordedActivation::start_vesper` and
+`ActivationCheckpoint::restore_image_vesper` opt into the same Vesper
+watch as the tracked arena below. `ActivationCheckpoint::restore_vesper`
+also uses it when rebuilding from the journal. The registration is checked
+with an empty scan before the first instruction runs or after the restored
+stack image is in place. A rejected resume returns the same registration.
+To require live stack tracking, set `VESPER_REQUIRE_UFFD=1` and run
+`cargo test -p vesper-chrono --release --test checkpoint --test image_checkpoint`.
+
 The kernel handles first writes. There is no servicing thread, and a
 watched stack claims no signal-handler slot. Collect only while writers
 are quiescent. If registration is denied or unsupported, stack collection
@@ -222,5 +231,5 @@ and resumption. `restore` continues to use the Rust checks.
 The [write-watch host](vesper/write-watch/README.md) uses the same Linux
 registration and scan code as the opt-in tracked arena. The shared
 `@vesper/chrono-arena` library merges pending and newly dirty shards and
-provides the arena operations used by that host. Fiber collection and
-the default arena still use `vesper-fiber-abi`.
+provides the arena operations used by that host. Default fiber and
+arena constructors still use `vesper-fiber-abi`.
