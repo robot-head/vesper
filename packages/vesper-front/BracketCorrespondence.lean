@@ -2,6 +2,12 @@ import BracketExtracted
 
 namespace Vesper.BracketCorrespondence
 
+theorem pass_markers (kind : UInt8) :
+    pass_marker kind = true ↔
+      kind = k_in ∨ kind = k_inout ∨ kind = k_sink ∨ kind = k_out ∨ kind = k_escrow := by
+  simp [pass_marker, Id.run, pure]
+  grind
+
 def packed (text : String) : UInt64 :=
   text.toUTF8.data.foldr (fun byte rest => rest * 256 + byte.toUInt64) 0
 

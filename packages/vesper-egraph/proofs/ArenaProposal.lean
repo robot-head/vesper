@@ -6,24 +6,41 @@ abbrev PlanSearch := ArenaRequest → ArenaBump → Option Extracted
 def readPlan (r : ArenaRequest) (p : Extracted) :=
   decode_arena r p.expr_op p.expr_data p.expr_child0 p.expr_child1
 
-theorem proposal_exact (r : ArenaRequest) (search : PlanSearch) :
-    checked_proposal r search =
-      if check_arena_bump r (arena_candidate r) then
-        (search r (arena_candidate r)).bind (readPlan r)
-      else none := by
+theorem candidate_guard (r : ArenaRequest) :
+    checked_candidate r =
+      if check_arena_bump r (arena_candidate r) then some (arena_candidate r) else none := by
   have fixed : ArenaBump.mk r.handler r.token (arena_candidate r).address
       (arena_candidate r).next (arena_candidate r).work = arena_candidate r := by
     simp [arena_candidate, Id.run, pure] <;> repeat' first | rfl | split
-  simp only [checked_proposal, «$block_checked_proposal_0», Id.run, pure, dispatch_exact]
+  simp only [checked_candidate, «$block_checked_candidate_0», Id.run, pure, dispatch_exact]
   by_cases yes : check_arena_bump r (arena_candidate r) = true
-  · simp only [«$block_checked_proposal_2», «$block_checked_proposal_1»,
-        «$block_checked_proposal_6», «$block_checked_proposal_7», Id.run, pure, fixed, yes,
+  · simp only [«$block_checked_candidate_2», «$block_checked_candidate_1»,
+        «$block_checked_candidate_6», «$block_checked_candidate_7», Id.run, pure, fixed, yes,
         Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    cases search r (arena_candidate r) <;> rfl
   · rw [ite_eq_right yes, ite_eq_right yes]
 
+theorem plan_result (r : ArenaRequest) (result : Option Extracted) :
+    checked_proposal r result = result.bind (readPlan r) := by
+  cases result <;> rfl
+
+theorem proposal_source (r : ArenaRequest) (search : PlanSearch) (supplied : Option ArenaBump) :
+    proposal .Search r search = fuse_tail_arena r search ∧
+    proposal (.Supplied supplied) r search = supplied := by
+  constructor <;> rfl
+
+theorem proposal_exact (r : ArenaRequest) (search : PlanSearch) :
+    proposal .Search r search =
+      if check_arena_bump r (arena_candidate r) then
+        (search r (arena_candidate r)).bind (readPlan r)
+      else none := by
+  rw [(proposal_source r search none).1]
+  simp only [fuse_tail_arena, «$block_fuse_tail_arena_0», Id.run, pure, candidate_guard]
+  cases check_arena_bump r (arena_candidate r)
+  · rfl
+  · exact plan_result r (search r (arena_candidate r))
+
 theorem proposal_accepted (r : ArenaRequest) (search : PlanSearch) (b : ArenaBump) :
-    checked_proposal r search = some b ↔
+    proposal .Search r search = some b ↔
       r.alignment ≠ 0 ∧ r.cursor.toNat + padding r.cursor.toNat r.alignment.toNat +
         r.bytes.toNat ≤ r.limit.toNat ∧
       ∃ p, search r (arena_candidate r) = some p ∧ readPlan r p = some b := by
@@ -38,7 +55,7 @@ theorem proposal_accepted (r : ArenaRequest) (search : PlanSearch) (b : ArenaBum
     exact iff_of_false id (fun h => bad ⟨h.1, h.2.1⟩)
 
 theorem proposal_linked (r : ArenaRequest) (search : PlanSearch) (b : ArenaBump)
-    (ok : checked_proposal r search = some b) (caller : Caller) (k : Nat → Program) :
+    (ok : proposal .Search r search = some b) (caller : Caller) (k : Nat → Program) :
     callLinked r.cursor r.bytes r.limit r.alignment caller =
       some (some (b.address, b.next, b.work)) ∧
     b.address.toNat % r.alignment.toNat = 0 ∧
@@ -55,25 +72,25 @@ variable (a : Ast) (codes : Array UInt64) (lookup : OperatorLookup) (search : Pl
 abbrev Specializer := Ast → Array UInt64 → OperatorLookup → Proposal → (Bool × Array TypeRow) × Ast
 
 theorem plans_call (apply : Specializer) :
-    let callback := «open_$lambda_specialize_plans_3» «open_$block_$lambda_specialize_plans_3_0»
-    «open_specialize_plans» («open_$block_specialize_plans_0» apply callback) a codes lookup search =
-      apply a codes lookup (fun r => checked_proposal r search) := by
+    let callback := «open_$lambda_specialize_tail_arenas_3» «open_$block_$lambda_specialize_tail_arenas_3_0»
+    «open_specialize_tail_arenas» («open_$block_specialize_tail_arenas_0» apply callback) a codes lookup search =
+      apply a codes lookup (fun r => proposal .Search r search) := by
   rfl
 
 theorem plans_fuel (n : Nat) :
-    «specialize_plans$fuel» (m := Option) (n+1) a codes lookup search =
-      «specialize_checked$fuel» (m := Option) n a codes lookup (fun r => checked_proposal r search) := by
-  simp only [«specialize_plans$fuel», Id.run, pure]
-  cases «specialize_checked$fuel» (m := Option) n a codes lookup (fun r => checked_proposal r search)
+    «specialize_tail_arenas$fuel» (m := Option) (n+1) a codes lookup search =
+      «specialize_checked$fuel» (m := Option) n a codes lookup (fun r => proposal .Search r search) := by
+  simp only [«specialize_tail_arenas$fuel», Id.run, pure]
+  cases «specialize_checked$fuel» (m := Option) n a codes lookup (fun r => proposal .Search r search)
     <;> rfl
 
 theorem plans_linked (size : codes.size < 2^64) (fit : a.m_items.size < 2^64) (width : FitsAst a)
     (n : Nat) (rows : Array TypeRow) (after : Ast)
-    (changed : «specialize_plans$fuel» (m := Option) (n+6) a codes lookup search =
+    (changed : «specialize_tail_arenas$fuel» (m := Option) (n+6) a codes lookup search =
       some ((true, rows), after)) :
     Prefix codes rows ∧ codes.size = rows.size * 3 ∧
     ∃ le add, lookup a.names = some (le, add) ∧
-      let p := operatorPass rows (fun r => checked_proposal r search) le add
+      let p := operatorPass rows (fun r => proposal .Search r search) le add
       ∃ xs, (∀ j b, (j, b) ∈ xs ↔ Eligible (p.read a) j b) ∧
         Executed p a.m_items.size.toUInt64 0 xs a false (true, after) ∧
         ∀ pre post j body, xs = pre ++ (j, body) :: post →

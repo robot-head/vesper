@@ -1665,6 +1665,67 @@ end Vesper
 }
 
 #[test]
+fn constant_array_literals_follow_the_declared_element_types() {
+    const SOURCE: &str = r#"const BIN: u64 = 9;
+const DATA: [u64; 4] = [0, 1, BIN, 87120160832775];
+const NEST: (u8, (u32, u64)) = (255, (4294967295, 87120160832775));
+
+pub fn entry(i: u64) -> u64 { DATA[i & 3] }
+pub fn nested() -> (u8, (u32, u64)) { NEST }"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+example : entry 0 = 0 := by decide
+example : entry 2 = 9 := by decide
+example : entry 3 = 87120160832775 := by decide
+example : entry 4 = 0 := by decide
+example : nested = (255, (4294967295, 87120160832775)) := by decide
+end Vesper
+"#;
+    const INT64_TYPE: &str = "_root_.«Int64»";
+    const TYPE_ERROR: &str = "E0200";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let emitted = emit_callback_lean(SOURCE);
+    assert!(
+        emitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emitted.stderr)
+    );
+    let module = String::from_utf8(emitted.stdout).unwrap();
+    for name in ["const$DATA", "const$NEST"] {
+        let body = module
+            .lines()
+            .find(|line| line.contains(&format!("«$block_{name}_0»  :")))
+            .expect("extracted array constant initializer");
+        assert!(!body.contains(INT64_TYPE), "{body}");
+    }
+    if let Some(lean) = lean() {
+        let fixture = Fixture::new(SOURCE.as_bytes());
+        let path = fixture.root.join("Constants.lean");
+        fs::write(&path, module + CHECKS).unwrap();
+        let checked = run(Command::new(lean).arg(path));
+        assert!(
+            checked.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&checked.stdout),
+            String::from_utf8_lossy(&checked.stderr),
+        );
+    }
+    for source in [
+        "const INVALID: [u8; 2] = [1, 256];",
+        "const INVALID: [u8; 2] = [1, 2u32];",
+        "const INVALID: [u8; 2] = [true, 3];",
+    ] {
+        let rejected = emit_callback_lean(source);
+        assert!(!rejected.status.success(), "{source}");
+        assert!(rejected.stdout.is_empty(), "{source}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(TYPE_ERROR),
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn lean_models_utf8_and_sequence_mutation() {
     const SOURCE: &str = r#"pub fn resize(inout xs: ChunkSeq[u32], goal: u64, value: u32) {
     xs.resize(goal, value);

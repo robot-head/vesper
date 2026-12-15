@@ -1851,8 +1851,8 @@ theorem origins_fuel (f : Nat) (x : Words) (done : OriginResume) (stop : RecordR
 
 abbrev dispatchEntry : Nat := 2
 
-def dispatchFuel (x order : Words) (n : UInt64) :=
-  checkReserve + ancestorFuel x + originExit + originStride order * n.toNat + dispatchEntry
+def dispatchFuel (x order : Words) (n : UInt64) (spare : Nat := 0) :=
+  checkReserve + ancestorFuel x + spare + originExit + originStride order * n.toNat + dispatchEntry
 
 theorem dispatch_authorities {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
     (tab : ExpansionTable x rows) (done : OriginResume) (stop : RecordResume)
@@ -1863,10 +1863,10 @@ theorem dispatch_authorities {t : AuthorityTable} {x : Words} {rows : Array Expa
     (count : (sq reqs countField).toNat = keys.length)
     (encoded : PackedRecords reqs firstRecord.toNat keys) (size : reqs.size < 2^64)
     (complete : ∀ a ∈ keys, a ∈ sorted.toList)
-    (valid : ∀ id ∈ origins, ∀ a ∈ keys, Recorded t x rows id a) :
+    (valid : ∀ id ∈ origins, ∀ a ∈ keys, Recorded t x rows id a) (spare : Nat := 0) :
     let order := (ordered search sort reqs sorted scratch).2
     let run := dispatch done stop policy x reqs order op row n c d o
-    «dispatch_requirements$fuel» (dispatchFuel x order n) x reqs order op row n c d o = some run ∧
+    «dispatch_requirements$fuel» (dispatchFuel x order n spare) x reqs order op row n c d o = some run ∧
       (run.2.2.2 = o ↔ ∀ id ∈ origins, ∀ a ∈ keys, t.permits id a) := by
   let order := (ordered search sort reqs sorted scratch).2
   have coverage (a : UInt64) : a ∈ order.toList.map (sq reqs) ↔ a ∈ keys := by
@@ -1904,7 +1904,7 @@ theorem dispatch_authorities {t : AuthorityTable} {x : Words} {rows : Array Expa
       have positive := congrArg List.length path
       simp at positive bound
       constructor <;> omega
-    exact origins_fuel (checkReserve + ancestorFuel x) x done stop policy 0 n op row c d order o reqs
+    exact origins_fuel (checkReserve + ancestorFuel x + spare) x done stop policy 0 n op row c d order o reqs
       n.toNat (by simp) small real (by omega) (by omega)
   refine trace.1.trans ?_
   constructor
@@ -2458,5 +2458,979 @@ theorem emitted_rejection {reqs : Words} {pos a steps : UInt64} {path : List UIn
     rw [payload]
     change _ = o.toList ++ hostRejection op origin a steps path pairs
     simp only [rejectionWords, amount, hostRejection, empty, ↓reduceIte]
+
+open ForgeHost
+
+abbrev OpResult := Unit × Scratch × Words
+abbrev AuditResume := UInt64 → UInt64 → Words → Scratch → OpResult
+abbrev GateResume := UInt64 → UInt64 → Scratch → Words → UInt64 → GraphIdx → Words → Words → Words
+abbrev GraphLookup := Words → GraphIdx → Bfs → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Words × Bfs
+
+-- Explicit exhaustion continuations for every loop. None are constrained
+-- by the result statements.
+structure GateStops where
+  shift : ShiftResume
+  insert : InsertResume
+  keys : KeyResume
+  search : SearchResume
+  order : OrderResume
+  policy : PolicyResume
+  records : RecordResume
+  origins : OriginResume
+  audit : AuditResume
+  stamps : StampResume
+  gate : GateResume
+
+structure GraphCalls where
+  index : Words → GraphIdx
+  requirements : GraphLookup
+
+def runAudit (stop : AuditResume) : Nat → AuditResume
+  | 0 => stop
+  | r + 1 =>
+    let next := «open_$block_operation_10» («open_$block_operation_12» (runAudit stop r))
+    «open_$block_operation_9» next «open_$block_operation_11»
+
+abbrev auditStride : Nat := 3
+abbrev auditExit : Nat := 2
+
+theorem audit_loop (stop : AuditResume) (spare : Nat) (i n : UInt64) (g o : Words) (s : Scratch)
+    (keys : List UInt64) (room : i.toNat + keys.length = n.toNat)
+    (read : ∀ k a, keys[k]? = some a → s.sorted[i.toNat + k]? = some a) :
+    let result := ((), s, o ++ keys.toArray)
+    runAudit stop (keys.length + 1) i n o s = result ∧
+    «$block_operation_9$fuel» (spare + auditExit + auditStride * keys.length) i n g o s =
+      some result := by
+  induction keys generalizing i o with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, runAudit, «open_$block_operation_9», «open_$block_operation_11»,
+      «$block_operation_9$fuel», «$block_operation_11$fuel», Id.run, pure, Nat.mul_zero,
+      Nat.add_zero, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    simp
+  | cons a rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : sq s.sorted i = a := word_present (by simpa using read 0 a (by simp))
+    have tail := ih (i + 1) (o.push a) (by rw [index_next more]; omega) (by
+      intro j v h
+      rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+      exact read (j + 1) v (by simpa))
+    rw [Nat.mul_succ, ← Nat.add_assoc, runAudit]
+    simp only [«open_$block_operation_9», «open_$block_operation_10», «open_$block_operation_12»,
+      «$block_operation_9$fuel», «$block_operation_10$fuel», «$block_operation_12$fuel»,
+      Id.run, pure, more, decide_true, ↓reduceIte, head]
+    simp [tail.1, tail.2]
+
+def auditRecords (z : GateStops) : AuditResume :=
+  fun i n out s => runAudit z.audit (s.sorted.size + 1) i n out s
+
+def checkRecords (z : GateStops) :=
+  «open_$block_operation_7» (collectKeys z.shift z.insert z.keys) (ordered z.search z.order)
+    (dispatch z.origins z.records z.policy) (auditRecords z)
+
+def runOperation (z : GateStops) (graph : GraphCalls) :=
+  let branch := «open_$block_operation_3» graph.requirements «open_$block_operation_5»
+    («open_$block_operation_6» (checkRecords z))
+  open_operation («open_$block_operation_0» «open_$block_operation_1» («open_$block_operation_2» branch))
+
+def originCount : UInt64 := 5
+def opKind : UInt64 := 0
+def opA : UInt64 := 1
+def opB : UInt64 := 2
+def opC : UInt64 := 3
+def opD : UInt64 := 4
+
+def graphAnswer (graph : GraphCalls) (g : Words) (gi : GraphIdx) (x : Words)
+    (row : UInt64) (s : Scratch) : Words × Bfs :=
+  graph.requirements g gi s.bfs (wd x (row + opKind)) (wd x (row + opA))
+    (wd x (row + opB)) (wd x (row + opC)) (wd x (row + opD))
+
+def operationAnswer (z : GateStops) (x reqs : Words) (op row : UInt64) (s : Scratch) (o : Words) :=
+  if sq reqs REQ_CODE.toUInt64 = REQ_OK then
+    checkRecords z reqs (wd x (row + originCount)) op o row s x
+  else ((), s, (((o.push REC_FAULT).push op).push reqs.size.toUInt64) ++ reqs)
+
+theorem operation_branch (z : GateStops) (graph : GraphCalls) (g : Words) (gi : GraphIdx)
+    (x : Words) (op row : UInt64) (s : Scratch) (o : Words) :
+    runOperation z graph g gi x op row s o =
+      if wd x (row + originCount) = 0 then ((), s, (o.push REC_SOURCE).push op)
+      else
+        let answer := graphAnswer graph g gi x row s
+        operationAnswer z x answer.1 op row {s with bfs := answer.2} o := by
+  simp only [runOperation, open_operation, «open_$block_operation_0», «open_$block_operation_1»,
+    «open_$block_operation_2», «open_$block_operation_3», «open_$block_operation_5»,
+    «open_$block_operation_6», Id.run, pure, originCount, graphAnswer, opKind, opA, opB,
+    opC, opD, operationAnswer, REC_SOURCE, REC_FAULT, REQ_CODE, REQ_OK, show (0:Nat).toUInt64 = 0 from rfl,
+    beq_iff_eq, bne_iff_ne]
+  simp [ite_not]
+
+def auditHeader (o : Words) (op : UInt64) (keys : Words) :=
+  ((o.push REC_AUDIT).push op).push keys.size.toUInt64
+
+def afterCheck (z : GateStops) (x reqs : Words) (op row : UInt64) (s : Scratch) (o : Words) :
+    Scratch × Words :=
+  let keys := (collectKeys z.shift z.insert z.keys reqs s.sorted).2
+  let order := (ordered z.search z.order reqs keys s.order).2
+  let checked := dispatch z.origins z.records z.policy x reqs order op row (wd x (row + originCount))
+    s.ancestors s.denials o
+  ({s with sorted := keys, order := order, ancestors := checked.2.1, denials := checked.2.2.1}, checked.2.2.2)
+
+theorem audited_check (z : GateStops) (x reqs : Words) (op row : UInt64) (s : Scratch) (o : Words)
+    (fits : (afterCheck z x reqs op row s o).1.sorted.size < 2^64) :
+    let result := afterCheck z x reqs op row s o
+    checkRecords z reqs (wd x (row + originCount)) op o row s x =
+      ((), result.1, auditHeader result.2 op result.1.sorted ++ result.1.sorted) := by
+  let result := afterCheck z x reqs op row s o
+  have step := (audit_loop z.audit 0 0 result.1.sorted.size.toUInt64 #[]
+    (auditHeader result.2 op result.1.sorted) result.1 result.1.sorted.toList
+    (by simpa [Nat.toUInt64_eq] using (Nat.mod_eq_of_lt fits).symm) (by simp)).1
+  rw [Array.length_toList, Array.toArray_toList] at step
+  exact step
+
+structure GateInput (t : AuthorityTable) (x : Words) (rows : Array ExpansionRow)
+    (row : UInt64) (reqs : Words) where
+  origins : List UInt64
+  keys : List UInt64
+  room : origins.length = (wd x (row + originCount)).toNat
+  read : ∀ k id, origins[k]? = some id → x[row.toNat + firstOrigin.toNat + k]? = some id
+  count : (sq reqs countField).toNat = keys.length
+  encoded : PackedRecords reqs firstRecord.toNat keys
+  size : reqs.size < 2^64
+  valid : ∀ id ∈ origins, ∀ a ∈ keys, Recorded t x rows id a
+
+def auditOnly (o : Words) (op : UInt64) (keys : Words) := auditHeader o op keys ++ keys
+
+theorem audit_injective (before after : Words) (op : UInt64) (keys : Words) :
+    auditOnly before op keys = auditOnly after op keys ↔ before = after := by
+  constructor
+  · intro eq
+    have lists := congrArg Array.toList eq
+    simp [auditOnly, auditHeader] at lists
+    exact lists
+  · exact fun h => h ▸ rfl
+
+theorem operation_permission {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (z : GateStops) (reqs : Words) (op row : UInt64)
+    (s : Scratch) (o : Words) (input : GateInput t x rows row reqs) :
+    let result := afterCheck z x reqs op row s o
+    let run := checkRecords z reqs (wd x (row + originCount)) op o row s x
+    (∀ a, a ∈ result.1.sorted.toList ↔ a ∈ input.keys) ∧
+    run = ((), result.1, auditOnly result.2 op result.1.sorted) ∧
+    (run.2.2 = auditOnly o op result.1.sorted ↔
+      ∀ id ∈ input.origins, ∀ a ∈ input.keys, t.permits id a) := by
+  have gathered := emitted_keys z.shift z.insert z.keys reqs s.sorted input.keys
+    input.count input.encoded input.size
+  have checked := collected_dispatch tab z.origins z.records z.policy z.search z.order
+    z.shift z.insert z.keys (wd x (row + originCount)) op row s.ancestors s.denials s.sorted
+    s.order o reqs input.origins input.keys input.room input.read input.count input.encoded
+    input.size input.valid
+  have run := audited_check z x reqs op row s o gathered.2.1
+  refine ⟨gathered.2.2, run, ?_⟩
+  rw [run]
+  exact (audit_injective _ _ _ _).trans checked.2.2.2
+
+def initialScratch : Scratch :=
+  ⟨bfs_new, #[], #[], #[], #[]⟩
+
+def gateRun (z : GateStops) (graph : GraphCalls) : Nat → GateResume
+  | 0 => z.gate
+  | k + 1 =>
+    let next := «open_$block_gate_4» (gateRun z graph k)
+    let call := «open_$block_gate_2» (runOperation z graph) next
+    «open_$block_gate_1» call «open_$block_gate_3»
+
+def runGate (z : GateStops) (graph : GraphCalls) (g x : Words) : Words :=
+  let loop := gateRun z graph ((wd x GATE_OPS.toUInt64).toNat + 1)
+  let body := «open_$block_gate_0» (runStamps z.stamps) graph.index loop
+  open_fg_gate («open_$block_fg_gate_0» (open_gate body)) g x
+
+def walkOperations (z : GateStops) (graph : GraphCalls) (g x : Words) :
+    List UInt64 → UInt64 → Scratch → Words → Words
+  | [], _, _, o => o
+  | row :: rest, i, s, o =>
+    let result := runOperation z graph g (graph.index g) x i row s o
+    walkOperations z graph g x rest (i + 1) result.2.1 result.2.2
+
+theorem operation_loop (z : GateStops) (graph : GraphCalls) (g x : Words)
+    (i n base : UInt64) (s : Scratch) (o : Words) (ops : List UInt64)
+    (count : i.toNat + ops.length = n.toNat) (fits : x.size ≤ 2^64)
+    (read : ∀ j row, ops[j]? = some row → x[base.toNat + (i.toNat + j)]? = some row) :
+    gateRun z graph (ops.length + 1) i n s o base (graph.index g) g x =
+      walkOperations z graph g x ops i s o := by
+  induction ops generalizing i s o with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← count]
+    simp only [List.length_nil, gateRun, «open_$block_gate_1», «open_$block_gate_3»,
+      Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte, walkOperations]
+  | cons row rest ih =>
+    simp only [List.length_cons] at count ⊢
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : wd x (base + i) = row := by
+      have present := read 0 row (by simp)
+      rw [Nat.add_zero] at present
+      have bound := (Array.getElem?_eq_some_iff.mp present).choose
+      apply word_present
+      rwa [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    rw [gateRun, walkOperations]
+    simp only [«open_$block_gate_1», «open_$block_gate_2», «open_$block_gate_4»,
+      Id.run, pure, more, decide_true, ↓reduceIte, head]
+    exact ih (i + 1) _ _ (by rw [index_next more]; omega) (by
+      intro j r h
+      rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+      exact read (j + 1) r (by simpa))
+
+structure OperationTable (x : Words) (ops : List UInt64) : Prop where
+  count : (wd x GATE_OPS.toUInt64).toNat = ops.length
+  read : ∀ i row, ops[i]? = some row →
+    x[(wd x GATE_OP_BASE.toUInt64).toNat + i]? = some row
+
+theorem gate_directory {x : Words} {rows : Array ExpansionRow} {ops : List UInt64}
+    (tab : ExpansionTable x rows) (table : OperationTable x ops)
+    (z : GateStops) (graph : GraphCalls) (g : Words) :
+    runGate z graph g x = walkOperations z graph g x ops 0 initialScratch (stampRows rows.toList 0 #[]) := by
+  have stamps := (emitted_stamps tab z.stamps 0 #[]).1
+  have loop := operation_loop z graph g x 0 (wd x GATE_OPS.toUInt64) (wd x GATE_OP_BASE.toUInt64)
+    initialScratch (stampRows rows.toList 0 #[]) ops (by simp [table.count]) tab.fits
+    (by simpa using table.read)
+  simp only [runGate, open_fg_gate, «open_$block_fg_gate_0», open_gate, «open_$block_gate_0»,
+    Id.run, pure, table.count]
+  erw [stamps]
+  exact loop
+
+-- Every operation is accounted for by a source marker, a graph fault or
+-- a checked audit. In the last case the interval before the audit is
+-- unchanged exactly when every origin permits all its requirements.
+inductive GateTrace (t : AuthorityTable) (rows : Array ExpansionRow) (graph : GraphCalls)
+    (g x : Words) : List UInt64 → UInt64 → Scratch → Words → Words → Prop where
+  | done {i s o} : GateTrace t rows graph g x [] i s o o
+  | source {row rest i s o out} (empty : wd x (row + originCount) = 0)
+      (next : GateTrace t rows graph g x rest (i + 1) s ((o.push REC_SOURCE).push i) out) :
+      GateTrace t rows graph g x (row :: rest) i s o out
+  | fault {row rest i s o out reqs bfs} (generated : wd x (row + originCount) ≠ 0)
+      (answer : graphAnswer graph g (graph.index g) x row s = (reqs, bfs))
+      (failed : sq reqs REQ_CODE.toUInt64 ≠ REQ_OK)
+      (next : GateTrace t rows graph g x rest (i + 1) {s with bfs := bfs}
+        ((((o.push REC_FAULT).push i).push reqs.size.toUInt64) ++ reqs) out) :
+      GateTrace t rows graph g x (row :: rest) i s o out
+  | audit {row rest i s o out reqs bfs s' report} (generated : wd x (row + originCount) ≠ 0)
+      (answer : graphAnswer graph g (graph.index g) x row s = (reqs, bfs))
+      (success : sq reqs REQ_CODE.toUInt64 = REQ_OK)
+      (input : GateInput t x rows row reqs)
+      (state : s'.bfs = bfs) (keys : ∀ a, a ∈ s'.sorted.toList ↔ a ∈ input.keys)
+      (decision : report = o ↔ ∀ id ∈ input.origins, ∀ a ∈ input.keys, t.permits id a)
+      (next : GateTrace t rows graph g x rest (i + 1) s' (auditOnly report i s'.sorted) out) :
+      GateTrace t rows graph g x (row :: rest) i s o out
+
+def ValidResponses (t : AuthorityTable) (rows : Array ExpansionRow) (graph : GraphCalls)
+    (g x : Words) (ops : List UInt64) : Prop :=
+  ∀ row ∈ ops, wd x (row + originCount) ≠ 0 → ∀ s,
+    let reqs := (graphAnswer graph g (graph.index g) x row s).1
+    sq reqs REQ_CODE.toUInt64 = REQ_OK → Nonempty (GateInput t x rows row reqs)
+
+theorem trace_operations {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    {graph : GraphCalls} {g : Words} (tab : ExpansionTable x rows) (z : GateStops)
+    (ops : List UInt64) (i : UInt64) (s : Scratch) (o : Words)
+    (valid : ValidResponses t rows graph g x ops) :
+    GateTrace t rows graph g x ops i s o (walkOperations z graph g x ops i s o) := by
+  induction ops generalizing i s o with
+  | nil => exact .done
+  | cons row rest ih =>
+    have tail : ValidResponses t rows graph g x rest := fun r h => valid r (by simp [h])
+    rw [walkOperations, operation_branch]
+    by_cases empty : wd x (row + originCount) = 0
+    · rw [ite_eq_left empty]
+      exact .source empty (ih _ _ _ tail)
+    · rw [ite_eq_right empty]
+      let answer := graphAnswer graph g (graph.index g) x row s
+      by_cases ok : sq answer.1 REQ_CODE.toUInt64 = REQ_OK
+      · obtain ⟨input⟩ := valid row (by simp) empty s ok
+        have result := operation_permission tab z answer.1 i row {s with bfs := answer.2} o input
+        unfold operationAnswer
+        rw [ite_eq_left ok, result.2.1]
+        rw [result.2.1] at result
+        exact .audit empty rfl ok input rfl result.1
+          ((audit_injective _ _ _ _).symm.trans result.2.2) (ih _ _ _ tail)
+      · unfold operationAnswer
+        rw [ite_eq_right ok]
+        exact .fault empty rfl ok (ih _ _ _ tail)
+
+def Sufficient {α : Type} (run : Nat → Option α) (result : α) : Prop :=
+  ∃ threshold, ∀ fuel, threshold ≤ fuel → run fuel = some result
+
+theorem keys_ready (z : GateStops) (reqs s : Words) (fuel : Nat) (enough : keyFuel reqs ≤ fuel) :
+    «collect_keys$fuel» fuel reqs s = some (collectKeys z.shift z.insert z.keys reqs s) := by
+  let n := sq reqs countField
+  let extra := fuel - keyFuel reqs
+  have cost : fuel = insertReserve + extra + keyExit + keyStride * n.toNat + keyEntry := by
+    unfold extra n
+    unfold keyFuel at *
+    omega
+  rw [cost]
+  exact (key_loop z.shift z.insert z.keys (insertReserve + extra) n.toNat 0 n firstRecord reqs #[]
+    (by simp) (by simpa using UInt64.toNat_lt n) (Nat.le_add_right _ _)).1
+
+theorem check_ready {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (z : GateStops) (g reqs : Words) (op row : UInt64)
+    (s : Scratch) (o : Words) (input : GateInput t x rows row reqs) :
+    let n := wd x (row + originCount)
+    Sufficient (fun f => «$block_operation_7$fuel» f reqs n g op o row s x)
+      (checkRecords z reqs n op o row s x) := by
+  let n := wd x (row + originCount)
+  let keys := (collectKeys z.shift z.insert z.keys reqs s.sorted).2
+  let order := (ordered z.search z.order reqs keys s.order).2
+  let result := afterCheck z x reqs op row s o
+  let loop := auditExit + auditStride * keys.size
+  let minimum := keyFuel reqs + orderFuel reqs keys + dispatchFuel x order n + loop
+  refine ⟨minimum + 1, ?_⟩
+  rintro (_ | f) enough
+  · omega
+  have budget : minimum ≤ f := by omega
+  unfold minimum at budget
+  have collected := emitted_keys z.shift z.insert z.keys reqs s.sorted input.keys
+    input.count input.encoded input.size
+  have getKeys := keys_ready z reqs s.sorted f (by omega)
+  have getOrder := (emitted_order z.search z.order (f - orderFuel reqs keys) reqs keys
+    s.order collected.2.1).1
+  rw [Nat.sub_add_cancel (by omega)] at getOrder
+  let extra := f - dispatchFuel x order n
+  have getDispatch := (dispatch_authorities tab z.origins z.records z.policy z.search z.order
+    n op row s.ancestors s.denials keys s.order o reqs collected.2.1 input.origins input.keys
+    input.room input.read input.count input.encoded input.size
+    (fun a h => (collected.2.2 a).mpr h) input.valid extra).1
+  have paid : dispatchFuel x order n extra = f := by
+    have room : dispatchFuel x order n ≤ f := by omega
+    unfold extra
+    unfold dispatchFuel at *
+    omega
+  rw [paid] at getDispatch
+  have audit := (audit_loop z.audit (f - loop) 0 keys.size.toUInt64 g
+    (auditHeader result.2 op keys) result.1 keys.toList
+    (by simpa [Nat.toUInt64_eq] using (Nat.mod_eq_of_lt collected.2.1).symm)
+    (by simp; exact fun _ _ h => h)).2
+  rw [Array.length_toList, Array.toArray_toList, Nat.add_assoc,
+    Nat.sub_add_cancel (show loop ≤ f by omega)] at audit
+  rw [audited_check _ _ _ _ _ _ _ collected.2.1]
+  simp only [«$block_operation_7$fuel», getKeys, Option.bind_eq_bind, Option.bind_some]
+  erw [getOrder]
+  simp only [Option.bind_some]
+  erw [getDispatch]
+  simp only [Option.bind_some]
+  exact audit
+
+def LookupReady (graph : GraphCalls) (g x : Words) (row : UInt64) (s : Scratch) : Prop :=
+  Sufficient (fun f => «requirements_in$fuel» f g (graph.index g) s.bfs
+    (wd x (row + opKind)) (wd x (row + opA)) (wd x (row + opB))
+    (wd x (row + opC)) (wd x (row + opD)))
+    (graphAnswer graph g (graph.index g) x row s)
+
+-- operation, its initial block and the control blocks through the branch
+-- on the graph result precede the calls that construct the audit.
+abbrev operationStart : Nat := 5
+
+theorem operation_ready {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (z : GateStops) (graph : GraphCalls)
+    (g : Words) (op row : UInt64) (s : Scratch) (o : Words)
+    (lookup : wd x (row + originCount) ≠ 0 → LookupReady graph g x row s)
+    (valid : wd x (row + originCount) ≠ 0 →
+      let reqs := (graphAnswer graph g (graph.index g) x row s).1
+      sq reqs REQ_CODE.toUInt64 = REQ_OK → Nonempty (GateInput t x rows row reqs)) :
+    Sufficient (fun f => «operation$fuel» f g (graph.index g) x op row s o)
+      (runOperation z graph g (graph.index g) x op row s o) := by
+  rw [operation_branch]
+  by_cases empty : wd x (row + originCount) = 0
+  · refine ⟨operationStart, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel enough, ite_eq_left empty]
+    unfold originCount at empty
+    simp only [«operation$fuel», «$block_operation_0$fuel», «$block_operation_1$fuel»,
+      empty, beq_self_eq_true, ↓reduceIte, REC_SOURCE]
+    rfl
+  · rw [ite_eq_right empty]
+    obtain ⟨cost, graphRun⟩ := lookup empty
+    let result := graphAnswer graph g (graph.index g) x row s
+    have ready : ∃ bound, ∀ f, bound ≤ f → sq result.1 REQ_CODE.toUInt64 = REQ_OK →
+        «$block_operation_7$fuel» f result.1 (wd x (row + originCount)) g op o row
+          {s with bfs := result.2} x =
+        some (checkRecords z result.1 (wd x (row + originCount)) op o row {s with bfs := result.2} x) := by
+      by_cases ok : sq result.1 REQ_CODE.toUInt64 = REQ_OK
+      · obtain ⟨input⟩ := valid empty ok
+        obtain ⟨bound, run⟩ := check_ready tab z g result.1 op row {s with bfs := result.2} o input
+        exact ⟨bound, fun f h _ => run f h⟩
+      · exact ⟨0, fun _ _ yes => (ok yes).elim⟩
+    obtain ⟨bound, checked⟩ := ready
+    refine ⟨cost + bound + operationStart, ?_⟩
+    intro fuel enough
+    let f := fuel - operationStart
+    have total : fuel = f + operationStart := by unfold f; omega
+    have ran := graphRun (f + 1) (by unfold f; omega)
+    have check := checked f (by unfold f; omega)
+    rw [total]
+    unfold originCount at empty
+    simp only [«operation$fuel», «$block_operation_0$fuel», «$block_operation_2$fuel»,
+      «$block_operation_3$fuel», beq_iff_eq, empty, ↓reduceIte]
+    simp only [opKind, opA, opB, opC, opD] at ran
+    rw [ran]
+    simp only [Option.bind_eq_bind, Option.bind_some, bne_iff_ne, operationAnswer, REQ_CODE, REQ_OK,
+      show (0:Nat).toUInt64 = 0 from rfl, originCount]
+    by_cases ok : sq result.1 0 = 0
+    · erw [ite_eq_right (show ¬sq result.1 0 ≠ 0 from fun ne => ne ok), ite_eq_left ok]
+      exact check ok
+    · erw [ite_eq_left ok, ite_eq_right ok]
+      rfl
+
+abbrev gateStride : Nat := 3
+abbrev gateExit : Nat := 2
+
+theorem walk_ready {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow}
+    (tab : ExpansionTable x rows) (z : GateStops) (graph : GraphCalls) (g : Words)
+    (i n base : UInt64) (s : Scratch) (o : Words) (ops : List UInt64)
+    (count : i.toNat + ops.length = n.toNat)
+    (read : ∀ j row, ops[j]? = some row → x[base.toNat + (i.toNat + j)]? = some row)
+    (lookup : ∀ row ∈ ops, wd x (row + originCount) ≠ 0 → ∀ state, LookupReady graph g x row state)
+    (valid : ValidResponses t rows graph g x ops) :
+    Sufficient (fun f => «$block_gate_1$fuel» f i n s o base (graph.index g) g x)
+      (walkOperations z graph g x ops i s o) := by
+  induction ops generalizing i s o with
+  | nil =>
+    have last : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← count]
+    refine ⟨gateExit, ?_⟩
+    intro f enough
+    rw [← Nat.sub_add_cancel enough]
+    simp only [«$block_gate_1$fuel», «$block_gate_3$fuel», last, decide_false, Bool.false_eq_true,
+      ↓reduceIte, walkOperations]
+    rfl
+  | cons row rest ih =>
+    simp only [List.length_cons] at count
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : wd x (base + i) = row := by
+      have present := read 0 row (by simp)
+      rw [Nat.add_zero] at present
+      have bound := (Array.getElem?_eq_some_iff.mp present).choose
+      have fits := tab.fits
+      apply word_present
+      rwa [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+    let result := runOperation z graph g (graph.index g) x i row s o
+    obtain ⟨cost, ready⟩ := operation_ready tab z graph g i row s o
+      (fun h => lookup row (by simp) h s) (fun h => valid row (by simp) h s)
+    obtain ⟨later, tail⟩ := ih (i + 1) result.2.1 result.2.2 (by rw [index_next more]; omega) (by
+      intro j r h
+      rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+      exact read (j + 1) r (by simpa)) (fun r h => lookup r (by simp [h])) (fun r h => valid r (by simp [h]))
+    refine ⟨cost + later + gateStride, ?_⟩
+    intro fuel enough
+    let f := fuel - gateStride
+    have total : fuel = f + gateStride := by unfold f; omega
+    have run := ready (f + 1) (by unfold f; omega)
+    rw [total, walkOperations]
+    simp only [«$block_gate_1$fuel», «$block_gate_2$fuel», «$block_gate_4$fuel»,
+      more, decide_true, ↓reduceIte, head, run, Option.bind_eq_bind, Option.bind_some]
+    exact tail f (by unfold f; omega)
+
+abbrev gateStart : Nat := 3
+
+theorem emitted_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow} {ops : List UInt64}
+    (tab : ExpansionTable x rows) (table : OperationTable x ops)
+    (z : GateStops) (graph : GraphCalls) (g : Words)
+    (index : Sufficient (fun f => «graph_index$fuel» f g) (graph.index g))
+    (lookup : ∀ row ∈ ops, wd x (row + originCount) ≠ 0 → ∀ s, LookupReady graph g x row s)
+    (valid : ValidResponses t rows graph g x ops) :
+    Sufficient (fun f => «fg_gate$fuel» f g x) (runGate z graph g x) ∧
+    GateTrace t rows graph g x ops 0 initialScratch (stampRows rows.toList 0 #[]) (runGate z graph g x) := by
+  rw [gate_directory tab table]
+  refine ⟨?_, trace_operations tab z _ _ _ _ valid⟩
+  obtain ⟨initial, makeIndex⟩ := index
+  obtain ⟨later, run⟩ := walk_ready tab z graph g 0 (wd x GATE_OPS.toUInt64)
+    (wd x GATE_OP_BASE.toUInt64) initialScratch (stampRows rows.toList 0 #[]) ops
+    (by simp [table.count]) (by simpa using table.read) lookup valid
+  refine ⟨initial + later + stampFuel x + gateStart, ?_⟩
+  intro fuel enough
+  let f := fuel - gateStart
+  have total : fuel = f + gateStart := by unfold f; omega
+  have stamps := (emitted_stamps tab z.stamps (f - stampFuel x) #[]).2
+  rw [Nat.sub_add_cancel (show stampFuel x ≤ f by unfold f; omega)] at stamps
+  have gi := makeIndex f (by unfold f; omega)
+  rw [total]
+  simp only [«fg_gate$fuel», «gate$fuel», «$block_gate_0$fuel», gi,
+    Option.bind_eq_bind, Option.bind_some]
+  have body := run f (by unfold f; omega)
+  dsimp only at body
+  erw [stamps]
+  simp only [Option.bind_some]
+  erw [body]
+  rfl
+
+open ForgeHost
+
+-- The graph starts with two counts. Every row starts with a package and
+-- item, followed by the length of its direct requirements.
+def graphStart : UInt64 := 2
+def nodeCountField : UInt64 := 0
+def ruleCountField : UInt64 := 1
+def definitionWidth : UInt64 := 2
+def callWidth : UInt64 := 3
+def handlerWidth : UInt64 := 5
+def unresolvedWidth : UInt64 := 2
+
+def directEnd (g : Words) (p : UInt64) : UInt64 :=
+  let start := p + definitionWidth
+  start + (1 + at_s g start)
+
+def edgeEnd (g : Words) : Nat → UInt64 → UInt64
+  | 0, p => p
+  | k + 1, p =>
+    let tag := at_s g p
+    let width := if tag = EDGE_CALL then callWidth else
+      if tag = EDGE_HANDLER then handlerWidth else unresolvedWidth
+    edgeEnd g k (p + width)
+
+def addRuleIndex (gi : GraphIdx) (g : Words) (pos : UInt64) : GraphIdx :=
+  { gi with
+    rule_pkg := gi.rule_pkg.push (at_s g pos)
+    rule_item := gi.rule_item.push (at_s g (pos + 1))
+    rule_pos := gi.rule_pos.push (pos + definitionWidth) }
+
+def addNodeIndex (gi : GraphIdx) (g : Words) (pos : UInt64) : GraphIdx :=
+  { gi with
+    node_pkg := gi.node_pkg.push (at_s g pos)
+    node_item := gi.node_item.push (at_s g (pos + 1))
+    node_pos := gi.node_pos.push (pos + definitionWidth) }
+
+def ruleIndex (g : Words) : Nat → UInt64 → GraphIdx → GraphIdx
+  | 0, _, gi => gi
+  | r + 1, pos, gi => ruleIndex g r (directEnd g pos) (addRuleIndex gi g pos)
+
+def nodeIndex (g : Words) (rules : UInt64) : Nat → UInt64 → GraphIdx → GraphIdx
+  | 0, pos, gi => ruleIndex g rules.toNat pos gi
+  | r + 1, pos, gi =>
+    let p := directEnd g pos
+    nodeIndex g rules r (edgeEnd g (at_s g p).toNat (p + 1)) (addNodeIndex gi g pos)
+
+abbrev RuleResume := UInt64 → UInt64 → GraphIdx → UInt64 → Words → GraphIdx
+abbrev NodeResume := UInt64 → UInt64 → GraphIdx → UInt64 → UInt64 → Words → GraphIdx
+abbrev EdgeResume := UInt64 → UInt64 → UInt64 → UInt64 → GraphIdx → UInt64 → UInt64 → Words → GraphIdx
+
+structure IndexStops where
+  rule : RuleResume
+  node : NodeResume
+  edge : EdgeResume
+
+def runRules (z : IndexStops) : Nat → RuleResume
+  | 0 => z.rule
+  | k + 1 =>
+    let more := «open_$block_graph_index_16» («open_$block_graph_index_18» (runRules z k))
+    «open_$block_graph_index_15» more «open_$block_graph_index_17»
+
+abbrev ruleStride : Nat := 3
+abbrev ruleExit : Nat := 2
+
+theorem rule_loop (z : IndexStops) (g : Words) (r : Nat)
+    (i n : UInt64) (gi : GraphIdx) (pos : UInt64) (room : i.toNat + r = n.toNat) :
+    runRules z (r + 1) i n gi pos g = ruleIndex g r pos gi ∧
+    Sufficient (fun f => «$block_graph_index_15$fuel» f i n gi pos g) (ruleIndex g r pos gi) := by
+  induction r generalizing i pos gi with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    constructor
+    · simp only [runRules, ruleIndex, «open_$block_graph_index_15», «open_$block_graph_index_17»,
+        Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · refine ⟨ruleExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel enough]
+      simp only [ruleIndex, «$block_graph_index_15$fuel», «$block_graph_index_17$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rfl
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    obtain ⟨next, cost, fuel⟩ := ih (i + 1) (addRuleIndex gi g pos) (directEnd g pos)
+      (by rw [index_next more]; omega)
+    constructor
+    · rw [runRules, ruleIndex]
+      simp only [«open_$block_graph_index_15», «open_$block_graph_index_16», «open_$block_graph_index_18»,
+        Id.run, pure, more, decide_true, ↓reduceIte]
+      exact next
+    · refine ⟨cost + ruleStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show ruleStride ≤ f by omega), ruleIndex]
+      simp only [«$block_graph_index_15$fuel», «$block_graph_index_16$fuel», «$block_graph_index_18$fuel»,
+        more, decide_true, ↓reduceIte]
+      exact fuel _ (by omega)
+
+
+def runEdges (z : IndexStops) (resume : NodeResume) : Nat → EdgeResume
+  | 0 => z.edge
+  | k + 1 =>
+    let join := «open_$block_graph_index_9» («open_$block_graph_index_13» (runEdges z resume k))
+    let other := «open_$block_graph_index_12» join
+    let select := «open_$block_graph_index_8» («open_$block_graph_index_10» other)
+      («open_$block_graph_index_11» other)
+    let step := «open_$block_graph_index_5» («open_$block_graph_index_7» join) select
+    «open_$block_graph_index_4» step («open_$block_graph_index_6» («open_$block_graph_index_14» resume))
+
+abbrev edgeExit : Nat := 3
+abbrev callStride : Nat := 5
+abbrev otherStride : Nat := 7
+
+theorem edge_loop (z : IndexStops) (resume : NodeResume) (g : Words) (r : Nat)
+    (i n j limit : UInt64) (gi : GraphIdx) (pos rules : UInt64)
+    (room : j.toNat + r = limit.toNat) :
+    let after := edgeEnd g r pos
+    let result := resume (i + 1) n gi after rules g
+    runEdges z resume (r + 1) i n j limit gi pos rules g = result ∧
+    (Sufficient (fun f => «$block_graph_index_1$fuel» f (i + 1) n gi after rules g) result →
+     Sufficient (fun f => «$block_graph_index_4$fuel» f i n j limit gi pos rules g) result) := by
+  induction r generalizing j pos with
+  | zero =>
+    have last : ¬ j < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    constructor
+    · simp only [runEdges, edgeEnd, «open_$block_graph_index_4», «open_$block_graph_index_6»,
+        «open_$block_graph_index_14», Id.run, pure, last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    · rintro ⟨cost, fuel⟩
+      refine ⟨cost + edgeExit, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show edgeExit ≤ f by omega)]
+      simp only [«$block_graph_index_4$fuel», «$block_graph_index_6$fuel», «$block_graph_index_14$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact fuel _ (by omega)
+  | succ r ih =>
+    have more : j < limit := by rw [UInt64.lt_iff_toNat_lt]; omega
+    let width := if at_s g pos = EDGE_CALL then callWidth else
+      if at_s g pos = EDGE_HANDLER then handlerWidth else unresolvedWidth
+    obtain ⟨next, enough⟩ := ih (j + 1) (pos + width) (by rw [index_next more]; omega)
+    dsimp only [edgeEnd, EDGE_CALL, EDGE_HANDLER]
+    constructor
+    · rw [runEdges]
+      simp only [«open_$block_graph_index_4», «open_$block_graph_index_5», «open_$block_graph_index_7»,
+        «open_$block_graph_index_8», «open_$block_graph_index_10», «open_$block_graph_index_11»,
+        «open_$block_graph_index_12», «open_$block_graph_index_9», «open_$block_graph_index_13»,
+        Id.run, pure, more, decide_true, ↓reduceIte, beq_iff_eq]
+      unfold width EDGE_CALL EDGE_HANDLER at next
+      split
+      · rename_i tag
+        simp only [tag, ↓reduceIte] at next ⊢
+        exact next
+      · rename_i tag
+        simp only [tag, ↓reduceIte] at next ⊢
+        split <;> rename_i kind <;> simp only [kind, ↓reduceIte] at next ⊢ <;> exact next
+    · intro ready
+      obtain ⟨cost, fuel⟩ := enough ready
+      unfold width EDGE_CALL EDGE_HANDLER at fuel
+      refine ⟨cost + otherStride, ?_⟩
+      intro f large
+      have stride : callStride ≤ otherStride := by decide
+      by_cases call : at_s g pos = 0
+      · rw [← Nat.sub_add_cancel (show callStride ≤ f by omega)]
+        simp only [«$block_graph_index_4$fuel», «$block_graph_index_5$fuel», «$block_graph_index_7$fuel»,
+          «$block_graph_index_9$fuel», «$block_graph_index_13$fuel», more, decide_true, ↓reduceIte,
+          beq_iff_eq, call] at fuel ⊢
+        exact fuel (f - callStride) (by omega)
+      · rw [← Nat.sub_add_cancel (show otherStride ≤ f by omega)]
+        by_cases kind : at_s g pos = 1 <;>
+          simp only [«$block_graph_index_4$fuel», «$block_graph_index_5$fuel», «$block_graph_index_8$fuel»,
+            «$block_graph_index_10$fuel», «$block_graph_index_11$fuel», «$block_graph_index_12$fuel»,
+            «$block_graph_index_9$fuel», «$block_graph_index_13$fuel», more, decide_true, ↓reduceIte,
+            beq_iff_eq, call, kind, show (1 : UInt64) ≠ 0 by decide] at fuel ⊢ <;>
+          exact fuel (f - otherStride) (by omega)
+
+def runNodes (z : IndexStops) : Nat → NodeResume
+  | 0 => z.node
+  | k + 1 =>
+    let scan : EdgeResume := fun i n j limit =>
+      runEdges z (runNodes z k) (limit.toNat + 1) i n j limit
+    let finish : RuleResume := fun i n => runRules z (n.toNat + 1) i n
+    «open_$block_graph_index_1» («open_$block_graph_index_2» scan) («open_$block_graph_index_3» finish)
+
+abbrev nodeStride : Nat := 2
+
+theorem node_loop (z : IndexStops) (g : Words) (r : Nat) (i n : UInt64)
+    (gi : GraphIdx) (pos rules : UInt64) (room : i.toNat + r = n.toNat) :
+    runNodes z (r + 1) i n gi pos rules g = nodeIndex g rules r pos gi ∧
+    Sufficient (fun f => «$block_graph_index_1$fuel» f i n gi pos rules g)
+      (nodeIndex g rules r pos gi) := by
+  induction r generalizing i pos gi with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    obtain ⟨next, cost, fuel⟩ := rule_loop z g rules.toNat 0 rules gi pos (by simp)
+    constructor
+    · rw [runNodes, nodeIndex]
+      simp only [«open_$block_graph_index_1», «open_$block_graph_index_3», Id.run, pure,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact next
+    · refine ⟨cost + nodeStride, ?_⟩
+      intro f enough
+      rw [← Nat.sub_add_cancel (show nodeStride ≤ f by omega), nodeIndex]
+      simp only [«$block_graph_index_1$fuel», «$block_graph_index_3$fuel»,
+        last, decide_false, Bool.false_eq_true, ↓reduceIte]
+      exact fuel _ (by omega)
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    let p := directEnd g pos
+    let limit := at_s g p
+    obtain ⟨next, ready⟩ := ih (i + 1) (addNodeIndex gi g pos) (edgeEnd g limit.toNat (p + 1))
+      (by rw [index_next more]; omega)
+    obtain ⟨scan, enough⟩ := edge_loop z (runNodes z (r + 1)) g limit.toNat i n 0 limit
+      (addNodeIndex gi g pos) (p + 1) rules (by simp)
+    rw [next] at scan enough
+    obtain ⟨cost, fuel⟩ := enough ready
+    constructor
+    · rw [runNodes, nodeIndex]
+      simp only [«open_$block_graph_index_1», «open_$block_graph_index_2», Id.run, pure,
+        more, decide_true, ↓reduceIte]
+      exact scan
+    · refine ⟨cost + nodeStride, ?_⟩
+      intro f large
+      rw [← Nat.sub_add_cancel (show nodeStride ≤ f by omega), nodeIndex]
+      simp only [«$block_graph_index_1$fuel», «$block_graph_index_2$fuel»,
+        more, decide_true, ↓reduceIte]
+      exact fuel _ (by omega)
+
+def indexed (z : IndexStops) (g : Words) : GraphIdx :=
+  open_graph_index («open_$block_graph_index_0» (runNodes z ((at_s g nodeCountField).toNat + 1))) g
+
+def emptyIndex : GraphIdx := ⟨#[], #[], #[], #[], #[], #[]⟩
+abbrev indexEntry : Nat := 2
+
+theorem emitted_index (z : IndexStops) (g : Words) :
+    indexed z g = nodeIndex g (at_s g ruleCountField) (at_s g nodeCountField).toNat graphStart emptyIndex ∧
+    Sufficient (fun f => «graph_index$fuel» f g) (indexed z g) := by
+  let nodes := at_s g nodeCountField
+  obtain ⟨run, cost, fuel⟩ := node_loop z g nodes.toNat 0 nodes emptyIndex graphStart
+    (at_s g ruleCountField) (by simp)
+  constructor
+  · exact run
+  · refine ⟨cost + indexEntry, ?_⟩
+    intro f large
+    rw [← Nat.sub_add_cancel (show indexEntry ≤ f by omega)]
+    simp only [«graph_index$fuel», «$block_graph_index_0$fuel»]
+    rw [show indexed z g = _ from run]
+    exact fuel _ (by omega)
+
+structure DefinitionId where
+  pkg : UInt64
+  item : UInt64
+
+inductive GraphEdge where
+  | call (callee : DefinitionId)
+  | handler (effect handler : DefinitionId)
+  | unresolved (note : UInt64)
+
+def GraphEdge.pack : GraphEdge → List UInt64
+  | .call c => [EDGE_CALL, c.pkg, c.item]
+  | .handler e h => [EDGE_HANDLER, e.pkg, e.item, h.pkg, h.item]
+  | .unresolved n => [EDGE_UNRESOLVED, n]
+
+structure RuleRow where
+  id : DefinitionId
+  direct : List UInt64
+
+structure NodeRow extends RuleRow where
+  edges : List GraphEdge
+
+def RuleRow.pack (r : RuleRow) : List UInt64 :=
+  r.id.pkg :: r.id.item :: r.direct.length.toUInt64 :: r.direct
+
+def NodeRow.pack (n : NodeRow) : List UInt64 :=
+  n.toRuleRow.pack ++ n.edges.length.toUInt64 :: n.edges.flatMap GraphEdge.pack
+
+def packGraph (nodes : List NodeRow) (rules : List RuleRow) : Words :=
+  (nodes.length.toUInt64 :: rules.length.toUInt64 ::
+    (nodes.flatMap NodeRow.pack ++ rules.flatMap RuleRow.pack)).toArray
+
+structure Segment (g : Words) (p : Nat) (data : List UInt64) : Prop where
+  fits : g.size < 2^64
+  read : ∃ pre post, g.toList = pre ++ data ++ post ∧ pre.length = p
+
+theorem segment_split {g : Words} {p : Nat} {xs ys : List UInt64} (h : Segment g p (xs ++ ys)) :
+    Segment g p xs ∧ Segment g (p + xs.length) ys := by
+  obtain ⟨pre, post, eq, len⟩ := h.read
+  exact ⟨⟨h.fits, pre, ys ++ post, by simp [eq, List.append_assoc], len⟩,
+    h.fits, pre ++ xs, post, by simp [eq, List.append_assoc], by simp [len]⟩
+
+theorem segment_bound {g : Words} {p : Nat} {xs : List UInt64} (h : Segment g p xs) :
+    p + xs.length < 2^64 := by
+  obtain ⟨pre, post, eq, len⟩ := h.read
+  have fits := h.fits
+  have size := congrArg List.length eq
+  simp only [Array.length_toList, List.length_append] at size
+  omega
+
+theorem segment_head {g : Words} {p : UInt64} {w : UInt64} {xs : List UInt64}
+    (h : Segment g p.toNat (w :: xs)) : at_s g p = w := by
+  obtain ⟨pre, post, eq, len⟩ := h.read
+  apply word_present
+  rw [← Array.getElem?_toList, eq, ← len, List.append_assoc, List.getElem?_append_right (by omega)]
+  simp
+
+theorem segment_tail {g : Words} {p : UInt64} {w : UInt64} {xs : List UInt64}
+    (h : Segment g p.toNat (w :: xs)) : Segment g (p + 1).toNat xs ∧ (p + 1).toNat = p.toNat + 1 := by
+  have bound := segment_bound h
+  simp only [List.length_cons] at bound
+  have next : (p + 1).toNat = p.toNat + 1 := by
+    rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega)]
+  exact ⟨next.symm ▸ (segment_split (xs := [w]) (ys := xs) h).2, next⟩
+
+theorem edge_offsets {g : Words} {p : UInt64} {es : List GraphEdge}
+    (h : Segment g p.toNat (es.flatMap GraphEdge.pack)) :
+    (edgeEnd g es.length p).toNat = p.toNat + (es.flatMap GraphEdge.pack).length ∧
+    es.length ≤ (es.flatMap GraphEdge.pack).length := by
+  induction es generalizing p with
+  | nil => simp [edgeEnd]
+  | cons e rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨first, tail⟩ := segment_split h
+    let width := if at_s g p = EDGE_CALL then callWidth else
+      if at_s g p = EDGE_HANDLER then handlerWidth else unresolvedWidth
+    have size : width.toNat = e.pack.length ∧ 1 ≤ e.pack.length := by
+      cases e <;> simp only [GraphEdge.pack] at first <;> unfold width <;>
+        rw [segment_head first] <;> simp [GraphEdge.pack, EDGE_CALL, EDGE_HANDLER, EDGE_UNRESOLVED,
+          callWidth, handlerWidth, unresolvedWidth]
+    have bound := segment_bound first
+    have next : (p + width).toNat = p.toNat + e.pack.length := by
+      rw [UInt64.toNat_add, size.1, Nat.mod_eq_of_lt bound]
+    rw [← next] at tail
+    obtain ⟨offset, count⟩ := ih tail
+    simp only [List.length_cons, edgeEnd, List.flatMap_cons, List.length_append]
+    constructor
+    · exact offset.trans (by omega)
+    · omega
+
+theorem direct_offsets {g : Words} {p : UInt64} {r : RuleRow}
+    (h : Segment g p.toNat r.pack) :
+    at_s g p = r.id.pkg ∧ at_s g (p + 1) = r.id.item ∧
+    p + definitionWidth = (p.toNat + definitionWidth.toNat).toUInt64 ∧
+    (directEnd g p).toNat = p.toNat + r.pack.length ∧ 1 ≤ r.pack.length := by
+  have bound := segment_bound h
+  have item := (segment_tail h).1
+  have nd := segment_head (segment_tail item).1
+  have addr : p + definitionWidth = (p.toNat + definitionWidth.toNat).toUInt64 := by
+    rw [← UInt64.toNat_inj, UInt64.toNat_add]
+    rfl
+  refine ⟨segment_head h, segment_head item, addr, ?_, ?_⟩
+  · dsimp only [directEnd]
+    rw [show p + definitionWidth = p + 1 + 1 by rw [UInt64.add_assoc]; rfl, nd]
+    simp only [RuleRow.pack, List.length_cons, UInt64.toNat_add, UInt64.toNat_one,
+      show r.direct.length.toUInt64.toNat = r.direct.length % 2^64 from rfl] at bound ⊢
+    omega
+  · simp [RuleRow.pack]
+
+def nodeEnd (g : Words) (p : UInt64) : UInt64 :=
+  let ne := directEnd g p
+  edgeEnd g (at_s g ne).toNat (ne + 1)
+
+theorem node_offsets {g : Words} {p : UInt64} {n : NodeRow}
+    (h : Segment g p.toNat n.pack) :
+    (nodeEnd g p).toNat = p.toNat + n.pack.length ∧ 1 ≤ n.pack.length := by
+  unfold NodeRow.pack at h
+  obtain ⟨row, edges⟩ := segment_split h
+  obtain ⟨_, _, _, nd, positive⟩ := direct_offsets row
+  rw [← nd] at edges
+  obtain ⟨es, step⟩ := segment_tail edges
+  obtain ⟨next, size⟩ := edge_offsets es
+  have bound := segment_bound es
+  have exactSize : n.edges.length.toUInt64.toNat = n.edges.length :=
+    Nat.mod_eq_of_lt (show n.edges.length < 2^64 by omega)
+  simp only [nodeEnd, segment_head edges, exactSize, next, NodeRow.pack, List.length_append, List.length_cons]
+  omega
+
+def bodyOffsets {α : Type} (pack : α → List UInt64) : Nat → List α → List UInt64
+  | _, [] => []
+  | p, a :: rest =>
+    (p + definitionWidth.toNat).toUInt64 :: bodyOffsets pack (p + (pack a).length) rest
+
+def withRules (gi : GraphIdx) (p : Nat) (rules : List RuleRow) : GraphIdx :=
+  { gi with
+    rule_pkg := gi.rule_pkg ++ (rules.map (·.id.pkg)).toArray
+    rule_item := gi.rule_item ++ (rules.map (·.id.item)).toArray
+    rule_pos := gi.rule_pos ++ (bodyOffsets RuleRow.pack p rules).toArray }
+
+def withNodes (gi : GraphIdx) (p : Nat) (nodes : List NodeRow) : GraphIdx :=
+  { gi with
+    node_pkg := gi.node_pkg ++ (nodes.map (·.id.pkg)).toArray
+    node_item := gi.node_item ++ (nodes.map (·.id.item)).toArray
+    node_pos := gi.node_pos ++ (bodyOffsets NodeRow.pack p nodes).toArray }
+
+theorem packed_rules {g : Words} {p : UInt64} {rules : List RuleRow}
+    (h : Segment g p.toNat (rules.flatMap RuleRow.pack)) (gi : GraphIdx) :
+    ruleIndex g rules.length p gi = withRules gi p.toNat rules ∧
+    rules.length ≤ (rules.flatMap RuleRow.pack).length := by
+  induction rules generalizing p gi with
+  | nil => simp [ruleIndex, withRules, bodyOffsets]
+  | cons r rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨first, tail⟩ := segment_split h
+    obtain ⟨pkg, item, addr, nd, pos⟩ := direct_offsets first
+    rw [← nd] at tail
+    obtain ⟨next, size⟩ := ih tail (addRuleIndex gi g p)
+    simp only [List.length_cons, ruleIndex, next, List.flatMap_cons, List.length_append]
+    constructor
+    · simp only [withRules, addRuleIndex, nd, bodyOffsets, pkg, item, addr, List.map_cons,
+        Array.push_eq_append, Array.append_assoc, ← List.toArray_cons]
+    · omega
+
+theorem packed_nodes {g : Words} {p : UInt64} {nodes : List NodeRow}
+    (h : Segment g p.toNat (nodes.flatMap NodeRow.pack)) (gi : GraphIdx) (rules : UInt64) :
+    ∃ q : UInt64, q.toNat = p.toNat + (nodes.flatMap NodeRow.pack).length ∧
+      nodeIndex g rules nodes.length p gi = ruleIndex g rules.toNat q (withNodes gi p.toNat nodes) ∧
+      nodes.length ≤ (nodes.flatMap NodeRow.pack).length := by
+  induction nodes generalizing p gi with
+  | nil => exact ⟨p, by simp, by simp [nodeIndex, withNodes, bodyOffsets], by simp⟩
+  | cons n rest ih =>
+    simp only [List.flatMap_cons] at h
+    obtain ⟨first, tail⟩ := segment_split h
+    obtain ⟨ne, pos⟩ := node_offsets first
+    unfold NodeRow.pack at first
+    obtain ⟨pkg, item, addr, _, _⟩ := direct_offsets (segment_split first).1
+    rw [← ne] at tail
+    obtain ⟨q, offset, next, size⟩ := ih tail (addNodeIndex gi g p)
+    simp only [List.length_cons, nodeIndex, List.flatMap_cons, List.length_append]
+    refine ⟨q, by omega, ?_, by omega⟩
+    apply next.trans
+    simp only [withNodes, addNodeIndex, ne, bodyOffsets, pkg, item, addr, List.map_cons,
+      Array.push_eq_append, Array.append_assoc, ← List.toArray_cons]
+
+def graphColumns (nodes : List NodeRow) (rules : List RuleRow) : GraphIdx :=
+  withRules (withNodes emptyIndex graphStart.toNat nodes)
+    (graphStart.toNat + (nodes.flatMap NodeRow.pack).length) rules
+
+theorem packed_index (z : IndexStops) (nodes : List NodeRow) (rules : List RuleRow)
+    (fits : (packGraph nodes rules).size < 2^64) :
+    indexed z (packGraph nodes rules) = graphColumns nodes rules := by
+  let g := packGraph nodes rules
+  have table : Segment g nodeCountField.toNat (nodes.length.toUInt64 :: rules.length.toUInt64 ::
+      (nodes.flatMap NodeRow.pack ++ rules.flatMap RuleRow.pack)) :=
+    ⟨fits, [], [], by simp [g, packGraph], rfl⟩
+  have row : Segment g graphStart.toNat (nodes.flatMap NodeRow.pack ++ rules.flatMap RuleRow.pack) :=
+    (segment_tail (segment_tail table).1).1
+  obtain ⟨ns, rs⟩ := segment_split row
+  obtain ⟨q, offset, run, bound⟩ := packed_nodes ns emptyIndex (at_s g ruleCountField)
+  rw [← offset] at rs
+  obtain ⟨finish, size⟩ := packed_rules rs (withNodes emptyIndex graphStart.toNat nodes)
+  have smallN := segment_bound ns
+  have smallR := segment_bound rs
+  have countN : (at_s g nodeCountField).toNat = nodes.length := by
+    rw [segment_head table]
+    exact Nat.mod_eq_of_lt (show nodes.length < 2^64 by omega)
+  have countR : (at_s g ruleCountField).toNat = rules.length := by
+    rw [show at_s g ruleCountField = _ from segment_head (segment_tail table).1]
+    exact Nat.mod_eq_of_lt (show rules.length < 2^64 by omega)
+  rw [show indexed z g = _ from (emitted_index z g).1, countN, run, countR, finish, offset]
+  rfl
+
+theorem indexed_gate {t : AuthorityTable} {x : Words} {rows : Array ExpansionRow} {ops : List UInt64}
+    (tab : ExpansionTable x rows) (table : OperationTable x ops)
+    (z : GateStops) (stops : IndexStops) (requirements : GraphLookup)
+    (nodes : List NodeRow) (rules : List RuleRow)
+    (fits : (packGraph nodes rules).size < 2^64) :
+    let graph : GraphCalls := ⟨fun _ => graphColumns nodes rules, requirements⟩
+    let g := packGraph nodes rules
+    (∀ row ∈ ops, wd x (row + originCount) ≠ 0 → ∀ s, LookupReady graph g x row s) →
+    ValidResponses t rows graph g x ops →
+    Sufficient (fun f => «fg_gate$fuel» f g x) (runGate z graph g x) ∧
+    GateTrace t rows graph g x ops 0 initialScratch (stampRows rows.toList 0 #[]) (runGate z graph g x) := by
+  intro graph g lookup valid
+  apply emitted_gate tab table z graph g _ lookup valid
+  have index := (emitted_index stops (packGraph nodes rules)).2
+  rw [packed_index stops nodes rules fits] at index
+  exact index
 
 end Vesper.ForgeCorrespondence

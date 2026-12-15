@@ -160,6 +160,9 @@ _WIRE_FIELDS = [
     "GATE_EXPANSIONS", "GATE_EXPANSION_BASE", "PATH_STEP_WORDS",
 ]
 _WIRE_REJECTION = "REC_EXCEEDS"
+_WIRE_GATE_FIELDS = ["REQ_CODE", "GATE_OPS", "GATE_OP_BASE"]
+_WIRE_GATE_TAGS = ["REQ_OK", "REC_SOURCE", "REC_FAULT", "REC_AUDIT"]
+_WIRE_EDGE_TAGS = ["EDGE_CALL", "EDGE_HANDLER", "EDGE_UNRESOLVED"]
 _WIRE_TAGS = [
     "GRANT_EXACT", "GRANT_ANY_ARGUMENTS", "REC_MISSING_POLICY", "REC_MISSING_CEILING",
     "REC_STAMP", _WIRE_REJECTION, "DENIAL_MACRO_EMITS",
@@ -242,6 +245,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/LookupFold.lean",
         "packages/vesper-egraph/proofs/LookupToken.lean",
         "packages/vesper-egraph/proofs/LookupBoundary.lean",
+        "packages/vesper-egraph/proofs/LookupLexer.lean",
         "packages/vesper-egraph/proofs/ArenaChecked.lean",
         "packages/vesper-egraph/proofs/ArenaWindow.lean",
         "packages/vesper-egraph/proofs/ArenaBounds.lean",
@@ -409,11 +413,53 @@ _ARENA_MATCH = "packages/vesper-optimize/src/arena_match.ves"
 _ARENA_SPECIALIZE = "packages/vesper-optimize/src/tail_arena.ves"
 _ARENA_SOLVER = "packages/vesper-egraph/src/tail_arena.ves"
 _ARENA_EXTRACTOR = "packages/vesper-egraph/src/extract.ves"
-_SPEC_PLANS = "specialize_plans"
+_SPEC_PLANS = "specialize_tail_arenas"
 _PLAN_CHECK = "checked_proposal"
 _PLAN_CHECK_DECL = "Vesper." + _PLAN_CHECK
 _ARENA_STORAGE = "packages/vesper-optimize/src/arena_storage.ves"
 _ARENA_INPUT = "packages/vesper-optimize/src/input.ves"
+
+_LOOKUP_IDS = "arena_operator_ids"
+# Lift the two external dependencies over the production call sites. The
+# extracted traversal takes an arbitrary request function. Its actual argument
+# is the emitted proposal dispatcher bound to the caller's ArenaPlans value.
+# Reject any new use of the environment before lifting it.
+_ARENA_SEARCH = "search_arena"
+_ARENA_FUSION = "fuse_tail_arena"
+_ARENA_CHOICE = "proposal"
+_ARENA_STRATEGY = "ArenaPlans"
+_ARENA_PARAMETER = "in propose: " + _ARENA_STRATEGY
+_ARENA_SEARCH_ARG = "in " + _ARENA_SEARCH + ": fn(in ArenaRequest, in ArenaBump) -> Option[Extracted]"
+_ARENA_LOOKUP_ARG = "in " + _LOOKUP_IDS + ": fn(in Interner) -> Option[(u32, u32)]"
+
+def _arena_bind(text, old, new):
+    _require(text.count(old) == 1, "Expected one arena binding for " + old)
+    return text.replace(old, new)
+
+def _arena_imports(selector, driver, solver):
+    dispatch = _checker_piece(selector, "pub copy enum " + _ARENA_STRATEGY, "// Proposals have")
+    traversal = "// Proposals have" + selector.split("// Proposals have")[-1]
+    _require(traversal.count(_ARENA_PARAMETER) == 2 and driver.count(_ARENA_PARAMETER) == 2,
+             "Expected four proposal parameters")
+    _require(traversal.count("propose") == 4 and driver.count("propose") == 4,
+             "Unexpected use of the arena proposal environment")
+    _require(driver.count(_LOOKUP_IDS) == 1 and _LOOKUP_IDS + "(in a.names)" in driver,
+             "The arena lookup must use the input AST interner")
+    _require(solver.count(_ARENA_SEARCH) == 1 and _ARENA_SEARCH + "(in request, in candidate)" in solver,
+             "The solver must receive the checked candidate")
+    # The declarations and all argument expressions at both imports are
+    # preserved. Only the binding for each imported name is introduced.
+    solver = _arena_bind(solver, "in request: ArenaRequest)", "in request: ArenaRequest, " + _ARENA_SEARCH_ARG + ")")
+    dispatch = _arena_bind(dispatch, "request: ArenaRequest)", "request: ArenaRequest, " + _ARENA_SEARCH_ARG + ")")
+    dispatch = _arena_bind(dispatch, _ARENA_FUSION + "(in request)", _ARENA_FUSION + "(in request, in " + _ARENA_SEARCH + ")")
+    traversal = _arena_bind(traversal, _ARENA_CHOICE + "(in propose, r)", "propose(r)")
+    driver = _arena_bind(driver, "in codes: ChunkSeq[u64],", "in codes: ChunkSeq[u64], " + _ARENA_LOOKUP_ARG + ",")
+    driver = _arena_bind(driver, "in codes: ChunkSeq[u64])", "in codes: ChunkSeq[u64], " + _ARENA_LOOKUP_ARG + ", " + _ARENA_SEARCH_ARG + ")")
+    mode = "in " + _ARENA_STRATEGY + "::Search"
+    closure = "in |request| " + _ARENA_CHOICE + "(" + mode + ", request, in " + _ARENA_SEARCH + ")"
+    driver = _arena_bind(driver, "in codes, " + mode, "in codes, in " + _LOOKUP_IDS + ", " + closure)
+    callback = "in propose: fn(ArenaRequest) -> Option[ArenaBump]"
+    return [solver, dispatch, traversal.replace(_ARENA_PARAMETER, callback), driver.replace(_ARENA_PARAMETER, callback)]
 
 def _arena_input(ctx, root, artifacts):
     storage = ctx.std.fs.read_to_string(root + "/" + _ARENA_STORAGE)
@@ -451,6 +497,7 @@ use self::input::{TypeRow, type_code};
     selector = ctx.std.fs.read_to_string(root + "/" + _ARENA_MATCH)
     selector_imports = """use @vesper/ast::{Ast, ExprNode, Lit, ListRef};
 use @vesper-std/intern::{Interner};
+use @vesper/egraph::tail_arena::{fuse_tail_arena};
 use @vesper/egraph::arena::{
     ArenaBump, ArenaCall, ArenaClause, ArenaDecl, ArenaEffect, ArenaRead, ArenaRequest, ArenaSites,
     ArenaSyntax, arena_operators, arena_request, arena_pattern_result, RETURN_AND_OPERATION,
@@ -464,7 +511,7 @@ use self::arena_storage::{
 use self::input::{TypeRow, type_code};
 """
     _require(selector.startswith(selector_imports), "Unexpected AST selector dependencies")
-    parts.append(selector[len(selector_imports):])
+    parts.append(_checker_piece(selector, "// Direct reads", "pub copy enum " + _ARENA_STRATEGY))
     declarations = ctx.std.fs.read_to_string(root + "/" + _AST_ROWS).splitlines()
     for tag in [
         "ABSENT_CHILD", "EX_BINARY", "EX_BLOCK", "EX_CALL", "EX_FIELD", "EX_IF", "EX_NAME",
@@ -474,13 +521,23 @@ use self::input::{TypeRow, type_code};
         _require(len(matches) == 1, "Expected a single AST tag " + tag)
         parts.append(matches[0])
     specialize = ctx.std.fs.read_to_string(root + "/" + _ARENA_SPECIALIZE)
-    hook = "pub fn " + _SPEC_PLANS + "("
-    parts.append(_checker_piece(specialize, "const FUNCTION_ITEM:", hook))
+    driver = _checker_piece(specialize, "const FUNCTION_ITEM:", "pub fn arena_tags(")
     extractor = ctx.std.fs.read_to_string(root + "/" + _ARENA_EXTRACTOR)
     solver = ctx.std.fs.read_to_string(root + "/" + _ARENA_SOLVER)
     parts.append(_checker_piece(extractor, "pub struct Extracted {", "fn node_cost("))
-    parts.append(_checker_piece(solver, "pub fn " + _PLAN_CHECK + "(", "pub fn search_arena("))
-    parts.append(_checker_piece(specialize, hook, "pub fn arena_tags("))
+    parts.append(_checker_piece(solver, "pub fn checked_candidate(", "pub fn " + _ARENA_SEARCH + "("))
+    fusion = "pub fn " + _ARENA_FUSION + "("
+    _require(solver.count(fusion) == 1, "Expected one tail solver entry")
+    solver = fusion + solver.partition(fusion)[2]
+    for args in [
+        (selector.replace("proposal(in propose, r)", "proposal(in propose, other)"), driver, solver),
+        (selector, driver.replace("in a.names", "in other.names"), solver),
+        (selector, driver.replace("::Search", "::Supplied(None)"), solver),
+        (selector, driver, solver.replace("in candidate)", "in other)")),
+    ]:
+        error, _ = catch(_arena_imports, *args)
+        _require(error != None, "Accepted a changed arena binding")
+    parts.extend(_arena_imports(selector, driver, solver))
     unit = "ArenaStorage.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
@@ -674,21 +731,23 @@ _ARENA_SIMPLE_BLOCKS = [
 
 _BLOCK_ABBREV = "abbrev «$block_"
 
-def _open_blocks(executable, successors, simple, entries, signature):
+def _open_blocks(executable, successors, simple, entries, signature, callees = {}):
     # Reuse every emitted binder, result type and right-hand side verbatim.
     # Give only the outgoing block names fresh continuation parameters.
     # These equations are separate from verify's unmodified proof module.
     signatures = {}
     equations = {}
+    targets = successors.keys() + callees.keys()
+    _require(len(targets) == len({target: True for target in targets}), "Duplicate executable CFG target")
     for line in executable.splitlines():
         nullary = line.startswith(_BLOCK_ABBREV)
         modifier, found, definition = line.partition("abbrev «" if nullary else "def «")
         if not found:
             continue
         name, close, equation = definition.partition("»")
-        if name not in successors:
+        if name not in targets:
             continue
-        _require(close and name not in equations, "Duplicate or malformed executable block " + name)
+        _require(close and name not in signatures, "Duplicate or malformed executable block " + name)
         expected_modifier = "@[simp] " if name in simple else "  partial "
         if name in entries or nullary:
             expected_modifier = ""
@@ -707,21 +766,29 @@ def _open_blocks(executable, successors, simple, entries, signature):
         labels = []
         for param in ([] if nullary else live[len(" («"):].split(") («")):
             label, delim, ty = param.partition("» : ")
-            _require(delim and label and ty and label not in labels and label not in successors,
+            _require(delim and label and ty and label not in labels and label not in targets,
                      "Unexpected executable block parameter in " + name)
             labels.append(label)
             types.append(ty)
         live_types, answer = signature(name)
         _require(types == live_types and output == answer, "Unexpected executable signature for " + name)
+        signatures[name] = " → ".join(types + [output])
+        # A separately extracted callee is bound by its actual signature.
+        # Its result is an explicit hypothesis of the enclosing theorem.
+        if name in callees:
+            formals, actuals = callees[name]
+            expected = "(«$block_" + name + "_0» " + " ".join(["«" + arg + "»" for arg in actuals]) + ")"
+            _require(name in entries and labels == formals and body == expected, "Unexpected callee entry " + name)
+            continue
         # A nested loop calls the other loop's entry by name. It is
         # checked below alongside the direct block successors.
         direct = [target for target in successors[name] if target not in entries]
         _require(body.count("«$block_") == len(direct), "Unexpected edge count for " + name)
-        for target in successors:
+        for target in targets:
             expected = len([edge for edge in successors[name] if edge == target])
             _require(body.count("«" + target + "»") == expected, "Unexpected arena CFG successor in " + name)
-        signatures[name] = " → ".join(types + [output])
         equations[name] = equation
+    _require(sorted(signatures.keys()) == sorted(targets), "Missing executable CFG signature")
     _require(sorted(equations.keys()) == sorted(successors.keys()), "Incomplete executable CFG")
     lines = ["namespace Vesper.TableEquations"]
     for name, edges in successors.items():
@@ -739,13 +806,17 @@ def _open_blocks(executable, successors, simple, entries, signature):
     return "\n".join(lines + ["end Vesper.TableEquations", ""])
 
 def _arena_signature(name):
-    if name in [_SPEC_PLANS, _PLAN_INIT]:
+    if name == _PLAN_INIT:
+        return [_PASS_AST, _SPEC_LOOKUP, _TABLE_WORDS_TYPE, _PLAN_SEARCH], _SPEC_OUTPUT
+    if name == _SPEC_PLANS:
         return [_PASS_AST, _TABLE_WORDS_TYPE, _SPEC_LOOKUP, _PLAN_SEARCH], _SPEC_OUTPUT
     if name == _PLAN_LAMBDA:
         return [_PLAN_SEARCH, _PLAN_REQUEST], _PLAN_RESULT
     if name == _PLAN_BODY:
         return [_PLAN_REQUEST, _PLAN_SEARCH], _PLAN_RESULT
-    if name in [_SPEC_CHECKED, _SPEC_CHECK_INIT]:
+    if name == _SPEC_CHECK_INIT:
+        return [_PASS_AST, _SPEC_LOOKUP, _TABLE_WORDS_TYPE, _PASS_PROPOSE], _SPEC_OUTPUT
+    if name == _SPEC_CHECKED:
         return [_PASS_AST, _TABLE_WORDS_TYPE, _SPEC_LOOKUP, _PASS_PROPOSE], _SPEC_OUTPUT
     if name in _SPEC_CHECK_BLOCKS:
         args = [_TABLE_ROWS_TYPE, _PASS_AST]
@@ -1379,7 +1450,6 @@ def _checker_proof_report(report, executable):
     return proof
 
 _LOOKUP_REPORT = "OperatorLookup.report"
-_LOOKUP_IDS = "arena_operator_ids"
 _LOOKUP_VIEW = "Interner::lookup_view"
 _LOOKUP_RANGE = "Interner::range"
 _LOOKUP_ENTRIES = {
@@ -1631,6 +1701,12 @@ _TOKEN_TOTAL = [
     "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or",
     _TOKEN_INPUT, "inc", "w32", "u32_at", "narrow", "w", "k_le", "k_wrap_add", "k_wrap_add_eq",
     "k_eof", "push_token", "token_start", "token_count", "token_kind", "token_end", "token_sym", "token_word",
+    "add", "field", "byte_info", "byte_of", "named_kind", "punct", "punctuation",
+    "k_cast_widen", "k_sat_add", "k_sat_sub", "k_sat_mul", "k_shl_eq", "k_shr_eq",
+    "k_wrap_mul", "k_wrap_mul_eq", "k_wrap_shl", "k_wrap_shr", "k_wrap_sub", "k_wrap_sub_eq",
+    "const$ASCII_EQUALS", "const$BYTE_INFO", "const$NAMED_KIND_BITS",
+    "const$PUNCTUATION_CLASS", "const$THIRD_BYTE", "const$THREE_BYTE_PUNCT", "const$TILDE_BYTE_INFO",
+    "const$TWO_BYTE_PUNCT",
 ]
 _TOKEN_REGIONS = [("T", "J", [("T0", "J"), ("T", "T0")])]
 _ALL_INDEX_REGIONS = _INDEX_REGIONS + _FOLD_REGIONS + _TOKEN_REGIONS
@@ -1665,15 +1741,20 @@ def _lookup_input(ctx, root, artifacts):
         _checker_piece(lower, "pub fn " + _FOLD_ENTRY + "(", "const INTEGER_LITERAL_PREFIX"),
         _checker_piece(lower, "pub fn " + _FOLD_SPELLING + "(", "pub fn fold_boolean_op("),
         _checker_piece(front, "pub struct Tokens", "// Diagnostics, in order."),
-        _checker_piece(util, "pub fn inc(", "pub fn add("),
+        _checker_piece(util, "pub fn inc(", "pub fn max64("),
         _checker_piece(util, "pub fn narrow(", "pub fn byte("),
         at,
         _checker_piece(util, "pub fn w32(", "// Appends the decimal digits"),
         _checker_piece(lower, "pub fn w(", "pub fn u32_at("),
         _checker_piece(kinds, "pub fn k_le(", "pub fn k_gt("),
         _checker_piece(kinds, "pub fn k_eof(", "pub fn k_dollar("),
-        _checker_piece(kinds, "pub fn k_wrap_add(", "pub fn k_wrap_sub("),
-        _checker_piece(kinds, "pub fn k_wrap_add_eq(", "pub fn k_wrap_sub_eq("),
+        _checker_piece(kinds, "pub fn k_shl_eq(", "pub fn k_bom("),
+        _checker_piece(kinds, "pub fn k_wrap_add(", "pub fn k_cast_wrap("),
+        _checker_piece(kinds, "pub fn k_sat_add(", "pub fn k_cast_saturating("),
+        _checker_piece(kinds, "pub fn k_wrap_add_eq(", "pub fn kind_name("),
+        _checker_piece(lex, "const ASCII_EQUALS:", "const LOWER_BYTE_CLASS:"),
+        _checker_piece(lex, "const TILDE_BYTE_INFO:", "// `.`, `..`"),
+        _checker_piece(lex, "fn named_kind(", "fn lex_tokens("),
         _checker_piece(lex, "fn push_token(", "// The hash of the identifier"),
         _checker_piece(lower, "copy enum TokenName", "fn intern_text("),
     ]
@@ -1773,6 +1854,8 @@ def _lookup_module(executable, report):
         payload.replace(_LOOKUP_IDS + _ARENA_FUEL, "other"),
         payload.replace(_TOKEN_REG + _ARENA_FUEL, "other"),
         payload.replace(_TOKEN_INPUT + ": total", _TOKEN_INPUT + ": partial"),
+        payload.replace("byte_info: total", "byte_info: partial"),
+        payload.replace("punctuation: total", "punctuation: partial"),
         payload.replace(_FOLD_ENTRY + _ARENA_FUEL, "other"),
         payload.replace(_FOLD_SPELLING + ": total", _FOLD_SPELLING + ": partial"),
         payload.replace(_INSERT_ENTRIES["J"] + _ARENA_FUEL, "other"),
@@ -1782,7 +1865,12 @@ def _lookup_module(executable, report):
         _require(error != None, "Accepted altered lookup report")
     header = "import «Std»\n"
     _require(proof.startswith(header), "Unexpected lookup import")
-    return "\n".join(["namespace Lookup", proof[len(header):], equations, "end Lookup", ""])
+    # The generated lexer table is a 256-element nested product. Its
+    # indexed access contains one branch for each product projection.
+    return "\n".join([
+        "namespace Lookup", "set_option maxRecDepth 4096", "set_option maxHeartbeats 2000000",
+        proof[len(header):], equations, "end Lookup", "",
+    ])
 
 def _lookup_extraction(ctx, root, artifacts, tool, prefix):
     source = _lookup_input(ctx, root, artifacts)
@@ -2228,14 +2316,174 @@ def _key_arguments(name):
         return pair + pair + [words, word]
     return pair + [word, words, word]
 
+_FG_GATE = "fg_gate"
+_GATE = "gate"
+_OPERATION = "operation"
+_GRAPH_INDEX = "graph_index"
+_GRAPH_LOOKUP = "requirements_in"
+_GRAPH_REQUIREMENTS = "requirements"
+_GRAPH_CALLEES = {
+    _GRAPH_LOOKUP: (
+        ["g", "gi", "b", "op_kind", "op_a", "op_b", "op_c", "op_d"],
+        ["b", "g", "gi", "op_a", "op_b", "op_c", "op_d", "op_kind"],
+    ),
+}
+_GRAPH_FIND_BLOCKS = list(range(10)) + [11]
+_GRAPH_BLOCKS = {
+    "add_req": list(range(7)) + list(range(8, 13)),
+    "add_rule": [0, 1, 2, 3, 5, 6, 7, 8],
+    "build_path": range(6),
+    "find_node": _GRAPH_FIND_BLOCKS,
+    "find_rule": _GRAPH_FIND_BLOCKS,
+    "find_visited": _GRAPH_FIND_BLOCKS,
+    "push_path": range(5),
+    _GRAPH_REQUIREMENTS: [0],
+    _GRAPH_LOOKUP: [i for i in range(52) if i not in [4, 11, 17, 21, 38, 39]],
+    "reverse": range(5),
+}
+_INDEX_BLOCK = "$block_" + _GRAPH_INDEX + "_"
+_INDEX_INIT = _INDEX_BLOCK + "0"
+_INDEX_NODE = _INDEX_BLOCK + "1"
+_INDEX_READ = _INDEX_BLOCK + "2"
+_INDEX_RULES = _INDEX_BLOCK + "3"
+_INDEX_EDGE = _INDEX_BLOCK + "4"
+_INDEX_TAG = _INDEX_BLOCK + "5"
+_INDEX_NEXT = _INDEX_BLOCK + "6"
+_INDEX_CALL = _INDEX_BLOCK + "7"
+_INDEX_KIND = _INDEX_BLOCK + "8"
+_INDEX_FINISH = _INDEX_BLOCK + "9"
+_INDEX_HANDLER = _INDEX_BLOCK + "10"
+_INDEX_UNKNOWN = _INDEX_BLOCK + "11"
+_INDEX_JOIN = _INDEX_BLOCK + "12"
+_INDEX_SKIP = _INDEX_BLOCK + "13"
+_INDEX_ADVANCE = _INDEX_BLOCK + "14"
+_INDEX_RULE = _INDEX_BLOCK + "15"
+_INDEX_STORE = _INDEX_BLOCK + "16"
+_INDEX_DONE = _INDEX_BLOCK + "17"
+_INDEX_MORE = _INDEX_BLOCK + "18"
+_INDEX_SUCCESSORS = {
+    _GRAPH_INDEX: [_INDEX_INIT],
+    _INDEX_INIT: [_INDEX_NODE],
+    _INDEX_NODE: [_INDEX_READ, _INDEX_RULES],
+    _INDEX_READ: [_INDEX_EDGE],
+    _INDEX_RULES: [_INDEX_RULE],
+    _INDEX_EDGE: [_INDEX_TAG, _INDEX_NEXT],
+    _INDEX_TAG: [_INDEX_CALL, _INDEX_KIND],
+    _INDEX_NEXT: [_INDEX_ADVANCE],
+    _INDEX_CALL: [_INDEX_FINISH],
+    _INDEX_KIND: [_INDEX_HANDLER, _INDEX_UNKNOWN],
+    _INDEX_FINISH: [_INDEX_SKIP],
+    _INDEX_HANDLER: [_INDEX_JOIN],
+    _INDEX_UNKNOWN: [_INDEX_JOIN],
+    _INDEX_JOIN: [_INDEX_FINISH],
+    _INDEX_SKIP: [_INDEX_EDGE],
+    _INDEX_ADVANCE: [_INDEX_NODE],
+    _INDEX_RULE: [_INDEX_STORE, _INDEX_DONE],
+    _INDEX_STORE: [_INDEX_MORE],
+    _INDEX_DONE: [],
+    _INDEX_MORE: [_INDEX_RULE],
+}
+_FG_ENTRY = "$block_" + _FG_GATE + "_0"
+_GATE_BLOCK = "$block_" + _GATE + "_"
+_GATE_INIT = _GATE_BLOCK + "0"
+_GATE_TEST = _GATE_BLOCK + "1"
+_GATE_CHECK = _GATE_BLOCK + "2"
+_GATE_DONE = _GATE_BLOCK + "3"
+_GATE_NEXT = _GATE_BLOCK + "4"
+_OP_BLOCK = "$block_" + _OPERATION + "_"
+_OP_INIT = _OP_BLOCK + "0"
+_OP_SOURCE = _OP_BLOCK + "1"
+_OP_BEGIN = _OP_BLOCK + "2"
+_OP_REQUIREMENTS = _OP_BLOCK + "3"
+_OP_FAULT = _OP_BLOCK + "5"
+_OP_SUCCESS = _OP_BLOCK + "6"
+_OP_DISPATCH = _OP_BLOCK + "7"
+_OP_AUDIT = _OP_BLOCK + "9"
+_OP_APPEND = _OP_BLOCK + "10"
+_OP_DONE = _OP_BLOCK + "11"
+_OP_NEXT = _OP_BLOCK + "12"
+_GATE_SUCCESSORS = {
+    _FG_GATE: [_FG_ENTRY],
+    _FG_ENTRY: [_GATE],
+    _GATE: [_GATE_INIT],
+    _GATE_INIT: [_STAMPS, _GRAPH_INDEX, _GATE_TEST],
+    _GATE_TEST: [_GATE_CHECK, _GATE_DONE],
+    _GATE_CHECK: [_OPERATION, _GATE_NEXT],
+    _GATE_DONE: [],
+    _GATE_NEXT: [_GATE_TEST],
+    _OPERATION: [_OP_INIT],
+    _OP_INIT: [_OP_SOURCE, _OP_BEGIN],
+    _OP_SOURCE: [],
+    _OP_BEGIN: [_OP_REQUIREMENTS],
+    _OP_REQUIREMENTS: [_GRAPH_LOOKUP, _OP_FAULT, _OP_SUCCESS],
+    _OP_FAULT: [],
+    _OP_SUCCESS: [_OP_DISPATCH],
+    _OP_DISPATCH: [_KEYS, _RECORD_ORDER, _DISPATCH, _OP_AUDIT],
+    _OP_AUDIT: [_OP_APPEND, _OP_DONE],
+    _OP_APPEND: [_OP_NEXT],
+    _OP_DONE: [],
+    _OP_NEXT: [_OP_AUDIT],
+}
+
+def _gate_signature(name):
+    words = _TABLE_WORDS_TYPE
+    word = _TABLE_WORD
+    graph = "«GraphIdx»"
+    bfs = "«Bfs»"
+    state = "«Scratch»"
+    result = "(" + " × ".join([_LOAN_UNIT, state, words]) + ")"
+    if name in [_GRAPH_INDEX, _INDEX_INIT]:
+        return [words], graph
+    if name == _INDEX_DONE:
+        return [graph], graph
+    if name in [_INDEX_RULE, _INDEX_STORE, _INDEX_MORE]:
+        return [word, word, graph, word, words], graph
+    if name == _INDEX_RULES:
+        return [graph, word, word, words], graph
+    if name in [_INDEX_NODE, _INDEX_READ, _INDEX_NEXT, _INDEX_ADVANCE]:
+        return [word, word, graph, word, word, words], graph
+    if name in _INDEX_SUCCESSORS:
+        edge = [word, word, word, word, graph, word, word]
+        return edge + ([word] if name == _INDEX_KIND else []) + [words], graph
+    if name == _GRAPH_LOOKUP:
+        return [words, graph, bfs, word, word, word, word, word], "(" + words + " × " + bfs + ")"
+    if name in [_FG_GATE, _FG_ENTRY, _GATE, _GATE_INIT]:
+        return [words, words], words
+    if name == _GATE_DONE:
+        return [words], words
+    if name in [_GATE_TEST, _GATE_CHECK, _GATE_NEXT]:
+        return [word, word, state, words, word, graph, words, words], words
+    if name == _OPERATION:
+        return [words, graph, words, word, word, state, words], result
+    if name == _OP_INIT:
+        return [words, graph, word, words, word, state, words], result
+    if name == _OP_SOURCE:
+        return [word, words, state], result
+    if name in [_OP_BEGIN, _OP_REQUIREMENTS]:
+        return [word, words, graph, word, words, word, state, words], result
+    if name == _OP_FAULT:
+        return [words, word, words, state], result
+    if name in [_OP_SUCCESS, _OP_DISPATCH]:
+        return [words, word, word, words, word, state, words], result
+    if name == _OP_DONE:
+        return [words, state], result
+    if name in [_OP_AUDIT, _OP_APPEND, _OP_NEXT]:
+        return [word, word, words, state], result
+    fail("Unknown Forge gate block " + name)
+
 _FORGE_SUCCESSORS = (
     _GRANT_SUCCESSORS | _CHAIN_SUCCESSORS | _REQ_SUCCESSORS | _STAMP_SUCCESSORS |
-    _ORDER_SUCCESSORS | _DISPATCH_SUCCESSORS | _KEY_SUCCESSORS
+    _ORDER_SUCCESSORS | _DISPATCH_SUCCESSORS | _KEY_SUCCESSORS | _GATE_SUCCESSORS | _INDEX_SUCCESSORS
 )
-_FORGE_ENTRIES = [_CHAIN, _REQUIREMENT, _KEYS, _DISPATCH, _PERMITTED, _RECORD_ORDER, _SET_INSERT, _STAMPS]
+_FORGE_ENTRIES = sorted([
+    _CHAIN, _REQUIREMENT, _KEYS, _DISPATCH, _PERMITTED, _RECORD_ORDER, _SET_INSERT, _STAMPS,
+    _FG_GATE, _GATE, _OPERATION, _GRAPH_INDEX,
+] + _GRAPH_BLOCKS.keys())
 _CHAIN_RESULT = "(" + _LOAN_UNIT + " × " + _TABLE_WORDS_TYPE + ")"
 
 def _forge_signature(name):
+    if name in _GATE_SUCCESSORS or name in _GRAPH_CALLEES or name in _INDEX_SUCCESSORS:
+        return _gate_signature(name)
     if name in _KEY_SUCCESSORS:
         return _key_arguments(name), _CHAIN_RESULT
     if name in _DISPATCH_SUCCESSORS:
@@ -2265,14 +2513,20 @@ def _open_forge_blocks(executable):
         _KEY_INIT, _KEY_EXIT, _INSERT_INIT, _INSERT_PUSH, _INSERT_FRONT, _INSERT_FOUND,
         _INSERT_PLACE, _INSERT_WRITE, _INSERT_STOP,
     ]
-    return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature)
+    simple += [
+        _FG_ENTRY, _GATE_INIT, _GATE_DONE, _OP_INIT, _OP_SOURCE, _OP_BEGIN,
+        _OP_REQUIREMENTS, _OP_FAULT, _OP_SUCCESS, _OP_DISPATCH, _OP_DONE,
+        _INDEX_INIT, _INDEX_RULES, _INDEX_DONE,
+    ]
+    return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature, _GRAPH_CALLEES)
 
 def _forge_wire(source):
     # Translate only the host's named decimal layout constants and its
     # explicitly widened u32 sentinel. Other Rust expressions need review.
     lines = ["namespace " + _WIRE_PREFIX.rstrip(".")]
-    for name in _WIRE_FIELDS + _WIRE_TAGS + [_WIRE_MISSING]:
-        field = name in _WIRE_FIELDS
+    fields = _WIRE_FIELDS + _WIRE_GATE_FIELDS
+    for name in fields + _WIRE_TAGS + _WIRE_GATE_TAGS + _WIRE_EDGE_TAGS + [_WIRE_MISSING]:
+        field = name in fields
         prefix = "const " + name + ": " + ("usize" if field else "u64") + " = "
         declarations = [line for line in source.splitlines() if line.startswith(prefix)]
         _require(len(declarations) == 1 and declarations[0].endswith(";"), "Missing or ambiguous Forge constant " + name)
@@ -2295,11 +2549,19 @@ def _forge_module(report, executable, host):
         executable.replace("(«" + _ORDER_PUSH + "» ", "(«" + _ORDER_MISS + "» "),
         executable.replace("(«" + _DISPATCH_CHECK + "» ", "(«" + _DISPATCH_NEXT + "» "),
         executable.replace("(«" + _INSERT_PUSH + "» ", "(«" + _INSERT_FOUND + "» "),
+        executable.replace("(«" + _OP_SUCCESS + "» ", "(«" + _OP_SOURCE + "» "),
+        executable.replace("(«" + _GRAPH_LOOKUP + "» ", "(«" + _GRAPH_INDEX + "» "),
+        executable.replace("(«" + _INDEX_CALL + "» ", "(«" + _INDEX_HANDLER + "» "),
+        executable.replace("«op_d» «op_kind»)", "«op_kind» «op_d»)"),
         executable.replace(") : " + _TABLE_BOOL + " := ", ") : " + _TABLE_WORD + " := "),
     ]:
         error, _ = catch(_open_forge_blocks, bad)
         _require(error != None, "Accepted changed Forge traversal")
-    proof = _proof_report(report, executable, sorted(_FORGE_SUCCESSORS.keys()), [name + ": fuel" for name in _FORGE_ENTRIES])
+    omitted = _FORGE_SUCCESSORS.keys() + _GRAPH_BLOCKS.keys()
+    for name, blocks in _GRAPH_BLOCKS.items():
+        omitted += ["$block_" + name + "_" + str(index) for index in blocks]
+    fused = {_FG_ENTRY: _FG_GATE, "$block_" + _GRAPH_REQUIREMENTS + "_0": _GRAPH_REQUIREMENTS}
+    proof = _proof_report(report, executable, sorted(omitted), [name + ": fuel" for name in _FORGE_ENTRIES], fused)
     for bad in [host + "\n" + host, host.replace(_WIRE_SENTINEL, "0")]:
         error, _ = catch(_forge_wire, bad)
         _require(error != None, "Accepted changed Forge host declarations")
@@ -2311,7 +2573,7 @@ def _forge_dispatch_calls(operation):
     count = "let n = wd(in x, row +% OpRow::Expansions);"
     keys = _KEYS + "(in reqs, inout s.sorted);"
     order = _RECORD_ORDER + "(in reqs, in s.sorted, inout s.order);"
-    dispatch = _DISPATCH + "(in x, in reqs, in s.order, op, row, n, inout s.chain, inout s.denials, inout r#out);"
+    dispatch = _DISPATCH + "(in x, in reqs, in s.order, op, row, n, inout s.ancestors, inout s.denials, inout r#out);"
     source = operation.replace(" ", "").replace("\n", "")
     _require(source.count(count.replace(" ", "")) == 1, "Unexpected Forge expansion count")
     _require(source.count((keys + order + dispatch).replace(" ", "")) == 1, "Unexpected Forge dispatch arguments")
@@ -2332,6 +2594,9 @@ def _forge_input(ctx, root, artifacts, source):
     alias = _BEGIN_EXPANSION + "_impl"
     imports = _checker_piece(lib, "use self::util::{", "};")
     _require(_BEGIN_EXPANSION + " as " + alias + "," in imports, "Missing Forge host import")
+    _require("use self::gate::" + _GATE + ";" in lib, "Missing Forge gate import")
+    gate_parts = gate.split("\nenum X:")
+    _require(len(gate_parts) == 2, "Expected one Forge gate table declaration")
     entry = _checker_piece(lib, "pub fn fg_" + _BEGIN_EXPANSION + "(", "pub fn fg_host_check_quote_bounds(")
     _require(len(entry.split(alias)) == 2, "Expected one Forge host call")
     pieces = [
@@ -2341,34 +2606,18 @@ def _forge_input(ctx, root, artifacts, source):
         _checker_piece(util, "const BEGIN_UNKNOWN_DEFINITION:", "const QUOTE_BOUND_ITEMS:"),
         entry.replace(alias, _BEGIN_EXPANSION),
         _checker_piece(util, "pub fn wd(", "// Word `i` of `s`"),
-        _checker_piece(gate, "enum X:", "enum Expansion:"),
-        _checker_piece(gate, "pub enum Grant:", "pub enum Denial:"),
-        _checker_piece(gate, "const GRANT_WORDS:", "const DENIAL_WORDS:"),
-        _checker_piece(gate, "fn " + _PERMITTED + "(", "// The grants of policy"),
-        _checker_piece(authority, "pub const NONE:", "// The operation kinds"),
-        _checker_piece(gate, "enum Expansion:", "// An operation row:"),
-        _checker_piece(gate, "fn expansion(", "// Whether the grants"),
-        _checker_piece(gate, "fn grants(", "// The expansion `e`"),
-        _checker_piece(gate, "fn " + _CHAIN + "(", "// Collects the authority keys"),
-        _checker_piece(gate, "fn " + _KEYS + "(", "// The offset in `reqs`"),
-        _checker_piece(util, "pub fn " + _SET_INSERT + "(", "const COUNTER_EXHAUSTED:"),
         _checker_piece(util, "pub fn sq(", "// Byte `i` of `s`"),
-        _checker_piece(gate, "pub enum Denial:", "// A requirement record"),
-        _checker_piece(gate, "enum Record:", "// The words of a grant"),
-        _checker_piece(gate, "const DENIAL_WORDS:", "// The offset of the requirement"),
-        _checker_piece(gate, "fn " + _REQUIREMENT + "(", "// Reports the policies"),
-        _checker_piece(gate, "fn " + _STAMPS + "(", "// Checks the ordered requirements"),
-        _checker_piece(gate, "fn " + _DISPATCH + "(", "// The scratch sequences"),
-        _checker_piece(authority, "pub enum ReqOut:", "// The words of a call edge"),
-        _checker_piece(gate, "fn " + _NEXT_RECORD + "(", "// Word `field` of expansion"),
-        _checker_piece(gate, "fn " + _RECORD_ORDER + "(", "// Checks requirement record"),
-        _checker_piece(gate, "enum OpRow:", "pub enum Grant:"),
+        _checker_piece(util, "pub fn " + _SET_INSERT + "(", "const COUNTER_EXHAUSTED:"),
+        authority,
+        "enum X:" + gate_parts[1],
+        _checker_piece(lib, "pub fn " + _FG_GATE + "(", "pub fn fg_lex("),
     ]
     name = "ForgeChecks.ves"
     ctx.std.fs.write(artifacts + "/" + name, limits + "\n".join([part.strip() for part in pieces]) + "\n")
     return name
 
 _BRACKET_KINDS = [
+    "k_in", "k_inout", "k_sink", "k_out", "k_escrow",
     "k_lower", "k_upper", "k_l_bracket", "k_fn", "k_at", "k_eff",
     "k_copy", "k_affine", "k_linear", "k_self_kw", "k_colon", "k_colon_colon",
 ]
@@ -2384,6 +2633,7 @@ def _bracket_input(ctx, root, artifacts, source):
         _checker_piece(words, "pub fn is_float_kind_word(", "// A cast target"),
         _checker_piece(words, "pub fn lower_word_of(", "}") + "\n}",
         _checker_piece(parser, "pub fn dyn_trait_start(", "}") + "\n}",
+        _checker_piece(parser, "pub fn pass_marker(", "}") + "\n}",
         _checker_piece(parser, "fn is_mode_kind(", "}") + "\n}",
         _checker_piece(parser, "pub fn generic_arguments(", "}") + "\n}",
     ]
@@ -3180,6 +3430,40 @@ _LOOKUP_DEPS = {
         _INTER + "rejected_no_call", _INTER + "register_text_exact", _INTER + "registered_step",
         _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
     ],
+    _INTER + "read_plus": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
+    _INTER + "read_le": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
+    _INTER + "read_mask": [_LOOKUP_EMITTED + "byte_info", _LOOKUP_EMITTED + "const$BYTE_INFO"],
+    _INTER + "field_exact": [_LOOKUP_EMITTED + "field"],
+    _INTER + "lead_le": [
+        _INTER + "read_le", _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + "punct", _LOOKUP_EMITTED + "k_le",
+    ],
+    _INTER + "lead_add": [
+        _LOOKUP_EMITTED + "punctuation", _LOOKUP_EMITTED + "k_wrap_add", _LOOKUP_EMITTED + "k_wrap_add_eq",
+    ],
+    _INTER + "lane": [_INTER + "field_exact", _LOOKUP_EMITTED + "byte_of"],
+    _INTER + "head_mask": [_INTER + "lane"],
+    _INTER + "le_scan": [
+        _INTER + "head_mask", _INTER + "read_mask", _INTER + "lead_le", _LOOKUP_EMITTED + "named_kind",
+    ],
+    _INTER + "add_scan": [
+        _INTER + "head_mask", _INTER + "read_mask", _INTER + "read_plus", _INTER + "lead_add", _LOOKUP_EMITTED + "named_kind",
+    ],
+    _INTER + "window_byte": [_INTER + "Window", _INTER + "lane"],
+    _INTER + "window_start": [_INTER + "window_byte", _INTER + "text_append"],
+    _INTER + "le_bytes": [_INTER + "window_start"],
+    _INTER + "add_bytes": [_INTER + "window_start"],
+    _INTER + "update_scan": [_INTER + "add_bytes", _INTER + "add_scan"],
+    _INTER + "arithmetic_scan": [
+        _INTER + "ArithmeticToken", _INTER + "le_bytes", _INTER + "add_bytes", _INTER + "le_scan", _INTER + "add_scan",
+    ],
+    _INTER + "pushed_registration": [
+        _INTER + "pushed_span", _INTER + "slice_exact", _INTER + "intern_exact",
+        _INTER + "registered_step", _INTER + "register_text_exact",
+    ],
+    _INTER + "scanned_registration": [
+        _INTER + "arithmetic_scan", _INTER + "pushed_registration", _LOOKUP_EMITTED + "punctuation",
+        _LOOKUP_EMITTED + "const$BYTE_INFO", _LOOKUP_EMITTED + "push_token", _LOOKUP_EMITTED + _TOKEN_REG + _ARENA_FUEL,
+    ],
     _INTER + "visit_exact": [_INTER + "visit", _INTER + "Capacity"],
     _INTER + "visit_covers": [_INTER + "visit_exact"],
     _INTER + "preserve_slots": [],
@@ -3274,6 +3558,7 @@ _DEPENDENCIES = {
         _BRACKET + "wire_spellings": ["Vesper.wire_spelling", _BRACKET + "packed", _BRACKET + "wireNames"],
         _BRACKET + "wire_tag": ["Vesper.lower_word_of", _BRACKET + "wire_spellings", "Vesper.w_wire_type"],
         _BRACKET + "argument_word": ["Vesper.is_argument_word", "Vesper.is_primitive_word"],
+        _BRACKET + "pass_markers": ["Vesper.pass_marker", "Vesper.k_out", "Vesper.k_escrow"],
         _BRACKET + "dynamic_head": ["Vesper.dyn_trait_start", "Vesper.k_self_kw"],
         _BRACKET + "lower_head": ["Vesper.generic_arguments", _BRACKET + "FloatConstructor", "Vesper.dyn_trait_start"],
         _BRACKET + "other_head": ["Vesper.generic_arguments", "Vesper.is_mode_kind"],
@@ -3624,16 +3909,21 @@ _DEPENDENCIES = {
             "Vesper." + name + _ARENA_FUEL for name in [_SPEC_CHECKED, _ARENA_TABLE, _SPECIALIZE]
         ],
         _ARENA + "entry_rejected": [_ARENA + "entry_fuel"],
+        _ARENA + "candidate_guard": [
+            "Vesper.checked_candidate", _ARENA + "dispatch_exact", "Vesper.check_arena_bump",
+        ],
+        _ARENA + "plan_result": [_PLAN_CHECK_DECL, "Vesper.decode_arena", _ARENA + "readPlan"],
+        _ARENA + "proposal_source": ["Vesper." + _ARENA_CHOICE, "Vesper." + _ARENA_FUSION],
         _ARENA + "proposal_exact": [
-            _PLAN_CHECK_DECL, _ARENA + "dispatch_exact", "Vesper.decode_arena", "Vesper.check_arena_bump",
+            _ARENA + "candidate_guard", _ARENA + "plan_result", _ARENA + "proposal_source",
         ],
         _ARENA + "proposal_accepted": [_ARENA + "proposal_exact", _ARENA + "candidate_exact"],
         _ARENA + "proposal_linked": [_ARENA + "proposal_accepted", _ARENA + "decoded_linked"],
-        _ARENA + "plans_call": [_PLAN_CHECK_DECL] + [
+        _ARENA + "plans_call": ["Vesper." + _ARENA_CHOICE, _PLAN_CHECK_DECL] + [
             "Vesper.TableEquations.open_" + block for block in _PLAN_SUCCESSORS
         ],
         _ARENA + "plans_fuel": [
-            "Vesper." + _SPEC_PLANS + _ARENA_FUEL, "Vesper." + _SPEC_CHECKED + _ARENA_FUEL, _PLAN_CHECK_DECL,
+            "Vesper." + _SPEC_PLANS + _ARENA_FUEL, "Vesper." + _SPEC_CHECKED + _ARENA_FUEL, "Vesper." + _ARENA_CHOICE, _PLAN_CHECK_DECL,
         ],
         _ARENA + "plans_linked": [
             _ARENA + "entry_linked", _ARENA + "plans_fuel", _ARENA + "proposal_accepted", _ARENA + "proposal_linked",
@@ -5068,6 +5358,64 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "rejection_payload",
             _WIRE_PREFIX + _WIRE_REJECTION,
         ],
+        _FORGE_PROOF + "audit_loop": [
+            _FORGE_PROOF + "runAudit",
+            "Vesper." + _OP_AUDIT + _ARENA_FUEL,
+        ],
+        _FORGE_PROOF + "operation_branch": [_FORGE_PROOF + "graphAnswer", _FORGE_PROOF + "operationAnswer"],
+        _FORGE_PROOF + "audited_check": [_FORGE_PROOF + "audit_loop", _FORGE_PROOF + "afterCheck"],
+        _FORGE_PROOF + "audit_injective": [_FORGE_PROOF + "auditOnly"],
+        _FORGE_PROOF + "operation_permission": [
+            _FORGE_PROOF + "collected_dispatch",
+            _FORGE_PROOF + "audited_check",
+            _FORGE_PROOF + "audit_injective",
+        ],
+        _FORGE_PROOF + "operation_loop": [_FORGE_PROOF + "gateRun", _FORGE_PROOF + "walkOperations"],
+        _FORGE_PROOF + "gate_directory": [_FORGE_PROOF + "emitted_stamps", _FORGE_PROOF + "operation_loop"],
+        _FORGE_PROOF + "trace_operations": [_FORGE_PROOF + "operation_branch", _FORGE_PROOF + "operation_permission"],
+        _FORGE_PROOF + "keys_ready": [_FORGE_PROOF + "key_loop"],
+        _FORGE_PROOF + "check_ready": [
+            _FORGE_PROOF + "keys_ready",
+            _FORGE_PROOF + "dispatch_authorities",
+            _FORGE_PROOF + "audit_loop",
+        ],
+        _FORGE_PROOF + "operation_ready": [_FORGE_PROOF + "check_ready", "Vesper." + _OPERATION + _ARENA_FUEL],
+        _FORGE_PROOF + "walk_ready": [_FORGE_PROOF + "operation_ready", "Vesper." + _GATE_TEST + _ARENA_FUEL],
+        _FORGE_PROOF + "emitted_gate": [
+            _FORGE_PROOF + "walk_ready",
+            _FORGE_PROOF + "trace_operations",
+            _FORGE_PROOF + "gate_directory",
+            "Vesper." + _FG_GATE + _ARENA_FUEL,
+            "Vesper." + _GATE + _ARENA_FUEL,
+            "Vesper." + _GRAPH_INDEX + _ARENA_FUEL,
+        ] + ["Vesper." + name + _ARENA_FUEL for name in _GRAPH_CALLEES] +
+            ["Vesper.TableEquations.open_" + name for name in _GATE_SUCCESSORS] +
+            [_WIRE_PREFIX + name for name in _WIRE_GATE_FIELDS + _WIRE_GATE_TAGS],
+        _FORGE_PROOF + "rule_loop": [_FORGE_PROOF + "index_next"],
+        _FORGE_PROOF + "edge_loop": [_FORGE_PROOF + "index_next"],
+        _FORGE_PROOF + "node_loop": [_FORGE_PROOF + "edge_loop", _FORGE_PROOF + "rule_loop"],
+        _FORGE_PROOF + "emitted_index": [
+            _FORGE_PROOF + "node_loop",
+            "Vesper." + _GRAPH_INDEX + _ARENA_FUEL,
+        ] + ["Vesper.TableEquations.open_" + name for name in _INDEX_SUCCESSORS],
+        _FORGE_PROOF + "segment_split": [_FORGE_PROOF + "Segment"],
+        _FORGE_PROOF + "segment_bound": [_FORGE_PROOF + "Segment"],
+        _FORGE_PROOF + "segment_head": [_FORGE_PROOF + "word_present"],
+        _FORGE_PROOF + "segment_tail": [_FORGE_PROOF + "segment_split", _FORGE_PROOF + "segment_bound"],
+        _FORGE_PROOF + "edge_offsets": [
+            _FORGE_PROOF + "segment_head",
+            _FORGE_PROOF + "edgeEnd",
+        ] + [_WIRE_PREFIX + name for name in _WIRE_EDGE_TAGS],
+        _FORGE_PROOF + "direct_offsets": [_FORGE_PROOF + "segment_tail", _FORGE_PROOF + "segment_head"],
+        _FORGE_PROOF + "node_offsets": [_FORGE_PROOF + "direct_offsets", _FORGE_PROOF + "edge_offsets"],
+        _FORGE_PROOF + "packed_rules": [_FORGE_PROOF + "direct_offsets", _FORGE_PROOF + "withRules"],
+        _FORGE_PROOF + "packed_nodes": [_FORGE_PROOF + "node_offsets", _FORGE_PROOF + "withNodes"],
+        _FORGE_PROOF + "packed_index": [
+            _FORGE_PROOF + "emitted_index",
+            _FORGE_PROOF + "packed_rules",
+            _FORGE_PROOF + "packed_nodes",
+        ],
+        _FORGE_PROOF + "indexed_gate": [_FORGE_PROOF + "packed_index", _FORGE_PROOF + "emitted_gate"],
     },
 }
 
