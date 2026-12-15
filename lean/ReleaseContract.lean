@@ -150,4 +150,53 @@ theorem table_transport {old new : Table} (ok : checkTable old new = true)
     exact (table_exact _ _ |>.mp ok).2.2 (key, payload) (by simp [eq])
   rwa [agree]
 
+-- The export checker decodes a target's word counts into bytes. Each row
+-- is one variant. A tag, if present, precedes the first payload field.
+-- Shorter variants may leave unused storage after the last field.
+structure VariantLayout where
+  name : String
+  size : Nat
+  payloadStart : Nat
+  fields : List (Nat × Nat)
+
+def packed (size cursor : Nat) : List (Nat × Nat) → Bool
+  | [] => decide (cursor ≤ size)
+  | (offset, width) :: rest =>
+    decide (offset = cursor ∧ 0 < width) && packed size (cursor + width) rest
+
+def LayoutBounds (layout : VariantLayout) : Prop :=
+  ∀ before offset width after,
+    layout.fields = before ++ (offset, width) :: after →
+    offset = layout.payloadStart + (before.map Prod.snd).sum ∧
+      0 < width ∧ offset + width ≤ layout.size
+
+private theorem packed_end {size cursor : Nat} {fields : List (Nat × Nat)}
+    (ok : packed size cursor fields = true) : cursor ≤ size := by
+  induction fields generalizing cursor with
+  | nil => simpa [packed] using ok
+  | cons field rest ih =>
+    simp only [packed, Bool.and_eq_true] at ok
+    exact Nat.le_trans (Nat.le_add_right _ field.2) (ih ok.2)
+
+-- This covers every field, including repeated types and empty prefixes.
+-- Its offset is exactly the end of the preceding fields. Thus payloads
+-- neither overlap the tag nor overlap one another within a variant.
+theorem layout_bounds (layouts : List VariantLayout)
+    (ok : (layouts.all fun v => packed v.size v.payloadStart v.fields) = true) :
+    ∀ v ∈ layouts, LayoutBounds v := by
+  intro v member before offset width after split
+  have valid := List.all_eq_true.mp ok v member
+  rw [split] at valid
+  clear split
+  generalize v.payloadStart = start at *
+  induction before generalizing start with
+  | nil =>
+    simp only [List.nil_append, packed, Bool.and_eq_true, decide_eq_true_eq] at valid
+    obtain ⟨⟨rfl, positive⟩, tail⟩ := valid
+    exact ⟨by simp, positive, packed_end tail⟩
+  | cons head rest ih =>
+    simp only [List.cons_append, packed, Bool.and_eq_true] at valid
+    obtain ⟨position, bounds⟩ := ih _ valid.2
+    exact ⟨by simpa [Nat.add_assoc] using position, bounds⟩
+
 end Vesper.ReleaseContract
