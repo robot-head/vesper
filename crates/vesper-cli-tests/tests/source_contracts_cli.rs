@@ -103,6 +103,66 @@ fn reject(source: &str) {
     );
 }
 
+#[test]
+fn native_proof_tool_checks_before_erasure() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    const REJECTED: i32 = 1;
+    // Bazel ships the native tool next to the compiler. Cargo runs that
+    // supply the compiler alone build the same package from this checkout.
+    // Both routes exercise real stdin/stdout, even with VESPER_CLI_WASM.
+    let scratch = Source::new("");
+    let name = format!("vesper-proof{}", std::env::consts::EXE_SUFFIX);
+    let mut exe = support::vesper_path().with_file_name(&name);
+    if !exe.is_file() {
+        exe = scratch.dir.join(name);
+        let build = support::vesper()
+            .args(["build", "packages/vesper-tool-proof", "-o"])
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+    }
+    let check = |input: &str| {
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for source in ["", "fn yes() -> bool {true}\n"] {
+        let output = check(source);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, source.as_bytes());
+    }
+    let source = "fn yes() -> bool\nensures result {true}\n";
+    let verified = check(source);
+    assert!(verified.status.success(), "{verified:?}");
+    let erased = source.replace("ensures result", &" ".repeat("ensures result".len()));
+    assert_eq!(verified.stdout, erased.as_bytes());
+    let rejected = check(&source.replace("true", "false"));
+    assert_eq!(rejected.status.code(), Some(REJECTED), "{rejected:?}");
+    let diagnostic = String::from_utf8(rejected.stdout).unwrap();
+    assert!(
+        diagnostic.ends_with("proof obligation refuted"),
+        "{diagnostic}"
+    );
+}
+
 const BUMP: &str = "type Small = { v: u8 | v < 10 };
     fn bump(inout x: Small ~> { v: u8 | v == x + 1 }) { x = x + 1; }
     fn consume(x: { n: u8 | n == 5 }) -> u8 { x }

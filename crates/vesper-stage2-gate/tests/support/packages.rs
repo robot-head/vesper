@@ -549,6 +549,70 @@ pub const STAGE2_PACKAGE_GAPS: &[(&str, &str, &str, &str, &str)] = &[];
 /// are covered instead.
 pub const STAGE2_PACKAGES_COVERED_ELSEWHERE: &[(&str, &str)] = &[
     (
+        "vesper-bench-facts",
+        "@vesper/cli builds the benchmark source checker in the compiler_packages CLI tests",
+    ),
+    (
+        "vesper-bench-kernel",
+        "bench_kernel_cli in vesper-cli-tests builds the native image and timing harness",
+    ),
+    (
+        "vesper-cert-writer",
+        "@vesper/coma builds the certificate encoders used by the source prover",
+    ),
+    (
+        "vesper-diagnostics",
+        "the lsp-publish probe in COMPILER_PACKAGES builds the diagnostic renderer",
+    ),
+    (
+        "vesper-disasm",
+        "@vesper/bench-facts builds the machine code listing routines in the CLI",
+    ),
+    (
+        "vesper-git-baseline",
+        "bench_kernel_cli::native_bench_baseline_checks_revision_arguments builds the native revision parser",
+    ),
+    (
+        "vesper-layout-runner",
+        "compiler_packages::stage2_build_support_packages checks the child report prefix",
+    ),
+    (
+        "vesper-lint",
+        "@vesper/lint-engine builds the analyzer as part of the CLI",
+    ),
+    (
+        "vesper-loom-btree",
+        "compiler_packages::stage2_build_support_packages reopens a page snapshot",
+    ),
+    (
+        "vesper-loom-quorum",
+        "compiler_packages::stage2_build_support_packages registers and revokes a builder",
+    ),
+    (
+        "vesper-prologue",
+        "the backend-checks probe in COMPILER_PACKAGES builds the stack verifier",
+    ),
+    (
+        "vesper-stage1-runner",
+        "the Stage 1 evidence runner built by .aspect/bootstrap.axl",
+    ),
+    (
+        "vesper-test-cli",
+        "aspect acceptance test-goldens runs the command-line replays in tests/cli/recorded",
+    ),
+    (
+        "vesper-test-golden",
+        "aspect acceptance test-goldens builds the replay readers used by @vesper-test/cli",
+    ),
+    (
+        "vesper-tool-bench",
+        "bench_kernel_cli builds the measurement loop through the timing harness",
+    ),
+    (
+        "vesper-tool-proof",
+        "source_contracts_cli::native_proof_tool_checks_before_erasure exercises erasure and rejection. compiler_packages::stage2_build_support_packages checks WASI output failure",
+    ),
+    (
         "vesper-anvil",
         "the integration test planner and runner (#3133), built and exercised by `aspect ci tests anvil` in .github/workflows/anvil.yml",
     ),

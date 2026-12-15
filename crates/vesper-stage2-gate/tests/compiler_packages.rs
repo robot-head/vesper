@@ -287,6 +287,9 @@ fn build_over_cranelift(
     let main = format!("{lib}\npub fn main() -> u64 eff [Ffi[Cranelift]] {{\n{body}\n}}\n");
     let wrap = dir.join("wrap");
     write_probe(&wrap, &manifest, &main);
+    // Keep the operation tags imported by the real library in the probe.
+    let codes = "src/codes.ves";
+    std::fs::copy(package.join(codes), wrap.join(codes)).unwrap();
     std::fs::copy(package.join("cranelift.vsys"), wrap.join("cranelift.vsys")).unwrap();
     build_compiler_package_probe(compiler, dir)
 }
@@ -398,6 +401,90 @@ pub fn main() -> u64 {
             ..Ctx::default()
         };
         assert_eq!(run(&bytes, &ctx).unwrap(), 0, "failed probe case");
+    });
+}
+
+// Compile each interface in its own dependency graph. Quorum and the
+// layout runner's benchmark library both define InvalidThreshold.
+#[test]
+fn stage2_build_support_packages() {
+    const BTREE: &str = r#"
+use @vesper/loom-btree::{LoomTable, new_store, put, commit, snapshot_bytes, open_store, generation, get};
+pub fn main() -> u64 {
+    let mut store = new_store();
+    if !put(inout store, LoomTable::Derivations, in "drv".as_bytes(), in "out".as_bytes()) {
+        return 1;
+    }
+    let committed = commit(inout store);
+    let snapshot = snapshot_bytes(in store);
+    let loaded = match open_store(in snapshot.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => return 2,
+    };
+    if generation(in loaded) != committed { return 3; }
+    match get(in loaded, LoomTable::Derivations, in "drv".as_bytes()) {
+        Option::Some(value) => if value.as_slice().eq(in "out".as_bytes()) { 0 } else { 4 },
+        Option::None => 5,
+    }
+}
+"#;
+    const QUORUM: &str = r#"
+use @vesper/loom-quorum::{new_registry, active_operator_count, register_operator, revoke_operator, RegisterResult, RegisterError};
+pub fn main() -> u64 {
+    let mut reg = new_registry();
+    match register_operator(inout reg, in "builder", in "key", in "group") {
+        RegisterResult::Ok => {},
+        _ => return 1,
+    }
+    match register_operator(inout reg, in "builder", in "other", in "group") {
+        RegisterResult::Err(RegisterError::DuplicateOperatorId) => {},
+        _ => return 2,
+    }
+    if active_operator_count(in reg) != 1 || !revoke_operator(inout reg, in "builder")
+        || active_operator_count(in reg) != 0 { return 3; }
+    0
+}
+"#;
+    const LAYOUT: &str = r#"
+use @vesper/layout-runner::report::prefix;
+pub fn main() -> u64 {
+    let mut msg = ChunkSeq::new[u8]();
+    prefix(inout msg, 12);
+    if msg.as_slice().eq(in "layout run 12: ".as_bytes()) { 0 } else { 1 }
+}
+"#;
+    const PROOF_PACKAGE: &str = "packages/vesper-tool-proof";
+    with_large_stack(|| {
+        let dir = fresh("build-support");
+        let compiler = stage_a(&dir);
+        for (package, source) in [
+            ("loom-btree", BTREE),
+            ("loom-quorum", QUORUM),
+            ("layout-runner", LAYOUT),
+        ] {
+            let manifest = programs::manifest("build-support", &[], &[package]);
+            let bytes = build(&compiler, &dir, &manifest, source)
+                .unwrap_or_else(|e| panic!("building {package}: {e}"));
+            let result =
+                run(&bytes, &Ctx::default()).unwrap_or_else(|e| panic!("running {package}: {e}"));
+            assert_eq!(result, 0, "{package}");
+        }
+        // WASI has no write_all by handle, so even an empty response must
+        // report an I/O error. source_contracts_cli runs the native stream.
+        const IO_ERROR: u64 = 2;
+        let proof = compiler
+            .build(
+                &dir,
+                &[PROOF_PACKAGE, "/out/proof.wasm"],
+                &dir.join("proof.wasm"),
+            )
+            .expect("build checked erasure tool");
+        assert_eq!(
+            run(&proof, &Ctx::default()).unwrap(),
+            IO_ERROR,
+            "WASI output"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     });
 }
 
