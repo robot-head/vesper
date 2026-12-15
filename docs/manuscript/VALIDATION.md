@@ -2776,6 +2776,21 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 generated long-name helpers (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The emitted word
+reader, spelling classifier, identifier hash and long-symbol comparison
+converge. The hash needs room for the last word stride. Every ordinary
+identifier in a successful classified table within the source and row
+bounds supplies this room. The cast proof now includes the generated
+interner at the reached target. Other recognizers and preservation of
+the saved parser index through recursive calls remain open.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 16,003 declarations for 18 claims
+with 78 required dependencies. The only axioms were `propext`,
+`Classical.choice` and `Quot.sound`, with no macro markers.
+
 ## Chapter 1 generated interner probe fuel (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. The generated fuel
