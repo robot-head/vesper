@@ -8,7 +8,7 @@
 // with effectful arrows (which need the `Id` monad in `ty`). The
 // differential compares the other functions.
 
-use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyPass};
+use @vesper/check-data::types::{Types, Vars, substitute, vars_new, TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::{Adt, World, set_by_symbol};
 use self::ast::{
@@ -6306,6 +6306,46 @@ fn structural_fold(in builder: B, in types: Types, in ast: Ast, func: SrcFn, bod
     recurs
 }
 
+const COUNTER_BYTE: Str = "u8";
+const COUNTER_OPTION: Str = "Option";
+
+// No polymorphism, borrowing, field restrictions or hidden functions in
+// a measured record accumulator. Do not admit arbitrary named types.
+fn counter_record(in builder: B, in types: Types, in world: World, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return false;
+    }
+    let index = world.lookup(node.name);
+    if index == NONE32 {
+        return false;
+    }
+    let adt = world.adt(index);
+    if adt.is_enum || adt.mode != TyMode::Copy || adt.tile != 0 || adt.gn != 0 || adt.vn != 1 {
+        return false;
+    }
+    let variant = world.variant(w(adt.va));
+    for k in 0..w(variant.fc) {
+        let field = world.field(w(variant.fa) +% k);
+        if field.modality != 0
+            || !is_named(in builder, in types, field.ty, in COUNTER_TYPE)
+                && !is_named(in builder, in types, field.ty, in COUNTER_BYTE)
+                && !is_named(in builder, in types, field.ty, in COUNTER_BOOLEAN)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_counter_record(in types: Types, ty: u32, state: u32) -> bool {
+    let node = types.node(ty);
+    node.kind == TyKind::Named && node.n == 0 && node.name == types.node(state).name
+}
+
 // A pure callback can stop the traversal early or supply an updated
 // accumulator. Its identity must be forwarded unchanged on the tail edge.
 // A global or primitive spelling could hide a second recursive reference.
@@ -6321,6 +6361,16 @@ fn counter_callback(in builder: B, in types: Types, in ast: Ast, func: SrcFn, i:
         || spells(in builder, name, in COUNTER_MUL)
     {
         return false;
+    }
+    if !is_named(in builder, in types, func.result, in COUNTER_TYPE)
+        && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN)
+    {
+        return arrow.n == 1
+            && widen_u64(types.param_pass(ty, 0)) == TyPass::In
+            && same_counter_record(in types, types.arg(ty, 0), func.result)
+            && is_named(in builder, in types, arrow.r, in COUNTER_OPTION)
+            && types.node(arrow.r).n == 1
+            && same_counter_record(in types, types.arg(arrow.r, 0), func.result);
     }
     for k in 0..w(arrow.n) {
         let arg = types.arg(ty, k);
@@ -6393,10 +6443,11 @@ fn counter_binding(in builder: B, in ast: Ast, func: SrcFn, e: u64) -> u32 {
 }
 
 fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Option[CounterEdge] {
+    let record = !is_named(in builder, in types, func.result, in COUNTER_TYPE)
+        && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN);
     if func.polymorphic
         || func.param_count == 0
-        || (!is_named(in builder, in types, func.result, in COUNTER_TYPE)
-            && !is_named(in builder, in types, func.result, in COUNTER_BOOLEAN))
+        || record && !counter_record(in builder, in types, in ctx.env.world, func.result)
         || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0
     {
         return Option::None;
@@ -6434,6 +6485,7 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
         call = counter_tail(in ctx.ast, ctx.ast.x(call, IF_ELSE));
     }
     if base == NONE
+        || record && binding == NONE32
         || !counter_scalar(in builder, in ctx.ast, func, base)
         || call == NONE
         || ctx.ast.kind(call) != X_CALL
@@ -6455,6 +6507,12 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
                 || !counter_name(in ctx.ast, ctx.ast.x(call, 0), func.name)
                 || !counter_name(in ctx.ast, arg, counter)
             {
+                return Option::None;
+            }
+            continue;
+        }
+        if record && same_counter_record(in types, ty, func.result) {
+            if !counter_name(in ctx.ast, base, counter) || !counter_name(in ctx.ast, arg, binding) {
                 return Option::None;
             }
             continue;

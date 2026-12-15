@@ -833,6 +833,80 @@ pub fn arena_checked_word(
     if valid { Some(bits) } else { None }
 }
 
+pub copy struct SpanKey {
+    start: u32,
+    end: u32,
+    code: u8
+}
+
+// The active half-open interval shrinks by at least half on every miss.
+// A hit records its code and closes the interval. A missing midpoint
+// terminates immediately, retaining the initial zero result.
+pub copy struct SearchInterval {
+    lower: u64,
+    upper: u64,
+    result: u8
+}
+
+// Even UInt64.max rows need at most one comparison per index bit.
+const SPAN_WIDTH_BITS: u64 = 64;
+
+fn search_step(
+    in get: fn(u64) -> Option[SpanKey],
+    start: u32,
+    end: u32,
+    window: SearchInterval
+) -> Option[SearchInterval] {
+    let lo = window.lower;
+    let hi = window.upper;
+    if lo >= hi {
+        Option::None
+    } else {
+        let mid = lo +% ((hi -% lo) >> 1);
+        match get(mid) {
+            Option::Some(row) => if row.start == start && row.end == end {
+                Some(SearchInterval { lower: mid, upper: mid, result: row.code })
+            } else if row.start < start || (row.start == start && row.end < end) {
+                Some(SearchInterval { lower: mid +% 1, upper: hi, result: 0 })
+            } else {
+                Some(SearchInterval { lower: lo, upper: mid, result: 0 })
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+fn span_search(
+    in step: fn(SearchInterval) -> Option[SearchInterval],
+    remaining: u64,
+    window: SearchInterval
+) -> SearchInterval {
+    if remaining == 0 {
+        window
+    } else {
+        match step(window) {
+            Option::Some(next) => span_search(in step, remaining -% 1, next),
+            Option::None => window,
+        }
+    }
+}
+
+pub fn span_code(in get: fn(u64) -> Option[SpanKey], count: u64, start: u32, end: u32) -> u8 {
+    let initial = SearchInterval { lower: 0, upper: count, result: 0 };
+    span_search(in |w| search_step(in get, start, end, w), SPAN_WIDTH_BITS, initial).result
+}
+
+pub fn span_entry[T: mod copy](
+    in rows: ChunkSeq[T],
+    in project: fn(T) -> SpanKey,
+    i: u64
+) -> Option[SpanKey] {
+    match rows.try_get(i) {
+        Some(row) => Some(project(row)),
+        None => None,
+    }
+}
+
 // The operation runs at the supplied cursor. Even on rejection the linear
 // continuation is used exactly once, with the original state.
 linear effect Allocation {
