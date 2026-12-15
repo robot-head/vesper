@@ -4,10 +4,10 @@ use self::{BlobSlot, WasmRun, PluginState};
 use self::binary::{CONFIG, FINISHED, LINK_ERROR, POISONED, TENANT_BUSY, OUT_OF_FUEL};
 use self::blob::{reclaim, table, Handles, handles, Audit, audit};
 use self::component::{link_host, RUN_PARAMS};
-use self::machine::{check_entry, START_ONLY, CALL_ONLY, ENTRY_COST};
+use self::machine::{check_entry, START_ONLY, CALL_ONLY, ENTRY_COST, Storage, empty_storage};
 use self::module::{Module, NO_START};
-use self::schedule::{Task, task, poll, MAX_JOBS, MAX_SLOTS};
-use self::validate::{Program, validate, writes_tables};
+use self::schedule::{Task, task, poll, MAX_JOBS, MAX_SLOTS, initialize_guest};
+use self::validate::{Program, validate};
 
 pub copy struct Instance {
     id: u64,
@@ -23,14 +23,21 @@ const MAX_COMPONENTS: u64 = 16;
 
 struct Compiled {
     exported: bool,
+    source: ChunkSeq[u8],
     module: Module,
     program: Program,
+}
+
+struct Local {
+    handles: Handles,
+    storage: Storage,
+    memory: ChunkSeq[u8]
 }
 
 pub struct Runtime {
     audit: Audit,
     components: ChunkSeq[Compiled],
-    local: ChunkSeq[Handles],
+    local: ChunkSeq[Local],
     live: ChunkSeq[Instance],
     next: u64,
     slots: ChunkSeq[BlobSlot],
@@ -47,14 +54,14 @@ pub fn register(inout h: Runtime, in bytes: Slice[u8]) -> u64 eff [Fail[u64]] {
     if exported {
         check_entry(in module, RUN_PARAMS, true);
     }
-    if module.memory || module.globals.len() > 0 {
-        return Fail::raise(LINK_ERROR);
-    }
     let program = validate(in bytes, in module);
-    if module.tables.len() > 0 && writes_tables(in program) {
-        return Fail::raise(LINK_ERROR);
+    // Active segments refer to offsets in the original component. Keep
+    // one shared source per compiled guest and copy data on activation.
+    let mut source = ChunkSeq::new[u8]();
+    if module.segments.len() > 0 {
+        source.extend(in bytes);
     }
-    h.components.push(Compiled { exported, module, program });
+    h.components.push(Compiled { exported, source, module, program });
     id
 }
 
@@ -65,7 +72,7 @@ pub fn compile(in bytes: Slice[u8], capacity: u64) -> Runtime eff [Fail[u64]] {
     let mut host = Runtime {
         audit: audit(true),
         components: ChunkSeq::new[Compiled](),
-        local: ChunkSeq::new[Handles](),
+        local: ChunkSeq::new[Local](),
         live: ChunkSeq::new[Instance](),
         next: 1,
         slots: table(capacity),
@@ -85,7 +92,9 @@ pub fn run_task(inout h: Runtime, component: u64, position: u64, inout job: Task
 fn run_instance(inout h: Runtime, component: u64, position: u64, inout job: Task) -> WasmRun {
     if let Option::Some(guest) = h.components.try_get(component) {
         if let Option::Some(local) = h.local.try_get_mut(position) {
-            swap(inout local, inout job.pool.host.local);
+            swap(inout local.handles, inout job.pool.host.local);
+            swap(inout local.storage, inout job.pool.storage);
+            swap(inout local.memory, inout job.memory);
             let outcome = poll(
                 in guest.module,
                 in guest.program,
@@ -93,7 +102,9 @@ fn run_instance(inout h: Runtime, component: u64, position: u64, inout job: Task
                 inout h.slots.as_slice_mut(),
                 inout h.tickets.as_slice_mut()
             );
-            swap(inout local, inout job.pool.host.local);
+            swap(inout local.memory, inout job.memory);
+            swap(inout local.storage, inout job.pool.storage);
+            swap(inout local.handles, inout job.pool.host.local);
             return outcome;
         }
     }
@@ -113,7 +124,7 @@ fn summary(inst: Instance, slots: u64, tickets: u64) -> PluginState {
 }
 
 fn release(inout h.{slots, tickets, local}: Runtime, inst: Instance, position: u64) -> PluginState {
-    // Keep the handle map paired with its live guest on swap removal.
+    // Keep all guest state paired with its live ID on swap removal.
     if let Option::Some(mut last) = h.local.pop() {
         if let Option::Some(current) = h.local.try_get_mut(position) {
             swap(inout current, inout last);
@@ -143,9 +154,12 @@ pub fn instantiate(
     let mut inst = Instance { id: h.next, component, tenant, budget, consumed: 0, poisoned: false };
     let mut startup = false;
     let mut exported = false;
+    let mut storage = empty_storage();
+    let mut memory = ChunkSeq::new[u8]();
     if let Option::Some(guest) = h.components.try_get(component) {
         startup = guest.module.start != NO_START;
         exported = guest.exported;
+        memory = initialize_guest(in guest.source.as_slice(), in guest.module, inout storage);
     } else {
         return Fail::raise(LINK_ERROR);
     }
@@ -153,7 +167,7 @@ pub fn instantiate(
         return Fail::raise(OUT_OF_FUEL);
     }
     let position = h.live.len();
-    h.local.push(handles(true));
+    h.local.push(Local { handles: handles(true), storage, memory });
     if startup {
         let mut job = task(tenant, 0, 0, budget, 0);
         job.pool.timer.phase = START_ONLY;
