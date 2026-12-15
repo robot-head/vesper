@@ -154,3 +154,109 @@ theorem temporary_pair (seed : TableSeeds) (read : ReadLoop) (b : Builder) (read
   exact ⟨trivial,rfl⟩
 
 end Resumption.Vesper.Temporaries
+
+namespace Resumption.Vesper.Temporaries
+open ResumeEquations Transfer
+
+def tempAt (seed : TableSeeds) (b : SessionBuilder) (x : Value) (k : Nat) :=
+  openk (openj (defineVar seed k)) b x
+
+theorem operand_type (b : SessionBuilder) (x : Value) (ready : Ready b.raw)
+    (small : b.raw.f.vals.size < 2^64) (live : Live b.raw x.id) :
+    value_type b x = (⟨«Func::value_type» b.raw.f x.id⟩,b) := by
+  have same : «Builder::value_type» b.raw x.id = («Func::value_type» b.raw.f x.id,b.raw) := by
+    simp only [«Builder::value_type»,«$block_Builder::value_type_0»,«$block_Builder::value_type_2»,
+      no_error _ ready,accepted_value _ _ small live.valid]
+    rfl
+  simp only [value_type,«$block_value_type_0»,same]
+  rfl
+
+def writeTemp (b : SessionBuilder) (x : Value) (out : Ssa) :=
+  { b with raw := recorded b.raw x.id out }
+
+theorem temp_stored (seed : TableSeeds) (b : SessionBuilder) (x : Value) (ready : Ready b.raw)
+    (small : b.raw.f.vals.size < 2^64) (position : b.raw.position ≠ invalid)
+    (table : ReadyTable b.raw.ssa) (room : b.raw.var_types.size < invalid.toNat)
+    (live : Live b.raw x.id) :
+    ∃ out, Defined b.raw.ssa out (nextVar b.raw) b.raw.position x.id ∧
+      Stable (tempAt seed b x) (fun k => «temp$fuel» k b x)
+        (⟨nextVar b.raw⟩,writeTemp b x out) := by
+  let ty := «Func::value_type» b.raw.f x.id
+  obtain ⟨decl,_,_,type⟩ := declaration b.raw ty ready room
+  obtain ⟨out,stored,write⟩ := define_read seed b.raw.ssa table (nextVar b.raw) x.id b.raw.position position
+  obtain ⟨q,run⟩ := assign seed (declared b.raw ty) ready small position (nextVar b.raw) x.id ty live.valid type
+    live.type rfl out write
+  have value := operand_type b x ready small live
+  have name : declare_var b ⟨ty⟩ = (⟨nextVar b.raw⟩,{ b with raw := declared b.raw ty }) := by
+    simp only [declare_var,«$block_declare_var_0»,decl]
+    rfl
+  change value_type b x = (⟨ty⟩,b) at value
+  refine ⟨out,stored,q+2,?_⟩
+  intro k h
+  obtain ⟨m,rfl⟩ : ∃ m, k = m+2 := ⟨k-2,by omega⟩
+  constructor
+  · simp only [tempAt,openk,openj,value,name,(run (m+2) (by omega)).1]
+    rfl
+  · simp only [«temp$fuel»,«def_var$fuel»,value,name,(run m (by omega)).2,
+      Option.bind_eq_bind,Option.bind_some]
+    rfl
+
+def readPair (seed : TableSeeds) (reader : ReadLoop) (b : SessionBuilder) (x y : Value) (k : Nat) :=
+  let (fst,left) := tempAt seed b x k
+  let (snd,right) := tempAt seed left y k
+  let get := openG (readAt reader k)
+  (fst,snd,get right.raw.ssa fst.id right.raw.position,get right.raw.ssa snd.id right.raw.position,right)
+
+noncomputable def readPairFuel (b : SessionBuilder) (x y : Value) (k : Nat) :
+    Option (Var × Var × UInt32 × UInt32 × SessionBuilder) := do
+  let (fst,left) ← «temp$fuel» k b x
+  let (snd,right) ← «temp$fuel» k left y
+  let lhs ← «Ssa::get_def$fuel» k right.raw.ssa fst.id right.raw.position
+  let rhs ← «Ssa::get_def$fuel» k right.raw.ssa snd.id right.raw.position
+  pure (fst,snd,lhs,rhs,right)
+
+theorem api_pair (seed : TableSeeds) (read : ReadLoop) (b : SessionBuilder) (ready : Ready b.raw)
+    (small : b.raw.f.vals.size < 2^64) (position : b.raw.position ≠ invalid)
+    (table : TwoSlots b.raw.ssa) (room : b.raw.var_types.size+1 < invalid.toNat)
+    (x y : Value) (left : Live b.raw x.id) (right : Live b.raw y.id) :
+    ∃ first second out, first.id.toNat = b.raw.var_types.size ∧ second.id.toNat = b.raw.var_types.size+1 ∧
+      first.id ≠ second.id ∧ out.raw.f = b.raw.f ∧ out.raw.position = b.raw.position ∧ out.helpers = b.helpers ∧
+      Stable (readPair seed read b x y) (readPairFuel b x y) (first,second,x.id,y.id,out) := by
+  obtain ⟨t,saved,q,assignL⟩ := temp_stored seed b x ready small position table.ready (by omega) left
+  let mid := writeTemp b x t
+  have len : mid.raw.var_types.size = b.raw.var_types.size+1 := Array.size_push _
+  have cap : mid.raw.var_types.size < invalid.toNat := by rw [len]; exact room
+  obtain ⟨out,added,p,assignR⟩ := temp_stored seed mid y ready small position
+    (defined_again table saved) cap ⟨right.valid,right.type⟩
+  have first := (declaration b.raw («Func::value_type» b.raw.f x.id) ready (by omega)).2.1
+  have second := (declaration mid.raw («Func::value_type» mid.raw.f y.id) ready cap).2.1
+  rw [len] at second
+  have diff : nextVar b.raw ≠ nextVar mid.raw := by intro eq; rw [eq] at first; omega
+  have live : valueAt t (key (nextVar b.raw) b.raw.position) ≠ invalid := by rw [saved.read]; exact left.valid.1
+  have firstRead := (added.keeps (nextVar b.raw) b.raw.position (.inl diff) live).trans saved.read
+  have secondRead : valueAt out (key (nextVar mid.raw) b.raw.position) = y.id := added.read
+  obtain ⟨u,getL⟩ := lookup_exact read out (nextVar b.raw) b.raw.position
+  obtain ⟨v,getR⟩ := lookup_exact read out (nextVar mid.raw) b.raw.position
+  unfold valueAt at firstRead secondRead
+  rw [firstRead] at getL
+  rw [secondRead] at getR
+  refine ⟨⟨nextVar b.raw⟩,⟨nextVar mid.raw⟩,writeTemp mid y out,first,second,diff,rfl,rfl,rfl,
+    max q (max p (max u v)),?_⟩
+  intro k h
+  obtain ⟨a,c⟩ := assignL k (by omega)
+  obtain ⟨e,f⟩ := assignR k (by omega)
+  obtain ⟨l,m⟩ := getL k (by omega)
+  obtain ⟨r,n⟩ := getR k (by omega)
+  change tempAt seed b x k = (⟨nextVar b.raw⟩,mid) at a
+  change «temp$fuel» k b x = some (⟨nextVar b.raw⟩,mid) at c
+  simp only [readPair,readPairFuel,a,c,e,f,Option.bind_eq_bind,Option.bind_some]
+  change (_,_,openG _ out _ b.raw.position,openG _ out _ b.raw.position,_) = _ ∧
+    Option.bind («Ssa::get_def$fuel» k out (nextVar b.raw) b.raw.position) _ = _
+  dsimp only at l m r n
+  rw [l,r,m]
+  simp only [Option.bind_some]
+  change _ ∧ Option.bind («Ssa::get_def$fuel» k out (nextVar mid.raw) b.raw.position) _ = _
+  rw [n]
+  exact ⟨trivial,rfl⟩
+
+end Resumption.Vesper.Temporaries
