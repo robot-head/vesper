@@ -630,6 +630,160 @@ fn bulk_memory_preserves_overlap_bounds_and_segment_lifetime() {
 }
 
 #[test]
+fn installed_callbacks_keep_owner_state_and_reject_partial_replacement() {
+    const LIBRARY: &str = "dispatch";
+    const INITIALIZER: &str = r#"(module
+        (type $callback (func (param i32) (result i32)))
+        (import "dispatch" "entries" (table 2 funcref))
+        (func $f (type $callback)
+            (if (result i32) (local.get 0)
+                (then (call $helper (local.get 0))) (else (i32.const 17))))
+        (func $helper (type $callback)
+            (block (result i32)
+                (br_table 0 1 (i32.add (local.get 0) (i32.const 2)) (local.get 0))))
+        (elem (i32.const 1) func $f))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut owner = ScriptModule::new(
+        &literals.engine,
+        r#"module
+          (type $callback (func (param i32) (result i32)))
+          (table (export "entries") 1 2 funcref)
+          (func (export "grow") (result i32) ref.null func i32.const 1 table.grow)
+          (func (export "run") (param i32) (result i32)
+            local.get 0 i32.const 1 call_indirect (type $callback)))"#,
+        false,
+    );
+    owner.action(&mut literals, RETURN, r#"(invoke "grow") (i32.const 1))"#);
+    let bytes = wat::parse_str(INITIALIZER).unwrap();
+    let guest = Module::new(&literals.engine, &bytes).unwrap();
+    owner.install_elements(LIBRARY, &bytes, &guest);
+    const RUN_40: &str = r#"(invoke "run" (i32.const 40)) (i32.const 42))"#;
+    owner.action(&mut literals, RETURN, RUN_40);
+    owner.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run" (i32.const 0)) (i32.const 17))"#,
+    );
+    assert_eq!(
+        wasm_share_table(&mut owner.instance).err(),
+        Some(LINK_ERROR)
+    );
+    for (extra, status) in [
+        ("(elem (i32.const 2) func $f)", BOUNDS),
+        ("(func i32.const 1)", INVALID),
+        ("(func $init)(start $init)", LINK_ERROR),
+        ("(func (export \"unwanted\"))", LINK_ERROR),
+    ] {
+        let source = format!(
+            "{} (elem (i32.const 1) funcref (ref.null func)) {extra})",
+            INITIALIZER.strip_suffix(')').unwrap()
+        );
+        let bytes = wat::parse_str(source).unwrap();
+        assert_eq!(
+            wasm_install_elements(&mut owner.instance, LIBRARY, &bytes).err(),
+            Some(status)
+        );
+        owner.action(&mut literals, RETURN, RUN_40);
+    }
+    let bytes = wat::parse_str(
+        r#"(module
+        (import "dispatch" "entries" (table 2 funcref))
+        (elem (i32.const 1) funcref (ref.null func)))"#,
+    )
+    .unwrap();
+    let guest = Module::new(&literals.engine, &bytes).unwrap();
+    owner.install_elements(LIBRARY, &bytes, &guest);
+    owner.action(
+        &mut literals,
+        TRAP,
+        r#"(invoke "run" (i32.const 40)) "uninitialized element")"#,
+    );
+}
+
+#[test]
+fn table_only_library_preserves_private_table_offsets_and_limits() {
+    const LIBRARY: &str = "host";
+    let provider = wat::parse_str(r#"(module (table (export "dispatch") 2 3 funcref))"#).unwrap();
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut guest = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (type $t (func (result i32)))
+          (import "host" "dispatch" (table $shared 1 4 funcref))
+          (table $local 1 funcref)
+          (func $a (type $t) i32.const 23)
+          (func $b (type $t) i32.const 67)
+          (elem (table $shared) (i32.const 0) func $a)
+          (elem (table $local) (i32.const 0) func $b)
+          (func (export "grow") (result i32) ref.null func i32.const 1 table.grow $shared)
+          (func (export "call") (result i32 i32)
+            i32.const 0 call_indirect $shared (type $t)
+            i32.const 0 call_indirect $local (type $t)))"#,
+        false,
+        Some((LIBRARY, &provider)),
+    );
+    const CALL: &str = r#"(invoke "call") (i32.const 23) (i32.const 67))"#;
+    guest.action(&mut literals, RETURN, CALL);
+    guest.action(&mut literals, RETURN, r#"(invoke "grow") (i32.const 2))"#);
+    guest.action(&mut literals, RETURN, r#"(invoke "grow") (i32.const -1))"#);
+    guest.action(&mut literals, RETURN, CALL);
+}
+
+#[test]
+fn immutable_function_imports_relocate_table_initializers_and_private_calls() {
+    const MODULE: &str = "callback";
+    const PROVIDER: &str = r#"(module
+        (type $op (func (param i32) (result i32)))
+        (global $f (export "target") (ref $op) (ref.func $inc))
+        (func $inc (type $op) local.get 0 i32.const 9 i32.add)
+        (func (export "apply") (type $op) local.get 0 global.get $f call_ref $op))"#;
+    const CONSUMER: &str = r#"(module
+        (type $unused (func))
+        (type $op (func (param i32) (result i32)))
+        (import "callback" "target" (global $f (ref $op)))
+        (import "callback" "apply" (func $apply (type $op)))
+        (table 1 (ref $op) (global.get $f))
+        (func (export "run") (type $op)
+           local.get 0 call $apply i32.const 0 table.get return_call_ref $op))"#;
+    let provider = wat::parse_str(PROVIDER).unwrap();
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let text = CONSUMER.strip_prefix('(').unwrap();
+    let mut guest = ScriptModule::linked(&literals.engine, text, false, Some((MODULE, &provider)));
+    guest.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run" (i32.const 24)) (i32.const 42))"#,
+    );
+    for source in [
+        r#"(module (type $unused (func)) (import "callback" "target" (global (ref $unused))))"#,
+        r#"(module (type $op (func (param i32) (result i32))) (import "callback" "target" (global (mut (ref $op)))))"#,
+    ] {
+        let bytes = wat::parse_str(source).unwrap();
+        let module = Module::new(&literals.engine, &bytes).unwrap();
+        let library = Module::new(&literals.engine, &provider).unwrap();
+        let mut linker = wasmtime::Linker::new(&literals.engine);
+        let mut store = Store::new(&literals.engine, ());
+        store.set_fuel(BUDGET).unwrap();
+        let exports = Instance::new(&mut store, &library, &[]).unwrap();
+        linker.instance(&mut store, MODULE, exports).unwrap();
+        assert!(linker.instantiate(&mut store, &module).is_err());
+        assert_eq!(
+            wasm_link_core(&bytes, MODULE, &provider, &mut [], BUDGET).err(),
+            Some(LINK_ERROR)
+        );
+    }
+}
+
+#[test]
 fn typed_callbacks_preserve_signature_identity_and_reject_host_words() {
     const SOURCE: &str = r#"(module
         (type $f (func (param i32) (result i32)))
@@ -1004,6 +1158,7 @@ const MALFORMED: &str = "assert_malformed";
 const RETURN: &str = "assert_return";
 const TRAP: &str = "assert_trap";
 const ACCESS: &str = "\"out of bounds memory access\"";
+const TABLE_ACCESS: &str = "\"out of bounds table access\"";
 const EXHAUSTION: &str = "assert_exhaustion";
 const INVOKE: &str = "invoke";
 const CALL: &str = "(invoke ";
@@ -1375,6 +1530,15 @@ impl<'a> ScriptModule<'a> {
         }
     }
 
+    fn install_elements(&mut self, name: &str, bytes: &[u8], module: &Module) {
+        let store = &mut self.family.borrow_mut().store;
+        let mut linker = wasmtime::Linker::new(store.engine());
+        linker.instance(&mut *store, name, self.oracle).unwrap();
+        store.set_fuel(BUDGET).unwrap();
+        linker.instantiate(store, module).unwrap();
+        wasm_install_elements(&mut self.instance, name, bytes).unwrap();
+    }
+
     fn import_storage(&mut self, name: &str, bytes: Vec<u8>, module: &Module) -> Self {
         let ScriptStore {
             store,
@@ -1412,7 +1576,6 @@ impl<'a> ScriptModule<'a> {
         const CALL_STACK: &str = "\"call stack exhausted\"";
         const INVALID_INTEGER: &str = "\"invalid conversion to integer\"";
         const UNDEFINED_ELEMENT: &str = "\"undefined element\"";
-        const TABLE_ACCESS: &str = "\"out of bounds table access\"";
         const UNINITIALIZED_ELEMENT: &str = "\"uninitialized element\"";
         const UNINITIALIZED_AT_TWO: &str = "\"uninitialized element 2\"";
         const TYPE_MISMATCH: &str = "\"indirect call type mismatch\"";
@@ -2204,7 +2367,9 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 97] = [
+    const FILES: [(&str, usize, usize, usize, usize); 99] = [
+        ("elem.wast", 77, 48, 28, 5),
+        ("table.wast", 18, 5, 19, 3),
         ("bulk-memory/table-sub.wast", 1, 0, 2, 0),
         ("ref_null.wast", 2, 32, 0, 0),
         ("local_init.wast", 2, 4, 4, 0),
@@ -2310,6 +2475,7 @@ fn upstream_scalar_actions() {
     const ANNOTATION: &str = "(@";
     const SPECTEST_IMPORT: &str = "(import \"spectest\"";
     const SPECTEST_MEMORY: &str = "(import \"spectest\" \"memory\"";
+    const SPECTEST_TABLE: &str = "(import \"spectest\" \"table\"";
     const SPECTEST: &str = "spectest";
     const MODULE: &str = "module";
     const REGISTER: &str = "register";
@@ -2329,6 +2495,7 @@ fn upstream_scalar_actions() {
         .unwrap()
     };
     let functions = spectest("");
+    let table = wat::parse_str(r#"(module (table (export "table") 10 20 funcref))"#).unwrap();
     let with_memory = spectest(r#"(memory (export "memory") 1 2)"#);
     let mut literals = Literals {
         engine: engine(),
@@ -2362,7 +2529,9 @@ fn upstream_scalar_actions() {
                 .unwrap();
             let (kind, rest) = head.split_at(split);
             let rest = rest.trim_start();
-            let library = if text.contains(SPECTEST_MEMORY) {
+            let library = if text.contains(SPECTEST_TABLE) {
+                Some((SPECTEST, table.as_slice()))
+            } else if text.contains(SPECTEST_MEMORY) {
                 Some((SPECTEST, with_memory.as_slice()))
             } else if text.contains(SPECTEST_IMPORT) {
                 Some((SPECTEST, functions.as_slice()))
@@ -2398,15 +2567,41 @@ fn upstream_scalar_actions() {
                     } else {
                         let bytes = parse_named(&format!("({text}"));
                         let module = Module::new(&literals.engine, &bytes).unwrap();
-                        module.imports().find_map(|import| {
-                            let id = registered.get(import.module())?;
-                            Some(instances.get_mut(id).unwrap().import_storage(
-                                import.module(),
-                                bytes.clone(),
-                                &module,
-                            ))
-                        })
+                        let mut importer = None;
+                        for import in module.imports() {
+                            let Some(id) = registered.get(import.module()) else {
+                                continue;
+                            };
+                            let owner = instances.get_mut(id).unwrap();
+                            if matches!(import.ty(), wasmtime::ExternType::Table(_))
+                                && module.exports().len() == 0
+                            {
+                                // A pure initializer has no callable exports.
+                                // Later actions observe the owner's live table.
+                                owner.install_elements(import.module(), &bytes, &module);
+                                current = None;
+                            } else if matches!(import.ty(), wasmtime::ExternType::Global(_)) {
+                                importer = Some(ScriptModule::linked(
+                                    &literals.engine,
+                                    text,
+                                    isolate,
+                                    Some((import.module(), &owner.bytes)),
+                                ));
+                            } else {
+                                importer = Some(owner.import_storage(
+                                    import.module(),
+                                    bytes.clone(),
+                                    &module,
+                                ));
+                            }
+                            break;
+                        }
+                        importer
                     };
+                    if current.is_none() {
+                        counts.0 += 1;
+                        continue;
+                    }
                     instances.insert(
                         name,
                         importer.unwrap_or_else(|| {
@@ -2443,6 +2638,8 @@ fn upstream_scalar_actions() {
                     let action = rest.strip_suffix(')').unwrap().trim_end();
                     let (module, expected, trap) = if let Some(m) = action.strip_suffix(ACCESS) {
                         (m, BOUNDS, Trap::MemoryOutOfBounds)
+                    } else if let Some(m) = action.strip_suffix(TABLE_ACCESS) {
+                        (m, BOUNDS, Trap::TableOutOfBounds)
                     } else {
                         (
                             action.strip_suffix(UNREACHABLE_CODE).unwrap(),

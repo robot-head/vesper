@@ -9,7 +9,7 @@ use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, ref_kind, non_null,
     REF, NULLABLE_REF_TYPE, BOTTOM_REF, YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, table_at,
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, canonical_type, TYPED_FUNC, NON_NULL_TYPED,
-    TYPE_INDEX_MASK, function_heap_type, subtype, function_ref
+    TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -57,6 +57,78 @@ pub fn writes_tables(in program: Program) -> bool {
         }
     }
     false
+}
+
+// An initializer module adds private functions to an existing instance.
+// The host provides the only table. Function and branch addresses belong
+// to our combined program, and indirect calls use the host's type space.
+pub fn append_callbacks(
+    in bytes: Slice[u8],
+    in guest: Module,
+    inout owner.{functions, locals, types}: Module,
+    inout program: Program
+) eff [Fail[u64]] {
+    let first = owner.functions.len();
+    let base = owner.locals.len();
+    let offset = program.code.len();
+    let mut code = validate(in bytes, in guest);
+    require(first +% guest.functions.len() <= MAX_FUNCTIONS);
+    require(base +% guest.locals.len() <= MAX_MODULE_LOCALS);
+    require(offset +% code.code.len() <= MAX_OPS);
+    let mut callbacks = ChunkSeq::new[Function]();
+    for i in 0..guest.functions.len() {
+        let mut f = function_at(in guest, i);
+        f.base = f.base +% base;
+        f.signature
+            .canonical = canonical_type(
+                in bytes,
+                0,
+                f.signature,
+                in owner.types.as_slice(),
+                NO_START
+            );
+        callbacks.push(f);
+    }
+    let mut labels: u64 = 0;
+    for i in 0..code.code.len() {
+        let mut inst = code.code.try_get(i).unwrap_or(instruction(TRAP));
+        let op = inst.op;
+        if labels > 0 {
+            inst.arg = inst.arg +% offset;
+            labels = labels -% 1;
+        } else if op == BR_TABLE {
+            labels = inst.arg +% 1;
+        } else if op == BR || op == BR_IF || op == BR_ON_NULL || op == BR_ON_NON_NULL {
+            inst.arg = inst.arg +% offset;
+        } else if op == IF || op == BLOCK || op == LOOP || op == ELSE {
+            inst.end = inst.end +% offset;
+            if op == IF {
+                inst.arg = inst.arg +% offset;
+            }
+        } else if op == CALL || op == RETURN_CALL || op == REF_FUNC {
+            inst.arg = inst.arg +% first;
+        } else if op == CALL_INDIRECT || op == RETURN_CALL_INDIRECT {
+            let sig = type_at(in guest.types.as_slice(), inst.arg);
+            let kind = canonical_type(in bytes, 0, sig, in owner.types.as_slice(), NO_START);
+            if kind == NO_START {
+                Fail::raise(LINK_ERROR);
+            }
+            inst.arg = kind;
+        } else if op == RESUME
+            || op == CONT_NEW
+            || (op == MISC_PREFIX && (inst.arg == TABLE_INIT || inst.arg == ELEM_DROP))
+        {
+            Fail::raise(LINK_ERROR);
+        }
+        code.code.try_set(i, inst);
+    }
+    // All checks are complete. No partial installation on a validation error.
+    owner.functions.extend(in callbacks.as_slice());
+    owner.locals.extend(in guest.locals.as_slice());
+    for i in 0..code.starts.len() {
+        program.starts.push(offset +% code.starts.try_get(i).unwrap_or(0));
+    }
+    program.code.extend(in code.code.as_slice());
 }
 
 copy struct Frame {
@@ -241,7 +313,7 @@ pub fn link_program(
         || provider.imported_memory
         || (provider.memory && !module.shared_memory)
         || provider.start != NO_START
-        || provider.tables.len() > 0
+        || (provider.tables.len() > 0 && provider.functions.len() > 0)
         || provider.tags != 0
         || provider.segments.len() > 0
         || provider.element_segments.len() > 0
@@ -250,7 +322,7 @@ pub fn link_program(
     }
     for i in 0..provider.globals.len() {
         if let Option::Some(g) = provider.globals.try_get(i) {
-            if g.mutable || !scalar(g.kind) {
+            if g.mutable || (!scalar(g.kind) && !subtype(g.kind, FUNCREF)) {
                 return Fail::raise(LINK_ERROR);
             }
         }
@@ -266,8 +338,8 @@ pub fn link_program(
                 relocated.arg = item.arg +% first_private;
                 program.code.try_set(i, relocated);
             } else if item.op == GLOBAL_GET {
-                // Only immutable scalars are admitted. Constant loads have
-                // the same fuel cost and avoid aliasing consumer globals.
+                // Constant loads have the same fuel cost and avoid
+                // aliasing consumer globals. Relocate callbacks as above.
                 let entry = match provider.globals.try_get(item.arg) {
                     Option::Some(g) => g,
                     Option::None => return Fail::raise(LINK_ERROR),
@@ -278,11 +350,17 @@ pub fn link_program(
                     CONST64
                 } else if entry.kind == F32 {
                     F32_CONST
+                } else if subtype(entry.kind, FUNCREF) {
+                    if entry.value == 0 { REF_NULL } else { REF_FUNC }
                 } else {
                     F64_CONST
                 };
                 let mut literal = instruction(op);
-                literal.arg = entry.value;
+                literal.arg = if op == REF_FUNC {
+                    entry.value +% first_private
+                } else {
+                    entry.value
+                };
                 program.code.try_set(i, literal);
             }
         }

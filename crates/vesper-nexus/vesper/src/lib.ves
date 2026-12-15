@@ -10,9 +10,9 @@ use self::machine::{
 };
 use self::module::{
     decode, Link, Module, Function, function_at, read_module, read_linked, initialize, lookup,
-    NO_START, Global, no_exports, subtype
+    NO_START, Global, no_exports, subtype, Signature
 };
-use self::validate::{Program, validate, validate_bodies, link_program};
+use self::validate::{Program, validate, validate_bodies, link_program, append_callbacks};
 use self::schedule::{Guest, Task, task, poll, schedule, release};
 use self::kv::{call as kv_call, open as kv_open};
 use self::wit_emit::{generate};
@@ -218,6 +218,8 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
         let links = ChunkSeq::new[Link]();
         let provider = ChunkSeq::new[Function]();
         let globals = ChunkSeq::new[Global]();
+        let types = ChunkSeq::new[Signature]();
+        let elements = ChunkSeq::new[u64]();
         let storage = no_exports();
         let mut aliases = ChunkSeq::new[u64]();
         let module = read_linked(
@@ -229,6 +231,8 @@ pub fn wasm_validate_core(in bytes: Slice[u8]) -> u64 {
             in provider.as_slice(),
             in storage,
             in globals.as_slice(),
+            in types.as_slice(),
+            in elements.as_slice(),
             true,
             inout aliases
         );
@@ -275,7 +279,7 @@ pub fn wasm_link_core(
     let empty = Cursor { pos: 0, end: 0 };
     let links = ChunkSeq::new[Link]();
     let provider_range = Cursor { pos: 0, end: library.len() };
-    let provider = read_module(
+    let mut provider = read_module(
         in source.as_slice(),
         provider_range,
         mem.len(),
@@ -283,6 +287,22 @@ pub fn wasm_link_core(
         in links.as_slice()
     );
     let range = Cursor { pos: namespace.end, end: source.len() };
+    if provider.tables.len() > 0 {
+        // A table-only provider has no code that could observe a second
+        // image. Transfer the original layout before decoding active
+        // consumer elements or any additional private tables.
+        if provider.tables.len() != 1 || provider.functions.len() > 0 || provider.memory {
+            return Fail::raise(LINK_ERROR);
+        }
+        let table = match provider.tables.try_get(0) {
+            Option::Some(item) => item,
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
+        if table.kind != FUNCREF && table.kind != EXTERNREF {
+            return Fail::raise(LINK_ERROR);
+        }
+        provider.storage_exports.live_table = Option::Some(table);
+    }
     let mut aliases = ChunkSeq::new[u64]();
     let mut module = read_linked(
         in source.as_slice(),
@@ -293,6 +313,8 @@ pub fn wasm_link_core(
         in provider.functions.as_slice(),
         in provider.storage_exports,
         in provider.globals.as_slice(),
+        in provider.types.as_slice(),
+        in provider.elements.as_slice(),
         false,
         inout aliases
     );
@@ -371,6 +393,93 @@ fn exports_table(in owner: CoreInstance) -> bool {
     owner.module.storage_exports.tables.len() > 0
 }
 
+// Reserve a marker outside the range of guest function indices. Only
+// entries with active writes replace the current table's contents.
+const UNTOUCHED_ELEMENT: u64 = 0xffffffffffffffff;
+
+pub fn wasm_install_elements(
+    inout owner: CoreInstance,
+    in name: Str,
+    in bytes: Slice[u8]
+) eff [Fail[u64]] {
+    let width = name.as_bytes().len();
+    if owner.attached
+        || !exports_table(in owner)
+        || owner.module.tables.len() != 1
+        || owner.module.imports.len() > 0
+        || width == 0
+        || owner.source.len() +% width +% bytes.len() > MAX_BINARY
+    {
+        Fail::raise(LINK_ERROR);
+    }
+    prepare_storage(in owner.module, inout owner.storage);
+    let mut table = match owner.storage.tables.slots.try_get(0) {
+        Option::Some(t) => t,
+        Option::None => return Fail::raise(LINK_ERROR),
+    };
+    if table.kind != FUNCREF && table.kind != EXTERNREF {
+        Fail::raise(LINK_ERROR);
+    }
+    let target = table.pos;
+    table.pos = 0;
+    table.capacity = table.size;
+    let mut supplied = no_exports();
+    supplied.live_table = Option::Some(table);
+    supplied.tables.extend(in owner.module.storage_exports.tables.as_slice());
+    let mut image = ChunkSeq::with_capacity[u64](table.size);
+    for i in 0..table.size {
+        image.push(UNTOUCHED_ELEMENT);
+    }
+    let mut source = ChunkSeq::new[u8]();
+    source.extend(in owner.source.as_slice());
+    let namespace = Cursor { pos: source.len(), end: source.len() +% width };
+    source.extend(in name.as_bytes());
+    source.extend(in bytes);
+    let range = Cursor { pos: namespace.end, end: source.len() };
+    let links = ChunkSeq::new[Link]();
+    let functions = ChunkSeq::new[Function]();
+    let globals = ChunkSeq::new[Global]();
+    let types = ChunkSeq::new[Signature]();
+    let mut aliases = ChunkSeq::new[u64]();
+    let guest = read_linked(
+        in source.as_slice(),
+        range,
+        0,
+        namespace,
+        in links.as_slice(),
+        in functions.as_slice(),
+        in supplied,
+        in globals.as_slice(),
+        in types.as_slice(),
+        in image.as_slice(),
+        false,
+        inout aliases
+    );
+    if guest.start != NO_START
+        || guest.tables.len() != 1
+        || guest.memory
+        || guest.imports.len() > 0
+        || guest.globals.len() > 0
+        || guest.tags != 0
+        || guest.exports.len() > 0
+        || guest.storage_exports.tables.len() > 0
+        || guest.segments.len() > 0
+        || guest.passive_elements.len() > 0
+    {
+        Fail::raise(LINK_ERROR);
+    }
+    let first = owner.module.functions.len();
+    append_callbacks(in source.as_slice(), in guest, inout owner.module, inout owner.program);
+    for i in 0..table.size {
+        let value = guest.elements.try_get(i).unwrap_or(UNTOUCHED_ELEMENT);
+        if value != UNTOUCHED_ELEMENT {
+            let item = if value == 0 { 0 } else { value +% first };
+            owner.storage.tables.elements.try_set(target +% i, item);
+        }
+    }
+    swap(inout owner.source, inout source);
+}
+
 pub fn wasm_share_table(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] {
     if owner.attached
         || !exports_table(in owner)
@@ -379,6 +488,15 @@ pub fn wasm_share_table(inout owner: CoreInstance) -> CoreStore eff [Fail[u64]] 
         return Fail::raise(LINK_ERROR);
     }
     prepare_storage(in owner.module, inout owner.storage);
+    if let Option::Some(t) = owner.storage.tables.slots.try_get(0) {
+        if t.kind == FUNCREF {
+            for i in 0..t.size {
+                if owner.storage.tables.elements.try_get(t.pos +% i).unwrap_or(0) != 0 {
+                    return Fail::raise(LINK_ERROR);
+                }
+            }
+        }
+    }
     let mut shared = CoreStore {
         capacity: owner.memory_size,
         visible: 0,
@@ -489,6 +607,8 @@ pub fn wasm_import_storage(
     let links = ChunkSeq::new[Link]();
     let functions = ChunkSeq::new[Function]();
     let globals = ChunkSeq::new[Global]();
+    let types = ChunkSeq::new[Signature]();
+    let elements = ChunkSeq::new[u64]();
     let mut aliases = ChunkSeq::new[u64]();
     let mut module = read_linked(
         in source.as_slice(),
@@ -499,6 +619,8 @@ pub fn wasm_import_storage(
         in functions.as_slice(),
         in supplied,
         in globals.as_slice(),
+        in types.as_slice(),
+        in elements.as_slice(),
         false,
         inout aliases
     );

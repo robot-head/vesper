@@ -82,7 +82,7 @@ pub const TYPE_INDEX_MASK: u8 = 0x3f;
 const ABSTRACT_NULLABLE: u8 = 0x40;
 const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
-const MAX_FUNCTIONS: u64 = 1024;
+pub const MAX_FUNCTIONS: u64 = 1024;
 const MAX_EXPORTS: u64 = 1024;
 pub const MAX_MODULE_LOCALS: u64 = 131072;
 const MAX_PAGES: u64 = 65536;
@@ -697,6 +697,8 @@ pub fn read_module(
 ) -> Module eff [Fail[u64]] {
     let empty = ChunkSeq::new[Function]();
     let globals = ChunkSeq::new[Global]();
+    let types = ChunkSeq::new[Signature]();
+    let elements = ChunkSeq::new[u64]();
     let storage = no_exports();
     let mut aliases = ChunkSeq::new[u64]();
     read_linked(
@@ -708,9 +710,57 @@ pub fn read_module(
         in empty.as_slice(),
         in storage,
         in globals.as_slice(),
+        in types.as_slice(),
+        in elements.as_slice(),
         false,
         inout aliases
     )
+}
+
+// Imported immutable globals belong to the provider's index spaces.
+// Resolve their types against the consumer's declarations before using
+// them in table or element initializers.
+fn import_global(
+    in bytes: Slice[u8],
+    entry: Global,
+    expected: u8,
+    in types: Slice[Signature],
+    in provider: Slice[Signature]
+) -> u64 eff [Fail[u64]] {
+    if entry.mutable || (!scalar(entry.kind) && !subtype(entry.kind, FUNCREF)) {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut actual = entry.kind;
+    if actual >= TYPED_FUNC && expected >= TYPED_FUNC {
+        let sig = type_at(in provider, widen_u64(actual & TYPE_INDEX_MASK));
+        let mapped = canonical_type(in bytes, 0, sig, in types, NO_START);
+        if mapped > widen_u64(TYPE_INDEX_MASK) {
+            return Fail::raise(LINK_ERROR);
+        }
+        actual = (
+            if actual >= NON_NULL_TYPED {
+                NON_NULL_TYPED
+            } else {
+                TYPED_FUNC
+            }
+        )
+            | wrapping_u8(mapped);
+    }
+    if !subtype(actual, expected) {
+        return Fail::raise(LINK_ERROR);
+    }
+    entry.value
+}
+
+fn shift_callbacks(inout globals: ChunkSeq[Global], offset: u64) {
+    for i in 0..globals.len() {
+        if let Option::Some(mut g) = globals.try_get(i) {
+            if subtype(g.kind, FUNCREF) && g.value != 0 {
+                g.value = g.value +% offset;
+                globals.try_set(i, g);
+            }
+        }
+    }
 }
 
 // A resolved guest import occupies a real function index. Its signature
@@ -724,6 +774,8 @@ pub fn read_linked(
     in provider: Slice[Function],
     in storage: StorageExports,
     in provider_globals: Slice[Global],
+    in provider_types: Slice[Signature],
+    in provider_elements: Slice[u64],
     checking: bool,
     inout aliases: ChunkSeq[u64]
 ) -> Module eff [Fail[u64]] {
@@ -878,10 +930,11 @@ pub fn read_linked(
                             return Fail::raise(LINK_ERROR);
                         }
                         tables.try_set(0, t);
+                        elements.extend(in provider_elements);
                         imported_table = true;
                     }
                 } else if kind == GLOBAL_KIND {
-                    let t = valtype(in bytes, inout section);
+                    let t = value_type(in bytes, inout section, in types.as_slice());
                     let flag = read(in bytes, inout section);
                     require(flag <= MUTABLE);
                     let value = if checking {
@@ -895,10 +948,7 @@ pub fn read_linked(
                             Option::Some(g) => g,
                             Option::None => return Fail::raise(LINK_ERROR),
                         };
-                        if entry.mutable || entry.kind != t || !scalar(t) {
-                            return Fail::raise(LINK_ERROR);
-                        }
-                        entry.value
+                        import_global(in bytes, entry, t, in types.as_slice(), in provider_types)
                     };
                     globals.push(Global { kind: t, mutable: flag == MUTABLE, value });
                 } else if kind == MEMORY_IMPORT {
@@ -951,8 +1001,12 @@ pub fn read_linked(
                     return Fail::raise(INVALID);
                 }
             }
+            // Provider-private functions follow both the imported aliases
+            // and the consumer's own functions in the linked program.
+            shift_callbacks(inout globals, aliases.len());
         } else if id == FUNCTIONS {
             require(count <= MAX_FUNCTIONS);
+            shift_callbacks(inout globals, count);
             for i in 0..count {
                 let sig = type_at(in types.as_slice(), index(in bytes, inout section));
                 require(
@@ -1105,7 +1159,13 @@ pub fn read_linked(
                     if mode != ACTIVE {
                         require(read(in bytes, inout section) == FUNCTION_ELEMENT);
                     }
-                    FUNCREF
+                    // The index-vector encoding always names a function.
+                    // Only expression elements can denote a null reference.
+                    if expressions {
+                        FUNCREF
+                    } else {
+                        non_null(FUNCREF)
+                    }
                 };
                 require(ref_kind(kind) && (!active || subtype(kind, expected)));
                 let n = index(in bytes, inout section);
