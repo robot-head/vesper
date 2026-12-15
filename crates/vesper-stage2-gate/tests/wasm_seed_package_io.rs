@@ -1583,10 +1583,13 @@ pub fn main() -> u64 {
 "#;
     with_large_stack(|| {
         let manifest = manifest(STEM, &[], &[]);
-        // Distinct view bindings can point to one record. Each update
-        // must preserve its sibling, the other element and the old copy.
+        // One explicit view or two successive calls may update siblings.
+        // Preserve the other element and the copy taken before the calls.
         for (call, expected) in [
-            (DIRECT, PROBE_OK),
+            (
+                "let mut t: u64 = 0; patch(inout s[1].inner.left, inout t); patch(inout t, inout s[1].inner.right)",
+                PROBE_OK,
+            ),
             (
                 "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.right), None => return 4, }",
                 PROBE_OK,
@@ -1600,15 +1603,15 @@ pub fn main() -> u64 {
                 UNCHANGED,
             ),
             (
-                "patch(inout s[0..2][1].inner.left, inout s[1].inner.right)",
+                "let mut t: u64 = 0; patch(inout s[0..2][1].inner.left, inout t); patch(inout t, inout s[1].inner.right)",
                 PROBE_OK,
             ),
             (
-                "patch(inout s[1..2][0..1][0].inner.left, inout s[0..2][1].inner.right)",
+                "let mut t: u64 = 0; patch(inout s[1..2][0..1][0].inner.left, inout t); patch(inout t, inout s[0..2][1].inner.right)",
                 PROBE_OK,
             ),
             (
-                "patch(inout s[1..2][1].inner.left, inout s[0].inner.right)",
+                "let mut t: u64 = 0; patch(inout s[1..2][1].inner.left, inout t)",
                 0,
             ),
         ] {
@@ -1624,6 +1627,11 @@ pub fn main() -> u64 {
             }
         }
         for alias in [
+            DIRECT,
+            "patch(inout s[1].inner.left, inout s[0].inner.right)",
+            "patch(inout s[0..2][1].inner.left, inout s[1].inner.right)",
+            "patch(inout s[1..2][0..1][0].inner.left, inout s[0..2][1].inner.right)",
+            "patch(inout s[1..2][1].inner.left, inout s[0].inner.right)",
             "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout item.inner.left), None => return 4, }",
             "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.right), None => return 4, }",
             "match s.try_get_mut(1) { Some(item) => patch(inout item.inner.left, inout s[1].inner.left), None => return 4, }",
@@ -1632,8 +1640,12 @@ pub fn main() -> u64 {
             "patch(inout s[1..2][0..1][0].inner.left, inout s[1].inner.left)",
         ] {
             let source = SOURCE.replace(DIRECT, alias);
-            let error = build(STEM, &manifest, &source).unwrap_err();
-            assert!(error.contains(LOAN_CONFLICT), "{alias}: {error}");
+            for error in [
+                build(STEM, &manifest, &source).unwrap_err(),
+                support::programs::build_wide(STEM, &manifest, &source).unwrap_err(),
+            ] {
+                assert!(error.contains(LOAN_CONFLICT), "{alias}: {error}");
+            }
         }
     });
 }

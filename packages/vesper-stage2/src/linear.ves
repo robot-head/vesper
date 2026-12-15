@@ -50,9 +50,9 @@ use @vesper/place-ir-lower::lower::{
 use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::cut_transfer::{
     ArgumentLoan, CutRelation, CutStep, LoanKind, LoanStep, LoanStepKind, PlaceLink, apply_chain,
-    both_tests, cut_edges, first_conflict, follow_cut, index_link, loan_chain, loan_conflict,
-    loan_field, loan_overlap, loan_step, match_read_conflict, new_order, push_projection,
-    remaining_arm, store_loan
+    both_tests, cut_edges, first_conflict, follow_cut, index_link, indexed_step, loan_chain,
+    loan_conflict, loan_field, loan_overlap, loan_step, match_read_conflict, new_order,
+    push_projection, remaining_arm, sequence_prefix, store_loan
 };
 use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
@@ -3383,8 +3383,48 @@ fn track_capture(inout c: Ctx, inout lc: Lc, source: Ex, ty: u32) {
     }
 }
 
+// Check the implicit element views around a call separately from
+// ordinary argument loans. Two field paths through one sequence require
+// nested views even when their final fields or literal indices differ.
+fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first: u64) {
+    let expr = a.ex(id);
+    if expr.kind != X_FIELD || place_root(in a, id) != NONE32 {
+        return;
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in names, inout lc, in a, id, inout path);
+    let index = find(in lc, root);
+    if index == NONE64 {
+        return;
+    }
+    let prefix = sequence_prefix(in path, in |i| indexed_step(in path, i));
+    if prefix < path.len() {
+        path.truncate(prefix);
+        check_argument_path_from(inout lc, first, index, in path, expr, true);
+        add_argument_loan(inout lc, index, in path, true);
+    }
+}
+
+fn check_element_paths(in names: Names, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
+    if lc.sequence_probe || e.n == 0 || (e.n == 1 && callee.kind != X_FIELD) {
+        return;
+    }
+    let first = lc.loans.len();
+    let steps = lc.loan_steps.len();
+    if callee.kind == X_FIELD {
+        reserve_element_path(in names, inout lc, in a, callee.a, first);
+    }
+    for j in 0..e.n {
+        let value = a.x(inc(add(e.b, j *% PAIR_WORDS)));
+        reserve_element_path(in names, inout lc, in a, value, first);
+    }
+    lc.loans.truncate(first);
+    lc.loan_steps.truncate(steps);
+}
+
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
+    check_element_paths(in c.names, inout lc, in a, e, callee);
     // A child with an early exit stays a closure. Its loans still span
     // the other child even though scope_blocks could not inline it.
     if e.n == PULSE_ARMS

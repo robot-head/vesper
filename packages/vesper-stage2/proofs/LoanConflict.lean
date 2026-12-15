@@ -48,6 +48,27 @@ theorem emitted_find_loan (hit : Slot → Bool) (i n : Slot)
 termination_by n.toNat
 decreasing_by omega
 
+theorem indexed_step_exact (path : Array LoanStep) (i : Slot) :
+    indexed_step path i = true ↔
+      ∃ step, path[i.toNat]? = some step ∧ step.kind ≠ fieldKind := by
+  simp [indexed_step, fieldKind, Id.run, pure]
+  cases path[i.toNat]? <;> simp
+
+theorem sequence_prefix_exact (path : Array LoanStep) (fits : path.size < 2^64) :
+    let n := sequence_prefix path (indexed_step path)
+    n.toNat ≤ path.size ∧
+      (∀ i : Slot, i.toNat < n.toNat → ∀ step, path[i.toNat]? = some step → step.kind = fieldKind) ∧
+      (n.toNat = path.size ∨ ∃ step, path[n.toNat]? = some step ∧ step.kind ≠ fieldKind) := by
+  have size : path.size.toUInt64.toNat = path.size := Nat.mod_eq_of_lt fits
+  obtain ⟨_, bound, prior, last⟩ := emitted_find_loan (indexed_step path) 0 path.size.toUInt64 (by simp [size, fits])
+  simp only [UInt64.toNat_zero, Nat.zero_add, size] at bound last
+  refine ⟨bound, ?_, last.imp_right (indexed_step_exact path _).mp⟩
+  intro i lt step hit
+  apply Classical.byContradiction
+  intro diff
+  have pos := (indexed_step_exact path i).mpr ⟨step, hit, diff⟩
+  exact Bool.false_ne_true ((prior i (Nat.zero_le _) lt).symm.trans pos)
+
 theorem emitted_first_conflict (loans : Array ArgumentLoan) (hit : Slot → Bool) (first : Slot)
     (fits : loans.size < 2^64) :
     first_conflict loans hit first =

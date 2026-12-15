@@ -42,6 +42,14 @@ It found no macro markers and only the same three axioms. The proof
 uses the extracted lookup equations at sufficient depth and preserves
 the operator IDs at each eligible visit. It assumes a supplied search.
 
+**Owner review requested for the fold registration evidence.** The
+isolated lookup audit of the actual `fold_operators` loop checked
+ten theorems over 7,078 declarations, all 34 dependencies and the
+same three axioms, with zero macro markers. Optimized and unoptimized
+CLI reports agreed. Given the loop runs, its wrapping-add slot remains
+stable through later insertions. It does not register the comparison
+operator. Parser dispatch and the originating slices remain open.
+
 A separate insertion trace included collisions, repeated names, the empty
 string, multibyte UTF-8, overlapping prefixes, growth and the final
 operator lookup. Stage 2 Wasm, the emitted executable Lean and the
@@ -114,6 +122,22 @@ aspect manuscript test
 aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE
 aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN WAL.wasm CORE.wasm WAC
 ```
+
+## Chapter 1 Forge requirement ordering (#7802)
+
+**Owner review requested** for record ordering, the evidence matrix, gap 22 and this record.
+
+The isolated Aspect check compared optimized and unoptimized code and reports, rejected a changed match branch and verified theorem dependencies. Two Stage 2 builds emitted identical Forge Lean source (SHA-256 `6fe10a0210efb7ac15023253cab306d133aa4d8b4a412011d51f8aac65c3ef84`). Lean 4.35.0 kernel replay checked 1,503 constants across 58 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. The proof covers the search and both loops, including absent keys and variable witness lengths. It assumes a correct record count, packed layout and representable lengths. Construction of the sorted keys and dispatch of the selected records are separate obligations.
+
+Use the requirement reporting commands below. All 19 authority integration tests passed against the compiled Forge object, including reversed discovery order, three witness lengths and a repeated authority reached by a longer path. Rustfmt and the Clippy driver passed for the integration target.
+
+## Chapter 1 Forge declaration reporting (#7802)
+
+**Owner review requested** for declaration reporting, the evidence matrix, gap 22 and this record.
+
+Isolated Aspect extraction checked optimized and unoptimized code and reports, rejected a changed stamp branch and verified the declared theorem dependencies. Two Stage 2 builds emitted identical Forge Lean source (SHA-256 `dd6286cf12de9be806162cb375a79864c82b06818301e238cb09ecaa830a2d2b`). Lean 4.35.0 kernel replay checked 1,331 constants across 52 Forge theorems with no macro markers and only `propext`, `Classical.choice` and `Quot.sound`. The proof covers every row of an encoded table, including the empty table and all combinations of missing declarations. Host construction and interpretation of these records remain separate obligations.
+
+Use the requirement reporting commands below. All 18 authority integration tests passed against the compiled Forge object, including both missing declarations on a pure expansion. Rust formatting and the Clippy driver passed for the integration target.
 
 ## Chapter 1 Forge requirement reporting (#7802)
 
@@ -409,9 +433,27 @@ call sites, operand provenance and stability of storage is still open.
 Standalone probes at both memory widths returned 42 for a mutable
 match, 16 for a missing element or a copied payload, and E0301 for a
 repeated field loan. The command below runs those cases in the guest
-suite. The checker accepts disjoint fields of one sequence in a call
-despite the broader refusal in “Disjoint element borrows”. This remains
-an owner-review question for gap 2.
+suite. At `c243ebd6c` the checker still accepted two disjoint fields
+through elements of one sequence in a call.
+
+**Owner review requested for gap 2.** The follow-up checker uses the
+sequence prefix through the first index or slice to compare field paths.
+The guest test below passed at both memory widths. Two such paths in
+one call now produce E0301, including different literal indices and
+nested slices. Bare elements keep their separate disjointness rule.
+One explicit view and successive single-path calls preserve the other
+element, sibling fields and earlier copies. An out-of-bounds single
+path still raises the handled error. The scan theorem assumes resolved
+projections. Coverage of all operand forms remains open.
+
+The frozen `be8b1d71a` chapter and bootstrap checks passed with 926 and
+780 theorems respectively. At `698325d96` 22 guest, 11 extraction and
+17 authority tests passed. Full chapter replay then stopped because
+the Forge requirement dependencies were registered under the element
+module. The follow-up moves them to Forge and checks every registered
+name against its module during `aspect manuscript test`. That test and
+all 18 authority tests passed. The chapter, draft and WAL commands
+each rejected four and six arguments with exit 2 and their declared usage.
 
 **Owner review required for element-match loans.** Standalone Stage 2
 previously accepted an argument writing the same field through both

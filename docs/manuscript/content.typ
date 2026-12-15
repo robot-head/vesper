@@ -1699,7 +1699,11 @@ Forge stores each grant as a tag and an index. An exact grant names one authorit
 
 The expansion table records a parent, a macro policy and a caller ceiling for each expansion. The extracted traversal starts at the innermost expansion and follows parents until the chain ends or it reaches the table's expansion count. For a complete chain within that bound, testing all its selected macro grants and the original caller's ceiling accepts exactly their intersection.
 
-For each requirement presented to `check_requirement`, the extracted code leaves the output buffer unchanged exactly when the caller ceiling and every macro policy on the chain permit that authority. A denial adds a report even if the previous requirement left scratch data behind. The proof assumes a complete encoded path within the expansion count and present grant tables. The host must supply those tables and present all requirements. Missing policy declarations require a separate check.
+Before checking the operations, Forge checks the declarations in every expansion row. The extracted `stamps` loop emits a stamp when both the policy and ceiling are present. It reports each missing declaration separately, even for a quotation with no authority requirements.
+
+Each requirement carries a witness path. To put records in authority order, Forge searches for the first matching record for each key in the sorted list. The extracted search finds exactly the authorities common to the keys and the encoded records. Covering all requirements therefore also depends on the construction of the key list.
+
+For each requirement presented to `check_requirement`, the extracted code leaves the output buffer unchanged exactly when the caller ceiling and every macro policy on the chain permit that authority. A denial adds a report even if the previous requirement left scratch data behind. The proof assumes a complete encoded path within the expansion count and present grant tables. The host must supply those tables and present all requirements.
 
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
@@ -14321,6 +14325,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The identifier returned by each insertion is the zero-based position of the spelling in the list of distinct names in order of first occurrence. Repetition and index growth preserve these positions.],
   [#_evidence("ArenaCorrespondence", "registered_lookup", "registered_operators", "missing_registration", "selected_registration")],
   [For a representable insertion history from the emitted initializer, lookup of each fitting string returns precisely that position or reports absence. The operator pair is absent exactly when the history lacks `<=` or `+%`. A selected request uses the positions of both names.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fold_stop", "fold_next", "fold_run", "folding_exact", "fold_total", chapter: 1)],
+  [When the AST lowerer builds its constant-folding operator table, the generated loop interns the emitted spelling at each index and writes the corresponding first-occurrence identifier. This holds for any initial history and sufficient symbol and byte space.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "fold_members", "wrap_spelling", "added_append", "folded_history", chapter: 1)],
+  [The folding table includes `+%` and omits `<=`. Its insertion sequence composes with earlier and later registrations.],
+  [#_evidence("ArenaCorrespondence", "folded_operators")],
+  [After that loop and any subsequent registrations, a successful pair lookup returns the very same wrapping-add identifier as the folding table. Lookup fails exactly when no other registration supplied `<=`. This does not establish which programs invoke the loop.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
   [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
@@ -14407,6 +14417,12 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The extracted blocks and their fuelled versions agree on a clean result. The grant scan bound covers every machine-word count.],
   [#_evidence("ForgeCorrespondence", "reported_denial", "denial_bound", "visible_denials", "unchanged_output")],
   [The expansion table bounds the number of denial words, ruling out count wrap. Under the same path and grant assumptions, the output alone records whether any check denied the requirement.],
+  [#_evidence("ForgeCorrespondence", "stamp_step", "stamp_loop", "emitted_stamps")],
+  [Given an encoded expansion table, both the executable blocks and the fuelled check append the same ordered records for all rows, including both missing declarations when neither is present.],
+  [#_evidence("ForgeCorrespondence", "search_records", "order_loop", "emitted_order")],
+  [For each key the executable and fuelled loops select the first matching offset, skipping missing keys and clearing the old order before the search.],
+  [#_evidence("ForgeCorrespondence", "selected_authorities", "packed_offsets", "order_coverage")],
+  [Given a packed record stream with a correct count and representable lengths, the selected authorities are exactly the intersection of the keys and the records. The offset calculation accounts for each witness length without wrapping.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
@@ -14431,6 +14447,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The overlap test on two stored paths agrees with the projection rules at every representable starting offset. Missing rows and address overflow cannot justify separation. The resulting traces serialize given correct path storage, coverage and layout.],
   [#_evidence("CutCorrespondence", "emitted_store_loan", "emitted_push_projection", "push_bound", "emitted_path", "path_rows", "registered_loan", "registered_overlap", "registered_serializable")],
   [The extracted array updates replace the final projection or append a new one. The inserted record points to the normalized path even after further rows are appended. The scan of that record therefore gives the same serialization guarantee for representable paths and storage sizes.],
+  [#_evidence("CutCorrespondence", "indexed_step_exact", "sequence_prefix_exact")],
+  [For a representable projection path the emitted scan finds the first index or slice, or the end if every step is a field. The preceding fields identify the sequence receiver given a resolved base binding and the supplied projection path.],
   [#_evidence("CutCorrespondence", "emitted_match_read", "match_read_accepted", "match_serializable")],
   [The extracted read scan checks all live exclusive element matches of the same binding. Given a registered receiver path, stable bounds and covered accesses, an accepted read and the exclusive match have the same outcome under arbitrary interleaving as in sequence.],
   [#_evidence("CutCorrespondence", "emitted_loan_conflict", "emitted_find_loan", "emitted_first_conflict", "no_conflict", "checked_loans", "reported_loan", "checked_serializable")],
