@@ -205,6 +205,10 @@ it retries one granule at a time, preserving already mapped pages.
 The result counts newly populated 4 KiB pages and already present
 granules. A repeated prefetch can therefore report zero new pages.
 Both the guest helper and the Rust adapter use this path.
+`prefetch_minor` accepts sorted page indices and validates the entire hot
+set before issuing any operation. It widens each requested page to the
+containing granule and coalesces adjacent or overlapping ranges. The
+Rust adapter supplies one batch of indices for the whole mapping.
 
 `wait_faults` uses ppoll for both the guest helper and the Rust-owned
 server thread. It waits for the helper’s pipe to close or the server’s
