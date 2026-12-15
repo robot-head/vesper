@@ -244,8 +244,11 @@ structure Policy where
   defaultResult : UInt64
   deriving DecidableEq
 
-noncomputable def tokens (src : String) : List String :=
-  (src.toList.splitOnP Char.isWhitespace).filterMap
+-- The grammar consists entirely of ASCII tokens. Scan the original bytes
+-- so kernel replay need not decode the whole file through String.toList.
+def tokens (src : String) : List String :=
+  let chars := src.toUTF8.data.toList.map fun byte => Char.ofNat byte.toNat
+  (chars.splitOnP Char.isWhitespace).filterMap
     fun word => if word.isEmpty then none else some (String.ofList word)
 
 def conjunction (words : List String) : Option (List Test) :=
