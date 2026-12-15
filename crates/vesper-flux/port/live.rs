@@ -548,9 +548,58 @@ impl Connection {
                 .is_err()
         );
         assert_eq!(self.channel.next_id(), before);
-        self.channel
-            .delete_records(CLIENT_ID, topic, PARTITION, start, MAX_FRAME as u64)
+        // The second frame is durable but has no checkpoint yet.
+        use client::repr::Position;
+        const FINGERPRINT: [u8; 32] = [7; 32];
+        const BINDINGS: u64 = 1;
+        const MAX_EPOCHS: u64 = 2;
+        let header =
+            client::source_index_header(&FINGERPRINT, &[Position { offset: 0, lsn: 0 }]).unwrap();
+        let mut index =
+            client::source_index_open(&header, &FINGERPRINT, BINDINGS, MAX_EPOCHS).unwrap();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        use std::io::Write;
+        file.write_all(&header).unwrap();
+        for offset in [start, end] {
+            let frame = client::source_index_frame(
+                &index,
+                &[Position {
+                    offset,
+                    lsn: offset as u64,
+                }],
+            )
             .unwrap();
+            file.write_all(&frame).unwrap();
+            file.as_file().sync_all().unwrap();
+            client::source_index_accept(&mut index, &frame).unwrap();
+        }
+        let bytes = std::fs::read(file.path()).unwrap();
+        let release = |channel: &mut channel::Channel, bytes: &[u8], binding, epoch| {
+            channel.release_source(
+                CLIENT_ID,
+                topic,
+                PARTITION,
+                bytes,
+                &FINGERPRINT,
+                BINDINGS,
+                MAX_EPOCHS,
+                binding,
+                epoch,
+                MAX_FRAME as u64,
+            )
+        };
+        for (data, binding, epoch) in [
+            (&bytes[..bytes.len() - 1], 0, 1),
+            (&bytes[..], BINDINGS, 0),
+            (&bytes[..], 0, MAX_EPOCHS),
+        ] {
+            assert!(matches!(
+                release(&mut self.channel, data, binding, epoch),
+                Err(channel::ChannelError::SourceIndexError { .. })
+            ));
+            assert_eq!(self.channel.next_id(), before);
+        }
+        assert_eq!(release(&mut self.channel, &bytes, 0, 0).unwrap(), start);
         for committed in [false, true] {
             assert_eq!(self.offset(topic, EARLIEST, committed), start);
             assert_eq!(self.offset(topic, LATEST, committed), end);
