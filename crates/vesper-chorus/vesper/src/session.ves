@@ -519,6 +519,24 @@ fn find_role_in_c(inout c: C, in role_bytes: Slice[u8]) -> u64 {
 pub fn mon_new(in w: Slice[u64], in t: Slice[u8], in role: Str) -> Mon {
     let mut c = new_c();
     let _ = read_chor(inout c, in w, in t, 0);
+    monitor_for(inout c, in role)
+}
+
+// Project a successful parse directly, without exporting the tree to
+// a host for serialization and reading it back into a second arena.
+pub fn mon_parsed(inout c: C, in role: Str) -> Mon {
+    // The output tag records parse success. A previous role's projection
+    // may have set c.failed without invalidating the parsed tree.
+    if c.r#out.try_get(0) != Option::Some(Out::Ok) {
+        let mut failed = empty_mon();
+        failed.status = MonStatus::ProjectionError;
+        return failed;
+    }
+    c.ew.clear();
+    monitor_for(inout c, in role)
+}
+
+fn monitor_for(inout c: C, in role: Str) -> Mon {
     let r = find_role_in_c(inout c, in role.as_bytes());
     if r == none() {
         let mut m = empty_mon();
@@ -955,5 +973,62 @@ pub fn c_mon_action(inout c: C, cur: u64, asym: u64) -> u64 {
         unfold(inout c, nx)
     } else {
         none()
+    }
+}
+
+test {
+    use self::parse;
+
+    fn test_parse_projects_source_body() -> bool {
+        let mut c = parse(in "roles A, B; A -> B: Request(u64); B -> A: Reply();");
+        let start = project_role(inout c, 0);
+        !c.failed && lt(in c, start) == LTag::Send
+    }
+
+    fn test_monitor_roles_share_one_parse() -> bool {
+        let mut c = parse(in "roles A, B; A -> B: Request(u64); B -> A: Reply();");
+        let mut a = mon_parsed(inout c, in "A");
+        let mut b = mon_parsed(inout c, in "B");
+        let src = mon_role_id(in b, in "A");
+        let dst = mon_role_id(in a, in "B");
+        a.status == MonStatus::Ok
+            && b.status == MonStatus::Ok
+            && mon_on_send(inout a, dst, in "Request", in "u64") == StepErr::Ok
+            && mon_on_recv(inout b, src, in "Request", in "u64") == StepErr::Ok
+            && mon_on_send(inout b, src, in "Reply", in "") == StepErr::Ok
+            && mon_on_recv(inout a, dst, in "Reply", in "") == StepErr::Ok
+            && mon_is_end(in a)
+            && mon_is_end(in b)
+    }
+
+    fn test_monitor_repeats_a_branch_then_exits() -> bool {
+        let mut c = parse(
+            in "roles A, B; rec L { A -> B { More(u64) { continue L; } Stop() { } } }"
+        );
+        let mut a = mon_parsed(inout c, in "A");
+        let dst = mon_role_id(in a, in "B");
+        a.status == MonStatus::Ok
+            && mon_on_send(inout a, dst, in "More", in "u64") == StepErr::Ok
+            && !mon_is_end(in a)
+            && mon_on_send(inout a, dst, in "Stop", in "") == StepErr::Ok
+            && mon_is_end(in a)
+    }
+
+    fn test_monitor_rejects_invalid_input_and_missing_role() -> bool {
+        let mut invalid = parse(in "roles A, B; A ->");
+        let failed = mon_parsed(inout invalid, in "A");
+        let mut valid = parse(in "roles A, B; A -> B: Request(u64);");
+        let absent = mon_parsed(inout valid, in "C");
+        failed.status == MonStatus::ProjectionError && absent.status == MonStatus::UnknownRole
+    }
+
+    fn test_failed_projection_does_not_invalidate_parse() -> bool {
+        let mut c = parse(in "roles A, B, C; A -> B { Left() { C -> B: Ping(); } Right() { } }");
+        let uninformed = mon_parsed(inout c, in "C");
+        let sender = mon_parsed(inout c, in "A");
+        let receiver = mon_parsed(inout c, in "B");
+        uninformed.status == MonStatus::ProjectionError
+            && sender.status == MonStatus::Ok
+            && receiver.status == MonStatus::Ok
     }
 }
