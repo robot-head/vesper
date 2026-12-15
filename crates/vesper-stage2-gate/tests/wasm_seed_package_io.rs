@@ -9638,8 +9638,31 @@ fn stage2_lexer_entry_profiles_and_preflight() {
     const STEM: &str = "lexer-entry-profiles";
     const PROBE: &str = r##"
 use @vesper/front::diag::{diags_new};
-use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym};
-use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof};
+use @vesper/front::lex::{lex, lex_raw, lex_with_limits, lex_spec_with_limits, lex_sugar_with_limits, lex_sugar_raw_with_limits, hard_source_bytes, hard_tokens, hard_diagnostics, token_kind, token_sym, token_start, token_end};
+use @vesper/front::kinds::{k_error, k_spec_hash, k_backtick, k_eof, k_bom, k_coalesce, k_require_some, k_question, k_bang};
+
+fn fixed_tokens() -> bool {
+    let mut d = diags_new();
+    let mut src = ChunkSeq::new[u8]();
+    src.push(239);
+    src.push(187);
+    src.push(191);
+    src.push(63);
+    src.push(63);
+    let marked = lex(in src.as_slice(), inout d);
+    let pairs = "!?!".as_bytes();
+    let mixed = lex_raw(in pairs, inout d);
+    let lone = "?".as_bytes();
+    let short = lex(in lone, inout d);
+    d.code.len() == 0 && token_kind(in marked, 0) == k_bom()
+        && token_end(in marked, 0) == 3 && token_kind(in marked, 1) == k_coalesce()
+        && token_start(in marked, 1) == 3 && token_end(in marked, 1) == 5
+        && token_kind(in marked, 2) == k_eof()
+        && token_kind(in mixed, 0) == k_require_some() && token_end(in mixed, 0) == 2
+        && token_kind(in mixed, 1) == k_bang() && token_start(in mixed, 1) == 2
+        && token_kind(in mixed, 2) == k_eof() && token_kind(in short, 0) == k_question()
+        && token_end(in short, 0) == 1 && token_kind(in short, 1) == k_eof()
+}
 
 fn rejects(bytes: u64, rows: u64, errors: u64) -> bool {
     let src = "a".as_bytes();
@@ -9653,7 +9676,7 @@ pub fn main() -> u64 {
     let bytes = hard_source_bytes();
     let rows = hard_tokens();
     let errors = hard_diagnostics();
-    if !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
+    if !fixed_tokens() || !rejects(bytes +% 1, rows, errors) || !rejects(bytes, rows +% 1, errors)
         || !rejects(bytes, rows, errors +% 1) || !rejects(bytes, 0, errors)
         || !rejects(bytes, rows, 0) || !rejects(0, rows, errors) {
         return 0;

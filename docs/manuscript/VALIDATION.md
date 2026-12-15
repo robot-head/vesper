@@ -2215,6 +2215,29 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 scanner choices from source bytes (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The scanner projection
+now follows the actual token and end-offset computations for the initial UTF-8
+mark and the two option operators. The theorem compares every byte lane in
+the loaded word with source indexing, including zero padding. It identifies
+the exact three mark bytes and transfers these choices through the bounded
+scanner for every sufficiently deep reader. Other recognizers and symbol
+updates remain parameters. This does not establish complete lexer or parser
+correspondence.
+
+- Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+  Focused optimized and unoptimized Stage 2 extraction agreed, including
+  negative controls changing each option width. Lean 4.35.0 replayed 12,475
+  declarations for nine claims including the existing transfer theorem,
+  with 67 required dependencies, no macro markers and only `propext`,
+  `Classical.choice` and `Quot.sound`. This count excludes other theorem groups.
+- Reproduce the execution checks with `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_lexer_entry_profiles_and_preflight stage2_infix_grouping_matches_lowering`
+  with Stage 2 and Wasmtime configured. Both probes passed in a focused
+  build of that target, including offsets after the mark, paired and single
+  punctuation and EOF. Rust formatting and compilation with warnings denied
+  passed.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**
