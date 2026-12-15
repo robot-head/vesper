@@ -228,6 +228,59 @@ fn cancellation_before_start_after_yield_and_during_io_is_distinct() {
 }
 
 #[test]
+fn cancellation_reaps_even_an_empty_batch_only_after_actual_exit() {
+    use std::cell::Cell;
+    use std::task::Poll;
+    use vesper_fiber_abi::escrow::PulseWorkerShard;
+
+    thread_local! {
+        static REAPED: Cell<usize> = const { Cell::new(0) };
+    }
+    let (jit, evidence, _) = setup();
+    for at in [CancelPoint::BeforeStart, CancelPoint::AfterYield] {
+        REAPED.set(0);
+        let shard = PulseWorkerShard::admit(1, 1, 1).unwrap();
+        let mut rt = NativeRuntime::with_escrow(DelayedDriver::default(), shard);
+        let fiber = jit.spawn_cancel_repark(evidence.clone()).unwrap();
+        let (id, token) = rt
+            .spawn_with_escrow_batch(
+                &mut Some((fiber, None)),
+                0,
+                |_, first| {
+                    assert_eq!(first, 0);
+                    REAPED.set(REAPED.get() + 1);
+                    Poll::Ready(())
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        assert!(!token.complete(0));
+        if at == CancelPoint::AfterYield {
+            rt.tick(false).unwrap();
+            rt = rt.shutdown(1, false).unwrap_err().runtime;
+            assert_eq!(rt.live(), [id]);
+            assert!(rt.records().is_empty());
+            assert_eq!(rt.pending_reapers(), 0);
+            assert_eq!(REAPED.get(), 0);
+        }
+        rt.cancel().unwrap();
+        let drained = rt.shutdown(1, false).unwrap();
+        assert_eq!(drained.records.len(), 1);
+        let record = &drained.records[0];
+        assert_eq!(record.fiber_id, id);
+        assert_eq!(record.status, exit::CANCELLED);
+        assert_eq!(record.cancelled, Some(at));
+        if at == CancelPoint::AfterYield {
+            assert_eq!(record.result, 1 + prototype::CLEANUP_DONE);
+        } else {
+            assert_eq!(record.parks, 0);
+        }
+        assert_eq!(REAPED.get(), 1);
+        assert_eq!(drained.driver.cancel_calls, 1);
+    }
+}
+
+#[test]
 fn drain_budget_returns_reparked_owners_that_later_complete() {
     let (jit, evidence, _) = setup();
     let code = jit.code_liveness();
