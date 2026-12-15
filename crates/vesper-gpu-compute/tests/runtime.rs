@@ -24,6 +24,31 @@ fn kernel(
 const ADD: &str = include_str!("support/add.wgsl");
 
 #[test]
+fn word_readback_matches_bytes_and_refuses_partial_results() {
+    let Some(ctx) = test_context() else { return };
+    let bytes: Vec<u8> = (0..16388).map(|i| (i * 73 + 17) as u8).collect();
+    let buffer = ctx.buffer_from(&bytes).unwrap();
+    for offset in 0..=3 {
+        for len in [0, 1, 1023, 1024, 1025, 4096] {
+            let mut words = vec![0; len];
+            buffer.read_words(offset as u64, &mut words).unwrap();
+            for (word, chunk) in words.iter().zip(bytes[offset..].as_chunks::<4>().0) {
+                assert_eq!(*word, u32::from_le_bytes(*chunk));
+            }
+        }
+    }
+    buffer.read_words(buffer.len(), &mut []).unwrap();
+    for offset in [5, buffer.len(), u64::MAX] {
+        let mut words = vec![u32::MAX; 4096];
+        assert!(matches!(
+            buffer.read_words(offset, &mut words),
+            Err(GpuError::Shape(_))
+        ));
+        assert!(words.iter().all(|&word| word == u32::MAX));
+    }
+}
+
+#[test]
 fn rejected_push_constants_leave_the_recorder_usable() {
     let Some(ctx) = test_context() else { return };
     let kernel = kernel(&ctx, &wgsl::spirv(ADD, "add"), "add", 2, 8).unwrap();

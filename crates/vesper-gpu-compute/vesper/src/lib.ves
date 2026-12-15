@@ -1978,6 +1978,37 @@ pub fn buffer_read(in b: Buf, offset: u64, inout r#out: Slice[u8]) eff [Ffi[LibC
     LibC::bcopy(b.ptr +% offset, inout r#out);
 }
 
+const GPU_WORD_BYTES: u64 = 4;
+const READBACK_WORDS: u64 = 1024;
+
+// Validate the entire range before writing any caller-owned words. Copy in
+// bounded batches because libc takes byte lengths and CSlice counts elements.
+pub fn buffer_read_words(
+    in b: Buf,
+    offset: u64,
+    inout words: Slice[u32],
+) eff [Ffi[LibC], Fail[GpuErr], Fail[RuntimeError], Fail[ArithOverflow]] {
+    if offset > b.len || words.len() > (b.len -% offset) / GPU_WORD_BYTES {
+        fail(Kind::Shape, BadShape::BufferRange, 0);
+    }
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut first: u64 = 0;
+    while first < words.len() {
+        let left = words.len() - first;
+        let count = if left > READBACK_WORDS {
+            READBACK_WORDS
+        } else {
+            left
+        };
+        bytes.resize(count * GPU_WORD_BYTES, 0);
+        buffer_read(in b, offset + first * GPU_WORD_BYTES, inout bytes.as_slice_mut());
+        for i in 0..count {
+            words.try_set(first + i, word_at(in bytes.as_slice(), i));
+        }
+        first = first + count;
+    }
+}
+
 // Unmaps and frees a buffer no pending submission uses.
 pub fn buffer_free(in d: Dev, in b: Buf) eff [Ffi[Vk]] {
     Vk::PfnUnmapMemory(pfn_unmap_memory(d.library), d.device, b.memory);
@@ -2725,8 +2756,6 @@ pub fn rec_dispatch(
 
 // The typed path writes directly into the Vulkan command scratch buffer.
 // Keep the byte interface above for callers that already pack their layout.
-const IMMEDIATE_WORD_BYTES: u64 = 4;
-
 pub fn rec_dispatch_words(
     in d: Dev,
     inout r: Rec,
@@ -2799,8 +2828,8 @@ fn record_dispatch(
     let byte_count = immediates.len();
     let word_count = words.len();
     if byte_count > Max::ImmediateBytes
-        || word_count > Max::ImmediateBytes / IMMEDIATE_WORD_BYTES
-        || byte_count + word_count * IMMEDIATE_WORD_BYTES != k.imm
+        || word_count > Max::ImmediateBytes / GPU_WORD_BYTES
+        || byte_count + word_count * GPU_WORD_BYTES != k.imm
         || (byte_count > 0 && word_count > 0)
     {
         return raise(Kind::Shape, BadShape::DispatchImmediates, 0);
@@ -2845,7 +2874,7 @@ fn record_dispatch(
     put64(inout s, DispatchBlock::Set, set);
     put_bytes(inout s, DispatchBlock::Immediates, in immediates);
     for i in 0..words.len() {
-        put32(inout s, DispatchBlock::Immediates + i * IMMEDIATE_WORD_BYTES, words[i]);
+        put32(inout s, DispatchBlock::Immediates + i * GPU_WORD_BYTES, words[i]);
     }
     flush(in s);
     Vk::PfnUpdateDescriptorSets(
@@ -3081,7 +3110,7 @@ const F32_EXPONENT: u32 = 2139095040;
 const F32_SIGN: u32 = 2147483648;
 
 fn word_at(in words: Slice[u8], i: u64) -> u32 eff [Fail[RuntimeError], Fail[ArithOverflow]] {
-    let at = i * 4;
+    let at = i * GPU_WORD_BYTES;
     widen_u32(words[at])
         | (widen_u32(words[at + 1]) << 8)
         | (widen_u32(words[at + 2]) << 16)

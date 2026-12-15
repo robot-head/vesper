@@ -635,7 +635,7 @@ impl Buffer {
     /// Runs `copy` once every submission that bound this buffer has
     /// completed. The queue lock is held throughout, so no submission can
     /// start between the check and the copy.
-    fn with_idle(&self, copy: impl FnOnce(Buf) -> Result<(), GpuErr>) -> Result<(), GpuError> {
+    fn with_idle(&self, copy: impl FnOnce(Buf) -> Result<(), GpuError>) -> Result<(), GpuError> {
         let ctx = &self.inner.ctx;
         let _queue = ctx
             .queue
@@ -645,27 +645,45 @@ impl Buffer {
         if value != NO_SUBMISSION {
             binding::wait_value(ctx.dev, value).map_err(wait_error)?;
         }
-        copy(self.inner.buf).map_err(|g| gpu_error(g, None))
+        copy(self.inner.buf)
     }
 
     /// Copies `data` to byte offset `offset`, after waiting for every
     /// submission that bound this buffer.
     pub fn write<T: bytemuck::Pod>(&mut self, offset: u64, data: &[T]) -> Result<(), GpuError> {
         let src: &[u8] = bytemuck::cast_slice(data);
-        self.with_idle(|b| binding::buffer_write(b, offset, src))
+        self.with_idle(|b| binding::buffer_write(b, offset, src).map_err(port_error))
     }
 
     /// Copies from byte offset `offset` into `out`, after waiting for every
     /// submission that bound this buffer.
     pub fn read<T: bytemuck::Pod>(&self, offset: u64, out: &mut [T]) -> Result<(), GpuError> {
         let dst: &mut [u8] = bytemuck::cast_slice_mut(out);
-        self.with_idle(|b| binding::buffer_read(b, offset, dst))
+        self.with_idle(|b| binding::buffer_read(b, offset, dst).map_err(port_error))
+    }
+
+    /// Reads complete u32 words starting at a byte offset. A range error
+    /// leaves the entire destination untouched.
+    pub fn read_words(&self, offset: u64, out: &mut [u32]) -> Result<(), GpuError> {
+        #[cfg(feature = "vesper-wgsl")]
+        {
+            self.with_idle(|b| {
+                vesper!(
+                    binding::buffer_read_words(b, offset, out),
+                    BufferReadWordsError
+                )
+            })
+        }
+        #[cfg(not(feature = "vesper-wgsl"))]
+        {
+            self.read(offset, out)
+        }
     }
 
     /// The whole buffer as `u32` words.
     pub fn to_u32(&self) -> Result<Vec<u32>, GpuError> {
         let mut out = vec![0u32; (self.inner.buf.len / WORD_BYTES as u64) as usize];
-        self.read(0, &mut out)?;
+        self.read_words(0, &mut out)?;
         Ok(out)
     }
 
