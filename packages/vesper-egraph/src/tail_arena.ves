@@ -1,0 +1,83 @@
+// One equality class per statically known tail-arena request. Use a local
+// graph so that no equalities can leak between distinct capability scopes.
+// Decode the address, next cursor and work from the chosen term.
+use self::arena::{ArenaRequest, ArenaBump, arena_candidate, check_arena_bump};
+use self::graph::{egraph_new};
+use self::extract::{extractor};
+
+const CAPABILITY: u32 = 0;
+const STATE: u32 = 1;
+const CURSOR: u32 = 2;
+const LIMIT: u32 = 3;
+const PERFORM: u32 = 4;
+const RESUME: u32 = 5;
+const WORK: u32 = 6;
+const ADDRESS: u32 = 7;
+const BUMP: u32 = 8;
+const LEAF: u8 = 0;
+const UNARY: u8 = 1;
+const BINARY: u8 = 2;
+
+fn arena_arity() -> ChunkSeq[u8] {
+    let mut arity = ChunkSeq::with_capacity[u8](widen_u64(BUMP) +% 1);
+    arity.push(LEAF);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(UNARY);
+    arity.push(LEAF);
+    arity.push(UNARY);
+    arity.push(BINARY);
+    arity
+}
+
+pub fn fuse_tail_arena(in request: ArenaRequest) -> Option[ArenaBump] {
+    let candidate = arena_candidate(in request);
+    if !check_arena_bump(in request, in candidate) {
+        return None;
+    }
+    let arity = arena_arity();
+    let mut graph = egraph_new(in arity);
+    let cap = graph.add(CAPABILITY, wrapping_i64(request.handler), 0, 0);
+    let state = graph.add(STATE, wrapping_i64(request.token), cap, 0);
+    let cursor = graph.add(CURSOR, wrapping_i64(request.cursor), state, 0);
+    let limit = graph.add(LIMIT, wrapping_i64(request.limit), cursor, 0);
+    let call = graph.add(PERFORM, wrapping_i64(request.bytes), limit, 0);
+    let source = graph.add(RESUME, wrapping_i64(request.alignment), call, 0);
+    let work = graph.add(WORK, wrapping_i64(candidate.work), 0, 0);
+    let result = graph.add(ADDRESS, wrapping_i64(candidate.address), work, 0);
+    let direct = graph.add(BUMP, wrapping_i64(candidate.next), state, result);
+    graph.union(source, direct);
+    graph.rebuild();
+    let mut plan = extractor(in graph);
+    if !plan.find_best(in graph, source) || plan.len() == 0 {
+        return None;
+    }
+    let root = plan.len() -% 1;
+    if plan.op_at(root) != BUMP {
+        return None;
+    }
+    let input = widen_u64(plan.child_at(root, 0));
+    let address = widen_u64(plan.child_at(root, 1));
+    if plan.op_at(input) != STATE || plan.op_at(address) != ADDRESS {
+        return None;
+    }
+    let handler = widen_u64(plan.child_at(input, 0));
+    let cost = widen_u64(plan.child_at(address, 0));
+    if plan.op_at(handler) != CAPABILITY || plan.op_at(cost) != WORK {
+        return None;
+    }
+    let bump = ArenaBump {
+        handler: wrapping_u64(plan.data_at(handler)),
+        token: wrapping_u64(plan.data_at(input)),
+        address: wrapping_u64(plan.data_at(address)),
+        next: wrapping_u64(plan.data_at(root)),
+        work: wrapping_u64(plan.data_at(cost))
+    };
+    if check_arena_bump(in request, in bump) {
+        Some(bump)
+    } else {
+        None
+    }
+}
