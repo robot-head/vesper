@@ -566,6 +566,119 @@ def _switch_image(ctx, repository, directory, target):
         _log(ctx, "verified object and linked switch against " + archive)
     return units
 
+FISSION_SOURCE = "examples/continuation_fission_batch.ves"
+FISSION_DRIVER = "tests/fixtures/lean_extract/fission_driver.rs"
+_FISSION_ENTRY = "vesper_pulse_example"
+_FISSION_TEXT = ".text"
+_FISSION_GOT = ".got"
+_FISSION_PADS = ".data.rel.ro"
+_FISSION_WORD_BYTES = 8
+_FISSION_LAYOUT = {_FISSION_TEXT: 0x10000, _FISSION_GOT: 0x20000, _FISSION_PADS: 0x30000}
+_FISSION_LATE = "vesper_function_0__pulse_post_6"
+_FISSION_EARLY = "vesper_function_1__pulse_post_8"
+_FISSION_TARGETS = {
+    "entry": _FISSION_ENTRY,
+    "earlyPost": _FISSION_EARLY + ".project",
+    "latePost": _FISSION_LATE + ".project",
+    "earlyResume": "vesper_function_3__pulse_resume_9.project",
+    "lateResume": "vesper_function_2__pulse_resume_7.project",
+    "resume": "vesper.fission.resume",
+    "reap": "vesper.fission.reap",
+    "earlyStep": _FISSION_EARLY + ".step",
+    "lateStep": _FISSION_LATE + ".step",
+    "earlyBody": _FISSION_EARLY,
+    "lateBody": _FISSION_LATE,
+}
+
+def _fission_section(obj, name, width):
+    sections = [s["Section"] for s in obj["Sections"] if s["Section"]["Name"]["Name"] == name]
+    _require(len(sections) == 1, "expected one fission section " + name)
+    section = sections[0]
+    flags = [flag["Name"] for flag in section["Flags"]["Flags"]]
+    _require(_ELF_ALLOC in flags and (_ELF_EXEC in flags) == (name == _FISSION_TEXT), "invalid section flags " + name)
+    _require(section["Address"] == _FISSION_LAYOUT[name], "unexpected section address " + name)
+    data = section["SectionData"]["Bytes"]
+    _require(data and len(data) == section["Size"] and len(data) % width == 0, "invalid section size " + name)
+    return [_little_endian(data[i:i + width]) for i in range(0, len(data), width)]
+
+def _fission_image(ctx, repository, artifact):
+    linked = artifact + ".elf"
+    layout = ["--section-start=%s=0x%x" % (name, address) for name, address in _FISSION_LAYOUT.items()]
+    _run(ctx, repository, [_linker(ctx, repository), "--no-relax", "--image-base=0", "-e", _FISSION_ENTRY] +
+         layout + [artifact, "-o", linked])
+    obj = _read_elf(ctx, repository, linked, _ELF_IMAGE)
+    _symbol_units(obj, _FISSION_ENTRY, _ARM_FORMAT, _ARM_INSTRUCTION_BYTES)
+    generated = ["namespace VesperProofs.Fission"]
+    for name, label in _FISSION_TARGETS.items():
+        matches = [s["Symbol"] for s in obj["Symbols"] if s["Symbol"]["Name"]["Name"] == label]
+        _require(len(matches) == 1, "missing or ambiguous linked symbol " + label)
+        symbol = matches[0]
+        _require(symbol["Type"]["Name"] == _ELF_FUNCTION and symbol["Section"]["Name"] == _FISSION_TEXT, "invalid function " + label)
+        if label == _FISSION_ENTRY:
+            _require(symbol["Value"] == obj["ElfHeader"]["Entry"], "wrong fission entry")
+        generated.append("def %s : Nat := %d" % (name, symbol["Value"]))
+    for name, section, width in [
+        ("text", _FISSION_TEXT, _ARM_INSTRUCTION_BYTES),
+        ("got", _FISSION_GOT, _FISSION_WORD_BYTES),
+        ("pads", _FISSION_PADS, _FISSION_WORD_BYTES),
+    ]:
+        generated.append("def %s : Nat := %d" % (name, _FISSION_LAYOUT[section]))
+        generated.append("def %sWords : List Nat := %s" % (name, _fission_section(obj, section, width)))
+    return "\n".join(generated + ["end VesperProofs.Fission", ""])
+
+# Cargo 1.100 stores dependencies under build/<crate>/<hash>/out. Earlier
+# releases use deps. Proc macros always come from the host build.
+def _fission_deps(ctx, root):
+    paths = [root + "/deps"] if ctx.std.fs.exists(root + "/deps") else []
+    build = root + "/build"
+    if ctx.std.fs.exists(build):
+        for entry in ctx.std.fs.read_dir(build):
+            if entry.is_dir:
+                package = build + "/" + entry.path
+                for item in ctx.std.fs.read_dir(package):
+                    out = package + "/" + item.path + "/out"
+                    if item.is_dir and ctx.std.fs.exists(out):
+                        paths.append(out)
+    return ["-Ldependency=" + path for path in sorted(paths)]
+
+def _fission_run(ctx, repository, runtime, target, artifact, runner = []):
+    # Keep the worker unmodified. Rename the example main to link a test
+    # executable whose main drives the worker and the real Rust reaper.
+    obj = artifact + ".driver.o"
+    _run(ctx, repository, ["llvm-objcopy", "--redefine-sym", "main=fission_example_main", artifact, obj])
+    out = artifact + ".driver"
+    root = runtime + "/" + target + "/debug"
+    args = ["rustc", "--edition", "2024", "-Dwarnings", "--target", target,
+            "--extern", "vesper_fiber_abi=" + root + "/libvesper_fiber_abi.rlib",
+            "-C", "link-arg=" + obj, FISSION_DRIVER, "-o", out]
+    if target == _STATE_TARGET:
+        linker = ctx.std.env.var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER") or "aarch64-linux-gnu-gcc"
+        args += ["-C", "linker=" + linker, "-C", "target-feature=+crt-static"]
+        sysroot = ctx.std.env.var("WAL_ARM_SYSROOT")
+        if sysroot:
+            args += ["-C", "link-arg=--sysroot=" + sysroot]
+    _run(ctx, repository, args + _fission_deps(ctx, root) + _fission_deps(ctx, runtime + "/debug"))
+    _run(ctx, repository, runner + [out])
+
+def fission_exports(ctx, repository, compiler, destination, wasmtime = None):
+    root = destination + "/fission"
+    ctx.std.fs.create_dir_all(root + "/src")
+    ctx.std.fs.write(root + "/Loom.toml", _STATE_MANIFEST)
+    ctx.std.fs.copy(repository + "/" + FISSION_SOURCE, root + "/src/main.ves")
+    cli = [wasmtime, "run", "--dir", ".", "--dir", root, compiler] if wasmtime else [compiler]
+    runtime = ctx.std.env.var("VESPER_FIBER_ARTIFACTS")
+    emulator = ctx.std.env.var("QEMU_AARCH64")
+    arm = root + "/" + _STATE_TARGET + ".o"
+    _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _STATE_TARGET, root, "-o", arm])
+    generated = _fission_image(ctx, repository, arm)
+    if runtime:
+        host = root + "/" + _X86_TARGET + ".o"
+        _run(ctx, repository, cli + ["emit", "--emit", "object", "--target", _X86_TARGET, root, "-o", host])
+        _fission_run(ctx, repository, runtime, _X86_TARGET, host)
+        if emulator:
+            _fission_run(ctx, repository, runtime, _STATE_TARGET, arm, [emulator])
+    return generated
+
 _ELF_SHARED = "SharedObject"
 _ELF_LOAD = "PT_LOAD"
 _ELF_EXECUTE = "PF_X"
