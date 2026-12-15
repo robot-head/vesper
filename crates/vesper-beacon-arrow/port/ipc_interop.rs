@@ -22,12 +22,103 @@ const EOS: &[u8] = &[255, 255, 255, 255, 0, 0, 0, 0];
 const BODY: &str = "telemetry";
 const IPC_ALIGNMENT: usize = 8;
 
+const OK: u64 = 0;
+const SHAPE: u64 = 1;
+const DANGLING: u64 = 2;
+const BUDGET: u64 = 3;
+const OVERFLOW: u64 = 4;
+
+#[test]
+fn nullable_primary_ids_claim_only_present_rows() {
+    let mut rows = Vec::new();
+    let mut ranges = Vec::new();
+    for width in [2usize, 4] {
+        let size = width as i64;
+        for plain in [false, true] {
+            for mask in 0..=u8::MAX {
+                let mut lengths = Vec::new();
+                let mut cells = Vec::new();
+                let mut claims = Vec::new();
+                let mut parents = Vec::new();
+                let mut last = 0u32;
+                let mut budget = 0;
+                for bit in 0..u8::BITS {
+                    if mask & (1 << bit) == 0 {
+                        lengths.push(-1);
+                        claims.push(None);
+                        continue;
+                    }
+                    let id = bit / 2;
+                    let encoded = if plain { id } else { id - last };
+                    last = id;
+                    lengths.push(size);
+                    cells.extend_from_slice(&encoded.to_le_bytes()[..width]);
+                    claims.push(Some(id));
+                    if parents.contains(&id) {
+                        budget += 1;
+                    } else {
+                        parents.push(id);
+                    }
+                }
+                parents.reverse();
+                assert_eq!(
+                    beacon_ipc::related_rows(
+                        width as u64,
+                        plain,
+                        &lengths,
+                        &cells,
+                        &parents,
+                        &vec![1; parents.len()],
+                        &mut budget,
+                        &mut rows,
+                        &mut ranges
+                    ),
+                    OK
+                );
+                assert_eq!(budget, 0);
+                assert_eq!(ranges.len(), claims.len() * 2);
+                for (id, pair) in claims.iter().zip(ranges.as_chunks::<2>().0) {
+                    if let Some(id) = id {
+                        assert_eq!(pair[1], 1);
+                        assert_eq!(parents[rows[pair[0] as usize] as usize], *id);
+                    } else {
+                        assert_eq!(*pair, [0, 0]);
+                    }
+                }
+            }
+        }
+        let mut overflow = vec![u8::MAX; width];
+        overflow.extend_from_slice(&1u32.to_le_bytes()[..width]);
+        for (lengths, cells, expected) in [
+            (vec![size, -1, size], overflow, OVERFLOW),
+            (vec![size], vec![0; width - 1], SHAPE),
+            (vec![-2], vec![], SHAPE),
+            (vec![-1], vec![], DANGLING),
+            (vec![size, size], vec![0; width * 2], BUDGET),
+        ] {
+            let mut budget = 1;
+            assert_eq!(
+                beacon_ipc::related_rows(
+                    width as u64,
+                    false,
+                    &lengths,
+                    &cells,
+                    &[0],
+                    &[2],
+                    &mut budget,
+                    &mut rows,
+                    &mut ranges
+                ),
+                expected
+            );
+            assert_eq!(budget, 1);
+            assert!(rows.is_empty() && ranges.is_empty());
+        }
+    }
+}
+
 #[test]
 fn related_rows_are_stable_and_repeats_are_charged_before_copy() {
-    const OK: u64 = 0;
-    const SHAPE: u64 = 1;
-    const DANGLING: u64 = 2;
-    const BUDGET: u64 = 3;
     let mut rows = Vec::new();
     let mut ranges = Vec::new();
     let keys = [u32::MAX, 0, 256, 1, 65536, 0xff00_0000, 17];
@@ -327,6 +418,31 @@ impl Peer {
                                 &mut parents
                             ));
                             assert_eq!(parents, expected);
+                            let mut budget = 0;
+                            let mut rows = Vec::new();
+                            let mut ranges = Vec::new();
+                            let ids: Vec<_> = expected
+                                .iter()
+                                .flat_map(|v| v.to_le_bytes().into_iter().take(width as usize))
+                                .collect();
+                            assert_eq!(
+                                beacon_ipc::related_rows(
+                                    width,
+                                    false,
+                                    &vec![width as i64; expected.len()],
+                                    &ids,
+                                    &parents,
+                                    &vec![1; parents.len()],
+                                    &mut budget,
+                                    &mut rows,
+                                    &mut ranges
+                                ),
+                                OK
+                            );
+                            assert_eq!(rows, (0..parents.len() as u64).collect::<Vec<_>>());
+                            for (i, span) in ranges.as_chunks::<2>().0.iter().enumerate() {
+                                assert_eq!(*span, [i as u64, 1]);
+                            }
                         }
                         start = end;
                         offset += cells.len();
