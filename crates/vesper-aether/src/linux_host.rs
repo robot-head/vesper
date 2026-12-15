@@ -1510,6 +1510,81 @@ mod uffd {
         reg: Registered,
     }
 
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    fn rust_prepare_copy<S: PageSource>(
+        base: u64,
+        source: &S,
+        run: crate::hotset::PageRun,
+        batch: &mut [u8],
+    ) -> Result<(u64, usize), UffdError> {
+        for i in 0..run.pages {
+            let index = run.start + i;
+            let fill = source
+                .fill(index)
+                .map_err(|error| UffdError::Source { index, error })?;
+            let dst = &mut batch[i * PAGE_BYTES..(i + 1) * PAGE_BYTES];
+            match fill.bytes() {
+                Some(b) => dst.copy_from_slice(b),
+                None => dst.fill(0),
+            }
+        }
+        Ok((
+            base + (run.start * PAGE_BYTES) as u64,
+            run.pages * PAGE_BYTES,
+        ))
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "benchmark, run in release with --ignored --nocapture"]
+    fn abba_copy_batch() {
+        use crate::hotset::PageRun;
+        use crate::page_source::PageFill;
+        use std::hint::black_box;
+
+        struct Alternating([u8; PAGE_BYTES]);
+        impl PageSource for Alternating {
+            fn page_count(&self) -> usize {
+                PREFETCH_BATCH_PAGES
+            }
+            fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+                Ok(if index.is_multiple_of(2) {
+                    PageFill::Zero
+                } else {
+                    PageFill::Borrowed(&self.0)
+                })
+            }
+        }
+        let source = Alternating([0x5a; PAGE_BYTES]);
+        let run = PageRun {
+            start: 0,
+            pages: source.page_count(),
+        };
+        let capacity = run.pages * PAGE_BYTES;
+        let base = capacity as u64;
+        let mut left = vec![0xff; capacity];
+        let mut right = left.clone();
+        let rust = |batch: &mut [u8]| rust_prepare_copy(base, &source, run, batch).unwrap();
+        let port = |batch: &mut [u8]| {
+            super::uffd_port::prepare_copy(base, capacity as u64, &source, run, batch).unwrap()
+        };
+        assert_eq!(rust(&mut left), port(&mut right));
+        assert_eq!(left, right);
+        crate::port_abba::gate(
+            "copy_batch",
+            || {
+                let (_, len) = rust(black_box(&mut left));
+                black_box(&left);
+                len as u64
+            },
+            || {
+                let (_, len) = port(black_box(&mut right));
+                black_box(&right);
+                len as u64
+            },
+        );
+    }
+
     impl LazyRegion {
         pub fn new(pages: usize) -> Result<Self, UffdError> {
             Ok(Self {
@@ -1581,29 +1656,24 @@ mod uffd {
                 .map_err(|_| UffdError::InvalidRegion)?;
             let mut batch = vec![0u8; PREFETCH_BATCH_PAGES * PAGE_BYTES];
             for run in runs {
-                for i in 0..run.pages {
-                    let index = run.start + i;
-                    let fill = source
-                        .fill(index)
-                        .map_err(|error| UffdError::Source { index, error })?;
-                    let dst = &mut batch[i * PAGE_BYTES..(i + 1) * PAGE_BYTES];
-                    match fill.bytes() {
-                        Some(b) => dst.copy_from_slice(b),
-                        None => dst.fill(0),
-                    }
-                }
-                let len = run.pages * PAGE_BYTES;
-                let (mapped, raced) = prefetch_range(
-                    fd,
-                    self.reg.page_address(run.start),
-                    len,
-                    PAGE_BYTES,
-                    Some(&batch[..len]),
-                )
-                .map_err(|errno| UffdError::Os {
-                    op: "UFFDIO_COPY (prefetch)",
-                    errno,
-                })?;
+                #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+                let (address, len) = super::uffd_port::prepare_copy(
+                    self.reg.base as u64,
+                    self.reg.len as u64,
+                    source,
+                    run,
+                    &mut batch,
+                )?;
+                #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+                let (address, len) =
+                    rust_prepare_copy(self.reg.base as u64, source, run, &mut batch)?;
+                let (mapped, raced) =
+                    prefetch_range(fd, address, len, PAGE_BYTES, Some(&batch[..len])).map_err(
+                        |errno| UffdError::Os {
+                            op: "UFFDIO_COPY (prefetch)",
+                            errno,
+                        },
+                    )?;
                 stats.copied += mapped;
                 stats.prefetched += mapped;
                 stats.raced += raced;

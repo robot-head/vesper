@@ -304,6 +304,50 @@ fn mixed_prefetch_retries_preserve_existing_pages_and_fill_gaps() {
 }
 
 #[test]
+fn prefetch_source_failure_leaves_the_partial_batch_cold() {
+    if !available("prefetch_source_failure") {
+        return;
+    }
+    let source = source(3);
+    let region = LazyRegion::new(source.page_count()).unwrap();
+    let hot = HotSet::new(source.page_count(), &[0, 1, 2]).unwrap();
+    struct FailSecond<'a>(&'a Pages);
+    impl PageSource for FailSecond<'_> {
+        fn page_count(&self) -> usize {
+            self.0.page_count()
+        }
+        fn fill(&self, index: usize) -> Result<PageFill<'_>, Error> {
+            if index == 1 {
+                Err(Error::CorruptObject)
+            } else {
+                self.0.fill(index)
+            }
+        }
+    }
+    assert_eq!(
+        region.prefetch(&FailSecond(&source), &hot),
+        Err(UffdError::Source {
+            index: 1,
+            error: Error::CorruptObject
+        })
+    );
+    // A retry must have three fresh copies and no race with a partial flush.
+    let stats = region.prefetch(&source, &hot).unwrap();
+    assert_eq!((stats.copied, stats.raced), (3, 0));
+    let (_, stats) = region
+        .serve(&source, 0, |t| {
+            for index in 0..source.page_count() {
+                assert_eq!(
+                    t.read_page(index).unwrap().as_ref(),
+                    source.fill(index).unwrap().bytes().unwrap()
+                );
+            }
+        })
+        .unwrap();
+    assert_eq!(stats.faults, 0);
+}
+
+#[test]
 fn copy_path_prefetch_for_private_lazy_regions() {
     if !available("copy_prefetch") {
         return;
