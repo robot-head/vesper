@@ -1,0 +1,235 @@
+// Resolve a private sealed mapping with UFFDIO_CONTINUE or restore
+// anonymous RAM from that image with UFFDIO_COPY/UFFDIO_ZEROPAGE.
+// This is the user-mode-only syscall route. Complete user-space faults
+// before registering the mapping with KVM or handing it to write(2).
+use super::snapshot::{Load, PAGE, RW, PRIVATE_ANON};
+use super::trace::{EINTR, MAP_FAILED};
+
+const SYS_USERFAULTFD: i64 = 323;
+const CLOEXEC_NONBLOCK_USER_ONLY: i64 = 0x80801;
+const API: u64 = 0xaa;
+const MINOR_SHMEM: u64 = 1 << 10;
+const NEGOTIATE: u64 = 0xc018aa3f;
+const REGISTER: u64 = 0xc020aa00;
+const CONTINUE: u64 = 0xc020aa07;
+const ZERO_PAGE: u64 = 0xc020aa04;
+const COPY: u64 = 0xc028aa03;
+const REGISTER_MINOR: u64 = 4;
+const REGISTER_MISSING: u64 = 1;
+const API_OPS: u64 = 0x03; // REGISTER and UNREGISTER.
+const CONTINUE_OP: u64 = 0x80;
+const COPY_ZERO_OPS: u64 = 0x18;
+const WAKE_OP: u64 = 4;
+const PAGE_FAULT: u64 = 0x12;
+const EVENT_MASK: u64 = 0xff;
+const MINOR_FLAG: u64 = 4;
+const MESSAGE_BYTES: u64 = 32;
+const READABLE: u16 = 1;
+const IDLE_MILLIS: i32 = 3000;
+const WAIT_OPTIONS: i32 = 0;
+const EPERM: u32 = 1;
+const EACCES: u32 = 13;
+const EINVAL: u32 = 22;
+const ENOSYS: u32 = 38;
+const EOPNOTSUPP: u32 = 95;
+
+pub copy enum Restore {
+    Direct,
+    Minor,
+    Missing
+}
+
+copy struct Region {
+    mode: Restore,
+    source: u64,
+    base: u64,
+    capacity: u64,
+}
+
+// None denotes unavailable kernel support. Other errors must fail the run.
+fn failure(err: u32) -> Option[bool] {
+    if err == EPERM || err == EACCES || err == EINVAL || err == ENOSYS || err == EOPNOTSUPP {
+        Option::None
+    } else {
+        Option::Some(false)
+    }
+}
+
+fn register(fd: i32, region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
+    let minor = region.mode == Restore::Minor;
+    let features = if minor { MINOR_SHMEM } else { 0 };
+    let mut api = UffdApi { api: API, features, ioctls: 0 };
+    let (rc, err) = KvmHost::negotiate(fd, NEGOTIATE, inout api);
+    if rc != 0 {
+        return failure(err);
+    }
+    if api.api != API
+        || (api.features & features) != features
+        || (api.ioctls & API_OPS) != API_OPS
+    {
+        return Option::None;
+    }
+    let mode = if minor {
+        REGISTER_MINOR
+    } else {
+        REGISTER_MISSING
+    };
+    let required = WAKE_OP | (if minor { CONTINUE_OP } else { COPY_ZERO_OPS });
+    let mut range = UffdRegister { start: region.base, length: region.capacity, mode, ioctls: 0 };
+    let (status, error) = KvmHost::watch(fd, REGISTER, inout range);
+    if status != 0 {
+        return failure(error);
+    }
+    if (range.ioctls & required) == required {
+        Option::Some(true)
+    } else {
+        Option::None
+    }
+}
+
+fn resolve(fd: i32, region: Region, offset: u64, in zeros: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
+    let dst = region.base +% offset;
+    let src = region.source +% offset;
+    let minor = region.mode == Restore::Minor;
+    if !minor && KvmHost::memcmp(src, in zeros) != 0 {
+        let mut copy = UffdCopy { dst, src, length: PAGE, mode: 0, copied: 0 };
+        let (rc, _) = KvmHost::resolve_copy(fd, COPY, inout copy);
+        return rc == 0 && copy.copied == wrapping_i64(PAGE);
+    }
+    let request = if minor { CONTINUE } else { ZERO_PAGE };
+    let mut range = UffdRange { start: dst, length: PAGE, mode: 0, mapped: 0 };
+    let (rc, _) = KvmHost::resolve_range(fd, request, inout range);
+    rc == 0 && range.mapped == wrapping_i64(PAGE)
+}
+
+fn valid_fault(region: Region, event: u64, flags: u64, address: u64, expected: u64) -> bool {
+    (event & EVENT_MASK) == PAGE_FAULT
+        && ((flags & MINOR_FLAG) != 0) == (region.mode == Restore::Minor)
+        && address >= region.base
+        && address -% region.base < region.capacity
+        && ((address -% region.base) & ~(PAGE -% 1)) == expected
+}
+
+fn serve(fd: i32, region: Region, in zeros: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
+    // Page zero was prefetched. The single toucher reads each other page
+    // once in ascending order. Reject extra, duplicate or unrelated events.
+    let mut offset = PAGE;
+    while offset < region.capacity {
+        let mut item = PollFd { fd, events: READABLE, revents: 0 };
+        let (ready, err) = KvmHost::poll(inout item, 1, IDLE_MILLIS);
+        if ready < 0 && err == EINTR {
+            continue;
+        }
+        if ready != 1 || item.revents != READABLE {
+            return false;
+        }
+        let mut fault = UffdMessage { event: 0, flags: 0, address: 0, thread: 0 };
+        let (n, error) = KvmHost::next_fault(fd, inout fault, MESSAGE_BYTES);
+        if n < 0 && error == EINTR {
+            continue;
+        }
+        if n != wrapping_i64(MESSAGE_BYTES)
+            || !valid_fault(region, fault.event, fault.flags, fault.address, offset)
+            || !resolve(fd, region, offset, in zeros)
+        {
+            return false;
+        }
+        offset = offset +% PAGE;
+    }
+    true
+}
+
+fn reap(pid: i32) -> bool eff [Ffi[KvmHost]] {
+    let mut status: i32 = 0;
+    loop {
+        let (result, err) = KvmHost::waitpid(pid, inout status, WAIT_OPTIONS);
+        if result < 0 && err == EINTR {
+            continue;
+        }
+        return result == pid && status == 0;
+    }
+}
+
+// The runner forks before opening KVM. The helper holds the only open
+// descriptor while its parent touches RAM. On failure or idle timeout the
+// helper exits and the last close releases any blocked parent fault.
+fn populate(region: Region) -> Option[bool] eff [Ffi[KvmHost]] {
+    let (raw, err) = KvmHost::syscall(SYS_USERFAULTFD, CLOEXEC_NONBLOCK_USER_ONLY);
+    if raw < 0 {
+        return failure(err);
+    }
+    let fd = wrapping_i32(raw);
+    let available = register(fd, region);
+    if available != Option::Some(true) {
+        let _ = KvmHost::close(fd);
+        return available;
+    }
+    let mut zeros = ChunkSeq::new[u8]();
+    zeros.resize(PAGE, 0);
+    if !resolve(fd, region, 0, in zeros.as_slice()) {
+        let _ = KvmHost::close(fd);
+        return Option::Some(false);
+    }
+    let pid = KvmHost::fork();
+    if pid == 0 {
+        let ok = serve(fd, region, in zeros.as_slice());
+        KvmHost::exit_child(if ok { 0 } else { 1 });
+        return Option::Some(false);
+    }
+    let _ = KvmHost::close(fd);
+    if pid < 0 {
+        return Option::Some(false);
+    }
+    let mut value: u64 = 0;
+    let mut offset: u64 = 0;
+    while offset < region.capacity {
+        let _ = KvmHost::load(inout value, region.base +% offset, 1);
+        offset = offset +% PAGE;
+    }
+    Option::Some(reap(pid))
+}
+
+pub fn restore(mode: Restore, source: u64, capacity: u64, entry: u64) -> Load eff [Ffi[KvmHost]] {
+    if mode == Restore::Direct {
+        return Load::Loaded(source, entry);
+    }
+    let base = if mode == Restore::Missing {
+        KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0)
+    } else {
+        source
+    };
+    if base == MAP_FAILED {
+        let _ = KvmHost::munmap(source, capacity);
+        return Load::Invalid;
+    }
+    let result = populate(Region { mode, source, base, capacity });
+    if mode == Restore::Missing {
+        let _ = KvmHost::munmap(source, capacity);
+    }
+    if result == Option::Some(true) {
+        return Load::Loaded(base, entry);
+    }
+    let _ = KvmHost::munmap(base, capacity);
+    if result == Option::None {
+        Load::Unavailable
+    } else {
+        Load::Invalid
+    }
+}
+
+test {
+    fn test_fault_mode_order_and_mapping_bounds() -> bool {
+        let region = Region {
+            mode: Restore::Minor,
+            source: 0x3000,
+            base: 0x3000,
+            capacity: 0x2000
+        };
+        valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x4fff, PAGE)
+            && !valid_fault(region, PAGE_FAULT, 0, 0x4000, PAGE)
+            && !valid_fault(region, 0, MINOR_FLAG, 0x4000, PAGE)
+            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x3000, PAGE)
+            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x2fff, PAGE)
+            && !valid_fault(region, PAGE_FAULT, MINOR_FLAG, 0x5000, PAGE)
+    }
+}

@@ -6,7 +6,8 @@ use @vesper/aether-boot::{
 };
 use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
 use self::tx::MAX_TRANSFER;
-use self::snapshot::{Load, shared_image, PAGE, RW, SHARED};
+use self::snapshot::{Load, PagePolicy, shared_image, PAGE, RW, SHARED, PRIVATE_ANON};
+use self::uffd::{Restore, restore};
 use self::disk::{DISK_LIMIT, valid_disk};
 use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
@@ -40,7 +41,6 @@ const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
 const RESERVED_FLAGS: u64 = 2;
 const CODE_GPA: u64 = 0x1000;
 const DATA_GPA: u64 = 0x2000;
-const PRIVATE_ANON: i32 = 0x22;
 const EXIT_IO: u32 = 2;
 const EXIT_HLT: u32 = 5;
 const IO_OUT: u8 = 1;
@@ -522,6 +522,10 @@ const SHARED_LOAD: Str = "--load-shared-pvh";
 const HUGE_LOAD: Str = "--load-huge-pvh";
 const SHARED_RUN: Str = "--shared-pvh";
 const SHARED_IRQ: Str = "--shared-pvh-irq";
+const MINOR_LOAD: Str = "--load-uffd-pvh";
+const MINOR_RUN: Str = "--uffd-pvh";
+const COPY_LOAD: Str = "--load-copy-pvh";
+const COPY_RUN: Str = "--copy-pvh";
 const MODE_ARG: u64 = 1;
 const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
@@ -594,9 +598,19 @@ fn start_pvh(
 
 fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
     let huge = mode.eq(in HUGE_LOAD.as_bytes());
-    let shared_dump = huge || mode.eq(in SHARED_LOAD.as_bytes());
+    let minor_dump = mode.eq(in MINOR_LOAD.as_bytes());
+    let copy_dump = mode.eq(in COPY_LOAD.as_bytes());
+    let fault_mode = if minor_dump || mode.eq(in MINOR_RUN.as_bytes()) {
+        Restore::Minor
+    } else if copy_dump || mode.eq(in COPY_RUN.as_bytes()) {
+        Restore::Missing
+    } else {
+        Restore::Direct
+    };
+    let faults = fault_mode != Restore::Direct;
+    let shared_dump = huge || minor_dump || copy_dump || mode.eq(in SHARED_LOAD.as_bytes());
     let shared_irq = mode.eq(in SHARED_IRQ.as_bytes());
-    let shared = shared_dump || shared_irq || mode.eq(in SHARED_RUN.as_bytes());
+    let shared = faults || shared_dump || shared_irq || mode.eq(in SHARED_RUN.as_bytes());
     let dump = shared_dump || mode.eq(in LOAD_FLAG.as_bytes());
     let irq = shared_irq || mode.eq(in IRQ_FLAG.as_bytes());
     if !shared && !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
@@ -639,7 +653,25 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
         return 1;
     }
     let (base, entry) = if shared {
-        match shared_image(capacity, in elf.as_slice(), in cmdline.as_slice(), dump, huge) {
+        let policy = if faults {
+            PagePolicy::Small
+        } else if huge {
+            PagePolicy::RequireHuge
+        } else {
+            PagePolicy::PreferHuge
+        };
+        let image = shared_image(
+            capacity,
+            in elf.as_slice(),
+            in cmdline.as_slice(),
+            dump && !faults,
+            policy
+        );
+        let loaded = match image {
+            Load::Loaded(address, start) => restore(fault_mode, address, capacity, start),
+            _ => image,
+        };
+        match loaded {
             Load::Loaded(base, entry) => (base, entry),
             Load::Invalid => return 1,
             Load::Unavailable => return SKIP,

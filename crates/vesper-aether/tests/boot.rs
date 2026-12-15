@@ -385,6 +385,10 @@ fn vesper_pvh_matches_guest_memory() {
     const HUGE_LOAD: &str = "--load-huge-pvh";
     const SHARED_RUN: &str = "--shared-pvh";
     const SHARED_IRQ: &str = "--shared-pvh-irq";
+    const UFFD_LOAD: &str = "--load-uffd-pvh";
+    const UFFD_RUN: &str = "--uffd-pvh";
+    const COPY_LOAD: &str = "--load-copy-pvh";
+    const COPY_RUN: &str = "--copy-pvh";
     const UNAVAILABLE: i32 = 77;
     const ENTRY: u32 = 0x18_0000;
     const PHOFF: usize = 32;
@@ -422,6 +426,25 @@ fn vesper_pvh_matches_guest_memory() {
             actual.stdout == shared.stdout,
             "sealed and anonymous mappings differ"
         );
+        for mode in [UFFD_LOAD, COPY_LOAD] {
+            let restored = invoke(mode, elf, cmdline, &mib.to_string());
+            if actual.status.success()
+                && restored.status.code() == Some(UNAVAILABLE)
+                && std::env::var_os("VESPER_REQUIRE_UFFD").is_none()
+            {
+                assert!(restored.stdout.is_empty());
+                eprintln!("skipped {mode}, userfaultfd unavailable");
+                continue;
+            }
+            assert_eq!(
+                actual.status, restored.status,
+                "{mode} returned a different status"
+            );
+            assert!(
+                actual.stdout == restored.stdout,
+                "{mode} changed the RAM image"
+            );
+        }
         let len = mib * MIB;
         let mut memory = GuestMemory::new(&[(0, len as u64)]).unwrap();
         let oracle = parse_pvh_elf(elf, &memory)
@@ -511,6 +534,9 @@ fn vesper_pvh_matches_guest_memory() {
         invoke(SHARED_RUN, &elf, "", "2"),
         &[HVM_START_MAGIC as u8, 1],
     );
+    for mode in [UFFD_RUN, COPY_RUN] {
+        check_live(invoke(mode, &elf, "", "2"), &[HVM_START_MAGIC as u8, 1]);
+    }
     let irq_guest = console_irq_guest(ENTRY);
     verify(&irq_guest, "", 2);
     check_live(invoke(RUN, &irq_guest, "", "2"), &[b'!', 1]);
