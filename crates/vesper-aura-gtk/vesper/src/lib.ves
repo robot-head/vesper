@@ -110,6 +110,8 @@ const DRAIN_ROUNDS: u64 = 1000;
 const WEAK_CELL_BYTES: u64 = 8;
 // G_CONNECT_SWAPPED: call the handler as handler(user_data, instance).
 const CONNECT_SWAPPED: i32 = 2;
+// G_CONNECT_DEFAULT: call the handler as handler(instance, user_data).
+const CONNECT_DEFAULT: i32 = 0;
 const SIGNAL_CLICKED: Str = "clicked";
 const SIGNAL_CHANGED: Str = "changed";
 const SIGNAL_ENTER: Str = "enter";
@@ -150,6 +152,13 @@ pub copy enum UiFault {
     // GTK disagreed with the shadow at this patch; now poisoned.
     Desynchronized(u64),
     Poisoned
+}
+
+// A pending close: the session that asked and its decision number. Pass it
+// to `resolve_close`; a decision from another session is refused.
+pub copy struct CloseDecision {
+    session: u64,
+    id: u64
 }
 
 // One routed user gesture: the live subscription, its handler, and the
@@ -291,7 +300,7 @@ pub fn open(
         close_request,
         queue,
         NULL,
-        0
+        CONNECT_DEFAULT
     );
     Result::Ok(Gtk {
         window: window,
@@ -1114,14 +1123,16 @@ fn collect(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
 
 // The window's close request, if one arrived: a decision to hand to
 // `resolve_close` (None for none, or for one coalesced into a pending close).
-pub fn take_close(inout ui: Gtk) -> Result[Option[u64], UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+pub fn take_close(inout ui: Gtk) -> Result[Option[CloseDecision], UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
     collect(inout ui);
     if !ui.close_requested {
         return Result::Ok(Option::None);
     }
     ui.close_requested = false;
     match reconciler_request_close(inout ui.core) {
-        CloseRequest::Granted(id) => Result::Ok(Option::Some(id)),
+        CloseRequest::Granted(id) => {
+            Result::Ok(Option::Some(CloseDecision { session: ui.session, id: id }))
+        },
         CloseRequest::AlreadyPending => {
             ui.close_coalesced = wrapping_add(ui.close_coalesced, 1);
             Result::Ok(Option::None)
@@ -1149,13 +1160,13 @@ pub fn close_state(in ui: Gtk) -> u64 {
 // the window; allow unmounts the tree and marks the session closed.
 pub fn resolve_close(
     inout ui: Gtk,
-    decision: u64,
+    decision: CloseDecision,
     allow: bool
 ) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     if ui.poisoned {
         return Result::Err(UiFault::Poisoned);
     }
-    let check = reconciler_close_check(in ui.core, ui.session, decision);
+    let check = reconciler_close_check(in ui.core, decision.session, decision.id);
     if check == CLOSE_CHECK_FOREIGN {
         return Result::Err(UiFault::ForeignPlan);
     }
