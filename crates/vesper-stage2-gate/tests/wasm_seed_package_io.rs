@@ -375,6 +375,62 @@ pub fn main() -> u64 {
     });
 }
 
+// Place a sequence at the logical heap limit using the compiler's heap
+// intrinsics. Only the final page needs to be touched. In both layouts
+// the first bit above a valid address is bit zero of an inline length.
+#[test]
+fn empty_views_at_heap_end_reject_writes() {
+    const ROOT: &str = r#"
+fn stage2_heap_limit() -> u64 { 0 }
+fn stage2_heap_reset(mark: u64) { }
+fn inspect(in empty: Slice[u64]) -> u64 {
+    empty.len()
+}
+pub fn main() -> u64 {
+    let header_bytes: u64 = 8;
+    stage2_heap_reset(stage2_heap_limit() -% header_bytes);
+    let words = ChunkSeq::new[u64]();
+    inspect(in words.as_slice())
+}
+"#;
+    const SUFFIX: &str = r#"
+fn stage2_heap_limit() -> u64 { 0 }
+fn stage2_heap_reset(mark: u64) { }
+fn inspect(inout empty: Slice[u64]) -> u64 {
+    if empty.try_set(0, 42) { 99 } else { empty.len() }
+}
+pub fn main() -> u64 {
+    let mut words = ChunkSeq::new[u64]();
+    let block_bytes: u64 = 40;
+    stage2_heap_reset(stage2_heap_limit() -% block_bytes);
+    words.push(1);
+    words.push(2);
+    words.push(3);
+    words.push(4);
+    inspect(inout words[4..4])
+}
+"#;
+    with_large_stack(|| {
+        let live = SUFFIX.replace("4..4", "3..4");
+        for (stem, source, expected) in [
+            ("empty-root", ROOT, 0),
+            ("empty-suffix", SUFFIX, 0),
+            ("last-word", &live, 99),
+        ] {
+            let manifest = manifest(stem, &[], &[]);
+            let narrow = build(stem, &manifest, source).unwrap();
+            let wide = support::programs::build_wide(stem, &manifest, source).unwrap();
+            for (layout, component) in [("memory32", narrow), ("memory64", wide)] {
+                assert_eq!(
+                    run(&component, &Ctx::default()).unwrap(),
+                    expected,
+                    "{stem} {layout}"
+                );
+            }
+        }
+    });
+}
+
 #[test]
 fn scoped_slice_access_preserves_sibling_and_frame_bytes() {
     const PROGRAM: &str = r#"

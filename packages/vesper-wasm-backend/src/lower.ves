@@ -41,22 +41,21 @@ use self::tables::{
     alloc_code, alloc_code_profiled, profile_table, stage2_heap_mark, stage2_heap_reset
 };
 use self::seq_runtime::{check_sequence_capacity};
-pub use self::element_code::{OP_I64_ADD};
+pub use self::element_code::{
+    OP_I64_ADD, OP_UNREACHABLE, OP_IF, OP_END, OP_I64_LT_U, OP_I64_GT_U, OP_I64_GE_U, OP_I64_AND
+};
 use self::element_code::{
-    OP_I32_WRAP_I64, OP_I64_CONST, OP_I64_LOAD, OP_I64_LOAD8_U, OP_I64_SHL, OP_I64_STORE,
-    OP_I64_STORE8, element_stride, emit_element_address, emit_element_memory
+    VT_I64, OP_I32_OR, OP_I64_OR, OP_I64_SHR_U, BT_EMPTY, OP_I32_WRAP_I64, OP_I64_CONST,
+    OP_I64_LOAD, OP_I64_LOAD8_U, OP_I64_SHL, OP_I64_STORE, OP_I64_STORE8, element_stride,
+    emit_element_address, emit_element_memory, emit_index_guard, emit_interval_guard
 };
 
 const VT_I32: u8 = 127;
-const VT_I64: u8 = 126;
 const VT_F64: u8 = 124;
-pub const OP_UNREACHABLE: u8 = 0;
 const OP_NOP: u8 = 1;
 pub const OP_BLOCK: u8 = 2;
 pub const OP_LOOP: u8 = 3;
-pub const OP_IF: u8 = 4;
 pub const OP_ELSE: u8 = 5;
-pub const OP_END: u8 = 11;
 const OP_BR: u8 = 12;
 const OP_BR_IF: u8 = 13;
 const OP_RETURN: u8 = 15;
@@ -95,13 +94,10 @@ pub const OP_I64_EQZ: u8 = 80;
 pub const OP_I64_EQ: u8 = 81;
 pub const OP_I64_NE: u8 = 82;
 const OP_I64_LT_S: u8 = 83;
-pub const OP_I64_LT_U: u8 = 84;
 const OP_I64_GT_S: u8 = 85;
-pub const OP_I64_GT_U: u8 = 86;
 const OP_I64_LE_S: u8 = 87;
 const OP_I64_LE_U: u8 = 88;
 const OP_I64_GE_S: u8 = 89;
-pub const OP_I64_GE_U: u8 = 90;
 const OP_F32_EQ: u8 = 91;
 const OP_F64_EQ: u8 = 97;
 const OP_F64_NE: u8 = 98;
@@ -109,7 +105,6 @@ const OP_I32_ADD: u8 = 106;
 const OP_I32_SUB: u8 = 107;
 const OP_I32_MUL: u8 = 108;
 const OP_I32_AND: u8 = 113;
-const OP_I32_OR: u8 = 114;
 const OP_I64_CLZ: u8 = 121;
 pub const OP_I64_SUB: u8 = 125;
 pub const OP_I64_MUL: u8 = 126;
@@ -117,11 +112,8 @@ const OP_I64_DIV_S: u8 = 127;
 const OP_I64_DIV_U: u8 = 128;
 const OP_I64_REM_S: u8 = 129;
 const OP_I64_REM_U: u8 = 130;
-pub const OP_I64_AND: u8 = 131;
-const OP_I64_OR: u8 = 132;
 const OP_I64_XOR: u8 = 133;
 const OP_I64_SHR_S: u8 = 135;
-const OP_I64_SHR_U: u8 = 136;
 const OP_I64_ROTL: u8 = 137;
 const OP_I64_ROTR: u8 = 138;
 const OP_F64_NEG: u8 = 154;
@@ -132,7 +124,6 @@ const OP_F32_REINTERPRET_I32: u8 = 190;
 const OP_F64_REINTERPRET_I64: u8 = 191;
 const OP_PREFIX_FC: u8 = 252;
 const FC_MEMORY_COPY: u64 = 10;
-const BT_EMPTY: u8 = 64;
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
 const I64_MIN: i64 = -9223372036854775808;
@@ -6674,12 +6665,16 @@ impl L {
         self.cur_fn.code.op(OP_END);
     }
 
-    // Raise `IndexOutOfBounds` unless `i < n`.
-    fn check_index(inout self, i: u32, n: u32) eff [Fail[WErr]] {
+    fn index_guard(inout self, i: u32, n: u32, optional: bool) {
         self.cur_fn.code.get(i);
         self.cur_fn.code.get(n);
-        self.cur_fn.code.op(OP_I64_GE_U);
-        self.cur_fn.code.open(OP_IF);
+        let count = emit_index_guard(inout self.cur_fn.code.bytes, optional);
+        self.cur_fn.code.count = self.cur_fn.code.count +% count;
+    }
+
+    // Raise `IndexOutOfBounds` unless `i < n`.
+    fn check_index(inout self, i: u32, n: u32) eff [Fail[WErr]] {
+        self.index_guard(i, n, false);
         let oob = self.ctx.syms.index_oob;
         self.raise_runtime_error(oob);
         self.cur_fn.code.op(OP_END);
@@ -6689,14 +6684,11 @@ impl L {
     fn check_interval(inout self, lo: u32, hi: u32, n: u32) {
         self.cur_fn.code.get(lo);
         self.cur_fn.code.get(hi);
-        self.cur_fn.code.op(OP_I64_GT_U);
+        let first = emit_interval_guard(inout self.cur_fn.code.bytes, false);
         self.cur_fn.code.get(hi);
         self.cur_fn.code.get(n);
-        self.cur_fn.code.op(OP_I64_GT_U);
-        self.cur_fn.code.op(OP_I32_OR);
-        self.cur_fn.code.open(OP_IF);
-        self.cur_fn.code.op(OP_UNREACHABLE);
-        self.cur_fn.code.op(OP_END);
+        let last = emit_interval_guard(inout self.cur_fn.code.bytes, true);
+        self.cur_fn.code.count = self.cur_fn.code.count +% first +% last;
     }
 
     // An `Option[T]` (type `ty`) into `dst`: `Some(v)`, or `None` when `value`
@@ -7023,10 +7015,7 @@ impl L {
             let view = seq_op == SQ_TRY_GET
                 && self.ctx.ir.word(self.seq_arg(args_at, 0)) == widen_u64(TyPass::Inout);
             let addr = if view { self.local() } else { 0 };
-            self.cur_fn.code.get(index);
-            self.cur_fn.code.get(n);
-            self.cur_fn.code.op(OP_I64_LT_U);
-            self.cur_fn.code.open(OP_IF);
+            self.index_guard(index, n, true);
             if view {
                 self.elem_addr(base, index, stride);
                 self.cur_fn.code.addr_value();
@@ -7046,10 +7035,7 @@ impl L {
             let index = self.seq_val(args_at, 1);
             let val = self.seq_val(args_at, 2);
             let dest = self.dest(dest_val);
-            self.cur_fn.code.get(index);
-            self.cur_fn.code.get(n);
-            self.cur_fn.code.op(OP_I64_LT_U);
-            self.cur_fn.code.open(OP_IF);
+            self.index_guard(index, n, true);
             self.elem_store(base, index, stride, val);
             self.cur_fn.code.op(OP_END);
             self.cur_fn.code.get(index);
