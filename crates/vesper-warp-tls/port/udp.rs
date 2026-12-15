@@ -1,12 +1,15 @@
-//! Linux loopback. The host binds two ephemeral sockets. The candidate
-//! endpoint uses the Vesper UDP transport for every read and write.
+//! Linux loopback. The candidate binds IPv4 and IPv6 listeners. The Quinn
+//! tests lend a connected client socket for every Vesper UDP read and write.
 use super::*;
 use port::vesper__warp_2crypto__Cipher as Cipher;
 use port::vesper__warp_2tls__crypto_1path__CryptoPath as CryptoPath;
 use port::vesper__warp_2tls__mux__Mux as Mux;
 use port::vesper__warp_2tls__route__Route as Route;
 use std::{net::UdpSocket, os::fd::AsRawFd};
-use warp_udp::{DatagramError, udp_receive, udp_send, xdp_receive, xdp_slot, xdp_transmit};
+use warp_udp::{
+    DatagramError, udp_bind, udp_close, udp_descriptor, udp_ip, udp_local, udp_peer, udp_receive,
+    udp_receive_from, udp_same_peer, udp_send, udp_send_to, xdp_receive, xdp_slot, xdp_transmit,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const LOOPBACK: &str = "127.0.0.1:0";
@@ -185,6 +188,126 @@ impl Link {
         );
         replacement
     }
+}
+
+#[test]
+fn unconnected_listener_replies_to_the_sender_on_both_address_families() {
+    const IPV6: &str = "[::1]:0";
+    const ADDRESS_CAPACITY: usize = 16;
+    let peers = [b"client-A", b"client-B"];
+    for endpoint in [LOOPBACK, IPV6] {
+        let mut target: SocketAddr = endpoint.parse().unwrap();
+        let requested = match target.ip() {
+            std::net::IpAddr::V4(ip) => udp_peer(&ip.octets(), 0, 0).unwrap(),
+            std::net::IpAddr::V6(ip) => udp_peer(&ip.octets(), 0, 0).unwrap(),
+        };
+        let listener = udp_bind(&requested, true).unwrap();
+        let fd = udp_descriptor(&listener);
+        let bound = udp_local(fd).unwrap();
+        target.set_port(bound.port.get());
+        assert!(matches!(
+            udp_bind(&bound, true),
+            Err(DatagramError::SocketFailure { .. })
+        ));
+        let sockets = peers.map(|_| {
+            let s = UdpSocket::bind(endpoint).unwrap();
+            s.set_read_timeout(Some(TIMEOUT)).unwrap();
+            s
+        });
+        let mut table = port::listener_new(
+            peers.len() as u64,
+            peers.len() as u64,
+            peers[0].len() as u64,
+        )
+        .unwrap();
+        let mut owners = vec![];
+        let mut wire = [0; MIN_INITIAL];
+        // Send independent protected packets to the same listening port
+        // before reading either of them. Dispatch uses the destination CID.
+        for (s, cid) in sockets.iter().zip(peers) {
+            const PING: u8 = 1;
+            let owner = port::listener_register(&mut table, cid, &[]).unwrap();
+            let (mut client, server, _) = connected_keys();
+            let info =
+                port::short_packet(cid, &[PING], 0, MAX_PN_BYTES as u64, false, &mut wire).unwrap();
+            let n = port::seal_data(&mut client, 0, &mut wire, info.pn_offset, info.payload_len)
+                .unwrap();
+            s.send_to(&wire[..n as usize], target).unwrap();
+            port::close_data_keys(&mut client);
+            owners.push((owner, server));
+        }
+        for _ in peers {
+            let frame = udp_receive_from(fd, &mut wire).unwrap();
+            let bytes = &mut wire[..frame.size as usize];
+            let dispatch = port::listener_dispatch(&table, bytes).unwrap();
+            assert_eq!(dispatch.action.get(), port::DispatchAction::DeliverPacket);
+            let pos = owners
+                .iter()
+                .position(|(owner, _)| *owner == dispatch.owner)
+                .unwrap();
+            let (owner, keys) = &mut owners[pos];
+            let expected = sockets[pos].local_addr().unwrap();
+            let mut ip = [0; ADDRESS_CAPACITY];
+            let n = udp_ip(&frame.peer, &mut ip).unwrap() as usize;
+            let peer = udp_peer(&ip[..n], expected.port(), 0).unwrap();
+            assert!(udp_same_peer(
+                &peer,
+                &udp_local(sockets[pos].as_raw_fd()).unwrap()
+            ));
+            assert_eq!(frame.peer, peer);
+            let mut numbers = port::receive_space_new(PacketType::OneRtt, ACK_DELAY_NS).unwrap();
+            port::receive_data(&mut numbers, keys, bytes, peers[pos], 1).unwrap();
+            assert!(port::listener_release(&mut table, owner));
+            port::close_data_keys(keys);
+            assert_eq!(
+                udp_send_to(fd, &peer, peers[pos]).unwrap() as usize,
+                peers[pos].len()
+            );
+        }
+        for (s, cid) in sockets.iter().zip(peers) {
+            let (n, source) = s.recv_from(&mut wire).unwrap();
+            assert_eq!(source, target);
+            assert_eq!(&wire[..n], cid);
+        }
+        let data = b"truncated";
+        sockets[0].send_to(data, target).unwrap();
+        assert_eq!(
+            udp_receive_from(fd, &mut wire[..1]),
+            Err(DatagramError::TruncatedDatagram {
+                size: data.len() as u64
+            })
+        );
+        sockets[1].send_to(&[], target).unwrap();
+        let empty = udp_receive_from(fd, &mut wire).unwrap();
+        assert_eq!(empty.size, 0);
+        assert_eq!(empty.peer, udp_local(sockets[1].as_raw_fd()).unwrap());
+        assert_eq!(
+            udp_receive_from(fd, &mut wire),
+            Err(DatagramError::WouldBlock)
+        );
+        udp_close(listener);
+        let rebound = udp_bind(&bound, false).unwrap();
+        udp_close(rebound);
+    }
+}
+
+#[test]
+fn udp_scope_and_address_length_are_checked_before_delivery() {
+    const IP: [u8; 16] = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11, 1, 2, 3, 4,
+    ];
+    let a = udp_peer(&IP, 443, 1).unwrap();
+    let b = udp_peer(&IP, 443, 2).unwrap();
+    assert!(!udp_same_peer(&a, &b));
+    let mut actual = [0; IP.len()];
+    assert_eq!(udp_ip(&a, &mut actual).unwrap() as usize, IP.len());
+    assert_eq!(actual, IP);
+    assert_eq!(udp_ip(&b, &mut actual[..1]), Err(DatagramError::BadAddress));
+    assert_eq!(
+        udp_peer(&[127, 0, 0, 1], 443, 2),
+        Err(DatagramError::BadAddress)
+    );
+    assert_eq!(udp_peer(&[], 443, 0), Err(DatagramError::BadAddress));
 }
 
 #[test]
