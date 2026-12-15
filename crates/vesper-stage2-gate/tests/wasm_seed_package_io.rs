@@ -55,7 +55,7 @@ use @vesper/egraph::arena::{
     ArenaRequest, ArenaBump, ArenaSyntax, arena_suffix, arena_checked_word, arena_u64_name
 };
 use @vesper/optimize::input::{TypeRow};
-use @vesper/optimize::arena_storage::{node_at, value_at, install};
+use @vesper/optimize::arena_storage::{node_at, value_at, install, eligible_body};
 
 const EX_HANDLE: u8 = 16;
 const U64_CODE: u8 = 3;
@@ -107,6 +107,32 @@ fn installs() -> bool {
         && installation(8, U64_CODE, 10, "widen_u64", false)
         && installation(7, 0, 10, "widen_u64", false)
         && installation(7, U64_CODE, 10, "widen_i64", false)
+}
+
+const FUNCTION_KIND: u8 = 2;
+
+fn eligible(in source: Str, index: u64, kind: u8) -> bool {
+    let parsed = lower_source(in source);
+    let a = parsed.ast;
+    let body = eligible_body(
+        in a.m_items, in a.items.items, in a.fns.items, in a.effects.items,
+        in a.lists.items, kind, none(), index
+    );
+    match body {
+        Some(id) => id != none() && id == fn_node_at(in a, item_at(in a, index).node).body,
+        None => false,
+    }
+}
+
+fn eligibility() -> bool {
+    let local = "fn f() -> u64 { 1u64 }";
+    eligible(in local, 0, FUNCTION_KIND)
+        && !eligible(in local, 1, FUNCTION_KIND)
+        && !eligible(in local, MAX_WORD, FUNCTION_KIND)
+        && !eligible(in local, 0, 0)
+        && !eligible("fn f(x: u64) -> u64 { x }", 0, FUNCTION_KIND)
+        && !eligible("fn f[T]() -> u64 { 0u64 }", 0, FUNCTION_KIND)
+        && !eligible("fn f() -> u64 eff [Clock] { 1u64 }", 0, FUNCTION_KIND)
 }
 
 fn projections() -> bool {
@@ -170,6 +196,7 @@ pub fn main() -> u64 {
     if !test_value("fn f() -> u64 { 0x2Au64 }", true, 42) { return 8; }
     if !projections() { return 9; }
     if !installs() { return 10; }
+    if !eligibility() { return 11; }
     0
 }
 "#;
@@ -1069,8 +1096,35 @@ pub fn main() -> u64 {
                 "in high: Slice[u64], inout low: Slice[u64]",
             )
             .replace("inout s[0..a], in s[c..3]", "in s[c..3], inout s[0..a]");
+        let after_branches = |branches: &str| {
+            let (before, tail) = SOURCE.split_once("    if b <= c {").unwrap();
+            let (_, after) = tail.split_once("    s[0] +%").unwrap();
+            format!(
+                "{before}{branches}\n    fill(inout s[0..a], inout s[c..3]);\n    s[0] +%{after}"
+            )
+        };
+        let common_order = after_branches(
+            r#"    if b == 1 {
+        if a > b || b > c { return 0; }
+    } else {
+        if a > c { return 0; }
+    }"#,
+        );
         for (stem, src) in [
             ("ordered-cuts", SOURCE.to_owned()),
+            ("both-branches-order", common_order.clone()),
+            (
+                "alternate-branch-order",
+                common_order.replace("b == 1", "b == 0"),
+            ),
+            (
+                "both-branches-statement",
+                common_order.replace("return 0; }", "return 0; } let _ = 42;"),
+            ),
+            (
+                "only-surviving-order",
+                after_branches("if b == 1 { if a > c { return 0; } } else { return 0; }"),
+            ),
             ("equal-cuts", SOURCE.replace("a <= b", "a == b")),
             ("ordered-mixed-cuts", read_high.clone()),
             ("ordered-read-first", read_first.clone()),
@@ -1114,6 +1168,26 @@ pub fn main() -> u64 {
         }
         for (stem, src) in [
             ("unordered-cuts", SOURCE.replace("b <= c", "c <= b")),
+            (
+                "only-one-branch-orders",
+                after_branches("if b == 1 { if a > c { return 0; } }"),
+            ),
+            (
+                "contrary-branch-orders",
+                common_order.replace("if a > c", "if c > a"),
+            ),
+            (
+                "shadow-before-join",
+                common_order.replace("if a > c", "let a: u64 = 0; if a > c"),
+            ),
+            (
+                "write-after-join",
+                common_order.replace("fill(inout s", "c = 0; fill(inout s"),
+            ),
+            (
+                "skipped-branch-order",
+                after_branches("let _ = true || { if a > c { return 0; } true };"),
+            ),
             (
                 "unordered-mixed-cuts",
                 read_high.replace("b <= c", "c <= b"),
