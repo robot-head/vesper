@@ -11921,4 +11921,413 @@ theorem prerelease_order (l : L) (a b : UInt64) :
     cases (a == b) <;> cases (slen l a == 0) <;> cases (slen l b == 0) <;> rfl
 end
 
+section
+
+
+abbrev rangeCompareCost : Nat := 12
+abbrev caretCompareCost : Nat := 16
+abbrev caretShortBudget : Nat := 2
+
+def exactVersion (c : Cmp) (v : Ver) :=
+  if v.major != c.major then false
+  else if (if c.has_minor then v.minor != c.minor else false) then false
+  else if (if c.has_patch then v.patch != c.patch else false) then false
+  else v.pre == c.pre
+
+def greaterVersion (c : Cmp) (v : Ver) (o : UInt64) :=
+  if v.major != c.major then decide (v.major > c.major)
+  else if !c.has_minor then false
+  else if v.minor != c.minor then decide (v.minor > c.minor)
+  else if !c.has_patch then false
+  else if v.patch != c.patch then decide (v.patch > c.patch)
+  else o == later
+
+def lessVersion (c : Cmp) (v : Ver) (o : UInt64) :=
+  if v.major != c.major then decide (v.major < c.major)
+  else if !c.has_minor then false
+  else if v.minor != c.minor then decide (v.minor < c.minor)
+  else if !c.has_patch then false
+  else if v.patch != c.patch then decide (v.patch < c.patch)
+  else o == earlier
+
+def tildeVersion (c : Cmp) (v : Ver) (o : UInt64) :=
+  if v.major != c.major then false
+  else if (if c.has_minor then v.minor != c.minor else false) then false
+  else if (if c.has_patch then v.patch != c.patch else false) then decide (v.patch > c.patch)
+  else o != earlier
+
+def caretVersion (c : Cmp) (v : Ver) (o : UInt64) :=
+  if v.major != c.major then false
+  else if !c.has_minor then true
+  else if !c.has_patch then
+    if decide (c.major > 0) then decide (v.minor ≥ c.minor) else v.minor == c.minor
+  else if decide (c.major > 0) then
+    if v.minor != c.minor then decide (v.minor > c.minor)
+    else if v.patch != c.patch then decide (v.patch > c.patch)
+    else o != earlier
+  else if decide (c.minor > 0) then
+    if v.minor != c.minor then false
+    else if v.patch != c.patch then decide (v.patch > c.patch)
+    else o != earlier
+  else if (if v.minor != c.minor then true else v.patch != c.patch) then false
+  else o != earlier
+
+def PreResult (l : L) (c : Cmp) (v : Ver) (o : UInt64) :=
+  Both (fun f => prereleaseCode f l v.pre c.pre)
+    (fun f => «pre_ord$fuel» f l v.pre c.pre) o
+
+variable {l : L} {c : Cmp} {v : Ver} {o : UInt64}
+
+theorem greater_version (pre : PreResult l c v o) :
+    Both (fun f => opengreater (prereleaseCode f) l c v)
+      (fun f => «greater$fuel» f l c v) (greaterVersion c v o) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := pre
+  refine ⟨⟨k, fun f => ?_⟩, j + rangeCompareCost, fun f => ?_⟩
+  · simp only [opengreater, greaterVersion, run f]
+    repeat' first | rfl | split
+  · rw [← Nat.add_assoc]
+    simp only [«greater$fuel»,
+      «$block_greater_0$fuel», «$block_greater_1$fuel», «$block_greater_2$fuel»,
+      «$block_greater_3$fuel», «$block_greater_5$fuel», «$block_greater_6$fuel»,
+      «$block_greater_7$fuel», «$block_greater_9$fuel», «$block_greater_10$fuel»,
+      «$block_greater_11$fuel», «$block_greater_13$fuel», «$block_greater_14$fuel»,
+      «$block_greater_15$fuel», «$block_greater_17$fuel», «$block_greater_18$fuel»,
+      «$block_greater_19$fuel»,
+      greaterVersion, check f, Bind.bind, Option.bind]
+    repeat' first | rfl | split
+
+theorem less_version (pre : PreResult l c v o) :
+    Both (fun f => openless (prereleaseCode f) l c v)
+      (fun f => «less$fuel» f l c v) (lessVersion c v o) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := pre
+  refine ⟨⟨k, fun f => ?_⟩, j + rangeCompareCost, fun f => ?_⟩
+  · simp only [openless, lessVersion, run f]
+    repeat' first | rfl | split
+  · rw [← Nat.add_assoc]
+    simp only [«less$fuel»,
+      «$block_less_0$fuel», «$block_less_1$fuel», «$block_less_2$fuel»,
+      «$block_less_3$fuel», «$block_less_5$fuel», «$block_less_6$fuel»,
+      «$block_less_7$fuel», «$block_less_9$fuel», «$block_less_10$fuel»,
+      «$block_less_11$fuel», «$block_less_13$fuel», «$block_less_14$fuel»,
+      «$block_less_15$fuel», «$block_less_17$fuel», «$block_less_18$fuel»,
+      «$block_less_19$fuel»,
+      lessVersion, check f, Bind.bind, Option.bind]
+    repeat' first | rfl | split
+
+theorem tilde_version (pre : PreResult l c v o) :
+    Both (fun f => opentilde (prereleaseCode f) l c v)
+      (fun f => «tilde$fuel» f l c v) (tildeVersion c v o) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := pre
+  refine ⟨⟨k, fun f => ?_⟩, j + rangeCompareCost, fun f => ?_⟩
+  · simp only [opentilde, tildeVersion, run f]
+    repeat' first | rfl | split
+  · rw [← Nat.add_assoc]
+    simp only [«tilde$fuel»,
+      «$block_tilde_0$fuel», «$block_tilde_1$fuel», «$block_tilde_2$fuel»,
+      «$block_tilde_3$fuel», «$block_tilde_5$fuel», «$block_tilde_6$fuel»,
+      «$block_tilde_7$fuel», «$block_tilde_8$fuel», «$block_tilde_9$fuel»,
+      «$block_tilde_10$fuel», «$block_tilde_12$fuel», «$block_tilde_13$fuel»,
+      «$block_tilde_14$fuel», «$block_tilde_15$fuel», «$block_tilde_16$fuel»,
+      «$block_tilde_17$fuel»,
+      tildeVersion, check f, Bind.bind, Option.bind]
+    repeat' first | rfl | split
+
+theorem caret_version (pre : PreResult l c v o) :
+    Both (fun f => opencaret (prereleaseCode f) l c v)
+      (fun f => «caret$fuel» f l c v) (caretVersion c v o) := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := pre
+  refine ⟨⟨k, fun f => ?_⟩, j + caretCompareCost, fun f => ?_⟩
+  · simp only [opencaret, caretVersion, run f]
+    repeat' first | rfl | split
+  · rw [← Nat.add_assoc]
+    have short := check (f + caretShortBudget)
+    rw [Nat.add_right_comm] at short
+    unfold caretShortBudget at short
+    simp only [«caret$fuel»,
+      «$block_caret_0$fuel», «$block_caret_1$fuel», «$block_caret_2$fuel»,
+      «$block_caret_3$fuel», «$block_caret_5$fuel», «$block_caret_6$fuel»,
+      «$block_caret_7$fuel», «$block_caret_9$fuel», «$block_caret_10$fuel»,
+      «$block_caret_11$fuel», «$block_caret_12$fuel», «$block_caret_13$fuel»,
+      «$block_caret_14$fuel», «$block_caret_17$fuel», «$block_caret_18$fuel»,
+      «$block_caret_19$fuel», «$block_caret_20$fuel», «$block_caret_21$fuel»,
+      «$block_caret_22$fuel», «$block_caret_24$fuel», «$block_caret_25$fuel»,
+      «$block_caret_26$fuel», «$block_caret_28$fuel», «$block_caret_29$fuel»,
+      «$block_caret_30$fuel», «$block_caret_31$fuel», «$block_caret_32$fuel»,
+      «$block_caret_33$fuel», «$block_caret_35$fuel», «$block_caret_36$fuel»,
+      «$block_caret_37$fuel», «$block_caret_39$fuel», «$block_caret_40$fuel»,
+      «$block_caret_41$fuel», «$block_caret_42$fuel», «$block_caret_43$fuel»,
+      «$block_caret_44$fuel»,
+      caretVersion, check f, short, Bind.bind, Option.bind]
+    repeat' first | rfl | split
+end
+
+section
+
+
+abbrev exactOp : UInt64 := 0
+abbrev greaterOp : UInt64 := 1
+abbrev greaterEqOp : UInt64 := 2
+abbrev lessOp : UInt64 := 3
+abbrev lessEqOp : UInt64 := 4
+abbrev tildeOp : UInt64 := 5
+abbrev caretOp : UInt64 := 6
+abbrev wildcardOp : UInt64 := 7
+
+def versionDecision (c : Cmp) (v : Ver) (o : UInt64) :=
+  if c.op == exactOp || c.op == wildcardOp then exactVersion c v
+  else if c.op == greaterOp then greaterVersion c v o
+  else if c.op == greaterEqOp then exactVersion c v || greaterVersion c v o
+  else if c.op == lessOp then lessVersion c v o
+  else if c.op == lessEqOp then exactVersion c v || lessVersion c v o
+  else if c.op == tildeOp then tildeVersion c v o
+  else if c.op == caretOp then caretVersion c v o
+  else false
+
+def comparatorCode (f : Nat) :=
+  opencomparator (opengreater (prereleaseCode f)) (openless (prereleaseCode f))
+    (opentilde (prereleaseCode f)) (opencaret (prereleaseCode f))
+
+theorem exact_version (l : L) (c : Cmp) (v : Ver) : «exact» l c v = exactVersion c v := by
+  simp only [«exact», exactVersion, «$block_exact_0», «$block_exact_2», «$block_exact_3»,
+    «$block_exact_5», «$block_exact_6», «$block_exact_7», «$block_exact_9», «$block_exact_10»,
+    «$block_exact_12», «$block_exact_13», «$block_exact_14», «$block_exact_16», «$block_exact_17»]
+  repeat' first | rfl | split
+
+theorem comparator_decision {l : L} {c : Cmp} {v : Ver} {o : UInt64} (pre : PreResult l c v o) :
+    Both (fun f => comparatorCode f l c v) (fun f => «matches_impl$fuel» f l c v)
+      (versionDecision c v o) := by
+  obtain ⟨a, ra, ca⟩ := (greater_version pre).bound
+  obtain ⟨b, rb, cb⟩ := (less_version pre).bound
+  obtain ⟨d, rd, cd⟩ := (tilde_version pre).bound
+  obtain ⟨e, re, ce⟩ := (caret_version pre).bound
+  let k := a + b + d + e
+  refine ⟨⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · have gt := ra (f + k) (by unfold k; omega)
+    have lt := rb (f + k) (by unfold k; omega)
+    have til := rd (f + k) (by unfold k; omega)
+    have car := re (f + k) (by unfold k; omega)
+    simp only [comparatorCode, opencomparator, gt, lt, til, car, versionDecision, exact_version]
+    cases (c.op == exactOp) <;> cases (exactVersion c v) <;> repeat' first | rfl | split
+  · have gt := ca (f + k) (by unfold k; omega)
+    have lt := cb (f + k) (by unfold k; omega)
+    have til := cd (f + k) (by unfold k; omega)
+    have car := ce (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«matches_impl$fuel», gt, lt, til, car, versionDecision, exact_version, Bind.bind, Option.bind]
+    cases (exactVersion c v) <;> repeat' first | rfl | split
+end
+
+section
+
+
+def comparatorAccepts (l : L) (c : Cmp) (v : Ver) :=
+  ∃ o, PreResult l c v o ∧ versionDecision c v o = true
+
+theorem pre_unique {l : L} {c : Cmp} {v : Ver} {x y : UInt64}
+    (hx : PreResult l c v x) (hy : PreResult l c v y) : x = y := by
+  obtain ⟨a, ra, _⟩ := Both.bound hx
+  obtain ⟨b, rb, _⟩ := Both.bound hy
+  exact (ra (a + b) (by omega)).symm.trans (rb (a + b) (by omega))
+
+theorem comparator_result (l : L) (c : Cmp) (v : Ver) :
+    ∃ result, (result = true ↔ comparatorAccepts l c v) ∧
+      Both (fun f => comparatorCode f l c v) (fun f => «matches_impl$fuel» f l c v) result := by
+  obtain ⟨o, _, pre⟩ := prerelease_order l v.pre c.pre
+  have good : PreResult l c v (prereleaseDecision l v.pre c.pre o) := pre
+  refine ⟨_, ?_, comparator_decision good⟩
+  refine ⟨fun hit => ⟨_, good, hit⟩, ?_⟩
+  rintro ⟨other, eq, hit⟩
+  rwa [pre_unique good eq]
+
+def matchingPrerelease (l : L) (c : Cmp) (v : Ver) :=
+  c.major = v.major ∧ c.has_minor = true ∧ c.minor = v.minor ∧ c.has_patch = true ∧
+    c.patch = v.patch ∧ slen l c.pre ≠ 0
+
+theorem pre_compatible_exact (l : L) (c : Cmp) (v : Ver) :
+    pre_compatible l c v = true ↔ matchingPrerelease l c v := by
+  simp [pre_compatible, matchingPrerelease, Id.run, pure]
+  repeat' first | (solve | simp_all) | split
+end
+
+section
+
+
+def compatibleLoop : Nat → UInt64 → UInt64 → Req → Ver → L → Bool
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openmatches13 (compatibleLoop f)
+
+def compatibleCode (f : Nat) := openmatches3 (compatibleLoop f)
+
+def requirementComparator (l : L) (r : Req) (i : UInt64) := cmp l (add r.at i)
+
+def compatibleFrom (l : L) (r : Req) (v : Ver) (i : UInt64) :=
+  ∃ j : UInt64, i.toNat ≤ j.toNat ∧ j.toNat < r.n.toNat ∧
+    matchingPrerelease l (requirementComparator l r j) v
+
+def allowedRelease (l : L) (r : Req) (v : Ver) :=
+  slen l v.pre = 0 ∨ compatibleFrom l r v 0
+
+abbrev compatibleStepCost : Nat := 5
+abbrev compatibleHitCost : Nat := 3
+abbrev compatibleDoneCost : Nat := 2
+abbrev compatibleEntryCost : Nat := 3
+
+theorem compatible_loop (i : UInt64) (r : Req) (v : Ver) (l : L) :
+    ∃ result, (result = true ↔ compatibleFrom l r v i) ∧
+      Both (fun f => compatibleLoop f i r.n r v l)
+        (fun f => «$block_matches_13$fuel» f i r.n r v l) result := by
+  by_cases lt : i < r.n
+  · have before : i.toNat < r.n.toNat := lt
+    have step := successor lt
+    cases hit : pre_compatible l (cmp l (add r.at i)) v
+    · obtain ⟨out, ok, ⟨k, run⟩, j, check⟩ := compatible_loop (i + 1) r v l
+      refine ⟨out, ?_, ⟨k + 1, fun f => ?_⟩, j + compatibleStepCost, fun f => ?_⟩
+      · rw [ok]
+        constructor
+        · rintro ⟨x, lo, hi, valid⟩
+          exact ⟨x, by omega, hi, valid⟩
+        · rintro ⟨x, lo, hi, valid⟩
+          by_cases eq : x.toNat = i.toNat
+          · have same := UInt64.toNat_inj.mp eq
+            subst x
+            have chosen := (pre_compatible_exact _ _ _).mpr valid
+            exact False.elim (Bool.noConfusion (hit.symm.trans chosen))
+          exact ⟨x, by omega, hi, valid⟩
+      · rw [← Nat.add_assoc, compatibleLoop]
+        simp only [openmatches13, decide_eq_true lt, hit]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_matches_13$fuel», «$block_matches_14$fuel», «$block_matches_17$fuel»,
+          «$block_matches_18$fuel», «$block_matches_20$fuel», decide_eq_true lt, hit]
+        exact check f
+    · refine ⟨true, iff_of_true rfl ⟨i, Nat.le_refl _, before, (pre_compatible_exact _ _ _).mp hit⟩,
+        ⟨1, fun f => ?_⟩, compatibleHitCost, fun f => ?_⟩
+      · rw [compatibleLoop]
+        simp only [openmatches13, decide_eq_true lt, hit]
+        rfl
+      · simp only [«$block_matches_13$fuel», «$block_matches_14$fuel», «$block_matches_16$fuel»,
+          decide_eq_true lt, hit]
+        rfl
+  · have bound : ¬ i.toNat < r.n.toNat := lt
+    refine ⟨false, iff_of_false (by decide) ?_, ⟨1, fun f => ?_⟩, compatibleDoneCost, fun f => ?_⟩
+    · rintro ⟨x, lo, hi, _⟩
+      omega
+    · rw [compatibleLoop]
+      simp only [openmatches13, decide_eq_false lt]
+      rfl
+    · simp only [«$block_matches_13$fuel», «$block_matches_15$fuel», decide_eq_false lt]
+      rfl
+termination_by r.n.toNat - i.toNat
+decreasing_by omega
+
+theorem compatible_release (r : Req) (v : Ver) (l : L) :
+    ∃ result, (result = true ↔ allowedRelease l r v) ∧
+      Both (fun f => compatibleCode f r v l) (fun f => «$block_matches_3$fuel» f r v l) result := by
+  cases empty : (slen l v.pre == 0)
+  · obtain ⟨result, good, ⟨k, run⟩, j, check⟩ := compatible_loop 0 r v l
+    refine ⟨result, ?_, ⟨k, fun f => ?_⟩, j + compatibleEntryCost, fun f => ?_⟩
+    · have nonempty : slen l v.pre ≠ 0 := by simpa using empty
+      simp [allowedRelease, nonempty, good]
+    · simp only [compatibleCode, openmatches3, empty]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_matches_3$fuel», «$block_matches_10$fuel», «$block_matches_11$fuel», empty]
+      exact check f
+  · refine ⟨true, iff_of_true rfl (.inl (by simpa using empty)), ⟨0, fun f => ?_⟩,
+      compatibleEntryCost, fun f => ?_⟩
+    · simp only [compatibleCode, openmatches3, empty]
+      rfl
+    · simp only [«$block_matches_3$fuel», «$block_matches_9$fuel», empty]
+      rfl
+end
+
+section
+
+
+def requirementLoop : Nat → UInt64 → UInt64 → Req → Ver → L → Bool
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openmatches1 (requirementLoop f) (comparatorCode f) (compatibleCode f)
+
+def requirementCode (f : Nat) := openmatches (requirementLoop f)
+
+def satisfiesFrom (l : L) (r : Req) (v : Ver) (i : UInt64) :=
+  (∀ j : UInt64, i.toNat ≤ j.toNat → j.toNat < r.n.toNat →
+    comparatorAccepts l (requirementComparator l r j) v) ∧ allowedRelease l r v
+
+abbrev requirementStepCost : Nat := 5
+abbrev requirementCompareBudget : Nat := 3
+abbrev requirementEntryCost : Nat := 2
+
+theorem requirement_loop (i : UInt64) (r : Req) (v : Ver) (l : L) :
+    ∃ result, (result = true ↔ satisfiesFrom l r v i) ∧
+      Both (fun f => requirementLoop f i r.n r v l)
+        (fun f => «$block_matches_1$fuel» f i r.n r v l) result := by
+  by_cases lt : i < r.n
+  · have before : i.toNat < r.n.toNat := lt
+    have step := successor lt
+    obtain ⟨pass, decision, cmpRun⟩ := comparator_result l (cmp l (add r.at i)) v
+    obtain ⟨a, ra, ca⟩ := cmpRun.bound
+    cases pass
+    · refine ⟨false, iff_of_false (by decide) ?_, ⟨a + 1, fun f => ?_⟩,
+        a + requirementStepCost, fun f => ?_⟩
+      · exact fun h => Bool.noConfusion (decision.mpr (h.1 i (Nat.le_refl _) before))
+      · have x := ra (f + a) (by omega)
+        rw [← Nat.add_assoc, requirementLoop]
+        simp only [openmatches1, decide_eq_true lt, x]
+        rfl
+      · have x := ca (f + a + requirementCompareBudget) (by omega)
+        unfold requirementCompareBudget at x
+        rw [← Nat.add_assoc]
+        simp only [«$block_matches_1$fuel», «$block_matches_2$fuel», «$block_matches_4$fuel»,
+          decide_eq_true lt, x, Bind.bind, Option.bind]
+        rfl
+    · obtain ⟨out, yes, rest⟩ := requirement_loop (i + 1) r v l
+      obtain ⟨b, rb, cb⟩ := rest.bound
+      let k := a + b
+      refine ⟨out, ?_, ⟨k + 1, fun f => ?_⟩, k + requirementStepCost, fun f => ?_⟩
+      · rw [yes]
+        constructor
+        · intro h
+          refine ⟨fun m lo hi => ?_, h.2⟩
+          by_cases eq : m.toNat = i.toNat
+          · rw [UInt64.toNat_inj.mp eq]
+            exact decision.mp rfl
+          exact h.1 m (by omega) hi
+        · exact fun h => ⟨fun m lo hi => h.1 m (by omega) hi, h.2⟩
+      · have x := ra (f + k) (by unfold k; omega)
+        have y := rb (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, requirementLoop]
+        simp only [openmatches1, decide_eq_true lt, x]
+        exact y
+      · have x := ca (f + k + requirementCompareBudget) (by unfold k; omega)
+        have y := cb (f + k) (by unfold k; omega)
+        unfold requirementCompareBudget at x
+        rw [← Nat.add_assoc]
+        simp only [«$block_matches_1$fuel», «$block_matches_2$fuel», «$block_matches_5$fuel»,
+          «$block_matches_6$fuel», «$block_matches_8$fuel», decide_eq_true lt, x, Bind.bind, Option.bind]
+        exact y
+  · have bound : ¬ i.toNat < r.n.toNat := lt
+    obtain ⟨result, good, ⟨k, run⟩, j, check⟩ := compatible_release r v l
+    refine ⟨result, ?_, ⟨k + 1, fun f => ?_⟩, j + 1, fun f => ?_⟩
+    · rw [good]
+      exact ⟨fun h => ⟨fun _ _ _ => by omega, h⟩, fun h => h.2⟩
+    · rw [← Nat.add_assoc, requirementLoop]
+      simp only [openmatches1, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_matches_1$fuel», decide_eq_false lt]
+      exact check f
+termination_by r.n.toNat - i.toNat
+decreasing_by omega
+
+theorem requirement_match (l : L) (ri vi : UInt64) :
+    ∃ result, (result = true ↔ satisfiesFrom l (req l ri) (ver l vi) 0) ∧
+      Both (fun f => requirementCode f l ri vi) (fun f => «matches$fuel» f l ri vi) result := by
+  obtain ⟨result, done, ⟨k, run⟩, j, check⟩ := requirement_loop 0 (req l ri) (ver l vi) l
+  refine ⟨result, done, ⟨k, fun f => run f⟩, j + requirementEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«matches$fuel», «$block_matches_0$fuel»]
+  exact check f
+end
+
 end Vesper.LoomCorrespondence
