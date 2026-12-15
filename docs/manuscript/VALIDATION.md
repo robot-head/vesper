@@ -1,5 +1,17 @@
 # Manuscript publication checks
 
+## Chapter 1 conditional branch emission (#7802)
+
+**Owner review requested** for the matrix and both records. In the
+ArenaCorrespondence portion of
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`,
+the optimized and unoptimized controls returned 42 with identical
+extraction and reports. Kernel replay of the 18 branch and 12 guard
+claims covered 18,169 constants and 175 dependency checks, using only
+`propext`, `Classical.choice` and `Quot.sound`. The comparison feeds
+the argument-free branch directly here. The temporary writes, extension
+and reload in plan lowering still need a correspondence proof.
+
 ## Chapter 1 stack reservations and bootstrap replay (#7802)
 
 **Owner review requested** for the Typst matrix and both records. With
