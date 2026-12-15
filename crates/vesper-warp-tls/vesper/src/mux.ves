@@ -264,13 +264,13 @@ pub struct Mux {
     probes: u8
 }
 
-fn capacity(mtu: u64, history: u64) eff [Fail[RecoveryError]] {
+fn capacity(mtu: u64, history: u64, reliable: bool) eff [Fail[RecoveryError]] {
     let budget = if history == 0 {
         0
     } else {
         MAX_STORAGE / history
     };
-    if history <= PROBES || mtu > budget {
+    if (reliable && history <= PROBES) || mtu > budget {
         Fail::raise(RecoveryError::InvalidRecoveryConfig);
     }
 }
@@ -283,14 +283,40 @@ pub fn mux_new(
     history: u64,
     local_delay_ns: u64
 ) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
-    capacity(mtu, history);
+    build(mtu, max_delay_ns, exponent, initial_rtt_ns, history, local_delay_ns, true)
+}
+
+// A raw path never retains payload copies. Reserve neither retransmission
+// slots nor extra probe space. A full packet history must reject the probe
+// without evicting the original transmission.
+pub fn mux_raw(
+    mtu: u64,
+    max_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64
+) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    build(mtu, max_delay_ns, exponent, initial_rtt_ns, history, 0, false)
+}
+
+fn build(
+    mtu: u64,
+    max_delay_ns: u64,
+    exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64,
+    local_delay_ns: u64,
+    reliable: bool
+) -> Mux eff [Fail[RecoveryError], Fail[SpaceError]] {
+    capacity(mtu, history, reliable);
     let mut recovery = recovery_new(mtu, max_delay_ns, exponent, initial_rtt_ns, history);
     recovery_confirm(inout recovery, 0);
     let numbers = receive_space_new(PktType::OneRtt, local_delay_ns);
-    let mut slots = ChunkSeq::with_capacity[Payload](history);
-    slots.resize(history, Payload { order: 0, len: 0, copies: 0 });
-    let mut packets = ChunkSeq::with_capacity[Attempt](history);
-    packets.resize(history, Attempt { pn: 0, slot: 0, active: false });
+    let copies = if reliable { history } else { 0 };
+    let mut slots = ChunkSeq::with_capacity[Payload](copies);
+    slots.resize(copies, Payload { order: 0, len: 0, copies: 0 });
+    let mut packets = ChunkSeq::with_capacity[Attempt](copies);
+    packets.resize(copies, Attempt { pn: 0, slot: 0, active: false });
     let limit = mtu -% SHORT_PREFIX -% MAX_CID_LEN -% PN_BYTES -% Size::Tag;
     Mux {
         life: Lifecycle {
@@ -359,6 +385,7 @@ fn room(in path: Mux, reserve: u64) -> bool {
 // The caller can queue one payload and then must drain or wait for ACKs.
 pub fn mux_capacity(in path: Mux) -> u64 {
     if path.life.phase != ConnectionPhase::Connected
+        || path.slots.try_get(0) == Option::None
         || path.probes != 0
         || !room(in path, PROBES)
         || !recovery_can_send(in path.recovery, path.mtu)
@@ -739,24 +766,26 @@ pub fn mux_unreliable(
     } else {
         frames.len()
     };
+    let reserve = if path.slots.try_get(0) == Option::None {
+        0
+    } else {
+        PROBES
+    };
     if n +% overhead > path.mtu
-        || !room(in path, PROBES)
+        || !room(in path, reserve)
         || !recovery_can_send(in path.recovery, n +% overhead)
     {
         return 0;
     }
-    let mut payload = ChunkSeq::new[u8]();
-    payload.extend(in frames);
-    payload.resize(n, 0);
     let pn = path.next_pn;
-    let frame = short_packet(
-        in dcid,
-        in payload.as_slice(),
-        pn,
-        PN_BYTES,
-        send_phase(in keys),
-        inout dst
-    );
+    let phase = send_phase(in keys);
+    let frame = if n == frames.len() {
+        short_packet(in dcid, in frames, pn, PN_BYTES, phase, inout dst)
+    } else {
+        let mut payload = zeros(n);
+        payload.try_copy_from(0, in frames);
+        short_packet(in dcid, in payload.as_slice(), pn, PN_BYTES, phase, inout dst)
+    };
     path.next_pn = pn +% 1;
     let size = seal(
         inout keys,

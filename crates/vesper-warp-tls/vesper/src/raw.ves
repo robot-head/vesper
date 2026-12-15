@@ -1,0 +1,402 @@
+// Warp's raw STREAM interface is deliberately unreliable. The application
+// sees every authenticated STREAM as sent, including overlaps and FIN.
+// Queue storage is released on launch. Recovery retains packet metadata
+// for congestion control and loss notification, never the application data.
+use self::mux::{
+    Mux, ConnectionPhase, mux_raw, mux_timeout, mux_deadline, mux_send, mux_unreliable, mux_open
+};
+use self::update::OneRtt;
+use self::space::{SpaceError, ack_frame, ack_sent};
+use self::params::{MAX_CID_LEN, VARINT_MAX, MAX_ACK_EXPONENT};
+use self::delivery::{ready, schedule, stats, BbrStats};
+use self::recovery::{recovery_bbr, recovery_event, RecoveryError, EVENT_ACKED, EVENT_LOST};
+use self::datagram::recovery_frame_at;
+use @vesper/warp::{
+    FrameErr, FrameW, PktType, AckErr, HdrErr, TimeoutOut, RecErr, RecEvent,
+    frame_stream_header_len, frame_encode_stream_header
+};
+use @vesper/crypto::{CryptoError, zeros};
+use @vesper/warp-crypto::{Opened, WcErr};
+
+pub copy enum Responder {
+    Echo,
+    Discard,
+}
+
+copy struct Pending {
+    len: u64,
+    reply: bool
+}
+
+pub copy struct RawStats {
+    received_bytes: u64,
+    stream_frames: u64,
+    echoed_bytes: u64,
+    oversize_replies: u64,
+    refused_replies: u64,
+    sent: u64,
+    ack_only: u64,
+    parked: u64,
+    acked: u64,
+    lost: u64
+}
+
+pub struct RawPath {
+    path: Mux,
+    responder: Responder,
+    exponent: u8,
+    report: RawStats,
+    queue: ChunkSeq[Pending],
+    head: u64,
+    queued: u64,
+    payload: ChunkSeq[u8]
+}
+
+// Immediate ACKs mirror the raw responder. The peer's ACK delay is
+// independent of this policy. Bound the FIFO by the allocated history.
+pub fn raw_new(
+    responder: Responder,
+    mtu: u64,
+    peer_delay_ns: u64,
+    peer_exponent: u8,
+    local_exponent: u8,
+    initial_rtt_ns: u64,
+    history: u64,
+    capacity: u64,
+    max_lead_ns: u64,
+    now_ns: u64
+) -> RawPath eff [Fail[SpaceError], Fail[RecoveryError]] {
+    if capacity == 0 || capacity > history || widen_u64(local_exponent) > MAX_ACK_EXPONENT {
+        Fail::raise(RecoveryError::InvalidRecoveryConfig);
+    }
+    let mut path = mux_raw(mtu, peer_delay_ns, peer_exponent, initial_rtt_ns, history);
+    recovery_bbr(inout path.recovery, max_lead_ns, now_ns);
+    let mut queue = ChunkSeq::with_capacity[Pending](capacity);
+    queue.resize(capacity, Pending { len: 0, reply: false });
+    let report = RawStats {
+        received_bytes: 0,
+        stream_frames: 0,
+        echoed_bytes: 0,
+        oversize_replies: 0,
+        refused_replies: 0,
+        sent: 0,
+        ack_only: 0,
+        parked: 0,
+        acked: 0,
+        lost: 0
+    };
+    RawPath {
+        path,
+        responder,
+        exponent: local_exponent,
+        report,
+        queue,
+        head: 0,
+        queued: 0,
+        payload: zeros(mtu)
+    }
+}
+
+pub fn raw_deadline(in raw: RawPath) -> u64 {
+    mux_deadline(in raw.path)
+}
+
+pub fn raw_stats(in raw: RawPath, now_ns: u64) -> Option[BbrStats] {
+    stats(in raw.path.recovery.bbr, now_ns)
+}
+
+// Consume the last receive/timeout's batch before the next receive or
+// timeout. Loss events carry the PN to pass to the responder's on_lost.
+pub fn raw_event(in raw: RawPath, index: u64) -> RecEvent eff [Fail[RecoveryError]] {
+    recovery_event(in raw.path.recovery, index)
+}
+
+fn feedback(inout raw: RawPath) eff [Fail[RecoveryError]] {
+    for i in 0..raw.path.recovery.state.n_events {
+        let event = raw_event(in raw, i);
+        if event.kind == EVENT_ACKED {
+            raw.report.acked = raw.report.acked +% 1;
+        } else if event.kind == EVENT_LOST {
+            raw.report.lost = raw.report.lost +% 1;
+        }
+    }
+}
+
+fn wrap(at: u64, size: u64) -> u64 {
+    if at >= size { at -% size } else { at }
+}
+
+fn tail(in raw: RawPath) -> u64 {
+    wrap(raw.head +% raw.queued, raw.queue.len())
+}
+
+fn enqueue(inout raw: RawPath, len: u64, reply: bool) {
+    let at = tail(in raw);
+    raw.queue.try_set(at, Pending { len, reply });
+    raw.queued = raw.queued +% 1;
+}
+
+fn consume(inout raw: RawPath) {
+    raw.head = wrap(raw.head +% 1, raw.queue.len());
+    raw.queued = raw.queued -% 1;
+}
+
+fn append(
+    inout dst: Slice[u8],
+    stream_id: u64,
+    offset: u64,
+    fin: bool,
+    in data: Slice[u8]
+) -> u64 eff [Fail[FrameErr]] {
+    if stream_id > VARINT_MAX || data.len() > VARINT_MAX || offset > VARINT_MAX -% data.len() {
+        Fail::raise(FrameErr::Encode);
+    }
+    let n = frame_stream_header_len(stream_id, offset, data.len());
+    if n +% data.len() > dst.len() {
+        return 0;
+    }
+    let _ = frame_encode_stream_header(inout dst, stream_id, offset, data.len(), fin);
+    dst.try_copy_from(n, in data);
+    n +% data.len()
+}
+
+// False means the FIFO is full or the path has closed. The caller may
+// retry after draining it. An oversized STREAM never advances the FIFO.
+pub fn raw_offer(
+    inout raw: RawPath,
+    stream_id: u64,
+    offset: u64,
+    fin: bool,
+    in data: Slice[u8]
+) -> bool eff [Fail[FrameErr]] {
+    if raw.queued == raw.queue.len() || raw.path.life.phase != ConnectionPhase::Connected {
+        return false;
+    }
+    let start = tail(in raw) *% raw.path.limit;
+    let end = start +% raw.path.limit;
+    let len = append(inout raw.path.data[start..end], stream_id, offset, fin, in data);
+    if len == 0 {
+        Fail::raise(FrameErr::Encode);
+    }
+    enqueue(inout raw, len, false);
+    true
+}
+
+fn respond(inout raw: RawPath, in payload: Slice[u8]) eff [Fail[FrameErr]] {
+    let mut at: u64 = 0;
+    let start = tail(in raw) *% raw.path.limit;
+    let end = start +% raw.path.limit;
+    let mut used: u64 = 0;
+    let mut too_large = false;
+    while at < payload.len() {
+        let item = recovery_frame_at(in payload, at, PktType::OneRtt);
+        at = item.end;
+        match item.f {
+            FrameW::Stream { stream_id, offset, data, fin, .. } => {
+                raw.report.received_bytes = raw.report.received_bytes +% data.len;
+                raw.report.stream_frames = raw.report.stream_frames +% 1;
+                if raw.responder == Responder::Echo {
+                    if raw.queued == raw.queue.len() {
+                        raw.report.refused_replies = raw.report.refused_replies +% 1;
+                    } else if !too_large {
+                        let n = append(
+                            inout raw.path.data[start +% used..end],
+                            stream_id,
+                            offset,
+                            fin,
+                            in payload[data.start..at]
+                        );
+                        if n == 0 {
+                            too_large = true;
+                        } else {
+                            used = used +% n;
+                            raw.report.echoed_bytes = raw.report.echoed_bytes +% data.len;
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if too_large {
+        raw.report.oversize_replies = raw.report.oversize_replies +% 1;
+    } else if used != 0 {
+        enqueue(inout raw, used, true);
+    }
+}
+
+// The plaintext is left in the caller's packet for a custom responder.
+// A built-in echo preserves STREAM identity, offset, bytes and FIN.
+pub fn raw_open(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    inout packet: Slice[u8],
+    in dcid: Slice[u8],
+    now_ns: u64
+) -> Opened eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[RecoveryError],
+    Fail[FrameErr]
+] {
+    let info = mux_open(inout raw.path, inout keys, inout packet, in dcid, now_ns);
+    if raw.path.life.phase == ConnectionPhase::Connected {
+        feedback(inout raw);
+        let end = info.header_len +% info.payload_len;
+        respond(inout raw, in packet[info.header_len..end]);
+    }
+    info
+}
+
+pub fn raw_timeout(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
+    let result = mux_timeout(inout raw.path, inout keys, now_ns);
+    if raw.path.life.phase == ConnectionPhase::Connected {
+        feedback(inout raw);
+    }
+    result
+}
+
+fn check_output(len: u64, needed: u64, available: u64) eff [Fail[HdrErr]] {
+    if len > MAX_CID_LEN {
+        Fail::raise(HdrErr::CidTooLong { len });
+    }
+    if available < needed {
+        Fail::raise(HdrErr::BufferTooSmall { needed, available });
+    }
+}
+
+// Build at departure, so a full queue, a closed window or a future EDT
+// cannot consume a PN. Only PING probes and ACKs bypass pacing.
+pub fn raw_send(
+    inout raw: RawPath,
+    inout keys: OneRtt,
+    in dcid: Slice[u8],
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError]
+] {
+    check_output(dcid.len(), raw.path.mtu, dst.len());
+    if now_ns < raw.path.recovery.now_ns {
+        Fail::raise(RecoveryError::RecoveryKernel { error: RecErr::ClockWentBackwards });
+    }
+    if raw.queued != 0
+        && raw.path.probes == 0
+        && raw.path.life.phase == ConnectionPhase::Connected
+        && ready(inout raw.path.recovery.bbr, now_ns)
+    {
+        let pending = match raw.queue.try_get(raw.head) {
+            Option::Some(p) => p,
+            Option::None => return Fail::raise(RecoveryError::InvalidEvent),
+        };
+        let n = ack_frame(
+            in raw.path.numbers,
+            now_ns,
+            raw.exponent,
+            true,
+            inout raw.payload.as_slice_mut()
+        );
+        let len = n +% pending.len;
+        if len <= raw.path.limit {
+            let start = raw.head *% raw.path.limit;
+            raw.payload.try_copy_from(n, in raw.path.data[start..start +% pending.len]);
+            let size = mux_unreliable(
+                inout raw.path,
+                inout keys,
+                in dcid,
+                in raw.payload[0..len],
+                0,
+                now_ns,
+                inout dst
+            );
+            if size > 0 {
+                if n > 0 {
+                    ack_sent(inout raw.path.numbers);
+                }
+                let _ = schedule(inout raw.path.recovery.bbr, wrapping_u32(size), now_ns);
+                consume(inout raw);
+                raw.report.sent = raw.report.sent +% 1;
+                raw.report.parked = raw.report.parked +% 1;
+                return size;
+            }
+        } else if pending.reply {
+            // A reply must fit with its ACK. Preserve explicit application
+            // sends across an ACK-only departure, but drop oversized echoes.
+            consume(inout raw);
+            raw.report.oversize_replies = raw.report.oversize_replies +% 1;
+        }
+    }
+    let probes = raw.path.probes;
+    let n = mux_send(inout raw.path, inout keys, in dcid, raw.exponent, now_ns, inout dst);
+    if n > 0 {
+        raw.report.sent = raw.report.sent +% 1;
+        if raw.path.probes < probes {
+            raw.report.parked = raw.report.parked +% 1;
+        } else {
+            raw.report.ack_only = raw.report.ack_only +% 1;
+        }
+    }
+    n
+}
+
+test {
+    fn test_raw_stream_frame_boundaries_and_queue_pressure() -> bool {
+        handle Fail[SpaceError] in {
+            handle Fail[RecoveryError] in {
+                handle Fail[FrameErr] in {
+                    let mut raw = raw_new(
+                        Responder::Echo,
+                        1200,
+                        0,
+                        3,
+                        3,
+                        1000000,
+                        4,
+                        1,
+                        1000000,
+                        0
+                    );
+                    // Two STREAMs with overlapping offsets. The final one
+                    // omits its length. The echo makes both lengths explicit.
+                    let request = "\x0a\x00\x02ab\x0d\x00\x01c".as_bytes();
+                    let expected = "\x0a\x00\x02ab\x0f\x00\x01\x01c".as_bytes();
+                    respond(inout raw, in request);
+                    let full = !raw_offer(inout raw, 0, 0, true, in "queued".as_bytes());
+                    respond(inout raw, in request);
+                    let unchanged = raw.queued == 1
+                        && raw.path.data[0..expected.len()].eq(in expected)
+                        && raw.report.stream_frames == 4
+                        && raw.report.received_bytes == 6
+                        && raw.report.echoed_bytes == 3
+                        && raw.report.refused_replies == 2;
+                    consume(inout raw);
+                    full
+                        && unchanged
+                        && raw_offer(inout raw, 4, 1, true, in "".as_bytes())
+                        && raw.head == 0
+                        && raw.queued == 1
+                } with {
+                    return ok => ok,
+                    raise(_, _) => false,
+                }
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

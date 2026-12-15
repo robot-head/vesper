@@ -181,6 +181,27 @@ Once confirmed, `quic_tls_first_stream` allocates one locally initiated bidirect
 * Feed each incoming application packet to `stream_path_receive`. It processes stream bytes, credit grants and ACKs. Loss queues the affected byte ranges for retransmission with fresh packet numbers.
 * Use `stream_path_ack` for ACK-only packets. On timer expiry call `stream_path_timeout` and use `stream_path_probe` for the indicated probes. Use a monotonic nanosecond clock throughout. If repeated timeouts fill the history, `stream_path_probe` returns `TooManyTracked` without consuming a number. A delayed ACK can still release the outstanding packets. An endpoint with no further input must apply its idle timeout.
 
+For the raw responder interface create a `RawPath` on an established
+connection before sending any application packet. Each path exclusively
+owns its packet numbers, recovery history and pacing. Supply its 1-RTT
+keys on each operation. Raw mode exposes overlapping STREAM ranges in
+arrival order and leaves stream flow control and retransmission to the
+application. Use the reliable Prism adapter for HTTP/3.
+
+* `raw_offer` queues one STREAM. A full queue returns false. An invalid
+  ID, offset or oversize frame raises a frame error.
+* `raw_open` authenticates the packet and returns the plaintext span in
+  the input buffer. `Responder::Discard` acknowledges and counts streams.
+  `Responder::Echo` also queues a reply preserving the stream IDs,
+  offsets, FIN flags and bytes. A reply that cannot fit with its ACK
+  falls back to the ACK alone.
+* Drain `raw_send` until it returns zero. Use `raw_deadline` and
+  `raw_timeout` to resume deferred BBR departures and send PING probes.
+  Read `raw_event` after receive and timeout for each loss or ACK. Its
+  batch lasts until the next receive or timeout. The report counts
+  packets tracked by recovery. The socket owner maintains descriptor
+  ownership and completion separately.
+
 For multiple streams use `Mux` in place of the single-stream path. A scheduler such as the Prism H3 adapter queues retransmittable frame payloads with `mux_offer` up to `mux_capacity`. Use `mux_open`, `mux_send` and `mux_timeout` to drive authenticated input, ACKs, loss recovery and probes. The recovery driver reuses Warp RTT and loss kernels for all three packet number spaces and applies NewReno congestion control by default.
 
 The low-level recovery driver also supports the Vesper BBRv3 controller.
