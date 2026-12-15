@@ -177,6 +177,8 @@ fn vesper_server_negotiates_preferences_and_rejects_disjoint_offers() {
 }
 
 const RSA_ROOT: &[u8] = include_bytes!("../tests/fixtures/rsa-ca.der");
+const CHAINED: &[u8] = include_bytes!("../tests/fixtures/p384-chained.der");
+const ISSUER: &[u8] = include_bytes!("../tests/fixtures/issuer.der");
 const P384_TEST_KEY: &[u8] = include_bytes!("../tests/fixtures/p384.key.der");
 const RSA: &[u8] = include_bytes!("../tests/fixtures/rsa.der");
 const RSA_TEST_KEY: &[u8] = include_bytes!(concat!(
@@ -307,6 +309,58 @@ fn client_identity_syntax_matches_rustls() {
             assert!(hello.is_empty());
         }
     }
+}
+
+#[test]
+fn authenticated_peer_chain_preserves_rustls_wire_order() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use vesper_warp_tls::{ClientSetup, QuicTls, ServerCids, ServerSetup, rustls};
+    let identity = ServerSetup::new(
+        vec![CertificateDer::from(CHAINED), CertificateDer::from(ISSUER)],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(P384_TEST_KEY)),
+        vec![ALPN.to_vec()],
+    )
+    .unwrap();
+    let server = || {
+        QuicTls::server(
+            &identity,
+            &server_params(),
+            ServerCids {
+                original_dcid: ODCID,
+                client_scid: CLIENT_SCID,
+                retry_scid: None,
+            },
+        )
+        .unwrap()
+    };
+    let mut anchors = rustls::RootCertStore::empty();
+    anchors.add(CertificateDer::from(RSA_ROOT)).unwrap();
+    let setup = ClientSetup::with_time(anchors, vec![ALPN.to_vec()], time(NOW_SECS)).unwrap();
+    let mut oracle = Peer::new(
+        QuicTls::client(&setup, SERVER_NAME, &client_params(), ODCID).unwrap(),
+        SERVER_SCID,
+    );
+    let mut remote = Peer::new(server(), CLIENT_SCID);
+    remote.receive(oracle.send()).unwrap();
+    oracle.receive(remote.send()).unwrap();
+    let chain = oracle.tls.peer_certificates().unwrap();
+    assert_eq!(chain.len(), 2);
+    let (mut client, mut peer, flight) = exchange_server(SERVER_NAME, Cipher::Aes128Gcm, server());
+    assert_eq!(client.peer_certificate_count(), 0);
+    assert!(client.peer_certificate(0).is_empty());
+    let reply = client
+        .verified_server_flight(&flight, RSA_ROOT, NOW_SECS, SERVER_SCID, ODCID, false, &[])
+        .unwrap();
+    peer.receive(vec![(Space::Handshake, 0, reply)]).unwrap();
+    assert_eq!(client.peer_certificate_count(), chain.len() as u64);
+    for (index, der) in chain.iter().enumerate() {
+        assert_eq!(client.peer_certificate(index as u64), der.as_ref());
+    }
+    assert!(client.peer_certificate(chain.len() as u64).is_empty());
+    assert!(client.peer_certificate(u64::MAX).is_empty());
+    client.close();
+    assert_eq!(client.peer_certificate_count(), 0);
+    assert!(client.peer_certificate(0).is_empty());
 }
 
 #[test]
@@ -688,8 +742,6 @@ fn server_with_setup(
 #[test]
 fn rustls_client_accepts_pkcs8_signers_and_intermediate_certificates() {
     use port::ServerSignature;
-    const CHAINED: &[u8] = include_bytes!("../tests/fixtures/p384-chained.der");
-    const ISSUER: &[u8] = include_bytes!("../tests/fixtures/issuer.der");
     for (scheme, root, leaf, key) in [
         (ServerSignature::EcdsaP256, TEST_CA, SERVER_CERT, SERVER_KEY),
         (ServerSignature::EcdsaP384, RSA_ROOT, CHAINED, P384_TEST_KEY),
