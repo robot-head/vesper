@@ -169,6 +169,12 @@ directly through their generated native bindings.
   call on a fresh TLS connection in either case. The caller owns replay
   decisions. Concurrent streams are still unsupported.
   Pass received plaintext to `call_feed` and send the bytes from `call_drain`.
+  For a protected server, use `call_feed_authorized` on every read with
+  the same nonempty comma-separated list of validated RFC 6750 tokens.
+  The server checks the first authorization field against every configured
+  token. On denial, drain the queued status 16 response and continue
+  reading through the end of the stream. No request message is delivered.
+  Switching back to anonymous reads latches `BAD_STATE`.
   Once SETTINGS are acknowledged, `call_start` opens the stream.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation

@@ -116,6 +116,7 @@ pub struct Call {
     inbound: u64,
     accepts: u64,
     server: bool,
+    protected: bool,
     dynamic: bool,
     can_index: bool,
     indexed: bool,
@@ -185,6 +186,7 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         inbound: IDENTITY,
         accepts: 0,
         server,
+        protected: false,
         dynamic,
         can_index: dynamic,
         indexed: false,
@@ -321,13 +323,13 @@ pub fn call_reopen(
         || c.offset != c.unsent.len()
         || c.status == UNSET
         || !c.reader.ended
-        || !c.body.is_empty()
+        || c.body.try_get(0) != Option::None
     {
         return BAD_STATE;
     }
     // Trailers alone do not acknowledge a batch. Preserve outstanding
     // IDs for the caller's retry decision after a premature close.
-    if !c.pending.is_empty() {
+    if c.pending.try_get(0) != Option::None {
         return STREAM_CLOSED;
     }
     if c.last_stream != UNSET || c.reader.stream_id > HTTP2_STREAM_ID_MASK -% STREAM_STEP {
@@ -548,7 +550,7 @@ pub fn call_admission(
     if !c.server || !c.reply_started || c.half_closed || c.error != OK {
         return BAD_STATE;
     }
-    if !decode_error.is_empty() {
+    if decode_error.try_get(0) != Option::None {
         return send_status(inout c, id, INVALID_ARGUMENT, in decode_error);
     }
     if queue_state == RESERVED {
@@ -765,7 +767,10 @@ pub fn exchange_configure(
     OK
 }
 
-pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice[u8]) -> u64 {
+pub fn exchange_feed(
+    inout x.{call, retired, waiting}: Exchange,
+    in bytes: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -773,7 +778,7 @@ pub fn exchange_feed(inout x.{call, retired, waiting}: Exchange, in bytes: Slice
     if result != OK {
         x.retired = true;
     }
-    if result == OK && !x.waiting && !x.call.body.is_empty() {
+    if result == OK && !x.waiting && x.call.body.try_get(0) != Option::None {
         x.retired = true;
         return UNEXPECTED_STATUS;
     }
@@ -815,7 +820,7 @@ pub fn exchange_submit(
     if x.waiting {
         return WAIT_STATUS;
     }
-    if x.authority.is_empty() {
+    if x.authority.try_get(0) == Option::None {
         return BAD_STATE;
     }
     if x.call.status != UNSET {
@@ -887,7 +892,9 @@ pub fn exchange_poll(
     }
     x.status_code = widen_u64(wrapping_u32(code));
     x.status_message.extend(in x.call.message[start..end]);
-    x.retired = x.status_code != OK || x.call.status != UNSET || !x.call.body.is_empty();
+    x.retired = x.status_code != OK
+        || x.call.status != UNSET
+        || x.call.body.try_get(0) != Option::None;
     OK
 }
 
@@ -899,7 +906,7 @@ pub fn exchange_step(
     in batch: Slice[u8],
     in plaintext: Slice[u8],
     elapsed_ns: u64
-) -> u64 {
+) -> u64 eff [Ffi[Crypto]] {
     if x.retired {
         return RECONNECT;
     }
@@ -927,7 +934,7 @@ pub fn exchange_flush(inout x: Exchange, connected: bool) -> ChunkSeq[u8] {
     if connected {
         loop {
             let frame = exchange_drain(inout x);
-            if frame.is_empty() {
+            if frame.try_get(0) == Option::None {
                 break;
             }
             wire.extend(in frame.as_slice());
@@ -969,7 +976,7 @@ pub fn call_unary(inout c: Call, queue_state: u64, elapsed_ns: u64, timeout_ns: 
     {
         return BAD_STATE;
     }
-    if c.delivered != 1 || !c.body.is_empty() {
+    if c.delivered != 1 || c.body.try_get(0) != Option::None {
         return BAD_MESSAGE;
     }
     if queue_state == FULL && elapsed_ns < timeout_ns {
@@ -1034,7 +1041,7 @@ fn finish(
         block.push(ZERO +% wrapping_u8(status / BASE));
     }
     block.push(ZERO +% wrapping_u8(status % BASE));
-    if !reason.is_empty() {
+    if reason.try_get(0) != Option::None {
         let limit = reason_limit(digits);
         if reason.len() > limit {
             return OVER_LIMIT;
@@ -1074,10 +1081,33 @@ fn finish(
     OK
 }
 
-// Latched failures prevent partially parsed output from escaping.
-pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 {
+// Supply the same nonempty comma-separated list of validated bearer tokens
+// on every read, including CONTINUATION frames. Denials queue status 16.
+pub fn call_feed_authorized(
+    inout c: Call,
+    in bytes: Slice[u8],
+    in tokens: Slice[u8]
+) -> u64 eff [Ffi[Crypto]] {
     if c.error == OK {
-        let code = receive(inout c, in bytes);
+        if !c.server || tokens.try_get(0) == Option::None || (!c.protected && c.response) {
+            c.error = BAD_STATE;
+            return c.error;
+        }
+        c.protected = true;
+        let code = receive(inout c, in bytes, in tokens);
+        c.error = code;
+    }
+    c.error
+}
+
+// Latched failures prevent partially parsed output from escaping.
+pub fn call_feed(inout c: Call, in bytes: Slice[u8]) -> u64 eff [Ffi[Crypto]] {
+    if c.error == OK {
+        if c.protected {
+            c.error = BAD_STATE;
+            return c.error;
+        }
+        let code = receive(inout c, in bytes, in EMPTY.as_bytes());
         c.error = code;
     }
     c.error
