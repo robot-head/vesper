@@ -201,7 +201,8 @@ fn sort3(inout a: ChunkSeq[u64], inout b: ChunkSeq[u64], inout c: ChunkSeq[u64])
 
 const KVM_MEM_LOG_DIRTY_PAGES: u32 = 1;
 pub const KVM_MEM_READONLY: u32 = 2;
-const KNOWN_FLAGS: u32 = 3;
+const KNOWN_FLAGS: u32 = KVM_MEM_LOG_DIRTY_PAGES | KVM_MEM_READONLY;
+const MAX_PLAN_REGIONS: u64 = 4096;
 
 pub copy struct PlannedRegion {
     pub slot: u32,
@@ -217,7 +218,7 @@ pub copy struct KvmHostLimits {
     pub guest_phys_bits: u8
 }
 
-// `PlanError` from `verify` and `verify_cross_vm` (counts as u64).
+// Slot plan construction and verification errors (counts as u64).
 pub copy enum SlotError {
     InvalidLimits,
     TooManyRegions {
@@ -273,7 +274,77 @@ pub copy enum SlotError {
         slot_a: u32,
         vm_b: u64,
         slot_b: u32
+    },
+    Empty,
+    UnknownVm {
+        vm_id: u64
     }
+}
+
+pub copy struct SlotSource {
+    pub vm_id: u64,
+    pub slot: u32,
+    pub guest: u64,
+    pub host: u64,
+    pub len: u64,
+    pub shared: bool
+}
+
+pub fn slot_plan_count(count: u64) -> Option[SlotError] {
+    if count == 0 {
+        return Option::Some(SlotError::Empty);
+    }
+    if count > MAX_PLAN_REGIONS {
+        return Option::Some(SlotError::TooManyRegions { count, max: MAX_PLAN_REGIONS });
+    }
+    Option::None
+}
+
+// Project a validated snapshot into one VM's KVM regions. Keep input order,
+// including nonconsecutive slot numbers, and never log a shared page dirty.
+pub fn slot_plan_restore(
+    vm_id: u64,
+    log_dirty: bool,
+    in slots: Slice[SlotSource],
+    inout regions: Slice[PlannedRegion]
+) -> Result[u64, SlotError] {
+    let mut count: u64 = 0;
+    for slot in slots {
+        if slot.vm_id == vm_id {
+            count = count +% 1;
+        }
+    }
+    if count == 0 {
+        return Result::Err(SlotError::UnknownVm { vm_id });
+    }
+    let max = min64(regions.len(), MAX_PLAN_REGIONS);
+    if count > max {
+        return Result::Err(SlotError::TooManyRegions { count, max });
+    }
+    let mut pos: u64 = 0;
+    for source in slots {
+        if source.vm_id == vm_id {
+            let flags = if source.shared {
+                KVM_MEM_READONLY
+            } else if log_dirty {
+                KVM_MEM_LOG_DIRTY_PAGES
+            } else {
+                0
+            };
+            regions.try_set(
+                pos,
+                PlannedRegion {
+                    slot: source.slot,
+                    flags,
+                    guest_phys_addr: source.guest,
+                    memory_size: source.len,
+                    userspace_addr: source.host
+                }
+            );
+            pos = pos +% 1;
+        }
+    }
+    Result::Ok(count)
 }
 
 fn read_only(r: PlannedRegion) -> bool {
@@ -515,7 +586,8 @@ pub const PHDR_BYTES: u64 = 56;
 pub const MAX_PHDRS: u64 = 64;
 const PT_LOAD: u64 = 1;
 const PT_NOTE: u64 = 4;
-const PF_X: u64 = 1;
+pub const PF_X: u64 = 1;
+pub const PF_R: u64 = 4;
 const EM_X86_64: u64 = 62;
 const ET_EXEC: u64 = 2;
 const ELFCLASS64: u64 = 2;
@@ -535,7 +607,10 @@ enum ElfHeader: u64 {
     IdentVersion = 6,
     Type = 16,
     Machine = 18,
+    Version = 20,
+    Entry = 24,
     Phoff = 32,
+    Ehsize = 52,
     Phentsize = 54,
     Phnum = 56,
 }
@@ -552,9 +627,11 @@ enum ProgramHeader: u64 {
     Type = 0,
     Flags = 4,
     Offset = 8,
+    Vaddr = 16,
     Paddr = 24,
     Filesz = 32,
     Memsz = 40,
+    Align = 48,
 }
 
 enum NoteHeader: u64 {
@@ -572,6 +649,116 @@ enum XenNoteName: u64 {
 }
 
 const XEN_NOTE_NAME_BYTES: u64 = 4;
+
+const FIXTURE_SEGMENT_ALIGN: u64 = 4;
+const FIXTURE_PHNUM: u64 = 2;
+const FIXTURE_NOTE_START: u64 = ELF_HEADER_BYTES +% FIXTURE_PHNUM *% PHDR_BYTES;
+const FIXTURE_ENTRY_BYTES: u64 = 4;
+const FIXTURE_NOTE_BYTES: u64 = NoteHeader::Name +% XEN_NOTE_NAME_BYTES +% FIXTURE_ENTRY_BYTES;
+pub const PVH_CODE_START: u64 = FIXTURE_NOTE_START +% FIXTURE_NOTE_BYTES;
+pub const PVH_LOAD_FLAGS: u64 = ELF_HEADER_BYTES +% ProgramHeader::Flags;
+
+fn pvh_program(
+    inout bytes: Slice[u8],
+    at: u64,
+    kind: u64,
+    flags: u64,
+    start: u64,
+    address: u64,
+    length: u64
+) {
+    bytes.try_write_u32_le(at +% ProgramHeader::Type, wrapping_u32(kind));
+    bytes.try_write_u32_le(at +% ProgramHeader::Flags, wrapping_u32(flags));
+    bytes.try_write_u64_le(at +% ProgramHeader::Offset, start);
+    bytes.try_write_u64_le(at +% ProgramHeader::Vaddr, address);
+    bytes.try_write_u64_le(at +% ProgramHeader::Paddr, address);
+    bytes.try_write_u64_le(at +% ProgramHeader::Filesz, length);
+    bytes.try_write_u64_le(at +% ProgramHeader::Memsz, length);
+    bytes.try_write_u64_le(at +% ProgramHeader::Align, FIXTURE_SEGMENT_ALIGN);
+}
+
+pub fn pvh_elf_size(length: u64) -> Option[u64] {
+    if add_overflows(length, PVH_CODE_START) {
+        return Option::None;
+    }
+    Option::Some(PVH_CODE_START +% length)
+}
+
+// Describe the entire trailing code segment. The caller can write the code
+// before or after this operation. Empty code is useful for parser tests.
+pub fn pvh_elf_header(entry: u32, inout bytes: Slice[u8]) -> bool {
+    if bytes.len() < PVH_CODE_START {
+        return false;
+    }
+    bytes.try_fill(0, PVH_CODE_START, 0);
+    bytes.try_set(ElfHeader::Mag0, wrapping_u8(ElfMagic::Del));
+    bytes.try_set(ElfHeader::Mag1, wrapping_u8(ElfMagic::E));
+    bytes.try_set(ElfHeader::Mag2, wrapping_u8(ElfMagic::L));
+    bytes.try_set(ElfHeader::Mag3, wrapping_u8(ElfMagic::F));
+    bytes.try_set(ElfHeader::Class, wrapping_u8(ELFCLASS64));
+    bytes.try_set(ElfHeader::Data, wrapping_u8(ELFDATA2LSB));
+    bytes.try_set(ElfHeader::IdentVersion, wrapping_u8(EV_CURRENT));
+    bytes.try_write_u16_le(ElfHeader::Type, wrapping_u16(ET_EXEC));
+    bytes.try_write_u16_le(ElfHeader::Machine, wrapping_u16(EM_X86_64));
+    bytes.try_write_u32_le(ElfHeader::Version, wrapping_u32(EV_CURRENT));
+    bytes.try_write_u64_le(ElfHeader::Entry, widen_u64(entry));
+    bytes.try_write_u64_le(ElfHeader::Phoff, ELF_HEADER_BYTES);
+    bytes.try_write_u16_le(ElfHeader::Ehsize, wrapping_u16(ELF_HEADER_BYTES));
+    bytes.try_write_u16_le(ElfHeader::Phentsize, wrapping_u16(PHDR_BYTES));
+    bytes.try_write_u16_le(ElfHeader::Phnum, wrapping_u16(FIXTURE_PHNUM));
+    let length = bytes.len() -% PVH_CODE_START;
+    pvh_program(
+        inout bytes,
+        ELF_HEADER_BYTES,
+        PT_LOAD,
+        PF_R | PF_X,
+        PVH_CODE_START,
+        widen_u64(entry),
+        length
+    );
+    pvh_program(
+        inout bytes,
+        ELF_HEADER_BYTES +% PHDR_BYTES,
+        PT_NOTE,
+        PF_R,
+        FIXTURE_NOTE_START,
+        0,
+        FIXTURE_NOTE_BYTES
+    );
+    bytes.try_write_u32_le(
+        FIXTURE_NOTE_START +% NoteHeader::Namesz,
+        wrapping_u32(XEN_NOTE_NAME_BYTES)
+    );
+    bytes.try_write_u32_le(
+        FIXTURE_NOTE_START +% NoteHeader::Descsz,
+        wrapping_u32(FIXTURE_ENTRY_BYTES)
+    );
+    bytes.try_write_u32_le(
+        FIXTURE_NOTE_START +% NoteHeader::Type,
+        wrapping_u32(XEN_ELFNOTE_PHYS32_ENTRY)
+    );
+    let name = FIXTURE_NOTE_START +% NoteHeader::Name;
+    bytes.try_copy_from(name, in "Xen".as_bytes());
+    bytes.try_write_u32_le(name +% XEN_NOTE_NAME_BYTES, entry);
+    true
+}
+
+pub fn pvh_encode_elf(entry: u32, in code: Slice[u8], inout bytes: Slice[u8]) -> bool {
+    if pvh_elf_size(code.len()) != Option::Some(bytes.len()) {
+        return false;
+    }
+    pvh_elf_header(entry, inout bytes) && bytes.try_copy_from(PVH_CODE_START, in code)
+}
+
+test {
+    fn test_short_fixture_stays_unchanged() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(PVH_CODE_START, 7);
+        !pvh_encode_elf(1, in "x".as_bytes(), inout bytes.as_slice_mut())
+            && bytes.try_get(0) == Option::Some(7)
+            && pvh_elf_size(U64_MAX) == Option::None
+    }
+}
 
 // Mirror the three entries of BOOT_AREAS in src/pvh.rs.
 pub const BOOT_GDT_GPA: u64 = 0x500;

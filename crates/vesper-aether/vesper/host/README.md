@@ -268,6 +268,15 @@ session guard calls `notify_stop` when dropped, including on unwind.
 That function writes a single event counter and retries on EINTR.
 With only `uffd`, Cargo uses the Rust implementation.
 
+Under `vesper-port`, `SnapshotMap::kvm_slot_plan` preserves input order for
+the selected VM. The constructor checks the 4,096-region limit and sets
+dirty logging only on private slots. A missing VM is distinct from an empty
+explicit region list. The resulting plan still needs host verification.
+
+The Vesper KVM runner and `build_test_pvh_elf` under `vesper-port` use the
+same ELF encoder, including the Xen entry note. The default Cargo build
+retains the Rust encoder for comparison.
+
 Under `vesper-port`, `load_pvh` initializes reusable guest RAM from a
 parsed ELF, clears segment BSS and returns the initial vCPU registers.
 The KVM host and portable loader share command-line validation, the GDT,
@@ -377,7 +386,9 @@ Rust 1.100.0 throughout.
 | Read one page from a verified 64 KiB artifact | 0.99 | 0.98–1.00 |
 | PVH parse | 8.442 | 8.233–8.564 |
 | PVH load into reusable RAM | 1.66 | 1.64–1.69 |
+| Build a PVH ELF | 0.71 | 0.69–1.34 |
 | Slot plan | 11.316 | 10.492–11.588 |
+| Construct slot plans from a snapshot | 4.58 | 4.48–4.66 |
 | Guest memory lookup | 5.42 | 5.10–6.06 |
 | Guest memory transfers | 2.30 | 2.22–2.32 |
 | VMGenID wire format | 27.63 | 26.83–28.07 |
@@ -402,6 +413,14 @@ first and last bytes. It starts each iteration without private pages.
 
 ```
 taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib abba_fork_ -- --ignored --nocapture --test-threads=1
+```
+
+The ELF benchmark builds 256 PVH guests with 4 KiB of code each. The
+construction benchmark selects each of four VMs from 128 mixed private
+and read-only slots, once with dirty logging and once without it.
+
+```
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib -- --ignored --nocapture --test-threads=1 abba_slot_construction abba_build_pvh
 ```
 
 The PVH workload loads a parsed image 64 times into the same five RAM
@@ -440,7 +459,7 @@ and [verified artifact reads](../artifact/README.md). Run the remaining
 workloads with the same port compiler and CPU affinity.
 
 ```
-taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish --skip abba_load_pvh
+taskset -c 6 cargo +1.100.0 test --release --locked -p vesper-aether --features vesper-port,uffd --lib --test abba_pvh --test abba_slot_plan -- --ignored --nocapture --test-threads=1 --skip abba_uffd_resolution --skip abba_entropy_mix --skip abba_fork_ --skip abba_snapshot_map --skip abba_snapshot_manifest --skip abba_artifact_page --skip abba_bundle_children --skip abba_recording --skip abba_copy_batch --skip abba_guest_transfer --skip abba_vmgenid_publish --skip abba_load_pvh --skip abba_slot_construction --skip abba_build_pvh
 ```
 
 ## Port coverage and remaining work
