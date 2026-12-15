@@ -126,4 +126,56 @@ theorem unwound_rejected (inner outer : List Slot) (slot : Slot)
   simp [resume, List.find?_eq_none]
   grind
 
+-- Entry adaptation checks a prefix. An extra enclosing installation
+-- beyond the required depths is immaterial. The prototype uses direct
+-- calls only for Clock and parks for all other effects.
+structure Required where
+  effect : Nat
+  direct : Bool
+  deriving DecidableEq
+
+structure Installed where
+  required : Required
+  depth : Nat
+
+def accepts : Nat → List Required → List Installed → Bool
+  | _, [], _ => true
+  | _, _ :: _, [] => false
+  | d, r :: rs, s :: ss =>
+    decide (r = s.required) && decide (d = s.depth) && accepts (d + 1) rs ss
+
+theorem checked_slot (base : Nat) (rs : List Required) (ss : List Installed)
+    (ok : accepts base rs ss = true) (i : Nat) (r : Required) (atDepth : rs[i]? = some r) :
+    ∃ s, ss[i]? = some s ∧ r = s.required ∧ s.depth = base + i := by
+  induction rs generalizing base ss i with
+  | nil => simp at atDepth
+  | cons req rest ih =>
+    cases ss with
+    | nil => simp [accepts] at ok
+    | cons slot tail =>
+      simp only [accepts, Bool.and_eq_true, decide_eq_true_eq] at ok
+      cases i with
+      | zero =>
+        simp only [List.getElem?_cons_zero, Option.some.injEq] at atDepth
+        exact ⟨slot, rfl, atDepth ▸ ok.1.1, ok.1.2.symm⟩
+      | succ i =>
+        obtain ⟨s, h, eq, depth⟩ := ih (base + 1) tail ok.2 i atDepth
+        exact ⟨s, h, eq, by omega⟩
+
+-- offsets::SLOT_SIZE and SLOT_STATE_PTR are statically checked against
+-- the repr(C) layout in crates/vesper-fiber-abi/src/abi.rs.
+def slotSize : Nat := 32
+def stateOffset : Nat := 24
+def wordSize : Nat := 8
+
+theorem load_bounds (rs : List Required) (ss : List Installed)
+    (ok : accepts 0 rs ss = true) (i : Nat) (r : Required) (atDepth : rs[i]? = some r)
+    (lengthFits : ss.length < 2 ^ 32) :
+    i * slotSize + stateOffset + wordSize ≤ ss.length * slotSize ∧
+    i * slotSize + stateOffset + wordSize < 2 ^ 63 := by
+  obtain ⟨s, atSlot, _, _⟩ := checked_slot _ _ _ ok i r atDepth
+  have lt := (List.getElem?_eq_some_iff.mp atSlot).choose
+  unfold slotSize stateOffset wordSize
+  omega
+
 end Vesper.HandlerEvidence
