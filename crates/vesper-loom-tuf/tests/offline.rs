@@ -846,6 +846,34 @@ async fn consistent_target_follows_delegation_order_independently_of_snapshot_or
             );
             let mut invalid_top = docs.clone();
             invalid_top[0] = b'!';
+            let plan = |roles: &[u8], limit, prefix: &mut Vec<u8>| {
+                binding::tuf_artifact_plan(
+                    &fixture.bootstrap,
+                    &stamp,
+                    &snapshot,
+                    &now,
+                    &repository,
+                    &[],
+                    &limits,
+                    &[],
+                    &[],
+                    &fixture.target_name,
+                    &names,
+                    &name_ends,
+                    roles,
+                    &doc_ends,
+                    limit,
+                    true,
+                    prefix,
+                )
+            };
+            let mut prefix = Vec::new();
+            assert_eq!(plan(&docs, exact, &mut prefix), path(exact));
+            assert_eq!(prefix, expected_checkpoint);
+            assert!(plan(&docs, exact - 1, &mut prefix).is_empty());
+            assert_eq!(prefix, expected_checkpoint);
+            assert!(plan(&invalid_top, exact, &mut prefix).is_empty());
+            assert!(prefix.is_empty());
             for refused in [
                 fields(&shadow_payload(), &docs),
                 fields(PAYLOAD, &invalid_top),
