@@ -2,7 +2,352 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
-## Chapter 1 review draft (#7802)
+## Chapter 1 follow-up through 96e6905dc (#7802)
+
+**Owner review requested** for §§1.3, 2.2, 4–5, the evidence matrix and the earlier
+specification changes. The checked-in publication and receipts predate
+this draft. The [tracker](REVIEW-STATUS.md) distinguishes the checked
+examples from the remaining general proof obligations.
+
+### Replay on the compiler sources at f396e8de3
+
+The subsequent merge of `96e6905dc` brings the Windows COFF
+relocation-overflow change from main. The Linux measurements below
+do not qualify the new Windows object writer.
+
+All 109 Stage 2 package I/O tests passed. The compiler reached a
+27,735,420-byte fixed point. A and C reproduced the same seven-case WAL
+core. C reproduced the uncomposed CLI. After recomposition, the two
+CLIs emitted the same four Lean modules. Kernel replay covered 29
+bridge and WAL theorems, including `selected_clause`. This checks
+repeatability of particular artifacts. General translation correctness
+remains open.
+
+The updated `chapter-one` task checked 128 named theorems across 19
+matrix modules with fresh extractions. It also replayed the declarations
+of the modules and their imports. The 14 root reports cover 34 distinct
+modules after deduplication, including generated declarations. No proof
+aliases were found. The only reported axioms were `propext`,
+`Classical.choice` and `Quot.sound`. To save the detailed reports,
+set VESPER_AUDIT_REPORT to a writable file path. For example,
+
+```text
+env VESPER_AUDIT_REPORT=D/chapter.jsonl TMPDIR=D aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+```
+
+Both publication verifiers accepted the 305-page draft with 201 matrix
+theorems in 55 modules, 375 bookmarks, 776 links, eight embedded fonts
+and 206 preserved code blocks, including 43 Lean listings. QPDF reported
+no syntax or stream errors. This review copy has no release receipt.
+
+| Draft replay artifact | SHA-256 |
+| --- | --- |
+| Stage 2, B and C | `4b617d1594e4b2998ef7f87d4108a8d1a84cfb74ed07c5b6c4648f77ac0d8a19` |
+| Uncomposed CLI | `6f1fe70dfa932e435df29b671150957c8a1e491e50180d37764032a0eca998da` |
+| Composed CLI | `5d1ba5fd0d9b776cf19291102dd13a8e379d6c3f4bc1b68ef152f73483c4b4b5` |
+| Recomposed CLI | `6a2d8cbae77230da0b6468d546c90d7517a766bfe3d63502144732e74ef49635` |
+| WAL core | `ce955486246b57ebbfacabecaff338827141de034379239013217fd45af87a35` |
+| Native proof auditor | `d42b48156ff6006fd39b1ef02627a430a0b6e50eb445a92f5ec9f4e6a277fb67` |
+| Owner review PDF | `227469177724f9bb3f526492df4f75a586fb2c797dfb875da4d9079369db68fc` |
+
+### Self-hosting and executable checks
+
+At `b09276689`, the pinned seed built A. A built B and B built C. B and C compared
+identically (27,733,642 bytes, SHA-256
+`ec38f9df60eeb656487e7e17f8763a3a1fd50e6383eccb8222a94b3ebde96ee5`).
+The core WAL executable has SHA-256
+`ce955486246b57ebbfacabecaff338827141de034379239013217fd45af87a35`.
+The core and component entries returned zero. The independent
+`wal-evidence` check matched the core to a fresh build and rejected
+substitution of a component. The five WAL proofs passed. The bootstrap
+task also rebuilds the CLI using C. Compare the uncomposed CLI bytes
+before composition. WAC can order component imports differently on
+successive runs. The task therefore compares the four extracted Lean
+files from both composed CLIs and reports both component hashes.
+If the temporary filesystem has a quota, set TMPDIR to a directory
+with space for all compiler generations, CLI components and Lean files.
+
+Use Wasmtime 51.0.1, Lean 4.35.0 and Typst 0.15.1. Substitute paths for
+WASMTIME, LEAN and TYPST below. Use absolute paths for the tools and
+artifacts, including PORT.wasm for `bazel-bin/vesper-port-builder.wasm`.
+CLI.wasm denotes the composed
+`bazel-bin/vesper-cli.wasm`, STAGE2.wasm the self-built
+`bazel-bin/stage2_compiler_stage2b.wasm`. The bootstrap task uses
+a scratch directory and leaves the pinned seed unchanged. Use
+`bazel aquery 'outputs(".*vesper-cli.wasm", //:cli_wasm)'` to identify
+the WAC executable and CRANELIFT.wasm input in the Bazel execution root.
+CORE.wasm denotes the uncomposed `bazel-bin/cli_wasm_core.wasm`.
+
+```text
+bazel build //:cli_wasm //:stage2_compiler //:port_builder @wasmtime//:wasmtime
+mkdir -p /tmp/wal-draft
+wasmtime run --dir .::. --dir /tmp/wal-draft::/out --env VESPER_STAGE2_CORE=1 STAGE2.wasm examples/wal /out/wal.wasm
+aspect manuscript wal-evidence -- WASMTIME STAGE2.wasm CLI.wasm LEAN /tmp/wal-draft/wal.wasm
+aspect manuscript bootstrap-evidence -- WASMTIME CLI.wasm LEAN /tmp/wal-draft/wal.wasm CORE.wasm WAC CRANELIFT.wasm
+env VESPER=VESPER WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-cli-tests --test source_contracts_cli -- --test-threads 3
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- stage2_package_fields_follow_renamed_owner_bounds stage2_keeps_linear_resumptions_across_owned_sequence_loops chapter_one_wal_exits_preserve_ownership nested_projections_through_an_inferred_callback result_propagation_stops_at_the_matching_handler stage2_moves_linear_generator_captures_along_selected_edges tail_arena_witness_checks_the_extracted_bump fail_effect_calls_preserve_the_enclosing_obligations stage2_fuses_linear_generator_after_consuming_its_capture_on_failure linear_field_floor_requires_consuming_the_aggregate stage2_transfers_nested_linear_generator_items dynamic_slice_order_stays_in_the_proving_branch stage2_retains_sink_owned_linear_generator_captures scope_checks_both_children_across_return_boundaries closure_creation_transfers_linear_ownership_once linear_temporaries_must_be_consumed tracked_containers_and_overwrites_preserve_obligations linear_field_moves_account_for_the_remaining_places stage2_field_floors_survive_aliases_and_combined_qualifiers stage2_ghost stage2_checks_ghost
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test compiler_packages -- stage2_symbolic_calls_and_while_invariants --exact
+```
+
+The initial 22 selected tests passed. The full run exposed a diagnostic
+regression in `stage2_source_contracts` (107 passed, one failed).
+The checker classified forcing a clock in ghost code as E1597 before
+elaborating the clock contract. The fix elaborates contracts on a private
+copy, leaving runtime elaboration intact. The original E1598 assertion and
+an additional zero-tick guarded fix now pass. Both standalone positive
+controls returned 42. The full rerun passed all 108 tests without
+filtering or skipping cases. Reproduce it with the following command.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads 6
+```
+
+A prior run failed building A
+on an unsupported projection in a new loop check. An explicit first-slot
+lookup fixed the bootstrap. The source-contract test passed 11 cases,
+including shadowed functions, changing arguments, inductive bounds,
+zero iterations and overshoot. Five equivalent ghost programs yielded
+byte-identical components. Standalone and native export-front probes
+rejected runtime observations, an ill-typed ghost binding and overflow.
+The native probe covered planning and lowering only. The 22 bracket
+predictions agreed with the Rust parser and a standalone Stage 2 build
+of the `test_bracket_predictions` expressions in `vesper-ast`.
+
+The composed CLI initially rejected two valid cases after successful
+contract checking. Refined aliases remained in the ordinary type arena,
+and the effect check had lost the bound on a checked increment. All
+seven CLI tests passed after projecting proved storage and separately
+proving the absence of overflow. They cover alias chains, shadowing,
+postconditions, strong updates, arrays and call congruence. Addition,
+subtraction and multiplication passed at the exact u8 boundary. Relaxing
+each bound by one produced E0401. The seven `WordOverflow` results
+assume interpreted word values. Circuit correspondence remains open.
+
+### Follow-up checks after the clock fix
+
+Four additional regressions left a linear field in a partially moved
+record. Both compilers now reject the direct and branching losses with
+E0302. In particular, consuming the other fields in the same or opposite
+orders on two paths does not discharge an explicitly linear sibling.
+Destructuring and consuming the record returns 42. Fifteen projected
+move cases agreed on the compiler built by the seed and its successor.
+
+The new allocation test compares the checked AST before and after
+optimization. It inspects both the address and the cursor, lowers each
+version and evaluates the resulting IR. The nine inputs exercise zero,
+the exact bound, exhaustion, wraparound, a strict guard, changed
+resumption arguments, a non-tail use and an intervening statement.
+Absent type rows prevent selection. The inner evaluation has a bound of
+100,000 steps per call. The enclosing Wasm test runs the complete
+pipeline repeatedly. It exhausted the default 200 million fuel and
+finished at one billion. This budget applies only to that new test.
+
+The first compiler package run found a stale inventory and a probe
+missing its code definitions. The updated suite accounts for 16 more
+packages and copies the real `src/codes.ves` into the Cranelift probe.
+It also tests the B-tree snapshot, quorum revocation and layout report.
+WASI cannot write a response by handle. The erasure tool reports an
+I/O error there. The native stream test covers successful erasure and
+rejection. The eighth CLI contract test requires VESPER even when
+VESPER_CLI_WASM selects a component for the other seven.
+
+```text
+cargo +1.100.0 test --locked -p vesper-stage2-gate --test compiler_packages -- --test-threads 3
+env VESPER=VESPER VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-cli-tests --test bench_kernel_cli --test converted_capability_effects --test source_contracts_cli
+```
+
+### Kernel and publication checks
+
+The chapter task reads the displayed matrix, extracts four modules
+afresh, compiles their proofs and checks the theorem inventory,
+dependencies and axioms. The initial run with the composed CLI
+`f58446eafe557b74e7dd147214849a58ad3a3ab390dc990e41b781e89e2bd736`
+replayed 98 theorems. Only `propext`, `Classical.choice` and
+`Quot.sound` appeared. The audit ties the proofs to the extracted
+definitions. Proving correctness of the extractor and native code
+remains open. The draft compiled to 304 pages and passed QPDF syntax
+and stream checks. The standalone draft audit exercises the repository
+kernel helper directly. The native publication check separately requires
+the shipped CLI and its embedded auditor. VESPER denotes the path
+`bazel-bin/shipped/vesper`. A cached December 12 binary lacked support for
+bitwise Lean extraction and rejected a compiler-generated recursion
+companion. Building the native executable locally resolved both errors.
+The next draft replayed 103 chapter theorems and 176 matrix theorems
+with the generated handler instance selected explicitly. The dependency
+audit checks that Lean refers to both the emitted and modeled dictionaries.
+
+The expanded audit on the clock fix passed all 127 chapter theorems with
+the repository helper and native `vesper proof-audit`. The full
+`check-lean-models` task passed. Permitted axioms were unchanged. The
+modal proof uses the generated update, with comparisons and row order
+represented in Lean. The loop proof requires the stated coverage and
+precision conditions. The scheduling proof starts at a checked sequence
+of byte accesses, before establishing correspondence to actual machines.
+
+The first 305-page draft failed both layout checks because its final
+page was sparse. After increasing the cell inset in the Chapter 1 table,
+the standalone and native verifiers both passed without changes to
+their layout rules. They found 375 bookmarks, 776 links, eight embedded
+fonts and all 206 code blocks, including 43 Lean listings. They replayed
+200 matrix theorems across 55 modules.
+
+The first separate module audit covered the complete declaration sets of
+all 15 changed Lean modules and their imported models. It reported no
+proof aliases and no other axioms. To repeat it, use the freshly built
+artifact directory for ARTIFACTS, a separate empty directory for HELPER
+and each changed Lean module name for MODULE. The four generated bridges
+require the corresponding extracted modules in ARTIFACTS.
+
+```text
+LEAN -j1 -o HELPER/Audit.olean tools/proof-audit/Audit.lean
+env LEAN_PATH=HELPER VESPER_ARTIFACT_ROOT=ARTIFACTS VESPER_AUDIT_MODULE=MODULE VESPER_AUDIT_REPORT=1 LEAN -j1 tools/proof-audit/ModelAudit.lean
+```
+
+| Clock fix replay artifact | SHA-256 |
+| --- | --- |
+| CLI before composition | `be2021a70984c8ad1a34356499f6b60ef155acaa88b67046d6e54db6fa7a76d7` |
+| Bazel CLI | `9eda48534ae66025d651e26ce9bcd8c0fbce08bfce55512a433dff8aa9a5a20d` |
+| Recomposition after the fixed point | `9383f40dadf28018bddfa286cf0802edd149edf57e5d5bce3fdd343a0c2b526e` |
+| Native auditor used for this replay | `d42b48156ff6006fd39b1ef02627a430a0b6e50eb445a92f5ec9f4e6a277fb67` |
+| Owner review PDF, 305 pages | `4767a0cea7d2761555143fcf4eb869680b626b95f8677fb57dde1b10a0ea7991` |
+
+```text
+aspect manuscript test
+aspect ci check-lean-models
+aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER
+typst compile --ignore-system-fonts --root . docs/manuscript/main.typ /tmp/draft.pdf
+qpdf --check /tmp/draft.pdf
+aspect manuscript check-draft -- WASMTIME CLI.wasm LEAN TYPST /tmp/draft.pdf
+bazel build //:vesper_shipped_compiler
+aspect manuscript verify -- --pdf /tmp/draft.pdf --typst TYPST --lean LEAN --vesper bazel-bin/shipped/vesper
+```
+
+### Native handler execution on Linux x86-64
+
+The composed CLI built the exported arena package in
+`checked_byte_allocator_links_as_a_native_export`. The C driver got 812,
+encoding the address 8 and next state 12 separately. The simpler sum
+control returned 20. The unoptimized labelled source still declines at
+`Handle: shape`. The planner accepts a label only when the handled body
+has no operation to dispatch. This does not establish equivalence of
+unoptimized and optimized native code. The optimizer test instead
+compares both checked IR executions and the selected operands.
+
+The native benchmark originally rejected a synchronous clock import as
+E0301. After that check was fixed, its nested handler still had no native
+body plan. The native walk now shares the lexical handler stack with
+inlined helpers. The planner passes product state through resumption
+entries and handles plain borrowed operation arguments. The benchmark
+and the product-state probe each emitted Linux objects with optimization
+on and off. WASI cannot spawn `cc`. Each of the four resulting objects
+linked with host `cc` and returned zero. These runs do not measure leaks,
+prove all cleanup paths or cover unbounded resumptions.
+
+Use the composed CLI for the native export test as follows. The test
+links the object with the host compiler and checks the result directly.
+
+```text
+env WASMTIME_BIN=WASMTIME VESPER_CLI_WASM=CLI.wasm VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-cli-tests --test converted_capability_effects -- checked_byte_allocator_links_as_a_native_export --exact
+```
+
+### Runtime and export checks
+
+With the freshly built port builder, 491 tests passed across the Linux
+fiber, core, syntax, semver and Forge suites. Both ignored timing tests
+passed separately. The main suites cover reentrant scheduler cleanup and
+rejected Forge delegation after parent resolution failed.
+The locked commands below use the same port builder
+as the CLI tests.
+
+```text
+env VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-fiber-abi -p vesper-fiber-codegen -p vesper-core -p vesper-syntax -p vesper-forge-runner -p vesper-semver --all-targets
+env VESPER_PORT_BUILDER=PORT.wasm VESPER_PORT_WASMTIME=WASMTIME VESPER_STAGE2_SERIAL=1 cargo +1.100.0 test --locked -p vesper-fiber-abi -p vesper-fiber-codegen -p vesper-core -p vesper-syntax -p vesper-forge-runner -p vesper-semver --all-targets -- --ignored
+```
+
+The earlier Linux fiber, core and syntax suites also passed. A direct handler in a
+parking slot was accepted before the entry check and rejected afterwards.
+The 51 Forge tests passed, including cache and symlink controls. The
+ignored Forge benchmark passed separately. These runs used a local
+bootstrap compiler with SHA-256
+`831b10cfdf06557b7cd103e53fc0ebe2911b349946f980ccbbe8cb72a523987c`.
+Use its path for COMPILER.
+
+```text
+env VESPER_PORT_COMPILER=COMPILER cargo +1.100.0 test --locked -p vesper-fiber-abi -p vesper-fiber-codegen -p vesper-core -p vesper-syntax
+env VESPER_PORT_COMPILER=COMPILER cargo +1.100.0 test --locked -p vesper-forge-runner --all-targets
+env VESPER_PORT_COMPILER=COMPILER cargo +1.100.0 test --locked -p vesper-forge-runner --lib -- --ignored
+aspect ci tests release-validation
+git archive -o /tmp/base.tar 13e451513 crates/vesper-forge-runner/vesper
+mkdir -p /tmp/old-export
+tar -xf /tmp/base.tar -C /tmp/old-export
+COMPILER build --lib --target TARGET --lib-name forge_runner /tmp/old-export/crates/vesper-forge-runner/vesper -o /tmp/base.o --interface /tmp/base.json
+COMPILER build --lib --target TARGET --lib-name forge_runner crates/vesper-forge-runner/vesper -o /tmp/current.o --interface /tmp/current.json
+aspect ci compare-export-builds -- COMPILER TARGET forge_runner /tmp/old-export/crates/vesper-forge-runner/vesper crates/vesper-forge-runner/vesper /tmp/base.o /tmp/current.o
+```
+
+For TARGET use `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin` or `x86_64-pc-windows-msvc`.
+The object and interface checks passed on all five, with 15 external
+symbols each. This earlier compiler declined RV64. Negative controls rejected
+field reordering, missing functions and a substituted object. The table
+proof does not authenticate model identities or prove the target calling
+convention. Cross-compilation leaves execution on those hosts unverified.
+
+### Self-hosted export checks
+
+Stage 2 also checked `riscv64gc-unknown-linux-gnu`, in addition to the five
+targets above. The Forge library has 15 externals and no nominal types.
+The x86-64 Linux Span control has 12 externals and seven nominal types.
+The layout proof checks every field against the declared bounds and
+prefix widths. Negative tests cover mismatched object architecture,
+endianness, relocatability, recursive values, duplicate names, field
+offsets and call and failure widths. The checker still trusts the supplied
+model identities and the compiler's correspondence to actual accesses.
+
+Substitute an absolute scratch directory for D and the absolute path of
+`crates/vesper-forge-runner/vesper` for CURRENT. Use the corresponding
+directory under D/main for BASE. For Span use the current
+`crates/vesper-span/vesper` for both, with library name `span`.
+
+```text
+mkdir -p D/main
+git archive -o D/main.tar 02df4d0b6 crates/vesper-forge-runner/vesper
+tar -xf D/main.tar -C D/main
+WASMTIME --dir=BASE --dir=D CLI.wasm build --lib --target TARGET --lib-name forge_runner BASE -o D/base.o --interface D/base.json
+WASMTIME --dir=CURRENT --dir=D CLI.wasm build --lib --target TARGET --lib-name forge_runner CURRENT -o D/current.o --interface D/current.json
+aspect ci compare-export-builds -- WASMTIME CLI.wasm TARGET forge_runner BASE CURRENT D/base.o D/current.o
+```
+
+### Repository checks
+
+The changed crates passed Rust formatting and Clippy with
+warnings denied, using check-only ports for Clippy. The website build
+and all 18 website tests passed. The workflow test exposed an obsolete
+assumption that the tools still linked Crucible after #7800. After
+checking the current dependency on Migrate separately, the suite passed.
+Bazel synchronization, automation policy, release validation and
+manuscript fixtures passed. Use the paths of the changed Rust files
+for RUST and changed Vesper files for SOURCES. Lint takes one file per
+invocation. The 36 touched Vesper files passed formatting. All lint
+invocations exited zero, but 31 reported partial coverage and 1,175
+diagnostics remained on inherited lines. No diagnostic pointed at an
+added line after updating the three moved wrapping operations. No
+exclusions were added. This is not a clean whole-tree lint result.
+
+```text
+rustfmt +1.100.0 --edition 2024 --check RUST
+env VESPER_PORT_CHECK_ONLY=1 cargo +1.100.0 clippy --locked -p vesper-fiber-abi -p vesper-fiber-codegen -p vesper-forge-runner -p vesper-core -p vesper-cli-tests -p vesper-stage2-gate -p vesper-syntax -p vesper-semver --all-targets -- -D warnings
+vesper fmt --check SOURCES
+vesper lint SOURCE --json
+bazel query @vesper_cargo//:packages.bzl
+aspect ci check-automation-policy -- --base origin/main
+aspect ci tests release-validation
+aspect ci tests workflows
+env TYPST_BIN=TYPST VESPER_TOUR_WASM=TOUR.wasm aspect website build
+aspect website check
+```
+
+## Earlier Chapter 1 review draft (baa3cc061)
 
 The owner review draft compiles to 302 pages with Typst 0.15.1 and bundled
 fonts. QPDF found no syntax or stream encoding errors. The manuscript
