@@ -1863,6 +1863,88 @@ pub fn test(inout t: String) { change(inout t, in t); }"#,
 }
 
 #[test]
+fn lean_rotations_use_the_full_bit_pattern_and_modular_count() {
+    const SOURCE: &str = r#"pub fn left(x: u32, n: u32) -> u32 { rotate_left(x,n) }
+pub fn right(x: u64, n: u32) -> u64 { rotate_right(x,n) }
+pub fn byte(x: u8, n: u64) -> u8 { rotate_right(x,n) }
+pub fn signed(x: i16, n: u32) -> i16 { rotate_left(x,n) }
+pub fn wide(x: i64, n: i8) -> i64 { rotate_right(x,n) }
+pub fn narrow(x: i8, n: u16) -> i8 { rotate_left(x,n) }
+pub fn wleft(x: u32, n: u32) -> u32 { wrapping_shl_u32(x,n) }
+pub fn wright(x: u32, n: u32) -> u32 { wrapping_shr_u32(x,n) }
+pub fn main() -> u64 {
+    if left(2147483648, 1) != 1 || left(7, 32) != 7 { return 1; }
+    if right(1,65) != 9223372036854775808 { return 2; }
+    if byte(1,18446744073709551615) != 2 { return 3; }
+    if signed(-32768, 1) != 1 || wide(1,-1) != 2 { return 4; }
+    if narrow(-2, 9) != -3 { return 5; }
+    if wleft(2147483648, 1) != 0 || wright(1,1) != 0 { return 6; }
+    42
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+example (x n : UInt32) : left x n =
+    UInt32.ofBitVec (x.toBitVec.rotateLeft n.toNat) := by rfl
+example (x : UInt64) (n : UInt32) : right x n =
+    UInt64.ofBitVec (x.toBitVec.rotateRight n.toNat) := by rfl
+example : byte 1 18446744073709551615 = 2 := by decide
+example : signed (-32768) 1 = 1 := by decide
+example : wide 1 (-1) = 2 := by decide
+example : narrow (-2) 9 = -3 := by decide
+example : wleft 2147483648 1 = 0 := by decide
+example : wright 1 1 = 0 := by decide
+example : main = 42 := by decide
+end Vesper
+"#;
+    const EXPECTED: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let runtime = run_fixture_cli(&fixture, &[&["run"][..], flags].concat());
+        assert!(
+            runtime.status.success(),
+            "{}",
+            String::from_utf8_lossy(&runtime.stderr)
+        );
+        assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+        let emitted = run_fixture_cli(
+            &fixture,
+            &[&["emit", "--emit", LEAN_OUTPUT][..], flags].concat(),
+        );
+        assert!(
+            emitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let module = String::from_utf8(emitted.stdout).unwrap();
+        for operation in ["rotateLeft", "rotateRight"] {
+            assert!(module.contains(&format!("«BitVec».«{operation}»")));
+        }
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("Rotations.lean");
+            fs::write(&path, module + CHECKS).unwrap();
+            let checked = run(Command::new(lean).arg(path));
+            assert!(
+                checked.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&checked.stdout),
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
+    for source in [
+        "pub fn f(x: u32) -> u32 { rotate_left(x, false) }",
+        "pub fn f(x: u128, n: u32) -> u128 { rotate_right(x, n) }",
+        "pub fn f(x: u8, n: i128) -> u8 { rotate_left(x, n) }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn lean_matches_intern_growth_reuse_and_operator_ids() {
     use std::fmt::Write;
     const INTERN: &str = "packages/vesper-std/intern/src/lib.ves";
