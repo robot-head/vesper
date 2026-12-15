@@ -23,6 +23,51 @@ The PVH loader writes the GDT, start info, RAM map and command line.
 It installs the cached segments, descriptor table, control registers,
 entry address and EBX before the first run.
 
+## Host queries
+
+`--host probe` opens KVM and reads the API version, memory slot limit
+and read-only support. `--host port BYTE` runs the real-mode guest with
+any decimal byte from 0 through 255. `--host pvh` runs the built-in PVH
+guest. Use `--replay-host` with the same arguments to exercise the driver
+on synthetic file descriptors without opening KVM. Replay inserts one
+interrupted run before I/O. Each guest has a 16-call limit including
+interruptions and HLT.
+
+The runner writes an AKV1 record to stdout on success (exit 0) and
+unavailability (exit 77). An invalid command or failed run exits 1.
+The 24-byte header uses little-endian fields.
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | 4 bytes | `AKV1` |
+| 4 | u8 | Probe 0, port 1, PVH 2 |
+| 5 | u8 | Replay flag |
+| 6 | u8 | Read-only slot support |
+| 7 | u8 | Guest physical address width |
+| 8 | u32 | Maximum memory slots |
+| 12 | u32 | Errno if opening KVM failed, otherwise zero |
+| 16 | u32 | KVM_RUN call count |
+| 20 | u16 | Output port, zero when no guest ran |
+| 22 | u8 | Number of output bytes |
+| 23 | u8 | Number of memory regions |
+
+Each region follows in plan order as slot and flags (two u32 values),
+guest physical address and byte length (two u64 values). The output
+bytes follow the last region. The runner checks host virtual addresses
+during plan verification and keeps those addresses private.
+
+Set `VESPER_AETHER_KVM` to the absolute path of the compiled runner.
+Run the host differential with
+
+```
+cargo +1.100.0 test --offline -p vesper-aether --test kvm -- --include-ignored --nocapture
+```
+
+The test checks all 256 values in replay, PVH output, plans against the
+Rust verifier, and invalid requests. It compares live results with
+`probe_kvm`, `run_port_write_guest` and `run_pvh_guest` on KVM hosts.
+Set `VESPER_REQUIRE_KVM=1` to require live execution.
+
 ## Caller-supplied PVH guests
 
 `--load-pvh FILE [CMDLINE [MIB]]` parses a Xen PVH ELF64 image and writes
@@ -269,10 +314,12 @@ request preserves the neighboring bytes in the run mapping.
 The Rust `boot`, `pvh_port`, `slot_plan`, `slot_plan_port` and `kvm`
 suites passed 17 tests with `--features vesper-port,kvm`. The last two
 hardware cases checked unavailability. The additional loader comparison
-passed against both native and standalone Vesper executables. The public
-host's typed error and return values, concurrent UFFD sessions and
-seccomp installation remain outside its coverage. Rust still owns the
-production Linux KVM interface.
+passed against both native and standalone Vesper executables.
+The four KVM tests including both command tests passed on all three
+runner builds. The live queries matched Rust's refusal at open. The
+runner reports a generic failure after guest setup errors. The complete
+Rust error types, concurrent UFFD sessions and seccomp installation
+remain outside its coverage. Rust still owns the library interface.
 
 Release ABBA with the native Stage 2 object measured the shared PVH ELF
 parser at 7.779× Rust (95% median interval 7.747–7.898) and the slot-plan
@@ -294,4 +341,4 @@ gives no evidence that the host permits virtualization.
 All three builds passed the 46 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The thirteen pure unit tests passed in the evaluator.
+changed. The fourteen pure unit tests passed in the evaluator.
