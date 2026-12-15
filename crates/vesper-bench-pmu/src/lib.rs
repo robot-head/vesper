@@ -571,6 +571,7 @@ mod delta_tests {
         #[test]
         fn window_boundaries_match_both_observers() {
             let values = [0, 1, 2, u64::MAX - 1, u64::MAX];
+            let mut cases = 0;
             for provider in [Provider::LinuxRdpmc, Provider::MacosKpc] {
                 let mut session = state(1, 0);
                 for a in values {
@@ -630,19 +631,22 @@ mod delta_tests {
                                         want
                                     );
                                     assert!(!session.active.get());
+                                    cases += 1;
                                 }
                             }
                         }
                     }
                 }
             }
+            assert_eq!(cases, 6250);
+            println!("\nflip-gate differential differences=0 cases={cases}");
         }
 
         #[test]
         #[ignore = "release ABBA timing, excludes hardware sampling"]
         fn abba_checked_delta() {
             use std::{hint::black_box, time::Instant};
-            const ROUNDS: usize = 7;
+            const ROUNDS: usize = 30;
             const SAMPLES: u64 = 500_000;
             const WARMUP: u64 = 10_000;
             const BEFORE: [u64; COUNTER_PAIR] = [100, 200];
@@ -674,13 +678,16 @@ mod delta_tests {
             arm::<true>(WARMUP);
             arm::<false>(WARMUP);
             let mut ratios = [0.0; ROUNDS];
+            let mut pairs = Vec::with_capacity(ROUNDS);
             for ratio in &mut ratios {
-                let a = arm::<true>(SAMPLES);
-                let b = arm::<false>(SAMPLES);
-                let b2 = arm::<false>(SAMPLES);
-                let a2 = arm::<true>(SAMPLES);
-                *ratio = (a + a2) as f64 / (b + b2) as f64;
+                let rust_first = arm::<false>(SAMPLES);
+                let vesper_first = arm::<true>(SAMPLES);
+                let vesper = vesper_first + arm::<true>(SAMPLES);
+                let rust = rust_first + arm::<false>(SAMPLES);
+                pairs.push(format!("{rust}:{vesper}"));
+                *ratio = vesper as f64 / rust as f64;
             }
+            println!("\nflip-gate pairs checked_delta {}", pairs.join(" "));
             ratios.sort_by(f64::total_cmp);
             eprintln!(
                 "checked_delta median {:.3}x, rounds {ratios:.3?}",
