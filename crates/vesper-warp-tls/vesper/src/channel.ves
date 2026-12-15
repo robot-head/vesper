@@ -5,11 +5,13 @@ use self::{
     BufferError, HandshakeError, QuicTls, ServerSignature, MAX_RANGES, Phase, crypto_path_ack,
     crypto_path_discard, crypto_path_offer, crypto_path_receive, crypto_path_retry,
     crypto_path_select, crypto_path_send, crypto_path_timeout, crypto_path_with_cipher,
-    initial_keys, quic_tls_server_hello, quic_tls_client_finished, TrustStore,
-    quic_tls_verified_with_store, receive_space_new, receive_space_with_cipher, receiver_new
+    initial_keys, quic_tls_server_hello, quic_tls_client_finished, receive_space_new,
+    receive_space_with_cipher, receiver_new
 };
-pub use self::{channel_accept, channel_resume};
+pub use self::{channel_accept, channel_resume, channel_verify_with_store};
 use self::crypto_path::CryptoPath;
+use self::closing::HandshakeClose;
+use self::ConnectionPhase;
 use self::admission::{Admission, MIN_ORIGINAL_CID};
 use self::address::MAX_CACHED_TOKEN;
 use self::flights::complete;
@@ -47,7 +49,8 @@ pub copy enum Progress {
     AttachApplication,
     ChannelDone,
     RetryRequested,
-    RetryReady
+    RetryReady,
+    ChannelFailed
 }
 
 struct Inbox {
@@ -57,6 +60,7 @@ struct Inbox {
 
 pub struct Channel {
     progress: Progress,
+    failure: HandshakeClose,
     path: CryptoPath,
     original: ChunkSeq[u8],
     source: ChunkSeq[u8],
@@ -107,7 +111,7 @@ pub fn channel_listen(cipher: Cipher) -> QuicTls {
     }
 }
 
-fn offer(
+pub fn offer(
     inout path: CryptoPath,
     space: PktType,
     in bytes: Slice[u8]
@@ -234,6 +238,7 @@ fn channel_init(
     }
     Channel {
         progress: Progress::PollHandshake,
+        failure: self::closing::active(),
         path,
         original: copy_id(in original),
         source: copy_id(in source),
@@ -354,16 +359,31 @@ pub fn channel_negotiate(
     Fail[SpaceError],
     Fail[ChannelError]
 ] {
-    require(
-        c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
-        ChannelError::ChannelPhase
-    );
-    let (cipher, alpn) = choose(
-        in prefs,
-        in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()]
-    );
-    tls.cipher = cipher;
-    channel_accept(inout c, inout tls, in alpn.as_slice(), in local, in chain, signature, in key);
+    let wire_problem = handle Fail[WireError] in {
+        require(
+            c.progress == Progress::AcceptClient && tls.server && tls.phase == Phase::TlsClosed,
+            ChannelError::ChannelPhase
+        );
+        let (cipher, alpn) = choose(
+            in prefs,
+            in c.initial.frames.crypto[c.retry_offset..c.initial.frames.crypto.len()]
+        );
+        tls.cipher = cipher;
+        channel_accept(
+            inout c,
+            inout tls,
+            in alpn.as_slice(),
+            in local,
+            in chain,
+            signature,
+            in key
+        );
+        Option::None[WireError]()
+    } with {
+        return v => v,
+        raise(e, _) => Option::Some(e),
+    };
+    self::closing::wire_failure(inout c, wire_problem);
 }
 
 pub fn channel_identity(in c: Channel) -> ChunkSeq[u8] eff [Fail[WireError], Fail[ChannelError]] {
@@ -390,37 +410,6 @@ pub fn channel_verify(
     channel_verify_with_store(inout c, inout tls, in trust, now_secs);
 }
 
-// The caller owns the trust policy and must scope session tickets to it.
-// A resumed handshake authenticates with the ticket instead of a certificate.
-pub fn channel_verify_with_store(
-    inout c: Channel,
-    inout tls: QuicTls,
-    in trust: TrustStore,
-    now_secs: u64
-) eff [
-    Ffi[Crypto],
-    Fail[CryptoError],
-    Fail[WireError],
-    Fail[TransportParameterError],
-    Fail[HandshakeError],
-    Fail[RecoveryError],
-    Fail[ChannelError]
-] {
-    require(c.progress == Progress::VerifyServer && !tls.server, ChannelError::ChannelPhase);
-    let finished = quic_tls_verified_with_store(
-        inout tls,
-        in c.handshake.frames.crypto.as_slice(),
-        in trust,
-        now_secs,
-        in c.peer.as_slice(),
-        in c.original.as_slice(),
-        c.path.retried,
-        in c.path.retry_scid.as_slice()
-    );
-    offer(inout c.path, PktType::Handshake, in finished.as_slice());
-    c.progress = Progress::AttachApplication;
-}
-
 fn discard_initial(inout c: Channel, now_ns: u64) eff [Ffi[Crypto], Fail[RecoveryError]] {
     if !c.path.initial.retired {
         let _ = crypto_path_discard(inout c.path, PktType::Initial, now_ns);
@@ -434,7 +423,9 @@ pub fn channel_confirm(
     now_ns: u64
 ) eff [Ffi[Crypto], Fail[RecoveryError], Fail[ChannelError]] {
     require(
-        tls.phase == Phase::Confirmed && tls.server == c.path.server,
+        c.progress != Progress::ChannelFailed
+            && tls.phase == Phase::Confirmed
+            && tls.server == c.path.server,
         ChannelError::ChannelPhase
     );
     discard_initial(inout c, now_ns);
@@ -483,6 +474,10 @@ fn packet(
     if c.admitted && !c.opened {
         require(initial && destination.eq(in c.original.as_slice()), ChannelError::ChannelIds);
     }
+    if c.progress == Progress::ChannelFailed {
+        self::closing::receive(inout c, in tls, initial, in destination, inout bytes, now_ns);
+        return;
+    }
     if initial {
         if c.path.initial.retired {
             return;
@@ -517,6 +512,13 @@ fn packet(
             if amount <= NEVER -% c.credit {
                 c.credit = c.credit +% amount;
             }
+        }
+        match c.initial.numbers.peer_close {
+            Option::Some(signal) => {
+                self::closing::peer(inout c, signal, now_ns);
+                return;
+            },
+            Option::None => {},
         }
         let start = c.retry_offset;
         let end = c.initial.frames.crypto.len();
@@ -574,6 +576,13 @@ fn packet(
             c.validated = true;
             discard_initial(inout c, now_ns);
         }
+        match c.handshake.numbers.peer_close {
+            Option::Some(signal) => {
+                self::closing::peer(inout c, signal, now_ns);
+                return;
+            },
+            Option::None => {},
+        }
         if !complete(
             in c.handshake.frames.crypto.as_slice(),
             !tls.server,
@@ -625,13 +634,21 @@ pub fn channel_receive(
             && c.progress != Progress::RetryReady,
         ChannelError::ChannelPhase
     );
+    if c.progress == Progress::ChannelFailed && self::closing::expired(inout c.failure, now_ns) {
+        return datagram.len();
+    }
     let mut at: u64 = 0;
     while at < datagram.len() {
         let h = match header_parse(in datagram[at..datagram.len()], c.source.len()) {
             Parsed::Protected { h } => h,
             Parsed::Retry { .. } => {
                 // RFC 9000 §17.2.5: ignore subsequent Retry packets.
-                if tls.server || c.path.retried || c.path.peer_seen || c.path.initial.retired {
+                if c.progress == Progress::ChannelFailed
+                    || tls.server
+                    || c.path.retried
+                    || c.path.peer_seen
+                    || c.path.initial.retired
+                {
                     return datagram.len();
                 }
                 require(at == 0, ChannelError::ChannelPhase);
@@ -665,15 +682,29 @@ pub fn channel_receive(
         // A duplicate long packet may precede new packets in this
         // datagram. Skip only its own bytes and keep processing.
         let issue = handle Fail[SpaceError] in {
-            packet(
-                inout c,
-                inout tls,
-                initial,
-                in destination.as_slice(),
-                in peer.as_slice(),
-                inout datagram[at..end],
-                now_ns
-            );
+            let handshake_problem = handle Fail[HandshakeError] in {
+                let wire_problem = handle Fail[WireError] in {
+                    packet(
+                        inout c,
+                        inout tls,
+                        initial,
+                        in destination.as_slice(),
+                        in peer.as_slice(),
+                        inout datagram[at..end],
+                        now_ns
+                    );
+                    Option::None[WireError]()
+                } with {
+                    return v => v,
+                    raise(e, _) => Option::Some(e),
+                };
+                self::closing::wire_failure(inout c, wire_problem);
+                Option::None[HandshakeError]()
+            } with {
+                return v => v,
+                raise(e, _) => Option::Some(e),
+            };
+            self::closing::tls_failure(inout c, handshake_problem);
             Option::None[SpaceError]()
         } with {
             return value => value,
@@ -684,6 +715,9 @@ pub fn channel_receive(
             Option::None => {},
         }
         at = end;
+        if c.progress == Progress::ChannelFailed && c.failure.phase != ConnectionPhase::Closing {
+            return datagram.len();
+        }
         if c.progress == Progress::RetryRequested || c.progress == Progress::RetryReady {
             break;
         }
@@ -933,7 +967,11 @@ pub fn channel_send(
     if !c.validated && c.credit < c.path.recovery.cc.max_datagram {
         return 0;
     }
-    let n = transmit(inout c, in tls, now_ns, inout dst);
+    let n = if c.progress == Progress::ChannelFailed {
+        self::closing::send(inout c, in tls, now_ns, inout dst)
+    } else {
+        transmit(inout c, in tls, now_ns, inout dst)
+    };
     if !tls.server && n > 0 && c.sent_ns == NEVER {
         c.sent_ns = now_ns;
     }
@@ -949,6 +987,12 @@ pub fn channel_send(
 pub fn channel_deadline(in c: Channel) -> u64 {
     if c.progress == Progress::ChannelDone {
         return NEVER;
+    }
+    if c.progress == Progress::ChannelFailed {
+        if c.failure.phase == ConnectionPhase::Terminated {
+            return NEVER;
+        }
+        return c.failure.expires_ns;
     }
     let mut next = NEVER;
     if c.path.recovery.state.has_timer {
@@ -966,5 +1010,9 @@ pub fn channel_deadline(in c: Channel) -> u64 {
 }
 
 pub fn channel_timeout(inout c: Channel, now_ns: u64) -> TimeoutOut eff [Fail[RecoveryError]] {
+    if c.progress == Progress::ChannelFailed {
+        let _ = self::closing::expired(inout c.failure, now_ns);
+        return TimeoutOut { kind: 0, space: 0, lost: 0, packets: 0, anti_deadlock: false };
+    }
     crypto_path_timeout(inout c.path, now_ns)
 }
