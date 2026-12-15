@@ -1,5 +1,23 @@
 # Manuscript publication checks
 
+## Chapter 1 session exit emission (#7802)
+
+**Owner review requested** for the matrix and both records. At the
+session portion of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`,
+CLI `caaec94b33bb8435d22ce67079af93d4cc865d77bd2bf129bc2b36e8ce73ca76`
+returned 42 in both control runs. The optimized and unoptimized Lean
+and reports matched. The focused kernel audit of the 17 Session roots
+checked 2,085 constants with only `Classical.choice`, `Quot.sound` and
+`propext`. The controls inspect a floating return, a new dead block and
+invalid operands. This covers the API calls through to raw builder calls.
+Proving successful insertion and native execution for all generated
+sessions remains open.
+
+At `68d34b4ea` the full chapter command passed in 50m20s with 2,461
+cited theorems. The 26 native report groups recorded no aliases and only
+the permitted axioms. At `a34866cd9` the bootstrap command below passed
+in 33m48s. Both predate the current compiler and session proofs.
+
 ## Chapter 1 continuation exit fields (#7802)
 
 **Owner review requested** for the Typst matrix, tracker and validation
