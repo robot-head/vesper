@@ -1074,10 +1074,11 @@ pub fn main() -> u64 {
     });
 }
 
+const LOAN_CONFLICT: &str = "E0301";
+
 #[test]
 fn nested_slice_loans_use_the_parent_coordinates() {
     const STEM: &str = "nested-slice-loans";
-    const LOAN_CONFLICT: &str = "E0301";
     const SOURCE: &str = r#"
 fn patch(inout a: u64, inout b: u64) -> u64 {
     a = 40;
@@ -1133,6 +1134,59 @@ pub fn main() -> u64 {
             nested.replace("[1..2][0][1]", "[1..2][0][0]"),
         ] {
             let component = build_std(STEM, &[], &src);
+            assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
+        }
+    });
+}
+
+#[test]
+fn nested_slice_loans_check_prefixes_at_each_stored_offset() {
+    const STEM: &str = "nested-loan-prefix";
+    const SOURCE: &str = r#"
+fn patch(inout a: ChunkSeq[u64], inout b: u64) -> u64 {
+    let _ = a.try_set(0, 40);
+    b = 2;
+    a.try_get(0).unwrap_or(0) +% b
+}
+fn run() -> u64 eff [Fail[RuntimeError]] {
+    let mut s = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut row = ChunkSeq::new[u64]();
+    row.push(0);
+    s.push(sink row);
+    let mut xs = ChunkSeq::new[u64]();
+    xs.push(0);
+    xs.push(0);
+    s.push(sink xs);
+    patch(inout s[0], inout s[1][1])
+}
+pub fn main() -> u64 {
+    handle Fail[RuntimeError] in { run() } with {
+        return value => value,
+        raise(err, _) => 0,
+    }
+}
+"#;
+    with_large_stack(|| {
+        let parent = SOURCE.replace("inout s[0]", "inout s[1]");
+        let child = parent
+            .replace(
+                "inout a: ChunkSeq[u64], inout b: u64",
+                "inout b: u64, inout a: ChunkSeq[u64]",
+            )
+            .replace("inout s[1], inout s[1][1]", "inout s[1][1], inout s[1]");
+        let three = SOURCE
+            .replace("inout b: u64", "inout c: u64, inout b: u64")
+            .replace("inout s[1][1]", "inout s[1][0], inout s[1][1]");
+        for src in [
+            parent,
+            child,
+            three.replace("inout s[1][1]", "inout s[1][0]"),
+        ] {
+            let error = build(STEM, &manifest(STEM, &[], &[]), &src).unwrap_err();
+            assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
+        }
+        for src in [SOURCE, &three] {
+            let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }
     });
