@@ -444,6 +444,51 @@ fn server_accepts_skipped_odd_stream_ids_only() {
 }
 
 #[test]
+fn dynamic_encoder_reuses_and_resizes_at_block_boundaries() {
+    const RESTORE_TABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 60];
+    const HEADER: usize = 9;
+    const CAPACITY: &[u8] = &[0x3f, 0x1d];
+    const RESET_AND_RESTORE: &[u8] = &[0x20, 0x3f, 0x1d];
+    const INDEXED: u8 = 0xbe;
+    let mut client = Call::dynamic(MAX_MESSAGE, false);
+    let mut server = Call::dynamic(MAX_MESSAGE, true);
+    assert_eq!(server.feed(&client.drain()), OK);
+    assert_eq!(client.feed(&server.drain()), OK);
+    assert_eq!(server.feed(&client.drain()), OK);
+    for prefix in [CAPACITY, &[][..], RESET_AND_RESTORE] {
+        if prefix == RESET_AND_RESTORE {
+            for settings in [DISABLE_TABLE, RESTORE_TABLE] {
+                assert_eq!(client.feed(settings), OK);
+                assert_eq!(client.drain(), SETTINGS_ACK);
+            }
+        }
+        assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
+        let request = client.drain();
+        assert!(request[HEADER..].starts_with(prefix));
+        assert_eq!(request[HEADER..].contains(&INDEXED), prefix.is_empty());
+        assert_eq!(server.feed(&request), OK);
+        assert_eq!(client.half_close(), OK);
+        assert_eq!(server.feed(&client.drain()), OK);
+        assert_eq!(server.reply(), OK);
+        let reply = server.drain();
+        assert_eq!(reply[HEADER..].contains(&INDEXED), prefix.is_empty());
+        assert_eq!(client.feed(&reply), OK);
+        if prefix.is_empty() {
+            assert_eq!(server.feed(DISABLE_TABLE), OK);
+            assert_eq!(server.drain(), SETTINGS_ACK);
+        }
+        assert_eq!(server.finish(OK), OK);
+        let trailers = server.drain();
+        assert_eq!(trailers[HEADER] == 0x20, prefix.is_empty());
+        assert_eq!(client.feed(&trailers), OK);
+        assert_eq!(client.reopen(), OK);
+        assert_eq!(server.reopen(), OK);
+    }
+}
+
+const DISABLE_TABLE: &[u8] = &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+
+#[test]
 fn dynamic_tables_survive_reopen_in_both_directions() {
     const INSERT: &[u8] = b"\x40\x03x-a\x01v";
     const REUSE: &[u8] = b"\xbe";
@@ -470,6 +515,11 @@ fn dynamic_tables_survive_reopen_in_both_directions() {
     assert!(settings.starts_with(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1]));
     assert_eq!(client.feed(&settings), OK);
     assert_eq!(server.feed(&client.drain()), OK);
+    // Keep the senders literal so we can inject independent HPACK entries.
+    for peer in [&mut client, &mut server] {
+        assert_eq!(peer.feed(DISABLE_TABLE), OK);
+        assert_eq!(peer.drain(), SETTINGS_ACK);
+    }
     for extra in [INSERT, REUSE] {
         assert_eq!(client.start(HOST.as_bytes(), OTLP_LOGS_PATH.as_bytes()), OK);
         assert_eq!(server.feed(&indexed(client.drain(), extra, false)), OK);

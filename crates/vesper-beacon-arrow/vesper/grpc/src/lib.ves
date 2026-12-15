@@ -125,8 +125,14 @@ const MAX_NAME: u64 = 4096;
 const PATH_START: u8 = 47;
 const PRINTABLE_FIRST: u8 = 33;
 const PRINTABLE_LAST: u8 = 126;
-// Table capacity zero, indexed :method POST and :scheme https, literal
-// :authority with indexed name. The encoder never references dynamic entries.
+// Indexed :method POST and :scheme https, literal
+// :authority with indexed name. Only the fixed MIME value is indexed.
+const HEADER_TABLE_SIZE: u64 = 1;
+const HPACK_ENTRY_OVERHEAD: u64 = 32;
+const TABLE_PREFIX_MAX: u64 = 31;
+const TABLE_EXTENDED: u8 = 0x3f;
+const INSERT_CONTENT_TYPE: u8 = 0x5f;
+const NEWEST_ENTRY: u8 = 0xbe;
 const ZERO_TABLE: u8 = 0x20;
 const POST: u8 = 0x83;
 const HTTPS: u8 = 0x87;
@@ -196,6 +202,9 @@ pub struct Call {
     accepts: u64,
     server: bool,
     dynamic: bool,
+    can_index: bool,
+    indexed: bool,
+    reset_table: bool,
     preface_bytes: u64,
     reply_started: bool,
     route: ChunkSeq[u8],
@@ -236,8 +245,8 @@ pub fn call_new(max_message: u64) -> Call {
     connection(max_message, false, false)
 }
 
-// Retain the HTTP/2 default receive table across streams. The local
-// encoder can still choose zero capacity independently in its direction.
+// Use the default receive table across streams. The independent send
+// table holds only the fixed gRPC content type when the peer permits it.
 pub fn call_dynamic(max_message: u64, server: bool) -> Call {
     connection(max_message, server, true)
 }
@@ -264,6 +273,9 @@ fn connection(max_message: u64, server: bool, dynamic: bool) -> Call {
         accepts: 0,
         server,
         dynamic,
+        can_index: dynamic,
+        indexed: false,
+        reset_table: false,
         preface_bytes: 0,
         reply_started: false,
         route: ChunkSeq::new[u8](),
@@ -337,10 +349,52 @@ fn literal(inout dst: ChunkSeq[u8], in value: Slice[u8]) {
     dst.extend(in value);
 }
 
-// Wait for the server's acknowledgment before opening stream 1. This
-// makes HPACK capacity zero unambiguous for the first response block.
+fn mime_capacity() -> u64 {
+    HPACK_ENTRY_OVERHEAD +% MIME.len() +% CONTENT_TYPE.len()
+}
+
+fn begin_headers(inout block: ChunkSeq[u8], enabled: bool, indexed: bool, inout reset: bool) {
+    // A reduction followed by a raise still requires the minimum first.
+    if !enabled || reset {
+        block.push(ZERO_TABLE);
+        reset = false;
+    }
+    if enabled && !indexed {
+        block.push(TABLE_EXTENDED);
+        block.push(wrapping_u8(mime_capacity() -% TABLE_PREFIX_MAX));
+    }
+}
+
+fn write_mime(inout block: ChunkSeq[u8], enabled: bool, inout indexed: bool) {
+    if indexed {
+        block.push(NEWEST_ENTRY);
+        return;
+    }
+    if enabled {
+        block.push(INSERT_CONTENT_TYPE);
+        indexed = true;
+    } else {
+        block.extend(in CONTENT_TYPE_NAME.as_bytes());
+    }
+    literal(inout block, in CONTENT_TYPE.as_bytes());
+}
+
+// Wait for the server's acknowledgment before opening stream 1.
 pub fn call_start(
-    inout c.{error, started, ready, permit, control, reader, last_stream, server, outbound}: Call,
+    inout c.{
+        error,
+        started,
+        ready,
+        permit,
+        control,
+        reader,
+        last_stream,
+        server,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call,
     in authority: Slice[u8],
     in path: Slice[u8]
 ) -> u64 {
@@ -357,15 +411,14 @@ pub fn call_start(
         return BAD_HEADERS;
     }
     let mut block = ChunkSeq::new[u8]();
-    block.push(ZERO_TABLE);
+    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
     block.push(POST);
     block.push(HTTPS);
     block.push(AUTHORITY_NAME);
     literal(inout block, in authority);
     block.push(PATH_NAME);
     literal(inout block, in path);
-    block.extend(in CONTENT_TYPE_NAME.as_bytes());
-    literal(inout block, in CONTENT_TYPE.as_bytes());
+    write_mime(inout block, c.can_index, inout c.indexed);
     block.extend(in TE_TRAILERS.as_bytes());
     encoding_headers(inout block, c.outbound);
     append_http2_frame_header(
@@ -698,7 +751,20 @@ fn be(in bytes: Slice[u8]) -> u64 {
 }
 
 fn settings(
-    inout c.{settings, ready, credit, initial, max_payload, permit, control, server}: Call,
+    inout c.{
+        settings,
+        ready,
+        credit,
+        initial,
+        max_payload,
+        permit,
+        control,
+        server,
+        dynamic,
+        can_index,
+        indexed,
+        reset_table
+    }: Call,
     f: Http2Frame,
     in bytes: Slice[u8]
 ) -> u64 {
@@ -719,7 +785,13 @@ fn settings(
         let end = at +% SETTING_BYTES;
         let id = be(in bytes[at..mid]);
         let v = be(in bytes[mid..end]);
-        if id == INITIAL_WINDOW {
+        if id == HEADER_TABLE_SIZE && c.dynamic {
+            c.can_index = v >= mime_capacity();
+            if !c.can_index {
+                c.reset_table = true;
+                c.indexed = false;
+            }
+        } else if id == INITIAL_WINDOW {
             if v > MAX_WINDOW {
                 return BAD_WINDOW;
             }
@@ -1043,16 +1115,26 @@ fn request_headers(inout c.{response, route}: Call, in h: HpackHeaderBlock) -> u
 }
 
 pub fn call_reply(
-    inout c.{server, error, response, reply_started, control, reader, outbound}: Call
+    inout c.{
+        server,
+        error,
+        response,
+        reply_started,
+        control,
+        reader,
+        outbound,
+        can_index,
+        indexed,
+        reset_table
+    }: Call
 ) -> u64 {
     if !c.server || c.error != OK || !c.response || c.reply_started {
         return BAD_STATE;
     }
     let mut block = ChunkSeq::new[u8]();
-    block.push(ZERO_TABLE);
+    begin_headers(inout block, c.can_index, c.indexed, inout c.reset_table);
     block.push(STATUS_OK_INDEX);
-    block.extend(in CONTENT_TYPE_NAME.as_bytes());
-    literal(inout block, in CONTENT_TYPE.as_bytes());
+    write_mime(inout block, c.can_index, inout c.indexed);
     encoding_headers(inout block, c.outbound);
     append_http2_frame_header(
         inout c.control,
@@ -1077,6 +1159,7 @@ pub fn call_finish(
         unsent,
         control,
         reader,
+        reset_table,
         status
     }: Call,
     status: u64
@@ -1088,7 +1171,8 @@ pub fn call_finish(
         return WAIT_CREDIT;
     }
     let digits: u64 = if status < BASE { 1 } else { STATUS_DIGITS };
-    let length = STATUS_NAME.len() +% 1 +% digits;
+    let update: u64 = if c.reset_table { 1 } else { 0 };
+    let length = STATUS_NAME.len() +% 1 +% digits +% update;
     append_http2_frame_header(
         inout c.control,
         c.reader.stream_id,
@@ -1096,6 +1180,10 @@ pub fn call_finish(
         HTTP2_HEADERS_FRAME,
         HTTP2_END_HEADERS | HTTP2_END_STREAM
     );
+    if c.reset_table {
+        c.control.push(ZERO_TABLE);
+        c.reset_table = false;
+    }
     c.control.extend(in STATUS_NAME.as_bytes());
     c.control.push(wrapping_u8(digits));
     if digits == STATUS_DIGITS {
