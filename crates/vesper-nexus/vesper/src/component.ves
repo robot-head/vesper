@@ -7,7 +7,8 @@ use self::binary::{
     require, read_name
 };
 use self::blob::{CTOR, TAG, LEND, RAW, UNLEND, CONSUME, PEEK, DROP};
-use self::module::{Link, Module, lookup, same, read_module};
+use self::module::{Link, Module, Scope, lookup, same, read_scoped};
+use self::host::{SHARED_MEMORY};
 use self::{PAGE_BYTES};
 
 pub const CORE_MODULE: u8 = 1;
@@ -28,6 +29,7 @@ const S64: u8 = 0x78;
 pub const U64: u8 = 0x77;
 pub const DECL_TYPE: u8 = 1;
 pub const DECL_EXPORT: u8 = 4;
+pub const MEMORY_KIND: u8 = 2;
 pub const CORE_KIND: u8 = 0;
 pub const FUNCTION_KIND: u8 = 1;
 pub const TYPE_KIND: u8 = 3;
@@ -63,42 +65,38 @@ copy struct Type {
 
 struct Graph {
     module: Cursor,
-    namespace: Cursor,
+    adapters: Adapters,
     types: u64,
     instance_type: u64,
     resource_type: u64,
     run_type: u64,
     imported: bool,
-    host_instance: bool,
     instantiated: bool,
     run_aliased: bool,
     core_export: Cursor,
     exported: bool,
     symbols: ChunkSeq[u64],
     aliases: ChunkSeq[u64],
-    lowered: ChunkSeq[u64],
-    links: ChunkSeq[Link]
+    lowered: ChunkSeq[u64]
 }
 
 fn graph() -> Graph {
     let none = Cursor { pos: 0, end: 0 };
     Graph {
         module: none,
-        namespace: none,
+        adapters: adapters(),
         types: 0,
         instance_type: NO_TYPE,
         resource_type: NO_TYPE,
         run_type: NO_TYPE,
         imported: false,
-        host_instance: false,
         instantiated: false,
         run_aliased: false,
         core_export: none,
         exported: false,
         symbols: ChunkSeq::new[u64](),
         aliases: ChunkSeq::new[u64](),
-        lowered: ChunkSeq::new[u64](),
-        links: ChunkSeq::new[Link]()
+        lowered: ChunkSeq::new[u64]()
     }
 }
 
@@ -256,15 +254,14 @@ fn alias(
         imported,
         instantiated,
         symbols,
-        host_instance
+        adapters.lists
     }: Graph
 ) eff [Fail[u64]] {
     let kind = read(in bytes, inout c);
     if kind == CORE_KIND {
         expect(in bytes, inout c, CORE_KIND);
         expect(in bytes, inout c, CORE_EXPORT);
-        // The optional host adapter occupies core instance zero.
-        let target: u64 = if g.host_instance { 1 } else { 0 };
+        let target = g.adapters.lists.len();
         require(g.instantiated && !g.run_aliased && index(in bytes, inout c) == target);
         g.core_export = read_name(in bytes, inout c);
         g.run_aliased = true;
@@ -314,52 +311,116 @@ fn canonical(
     require(g.aliases.len() <= MAX_IMPORTS && g.lowered.len() <= MAX_IMPORTS);
 }
 
-pub fn bind(
-    in bytes: Slice[u8],
-    inout links: ChunkSeq[Link],
-    name: Cursor,
-    kind: u64
-) eff [Fail[u64]] {
-    require(kind != NO_BINDING);
-    for j in 0..links.len() {
-        if let Option::Some(other) = links.try_get(j) {
-            require(!same(in bytes, name, other.name));
-        }
+// Each `from exports` instance has an independent name space. Keep
+// exports once and reuse their range for every argument referring to it.
+pub struct Adapters {
+    lists: ChunkSeq[Cursor],
+    links: ChunkSeq[Link],
+    arguments: ChunkSeq[Scope]
+}
+
+pub fn adapters() -> Adapters {
+    Adapters {
+        lists: ChunkSeq::new[Cursor](),
+        links: ChunkSeq::new[Link](),
+        arguments: ChunkSeq::new[Scope]()
     }
-    links.push(Link { name, kind });
+}
+
+pub fn memory_instance(inout a: Adapters, name: Cursor) {
+    a.lists.push(Cursor { pos: 0, end: 1 });
+    a.links.push(Link { name, kind: SHARED_MEMORY });
+}
+
+pub fn adapter(
+    in b: Slice[u8],
+    inout c: Cursor,
+    inout a: Adapters,
+    in core: Slice[u64],
+    memory: bool
+) eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    let first = a.links.len();
+    require(a.lists.len() < MAX_IMPORTS && count <= MAX_IMPORTS);
+    for i in 0..count {
+        let name = read_name(in b, inout c);
+        let kind = read(in b, inout c);
+        let target = index(in b, inout c);
+        let symbol = if kind == MEMORY_KIND {
+            require(memory && target == 0);
+            SHARED_MEMORY
+        } else {
+            require(kind == CORE_KIND);
+            core.try_get(target).unwrap_or(NO_BINDING)
+        };
+        require(symbol != NO_BINDING);
+        for j in first..a.links.len() {
+            if let Option::Some(other) = a.links.try_get(j) {
+                require(!same(in b, name, other.name));
+            }
+        }
+        a.links.push(Link { name, kind: symbol });
+    }
+    a.lists.push(Cursor { pos: first, end: a.links.len() });
+}
+
+pub fn arguments(in b: Slice[u8], inout c: Cursor, inout a: Adapters) eff [Fail[u64]] {
+    let count = index(in b, inout c);
+    require(count <= MAX_IMPORTS);
+    for i in 0..count {
+        let name = read_name(in b, inout c);
+        expect(in b, inout c, CORE_INSTANCE);
+        let exports = match a.lists.try_get(index(in b, inout c)) {
+            Option::Some(r) => r,
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
+        for j in 0..a.arguments.len() {
+            if let Option::Some(other) = a.arguments.try_get(j) {
+                require(!same(in b, name, other.name));
+            }
+        }
+        a.arguments.push(Scope { name, exports });
+    }
 }
 
 fn instance(
     in bytes: Slice[u8],
     inout c: Cursor,
-    inout g.{host_instance, instantiated, links, namespace, lowered, module.end}: Graph
+    inout g.{instantiated, adapters, lowered, module.end}: Graph
 ) eff [Fail[u64]] {
+    require(!g.instantiated);
     let form = read(in bytes, inout c);
     if form == FROM_EXPORTS {
-        require(!g.host_instance && !g.instantiated);
-        let count = index(in bytes, inout c);
-        require(count <= MAX_IMPORTS);
-        for i in 0..count {
-            let name = read_name(in bytes, inout c);
-            expect(in bytes, inout c, CORE_KIND);
-            let kind = g.lowered.try_get(index(in bytes, inout c)).unwrap_or(NO_BINDING);
-            bind(in bytes, inout g.links, name, kind);
-        }
-        g.host_instance = true;
+        adapter(in bytes, inout c, inout g.adapters, in g.lowered.as_slice(), false);
     } else {
-        require(form == INSTANTIATE && !g.instantiated && g.module.end != 0);
+        require(form == INSTANTIATE && g.module.end != 0);
         require(index(in bytes, inout c) == 0);
-        let arguments = index(in bytes, inout c);
-        if arguments > 0 {
-            require(g.host_instance && arguments == 1);
-            g.namespace = read_name(in bytes, inout c);
-            expect(in bytes, inout c, CORE_INSTANCE);
-            require(index(in bytes, inout c) == 0);
-        } else {
-            require(!g.host_instance);
-        }
+        arguments(in bytes, inout c, inout g.adapters);
         g.instantiated = true;
     }
+}
+
+pub fn guest(
+    in bytes: Slice[u8],
+    range: Cursor,
+    capacity: u64,
+    in a: Adapters
+) -> Module eff [Fail[u64]] {
+    // Unused adapters never populate the implicit empty namespace.
+    let links = a.links.as_slice();
+    let end = if a.arguments.len() < 1 {
+        0
+    } else {
+        links.len()
+    };
+    read_scoped(
+        in bytes,
+        range,
+        capacity,
+        Cursor { pos: 0, end: 0 },
+        in links[0..end],
+        in a.arguments.as_slice()
+    )
 }
 
 pub fn link(in bytes: Slice[u8]) -> Module eff [Fail[u64]] {
@@ -426,13 +487,7 @@ pub fn link_host(in bytes: Slice[u8], inout exported: bool) -> Module eff [Fail[
     if !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    let mut module = read_module(
-        in bytes,
-        g.module,
-        MAX_GUEST_PAGES *% PAGE_BYTES,
-        g.namespace,
-        in g.links.as_slice()
-    );
+    let mut module = guest(in bytes, g.module, MAX_GUEST_PAGES *% PAGE_BYTES, in g.adapters);
     if module.imported_memory {
         return Fail::raise(LINK_ERROR);
     }

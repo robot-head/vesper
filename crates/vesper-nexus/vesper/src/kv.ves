@@ -12,15 +12,15 @@ use self::component::{
     CORE_MODULE, CORE_INSTANCES, ALIASES, TYPES, CANON, IMPORTS, EXPORTS, TYPE_FUNC, TYPE_INSTANCE,
     U32, U64, DECL_TYPE, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND,
     IMPORT_NAME, SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE,
-    FROM_EXPORTS, CORE_INSTANCE, NO_BINDING, RUN_BINDING, RUN, expect, bind, SUB_RESOURCE, OWN,
-    BORROW, RESOURCE_DROP
+    FROM_EXPORTS, NO_BINDING, RUN_BINDING, RUN, expect, SUB_RESOURCE, OWN, BORROW, RESOURCE_DROP,
+    MEMORY_KIND, Adapters, adapters, adapter, arguments, memory_instance, guest as guest_module
 };
 use self::host::{
-    FLOOR, LOG, LEVELS, SHARED_MEMORY, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS,
-    CURSOR_NEW, CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, PAIR, RESULT_SIZE, RESULT_PAYLOAD,
-    FAULT_PAYLOAD, ERR, QUOTA, DENIED
+    FLOOR, LOG, LEVELS, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS, CURSOR_NEW,
+    CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, PAIR, RESULT_SIZE, RESULT_PAYLOAD, FAULT_PAYLOAD, ERR,
+    QUOTA, DENIED
 };
-use self::module::{Link, Module, decode, function_at, memory_provider, same, lookup, NO_START};
+use self::module::{Module, function_at, memory_provider, same, lookup, NO_START};
 use self::images::{initialize};
 
 const NESTED: u8 = 4;
@@ -32,13 +32,11 @@ const STRING: u8 = 0x73;
 const DECL_ALIAS: u8 = 2;
 const OUTER: u8 = 2;
 const EQUALITY: u8 = 0;
-const MEMORY_KIND: u8 = 2;
 const MEMORY_OPTION: u8 = 3;
 const RECORD: u8 = 0x72;
 const TUPLE: u8 = 0x6f;
 const BOOL: u8 = 0x7f;
 const OPTION: u8 = 0x6b;
-const INSTANCE_COUNT: u64 = 3;
 const TUNING_ARGUMENTS: u64 = 2;
 const LEVEL: u64 = 1;
 const FAULT: u64 = 2;
@@ -51,8 +49,6 @@ const BORROW_CURSOR: u64 = 28;
 const OPTION_ENTRY: u64 = 29;
 const CURSOR_NAME: Str = "cursor";
 const MEMORY_INSTANCE: u64 = 0;
-const HOST_INSTANCE: u64 = 1;
-const GUEST_INSTANCE: u64 = 2;
 const MAIN_MODULE: u64 = 1;
 const TUNING_INSTANCE: u64 = 1;
 const FAULTS: u64 = 3;
@@ -75,11 +71,10 @@ struct Graph {
     types: ChunkSeq[u64],
     funcs: ChunkSeq[u64],
     core: ChunkSeq[u64],
-    links: ChunkSeq[Link],
+    adapters: Adapters,
     memory: Cursor,
     module: Cursor,
-    namespace: Cursor,
-    instances: u64,
+    instantiated: bool,
     stored: u64,
     logged: bool,
     aliased: bool,
@@ -96,11 +91,10 @@ fn graph() -> Graph {
         types: ChunkSeq::new[u64](),
         funcs: ChunkSeq::new[u64](),
         core: ChunkSeq::new[u64](),
-        links: ChunkSeq::new[Link](),
+        adapters: adapters(),
         memory: none,
         module: none,
-        namespace: none,
-        instances: 0,
+        instantiated: false,
         stored: NO_BINDING,
         logged: false,
         aliased: false,
@@ -455,7 +449,7 @@ fn import_item(
 fn alias(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{aliased, core, funcs, instances, memory, stored, types}: Graph
+    inout g.{aliased, core, funcs, adapters.lists, instantiated, memory, stored, types}: Graph
 ) eff [Fail[u64]] {
     let kind = read(in b, inout c);
     if kind == FUNCTION_KIND {
@@ -474,13 +468,14 @@ fn alias(
         let field = read(in b, inout c);
         expect(in b, inout c, CORE_EXPORT);
         let instance = index(in b, inout c);
-        require(instance < g.instances);
+        let guest = g.adapters.lists.len();
+        require(instance < guest || (g.instantiated && instance == guest));
         let name = read_name(in b, inout c);
         if field == MEMORY_KIND {
             require(!g.aliased && instance == MEMORY_INSTANCE && same(in b, g.memory, name));
             g.aliased = true;
         } else {
-            require(field == CORE_KIND && instance == GUEST_INSTANCE);
+            require(field == CORE_KIND && instance == guest);
             if named(in b, name, in SET_NAME) {
                 g.core.push(SET);
             } else {
@@ -536,36 +531,22 @@ fn canonical(
 fn instantiate(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{instances, links, namespace, aliased, core, memory.end, module.end}: Graph
+    inout g.{adapters, instantiated, aliased, core, memory, module.end}: Graph
 ) eff [Fail[u64]] {
+    require(!g.instantiated);
     let form = read(in b, inout c);
-    if g.instances == MEMORY_INSTANCE {
+    if g.adapters.lists.len() < 1 {
         require(g.memory.end > 0 && form == INSTANTIATE);
         require(index(in b, inout c) == 0 && index(in b, inout c) == 0);
-    } else if g.instances == HOST_INSTANCE {
-        require(form == FROM_EXPORTS);
-        let count = index(in b, inout c);
-        require(count <= MAX_IMPORTS);
-        for i in 0..count {
-            let name = read_name(in b, inout c);
-            let kind = read(in b, inout c);
-            let symbol = if kind == MEMORY_KIND {
-                require(g.aliased && index(in b, inout c) == 0);
-                SHARED_MEMORY
-            } else {
-                require(kind == CORE_KIND);
-                resolve(in b, inout c, in g.core.as_slice())
-            };
-            bind(in b, inout g.links, name, symbol);
-        }
+        memory_instance(inout g.adapters, g.memory);
+    } else if form == FROM_EXPORTS {
+        adapter(in b, inout c, inout g.adapters, in g.core.as_slice(), g.aliased);
     } else {
-        require(g.instances == GUEST_INSTANCE && form == INSTANTIATE && g.module.end > 0);
-        require(index(in b, inout c) == MAIN_MODULE && index(in b, inout c) == 1);
-        g.namespace = read_name(in b, inout c);
-        expect(in b, inout c, CORE_INSTANCE);
-        require(index(in b, inout c) == HOST_INSTANCE);
+        require(form == INSTANTIATE && g.module.end > 0);
+        require(index(in b, inout c) == MAIN_MODULE);
+        arguments(in b, inout c, inout g.adapters);
+        g.instantiated = true;
     }
-    g.instances = g.instances +% 1;
 }
 
 fn tuning_instance(
@@ -699,16 +680,12 @@ pub fn link(in b: Slice[u8], in export: Str) -> Module eff [Fail[u64]] {
         }
         require(c.pos == c.end);
     }
-    if !g.run_exported
-        || !g.fault_exported
-        || !g.tuning_exported
-        || !g.logged
-        || g.instances != INSTANCE_COUNT
-    {
+    if !g.run_exported || !g.fault_exported || !g.tuning_exported || !g.logged || !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    let m = decode(in b, g.module, in export, PAGE_BYTES, g.namespace, in g.links.as_slice());
-    require(m.shared_memory);
+    let mut m = guest_module(in b, g.module, PAGE_BYTES, in g.adapters);
+    require(m.shared_memory && m.storage_exports.initial == PAGE_BYTES);
+    m.entry = lookup(in b, in m, in export);
     core_signature(in b, in m, in RUN, I64);
     core_signature(in b, in m, in SET_NAME, I32);
     m

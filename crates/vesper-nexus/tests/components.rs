@@ -115,6 +115,91 @@ mod reusable {
         }
     }
 
+    fn split_blob_adapters() -> String {
+        let (prefix, rest) = BLOB_PLUGIN.split_once("(core instance $hi").unwrap();
+        let (_, suffix) = rest.split_once("(func (export \"run\")").unwrap();
+        let prefix = prefix
+            .replace(r#"(import "h" "ctor""#, r#"(import "new" "item""#)
+            .replace(r#"(import "h" "consume""#, r#"(import "take" "item""#)
+            .replace(r#"(import "h" "unlend""#, r#"(import "other" "unlend""#);
+        format!(
+            r#"{prefix}
+            (core instance $make (export "item" (func $ctor)))
+            (core instance $take (export "item" (func $consume)))
+            (core instance $rest
+                (export "tag" (func $tag))
+                (export "lend" (func $lend))
+                (export "raw" (func $raw))
+                (export "unlend" (func $unlend))
+                (export "peek" (func $peek))
+                (export "drop" (func $drop)))
+            (core instance $i (instantiate $m
+                (with "h" (instance $rest))
+                (with "take" (instance $take))
+                (with "other" (instance $rest))
+                (with "new" (instance $make))))
+            (func (export "run"){suffix}"#
+        )
+    }
+
+    #[test]
+    fn scoped_adapter_exports_resolve_by_argument_and_field() {
+        let source = split_blob_adapters();
+        let mut hosts = Hosts::new(&source, 8);
+        let mut a = hosts.instantiate(A, FUEL);
+        let mut b = hosts.instantiate(B, FUEL);
+        assert_eq!(hosts.run(&mut a, scenario::HAPPY, 0), 7007);
+        assert_eq!(hosts.run(&mut a, scenario::LEND_UNLEND_DROP, 0), 1);
+        let handle = hosts.run(&mut a, scenario::LEAK_RAW, 45);
+        assert_eq!(hosts.run(&mut b, scenario::PEEK_RAW, handle), u64::MAX);
+        assert_eq!(hosts.run(&mut a, scenario::PEEK_RAW, handle), 45);
+        hosts.run(&mut b, scenario::DROP_WHILE_LENT, 0);
+        hosts.destroy(a);
+        hosts.destroy(b);
+    }
+
+    #[test]
+    fn invalid_adapter_graphs_do_not_register() {
+        let source = split_blob_adapters();
+        let mut hosts = Hosts::new(BLOB_PLUGIN, 4);
+        for (before, after) in [
+            (r#"(with "new" (instance $make))"#, ""),
+            (
+                r#"(with "take" (instance $take))"#,
+                r#"(with "take" (instance $rest))"#,
+            ),
+            (r#"(with "new""#, r#"(with "other""#),
+            (r#"(export "lend""#, r#"(export "tag""#),
+            (r#"(import "new" "item""#, r#"(import "new" "tag""#),
+            (
+                r#"(export "item" (func $ctor))"#,
+                r#"(export "item" (func $drop))"#,
+            ),
+            (
+                r#"(with "h" (instance $rest))"#,
+                r#"(with "h" (instance 55))"#,
+            ),
+        ] {
+            let invalid = source.replacen(before, after, 1);
+            let bytes = wat::parse_str(&invalid).unwrap();
+            assert!(hosts.engine.compile(&bytes).is_err(), "{invalid}");
+            assert!(
+                wasm_register_component(&mut hosts.port, &bytes).is_err(),
+                "{invalid}"
+            );
+        }
+        // An unused adapter must not implicitly satisfy imports under
+        // the empty module name when no arguments were supplied.
+        let unbound = BLOB_PLUGIN
+            .replace(r#"(with "h" (instance $hi))"#, "")
+            .replace(r#"(import "h""#, r#"(import """#);
+        let invalid = wat::parse_str(unbound).unwrap();
+        assert!(hosts.engine.compile(&invalid).is_err());
+        assert!(wasm_register_component(&mut hosts.port, &invalid).is_err());
+        let bytes = wat::parse_str(&source).unwrap();
+        assert_eq!(wasm_register_component(&mut hosts.port, &bytes), Ok(1));
+    }
+
     #[test]
     fn freestanding_component_lifts_a_differently_named_core_export() {
         const GUEST: &str = r#"(component

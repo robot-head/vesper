@@ -999,6 +999,61 @@ fn generated_kv_bindings_round_trip_enums_variants_and_strings() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn kv_guest_links_separate_store_log_and_memory_instances() {
+    use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_open_kv};
+    let (prefix, rest) = KV_GUEST.split_once("(core instance $i").unwrap();
+    let (_, suffix) = rest.split_once("(func $set ").unwrap();
+    let prefix = prefix
+        .replace(r#"(import "h" "floor""#, r#"(import "store" "call""#)
+        .replace(r#"(import "h" "log""#, r#"(import "log" "call""#)
+        .replace(r#"(import "h" "mem""#, r#"(import "image" "mem""#);
+    for image in ["$mi", "$forward"] {
+        let text = format!(
+            r#"{prefix}
+            (core instance $log-adapter (export "call" (func $log)))
+            (core instance $forward (export "mem" (memory $memory)))
+            (core instance $store-adapter (export "call" (func $floor)))
+            (core instance $i (instantiate $m
+              (with "image" (instance {image}))
+              (with "store" (instance $store-adapter))
+              (with "log" (instance $log-adapter))))
+            (func $set {suffix}"#
+        );
+        let (mut store, exports) = kv_instance(&text);
+        let bytes = wat::parse_str(&text).unwrap();
+        let mut guest = wasm_open_kv(&bytes).unwrap();
+        for seed in [0, 2, 8, u64::MAX] {
+            let mut log = [0; 2];
+            store.set_fuel(KV_BUDGET).unwrap();
+            let (result,) = exports.run.call(&mut store, (seed,)).unwrap();
+            let actual = wasm_call_kv(&mut guest, "run", &[seed], KV_BUDGET, 0, 0, &mut log);
+            assert_eq!(actual.status, OK);
+            assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+            assert_eq!(actual.failed.get(), result.is_err());
+            assert_eq!(actual.value, result.unwrap_or_default());
+            assert_eq!(log, *b"kv");
+        }
+        for (before, after) in [
+            (
+                r#"(with "store" (instance $store-adapter))"#,
+                r#"(with "store" (instance $log-adapter))"#,
+            ),
+            (r#"(import "image" "mem""#, r#"(import "log" "mem""#),
+            (r#"(with "log""#, r#"(with "store""#),
+            (r#"(import "image" "mem""#, r#"(import "store" "call""#),
+        ] {
+            let bytes = wat::parse_str(text.replacen(before, after, 1)).unwrap();
+            assert!(
+                Component::new(&Engine::default(), &bytes).is_err(),
+                "{before}"
+            );
+            assert!(wasm_open_kv(&bytes).is_err(), "{before}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn kv_store_record_tuple_and_string_imports_match_wasmtime() {
     use kv_bindings::types::Fault;
     use vesper_nexus::interpreter::{OK, wasm_call_kv, wasm_kv_capacity, wasm_open_kv};
