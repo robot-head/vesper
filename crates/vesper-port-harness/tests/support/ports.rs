@@ -46,7 +46,6 @@ pub const PORTS: &[Port] = &[
     ("vesper-flux", "flux", VESPER, None, B),
     ("vesper-fmt", "fmt", VESPER, CRATE_PORT, B),
     ("vesper-forge", "forge", VESPER, None, B),
-    ("vesper-grammar", "grammar", VESPER, None, B),
     ("vesper-highlight", "highlight", VESPER, CRATE_PORT, B),
     (
         "vesper-ignis",
