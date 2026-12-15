@@ -980,16 +980,19 @@ fn inactive(sink a: Service, sink b: Service) -> bool {
     ! endpoint_ready(in a.endpoint) && !endpoint_ready(in b.endpoint)
 }
 
-pub fn scheduled(
+// Keep the owning peers and endpoints in the caller so each fallible
+// operation borrows them and shares the same teardown path.
+fn datagram_turns(
+    inout a: Peer,
+    inout b: Peer,
     in client: BoundSocket,
     in server: BoundSocket,
     inout left: Socket,
     inout right: Socket,
-    replay: bool,
-    in certificate: Slice[u8],
-    in key: Slice[u8],
-    in root: Slice[u8]
-) -> bool eff [
+    inout c: Endpoint,
+    inout s: Endpoint,
+    inout now: u64
+) eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
     Ffi[XdpSys],
@@ -1010,110 +1013,9 @@ pub fn scheduled(
     Fail[ChannelError],
     Fail[RouteError],
     Fail[WarpError],
-    Fail[TransportParameterError],
     Fail[TransportError],
-    Fail[RouteFault],
-    Fail[ListenerError],
     Fail[LinkError]
 ] {
-    let v6 = udp_local(udp_descriptor(in client)).ipv6;
-    let mut now = CLOCK_START;
-    let cparams = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
-    let sparams = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
-    let mut hello = ChunkSeq::new[u8]();
-    let ctls = quic_tls_client(
-        in HOST.as_bytes(),
-        in ALPN.as_bytes(),
-        in cparams.as_slice(),
-        inout hello
-    );
-    let stls = channel_listen(Cipher::Aes128Gcm);
-    let mut a = Peer {
-        channel: channel_new(
-            in ctls,
-            in ORIGINAL_ID.as_bytes(),
-            in CLIENT_ID.as_bytes(),
-            MTU,
-            INITIAL_RTT_NS,
-            HISTORY
-        ),
-        tls: ctls,
-        address: address(in link_address(false, v6)),
-        pending: pending_new(MTU),
-        replay,
-        buffer: zeros(MTU)
-    };
-    let mut b = Peer {
-        channel: channel_new(
-            in stls,
-            in ORIGINAL_ID.as_bytes(),
-            in SERVER_ID.as_bytes(),
-            MTU,
-            INITIAL_RTT_NS,
-            HISTORY
-        ),
-        tls: stls,
-        address: address(in link_address(true, v6)),
-        pending: pending_new(MTU),
-        replay,
-        buffer: zeros(MTU)
-    };
-    match poll_udp(in server, inout b.buffer.as_slice_mut()) {
-        Option::Some(_) => Fail::raise(LinkError::InvalidPacket),
-        Option::None => {},
-    }
-    flight(
-        inout a,
-        inout b,
-        in client,
-        in server,
-        inout left,
-        inout right,
-        inout now,
-        Progress::AcceptClient
-    );
-    let mut chain = server_chain_new();
-    verified(server_chain_add(inout chain, in certificate));
-    channel_accept(
-        inout b.channel,
-        inout b.tls,
-        in ALPN.as_bytes(),
-        in sparams.as_slice(),
-        in chain,
-        ServerSignature::EcdsaP256,
-        in key
-    );
-    flight(
-        inout b,
-        inout a,
-        in server,
-        in client,
-        inout right,
-        inout left,
-        inout now,
-        Progress::VerifyServer
-    );
-    channel_verify(inout a.channel, inout a.tls, in root, NOW_SECS);
-    flight(
-        inout a,
-        inout b,
-        in client,
-        in server,
-        inout left,
-        inout right,
-        inout now,
-        Progress::ChannelDone
-    );
-    let cfg = EndpointConfig {
-        slots: STREAM_SLOTS,
-        history: HISTORY,
-        mtu: MTU,
-        initial_rtt_ns: INITIAL_RTT_NS,
-        retire_window_ns: RETIRE_NS,
-        key_id: 1
-    };
-    let mut c = scheduled_attach(inout a.channel, inout a.tls, in cparams.as_slice(), cfg, now);
-    let mut s = scheduled_attach(inout b.channel, inout b.tls, in sparams.as_slice(), cfg, now);
     drain(
         inout b,
         inout a,
@@ -1160,10 +1062,45 @@ pub fn scheduled(
         received.clear();
         verified(endpoint_take(inout c, inout received) && received.as_slice().eq(in sent[0..i]));
     }
-    let mut outgoing = service_new(sink c, config());
-    let mut incoming = service_new(sink s, config());
-    let mut client_core = client_core_new(config());
-    let mut server_core = server_core_new(config());
+}
+
+fn service_roundtrip(
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout outgoing: Service,
+    inout incoming: Service,
+    inout client_core: ClientCore,
+    inout server_core: ServerCore,
+    inout now: u64
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportError],
+    Fail[RouteFault],
+    Fail[LinkError]
+] {
     // A nested turn or wrong-role poll cannot lend the namespace twice.
     verified(service_begin(inout outgoing, now));
     verified(!service_begin(inout outgoing, now));
@@ -1393,6 +1330,173 @@ pub fn scheduled(
         now
     );
     verified(quiet.len == 0 && a.pending.suppressed == 1);
+    true
+}
+
+pub fn scheduled(
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    replay: bool,
+    in certificate: Slice[u8],
+    in key: Slice[u8],
+    in root: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[ReceiveError],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[ChannelError],
+    Fail[RouteError],
+    Fail[WarpError],
+    Fail[TransportParameterError],
+    Fail[TransportError],
+    Fail[RouteFault],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
+    let v6 = udp_local(udp_descriptor(in client)).ipv6;
+    let mut now = CLOCK_START;
+    let cparams = parameters(false, in CLIENT_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let sparams = parameters(true, in SERVER_ID.as_bytes(), in ORIGINAL_ID.as_bytes());
+    let mut hello = ChunkSeq::new[u8]();
+    let ctls = quic_tls_client(
+        in HOST.as_bytes(),
+        in ALPN.as_bytes(),
+        in cparams.as_slice(),
+        inout hello
+    );
+    let stls = channel_listen(Cipher::Aes128Gcm);
+    let mut a = Peer {
+        channel: channel_new(
+            in ctls,
+            in ORIGINAL_ID.as_bytes(),
+            in CLIENT_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: ctls,
+        address: address(in link_address(false, v6)),
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    let mut b = Peer {
+        channel: channel_new(
+            in stls,
+            in ORIGINAL_ID.as_bytes(),
+            in SERVER_ID.as_bytes(),
+            MTU,
+            INITIAL_RTT_NS,
+            HISTORY
+        ),
+        tls: stls,
+        address: address(in link_address(true, v6)),
+        pending: pending_new(MTU),
+        replay,
+        buffer: zeros(MTU)
+    };
+    match poll_udp(in server, inout b.buffer.as_slice_mut()) {
+        Option::Some(_) => Fail::raise(LinkError::InvalidPacket),
+        Option::None => {},
+    }
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::AcceptClient
+    );
+    let mut chain = server_chain_new();
+    verified(server_chain_add(inout chain, in certificate));
+    channel_accept(
+        inout b.channel,
+        inout b.tls,
+        in ALPN.as_bytes(),
+        in sparams.as_slice(),
+        in chain,
+        ServerSignature::EcdsaP256,
+        in key
+    );
+    flight(
+        inout b,
+        inout a,
+        in server,
+        in client,
+        inout right,
+        inout left,
+        inout now,
+        Progress::VerifyServer
+    );
+    channel_verify(inout a.channel, inout a.tls, in root, NOW_SECS);
+    flight(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        Progress::ChannelDone
+    );
+    let cfg = EndpointConfig {
+        slots: STREAM_SLOTS,
+        history: HISTORY,
+        mtu: MTU,
+        initial_rtt_ns: INITIAL_RTT_NS,
+        retire_window_ns: RETIRE_NS,
+        key_id: 1
+    };
+    let mut c = scheduled_attach(inout a.channel, inout a.tls, in cparams.as_slice(), cfg, now);
+    let mut s = scheduled_attach(inout b.channel, inout b.tls, in sparams.as_slice(), cfg, now);
+    datagram_turns(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout c,
+        inout s,
+        inout now
+    );
+    let mut outgoing = service_new(sink c, config());
+    let mut incoming = service_new(sink s, config());
+    let mut client_core = client_core_new(config());
+    let mut server_core = server_core_new(config());
+    if !service_roundtrip(
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout outgoing,
+        inout incoming,
+        inout client_core,
+        inout server_core,
+        inout now
+    ) {
+        return false;
+    }
     endpoint_dispose(inout outgoing.endpoint);
     endpoint_dispose(inout incoming.endpoint);
     verified(inactive(sink outgoing, sink incoming));
