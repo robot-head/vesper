@@ -1,5 +1,11 @@
 # Manuscript publication checks
 
+## Chapter 1 instruction result publication (#7802)
+
+**Owner review requested** for the tracker and validation changes. The CLI431 resume extraction and controls passed in 41.8s. They check rejection of unplaced fields, cache-only replay, ordinary SSA assignment and a destination without a field home. A temporary export of `body::emit_body_words` in the scalar emitter library forced 1,717 functions on x86-64. Repeat the integrated controls with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The control cases alone do not prove general publication or native correspondence.
+
+CLI495 (`28c035552a73e2de8c36c362645d926e11b18a526f750790b2646c428e6b0b25`) passed the `verify_extract_cli` tests `constant_array_literals_follow_the_declared_element_types`, `lean_models_utf8_and_sequence_mutation` and `lean_report_exposes_the_checked_loop_companion_and_rejects_omitted_obligations` with Lean 4.35. These cover typed scalar constants, both class words, high bytes, empty and offset slices and user-defined method shadowing. This CLI predates the result publication change.
+
 ## Chapter 1 park request and response composition (#7802)
 
 **Owner review requested** for the matrix and evidence. The focused session replay with CLI431 and `ArenaDelivery.lean` passed 206 roots across two batches. A separate `vesper proof-audit` of the second batch checked 78 roots and 6,963 declarations with kernel replay and only `propext`, `Classical.choice` and `Quot.sound`. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The proof tracks capacity through the actual request stores and call, then applies the response decoder. It stops before response-kind dispatch and assumes a valid initial builder and ABI.
