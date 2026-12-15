@@ -314,17 +314,18 @@ impl Abi for vesper__nexus__module__Function {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct vesper__nexus__module__Global { pub kind: u8, pub mutable: bool, pub value: u64 }
+pub struct vesper__nexus__module__Global { pub kind: u8, pub mutable: bool, pub slot: u64, pub value: u64 }
 
 impl Abi for vesper__nexus__module__Global {
-    const WORDS: usize = 3;
+    const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.kind, &mut out[0..]);
         Abi::put(&self.mutable, &mut out[1..]);
-        Abi::put(&self.value, &mut out[2..]);
+        Abi::put(&self.slot, &mut out[2..]);
+        Abi::put(&self.value, &mut out[3..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__nexus__module__Global { kind: Abi::get(&words[0..]), mutable: Abi::get(&words[1..]), value: Abi::get(&words[2..]) }
+        vesper__nexus__module__Global { kind: Abi::get(&words[0..]), mutable: Abi::get(&words[1..]), slot: Abi::get(&words[2..]), value: Abi::get(&words[3..]) }
     }
 }
 
@@ -414,15 +415,15 @@ impl Abi for vesper__nexus__validate__Instruction {
 /// Owned handle of a Vesper `CoreInstance` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_CoreInstance_drop`.
 pub struct CoreInstance {
-    words: [u64; 48],
+    words: [u64; 49],
 }
 
 impl CoreInstance {
     /// # Safety
     /// `words` must hold a `CoreInstance` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 48];
-        owned.copy_from_slice(&words[..48]);
+        let mut owned = [0u64; 49];
+        owned.copy_from_slice(&words[..49]);
         Self { words: owned }
     }
 
@@ -468,19 +469,19 @@ impl<'a> CoreInstanceRef<'a> {
     }
     pub fn module(&self) -> vesper__nexus__module__ModuleRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__module__ModuleRef { words: &w[9..44] }
+        vesper__nexus__module__ModuleRef { words: &w[9..45] }
     }
     pub fn program(&self) -> vesper__nexus__validate__ProgramRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__validate__ProgramRef { words: &w[44..46] }
+        vesper__nexus__validate__ProgramRef { words: &w[45..47] }
     }
     pub fn memory_size(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[46..])
+        <u64 as Abi>::get(&w[47..])
     }
     pub fn attached(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[47..])
+        <bool as Abi>::get(&w[48..])
     }
 }
 
@@ -556,15 +557,15 @@ impl<'a> CoreStoreRef<'a> {
 /// Owned handle of a Vesper `KvInstance` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_KvInstance_drop`.
 pub struct KvInstance {
-    words: [u64; 50],
+    words: [u64; 51],
 }
 
 impl KvInstance {
     /// # Safety
     /// `words` must hold a `KvInstance` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 50];
-        owned.copy_from_slice(&words[..50]);
+        let mut owned = [0u64; 51];
+        owned.copy_from_slice(&words[..51]);
         Self { words: owned }
     }
 
@@ -602,50 +603,50 @@ pub struct KvInstanceRef<'a> {
 impl<'a> KvInstanceRef<'a> {
     pub fn module(&self) -> vesper__nexus__module__ModuleRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__module__ModuleRef { words: &w[0..35] }
+        vesper__nexus__module__ModuleRef { words: &w[0..36] }
     }
     pub fn program(&self) -> vesper__nexus__validate__ProgramRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__validate__ProgramRef { words: &w[35..37] }
+        vesper__nexus__validate__ProgramRef { words: &w[36..38] }
     }
     pub fn storage(&self) -> vesper__nexus__machine__StorageRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__machine__StorageRef { words: &w[37..45] }
+        vesper__nexus__machine__StorageRef { words: &w[38..46] }
     }
     pub fn memory(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[45]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[46]) }
     }
     pub fn run(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[46..])
+        <u64 as Abi>::get(&w[47..])
     }
     pub fn tuning(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[47..])
+        <u64 as Abi>::get(&w[48..])
     }
     pub fn started(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[48..])
+        <bool as Abi>::get(&w[49..])
     }
     pub fn poisoned(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[49..])
+        <bool as Abi>::get(&w[50..])
     }
 }
 
 /// Owned handle of a Vesper `PluginHost` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_PluginHost_drop`.
 pub struct PluginHost {
-    words: [u64; 47],
+    words: [u64; 48],
 }
 
 impl PluginHost {
     /// # Safety
     /// `words` must hold a `PluginHost` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 47];
-        owned.copy_from_slice(&words[..47]);
+        let mut owned = [0u64; 48];
+        owned.copy_from_slice(&words[..48]);
         Self { words: owned }
     }
 
@@ -683,26 +684,26 @@ pub struct PluginHostRef<'a> {
 impl<'a> PluginHostRef<'a> {
     pub fn runtime(&self) -> vesper__nexus__instances__RuntimeRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__instances__RuntimeRef { words: &w[0..41] }
+        vesper__nexus__instances__RuntimeRef { words: &w[0..42] }
     }
     pub fn batch(&self) -> vesper__nexus__batch__QueueRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__batch__QueueRef { words: &w[41..47] }
+        vesper__nexus__batch__QueueRef { words: &w[42..48] }
     }
 }
 
 /// Owned handle of a Vesper `PluginJob` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_PluginJob_drop`.
 pub struct PluginJob {
-    words: [u64; 72],
+    words: [u64; 73],
 }
 
 impl PluginJob {
     /// # Safety
     /// `words` must hold a `PluginJob` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 72];
-        owned.copy_from_slice(&words[..72]);
+        let mut owned = [0u64; 73];
+        owned.copy_from_slice(&words[..73]);
         Self { words: owned }
     }
 
@@ -740,15 +741,15 @@ pub struct PluginJobRef<'a> {
 impl<'a> PluginJobRef<'a> {
     pub fn module(&self) -> vesper__nexus__module__ModuleRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__module__ModuleRef { words: &w[0..35] }
+        vesper__nexus__module__ModuleRef { words: &w[0..36] }
     }
     pub fn program(&self) -> vesper__nexus__validate__ProgramRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__validate__ProgramRef { words: &w[35..37] }
+        vesper__nexus__validate__ProgramRef { words: &w[36..38] }
     }
     pub fn task(&self) -> vesper__nexus__schedule__TaskRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__schedule__TaskRef { words: &w[37..72] }
+        vesper__nexus__schedule__TaskRef { words: &w[38..73] }
     }
 }
 
@@ -958,15 +959,15 @@ impl<'a> vesper__nexus__host__StoreRef<'a> {
 /// Owned handle of a Vesper `vesper__nexus__instances__Runtime` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__instances__Runtime_drop`.
 pub struct vesper__nexus__instances__Runtime {
-    words: [u64; 41],
+    words: [u64; 42],
 }
 
 impl vesper__nexus__instances__Runtime {
     /// # Safety
     /// `words` must hold a `vesper__nexus__instances__Runtime` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 41];
-        owned.copy_from_slice(&words[..41]);
+        let mut owned = [0u64; 42];
+        owned.copy_from_slice(&words[..42]);
         Self { words: owned }
     }
 
@@ -1004,27 +1005,27 @@ pub struct vesper__nexus__instances__RuntimeRef<'a> {
 impl<'a> vesper__nexus__instances__RuntimeRef<'a> {
     pub fn module(&self) -> vesper__nexus__module__ModuleRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__module__ModuleRef { words: &w[0..35] }
+        vesper__nexus__module__ModuleRef { words: &w[0..36] }
     }
     pub fn program(&self) -> vesper__nexus__validate__ProgramRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__validate__ProgramRef { words: &w[35..37] }
+        vesper__nexus__validate__ProgramRef { words: &w[36..38] }
     }
     pub fn live(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__instances__Instance> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[37]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[38]) }
     }
     pub fn next(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[38..])
+        <u64 as Abi>::get(&w[39..])
     }
     pub fn slots(&self) -> vesper_port_abi::SeqRef<'a, BlobSlot> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[39]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[40]) }
     }
     pub fn tickets(&self) -> vesper_port_abi::SeqRef<'a, BlobSlot> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[40]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[41]) }
     }
 }
 
@@ -1547,15 +1548,15 @@ impl<'a> vesper__nexus__machine__TimerRef<'a> {
 /// Owned handle of a Vesper `vesper__nexus__module__Module` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__module__Module_drop`.
 pub struct vesper__nexus__module__Module {
-    words: [u64; 35],
+    words: [u64; 36],
 }
 
 impl vesper__nexus__module__Module {
     /// # Safety
     /// `words` must hold a `vesper__nexus__module__Module` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 35];
-        owned.copy_from_slice(&words[..35]);
+        let mut owned = [0u64; 36];
+        owned.copy_from_slice(&words[..36]);
         Self { words: owned }
     }
 
@@ -1603,9 +1604,9 @@ impl<'a> vesper__nexus__module__ModuleRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
     }
-    pub fn tags(&self) -> u64 {
+    pub fn tags(&self) -> vesper_port_abi::SeqRef<'a, u64> {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[3..])
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
     }
     pub fn declared(&self) -> vesper_port_abi::SeqRef<'a, bool> {
         let w: &'a [u64] = self.words;
@@ -1649,54 +1650,54 @@ impl<'a> vesper__nexus__module__ModuleRef<'a> {
     }
     pub fn storage_exports(&self) -> vesper__nexus__module__StorageExportsRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__module__StorageExportsRef { words: &w[14..27] }
+        vesper__nexus__module__StorageExportsRef { words: &w[14..28] }
     }
     pub fn segments(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Segment> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[27]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[28]) }
     }
     pub fn counted(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[28..])
+        <bool as Abi>::get(&w[29..])
     }
     pub fn passive_bytes(&self) -> vesper_port_abi::SeqRef<'a, u8> {
         let w: &'a [u64] = self.words;
-        unsafe { vesper_port_abi::SeqRef::from_handle(w[29]) }
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[30]) }
     }
     pub fn entry(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[30..])
+        <u64 as Abi>::get(&w[31..])
     }
     pub fn start(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[31..])
+        <u64 as Abi>::get(&w[32..])
     }
     pub fn memory(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[32..])
+        <bool as Abi>::get(&w[33..])
     }
     pub fn imported_memory(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[33..])
+        <bool as Abi>::get(&w[34..])
     }
     pub fn shared_memory(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[34..])
+        <bool as Abi>::get(&w[35..])
     }
 }
 
 /// Owned handle of a Vesper `vesper__nexus__module__StorageExports` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__module__StorageExports_drop`.
 pub struct vesper__nexus__module__StorageExports {
-    words: [u64; 13],
+    words: [u64; 14],
 }
 
 impl vesper__nexus__module__StorageExports {
     /// # Safety
     /// `words` must hold a `vesper__nexus__module__StorageExports` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 13];
-        owned.copy_from_slice(&words[..13]);
+        let mut owned = [0u64; 14];
+        owned.copy_from_slice(&words[..14]);
         Self { words: owned }
     }
 
@@ -1736,29 +1737,33 @@ impl<'a> vesper__nexus__module__StorageExportsRef<'a> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[0]) }
     }
-    pub fn memories(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Link> {
+    pub fn tags(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Link> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[1]) }
     }
-    pub fn tables(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Link> {
+    pub fn memories(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Link> {
         let w: &'a [u64] = self.words;
         unsafe { vesper_port_abi::SeqRef::from_handle(w[2]) }
     }
+    pub fn tables(&self) -> vesper_port_abi::SeqRef<'a, vesper__nexus__module__Link> {
+        let w: &'a [u64] = self.words;
+        unsafe { vesper_port_abi::SeqRef::from_handle(w[3]) }
+    }
     pub fn live_table(&self) -> Option<vesper__nexus__module__Table> {
         let w: &'a [u64] = self.words;
-        <Option<vesper__nexus__module__Table> as Abi>::get(&w[3..])
+        <Option<vesper__nexus__module__Table> as Abi>::get(&w[4..])
     }
     pub fn initial(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[10..])
+        <u64 as Abi>::get(&w[11..])
     }
     pub fn limit(&self) -> u64 {
         let w: &'a [u64] = self.words;
-        <u64 as Abi>::get(&w[11..])
+        <u64 as Abi>::get(&w[12..])
     }
     pub fn bounded(&self) -> bool {
         let w: &'a [u64] = self.words;
-        <bool as Abi>::get(&w[12..])
+        <bool as Abi>::get(&w[13..])
     }
 }
 
@@ -2090,12 +2095,13 @@ pub mod repr {
         pub body: vesper__nexus__binary__Cursor,
     }
 
-    /// Mirror of the Vesper copy struct `vesper__nexus__module__Global` (3 words).
+    /// Mirror of the Vesper copy struct `vesper__nexus__module__Global` (4 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct vesper__nexus__module__Global {
         pub kind: vesper_port_abi::Word<u8>,
         pub mutable: vesper_port_abi::Word<bool>,
+        pub slot: u64,
         pub value: u64,
     }
 
@@ -2730,23 +2736,24 @@ impl repr::vesper__nexus__module__Function {
 
 // The mirror of `vesper__nexus__module__Global` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::vesper__nexus__module__Global>() == 3 * 8);
+    assert!(core::mem::size_of::<repr::vesper__nexus__module__Global>() == 4 * 8);
     assert!(core::mem::align_of::<repr::vesper__nexus__module__Global>() == 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__module__Global, kind) == 0 * 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__module__Global, mutable) == 1 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Global, value) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Global, slot) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__module__Global, value) == 3 * 8);
 };
 
-// SAFETY: `repr::vesper__nexus__module__Global` is `#[repr(C)]`, 3 words, eight-byte aligned
+// SAFETY: `repr::vesper__nexus__module__Global` is `#[repr(C)]`, 4 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__module__Global {
-    const WORDS: usize = 3;
+    const WORDS: usize = 4;
 }
 
 impl repr::vesper__nexus__module__Global {
     /// The mirror of a Rust value.
     pub fn from_value(value: &vesper__nexus__module__Global) -> Self {
-        let mut words = [0u64; 3];
+        let mut words = [0u64; 4];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -2931,7 +2938,7 @@ const _: () = assert!(<vesper__nexus__instances__Instance as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__machine__Activation as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__module__ElementSegment as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__nexus__module__Function as Abi>::WORDS == 13);
-const _: () = assert!(<vesper__nexus__module__Global as Abi>::WORDS == 3);
+const _: () = assert!(<vesper__nexus__module__Global as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__nexus__module__Link as Abi>::WORDS == 3);
 const _: () = assert!(<vesper__nexus__module__Segment as Abi>::WORDS == 4);
 const _: () = assert!(<vesper__nexus__module__Signature as Abi>::WORDS == 9);
@@ -2985,6 +2992,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_job(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, quantum: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_kv(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
     fn vesper_nexus_wasm_link_core(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
+    fn vesper_nexus_wasm_link_libraries(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, extra_name: *mut u64, functions: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_open_core(result: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_open_kv(result: *mut u64, bytes: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_play_journal(result: *mut u64, h: *mut u64, source: *mut u64, trace: *mut u64, fail: *mut u64) -> i64;
@@ -3162,7 +3170,7 @@ pub fn wasm_dispatch(h: &mut PluginHost, job: u64) -> Result<repr::PluginEvent, 
 
 /// Calls `wasm_host` of the Vesper library `nexus` (`vesper_nexus_wasm_host`).
 pub fn wasm_host(bytes: &[u8], capacity: u64) -> Result<PluginHost, u64> {
-    let mut result = [0u64; 47];
+    let mut result = [0u64; 48];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_host` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -3177,7 +3185,7 @@ pub fn wasm_host(bytes: &[u8], capacity: u64) -> Result<PluginHost, u64> {
 
 /// Calls `wasm_import_storage` of the Vesper library `nexus` (`vesper_nexus_wasm_import_storage`).
 pub fn wasm_import_storage(owner: &CoreInstance, shared: &mut CoreStore, name: &str, bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreInstance, u64> {
-    let mut result = [0u64; 48];
+    let mut result = [0u64; 49];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_import_storage` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -3240,7 +3248,7 @@ pub fn wasm_invoke_shared(instance: &mut CoreInstance, shared: &mut CoreStore, e
 
 /// Calls `wasm_job` of the Vesper library `nexus` (`vesper_nexus_wasm_job`).
 pub fn wasm_job(bytes: &[u8], args: &[u64], budget: u64, tenant: u64, quantum: u64) -> Result<PluginJob, u64> {
-    let mut result = [0u64; 72];
+    let mut result = [0u64; 73];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_job` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -3265,7 +3273,7 @@ pub fn wasm_kv(bytes: &[u8], export: &str, args: &[u64], budget: u64, low: u64, 
 
 /// Calls `wasm_link_core` of the Vesper library `nexus` (`vesper_nexus_wasm_link_core`).
 pub fn wasm_link_core(bytes: &[u8], name: &str, library: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreInstance, u64> {
-    let mut result = [0u64; 48];
+    let mut result = [0u64; 49];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_link_core` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -3278,9 +3286,24 @@ pub fn wasm_link_core(bytes: &[u8], name: &str, library: &[u8], mem: &mut [u8], 
     }
 }
 
+/// Calls `wasm_link_libraries` of the Vesper library `nexus` (`vesper_nexus_wasm_link_libraries`).
+pub fn wasm_link_libraries(bytes: &[u8], name: &str, library: &[u8], extra_name: &str, functions: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreInstance, u64> {
+    let mut result = [0u64; 49];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_link_libraries` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(name, |view_name| vesper_port_abi::with_slice(library, |view_library| vesper_port_abi::with_str(extra_name, |view_extra_name| vesper_port_abi::with_slice(functions, |view_functions| vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_link_libraries(result.as_mut_ptr(), view_bytes, view_name, view_library, view_extra_name, view_functions, view_mem, budget as i64, fail.as_mut_ptr()) }))))));
+    match fail[0] {
+        0 => Ok(unsafe { CoreInstance::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_link_libraries"),
+    }
+}
+
 /// Calls `wasm_open_core` of the Vesper library `nexus` (`vesper_nexus_wasm_open_core`).
 pub fn wasm_open_core(bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreInstance, u64> {
-    let mut result = [0u64; 48];
+    let mut result = [0u64; 49];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_open_core` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and
@@ -3295,7 +3318,7 @@ pub fn wasm_open_core(bytes: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreI
 
 /// Calls `wasm_open_kv` of the Vesper library `nexus` (`vesper_nexus_wasm_open_kv`).
 pub fn wasm_open_kv(bytes: &[u8]) -> Result<KvInstance, u64> {
-    let mut result = [0u64; 50];
+    let mut result = [0u64; 51];
     let mut fail = [0u64; 2];
     // SAFETY: `vesper_nexus_wasm_open_kv` has exactly this signature in the export ABI; every
     // pointer is a live, writable buffer of the size the ABI requires, and

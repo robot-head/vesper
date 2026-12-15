@@ -837,6 +837,7 @@ fn recursive_groups_match_by_member_position_and_external_type_identity() {
             &bytes,
             &mut Vec::new(),
             Some((LIBRARY, &other)),
+            None,
         );
         assert!(oracle.unwrap_err().downcast_ref::<Trap>().is_none());
         assert_eq!(actual.err(), Some(LINK_ERROR), "{replacement}");
@@ -1365,7 +1366,37 @@ fn script_binary(module: &str) -> Result<Vec<u8>, String> {
                 }
             }
         }
-        return wat::parse_str(text).map_err(|e| e.to_string());
+        let bytes = wat::parse_str(text).map_err(|e| e.to_string())?;
+        // wat can move a later import ahead of a tag definition while
+        // encoding. Check the original field order before using its binary.
+        const IMPORT: &str = "(import";
+        const IMPORT_KEYWORD: &str = "import";
+        const TAG: &str = "(tag";
+        const MODULE: &str = "(module";
+        const DEFINITION_KINDS: [&str; 5] = ["func", "table", "memory", "global", "tag"];
+        if text.contains(IMPORT) && text.contains(TAG) {
+            let fields = text
+                .trim()
+                .strip_prefix(MODULE)
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(text);
+            let mut defined = false;
+            for field in directives(fields) {
+                let keyword = field
+                    .trim_start()
+                    .split([' ', '\t', '\n', '\r', '(', ')'])
+                    .next()
+                    .unwrap();
+                if keyword == IMPORT_KEYWORD || field.contains(IMPORT) {
+                    if defined {
+                        return Err("import follows a definition".into());
+                    }
+                } else if DEFINITION_KINDS.contains(&keyword) {
+                    defined = true;
+                }
+            }
+        }
+        return Ok(bytes);
     }
     wat::parse_str(module).map_err(|e| e.to_string())
 }
@@ -1527,6 +1558,7 @@ fn instantiate_script(
     bytes: &[u8],
     memory: &mut Vec<u8>,
     provider: Option<(&str, &[u8])>,
+    secondary: Option<(&str, &[u8])>,
 ) -> (wasmtime::Result<Instance>, Result<CoreInstance, u64>) {
     let module = Module::new(engine, bytes).unwrap();
     memory.resize(image_size(text, &module), 0);
@@ -1538,11 +1570,17 @@ fn instantiate_script(
         linker.instance(&mut *store, name, source).unwrap();
         let required = image_size("", &exports);
         memory.resize(memory.len().max(required), 0);
-        (
-            linker.instantiate(store, &module),
-            wasm_link_core(bytes, name, library, memory, BUDGET),
-        )
+        let actual = if let Some((label, functions)) = secondary {
+            let aux = Module::new(engine, functions).unwrap();
+            let extra = Instance::new(&mut *store, &aux, &[]).unwrap();
+            linker.instance(&mut *store, label, extra).unwrap();
+            wasm_link_libraries(bytes, name, library, label, functions, memory, BUDGET)
+        } else {
+            wasm_link_core(bytes, name, library, memory, BUDGET)
+        };
+        (linker.instantiate(store, &module), actual)
     } else {
+        assert!(secondary.is_none());
         (
             Instance::new(store, &module, &[]),
             wasm_open_core(bytes, memory, BUDGET),
@@ -1575,6 +1613,16 @@ impl<'a> ScriptModule<'a> {
         isolate: bool,
         provider: Option<(&str, &[u8])>,
     ) -> Self {
+        Self::with_libraries(engine, text, isolate, provider, None)
+    }
+
+    fn with_libraries(
+        engine: &Engine,
+        text: &'a str,
+        isolate: bool,
+        provider: Option<(&str, &[u8])>,
+        secondary: Option<(&str, &[u8])>,
+    ) -> Self {
         const EXPORT: &str = "(func (export \"";
         let source = format!("({text}");
         let bytes = if source.starts_with(QUOTE) {
@@ -1584,8 +1632,15 @@ impl<'a> ScriptModule<'a> {
         };
         let mut store = Store::new(engine, ());
         let mut memory = Vec::new();
-        let (oracle, instance) =
-            instantiate_script(engine, &mut store, text, &bytes, &mut memory, provider);
+        let (oracle, instance) = instantiate_script(
+            engine,
+            &mut store,
+            text,
+            &bytes,
+            &mut memory,
+            provider,
+            secondary,
+        );
         let oracle = oracle.unwrap();
         let instance = instance.unwrap_or_else(|status| panic!("open failed {status}: {text}"));
         let mut isolated = HashMap::new();
@@ -2345,9 +2400,125 @@ fn guest_memory_exports_share_growth_limits_and_visible_bytes() {
             &bytes,
             &mut Vec::new(),
             Some((NAME, library)),
+            None,
         );
         assert!(oracle.is_err(), "{text}");
         assert_eq!(actual.err(), Some(LINK_ERROR), "{text}");
+    }
+}
+
+#[test]
+fn mutable_global_aliases_keep_provider_state_across_calls_and_traps() {
+    const LIBRARY: &str = "counter";
+    let provider = wat::parse_str(
+        r#"(module
+        (global $hidden (mut i32) (i32.const 7))
+        (global $value (export "value") (mut i32) (i32.const 5))
+        (export "also" (global $value))
+        (func (export "update") (param i32)
+          local.get 0 global.get $hidden i32.add global.set $value)
+        (func (export "read") (result i32) global.get $value))"#,
+    )
+    .unwrap();
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut guest = ScriptModule::linked(
+        &literals.engine,
+        r#"module
+          (import "counter" "value" (global $a (mut i32)))
+          (import "counter" "also" (global $b (mut i32)))
+          (import "counter" "value" (global $c (mut i32)))
+          (import "counter" "update" (func $update (param i32)))
+          (import "counter" "read" (func $read (result i32)))
+          (export "current" (global $c))
+          (global $private (mut i32) (i32.const 11))
+          (func (export "bump") global.get $b call $update)
+          (func (export "fail") i32.const 42 global.set $a unreachable)
+          (func (export "read") (result i32 i32 i32 i32 i32)
+             global.get $a global.get $b global.get $c call $read global.get $private))"#,
+        false,
+        Some((LIBRARY, &provider)),
+    );
+    for (kind, action) in [
+        (RETURN, r#"(get "current") (i32.const 5))"#),
+        (RETURN, r#"(invoke "bump"))"#),
+        (
+            RETURN,
+            r#"(invoke "read") (i32.const 12) (i32.const 12) (i32.const 12) (i32.const 12) (i32.const 11))"#,
+        ),
+        (TRAP, r#"(invoke "fail") "unreachable")"#),
+        (RETURN, r#"(get "current") (i32.const 42))"#),
+        (
+            RETURN,
+            r#"(invoke "read") (i32.const 42) (i32.const 42) (i32.const 42) (i32.const 42) (i32.const 11))"#,
+        ),
+    ] {
+        guest.action(&mut literals, kind, action);
+    }
+}
+
+#[test]
+fn independent_library_names_keep_aliases_and_private_calls_separate() {
+    const PRIMARY: &str = "first";
+    const EXTRA: &str = "second";
+    const CONSUMER: &str = r#"module
+        (type $t (func (param i32) (result i32)))
+        (import "second" "apply" (func $second (type $t)))
+        (import "first" "apply" (func $first (type $t)))
+        (import "second" "apply" (func $again (type $t)))
+        (table funcref (elem $first $again))
+        (func (export "run") (type $t)
+          local.get 0 call $second
+          i32.const 0 call_indirect (type $t)
+          i32.const 1 return_call_indirect (type $t)))"#;
+    let first = wat::parse_str(
+        r#"(module
+        (func (export "apply") (param i32) (result i32) (local i32)
+          local.get 0 i32.const 3 i32.mul local.tee 1))"#,
+    )
+    .unwrap();
+    let second = wat::parse_str(
+        r#"(module
+        (func $helper (param i32) (result i32) local.get 0 i32.const 2 i32.add)
+        (func (export "apply") (param i32) (result i32) (local i32)
+          local.get 0 local.tee 1 if (result i32)
+            local.get 1 call $helper
+          else
+            i32.const 11
+          end))"#,
+    )
+    .unwrap();
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut guest = ScriptModule::with_libraries(
+        &literals.engine,
+        CONSUMER,
+        false,
+        Some((PRIMARY, &first)),
+        Some((EXTRA, &second)),
+    );
+    for action in [
+        r#"(invoke "run" (i32.const 0)) (i32.const 35))"#,
+        r#"(invoke "run" (i32.const 4)) (i32.const 20))"#,
+    ] {
+        guest.action(&mut literals, RETURN, action);
+    }
+    let bytes = wat::parse_str(format!("({CONSUMER}")).unwrap();
+    let stateful = wat::parse_str(
+        r#"(module (global (mut i32) (i32.const 8))
+        (func (export "apply") (param i32) (result i32) global.get 0))"#,
+    )
+    .unwrap();
+    let mismatch = wat::parse_str(r#"(module (func (export "apply")))"#).unwrap();
+    for (label, functions) in [(PRIMARY, &second), (EXTRA, &stateful), (EXTRA, &mismatch)] {
+        assert_eq!(
+            wasm_link_libraries(&bytes, PRIMARY, &first, label, functions, &mut [], BUDGET).err(),
+            Some(LINK_ERROR)
+        );
     }
 }
 
@@ -2448,7 +2619,8 @@ fn default_array_initializers_retain_identity_and_length() {
 fn upstream_scalar_actions() {
     use std::{env, fs, path::PathBuf};
     // Script, modules, actions (including traps), invalid, malformed.
-    const FILES: [(&str, usize, usize, usize, usize); 102] = [
+    const FILES: [(&str, usize, usize, usize, usize); 103] = [
+        ("imports.wast", 68, 127, 1, 19),
         ("elem.wast", 77, 48, 28, 5),
         ("table.wast", 18, 5, 19, 3),
         ("bulk-memory/table-sub.wast", 1, 0, 2, 0),
@@ -2569,11 +2741,19 @@ fn upstream_scalar_actions() {
     let root = PathBuf::from(env::var_os("VESPER_WASM_SPEC_CORE").unwrap());
     // Both interpreters link the same immutable imports and print sinks.
     // The scripts exercise call signatures without asserting on stdout.
+    const PRINTS: &str = r#"
+          (func (export "print")) (func (export "print_i32") (param i32))
+          (func (export "print_i64") (param i64))
+          (func (export "print_f32") (param f32))
+          (func (export "print_f64") (param f64))
+          (func (export "print_i32_f32") (param i32 f32))
+          (func (export "print_f64_f64") (param f64 f64))"#;
+    let prints = wat::parse_str(format!("(module {PRINTS})")).unwrap();
     let spectest = |memory: &str| {
         wat::parse_str(format!(
-            r#"(module {memory}
-          (func (export "print")) (func (export "print_i32") (param i32))
-          (func (export "print_i32_f32") (param i32 f32))
+            r#"(module {memory} {PRINTS}
+          (global (export "global_f32") f32 (f32.const 666.6))
+          (global (export "global_f64") f64 (f64.const 666.6))
           (global (export "global_i32") i32 (i32.const 666))
           (global (export "global_i64") i64 (i64.const 666)))"#,
         ))
@@ -2614,17 +2794,22 @@ fn upstream_scalar_actions() {
                 .unwrap();
             let (kind, rest) = head.split_at(split);
             let rest = rest.trim_start();
-            let library = if text.contains(SPECTEST_TABLE) {
+            let registered_library = providers.iter().find_map(|(&name, bytes)| {
+                text.contains(&format!("(import \"{name}\""))
+                    .then_some((name, bytes.as_slice()))
+            });
+            let extra = (registered_library.is_some() && text.contains(SPECTEST_IMPORT))
+                .then_some((SPECTEST, prints.as_slice()));
+            let library = if registered_library.is_some() {
+                registered_library
+            } else if text.contains(SPECTEST_TABLE) {
                 Some((SPECTEST, table.as_slice()))
             } else if text.contains(SPECTEST_MEMORY) {
                 Some((SPECTEST, with_memory.as_slice()))
             } else if text.contains(SPECTEST_IMPORT) {
                 Some((SPECTEST, functions.as_slice()))
             } else {
-                providers.iter().find_map(|(&name, bytes)| {
-                    text.contains(&format!("(import \"{name}\""))
-                        .then_some((name, bytes.as_slice()))
-                })
+                None
             };
             match kind {
                 MODULE => {
@@ -2694,7 +2879,13 @@ fn upstream_scalar_actions() {
                     instances.insert(
                         name,
                         importer.unwrap_or_else(|| {
-                            ScriptModule::linked(&literals.engine, text, isolate, library)
+                            ScriptModule::with_libraries(
+                                &literals.engine,
+                                text,
+                                isolate,
+                                library,
+                                extra,
+                            )
                         }),
                     );
                     counts.0 += 1;
@@ -2732,14 +2923,20 @@ fn upstream_scalar_actions() {
                     assert_eq!(wasm_validate_core(&bytes), OK, "{text}");
                     let guest = Module::new(&literals.engine, &bytes).unwrap();
                     let name = guest.imports().next().unwrap().module();
-                    let owner = &instances[registered[name]];
+                    let owner = library.or_else(|| {
+                        registered
+                            .get(name)
+                            .map(|id| (name, instances[id].bytes.as_slice()))
+                    });
+                    assert!(owner.is_some(), "{text}");
                     let (oracle, actual) = instantiate_script(
                         &literals.engine,
                         &mut Store::new(&literals.engine, ()),
                         module,
                         &bytes,
                         &mut Vec::new(),
-                        Some((name, &owner.bytes)),
+                        owner,
+                        extra,
                     );
                     assert!(
                         oracle.unwrap_err().downcast_ref::<Trap>().is_none(),
@@ -2770,6 +2967,7 @@ fn upstream_scalar_actions() {
                         &bytes,
                         &mut Vec::new(),
                         library,
+                        extra,
                     );
                     assert_eq!(
                         oracle.unwrap_err().downcast_ref::<Trap>(),
