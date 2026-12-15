@@ -1,5 +1,9 @@
 # Manuscript publication checks
 
+## Chapter 1 response destinations (#7802)
+
+**Owner review requested** for the matrix, tracker and validation changes. Lean 4.35 checked `ArenaDestinations.lean` against the CLI431 session extraction. Focused kernel replay passed both batches (128 and 83 roots) including all five new roots and their required dependencies. Repeat through `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The proof relates allocation in the executable and fuel computations for any initial builder with the stated headroom, including capacity and pending-parameter invariants. It leaves branch selection and scheduler execution open.
+
 ## Chapter 1 instruction result publication (#7802)
 
 **Owner review requested** for the tracker and validation changes. The CLI431 resume extraction and controls passed in 41.8s. They check rejection of unplaced fields, cache-only replay, ordinary SSA assignment and a destination without a field home. A temporary export of `body::emit_body_words` in the scalar emitter library forced 1,717 functions on x86-64. Repeat the integrated controls with `aspect manuscript chapter-one -- WASMTIME CLI LEAN TYPST VESPER`. The control cases alone do not prove general publication or native correspondence.
