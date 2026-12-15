@@ -1,7 +1,9 @@
 // Sequential bidirectional gRPC calls on one HTTP/2 connection. The I/O
 // owner supplies authenticated TLS plaintext (ALPN h2). All HTTP/2,
 // HPACK and message boundaries are independent of TCP read boundaries.
-use @vesper/beacon-arrow::{otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_status};
+use @vesper/beacon-arrow::{
+    otap_frame_header_encode, otap_frame_header_parse, otap_pb_scan_batch, otap_pb_scan_status
+};
 use @vesper/beacon-arrow::transport::{FRAME_HEADER_BYTES, FRAME_COMPRESSED, FLAG_COMPRESSED};
 use @vesper/flux-compression::CompressionError;
 use @vesper/flux-compression::gzip::{gzip_decode, gzip_encode};
@@ -113,8 +115,13 @@ pub const OVER_LIMIT: u64 = 6;
 pub const PEER_RESET: u64 = 7;
 pub const WAIT_CREDIT: u64 = 8;
 pub const RECONNECT: u64 = 9;
+pub const WAIT_STATUS: u64 = 10;
+pub const DUPLICATE_BATCH: u64 = 11;
+pub const UNEXPECTED_STATUS: u64 = 12;
+pub const STREAM_CLOSED: u64 = 13;
 
 pub struct Call {
+    pending: ChunkSeq[u64],
     outbound: u64,
     inbound: u64,
     accepts: u64,
@@ -161,6 +168,7 @@ pub fn call_new(max_message: u64) -> Call {
     append_http2_frame_header(inout control, 0, ZERO_TABLE_DISABLE_PUSH.len(), SETTINGS, 0);
     control.extend(in ZERO_TABLE_DISABLE_PUSH.as_bytes());
     Call {
+        pending: ChunkSeq::new[u64](),
         outbound: IDENTITY,
         inbound: IDENTITY,
         accepts: 0,
@@ -304,6 +312,7 @@ pub fn call_reopen(
         route,
         outbound,
         inbound,
+        pending,
         accepts,
         last_stream
     }: Call
@@ -340,6 +349,7 @@ pub fn call_reopen(
     c.response = false;
     c.reply_started = false;
     c.route.clear();
+    c.pending.clear();
     c.outbound = IDENTITY;
     c.inbound = IDENTITY;
     c.accepts = 0;
@@ -386,6 +396,96 @@ pub fn call_send(
     c.offset = 0;
     c.half_closed = last;
     OK
+}
+
+// Register only successfully queued batches, using the ID on the wire.
+pub fn call_batch(inout c: Call, in bytes: Slice[u8], window: u64) -> u64 {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+        return BAD_STATE;
+    }
+    let limit = if window == 0 { 1 } else { window };
+    if c.pending.len() >= limit {
+        return WAIT_STATUS;
+    }
+    if bytes.len() > c.max_message {
+        return OVER_LIMIT;
+    }
+    let mut id: u64 = 0;
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    let mut count: u64 = 0;
+    let mut ranges = ChunkSeq::new[u64]();
+    if otap_pb_scan_batch(
+        in bytes,
+        inout id,
+        inout start,
+        inout end,
+        inout ranges[0..0],
+        inout count
+    )
+        != OK
+    {
+        return BAD_MESSAGE;
+    }
+    for prior in c.pending.as_slice() {
+        if prior == id {
+            return DUPLICATE_BATCH;
+        }
+    }
+    let result = call_send(inout c, in bytes, false);
+    if result == OK {
+        c.pending.push(id);
+    }
+    result
+}
+
+// End the request without sending an extra protobuf message.
+pub fn call_half_close(
+    inout c.{server, started, half_closed, error, status, offset, unsent, control, reader}: Call
+) -> u64 {
+    if c.server || !c.started || c.half_closed || c.error != OK || c.status != UNSET {
+        return BAD_STATE;
+    }
+    if c.offset == c.unsent.len() {
+        append_http2_frame_header(
+            inout c.control,
+            c.reader.stream_id,
+            0,
+            HTTP2_DATA_FRAME,
+            HTTP2_END_STREAM
+        );
+    }
+    c.half_closed = true;
+    OK
+}
+
+pub fn call_ack(inout c: Call, inout id: u64, inout code: u64) -> u64 {
+    if c.server || !c.started {
+        return BAD_STATE;
+    }
+    if !call_next(inout c) {
+        if c.error != OK {
+            return c.error;
+        }
+        return if c.status == UNSET {
+            WAIT_STATUS
+        } else {
+            STREAM_CLOSED
+        };
+    }
+    if !call_status(in c, inout id, inout code) {
+        return BAD_MESSAGE;
+    }
+    for i in 0..c.pending.len() {
+        if c.pending.try_get(i) == Option::Some(id) {
+            let last = c.pending.pop().unwrap_or(id);
+            if i < c.pending.len() {
+                let _ = c.pending.try_set(i, last);
+            }
+            return OK;
+        }
+    }
+    UNEXPECTED_STATUS
 }
 
 // Drain control traffic even with both DATA windows closed. SETTINGS
