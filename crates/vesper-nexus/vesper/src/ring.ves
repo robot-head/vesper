@@ -1,6 +1,9 @@
-// The host owns the fixed image so the producer and filter access the
-// same payload. Only the slot metadata and guest instances live here.
-use self::{FilterRing, RingLease, GRANT_BYTES, CoreInstance, FilterMetrics, WasmRun, wasm_invoke};
+// The caller can supply the fixed image or let TenantRings keep a
+// private image for each tenant. Both paths run the filter in place.
+use self::{
+    FilterRing, RingLease, GRANT_BYTES, CoreInstance, FilterMetrics, WasmRun, wasm_invoke,
+    wasm_filter_ring, wasm_add_filter, PAGE_BYTES
+};
 use self::binary::{I32, CONFIG, LINK_ERROR, TENANT_BUSY, BOUNDS};
 use self::module::{function_at, lookup};
 use self::ops::{memory, STORE32, STORE64};
@@ -8,7 +11,7 @@ use self::schedule::{MAX_JOBS};
 
 const RING_FULL: u64 = 30;
 const FOREIGN_LEASE: u64 = 31;
-const UNKNOWN_TENANT: u64 = 32;
+pub const UNKNOWN_TENANT: u64 = 32;
 const UNALIGNED_INPUT: u64 = 33;
 const FILTER_CONTRACT: u64 = 34;
 const FILTER_EXPORT: Str = "filter";
@@ -33,6 +36,78 @@ pub struct Filter {
     stats: FilterMetrics,
     args: ChunkSeq[u64],
     results: ChunkSeq[u64]
+}
+
+pub struct TenantImage {
+    tenant: u64,
+    ring: FilterRing,
+    memory: ChunkSeq[u8]
+}
+
+pub fn tenant_index(in images: Slice[TenantImage], tenant: u64) -> u64 {
+    for i in 0..images.len() {
+        if let Option::Some(image) = images.try_get(i) {
+            if image.tenant == tenant {
+                return i;
+            }
+        }
+    }
+    images.len()
+}
+
+pub fn add_private(
+    inout images: ChunkSeq[TenantImage],
+    issuer: u64,
+    tenant: u64,
+    slots: u64,
+    slot_bytes: u64,
+    in bytes: Slice[u8],
+    budget: u64
+) -> u64 eff [Fail[u64]] {
+    if tenant_index(in images.as_slice(), tenant) < images.len() {
+        return Fail::raise(TENANT_BUSY);
+    }
+    if images.len() >= MAX_JOBS {
+        return Fail::raise(CONFIG);
+    }
+    let mut ring = wasm_filter_ring(issuer, slots, slot_bytes, false);
+    let mut remaining = MAX_JOBS *% PAGE_BYTES;
+    for i in 0..images.len() {
+        if let Option::Some(image) = images.try_get(i) {
+            remaining = remaining -% image.memory.len();
+        }
+    }
+    if ring.image_size > remaining {
+        return Fail::raise(CONFIG);
+    }
+    let mut memory = ChunkSeq::with_capacity[u8](ring.image_size);
+    for i in 0..ring.image_size {
+        memory.push(0);
+    }
+    let _ = wasm_add_filter(inout ring, tenant, in bytes, inout memory.as_slice_mut(), budget);
+    // Install only after decoding, startup and export checks succeed.
+    let image = TenantImage { tenant, ring, memory };
+    images.push(sink image);
+    images.len()
+}
+
+pub fn private_range(
+    in image: TenantImage,
+    lease: RingLease,
+    grant: bool,
+    length: u64
+) -> u64 eff [Fail[u64]] {
+    verify_slot(in image.ring, image.tenant, lease);
+    if grant {
+        if length != GRANT_BYTES {
+            return Fail::raise(BOUNDS);
+        }
+        return lease.payload -% GRANT_BYTES;
+    }
+    if length > lease.capacity {
+        return Fail::raise(BOUNDS);
+    }
+    lease.payload
 }
 
 fn position(in h: FilterRing, tenant: u64) -> u64 {

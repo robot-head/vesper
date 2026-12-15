@@ -19,6 +19,12 @@
 //! call `wasm_apply_filter` and release the slot. A host-side error returns
 //! `Err` before publication. Guest traps and invalid returned lengths
 //! update metrics and return a `WasmRun` with a nonzero status.
+//! `wasm_tenant_rings` owns a private image per tenant under one unique
+//! issuer. Use `wasm_tenant_write` to copy records into the leased slot
+//! and `wasm_tenant_apply` to run the filter there. `wasm_tenant_read`
+//! copies either a payload prefix or the complete 24-byte grant.
+//! `wasm_tenant_remove` revokes and counts outstanding leases before
+//! dropping the image and filter. Serials stay unique across removals.
 //! Unsupported encodings and invalid bodies fail before guest execution.
 //! The status and fuel counter are available after a trap.
 //! Exception handlers unwind ordinary calls and preserve payloads across
@@ -127,7 +133,7 @@
 //! store. Each call has its own fuel and message budget. Guest traps and
 //! invalid lifted results poison the instance.
 pub use crate::binding::{
-    CoreInstance, CoreStore, FilterRing, KvInstance, PluginHost, PluginJob,
+    CoreInstance, CoreStore, FilterRing, KvInstance, PluginHost, PluginJob, TenantRings,
     repr::{
         BatchState, BlobSlot, FilterMetrics, JournalRun, KvRun, PluginCall, PluginEvent,
         PluginRejection, PluginRequest, PluginState, RingLease, ScheduleResult, WasmRun,
@@ -140,8 +146,10 @@ pub use crate::binding::{
     wasm_link_libraries, wasm_open_core, wasm_open_kv, wasm_play_journal, wasm_plugin, wasm_poll,
     wasm_progress, wasm_read_global, wasm_read_member, wasm_record_journal,
     wasm_register_component, wasm_release_slot, wasm_replay, wasm_schedule, wasm_share_memory,
-    wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_validate_core,
-    wasm_values,
+    wasm_share_table, wasm_start_kv, wasm_state, wasm_take_rejections, wasm_tenant_add,
+    wasm_tenant_apply, wasm_tenant_free, wasm_tenant_id, wasm_tenant_lease, wasm_tenant_metrics,
+    wasm_tenant_read, wasm_tenant_release, wasm_tenant_remove, wasm_tenant_rings,
+    wasm_tenant_write, wasm_validate_core, wasm_values,
 };
 
 /// Blob host operations that can report table rejections.

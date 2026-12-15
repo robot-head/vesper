@@ -344,6 +344,29 @@ fn two_tenants_transform_records_in_place() {
     assert_eq!(b.ring().leaked_leases(), 0);
 }
 
+// With both features enabled the Rust ring uses Wasmi. Keep an independent
+// Wasmtime execution for comparing exact fuel in that configuration.
+#[cfg(all(
+    feature = "ring-host",
+    feature = "component-host",
+    not(target_arch = "wasm32")
+))]
+fn wasmtime_filter_cost(bytes: &[u8], image: &[u8], budget: u64) -> u64 {
+    use wasmtime::{Config, Engine, Instance, Memory, MemoryType, Module, Store};
+    let engine = Engine::new(Config::new().consume_fuel(true)).unwrap();
+    let mut store = Store::new(&engine, ());
+    let memory = Memory::new(&mut store, MemoryType::new(1, None).unwrap()).unwrap();
+    memory.write(&mut store, 0, image).unwrap();
+    let module = Module::new(&engine, bytes).unwrap();
+    let instance = Instance::new(&mut store, &module, &[memory.into()]).unwrap();
+    let filter = instance
+        .get_typed_func::<u32, u32>(&mut store, FILTER_EXPORT)
+        .unwrap();
+    store.set_fuel(budget).unwrap();
+    filter.call(&mut store, 0).unwrap();
+    budget - store.get_fuel().unwrap()
+}
+
 #[test]
 fn binary_and_text_filters_transform_the_same_records() {
     const FILTER_BUDGET: u64 = 1_000_000;
@@ -381,16 +404,21 @@ fn binary_and_text_filters_transform_the_same_records() {
                 image[LENGTH].copy_from_slice(&n.to_le_bytes());
                 let payload = GRANT_BYTES as usize..(GRANT_BYTES + n) as usize;
                 fill(&mut image[payload.clone()], &[(tenant, value)]);
+                #[cfg(all(feature = "ring-host", feature = "component-host"))]
+                let expected_cost = wasmtime_filter_cost(&binary, &image, FILTER_BUDGET);
                 let result = wasm_core(&binary, FILTER_EXPORT, &[0], &mut image, FILTER_BUDGET);
                 assert_eq!(result.status, OK);
                 assert_eq!(result.value, u64::from(written));
                 assert_eq!(&image[payload], broker.payload(&lease, written).unwrap());
-                if cfg!(feature = "component-host") {
-                    assert_eq!(
-                        result.consumed,
-                        broker.metrics(tenant).unwrap().fuel_consumed - prior
-                    );
+                let cost = broker.metrics(tenant).unwrap().fuel_consumed - prior;
+                if cfg!(feature = "ring-host") {
+                    assert!((1..=FILTER_BUDGET).contains(&cost));
+                    assert!((1..=FILTER_BUDGET).contains(&result.consumed));
+                } else {
+                    assert_eq!(result.consumed, cost);
                 }
+                #[cfg(all(feature = "ring-host", feature = "component-host"))]
+                assert_eq!(result.consumed, expected_cost);
             }
         }
         broker.release(lease).unwrap();
