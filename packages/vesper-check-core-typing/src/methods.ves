@@ -1092,7 +1092,16 @@ fn source_overlaps_receiver(
 pub fn view_base(in ck: Ck, e: u32) -> u32 {
     let ex = ck.ex(e);
     if ex.kind == E_INDEX && ex.y != 0 {
-        return ex.x;
+        // Reborrowing a slice retains its original place for loan checks.
+        let mut base = ex.x;
+        for _ in 0..ck.exs.len() {
+            let inner = ck.ex(base);
+            if inner.kind != E_INDEX || inner.y == 0 {
+                return base;
+            }
+            base = inner.x;
+        }
+        return NONE32;
     }
     if ex.kind != E_CALL || ex.n != 0 {
         return NONE32;
@@ -1511,7 +1520,17 @@ fn wide_type(inout ck: Ck, op: SeqOp) -> u32 {
 fn slice_view(inout ck: Ck, base: u32, lo: u32, hi: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
-    let base_ty = peek_type(inout ck, base);
+    let parent = ck.ex(base);
+    let nested = lo != NONE32 && parent.kind == E_INDEX && parent.y != 0;
+    // Type the intermediate slice and both of its bounds before using it.
+    let base_ty = if nested {
+        expr_lent(inout ck, base)
+    } else {
+        peek_type(inout ck, base)
+    };
+    if ck.skip {
+        return hole;
+    }
     let whole_ok = lo != NONE32 || is_seq(in ck, base_ty);
     if lo != NONE32 && base_ty == hole && is_place(in ck, base) {
         // A view of a value of no type (`Checker::slice_view`): the base is
@@ -1524,7 +1543,12 @@ fn slice_view(inout ck: Ck, base: u32, lo: u32, hi: u32) -> u32 {
         drop_unchecked_expr(inout ck, hi);
         return hole;
     }
-    if !whole_ok || !is_seq_or_slice(in ck, base_ty) || !is_place(in ck, base) {
+    let placed = if nested {
+        view_place(in ck, base)
+    } else {
+        is_place(in ck, base)
+    };
+    if !whole_ok || !is_seq_or_slice(in ck, base_ty) || !placed {
         ck.skip = true;
         return hole;
     }
@@ -1537,7 +1561,9 @@ fn slice_view(inout ck: Ck, base: u32, lo: u32, hi: u32) -> u32 {
             return hole;
         }
     }
-    record(inout ck, base, base_ty);
+    if !nested {
+        record(inout ck, base, base_ty);
+    }
     slice_of(inout ck, elem_ty)
 }
 
