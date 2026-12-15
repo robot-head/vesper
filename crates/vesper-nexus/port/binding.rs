@@ -2674,6 +2674,7 @@ unsafe extern "C" {
     fn vesper_nexus_wasm_invoke(result: *mut u64, instance: *mut u64, export: *mut u64, args: *mut u64, mem: *mut u64, budget: i64, results: *mut u64) -> i64;
     fn vesper_nexus_wasm_job(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, quantum: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_kv(result: *mut u64, bytes: *mut u64, export: *mut u64, args: *mut u64, budget: i64, low: i64, high: i64, messages: *mut u64) -> i64;
+    fn vesper_nexus_wasm_link_core(result: *mut u64, bytes: *mut u64, name: *mut u64, library: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_open_core(result: *mut u64, bytes: *mut u64, mem: *mut u64, budget: i64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_play_journal(result: *mut u64, h: *mut u64, source: *mut u64, trace: *mut u64, fail: *mut u64) -> i64;
     fn vesper_nexus_wasm_plugin(result: *mut u64, bytes: *mut u64, args: *mut u64, budget: i64, tenant: i64, slots: *mut u64, tickets: *mut u64) -> i64;
@@ -2895,6 +2896,21 @@ pub fn wasm_kv(bytes: &[u8], export: &str, args: &[u64], budget: u64, low: u64, 
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(export, |view_export| vesper_port_abi::with_slice(args, |view_args| vesper_port_abi::with_slice_mut(messages, |view_messages| unsafe { vesper_nexus_wasm_kv(result.as_mut_ptr(), view_bytes, view_export, view_args, budget as i64, low as i64, high as i64, view_messages) }))));
     vesper_port_abi::mirror_from_words::<repr::KvRun>(&result[0..])
+}
+
+/// Calls `wasm_link_core` of the Vesper library `nexus` (`vesper_nexus_wasm_link_core`).
+pub fn wasm_link_core(bytes: &[u8], name: &str, library: &[u8], mem: &mut [u8], budget: u64) -> Result<CoreInstance, u64> {
+    let mut result = [0u64; 33];
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_nexus_wasm_link_core` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_str(name, |view_name| vesper_port_abi::with_slice(library, |view_library| vesper_port_abi::with_slice_mut(mem, |view_mem| unsafe { vesper_nexus_wasm_link_core(result.as_mut_ptr(), view_bytes, view_name, view_library, view_mem, budget as i64, fail.as_mut_ptr()) }))));
+    match fail[0] {
+        0 => Ok(unsafe { CoreInstance::from_words(&result[0..]) }),
+        1 => Err(<u64 as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_nexus_wasm_link_core"),
+    }
 }
 
 /// Calls `wasm_open_core` of the Vesper library `nexus` (`vesper_nexus_wasm_open_core`).

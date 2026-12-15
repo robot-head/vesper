@@ -3,8 +3,9 @@
 //! The entry and internal functions accept integer and floating-point
 //! arguments and results encoded as raw bits. For reference types zero
 //! denotes null. Nonzero externrefs are opaque host identifiers. A
-//! non-null funcref result is the function index plus one. Only null
-//! funcrefs may enter through host arguments.
+//! non-null funcref result is the function index plus one. Array
+//! references are opaque to the host. Only null arrayrefs and funcrefs
+//! may enter through host arguments.
 //! Use `wasm_core` for zero or one result. Use `wasm_values` with an exact
 //! result slice for any arity. On success, the slice receives the results
 //! in declaration order and `value` reports the number written. A trap
@@ -22,6 +23,10 @@
 //! preserves writes to memory, globals and tables and allows further
 //! calls. Indirect calls distinguish out-of-bounds table indices, null
 //! elements and mismatched signatures.
+//!
+//! `wasm_link_core` additionally resolves the importing module's functions
+//! against one named, stateless Wasm library. Both modules are validated
+//! before startup. Calls into the library use the guest's fuel and stack.
 //!
 //! `wasm_plugin` accepts a binary component of the plugin WIT world and
 //! the two canonical run arguments. The host supplies separate slot and
@@ -74,9 +79,9 @@ pub use crate::binding::{
         PluginState, ScheduleResult, WasmRun,
     },
     wasm_admit, wasm_call, wasm_cancel, wasm_core, wasm_destroy, wasm_dispatch, wasm_host,
-    wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_open_core, wasm_play_journal,
-    wasm_plugin, wasm_poll, wasm_progress, wasm_record_journal, wasm_replay, wasm_schedule,
-    wasm_state, wasm_values,
+    wasm_instantiate, wasm_invoke, wasm_job, wasm_kv, wasm_link_core, wasm_open_core,
+    wasm_play_journal, wasm_plugin, wasm_poll, wasm_progress, wasm_record_journal, wasm_replay,
+    wasm_schedule, wasm_state, wasm_values,
 };
 
 impl BlobSlot {

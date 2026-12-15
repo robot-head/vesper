@@ -4,10 +4,12 @@
 use self::{PAGE_BYTES};
 use self::binary::{
     Cursor, I32, EMPTY, CUSTOM, CORE, INVALID, LINK_ERROR, MAX_IMPORTS, read, index, span, header,
-    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF
+    require, named, custom, read_name, leb, WORD_BITS, BOUNDS, scalar, reference, FUNCREF, ARRAYREF
 };
 use self::host::{parameter, parameters, result_type, SHARED_MEMORY};
-use self::ops::{CONST32, END, constant, constant_type, REF_NULL, REF_FUNC};
+use self::ops::{
+    CONST32, END, constant, constant_type, REF_NULL, REF_FUNC, GC_PREFIX, ARRAY_NEW_DEFAULT
+};
 
 const TYPES: u8 = 1;
 const IMPORTS: u8 = 2;
@@ -39,6 +41,8 @@ const MAX_GLOBALS: u64 = 4096;
 const MUTABLE: u8 = 1;
 const FUNCTION: u8 = 96;
 const CONTINUATION: u8 = 0x5d;
+const ARRAY: u8 = 0x5e;
+const MAX_ARRAY_LENGTH: u64 = 65536;
 const REF: u8 = 0x64;
 const NULLABLE_REF_TYPE: u8 = 0x63;
 const DECLARATIVE: u64 = 3;
@@ -55,6 +59,7 @@ pub const PRODUCER_REF: u8 = 3;
 pub const YIELD_PAIR: u8 = 4;
 pub const CONT_TYPE: u8 = 5;
 pub const MULTI_RESULT: u8 = 6;
+pub const ARRAY_TYPE: u8 = 7;
 const FUNCTION_IMPORT: u8 = 0;
 const TABLE_EXPORT: u8 = 1;
 const MEMORY_IMPORT: u8 = 2;
@@ -63,7 +68,7 @@ const MAX_TYPES: u64 = 128;
 const MAX_LOCALS: u64 = 4096;
 const MAX_FUNCTIONS: u64 = 1024;
 const MAX_EXPORTS: u64 = 1024;
-const MAX_MODULE_LOCALS: u64 = 131072;
+pub const MAX_MODULE_LOCALS: u64 = 131072;
 const MAX_PAGES: u64 = 65536;
 const RING_MODULE: Str = "nexus";
 const RING_MEMORY: Str = "ring";
@@ -119,6 +124,7 @@ fn read_element(
     inout c: Cursor,
     expressions: bool,
     kind: u8,
+    in types: Slice[Signature],
     imports: u64,
     inout declared: ChunkSeq[bool]
 ) -> u64 eff [Fail[u64]] {
@@ -130,6 +136,19 @@ fn read_element(
     let value = if op == REF_NULL {
         require(read(in bytes, inout c) == kind);
         0
+    } else if op == CONST32 {
+        // Default arrays in element expressions have no observable payload
+        // in this profile. Their initializer offset identifies the allocation
+        // across repeated table.init calls. The low word stores array.len.
+        require(kind == ARRAYREF);
+        let identity = wrapping_shl_u64(c.pos, wrapping_u32(WORD_BITS));
+        let n = leb(in bytes, inout c, WORD_BITS, true);
+        require(n <= MAX_ARRAY_LENGTH);
+        require(
+            read(in bytes, inout c) == GC_PREFIX && index(in bytes, inout c) == ARRAY_NEW_DEFAULT
+        );
+        require(type_at(in types, index(in bytes, inout c)).result == ARRAY_TYPE);
+        identity | n
     } else {
         require(op == REF_FUNC && kind == FUNCREF);
         let slot = index(in bytes, inout c);
@@ -195,13 +214,18 @@ fn signature(
     in types: Slice[Signature]
 ) -> Signature eff [Fail[u64]] {
     let form = read(in bytes, inout c);
-    if form == CONTINUATION {
-        let target = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
-        require(target.arity == 0 && target.result == I32);
+    if form == CONTINUATION || form == ARRAY {
+        if form == CONTINUATION {
+            let target = type_at(in types, leb(in bytes, inout c, TYPE_INDEX_BITS, true));
+            require(target.arity == 0 && target.result == I32);
+        } else {
+            let _ = valtype(in bytes, inout c);
+            require(read(in bytes, inout c) <= MUTABLE);
+        }
         return Signature {
             canonical: types.len(),
             params: 0,
-            result: CONT_TYPE,
+            result: if form == ARRAY { ARRAY_TYPE } else { CONT_TYPE },
             arity: 0,
             returns: Cursor { pos: 0, end: 0 }
         };
@@ -232,21 +256,25 @@ fn signature(
     };
     // call_indirect compares structural signatures, including duplicate
     // type declarations with different type indices.
-    let mut canonical = types.len();
-    let args = Cursor { pos: params, end: params +% arity };
+    let canonical = types.len();
+    let mut sig = Signature { canonical, params, result, arity, returns };
     for i in 0..types.len() {
         let prior = type_at(in types, i);
-        let prior_args = Cursor { pos: prior.params, end: prior.params +% prior.arity };
-        if prior.result == result
-            && prior.arity == arity
-            && same(in bytes, prior.returns, returns)
-            && same(in bytes, prior_args, args)
-        {
-            canonical = prior.canonical;
+        if matches_signature(in bytes, sig, prior) {
+            sig.canonical = prior.canonical;
             break;
         }
     }
-    Signature { canonical, params, result, arity, returns }
+    sig
+}
+
+fn matches_signature(in bytes: Slice[u8], a: Signature, b: Signature) -> bool {
+    let left = Cursor { pos: a.params, end: a.params +% a.arity };
+    let right = Cursor { pos: b.params, end: b.params +% b.arity };
+    a.result == b.result
+        && a.arity == b.arity
+        && same(in bytes, a.returns, b.returns)
+        && same(in bytes, left, right)
 }
 
 pub fn function_at(in module: Module, n: u64) -> Function eff [Fail[u64]] {
@@ -382,6 +410,30 @@ pub fn read_module(
     namespace: Cursor,
     in links: Slice[Link]
 ) -> Module eff [Fail[u64]] {
+    let empty = ChunkSeq::new[Function]();
+    let mut aliases = ChunkSeq::new[u64]();
+    read_linked(
+        in bytes,
+        range,
+        memory_size,
+        namespace,
+        in links,
+        in empty.as_slice(),
+        inout aliases
+    )
+}
+
+// A resolved guest import occupies a real function index. Its signature
+// belongs to this module, while its code and locals come from the provider.
+pub fn read_linked(
+    in bytes: Slice[u8],
+    range: Cursor,
+    memory_size: u64,
+    namespace: Cursor,
+    in links: Slice[Link],
+    in provider: Slice[Function],
+    inout aliases: ChunkSeq[u64]
+) -> Module eff [Fail[u64]] {
     let mut file = range;
     header(in bytes, inout file, CORE);
     let mut types = ChunkSeq::new[Signature]();
@@ -447,6 +499,21 @@ pub fn read_module(
                     }
                     let symbol = find(in bytes, in links, field);
                     let t = type_at(in types.as_slice(), index(in bytes, inout section));
+                    if provider.len() > 0 {
+                        let mut f = match provider.try_get(symbol) {
+                            Option::Some(func) => func,
+                            Option::None => return Fail::raise(LINK_ERROR),
+                        };
+                        if !matches_signature(in bytes, t, f.signature) {
+                            return Fail::raise(LINK_ERROR);
+                        }
+                        f.signature = t;
+                        declared.push(false);
+                        aliases.push(symbol);
+                        declarations.push(t);
+                        functions.push(f);
+                        continue;
+                    }
                     if symbol == SHARED_MEMORY
                         || t.arity != parameters(symbol)
                         || t.result != result_type(symbol)
@@ -460,6 +527,9 @@ pub fn read_module(
                     }
                     imports.push(symbol);
                 } else if kind == MEMORY_IMPORT {
+                    if provider.len() > 0 {
+                        return Fail::raise(LINK_ERROR);
+                    }
                     shared_memory = same(in bytes, module, namespace);
                     let linked = if shared_memory {
                         find(in bytes, in links, field) == SHARED_MEMORY
@@ -481,7 +551,9 @@ pub fn read_module(
             require(count <= MAX_FUNCTIONS);
             for i in 0..count {
                 let sig = type_at(in types.as_slice(), index(in bytes, inout section));
-                require(sig.result != CONT_TYPE && sig.result != YIELD_PAIR);
+                require(
+                    sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != YIELD_PAIR
+                );
                 declarations.push(sig);
                 declared.push(false);
             }
@@ -612,6 +684,7 @@ pub fn read_module(
                         inout section,
                         expressions,
                         kind,
+                        in types.as_slice(),
                         imports.len(),
                         inout declared
                     );
@@ -627,9 +700,9 @@ pub fn read_module(
             counted = true;
             data_count = count;
         } else if id == CODE {
-            require(count == declarations.len());
+            require(count +% aliases.len() == declarations.len());
             for i in 0..count {
-                let sig = type_at(in declarations.as_slice(), i);
+                let sig = type_at(in declarations.as_slice(), aliases.len() +% i);
                 functions.push(definition(
                     in bytes,
                     inout section,

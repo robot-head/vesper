@@ -2,11 +2,13 @@
 // branch records its destination and stack height, including forward
 // branches whose matching end is only known later in the pass.
 use self::binary::{
-    Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF
+    Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
+    ARRAYREF
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, PRODUCER_REF,
-    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, same, table_at, valtype
+    YIELD_PAIR, TYPE_INDEX_BITS, CONT_TYPE, same, table_at, valtype, MAX_MODULE_LOCALS, NO_START,
+    ARRAY_TYPE
 };
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
@@ -17,7 +19,7 @@ use self::ops::{
     GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment, binary_type, REF_FUNC,
     CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES,
     VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
-    TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP
+    TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN
 };
 
 const UNKNOWN: u8 = 0;
@@ -149,6 +151,66 @@ pub fn validate(in bytes: Slice[u8], in module: Module) -> Program eff [Fail[u64
     Program { code, starts }
 }
 
+// The provider owns no instance state. Keep its validated code at the
+// beginning so internal control-flow offsets remain valid. Private functions
+// are appended only after validation of all consumer indices.
+pub fn link_program(
+    in bytes: Slice[u8],
+    inout module: Module,
+    in provider: Module,
+    in aliases: Slice[u64]
+) -> Program eff [Fail[u64]] {
+    if provider.imports.len() > 0
+        || provider.memory
+        || provider.start != NO_START
+        || provider.tables.len() > 0
+        || provider.globals.len() > 0
+        || provider.tags != 0
+        || provider.segments.len() > 0
+        || provider.element_segments.len() > 0
+    {
+        return Fail::raise(LINK_ERROR);
+    }
+    let mut program = validate(in bytes, in provider);
+    let first_private = module.functions.len();
+    for i in 0..program.code.len() {
+        if let Option::Some(item) = program.code.try_get(i) {
+            if item.op == CALL {
+                let mut relocated = item;
+                relocated.arg = item.arg +% first_private;
+                program.code.try_set(i, relocated);
+            }
+        }
+    }
+    let offset = module.locals.len();
+    require(offset +% provider.locals.len() <= MAX_MODULE_LOCALS);
+    module.locals.extend(in provider.locals.as_slice());
+    let mut starts = ChunkSeq::new[u64]();
+    for i in 0..aliases.len() {
+        let slot = aliases.try_get(i).unwrap_or(NO_START);
+        let pc = match program.starts.try_get(slot) {
+            Option::Some(pos) => pos,
+            Option::None => return Fail::raise(LINK_ERROR),
+        };
+        starts.push(pc);
+        let mut f = function_at(in module, i);
+        f.base = f.base +% offset;
+        module.functions.try_set(i, f);
+    }
+    for i in aliases.len()..first_private {
+        starts.push(program.code.len());
+        validate_function(in bytes, in module, function_at(in module, i), inout program.code);
+    }
+    for i in 0..provider.functions.len() {
+        let mut f = function_at(in provider, i);
+        f.base = f.base +% offset;
+        module.functions.push(f);
+    }
+    starts.extend(in program.starts.as_slice());
+    swap(inout program.starts, inout starts);
+    program
+}
+
 fn validate_function(
     in bytes: Slice[u8],
     in module: Module,
@@ -189,7 +251,7 @@ fn validate_function(
                 c.pos = c.pos -% 1;
                 let ty = leb(in bytes, inout c, TYPE_INDEX_BITS, true);
                 let sig = type_at(in module.types.as_slice(), ty);
-                require(sig.result != CONT_TYPE);
+                require(sig.result != CONT_TYPE && sig.result != ARRAY_TYPE);
                 inputs = Cursor { pos: sig.params, end: sig.params +% sig.arity };
                 outputs = sig.returns;
                 handler = sig.result == YIELD_PAIR;
@@ -320,6 +382,14 @@ fn validate_function(
             let kind = read(in bytes, inout c);
             require(reference(kind));
             state.values.push(kind);
+        } else if op == REF_EQ || op == GC_PREFIX {
+            if op == GC_PREFIX {
+                require(index(in bytes, inout c) == ARRAY_LEN);
+            } else {
+                let _ = take(inout state.values, scope, ARRAYREF);
+            }
+            let _ = take(inout state.values, scope, ARRAYREF);
+            state.values.push(I32);
         } else if op == REF_IS_NULL {
             let kind = take(inout state.values, scope, UNKNOWN);
             require(kind == UNKNOWN || reference(kind) || kind == PRODUCER_REF);
@@ -364,7 +434,9 @@ fn validate_function(
             state.values.push(I32);
         } else if op == CALL_INDIRECT {
             let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
-            require(sig.result != CONT_TYPE && sig.result != YIELD_PAIR);
+            require(
+                sig.result != CONT_TYPE && sig.result != ARRAY_TYPE && sig.result != YIELD_PAIR
+            );
             inst.height = index(in bytes, inout c);
             require(table_at(in module.tables.as_slice(), inst.height).kind == FUNCREF);
             inst.arg = sig.canonical;
