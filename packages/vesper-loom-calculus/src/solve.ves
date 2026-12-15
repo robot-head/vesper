@@ -8,7 +8,7 @@
 // features) have nf flags per package, rrow (required capabilities) nc. nfirst holds four
 // words per node: its edges ea[at .. at + n] (dependency indices) and its
 // native edges eb[at .. at + 3n] (name, text, requirement).
-use self::{Dep, GNode, L, Root, SEdge, Snap};
+use self::{Dep, GNode, L, Man, Root, SEdge, Snap};
 use self::decode::{new_l};
 use self::anvil_test_table::{missing_capability};
 use self::util::{
@@ -359,6 +359,47 @@ fn complete_snapshot(inout l: L, diag_at: u64) {
     finish_snapshot(inout l, diag_at);
 }
 
+fn seed_features(inout l: L, base: u64) {
+    l.work.clear();
+    for c in 0..l.nf {
+        if sbool(in l.frow, add(base, c)) {
+            let id = sw(in l.flist, c);
+            l.work.push(id);
+        }
+    }
+}
+
+fn enqueue_nested(inout l: L, base: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let sub = id_at(in l, add(at, j));
+        let sx = fx(in l, sub);
+        if !sbool(in l.frow, add(base, sx)) {
+            setb(inout l.frow, add(base, sx), true);
+            l.work.push(sub);
+        }
+    }
+}
+
+fn expand_features(inout l: L, base: u64, in m: Man) {
+    request_features(inout l, base, m.fs_at, m.fs_n);
+    seed_features(inout l, base);
+    let mut wi: u64 = 0;
+    loop {
+        if wi >= l.work.len() {
+            break;
+        }
+        let f = sw(in l.work, wi);
+        wi = inc(wi);
+        let fi = find_feat(in l, in m, f);
+        if fi != none() {
+            let ft = feat(in l, fi);
+            enqueue_nested(inout l, base, ft.sub_at, ft.sub_n);
+        } else {
+            emit_id(inout l, Code::UnknownFeature, m.name, f, "requested feature is not declared");
+        }
+    }
+}
+
 // One worklist step for package p.
 fn visit(inout l: L, p: u64) {
     let nf = l.nf;
@@ -370,36 +411,7 @@ fn visit(inout l: L, p: u64) {
     let cbase = mul(p, nc);
     let first = !sbool(in l.reach, p);
     setb(inout l.reach, p, true);
-    request_features(inout l, base, m.fs_at, m.fs_n);
-    l.work.clear();
-    for c in 0..nf {
-        if sbool(in l.frow, add(base, c)) {
-            let id = sw(in l.flist, c);
-            l.work.push(id);
-        }
-    }
-    let mut wi: u64 = 0;
-    loop {
-        if wi >= l.work.len() {
-            break;
-        }
-        let f = sw(in l.work, wi);
-        wi = inc(wi);
-        let fi = find_feat(in l, in m, f);
-        if fi != none() {
-            let ft = feat(in l, fi);
-            for j in 0..ft.sub_n {
-                let sub = id_at(in l, add(ft.sub_at, j));
-                let sx = fx(in l, sub);
-                if !sbool(in l.frow, add(base, sx)) {
-                    setb(inout l.frow, add(base, sx), true);
-                    l.work.push(sub);
-                }
-            }
-        } else {
-            emit_id(inout l, Code::UnknownFeature, name, f, "requested feature is not declared");
-        }
-    }
+    expand_features(inout l, base, in m);
     if !first && sbool(in l.hasn, p) {
         let mut same = true;
         for c in 0..nf {
@@ -1710,6 +1722,73 @@ test {
         diag(in l.diags, 0).code == Code::InvalidCapability
             && diag(in l.diags, 1).code == Code::InvalidCapability
             && diag(in l.diags, 6).code == Code::InvalidSystemRequirement
+    }
+
+    fn test_nested_feature_closure() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        let mut m = man(in l, none());
+        l.work.push(7);
+        expand_features(inout l, 0, in m);
+        if !l.work.is_empty() || !l.diags.is_empty() {
+            return false;
+        }
+        add_spelling(inout l, "alpha");
+        add_spelling(inout l, "beta");
+        add_spelling(inout l, "cycle");
+        add_spelling(inout l, "missing");
+        add_spelling(inout l, "unused");
+        l.nf = l.roff.len();
+        l.np = 2;
+        initialize_rows(inout l, 2);
+        for i in 0..l.nf {
+            l.flist.push(i);
+            l.fmap.push(i);
+        }
+        // Package zero keeps its own request. Package one starts at alpha
+        // and also receives beta from the manifest defaults.
+        setb(inout l.frow, 4, true);
+        setb(inout l.frow, 5, true);
+        l.ids.push(1);
+        m.fs_n = 1;
+        let mut f = feat(in l, none());
+        f.name = 0;
+        f.sub_at = 1;
+        f.sub_n = 3;
+        l.ids.push(0);
+        l.ids.push(2);
+        l.ids.push(2);
+        l.feats.push(f);
+        f.name = 1;
+        f.sub_at = 4;
+        f.sub_n = 2;
+        l.ids.push(2);
+        l.ids.push(3);
+        l.feats.push(f);
+        f.name = 2;
+        f.sub_at = 6;
+        l.ids.push(0);
+        l.ids.push(3);
+        l.feats.push(f);
+        f.name = 4;
+        f.sub_at = 8;
+        f.sub_n = 1;
+        l.ids.push(4);
+        l.feats.push(f);
+        m.feat_n = l.feats.len();
+        expand_features(inout l, 5, in m);
+        if l.work.len() != 4
+            || l.diags.len() != 1
+            || diag(in l.diags, 0).code != Code::UnknownFeature
+        {
+            return false;
+        }
+        for i in 0..4 {
+            if sw(in l.work, i) != i || sbool(in l.frow, i) || !sbool(in l.frow, add(5, i)) {
+                return false;
+            }
+        }
+        sbool(in l.frow, 4) && !sbool(in l.frow, 9)
     }
 
     fn test_empty_index() -> bool {
