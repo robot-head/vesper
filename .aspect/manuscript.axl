@@ -4333,12 +4333,15 @@ def _operand_wiring(table, body):
             append_planned(in self.plan, planned, inout o);""" in _resume_part(table, "fn body_inst(", "\n    }"),
              "Changed binary operand selection or serialization")
     inst = _resume_part(body, "fn inst(inout self, inout b:", "\n    }")
+    resolve = _resume_part(body, "fn resolve_operands(", "\n    }")
     _require("""let location = w.next();
         let (n, ops) = operand_words(inout w);""" in inst and
+             """self.resolve_operands(inout b, kind_word, in ops);
+        if refresh_only {""" in inst and
              """if (kind_word & NO_READ) == 0 {
             self.read_operands(inout b, in ops);
         }
-        self.operand_receivers(in ops);""" in inst,
+        self.operand_receivers(in ops);""" in resolve,
              "Changed operand decoding or refresh")
 
 def _operand_text(table, body, api, ir):
@@ -4347,13 +4350,19 @@ def _operand_text(table, body, api, ir):
     _require(error, "Accepted missing operand words")
     error, _ = catch(_operand_wiring, table, body.replace("self.operand_receivers(in ops);", ""))
     _require(error, "Accepted missing receiver refresh")
+    error, _ = catch(_operand_wiring, table, body.replace("self.resolve_operands(inout b, kind_word, in ops)", "self.resolve_operands(inout b, dest, in ops)"))
+    _require(error, "Accepted swapped read flags")
     methods = [
         _resume_part(body, "    fn " + method + "(", "\n    }") + "\n    }"
-        for method in ["entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers"]
+        for method in [
+            "entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers",
+            "resolve_operands", "operand_values",
+        ]
     ]
     return "\n".join([
+        "\n".join([_resume_part(body, "const " + name + ":", ";") + ";" for name in ["NO_READ", "NO_LOCATION", "ABORT_DROP"]]),
         "impl Program {",
-        _resume_part(ir, "    pub fn op(in self,", "    pub fn tag(in self,"),
+        _resume_part(ir, "    pub fn inst(in self,", "    pub fn tag(in self,"),
         "}",
         _resume_part(table, "pub struct Header {", "impl Gen {"),
         _resume_part(body, "fn operand_words(", "fn planned_packet("),
@@ -4389,7 +4398,7 @@ def _record_text(body, util, ir, codes):
         error, _ = catch(_record_wiring, body.replace(before, after))
         _require(error, "Accepted changed plan index wiring")
     return "\n".join([
-        _resume_part(codes, "pub enum Term: _ {", "// Pattern kinds."),
+        _resume_part(codes, "pub enum Op: _ {", "// Pattern kinds."),
         _resume_part(ir, "pub copy struct FnRow {", "impl Program {"),
         "impl Program {",
         _resume_part(ir, "    pub fn block(in self,", "    pub fn inst(in self,"),
@@ -4450,6 +4459,8 @@ def _resume_wiring(body, handlers, api, builder):
         } else {
             none
         };
+        (x, y, z)""" in _resume_part(body, "fn operand_values(", "\n    }") and
+             """let (x, y, z) = self.operand_values(inout b, kind_word, dest, location, n, in ops);
         let v = if kind == INST_PLANNED {
             let r = planned_packet(inout b, inout w, self.optimize, x, y);
             if is_invalid(r) {
@@ -4515,6 +4526,7 @@ def _resume_text(emitter, body, handlers, api, codes, machine, operations, types
              """if is_cv(row, CV_UEXTEND) && source_width < width {
             op = OP_ZERO_EXTEND;""" in operations, "Changed comparison extension")
     for before, after in [
+        ("kind_word, dest, location, n, in ops", "kind_word, location, dest, n, in ops"),
         ("planned_packet(inout b, inout w, self.optimize, x, y)", "planned_packet(inout b, inout w, self.optimize, y, x)"),
         ("let tail = w.next() != 0;", "let tail = false;"),
         ("session_failure(inout b, self.session.ctx, index)", "session_failure(inout b, self.session.ctx, 0)"),
@@ -4708,6 +4720,7 @@ def _session_text(control, api, codes, builder, emitter, body, native):
         "    pub fn binary_imm(",
         "    pub fn unary(",
         "    pub fn f64const(",
+        "    pub fn set_srcloc(",
         "    pub fn icmp_imm(",
         "    fn handle_side_effects(",
         "    pub fn use_var(",
@@ -4723,6 +4736,7 @@ def _session_text(control, api, codes, builder, emitter, body, native):
     wrappers = [_resume_part(api, header, "\n}") + "\n}" for header in [
         "pub fn ty_i8(",
         "pub fn ty_i16(",
+        "pub fn set_srcloc(",
         "pub fn use_var(",
         "pub copy struct Var {",
         "pub fn declare_var(",
@@ -5315,12 +5329,17 @@ _OPERAND_ENTRIES = {
     "Recv": "Body::operand_receivers",
     "Refresh": "Body::read_operands",
     "Reg": "Body::read",
+    "ResolveOps": "Body::resolve_operands",
     "Tags": "Body::tag_record",
     "WriteOps": "append_operands",
     "ReadOps": "operand_words",
 }
 
 _OPERAND_REGIONS = [
+    ("ResolveOps", "Refresh Recv", [
+        ("ResolveOps3", "Recv"), ("ResolveOps1", "Refresh ResolveOps3"), ("ResolveOps2", "ResolveOps3"),
+        ("ResolveOps0", "ResolveOps1 ResolveOps2"), ("ResolveOps", "ResolveOps0"),
+    ]),
     ("Recv1", "Recv1", [
         ("Recv3", ""), ("Recv7", "Recv1"), ("Recv6", "Recv7"), ("Recv4", "Recv6"), ("Recv5", "Recv6"),
         ("Recv2", "Recv4 Recv5"), ("Recv1", "Recv2 Recv3"),
@@ -5356,6 +5375,8 @@ _OPERAND_REGIONS.extend([
     for op in ["WriteOps", "ReadOps"]
 ])
 _OPERAND_TOTAL = [
+    "Body::operand_values", "Builder::set_srcloc", "set_srcloc", "Program::inst",
+    "const$NO_READ", "const$NO_LOCATION", "const$ABORT_DROP",
     "Body::entry_read", "Body::value", "var_at", "Header::binary_operands", "Header::push_operand",
     "Header::value_index", "Program::op", "const$BINARY_RHS",
 ]
@@ -5626,13 +5647,15 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
     for bad in [
         report.replace("«" + _resume_label("S1") + _ARENA_FUEL + "»", "«altered»"),
         report.replace(_RESUME_ENTRIES["D"] + ": fuel", "missing"),
+        report.replace("Body::resolve_operands: fuel", "Body::resolve_operands: total"),
+        report.replace("Body::operand_values: total", "Body::operand_values: partial"),
         report.replace("Body::read_operands: fuel", "Body::read_operands: total"),
         report.replace("Header::binary_operands: total", "Header::binary_operands: partial"),
         report.replace("plan_records: fuel", "plan_records: total"),
@@ -5710,8 +5733,10 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     let i = InstRow {
         dest: 0, ty: 0, s0: 0, s1: 0, has_token: 0, tin: 0, tout: 0, fallible: 0, op: 0, a: 1, n: 3
     };
+    p.insts.push(i);
+    if p.inst(0).a != 1 || p.inst(1).n != 0 { return false; }
     let mut ops = ChunkSeq::new[u64]();
-    if !h.binary_operands(in p, i, inout ops) || ops.len() != 2 { return false; }
+    if !h.binary_operands(in p, p.inst(0), inout ops) || ops.len() != 2 { return false; }
     let mut words = ChunkSeq::new[u64]();
     words.push(81);
     append_operands(in ops, inout words);
@@ -5729,16 +5754,27 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     state.registers.push(c.id);
     state.values.push(invalid());
     state.values.push(invalid());
-    state.read_operands(inout b, in indices);
-    state.operand_receivers(in indices);
-    let left = state.value(0);
-    let right = state.value(1);
+    state.resolve_operands(inout b, NO_READ, in indices);
+    if !is_invalid(state.value(0)) { return false; }
+    state.resolve_operands(inout b, 0, in indices);
+    state.locations = true;
+    state.join = invalid();
+    let saved = b.raw.srcloc;
+    let (left, right, missing_z) = state.operand_values(inout b, ABORT_DROP, 1, 33, n, in indices);
+    if !is_invalid(missing_z) || b.raw.srcloc != 33 || state.cur_loc != 33 || state.abort_drop.id != y.id {
+        return false;
+    }
+    let (one, absent, last) = state.operand_values(inout b, 0, 0, NO_LOCATION, 1, in indices);
+    if one.id != x.id || !is_invalid(absent) || !is_invalid(last) || state.cur_loc != 33 || b.raw.srcloc != 33 {
+        return false;
+    }
+    set_srcloc(inout b, saved);
     let r = planned_packet(inout b, inout reader, false, left, right);
     if left.id != x.id || right.id != y.id || is_invalid(r) || reader.at != 7 { return false; }
     let row = b.raw.f.value_inst(r.id);
     if b.raw.f.arg(row, 0) != x.id || b.raw.f.arg(row, 1) != y.id { return false; }
     state.entry_reads.push(y.id);
-    state.operand_receivers(in indices);
+    state.resolve_operands(inout b, NO_READ, in indices);
     if state.value(0).id != y.id || state.value(1).id != y.id { return false; }
     state.refresh_all = true;
     state.read_operands(inout b, in indices);
