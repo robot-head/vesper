@@ -1,0 +1,287 @@
+// Linux x86-64 PVH boot. Build the same one-segment Xen ELF as
+// pvh::build_test_pvh_elf, then use the shared parser before touching RAM.
+use @vesper/aether-boot::{
+    BOOT_GDT_GPA, START_INFO_GPA, CMDLINE_GPA, ELF_HEADER_BYTES, PHDR_BYTES, MAX_PHDRS,
+    XEN_ELFNOTE_PHYS32_ENTRY, pvh_parse
+};
+
+pub const RAM_BYTES: u64 = 2097152;
+pub const ENTRY_GPA: u64 = 0x100000;
+pub const MAGIC_BYTE: u64 = 0x78;
+pub const INFO_VERSION: u64 = 1;
+const START_MAGIC: u64 = 0x336ec578;
+const MEMMAP_GPA: u64 = 0x7000;
+const MEMMAP_RAM: u64 = 1;
+const CMDLINE: Str = "console=none";
+const CODE_GDT: u64 = 0x00cf9b000000ffff;
+const DATA_GDT: u64 = 0x00cf93000000ffff;
+const TSS_GDT: u64 = 0x00008b0000000067;
+const GDT_BYTES: u64 = 32;
+const CR0_PE_ET: u64 = 0x11;
+const CODE_LIMIT_SELECTOR: u64 = 0x010b0008ffffffff;
+const DATA_LIMIT_SELECTOR: u64 = 0x01030010ffffffff;
+const TSS_LIMIT_SELECTOR: u64 = 0x010b001800000067;
+const FLAT_SEGMENT_FLAGS: u64 = 0x0000000100010100;
+
+const ELF_IDENT: u64 = 0x00010102464c457f;
+const ET_EXEC: u16 = 2;
+const EM_X86_64: u16 = 62;
+const PHNUM: u16 = 2;
+const PT_LOAD: u32 = 1;
+const PT_NOTE: u32 = 4;
+const READ: u32 = 4;
+const EXEC: u32 = 1;
+const ALIGN: u64 = 4;
+const NOTE_BYTES: u64 = 20;
+const OWNER_BYTES: u32 = 4;
+const ENTRY_BYTES: u32 = 4;
+const XEN: u32 = 0x006e6558;
+const SEGMENT_WORDS: u64 = 5;
+const WORD_BYTES: u64 = 8;
+// mov eax,[ebx]; out 0x10,al; mov eax,[ebx+4]; out 0x10,al; hlt
+const BODY: u64 = 0xe604438b10e6038b;
+const END: u16 = 0xf410;
+const PROGRAM_BYTES: u64 = 10;
+
+enum Header: _ {
+    Type = 16,
+    Machine = 18,
+    Version = 20,
+    Entry = 24,
+    Programs = 32,
+    Size = 52,
+    ProgramBytes = 54,
+    ProgramCount = 56
+}
+
+enum Program: _ {
+    Kind = 0,
+    Flags = 4,
+    Offset = 8,
+    Virtual = 16,
+    Physical = 24,
+    FileBytes = 32,
+    RamBytes = 40,
+    Alignment = 48
+}
+
+enum Note: _ {
+    NameBytes = 0,
+    DescriptorBytes = 4,
+    Kind = 8,
+    Owner = 12,
+    Entry = 16
+}
+
+enum Info: _ {
+    Magic = 0,
+    Version = 4,
+    Cmdline = 24,
+    Map = 40,
+    Count = 48
+}
+
+enum Map: _ {
+    Address = 0,
+    Size = 8,
+    Kind = 16
+}
+
+enum Gdt: _ {
+    Null = 0,
+    Code = 8,
+    Data = 16,
+    Task = 24
+}
+
+enum Segment: _ {
+    Address = 0,
+    File = 1,
+    Bytes = 2,
+    Size = 3,
+    Executable = 4
+}
+
+fn program(
+    inout elf: ChunkSeq[u8],
+    at: u64,
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    paddr: u64,
+    len: u64
+) {
+    elf.try_write_u32_le(at +% Program::Kind, kind);
+    elf.try_write_u32_le(at +% Program::Flags, flags);
+    elf.try_write_u64_le(at +% Program::Offset, offset);
+    elf.try_write_u64_le(at +% Program::Virtual, paddr);
+    elf.try_write_u64_le(at +% Program::Physical, paddr);
+    elf.try_write_u64_le(at +% Program::FileBytes, len);
+    elf.try_write_u64_le(at +% Program::RamBytes, len);
+    elf.try_write_u64_le(at +% Program::Alignment, ALIGN);
+}
+
+fn guest_elf() -> ChunkSeq[u8] {
+    let ph = ELF_HEADER_BYTES;
+    let note = ph +% PHDR_BYTES *% widen_u64(PHNUM);
+    let code = note +% NOTE_BYTES;
+    let mut elf = ChunkSeq::new[u8]();
+    elf.resize(code +% PROGRAM_BYTES, 0);
+    elf.try_write_u64_le(0, ELF_IDENT);
+    elf.try_write_u16_le(Header::Type, ET_EXEC);
+    elf.try_write_u16_le(Header::Machine, EM_X86_64);
+    elf.try_write_u32_le(Header::Version, 1);
+    elf.try_write_u64_le(Header::Entry, ENTRY_GPA);
+    elf.try_write_u64_le(Header::Programs, ph);
+    elf.try_write_u16_le(Header::Size, wrapping_u16(ELF_HEADER_BYTES));
+    elf.try_write_u16_le(Header::ProgramBytes, wrapping_u16(PHDR_BYTES));
+    elf.try_write_u16_le(Header::ProgramCount, PHNUM);
+    program(inout elf, ph, PT_LOAD, READ | EXEC, code, ENTRY_GPA, PROGRAM_BYTES);
+    program(inout elf, ph +% PHDR_BYTES, PT_NOTE, READ, note, 0, NOTE_BYTES);
+    elf.try_write_u32_le(note +% Note::NameBytes, OWNER_BYTES);
+    elf.try_write_u32_le(note +% Note::DescriptorBytes, ENTRY_BYTES);
+    elf.try_write_u32_le(note +% Note::Kind, wrapping_u32(XEN_ELFNOTE_PHYS32_ENTRY));
+    elf.try_write_u32_le(note +% Note::Owner, XEN);
+    elf.try_write_u32_le(note +% Note::Entry, wrapping_u32(ENTRY_GPA));
+    elf.try_write_u64_le(code, BODY);
+    elf.try_write_u16_le(code +% WORD_BYTES, END);
+    elf
+}
+
+const REGION_WORDS: u64 = 2;
+
+fn table(words: u64) -> ChunkSeq[u64] {
+    let mut values = ChunkSeq::with_capacity[u64](words);
+    values.resize(words, 0);
+    values
+}
+
+fn parse(in elf: Slice[u8]) -> Option[u64] {
+    let mut ram = table(REGION_WORDS);
+    ram.try_set(1, RAM_BYTES);
+    let mut segments = table(SEGMENT_WORDS *% MAX_PHDRS);
+    match pvh_parse(in elf, in ram.as_slice(), inout segments.as_slice_mut()) {
+        Result::Ok((entry, count)) => {
+            if count != 1
+                || widen_u64(entry) != ENTRY_GPA
+                || segments.try_get(Segment::Address) != Option::Some(ENTRY_GPA)
+                || segments.try_get(Segment::Bytes) != Option::Some(PROGRAM_BYTES)
+                || segments.try_get(Segment::Size) != Option::Some(PROGRAM_BYTES)
+                || segments.try_get(Segment::Executable) != Option::Some(1)
+            {
+                return Option::None;
+            }
+            segments.try_get(Segment::File)
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn put(base: u64, offset: u64, value: u64) eff [Ffi[KvmHost]] {
+    let _ = KvmHost::store(base +% offset, in value, WORD_BYTES);
+}
+
+// The caller owns a fresh zeroed mapping. All other fields and the
+// command-line terminator remain zero.
+pub fn load_guest(base: u64) -> bool eff [Ffi[KvmHost]] {
+    let elf = guest_elf();
+    let bytes = elf.as_slice();
+    let start = match parse(in bytes) {
+        Option::Some(offset) => offset,
+        Option::None => return false,
+    };
+    let _ = KvmHost::copy_bytes(base +% ENTRY_GPA, in bytes[start..start +% PROGRAM_BYTES]);
+    let gdt = base +% BOOT_GDT_GPA;
+    put(gdt, Gdt::Null, 0);
+    put(gdt, Gdt::Code, CODE_GDT);
+    put(gdt, Gdt::Data, DATA_GDT);
+    put(gdt, Gdt::Task, TSS_GDT);
+    let _ = KvmHost::copy_bytes(base +% CMDLINE_GPA, in CMDLINE.as_bytes());
+    let map = base +% MEMMAP_GPA;
+    put(map, Map::Address, 0);
+    put(map, Map::Size, RAM_BYTES);
+    put(map, Map::Kind, MEMMAP_RAM);
+    let info = base +% START_INFO_GPA;
+    put(info, Info::Magic, START_MAGIC);
+    put(info, Info::Version, INFO_VERSION);
+    put(info, Info::Cmdline, CMDLINE_GPA);
+    put(info, Info::Map, MEMMAP_GPA);
+    put(info, Info::Count, 1);
+    true
+}
+
+pub fn cpu(
+    inout special
+        .{
+            cr0,
+            cr4,
+            cs_base,
+            cs_flags,
+            cs_limit_selector,
+            ds_base,
+            ds_flags,
+            ds_limit_selector,
+            efer,
+            es_base,
+            es_flags,
+            es_limit_selector,
+            fs_base,
+            fs_flags,
+            fs_limit_selector,
+            gdt0,
+            gdt1,
+            gs_base,
+            gs_flags,
+            gs_limit_selector,
+            ss_base,
+            ss_flags,
+            ss_limit_selector,
+            tr_base,
+            tr_flags,
+            tr_limit_selector
+        }: Sregs
+) {
+    special.cs_base = 0;
+    special.cs_limit_selector = CODE_LIMIT_SELECTOR;
+    special.cs_flags = FLAT_SEGMENT_FLAGS;
+    special.ds_base = 0;
+    special.ds_limit_selector = DATA_LIMIT_SELECTOR;
+    special.ds_flags = FLAT_SEGMENT_FLAGS;
+    special.es_base = 0;
+    special.es_limit_selector = DATA_LIMIT_SELECTOR;
+    special.es_flags = FLAT_SEGMENT_FLAGS;
+    special.fs_base = 0;
+    special.fs_limit_selector = DATA_LIMIT_SELECTOR;
+    special.fs_flags = FLAT_SEGMENT_FLAGS;
+    special.gs_base = 0;
+    special.gs_limit_selector = DATA_LIMIT_SELECTOR;
+    special.gs_flags = FLAT_SEGMENT_FLAGS;
+    special.ss_base = 0;
+    special.ss_limit_selector = DATA_LIMIT_SELECTOR;
+    special.ss_flags = FLAT_SEGMENT_FLAGS;
+    special.tr_base = 0;
+    special.tr_limit_selector = TSS_LIMIT_SELECTOR;
+    special.tr_flags = 0;
+    special.gdt0 = BOOT_GDT_GPA;
+    special.gdt1 = GDT_BYTES -% 1;
+    special.cr0 = CR0_PE_ET;
+    special.cr4 = 0;
+    special.efer = 0;
+}
+
+test {
+    fn test_pvh_requires_executable_entry_and_complete_code() -> bool {
+        let mut elf = guest_elf();
+        let code = ELF_HEADER_BYTES +% PHDR_BYTES *% widen_u64(PHNUM) +% NOTE_BYTES;
+        if parse(in elf.as_slice()) != Option::Some(code) {
+            return false;
+        }
+        elf.try_write_u32_le(ELF_HEADER_BYTES +% Program::Flags, READ);
+        if parse(in elf.as_slice()) != Option::None {
+            return false;
+        }
+        elf.try_write_u32_le(ELF_HEADER_BYTES +% Program::Flags, READ | EXEC);
+        elf.truncate(elf.len() -% 1);
+        parse(in elf.as_slice()) == Option::None
+    }
+}

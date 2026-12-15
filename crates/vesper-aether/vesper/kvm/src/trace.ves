@@ -4,13 +4,18 @@
 pub copy enum Fixture {
     Kernel,
     Guest,
+    Pvh,
+    PvhMissingVersion,
+    PvhReversed,
+    PvhBadRegisters,
+    PvhExtraByte,
     MissingReadonly,
     VmRefused,
     RegionRefused,
     MapRefused,
     RegisterRefused,
     Fault,
-    Truncated,
+    TruncatedIo,
     Overrun,
     NoWrite,
     WrongByte,
@@ -28,6 +33,8 @@ const IOC_SIZE_MASK: u64 = 0x3fff;
 const REGION_BYTES: u64 = 32;
 const REGS_BYTES: u64 = 144;
 const SREGS_BYTES: u64 = 312;
+const FIRST_SYSTEM_SEGMENT: u64 = 6;
+const SEGMENT_BYTES: u64 = 24;
 const WORD_BYTES: u64 = 8;
 const CODE_SLOT: u32 = 5;
 const DATA_SLOT: u32 = 6;
@@ -43,6 +50,7 @@ pub const EINTR: u32 = 4;
 const EIO: u32 = 5;
 
 pub struct Driver {
+    pub pvh: bool,
     fixture: Fixture,
     code: u64,
     data: u64,
@@ -56,6 +64,7 @@ pub struct Driver {
 
 pub fn driver(fixture: Fixture, code: u64, data: u64, area: u64) -> Driver {
     Driver {
+        pvh: false,
         fixture,
         code,
         data,
@@ -72,6 +81,16 @@ fn live(in h: Driver) -> bool {
     match h.fixture {
         Fixture::Kernel => true,
         _ => false,
+    }
+}
+
+// A PVH guest has one RAM slot. Keep the subsequent events aligned
+// with the two-slot fixture without introducing a fake ioctl.
+fn event(in h: Driver) -> u32 {
+    if h.pvh && h.calls >= DATA_SLOT {
+        h.calls +% 1
+    } else {
+        h.calls
     }
 }
 
@@ -108,14 +127,35 @@ pub fn memory(
         return rc;
     }
     let _ = KvmHost::copy_region(h.area, in region, REGION_BYTES);
-    let page_ok = word(h.area, 16) == 4096;
-    let index = h.calls;
+    let page_ok = if h.pvh {
+        word(h.area, 16) == 2097152
+    } else {
+        word(h.area, 16) == 4096
+    };
+    let index = event(in h);
     let slot_ok = match index {
-        CODE_SLOT =>
-            word(h.area, 0) == 0
-                && word(h.area, 8) == 0x1000
-                && word(h.area, 24) == h.code
-                && word(h.code, 0) == 0xf410e62000a0,
+        CODE_SLOT => {
+            let guest = if h.pvh {
+                word(h.area, 8) == 0
+                    && word(h.code, 0x100000) == 0xe604438b10e6038b
+                    && word(h.code, 0x100008) == 0xf410
+                    && word(h.code, 0x508) == 0x00cf9b000000ffff
+                    && word(h.code, 0x510) == 0x00cf93000000ffff
+                    && word(h.code, 0x518) == 0x00008b0000000067
+                    && word(h.code, 0x6000) == 0x00000001336ec578
+                    && word(h.code, 0x6018) == 0x20000
+                    && word(h.code, 0x6028) == 0x7000
+                    && word(h.code, 0x6030) == 1
+                    && word(h.code, 0x7000) == 0
+                    && word(h.code, 0x7008) == 2097152
+                    && word(h.code, 0x7010) == 1
+                    && word(h.code, 0x20000) == 0x3d656c6f736e6f63
+                    && word(h.code, 0x20008) == 0x656e6f6e
+            } else {
+                word(h.area, 8) == 0x1000 && word(h.code, 0) == 0xf410e62000a0
+            };
+            word(h.area, 0) == 0 && word(h.area, 24) == h.code && guest
+        },
         DATA_SLOT =>
             word(h.area, 0) == 0x0000000200000001
                 && word(h.area, 8) == 0x2000
@@ -147,7 +187,7 @@ pub fn segments(
         let (rc, _) = KvmHost::sregs(fd, request, inout regs);
         return rc;
     }
-    let ok = match h.calls {
+    let ok = match event(in h) {
         READ_SEGMENTS => {
             // Nonzero bases and selectors plus sentinels that must survive.
             regs.cs_base = 0xffff0000;
@@ -159,18 +199,39 @@ pub fn segments(
         },
         WRITE_SEGMENTS => {
             let _ = KvmHost::copy_sregs(h.area, in regs, SREGS_BYTES);
-            request == 0x4138ae84
-                && word(h.area, 0) == 0
-                && word(h.area, 8) == 0x019b00000000ffff
-                && word(h.area, 24) == 0
-                && word(h.area, 32) == 0x019300000000ffff
-                && word(h.area, 304) == 0x1a2b
+            let state = if h.pvh {
+                let mut flat = true;
+                for i in 1..FIRST_SYSTEM_SEGMENT {
+                    let at = i *% SEGMENT_BYTES;
+                    flat = flat
+                        && word(h.area, at) == 0
+                        && word(h.area, at +% 8) == 0x01030010ffffffff
+                        && word(h.area, at +% 16) == 0x0000000100010100;
+                }
+                flat
+                    && word(h.area, 8) == 0x010b0008ffffffff
+                    && word(h.area, 16) == 0x0000000100010100
+                    && word(h.area, 144) == 0
+                    && word(h.area, 152) == 0x010b001800000067
+                    && word(h.area, 160) == 0
+                    && word(h.area, 192) == 0x500
+                    && word(h.area, 200) == 31
+                    && word(h.area, 224) == 0x11
+                    && word(h.area, 248) == 0
+                    && word(h.area, 264) == 0
+            } else {
+                word(h.area, 8) == 0x019b00000000ffff
+                    && word(h.area, 24) == 0
+                    && word(h.area, 32) == 0x019300000000ffff
+            };
+            request == 0x4138ae84 && state && word(h.area, 0) == 0 && word(h.area, 304) == 0x1a2b
         },
         _ => false,
     };
     let valid = ok && h.mapped && fd == TRACE_VCPU && size(request) == SREGS_BYTES;
+    let refused = h.fixture == Fixture::PvhBadRegisters && event(in h) == WRITE_SEGMENTS;
     record(inout h, valid);
-    0
+    if refused { -1 } else { 0 }
 }
 
 pub fn registers(
@@ -183,7 +244,7 @@ pub fn registers(
         let (rc, _) = KvmHost::regs(fd, request, inout regs);
         return rc;
     }
-    let index = h.calls;
+    let index = event(in h);
     let ok = match index {
         READ_GENERAL => {
             regs.rax = 0x11223344;
@@ -193,9 +254,14 @@ pub fn registers(
         },
         WRITE_GENERAL => {
             let _ = KvmHost::copy_regs(h.area, in regs, REGS_BYTES);
+            let entry = if h.pvh {
+                word(h.area, 8) == 0x6000 && word(h.area, 128) == 0x100000
+            } else {
+                word(h.area, 128) == 0x1000
+            };
             request == 0x4090ae82
+                && entry
                 && word(h.area, 0) == 0x11223344
-                && word(h.area, 128) == 0x1000
                 && word(h.area, 136) == 2
         },
         _ => false,
@@ -223,12 +289,29 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
         Fixture::NoWrite => true,
         _ => false,
     };
+    if h.pvh {
+        if (index == HALT_RUN && h.fixture == Fixture::PvhMissingVersion)
+            || (index > HALT_RUN && h.fixture != Fixture::PvhExtraByte)
+        {
+            put(h.area, 8, 5);
+        } else {
+            put(h.area, 8, 2);
+            put(h.area, 32, 0x0000000100100101);
+            put(h.area, 40, 4096);
+            if index == IO_RUN && h.fixture != Fixture::PvhReversed {
+                put(h.area, 4096, 0x78);
+            } else {
+                put(h.area, 4096, 1);
+            }
+        }
+        return (0, 0);
+    }
     if index == HALT_RUN || no_write {
         put(h.area, 8, 5);
         return (0, 0);
     }
     let offset = match h.fixture {
-        Fixture::Truncated => TRACE_LENGTH,
+        Fixture::TruncatedIo => TRACE_LENGTH,
         Fixture::Overrun => TRACE_LENGTH -% 1,
         _ => 4096,
     };
@@ -252,7 +335,7 @@ fn next_exit(in h: Driver, index: u32) -> (i32, u32) eff [Ffi[KvmHost]] {
 }
 
 fn expected(in h: Driver, fd: i32, request: u64, argument: u64) -> bool {
-    let index = h.calls;
+    let index = event(in h);
     let kvm = fd == TRACE_KVM;
     match index {
         0 => kvm && request == 0xae00 && argument == 0,
@@ -280,7 +363,7 @@ pub fn ioctl(
         let (rc, err) = KvmHost::ioctl(fd, request, argument);
         return (rc, err);
     }
-    let index = h.calls;
+    let index = event(in h);
     let ok = expected(in h, fd, request, argument);
     record(inout h, ok);
     match index {
@@ -288,6 +371,7 @@ pub fn ioctl(
         1 => (32, 0),
         2 => match h.fixture {
             Fixture::MissingReadonly => (0, 0),
+            Fixture::Pvh => (0, 0),
             _ => (1, 0),
         },
         3 => (wrapping_i32(wrapping_i64(TRACE_LENGTH)), 0),
@@ -317,7 +401,7 @@ pub fn map_run(
         return KvmHost::mmap(0, length, prot, flags, fd, 0);
     }
     h.ok = h.ok
-        && h.calls == READ_SEGMENTS
+        && event(in h) == READ_SEGMENTS
         && h.cpu
         && !h.mapped
         && fd == TRACE_VCPU
@@ -361,6 +445,11 @@ pub fn complete(in h: Driver, status: i64) -> bool {
     match h.fixture {
         Fixture::Kernel => false,
         Fixture::Guest => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::Pvh => h.calls == HALT_RUN +% 1 && status == 0,
+        Fixture::PvhMissingVersion => h.calls == HALT_RUN && status == 1,
+        Fixture::PvhReversed => h.calls == IO_RUN && status == 1,
+        Fixture::PvhBadRegisters => h.calls == WRITE_SEGMENTS && status == 1,
+        Fixture::PvhExtraByte => h.calls == HALT_RUN +% 1 && status == 1,
         Fixture::MissingReadonly => h.calls == 4 && status == 77,
         Fixture::VmRefused => h.calls == 5 && status == 1,
         Fixture::RegionRefused => h.calls == DATA_SLOT +% 1 && status == 1,

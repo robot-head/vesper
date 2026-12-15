@@ -1,5 +1,8 @@
-// Linux x86-64 KVM ABI. This runner uses the same two slots as
-// linux_host::run_port_write_guest and only runs the built-in guest.
+// Linux x86-64 KVM ABI. Only built-in real-mode and PVH guests are run.
+use @vesper/aether-boot::{
+    PlannedRegion, KvmHostLimits, slot_plan_verify, START_INFO_GPA, KVM_MEM_READONLY
+};
+use self::pvh::{cpu, load_guest, RAM_BYTES, ENTRY_GPA, MAGIC_BYTE, INFO_VERSION};
 use self::trace::{
     Driver, Fixture, driver, ioctl, memory, segments, registers, map_run, unmap_run, release,
     complete, TRACE_KVM, TRACE_LENGTH, MAP_FAILED, EINTR
@@ -23,7 +26,8 @@ const GET_REGS: u64 = 0x8090ae81;
 const SET_REGS: u64 = 0x4090ae82;
 const GET_SREGS: u64 = 0x8138ae83;
 const SET_SREGS: u64 = 0x4138ae84;
-const READONLY: u32 = 2;
+const PHYS_BITS: u8 = 36;
+const PVH_WRITES: u32 = 2;
 const REQUIRED_SLOTS: i32 = 2;
 const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
 const RESERVED_FLAGS: u64 = 2;
@@ -91,10 +95,14 @@ fn initialize(inout host: Driver, vcpu: i32) -> bool eff [Ffi[KvmHost]] {
     if get_s != 0 {
         return false;
     }
-    special.cs_base = 0;
-    special.ds_base = 0;
-    special.cs_limit_selector = special.cs_limit_selector & KEEP_NON_SELECTOR;
-    special.ds_limit_selector = special.ds_limit_selector & KEEP_NON_SELECTOR;
+    if host.pvh {
+        cpu(inout special);
+    } else {
+        special.cs_base = 0;
+        special.ds_base = 0;
+        special.cs_limit_selector = special.cs_limit_selector & KEEP_NON_SELECTOR;
+        special.ds_limit_selector = special.ds_limit_selector & KEEP_NON_SELECTOR;
+    }
     let set_s = segments(inout host, vcpu, SET_SREGS, inout special);
     if set_s != 0 {
         return false;
@@ -123,7 +131,12 @@ fn initialize(inout host: Driver, vcpu: i32) -> bool eff [Ffi[KvmHost]] {
     if get_g != 0 {
         return false;
     }
-    general.rip = CODE_GPA;
+    if host.pvh {
+        general.rip = ENTRY_GPA;
+        general.rbx = START_INFO_GPA;
+    } else {
+        general.rip = CODE_GPA;
+    }
     general.rflags = RESERVED_FLAGS;
     let set_g = registers(inout host, vcpu, SET_REGS, inout general);
     set_g == 0
@@ -162,7 +175,8 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
     if length < IO_PREFIX {
         return false;
     }
-    let mut seen = false;
+    let mut seen: u32 = 0;
+    let expected: u32 = if host.pvh { PVH_WRITES } else { 1 };
     let mut exits: u32 = 0;
     let mut header = exit_header();
     while exits < EXIT_BUDGET {
@@ -176,44 +190,72 @@ fn run(inout host: Driver, vcpu: i32, area: u64, length: u64) -> bool eff [Ffi[K
         }
         let _ = KvmHost::snapshot(inout header, area, IO_PREFIX);
         if header.reason == EXIT_HLT {
-            return seen;
+            return seen == expected;
         }
         if !valid_output(in header, length) || header.port != PORT {
             return false;
         }
         let mut byte: u64 = 0;
         let _ = KvmHost::load(inout byte, area +% header.data_offset, 1);
-        if byte != GUEST_BYTE {
+        let value = if host.pvh {
+            if seen == 0 { MAGIC_BYTE } else { INFO_VERSION }
+        } else {
+            GUEST_BYTE
+        };
+        if byte != value || seen >= expected {
             return false;
         }
-        seen = true;
+        seen = seen +% 1;
     }
     false
 }
 
-fn register_page(
-    inout host: Driver,
-    vm: i32,
-    slot: u32,
-    flags: u32,
-    gpa: u64,
-    addr: u64
-) -> bool eff [Ffi[KvmHost]] {
-    let region = MemoryRegion {
-        slot,
-        flags,
-        guest_phys_addr: gpa,
-        memory_size: PAGE,
-        userspace_addr: addr,
-    };
-    memory(inout host, vm, SET_USER_MEMORY_REGION, in region) == 0
+fn plan(pvh: bool, code: u64, data: u64) -> ChunkSeq[PlannedRegion] {
+    let mut regions = ChunkSeq::new[PlannedRegion]();
+    if pvh {
+        regions.push(PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: 0,
+            memory_size: RAM_BYTES,
+            userspace_addr: code
+        });
+    } else {
+        regions.push(PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: CODE_GPA,
+            memory_size: PAGE,
+            userspace_addr: code
+        });
+        regions.push(PlannedRegion {
+            slot: 1,
+            flags: KVM_MEM_READONLY,
+            guest_phys_addr: DATA_GPA,
+            memory_size: PAGE,
+            userspace_addr: data
+        });
+    }
+    regions
 }
 
-fn boot(inout host: Driver, vm: i32, code: u64, data: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
-    if !register_page(inout host, vm, 0, 0, CODE_GPA, code)
-        || !register_page(inout host, vm, 1, READONLY, DATA_GPA, data)
-    {
-        return false;
+fn boot(
+    inout host: Driver,
+    vm: i32,
+    in regions: Slice[PlannedRegion],
+    length: u64
+) -> bool eff [Ffi[KvmHost]] {
+    for slot in regions {
+        let region = MemoryRegion {
+            slot: slot.slot,
+            flags: slot.flags,
+            guest_phys_addr: slot.guest_phys_addr,
+            memory_size: slot.memory_size,
+            userspace_addr: slot.userspace_addr,
+        };
+        if memory(inout host, vm, SET_USER_MEMORY_REGION, in region) != 0 {
+            return false;
+        }
     }
     let (vcpu, _) = ioctl(inout host, vm, CREATE_VCPU, 0);
     if vcpu < 0 {
@@ -234,14 +276,25 @@ fn guest(inout host: Driver, kvm: i32, code: u64, data: u64) -> i64 eff [Ffi[Kvm
     let (slots, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_NR_MEMSLOTS);
     let (ro, _) = ioctl(inout host, kvm, CHECK_EXTENSION, CAP_READONLY_MEM);
     let (length, _) = ioctl(inout host, kvm, GET_VCPU_MMAP_SIZE, 0);
-    if api != API_VERSION || slots < REQUIRED_SLOTS || ro <= 0 || length <= 0 {
+    let required: i32 = if host.pvh { 1 } else { REQUIRED_SLOTS };
+    if api != API_VERSION || slots < required || (ro <= 0 && !host.pvh) || length <= 0 {
         return SKIP;
+    }
+    let regions = plan(host.pvh, code, data);
+    let limits = KvmHostLimits {
+        max_slots: wrapping_u32(widen_i64(slots)),
+        readonly_mem: ro > 0,
+        guest_phys_bits: PHYS_BITS
+    };
+    match slot_plan_verify(in regions.as_slice(), limits) {
+        Option::Some(_) => return 1,
+        Option::None => (),
     }
     let (vm, _) = ioctl(inout host, kvm, CREATE_VM, 0);
     if vm < 0 {
         return 1;
     }
-    let passed = boot(inout host, vm, code, data, wrapping_u64(widen_i64(length)));
+    let passed = boot(inout host, vm, in regions.as_slice(), wrapping_u64(widen_i64(length)));
     release(inout host, vm);
     if passed { 0 } else { 1 }
 }
@@ -252,7 +305,14 @@ fn replay(fixture: Fixture, code: u64, data: u64, area: u64) -> bool eff [Ffi[Kv
     complete(in host, status)
 }
 
-fn fixtures(code: u64, data: u64) -> bool eff [Ffi[KvmHost]] {
+fn replay_pvh(fixture: Fixture, ram: u64, area: u64) -> bool eff [Ffi[KvmHost]] {
+    let mut host = driver(fixture, ram, 0, area);
+    host.pvh = true;
+    let status = guest(inout host, TRACE_KVM, ram, 0);
+    complete(in host, status)
+}
+
+fn fixtures(code: u64, data: u64, ram: u64) -> bool eff [Ffi[KvmHost]] {
     let area = KvmHost::mmap(0, TRACE_LENGTH, RW, PRIVATE_ANON, -1, 0);
     if area == MAP_FAILED {
         return false;
@@ -264,11 +324,16 @@ fn fixtures(code: u64, data: u64) -> bool eff [Ffi[KvmHost]] {
         && replay(Fixture::MapRefused, code, data, area)
         && replay(Fixture::RegisterRefused, code, data, area)
         && replay(Fixture::Fault, code, data, area)
-        && replay(Fixture::Truncated, code, data, area)
+        && replay(Fixture::TruncatedIo, code, data, area)
         && replay(Fixture::Overrun, code, data, area)
         && replay(Fixture::NoWrite, code, data, area)
         && replay(Fixture::WrongByte, code, data, area)
-        && replay(Fixture::Exhausted, code, data, area);
+        && replay(Fixture::Exhausted, code, data, area)
+        && replay_pvh(Fixture::Pvh, ram, area)
+        && replay_pvh(Fixture::PvhMissingVersion, ram, area)
+        && replay_pvh(Fixture::PvhReversed, ram, area)
+        && replay_pvh(Fixture::PvhExtraByte, ram, area)
+        && replay_pvh(Fixture::PvhBadRegisters, ram, area);
     let _ = KvmHost::munmap(area, TRACE_LENGTH);
     passed
 }
@@ -278,12 +343,12 @@ fn report(in message: Slice[u8]) -> bool eff [Ffi[KvmHost]] {
     written == wrapping_i64(message.len())
 }
 
-fn exercise(code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
+fn exercise(code: u64, data: u64, ram: u64) -> i64 eff [Ffi[KvmHost]] {
     let value = GUEST_BYTE;
     let program = PROGRAM;
     let _ = KvmHost::store(code, in program, PROGRAM_BYTES);
     let _ = KvmHost::store(data, in value, 1);
-    if !fixtures(code, data) {
+    if !load_guest(ram) || !fixtures(code, data, ram) {
         return 1;
     }
     if !report(in PASSED.as_bytes()) {
@@ -298,8 +363,16 @@ fn exercise(code: u64, data: u64) -> i64 eff [Ffi[KvmHost]] {
     }
     let mut host = driver(Fixture::Kernel, code, data, 0);
     let status = guest(inout host, fd, code, data);
+    host.pvh = true;
+    let pvh = guest(inout host, fd, ram, 0);
     let _ = KvmHost::close(fd);
-    status
+    if status == 1 || pvh == 1 {
+        1
+    } else if status == SKIP || pvh == SKIP {
+        SKIP
+    } else {
+        0
+    }
 }
 
 fn main() -> i64 eff [Ffi[KvmHost]] {
@@ -312,7 +385,14 @@ fn main() -> i64 eff [Ffi[KvmHost]] {
         let _ = KvmHost::munmap(code, PAGE);
         return 1;
     }
-    let status = exercise(code, data);
+    let ram = KvmHost::mmap(0, RAM_BYTES, RW, PRIVATE_ANON, -1, 0);
+    let status: i64 = if ram == MAP_FAILED {
+        1
+    } else {
+        let result = exercise(code, data, ram);
+        let _ = KvmHost::munmap(ram, RAM_BYTES);
+        result
+    };
     let _ = KvmHost::munmap(data, PAGE);
     let _ = KvmHost::munmap(code, PAGE);
     status
