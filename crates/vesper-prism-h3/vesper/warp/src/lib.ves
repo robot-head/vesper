@@ -7,7 +7,8 @@ pub use self::application::{
     headers_new, headers_add, warp_request, warp_response, warp_accept_session
 };
 pub use self::driver::{
-    warp_client_poll, warp_server_poll, warp_wt_finish, warp_wt_open, warp_wt_read, warp_wt_write
+    warp_client_poll, warp_server_poll, warp_wt_finish, warp_wt_open, warp_wt_read, warp_wt_write,
+    warp_wt_reset, warp_wt_stop_sending, warp_wt_session_of
 };
 pub use self::protected::{
     packet_io_pending, packet_confirm, packet_io_new, packet_idle, packet_deadline, packet_close,
@@ -61,7 +62,7 @@ pub fn local_credit(p: TransportParameters) -> PeerParams {
 }
 
 test {
-    use @vesper/prism-h3::TransportError;
+    use @vesper/prism-h3::{TransportError, SessionError, h3_code_webtransport};
     use self::streams::{StreamEvent, warp_stream_event, warp_reset, warp_stage};
     use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
     use @vesper/prism-target::{TargetLimits, Utf8Policy};
@@ -575,13 +576,28 @@ test {
         {
             return false;
         }
-        match warp_wt_read(inout cd, inout c.conn, stream, inout bytes.as_slice_mut()) {
-            Result::Ok(r) =>
-                r.fin
-                    && r.bytes == 2
-                    && bytes.try_get(0) == Option::Some(119)
-                    && bytes.try_get(1) == Option::Some(116),
-            Result::Err(_) => false,
+        let read = match warp_wt_read(inout cd, inout c.conn, stream, inout bytes.as_slice_mut()) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false,
+        };
+        // The server finished its half. The client's sending half is
+        // still live and can end with an application reset.
+        let code: u32 = 31;
+        if !read.fin
+            || !bytes[0..read.bytes].eq(in "wt".as_bytes())
+            || warp_wt_session_of(in c.conn, stream) != Option::Some(id)
+            || warp_wt_stop_sending(inout cd, inout c.conn, stream, code) != Result::Ok(())
+            || warp_wt_reset(inout cd, inout c.conn, stream, code) != Result::Ok(())
+            || warp_wt_session_of(in c.conn, stream) != Option::None
+            || !exchange(inout cd, inout c, inout sd, inout s)
+        {
+            return false;
+        }
+        match warp_wt_read(inout sd, inout s.conn, stream, inout bytes.as_slice_mut()) {
+            Result::Err(SessionError::StreamReset(error)) =>
+                error == h3_code_webtransport(code)
+                    && warp_wt_session_of(in s.conn, stream) == Option::None,
+            _ => false,
         }
     }
 

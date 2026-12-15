@@ -97,8 +97,18 @@ session bytes, so subsequent polls leave the prior batch intact. Use
 `event_bytes` for a span and `next_field` on a copy of the headers or
 trailers cursor. Repeated names keep their wire order.
 
-WebTransport uses the HTTP scheduler for stream headers. Drain them before
-writing opaque bytes with `packet_wt_write` or `warp_wt_write`.
+Open a WebTransport stream with `warp_wt_open`. Drain its headers through
+the HTTP scheduler before writing opaque bytes with `packet_wt_write` or
+`warp_wt_write`. Read with `warp_wt_read` and end the sending half with
+`warp_wt_finish`. To cancel, pass a 32-bit application code to
+`warp_wt_reset` for the sending half or `warp_wt_stop_sending` for the
+receiving half. Poll to send the resulting QUIC control frames.
+`warp_wt_session_of` returns the associated session until both halves
+finish and any buffered data is consumed. The protected loopback test
+checks distinct reset and stop codes on either side of a reserved code.
+It exercises both QUIC DATAGRAM and capsule delivery on fresh and resumed
+connections, rejects a non-UTF-8 close reason and verifies the code and
+reason in the peer's `SessionClosed` event.
 
 For HTTP datagrams over QUIC, advertise `max_datagram_frame_size` during
 TLS, enable `h3_datagram` and use `driver_attach_params` with the original
