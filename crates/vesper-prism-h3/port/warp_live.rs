@@ -81,3 +81,41 @@ fn scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
         }
     }
 }
+
+// Replay the deterministic cases in vesper-warp/tests/handshake_endpoint.rs.
+// Each direction checks every byte and the FIN in the Vesper harness.
+#[test]
+fn scheduled_handshake_and_streams_tolerate_loss_and_reordering() {
+    const NO_SINGLE_DROP: u64 = 0;
+    const HEAVY_LOSS: u64 = 400_000;
+    const REORDER: u64 = 200_000;
+    const FIRST_PACKETS: u64 = 6;
+    let run = |seed, loss, reorder, victim, bytes| {
+        let report = h3_live::lossy(seed, loss, reorder, victim, bytes, CERT, KEY, ROOT)
+            .unwrap_or_else(|e| panic!("seed {seed}, drop {victim}, {e:?}"));
+        assert!(
+            report.confirmed,
+            "handshake seed {seed}, drop {victim}, sent {}, lost {}",
+            report.sent, report.dropped
+        );
+        assert!(
+            report.complete,
+            "stream seed {seed}, drop {victim}, {report:?}"
+        );
+        report
+    };
+    for victim in 1..=FIRST_PACKETS {
+        let r = run(victim - 1, 0, 0, victim, 3_000);
+        assert_eq!(r.dropped, 1);
+    }
+    let mut lost = 0;
+    for seed in 100..140 {
+        let r = run(seed, HEAVY_LOSS, REORDER, NO_SINGLE_DROP, 2_000);
+        lost += r.handshake_drops;
+    }
+    assert!(lost > 40);
+    for (seed, ppm) in [(11, 100_000), (12, 200_000), (13, 300_000), (14, 150_000)] {
+        let r = run(seed, ppm, 100_000, NO_SINGLE_DROP, 60_000);
+        assert!(r.dropped > 0 && r.delayed > 0);
+    }
+}
