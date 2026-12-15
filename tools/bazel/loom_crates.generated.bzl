@@ -31,7 +31,11 @@ LOOM_CRATES = {
         struct(
             name = "kvm_package",
             directory = "vesper/kvm",
-            deps = ["//crates/vesper-aether:boot_package"],
+            deps = [
+                "//crates/vesper-aether:boot_package",
+                "//packages/vesper-std/env:package",
+                "//packages/vesper-std/fs:package",
+            ],
             vsys = ["kvm-linux.vsys"],
         ),
     ],
