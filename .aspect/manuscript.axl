@@ -6,7 +6,7 @@ load("./lib/kernel-replay.axl", "AUDIT_SCHEMA_VERSION", "STANDARD_AXIOMS", "kern
 load("./lib/lean-modules.axl", "lean_modules", "lean_order", "lean_source_args")
 load("./lib/lean-signatures.axl", "lean_headers")
 load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
-load("./logos-sweep.axl", "ARENA_PROOF", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "arena_exports", "state_exports")
+load("./logos-sweep.axl", "ARENA_PROOF", "STATE_FIXTURE", "STATE_HELPERS", "STATE_INPUTS", "STATE_PROOF", "DYNAMIC_DRIVER", "arena_exports", "dynamic_arena_exports", "state_exports")
 load("./model-audit.axl", "audit_artifacts")
 
 _PARTS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
@@ -106,9 +106,8 @@ def _matrix_theorems(ctx, root, matrix, audits):
             path = root + "/" + (_GENERATED[module].proof if module in _GENERATED else
                                  "lean/" + module.replace(".", "/") + ".lean")
             declarations = lean_headers(ctx.std.fs.read_to_string(path))
-            if module == _STATE_MODULE:
-                for helper in STATE_HELPERS:
-                    declarations += lean_headers(ctx.std.fs.read_to_string(root + "/" + helper))
+            for helper in _HELPERS.get(module, []):
+                declarations += lean_headers(ctx.std.fs.read_to_string(root + "/" + helper))
             declared[module] = {item.qualified: True for item in declarations if item.kind in ["theorem", "lemma"]}
         names = audits.setdefault(module, [])
         for theorem in group["theorems"]:
@@ -143,10 +142,20 @@ def _wal_listing(source):
 
 _STATE_MODULE = "StateExports"
 _ARENA_SOURCE = "packages/vesper-egraph/src/arena.ves"
+_ARENA_MODULE_NAME = "ArenaCorrespondence"
+_HELPERS = {
+    _STATE_MODULE: STATE_HELPERS,
+    "ElementCorrespondence": ["packages/vesper-wasm-backend/proofs/ViewCorrespondence.lean"],
+    _ARENA_MODULE_NAME: [
+        "packages/vesper-egraph/proofs/ArenaArm.lean",
+        "packages/vesper-egraph/proofs/ArenaX86.lean",
+        "packages/vesper-egraph/proofs/ArenaSchedule.lean",
+    ],
+}
 _GENERATED = {
     _STATE_MODULE: struct(source = STATE_FIXTURE, module = "StateExtracted", proof = STATE_PROOF),
     _WAL_PROOF: struct(source = _WAL_SOURCE, module = _WAL_EXTRACTION, proof = "examples/wal/WalCorrespondence.lean"),
-    "ArenaCorrespondence": struct(
+    _ARENA_MODULE_NAME: struct(
         source = _ARENA_SOURCE, module = "ArenaExtracted",
         proof = "packages/vesper-egraph/proofs/ArenaCorrespondence.lean",
     ),
@@ -187,6 +196,8 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         # If optimization changes it, require a separate correspondence proof.
         original = capture(ctx, tool, argv + ["--no-opt"], root)
         _require(original == generated, "The original arena extraction differs from the audited module")
+        source = ctx.std.fs.read_to_string(root + "/" + spec.source)
+        return generated + "\n" + dynamic_arena_exports(ctx, root, vesper, artifacts, source, wasmtime)
     return generated
 
 def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
@@ -208,6 +219,10 @@ def _compile_sources(ctx, root, audits, lean, vesper, wasmtime = None):
             continue
         proof = lean_modules(ctx, root + "/" + spec.proof.rpartition("/")[0])[name]
         _require(spec.module in proof.imports, "Missing generated import in " + spec.proof)
+        if name in _HELPERS:
+            parts = [ctx.std.fs.read_to_string(root + "/" + path) for path in [spec.proof] + _HELPERS[name]]
+            ctx.std.fs.write(artifacts + "/" + name + ".lean", "\n".join(parts))
+            proof = struct(tree = artifacts, relative = name + ".lean", imports = proof.imports)
         modules[name] = proof
     for module in audits:
         _require(module in modules, "Unknown cited Lean module: " + module)
@@ -594,6 +609,7 @@ _LL_PROOFS = "Vesper.GrammarNonMalleability.LL."
 _WORKER = "Vesper.FiberLease.Worker."
 _UPDATE = "Vesper.UpdateCorrespondence."
 _ELEMENT = "Vesper.ElementCorrespondence."
+_VIEW = "Vesper.ViewCorrespondence."
 _CUT = "Vesper.CutCorrespondence."
 _CUT_DECISIONS = ["Vesper.cut_edges", "Vesper.both_tests", "Vesper.remaining_arm", "Vesper.follow_cut"]
 _LINEAR = "Vesper.LinearCorrespondence."
@@ -691,7 +707,32 @@ _DEPENDENCIES = {
         "Vesper.WalSafety.SingleSlot.emitted_handler": ["Vesper.append_or_fail", "Vesper.append_batch", "Vesper.WalSafety.SingleSlot.append"],
         "Vesper.WalSafety.SingleSlot.emitted_examples": ["Vesper.main", "Vesper.exercise", "Vesper.append_or_fail"],
     },
-    "ArenaCorrespondence": {
+    _ARENA_MODULE_NAME: {
+        "Vesper.ArenaCorrespondence.linked_dispatch": [
+            "Vesper.ArenaArm.emitted_result", "VesperProofs.ArenaX86.emitted_result", "Vesper.dispatch_arena",
+        ],
+        "Vesper.ArenaCorrespondence.linked_run": ["Vesper.ArenaCorrespondence.linked_dispatch"],
+        "Vesper.ArenaCorrespondence.linked_sequence": [
+            "Vesper.ArenaCorrespondence.linked_run", "Vesper.ArenaCorrespondence.dynamic_sequence",
+            "Vesper.ArenaArm.encoded", "VesperProofs.ArenaX86.decode_linked",
+            "allocator_dynamic_arm", "allocator_dynamic_x86",
+        ],
+        "Vesper.ArenaCorrespondence.isolated_dispatch": ["IsolatedAllocation.Vesper.dispatch_arena", "Vesper.dispatch_arena"],
+        "Vesper.ArenaArm.encoded": ["allocator_dynamic_arm", "Vesper.ArenaArm.encode"],
+        "Vesper.ArenaArm.trace": ["Vesper.ArenaArm.run", "Vesper.ArenaArm.body"],
+        "Vesper.ArenaArm.reject_mutation": ["Vesper.ArenaArm.encoded", "Vesper.ArenaArm.invoke"],
+        "Vesper.ArenaArm.emitted_result": [
+            "allocator_dynamic_arm", "Vesper.ArenaArm.encoded", "Vesper.ArenaArm.trace",
+            "Vesper.ArenaArm.remainder", "Vesper.dispatch_arena",
+        ],
+        "VesperProofs.ArenaX86.decode_linked": ["allocator_dynamic_x86", "VesperProofs.ArenaX86.verify"],
+        "VesperProofs.ArenaX86.layout_complete": ["VesperProofs.ArenaX86.layout"],
+        "VesperProofs.ArenaX86.reject_mutation": ["allocator_dynamic_x86", "VesperProofs.ArenaX86.verified_unique"],
+        "VesperProofs.ArenaX86.execute_blocks": ["VesperProofs.ArenaX86.execute", "VesperProofs.ArenaX86.block"],
+        "VesperProofs.ArenaX86.emitted_result": [
+            "allocator_dynamic_x86", "VesperProofs.ArenaX86.decode_linked", "VesperProofs.ArenaX86.execute_blocks",
+            "VesperProofs.ArenaX86.isZeroBit_eq", "Vesper.dispatch_arena",
+        ],
         "Vesper.ArenaCorrespondence.call_exact": ["Vesper.arena_call", "Vesper.ArenaCorrespondence.callRoots"],
         "Vesper.ArenaCorrespondence.word_exact": ["Vesper.arena_word", "Vesper.ArenaCorrespondence.WordAt"],
         "Vesper.ArenaCorrespondence.request_exact": ["Vesper.arena_request"],
@@ -796,6 +837,53 @@ _DEPENDENCIES = {
         ],
     },
     "ElementCorrespondence": {
+        _VIEW + "guard_emission": ["Vesper.emit_index_guard", "Vesper.emit_interval_guard"],
+        _VIEW + "inline_emission": ["Vesper.emit_view_length", "Vesper.emit_view_mask", _VIEW + "limit"],
+        _VIEW + "descriptor_emission": [
+            "Vesper.emit_descriptor_tag", "Vesper.emit_descriptor_test",
+            "Vesper.emit_descriptor_word",
+        ],
+        _VIEW + "passes_iff": [_VIEW + "guard_emission"],
+        _VIEW + "subSlice_iff": [_VIEW + "guard_emission"],
+        _VIEW + "mask_decoded": [_VIEW + "inline_emission"],
+        _VIEW + "mask_value": [_VIEW + "limit", _VIEW + "maskValue"],
+        _VIEW + "inline_decoded": [_VIEW + "mask_decoded"],
+        _VIEW + "combined_value": [_VIEW + "mask_value"],
+        _VIEW + "read_value": [_VIEW + "limit"],
+        _VIEW + "descriptor_decoded": [_VIEW + "descriptor_emission"],
+        _VIEW + "offset_decoded": [_VIEW + "descriptor_emission"],
+        _VIEW + "tag_value": [_VIEW + "limit"],
+        _VIEW + "resolve_inline": [
+            _VIEW + "combined_value", _VIEW + "descriptor_decoded",
+            _VIEW + "inline_decoded", _VIEW + "read_value",
+        ],
+        _VIEW + "resolve_descriptor": [
+            _VIEW + "descriptor_decoded", _VIEW + "mask_decoded",
+            _VIEW + "mask_value", _VIEW + "offset_decoded",
+            _VIEW + "tag_value",
+        ],
+        _VIEW + "resolve_exact": [_VIEW + "resolve_descriptor", _VIEW + "resolve_inline"],
+        _VIEW + "Decoded.exact": [_VIEW + "resolve_exact"],
+        _VIEW + "empty_rejected": [_VIEW + "passes_iff", _VIEW + "Decoded.exact"],
+        _VIEW + "Buffer.fits": [_VIEW + "Buffer", _VIEW + "limit"],
+        _VIEW + "Buffer.inside": [_VIEW + "Buffer", _VIEW + "limit"],
+        _VIEW + "Nested.exact": [
+            _VIEW + "subSlice_iff", _VIEW + "Buffer.fits",
+            _VIEW + "Buffer.inside", _VIEW + "Decoded.exact",
+            _ELEMENT + "indexed",
+        ],
+        _VIEW + "guarded_access": [_VIEW + "passes_iff", _VIEW + "Nested.exact"],
+        _VIEW + "guarded_coverage": [_VIEW + "guarded_access", _ELEMENT + "request_covered"],
+        _VIEW + "guarded_issue": [_VIEW + "guarded_access"],
+        _VIEW + "emitted_run": [_VIEW + "guarded_issue"],
+        _VIEW + "reschedule_guarded": [
+            _VIEW + "emitted_run", "Vesper.emit_descriptor_tag",
+            "Vesper.emit_descriptor_test", "Vesper.emit_descriptor_word",
+            "Vesper.emit_element_address", "Vesper.emit_element_memory",
+            "Vesper.emit_index_guard", "Vesper.emit_interval_guard",
+            "Vesper.emit_view_length", "Vesper.emit_view_mask",
+            _ELEMENT + "reschedule_emitted",
+        ],
         _ELEMENT + "stride_exact": ["Vesper.element_stride"],
         _ELEMENT + "address_emission": ["Vesper.emit_element_address"],
         _ELEMENT + "memory_emission": ["Vesper.emit_element_memory"],
@@ -1148,8 +1236,11 @@ def _bootstrap_evidence(ctx):
     # CLI must reproduce each of the exact files that Lean checked.
     audits = {name: _DEPENDENCIES[name].keys() for name in _GENERATED}
     audits[_WAL_MODEL] = _WAL_MODEL_THEOREMS
-    for spec in _GENERATED.values():
-        for path in (STATE_INPUTS if spec.source == STATE_FIXTURE else [spec.source, spec.proof]):
+    for name, spec in _GENERATED.items():
+        sources = STATE_INPUTS if name == _STATE_MODULE else [spec.source, spec.proof] + _HELPERS.get(name, [])
+        if name == _ARENA_MODULE_NAME:
+            sources = sources + [DYNAMIC_DRIVER]
+        for path in sources:
             inputs[path] = root + "/" + path
             hashes[path] = _file_hash(ctx, inputs[path])
     replay = _standalone_audit(ctx, root, audits, lean, composed, wasmtime)
