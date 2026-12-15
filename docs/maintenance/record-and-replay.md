@@ -153,9 +153,10 @@ to its floor. A word layout comes from the
 declarations and is checked against the binding's `WORDS` assertions. It lists every function
 it does not replay in the file header and on stderr: `inout` struct values that are no
 session handle (`NdCursor`), `Option` of a struct, `i32` and other widths, arrays, other
-effects. `trim` keeps whole sessions: a session is one row of its shape (the functions it
-called), at a third of the cap (at least 2), plus one failing session for each kind of error
-and call that failed, and the smallest session of a shape; a failing plain row is kept for each
+effects. `trim` cuts every session to its first 150 rows (a prefix of a session is a session;
+`trim <in> <out> <cap> [max row bytes] [session rows] [max session bytes]`) and keeps the
+cheapest sessions that between them call every function and fail in every way a call fails
+(fabric sessions of the silicon tests run to 450,000 rows); a failing plain row is kept for each
 kind of error too.
 
 Measured:
@@ -166,6 +167,7 @@ Measured:
 | `vesper-bench` | 40 | 38 | 499 (of 56,563) | 38 of 38 pass, 1.4 min | 2 of 2 caught |
 | `vesper-kinetic` | 76 | 46 | 495 (of 5.2 million) | 46 of 46 pass, 2.5 min | 1 of 1 caught |
 | `vesper-serde` | 40 | 27 | 419 (of 1.0 million), 186 in sessions | 1 test, 14 s, passes | 5 of 5 caught |
+| `vesper-silicon` | 106 | 92 | 1,394 (of 1.9 million), 877 in sessions | 1 test, 26 s, passes | 6 of 6 caught |
 
 `vesper-bench` has `i64`, slices of structs and struct-payload enums; `vesper-kinetic` has
 floats and `&mut [T]` buffers. The glue type-checked on the first run for each. Functions not
