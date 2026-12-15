@@ -1699,6 +1699,8 @@ Forge stores each grant as a tag and an index. An exact grant names one authorit
 
 The expansion table records a parent, a macro policy and a caller ceiling for each expansion. The extracted traversal starts at the innermost expansion and follows parents until the chain ends or it reaches the table's expansion count. For a complete chain within that bound, testing all its selected macro grants and the original caller's ceiling accepts exactly their intersection.
 
+For each requirement presented to `check_requirement`, the extracted code leaves the output buffer unchanged exactly when the caller ceiling and every macro policy on the chain permit that authority. A denial adds a report even if the previous requirement left scratch data behind. The proof assumes a complete encoded path within the expansion count and present grant tables. The host must supply those tables and present all requirements. Missing policy declarations require a separate check.
+
 The component host accounts for all linear memories in a store together and keeps a separate total for table elements. When one allocation grows, the host replaces its previous charge. The extracted `policy_growth` check rejects a sum that would wrap around, even when the configured limit is the largest machine word. This proof assumes that the host supplies the actual sizes and accounts for each allocation.
 
 ```rust
@@ -14147,6 +14149,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted resolver first searches the local stack, then follows the module item order. For unique interned names and representable indices, the first matching free function has the queried UTF-8 spelling.],
   [#_evidence("ModalCorrespondence", "target_local", "target_unshadowed", "target_missing", "target_signature")],
   [An innermost local shadows every free function with the same name. Without a local, dispatch selects the first matching declaration or reports absence. Variance uses the selected signature and assumes the supplied graph and lexical stack.],
+  [#_evidence("ModalCorrespondence", "push_local_exact", "record_alias_exact", "close_exact", "alias_resolution", "binding_installed", "binding_shadows", "scope_restored")],
+  [Pushing a binding shadows an earlier binding or function of that name. An immutable alias uses the innermost row, including its absent marker. Closing a scope restores the prefix saved at entry when the stack has only grown and its lengths fit in 64 bits.],
   [#_evidence("ModalCorrespondence", "escrow_scan", "escrow_loop", "escrow_range_guard", "escrow_dynamic_bounds")],
   [The direct lexical scan returns the latest binding or the stack length. With an unknown lower or upper slice bound, the checker rejects possible overlap exactly when some endpoints consistent with the known literals give a common index with the loan.],
   [#_evidence("ModalCorrespondence", "escrow_receiver", "escrow_match_exact", "escrow_lookup_exact", "escrow_overlap_exact", "escrow_disjoint_access", "escrow_interval_overlap")],
@@ -14313,6 +14317,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [Every finite list that fits the symbol and byte bounds can be interned. Each such insertion history retains earlier symbols, establishes the table invariants and represents every input string.],
   [#_evidence("ArenaCorrespondence", "active_ready", "built_operator_ids", "built_selected_ids")],
   [A table built from a fitting list containing both operators yields identifiers accepted by the selector. For an AST with an emitted insertion history, a successful selection uses exactly the identifiers returned by lookup. Linking all parser histories to these calls and establishing physical memory availability remain separate obligations.],
+  [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "initialized_empty", "registered_rank", "registered_step", "registered_history", chapter: 1)],
+  [The identifier returned by each insertion is the zero-based position of the spelling in the list of distinct names in order of first occurrence. Repetition and index growth preserve these positions.],
+  [#_evidence("ArenaCorrespondence", "registered_lookup", "registered_operators", "missing_registration", "selected_registration")],
+  [For a representable insertion history from the emitted initializer, lookup of each fitting string returns precisely that position or reports absence. The operator pair is absent exactly when the history lacks `<=` or `+%`. A selected request uses the positions of both names.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "settles_unique", "word_eq", "byte_suffix", "word_suffix", "spells_exact", "hash_total", chapter: 1)],
   [With valid offsets and enough index width for the next eight-byte read, hashing terminates and the word and byte comparisons test the exact UTF-8 slice. Opening the emitted loops at arbitrary depth gives the same eventual result as their fuel companions, independently of the values supplied at depth zero.],
   [#_matrix-citations("", "ArenaCorrespondence", "Lookup.Vesper.InternerProof", "widen_nat", "probe_empty", "probe_item", "hit_named", "lookup_finish", "lookup_complete", "lookup_missing", chapter: 1)],
@@ -14341,6 +14349,10 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The optimizer entry returns the original tree on a rejected table. For representable sizes, each successful rewrite uses complete, sorted type rows. The emitted entry agrees with its fuel program when the calls it makes agree. Each successful visit inherits the linked allocator result under the same ABI assumptions.],
   [#_evidence("ArenaCorrespondence", "proposal_exact", "proposal_accepted", "proposal_linked", "plans_call", "plans_fuel", "plans_linked")],
   [The generated callback checks the dispatch and decodes the plan returned by the solver. For any solver, each successful visit has a matching plan and agrees with the linked address, cursor and charge under the ABI assumptions. The solver may return no plan.],
+  [#_evidence("ArenaCorrespondence", "history_lookup", "history_selection", "history_no_change")],
+  [At sufficient depth the generated lookup equations and the fuel program agree on the identifiers from the insertion history. With either spelling unregistered, the module entry preserves the AST after every completed type table read.],
+  [#_evidence("ArenaCorrespondence", "drive_names", "history_plans")],
+  [For a representable AST and table, successful specializations using that lookup callback preserve the original name table at every visit. The identifiers used by the linked allocator proof have their exact first-occurrence positions. The plan search is still a parameter.],
   [#_evidence("ArenaCorrespondence", "drive_prefix", "attempt_linked", "module_linked")],
   [At any visit, the preceding visits determine the current AST. On success the installed words agree with the two linked allocator implementations, the continuation, alignment and work. On rejection the next visit receives the unchanged AST.],
   [#_evidence("ArenaCorrespondence", "bounds_equations", "searches_exist", "bounds_fuel")],
@@ -14385,6 +14397,16 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The emitted parent traversal clears its scratch buffer and follows at most the declared number of links. It returns every expansion in order for an encoded path that ends within this bound.],
   [#_evidence("ForgeCorrespondence", "selected_table", "chain_grants")],
   [Given complete table entries, the extracted searches for each recorded macro and the original ceiling succeed together exactly when every corresponding grant set permits the requested authority.],
+  [#_evidence("ForgeCorrespondence", "denial_copy", "witness_copy", "no_denials", "ready_permission", "policy_step", "root_step")],
+  [The extracted copy loops preserve the denial buffer on success. The policy and caller steps record their respective decisions with sufficient fuel for each grant lookup.],
+  [#_evidence("ForgeCorrespondence", "clear_record", "policies_exact", "emitted_requirement", "checked_location", "complete_requirement")],
+  [For a complete recorded path with present grants, the extracted requirement check returns an empty denial buffer and unchanged output exactly when every selected permission holds.],
+  [#_evidence("ForgeCorrespondence", "denial_state", "finish_denials_state", "witness_state", "finish_witness_state", "decision_clean")],
+  [Both copy loops preserve denials and never shorten the report. A clean result requires an empty denial buffer.],
+  [#_evidence("ForgeCorrespondence", "executable_root", "executable_step", "policy_agreement", "requirement_agreement", "all_grants_fit", "authority_for_path")],
+  [The extracted blocks and their fuelled versions agree on a clean result. The grant scan bound covers every machine-word count.],
+  [#_evidence("ForgeCorrespondence", "reported_denial", "denial_bound", "visible_denials", "unchanged_output")],
+  [The expansion table bounds the number of denial words, ruling out count wrap. Under the same path and grant assumptions, the output alone records whether any check denied the requirement.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds")],
   [Closed capability rows account for all finite paths. A compatible export preserves client predicates over identity and cost. Checked field layouts stay within their payload and follow the declared order.],
   [#_evidence("ScopedMemory", "separate_bytes", "diamond", "covered", "commute", "serializable", "path_order", "joined_order", "split_access", "common_order", "address_exact", "byte_covered", "machine_serializable", "unbounded_alias")],
@@ -14409,6 +14431,8 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The overlap test on two stored paths agrees with the projection rules at every representable starting offset. Missing rows and address overflow cannot justify separation. The resulting traces serialize given correct path storage, coverage and layout.],
   [#_evidence("CutCorrespondence", "emitted_store_loan", "emitted_push_projection", "push_bound", "emitted_path", "path_rows", "registered_loan", "registered_overlap", "registered_serializable")],
   [The extracted array updates replace the final projection or append a new one. The inserted record points to the normalized path even after further rows are appended. The scan of that record therefore gives the same serialization guarantee for representable paths and storage sizes.],
+  [#_evidence("CutCorrespondence", "emitted_match_read", "match_read_accepted", "match_serializable")],
+  [The extracted read scan checks all live exclusive element matches of the same binding. Given a registered receiver path, stable bounds and covered accesses, an accepted read and the exclusive match have the same outcome under arbitrary interleaving as in sequence.],
   [#_evidence("CutCorrespondence", "emitted_loan_conflict", "emitted_find_loan", "emitted_first_conflict", "no_conflict", "checked_loans", "reported_loan", "checked_serializable")],
   [The extracted search returns the first conflicting active loan at or after the caller’s start index. For ordinary argument checks, success separates a previously registered loan on the same binding when either loan is exclusive. Serialization still requires correct registration scope, guard facts, access coverage and layout.],
   [#_evidence("CutCorrespondence", "emitted_place_link", "emitted_loan_field", "emitted_literal_index", "emitted_loan_position", "emitted_read_link", "collect_loop", "emitted_loan_chain", "apply_loop", "emitted_apply_chain", "collected_source", "source_complete", "emitted_index_link", "collect_size", "source_result", "source_path", "source_serializable")],

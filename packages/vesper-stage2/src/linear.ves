@@ -40,8 +40,9 @@ use @vesper/check-data::world::{
 use @vesper/place-ir::codes::{Pat};
 use @vesper/place-ir-lower::ast::{Ast, Cl, Ef, Ex, FnR, Hd};
 use @vesper/place-ir-lower::ops::{
-    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, linear_generator_cursor, owned_stream,
-    resolve_seq_call, stream_item, stream_method, stream_target
+    STREAM_DRAIN, STREAM_NEXT, generator_cursor, is_seq_type, is_slice_type,
+    linear_generator_cursor, owned_stream, resolve_seq_call, stream_item, stream_method,
+    stream_target
 };
 use @vesper/place-ir-lower::lower::{
     FreeNames, closure_free_names, expression_free_names, free_names_new
@@ -50,7 +51,8 @@ use @vesper/check-regions-seqs::regions::{watermark_label};
 use self::cut_transfer::{
     ArgumentLoan, CutRelation, CutStep, LoanKind, LoanStep, LoanStepKind, PlaceLink, apply_chain,
     both_tests, cut_edges, first_conflict, follow_cut, index_link, loan_chain, loan_conflict,
-    loan_field, loan_overlap, loan_step, new_order, push_projection, remaining_arm, store_loan
+    loan_field, loan_overlap, loan_step, match_read_conflict, new_order, push_projection,
+    remaining_arm, store_loan
 };
 use self::facts::{children};
 use self::ffi::{EFFECT_PREFIX, name_before};
@@ -103,6 +105,8 @@ const SET_OPERATION: Str = "set";
 const GET_OPERATION: Str = "get";
 const REWIND_OPERATION: Str = "rewind";
 const LEN_OPERATION: Str = "len";
+const TRY_GET_OPERATION: Str = "try_get";
+const TRY_GET_MUT_OPERATION: Str = "try_get_mut";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
 // no operations to perform.
@@ -156,6 +160,7 @@ pub enum LinearCode: _ {
     Discarded = 20,
     BorrowedField = 21,
     CaptureMode = 22,
+    MatchLoan = 23,
 }
 
 copy struct Lb {
@@ -262,6 +267,7 @@ struct Lc {
     cuts_scanned: bool,
     free_names: FreeNames,
     locating_projection: u64,
+    exclusive_match: bool,
     catches: ChunkSeq[CatchFrame],
     reached_clauses: ChunkSeq[bool],
     // Saved ownership of outer bindings at locally caught Result exits.
@@ -1348,6 +1354,8 @@ fn check_argument_path_from(
 fn loan_fault_code(kind: u8) -> u8 {
     if kind == LoanKind::SequenceIteration {
         LinearCode::IterationLoan
+    } else if kind == LoanKind::ElementMatch {
+        LinearCode::MatchLoan
     } else if kind == LoanKind::PushGenerator {
         LinearCode::PushGeneratorLoan
     } else {
@@ -1361,6 +1369,76 @@ fn add_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bo
 
 fn add_argument_loan(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], exclusive: bool) {
     add_loan(inout lc, index, in path, exclusive, LoanKind::Argument);
+}
+
+// A match on try_get_mut holds its receiver exclusively throughout all
+// guards and bodies, even for copy elements. A shared try_get borrows
+// only non-copy elements. The index has already been evaluated.
+fn reserve_match_view(inout c: Ctx, inout lc: Lc, in a: Ast, value: Ex) {
+    if lc.sequence_probe || value.kind != X_CALL || value.n != 1 {
+        return;
+    }
+    let callee = a.ex(value.a);
+    if callee.kind != X_FIELD {
+        return;
+    }
+    let name = n32(callee.b);
+    let exclusive = c.names.spells(name, in TRY_GET_MUT_OPERATION.as_bytes());
+    if !exclusive && !c.names.spells(name, in TRY_GET_OPERATION.as_bytes()) {
+        return;
+    }
+    let source = a.ex(callee.a);
+    let ty = c.world.expr_type(source.s0, source.s1);
+    if !is_seq_type(in c, ty) && !is_slice_type(in c, ty) {
+        return;
+    }
+    if !exclusive {
+        let item = c.types.arg(ty, 0);
+        if mode_of(inout c.types, in c.names, in c.world, item, in lc.bounds) == TyMode::Copy {
+            return;
+        }
+    }
+    let mut path = ChunkSeq::new[LoanStep]();
+    let root = argument_place(in c.names, inout lc, in a, callee.a, inout path);
+    let index = find(in lc, root);
+    if index != NONE64 {
+        check_argument_path(inout lc, index, in path, source, exclusive);
+        add_loan(inout lc, index, in path, exclusive, LoanKind::ElementMatch);
+        lc.exclusive_match = lc.exclusive_match || exclusive;
+    }
+}
+
+fn check_match_read(inout lc: Lc, index: u64, in path: ChunkSeq[LoanStep], e: Ex) {
+    if index == NONE64 || lc.fault.code != LinearCode::None {
+        return;
+    }
+    let hit = first_conflict(
+        in lc.loans,
+        in |i| match_read_conflict(
+            in lc.loans,
+            in |loan| loan_paths_overlap(in lc, loan, in path),
+            index,
+            i
+        ),
+        0
+    );
+    if hit.is_some() {
+        let mut entry = binding(in lc, index);
+        entry.s0 = e.s0;
+        entry.s1 = e.s1;
+        report(inout lc, LinearCode::MatchLoan, entry);
+    }
+}
+
+// Visit index expressions as usual. Locating a base to project a
+// disjoint field is not a read of the containing record.
+fn walk_place_base(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
+    let previous = lc.locating_projection;
+    if lc.exclusive_match {
+        lc.locating_projection = id;
+    }
+    walk(inout c, inout lc, in a, id, false);
+    lc.locating_projection = previous;
 }
 
 fn check_scoped_loan_root(inout lc: Lc, root: u32, e: Ex) {
@@ -1389,7 +1467,7 @@ fn check_scoped_path(inout lc: Lc, root: u32, in path: ChunkSeq[LoanStep], e: Ex
         if let Option::Some(loan) = lc.loans.try_get(i) {
             if loan.kind != LoanKind::Argument
                 && loan.binding == index
-                && (loan.kind != LoanKind::SequenceIteration
+                && (loan.kind == LoanKind::PushGenerator
                     || loan_paths_overlap(in lc, loan, in path))
             {
                 let mut entry = binding(in lc, index);
@@ -1517,6 +1595,8 @@ fn reserve_argument(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, param: u64, fir
         }
         if pass == TyPass::Inout {
             check_argument_path(inout lc, index, in fields, a.ex(id), true);
+        } else if lc.exclusive_match {
+            check_match_read(inout lc, index, in fields, a.ex(id));
         }
         if pass != TyPass::Sink {
             reserve_call_loan(inout lc, first, index, in fields, a.ex(id), pass == TyPass::Inout);
@@ -2099,6 +2179,15 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
     {
         report_stream_abort(inout lc, e);
     }
+    if lc.exclusive_match
+        && id != lc.locating_projection
+        && (k == X_NAME || k == X_FIELD || k == X_INDEX)
+    {
+        let mut path = ChunkSeq::new[LoanStep]();
+        let root = argument_place(in c.names, inout lc, in a, id, inout path);
+        let index = find(in lc, root);
+        check_match_read(inout lc, index, in path, e);
+    }
     if moving && (k == X_NAME || k == X_FIELD || k == X_INDEX) {
         guard_access(inout c, inout lc, in a, id, false);
         if k == X_NAME {
@@ -2135,7 +2224,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         if root != NONE32 && walk_record_field(inout c, inout lc, in a, id, root, take) {
             return;
         }
-        walk(inout c, inout lc, in a, e.a, false);
+        walk_place_base(inout c, inout lc, in a, e.a);
         if moving
             && root != NONE32
             && (strict_linear_resource(inout c, in lc, ty)
@@ -2152,7 +2241,11 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         {
             report_stream_control(inout lc, LinearCode::StreamExit, e);
         }
-        walk(inout c, inout lc, in a, e.a, false);
+        if k == X_INDEX {
+            walk_place_base(inout c, inout lc, in a, e.a);
+        } else {
+            walk(inout c, inout lc, in a, e.a, false);
+        }
         walk(inout c, inout lc, in a, e.b, false);
     } else if k == X_UNARY {
         let generator_move = lc.sequence_probe
@@ -2356,6 +2449,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let before = snapshot(in lc, n);
         let mut joined = snapshot(in lc, n);
         let mut all_dead = true;
+        let loan_mark = lc.loans.len();
+        let step_mark = lc.loan_steps.len();
+        let outer_match = lc.exclusive_match;
+        reserve_match_view(inout c, inout lc, in a, value);
         for i in 0..e.n {
             if !a.first_match_row(e, i) {
                 continue;
@@ -2392,6 +2489,9 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             }
         }
         restore(inout lc, in joined);
+        lc.loans.truncate(loan_mark);
+        lc.loan_steps.truncate(step_mark);
+        lc.exclusive_match = outer_match;
         lc.dead = all_dead && e.n > 0;
     } else if k == X_LOOP {
         walk_loop(inout c, inout lc, in a, NONE64, e.a, false, false, false);
@@ -4201,7 +4301,7 @@ fn intrinsic_writes_receiver(inout c: Ctx, in a: Ast, call: Ex, callee: Ex) -> b
     seq.matched
         && seq.has_receiver
         && (seq.receiver_pass == TyPass::Inout
-            || c.names.spells(name, in "try_get_mut".as_bytes())
+            || c.names.spells(name, in TRY_GET_MUT_OPERATION.as_bytes())
             || c.names.spells(name, in "as_slice_mut".as_bytes()))
 }
 
@@ -4547,6 +4647,7 @@ fn ownership_context(
         cuts_scanned: false,
         free_names: free_names_new(),
         locating_projection: NONE64,
+        exclusive_match: false,
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
         failure_states: ChunkSeq::new[u64](),
@@ -5196,6 +5297,10 @@ pub fn write_linear_fault(in names: Names, fault: LinearFault, inout r#out: Chun
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::ArgumentLoan {
         r#out.extend(in "E0301 a write or move in an argument overlaps a loan of '".as_bytes());
+        push_name(in names, fault.name, inout r#out);
+        r#out.extend(in "'".as_bytes());
+    } else if fault.code == LinearCode::MatchLoan {
+        r#out.extend(in "E0301 access overlaps the match loan of '".as_bytes());
         push_name(in names, fault.name, inout r#out);
         r#out.extend(in "'".as_bytes());
     } else if fault.code == LinearCode::IterationLoan {

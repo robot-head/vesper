@@ -536,4 +536,566 @@ theorem chain_grants (tab : ExpansionTable x rows) {path : List UInt64}
   exact and_congr (forall_congr' fun p => forall_congr' fun member =>
     packed_grants (selected_table tab (macroRuns p member)) spare) Iff.rfl
 
+-- The witness and denial copy loops each use three blocks per word.
+-- In both loops the output may grow, while the denial vector stays fixed.
+theorem denial_copy (d x : Words) (f : Nat) (i n : UInt64) (o d' o' : Words)
+    (ok : «$block_check_requirement_28$fuel» f i n d o x = some ((), d', o')) :
+    d' = d := by
+  induction f using Nat.strongRecOn generalizing i o with
+  | ind f ih =>
+    match f with
+    | 0 => contradiction
+    | 1 => simp [«$block_check_requirement_28$fuel», «$block_check_requirement_29$fuel»,
+        «$block_check_requirement_30$fuel», VesperDiverge.diverge] at ok
+    | 2 =>
+      simp [«$block_check_requirement_28$fuel», «$block_check_requirement_29$fuel»,
+        «$block_check_requirement_31$fuel», «$block_check_requirement_30$fuel»,
+        VesperDiverge.diverge] at ok
+      exact ok.2.1.symm
+    | f + 3 =>
+      simp only [«$block_check_requirement_28$fuel», «$block_check_requirement_29$fuel»,
+        «$block_check_requirement_31$fuel», «$block_check_requirement_30$fuel»,
+        decide_eq_true_eq] at ok
+      split at ok
+      · exact ih f (by omega) _ _ ok
+      · simp at ok
+        exact ok.1.symm
+
+theorem witness_copy (d x reqs : Words) (f : Nat) (i n first : UInt64) (o d' o' : Words)
+    (ok : «$block_check_requirement_24$fuel» f i n first d o reqs x = some ((), d', o')) :
+    d' = d := by
+  induction f using Nat.strongRecOn generalizing i o with
+  | ind f ih =>
+    match f with
+    | 0 => contradiction
+    | 1 => simp [«$block_check_requirement_24$fuel», «$block_check_requirement_25$fuel»,
+        «$block_check_requirement_26$fuel», VesperDiverge.diverge] at ok
+    | 2 =>
+      simp [«$block_check_requirement_24$fuel», «$block_check_requirement_25$fuel»,
+        «$block_check_requirement_27$fuel», «$block_check_requirement_26$fuel»,
+        «$block_check_requirement_28$fuel», VesperDiverge.diverge] at ok
+    | f + 3 =>
+      simp only [«$block_check_requirement_24$fuel», «$block_check_requirement_25$fuel»,
+        «$block_check_requirement_27$fuel», «$block_check_requirement_26$fuel»,
+        decide_eq_true_eq] at ok
+      split at ok
+      · exact ih f (by omega) _ _ ok
+      · exact denial_copy d x _ _ _ _ _ _ ok
+
+-- The report branch reaches the first witness loop after three transitions.
+abbrev reportCost : Nat := 3
+
+theorem no_denials (f : Nat) (a pos op origin : UInt64) (d o reqs x : Words) :
+    «$block_check_requirement_13$fuel» (f + reportCost) a pos d op origin o reqs x =
+      some ((), #[], o) ↔ d = #[] := by
+  simp only [«$block_check_requirement_13$fuel», «$block_check_requirement_20$fuel»,
+    «$block_check_requirement_21$fuel», «$block_check_requirement_22$fuel»]
+  split
+  · simp
+  · constructor
+    · intro ok
+      exact (witness_copy d x reqs _ _ _ _ _ _ _ ok).symm
+    · intro empty
+      subst d
+      contradiction
+
+def GrantsFit (x : Words) (f : Nat) : Prop := ∀ b, grantFuel x b ≤ f
+
+theorem ready_permission (f : Nat) (x : Words) (budget : GrantsFit x f)
+    (extra : Nat) (base a : UInt64) :
+    «permitted$fuel» (f + extra) x base a = some (grantDecision x base a) := by
+  rw [← Nat.sub_add_cancel (show grantFuel x base ≤ f + extra by have := budget base; omega)]
+  exact emitted_permitted _ _ _ _
+
+def checked (x : Words) (d : Directory) (id a : UInt64) : Bool :=
+  expansion x id d.field.offset == absentRow || grantDecision x (selectedRun x d id) a
+
+def deniedBy (d : Directory) : UInt64 :=
+  match d with
+  | .macroPolicy => 0
+  | .callerCeiling => 1
+
+def recordDenial (x : Words) (dir : Directory) (id a : UInt64) (d : Words) : Words :=
+  if checked x dir id a then d
+  else (d.push (deniedBy dir)).push (expansion x id dir.field.offset)
+
+-- Each policy consumes seven blocks. The nested permission call is
+-- reached after three, leaving four more than the next iteration needs.
+abbrev policyStride : Nat := 7
+abbrev policyExtra : Nat := 4
+abbrev rootExtra : Nat := 6
+abbrev rootCost : Nat := 9
+
+theorem policy_step (f : Nat) (x : Words) (budget : GrantsFit x f)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (more : i < n) :
+    «$block_check_requirement_1$fuel» (m := Option) (f + policyStride) i n a pos c d op origin o reqs x =
+      «$block_check_requirement_1$fuel» f (i + 1) n a pos c
+        (recordDenial x .macroPolicy (sq c i) a d) op origin o reqs x := by
+  simp only [«$block_check_requirement_1$fuel», «$block_check_requirement_2$fuel»,
+    «$block_check_requirement_4$fuel», «$block_check_requirement_5$fuel»,
+    «$block_check_requirement_6$fuel», «$block_check_requirement_7$fuel»,
+    «$block_check_requirement_8$fuel», «$block_check_requirement_9$fuel»,
+    «$block_check_requirement_10$fuel», more, decide_true, ↓reduceIte,
+    ready_permission f x budget policyExtra, Option.bind_eq_bind, Option.bind_some]
+  simp only [recordDenial, checked, Directory.field, Column.offset, policyField,
+    absentRow, selectedRun, Directory.header, deniedBy]
+  repeat' split
+  all_goals simp_all
+
+theorem root_step (f : Nat) (x : Words) (budget : GrantsFit x f)
+    (a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64) :
+    «$block_check_requirement_3$fuel» (m := Option) (f + rootCost) a pos c d op origin o reqs x =
+      «$block_check_requirement_13$fuel» (f + 3) a pos
+        (recordDenial x .callerCeiling (sq c 0) a d) op origin o reqs x := by
+  simp only [«$block_check_requirement_3$fuel», «$block_check_requirement_11$fuel»,
+    «$block_check_requirement_14$fuel», «$block_check_requirement_15$fuel»,
+    «$block_check_requirement_16$fuel», «$block_check_requirement_17$fuel»,
+    «$block_check_requirement_18$fuel», «$block_check_requirement_19$fuel»,
+    real, decide_true, ↓reduceIte, ready_permission f x budget rootExtra, Option.bind_eq_bind, Option.bind_some]
+  simp only [recordDenial, checked, Directory.field, Column.offset, ceilingField,
+    absentRow, selectedRun, Directory.header, deniedBy]
+  repeat' split
+  all_goals simp_all
+
+theorem clear_record (x : Words) (dir : Directory) (id a : UInt64) (d : Words) :
+    recordDenial x dir id a d = #[] ↔ d = #[] ∧ checked x dir id a = true := by
+  unfold recordDenial
+  split
+  · simp_all
+  · simp_all
+
+-- A final loop test, the caller check and the denial report.
+abbrev finalCost : Nat := 10
+
+theorem policies_exact (f : Nat) (x : Words) (budget : GrantsFit x f)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (r : Nat) (room : i.toNat + r = n.toNat) :
+    «$block_check_requirement_1$fuel» (f + finalCost + policyStride * r) i n a pos c d op origin o reqs x =
+      some ((), #[], o) ↔
+    d = #[] ∧ checked x .callerCeiling (sq c 0) a = true ∧
+      ∀ j : UInt64, i ≤ j → j < n → checked x .macroPolicy (sq c j) a = true := by
+  induction r generalizing i d with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have ended : ∀ j : UInt64, i ≤ j → j < n → checked x .macroPolicy (sq c j) a = true := by
+      intro j hj hn
+      rw [UInt64.le_iff_toNat_le] at hj
+      rw [UInt64.lt_iff_toNat_lt] at hn
+      omega
+    simp only [«$block_check_requirement_1$fuel»,
+      last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    erw [root_step f x budget _ _ _ _ _ _ _ _ real, no_denials, clear_record, and_iff_left ended]
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have index := index_next more
+    have nextBudget : GrantsFit x (f + finalCost + policyStride * r) := by
+      intro b
+      have := budget b
+      omega
+    rw [Nat.mul_succ, ← Nat.add_assoc, policy_step _ x nextBudget _ _ _ _ _ _ _ _ _ _ more,
+      ih (i + 1) _ (by omega), clear_record]
+    constructor
+    · rintro ⟨⟨clean, hit⟩, caller, later⟩
+      refine ⟨clean, caller, ?_⟩
+      intro j lo hi
+      by_cases eq : j = i
+      · exact eq.symm ▸ hit
+      rw [UInt64.le_iff_toNat_le] at lo
+      rw [← UInt64.toNat_inj] at eq
+      exact later j (UInt64.le_iff_toNat_le.mpr (by omega)) hi
+    · rintro ⟨clean, caller, all⟩
+      refine ⟨⟨clean, all i (UInt64.le_iff_toNat_le.mpr (Nat.le_refl _)) more⟩, caller, ?_⟩
+      intro j lo hi
+      rw [UInt64.le_iff_toNat_le] at lo
+      exact all j (UInt64.le_iff_toNat_le.mpr (by omega)) hi
+
+abbrev requirementEntryCost : Nat := 2
+
+def requirementFuel (f : Nat) (c : Words) : Nat :=
+  f + finalCost + policyStride * c.size + requirementEntryCost
+
+theorem emitted_requirement (f : Nat) (x : Words) (budget : GrantsFit x f)
+    (pos op origin : UInt64) (c d o reqs : Words)
+    (nonempty : 0 < c.size) (fits : c.size < 2^64) :
+    «check_requirement$fuel» (requirementFuel f c) x reqs pos op origin c d o =
+      some ((), #[], o) ↔
+    checked x .callerCeiling (sq c 0) (sq reqs pos) = true ∧
+      ∀ p ∈ c, checked x .macroPolicy p (sq reqs pos) = true := by
+  have size : c.size.toUInt64.toNat = c.size := by simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  have real : 0 < c.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, size]
+    exact nonempty
+  have proof := policies_exact f x budget 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+    real c.size (by simp [size])
+  simp only [UInt64.le_iff_toNat_le, UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, size, Nat.zero_le,
+    true_implies, true_and] at proof
+  simp only [requirementFuel, «check_requirement$fuel», «$block_check_requirement_0$fuel», UInt64.add_zero]
+  refine proof.trans (and_congr Iff.rfl ?_)
+  constructor
+  · intro all p member
+    obtain ⟨i, h⟩ := Array.mem_iff_getElem?.mp member
+    have lt := (Array.getElem?_eq_some_iff.mp h).choose
+    have cast : i.toUInt64.toNat = i := by
+      simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt (show i < 2^64 by omega)
+    have got : sq c i.toUInt64 = p := word_present (by rw [cast]; exact h)
+    rw [← got]
+    exact all _ (by rw [cast]; exact lt)
+  · intro all j lt
+    have h : c[j.toNat]? = some c[j.toNat] := Array.getElem?_eq_getElem lt
+    have got : sq c j = c[j.toNat] := word_present h
+    rw [got]
+    exact all _ (Array.mem_iff_getElem?.mpr ⟨_, h⟩)
+
+theorem checked_location {x : Words} {rows : Array ExpansionRow} {id a effect : UInt64}
+    {dir : Directory} {entries : Grants} (tab : ExpansionTable x rows)
+    (loc : Located x rows id a effect dir entries) :
+    checked x dir id a = true ↔ matchesAuthority entries a effect := by
+  have permit := packed_grants (selected_table tab loc) 0
+  rw [emitted_permitted, Option.some.injEq] at permit
+  obtain ⟨row, _, _, _, present, valid, _⟩ := loc
+  simpa only [checked, Bool.or_eq_true, beq_iff_eq, expansion_field tab present,
+    valid, false_or, matchesAuthority] using permit
+
+theorem complete_requirement {x : Words} {rows : Array ExpansionRow} {id effect : UInt64}
+    {tail : List UInt64} (tab : ExpansionTable x rows)
+    (links : ParentPath rows id (id :: tail)) (room : (id :: tail).length ≤ rows.size)
+    (f : Nat) (budget : GrantsFit x f) (pos op origin : UInt64) (scratch d o reqs : Words)
+    (policies : UInt64 → Grants) (ceiling : Grants)
+    (macroRuns : ∀ p ∈ id :: tail, Located x rows p (sq reqs pos) effect .macroPolicy (policies p))
+    (callerRun : Located x rows id (sq reqs pos) effect .callerCeiling ceiling) :
+    let c := (ancestorChain x id scratch).2
+    «check_requirement$fuel» (requirementFuel f c) x reqs pos op origin c d o =
+      some ((), #[], o) ↔
+    matchesAuthority ceiling (sq reqs pos) effect ∧
+      ∀ p ∈ id :: tail, matchesAuthority (policies p) (sq reqs pos) effect := by
+  have path := recorded_path tab links room scratch
+  let c := (ancestorChain x id scratch).2
+  have size : c.size = (id :: tail).length := by rw [← path]; simp [c]
+  have fit := UInt64.toNat_lt (wd x chainCount)
+  rw [expansion_size tab] at fit
+  have present : sq c 0 = id := by
+    apply word_present
+    rw [← Array.getElem?_toList, show c.toList = _ from path]
+    rfl
+  dsimp only
+  rw [emitted_requirement f x budget _ _ _ _ _ _ _ (by change 0 < c.size; rw [size]; simp)
+    (by change c.size < _; omega)]
+  change checked _ _ (sq c 0) _ = true ∧ (∀ p ∈ c, _) ↔ _
+  rw [present, checked_location tab callerRun]
+  simp only [← Array.mem_toList_iff, show c.toList = _ from path]
+  exact and_congr Iff.rfl (forall_congr' fun p =>
+    forall_congr' fun member => checked_location tab (macroRuns p member))
+
+abbrev Report := Unit × Words × Words
+abbrev DenialCopy := UInt64 → UInt64 → Words → Words → Report
+abbrev WitnessCopy := UInt64 → UInt64 → UInt64 → Words → Words → Words → Report
+
+def copyDenials (exhausted : DenialCopy) : Nat → DenialCopy
+  | 0 => exhausted
+  | k + 1 =>
+    «open_$block_check_requirement_28»
+      («open_$block_check_requirement_29» («open_$block_check_requirement_31» (copyDenials exhausted k)))
+      «open_$block_check_requirement_30»
+
+theorem denial_state (k : Nat) (exhausted : DenialCopy) (i n : UInt64) (d o : Words)
+    (enough : n.toNat - i.toNat < k) :
+    (copyDenials exhausted k i n d o).2.1 = d ∧
+    o.size ≤ (copyDenials exhausted k i n d o).2.2.size := by
+  induction k generalizing i o with
+  | zero => omega
+  | succ k ih =>
+    simp only [copyDenials, «open_$block_check_requirement_28», «open_$block_check_requirement_29»,
+      «open_$block_check_requirement_30», «open_$block_check_requirement_31», Id.run, pure, decide_eq_true_eq]
+    split
+    · rename_i more
+      have room : n.toNat - (i + 1).toNat < k := by
+        rw [index_next more]
+        rw [UInt64.lt_iff_toNat_lt] at more
+        omega
+      refine ⟨(ih _ _ room).1, Nat.le_trans ?_ (ih _ _ room).2⟩
+      simp
+    · exact ⟨rfl, Nat.le_refl _⟩
+
+def finishDenials : DenialCopy :=
+  fun i n => copyDenials (fun _ _ d o => ((), d, o)) (n.toNat + 1) i n
+
+theorem finish_denials_state (i n : UInt64) (d o : Words) :
+    (finishDenials i n d o).2.1 = d ∧
+    o.size ≤ (finishDenials i n d o).2.2.size := by
+  unfold finishDenials
+  apply denial_state
+  omega
+
+def copyWitness (exhausted : WitnessCopy) : Nat → WitnessCopy
+  | 0 => exhausted
+  | k + 1 =>
+    «open_$block_check_requirement_24»
+      («open_$block_check_requirement_25» («open_$block_check_requirement_27» (copyWitness exhausted k)))
+      («open_$block_check_requirement_26» finishDenials)
+
+theorem witness_state (k : Nat) (exhausted : WitnessCopy) (i n first : UInt64) (d o reqs : Words)
+    (enough : n.toNat - i.toNat < k) :
+    (copyWitness exhausted k i n first d o reqs).2.1 = d ∧
+    o.size ≤ (copyWitness exhausted k i n first d o reqs).2.2.size := by
+  induction k generalizing i o with
+  | zero => omega
+  | succ k ih =>
+    simp only [copyWitness, «open_$block_check_requirement_24», «open_$block_check_requirement_25»,
+      «open_$block_check_requirement_26», «open_$block_check_requirement_27», Id.run, pure, decide_eq_true_eq]
+    split
+    · rename_i more
+      have room : n.toNat - (i + 1).toNat < k := by
+        rw [index_next more]
+        rw [UInt64.lt_iff_toNat_lt] at more
+        omega
+      refine ⟨(ih _ _ room).1, Nat.le_trans ?_ (ih _ _ room).2⟩
+      simp
+    · refine ⟨(finish_denials_state _ _ _ _).1, Nat.le_trans ?_ (finish_denials_state _ _ _ _).2⟩
+      simp
+
+def finishWitness : WitnessCopy :=
+  fun i n => copyWitness (fun _ _ _ d o _ => ((), d, o)) (n.toNat + 1) i n
+
+theorem finish_witness_state (i n first : UInt64) (d o reqs : Words) :
+    (finishWitness i n first d o reqs).2.1 = d ∧
+    o.size ≤ (finishWitness i n first d o reqs).2.2.size := by
+  unfold finishWitness
+  apply witness_state
+  omega
+
+
+def decisionReport :=
+  «open_$block_check_requirement_13» «open_$block_check_requirement_20»
+    («open_$block_check_requirement_21» («open_$block_check_requirement_22» finishWitness))
+
+theorem decision_clean (a pos op origin : UInt64) (d o reqs : Words) :
+    decisionReport a pos d op origin o reqs = ((), #[], o) ↔ d = #[] := by
+  simp only [decisionReport, «open_$block_check_requirement_13», «open_$block_check_requirement_20»,
+    «open_$block_check_requirement_21», «open_$block_check_requirement_22», Id.run, pure]
+  split
+  · simp
+  · constructor
+    · intro ok
+      have result := congrArg (fun r : Report => r.2.1) ok
+      simp only [(finish_witness_state _ _ _ _ _ _).1] at result
+      exact result
+    · intro empty
+      subst d
+      contradiction
+
+def checkRoot :=
+  let next := «open_$block_check_requirement_19» decisionReport
+  let denial := «open_$block_check_requirement_16» («open_$block_check_requirement_17» next)
+    («open_$block_check_requirement_18» next)
+  let root := «open_$block_check_requirement_11»
+    («open_$block_check_requirement_14» grantDecision denial) («open_$block_check_requirement_15» denial)
+  «open_$block_check_requirement_3» root («open_$block_check_requirement_12» decisionReport)
+
+abbrev PolicyResume := UInt64 → UInt64 → UInt64 → UInt64 → Words → Words →
+  UInt64 → UInt64 → Words → Words → Words → Report
+
+def checkBlock (resume : PolicyResume) : PolicyResume :=
+  let next := «open_$block_check_requirement_9» («open_$block_check_requirement_10» resume)
+  let push := «open_$block_check_requirement_6» («open_$block_check_requirement_7» next)
+    («open_$block_check_requirement_8» next)
+  let check := «open_$block_check_requirement_2»
+    («open_$block_check_requirement_4» grantDecision push) («open_$block_check_requirement_5» push)
+  «open_$block_check_requirement_1» check checkRoot
+
+theorem executable_root (x : Words) (a pos op origin : UInt64) (c d o reqs : Words)
+    (real : 0 < c.size.toUInt64) :
+    checkRoot a pos c d op origin o reqs x =
+      decisionReport a pos (recordDenial x .callerCeiling (sq c 0) a d) op origin o reqs := by
+  simp only [checkRoot, «open_$block_check_requirement_3», «open_$block_check_requirement_11»,
+    «open_$block_check_requirement_14», «open_$block_check_requirement_15», «open_$block_check_requirement_16»,
+    «open_$block_check_requirement_17», «open_$block_check_requirement_18», «open_$block_check_requirement_19»,
+    Id.run, pure, real, decide_true, ↓reduceIte, recordDenial, checked, Directory.field, Column.offset,
+    ceilingField, absentRow, selectedRun, Directory.header, deniedBy]
+  repeat' split
+  all_goals simp_all
+
+theorem executable_step (x : Words) (resume : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (more : i < n) :
+    checkBlock resume i n a pos c d op origin o reqs x =
+      resume (i + 1) n a pos c (recordDenial x .macroPolicy (sq c i) a d) op origin o reqs x := by
+  simp only [checkBlock, «open_$block_check_requirement_1», «open_$block_check_requirement_2»,
+    «open_$block_check_requirement_4», «open_$block_check_requirement_5»,
+    «open_$block_check_requirement_6», «open_$block_check_requirement_7»,
+    «open_$block_check_requirement_8», «open_$block_check_requirement_9»,
+    «open_$block_check_requirement_10», Id.run, pure, more, decide_true, ↓reduceIte,
+    recordDenial, checked, Directory.field, Column.offset, policyField, absentRow, selectedRun,
+    Directory.header, deniedBy]
+  repeat' split
+  all_goals simp_all
+
+def policyRun (exhausted : PolicyResume) : Nat → PolicyResume
+  | 0 => exhausted
+  | k + 1 => checkBlock (policyRun exhausted k)
+
+theorem policy_agreement (f : Nat) (x : Words) (budget : GrantsFit x f) (exhausted : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (r : Nat) (room : i.toNat + r = n.toNat) :
+    policyRun exhausted (r + 1) i n a pos c d op origin o reqs x = ((), #[], o) ↔
+    «$block_check_requirement_1$fuel» (f + finalCost + policyStride * r) i n a pos c d op origin o reqs x =
+      some ((), #[], o) := by
+  induction r generalizing i d with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [policyRun, checkBlock, «open_$block_check_requirement_1», Id.run, pure,
+      «$block_check_requirement_1$fuel», last, decide_false, Bool.false_eq_true, ↓reduceIte]
+    erw [executable_root _ _ _ _ _ _ _ _ _ real, root_step f x budget _ _ _ _ _ _ _ _ real,
+      no_denials, decision_clean]
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have nextBudget : GrantsFit x (f + finalCost + policyStride * r) := by
+      intro b
+      have := budget b
+      omega
+    rw [Nat.mul_succ, ← Nat.add_assoc, policy_step _ x nextBudget _ _ _ _ _ _ _ _ _ _ more,
+      policyRun, executable_step _ _ _ _ _ _ _ _ _ _ _ _ more]
+    exact ih (i + 1) _ (by rw [index_next more]; omega)
+
+def runRequirement (exhausted : PolicyResume) (x reqs : Words)
+    (pos op origin : UInt64) (c d o : Words) : Report :=
+  open_check_requirement («open_$block_check_requirement_0» (policyRun exhausted (c.size + 1)))
+    x reqs pos op origin c d o
+
+theorem requirement_agreement (f : Nat) (x : Words) (budget : GrantsFit x f) (exhausted : PolicyResume)
+    (pos op origin : UInt64) (c d o reqs : Words) (positive : 0 < c.size) (fits : c.size < 2^64) :
+    runRequirement exhausted x reqs pos op origin c d o = ((), #[], o) ↔
+    «check_requirement$fuel» (requirementFuel f c) x reqs pos op origin c d o =
+      some ((), #[], o) := by
+  have size : c.size.toUInt64.toNat = c.size := by simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  have real : 0 < c.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, size]
+    exact positive
+  simp only [requirementFuel, «check_requirement$fuel», «$block_check_requirement_0$fuel»,
+    runRequirement, open_check_requirement, «open_$block_check_requirement_0», UInt64.add_zero, Id.run, pure]
+  exact policy_agreement f x budget exhausted 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+    real c.size (by simp [size])
+
+-- Even the longest run has at most one grant for each representable
+-- position. This budget is for the kernel's fuel interpretation only.
+def grantReserve : Nat := grantStride * 2 ^ 64 + grantEntryCost
+
+theorem all_grants_fit (x : Words) : GrantsFit x grantReserve := by
+  intro b
+  unfold grantFuel grantReserve grantStride
+  have := UInt64.toNat_lt (wd x b)
+  omega
+
+theorem authority_for_path {x : Words} {rows : Array ExpansionRow} {id effect : UInt64}
+    {tail : List UInt64} (tab : ExpansionTable x rows)
+    (links : ParentPath rows id (id :: tail)) (room : (id :: tail).length ≤ rows.size)
+    (pos op origin : UInt64) (scratch d o reqs : Words) (exhausted : PolicyResume)
+    (policies : UInt64 → Grants) (ceiling : Grants)
+    (macroRuns : ∀ p ∈ id :: tail, Located x rows p (sq reqs pos) effect .macroPolicy (policies p))
+    (callerRun : Located x rows id (sq reqs pos) effect .callerCeiling ceiling) :
+    let c := (ancestorChain x id scratch).2
+    runRequirement exhausted x reqs pos op origin c d o = ((), #[], o) ↔
+    matchesAuthority ceiling (sq reqs pos) effect ∧
+      ∀ p ∈ id :: tail, matchesAuthority (policies p) (sq reqs pos) effect := by
+  let c := (ancestorChain x id scratch).2
+  have path := recorded_path tab links room scratch
+  have size : c.size = (id :: tail).length := by rw [← path]; simp [c]
+  have fit := UInt64.toNat_lt (wd x chainCount)
+  rw [expansion_size tab] at fit
+  have budget := all_grants_fit x
+  exact (requirement_agreement grantReserve x budget exhausted pos op origin c d o reqs
+    (by rw [size]; simp) (by omega)).trans
+      (complete_requirement tab links room grantReserve budget pos op origin scratch d o reqs
+        policies ceiling macroRuns callerRun)
+
+theorem reported_denial (a pos op origin : UInt64) (d o reqs : Words) (fits : d.size < 2^64)
+    (unchanged : (decisionReport a pos d op origin o reqs).2.2 = o) :
+    decisionReport a pos d op origin o reqs = ((), #[], o) := by
+  rw [decision_clean]
+  simp only [decisionReport, «open_$block_check_requirement_13», «open_$block_check_requirement_20»,
+    «open_$block_check_requirement_21», «open_$block_check_requirement_22», Id.run, pure] at unchanged
+  split at unchanged
+  · rename_i zero
+    have size : d.size.toUInt64.toNat = d.size := by
+      simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+    rw [beq_iff_eq] at zero
+    rw [zero, UInt64.toNat_zero] at size
+    exact Array.size_eq_zero_iff.mp size.symm
+  · have grows : ∀ i n first ds (out : Words) input,
+        (finishWitness i n first ds out input).2.2 = o → o.size < out.size → False := by
+      intro i n first ds out input same more
+      have bound := (finish_witness_state i n first ds out input).2
+      rw [same] at bound
+      omega
+    exact (grows _ _ _ _ _ _ unchanged (by simp; omega)).elim
+
+abbrev denialWords : Nat := 2
+
+theorem denial_bound (x : Words) (dir : Directory) (id a : UInt64) (d : Words) :
+    (recordDenial x dir id a d).size ≤ d.size + denialWords := by
+  unfold recordDenial
+  split <;> simp [denialWords]
+
+theorem visible_denials (x : Words) (exhausted : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (r : Nat) (room : i.toNat + r = n.toNat)
+    (fits : d.size + denialWords * (r + 1) < 2^64)
+    (same : (policyRun exhausted (r + 1) i n a pos c d op origin o reqs x).2.2 = o) :
+    policyRun exhausted (r + 1) i n a pos c d op origin o reqs x = ((), #[], o) := by
+  induction r generalizing i d with
+  | zero =>
+    have last : ¬ i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    simp only [policyRun, checkBlock, «open_$block_check_requirement_1», Id.run, pure,
+      last, decide_false, Bool.false_eq_true, ↓reduceIte] at same ⊢
+    rw [executable_root _ _ _ _ _ _ _ _ _ real] at same ⊢
+    apply reported_denial _ _ _ _ _ _ _ _ same
+    exact Nat.lt_of_le_of_lt (denial_bound _ _ _ _ _) (by simpa using fits)
+  | succ r ih =>
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    rw [policyRun, executable_step _ _ _ _ _ _ _ _ _ _ _ _ more] at same ⊢
+    refine ih _ _ (by rw [index_next more]; omega) ?_ same
+    have bound := denial_bound x .macroPolicy (sq c i) a d
+    unfold denialWords at *
+    omega
+
+-- The caller of check_requirement observes the output buffer. A complete
+-- parent table takes three words per expansion, so even a denial from
+-- every parent and the caller fits in the machine-word denial count.
+theorem unchanged_output {x : Words} {rows : Array ExpansionRow} {id effect : UInt64}
+    {tail : List UInt64} (tab : ExpansionTable x rows)
+    (links : ParentPath rows id (id :: tail)) (room : (id :: tail).length ≤ rows.size)
+    (pos op origin : UInt64) (scratch d o reqs : Words) (exhausted : PolicyResume)
+    (policies : UInt64 → Grants) (ceiling : Grants)
+    (macroRuns : ∀ p ∈ id :: tail, Located x rows p (sq reqs pos) effect .macroPolicy (policies p))
+    (callerRun : Located x rows id (sq reqs pos) effect .callerCeiling ceiling) :
+    let c := (ancestorChain x id scratch).2
+    (runRequirement exhausted x reqs pos op origin c d o).2.2 = o ↔
+    matchesAuthority ceiling (sq reqs pos) effect ∧
+      ∀ p ∈ id :: tail, matchesAuthority (policies p) (sq reqs pos) effect := by
+  let c := (ancestorChain x id scratch).2
+  have path := recorded_path tab links room scratch
+  have size : c.size = (id :: tail).length := by rw [← path]; simp [c]
+  have fit := UInt64.toNat_lt (wd x chainCount)
+  rw [expansion_size tab] at fit
+  have real : 0 < c.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, Nat.toUInt64_eq, UInt64.toNat_ofNat',
+      Nat.mod_eq_of_lt (by omega), size]
+    simp
+  have count : c.size.toUInt64.toNat = c.size := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt (show c.size < 2^64 by omega)
+  have capacity : denialWords * (c.size + 1) < 2^64 := by
+    obtain ⟨_, _, bound, _⟩ := tab.table
+    have total := tab.fits
+    unfold rowWidth at bound
+    unfold denialWords
+    omega
+  refine Iff.trans ?_ (authority_for_path tab links room pos op origin scratch d o reqs exhausted
+    policies ceiling macroRuns callerRun)
+  constructor
+  · intro same
+    simp only [runRequirement, open_check_requirement, «open_$block_check_requirement_0»,
+      UInt64.add_zero, Id.run, pure] at same ⊢
+    exact visible_denials x exhausted 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+      real c.size (by simp [count]) (by simpa) same
+  · intro clean
+    exact congrArg (fun r : Report => r.2.2) clean
+
 end Vesper.ForgeCorrespondence

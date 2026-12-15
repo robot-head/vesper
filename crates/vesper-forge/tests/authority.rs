@@ -346,6 +346,57 @@ fn packed_grants_distinguish_the_middle_macro_from_the_root_ceiling() {
 }
 
 #[test]
+fn each_requirement_reports_its_own_denials_and_witness() {
+    let mut h = host();
+    let tokens = expand_in_app(&mut h, "", &[], |_| {
+        call_claimed("@util/misc::sneaky", SNEAKY)
+    })
+    .unwrap();
+    let fragment = h.resolve(tokens).unwrap();
+    let mut graph = AuthorityGraph::new("multi-authority");
+    graph
+        .add_node(AuthorityNode::new(SNEAKY).calls(CYCLE_A))
+        .unwrap();
+    graph
+        .add_node(
+            AuthorityNode::new(CYCLE_A)
+                .direct(net())
+                .direct(ffi(LIB_A))
+                .direct(ffi(LIB_B)),
+        )
+        .unwrap();
+    let policies = PolicySet::new()
+        .macro_policy(emits(DERIVE_MACRO, vec![exact(net()), exact(ffi(LIB_A))]))
+        .ceiling(ceiling(
+            APP,
+            vec![AuthorityGrant::AnyArguments(ffi(LIB_A).effect)],
+        ));
+    let rejection = check_authority(h.session(), fragment, &graph, &policies).unwrap_err();
+    let denied = exceeded(&rejection);
+    assert_eq!(denied.len(), 2);
+    assert!(denied.contains(&(
+        net(),
+        vec![Denial::CallerCeiling {
+            package: APP,
+            version: 11
+        }]
+    )));
+    assert!(denied.contains(&(
+        ffi(LIB_B),
+        vec![Denial::MacroEmits {
+            macro_def: DERIVE_MACRO,
+            version: 3
+        }]
+    )));
+    for violation in rejection.violations {
+        let Violation::Exceeds { witness, .. } = violation else {
+            panic!("expected only denied requirements");
+        };
+        assert_eq!(witness, vec![SNEAKY, CYCLE_A]);
+    }
+}
+
+#[test]
 fn audit_and_rejections_are_deterministic() {
     let accept = || {
         let mut h = host();
