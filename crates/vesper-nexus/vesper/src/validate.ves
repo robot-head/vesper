@@ -3,7 +3,7 @@
 // branches whose matching end is only known later in the pass.
 use self::binary::{
     Cursor, read, index, leb, require, INVALID, I32, EMPTY, scalar, reference, FUNCREF, LINK_ERROR,
-    ARRAYREF
+    ARRAYREF, I64, F32
 };
 use self::module::{
     Module, Function, function_at, type_at, cont_type, CONT_REF, NULLABLE_CONT, PRODUCER_REF,
@@ -15,11 +15,12 @@ use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
     MISC_PREFIX, MEM_INIT, DATA_DROP, MEM_COPY, MEM_FILL, TRAP, NOP, BLOCK, LOOP, IF, ELSE, END, BR,
     BR_IF, BR_TABLE, RETURN, CALL, DROP, SELECT, GET, SET, TEE, STORE32, memory_type, MEM_SIZE,
-    MEM_GROW, CONST32, F64_CONST, constant_type, constant, is_unary, CALL_INDIRECT, GLOBAL_GET,
-    GLOBAL_SET, unary_input, unary_output, is_memory, comparison, alignment, binary_type, REF_FUNC,
-    CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE, V128_CONST, I64X2_ADD, LANE_BYTES,
-    VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET, TABLE_SET, TABLE_GROW, TABLE_SIZE,
-    TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, ARRAY_LEN
+    MEM_GROW, CONST32, CONST64, F32_CONST, F64_CONST, constant_type, constant, is_unary,
+    CALL_INDIRECT, GLOBAL_GET, GLOBAL_SET, unary_input, unary_output, is_memory, comparison,
+    alignment, binary_type, REF_FUNC, CONT_NEW, SUSPEND, RESUME, SIMD, V128_LOAD, V128_STORE,
+    V128_CONST, I64X2_ADD, LANE_BYTES, VECTOR_BYTES, LOG2_VECTOR, REF_NULL, REF_IS_NULL, TABLE_GET,
+    TABLE_SET, TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_COPY, SELECT_TYPED, TABLE_INIT, ELEM_DROP,
+    REF_EQ, GC_PREFIX, ARRAY_LEN
 };
 
 const UNKNOWN: u8 = 0;
@@ -172,12 +173,18 @@ pub fn link_program(
         || provider.memory
         || provider.start != NO_START
         || provider.tables.len() > 0
-        || provider.globals.len() > 0
         || provider.tags != 0
         || provider.segments.len() > 0
         || provider.element_segments.len() > 0
     {
         return Fail::raise(LINK_ERROR);
+    }
+    for i in 0..provider.globals.len() {
+        if let Option::Some(g) = provider.globals.try_get(i) {
+            if g.mutable || !scalar(g.kind) {
+                return Fail::raise(LINK_ERROR);
+            }
+        }
     }
     let mut program = validate(in bytes, in provider);
     let first_private = module.functions.len();
@@ -189,6 +196,25 @@ pub fn link_program(
                 let mut relocated = item;
                 relocated.arg = item.arg +% first_private;
                 program.code.try_set(i, relocated);
+            } else if item.op == GLOBAL_GET {
+                // Only immutable scalars are admitted. Constant loads have
+                // the same fuel cost and avoid aliasing consumer globals.
+                let entry = match provider.globals.try_get(item.arg) {
+                    Option::Some(g) => g,
+                    Option::None => return Fail::raise(LINK_ERROR),
+                };
+                let op = if entry.kind == I32 {
+                    CONST32
+                } else if entry.kind == I64 {
+                    CONST64
+                } else if entry.kind == F32 {
+                    F32_CONST
+                } else {
+                    F64_CONST
+                };
+                let mut literal = instruction(op);
+                literal.arg = entry.value;
+                program.code.try_set(i, literal);
             }
         }
     }
