@@ -4,6 +4,8 @@
 // Certificate trust, signature and Finished authentication belong to the
 // handshake driver. The original input bytes form the transcript.
 use @vesper/warp-crypto::{Cipher, cipher_secret_len};
+use self::identity::{dns_length, ip_address};
+use @vesper/aegis::pki_names::ascii_lower;
 
 pub copy enum WireError {
     Decode,
@@ -397,14 +399,19 @@ pub fn build_offer(
     dst.push(1);
     dst.push(NULL_COMPRESSION);
     let extensions = begin16(inout dst);
-    legal(name.len() > 0);
-    word(inout dst, SERVER_NAME);
-    let sni = begin16(inout dst);
-    let names = begin16(inout dst);
-    dst.push(HOST_NAME);
-    opaque16(inout dst, in name);
-    end16(inout dst, names);
-    end16(inout dst, sni);
+    let host = dns_length(in name);
+    if host == 0 {
+        let ip = ip_address(in name);
+        legal(ip.len() > 0);
+    } else {
+        word(inout dst, SERVER_NAME);
+        let sni = begin16(inout dst);
+        let names = begin16(inout dst);
+        dst.push(HOST_NAME);
+        opaque16(inout dst, in name[0..host]);
+        end16(inout dst, names);
+        end16(inout dst, sni);
+    }
     word(inout dst, SUPPORTED_VERSIONS);
     word(inout dst, 1 +% U16_BYTES);
     dst.push(wrapping_u8(U16_BYTES));
@@ -833,7 +840,18 @@ fn parse_name(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireErr
     legal(read(in msg, inout names, 1) == widen_u64(HOST_NAME));
     let name = contents(in msg, names, U16_BYTES);
     decoded(remaining(name) > 0);
-    bytes(in msg, name)
+    let len = dns_length(in msg[name.at..name.end]);
+    if len == 0 {
+        // Like rustls, ignore literal IPs incorrectly offered as SNI.
+        let address = ip_address(in msg[name.at..name.end]);
+        legal(address.len() > 0);
+        return ChunkSeq::new[u8]();
+    }
+    let mut normal = ChunkSeq::with_capacity[u8](len);
+    for i in name.at..(name.at +% len) {
+        normal.push(wrapping_u8(ascii_lower(widen_u64(msg.try_get(i).unwrap_or(0)))));
+    }
+    normal
 }
 
 fn parse_shares(in msg: Slice[u8], data: Cursor) -> ChunkSeq[u8] eff [Fail[WireError]] {
@@ -1083,6 +1101,15 @@ pub fn parse_server_extensions(
     in alpn: Slice[u8],
     inout early: bool
 ) -> ChunkSeq[u8] eff [Fail[WireError]] {
+    parse_server_extensions_for(in msg, in alpn, true, inout early)
+}
+
+pub fn parse_server_extensions_for(
+    in msg: Slice[u8],
+    in alpn: Slice[u8],
+    offered_name: bool,
+    inout early: bool
+) -> ChunkSeq[u8] eff [Fail[WireError]] {
     early = false;
     let body = payload(in msg, ENCRYPTED_EXTENSIONS);
     let mut extensions = contents(in msg, body, U16_BYTES);
@@ -1101,6 +1128,9 @@ pub fn parse_server_extensions(
             params = bytes(in msg, data);
             transport = true;
         } else if id == SERVER_NAME {
+            if !offered_name {
+                Fail::raise(WireError::UnsupportedExtension);
+            }
             done(data);
         } else if id == EARLY_DATA {
             done(data);
@@ -1250,6 +1280,63 @@ test {
         } with {
             return value => value,
             raise(err, _) => err == WireError::UnexpectedMessage,
+        }
+    }
+
+    fn test_reference_identity_omits_ip_sni_and_strips_root_dot() -> bool {
+        let random = "random 0123456789012345678901234".as_bytes();
+        let share = "share 01234567890123456789012345".as_bytes();
+        let alpn = "h3".as_bytes();
+        let params = "\x0f\x00".as_bytes();
+        handle Fail[WireError] in {
+            let v4 = client_hello(
+                in random,
+                in share,
+                in "127.0.0.1".as_bytes(),
+                in alpn,
+                in params
+            );
+            let v6 = client_hello(in random, in share, in "::1".as_bytes(), in alpn, in params);
+            let a = client_hello(
+                in random,
+                in share,
+                in "Warp.test.".as_bytes(),
+                in alpn,
+                in params
+            );
+            let b = client_hello(
+                in random,
+                in share,
+                in "Warp.test".as_bytes(),
+                in alpn,
+                in params
+            );
+            let ip = parse_client_hello(in v4.as_slice(), in alpn, ED25519);
+            let host = parse_client_hello(in a.as_slice(), in alpn, ED25519);
+            v4.as_slice().eq(in v6.as_slice())
+                && ip.name.len() == 0
+                && a.as_slice().eq(in b.as_slice())
+                && host.name.as_slice().eq(in "warp.test".as_bytes())
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_reference_identity_rejects_unsolicited_sni_reply() -> bool {
+        let env = hex(in "08000015001300000000001000050003026833003900020f00");
+        let mut early = false;
+        handle Fail[WireError] in {
+            let _ = parse_server_extensions_for(
+                in env.as_slice(),
+                in "h3".as_bytes(),
+                false,
+                inout early
+            );
+            false
+        } with {
+            return value => value,
+            raise(err, _) => err == WireError::UnsupportedExtension,
         }
     }
 
