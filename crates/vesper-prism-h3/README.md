@@ -58,6 +58,10 @@ the sum of the two initial peer stream limits. Implicitly opened streams
 also consume slots. Once the application drains incoming data or observes
 a reset and the outgoing side finishes, the adapter recycles the slot.
 Continue polling to send MAX_STREAMS and let the peer open more streams.
+When an open or write exhausts peer credit, the scheduler reports the
+current limit once with STREAMS_BLOCKED, STREAM_DATA_BLOCKED or
+DATA_BLOCKED. A local slot shortage alone sends no such frame. The
+protected scheduler retains these frames for ACK and loss recovery.
 
 Build a header list with `headers_new` and `headers_add`. Queue a request
 with `warp_request`, passing an empty protocol for HTTP or a negotiated

@@ -61,6 +61,7 @@ pub fn local_credit(p: TransportParameters) -> PeerParams {
 }
 
 test {
+    use @vesper/prism-h3::TransportError;
     use self::streams::{StreamEvent, warp_stream_event, warp_reset, warp_stage};
     use @vesper/prism-router::{RouterLimits, RouteFault, router_core_new, router_core_insert};
     use @vesper/prism-target::{TargetLimits, Utf8Policy};
@@ -250,6 +251,60 @@ test {
                 ok = ok && b.data.len() == 4 && b.consumed == (i +% 1) *% 4;
             }
             ok && warp_control(inout b, inout wire.as_slice_mut()) == 0
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    fn test_blocked_frames_report_once_per_limit() -> bool {
+        handle Fail[WarpError] in {
+            let mut p = params();
+            p.initial_max_data = 2;
+            p.initial_max_stream_data_bidi_remote = 1;
+            p.initial_max_streams_bidi = 1;
+            p.initial_max_streams_uni = 0;
+            let mut t = transport(false, params(), p, 16);
+            let mut buf = ChunkSeq::new[u8]();
+            buf.resize(32, 0);
+            if warp_open(inout t, false) != Result::Ok(0) {
+                return false;
+            }
+            for _ in 0..2 {
+                if warp_open(inout t, false) != Result::Err(TransportError::NotReady)
+                    || warp_open(inout t, true) != Result::Err(TransportError::NotReady)
+                {
+                    return false;
+                }
+            }
+            let first = warp_write(inout t, 0, in "abc".as_bytes(), inout buf.as_slice_mut());
+            let tiny = warp_control(inout t, inout buf[0..1]);
+            let n = warp_control(inout t, inout buf.as_slice_mut());
+            if first.len != 1
+                || tiny != 0
+                || !buf[0..n].eq(in "\x16\x01\x17\x00\x15\x00\x01".as_bytes())
+                || warp_control(inout t, inout buf.as_slice_mut()) != 0
+            {
+                return false;
+            }
+            let stream = warp_receive(inout t, in "\x11\x00\x03\x12\x02\x13\x01".as_bytes());
+            let second = warp_write(inout t, 0, in "bc".as_bytes(), inout buf.as_slice_mut());
+            let m = warp_control(inout t, inout buf.as_slice_mut());
+            if stream != Result::Ok(())
+                || second.len != 1
+                || !buf[0..m].eq(in "\x14\x02".as_bytes())
+                || warp_control(inout t, inout buf.as_slice_mut()) != 0
+            {
+                return false;
+            }
+            let connection = warp_receive(inout t, in "\x10\x03".as_bytes());
+            let third = warp_write(inout t, 0, in "cd".as_bytes(), inout buf.as_slice_mut());
+            let k = warp_control(inout t, inout buf.as_slice_mut());
+            connection == Result::Ok(())
+                && third.len == 1
+                && buf[0..k].eq(in "\x15\x00\x03".as_bytes())
+                && warp_open(inout t, false) == Result::Ok(4)
+                && warp_open(inout t, true) == Result::Ok(2)
         } with {
             return ok => ok,
             raise(_, _) => false,

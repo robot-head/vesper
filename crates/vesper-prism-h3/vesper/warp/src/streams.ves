@@ -73,6 +73,7 @@ copy struct Stream {
     reset_code: u64,
     readable_signalled: bool,
     want_writable: bool,
+    blocked_at: Option[u64],
     requested_stop: bool,
     pending: u64,
     unacked: u64,
@@ -109,6 +110,9 @@ pub struct WarpTransport {
     incoming_uni: u64,
     local_bidi: u64,
     local_uni: u64,
+    bidi_blocked_at: Option[u64],
+    uni_blocked_at: Option[u64],
+    data_blocked_at: Option[u64],
     accepted_bidi: u64,
     accepted_uni: u64,
     closed: Option[u64],
@@ -276,6 +280,9 @@ pub fn transport(
         incoming_uni: 0,
         local_bidi: 0,
         local_uni: 0,
+        bidi_blocked_at: Option::None,
+        uni_blocked_at: Option::None,
+        data_blocked_at: Option::None,
         accepted_bidi: 0,
         accepted_uni: 0,
         closed: Option::None,
@@ -418,6 +425,7 @@ fn add(inout t: WarpTransport, id: u64) -> bool {
         reset_code: 0,
         readable_signalled: false,
         want_writable: false,
+        blocked_at: Option::None,
         requested_stop: false,
         pending: 0,
         unacked: 0,
@@ -440,7 +448,21 @@ pub fn warp_open(inout t: WarpTransport, uni: bool) -> Result[u64, TransportErro
         return Result::Err(TransportError::Closed);
     }
     let next = if uni { t.local_uni } else { t.local_bidi };
-    if next >= stream_limit(t.peer, uni) {
+    let limit = stream_limit(t.peer, uni);
+    if next >= limit {
+        let previous = if uni {
+            t.uni_blocked_at
+        } else {
+            t.bidi_blocked_at
+        };
+        if previous != Option::Some(limit) {
+            t.control.push(FrameW::StreamsBlocked { uni, limit });
+            if uni {
+                t.uni_blocked_at = Option::Some(limit);
+            } else {
+                t.bidi_blocked_at = Option::Some(limit);
+            }
+        }
         return Result::Err(TransportError::NotReady);
     }
     let id = number(t.server, uni, next);
@@ -1179,6 +1201,33 @@ fn replenish(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 {
         if s.retired {
             continue;
         }
+        // Only signal a short write that still needs peer credit. A
+        // full local staging slot alone does not mean flow control.
+        if s.want_writable && s.pending == 0 && s.stop == Option::None && !s.fin {
+            if s.sent == s.credit {
+                if s.blocked_at != Option::Some(s.credit) {
+                    let n = control_frame(
+                        FrameW::StreamDataBlocked { stream_id: s.id, limit: s.credit },
+                        inout dst[at..end]
+                    );
+                    if n == 0 {
+                        break;
+                    }
+                    s.blocked_at = Option::Some(s.credit);
+                    t.streams.try_set(i, s);
+                    at = at +% n;
+                }
+            } else if t.sent == t.peer.initial_max_data
+                && t.data_blocked_at != Option::Some(t.sent)
+            {
+                let n = control_frame(FrameW::DataBlocked { limit: t.sent }, inout dst[at..end]);
+                if n == 0 {
+                    break;
+                }
+                t.data_blocked_at = Option::Some(t.sent);
+                at = at +% n;
+            }
+        }
         if complete(in t, s) {
             let uni = is_uni(s.id);
             let current = stream_limit(t.local, uni);
@@ -1225,6 +1274,16 @@ pub fn warp_control(inout t: WarpTransport, inout dst: Slice[u8]) -> u64 {
             Option::Some(f) => f,
             Option::None => break,
         };
+        if let FrameW::StreamsBlocked {
+            uni,
+            limit
+        } = frame {
+            // MAX_STREAMS may have arrived before the next send poll.
+            if stream_limit(t.peer, uni) > limit {
+                t.head = t.head +% 1;
+                continue;
+            }
+        }
         let n = control_frame(frame, inout scratch.as_slice_mut());
         if n == 0 || n > dst.len() -% at {
             break;
