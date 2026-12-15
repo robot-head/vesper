@@ -8,8 +8,8 @@ def iterateLoan (next : LoanCursor → Option LoanCursor) : Nat → LoanCursor �
     | none => cursor
     | some child => iterateLoan next n child
 
-theorem emitted_loan_scan (next : LoanCursor → Option LoanCursor) (n : UInt64) (cursor : LoanCursor) :
-    loan_scan next n cursor = iterateLoan next n.toNat cursor := by
+theorem emitted_loan_scan (path stored : Array LoanStep) (orders : Array LoanOrder) (base absent : Slot) (n : UInt64) (cursor : LoanCursor) :
+    loan_scan path stored orders base absent n cursor = iterateLoan (loan_step path stored orders base absent) n.toNat cursor := by
   rw [loan_scan]
   by_cases empty : n = 0
   · subst n
@@ -18,38 +18,54 @@ theorem emitted_loan_scan (next : LoanCursor → Option LoanCursor) (n : UInt64)
   have sub : (n - 1).toNat = n.toNat - 1 := by
     rw [UInt64.toNat_sub_of_le n 1 (UInt64.le_iff_toNat_le.mpr pos)]
     rfl
-  have step (other : LoanCursor) := emitted_loan_scan next (n - 1) other
+  have step (other : LoanCursor) := emitted_loan_scan path stored orders base absent (n - 1) other
   rw [show n.toNat = (n - 1).toNat + 1 by omega, iterateLoan]
-  cases h : next cursor <;> simp [empty, h, step, Id.run, pure, bind]
+  cases h : loan_step path stored orders base absent cursor <;> simp [empty, h, step, Id.run, pure, bind]
 termination_by n.toNat
 decreasing_by omega
 
-theorem emitted_loan_overlap (next : LoanCursor → Option LoanCursor) (depth count : Slot) :
-    loan_overlap next depth count = false ↔
-      (iterateLoan next (min depth.toNat count.toNat) ⟨0, descend⟩).decision = separate := by
+theorem emitted_loan_overlap (path stored : Array LoanStep) (orders : Array LoanOrder) (base absent : Slot) (depth count : Slot) :
+    loan_overlap path stored orders base absent depth count = false ↔
+      (iterateLoan (loan_step path stored orders base absent) (min depth.toNat count.toNat) ⟨0, descend⟩).decision = separate := by
   simp [loan_overlap, Id.run, pure, descend, separate, emitted_loan_scan]
   split <;> simp [UInt64.lt_iff_toNat_lt] at * <;> grind
 
+def orderRows (path stored : Array LoanStep) (order : Slot → Slot → Bool) (base : Slot) :=
+  path.mapIdx fun i x =>
+    match stored[(base + i.toUInt64).toNat]? with
+    | none => (⟨false, false⟩ : LoanOrder)
+    | some y => inputs order x y
+
+def stepFor (path stored : Array LoanStep) (order : Slot → Slot → Bool) (base absent : Slot) :=
+  loan_step path stored (orderRows path stored order base) base absent
+
+noncomputable def overlapFor (path stored : Array LoanStep) (order : Slot → Slot → Bool) (base absent : Slot) :=
+  loan_overlap path stored (orderRows path stored order base) base absent
+
+theorem missing_order (orders : Array LoanOrder) (i : Slot) (missing : orders[i.toNat]? = none) :
+    order_at orders i = ⟨false, false⟩ := by
+  simp [order_at, missing, Id.run, pure]
+
 theorem emitted_loan_step (path stored : Array LoanStep) (order : Slot → Slot → Bool)
     (base absent : Slot) (cursor : LoanCursor) :
-    loan_step path stored order base absent cursor =
+    stepFor path stored order base absent cursor =
     if cursor.decision ≠ descend ∨ base + cursor.index < base then none else
       match path[cursor.index.toNat]? with
       | none => none
       | some x =>
         match stored[(base + cursor.index).toNat]? with
         | none => none
-        | some y => some ⟨cursor.index + 1, project order x y absent⟩ := by
-  simp [loan_step, descend, Id.run, pure]
-  cases path[cursor.index.toNat]? <;> cases stored[(base + cursor.index).toNat]? <;>
-    split <;> simp_all <;> grind
+        | some y => some ⟨cursor.index + 1, projection order x y absent⟩ := by
+  cases x : path[cursor.index.toNat]? <;> cases y : stored[(base + cursor.index).toNat]? <;>
+    simp [stepFor, loan_step, order_at, orderRows, Array.getElem?_mapIdx, x,
+      projection, descend, Id.run, pure] <;> grind
 
 variable {path stored : Array LoanStep} {order : Slot → Slot → Bool} {base absent : Slot}
 
 theorem stored_step (fits : stored.size < 2 ^ 64) (i : Slot) :
-    loan_step path stored order base absent ⟨i, descend⟩ =
+    stepFor path stored order base absent ⟨i, descend⟩ =
     match path.toList[i.toNat]?, stored.toList[base.toNat + i.toNat]? with
-    | some x, some y => some ⟨i + 1, project order x y absent⟩
+    | some x, some y => some ⟨i + 1, projection order x y absent⟩
     | _, _ => none := by
   have x := base.toNat_lt
   have y := i.toNat_lt
@@ -69,12 +85,12 @@ theorem stored_step (fits : stored.size < 2 ^ 64) (i : Slot) :
     cases path[i.toNat]? <;> cases stored[base.toNat + i.toNat]? <;> rfl
 
 theorem scan_decided {cursor : LoanCursor} (n : Nat) (done : cursor.decision ≠ descend) :
-    iterateLoan (loan_step path stored order base absent) n cursor = cursor := by
+    iterateLoan (stepFor path stored order base absent) n cursor = cursor := by
   cases n <;> simp [iterateLoan, emitted_loan_step, done]
 
 theorem project_codes (order : Slot → Slot → Bool) (absent : Slot) (x y : LoanStep) :
-    project order x y absent = descend ∨ project order x y absent = separate ∨
-      project order x y absent = overlap := by
+    projection order x y absent = descend ∨ projection order x y absent = separate ∨
+      projection order x y absent = overlap := by
   rw [emitted_projection]
   grind
 
@@ -85,7 +101,7 @@ private theorem drop_found {rows : List LoanStep} {i : Nat} {row : LoanStep}
 
 theorem prefix_scan (fits : stored.size < 2 ^ 64) (i : Slot) (n : Nat)
     (safe : i.toNat + n < 2 ^ 64) :
-    (iterateLoan (loan_step path stored order base absent) n ⟨i, descend⟩).decision = separate ↔
+    (iterateLoan (stepFor path stored order base absent) n ⟨i, descend⟩).decision = separate ↔
     apart order absent ((path.toList.drop i.toNat).take n)
       ((stored.toList.drop (base.toNat + i.toNat)).take n) := by
   induction n generalizing i with
@@ -105,7 +121,7 @@ theorem prefix_scan (fits : stored.size < 2 ^ 64) (i : Slot) (n : Nat)
       | some right =>
         rw [drop_found y]
         simp only [List.take_succ_cons, apart]
-        by_cases more : project order left right absent = descend
+        by_cases more : projection order left right absent = descend
         · have inc : (i + 1).toNat = i.toNat + 1 := by
             rw [UInt64.toNat_add, Nat.mod_eq_of_lt]
             · rfl
@@ -134,13 +150,16 @@ theorem prefix_limit (xs ys : List LoanStep) (n : Nat)
 
 theorem stored_overlap (fits : stored.size < 2 ^ 64) (depth count : Slot)
     (exact : path.size = depth.toNat) :
-    loan_overlap (loan_step path stored order base absent) depth count = false ↔
+    overlapFor path stored order base absent depth count = false ↔
       apart order absent path.toList ((stored.toList.drop base.toNat).take count.toNat) := by
   have safe : (0 : UInt64).toNat + min depth.toNat count.toNat < 2 ^ 64 := by
     have := depth.toNat_lt
     simp
     omega
-  rw [emitted_loan_overlap, prefix_scan fits _ _ safe]
+  unfold overlapFor
+  rw [emitted_loan_overlap]
+  change (iterateLoan (stepFor path stored order base absent) _ _).decision = separate ↔ _
+  rw [prefix_scan fits _ _ safe]
   have bound : path.toList.length ≤ min depth.toNat count.toNat ∨
       ((stored.toList.drop base.toNat).take count.toNat).length ≤ min depth.toNat count.toNat := by
     simp [exact]
@@ -151,7 +170,7 @@ theorem stored_overlap (fits : stored.size < 2 ^ 64) (depth count : Slot)
 theorem missing_row (cursor : LoanCursor)
     (bad : base.toNat + cursor.index.toNat ≥ 2 ^ 64 ∨
       cursor.index.toNat ≥ path.size ∨ base.toNat + cursor.index.toNat ≥ stored.size) :
-    loan_step path stored order base absent cursor = none := by
+    stepFor path stored order base absent cursor = none := by
   rw [emitted_loan_step]
   split
   · rfl
@@ -167,8 +186,8 @@ theorem missing_row (cursor : LoanCursor)
     · simp [Array.getElem?_eq_none_iff.mpr short]
     · cases path[cursor.index.toNat]? <;> simp [Array.getElem?_eq_none_iff.mpr past]
 
-theorem empty_prefix (next : LoanCursor → Option LoanCursor) (depth count : Slot)
-    (empty : depth = 0 ∨ count = 0) : loan_overlap next depth count = true := by
+theorem empty_prefix (path stored : Array LoanStep) (orders : Array LoanOrder) (base absent : Slot) (depth count : Slot)
+    (empty : depth = 0 ∨ count = 0) : loan_overlap path stored orders base absent depth count = true := by
   rw [← Bool.not_eq_false, emitted_loan_overlap]
   rcases empty with rfl | rfl <;> simp [iterateLoan, descend, separate]
 
@@ -179,7 +198,7 @@ theorem packed_overlap {xs ys pre post : List LoanStep}
     (stepCount : depth.toNat = path.size)
     (start : base.toNat = pre.length)
     (length : count.toNat = (ys.foldl pushProjection []).length) :
-    loan_overlap (loan_step path stored order base absent) depth count = false ↔
+    overlapFor path stored order base absent depth count = false ↔
       apart order absent (xs.foldl pushProjection []) (ys.foldl pushProjection []) := by
   rw [stored_overlap fits _ _ stepCount.symm, left, right, start, length, List.append_assoc]
   simp
@@ -194,8 +213,7 @@ theorem stored_serializable {xs ys pre post : List LoanStep}
     (stepCount : depth.toNat = path.size)
     (start : base.toNat = pre.length)
     (length : count.toNat = (ys.foldl pushProjection []).length)
-    (allowed : loan_overlap
-      (loan_step path stored (endpointOrder slots facts) base absent) depth count = false)
+    (allowed : overlapFor path stored (endpointOrder slots facts) base absent depth count = false)
     {first second : List Op} {s t : State}
     (x : ∀ op ∈ first, Granted origin layout env absent xs op)
     (y : ∀ op ∈ second, Granted origin layout env absent ys op)

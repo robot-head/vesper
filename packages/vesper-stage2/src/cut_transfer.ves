@@ -93,19 +93,14 @@ pub enum Project: u8 {
 
 // Whether `first` ends where `second` starts or before: a shared bound name
 // (`s[lo..mid]` and `s[mid..hi]`) or literal bounds that are in order.
-fn named_ends_before(
-    in ordered: fn(u64, u64) -> bool,
-    first: LoanStep,
-    second: LoanStep,
-    absent: u64
-) -> bool {
+fn named_ends_before(ordered: bool, first: LoanStep, second: LoanStep, absent: u64) -> bool {
     if first.end != absent && second.start != absent {
         return first.end <= second.start;
     }
     if first.end_name == absent || second.start_name == absent {
         return false;
     }
-    ordered(first.end_name, second.start_name)
+    ordered
 }
 
 // The same range: each bound is known (a literal or a name) and equal.
@@ -129,12 +124,12 @@ fn is_range_step(step: LoanStep) -> bool {
 // Compare deeper projections only when the enclosing views have the
 // same origin. Two overlapping views may index the same byte at
 // different relative offsets.
-pub fn project(
-    in ordered: fn(u64, u64) -> bool,
-    left: LoanStep,
-    right: LoanStep,
-    absent: u64
-) -> u8 {
+pub copy struct LoanOrder {
+    forward: bool,
+    backward: bool
+}
+
+pub fn project(order: LoanOrder, left: LoanStep, right: LoanStep, absent: u64) -> u8 {
     if left.kind == LoanStepKind::Field && right.kind == LoanStepKind::Field {
         if left.start == right.start {
             Project::Continue
@@ -143,8 +138,8 @@ pub fn project(
         }
     } else if !is_range_step(left) || !is_range_step(right) {
         Project::Overlap
-    } else if named_ends_before(in ordered, left, right, absent)
-        || named_ends_before(in ordered, right, left, absent)
+    } else if named_ends_before(order.forward, left, right, absent)
+        || named_ends_before(order.backward, right, left, absent)
     {
         Project::Separate
     } else if left.kind == right.kind && same_named_interval(left, right, absent) {
@@ -285,10 +280,17 @@ pub copy struct LoanCursor {
     decision: u8
 }
 
+fn order_at(in orders: ChunkSeq[LoanOrder], i: u64) -> LoanOrder {
+    match orders.try_get(i) {
+        Some(order) => order,
+        None => LoanOrder { forward: false, backward: false },
+    }
+}
+
 pub fn loan_step(
     in path: ChunkSeq[LoanStep],
     in stored: ChunkSeq[LoanStep],
-    in ordered: fn(u64, u64) -> bool,
+    in orders: ChunkSeq[LoanOrder],
     base: u64,
     absent: u64,
     cursor: LoanCursor
@@ -306,31 +308,44 @@ pub fn loan_step(
             None => None,
             Some(right) => Some(LoanCursor {
                 index: cursor.index +% 1,
-                decision: project(in ordered, left, right, absent)
+                decision: project(order_at(in orders, cursor.index), left, right, absent)
             }),
         },
     }
 }
 
 fn loan_scan(
-    in next: fn(LoanCursor) -> Option[LoanCursor],
+    in path: ChunkSeq[LoanStep],
+    in stored: ChunkSeq[LoanStep],
+    in orders: ChunkSeq[LoanOrder],
+    base: u64,
+    absent: u64,
     n: u64,
     state: LoanCursor
 ) -> LoanCursor {
     if n == 0 {
         state
     } else {
-        match next(state) {
-            Option::Some(updated) => loan_scan(in next, n -% 1, updated),
+        match loan_step(in path, in stored, in orders, base, absent, state) {
+            Option::Some(updated) =>
+                loan_scan(in path, in stored, in orders, base, absent, n -% 1, updated),
             Option::None => state,
         }
     }
 }
 
-pub fn loan_overlap(in next: fn(LoanCursor) -> Option[LoanCursor], depth: u64, count: u64) -> bool {
+pub fn loan_overlap(
+    in path: ChunkSeq[LoanStep],
+    in stored: ChunkSeq[LoanStep],
+    in orders: ChunkSeq[LoanOrder],
+    base: u64,
+    absent: u64,
+    depth: u64,
+    count: u64
+) -> bool {
     let n = if depth < count { depth } else { count };
     let init = LoanCursor { index: 0, decision: Project::Continue };
-    let result = loan_scan(in next, n, init);
+    let result = loan_scan(in path, in stored, in orders, base, absent, n, init);
     result.decision != Project::Separate
 }
 
@@ -384,7 +399,7 @@ pub enum LoanKind: u8 {
 
 pub fn loan_conflict(
     in loans: ChunkSeq[ArgumentLoan],
-    in overlaps: fn(ArgumentLoan) -> bool,
+    overlaps: bool,
     binding: u64,
     exclusive: bool,
     probe: bool,
@@ -396,18 +411,24 @@ pub fn loan_conflict(
             loan.binding == binding
                 && (!probe || loan.kind != LoanKind::Argument)
                 && (exclusive || loan.exclusive)
-                && overlaps(loan),
+                && overlaps,
     }
 }
 
-fn find_loan(in hit: fn(u64) -> bool, i: u64, n: u64) -> u64 {
+fn next_loan(in hits: ChunkSeq[bool], i: u64) -> Option[u64] {
+    match hits.try_get(i) {
+        Some(hit) => if hit { None } else { Some(i +% 1) },
+        None => None,
+    }
+}
+
+fn find_loan(in hits: ChunkSeq[bool], n: u64, i: u64) -> u64 {
     if n == 0 {
         i
     } else {
-        if hit(i) {
-            i
-        } else {
-            find_loan(in hit, i +% 1, n -% 1)
+        match next_loan(in hits, i) {
+            Option::Some(next) => find_loan(in hits, n -% 1, next),
+            Option::None => i,
         }
     }
 }
@@ -421,18 +442,18 @@ pub fn indexed_step(in path: ChunkSeq[LoanStep], i: u64) -> bool {
 
 // A field path through an element borrows the sequence before its
 // first index. Only the preceding fields can separate two receivers.
-pub fn sequence_prefix(in path: ChunkSeq[LoanStep], in indexed: fn(u64) -> bool) -> u64 {
-    find_loan(in indexed, 0, path.len())
+pub fn sequence_prefix(in path: ChunkSeq[LoanStep], in indexed: ChunkSeq[bool]) -> u64 {
+    find_loan(in indexed, path.len(), 0)
 }
 
 pub fn first_conflict(
     in loans: ChunkSeq[ArgumentLoan],
-    in hit: fn(u64) -> bool,
+    in hit: ChunkSeq[bool],
     first: u64
 ) -> Option[ArgumentLoan] {
     let count = loans.len();
     if first < count {
-        loans.try_get(find_loan(in hit, first, count -% first))
+        loans.try_get(find_loan(in hit, count -% first, first))
     } else {
         None
     }
@@ -442,7 +463,7 @@ pub fn first_conflict(
 // still bar writes through loan_conflict for the whole receiver path.
 pub fn match_read_conflict(
     in loans: ChunkSeq[ArgumentLoan],
-    in overlaps: fn(ArgumentLoan) -> bool,
+    overlaps: bool,
     binding: u64,
     i: u64
 ) -> bool {
@@ -452,7 +473,7 @@ pub fn match_read_conflict(
             loan.kind == LoanKind::ElementMatch
                 && loan.exclusive
                 && loan.binding == binding
-                && overlaps(loan),
+                && overlaps,
     }
 }
 

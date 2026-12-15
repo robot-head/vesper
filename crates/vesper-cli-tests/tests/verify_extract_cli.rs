@@ -1405,12 +1405,14 @@ fn run_fixture_cli(f: &Fixture, args: &[&str]) -> Output {
 fn generic_generator_state_is_integer() {
     const AFFINE: &str =
         include_str!("../../../tests/fixtures/inline_generators/genericaffine.ves");
+    const COPY: &str = include_str!("../../../tests/fixtures/inline_generators/genericcopy.ves");
+    const MUTABLE: &str = include_str!("../../../tests/fixtures/inline_generators/genericmut.ves");
     const NESTED: &str =
         include_str!("../../../tests/fixtures/inline_generators/genericnested.ves");
     const CHECK: &str = "\n#eval Vesper.main\n";
     const RESULT: &str = "42";
     let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-    for source in [AFFINE, NESTED] {
+    for source in [AFFINE, COPY, MUTABLE, NESTED] {
         let fixture = Fixture::new(source.as_bytes());
         for args in [
             &["emit", "--emit", LEAN_OUTPUT][..],

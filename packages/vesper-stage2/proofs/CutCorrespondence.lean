@@ -281,7 +281,7 @@ theorem retain_exact (slots : Nat) (yes no prior : List Edge) (pair : Edge) :
   unfold retain
   cases h : reach slots prior pair.1 pair.2 <;> cases y : reach slots yes pair.1 pair.2 <;>
     cases n : reach slots no pair.1 pair.2 <;>
-    simp [new_order, h, y, n, Id.run, pure] <;>
+    simp [new_order, Id.run, pure] <;>
     simp [reach] at h y n <;> simp_all
 
 def candidates (yes : List Edge) :=

@@ -84,9 +84,9 @@ theorem registered_overlap {order : Slot → Slot → Bool} {loan : ArgumentLoan
     (space : stored.size + (pathRows ys).size + post.size < 2^64)
     (row : ((store_loan stored loans index (pathRows ys) exclusive kind).2.2 ++ later)[loans.size]? =
       some loan) :
-    loan_overlap (loan_step (pathRows xs)
+    overlapFor (pathRows xs)
       ((store_loan stored loans index (pathRows ys) exclusive kind).2.1 ++ post)
-      order loan.start absent) (pathRows xs).size.toUInt64 loan.count = false ↔
+      order loan.start absent (pathRows xs).size.toUInt64 loan.count = false ↔
         apart order absent (xs.foldl pushProjection []) (ys.foldl pushProjection []) := by
   rw [registered_loan] at row
   cases Option.some.inj row
@@ -110,9 +110,9 @@ theorem registered_serializable {written : Slot → Bool} {env : Env}
     (space : stored.size + (pathRows ys).size + post.size < 2^64)
     (row : ((store_loan stored loans index (pathRows ys) exclusive kind).2.2 ++ later)[loans.size]? =
       some loan)
-    (allowed : loan_overlap (loan_step (pathRows xs)
+    (allowed : overlapFor (pathRows xs)
       ((store_loan stored loans index (pathRows ys) exclusive kind).2.1 ++ post)
-      (endpointOrder slots facts) loan.start absent) (pathRows xs).size.toUInt64 loan.count = false)
+      (endpointOrder slots facts) loan.start absent (pathRows xs).size.toUInt64 loan.count = false)
     {first second : List Op} {s t : State}
     (x : ∀ op ∈ first, Granted origin layout env absent xs op)
     (y : ∀ op ∈ second, Granted origin layout env absent ys op)

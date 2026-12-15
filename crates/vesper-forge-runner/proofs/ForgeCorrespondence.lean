@@ -2181,4 +2181,282 @@ theorem collected_dispatch {t : AuthorityTable} {x : Words} {rows : Array Expans
     n op row c d sorted scratch o reqs gathered.2.1 origins keys room read count encoded size
     (fun a h => (gathered.2.2 a).mpr h) valid⟩
 
+-- These constants come directly from the Rust host declarations used by
+-- gate_words, push_grants, GraphTable::decode and check_authority.
+open ForgeHost
+
+theorem host_fields :
+    countField.toNat = REQ_COUNT ∧ firstRecord.toNat = REQ_RECORDS ∧
+    authBase.toNat = GATE_AUTH_BASE ∧ Directory.macroPolicy.header.toNat = GATE_POLICY_BASE ∧
+    Directory.callerCeiling.header.toNat = GATE_CEILING_BASE ∧ chainCount.toNat = GATE_EXPANSIONS ∧
+    chainBase.toNat = GATE_EXPANSION_BASE ∧ witnessWidth = PATH_STEP_WORDS := by decide
+
+theorem host_tags :
+    exactGrant = GRANT_EXACT ∧ anyArguments = GRANT_ANY_ARGUMENTS ∧ absentRow = GATE_NONE ∧
+    missingPolicyTag = REC_MISSING_POLICY ∧ missingCeilingTag = REC_MISSING_CEILING ∧
+    stampTag = REC_STAMP ∧ deniedBy .macroPolicy = DENIAL_MACRO_EMITS ∧
+    deniedBy .callerCeiling ≠ DENIAL_MACRO_EMITS := by decide
+
+theorem denial_words (stop : DenialCopy) (k : Nat) (i n : UInt64) (d o : Words)
+    (tail : List UInt64) (room : i.toNat + tail.length = n.toNat) (enough : tail.length < k)
+    (read : ∀ j w, tail[j]? = some w → d[i.toNat + j]? = some w) :
+    (copyDenials stop k i n d o).2.2.toList = o.toList ++ tail := by
+  induction tail generalizing k i o with
+  | nil =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      have done : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+      simp only [copyDenials, «open_$block_check_requirement_28», «open_$block_check_requirement_30»,
+        Id.run, pure, done, decide_false, Bool.false_eq_true, ↓reduceIte, List.append_nil]
+  | cons w tail ih =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      simp only [List.length_cons] at room enough
+      have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+      have head : sq d i = w := word_present (by simpa using read 0 w (by simp))
+      have next := ih k (i + 1) (o.push w) (by rw [index_next more]; omega) (by omega) (by
+        intro j a h
+        rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+        exact read _ a (by simpa))
+      rw [copyDenials]
+      simp only [«open_$block_check_requirement_28», «open_$block_check_requirement_29»,
+        «open_$block_check_requirement_31», Id.run, pure, more, decide_true, ↓reduceIte, head]
+      simp [next]
+
+theorem denial_payload (d o : Words) (fits : d.size < 2^64) :
+    (finishDenials 0 d.size.toUInt64 d o).2.2.toList = o.toList ++ d.toList := by
+  unfold finishDenials
+  apply denial_words
+  · simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]
+  · simp [Nat.toUInt64_eq, Nat.mod_eq_of_lt fits]
+  · simp
+
+theorem witness_words (stop : WitnessCopy) (k : Nat) (i n first : UInt64) (d o reqs : Words)
+    (tail : List UInt64) (room : i.toNat + tail.length = n.toNat) (enough : tail.length < k)
+    (fits : d.size < 2^64) (input : reqs.size ≤ 2^64)
+    (read : ∀ j w, tail[j]? = some w → reqs[first.toNat + (i.toNat + j)]? = some w) :
+    (copyWitness stop k i n first d o reqs).2.2.toList =
+      o.toList ++ tail ++ [d.size.toUInt64 / denialWords.toUInt64] ++ d.toList := by
+  induction tail generalizing k i o with
+  | nil =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      have done : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+      simp only [copyWitness, «open_$block_check_requirement_24», «open_$block_check_requirement_26»,
+        Id.run, pure, done, decide_false, Bool.false_eq_true, ↓reduceIte, List.append_nil]
+      rw [denial_payload _ _ fits]
+      simp [denialWords]
+  | cons w tail ih =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      simp only [List.length_cons] at room enough
+      have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+      have head : sq reqs (first + i) = w := by
+        have present := read 0 w (by simp)
+        rw [Nat.add_zero] at present
+        have bound := (Array.getElem?_eq_some_iff.mp present).choose
+        apply word_present
+        rwa [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega)]
+      have next := ih k (i + 1) (o.push w) (by rw [index_next more]; omega) (by omega) (by
+        intro j a h
+        rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+        exact read _ a (by simpa))
+      rw [copyWitness]
+      simp only [«open_$block_check_requirement_24», «open_$block_check_requirement_25»,
+        «open_$block_check_requirement_27», Id.run, pure, more, decide_true, ↓reduceIte, head]
+      simp [next]
+
+structure WitnessRecord (reqs : Words) (pos a steps : UInt64) (path : List UInt64) : Prop where
+  input : reqs.size < 2^64
+  bound : pos.toNat + recordHeader + path.length ≤ reqs.size
+  authority : reqs[pos.toNat]? = some a
+  count : reqs[pos.toNat + 1]? = some steps
+  length : path.length = steps.toNat * PATH_STEP_WORDS
+  read : ∀ j w, path[j]? = some w → reqs[pos.toNat + recordHeader + j]? = some w
+
+theorem witness_payload {reqs : Words} {pos a steps : UInt64} {path : List UInt64}
+    (record : WitnessRecord reqs pos a steps path) (d o : Words) (fits : d.size < 2^64) :
+    (finishWitness 0 (steps * witnessWidth.toUInt64) (pos + recordHeader.toUInt64) d o reqs).2.2.toList =
+      o.toList ++ path ++ [d.size.toUInt64 / denialWords.toUInt64] ++ d.toList := by
+  have bound := record.bound
+  have input := record.input
+  have length := record.length
+  have width : witnessWidth.toUInt64.toNat = PATH_STEP_WORDS := rfl
+  have header : recordHeader.toUInt64.toNat = recordHeader := rfl
+  have size : (steps * witnessWidth.toUInt64).toNat = path.length := by
+    rw [UInt64.toNat_mul, width, ← length, Nat.mod_eq_of_lt (by omega)]
+  unfold finishWitness
+  apply witness_words _ _ _ _ _ _ _ _ _ _ _ fits (Nat.le_of_lt input)
+  · rw [UInt64.toNat_add, header, Nat.mod_eq_of_lt (by omega), UInt64.toNat_zero]
+    simpa using record.read
+  · simp [size]
+  · simp [size]
+
+def rejectionWords (op origin a steps : UInt64) (path : List UInt64) (d : Words) : List UInt64 :=
+  [REC_EXCEEDS, op, origin, a, steps] ++ path ++ [(d.size / denialWords).toUInt64] ++ d.toList
+
+theorem rejection_payload {reqs : Words} {pos a steps : UInt64} {path : List UInt64}
+    (record : WitnessRecord reqs pos a steps path) (op origin : UInt64) (d o : Words)
+    (fits : d.size < 2^64) (denied : d ≠ #[]) :
+    (decisionReport (sq reqs pos) pos d op origin o reqs).2.2.toList =
+      o.toList ++ rejectionWords op origin a steps path d := by
+  have bound := record.bound
+  have input := record.input
+  have authority : sq reqs pos = a := word_present record.authority
+  have count : sq reqs (pos + 1) = steps := by
+    apply word_present
+    unfold recordHeader at bound
+    rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt (by omega)]
+    exact record.count
+  have size : d.size.toUInt64.toNat = d.size := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  have nonzero : d.size.toUInt64 ≠ 0 := by
+    intro zero
+    rw [zero, UInt64.toNat_zero] at size
+    exact denied (Array.size_eq_zero_iff.mp size.symm)
+  have amount : d.size.toUInt64 / denialWords.toUInt64 = (d.size / denialWords).toUInt64 := by
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_div, size, show denialWords.toUInt64.toNat = denialWords from rfl,
+      Nat.toUInt64_eq, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (by unfold denialWords; omega)]
+  simp only [decisionReport, «open_$block_check_requirement_13»,
+    «open_$block_check_requirement_21», «open_$block_check_requirement_22», Id.run, pure,
+    beq_iff_eq, nonzero, ↓reduceIte, count, authority]
+  erw [witness_payload record _ _ fits, amount]
+  simp [rejectionWords, REC_EXCEEDS]
+
+def deniedPair (x : Words) (dir : Directory) (id a : UInt64) : List (UInt64 × UInt64) :=
+  if checked x dir id a then []
+  else [(deniedBy dir, expansion x id dir.field.offset)]
+
+def denialPairs (x : Words) (a root : UInt64) (path : List UInt64) :=
+  path.flatMap (fun p => deniedPair x .macroPolicy p a) ++ deniedPair x .callerCeiling root a
+
+def pairWords (pairs : List (UInt64 × UInt64)) : List UInt64 :=
+  pairs.flatMap fun p => [p.1, p.2]
+
+theorem pair_count (pairs : List (UInt64 × UInt64)) :
+    (pairWords pairs).length = denialWords * pairs.length := by
+  induction pairs with
+  | nil => simp [pairWords]
+  | cons p tail ih =>
+    simp only [pairWords, List.flatMap_cons, List.length_append, List.length_cons, List.length_nil] at *
+    unfold denialWords at *
+    omega
+
+theorem pair_bound (x : Words) (a root : UInt64) (path : List UInt64) :
+    (denialPairs x a root path).length ≤ path.length + 1 := by
+  induction path with
+  | nil =>
+    simp only [denialPairs, List.flatMap_nil, List.nil_append, List.length_nil]
+    unfold deniedPair
+    split <;> simp
+  | cons p rest ih =>
+    have bound : (deniedPair x .macroPolicy p a).length ≤ 1 := by
+      unfold deniedPair
+      split <;> simp
+    simp only [denialPairs, List.flatMap_cons, List.length_append, List.length_cons] at *
+    omega
+
+theorem pair_record (x : Words) (dir : Directory) (id a : UInt64) (d : Words) :
+    (recordDenial x dir id a d).toList = d.toList ++ pairWords (deniedPair x dir id a) := by
+  unfold recordDenial deniedPair
+  split <;> simp [pairWords]
+
+theorem pair_denied {x : Words} {rows : Array ExpansionRow} {id a effect : UInt64}
+    {dir : Directory} {entries : Grants} (tab : ExpansionTable x rows)
+    (loc : Located x rows id a effect dir entries) :
+    deniedPair x dir id a = [] ↔ matchesAuthority entries a effect := by
+  rw [← checked_location tab loc]
+  unfold deniedPair
+  split <;> simp_all
+
+theorem policy_pairs (x : Words) (exhausted : PolicyResume)
+    (i n a pos op origin : UInt64) (c d o reqs : Words) (real : 0 < c.size.toUInt64)
+    (path : List UInt64) (room : i.toNat + path.length = n.toNat)
+    (read : ∀ j id, path[j]? = some id → c[i.toNat + j]? = some id) :
+    let denials := (d.toList ++ pairWords (denialPairs x a (sq c 0) path)).toArray
+    policyRun exhausted (path.length + 1) i n a pos c d op origin o reqs x =
+      decisionReport a pos denials op origin o reqs := by
+  induction path generalizing i d with
+  | nil =>
+    have done : ¬ i < n := by simp [UInt64.lt_iff_toNat_lt, ← room]
+    simp only [List.length_nil, policyRun, checkBlock, «open_$block_check_requirement_1»,
+      Id.run, pure, done, decide_false, Bool.false_eq_true, ↓reduceIte]
+    rw [executable_root _ _ _ _ _ _ _ _ _ real]
+    simp [denialPairs, ← pair_record]
+  | cons id rest ih =>
+    simp only [List.length_cons] at room ⊢
+    have more : i < n := by rw [UInt64.lt_iff_toNat_lt]; omega
+    have head : sq c i = id := word_present (by simpa using read 0 id (by simp))
+    rw [policyRun, executable_step _ _ _ _ _ _ _ _ _ _ _ _ more, head]
+    rw [ih (i + 1) _ (by rw [index_next more]; omega) (by
+      intro j r h
+      rw [index_next more, show i.toNat + 1 + j = i.toNat + (j + 1) by omega]
+      exact read (j + 1) r (by simpa))]
+    simp [pair_record, pairWords, denialPairs]
+
+def hostRejection (op origin a steps : UInt64) (path : List UInt64)
+    (pairs : List (UInt64 × UInt64)) : List UInt64 :=
+  if pairs = [] then []
+  else [REC_EXCEEDS, op, origin, a, steps] ++ path ++ [pairs.length.toUInt64] ++ pairWords pairs
+
+theorem emitted_rejection {reqs : Words} {pos a steps : UInt64} {path : List UInt64}
+    (record : WitnessRecord reqs pos a steps path) (op origin : UInt64)
+    (x c d o : Words) (exhausted : PolicyResume) (positive : 0 < c.size)
+    (capacity : denialWords * (c.size + 1) < 2^64) :
+    let run := runRequirement exhausted x reqs pos op origin c d o
+    let pairs := denialPairs x a (sq c 0) c.toList
+    «check_requirement$fuel» checkReserve x reqs pos op origin c d o = some run ∧
+      run.2.2.toList = o.toList ++ hostRejection op origin a steps path pairs := by
+  have fits : c.size < 2^64 := by unfold denialWords at capacity; omega
+  have count : c.size.toUInt64.toNat = c.size := by
+    simpa [Nat.toUInt64_eq] using Nat.mod_eq_of_lt fits
+  have real : 0 < c.size.toUInt64 := by
+    rw [UInt64.lt_iff_toNat_lt, UInt64.toNat_zero, count]; exact positive
+  have same : sq reqs pos = a := word_present record.authority
+  refine ⟨requirement_fuel checkReserve x exhausted pos op origin c d o reqs positive fits
+    (Nat.le_refl _), ?_⟩
+  have report := policy_pairs x exhausted 0 c.size.toUInt64 (sq reqs pos) pos op origin c #[] o reqs
+    real c.toList (by simp [count]) (by simp)
+  simp only [Array.length_toList, List.nil_append] at report
+  simp only [runRequirement, open_check_requirement, «open_$block_check_requirement_0», UInt64.add_zero,
+    Id.run, pure]
+  erw [report]
+  let pairs := denialPairs x a (sq c 0) c.toList
+  have length : (pairWords pairs).toArray.size = denialWords * pairs.length := by simp [pair_count]
+  have bound : (pairWords pairs).toArray.size < 2^64 := by
+    rw [length]
+    have limit : pairs.length ≤ c.size + 1 := by simpa [pairs] using pair_bound x a (sq c 0) c.toList
+    exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_left _ limit) capacity
+  rw [same]
+  by_cases empty : pairs = []
+  · change (decisionReport _ _ (pairWords pairs).toArray _ _ _ _).2.2.toList =
+      _ ++ hostRejection _ _ _ _ _ pairs
+    rw [empty]
+    simp only [hostRejection, ↓reduceIte, List.append_nil]
+    exact congrArg (fun r : Report => r.2.2.toList)
+      ((decision_clean a pos op origin #[] o reqs).mpr rfl)
+  · have nonzero : (pairWords pairs).toArray ≠ #[] := by
+      intro zero
+      have nonempty : 0 < pairs.length := by
+        cases h : pairs with
+        | nil => exact (empty h).elim
+        | cons => simp
+      rw [zero, Array.size_empty] at length
+      unfold denialWords at length
+      omega
+    have payload := rejection_payload record op origin (pairWords pairs).toArray o bound nonzero
+    rw [same] at payload
+    have amount : (pairWords pairs).toArray.size / denialWords = pairs.length := by
+      rw [length]
+      unfold denialWords
+      omega
+    rw [payload]
+    change _ = o.toList ++ hostRejection op origin a steps path pairs
+    simp only [rejectionWords, amount, hostRejection, empty, ↓reduceIte]
+
 end Vesper.ForgeCorrespondence

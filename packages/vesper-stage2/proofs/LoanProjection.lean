@@ -22,8 +22,14 @@ def SameRange (x y : LoanStep) (absent : Slot) :=
   (x.start ≠ absent ∨ x.start_name ≠ absent) ∧ (x.end ≠ absent ∨ x.end_name ≠ absent) ∧
     x.start = y.start ∧ x.end = y.end ∧ x.start_name = y.start_name ∧ x.end_name = y.end_name
 
+def inputs (ordered : Slot → Slot → Bool) (x y : LoanStep) : LoanOrder :=
+  ⟨ordered x.end_name y.start_name, ordered y.end_name x.start_name⟩
+
+def projection (ordered : Slot → Slot → Bool) (x y : LoanStep) :=
+  project (inputs ordered x y) x y
+
 theorem emitted_before (ordered : Slot → Slot → Bool) (x y : LoanStep) (absent : Slot) :
-    named_ends_before ordered x y absent = true ↔ EndBefore ordered x y absent := by
+    named_ends_before (ordered x.end_name y.start_name) x y absent = true ↔ EndBefore ordered x y absent := by
   simp [named_ends_before, EndBefore, Id.run, pure]
   grind
 
@@ -38,14 +44,14 @@ theorem emitted_range (x : LoanStep) :
   grind
 
 theorem emitted_projection (ordered : Slot → Slot → Bool) (x y : LoanStep) (absent : Slot) :
-    project ordered x y absent =
+    projection ordered x y absent =
       if x.kind = fieldKind ∧ y.kind = fieldKind then
         if x.start = y.start then descend else separate
       else if is_range_step x && is_range_step y then
-        if named_ends_before ordered x y absent || named_ends_before ordered y x absent then separate
+        if named_ends_before (ordered x.end_name y.start_name) x y absent || named_ends_before (ordered y.end_name x.start_name) y x absent then separate
         else if x.kind == y.kind && same_named_interval x y absent then descend else overlap
       else overlap := by
-  simp [project, fieldKind, descend, separate, overlap, Id.run, pure]
+  simp [projection, inputs, project, fieldKind, descend, separate, overlap, Id.run, pure]
   grind
 
 /-- The implementation first accepts identical endpoints, including a
@@ -76,7 +82,7 @@ structure Resolved (env : Env) (absent : Slot) (s : LoanStep) (lo hi : Slot) : P
 
 theorem before_sound (run : Walk written env facts) (limits : Bounded slots facts)
     (l : Resolved env absent x lo hi) (r : Resolved env absent y lo' hi')
-    (yes : named_ends_before (endpointOrder slots facts) x y absent = true) :
+    (yes : named_ends_before (endpointOrder slots facts x.end_name y.start_name) x y absent = true) :
     hi.toNat ≤ lo'.toNat := by
   rw [emitted_before, EndBefore] at yes
   split at yes
@@ -133,7 +139,7 @@ inductive Selects (env : Env) (absent : Slot) : List LoanStep → Nat → Addres
 def apart (order : Slot → Slot → Bool) (absent : Slot) :
     List LoanStep → List LoanStep → Prop
   | x :: xs, y :: ys =>
-    let d := project order x y absent
+    let d := projection order x y absent
     if d = descend then apart order absent xs ys else d ≠ overlap
   | _, _ => False
 

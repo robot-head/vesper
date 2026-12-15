@@ -153,6 +153,19 @@ _FORGE_CRATE = "crates/vesper-forge/"
 _FORGE_UTIL = _FORGE_CRATE + "vesper/src/util.ves"
 _FORGE_GATE = _FORGE_CRATE + "vesper/src/gate.ves"
 _FORGE_AUTHORITY = _FORGE_CRATE + "vesper/src/authority.ves"
+_FORGE_HOST = _FORGE_CRATE + "src/port/authority.rs"
+_WIRE_PREFIX = "Vesper.ForgeHost."
+_WIRE_FIELDS = [
+    "REQ_COUNT", "REQ_RECORDS", "GATE_AUTH_BASE", "GATE_POLICY_BASE", "GATE_CEILING_BASE",
+    "GATE_EXPANSIONS", "GATE_EXPANSION_BASE", "PATH_STEP_WORDS",
+]
+_WIRE_REJECTION = "REC_EXCEEDS"
+_WIRE_TAGS = [
+    "GRANT_EXACT", "GRANT_ANY_ARGUMENTS", "REC_MISSING_POLICY", "REC_MISSING_CEILING",
+    "REC_STAMP", _WIRE_REJECTION, "DENIAL_MACRO_EMITS",
+]
+_WIRE_MISSING = "GATE_NONE"
+_WIRE_SENTINEL = "u32::MAX as u64"
 _FORGE_LIB = _FORGE_CRATE + "vesper/src/lib.ves"
 _BEGIN_EXPANSION = "host_check_begin_expansion"
 _SANDBOX = "crates/vesper-loom-sandbox/"
@@ -2254,7 +2267,25 @@ def _open_forge_blocks(executable):
     ]
     return _open_blocks(executable, _FORGE_SUCCESSORS, simple, _FORGE_ENTRIES, _forge_signature)
 
-def _forge_module(report, executable):
+def _forge_wire(source):
+    # Translate only the host's named decimal layout constants and its
+    # explicitly widened u32 sentinel. Other Rust expressions need review.
+    lines = ["namespace " + _WIRE_PREFIX.rstrip(".")]
+    for name in _WIRE_FIELDS + _WIRE_TAGS + [_WIRE_MISSING]:
+        field = name in _WIRE_FIELDS
+        prefix = "const " + name + ": " + ("usize" if field else "u64") + " = "
+        declarations = [line for line in source.splitlines() if line.startswith(prefix)]
+        _require(len(declarations) == 1 and declarations[0].endswith(";"), "Missing or ambiguous Forge constant " + name)
+        value = declarations[0][len(prefix):-1]
+        if name == _WIRE_MISSING:
+            _require(value == _WIRE_SENTINEL, "Changed Forge absence marker")
+            value = "(UInt32.size - 1).toUInt64"
+        else:
+            _require(value and all([digit in _DIGITS for digit in value.elems()]), "Expected a Forge decimal constant " + name)
+        lines.append("def " + name + " : " + ("Nat" if field else "UInt64") + " := " + value)
+    return "\n".join(lines + ["end " + _WIRE_PREFIX.rstrip("."), ""])
+
+def _forge_module(report, executable, host):
     for bad in [
         executable.replace("def «" + _GRANT_READ + "»", "def «other»"),
         executable.replace("(«" + _GRANT_TEST + "» ", "(«" + _GRANT_READ + "» "),
@@ -2269,7 +2300,10 @@ def _forge_module(report, executable):
         error, _ = catch(_open_forge_blocks, bad)
         _require(error != None, "Accepted changed Forge traversal")
     proof = _proof_report(report, executable, sorted(_FORGE_SUCCESSORS.keys()), [name + ": fuel" for name in _FORGE_ENTRIES])
-    return "\n".join([proof, _open_forge_blocks(executable)])
+    for bad in [host + "\n" + host, host.replace(_WIRE_SENTINEL, "0")]:
+        error, _ = catch(_forge_wire, bad)
+        _require(error != None, "Accepted changed Forge host declarations")
+    return "\n".join([proof, _open_forge_blocks(executable), _forge_wire(host)])
 
 def _forge_dispatch_calls(operation):
     # Bind the extracted functions to the production call sites. A changed
@@ -2398,7 +2432,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
             return proof
         if spec.module == _FORGE_MODULE:
             ctx.std.fs.write(artifacts + "/" + _FORGE_REPORT, report)
-            return _forge_module(report, generated)
+            return _forge_module(report, generated, ctx.std.fs.read_to_string(root + "/" + _FORGE_HOST))
         if spec.module == _ELEMENT_MODULE:
             _write_block_controls(generated)
             _leb_block_controls(generated)
@@ -4468,6 +4502,7 @@ _DEPENDENCIES = {
             "Vesper.first_conflict", "Vesper.loan_overlap", "Vesper.ScopedMemory.serializable",
         ],
         _CUT + "emitted_loan_conflict": ["Vesper.loan_conflict", _CUT + "Competes"],
+        _CUT + "missing_flag": ["Vesper.find_loan", "Vesper.next_loan"],
         _CUT + "emitted_find_loan": ["Vesper.find_loan"],
         _CUT + "emitted_first_conflict": ["Vesper.first_conflict", "Vesper.find_loan"],
         _CUT + "no_conflict": [_CUT + "emitted_find_loan", _CUT + "emitted_first_conflict"],
@@ -4504,6 +4539,7 @@ _DEPENDENCIES = {
         ],
         _CUT + "emitted_loan_scan": ["Vesper.loan_scan", _CUT + "iterateLoan"],
         _CUT + "emitted_loan_overlap": ["Vesper.loan_overlap", _CUT + "emitted_loan_scan"],
+        _CUT + "missing_order": ["Vesper.order_at"],
         _CUT + "emitted_loan_step": ["Vesper.loan_step", "Vesper.project"],
         _CUT + "stored_step": [_CUT + "emitted_loan_step"],
         _CUT + "scan_decided": [_CUT + "iterateLoan", _CUT + "emitted_loan_step"],
@@ -5008,6 +5044,30 @@ _DEPENDENCIES = {
             _FORGE_PROOF + "emitted_order",
             _FORGE_PROOF + "dispatch_authorities",
         ],
+        _FORGE_PROOF + "host_fields": [_WIRE_PREFIX + name for name in _WIRE_FIELDS],
+        _FORGE_PROOF + "host_tags": [_WIRE_PREFIX + name for name in _WIRE_TAGS + [_WIRE_MISSING] if name != _WIRE_REJECTION],
+        _FORGE_PROOF + "denial_words": [_FORGE_PROOF + "copyDenials", _FORGE_PROOF + "word_present"],
+        _FORGE_PROOF + "denial_payload": [_FORGE_PROOF + "denial_words"],
+        _FORGE_PROOF + "witness_words": [_FORGE_PROOF + "denial_payload", _FORGE_PROOF + "copyWitness"],
+        _FORGE_PROOF + "witness_payload": [_FORGE_PROOF + "witness_words", _FORGE_PROOF + "WitnessRecord"],
+        _FORGE_PROOF + "rejection_payload": [_FORGE_PROOF + "witness_payload", _WIRE_PREFIX + _WIRE_REJECTION],
+        _FORGE_PROOF + "pair_count": [_FORGE_PROOF + "pairWords"],
+        _FORGE_PROOF + "pair_bound": [_FORGE_PROOF + "denialPairs"],
+        _FORGE_PROOF + "pair_record": [_FORGE_PROOF + "recordDenial", _FORGE_PROOF + "deniedPair"],
+        _FORGE_PROOF + "pair_denied": [_FORGE_PROOF + "checked_location"],
+        _FORGE_PROOF + "policy_pairs": [
+            _FORGE_PROOF + "pair_record",
+            _FORGE_PROOF + "executable_root",
+            _FORGE_PROOF + "executable_step",
+        ],
+        _FORGE_PROOF + "emitted_rejection": [
+            _FORGE_PROOF + "requirement_fuel",
+            _FORGE_PROOF + "policy_pairs",
+            _FORGE_PROOF + "pair_count",
+            _FORGE_PROOF + "pair_bound",
+            _FORGE_PROOF + "rejection_payload",
+            _WIRE_PREFIX + _WIRE_REJECTION,
+        ],
     },
 }
 
@@ -5290,7 +5350,7 @@ def _bootstrap_evidence(ctx):
         if spec.module == _FORGE_MODULE:
             sources = sources + [_SANDBOX_POLICY, _SANDBOX + "src/host.rs", _SANDBOX + "port/binding.rs"]
             sources = sources + [
-                _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_CRATE + "src/port/authority.rs",
+                _FORGE_UTIL, _FORGE_LIB, _FORGE_GATE, _FORGE_AUTHORITY, _FORGE_HOST,
                 _FORGE_CRATE + "src/host.rs", _FORGE_CRATE + "src/typed_quote.rs",
                 _FORGE_CRATE + "src/port.rs", _FORGE_CRATE + "port/binding.rs",
                 "crates/vesper-forge-runner/src/quote_session.rs",

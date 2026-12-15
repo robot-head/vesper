@@ -1393,9 +1393,19 @@ pub fn main() -> u64 {
         let three = SOURCE
             .replace("inout b: u64", "inout c: u64, inout b: u64")
             .replace("inout s[1][1]", "inout s[1][0], inout s[1][1]");
+        // Keep loan indices absolute when an unrelated binding occupies
+        // the middle row. Either earlier projection can still conflict.
+        let interleaved = three
+            .replace("inout c: u64", "inout other: u64, inout c: u64")
+            .replace(
+                "    patch(inout s[0],",
+                "    let mut other = 0;\n    patch(inout s[0], inout other,",
+            );
         for src in [
             parent,
             child,
+            interleaved.replace("inout s[1][1]", "inout s[1][0]"),
+            interleaved.replace("inout s[1][1]", "inout s[0][0]"),
             three.replace("inout s[1][1]", "inout s[1][0]"),
             three.replace("inout s[1][1]", "inout s[0..2][1][0..2][0]"),
             three.replace("inout s[1][1]", "inout s[0..2][0][0..1][0]"),
@@ -1404,7 +1414,7 @@ pub fn main() -> u64 {
             assert!(error.contains(LOAN_CONFLICT), "{src}: {error}");
         }
         let offsets = three.replace("inout s[1][1]", "inout s[1..2][0][1..2][0]");
-        for src in [SOURCE, &three, &offsets] {
+        for src in [SOURCE, &three, &offsets, &interleaved] {
             let component = build_std(STEM, &[], src);
             assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK, "{src}");
         }

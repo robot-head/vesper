@@ -369,9 +369,9 @@ theorem source_serializable {written : Slot → Bool} {env : Env}
       let added := (store_loan stored loans index rhs priorExclusive kind).2
       let records := added.2 ++ later
       let overlaps := fun (loan : ArgumentLoan) =>
-        loan_overlap (loan_step lhs (added.1 ++ post)
-          (endpointOrder slots facts) loan.start absent) lhs.size.toUInt64 loan.count
-      first_conflict records (loan_conflict records overlaps index exclusive false) marker = none)
+        overlapFor lhs (added.1 ++ post)
+          (endpointOrder slots facts) loan.start absent lhs.size.toUInt64 loan.count
+      firstFor records (loanHit records overlaps index exclusive false) marker = none)
     {first second : List Op} {s t : State}
     (x : ∀ links, SourcePath rows absent left root links → ∀ op ∈ first,
       Granted origin layout env absent (sourceSteps rows isRange bound absent links) op)
