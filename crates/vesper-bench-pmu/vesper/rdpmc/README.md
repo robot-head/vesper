@@ -25,6 +25,25 @@ Standalone Stage 2 emitted an AArch64 object with PMCCNTR_EL0 and
 PMSELR_EL0/PMXEVCNTR_EL0 accesses and instruction barriers. Live Arm
 counter access still requires a Linux AArch64 host with PMU access.
 
+## Extended events
+
+Pass one through eight resolved `ExtendedEncoding` values to
+`open_extended_x86` or `open_extended_arm` with a unique session origin.
+The first event leads the group. Put slots before backend-bound slots.
+The opener checks nonzero, distinct IDs and validates an initial group
+read. Failure releases the descriptors in reverse order.
+
+Use `begin_extended` and `end_extended` on the opening thread. A valid
+completion consumes the generation even if the disable or final read
+fails. Results follow the input order, and a multiplexed window is
+rejected. Consume the linear handle with `close_extended`.
+
+The probes attempt an unpinned extended cycles and instructions group
+before the pinned pair. On this host both compiler builds received
+EACCES on the first open. Injected descriptor numbers exercised the
+cleanup calls after failed member acquisition and ID lookup. These
+checks do not establish successful counter reads.
+
 The x86-64 probe opens a perf group through `@vesper/bench-pmu`. It samples
 the mapped seqlock with acquire loads, copies the 56-byte metadata
 prefix, checks user-counter access, index and width, then verifies the
