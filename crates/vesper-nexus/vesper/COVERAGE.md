@@ -31,6 +31,8 @@ The counts are for the original suites. A row describes every original case in t
 
 ## Additional differential coverage
 
+The [checked instance lifecycle](src/lifecycle.ves) tests colliding live IDs in different hosts, rejection before admission, destruction while scheduled, cancellation, retry and stale requests. `wasm_run_isolated` uses that API in the native candidate. The component tests compare output, fuel, poison state and reclamation against the Wasmtime host and check cancellation while a lend is outstanding.
+
 The [linear lease tests](src/leases.ves) check a wrong-ring release, read and write through a borrowed private lease, filter execution, refusal to discard a live or foreign lease, and teardown followed by tenant and slot reuse. The Rust ABI still passes raw lease tokens.
 
 [Core interpreter tests](../tests/interpreter.rs) run the pinned core scripts, including SIMD, GC, exceptions, typed references, linking, multi-memory and memory64. They compare results, memory, traps and fuel against Wasmtime under the bounds in the guide. Every validation-only module and each stack-exhaustion fuel exception is accounted for separately.
