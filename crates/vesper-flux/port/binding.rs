@@ -25,6 +25,7 @@ pub enum CdcErr {
     GroupOffsetMeta,
     RecordLength,
     OutputProgress,
+    OutputCircuit,
 }
 
 impl Abi for CdcErr {
@@ -85,6 +86,9 @@ impl Abi for CdcErr {
             CdcErr::OutputProgress => {
                 out[0] = 17;
             }
+            CdcErr::OutputCircuit => {
+                out[0] = 18;
+            }
         }
     }
     fn get(words: &[u64]) -> Self {
@@ -107,6 +111,7 @@ impl Abi for CdcErr {
             15 => CdcErr::GroupOffsetMeta,
             16 => CdcErr::RecordLength,
             17 => CdcErr::OutputProgress,
+            18 => CdcErr::OutputCircuit,
             tag => panic!("invalid CdcErr tag {tag} from Vesper"),
         }
     }
@@ -1060,6 +1065,7 @@ unsafe extern "C" {
     fn vesper_flux_kf_hex(b: *mut u64) -> i64;
     fn vesper_flux_kf_parse_progress(result: *mut u64, meta: *mut u64, expected_tag_hex_len: i64, fail: *mut u64) -> i64;
     fn vesper_flux_kf_progress_metadata(epoch: i64, tag: *mut u64) -> i64;
+    fn vesper_flux_kf_recover_progress(partitions: i64, tag: *mut u64, ids: *mut u64, offsets: *mut u64, ends: *mut u64, metadata: *mut u64, fail: *mut u64) -> i64;
     fn vesper_flux_kf_splitmix64(key: i64) -> i64;
     fn vesper_flux_kg_decode_record(bytes: *mut u64, width: i64, fail: *mut u64) -> i64;
     fn vesper_flux_kg_input_metadata(lsn: i64) -> i64;
@@ -1628,6 +1634,20 @@ pub fn kf_progress_metadata(epoch: u64, tag: &[u8]) -> Vec<u8> {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(tag, |view_tag| unsafe { vesper_flux_kf_progress_metadata(epoch as i64, view_tag) });
     unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
+}
+
+/// Calls `kf_recover_progress` of the Vesper library `flux` (`vesper_flux_kf_recover_progress`).
+pub fn kf_recover_progress(partitions: u64, tag: &[u8], ids: &[i64], offsets: &[i64], ends: &[u64], metadata: &[u8]) -> Result<Vec<u64>, CdcErr> {
+    let mut fail = [0u64; 2];
+    // SAFETY: `vesper_flux_kf_recover_progress` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(tag, |view_tag| vesper_port_abi::with_slice(ids, |view_ids| vesper_port_abi::with_slice(offsets, |view_offsets| vesper_port_abi::with_slice(ends, |view_ends| vesper_port_abi::with_slice(metadata, |view_metadata| unsafe { vesper_flux_kf_recover_progress(partitions as i64, view_tag, view_ids, view_offsets, view_ends, view_metadata, fail.as_mut_ptr()) })))));
+    match fail[0] {
+        0 => Ok(unsafe { vesper_port_abi::seq_take::<u64>(RUNTIME, raw as u64) }),
+        1 => Err(<CdcErr as Abi>::get(&fail[1..])),
+        status => panic!("invalid failure status {status} from vesper_flux_kf_recover_progress"),
+    }
 }
 
 /// Calls `kf_splitmix64` of the Vesper library `flux` (`vesper_flux_kf_splitmix64`).
