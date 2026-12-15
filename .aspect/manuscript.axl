@@ -310,6 +310,7 @@ _HELPERS = {
         "packages/vesper-egraph/proofs/ArenaClosed.lean",
         "packages/vesper-egraph/proofs/LookupPreservation.lean",
         "packages/vesper-egraph/proofs/ArenaResumption.lean",
+        "packages/vesper-egraph/proofs/ArenaParameters.lean",
         "packages/vesper-egraph/proofs/ArenaGraphMemo.lean",
         "packages/vesper-egraph/proofs/ArenaGraphBuild.lean",
         "packages/vesper-egraph/proofs/ArenaGraphReplay.lean",
@@ -2779,13 +2780,22 @@ def _resume_text(body, handlers, api, builder, func):
         _require(error, "Missed altered continuation metadata or operand order")
     return "\n\n".join([
         _resume_part(func, "pub const NONE:", "// Where"),
-        _resume_part(func, "pub copy struct ValueData", "fn no_block("),
+        _resume_part(func, "pub enum ValKind:", "// The instruction shapes"),
+        _resume_part(func, "pub copy struct ValueData", "fn no_inst("),
         _resume_part(api, "pub fn invalid(", "pub fn is_invalid("),
         _resume_part(body, "const NONE64:", "\n"),
         _resume_part(body, "struct Words {", "// `INST_WIDE_BINARY`"),
         _resume_part(body, "fn at32(", "// The words of `s`"),
-        "impl Func {\n    " + _resume_part(func, "pub fn dest(", "    pub fn sig_data(") +
-        "\n\n    " + _resume_part(func, "pub fn push_args(", "    // Destination `k`") + "\n}",
+        "impl Func {",
+        _resume_part(func, "    pub fn blk(", "    pub fn inst("),
+        _resume_part(func, "    pub fn dest(", "    pub fn sig_data("),
+        _resume_part(func, "    pub fn nvalues(", "    pub fn ninsts("),
+        _resume_part(func, "    pub fn nblocks(", "    pub fn value_type("),
+        _resume_part(func, "    pub fn nparams(", "    pub fn nresults("),
+        _resume_part(func, "    fn put_blk(", "    pub fn put_inst("),
+        _resume_part(func, "    fn new_value(", "    // `dfg.remove_block_param`"),
+        _resume_part(func, "    pub fn push_args(", "    // Destination `k`"),
+        "}",
     ]) + "\n"
 
 _RESUME_ENTRIES = {
@@ -2793,6 +2803,7 @@ _RESUME_ENTRIES = {
     "V": "resume_values",
     "A": "Func::push_args",
     "D": "Func::push_dest",
+    "P": "Func::append_param",
 }
 
 def _resume_label(key):
@@ -2823,12 +2834,21 @@ _RESUME_REGIONS = [
     ("D", "A", [
         ("D0", "A"), ("D", "D0"),
     ]),
+    ("P7", "P7", [
+        ("P3", ""), ("P6", "P3"), ("P9", "P6"), ("P10", "P7"), ("P8", "P10"), ("P7", "P8 P9"),
+    ]),
+    ("P", "P7", [
+        ("P3", ""), ("P1", "P3"), ("P6", "P3"), ("P5", "P6"), ("P4", "P7"),
+        ("P2", "P4 P5"), ("P0", "P1 P2"), ("P", "P0"),
+    ]),
 ]
 
-_RESUME_LOOPS = sorted([_resume_label(key) for _, _, blocks in _RESUME_REGIONS for key, _ in blocks])
+_RESUME_LOOPS = sorted({_resume_label(key): True for _, _, blocks in _RESUME_REGIONS for key, _ in blocks})
 _RESUME_FUSED = {_resume_label("D0"): _RESUME_ENTRIES["D"]}
 _RESUME_TOTAL = [
-    "Func::dest", "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
+    "Func::blk", "Func::dest", "Func::make_block", "Func::nblocks", "Func::new_value",
+    "Func::nparams", "Func::nvalues", "Func::param", "Func::put_blk", "no_block",
+    "Option::is_none", "Option::is_some", "Option::or", "Option::unwrap_or", "Words::arg", "Words::next",
     "at32", "at64", "const$NONE", "const$NONE64", "invalid", "n32", "u32_at", "w",
 ]
 
@@ -2846,7 +2866,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -2913,6 +2933,26 @@ fn main() -> u64 {
     if jump.block != 8 || jump.a0 != 1 || jump.an != 2 { return 14; }
     if u32_at(in f.args, 1) != 23 || u32_at(in f.args, 2) != 81 { return 15; }
     if f.dest(0).block != 3 || u32_at(in f.args, 0) != 7 { return 16; }
+    let entry = f.make_block();
+    let result = f.append_param(entry, 17);
+    let cursor = f.append_param(entry, 29);
+    if f.nblocks() != 1 || f.nvalues() != 2 || f.nparams(entry) != 2 { return 17; }
+    if result == cursor || result != f.param(entry, 0) || cursor != f.param(entry, 1) { return 18; }
+    if f.param(entry, 2) != invalid() { return 19; }
+    match f.vals.try_get(w(cursor)) {
+        Some(row) => {
+            if row.kind != ValKind::Param || row.a != entry || row.b != 1 || row.ty != 29 {
+                return 20;
+            }
+        },
+        None => return 21,
+    }
+    // Force a relocation on a previous block, then check the old pair.
+    let newer = f.make_block();
+    let _ = f.append_param(newer, 13);
+    let third = f.append_param(entry, 31);
+    if f.nparams(entry) != 3 || f.param(entry, 2) != third { return 22; }
+    if f.param(entry, 0) != result || f.param(entry, 1) != cursor { return 23; }
     42
 }
 """
@@ -5353,12 +5393,54 @@ _RESUME_OPEN = _RESUME_EMITTED + "ResumeEquations.open"
 # Lean's mutual recursion compiler uses the underlying functions of the
 # back edges, so require the corresponding emitted kernel declarations.
 _RESUME_BACK_EDGES = [_resume_label(key) for key in ["S5", "S9", "V4", "A4"]]
+_PARAM_LOOPS = [_resume_label(key) for key in ["P", "P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10"]]
 _RESUME_FUEL_DEPS = [
     _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in _RESUME_BACK_EDGES else "")
     for name in _RESUME_LOOPS
-    if name not in _RESUME_FUSED
+    if name not in _RESUME_FUSED and name not in _PARAM_LOOPS
+]
+_PARAM_FUEL_DEPS = [
+    _RESUME_EMITTED + name + _ARENA_FUEL + ("._f" if name in [_resume_label("P8"), _resume_label("P10")] else "")
+    for name in _PARAM_LOOPS
 ]
 _RESUME_DEPS = {
+    _TRANSFER + "fresh_ids": [_TRANSFER + "narrow", _RESUME_EMITTED + "Func::make_block"],
+    _TRANSFER + "set_last": [],
+    _TRANSFER + "fresh_first": [
+        _TRANSFER + "fresh_ids", _TRANSFER + "set_last", _RESUME_OPEN + "P",
+        _RESUME_EMITTED + "Func::new_value", _RESUME_EMITTED + "Func::put_blk",
+    ],
+    _TRANSFER + "offset_index": [_TRANSFER + "widen", _TRANSFER + "fresh_ids"],
+    _TRANSFER + "fresh_second": [
+        _TRANSFER + "offset_index", _TRANSFER + "set_last", _RESUME_OPEN + "P",
+        _RESUME_EMITTED + "Func::new_value", _RESUME_EMITTED + "Func::put_blk",
+    ],
+    _TRANSFER + "fresh_pair": [
+        _TRANSFER + "fresh_first", _TRANSFER + "fresh_second", _TRANSFER + "allocate", _TRANSFER + "allocateFuel",
+    ] + _PARAM_FUEL_DEPS,
+    _TRANSFER + "preserved_pair": [_TRANSFER + "Intact", _TRANSFER + "pair"],
+    _TRANSFER + "row_reads": [],
+    _TRANSFER + "param_types": [_TRANSFER + "fresh_ids", _TRANSFER + "row_reads", _TRANSFER + "paramValue"],
+    _TRANSFER + "read_param": [_RESUME_EMITTED + "Func::param", _RESUME_EMITTED + "u32_at"],
+    _TRANSFER + "parameters": [
+        _TRANSFER + "read_param", _TRANSFER + "offset_index", _TRANSFER + "row_reads",
+        _RESUME_EMITTED + "Func::blk", _RESUME_EMITTED + "Func::nparams",
+    ],
+    _TRANSFER + "enter_exact": [_TRANSFER + "parameters", _TRANSFER + "observe_exact", _TRANSFER + "enter"],
+    _TRANSFER + "jump_pair": [_TRANSFER + "state_transfer", _TRANSFER + "enter_exact"],
+    _TRANSFER + "new_counts": [
+        _TRANSFER + "parameters", _TRANSFER + "preserved_pair", _RESUME_EMITTED + "Func::nblocks",
+        _RESUME_EMITTED + "Func::nvalues",
+    ],
+    _ARENA + "parameter_link": [
+        _TRANSFER + "fresh_pair", _TRANSFER + "param_types", _TRANSFER + "enter_exact", _ARENA + "resume_linked",
+        _ARENA + "returnVia", _ARENA + "jumpAt", _ARENA + "jumpReport",
+    ],
+    _ARENA + "routed_agree": [_ARENA + "routed", _ARENA + "linked_dispatch", _ARENA + "linkedRun"],
+    _ARENA + "blocks_total": [
+        _ARENA + "routed_total", _ARENA + "routed_agree", _ARENA + "parameter_link",
+        _ARENA + "blockReports", _ARENA + "blockSteps",
+    ],
     _TRANSFER + "access": [_RESUME_EMITTED + "at32", _RESUME_EMITTED + "at64"],
     _TRANSFER + "no_slot": [_RESUME_OPEN + "S1", _TRANSFER + "absent"],
     _TRANSFER + "skip_slot": [_RESUME_OPEN + "S1", _RESUME_EMITTED + "at64"],
