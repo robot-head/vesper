@@ -12871,4 +12871,737 @@ theorem mismatch_report (l : L) (pkg subject : UInt64) (lead : String) (vi text 
     rfl
 end
 
+section
+
+
+abbrev missingDependency : UInt64 := 10
+abbrev missingDependencyText := "dependency closure requires a selected package"
+
+def depIndex (m : Man) (i : UInt64) := add m.dep_at i
+def visitDependency (l : L) (m : Man) (i : UInt64) := dep l (depIndex m i)
+def dependencyEnabled (l : L) (d : Dep) := d.opt = false ∨ sbool l.marks d.name = true
+def dependencyTarget (l : L) (d : Dep) := sw l.pof d.name
+def dependencyVersion (l : L) (d : Dep) := (man l (sw l.psel (dependencyTarget l d))).ver
+def dependencyAccepts (l : L) (d : Dep) :=
+  satisfiesFrom l (req l d.req) (ver l (dependencyVersion l d)) 0
+
+def TransferReady (l : L) (d : Dep) :=
+  dependencyTarget l d ≠ Vesper.none →
+    FeatureSpan l (dependencyTarget l d) (depInterval false d)
+
+def DependenciesReady (l : L) (m : Man) :=
+  ∀ i, i < m.dep_n → TransferReady l (visitDependency l m i)
+
+def recordIndex (l : L) (di : UInt64) := { l with ea := l.ea.push di }
+
+structure DependencyFrame (l v : L) : Prop where
+  fixed : v = { l with pool := v.pool, diags := v.diags, ea := v.ea, frow := v.frow, queue := v.queue }
+  size : v.frow.size = l.frow.size
+
+variable {l v w : L} {d : Dep} {m : Man}
+
+theorem frame_ready (frame : DependencyFrame l v) (ready : DependenciesReady l m) :
+    DependenciesReady v m := by
+  rw [frame.fixed]
+  intro i lt found
+  have valid := ready i lt found
+  exact ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩,
+    valid.inside, valid.fits, frame.size.trans valid.length,
+    valid.mapped, valid.inverse⟩
+
+theorem frame_follow (f : DependencyFrame l v) (g : DependencyFrame v w) : DependencyFrame l w := by
+  refine ⟨?_, g.size.trans f.size⟩
+  calc
+    w = _ := g.fixed
+    _ = _ := by rw [f.fixed]
+end
+
+section
+
+
+def dispatchLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 =>
+    let send := opendependencies15 (transferCode f) (dispatchLoop f)
+    let check := opendependencies10 (requirementCode f) (emitMismatch f) send
+    let dispatch := opendependencies7 check (emitIdentity f) (dispatchLoop f)
+    opendependencies1 dispatch (dispatchLoop f)
+
+def sendCode (f : Nat) := opendependencies15 (transferCode f) (dispatchLoop f)
+def targetCode (f : Nat) := opendependencies10 (requirementCode f) (emitMismatch f) (sendCode f)
+def dispatchCode (f : Nat) := opendependencies7 (targetCode f) (emitIdentity f) (dispatchLoop f)
+def scanCode (f : Nat) := opendependencies (dispatchLoop f)
+
+def DependencyRun (m : Man) (i : UInt64) (l out : L) :=
+  Both (fun f => dispatchLoop f i m.dep_n l m m.name)
+    (fun f => «$block_select_dependencies_1$fuel» f i m.dep_n l m m.name) ((), out)
+
+inductive VersionCheck (l : L) (name : UInt64) (d : Dep) : L → Prop where
+  | accepted (ok : dependencyAccepts l d) : VersionCheck l name d l
+  | rejected (bad : ¬ dependencyAccepts l d) (pool : Array UInt8)
+      (bytes : MismatchInput l "" (dependencyVersion l d) (req l d.req).text →
+        pool.toList = l.pool.toList ++ mismatchBytes l "" (dependencyVersion l d) (req l d.req).text) :
+      VersionCheck l name d (mismatchOutput l name d.name pool)
+
+structure SentRequests (l : L) (d : Dep) (v : L) : Prop where
+  frame : v = { l with frow := v.frow, queue := v.queue }
+  features : requestedFeatures l (dependencyTarget l d) (depInterval false d) v.frow
+  schedule : forwardedQueue l (dependencyTarget l d) (depInterval false d) v.queue
+  inside : dependencyTarget l d < l.np
+
+def SentRun (m : Man) (i : UInt64) (d : Dep) (l out : L) :=
+  Both (fun f => sendCode f i m.dep_n d (dependencyTarget l d) l m m.name)
+    (fun f => «$block_select_dependencies_15$fuel» f i m.dep_n d (dependencyTarget l d)
+      l m m.name) ((), out)
+
+abbrev depSendCost : Nat := 4
+abbrev depSendBudget : Nat := 3
+
+theorem send_requests (m : Man) (i : UInt64) (d : Dep) (l : L)
+    (valid : FeatureSpan l (dependencyTarget l d) (depInterval false d)) :
+    ∃ v, SentRequests l d v ∧ ∀ out, DependencyRun m (i + 1) v out → SentRun m i d l out := by
+  obtain ⟨bits, queue, features, schedule, both⟩ := transfer_features valid
+  refine ⟨{ l with frow := bits, queue }, ⟨rfl, features, schedule, valid.inside⟩, fun out rest => ?_⟩
+  obtain ⟨a, ra, ca⟩ := both.bound
+  obtain ⟨b, rb, cb⟩ := Both.bound rest
+  let k := a + b
+  refine ⟨⟨k, fun f => ?_⟩, k + depSendCost, fun f => ?_⟩
+  · have x := ra (f + k) (by unfold k; omega)
+    have y := rb (f + k) (by unfold k; omega)
+    simp only [sendCode, opendependencies15, x]
+    exact y
+  · have x := ca (f + k + depSendBudget) (by unfold k; omega)
+    have y := cb (f + k) (by unfold k; omega)
+    unfold depSendBudget at x
+    rw [← Nat.add_assoc]
+    simp only [«$block_select_dependencies_15$fuel», «$block_select_dependencies_12$fuel»,
+      «$block_select_dependencies_9$fuel», «$block_select_dependencies_16$fuel»,
+      Bind.bind, Option.bind, x]
+    exact y
+end
+
+section
+
+
+def TargetRun (m : Man) (i : UInt64) (d : Dep) (l out : L) :=
+  Both (fun f => targetCode f i m.dep_n d (dependencyTarget l d) l m m.name)
+    (fun f => «$block_select_dependencies_10$fuel» f i m.dep_n d (dependencyTarget l d)
+      l m m.name) ((), out)
+
+abbrev targetCheckCost : Nat := 2
+
+theorem target_requests (m : Man) (i : UInt64) (d : Dep) (l : L)
+    (valid : FeatureSpan l (dependencyTarget l d) (depInterval false d)) :
+    ∃ v w, VersionCheck l m.name d v ∧ SentRequests v d w ∧
+      ∀ out, DependencyRun m (i + 1) w out → TargetRun m i d l out := by
+  obtain ⟨pass, decision, test⟩ := requirement_match l d.req (dependencyVersion l d)
+  obtain ⟨a, ra, ca⟩ := test.bound
+  cases pass
+  · obtain ⟨pool, bytes, report⟩ := mismatch_report l m.name d.name "" (dependencyVersion l d) (req l d.req).text
+    let after := mismatchOutput l m.name d.name pool
+    have bad : ¬ dependencyAccepts l d := fun h => Bool.noConfusion (decision.mpr h)
+    have ready : FeatureSpan after (dependencyTarget after d) (depInterval false d) :=
+      ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩, valid.inside,
+        valid.fits, valid.length, valid.mapped, valid.inverse⟩
+    obtain ⟨w, sent, next⟩ := send_requests m i d after ready
+    refine ⟨after, w, .rejected bad pool (fun h => (bytes h).1), sent, fun out rest => ?_⟩
+    obtain ⟨b, rb, cb⟩ := report.bound
+    obtain ⟨c, rc, cc⟩ := Both.bound (next out rest)
+    let k := a + b + c
+    refine ⟨⟨k, fun f => ?_⟩, k + targetCheckCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      have y := rb (f + k) (by unfold k; omega)
+      have z := rc (f + k) (by unfold k; omega)
+      simp only [dependencyVersion] at x y
+      simp only [targetCode, opendependencies10, x, y]
+      exact z
+    · have x := ca (f + k + 1) (by unfold k; omega)
+      have y := cb (f + k) (by unfold k; omega)
+      have z := cc (f + k) (by unfold k; omega)
+      simp only [dependencyVersion] at x y
+      rw [← Nat.add_assoc]
+      simp only [«$block_select_dependencies_10$fuel», «$block_select_dependencies_13$fuel»,
+        x, y, Bind.bind, Option.bind]
+      exact z
+  · obtain ⟨w, sent, next⟩ := send_requests m i d l valid
+    refine ⟨l, w, .accepted (decision.mp rfl), sent, fun out rest => ?_⟩
+    obtain ⟨b, rb, cb⟩ := Both.bound (next out rest)
+    let k := a + b
+    refine ⟨⟨k, fun f => ?_⟩, k + targetCheckCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      have y := rb (f + k) (by unfold k; omega)
+      unfold dependencyVersion at x
+      simp only [targetCode, opendependencies10, x]
+      exact y
+    · have x := ca (f + k + 1) (by unfold k; omega)
+      have y := cb (f + k) (by unfold k; omega)
+      unfold dependencyVersion at x
+      rw [← Nat.add_assoc]
+      simp only [«$block_select_dependencies_10$fuel», «$block_select_dependencies_14$fuel»,
+        x, Bind.bind, Option.bind]
+      exact y
+end
+
+section
+
+
+def missingOutput (l : L) (m : Man) (i : UInt64) (d : Dep) (pool : Array UInt8) (ml : UInt64) :=
+  let report := diagnostic missingDependency m.name (soff l d.name) (slen l d.name) (mark l) ml
+  { recordIndex l (depIndex m i) with pool, diags := l.diags.push report }
+
+theorem missing_report (l : L) (m : Man) (i : UInt64) (d : Dep) :
+    let b := recordIndex l (depIndex m i)
+    ∃ pool : Array UInt8,
+      pool.toList = l.pool.toList ++ missingDependencyText.toUTF8.data.toList ∧
+      Both (fun f => emitIdentity f b missingDependency m.name d.name missingDependencyText)
+        (fun f => «emit_id$fuel» f b missingDependency m.name d.name missingDependencyText)
+        ((), missingOutput l m i d pool (since { l with pool } (mark l))) := by
+  let b := recordIndex l (depIndex m i)
+  obtain ⟨pool, _, both⟩ := write_text b missingDependencyText
+  have bytes := append_literal_bytes b missingDependencyText pool both (by decide)
+  obtain ⟨⟨k, run⟩, j, check⟩ := both
+  refine ⟨pool, bytes, ⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
+  · specialize run f
+    unfold b at run
+    simp only [emitIdentity, openidentity, run]
+    rfl
+  · specialize check f
+    unfold b at check
+    rw [← Nat.add_assoc]
+    simp only [«emit_id$fuel», Bind.bind, Option.bind, check]
+    rfl
+
+inductive Dispatched (l : L) (m : Man) (i : UInt64) (d : Dep) : L → Prop where
+  | missing (notFound : dependencyTarget l d = Vesper.none) (pool : Array UInt8)
+      (bytes : pool.toList = l.pool.toList ++ missingDependencyText.toUTF8.data.toList) :
+      Dispatched l m i d (missingOutput l m i d pool (since { l with pool } (mark l)))
+  | selected (found : dependencyTarget l d ≠ Vesper.none) {v w : L}
+      (checked : VersionCheck (recordIndex l (depIndex m i)) m.name d v) (sent : SentRequests v d w) :
+      Dispatched l m i d w
+
+def DispatchRun (m : Man) (i : UInt64) (d : Dep) (l out : L) :=
+  Both (fun f => dispatchCode f i m.dep_n (depIndex m i) d l m m.name)
+    (fun f => «$block_select_dependencies_7$fuel» f i m.dep_n (depIndex m i) d l m m.name) ((), out)
+
+abbrev missingCost : Nat := 5
+abbrev missingBudget : Nat := 3
+
+theorem dispatch_dependency (l : L) (m : Man) (i : UInt64) (d : Dep) (ready : TransferReady l d) :
+    ∃ v, Dispatched l m i d v ∧ ∀ out, DependencyRun m (i + 1) v out → DispatchRun m i d l out := by
+  let pushed := recordIndex l (depIndex m i)
+  cases hit : (sw l.pof d.name != Vesper.none)
+  · have missing : dependencyTarget l d = Vesper.none := by simpa [dependencyTarget] using hit
+    obtain ⟨pool, bytes, report⟩ := missing_report l m i d
+    refine ⟨_, .missing missing pool bytes, fun out rest => ?_⟩
+    obtain ⟨a, ra, ca⟩ := report.bound
+    obtain ⟨b, rb, cb⟩ := Both.bound rest
+    let k := a + b
+    refine ⟨⟨k, fun f => ?_⟩, k + missingCost, fun f => ?_⟩
+    · have x := ra (f + k) (by unfold k; omega)
+      have y := rb (f + k) (by unfold k; omega)
+      simp only [recordIndex, missingDependency, missingDependencyText] at x
+      simp only [dispatchCode, opendependencies7, hit, x]
+      exact y
+    · have x := ca (f + k + missingBudget) (by unfold k; omega)
+      have y := cb (f + k) (by unfold k; omega)
+      simp only [recordIndex, missingDependency, missingDependencyText, missingBudget] at x
+      rw [← Nat.add_assoc]
+      simp only [«$block_select_dependencies_7$fuel», «$block_select_dependencies_11$fuel»,
+        «$block_select_dependencies_12$fuel», «$block_select_dependencies_9$fuel»,
+        «$block_select_dependencies_16$fuel», hit, x, Bind.bind, Option.bind]
+      exact y
+  · have found : dependencyTarget l d ≠ Vesper.none := by simpa [dependencyTarget] using hit
+    have valid := ready found
+    have target : FeatureSpan pushed (dependencyTarget pushed d) (depInterval false d) :=
+      ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩,
+        valid.inside, valid.fits, valid.length, valid.mapped, valid.inverse⟩
+    obtain ⟨v, w, checked, sent, next⟩ := target_requests m i d pushed target
+    refine ⟨w, .selected found checked sent, fun out rest => ?_⟩
+    obtain ⟨⟨k, run⟩, j, check⟩ := next out rest
+    refine ⟨⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
+    · simp only [dispatchCode, opendependencies7, hit]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_select_dependencies_7$fuel», hit]
+      exact check f
+end
+
+section
+
+
+variable {l v w : L} {m : Man} {i : UInt64} {d : Dep}
+
+theorem dispatched_frame (active : Dispatched l m i d v) :
+    DependencyFrame l v ∧ v.ea = l.ea.push (depIndex m i) := by
+  cases active with
+  | missing => exact ⟨⟨rfl, rfl⟩, rfl⟩
+  | selected found checked sent =>
+    obtain ⟨frame, size, _, _⟩ := sent
+    cases checked <;> rw [frame] <;> exact ⟨⟨rfl, size.1⟩, rfl⟩
+
+inductive DependencySteps (m : Man) : UInt64 → L → L → Prop where
+  | finish (l : L) : DependencySteps m m.dep_n l l
+  | skip {i l out} (lt : i < m.dep_n) (off : ¬ dependencyEnabled l (visitDependency l m i))
+      (rest : DependencySteps m (i + 1) l out) : DependencySteps m i l out
+  | take {i l v out} (lt : i < m.dep_n) (on : dependencyEnabled l (visitDependency l m i))
+      (step : Dispatched l m i (visitDependency l m i) v)
+      (rest : DependencySteps m (i + 1) v out) : DependencySteps m i l out
+
+abbrev dispatchSkipCost : Nat := 7
+abbrev dispatchTakeCost : Nat := 4
+abbrev dispatchStopCost : Nat := 2
+abbrev dispatchEntryCost : Nat := 2
+
+theorem dispatch_skip (lt : i < m.dep_n) (off : ¬ dependencyEnabled l (visitDependency l m i))
+    (rest : DependencyRun m (i + 1) l w) : DependencyRun m i l w := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := rest
+  simp [dependencyEnabled, visitDependency, depIndex] at off
+  refine ⟨⟨k + 1, fun f => ?_⟩, j + dispatchSkipCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, dispatchLoop]
+    simp only [opendependencies1, decide_eq_true lt, off.1, off.2]
+    exact run f
+  · rw [← Nat.add_assoc]
+    simp only [«$block_select_dependencies_1$fuel», «$block_select_dependencies_2$fuel»,
+      «$block_select_dependencies_5$fuel», «$block_select_dependencies_6$fuel»,
+      «$block_select_dependencies_8$fuel», «$block_select_dependencies_9$fuel»,
+      «$block_select_dependencies_16$fuel», decide_eq_true lt, off.1, off.2]
+    exact check f
+
+theorem dispatch_take (lt : i < m.dep_n) (on : dependencyEnabled l (visitDependency l m i))
+    (rest : DispatchRun m i (visitDependency l m i) l w) : DependencyRun m i l w := by
+  obtain ⟨⟨k, run⟩, j, check⟩ := rest
+  let d := dep l (add m.dep_at i)
+  have marked : d.opt = true → sbool l.marks d.name = true := by
+    intro optional
+    rcases on with required | hit
+    · exact False.elim (Bool.noConfusion (required.symm.trans optional))
+    · exact hit
+  refine ⟨⟨k + 1, fun f => ?_⟩, j + dispatchTakeCost, fun f => ?_⟩
+  · rw [← Nat.add_assoc, dispatchLoop]
+    cases opt : d.opt
+    · unfold d at opt
+      simp only [opendependencies1, decide_eq_true lt, opt]
+      exact run f
+    · have set := marked opt
+      unfold d at opt set
+      simp only [opendependencies1, decide_eq_true lt, opt, set]
+      exact run f
+  · rw [← Nat.add_assoc]
+    cases opt : d.opt
+    · unfold d at opt
+      simp only [«$block_select_dependencies_1$fuel», «$block_select_dependencies_2$fuel»,
+        «$block_select_dependencies_4$fuel», «$block_select_dependencies_6$fuel», decide_eq_true lt, opt]
+      exact check f
+    · have set := marked opt
+      unfold d at opt set
+      simp only [«$block_select_dependencies_1$fuel», «$block_select_dependencies_2$fuel»,
+        «$block_select_dependencies_5$fuel», «$block_select_dependencies_6$fuel», decide_eq_true lt, opt, set]
+      exact check f
+end
+
+section
+
+
+theorem dispatch_loop {l : L} {m : Man} (ready : DependenciesReady l m)
+    (i : UInt64) (le : i.toNat ≤ m.dep_n.toNat) :
+    ∃ out, DependencySteps m i l out ∧ DependencyRun m i l out := by
+  by_cases lt : i < m.dep_n
+  · have before : i.toNat < m.dep_n.toNat := lt
+    have next := successor lt
+    by_cases on : dependencyEnabled l (visitDependency l m i)
+    · obtain ⟨v, step, advance⟩ := dispatch_dependency l m i (visitDependency l m i) (ready i lt)
+      obtain ⟨out, steps, done⟩ := dispatch_loop (frame_ready (dispatched_frame step).1 ready)
+        (i + 1) (by omega)
+      exact ⟨out, .take lt on step steps, dispatch_take lt on (advance out done)⟩
+    · obtain ⟨out, steps, done⟩ := dispatch_loop ready (i + 1) (by omega)
+      exact ⟨out, .skip lt on steps, dispatch_skip lt on done⟩
+  · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
+    subst i
+    refine ⟨l, .finish l, ⟨1, fun f => ?_⟩, dispatchStopCost, fun f => ?_⟩
+    · rw [dispatchLoop]
+      simp only [opendependencies1, decide_eq_false lt]
+      rfl
+    · simp only [«$block_select_dependencies_1$fuel», «$block_select_dependencies_3$fuel»,
+        decide_eq_false lt]
+      rfl
+termination_by m.dep_n.toNat - i.toNat
+decreasing_by all_goals omega
+
+def liveIndices (l : L) (m : Man) (i : UInt64) : List UInt64 :=
+  if i < m.dep_n then
+    let d := visitDependency l m i
+    let rest := liveIndices l m (i + 1)
+    if !d.opt || sbool l.marks d.name then depIndex m i :: rest else rest
+  else []
+termination_by m.dep_n.toNat - i.toNat
+decreasing_by
+  have lt : i < m.dep_n := by assumption
+  have before : i.toNat < m.dep_n.toNat := lt
+  rw [successor lt]
+  omega
+
+variable {m : Man} {i : UInt64} {l v w : L}
+
+theorem frame_live (f : DependencyFrame l v) (m : Man) (i : UInt64) :
+    liveIndices v m i = liveIndices l m i := by
+  by_cases lt : i < m.dep_n
+  · have before : i.toNat < m.dep_n.toNat := lt
+    have next := successor lt
+    have rest := frame_live f m (i + 1)
+    rw [liveIndices.eq_def v, liveIndices.eq_def l, ite_eq_left lt, ite_eq_left lt]
+    simp only [rest]
+    rw [f.fixed]
+    rfl
+  · rw [liveIndices.eq_def v, liveIndices.eq_def l, ite_eq_right lt, ite_eq_right lt]
+termination_by m.dep_n.toNat - i.toNat
+decreasing_by omega
+
+theorem dispatch_indices (steps : DependencySteps m i l w) :
+    DependencyFrame l w ∧ w.ea.toList = l.ea.toList ++ liveIndices l m i := by
+  induction steps with
+  | finish l =>
+    refine ⟨⟨rfl, rfl⟩, ?_⟩
+    have stop : ¬ m.dep_n < m.dep_n := Nat.lt_irrefl _
+    rw [liveIndices, ite_eq_right stop, List.append_nil]
+  | @skip i l out lt off rest ih =>
+    refine ⟨ih.1, ?_⟩
+    simp [dependencyEnabled] at off
+    rw [liveIndices, ite_eq_left lt]
+    simpa [off.1, off.2] using ih.2
+  | @take i l v out lt on step rest ih =>
+    obtain ⟨frame, push⟩ := dispatched_frame step
+    refine ⟨frame_follow frame ih.1, ?_⟩
+    rw [ih.2, frame_live frame, push, Array.toList_push, List.append_assoc, liveIndices.eq_def l m i,
+      ite_eq_left lt]
+    rcases on with required | marked
+    · simp [required]
+    · simp [marked]
+end
+
+section
+
+
+def routedTo (l : L) (d : Dep) (p : UInt64) :=
+  dependencyTarget l d ≠ Vesper.none ∧ dependencyTarget l d = p
+
+def activeFrom (l : L) (m : Man) (i : UInt64) (P : Dep → Prop) :=
+  ∃ k : UInt64, i.toNat ≤ k.toNat ∧ k.toNat < m.dep_n.toNat ∧
+    dependencyEnabled l (visitDependency l m k) ∧ P (visitDependency l m k)
+
+def targetFrom (l : L) (m : Man) (i p : UInt64) :=
+  activeFrom l m i (fun d => routedTo l d p)
+
+def requestedColumn (l : L) (d : Dep) (p j : UInt64) :=
+  routedTo l d p ∧ member l (depInterval false d) (sw l.flist j)
+
+def requestsFrom (l : L) (m : Man) (i p j : UInt64) :=
+  activeFrom l m i (fun d => requestedColumn l d p j)
+
+variable {m : Man} {i : UInt64} {l v w : L} {d : Dep}
+
+theorem active_from_next (l : L) (P : Dep → Prop) (lt : i < m.dep_n) :
+    activeFrom l m i P ↔
+      (dependencyEnabled l (visitDependency l m i) ∧ P (visitDependency l m i)) ∨
+        activeFrom l m (i + 1) P := by
+  have step := successor lt
+  constructor
+  · rintro ⟨k, lo, hi, on, yes⟩
+    by_cases eq : i.toNat = k.toNat
+    · have same := UInt64.toNat_inj.mp eq
+      subst k
+      exact .inl ⟨on, yes⟩
+    exact .inr ⟨k, by omega, hi, on, yes⟩
+  · rintro (⟨on, yes⟩ | ⟨k, lo, hi, on, yes⟩)
+    · exact ⟨i, Nat.le_refl _, lt, on, yes⟩
+    · exact ⟨k, by omega, hi, on, yes⟩
+
+theorem dispatch_row (step : Dispatched l m i d v) {p j : UInt64} (inside : p < l.np) (col : j < l.nf) :
+    rowBit v.frow l.nf p j = true ↔ rowBit l.frow l.nf p j = true ∨ requestedColumn l d p j := by
+  cases step with
+  | missing notFound =>
+    exact (or_iff_left (fun h => h.1.1 notFound)).symm
+  | selected found checked sent =>
+    have rule : requestedColumn l d p j ↔
+        dependencyTarget l d = p ∧ member l (depInterval false d) (sw l.flist j) :=
+      ⟨fun h => ⟨h.1.2, h.2⟩, fun h => ⟨⟨found, h.1⟩, h.2⟩⟩
+    rw [rule]
+    cases checked <;> exact sent.features.2 p j inside col
+
+theorem dispatch_rows (steps : DependencySteps m i l w)
+    {p j : UInt64} (inside : p < l.np) (col : j < l.nf) :
+    rowBit w.frow l.nf p j = true ↔ rowBit l.frow l.nf p j = true ∨ requestsFrom l m i p j := by
+  induction steps with
+  | finish l =>
+    refine (or_iff_left ?_).symm
+    rintro ⟨k, lo, hi, _⟩
+    omega
+  | @skip i l out lt off rest ih =>
+    rw [ih inside col, requestsFrom, requestsFrom, active_from_next l _ lt]
+    simp only [off, false_and, false_or]
+  | @take i l v out lt on step rest ih =>
+    have frame := (dispatched_frame step).1
+    have np : v.np = l.np := by rw [frame.fixed]
+    have nf : v.nf = l.nf := by rw [frame.fixed]
+    have more := ih (by rw [np]; exact inside) (by rw [nf]; exact col)
+    have stable : requestsFrom v m (i + 1) p j = requestsFrom l m (i + 1) p j := by
+      rw [frame.fixed]
+      rfl
+    rw [stable, nf] at more
+    rw [more, dispatch_row step inside col, requestsFrom, requestsFrom, active_from_next l _ lt]
+    simp only [on, true_and, or_assoc]
+end
+
+section
+
+
+def wakeTarget (l : L) (d : Dep) (p : UInt64) :=
+  routedTo l d p ∧ scheduled l p (depInterval false d)
+
+def wakeFrom (l : L) (m : Man) (i p : UInt64) :=
+  activeFrom l m i (fun d => wakeTarget l d p)
+
+def QueueExtension (l v : L) (P : UInt64 → Prop) :=
+  ∃ added, v.queue.toList = l.queue.toList ++ added ∧
+    (∀ p, p ∈ added → p < l.np) ∧ (∀ p, p < l.np → (p ∈ added ↔ P p))
+
+variable {m : Man} {i : UInt64} {l v w : L} {d : Dep}
+
+theorem dispatch_enqueue (step : Dispatched l m i d v) :
+    QueueExtension l v (wakeTarget l d) := by
+  cases step with
+  | missing notFound =>
+    refine ⟨[], (List.append_nil _).symm, by simp, fun p _ => ?_⟩
+    simp [wakeTarget, routedTo, notFound]
+  | selected found checked sent =>
+    have action : forwardedQueue l (dependencyTarget l d) (depInterval false d) v.queue := by
+      cases checked <;> exact sent.schedule
+    have inside : dependencyTarget l d < l.np := by cases checked <;> exact sent.inside
+    by_cases yes : scheduled l (dependencyTarget l d) (depInterval false d)
+    · refine ⟨[dependencyTarget l d], by rw [action.1 yes, Array.toList_push], ?_, fun p _ => ?_⟩
+      · simpa using inside
+      · rw [List.mem_singleton]
+        refine ⟨fun eq => ?_, fun h => h.1.2.symm⟩
+        subst p
+        exact ⟨⟨found, rfl⟩, yes⟩
+    · refine ⟨[], by rw [action.2 yes, List.append_nil], by simp, fun p _ => ?_⟩
+      refine ⟨fun h => False.elim (List.not_mem_nil h), fun h => False.elim (yes ?_)⟩
+      rw [h.1.2]
+      exact h.2
+
+theorem wake_after (step : Dispatched l m i d v) {p : UInt64} (inside : p < l.np)
+    (other : Dep) :
+    wakeTarget l d p ∨ wakeTarget v other p ↔ wakeTarget l d p ∨ wakeTarget l other p := by
+  have frame := (dispatched_frame step).1
+  have stable : wakeTarget v other p ↔ routedTo l other p ∧
+      (sbool l.reach p = false ∨ ∃ j, j < l.nf ∧
+        member l (depInterval false other) (sw l.flist j) ∧ rowBit v.frow l.nf p j = false) := by
+    rw [frame.fixed]
+    rfl
+  rw [stable]
+  constructor
+  · rintro (yes | ⟨target, unreached | ⟨j, col, mem, clear⟩⟩)
+    · exact .inl yes
+    · exact .inr ⟨target, .inl unreached⟩
+    refine .inr ⟨target, .inr ⟨j, col, mem, Bool.eq_false_iff.mpr (fun hit => ?_)⟩⟩
+    have set := (dispatch_row step inside col).mpr (.inl hit)
+    exact Bool.noConfusion (clear.symm.trans set)
+  · rintro (yes | ⟨target, unreached | ⟨j, col, mem, clear⟩⟩)
+    · exact .inl yes
+    · exact .inr ⟨target, .inl unreached⟩
+    cases now : rowBit v.frow l.nf p j
+    · exact .inr ⟨target, .inr ⟨j, col, mem, now⟩⟩
+    rcases (dispatch_row step inside col).mp now with old | ⟨same, request⟩
+    · exact False.elim (Bool.noConfusion (clear.symm.trans old))
+    exact .inl ⟨same, .inr ⟨j, col, request, clear⟩⟩
+end
+
+section
+
+
+variable {m : Man} {i : UInt64} {l v w : L} {d : Dep}
+
+theorem wake_tail (step : Dispatched l m i d v) {p : UInt64} (inside : p < l.np) :
+    wakeTarget l d p ∨ wakeFrom v m (i + 1) p ↔ wakeTarget l d p ∨ wakeFrom l m (i + 1) p := by
+  have stable : wakeFrom v m (i + 1) p ↔ activeFrom l m (i + 1) (fun x => wakeTarget v x p) := by
+    rw [(dispatched_frame step).1.fixed]
+    rfl
+  rw [stable]
+  constructor
+  · rintro (hit | ⟨k, lo, hi, enabled, hit⟩)
+    · exact .inl hit
+    rcases (wake_after step inside _).mp (.inr hit) with now | later
+    · exact .inl now
+    exact .inr ⟨k, lo, hi, enabled, later⟩
+  · rintro (hit | ⟨k, lo, hi, enabled, hit⟩)
+    · exact .inl hit
+    rcases (wake_after step inside _).mpr (.inr hit) with now | later
+    · exact .inl now
+    exact .inr ⟨k, lo, hi, enabled, later⟩
+
+theorem dispatch_queue (steps : DependencySteps m i l w) :
+    QueueExtension l w (wakeFrom l m i) := by
+  induction steps with
+  | finish l =>
+    refine ⟨[], (List.append_nil _).symm, by simp, fun p _ => ?_⟩
+    refine ⟨fun h => False.elim (List.not_mem_nil h), ?_⟩
+    rintro ⟨k, lo, hi, _⟩
+    omega
+  | @skip i l out lt off rest ih =>
+    obtain ⟨added, eq, size, iff⟩ := ih
+    refine ⟨added, eq, size, fun p inside => ?_⟩
+    rw [iff p inside, wakeFrom, wakeFrom, active_from_next l _ lt]
+    simp only [off, false_and, false_or]
+  | @take i l v out lt on step rest ih =>
+    have frame := (dispatched_frame step).1
+    have np : v.np = l.np := by rw [frame.fixed]
+    obtain ⟨left, start, bound, first⟩ := dispatch_enqueue step
+    obtain ⟨right, finish, size, more⟩ := ih
+    refine ⟨left ++ right, by rw [finish, start, List.append_assoc], ?_, fun p inside => ?_⟩
+    · intro p mem
+      rcases List.mem_append.mp mem with h | h
+      · exact bound p h
+      · rw [← np]
+        exact size p h
+    · rw [List.mem_append, first p inside, more p (by rwa [np]), wake_tail step inside,
+        wakeFrom, wakeFrom, active_from_next l _ lt]
+      simp only [on, true_and]
+
+theorem selected_dependencies (ready : DependenciesReady l m) :
+    ∃ out, DependencySteps m 0 l out ∧ DependencyFrame l out ∧
+      out.ea.toList = l.ea.toList ++ liveIndices l m 0 ∧
+      (∀ p j, p < l.np → j < l.nf →
+        (rowBit out.frow l.nf p j = true ↔ rowBit l.frow l.nf p j = true ∨ requestsFrom l m 0 p j)) ∧
+      QueueExtension l out (wakeFrom l m 0) ∧
+      Both (fun f => scanCode f l m.name m) (fun f => «select_dependencies$fuel» f l m.name m)
+        ((), out) := by
+  obtain ⟨out, steps, ⟨k, run⟩, j, check⟩ := dispatch_loop ready 0 (by simp)
+  obtain ⟨frame, indices⟩ := dispatch_indices steps
+  refine ⟨out, steps, frame, indices, fun _ _ => dispatch_rows steps, dispatch_queue steps,
+    ⟨k, fun f => run f⟩, j + dispatchEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«select_dependencies$fuel», «$block_select_dependencies_0$fuel»]
+  exact check f
+end
+
+section
+
+
+def namedDependency (b : L) (p : UInt64) (m : Man) (d : Dep) :=
+  d.opt = false ∨ ∃ i, i < m.feat_n ∧
+    RequestedPath (visitReached b p) p m (featureAt b m i).name ∧ requestsDep b (featureAt b m i) d.name
+
+variable {b l v w : L} {p : UInt64} {m : Man}
+
+theorem prepared_dependencies {nf i : UInt64} (h : Prepared b l nf)
+    (size : b.marks.size = b.k.toNat) (valid : UniverseInputs b false) (lt : i < b.sel_n)
+    (fits : b.np.toNat * nf.toNat < UInt64.size)
+    (bounds : ∀ name, sw b.pof name ≠ Vesper.none → sw b.pof name < b.np) :
+    DependenciesReady (initialized { l with nf := nf } b.np) (man b (add b.sel_at i)) := by
+  let m := man b (add b.sel_at i)
+  let start := initialized { l with nf := nf } b.np
+  have rows := congrArg L.deps h.features.frame
+  have table := congrArg L.pof h.features.frame
+  change start.deps = b.deps at rows
+  change start.pof = b.pof at table
+  change DependenciesReady start m
+  intro j lj
+  have same : visitDependency start m j = dep b (add m.dep_at j) := by
+    simp only [visitDependency, depIndex, dep, «$block_dep_0», rows]
+  unfold TransferReady dependencyTarget
+  rw [same, table]
+  exact fun found => prepared_transfer h size valid lt lj (bounds _ found) fits
+
+theorem refreshed_dependencies (start : VisitStart b p m true l)
+    (effects : Effects l p m m.feat_n v) (ready : DependenciesReady b m) :
+    DependenciesReady v m := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  have fields := saved.frame
+  rw [frame] at fields
+  rw [effects.frame, fields]
+  intro j lj found
+  have span := ready j lj found
+  refine ⟨⟨span.packed.extent, span.packed.limit, ?_⟩, span.inside, span.fits,
+    closure.size.trans span.length, span.mapped, span.inverse⟩
+  intro id mem
+  have len : v.marks.size = b.marks.size := by
+    rw [effects.deps.1, fields]
+    rfl
+  change id.toNat < v.marks.size
+  rw [len]
+  exact span.packed.targets id mem
+
+theorem enabled_after_effects (start : VisitStart b p m true l)
+    (names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name)
+    (empty : Scratch b) (effects : Effects l p m m.feat_n v) (d : Dep) :
+    dependencyEnabled v d ↔ namedDependency b p m d := by
+  obtain ⟨u, closure, result⟩ := start.stages
+  rcases result with ⟨impossible, _⟩ | ⟨_, _, saved⟩
+  · contradiction
+  have frame := congrArg (fun x : L => { x with
+    pool := u.pool, diags := u.diags, frow := u.frow, work := u.work }) closure.frame
+  change u = { visitReached b p with pool := u.pool, diags := u.diags, frow := u.frow, work := u.work } at frame
+  have fields := saved.frame
+  rw [frame] at fields
+  have row := start.row
+  have marked := effects.deps.2 d.name
+  rw [fields] at row marked
+  change sbool v.marks d.name = true ↔ sbool b.marks d.name = true ∨
+    chosenBy { b with nrow := l.nrow } p m (requestsDep b) m.feat_n d.name at marked
+  unfold dependencyEnabled namedDependency
+  rw [marked, empty.empty]
+  simp only [Bool.false_eq_true, false_or, chosenBy]
+  apply or_congr_right
+  apply exists_congr
+  intro i
+  apply and_congr_right
+  intro li
+  obtain ⟨col, mapped⟩ := names i li
+  have exactRow := row _ col
+  rw [mapped] at exactRow
+  exact and_congr exactRow Iff.rfl
+end
+
+section
+
+
+variable {b : L} {p : UInt64} {m : Man}
+
+theorem visit_dependencies (features : ExpansionInputs b p m) (ok : RefreshInputs b p m)
+    (size : b.reach.size = b.np.toNat) (selected : Selected b p m)
+    (names : ∀ i, i < m.feat_n → featureId b (featureAt b m i).name)
+    (inputs : EffectInputs b p m) (empty : Scratch b) (ready : DependenciesReady b m) :
+    let current := man b (sw b.psel p)
+    ∃ changed v, VisitStart b p m changed v ∧
+      Both (fun f => visitStart f b p (mul p b.nf) (mul p b.nc) current)
+        (fun f => «prepare_visit$fuel» f b p (mul p b.nf) (mul p b.nc) current) (changed, v) ∧
+      (changed = true → ∃ l out, Effects v p m m.feat_n l ∧
+        (∀ j, j < b.nc → (rowBit out.rrow b.nc p j = true ↔ featureRequirements b p m (sw b.clist j))) ∧
+        (∀ d, dependencyEnabled l d ↔ namedDependency b p m d) ∧
+        DependencySteps m 0 l out ∧ out.ea.toList = l.ea.toList ++ liveIndices l m 0 ∧
+        QueueExtension l out (wakeFrom l m 0) ∧
+        Both (fun f => effectsCode f v (mul p b.nf) (mul p b.nc) current)
+          (fun f => «select_effects$fuel» f v (mul p b.nf) (mul p b.nc) current) ((), l) ∧
+        Both (fun f => scanCode f l current.name current)
+          (fun f => «select_dependencies$fuel» f l current.name current) ((), out)) := by
+  obtain ⟨changed, v, start, ran, next⟩ := visit_requirements features ok size selected names inputs
+  refine ⟨changed, v, start, ran, ?_⟩
+  intro yes
+  subst changed
+  obtain ⟨l, effects, caps, done⟩ := next rfl
+  obtain ⟨out, steps, frame, indices, _, queue, sent⟩ :=
+    selected_dependencies (refreshed_dependencies start effects ready)
+  refine ⟨l, out, effects, ?_, enabled_after_effects start names empty effects,
+    steps, indices, queue, done, ?_⟩
+  · rw [frame.fixed]
+    exact caps
+  · have table : man b (sw b.psel p) = m := manifest_read rfl selected
+    rw [table]
+    exact sent
+end
+
 end Vesper.LoomCorrespondence
