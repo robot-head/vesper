@@ -79,6 +79,62 @@ inherited diagnostics. The generated Loom binding differs from rustfmt's
 preferred layout. The harness requires byte agreement with the compiler
 output, which was checked separately. No exclusion was added.
 
+### Replay of 535e78879
+
+After the task and scanner repairs, `bootstrap-evidence` replayed 84
+theorems. The stage B and C hashes still matched the Bazel compiler above.
+The recomposed and supplied CLIs both hashed to
+`abc3688fe4fce98f81a8a63a6cbbbe5d03c05ba7ed912f688f6d7bdb8755e418`.
+The independently built front-end core and Bazel core both hashed to
+`3c9f50e34184aa27f3f1fa51840399b94a6d2312308c932f3376d5a01084e4dc`.
+The CLI passed `arena-evidence` and generated the five inputs for
+`chapter-one`. The native proof auditor used for that run was the earlier
+build. The chapter checked 216 named theorems. The full dependency traversal
+of those roots reported 5,738 distinct theorems in 37 modules, no proof
+aliases and only `propext`, `Classical.choice` and `Quot.sound`.
+
+```text
+TYPST compile --ignore-system-fonts --root . docs/manuscript/main.typ D/owner.pdf
+qpdf --check D/owner.pdf
+env VESPER_FIBER_ARTIFACTS=TARGET QEMU_AARCH64=QEMU TMPDIR=D aspect manuscript check-draft -- WASMTIME CLI.wasm LEAN TYPST D/owner.pdf
+WASMTIME run --dir .::. --dir D::/out --env VESPER_STAGE2_CORE=1 bazel-bin/stage2_compiler_stage2b.wasm packages/vesper-tour /out/tour.wasm
+env TYPST_BIN=TYPST VESPER_TOUR_WASM=D/tour.wasm aspect website build
+aspect website check
+```
+
+The draft rerun reported 306 pages, no layout errors, 206 preserved
+code blocks and 289 matrix theorems across 56 modules. The website needs
+the tour package as its browser module. With that input all 18 tests
+passed, with no skips. The owner draft remains separate from publication.
+
+### Post-integration regressions
+
+The Stage 2 I/O suite again passed all 110 tests. The new allocator fixture
+was missing recorded CLI results. The recording run added 46 rows for the
+fixture and its malformed variant across 22 families. No existing row
+changed or disappeared. The package inventory initially missed the split
+`vesper-tool-bench-kit`. The focused rerun passed the inventory and built
+the separate `vesper-tool-bench` command, checking help and rejection of an
+invalid flag. The timing harness imports the kit.
+
+```text
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test wasm_seed_package_io -- --test-threads 4
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test compiler_packages -- stage2_fixed_point_lists_every_package stage2_build_support_packages
+env WASMTIME_BIN=WASMTIME cargo +1.100.0 test --locked -p vesper-stage2-gate --test goldens --test cli_front --no-fail-fast -- --test-threads 2 --nocapture
+cargo +1.100.0 test --locked --target aarch64-unknown-linux-gnu -p vesper-fiber-abi --all-targets --no-fail-fast -- --test-threads 1
+aspect acceptance test-fiber-guest -- IMAGE BUSYBOX LIB_DIR LIFECYCLE
+VESPER build --lib --target aarch64-unknown-linux-gnu --lib-name hybrid_native_backend packages/vesper-native-backend -o D/arm.o --interface D/arm.json --rust-binding D/arm.rs --target-features neon
+```
+
+With the cross linker, sysroot and QEMU runners configured, the ABI
+suite passed 97 tests counting the nested probe. In a full Linux guest
+the rebuilt lifecycle binary passed all 13 tests, including the nested
+io_uring and epoll checks. The separate `vesper-fiber-codegen` cross-test
+build still fails. Its encoder dependency rejects `aarch64::encode_pass`
+at 4,616 slot bytes against a 4,096-byte limit. An isolated build from
+`a873b3da0` using that revision's seed, CLI and sources reproduced exactly
+the same failure. No frame limit or test was changed to bypass it.
+
 ## Chapter 1 follow-up through 96e6905dc (#7802)
 
 **Owner review requested** for §§1.3, 2.2, 4–5, the evidence matrix and the earlier
