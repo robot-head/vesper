@@ -1205,6 +1205,49 @@ fn unaligned_scalar_accesses_match_traps_images_and_fuel() {
 }
 
 #[test]
+fn scalar_calls_reset_locals_and_discard_trapped_stacks() {
+    let bytes = wat::parse_str(
+        r#"(module
+            (func $poison (local i64)
+              i64.const -1 local.set 0
+              i64.const 7 unreachable)
+            (func (export "scalar") (param i32) (result i64) (local i64)
+              local.get 0 if call $poison end
+              local.get 1
+              i64.const 42 local.set 1)
+            (func (export "void") (local i32 i64)
+              i64.const -1 local.set 1)
+            (func (export "tuple") (result i32 i64) (local i32 i64)
+              local.get 0 local.get 1))"#,
+    )
+    .unwrap();
+    let mut instance = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    for (name, args, count, status) in [
+        ("scalar", &[0][..], 1, OK),
+        ("scalar", &[0], 1, OK),
+        ("void", &[], 0, OK),
+        ("scalar", &[1], 1, UNREACHABLE),
+        ("scalar", &[0], 1, OK),
+        ("tuple", &[], 2, OK),
+        ("scalar", &[0], 1, OK),
+    ] {
+        let mut output = [u64::MAX; 2];
+        let run = wasm_invoke(
+            &mut instance,
+            name,
+            args,
+            &mut [],
+            BUDGET,
+            &mut output[..count],
+        );
+        assert_eq!(run.status, status, "{name}");
+        let written = if status == OK { count } else { 0 };
+        assert!(output[..written].iter().all(|&v| v == 0));
+        assert!(output[written..].iter().all(|&v| v == u64::MAX));
+    }
+}
+
+#[test]
 fn reusable_core_runs_start_once_and_keeps_memory_after_traps() {
     let bytes = wat::parse_str(
         r#"(module
