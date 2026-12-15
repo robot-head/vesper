@@ -12330,4 +12330,545 @@ theorem requirement_match (l : L) (ri vi : UInt64) :
   exact check f
 end
 
+section
+
+
+abbrev decimalBase : UInt64 := 10
+
+def decimalByte (x : UInt64) :=
+  UInt8.ofInt (Int.ofNat (add (x % decimalBase) zeroByte.toUInt64).toNat)
+
+def digitBytes (x : UInt64) : Nat → List UInt8
+  | 0 => []
+  | n + 1 => digitBytes (x / decimalBase) n ++ [decimalByte x]
+
+def decimalWidth (x : UInt64) : Nat :=
+  if x < decimalBase then 1 else decimalWidth (x / decimalBase) + 1
+termination_by x.toNat
+decreasing_by
+  have bound : ¬ x.toNat < 10 := ‹¬ x < decimalBase›
+  rw [UInt64.toNat_div]
+  change x.toNat / 10 < x.toNat
+  omega
+
+def decimalText (x : UInt64) := digitBytes x (decimalWidth x)
+
+theorem decimal_width (x : UInt64) : decimalWidth x ≤ x.toNat / decimalBase.toNat + 1 := by
+  rw [decimalWidth]
+  by_cases lt : x < decimalBase
+  · rw [ite_eq_left lt]
+    exact Nat.succ_le_succ (Nat.zero_le _)
+  rw [ite_eq_right lt]
+  have h := decimal_width (x / decimalBase)
+  rw [UInt64.toNat_div] at h
+  have n : ¬ x.toNat < 10 := lt
+  have radix : decimalBase.toNat = 10 := rfl
+  rw [radix] at h ⊢
+  omega
+termination_by x.toNat
+decreasing_by
+  have n : ¬ x.toNat < 10 := lt
+  rw [UInt64.toNat_div]
+  change x.toNat / 10 < x.toNat
+  omega
+
+def decimalStore (s : Array UInt8) (base d i x : UInt64) :=
+  s.setIfInBounds (add base d - inc i).toNat (decimalByte x)
+
+def DecimalFilled (s : Array UInt8) (base d i x : UInt64) (out : Array UInt8) :=
+  ∀ (left right : List UInt8) (n : Nat), left.length = base.toNat →
+    i.toNat + n = d.toNat → base.toNat + d.toNat < UInt64.size →
+    s.toList = left ++ List.replicate n zeroByte ++ right →
+    out.toList = left ++ digitBytes x n ++ right
+
+theorem decimal_address {base d i : UInt64} {n : Nat} (lt : i < d)
+    (rem : i.toNat + (n + 1) = d.toNat) (fit : base.toNat + d.toNat < UInt64.size) :
+    (add base d - inc i).toNat = base.toNat + n := by
+  have sum : (add base d).toNat = base.toNat + d.toNat := by
+    change (base + d).toNat = _
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt fit]
+  have step : (inc i).toNat = i.toNat + 1 := successor lt
+  have le : (inc i).toNat ≤ (add base d).toNat := by omega
+  rw [UInt64.toNat_sub_of_le _ _ le]
+  omega
+
+theorem decimal_store {s : Array UInt8} {base d i x : UInt64}
+    (lt : i < d) {left right : List UInt8} {n : Nat}
+    (length : left.length = base.toNat) (rem : i.toNat + (n + 1) = d.toNat)
+    (fit : base.toNat + d.toNat < UInt64.size)
+    (before : s.toList = left ++ List.replicate (n + 1) zeroByte ++ right) :
+    (decimalStore s base d i x).toList =
+      left ++ List.replicate n zeroByte ++ (decimalByte x :: right) := by
+  rw [decimalStore, Array.toList_setIfInBounds, before, decimal_address lt rem fit,
+    List.replicate_succ', ← List.append_assoc, List.append_assoc
+      (left ++ List.replicate n zeroByte) [zeroByte] right]
+  have pos : (left ++ List.replicate n zeroByte).length = base.toNat + n := by simp [length]
+  rw [List.set_append_right _ _ (Nat.le_of_eq pos), pos, Nat.sub_self]
+  rfl
+end
+
+section
+
+
+def fillDecimal : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → Unit × L
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => opendecimal7 (fillDecimal f)
+
+def resizeDecimal (f : Nat) := opendecimal2 (fillDecimal f)
+
+def widthLoop : Nat → UInt64 → UInt64 → L → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => opendecimal1 (widthLoop f) (resizeDecimal f)
+
+def writeDecimal (f : Nat) := opendecimal (widthLoop f)
+
+abbrev decimalStepCost : Nat := 3
+abbrev decimalStopCost : Nat := 2
+abbrev decimalEntryCost : Nat := 2
+
+theorem fill_decimal (i d base x : UInt64) (l : L) :
+    ∃ out, DecimalFilled l.pool base d i x out ∧
+      Both (fun f => fillDecimal f i d d base x l)
+        (fun f => «$block_put_u64_7$fuel» f i d d base x l) ((), { l with pool := out }) := by
+  by_cases lt : i < d
+  · have before : i.toNat < d.toNat := lt
+    have step := successor lt
+    obtain ⟨out, filled, ⟨k, run⟩, j, check⟩ := fill_decimal (i + 1) d base (x / decimalBase)
+      { l with pool := decimalStore l.pool base d i x }
+    refine ⟨out, ?_, ⟨k + 1, fun f => ?_⟩, j + decimalStepCost, fun f => ?_⟩
+    · intro left right n length rem fit pool
+      cases n with
+      | zero => omega
+      | succ n =>
+        have result := filled left (decimalByte x :: right) n length (by omega) fit
+          (decimal_store lt length rem fit pool)
+        simpa [digitBytes] using result
+    · rw [← Nat.add_assoc, fillDecimal]
+      simp only [opendecimal7, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_put_u64_7$fuel», «$block_put_u64_8$fuel», «$block_put_u64_10$fuel»,
+        decide_eq_true lt]
+      exact check f
+  · have bound : ¬ i.toNat < d.toNat := lt
+    refine ⟨l.pool, ?_, ⟨1, fun f => ?_⟩, decimalStopCost, fun f => ?_⟩
+    · intro left right n length rem fit pool
+      have eq : n = 0 := by omega
+      subst n
+      simpa [digitBytes] using pool
+    · rw [fillDecimal]
+      simp only [opendecimal7, decide_eq_false lt]
+      rfl
+    · simp only [«$block_put_u64_7$fuel», «$block_put_u64_9$fuel», decide_eq_false lt]
+      rfl
+termination_by d.toNat - i.toNat
+decreasing_by omega
+
+def resizedPool (s : Array UInt8) (d : UInt64) :=
+  let stop := (add s.size.toUInt64 d).toNat
+  Array.append (s.extract 0 stop) (Array.replicate (stop - s.size) zeroByte)
+
+theorem resized_pool (s : Array UInt8) (d : UInt64) (fit : s.size + d.toNat < UInt64.size) :
+    (resizedPool s d).toList = s.toList ++ List.replicate d.toNat zeroByte := by
+  have left : s.size.toUInt64.toNat = s.size := UInt64.toNat_ofNat_of_lt' (by omega)
+  have stop : (add s.size.toUInt64 d).toNat = s.size + d.toNat := by
+    change (s.size.toUInt64 + d).toNat = _
+    rw [UInt64.toNat_add, left, Nat.mod_eq_of_lt fit]
+  simp [resizedPool, stop, List.take_of_length_le]
+end
+
+section
+
+
+def DecimalResult (l : L) (x : UInt64) (out : Array UInt8) :=
+  l.pool.size + decimalWidth x < UInt64.size → out.toList = l.pool.toList ++ decimalText x
+
+theorem resize_decimal (d : UInt64) (l : L) (x : UInt64) (width : d.toNat = decimalWidth x) :
+    ∃ out, DecimalResult l x out ∧
+      Both (fun f => resizeDecimal f d l x)
+        (fun f => «$block_put_u64_2$fuel» f d l x) ((), { l with pool := out }) := by
+  obtain ⟨out, filled, ⟨k, run⟩, j, check⟩ := fill_decimal 0 d l.pool.size.toUInt64 x
+    { l with pool := resizedPool l.pool d }
+  refine ⟨out, ?_, ⟨k, fun f => run f⟩, j + 1, fun f => ?_⟩
+  · intro fit
+    rw [← width] at fit
+    have left : l.pool.size.toUInt64.toNat = l.pool.size := UInt64.toNat_ofNat_of_lt' (by omega)
+    have text := filled l.pool.toList [] d.toNat (by simp [left]) (by simp)
+      (by rwa [left]) (by simpa using resized_pool l.pool d fit)
+    simpa [decimalText, width] using text
+  · rw [← Nat.add_assoc]
+    simp only [«$block_put_u64_2$fuel»]
+    exact check f
+
+theorem width_loop (d x : UInt64) (l : L) (n : UInt64)
+    (width : d.toNat + decimalWidth x = decimalWidth n + 1) :
+    ∃ out, DecimalResult l n out ∧
+      Both (fun f => widthLoop f d x l n)
+        (fun f => «$block_put_u64_1$fuel» f d x l n) ((), { l with pool := out }) := by
+  by_cases lt : x < decimalBase
+  · rw [decimalWidth, ite_eq_left lt] at width
+    obtain ⟨out, ok, ⟨k, run⟩, j, check⟩ := resize_decimal d l n (by omega)
+    refine ⟨out, ok, ⟨k + 1, fun f => ?_⟩, j + decimalStopCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, widthLoop]
+      simp only [opendecimal1, decide_eq_true lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_put_u64_1$fuel», «$block_put_u64_3$fuel», decide_eq_true lt]
+      exact check f
+  · rw [decimalWidth, ite_eq_right lt] at width
+    have bound := decimal_width n
+    have size := n.toNat_lt
+    have radix : decimalBase.toNat = 10 := rfl
+    rw [radix] at bound
+    have step : (inc d).toNat = d.toNat + 1 := by
+      change (d + 1).toNat = _
+      rw [UInt64.toNat_add, UInt64.toNat_one, Nat.mod_eq_of_lt]
+      omega
+    obtain ⟨out, ok, ⟨k, run⟩, j, check⟩ := width_loop (inc d) (x / decimalBase) l n (by omega)
+    refine ⟨out, ok, ⟨k + 1, fun f => ?_⟩, j + decimalStepCost, fun f => ?_⟩
+    · rw [← Nat.add_assoc, widthLoop]
+      simp only [opendecimal1, decide_eq_false lt]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«$block_put_u64_1$fuel», «$block_put_u64_4$fuel», «$block_put_u64_5$fuel»,
+        decide_eq_false lt]
+      exact check f
+termination_by x.toNat
+decreasing_by
+  have bound : ¬ x.toNat < 10 := lt
+  rw [UInt64.toNat_div]
+  change x.toNat / 10 < x.toNat
+  omega
+
+theorem write_decimal (l : L) (x : UInt64) :
+    ∃ out, DecimalResult l x out ∧ Both (fun f => writeDecimal f l x)
+      (fun f => «put_u64$fuel» f l x) ((), { l with pool := out }) := by
+  obtain ⟨out, ok, ⟨k, run⟩, j, check⟩ := width_loop 1 x l x (by simp [Nat.add_comm])
+  refine ⟨out, ok, ⟨k, fun f => run f⟩, j + decimalEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  simp only [«put_u64$fuel», «$block_put_u64_0$fuel»]
+  exact check f
+end
+
+section
+
+
+theorem literal_bytes_loop (s : String) (i n : UInt64) (b : L) (f : Nat)
+    (size : n.toNat = s.toUTF8.data.size) (enough : n.toNat - i.toNat < f) :
+    (putLoop f i n b s).2.pool.toList = b.pool.toList ++ s.toUTF8.data.toList.drop i.toNat := by
+  induction f generalizing i b with
+  | zero => omega
+  | succ f ih =>
+    rw [putLoop]
+    by_cases lt : i < n
+    · have bound : i.toNat < n.toNat := lt
+      have read : i.toNat < s.toUTF8.data.size := by omega
+      have inside : i.toNat < s.toUTF8.data.toList.length := by simpa using read
+      let more := { b with pool := b.pool.push s.toUTF8.data[i.toNat] }
+      have next := successor lt
+      have rest := ih (i + 1) more (by omega)
+      simp only [openP1, decide_eq_true lt, Array.getElem?_eq_getElem read]
+      rw [List.drop_eq_getElem_cons inside]
+      rw [next] at rest
+      simp only [more, Array.toList_push, List.append_assoc] at rest
+      exact rest
+    · have outside : ¬ i.toNat < n.toNat := lt
+      have cut : s.toUTF8.data.toList.length ≤ i.toNat := by rw [Array.length_toList]; omega
+      simp only [openP1, decide_eq_false lt, List.drop_eq_nil_of_le cut, List.append_nil]
+      rfl
+
+theorem append_literal_bytes (b : L) (s : String) (out : Array UInt8)
+    (run : Both (fun f => writeText f b s) (fun f => «put$fuel» f b s) ((), { b with pool := out }))
+    (fit : s.utf8ByteSize < UInt64.size) :
+    out.toList = b.pool.toList ++ s.toUTF8.data.toList := by
+  obtain ⟨k, exec⟩ := run.code
+  have size : s.utf8ByteSize.toUInt64.toNat = s.toUTF8.data.size := by
+    rw [UInt64.toNat_ofNat_of_lt' fit]
+    simp
+  have result := literal_bytes_loop s 0 _ b (s.utf8ByteSize + 1 + k) size (by simp; omega)
+  change (writeText _ b s).2.pool.toList = _ at result
+  rw [exec] at result
+  exact result
+end
+
+section
+
+
+theorem source_read (src : L) (b : L) (kept : src.pool.toList <+: b.pool.toList)
+    (i : UInt64) (inside : i.toNat < src.pool.toList.length) : gb b i = src.pool.toList[i.toNat] := by
+  have bound : i.toNat < b.pool.size := by
+    have len := kept.length_le
+    rw [Array.length_toList] at inside
+    simp only [Array.length_toList] at len
+    omega
+  rw [kept.getElem inside]
+  simp only [gb, «$block_gb_0», Array.getElem?_eq_getElem bound]
+  rfl
+
+theorem source_bytes_loop (src : L) (off i n : UInt64) (b : L) (f : Nat)
+    (valid : InPool src off n) (kept : src.pool.toList <+: b.pool.toList) (enough : n.toNat - i.toNat < f) :
+    (rangeLoop f i n b off).2.pool.toList =
+      b.pool.toList ++ (src.pool.toList.drop (off.toNat + i.toNat)).take (n.toNat - i.toNat) := by
+  induction f generalizing i b with
+  | zero => omega
+  | succ f ih =>
+    rw [rangeLoop]
+    by_cases lt : i < n
+    · have bound : i.toNat < n.toNat := lt
+      have inside : off.toNat + i.toNat < src.pool.toList.length := by
+        rw [Array.length_toList]
+        exact Nat.lt_of_lt_of_le (Nat.add_lt_add_left bound _) valid.inside
+      have idx : (add off i).toNat = off.toNat + i.toNat := by
+        change (off + i).toNat = _
+        rw [UInt64.toNat_add, Nat.mod_eq_of_lt
+          (Nat.lt_of_lt_of_le (Nat.add_lt_add_left bound _) valid.2)]
+      have read : gb b (add off i) = src.pool.toList[off.toNat + i.toNat] := by
+        rw [source_read src b kept _ (by rwa [idx])]
+        simp only [idx]
+      let more := { b with pool := b.pool.push (gb b (add off i)) }
+      have pushed : b.pool.toList <+: more.pool.toList := by simp [more]
+      have next := successor lt
+      have rest := ih (i + 1) more (kept.trans pushed) (by omega)
+      have rem : n.toNat - i.toNat = n.toNat - (i + 1).toNat + 1 := by omega
+      simp only [openG1, decide_eq_true lt]
+      rw [List.drop_eq_getElem_cons inside, rem, List.take_succ_cons, next]
+      simp only [next, more, Array.toList_push, List.append_assoc] at rest
+      rw [← read, Nat.add_assoc]
+      exact rest
+    · have outside : ¬ i.toNat < n.toNat := lt
+      simp only [openG1, decide_eq_false lt, Nat.sub_eq_zero_of_le (Nat.le_of_not_lt outside),
+        List.take_zero, List.append_nil]
+      rfl
+
+theorem append_source_bytes (b : L) (id : UInt64) (out : Array UInt8)
+    (run : Both (fun f => writeId f b id) (fun f => «put_id$fuel» f b id) ((), { b with pool := out }))
+    (src : L) (valid : InPool src (soff b id) (slen b id)) (kept : src.pool.toList <+: b.pool.toList) :
+    out.toList = b.pool.toList ++ spelling src (soff b id) (slen b id) := by
+  obtain ⟨k, exec⟩ := run.code
+  have result := source_bytes_loop src _ 0 _ b ((slen b id).toNat + 1 + k)
+    valid kept (by simp; omega)
+  change (writeId _ b id).2.pool.toList = _ at result
+  rw [exec] at result
+  simpa [spelling] using result
+end
+
+section
+
+
+abbrev minusByte : UInt8 := 45
+abbrev plusByte : UInt8 := 43
+
+def versionCore (v : Ver) :=
+  decimalText v.major ++ [dotByte] ++ decimalText v.minor ++ [dotByte] ++ decimalText v.patch
+
+def versionPart (src l : L) (id : UInt64) (sep : UInt8) :=
+  if slen l id > 0 then sep :: spelling src (soff l id) (slen l id) else []
+
+def versionBytes (src l : L) (v : Ver) :=
+  versionCore v ++ versionPart src l v.pre minusByte ++ versionPart src l v.build plusByte
+
+def VersionResult (l : L) (v : Ver) (out : Array UInt8) :=
+  ∀ src : L, src.pool.toList <+: l.pool.toList →
+    InPool src (soff l v.pre) (slen l v.pre) → InPool src (soff l v.build) (slen l v.build) →
+    l.pool.size + (versionCore v).length < UInt64.size →
+    out.toList = l.pool.toList ++ versionBytes src l v
+
+theorem digit_bytes_length (x : UInt64) (n : Nat) : (digitBytes x n).length = n := by
+  induction n generalizing x with
+  | zero => rfl
+  | succ n ih => simp [digitBytes, ih]
+
+theorem version_core (l : L) (v : Ver) {a b c : Array UInt8}
+    (major : DecimalResult l v.major a)
+    (minor : DecimalResult { l with pool := a.push dotByte } v.minor b)
+    (patch : DecimalResult { l with pool := b.push dotByte } v.patch c)
+    (fit : l.pool.size + (versionCore v).length < UInt64.size) :
+    c.toList = l.pool.toList ++ versionCore v := by
+  simp only [versionCore, decimalText, List.length_append, digit_bytes_length, List.length_cons,
+    List.length_nil] at fit
+  have ma := major (by omega)
+  have lenA := congrArg List.length ma
+  simp only [Array.length_toList, List.length_append, decimalText, digit_bytes_length] at lenA
+  have mi := minor (by simp only [Array.size_push]; omega)
+  have lenB := congrArg List.length mi
+  simp only [Array.length_toList, List.length_append, decimalText, digit_bytes_length, Array.size_push] at lenB
+  have pa := patch (by simp only [Array.size_push]; omega)
+  simpa only [Array.toList_push, mi, ma, versionCore, List.append_assoc] using pa
+
+def afterPart (l : L) (id : UInt64) (before after : Array UInt8) :=
+  if slen l id > 0 then after else before
+
+theorem version_part (src l : L) (id : UInt64) (sep : UInt8) (before after : Array UInt8)
+    (valid : InPool src (soff l id) (slen l id)) (kept : src.pool.toList <+: before.toList)
+    (run : Both (fun f => writeId f { l with pool := before.push sep } id)
+      (fun f => «put_id$fuel» f { l with pool := before.push sep } id) ((), { l with pool := after })) :
+    (afterPart l id before after).toList = before.toList ++ versionPart src l id sep := by
+  by_cases pos : slen l id > 0
+  · have pushed : before.toList <+: (before.push sep).toList := by simp
+    have eq := append_source_bytes { l with pool := before.push sep } id after run src valid
+      (kept.trans pushed)
+    simp only [afterPart, versionPart, ite_eq_left pos]
+    rw [eq, Array.toList_push, List.append_assoc]
+    rfl
+  · simp [afterPart, versionPart, pos]
+end
+
+section
+
+
+def writeVersion (f : Nat) := openversion (writeDecimal f) (writeId f)
+
+theorem slen_pool (l : L) (pool : Array UInt8) (i : UInt64) :
+    slen { l with pool } i = slen l i := rfl
+
+theorem write_version (l : L) (vi : UInt64) :
+    ∃ out, VersionResult l (ver l vi) out ∧
+      Both (fun f => writeVersion f l vi) (fun f => «put_ver$fuel» f l vi) ((), { l with pool := out }) := by
+  let v := ver l vi
+  obtain ⟨a, major, first⟩ := write_decimal l v.major
+  obtain ⟨b, minor, second⟩ := write_decimal { l with pool := a.push dotByte } v.minor
+  obtain ⟨c, patch, third⟩ := write_decimal { l with pool := b.push dotByte } v.patch
+  obtain ⟨d, _, fourth⟩ := write_id { l with pool := c.push minusByte } v.pre
+  let p := afterPart l v.pre c d
+  obtain ⟨e, _, fifth⟩ := write_id { l with pool := p.push plusByte } v.build
+  obtain ⟨i, ri, ci⟩ := first.bound
+  obtain ⟨j, rj, cj⟩ := second.bound
+  obtain ⟨m, rm, cm⟩ := third.bound
+  obtain ⟨n, rn, cn⟩ := fourth.bound
+  obtain ⟨q, rq, cq⟩ := fifth.bound
+  let k := i + j + m + n + q
+  refine ⟨afterPart l v.build p e, ?_, ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · intro src kept pre build fit
+    have core := version_core l v major minor patch fit
+    have initialBytes : l.pool.toList <+: c.toList := by simp [core]
+    have left := version_part src l v.pre minusByte c d pre (kept.trans initialBytes) fourth
+    have more : c.toList <+: p.toList := by simp [p, left]
+    have right := version_part src l v.build plusByte p e build (kept.trans (initialBytes.trans more)) fifth
+    simpa only [p, left, core, versionBytes, v, List.append_assoc] using right
+  · have h1 := ri (f + k) (by unfold k; omega)
+    have h2 := rj (f + k) (by unfold k; omega)
+    have h3 := rm (f + k) (by unfold k; omega)
+    have h4 := rn (f + k) (by unfold k; omega)
+    have h5 := rq (f + k) (by unfold k; omega)
+    by_cases hp : slen l v.pre > 0 <;> by_cases hb : slen l v.build > 0 <;>
+      simp only [p, v, afterPart, dotByte, minusByte, plusByte] at h1 h2 h3 h4 h5 hp hb ⊢ <;>
+      simp only [hp, hb, ite_true, ite_false] at h5 ⊢ <;>
+      simp only [writeVersion, openversion, h1, h2, h3, h4, h5, slen_pool, decide_eq_true_eq, hp, hb, ite_true, ite_false] <;> rfl
+  · have h1 := ci (f + k) (by unfold k; omega)
+    have h2 := cj (f + k) (by unfold k; omega)
+    have h3 := cm (f + k) (by unfold k; omega)
+    have h4 := cn (f + k) (by unfold k; omega)
+    have h5 := cq (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    by_cases hp : slen l v.pre > 0 <;> by_cases hb : slen l v.build > 0 <;>
+      simp only [p, v, afterPart, dotByte, minusByte, plusByte] at h1 h2 h3 h4 h5 hp hb ⊢ <;>
+      simp only [hp, hb, ite_true, ite_false] at h5 ⊢ <;>
+      simp only [«put_ver$fuel», Bind.bind, Option.bind, h1, h2, h3, h4, h5, slen_pool, decide_eq_true_eq, hp, hb, ite_true, ite_false] <;> rfl
+end
+
+section
+
+
+abbrev versionMismatch : UInt64 := 12
+abbrev mismatchPhrase := " does not satisfy "
+
+def mismatchBytes (l : L) (lead : String) (vi text : UInt64) :=
+  lead.toUTF8.data.toList ++ versionBytes l l (ver l vi) ++ mismatchPhrase.toUTF8.data.toList ++
+    spelling l (soff l text) (slen l text)
+
+structure MismatchInput (l : L) (lead : String) (vi text : UInt64) : Prop where
+  pre : InPool l (soff l (ver l vi).pre) (slen l (ver l vi).pre)
+  build : InPool l (soff l (ver l vi).build) (slen l (ver l vi).build)
+  requirement : InPool l (soff l text) (slen l text)
+  fits : l.pool.size + (mismatchBytes l lead vi text).length < UInt64.size
+
+def mismatchOutput (l : L) (pkg subject : UInt64) (out : Array UInt8) :=
+  let ml := since { l with pool := out } (mark l)
+  let report := diagnostic versionMismatch pkg (soff l subject) (slen l subject) (mark l) ml
+  { l with pool := out, diags := l.diags.push report }
+
+theorem mismatch_size {l : L} {lead : String} {vi text : UInt64} {out : Array UInt8}
+    (ok : MismatchInput l lead vi text)
+    (bytes : out.toList = l.pool.toList ++ mismatchBytes l lead vi text) :
+    (mark l).toNat = l.pool.size ∧
+      (since { l with pool := out } (mark l)).toNat = (mismatchBytes l lead vi text).length := by
+  have size := congrArg List.length bytes
+  simp only [Array.length_toList, List.length_append] at size
+  have fit := ok.fits
+  have start : l.pool.size.toUInt64.toNat = l.pool.size := UInt64.toNat_ofNat_of_lt' (by omega)
+  have stop : out.size.toUInt64.toNat = out.size := UInt64.toNat_ofNat_of_lt' (by omega)
+  refine ⟨start, ?_⟩
+  change (out.size.toUInt64 - l.pool.size.toUInt64).toNat = _
+  have le : l.pool.size.toUInt64.toNat ≤ out.size.toUInt64.toNat := by omega
+  rw [UInt64.toNat_sub_of_le _ _ le, start, stop]
+  omega
+
+theorem mismatch_bytes (l : L) (lead : String) (vi text : UInt64) {a b c out : Array UInt8}
+    (ok : MismatchInput l lead vi text)
+    (first : Both (fun f => writeText f l lead)
+      (fun f => «put$fuel» f l lead) ((), { l with pool := a }))
+    (second : VersionResult { l with pool := a } (ver { l with pool := a } vi) b)
+    (third : Both (fun f => writeText f { l with pool := b } mismatchPhrase)
+      (fun f => «put$fuel» f { l with pool := b } mismatchPhrase) ((), { l with pool := c }))
+    (fourth : Both (fun f => writeId f { l with pool := c } text)
+      (fun f => «put_id$fuel» f { l with pool := c } text) ((), { l with pool := out })) :
+    out.toList = l.pool.toList ++ mismatchBytes l lead vi text := by
+  have fit := ok.fits
+  simp only [mismatchBytes, versionBytes, List.length_append, Array.length_toList] at fit
+  have one := append_literal_bytes l lead a first (by simp at fit; omega)
+  have initial : l.pool.toList <+: a.toList := by simp [one]
+  have len := congrArg List.length one
+  simp only [Array.length_toList, List.length_append] at len
+  have room : a.size + (versionCore (ver l vi)).length < UInt64.size := by omega
+  have two : b.toList = a.toList ++ versionBytes l l (ver l vi) :=
+    second l initial ok.pre ok.build room
+  have three := append_literal_bytes { l with pool := b } mismatchPhrase c third (by decide)
+  have kept : l.pool.toList <+: c.toList := by simp [three, two, one]
+  have four := append_source_bytes { l with pool := c } text out fourth l ok.requirement kept
+  rw [four, three, two, one]
+  simp only [mismatchBytes, List.append_assoc]
+  rfl
+end
+
+section
+
+
+def emitMismatch (f : Nat) := openmismatch (writeText f) (writeVersion f) (writeId f)
+
+theorem mismatch_report (l : L) (pkg subject : UInt64) (lead : String) (vi text : UInt64) :
+    ∃ out, (MismatchInput l lead vi text →
+        out.toList = l.pool.toList ++ mismatchBytes l lead vi text ∧
+        (mark l).toNat = l.pool.size ∧
+        (since { l with pool := out } (mark l)).toNat = (mismatchBytes l lead vi text).length) ∧
+      Both (fun f => emitMismatch f l pkg subject lead vi text)
+        (fun f => «emit_mismatch$fuel» f l pkg subject lead vi text) ((), mismatchOutput l pkg subject out) := by
+  obtain ⟨a, _, first⟩ := write_text l lead
+  obtain ⟨b, bytes, second⟩ := write_version { l with pool := a } vi
+  obtain ⟨c, _, third⟩ := write_text { l with pool := b } mismatchPhrase
+  obtain ⟨out, _, fourth⟩ := write_id { l with pool := c } text
+  obtain ⟨i, ri, ci⟩ := first.bound
+  obtain ⟨j, rj, cj⟩ := second.bound
+  obtain ⟨m, rm, cm⟩ := third.bound
+  obtain ⟨n, rn, cn⟩ := fourth.bound
+  let k := i + j + m + n
+  refine ⟨out, fun ok => ?_, ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · have message := mismatch_bytes l lead vi text ok first bytes third fourth
+    exact ⟨message, mismatch_size ok message⟩
+  · have h1 := ri (f + k) (by unfold k; omega)
+    have h2 := rj (f + k) (by unfold k; omega)
+    have h3 := rm (f + k) (by unfold k; omega)
+    have h4 := rn (f + k) (by unfold k; omega)
+    unfold mismatchPhrase at h3
+    simp only [emitMismatch, openmismatch, h1, h2, h3, h4]
+    rfl
+  · have h1 := ci (f + k) (by unfold k; omega)
+    have h2 := cj (f + k) (by unfold k; omega)
+    have h3 := cm (f + k) (by unfold k; omega)
+    have h4 := cn (f + k) (by unfold k; omega)
+    unfold mismatchPhrase at h3
+    rw [← Nat.add_assoc]
+    simp only [«emit_mismatch$fuel», h1, h2, h3, h4, Bind.bind, Option.bind]
+    rfl
+end
+
 end Vesper.LoomCorrespondence
