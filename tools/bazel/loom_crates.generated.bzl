@@ -148,6 +148,7 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = ["//crates/vesper-bench-pmu:events_port_package"],
             vsys = [
                 "perf-linux.vsys",
                 "perf-macos.vsys",

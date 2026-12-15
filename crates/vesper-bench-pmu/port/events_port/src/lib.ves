@@ -455,6 +455,20 @@ pub copy struct PlaceBitsResult {
     word: u64
 }
 
+fn scatter(inout acc: u64, inout rem: u64, lo: u64, hi: u64) {
+    let width: u64 = (hi -% lo) +% 1;
+    let mut mask: u64 = U64_MAX;
+    if width != U64_BITS {
+        mask = wrapping_shl_u64(1, wrapping_u32(width)) -% 1;
+    }
+    acc = acc | wrapping_shl_u64(rem & mask, wrapping_u32(lo));
+    if width == U64_BITS {
+        rem = 0;
+    } else {
+        rem = wrapping_shr_u64(rem, wrapping_u32(width));
+    }
+}
+
 // `events::place`: scatters `value` into packed `(lo | (hi << 8))` bit ranges.
 pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
     let mut acc: u64 = 0;
@@ -464,17 +478,7 @@ pub fn pmu_place_bits(in ranges: Slice[u64], value: u64) -> PlaceBitsResult {
         let packed: u64 = u64_at(in ranges, i);
         let lo: u64 = packed & PACKED_MASK;
         let hi: u64 = (packed >> PACKED_HI_SHIFT) & PACKED_MASK;
-        let width: u64 = (hi -% lo) +% 1;
-        let mut mask: u64 = U64_MAX;
-        if width != U64_BITS {
-            mask = wrapping_shl_u64(1, wrapping_u32(width)) -% 1;
-        }
-        acc = acc | wrapping_shl_u64(rem & mask, wrapping_u32(lo));
-        if width == U64_BITS {
-            rem = 0;
-        } else {
-            rem = wrapping_shr_u64(rem, wrapping_u32(width));
-        }
+        scatter(inout acc, inout rem, lo, hi);
     }
     if rem != 0 {
         return PlaceBitsResult { ok: false, word: 0 };
@@ -496,6 +500,7 @@ const WS_IDEOGRAPHIC: u64 = 12288;
 const ASCII_EQUALS: u8 = 61;
 const ASCII_PLUS: u8 = 43;
 const ASCII_X: u8 = 120;
+const ASCII_UPPER_X: u8 = 88;
 const ASCII_A: u8 = 97;
 const ASCII_UPPER_A: u8 = 65;
 const ASCII_UPPER_F: u8 = 70;
@@ -534,12 +539,13 @@ fn event_trim(in text: Slice[u8], start: u64, end: u64) -> (u64, u64) {
     (first, last)
 }
 
-fn event_number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
+fn event_number(in text: Slice[u8], start: u64, end: u64, legacy_prefix: bool) -> Option[u64] {
     let mut pos = start;
     let mut base = DECIMAL_BASE;
     if end -% pos >= HEX_PREFIX_LEN
         && byte_at(in text, pos) == ASCII_ZERO
-        && byte_at(in text, pos +% 1) == ASCII_X
+        && (byte_at(in text, pos +% 1) == ASCII_X
+            || (legacy_prefix && byte_at(in text, pos +% 1) == ASCII_UPPER_X))
     {
         base = HEX_BASE;
         pos = pos +% HEX_PREFIX_LEN;
@@ -571,18 +577,16 @@ fn event_number(in text: Slice[u8], start: u64, end: u64) -> Option[u64] {
 }
 
 const HEX_PREFIX_LEN: u64 = 2;
-const FORMAT_STRIDE: u64 = 3;
-const FORMAT_WORD_AT: u64 = 1;
-const FORMAT_END_AT: u64 = 2;
+
 const EVENT_TEXT_ERROR: u32 = 1;
 const EVENT_VALUE_ERROR: u32 = 2;
 const EVENT_TERM_ERROR: u32 = 3;
 const EVENT_WIDTH_ERROR: u32 = 4;
 
 pub copy struct EventWords {
-    status: u32,
-    config: u64,
-    config1: u64
+    pub status: u32,
+    pub config: u64,
+    pub config1: u64
 }
 
 fn event_error(status: u32) -> EventWords {
@@ -601,13 +605,16 @@ fn same_term(in text: Slice[u8], in name: Slice[u8]) -> bool {
     true
 }
 
-// Each format row gives the exclusive name end, config word and exclusive
-// range end. The parser consumes the packed ranges from pmu_parse_format.
+// Borrow the provider's FormatTable columns without allocating a copy.
 pub fn pmu_encode_event(
     in text: Slice[u8],
     in names: Slice[u8],
-    in formats: Slice[u64],
-    in ranges: Slice[u64]
+    in name_ends: Slice[u64],
+    in words: Slice[u8],
+    in range_ends: Slice[u64],
+    in lows: Slice[u32],
+    in highs: Slice[u32],
+    legacy_prefix: bool
 ) -> EventWords {
     let (start, end) = event_trim(in text, 0, text.len());
     if start == end || end -% start > MAX_SYSFS_EVENT_LEN {
@@ -629,7 +636,7 @@ pub fn pmu_encode_event(
         let mut value: u64 = 1;
         if eq < stop {
             let (first, last) = event_trim(in text, eq +% 1, stop);
-            value = match event_number(in text, first, last) {
+            value = match event_number(in text, first, last, legacy_prefix) {
                 Option::Some(number) => number,
                 Option::None => return event_error(EVENT_VALUE_ERROR)
             };
@@ -637,28 +644,38 @@ pub fn pmu_encode_event(
         let mut found = false;
         let mut name: u64 = 0;
         let mut lo: u64 = 0;
-        for row in 0..(formats.len() / FORMAT_STRIDE) {
-            let offset = row *% FORMAT_STRIDE;
-            let next = u64_at(in formats, offset);
-            let word = u64_at(in formats, offset +% FORMAT_WORD_AT);
-            let hi = u64_at(in formats, offset +% FORMAT_END_AT);
-            if next < name
+        for row in 0..name_ends.len() {
+            let next = u64_at(in name_ends, row);
+            let word = widen_u32(byte_at(in words, row));
+            let hi = u64_at(in range_ends, row);
+            if row >= words.len()
+                || row >= range_ends.len()
+                || next < name
                 || next > names.len()
-                || hi < lo
-                || hi > ranges.len()
-                || word > widen_u64(CONFIG1_WORD)
+                || hi <= lo
+                || hi > lows.len()
+                || hi > highs.len()
+                || word > CONFIG1_WORD
             {
                 return event_error(EVENT_TERM_ERROR);
             }
             if same_term(in text[a..b], in names[name..next]) {
-                let placed = pmu_place_bits(in ranges[lo..hi], value);
-                if !placed.ok {
+                let mut bits: u64 = 0;
+                for r in lo..hi {
+                    let first = widen_u64(lows.try_get(r).unwrap_or(0));
+                    let last = widen_u64(highs.try_get(r).unwrap_or(0));
+                    if last < first || last >= U64_BITS {
+                        return event_error(EVENT_TERM_ERROR);
+                    }
+                    scatter(inout bits, inout value, first, last);
+                }
+                if value != 0 {
                     return event_error(EVENT_WIDTH_ERROR);
                 }
-                if word == widen_u64(CONFIG_WORD) {
-                    config = config | placed.word;
+                if word == CONFIG_WORD {
+                    config = config | bits;
                 } else {
-                    config1 = config1 | placed.word;
+                    config1 = config1 | bits;
                 }
                 found = true;
                 break;
