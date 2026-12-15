@@ -3385,6 +3385,11 @@ _LOOM_ENTRIES = {
     "f": "fill_bool",
     "h": "initialize_rows",
     "q": "request_features",
+    "visitHead": "prepare_visit",
+    "save": "save_features",
+    "clearRow": "clear_requirements",
+    "requireRow": "add_requirements",
+    "refresh": "refresh_rows",
     "seed": "seed_features",
     "nested": "enqueue_nested",
     "expand": "expand_features",
@@ -3450,6 +3455,41 @@ def _loom_label(key):
 # capability loops form a single strongly connected component.
 _LOOM_REGIONS = [
     ("Z", "M n h", [("Z0", "M n M n h"), ("Z", "Z0")]),
+    ("visitHead", "expand refresh", [("visitHead0", "expand refresh"), ("visitHead", "visitHead0")]),
+    ("save", "save1", [
+        ("save0", "save1"), ("save", "save0"),
+    ]),
+    ("save1", "save1", [
+        ("save4", "save1"), ("save2", "save4"), ("save3", ""), ("save1", "save2 save3"),
+    ]),
+    ("clearRow", "clearRow1", [
+        ("clearRow0", "clearRow1"), ("clearRow", "clearRow0"),
+    ]),
+    ("clearRow1", "clearRow1", [
+        ("clearRow4", "clearRow1"), ("clearRow2", "clearRow4"), ("clearRow3", ""),
+        ("clearRow1", "clearRow2 clearRow3"),
+    ]),
+    ("requireRow", "requireRow1", [
+        ("requireRow0", "requireRow1"), ("requireRow", "requireRow0"),
+    ]),
+    ("requireRow1", "requireRow1", [
+        ("requireRow4", "requireRow1"), ("requireRow2", "requireRow4"), ("requireRow3", ""),
+        ("requireRow1", "requireRow2 requireRow3"),
+    ]),
+    ("refresh", "refresh7 refresh6", [
+        ("refresh4", "refresh7"), ("refresh5", "refresh6"), ("refresh3", "refresh4 refresh5"),
+        ("refresh1", "refresh3"), ("refresh2", "refresh3"), ("refresh0", "refresh1 refresh2"),
+        ("refresh", "refresh0"),
+    ]),
+    ("refresh7", "refresh7 refresh6", [
+        ("refresh15", ""), ("refresh17", "refresh6"), ("refresh16", "refresh17"),
+        ("refresh9", "refresh15 refresh16"), ("refresh10", "refresh9"), ("refresh14", "refresh7"),
+        ("refresh12", "refresh14"), ("refresh11", "refresh12"), ("refresh8", "refresh10 refresh11"),
+        ("refresh7", "refresh8 refresh9"),
+    ]),
+    ("refresh6", "save clearRow requireRow", [
+        ("refresh6", "save clearRow requireRow"),
+    ]),
     ("seed", "seed1", [
         ("seed0", "seed1"), ("seed", "seed0"),
     ]),
@@ -3802,6 +3842,8 @@ def _loom_fn(key):
 _ROOT_REQUEST = _LOOM_ENTRIES["x"] + "(inout l, p, r);"
 _DEFAULT_REQUEST = _LOOM_ENTRIES["q"] + "(inout l, base, m.fs_at, m.fs_n);"
 _EXPAND_REQUEST = _LOOM_ENTRIES["expand"] + "(inout l, base, in m);"
+_PREPARE_VISIT = _LOOM_ENTRIES["visitHead"] + "(inout l, p, base, cbase, in m)"
+_REFRESH_ROWS = _LOOM_ENTRIES["refresh"] + "(inout l, p, base, cbase, first, in m)"
 _SEED_FEATURES = _LOOM_ENTRIES["seed"] + "(inout l, base);"
 _ROOT_LOOKUP = "let r = root(in l, add(l.root_at, i));"
 _VISIT_LOOKUP = "let mi = sw(in l.psel, p);"
@@ -3815,10 +3857,15 @@ def _loom_rows(solve):
     feature_head = _loom_fn("expand") + "inout l: L, base: u64, in m: Man) {\n    " + _DEFAULT_REQUEST
     _require(solve.count(feature_head + "\n    " + _SEED_FEATURES) == 1,
              "Changed Loom feature expansion")
-    visit = _checker_piece(solve, "fn visit(", "    if !first &&")
+    visit = _checker_piece(solve, "fn visit(", "    l.se.clear();")
+    refresh = "    if !" + _PREPARE_VISIT + " {\n        return;\n    }"
+    head = _checker_piece(solve, _loom_fn("visitHead"), "}")
     manifest = _VISIT_LOOKUP + "\n    let m = man(in l, mi);"
     _require(manifest in visit and "let nf = l.nf;" in visit and "let base = mul(p, nf);" in visit and
-             visit.endswith("    setb(inout l.reach, p, true);\n    " + _EXPAND_REQUEST),
+             "let nc = l.nc;" in visit and "let cbase = mul(p, nc);" in visit and
+             visit.endswith(refresh) and
+             head.endswith("    let first = !sbool(in l.reach, p);\n    setb(inout l.reach, p, true);\n    " +
+                           _EXPAND_REQUEST + "\n    " + _REFRESH_ROWS),
              "Changed Loom default feature request")
     packages = "    let np = " + _LOOM_ENTRIES["K"] + "(inout l, k);\n    l.np = np;"
     winners = "    " + _LOOM_ENTRIES["winner"] + "(inout l);\n"
@@ -3903,6 +3950,7 @@ def _loom_input(ctx, root, artifacts, source):
         _checker_piece(solve, _loom_fn("w"), _loom_fn("M")),
         _checker_piece(solve, _loom_fn("M"), "}") + "\n}",
         _checker_piece(solve, _loom_fn("n"), "}") + "\n}",
+        _checker_piece(solve, "fn cx(", "}") + "\n}",
         _checker_piece(solve, "fn fx(", "}") + "\n}",
         _checker_piece(solve, _loom_fn("q"), _loom_fn("h")),
         _checker_piece(solve, _loom_fn("seed"), "// One worklist step"),
@@ -3967,6 +4015,8 @@ def _loom_input(ctx, root, artifacts, source):
         solve.replace(_DEFAULT_REQUEST, ""),
         solve.replace(_EXPAND_REQUEST, ""),
         solve.replace(_SEED_FEATURES, ""),
+        solve.replace(_PREPARE_VISIT, "true"),
+        solve.replace(_REFRESH_ROWS, "true"),
         solve.replace(_LOOM_ENTRIES["winner"] + "(inout l);", ""),
         solve.replace(_LOOM_ENTRIES["K"] + "(inout l, k);", "0;"),
         solve.replace(_LOOM_ENTRIES["Z"] + "(inout l, np);", ""),
@@ -4001,13 +4051,13 @@ def _loom_equations(executable):
 def _loom_module(report, executable):
     totals = [
         "capability_char", "feature_char", "system_name_char", "forbidden_path_char",
-        "const$PARENT_COMPONENT_BYTES", "parent_component", "alnum", "digit", "lower", "upper", "sys", "diag", "empty_diag", "feat", "fx", "min", "okey", "ord", "sedge", "ssel", "ver",
+        "const$PARENT_COMPONENT_BYTES", "parent_component", "alnum", "digit", "lower", "upper", "sys", "diag", "empty_diag", "feat", "fx", "cx", "min", "okey", "ord", "sedge", "ssel", "ver",
         "add", "const$NATIVE_EDGE_WORDS", "const$NODE_NATIVE_AT", "const$NODE_NATIVE_COUNT",
         "const$NODE_SPAN_WORDS", "dep", "edge_target", "emit_at", "gb", "id_at", "inc",
         "man", "mark", "missing_capability", "mul", "none", "sbool", "setb", "setw", "since",
         "root", "slen", "soff", "sw",
     ]
-    direct = [_LOOM_ENTRIES[k] for k in ["D", "H", "c", "z", "y", "x", "Z", "identity", "quoted"]]
+    direct = [_LOOM_ENTRIES[k] for k in ["D", "H", "c", "z", "y", "x", "Z", "identity", "quoted", "visitHead"]]
     args = [executable, _LOOM_LOOPS, _LOOM_ENTRIES.values(), totals, direct]
     proof = _string_proof_report(report, *args)
     equations = _loom_equations(executable)
@@ -13075,7 +13125,7 @@ _DEPENDENCIES = {
         _LOOM + "initial_rows": [
             _LOOM + "initialize_rows", _LOOM + "empty_matrix", _LOOM + "cell_exact", _LOOM + "rowSpace",
         ],
-        _LOOM + "feature_slot_eq": [_LOOM + "FeatureSpan", _LOOM + "cell_exact"],
+        _LOOM + "feature_slot_eq": [_LOOM + "FeatureSpan", _LOOM + "cell_unique", _LOOM + "cell_exact"],
         _LOOM + "feature_cell": [_LOOM + "feature_slot_eq", _LOOM + "featuresWritten"],
         _LOOM + "requested_next": [
             _LOOM + "span_id", _LOOM + "span_next", _LOOM + "cell_exact", _LOOM + "set_read",
@@ -13344,6 +13394,58 @@ _DEPENDENCIES = {
         ],
         _LOOM + "prepared_expansion": [
             _LOOM + "prepared_default", _LOOM + "prepared_span", _LOOM + "ExpansionInputs",
+        ],
+        _LOOM + "cell_unique": [_LOOM + "cell_exact"],
+        _LOOM + "row_start": [_LOOM + "RowProgress"],
+        _LOOM + "row_step": [_LOOM + "cell_unique", _LOOM + "set_read", _LOOM + "set_size", _LOOM + "RowProgress"],
+        _LOOM + "save_loop": [
+            _LOOM + "row_step", "Vesper.LoomBlocks.opensave1", "Vesper.$block_save_features_1$fuel",
+        ],
+        _LOOM + "save_row": [
+            _LOOM + "save_loop", _LOOM + "row_start", "Vesper.LoomBlocks.opensave", "Vesper.save_features$fuel",
+        ],
+        _LOOM + "clearCaps_loop": [
+            _LOOM + "row_step", "Vesper.LoomBlocks.openclearRow1", "Vesper.$block_clear_requirements_1$fuel",
+        ],
+        _LOOM + "clearCaps_row": [
+            _LOOM + "clearCaps_loop", _LOOM + "row_start", "Vesper.LoomBlocks.openclearRow",
+            "Vesper.clear_requirements$fuel",
+        ],
+        _LOOM + "required_start": [_LOOM + "RequiredBits"],
+        _LOOM + "required_step": [
+            _LOOM + "cell_unique", _LOOM + "set_read", _LOOM + "set_size", _LOOM + "span_next",
+            _LOOM + "span_id", "Vesper.cx",
+        ],
+        _LOOM + "require_loop": [
+            _LOOM + "required_step", "Vesper.LoomBlocks.openrequireRow1",
+            "Vesper.$block_add_requirements_1$fuel",
+        ],
+        _LOOM + "require_row": [
+            _LOOM + "require_loop", _LOOM + "required_start", "Vesper.LoomBlocks.openrequireRow",
+            "Vesper.add_requirements$fuel",
+        ],
+        _LOOM + "refresh_rows_written": [
+            _LOOM + "save_row", _LOOM + "clearCaps_row", _LOOM + "require_row", "Vesper.LoomBlocks.openrefresh6",
+            "Vesper.$block_refresh_rows_6$fuel",
+        ],
+        _LOOM + "refresh_compare": [
+            _LOOM + "refresh_rows_written", "Vesper.LoomBlocks.openrefresh7",
+            "Vesper.$block_refresh_rows_7$fuel",
+        ],
+        _LOOM + "refresh_rows_exact": [
+            _LOOM + "refresh_compare", _LOOM + "refresh_rows_written", "Vesper.LoomBlocks.openrefresh",
+            "Vesper.refresh_rows$fuel",
+        ],
+        _LOOM + "prepared_capability": [
+            _LOOM + "numbered_inverse", _LOOM + "numbered_target", _LOOM + "CapabilitySpan",
+        ],
+        _LOOM + "prepared_refresh": [_LOOM + "prepared_capability", _LOOM + "RefreshInputs"],
+        _LOOM + "expansion_on_reach": [_LOOM + "ExpansionInputs", _LOOM + "visitReached"],
+        _LOOM + "after_expansion": [_LOOM + "RefreshInputs", _LOOM + "FeatureClosure", _LOOM + "visitReached"],
+        _LOOM + "visit_start_rows": [_LOOM + "after_expansion", _LOOM + "set_read", _LOOM + "VisitStart"],
+        _LOOM + "visit_start": [
+            _LOOM + "visit_features", _LOOM + "refresh_rows_exact", _LOOM + "visit_start_rows",
+            _LOOM + "expansion_on_reach", "Vesper.LoomBlocks.openvisitHead", "Vesper.prepare_visit$fuel",
         ],
     },
     "ExportCorrespondence": {

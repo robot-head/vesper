@@ -400,6 +400,53 @@ fn expand_features(inout l: L, base: u64, in m: Man) {
     }
 }
 
+fn save_features(inout l: L, base: u64) {
+    for c in 0..l.nf {
+        let v = sbool(in l.frow, add(base, c));
+        setb(inout l.nrow, add(base, c), v);
+    }
+}
+
+fn clear_requirements(inout l: L, cbase: u64) {
+    for c in 0..l.nc {
+        setb(inout l.rrow, add(cbase, c), false);
+    }
+}
+
+fn add_requirements(inout l: L, cbase: u64, at: u64, n: u64) {
+    for j in 0..n {
+        let c = cx(in l, id_at(in l, add(at, j)));
+        setb(inout l.rrow, add(cbase, c), true);
+    }
+}
+
+// Reuse the previous expansion only when the feature row is unchanged.
+fn refresh_rows(inout l: L, p: u64, base: u64, cbase: u64, first: bool, in m: Man) -> bool {
+    if !first && sbool(in l.hasn, p) {
+        let mut same = true;
+        for c in 0..l.nf {
+            if sbool(in l.frow, add(base, c)) != sbool(in l.nrow, add(base, c)) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return false;
+        }
+    }
+    save_features(inout l, base);
+    clear_requirements(inout l, cbase);
+    add_requirements(inout l, cbase, m.ceil_at, m.ceil_n);
+    true
+}
+
+fn prepare_visit(inout l: L, p: u64, base: u64, cbase: u64, in m: Man) -> bool {
+    let first = !sbool(in l.reach, p);
+    setb(inout l.reach, p, true);
+    expand_features(inout l, base, in m);
+    refresh_rows(inout l, p, base, cbase, first, in m)
+}
+
 // One worklist step for package p.
 fn visit(inout l: L, p: u64) {
     let nf = l.nf;
@@ -409,31 +456,8 @@ fn visit(inout l: L, p: u64) {
     let name = m.name;
     let base = mul(p, nf);
     let cbase = mul(p, nc);
-    let first = !sbool(in l.reach, p);
-    setb(inout l.reach, p, true);
-    expand_features(inout l, base, in m);
-    if !first && sbool(in l.hasn, p) {
-        let mut same = true;
-        for c in 0..nf {
-            if sbool(in l.frow, add(base, c)) != sbool(in l.nrow, add(base, c)) {
-                same = false;
-                break;
-            }
-        }
-        if same {
-            return;
-        }
-    }
-    for c in 0..nf {
-        let v = sbool(in l.frow, add(base, c));
-        setb(inout l.nrow, add(base, c), v);
-    }
-    for c in 0..nc {
-        setb(inout l.rrow, add(cbase, c), false);
-    }
-    for j in 0..m.ceil_n {
-        let c = cx(in l, id_at(in l, add(m.ceil_at, j)));
-        setb(inout l.rrow, add(cbase, c), true);
+    if !prepare_visit(inout l, p, base, cbase, in m) {
+        return;
     }
     l.se.clear();
     for i in 0..m.feat_n {
@@ -443,10 +467,7 @@ fn visit(inout l: L, p: u64) {
                 let d = id_at(in l, add(ft.deps_at, j));
                 setb(inout l.mk, d, true);
             }
-            for j in 0..ft.eff_n {
-                let e = cx(in l, id_at(in l, add(ft.eff_at, j)));
-                setb(inout l.rrow, add(cbase, e), true);
-            }
+            add_requirements(inout l, cbase, ft.eff_at, ft.eff_n);
             for j in 0..ft.sys_n {
                 let s = sys(in l, add(ft.sys_at, j));
                 if s.ok && system_name_valid(in l, s.name) {
@@ -1789,6 +1810,62 @@ test {
             }
         }
         sbool(in l.frow, 4) && !sbool(in l.frow, 9)
+    }
+
+    fn test_visit_refresh() -> bool {
+        let words = ChunkSeq::new[u64]();
+        let mut l = new_l(in words.as_slice(), in "".as_bytes());
+        l.np = 2;
+        l.nf = 2;
+        l.nc = 3;
+        initialize_rows(inout l, 2);
+        let mut m = man(in l, none());
+        m.feat_n = 2;
+        m.ceil_n = 1;
+        let mut f = feat(in l, none());
+        for i in 0..2 {
+            l.flist.push(i);
+            l.fmap.push(i);
+            l.cmap.push(none());
+            f.name = i;
+            l.feats.push(f);
+        }
+        for i in 0..3 {
+            l.clist.push(add(2, i));
+            l.cmap.push(i);
+        }
+        l.ids.push(3);
+        l.ids.push(4);
+        setb(inout l.rrow, 1, true);
+        setb(inout l.rrow, 3, true);
+        setb(inout l.hasn, 1, true);
+        // A first visit must clear stale bits even with an empty feature row.
+        if !prepare_visit(inout l, 1, 2, 3, in m)
+            || !sbool(in l.reach, 1)
+            || sbool(in l.rrow, 3)
+            || !sbool(in l.rrow, 4)
+        {
+            return false;
+        }
+        add_requirements(inout l, 3, 1, 1);
+        // A cached visit leaves accumulated effects in place.
+        if prepare_visit(inout l, 1, 2, 3, in m) || !sbool(in l.rrow, 5) {
+            return false;
+        }
+        // A change in the final column forces a full refresh.
+        setb(inout l.frow, 3, true);
+        if !prepare_visit(inout l, 1, 2, 3, in m) || !sbool(in l.nrow, 3) || sbool(in l.rrow, 5) {
+            return false;
+        }
+        setb(inout l.hasn, 1, false);
+        setb(inout l.rrow, 3, true);
+        prepare_visit(inout l, 1, 2, 3, in m)
+            && sbool(in l.rrow, 1)
+            && !sbool(in l.rrow, 3)
+            && sbool(in l.rrow, 4)
+            && !sbool(in l.rrow, 5)
+            && !sbool(in l.reach, 0)
+            && l.diags.is_empty()
     }
 
     fn test_empty_index() -> bool {
