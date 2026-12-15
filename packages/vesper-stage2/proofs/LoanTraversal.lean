@@ -86,7 +86,7 @@ theorem collect_run_iff (n : Nat) (s : CollectPoint) (v : CollectAnswer) :
   · intro s
     cases s <;> rfl
 
-abbrev Resolver := Slot → LoanStep
+abbrev Resolver := Array LoanStep
 abbrev ApplyAnswer := Unit × Array LoanStep
 
 inductive ApplyPoint where
@@ -160,7 +160,7 @@ theorem apply_step_fuel : FuelStep applyBlock applyFuel := by
       · simp [applyBlock, «open_$block_apply_chain_3», h, Id.run, pure]
       · simp [applyFuel, «$block_apply_chain_3$fuel», h]
   | push x i a l p r =>
-    exact .inr ⟨.more i a l (pushStep p (read_link r x a)) r, fun _ => rfl, rfl⟩
+    exact .inr ⟨.more i a l (pushStep p (read_link r x i a)) r, fun _ => rfl, rfl⟩
   | skip i a l p r => exact .inr ⟨.more i a l p r, fun _ => rfl, rfl⟩
   | more i a l p r => exact .inr ⟨.next i a l p r, fun _ => rfl, rfl⟩
   | next i a l p r => exact .inr ⟨.test i a l p r, fun _ => rfl, rfl⟩
@@ -182,21 +182,21 @@ def ExecutablePath (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot �
     (id absent : Slot) (root : UInt32) (path : Array LoanStep) :=
   ∃ links n m,
     BlockRun collectBlock (.entry rows id absent #[]) n (root, links) ∧
-    BlockRun applyBlock (.entry links (fun arg => index_link rows isRange bound arg absent)
+    BlockRun applyBlock (.entry links (resolvedSteps links (fun arg => resolvedIndex rows isRange bound arg absent) absent)
       absent #[]) m ((), path)
 
 theorem executable_result (rows : Array Ex) (isRange : UInt32 → Bool) (bound : Slot → Slot)
     (id absent : Slot) (root : UInt32) (path : Array LoanStep) :
     ExecutablePath rows isRange bound id absent root path ↔
       ∃ fuel, buildPath rows isRange bound id absent fuel = some (root, path) := by
-  let resolve := fun arg => index_link rows isRange bound arg absent
+  let resolve := fun links => resolvedSteps links (fun arg => resolvedIndex rows isRange bound arg absent) absent
   constructor
   · rintro ⟨links, n, m, first, second⟩
     let fuel := max n m
     have one : «loan_chain$fuel» fuel rows id absent #[] = some (root, links) :=
       (collect_run_iff fuel (.entry rows id absent #[]) _).mpr ⟨_, Nat.le_max_left .., first⟩
-    have two : «apply_chain$fuel» fuel links resolve absent #[] = some ((), path) :=
-      (apply_run_iff fuel (.entry links resolve absent #[]) _).mpr ⟨_, Nat.le_max_right .., second⟩
+    have two : «apply_chain$fuel» fuel links (resolve links) absent #[] = some ((), path) :=
+      (apply_run_iff fuel (.entry links (resolve links) absent #[]) _).mpr ⟨_, Nat.le_max_right .., second⟩
     exact ⟨fuel, by simp [buildPath, one, two, resolve]⟩
   · rintro ⟨fuel, success⟩
     cases h : collectFuel fuel (.entry rows id absent #[]) with
@@ -207,14 +207,14 @@ theorem executable_result (rows : Array Ex) (isRange : UInt32 → Bool) (bound :
       obtain ⟨x, links⟩ := value
       obtain ⟨n, _, first⟩ := (collect_run_iff ..).mp h
       change «loan_chain$fuel» fuel rows id absent #[] = some (x, links) at h
-      cases e : applyFuel fuel (.entry links resolve absent #[]) with
+      cases e : applyFuel fuel (.entry links (resolve links) absent #[]) with
       | none =>
-        change «apply_chain$fuel» (m := Option) fuel links resolve absent #[] = none at e
+        change «apply_chain$fuel» (m := Option) fuel links (resolve links) absent #[] = none at e
         simp [buildPath, h, e, resolve] at success
       | some result =>
         obtain ⟨_, ys⟩ := result
         obtain ⟨m, _, second⟩ := (apply_run_iff ..).mp e
-        change «apply_chain$fuel» fuel links resolve absent #[] = some ((), ys) at e
+        change «apply_chain$fuel» fuel links (resolve links) absent #[] = some ((), ys) at e
         simp [buildPath, h, e, resolve] at success
         obtain ⟨rfl, rfl⟩ := success
         exact ⟨_, n, m, first, second⟩

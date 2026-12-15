@@ -9410,6 +9410,30 @@ pub fn main() -> u64 { call(42) }
 }
 
 #[test]
+fn stage2_bracket_predictions_match_lowering() {
+    const STEM: &str = "bracket-predictions";
+    const START: &str = "fn call_shape(";
+    const END: &str = "fn test_reap_and_escrow_lower_without_losing_the_pass(";
+    const IMPORTS: &str = r#"
+use @vesper/ast::{EX_NAME, EX_CALL, expr_at, list_len};
+use @vesper/ast::lower::{lower_source, n32};
+use @vesper/ast::generators::{EX_INDEX};
+"#;
+    with_large_stack(|| {
+        let source =
+            std::fs::read_to_string(repo().join("packages/vesper-ast/src/lower.ves")).unwrap();
+        let (_, body) = source.split_once(START).unwrap();
+        let (tests, _) = body.split_once(END).unwrap();
+        let probe = format!(
+            "{IMPORTS}{START}{tests}\npub fn main() -> u64 {{ if test_bracket_predictions() {{ {PROBE_OK} }} else {{ 0 }} }}"
+        );
+        let package = manifest(STEM, &[], &["ast"]);
+        let component = build(STEM, &package, &probe).unwrap();
+        assert_eq!(run(&component, &Ctx::default()).unwrap(), PROBE_OK);
+    });
+}
+
+#[test]
 fn stage2_modal_dispatch_handles_missing_dangling_and_shadowed_rows() {
     const STEM: &str = "modal-rows";
     const PROBE: &str = r#"

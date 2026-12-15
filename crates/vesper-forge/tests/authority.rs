@@ -417,6 +417,36 @@ fn each_requirement_reports_its_own_denials_and_witness() {
 }
 
 #[test]
+fn successive_operations_rebuild_their_authority_keys_from_empty() {
+    let mut h = host();
+    let quote = Quotation::new()
+        .text("let a =")
+        .token(claimed("@std/ffi::call_b", FFI_CALL_B))
+        .text("(); let b = hash_into(a);")
+        .token(claimed("@std/net::connect", CONNECT))
+        .text("()");
+    let accepted = run(
+        &mut h,
+        quote.clone(),
+        &policies(vec![exact(ffi(LIB_B)), exact(net())]),
+    )
+    .unwrap();
+    let keys: Vec<_> = accepted
+        .audit
+        .operations
+        .into_iter()
+        .map(|op| op.requirements)
+        .collect();
+    assert_eq!(keys, vec![vec![ffi(LIB_B)], vec![], vec![net()]]);
+    let rejected = run(&mut host(), quote, &policies(vec![exact(ffi(LIB_B))])).unwrap_err();
+    assert!(matches!(
+        &rejected.violations[..],
+        [Violation::Exceeds { requirement, witness, .. }]
+            if *requirement == net() && witness == &[CONNECT]
+    ));
+}
+
+#[test]
 fn reordering_variable_length_records_preserves_the_first_witness() {
     let mut graph = AuthorityGraph::new("variable-witness");
     graph
