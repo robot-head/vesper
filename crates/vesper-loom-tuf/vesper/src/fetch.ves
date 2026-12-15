@@ -156,14 +156,18 @@ fn metadata(
         if same(in data.blob[at..end], in TARGETS_FILE) {
             targets = true;
         }
-        // Percent encoding produces a single flat, NUL-free filename even
-        // for roles containing slashes. The staging sink refuses collisions.
-        if plan.consistent {
-            prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
+        // Root updates were already requested by version. A snapshot
+        // entry cannot choose a root or require a second download.
+        if !same(in data.blob[at..end], in ROOT_FILE) {
+            // Percent encoding produces a single flat, NUL-free filename even
+            // for roles containing slashes. The staging sink refuses collisions.
+            if plan.consistent {
+                prefix(inout pending, word(in data.nums.as_slice(), slot +% META_VERSION));
+            }
+            let name = tuf_percent_encode_role(in data.blob[at..end]);
+            pending.extend(in name.as_slice());
+            pending.push(NAME_END);
         }
-        let name = tuf_percent_encode_role(in data.blob[at..end]);
-        pending.extend(in name.as_slice());
-        pending.push(NAME_END);
         at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
     }
     if !targets {
@@ -238,41 +242,43 @@ pub fn order_roles(
     inout doc_ends: ChunkSeq[u64]
 ) -> bool {
     let mut data = fields(META_HEAD_WORDS, snapshot.len());
-    if tuf_parse_meta_role(in snapshot, inout data.nums, inout data.blob) != META_OK
-        || word(in data.nums.as_slice(), ENTRY_COUNT) != ends.len()
-    {
+    if tuf_parse_meta_role(in snapshot, inout data.nums, inout data.blob) != META_OK {
         return false;
     }
+    let count = word(in data.nums.as_slice(), ENTRY_COUNT);
     let suffix = JSON_SUFFIX.as_bytes();
     let mut top_first = true;
     loop {
         let mut at = word(in data.nums.as_slice(), EXPIRES_LEN)
             +% word(in data.nums.as_slice(), PAYLOAD_LEN);
         let mut start: u64 = 0;
-        for i in 0..ends.len() {
-            let stop = word(in ends, i);
+        let mut response: u64 = 0;
+        for i in 0..count {
             let slot = META_HEAD_WORDS +% i *% META_ENTRY_WORDS;
             let len = word(in data.nums.as_slice(), slot);
             let end = at +% len;
-            if stop <= start
-                || stop > roles.len()
-                || len <= suffix.len()
+            if len <= suffix.len()
                 || !same(in data.blob[end -% suffix.len()..end], in JSON_SUFFIX)
             {
                 return false;
             }
-            if same(in data.blob[at..end], in TARGETS_FILE) == top_first
-                && !same(in data.blob[at..end], in ROOT_FILE)
-            {
-                names.extend(in data.blob[at..end -% suffix.len()]);
-                name_ends.push(names.len());
-                docs.extend(in roles[start..stop]);
-                doc_ends.push(docs.len());
+            if !same(in data.blob[at..end], in ROOT_FILE) {
+                let stop = word(in ends, response);
+                if stop <= start || stop > roles.len() {
+                    return false;
+                }
+                if same(in data.blob[at..end], in TARGETS_FILE) == top_first {
+                    names.extend(in data.blob[at..end -% suffix.len()]);
+                    name_ends.push(names.len());
+                    docs.extend(in roles[start..stop]);
+                    doc_ends.push(docs.len());
+                }
+                start = stop;
+                response = response +% 1;
             }
             at = end +% word(in data.nums.as_slice(), slot +% META_HASH_LEN);
-            start = stop;
         }
-        if start != roles.len() || name_ends.is_empty() {
+        if response != ends.len() || start != roles.len() || name_ends.is_empty() {
             return false;
         }
         if !top_first {

@@ -118,6 +118,7 @@ struct Spec {
     wrong_scope: bool,
     hash_scope: bool,
     shadow_role: Option<&'static str>,
+    snapshot_lists_root: bool,
     extra_edges: usize,
     snapshot_length_delta: u64,
     targets_length_delta: u64,
@@ -266,6 +267,9 @@ impl Fixture {
         }
         let targets = signed(json!({"_type":"targets","spec_version":"1.0.0","version":spec.versions.targets,"expires":expiry(&spec,"targets"),
             "targets":{},"delegations":{"keys":{id.clone():delegated_key.tuf_key()},"roles":roles}}), &[active]).await;
+        if spec.snapshot_lists_root {
+            entries["root.json"] = meta(&bootstrap, 1);
+        }
         entries["targets.json"] =
             metadata_pin(&targets, spec.versions.targets, spec.targets_length_delta);
         let snapshot = signed(json!({"_type":"snapshot","spec_version":"1.0.0","version":spec.versions.snapshot,"expires":expiry(&spec,"snapshot"),
@@ -419,6 +423,28 @@ async fn network_attempt(
     }
     compare_attempts(&candidate, &attempt);
     attempt
+}
+
+#[tokio::test]
+async fn snapshot_root_entry_does_not_require_refetching_the_bootstrap() {
+    for consistent in [false, true] {
+        let fixture = Fixture::new(Spec {
+            consistent,
+            snapshot_lists_root: true,
+            ..Spec::default()
+        })
+        .await;
+        fs::remove_file(fixture.dir.path().join("metadata/1.root.json")).unwrap();
+        let update = network_attempt(&fixture, consistent, fixture.request(None))
+            .await
+            .result
+            .unwrap();
+        assert_eq!(update.bytes, fixture.payload);
+        let local = vesper_loom_tuf::network::vesper::verify_local(&fixture.request(None))
+            .result
+            .unwrap();
+        assert_eq!(local.bytes, update.bytes);
+    }
 }
 
 #[tokio::test]
