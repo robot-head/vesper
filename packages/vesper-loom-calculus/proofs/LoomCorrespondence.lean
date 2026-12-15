@@ -5556,4 +5556,77 @@ theorem checked_finish {b : L} (ok : Declarations b) (space : roomForNodes b)
 
 end
 
+section
+
+
+def runComplete (o : OtherOrders) (f : Nat) :=
+  openy (fun l => indexCode f (.build l)) (fun l => execute f (.entry l))
+    (runChecks f) (runFinish o f)
+
+theorem complete_both (o : OtherOrders) (b l v result out : L) (da : UInt64)
+    (idx : IndexRuns (.build b) l) (propagated : Runs (.entry l) v)
+    (final : Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), result))
+    (finish : Both (fun f => runFinish o f result da)
+      (fun f => «finish_snapshot$fuel» f result da) ((), out)) :
+    Both (fun f => runComplete o f b da) (fun f => «complete_snapshot$fuel» f b da) ((), out) := by
+  obtain ⟨i, index⟩ := idx
+  have closure : Both (fun f => execute f (.entry l))
+      (fun f => «propagate$fuel» f l) ((), v) := ⟨propagated.code, propagated.proof⟩
+  obtain ⟨j, rj, cj⟩ := closure.bound
+  obtain ⟨x, rx, cx⟩ := final.bound
+  obtain ⟨y, ry, cy⟩ := finish.bound
+  let k := i + j + x + y
+  refine ⟨⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · have a := (index (f + k) (by unfold k; omega)).1
+    have r := rj (f + k) (by unfold k; omega)
+    have s := rx (f + k) (by unfold k; omega)
+    have t := ry (f + k) (by unfold k; omega)
+    simp only [runComplete, openy, a, r, s, t]
+    rfl
+  · have a : «reverse_index$fuel» (m := Option) (f + k) b = some ((), l) :=
+      (index (f + k) (by unfold k; omega)).2
+    have r := cj (f + k) (by unfold k; omega)
+    have s := cx (f + k) (by unfold k; omega)
+    have t := cy (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«complete_snapshot$fuel», Bind.bind, Option.bind, a, r, s, t]
+    rfl
+
+
+-- The capacity condition is on reports produced by the preceding stages.
+-- Their existence follows from checked_reports, independently of allocation.
+def produced (b : L) (added : List Diag) :=
+  ∃ l v result, IndexRuns (.build b) l ∧ Runs (.entry l) v ∧
+    Both (fun f => runChecks f v) (fun f => «final_checks$fuel» f v) ((), result) ∧
+    result.diags.toList = b.diags.toList ++ added
+
+def reportRoom (b : L) (da : UInt64) :=
+  ∀ added, produced b added →
+    b.diags.size + added.length < UInt64.size ∧
+    allocatedIndices (b.diags.size + added.length - da.toNat)
+
+theorem checked_complete {b : L} (ok : Declarations b) (space : roomForNodes b)
+    (o : OtherOrders) (da : UInt64) (start : da.toNat ≤ b.diags.size) (room : reportRoom b da) :
+    ∃ added out s, produced b added ∧
+      (noEscalation added ↔ ∃ solution, Checked (declarationGraph b) solution) ∧
+      Both (fun f => runComplete o f b da) (fun f => «complete_snapshot$fuel» f b da) ((), out) ∧
+      exactSnapshot b out ∧ out.snaps = b.snaps.push s ∧ s.diag_at = da ∧
+      out.diags.toList.take da.toNat = b.diags.toList.take da.toNat ∧
+      (∀ c, c ∈ codes (shownDiags out s) ↔
+        c ∈ codes (b.diags.toList.drop da.toNat) ∨ c ∈ codes added) ∧
+      (s.graph = true ↔ b.diags.toList.drop da.toNat = [] ∧ added = []) ∧
+      (noEscalation (shownDiags out s) ↔ noEscalation (b.diags.toList.drop da.toNat) ∧
+        ∃ solution, Checked (declarationGraph b) solution) := by
+  obtain ⟨l, v, result, added, index, run, final, posted, decision, finish⟩ :=
+    checked_finish ok space o da start
+  have reports : produced b added := ⟨l, v, result, index, run, final, posted⟩
+  have len : result.diags.size = b.diags.size + added.length := by
+    simpa using congrArg List.length posted
+  rw [len] at finish
+  obtain ⟨fit, allocated⟩ := room added reports
+  obtain ⟨out, s, done, post⟩ := finish fit allocated
+  exact ⟨added, out, s, reports, decision, complete_both o b l v result out da index run final done, post⟩
+
+end
+
 end Vesper.LoomCorrespondence
