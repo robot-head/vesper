@@ -2,6 +2,10 @@
 // A single HTTP/3 Transport for applications that keep their own HTTP
 // client or service object. Warp owns the stream rings, packet numbers,
 // keys, recovery and flow control together until endpoint_dispose.
+pub use @vesper/warp-tls::channel::{
+    Channel, Progress, channel_listen, channel_new, channel_accept, channel_verify, channel_send,
+    channel_receive, channel_timeout, channel_deadline, channel_dispose, channel_confirm
+};
 pub use @vesper/warp-tls::{
     QuicTls, ServerSignature, server_chain_new, server_chain_add, quic_tls_client,
     quic_tls_client_with_cipher, quic_tls_server, quic_tls_server_with_chain, quic_tls_server_hello,
@@ -12,6 +16,11 @@ use @vesper/warp-tls::{
     mux_close, mux_offer, mux_open, mux_datagram, mux_handshake_done
 };
 pub use @vesper/warp-tls::params::{params_default, params_encode};
+use @vesper/warp-tls::channel::ChannelError;
+use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-tls::receive::ReceiveError;
+use @vesper/warp-tls::BufferError;
+use @vesper/warp::RecvErr;
 use @vesper/warp-tls::update::{OneRtt, close};
 use @vesper/warp-tls::params::{TransportParameterError, params_decode};
 use @vesper/warp-tls::recovery::RecoveryError;
@@ -377,4 +386,111 @@ pub fn endpoint_take(inout e: Endpoint, inout dst: ChunkSeq[u8]) -> bool {
         e.incoming = 0;
     }
     true
+}
+
+// Keep Initial/Handshake retransmission and 1-RTT confirmation on the
+// same clock. Only authenticated HANDSHAKE_DONE retires the client's
+// Handshake keys. Server keys retire at verified client Finished.
+pub fn scheduled_attach(
+    in c: Channel,
+    inout tls: QuicTls,
+    in local: Slice[u8],
+    config: EndpointConfig,
+    now_ns: u64
+) -> Endpoint eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HandshakeError],
+    Fail[TransportParameterError],
+    Fail[RecoveryError],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[WarpError]
+] {
+    let expected = if tls.server {
+        Progress::ChannelDone
+    } else {
+        Progress::AttachApplication
+    };
+    if c.progress != expected || c.path.server != tls.server || !c.installed {
+        Fail::raise(WarpError::WrongProtocol);
+    }
+    endpoint_attach(
+        inout tls,
+        in local,
+        in c.source.as_slice(),
+        in c.peer.as_slice(),
+        config,
+        now_ns
+    )
+}
+
+pub fn scheduled_send(
+    inout c: Channel,
+    inout e: Endpoint,
+    in tls: QuicTls,
+    now_ns: u64,
+    inout dst: Slice[u8]
+) -> u64 eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[HdrErr],
+    Fail[FrameErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[ChannelError]
+] {
+    let n = channel_send(inout c, in tls, now_ns, inout dst);
+    if n != 0 {
+        return n;
+    }
+    endpoint_send(inout e, now_ns, inout dst)
+}
+
+pub fn scheduled_receive(
+    inout c: Channel,
+    inout e: Endpoint,
+    inout tls: QuicTls,
+    inout datagram: Slice[u8],
+    now_ns: u64
+) eff [
+    Ffi[Crypto],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[ReceiveError],
+    Fail[FrameErr],
+    Fail[RecvErr],
+    Fail[BufferError],
+    Fail[RecoveryError],
+    Fail[WireError],
+    Fail[HandshakeError],
+    Fail[HdrErr],
+    Fail[ChannelError],
+    Fail[WarpError]
+] {
+    let at = channel_receive(inout c, inout tls, inout datagram, now_ns);
+    if at < datagram.len() {
+        endpoint_receive(inout e, inout tls, inout datagram[at..datagram.len()], now_ns);
+        if tls.phase == Phase::Confirmed && c.progress != Progress::ChannelDone {
+            channel_confirm(inout c, in tls, now_ns);
+        }
+    }
+}
+
+pub fn scheduled_deadline(in c: Channel, in e: Endpoint) -> u64 {
+    min64(channel_deadline(in c), endpoint_deadline(in e))
+}
+
+pub fn scheduled_timeout(
+    inout c: Channel,
+    inout e: Endpoint,
+    now_ns: u64
+) -> TimeoutOut eff [Fail[RecoveryError]] {
+    if channel_deadline(in c) < endpoint_deadline(in e) {
+        return channel_timeout(inout c, now_ns);
+    }
+    endpoint_timeout(inout e, now_ns)
 }

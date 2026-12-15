@@ -1,10 +1,12 @@
 //! Vesper Warp transport for the existing HTTP/3 client and server.
 //!
-//! Use [`binding`] for the TLS handshake over QUIC CRYPTO streams.
+//! Use [`ScheduledTransport::from_channel`] with a [`binding::Channel`]
+//! to retain the handshake packet scheduler through confirmation.
+//! If another transport supplies the TLS messages, use [`binding`] directly.
 //! After the client emits Finished or the server verifies it, pass the
 //! handshake and exact local parameters to [`VesperTransport::attach`].
-//! Feed protected 1-RTT packets to [`VesperTransport::receive`], drain
-//! [`VesperTransport::send`] and service the endpoint's monotonic timer.
+//! Feed protected 1-RTT packets to [`ScheduledTransport::receive`], drain
+//! [`ScheduledTransport::send`] and service the endpoint's monotonic timer.
 //! Once ready, pass the transport to the normal client or Prism service.
 
 use crate::error::Code;
@@ -35,7 +37,8 @@ fn map(error: Error) -> TransportError {
 }
 
 /// Keeps the committed handshake and packet number space paired.
-pub struct VesperTransport {
+pub struct VesperTransport<S = ()> {
+    schedule: S,
     tls: QuicTls,
     state: binding::Endpoint,
 }
@@ -52,11 +55,11 @@ impl VesperTransport {
         let state =
             binding::endpoint_attach(&mut tls, local, source_cid, destination_cid, config, now_ns)
                 .inspect_err(|_| binding::quic_tls_close(&mut tls))?;
-        Ok(Self { tls, state })
-    }
-
-    pub fn ready(&self) -> bool {
-        binding::endpoint_ready(&self.state)
+        Ok(Self {
+            tls,
+            state,
+            schedule: (),
+        })
     }
 
     pub fn receive(&mut self, packet: &mut [u8], now_ns: u64) -> Result<(), EndpointReceiveError> {
@@ -76,14 +79,89 @@ impl VesperTransport {
     }
 }
 
-impl Drop for VesperTransport {
+/// A Vesper handshake scheduler retained during 1-RTT confirmation.
+pub struct Schedule(binding::Channel);
+
+impl Drop for Schedule {
+    fn drop(&mut self) {
+        binding::channel_dispose(&mut self.0);
+    }
+}
+
+/// Owns the handshake scheduler as well as the established transport.
+/// Use this path when Warp carries Initial and Handshake CRYPTO packets.
+pub type ScheduledTransport = VesperTransport<Schedule>;
+
+impl ScheduledTransport {
+    pub fn from_channel(
+        mut tls: QuicTls,
+        channel: binding::Channel,
+        local: &[u8],
+        config: &EndpointConfig,
+        now_ns: u64,
+    ) -> Result<Self, binding::ScheduledAttachError> {
+        let schedule = Schedule(channel);
+        let state = binding::scheduled_attach(&schedule.0, &mut tls, local, config, now_ns)
+            .inspect_err(|_| binding::quic_tls_close(&mut tls))?;
+        Ok(Self {
+            tls,
+            state,
+            schedule,
+        })
+    }
+
+    pub fn receive(
+        &mut self,
+        datagram: &mut [u8],
+        now_ns: u64,
+    ) -> Result<(), binding::ScheduledReceiveError> {
+        binding::scheduled_receive(
+            &mut self.schedule.0,
+            &mut self.state,
+            &mut self.tls,
+            datagram,
+            now_ns,
+        )
+    }
+
+    pub fn send(
+        &mut self,
+        now_ns: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, binding::ScheduledSendError> {
+        binding::scheduled_send(
+            &mut self.schedule.0,
+            &mut self.state,
+            &self.tls,
+            now_ns,
+            dst,
+        )
+        .map(|n| n as usize)
+    }
+
+    pub fn deadline(&self) -> u64 {
+        binding::scheduled_deadline(&self.schedule.0, &self.state)
+    }
+
+    pub fn timeout(&mut self, now_ns: u64) -> Result<Timeout, RecoveryError> {
+        binding::scheduled_timeout(&mut self.schedule.0, &mut self.state, now_ns)
+    }
+}
+
+impl<S> VesperTransport<S> {
+    pub fn ready(&self) -> bool {
+        binding::endpoint_ready(&self.state)
+    }
+}
+
+impl<S> Drop for VesperTransport<S> {
     fn drop(&mut self) {
         binding::endpoint_dispose(&mut self.state);
         binding::quic_tls_close(&mut self.tls);
     }
 }
 
-impl Transport for VesperTransport {
+impl<S> Transport for VesperTransport<S> {
     fn open_uni(&mut self) -> Result<u64, TransportError> {
         binding::endpoint_open(&mut self.state, true).map_err(map)
     }
