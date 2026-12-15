@@ -657,7 +657,9 @@ mod uffd {
     }
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
-    use super::uffd_port::{Mapping, mmap};
+    use super::uffd_port::Mapping;
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::mmap;
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     #[derive(Clone, Copy)]
     enum Mapping {
@@ -1517,6 +1519,85 @@ mod uffd {
         );
     }
 
+    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::SharedWriter;
+    #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+    use RustWriter as SharedWriter;
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    struct RustWriter {
+        base: usize,
+        len: usize,
+    }
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    impl RustWriter {
+        fn new(file: &std::fs::File, len: usize) -> Result<Self, UffdError> {
+            let base = rust_mmap(len, Mapping::SharedWriter, file.as_raw_fd())?;
+            Ok(Self { base, len })
+        }
+
+        fn write_page(&mut self, index: usize, page: &[u8; PAGE_BYTES]) -> Result<(), UffdError> {
+            if index >= self.len / PAGE_BYTES {
+                return Err(UffdError::InvalidRegion);
+            }
+            // SAFETY: the entire page lies in this exclusive mapping of
+            // len bytes. The caller provides a separate source buffer.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    page.as_ptr(),
+                    (self.base + index * PAGE_BYTES) as *mut u8,
+                    PAGE_BYTES,
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
+    impl Drop for RustWriter {
+        fn drop(&mut self) {
+            // SAFETY: unmaps exactly the mapping made in new.
+            unsafe { libc::munmap(self.base as *mut libc::c_void, self.len) };
+        }
+    }
+
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn mapped_snapshot_respects_page_bounds_and_releases_before_sealing() {
+        // Use ordinary shmem here so even hosts with an empty huge-page
+        // pool execute both shared writers and compare every byte.
+        const PAGES: usize = 3;
+        let len = PAGES * PAGE_BYTES;
+        let file = allocate_snapshot(len as u64, false).unwrap();
+        let reference = rust_uffd::allocate_snapshot(len as u64, false).unwrap();
+        {
+            let mut writer = SharedWriter::new(&file, len).unwrap();
+            let mut other = RustWriter::new(&reference, len).unwrap();
+            let page = [0xa7; PAGE_BYTES];
+            for index in [PAGES - 1, 0, PAGES, usize::MAX] {
+                let result = writer.write_page(index, &page);
+                assert_eq!(result, other.write_page(index, &page));
+                assert_eq!(result.is_ok(), index < PAGES);
+            }
+            let error = seal_snapshot(file.as_raw_fd()).unwrap_err();
+            assert_eq!(
+                error,
+                rust_uffd::seal_snapshot(reference.as_raw_fd()).unwrap_err()
+            );
+        }
+        seal_snapshot(file.as_raw_fd()).unwrap();
+        rust_uffd::seal_snapshot(reference.as_raw_fd()).unwrap();
+        let mut actual = [0; PAGE_BYTES];
+        let mut expected = [0; PAGE_BYTES];
+        for index in 0..PAGES {
+            snapshot_read_page(&file, index, &mut actual).unwrap();
+            rust_uffd::snapshot_read_page(&reference, index, &mut expected).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(actual, [if index == 1 { 0 } else { 0xa7 }; PAGE_BYTES]);
+        }
+    }
+
     /// A memfd holding a frozen snapshot, sealed against writes, growth and
     /// shrinking (and against further sealing). Many [`MinorRegion`]s map it
     /// `MAP_PRIVATE` and share its page-cache pages until they write.
@@ -1582,46 +1663,26 @@ mod uffd {
             let len = (pages * PAGE_BYTES) as u64;
             let file = allocate_snapshot(len, huge)?;
             let mut page = Box::new([0u8; PAGE_BYTES]);
-            if huge {
-                // hugetlbfs has no write(2): fill through a shared mapping,
-                // unmapped again before sealing (F_SEAL_WRITE needs no
-                // writable shared mapping to exist).
-                let base = mmap(len as usize, Mapping::SharedWriter, file.as_raw_fd())?;
-                struct Unmap(usize, usize);
-                impl Drop for Unmap {
-                    fn drop(&mut self) {
-                        // SAFETY: unmaps exactly the mapping made above.
-                        unsafe { libc::munmap(self.0 as *mut libc::c_void, self.1) };
-                    }
-                }
-                let _unmap = Unmap(base, len as usize);
-                for index in 0..pages {
-                    page.fill(0);
-                    let nonzero = fill(index, &mut page)
-                        .map_err(|error| UffdError::Source { index, error })?;
-                    if nonzero {
-                        // SAFETY: `base + index * PAGE_BYTES .. + PAGE_BYTES`
-                        // lies in the live shared mapping of `len` bytes, which
-                        // nothing else accesses; `page` is a distinct buffer.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                page.as_ptr(),
-                                (base + index * PAGE_BYTES) as *mut u8,
-                                PAGE_BYTES,
-                            );
-                        }
-                    }
-                }
+            // hugetlbfs has no write(2). Its writable mapping must
+            // be released on every exit and before applying F_SEAL_WRITE.
+            let mut writer = if huge {
+                Some(SharedWriter::new(&file, len as usize)?)
             } else {
-                for index in 0..pages {
-                    page.fill(0);
-                    let nonzero = fill(index, &mut page)
-                        .map_err(|error| UffdError::Source { index, error })?;
-                    if nonzero {
+                None
+            };
+            for index in 0..pages {
+                page.fill(0);
+                let nonzero =
+                    fill(index, &mut page).map_err(|error| UffdError::Source { index, error })?;
+                if nonzero {
+                    if let Some(mapping) = &mut writer {
+                        mapping.write_page(index, &page)?;
+                    } else {
                         snapshot_write_page(&file, index, &page)?;
                     }
                 }
             }
+            drop(writer);
             seal_snapshot(file.as_raw_fd())?;
             Ok(Self { file, pages, huge })
         }
@@ -1668,12 +1729,8 @@ mod uffd {
         }
         /// Attempts a writable shared mapping; returns the errno (`EPERM`).
         pub fn try_map_shared_writable(&self) -> Option<i32> {
-            match mmap(PAGE_BYTES, Mapping::SharedWriter, self.file.as_raw_fd()) {
-                Ok(base) => {
-                    // SAFETY: unmaps the page we just mapped.
-                    unsafe { libc::munmap(base as *mut libc::c_void, PAGE_BYTES) };
-                    None
-                }
+            match SharedWriter::new(&self.file, PAGE_BYTES) {
+                Ok(_) => None,
                 Err(UffdError::Os { errno, .. }) => Some(errno),
                 Err(_) => Some(0),
             }

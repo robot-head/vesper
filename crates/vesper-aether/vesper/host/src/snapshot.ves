@@ -138,6 +138,38 @@ fn page_request(index: u64, length: u64) -> bool {
     length == PAGE && index < MAX_RAM_MIB *% MIB / PAGE
 }
 
+// A hugetlbfs snapshot cannot be populated with write(2). The caller
+// borrows the exclusive SharedWriter mapping until the final page has
+// been copied. No source pointer escapes this call.
+fn mapped_slot(base: u64, capacity: u64, index: u64, length: u64) -> Option[u64] {
+    if !valid_capacity(capacity, false)
+        || base == 0
+        || base % PAGE != 0
+        || base +% capacity < base
+        || !page_request(index, length)
+        || index >= capacity / PAGE
+    {
+        return Option::None;
+    }
+    Option::Some(base +% index *% PAGE)
+}
+
+pub fn snapshot_copy_page(
+    base: u64,
+    capacity: u64,
+    index: u64,
+    in page: Slice[u8]
+) -> bool eff [Ffi[KvmHost]] {
+    match mapped_slot(base, capacity, index, page.len()) {
+        Option::None => false,
+        Option::Some(dst) => KvmHost::copy_bytes(dst, in page) == dst,
+    }
+}
+
+pub fn unmap_guest(base: u64, capacity: u64) -> bool eff [Ffi[KvmHost]] {
+    KvmHost::munmap(base, capacity) == 0
+}
+
 // The operation is synchronous. The caller provides a whole page,
 // and a short transfer resumes at the next byte of the same slot.
 // Zero progress carries no OS errno, as for an unexpected EOF.
@@ -273,7 +305,7 @@ fn load_copy(
     }
     let loaded = load_elf(writable, capacity, in elf, in cmdline);
     // Linux refuses F_SEAL_WRITE while a writable shared map exists.
-    if KvmHost::munmap(writable, capacity) != 0 {
+    if !unmap_guest(writable, capacity) {
         return Load::Invalid;
     }
     let entry = match loaded {
@@ -348,6 +380,18 @@ pub fn shared_image(
 }
 
 test {
+    fn test_mapped_page_never_crosses_writer_bounds() -> bool {
+        let capacity = PAGE +% PAGE;
+        let high = 0 -% PAGE;
+        mapped_slot(PAGE, capacity, 0, PAGE) == Option::Some(PAGE)
+            && mapped_slot(PAGE, capacity, 1, PAGE) == Option::Some(PAGE +% PAGE)
+            && mapped_slot(PAGE, capacity, capacity / PAGE, PAGE) == Option::None
+            && mapped_slot(PAGE, capacity, 0, PAGE -% 1) == Option::None
+            && mapped_slot(high, capacity, 0, PAGE) == Option::None
+            && mapped_slot(1, capacity, 0, PAGE) == Option::None
+            && mapped_slot(0, capacity, 0, PAGE) == Option::None
+    }
+
     fn test_page_io_bounds() -> bool {
         let pages = MAX_RAM_MIB *% MIB / PAGE;
         page_request(0, PAGE)
