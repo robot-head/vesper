@@ -1384,21 +1384,7 @@ fn emit_lean_format(source: &str, format: &str) -> Output {
 }
 
 fn run_fixture_cli(f: &Fixture, args: &[&str]) -> Output {
-    const COMPOSED_CLI: &str = "VESPER_CLI_WASM";
-    const WASMTIME: &str = "WASMTIME_BIN";
-    const EXPLAIN_DECLINES: &str = "VESPER_DECLINE_WHY";
-    let mut cmd = if let Some(component) = std::env::var_os(COMPOSED_CLI) {
-        let mut cmd = Command::new(
-            std::env::var_os(WASMTIME).expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
-        );
-        cmd.args(["run", "--env", EXPLAIN_DECLINES, "--dir"])
-            .arg(&f.root)
-            .arg(component);
-        cmd
-    } else {
-        support::vesper()
-    };
-    run(cmd.env(EXPLAIN_DECLINES, "1").args(args).arg(&f.source))
+    run(support::fixture_command(&f.root).args(args).arg(&f.source))
 }
 
 #[test]
