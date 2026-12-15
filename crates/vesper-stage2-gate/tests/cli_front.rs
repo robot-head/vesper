@@ -4127,7 +4127,8 @@ edition = "2026"
         let end = start + "x == x".len();
         std::fs::write(dir.join("src/lib.ves"), source).unwrap();
         let report = lint(&dir, "src/lib.ves");
-        assert!(report.contains("typed package catalog only"));
+        assert!(report.contains("\"skipped\": []"), "{report}");
+        assert!(report.contains("\"unavailable\": []"), "{report}");
         assert!(report.contains("L0601"));
         assert!(report.contains(&format!("\"start\": {start}")));
         assert!(report.contains(&format!("\"end\": {end}")));
@@ -4144,8 +4145,34 @@ edition = "2026"
         )
         .unwrap();
         let backend = lint(&dir, "src/enc.ves");
-        assert!(backend.contains("typed package catalog only"), "{backend}");
-        assert!(backend.contains("\"detail\":"), "{backend}");
+        assert!(backend.contains("\"skipped\": []"), "{backend}");
+        assert!(backend.contains("\"unavailable\": []"), "{backend}");
+        assert!(backend.contains("L0101"), "{backend}");
+
+        // Generic methods still fall outside the lint facts surface. A
+        // successful catalog must retain the original decline in both places.
+        let catalog = fresh("typed-catalog");
+        std::fs::create_dir_all(catalog.join("src")).unwrap();
+        std::fs::copy(dir.join("Loom.toml"), catalog.join("Loom.toml")).unwrap();
+        std::fs::write(
+            catalog.join("src/lib.ves"),
+            "pub fn number() -> i64 { 1 }\npub fn unrelated(y: i64) -> bool { y == y }\n\
+             pub struct Holder { value: i64 }\nimpl Holder {\n\
+             pub fn identity[T](sink x: T) -> T { x }\n}\n",
+        )
+        .unwrap();
+        let partial = lint(&catalog, "src/lib.ves");
+        assert!(partial.contains("L0601"), "{partial}");
+        for field in ["reason", "detail"] {
+            let prefix = format!("\"{field}\": \"lint: typed package catalog only");
+            assert!(
+                partial.lines().any(|line| {
+                    line.contains(&prefix)
+                        && line.contains(" / lint fact extraction declined (code 1)")
+                }),
+                "{partial}"
+            );
+        }
     });
 }
 
