@@ -166,7 +166,10 @@ directly through their generated native bindings.
   Once SETTINGS are acknowledged, `call_start` opens the stream.
   `call_send` queues a protobuf message, and `call_next` and `call_status`
   expose received messages and OTAP acknowledgements. The implementation
-  negotiates a zero HPACK dynamic table and defaults to identity.
+  defaults to a zero HPACK table and identity compression.
+  `call_dynamic(max_message, server)` opts either peer into the default
+  4 KiB receive table across calls. Outgoing headers still use zero
+  capacity. The two directions keep independent compression state.
   Until the peer acknowledges SETTINGS, the server accepts references
   to the initial 4 KiB dynamic table. Each OTAP batch stream has a
   separate context. Create one with `batch_headers_new` and call
