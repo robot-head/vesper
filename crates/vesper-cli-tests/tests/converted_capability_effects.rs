@@ -91,10 +91,145 @@ fn main() -> u64 {
     );
 }
 
+/// The executable builder must pass the product address through both
+/// continuation entries, including the final return pattern.
+#[test]
+fn product_handler_state_follows_each_resumption() {
+    const SOURCE: &str = r#"copy struct Pair {
+    left: u64,
+    right: u64
+}
+
+linear effect Tick {
+    fn step(delta: u64) -> u64;
+}
+
+fn take(delta: u64) -> u64 eff [Tick] {
+    Tick::step(delta)
+}
+
+pub fn main() -> u64 {
+    let pair = Pair { left: 7, right: 13 };
+    handle Tick state s = pair in {
+        let a = take(2);
+        let b = take(3);
+        if a == 9 && b == 16 { 0 } else { 1 }
+    } with {
+        return (v, s) => if s.left == 7 && s.right == 13 { v } else { 2 },
+        step(delta, s, k) => k(s.left +% delta, Pair { left: s.right, right: s.left }),
+    }
+}
+"#;
+    let temp = Temp::package(SOURCE);
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let exe = temp
+            .0
+            .join("handler")
+            .with_extension(std::env::consts::EXE_EXTENSION);
+        let build = support::vesper()
+            .arg("build")
+            .arg(&temp.0)
+            .args(flags)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "handler state {flags:?}: {run:?}");
+    }
+}
+
+// Exercise the package export path independently of the IR evaluator.
+// Encode both arguments so reversing the return bindings is observable.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn checked_byte_allocator_links_as_a_native_export() {
+    const TARGET: &str = "x86_64-unknown-linux-gnu";
+    const SOURCE: &str = r#"linear effect Heap { fn allocate(size: u64) -> u64; }
+
+pub fn allocate_once() -> u64 {
+    handle h: Heap state cursor = 8u64 in {
+        h.allocate(4u64)
+    } with {
+        return (x, s) => x *% 100u64 +% s,
+        allocate(n, p, k) => if p +% n <= 12u64 { k(p, p +% n) } else { k(p, p) },
+    }
+}
+"#;
+    const DRIVER: &str = r#"#include <stdint.h>
+extern uint64_t vesper_selected_allocate_once(void);
+int main(void) {
+    const uint64_t expected = 812;
+    return vesper_selected_allocate_once() != expected;
+}
+"#;
+    let temp = Temp::package(SOURCE);
+    let mut compiler = if let Some(cli) = std::env::var_os("VESPER_CLI_WASM") {
+        let mut cmd = std::process::Command::new(
+            std::env::var_os("WASMTIME_BIN").expect("set WASMTIME_BIN with VESPER_CLI_WASM"),
+        );
+        cmd.args(["run", "--dir"]).arg(&temp.0).arg(cli);
+        cmd
+    } else {
+        support::vesper()
+    };
+    let object = temp.0.join("selected.o");
+    let build = compiler
+        .args([
+            "build",
+            "--lib",
+            "--target",
+            TARGET,
+            "--lib-name",
+            "selected",
+        ])
+        .arg(&temp.0)
+        .arg("-o")
+        .arg(&object)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let driver = temp.0.join("driver.c");
+    let exe = temp.0.join("driver");
+    fs::write(&driver, DRIVER).unwrap();
+    let link = std::process::Command::new("cc")
+        .arg(driver)
+        .arg(object)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    let run = std::process::Command::new(exe).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+}
+
 /// A scratch directory holding one program.
 struct Temp(PathBuf);
 
 impl Temp {
+    fn package(source: &str) -> Self {
+        let temp = Self::new(source);
+        fs::create_dir(temp.0.join("src")).unwrap();
+        fs::rename(temp.source(), temp.0.join("src/lib.ves")).unwrap();
+        fs::write(
+            temp.0.join("Loom.toml"),
+            r#"[package]
+name = "@test/handler"
+version = "0.1.0"
+edition = "2026"
+"#,
+        )
+        .unwrap();
+        temp
+    }
+
     fn new(source: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "vesper-capability-effects-{}-{}",

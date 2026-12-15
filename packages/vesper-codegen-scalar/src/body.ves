@@ -47,7 +47,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-layout::{L_ENUM, L_PRODUCT, layout_of};
 use @vesper/codegen-aggregates::{AT_ENTRY, contains_box, short_name, type_needs_drop};
-use @vesper/codegen-calls::instances::{contains_function};
+use @vesper/codegen-calls::instances::{Syms, contains_function, handler_inline_row, syms_new};
 use @vesper/place-ir::{FnRow, InstRow, Program};
 use @vesper/place-ir::codes::{Lit, Op, Pat, PoolKind, Tag, Term};
 use super::{
@@ -2040,7 +2040,7 @@ impl Gen {
     // represented by a pointer to its frame storage, just like a handler
     // result. Keep owning data, captured function values and borrows out
     // of this path: they need an independent lifetime or a specialized tag.
-    fn body_inline_type(inout self, t: u32) -> bool {
+    pub fn body_inline_type(inout self, t: u32) -> bool {
         if self.body_scalar_type(t) {
             return true;
         }
@@ -2248,7 +2248,25 @@ impl Gen {
         let result_def = default_type(inout self.ctx.types, ch.result);
         let returns_function = self.ctx.types.node(result_def).kind == TyKind::Fn;
         if !returns_function && !self.body_inline_type(ch.result) {
-            return false;
+            // A nested handled graph plans its own drop slots and moves
+            // the result into caller storage. Require a lexical handler
+            // for every ordinary effect before passing an owning product.
+            let syms = syms_new(inout self.ctx.names);
+            let effects = function_effects(in self.program, in self.ctx, f);
+            if !handler_inline_row(in self.ctx.types, in self.ctx.names, syms, effects)
+                || self.body_lane(result_def) != LANE_PRODUCT
+                || self.body_is_slice(result_def)
+                || contains_function(inout self.ctx.types, in self.ctx.world, result_def)
+            {
+                return false;
+            }
+            let row = self.ctx.types.row(effects);
+            for k in 0..widen_u64(row.n) {
+                let effect = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+                if effect.name != syms.fail && !self.effect_in_scope(effect.name) {
+                    return false;
+                }
+            }
         }
         let mut has_function = returns_function;
         let worker = worker_loop_name(in self.ctx.names, f.name);
@@ -6409,6 +6427,7 @@ impl Gen {
                 && kind != INST_FAIL_CALL
                 && kind != INST_INOUT_CALL
                 && kind != INST_INLINE_CALL
+                && kind != INST_HANDLE_EFFECT
                 && kind != INST_PERFORM
                 && kind != INST_SESSION_PARK
                 && kind != INST_RESUME
@@ -11063,10 +11082,8 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
-// Whether function `f`'s row is `native::inline_fail_row`'s: an unlabeled
-// `Fail[E]` beside a capability effect that takes an argument. Read from
-// the row alone, so that marking every function interns no type.
-fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool {
+// Read the effect row from the graph header without interning a type.
+fn function_effects(in program: Program, in ctx: Ctx, f: FnRow) -> u32 {
     let mut i = f.ha;
     let np = program.op(i);
     i = inc(i);
@@ -11077,7 +11094,15 @@ fn inline_fail_row(in program: Program, in ctx: Ctx, ops: Ops, f: FnRow) -> bool
         i = add(i, 3);
     }
     let effects = n32(program.op(inc(i)));
-    let row = ctx.types.row(ctx.types.node(effects).r2);
+    ctx.types.node(effects).r2
+}
+
+fn inline_effect_row(in program: Program, in ctx: Ctx, ops: Ops, syms: Syms, f: FnRow) -> bool {
+    let effects = function_effects(in program, in ctx, f);
+    if handler_inline_row(in ctx.types, in ctx.names, syms, effects) {
+        return true;
+    }
+    let row = ctx.types.row(effects);
     if row.tail != 0 {
         return false;
     }
@@ -11163,9 +11188,10 @@ pub fn fn_rows(in program: Program) -> ChunkSeq[u64] {
 // (`nested_entries_of`).
 pub fn inline_rows(in program: Program, inout ctx: Ctx, ops: Ops) -> ChunkSeq[u64] {
     let mut rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let syms = syms_new(inout ctx.names);
     for fi in 0..program.fn_count() {
         let f = program.function(fi);
-        if inline_fail_row(in program, in ctx, ops, f)
+        if inline_effect_row(in program, in ctx, ops, syms, f)
             || inline_function_param(in program, inout ctx, f)
         {
             grow_set(inout rows, widen_u64(f.name), inc(fi));
