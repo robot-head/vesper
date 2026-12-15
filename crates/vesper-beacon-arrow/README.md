@@ -196,8 +196,13 @@ directly through their generated native bindings.
   status. A closed queue sends an unavailable status.
   For the server, create a peer with `call_listen` after negotiating TLS
   with ALPN `h2`. Drain its settings, feed client bytes, and read `route`
-  after request headers have been validated. Use `call_next` for each
-  request message. Start a reply with `call_reply`, queue response messages
+  after request headers have been validated. `call_service` distinguishes
+  the three OTAP and three OTLP routes from unknown services. Use `call_next`
+  for each request message. For unary OTLP, decode exactly one request and
+  pass the sink reservation result to `call_unary` after the stream ends.
+  Retry on `WAIT_ADMISSION`. A closed or timed-out sink queues terminal
+  trailers. On admission drain the empty response and call `call_finish`
+  with `OK`. For streaming replies use `call_reply`, queue response messages
   with `call_send` and `last = false`, then send trailers with `call_finish`.
   If the latter returns `WAIT_CREDIT`, drain pending frames and process
   window updates before trying again. The first request can arrive before
