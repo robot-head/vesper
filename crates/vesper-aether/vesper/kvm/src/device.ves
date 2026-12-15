@@ -1,8 +1,12 @@
 // KVM_EXIT_MMIO overlays the exit union at byte 32 of struct kvm_run.
 // The vCPU is stopped until the next KVM_RUN, when KVM consumes read data.
+use super::tx::{valid_layout, transmit};
+use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-mmio::{
     MmioState, mmio_state_new, mmio_read, mmio_write, MMIO_WINDOW_BYTES, MMIO_VIRTIO_F_VERSION_1,
-    MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET, MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF
+    MMIO_KIND_MASK, MMIO_PAYLOAD_SHIFT, MMIO_OK, MMIO_DO_RESET, MMIO_DO_ACTIVATE, MMIO_DO_READY_OFF,
+    MMIO_DO_READY_ON, MMIO_DO_NOTIFY, mmio_queue, mmio_queue_set_ready, mmio_run_check,
+    mmio_run_done
 };
 
 pub const EXIT_MMIO: u32 = 6;
@@ -13,6 +17,14 @@ const QUEUE_BYTES: u64 = 2;
 const QUEUES: u64 = 2;
 const WORD_BYTES: u64 = 4;
 const NO_CONFIG: u64 = 0;
+const CONSOLE_TX: u32 = 1;
+
+pub struct Console {
+    bus: MmioState,
+    cursor: u64,
+    base: u64,
+    capacity: u64,
+}
 
 enum Access: _ {
     Address = 32,
@@ -22,12 +34,12 @@ enum Access: _ {
     Bytes = 53,
 }
 
-pub fn console_new() -> MmioState {
+pub fn console_new(base: u64, capacity: u64) -> Console {
     let mut sizes = ChunkSeq::new[u8]();
     sizes.resize(QUEUES *% QUEUE_BYTES, 0);
     sizes.try_write_u16_le(0, QUEUE_SIZE);
     sizes.try_write_u16_le(QUEUE_BYTES, QUEUE_SIZE);
-    mmio_state_new(VIRTIO_CONSOLE, in sizes.as_slice())
+    Console { bus: mmio_state_new(VIRTIO_CONSOLE, in sizes.as_slice()), cursor: 0, base, capacity }
 }
 
 fn valid_mmio(address: u64, width: u64, write: u64) -> bool {
@@ -38,7 +50,46 @@ fn valid_mmio(address: u64, width: u64, write: u64) -> bool {
         && (address & (WORD_BYTES -% 1)) == 0
 }
 
-pub fn mmio_exit(inout console: MmioState, area: u64, length: u64) -> bool eff [Ffi[KvmHost]] {
+fn notify(
+    inout console: Console,
+    index: u32,
+    inout output: ChunkSeq[u8]
+) -> bool eff [Ffi[KvmHost]] {
+    if mmio_run_check(in console.bus, index) != MMIO_OK {
+        return false;
+    }
+    if index != CONSOLE_TX {
+        // No host input. Leave posted receive buffers pending.
+        return true;
+    }
+    let queue = mmio_queue(in console.bus, index);
+    match transmit(console.base, console.capacity, queue, console.cursor, inout output) {
+        Option::Some((count, interrupt)) => {
+            console.cursor = (console.cursor +% count) & VQ_INDEX_MASK;
+            mmio_run_done(
+                inout console.bus,
+                count,
+                false,
+                count,
+                if interrupt { 1 } else { 0 },
+                false,
+                false
+            );
+            true
+        },
+        Option::None => {
+            mmio_run_done(inout console.bus, 0, true, 0, 0, false, false);
+            false
+        },
+    }
+}
+
+pub fn mmio_exit(
+    inout console: Console,
+    area: u64,
+    length: u64,
+    inout output: ChunkSeq[u8]
+) -> bool eff [Ffi[KvmHost]] {
     if length < Access::Bytes {
         return false;
     }
@@ -53,7 +104,7 @@ pub fn mmio_exit(inout console: MmioState, area: u64, length: u64) -> bool eff [
     }
     let offset = address -% CONSOLE_GPA;
     if write == 0 {
-        let result = mmio_read(in console, offset, width, MMIO_VIRTIO_F_VERSION_1, NO_CONFIG);
+        let result = mmio_read(in console.bus, offset, width, MMIO_VIRTIO_F_VERSION_1, NO_CONFIG);
         if (result & MMIO_KIND_MASK) != MMIO_OK {
             return false;
         }
@@ -64,7 +115,7 @@ pub fn mmio_exit(inout console: MmioState, area: u64, length: u64) -> bool eff [
     let mut value: u64 = 0;
     let _ = KvmHost::load(inout value, area +% Access::Data, WORD_BYTES);
     let result = mmio_write(
-        inout console,
+        inout console.bus,
         offset,
         width,
         wrapping_u32(value),
@@ -72,8 +123,21 @@ pub fn mmio_exit(inout console: MmioState, area: u64, length: u64) -> bool eff [
         NO_CONFIG
     );
     let action = result & MMIO_KIND_MASK;
-    // Queue readiness requires a validated ring and notifications require
-    // a live device. Never report completion for either without one.
+    let index = wrapping_u32(wrapping_shr_u64(result, MMIO_PAYLOAD_SHIFT));
+    if action == MMIO_DO_READY_ON {
+        let queue = mmio_queue(in console.bus, index);
+        if !valid_layout(queue, console.capacity) {
+            return false;
+        }
+        mmio_queue_set_ready(inout console.bus, index);
+        return true;
+    }
+    if action == MMIO_DO_NOTIFY {
+        return notify(inout console, wrapping_u32(value), inout output);
+    }
+    if action == MMIO_DO_RESET || (action == MMIO_DO_READY_OFF && index == CONSOLE_TX) {
+        console.cursor = 0;
+    }
     action == MMIO_OK
         || action == MMIO_DO_RESET
         || action == MMIO_DO_ACTIVATE

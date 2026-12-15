@@ -1,0 +1,221 @@
+// Single-vCPU polling console. KVM has stopped this vCPU, so guest RAM
+// stays stable throughout validation, payload copy and used publication.
+use @vesper/aether-mmio::MmioQueue;
+use @vesper/aether-virtqueue::{
+    vq_split_walk, VQ_HEADER, VQ_BUFFER_WORDS, VQ_DESCRIPTOR_BYTES, VQ_INDEX_MASK
+};
+
+pub const MAX_CONSOLE_BYTES: u64 = 1048576;
+const AVAIL_STRIDE: u64 = 2;
+const USED_STRIDE: u64 = 8;
+const RING_HEADER: u64 = 4;
+const RING_INDEX: u64 = 2;
+const EVENT_BYTES: u64 = 2;
+const DRIVER_ALIGN: u64 = 2;
+const DEVICE_ALIGN: u64 = 4;
+const AVAIL_NO_INTERRUPT: u16 = 1;
+const WALK_EMPTY: u64 = 0;
+const WALK_CHAIN: u64 = 2;
+const NO_HINT: u64 = 0;
+const DIRECT_ONLY: u64 = 0;
+const REGION_WORDS: u64 = 3;
+
+enum Capture: _ {
+    Head = 0,
+    Buffers = 2,
+    Writable = 4,
+    Indices = 6,
+}
+
+fn area_valid(base: u64, length: u64, align: u64, limit: u64) -> bool {
+    (base & (align -% 1)) == 0 && base <= limit && length <= limit -% base
+}
+
+fn separate(a: u64, na: u64, b: u64, nb: u64) -> bool {
+    a +% na <= b || b +% nb <= a
+}
+
+fn available_bytes(n: u64) -> u64 {
+    RING_HEADER +% n *% AVAIL_STRIDE +% EVENT_BYTES
+}
+
+// RingLayout::validate plus disjoint areas. Reserve both event fields
+// even though the console does not negotiate EVENT_IDX.
+pub fn valid_layout(q: MmioQueue, capacity: u64) -> bool {
+    let n = widen_u64(q.num);
+    let descriptors = n *% VQ_DESCRIPTOR_BYTES;
+    let available = available_bytes(n);
+    let used = RING_HEADER +% n *% USED_STRIDE +% EVENT_BYTES;
+    n != 0
+        && q.num <= q.max
+        && (n & (n -% 1)) == 0
+        && area_valid(q.desc, descriptors, VQ_DESCRIPTOR_BYTES, capacity)
+        && area_valid(q.driver, available, DRIVER_ALIGN, capacity)
+        && area_valid(q.device, used, DEVICE_ALIGN, capacity)
+        && separate(q.desc, descriptors, q.driver, available)
+        && separate(q.desc, descriptors, q.device, used)
+        && separate(q.driver, available, q.device, used)
+}
+
+fn read_chain(
+    base: u64,
+    capacity: u64,
+    n: u64,
+    in capture: Slice[u64],
+    inout busy: Slice[u8],
+    inout bytes: ChunkSeq[u8]
+) -> bool eff [Ffi[KvmHost]] {
+    if capture.try_get(Capture::Writable) != Option::Some(0) {
+        return false;
+    }
+    let buffers = capture.try_get(Capture::Buffers).unwrap_or(0);
+    let count = capture.try_get(Capture::Indices).unwrap_or(0);
+    if count == 0 || count > n || count != buffers {
+        return false;
+    }
+    let indices = VQ_HEADER +% n *% VQ_BUFFER_WORDS;
+    for i in 0..count {
+        let index = capture.try_get(indices +% i).unwrap_or(n);
+        if index >= n {
+            return false;
+        }
+        busy.try_set(n +% index, 1);
+        let row = VQ_HEADER +% i *% VQ_BUFFER_WORDS;
+        let gpa = capture.try_get(row).unwrap_or(capacity);
+        let size = capture.try_get(row +% 1).unwrap_or(0);
+        let at = bytes.len();
+        if gpa >= capacity
+            || size == 0
+            || size > capacity -% gpa
+            || size > MAX_CONSOLE_BYTES -% at
+        {
+            return false;
+        }
+        bytes.resize(at +% size, 0);
+        KvmHost::bcopy(base +% gpa, inout bytes[at..at +% size]);
+    }
+    true
+}
+
+// Store the used ID with zero bytes written to each guest buffer. The
+// used index is written last, after the whole notification has succeeded.
+fn publish(base: u64, n: u64, cursor: u64, in ids: Slice[u64]) eff [Ffi[KvmHost]] {
+    for i in 0..ids.len() {
+        let slot = (cursor +% i) & (n -% 1);
+        let id = ids.try_get(i).unwrap_or(0);
+        let _ = KvmHost::store(base +% RING_HEADER +% slot *% USED_STRIDE, in id, USED_STRIDE);
+    }
+    let next = (cursor +% ids.len()) & VQ_INDEX_MASK;
+    let _ = KvmHost::store(base +% RING_INDEX, in next, AVAIL_STRIDE);
+}
+
+// One (guest address, local offset, length) record for contiguous RAM.
+fn contiguous_ram(capacity: u64) -> ChunkSeq[u64] {
+    let mut regions = ChunkSeq::with_capacity[u64](REGION_WORDS);
+    regions.push(0);
+    regions.push(0);
+    regions.push(capacity);
+    regions
+}
+
+pub fn transmit(
+    base: u64,
+    capacity: u64,
+    q: MmioQueue,
+    cursor: u64,
+    inout output: ChunkSeq[u8]
+) -> Option[(u64, bool)] eff [Ffi[KvmHost]] {
+    if !valid_layout(q, capacity) {
+        return Option::None;
+    }
+    // Only the descriptor and available tables are read by the direct
+    // walk. Pack those into one bounded snapshot with local offsets. The
+    // walker checks payload GPAs against the full RAM region. Indirect
+    // tables are disabled, so no payload address indexes the snapshot.
+    let n = widen_u64(q.num);
+    let driver = n *% VQ_DESCRIPTOR_BYTES;
+    let end = driver +% available_bytes(n);
+    let mut mem = ChunkSeq::new[u8]();
+    mem.resize(end, 0);
+    KvmHost::bcopy(base +% q.desc, inout mem[0..driver]);
+    KvmHost::bcopy(base +% q.driver, inout mem[driver..end]);
+    let flags = mem.try_read_u16_le(driver).unwrap_or(0);
+    let regions = contiguous_ram(capacity);
+    let mut busy = ChunkSeq::new[u8]();
+    busy.resize(n +% n, 0);
+    let mut capture = ChunkSeq::new[u64]();
+    capture.resize(VQ_HEADER +% n *% VQ_BUFFER_WORDS +% n, 0);
+    let mut ids = ChunkSeq::new[u64]();
+    ids.resize(n, 0);
+    let mut count: u64 = 0;
+    let mut bytes = ChunkSeq::new[u8]();
+    let remaining = MAX_CONSOLE_BYTES -% output.len();
+    for i in 0..n {
+        let result = vq_split_walk(
+            in mem.as_slice(),
+            in regions.as_slice(),
+            in busy.as_slice(),
+            0,
+            driver,
+            n,
+            (cursor +% i) & VQ_INDEX_MASK,
+            NO_HINT,
+            DIRECT_ONLY,
+            n,
+            remaining -% bytes.len(),
+            n,
+            inout capture.as_slice_mut()
+        );
+        let kind = match result {
+            Result::Ok(value) => value,
+            Result::Err(_) => return Option::None,
+        };
+        if kind == WALK_EMPTY {
+            break;
+        }
+        if kind != WALK_CHAIN
+            || !read_chain(
+                base,
+                capacity,
+                n,
+                in capture.as_slice(),
+                inout busy.as_slice_mut(),
+                inout bytes
+            )
+        {
+            return Option::None;
+        }
+        let head = capture.try_get(Capture::Head).unwrap_or(n);
+        if head >= n {
+            return Option::None;
+        }
+        busy.try_set(head, 1);
+        ids.try_set(i, head);
+        count = count +% 1;
+    }
+    if count > 0 {
+        output.extend(in bytes.as_slice());
+        publish(base +% q.device, n, cursor, in ids[0..count]);
+    }
+    Option::Some((count, count > 0 && (flags & AVAIL_NO_INTERRUPT) == 0))
+}
+
+test {
+    fn test_queue_areas_are_aligned_disjoint_and_in_ram() -> bool {
+        let mut q = MmioQueue { max: 128, num: 4, ready: false, desc: 0, driver: 64, device: 80 };
+        if !valid_layout(q, 118) || valid_layout(q, 117) {
+            return false;
+        }
+        q.driver = 63;
+        if valid_layout(q, 118) {
+            return false;
+        }
+        q.driver = 62;
+        if valid_layout(q, 118) {
+            return false;
+        }
+        q.driver = 64;
+        q.num = 3;
+        !valid_layout(q, 118)
+    }
+}

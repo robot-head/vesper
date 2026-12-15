@@ -391,7 +391,7 @@ impl Abi for crate::port_types::SlotError {
                 out[0] = 3;
                 Abi::put(f0, &mut out[1..]);
             }
-            crate::port_types::SlotError::Overflow { slot: f0 } => {
+            crate::port_types::SlotError::AddressOverflow { slot: f0 } => {
                 out[0] = 4;
                 Abi::put(f0, &mut out[1..]);
             }
@@ -455,7 +455,7 @@ impl Abi for crate::port_types::SlotError {
             1 => crate::port_types::SlotError::TooManyRegions { count: Abi::get(&words[1..]), max: Abi::get(&words[2..]) },
             2 => crate::port_types::SlotError::ZeroSized { slot: Abi::get(&words[1..]) },
             3 => crate::port_types::SlotError::Unaligned { slot: Abi::get(&words[1..]) },
-            4 => crate::port_types::SlotError::Overflow { slot: Abi::get(&words[1..]) },
+            4 => crate::port_types::SlotError::AddressOverflow { slot: Abi::get(&words[1..]) },
             5 => crate::port_types::SlotError::NullHost { slot: Abi::get(&words[1..]) },
             6 => crate::port_types::SlotError::UnknownFlags { slot: Abi::get(&words[1..]), flags: Abi::get(&words[2..]) },
             7 => crate::port_types::SlotError::ReadOnlyUnsupported { slot: Abi::get(&words[1..]) },
