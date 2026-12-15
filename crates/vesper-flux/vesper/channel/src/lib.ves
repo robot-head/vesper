@@ -21,12 +21,18 @@ use @vesper/flux-client::{
     client_wait_leaders, client_retry
 };
 use @vesper/flux-wire::kafka_api::{
-    req_fetch, req_init_producer, resp_code, req_find_coordinator, req_metadata, API_VERSIONS,
-    req_offset_fetch, resp_offset_fetch, I32_MAX, P_CORRELATION, client_flexible_response, r32,
-    req_api_versions, resp_api_versions, resp_header, r16
+    req_create_topic, resp_create_topic, req_list_offsets, resp_list_offsets, req_delete_records,
+    resp_delete_records, req_fetch, req_init_producer, resp_code, req_find_coordinator,
+    req_metadata, API_VERSIONS, req_offset_fetch, resp_offset_fetch, I32_MAX, P_CORRELATION,
+    client_flexible_response, r32, req_api_versions, resp_api_versions, resp_header, r16
 };
 
 const DISCOVERY_VERSION: i64 = 0;
+const CREATE_TOPIC_VERSION: i64 = 4;
+const LIST_OFFSETS_VERSION: i64 = 5;
+const DELETE_RECORDS_VERSION: i64 = 1;
+const OFFSET_FOUND: u64 = 0;
+const OFFSET_VALUE: u64 = 1;
 const METADATA_VERSION: i64 = 8;
 const COORDINATOR_VERSION: i64 = 2;
 const GROUP_COORDINATOR: i64 = 0;
@@ -683,9 +689,95 @@ pub fn routes_retry(
     client_retry(inout routes, io, code, expired, previous)
 }
 
-// poll with no descriptors sleeps on a monotonic timeout. A backoff must
-// leave time for another attempt. Propagate signals instead of spinning.
 const FETCH_VERSION: i64 = 11;
+
+pub fn channel_create_topic(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partitions: i64,
+    max_response: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    handle Fail[KwErr] in {
+        if partitions <= 0 || partitions > wrapping_i64(I32_MAX) {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        let frame = req_create_topic(
+            CREATE_TOPIC_VERSION,
+            channel_next_id(in channel),
+            in cid,
+            in topic,
+            partitions
+        );
+        let reply = channel_request(inout channel, in frame.as_slice(), max_response);
+        resp_create_topic(in reply.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn channel_list_offset(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    timestamp: i64,
+    committed: bool,
+    max_response: u64
+) -> i64 eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    handle Fail[KwErr] in {
+        if partition < 0 || partition > wrapping_i64(I32_MAX) {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        let frame = req_list_offsets(
+            LIST_OFFSETS_VERSION,
+            channel_next_id(in channel),
+            in cid,
+            in topic,
+            partition,
+            timestamp,
+            committed
+        );
+        let reply = channel_request(inout channel, in frame.as_slice(), max_response);
+        let pair = resp_list_offsets(in reply.as_slice(), partition);
+        if pair.try_get(OFFSET_FOUND).unwrap_or(0) == 0 {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        pair.try_get(OFFSET_VALUE).unwrap_or(-1)
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
+
+pub fn channel_delete_records(
+    inout channel: Channel,
+    in cid: Slice[u8],
+    in topic: Slice[u8],
+    partition: i64,
+    offset: i64,
+    max_response: u64
+) eff [Ffi[PulseSys], Ffi[Crypto], Ffi[FluxTcp], Fail[ChannelError]] {
+    handle Fail[KwErr] in {
+        if partition < 0 || partition > wrapping_i64(I32_MAX) || offset < 0 {
+            Fail::raise(KwErr::InvalidFrame);
+        }
+        let frame = req_delete_records(
+            DELETE_RECORDS_VERSION,
+            channel_next_id(in channel),
+            in cid,
+            in topic,
+            partition,
+            offset
+        );
+        let reply = channel_request(inout channel, in frame.as_slice(), max_response);
+        resp_delete_records(in reply.as_slice())
+    } with {
+        return value => value,
+        raise(error, _) => Fail::raise(ChannelError::ChannelWire { error }),
+    }
+}
 
 // Separate the broker's response limit from the expanded record budget.
 // A read never advances an application offset until the caller accepts it.
@@ -1239,6 +1331,8 @@ pub fn channel_leave(
     }
 }
 
+// poll with no descriptors sleeps on a monotonic timeout. A backoff must
+// leave time for another attempt. Propagate signals instead of spinning.
 fn retry_pause(start: u64, budget: u64, delay: u64) eff [Ffi[FluxTcp], Fail[ChannelError]] {
     let elapsed = now_ms() -% start;
     if elapsed >= budget || delay >= budget -% elapsed {
