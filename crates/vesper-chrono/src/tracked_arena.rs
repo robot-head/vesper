@@ -25,30 +25,8 @@ use vesper_fiber_abi::write_watch::{Mechanism, PageSnapshot, TrackedRegion};
 
 use crate::arena::{ArenaDelta, ArenaError, MAX_SHARD_LEN, MIN_SHARD_LEN};
 #[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
-use crate::port::watch;
+use crate::port::AsyncWatch;
 use crate::ring::{FlightRecorder, RecordError};
-
-// One owner closes both descriptors before the registered range is unmapped.
-#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
-#[derive(Debug)]
-struct AsyncWatch(watch::WriteWatch);
-
-#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
-impl AsyncWatch {
-    fn take_dirty(&self) -> io::Result<Vec<u64>> {
-        match watch::watch_take(self.0) {
-            (0, pages) => Ok(pages),
-            (errno, _) => Err(io::Error::from_raw_os_error(errno as i32)),
-        }
-    }
-}
-
-#[cfg(all(vesper_port, target_os = "linux", target_arch = "x86_64"))]
-impl Drop for AsyncWatch {
-    fn drop(&mut self) {
-        watch::watch_end(self.0);
-    }
-}
 
 /// Errors of a [`TrackedArena`].
 #[derive(Debug)]
@@ -174,15 +152,8 @@ impl TrackedArena {
     pub fn new_vesper_async_wp(len: usize, shard_len: usize) -> Result<Self, TrackedArenaError> {
         let mut arena = Self::unarmed(len, shard_len, TrackedRegion::new)?;
         let (base, end) = arena.region.range();
-        match watch::watch_start(base as u64, (end - base) as u64) {
-            watch::WatchStart::Ready(value) => {
-                arena.watch = Some(AsyncWatch(value));
-                Ok(arena)
-            }
-            watch::WatchStart::Unavailable(errno) | watch::WatchStart::SetupFailed(errno) => {
-                Err(io::Error::from_raw_os_error(errno as i32).into())
-            }
-        }
+        arena.watch = Some(AsyncWatch::register((base as u64, end as u64))?);
+        Ok(arena)
     }
 
     fn with_region(

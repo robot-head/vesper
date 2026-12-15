@@ -18,7 +18,8 @@ The test copies only the two dirty shards into a Vesper arena. It replays
 the initial zero keyframe and the next delta into an independent arena,
 compares every byte, and rolls the replica back to its first checkpoint.
 Each successful scan rearms protection. A final scan checks that the
-dirty set is empty before the test releases the mapping.
+dirty set is empty. The test closes the watch, registers the same populated
+range again and verifies a clean epoch before releasing the mapping.
 
 Both native reference and standalone Stage 2 builds passed this live
 test on Linux x86-64 and printed
