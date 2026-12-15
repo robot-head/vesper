@@ -3482,7 +3482,7 @@ pub fn audit_ddc_bootstrap_quorum(
 + *OIDC-Scoped Namespaces, Slopsquatting Quarantine, and Lila Quorum:* Unscoped names (`std/*`) belong solely to Vesper's standard platform; third-party packages require `@org/pkg` identities bound via keyless Sigstore OIDC to Rekor v2 transparency logs and TUF metadata. During `vesper add` (especially under `VESPER_AGENT_MODE=1`), Loom checks edit distance, namespace age, and trust cost, while binary cache artifacts require at least two independent `Lila` builder attestations matching the exact `BLAKE3` output digest.
 + *Content-Addressed Store (`~/.vesper/store/`) and Reflink Workspaces:* Source trees, `.vhir` interfaces, pre-saturated e-graph bundles, native `.o` archives, and `.olean` proof certificates are indexed by `BLAKE3(derivation_inputs)` and materialized into workspaces via OS copy-on-write reflinks (`clonefile` on APFS, `FICLONE` on XFS/Btrfs).
 
-Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `ordered_winners` proves last occurrence in the supplied order, assuming valid indices, a fresh table and matching manifest checks that change only diagnostics and pool bytes.
+Loom validates each candidate in order. When the name has already appeared, Loom reports a duplicate and replaces the earlier manifest index. `ordered_winners` proves last occurrence in the supplied order, assuming valid indices, a fresh table and matching manifest checks that change only diagnostics and pool bytes. The generated capability checker preserves the rest of the state. Its spelling scan, the name and path scans and both binary searches terminate and agree with their fuel companions.
 
 Given a table of manifest winners indexed by name, Loom assigns consecutive package numbers in increasing name ID order. `package_indices` verifies this scan. `package_selected` connects each package to its manifest when the table entries refer to manifests of the corresponding names.
 
@@ -15231,6 +15231,14 @@ The first column identifies each proof by its module under `lean/`. *A.2* refers
   [The generated traversal tests the current winner after validating a manifest. On a repeat it emits a duplicate package report before recording the new winner.],
   [#_evidence("LoomCorrespondence", "winner_loop", "ordered_winners", "ordered_packages")],
   [Given a valid candidate sequence, a fresh table and corresponding manifest checks that change only diagnostics and pool bytes, the winner scan followed by numbering produces a selected manifest for each package.],
+  [#_evidence("LoomCorrespondence", "featureName_loop_total", "featureName_total", "systemName_loop_total", "systemName_total")],
+  [Feature and system name scans in the generated executable Lean blocks and their fuel companions terminate with identical decisions.],
+  [#_evidence("LoomCorrespondence", "capText_loop_total", "capText_total", "pathText_loop_total", "pathText_total")],
+  [The same agreement holds for capability and relative path scans, including early rejections and the final bracket or component check.],
+  [#_evidence("LoomCorrespondence", "search_bounds", "findDep_loop_total", "findDep_total", "findFeat_loop_total", "findFeat_total")],
+  [Both binary searches strictly shrink a nonempty interval. Termination and agreement hold independently of table order. Search completeness still requires sorted inputs.],
+  [#_evidence("LoomCorrespondence", "quote_report", "cap_loop_total", "cap_total")],
+  [Quoted reports append to the pool and diagnostic array. The generated capability checker and its companion agree and leave all other state unchanged.],
   [#_evidence("Exchange", "steps", "exchange", "insufficient")],
   [The generated loops preserve sequence contents under reserve and exchange both arrays on each iteration, including disjoint fields of a shared record.],
   [#_evidence("ReleaseContract", "least_closed", "ceiling_exact", "upgrade_chain", "client_transport", "distinct_brand_rejected", "table_exact", "table_transport", "ordered_extension", "layout_bounds", "field_access")],

@@ -931,6 +931,35 @@ with only `propext` and `Quot.sound`. This verifies the generated
 exchange loops for arbitrary inputs and rounds. It leaves the enclosing
 Loom sorting and diagnostic coverage proof open.
 
+## Chapter 1 Loom validation helpers (#7802)
+
+**Owner review required** for the Typst changes. Factoring the byte
+predicates and the parent component test in the actual validator makes
+their short-circuit branches available to extraction. The generated
+feature name, system name, capability and relative path loops have
+termination and executable Lean versus fuel agreement proofs for all
+arguments. `search_bounds` proves the binary search midpoint lies in
+the nonempty half-open interval even at the machine word boundary.
+`findDep_total` and `findFeat_total` prove termination and agreement
+without assuming well-formed input. Search completeness on sorted
+inputs is separate. `quote_report` preserves the existing pool prefix.
+`cap_total` proves the complete capability loop agrees and preserves
+all fields except pool and diagnostics. These results do not yet
+discharge the enclosing manifest checker's `Validates` premise.
+
+The worklist commands below with Stage 2 CLI SHA-256
+`94e11235366384feb465ba6a481001be75e8758b5fab4bba3ea57d24d1c6fbb8`
+produced matching optimized and unoptimized extraction with SHA-256
+`3b477c50613198436bc01b5c6b34e9294af276e19fb7f6d407461d3d66fd0528`.
+Lean compiled without warnings. Registered replay checked 369 roots
+with required dependencies and only `propext`, `Classical.choice`
+and `Quot.sound`. Formatting and package checking passed. Lint found
+no diagnostics with partial graph coverage. The standalone probe
+returned 0 across 27 lifted test bodies. `test_manifest_reports`
+checks nested capability punctuation, bracket errors, parent and
+absolute path rejection, feature lookup hits and misses, system
+name punctuation and diagnostic order.
+
 ## Chapter 1 Loom winner traversal (#7802)
 
 **Owner review required** for the Typst changes. `select_winners`
@@ -4347,7 +4376,7 @@ are filters for the Cargo commands below.
 | 20 | Fiber and driver state | `callee_saved_registers_survive_interleaved_switches`, `kernel_cancellation_during_io_on_every_host_driver` |
 | 21 | Prediction tables | `bracket_predictions_agree_with_the_parser`, `prediction_replay_rejects_missing_closure_facts` |
 | 22 | Macro limits | `quotation_bindings_and_runtime_caps_limit_cached_and_fresh_runs`, `a_nested_component_cannot_widen_an_ancestor_mount_grant` |
-| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
+| 23 | Loom and export transport | `LoomCorrespondence.checked_complete`, `initial_rows`, `cap_total`, `test_manifest_reports`, `ordered_packages`, `test_select_winners`, `package_indices`, `package_selected`, `test_package_indices`, `prepare_indices`, `prepared_root`, `prepared_default`, `test_initialize_universes`, `dense_indices`, `numbered_features`, `test_dense_indices`, `root_request`, `default_request`, `test_request_features`, `test_initialize_rows`, `checked_foreign`, `foreign_exact`, `test_foreign_head`, `test_foreign_warning`, `test_complete_snapshot`, `test_snapshot_ranges`, `test_sorted_snapshot`, `test_final_reports`, `test_index_order_and_reuse`, `test_mask_reuse`, `test_cycle_multiple_bits_one_requeue`, `model_versions_are_part_of_the_certification_boundary`, `passing_mode_changes_never_silently_discharge_linear_obligations` |
 | 24 | Compiler correspondence | The fixed point, export image checks, negative controls and chapter dependency replay are described below. |
 | 25 | WAL executable | The first and final compiler generations reproduced the same program. Its entry passed all seven cases. |
 | 26 | Unwind diagnostic | `chapter_one_wal_exits_preserve_ownership`, `result_propagation_stops_at_the_matching_handler` |

@@ -8043,4 +8043,591 @@ theorem ordered_packages {b : L} {validate : ManifestCode} (ok : Candidates b)
 
 end
 
+section
+
+
+-- Costs count extracted companion blocks along the corresponding control-flow path.
+abbrev textEndCost : Nat := 2
+abbrev nameRejectCost : Nat := 3
+abbrev nameStepCost : Nat := 5
+abbrev nameEntryCost : Nat := 4
+abbrev nameEmptyCost : Nat := 3
+
+def featureNameLoop : Nat → UInt64 → UInt64 → UInt64 → L → Bool
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => openfeatValid5 (featureNameLoop f)
+
+def featureNameCode (f : Nat) := openfeatValid (featureNameLoop f)
+
+theorem featureName_loop_total (i n off : UInt64) (l : L) :
+    ∃ r, Both (fun f => featureNameLoop f i n off l)
+      (fun f => «$block_feature_valid_5$fuel» f i n off l) r := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    cases good : feature_char (gb l (add off i))
+    · refine ⟨false, ⟨1, fun f => ?_⟩, nameRejectCost, fun f => ?_⟩
+      · rw [featureNameLoop]
+        simp only [openfeatValid5, decide_eq_true lt, good] <;> rfl
+      · simp only [«$block_feature_valid_5$fuel», «$block_feature_valid_6$fuel»,
+          «$block_feature_valid_8$fuel», decide_eq_true lt, good] <;> rfl
+    · obtain ⟨r, ⟨k, run⟩, j, check⟩ := featureName_loop_total (i + 1) n off l
+      refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + nameStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, featureNameLoop]
+        simp only [openfeatValid5, decide_eq_true lt, good]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_feature_valid_5$fuel», «$block_feature_valid_6$fuel»,
+            «$block_feature_valid_9$fuel», «$block_feature_valid_10$fuel», «$block_feature_valid_12$fuel»,
+            decide_eq_true lt, good]
+        exact check f
+  · refine ⟨true, ⟨1, fun f => ?_⟩, textEndCost, fun f => ?_⟩
+    · rw [featureNameLoop]
+      simp only [openfeatValid5, decide_eq_false lt] <;> rfl
+    · simp only [«$block_feature_valid_5$fuel», «$block_feature_valid_7$fuel», decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+theorem featureName_total (l : L) (x : UInt64) :
+    ∃ r, Both (fun f => featureNameCode f l x) (fun f => «feature_valid$fuel» f l x) r := by
+  cases empty : slen l x == 0
+  · obtain ⟨r, ⟨k, run⟩, j, check⟩ := featureName_loop_total 0 (slen l x) (soff l x) l
+    refine ⟨r, ⟨k, fun f => ?_⟩, j + nameEntryCost, fun f => ?_⟩
+    · simp only [openfeatValid, featureNameCode, empty]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«feature_valid$fuel», «$block_feature_valid_0$fuel», «$block_feature_valid_2$fuel»,
+          «$block_feature_valid_3$fuel», empty]
+      exact check f
+  · refine ⟨false, ⟨0, fun f => ?_⟩, nameEmptyCost, fun f => ?_⟩
+    · simp only [openfeatValid, featureNameCode, empty] <;> rfl
+    · simp only [«feature_valid$fuel», «$block_feature_valid_0$fuel», «$block_feature_valid_1$fuel»,
+        empty] <;> rfl
+
+def systemNameLoop : Nat → UInt64 → UInt64 → UInt64 → L → Bool
+  | 0 => fun _ _ _ _ => default
+  | f + 1 => opensysValid5 (systemNameLoop f)
+
+def systemNameCode (f : Nat) := opensysValid (systemNameLoop f)
+
+theorem systemName_loop_total (i n off : UInt64) (l : L) :
+    ∃ r, Both (fun f => systemNameLoop f i n off l)
+      (fun f => «$block_system_name_valid_5$fuel» f i n off l) r := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    cases good : system_name_char (gb l (add off i))
+    · refine ⟨false, ⟨1, fun f => ?_⟩, nameRejectCost, fun f => ?_⟩
+      · rw [systemNameLoop]
+        simp only [opensysValid5, decide_eq_true lt, good] <;> rfl
+      · simp only [«$block_system_name_valid_5$fuel», «$block_system_name_valid_6$fuel»,
+          «$block_system_name_valid_8$fuel», decide_eq_true lt, good] <;> rfl
+    · obtain ⟨r, ⟨k, run⟩, j, check⟩ := systemName_loop_total (i + 1) n off l
+      refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + nameStepCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, systemNameLoop]
+        simp only [opensysValid5, decide_eq_true lt, good]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_system_name_valid_5$fuel», «$block_system_name_valid_6$fuel»,
+            «$block_system_name_valid_9$fuel», «$block_system_name_valid_10$fuel»,
+            «$block_system_name_valid_12$fuel», decide_eq_true lt, good]
+        exact check f
+  · refine ⟨true, ⟨1, fun f => ?_⟩, textEndCost, fun f => ?_⟩
+    · rw [systemNameLoop]
+      simp only [opensysValid5, decide_eq_false lt] <;> rfl
+    · simp only [«$block_system_name_valid_5$fuel», «$block_system_name_valid_7$fuel»,
+        decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by omega
+
+theorem systemName_total (l : L) (x : UInt64) :
+    ∃ r, Both (fun f => systemNameCode f l x) (fun f => «system_name_valid$fuel» f l x) r := by
+  cases empty : slen l x == 0
+  · obtain ⟨r, ⟨k, run⟩, j, check⟩ := systemName_loop_total 0 (slen l x) (soff l x) l
+    refine ⟨r, ⟨k, fun f => ?_⟩, j + nameEntryCost, fun f => ?_⟩
+    · simp only [opensysValid, systemNameCode, empty]
+      exact run f
+    · rw [← Nat.add_assoc]
+      simp only [«system_name_valid$fuel», «$block_system_name_valid_0$fuel»,
+          «$block_system_name_valid_2$fuel», «$block_system_name_valid_3$fuel», empty]
+      exact check f
+  · refine ⟨false, ⟨0, fun f => ?_⟩, nameEmptyCost, fun f => ?_⟩
+    · simp only [opensysValid, systemNameCode, empty] <;> rfl
+    · simp only [«system_name_valid$fuel», «$block_system_name_valid_0$fuel»,
+        «$block_system_name_valid_1$fuel», empty] <;> rfl
+
+end
+
+section
+
+
+abbrev textEntryCost : Nat := 6
+abbrev textRejectCost : Nat := 5
+abbrev capOpenCost : Nat := 5
+abbrev capCharCost : Nat := 9
+abbrev capRejectCost : Nat := 5
+abbrev capEmptyArgCost : Nat := 7
+abbrev capCloseCost : Nat := 11
+
+abbrev openingByte : UInt8 := 91
+abbrev closingByte : UInt8 := 93
+
+def capTextLoop : Nat → UInt64 → UInt64 → UInt64 → UInt8 → UInt64 → L → Bool
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => opencapValid8 (capTextLoop f)
+
+def capTextCode (f : Nat) := opencapValid (capTextLoop f)
+
+theorem capText_loop_total (i n depth : UInt64) (prev : UInt8) (off : UInt64) (l : L) :
+    ∃ r, Both (fun f => capTextLoop f i n depth prev off l)
+      (fun f => «$block_capability_valid_8$fuel» f i n depth prev off l) r := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    cases left : (gb l (add off i)) == openingByte <;> unfold openingByte at left
+    · cases right : (gb l (add off i)) == closingByte <;> unfold closingByte at right
+      · cases valid : capability_char (gb l (add off i))
+        · refine ⟨false, ⟨1, fun f => ?_⟩, capRejectCost, fun f => ?_⟩
+          · rw [capTextLoop]
+            simp only [opencapValid8, decide_eq_true lt, left, right, valid] <;> rfl
+          · simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+              «$block_capability_valid_12$fuel», «$block_capability_valid_15$fuel»,
+              «$block_capability_valid_25$fuel», decide_eq_true lt, left, right, valid] <;> rfl
+        · obtain ⟨r, ⟨k, run⟩, j, check⟩ := capText_loop_total (i + 1) n depth (gb l (add off i)) off l
+          refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + capCharCost, fun f => ?_⟩
+          · rw [← Nat.add_assoc, capTextLoop]
+            simp only [opencapValid8, decide_eq_true lt, left, right, valid]
+            exact run f
+          · rw [← Nat.add_assoc]
+            simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+                «$block_capability_valid_12$fuel», «$block_capability_valid_15$fuel»,
+                «$block_capability_valid_26$fuel», «$block_capability_valid_27$fuel»,
+                «$block_capability_valid_16$fuel», «$block_capability_valid_13$fuel»,
+                «$block_capability_valid_29$fuel», decide_eq_true lt, left, right, valid]
+            exact check f
+      · cases zero : depth == 0
+        · cases empty : prev == openingByte <;> unfold openingByte at empty
+          · obtain ⟨r, ⟨k, run⟩, j, check⟩ := capText_loop_total (i + 1) n (depth - 1) (gb l (add off i)) off l
+            refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + capCloseCost, fun f => ?_⟩
+            · rw [← Nat.add_assoc, capTextLoop]
+              simp only [opencapValid8, decide_eq_true lt, left, right, zero, empty]
+              exact run f
+            · rw [← Nat.add_assoc]
+              simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+                  «$block_capability_valid_12$fuel», «$block_capability_valid_14$fuel»,
+                  «$block_capability_valid_18$fuel», «$block_capability_valid_19$fuel»,
+                  «$block_capability_valid_22$fuel», «$block_capability_valid_23$fuel»,
+                  «$block_capability_valid_16$fuel», «$block_capability_valid_13$fuel»,
+                  «$block_capability_valid_29$fuel», decide_eq_true lt, left, right, zero, empty]
+              exact check f
+          · refine ⟨false, ⟨1, fun f => ?_⟩, capEmptyArgCost, fun f => ?_⟩
+            · rw [capTextLoop]
+              simp only [opencapValid8, decide_eq_true lt, left, right, zero, empty] <;> rfl
+            · simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+                «$block_capability_valid_12$fuel», «$block_capability_valid_14$fuel»,
+                «$block_capability_valid_18$fuel», «$block_capability_valid_19$fuel»,
+                «$block_capability_valid_21$fuel», decide_eq_true lt, left, right, zero, empty] <;> rfl
+        · refine ⟨false, ⟨1, fun f => ?_⟩, capRejectCost, fun f => ?_⟩
+          · rw [capTextLoop]
+            simp only [opencapValid8, decide_eq_true lt, left, right, zero] <;> rfl
+          · simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+              «$block_capability_valid_12$fuel», «$block_capability_valid_14$fuel»,
+              «$block_capability_valid_17$fuel», decide_eq_true lt, left, right, zero] <;> rfl
+    · obtain ⟨r, ⟨k, run⟩, j, check⟩ := capText_loop_total (i + 1) n (inc depth) (gb l (add off i)) off l
+      refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + capOpenCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, capTextLoop]
+        simp only [opencapValid8, decide_eq_true lt, left]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_9$fuel»,
+            «$block_capability_valid_11$fuel», «$block_capability_valid_13$fuel»,
+            «$block_capability_valid_29$fuel», decide_eq_true lt, left]
+        exact check f
+  · refine ⟨depth == 0, ⟨1, fun f => ?_⟩, textEndCost, fun f => ?_⟩
+    · rw [capTextLoop]
+      simp only [opencapValid8, decide_eq_false lt] <;> rfl
+    · simp only [«$block_capability_valid_8$fuel», «$block_capability_valid_10$fuel»,
+        decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem capText_total (l : L) (x : UInt64) :
+    ∃ r, Both (fun f => capTextCode f l x) (fun f => «capability_valid$fuel» f l x) r := by
+  cases empty : slen l x == 0
+  · cases reject : !upper (gb l (soff l x))
+    · obtain ⟨r, ⟨k, run⟩, j, check⟩ := capText_loop_total 0 (slen l x) 0 0 (soff l x) l
+      refine ⟨r, ⟨k, fun f => ?_⟩, j + textEntryCost, fun f => ?_⟩
+      · simp only [opencapValid, capTextCode, empty, reject]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«capability_valid$fuel», «$block_capability_valid_0$fuel»,
+            «$block_capability_valid_2$fuel», «$block_capability_valid_3$fuel»,
+            «$block_capability_valid_5$fuel», «$block_capability_valid_6$fuel», empty, reject]
+        exact check f
+    · refine ⟨false, ⟨0, fun f => ?_⟩, textRejectCost, fun f => ?_⟩
+      · simp only [opencapValid, capTextCode, empty, reject] <;> rfl
+      · simp only [«capability_valid$fuel», «$block_capability_valid_0$fuel»,
+          «$block_capability_valid_2$fuel», «$block_capability_valid_3$fuel»,
+          «$block_capability_valid_4$fuel», empty, reject] <;> rfl
+  · refine ⟨false, ⟨0, fun f => ?_⟩, textRejectCost, fun f => ?_⟩
+    · simp only [opencapValid, capTextCode, empty] <;> rfl
+    · simp only [«capability_valid$fuel», «$block_capability_valid_0$fuel»,
+        «$block_capability_valid_1$fuel», «$block_capability_valid_3$fuel»,
+        «$block_capability_valid_4$fuel», empty] <;> rfl
+
+end
+
+section
+
+
+abbrev slashByte : UInt8 := 47
+abbrev pathByteCost : Nat := 7
+abbrev pathSepCost : Nat := 9
+abbrev pathParentCost : Nat := 6
+abbrev pathBadCost : Nat := 3
+
+def pathTextLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → Bool
+  | 0 => fun _ _ _ _ _ _ => default
+  | f + 1 => openrel8 (pathTextLoop f)
+
+def pathTextCode (f : Nat) := openrel (pathTextLoop f)
+
+theorem pathText_loop_total (i n part off bound : UInt64) (l : L) :
+    ∃ r, Both (fun f => pathTextLoop f i n part off bound l)
+      (fun f => «$block_relative_8$fuel» f i n part off bound l) r := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    cases bad : forbidden_path_char (gb l (add off i))
+    · cases sep : (gb l (add off i)) == slashByte <;> unfold slashByte at sep
+      · obtain ⟨r, ⟨k, run⟩, j, check⟩ := pathText_loop_total (i + 1) n part off bound l
+        refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + pathByteCost, fun f => ?_⟩
+        · rw [← Nat.add_assoc, pathTextLoop]
+          simp only [openrel8, decide_eq_true lt, bad, sep]
+          exact run f
+        · rw [← Nat.add_assoc]
+          simp only [«$block_relative_8$fuel», «$block_relative_9$fuel», «$block_relative_12$fuel»,
+              «$block_relative_13$fuel», «$block_relative_16$fuel», «$block_relative_17$fuel»,
+              «$block_relative_22$fuel», decide_eq_true lt, bad, sep]
+          exact check f
+      · cases parent : parent_component l off part i
+        · obtain ⟨r, ⟨k, run⟩, j, check⟩ := pathText_loop_total (i + 1) n (inc i) off bound l
+          refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + pathSepCost, fun f => ?_⟩
+          · rw [← Nat.add_assoc, pathTextLoop]
+            simp only [openrel8, decide_eq_true lt, bad, sep, parent]
+            exact run f
+          · rw [← Nat.add_assoc]
+            simp only [«$block_relative_8$fuel», «$block_relative_9$fuel», «$block_relative_12$fuel»,
+                «$block_relative_13$fuel», «$block_relative_15$fuel», «$block_relative_19$fuel»,
+                «$block_relative_20$fuel», «$block_relative_17$fuel», «$block_relative_22$fuel»,
+                decide_eq_true lt, bad, sep, parent]
+            exact check f
+        · refine ⟨false, ⟨1, fun f => ?_⟩, pathParentCost, fun f => ?_⟩
+          · rw [pathTextLoop]
+            simp only [openrel8, decide_eq_true lt, bad, sep, parent] <;> rfl
+          · simp only [«$block_relative_8$fuel», «$block_relative_9$fuel», «$block_relative_12$fuel»,
+              «$block_relative_13$fuel», «$block_relative_15$fuel», «$block_relative_18$fuel»,
+              decide_eq_true lt, bad, sep, parent] <;> rfl
+    · refine ⟨false, ⟨1, fun f => ?_⟩, pathBadCost, fun f => ?_⟩
+      · rw [pathTextLoop]
+        simp only [openrel8, decide_eq_true lt, bad] <;> rfl
+      · simp only [«$block_relative_8$fuel», «$block_relative_9$fuel», «$block_relative_11$fuel»,
+          decide_eq_true lt, bad] <;> rfl
+  · refine ⟨!parent_component l off part bound, ⟨1, fun f => ?_⟩, textEndCost, fun f => ?_⟩
+    · rw [pathTextLoop]
+      simp only [openrel8, decide_eq_false lt] <;> rfl
+    · simp only [«$block_relative_8$fuel», «$block_relative_10$fuel», decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem pathText_total (l : L) (x : UInt64) :
+    ∃ r, Both (fun f => pathTextCode f l x) (fun f => «relative$fuel» f l x) r := by
+  cases empty : slen l x == 0
+  · cases reject : gb l (soff l x) == slashByte <;> unfold slashByte at reject
+    · obtain ⟨r, ⟨k, run⟩, j, check⟩ := pathText_loop_total 0 (slen l x) 0 (soff l x) (slen l x) l
+      refine ⟨r, ⟨k, fun f => ?_⟩, j + textEntryCost, fun f => ?_⟩
+      · simp only [openrel, pathTextCode, empty, reject]
+        exact run f
+      · rw [← Nat.add_assoc]
+        simp only [«relative$fuel», «$block_relative_0$fuel», «$block_relative_2$fuel»,
+            «$block_relative_3$fuel», «$block_relative_5$fuel», «$block_relative_6$fuel», empty, reject]
+        exact check f
+    · refine ⟨false, ⟨0, fun f => ?_⟩, textRejectCost, fun f => ?_⟩
+      · simp only [openrel, pathTextCode, empty, reject] <;> rfl
+      · simp only [«relative$fuel», «$block_relative_0$fuel», «$block_relative_2$fuel»,
+          «$block_relative_3$fuel», «$block_relative_4$fuel», empty, reject] <;> rfl
+  · refine ⟨false, ⟨0, fun f => ?_⟩, textRejectCost, fun f => ?_⟩
+    · simp only [openrel, pathTextCode, empty] <;> rfl
+    · simp only [«relative$fuel», «$block_relative_0$fuel», «$block_relative_1$fuel»,
+        «$block_relative_3$fuel», «$block_relative_4$fuel», empty] <;> rfl
+
+end
+
+section
+
+
+-- Binary search terminates for any table, independently of whether it is sorted.
+abbrev searchWordBits : Int := 64
+abbrev searchShift : UInt64 := UInt64.ofInt (Int.ofNat (1 : UInt32).toNat % searchWordBits)
+
+def searchMid (lo hi : UInt64) := add lo ((hi - lo) >>> searchShift)
+
+theorem search_bounds {lo hi : UInt64} (lt : lo < hi) :
+    lo.toNat ≤ (searchMid lo hi).toNat ∧ (searchMid lo hi).toNat < hi.toNat := by
+  have before : lo.toNat < hi.toNat := lt
+  have bound : hi.toNat < UInt64.size := UInt64.toNat_lt hi
+  have shift : searchShift = 1 := rfl
+  unfold searchMid
+  change lo.toNat ≤ (lo + ((hi - lo) >>> searchShift)).toNat ∧
+    (lo + ((hi - lo) >>> searchShift)).toNat < hi.toNat
+  rw [shift, UInt64.toNat_add, UInt64.toNat_shiftRight,
+    UInt64.toNat_sub_of_le hi lo (UInt64.le_of_lt lt), Nat.shiftRight_eq_div_pow]
+  change lo.toNat ≤ (lo.toNat + (hi.toNat - lo.toNat) / 2) % UInt64.size ∧
+    (lo.toNat + (hi.toNat - lo.toNat) / 2) % UInt64.size < hi.toNat
+  rw [Nat.mod_eq_of_lt (by omega)]
+  omega
+
+abbrev searchEndCost : Nat := 2
+abbrev searchFoundCost : Nat := 4
+abbrev searchStepCost : Nat := 7
+abbrev searchStartCost : Nat := 2
+
+end
+
+section
+
+
+def findDepLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → UInt64
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openfindDep1 (findDepLoop f)
+
+def findDepCode (f : Nat) := openfindDep (findDepLoop f)
+
+theorem findDep_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
+    ∃ r, Both (fun f => findDepLoop f lo hi l m x)
+      (fun f => «$block_find_dep_1$fuel» f lo hi l m x) r := by
+  by_cases more : lo ≥ hi
+  · refine ⟨Vesper.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
+    · rw [findDepLoop]
+      simp only [openfindDep1, decide_eq_true more] <;> rfl
+    · simp only [«$block_find_dep_1$fuel», «$block_find_dep_3$fuel», decide_eq_true more] <;> rfl
+  · have lt : lo < hi := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_ge more)
+    have before : lo.toNat < hi.toNat := lt
+    obtain ⟨low, high⟩ := search_bounds lt
+    have step : (inc (searchMid lo hi)).toNat = (searchMid lo hi).toNat + 1 :=
+      successor (UInt64.lt_iff_toNat_lt.mpr high)
+    cases hit : (dep l (add m.dep_at (searchMid lo hi))).name == x <;>
+      unfold searchMid searchShift searchWordBits at hit
+    · cases lower : decide ((dep l (add m.dep_at (searchMid lo hi))).name < x) <;>
+        unfold searchMid searchShift searchWordBits at lower
+      · obtain ⟨r, ⟨k, run⟩, j, check⟩ := findDep_loop_total lo (searchMid lo hi) l m x
+        refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + searchStepCost, fun f => ?_⟩
+        · rw [← Nat.add_assoc, findDepLoop]
+          simp only [openfindDep1, decide_eq_false more, hit, lower]
+          exact run f
+        · rw [← Nat.add_assoc]
+          simp only [«$block_find_dep_1$fuel», «$block_find_dep_4$fuel», «$block_find_dep_5$fuel»,
+              «$block_find_dep_8$fuel», «$block_find_dep_9$fuel», «$block_find_dep_12$fuel»,
+              «$block_find_dep_13$fuel», decide_eq_false more, hit, lower]
+          exact check f
+      · obtain ⟨r, ⟨k, run⟩, j, check⟩ := findDep_loop_total (inc (searchMid lo hi)) hi l m x
+        refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + searchStepCost, fun f => ?_⟩
+        · rw [← Nat.add_assoc, findDepLoop]
+          simp only [openfindDep1, decide_eq_false more, hit, lower]
+          exact run f
+        · rw [← Nat.add_assoc]
+          simp only [«$block_find_dep_1$fuel», «$block_find_dep_4$fuel», «$block_find_dep_5$fuel»,
+              «$block_find_dep_8$fuel», «$block_find_dep_9$fuel», «$block_find_dep_11$fuel»,
+              «$block_find_dep_13$fuel», decide_eq_false more, hit, lower]
+          exact check f
+    · refine ⟨(add m.dep_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
+      · rw [findDepLoop]
+        simp only [openfindDep1, decide_eq_false more, hit] <;> rfl
+      · simp only [«$block_find_dep_1$fuel», «$block_find_dep_4$fuel», «$block_find_dep_5$fuel»,
+          «$block_find_dep_7$fuel», decide_eq_false more, hit] <;> rfl
+termination_by hi.toNat - lo.toNat
+decreasing_by all_goals omega
+
+theorem findDep_total (l : L) (m : Man) (x : UInt64) :
+    ∃ r, Both (fun f => findDepCode f l m x) (fun f => «find_dep$fuel» f l m x) r := by
+  obtain ⟨r, ⟨k, run⟩, j, check⟩ := findDep_loop_total 0 m.dep_n l m x
+  refine ⟨r, ⟨k, run⟩, j + searchStartCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+def findFeatLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → UInt64
+  | 0 => fun _ _ _ _ _ => default
+  | f + 1 => openfindFeat1 (findFeatLoop f)
+
+def findFeatCode (f : Nat) := openfindFeat (findFeatLoop f)
+
+theorem findFeat_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
+    ∃ r, Both (fun f => findFeatLoop f lo hi l m x)
+      (fun f => «$block_find_feat_1$fuel» f lo hi l m x) r := by
+  by_cases more : lo ≥ hi
+  · refine ⟨Vesper.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
+    · rw [findFeatLoop]
+      simp only [openfindFeat1, decide_eq_true more] <;> rfl
+    · simp only [«$block_find_feat_1$fuel», «$block_find_feat_3$fuel», decide_eq_true more] <;> rfl
+  · have lt : lo < hi := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_not_ge more)
+    have before : lo.toNat < hi.toNat := lt
+    obtain ⟨low, high⟩ := search_bounds lt
+    have step : (inc (searchMid lo hi)).toNat = (searchMid lo hi).toNat + 1 :=
+      successor (UInt64.lt_iff_toNat_lt.mpr high)
+    cases hit : (feat l (add m.feat_at (searchMid lo hi))).name == x <;>
+      unfold searchMid searchShift searchWordBits at hit
+    · cases lower : decide ((feat l (add m.feat_at (searchMid lo hi))).name < x) <;>
+        unfold searchMid searchShift searchWordBits at lower
+      · obtain ⟨r, ⟨k, run⟩, j, check⟩ := findFeat_loop_total lo (searchMid lo hi) l m x
+        refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + searchStepCost, fun f => ?_⟩
+        · rw [← Nat.add_assoc, findFeatLoop]
+          simp only [openfindFeat1, decide_eq_false more, hit, lower]
+          exact run f
+        · rw [← Nat.add_assoc]
+          simp only [«$block_find_feat_1$fuel», «$block_find_feat_4$fuel», «$block_find_feat_5$fuel»,
+              «$block_find_feat_8$fuel», «$block_find_feat_9$fuel», «$block_find_feat_12$fuel»,
+              «$block_find_feat_13$fuel», decide_eq_false more, hit, lower]
+          exact check f
+      · obtain ⟨r, ⟨k, run⟩, j, check⟩ := findFeat_loop_total (inc (searchMid lo hi)) hi l m x
+        refine ⟨r, ⟨k + 1, fun f => ?_⟩, j + searchStepCost, fun f => ?_⟩
+        · rw [← Nat.add_assoc, findFeatLoop]
+          simp only [openfindFeat1, decide_eq_false more, hit, lower]
+          exact run f
+        · rw [← Nat.add_assoc]
+          simp only [«$block_find_feat_1$fuel», «$block_find_feat_4$fuel», «$block_find_feat_5$fuel»,
+              «$block_find_feat_8$fuel», «$block_find_feat_9$fuel», «$block_find_feat_11$fuel»,
+              «$block_find_feat_13$fuel», decide_eq_false more, hit, lower]
+          exact check f
+    · refine ⟨(add m.feat_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
+      · rw [findFeatLoop]
+        simp only [openfindFeat1, decide_eq_false more, hit] <;> rfl
+      · simp only [«$block_find_feat_1$fuel», «$block_find_feat_4$fuel», «$block_find_feat_5$fuel»,
+          «$block_find_feat_7$fuel», decide_eq_false more, hit] <;> rfl
+termination_by hi.toNat - lo.toNat
+decreasing_by all_goals omega
+
+theorem findFeat_total (l : L) (m : Man) (x : UInt64) :
+    ∃ r, Both (fun f => findFeatCode f l m x) (fun f => «find_feat$fuel» f l m x) r := by
+  obtain ⟨r, ⟨k, run⟩, j, check⟩ := findFeat_loop_total 0 m.feat_n l m x
+  refine ⟨r, ⟨k, run⟩, j + searchStartCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
+section
+
+
+def emitQuoted (f : Nat) := openquoted (writeText f) (writeId f)
+
+theorem quote_report (b : L) (code pkg so sl : UInt64) (pre : String) (x : UInt64) (post : String) :
+    ∃ (pool : Array UInt8) (ml : UInt64), b.pool.toList <+: pool.toList ∧
+      Both (fun f => emitQuoted f b code pkg so sl pre x post)
+        (fun f => «emit_quoted$fuel» f b code pkg so sl pre x post)
+        ((), { b with pool, diags := b.diags.push (diagnostic code pkg so sl (mark b) ml) }) := by
+  obtain ⟨p, hp, before⟩ := write_text b pre
+  obtain ⟨q, hq, middle⟩ := write_id { b with pool := p } x
+  obtain ⟨pool, hr, after⟩ := write_text { b with pool := q } post
+  obtain ⟨a, ar, ac⟩ := before.bound
+  obtain ⟨d, dr, dc⟩ := middle.bound
+  obtain ⟨e, er, ec⟩ := after.bound
+  let k := a + d + e
+  refine ⟨pool, since { b with pool } (mark b), hp.trans (hq.trans hr),
+    ⟨k, fun f => ?_⟩, k + 1, fun f => ?_⟩
+  · specialize ar (f + k) (by unfold k; omega)
+    specialize dr (f + k) (by unfold k; omega)
+    specialize er (f + k) (by unfold k; omega)
+    simp only [emitQuoted, openquoted, ar, dr, er]
+    rfl
+  · specialize ac (f + k) (by unfold k; omega)
+    specialize dc (f + k) (by unfold k; omega)
+    specialize ec (f + k) (by unfold k; omega)
+    rw [← Nat.add_assoc]
+    simp only [«emit_quoted$fuel», Bind.bind, Option.bind, ac, dc, ec]
+    rfl
+
+end
+
+section
+
+
+def capLoop : Nat → UInt64 → UInt64 → UInt64 → L → UInt64 → UInt64 → UInt64 → Unit × L
+  | 0 => fun _ _ _ _ _ _ _ => default
+  | f + 1 => opencaps1 (capTextCode f) (emitQuoted f) (capLoop f)
+
+def capCode (f : Nat) := opencaps (capLoop f)
+
+abbrev invalidCapability : UInt64 := 1
+abbrev invalidCapPrefix := "non-canonical capability '"
+abbrev closeQuote := "'"
+abbrev capStepCost : Nat := 5
+abbrev capReadOffset : Nat := 3
+abbrev capReportOffset : Nat := 2
+abbrev capEndCost : Nat := 2
+abbrev capEntryCost : Nat := 2
+
+theorem cap_loop_total (i n pos : UInt64) (l : L) (pkg sl so : UInt64) :
+    ∃ v, validationView v = validationView l ∧
+      Both (fun f => capLoop f i n pos l pkg sl so)
+        (fun f => «$block_check_caps_1$fuel» f i n pos l pkg sl so) ((), v) := by
+  by_cases lt : i < n
+  · have before : i.toNat < n.toNat := lt
+    have step := successor lt
+    obtain ⟨valid, decision⟩ := capText_total l (id_at l (add pos i))
+    obtain ⟨a, ar, ac⟩ := decision.bound
+    cases valid
+    · obtain ⟨pool, ml, _, report⟩ :=
+        quote_report l invalidCapability pkg so sl invalidCapPrefix (id_at l (add pos i)) closeQuote
+      obtain ⟨d, dr, dc⟩ := report.bound
+      unfold invalidCapability invalidCapPrefix closeQuote at dr dc
+      let next := { l with pool, diags := l.diags.push (diagnostic invalidCapability pkg so sl (mark l) ml) }
+      obtain ⟨v, frame, rest⟩ := cap_loop_total (i + 1) n pos next pkg sl so
+      obtain ⟨e, er, ec⟩ := rest.bound
+      let k := a + d + e
+      refine ⟨v, frame, ⟨k + 1, fun f => ?_⟩, k + capStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        specialize dr (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, capLoop]
+        simp only [opencaps1, decide_eq_true lt, ar, dr]
+        exact er (f + k) (by unfold k; omega)
+      · specialize ac (f + k + capReadOffset) (by unfold k; omega)
+        specialize dc (f + k + capReportOffset) (by unfold k; omega)
+        unfold capReadOffset at ac
+        unfold capReportOffset at dc
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_caps_1$fuel», «$block_check_caps_2$fuel», «$block_check_caps_4$fuel»,
+          «$block_check_caps_6$fuel», «$block_check_caps_7$fuel», decide_eq_true lt, ac, dc, Bind.bind, Option.bind]
+        exact ec (f + k) (by unfold k; omega)
+    · obtain ⟨v, frame, rest⟩ := cap_loop_total (i + 1) n pos l pkg sl so
+      obtain ⟨e, er, ec⟩ := rest.bound
+      let k := a + e
+      refine ⟨v, frame, ⟨k + 1, fun f => ?_⟩, k + capStepCost, fun f => ?_⟩
+      · specialize ar (f + k) (by unfold k; omega)
+        rw [← Nat.add_assoc, capLoop]
+        simp only [opencaps1, decide_eq_true lt, ar]
+        exact er (f + k) (by unfold k; omega)
+      · specialize ac (f + k + capReadOffset) (by unfold k; omega)
+        unfold capReadOffset at ac
+        rw [← Nat.add_assoc]
+        simp only [«$block_check_caps_1$fuel», «$block_check_caps_2$fuel», «$block_check_caps_5$fuel»,
+          «$block_check_caps_6$fuel», «$block_check_caps_7$fuel», decide_eq_true lt, ac, Bind.bind, Option.bind]
+        exact ec (f + k) (by unfold k; omega)
+  · refine ⟨l, rfl, ⟨1, fun f => ?_⟩, capEndCost, fun f => ?_⟩
+    · rw [capLoop]
+      simp only [opencaps1, decide_eq_false lt] <;> rfl
+    · simp only [«$block_check_caps_1$fuel», «$block_check_caps_3$fuel», decide_eq_false lt] <;> rfl
+termination_by n.toNat - i.toNat
+decreasing_by all_goals omega
+
+theorem cap_total (l : L) (pos n pkg so sl : UInt64) :
+    ∃ v, validationView v = validationView l ∧
+      Both (fun f => capCode f l pos n pkg so sl)
+        (fun f => «check_caps$fuel» f l pos n pkg so sl) ((), v) := by
+  obtain ⟨v, frame, code, j, check⟩ := cap_loop_total 0 n pos l pkg sl so
+  refine ⟨v, frame, code, j + capEntryCost, fun f => ?_⟩
+  rw [← Nat.add_assoc]
+  exact check f
+
+end
+
 end Vesper.LoomCorrespondence
