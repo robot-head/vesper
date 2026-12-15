@@ -4,7 +4,7 @@ use self::{BlobSlot, fuel_charge, PAGE_BYTES, U32_MAX_U64};
 use self::binary::{
     I32, I64, F32, EMPTY, LINK_ERROR, UNREACHABLE, OUT_OF_FUEL, INVALID, STACK_OVERFLOW,
     NULL_REFERENCE, INVALID_CONTINUATION, UNHANDLED_TAG, BOUNDS, TABLE_BOUNDS, NULL_ELEMENT,
-    BAD_SIGNATURE, EXTERNREF, BAD_CAST, EXNREF, WORD_BITS
+    BAD_SIGNATURE, BAD_CAST, EXNREF, WORD_BITS
 };
 use self::module::{
     Module, function_at, NO_START, initialize, MULTI_RESULT, Table, table_at, MAX_ELEMENTS,
@@ -13,6 +13,7 @@ use self::module::{
 use self::component::{RUN_PARAMS};
 use self::float::{conversion, convert};
 use self::arrays::{allocation_size, array_op};
+use self::casts::{test_cast, host_kind, needs_wrapper, wrap, host_word, derives};
 use self::heap::{Heap, Marks, empty_heap, marks, roots, compact, full, allocate, object};
 use self::host::{Store, store, floor, log, LOG, FLOOR};
 use self::validate::{Instruction, Program, validate};
@@ -26,9 +27,9 @@ use self::ops::{
     TABLE_GROW, TABLE_SIZE, TABLE_FILL, TABLE_INIT, ELEM_DROP, REF_EQ, GC_PREFIX, RETURN_CALL,
     RETURN_CALL_INDIRECT, CALL_REF, RETURN_CALL_REF, REF_AS_NON_NULL, BR_ON_NULL, BR_ON_NON_NULL,
     TRY_TABLE, THROW, THROW_REF, REF_I31, I31_GET_S, I31_GET_U, REF_TEST, REF_TEST_NULL,
-    REF_CAST_NULL, is_i31, i31_ref, i31_value, STRUCT_NEW_DEFAULT, STRUCT_NEW, ARRAY_NEW,
-    ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE, WORDS_PER_LANE, STRUCT_GET, STRUCT_GET_S,
-    STRUCT_SET, unpack_field
+    REF_CAST_NULL, BR_ON_CAST, ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, i31_ref, i31_value,
+    STRUCT_NEW_DEFAULT, STRUCT_NEW, ARRAY_NEW, ARRAY_NEW_ELEM, ARRAY_INIT_ELEM, I32X4_EXTRACT_LANE,
+    WORDS_PER_LANE, STRUCT_GET, STRUCT_GET_S, STRUCT_SET, unpack_field
 };
 
 pub const ENTRY_COST: u64 = 1;
@@ -395,7 +396,7 @@ fn exception(
     if inst.op == THROW_REF {
         return pop(inout stack);
     }
-    let item = allocate(inout heap, EXNREF, inst.carry +% 1);
+    let item = allocate(inout heap, EXNREF, EXNREF, inst.carry +% 1);
     heap.cells.try_set(item.base, inst.arg);
     for i in 0..inst.carry {
         let value = pop(inout stack);
@@ -642,7 +643,7 @@ fn indirect(
     }
     let slot = element -% 1;
     let f = function_at(in module, slot -% module.imports.len());
-    if f.signature.canonical != inst.arg {
+    if !derives(in module.types.as_slice(), f.signature.canonical, inst.arg) {
         return Fail::raise(BAD_SIGNATURE);
     }
     slot
@@ -785,6 +786,36 @@ pub fn drain(inout pool.{dormant, handlers}: Arena) {
     }
 }
 
+fn host_args(
+    in module: Module,
+    in args: Slice[u64],
+    in handlers: Slice[Handler],
+    in dormant: Slice[Continuation],
+    inout vm: Machine,
+    inout storage: Storage
+) eff [Fail[u64]] {
+    let entry = function_at(in module, module.entry);
+    for i in 0..args.len() {
+        let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
+        let raw = args.try_get(i).unwrap_or(0);
+        if needs_wrapper(kind, raw) {
+            if full(in storage.heap, 1) {
+                compact_objects(
+                    in vm,
+                    in module.passive_elements.as_slice(),
+                    in handlers,
+                    in dormant,
+                    inout storage
+                );
+            }
+            let token = wrap(inout storage.heap, raw);
+            vm.stack.push(token);
+        } else {
+            vm.stack.push(raw);
+        }
+    }
+}
+
 fn run(
     in module: Module,
     in program: Program,
@@ -803,16 +834,13 @@ fn run(
 ) -> u64 eff [Fail[u64]] {
     let entry = function_at(in module, module.entry);
     let sig = entry.signature;
-    // Raw host words cannot name guest functions or arrays.
-    // Externrefs are opaque host identifiers.
+    // Host words can represent external identities, never guest objects.
     if !timer.paused && timer.phase != START_ONLY {
         for i in 0..sig.arity {
             let kind = module.locals.try_get(entry.base +% i).unwrap_or(EMPTY);
             if ref_kind(kind) {
                 let raw = args.try_get(i).unwrap_or(0);
-                if (raw == 0 && non_null(kind) == kind)
-                    || (raw != 0 && non_null(kind) != non_null(EXTERNREF))
-                {
+                if (raw == 0 && non_null(kind) == kind) || (raw != 0 && !host_kind(kind)) {
                     return Fail::raise(LINK_ERROR);
                 }
             }
@@ -840,7 +868,14 @@ fn run(
             consumed = charged;
             module.start
         } else {
-            vm.stack.extend(in args);
+            host_args(
+                in module,
+                in args,
+                in handlers.as_slice(),
+                in dormant.as_slice(),
+                inout vm,
+                inout storage
+            );
             module.entry
         };
         charge(inout charged, budget, ENTRY_COST, inout consumed);
@@ -871,7 +906,14 @@ fn run(
                                 return 0;
                             }
                             initializing = false;
-                            vm.stack.extend(in args);
+                            host_args(
+                                in module,
+                                in args,
+                                in handlers.as_slice(),
+                                in dormant.as_slice(),
+                                inout vm,
+                                inout storage
+                            );
                             active = enter(in module, in program, module.entry, inout vm);
                             charge(inout charged, budget, ENTRY_COST, inout consumed);
                             continue;
@@ -966,7 +1008,11 @@ fn run(
                     Option::None => return Fail::raise(INVALID),
                 };
             }
-            let take_branch = if op == BR_ON_NULL || op == BR_ON_NON_NULL {
+            let take_branch = if op == BR_IF && inst.reference != EMPTY {
+                let value = vm.stack.try_get(vm.stack.len() -% 1).unwrap_or(0);
+                test_cast(in module, in storage.heap, value, inst.reference)
+                    == (inst.end == BR_ON_CAST)
+            } else if op == BR_ON_NULL || op == BR_ON_NON_NULL {
                 let value = pop(inout vm.stack);
                 if value != 0 {
                     vm.stack.push(value);
@@ -1032,7 +1078,7 @@ fn run(
                     inout storage
                 );
             }
-            let item = allocate(inout storage.heap, STRUCT_TYPE, count);
+            let item = allocate(inout storage.heap, STRUCT_TYPE, inst.reference, count);
             if inst.arg == STRUCT_NEW {
                 for i in 0..count {
                     let value = pop(inout vm.stack);
@@ -1069,12 +1115,7 @@ fn run(
             if sub == REF_I31 {
                 vm.stack.push(i31_ref(value));
             } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
-                let nullable = sub == REF_TEST_NULL || sub == REF_CAST_NULL;
-                let ok = if value == 0 {
-                    nullable
-                } else {
-                    inst.height == widen_u64(EXNREF) || is_i31(value)
-                };
+                let ok = test_cast(in module, in storage.heap, value, inst.reference);
                 if sub == REF_TEST || sub == REF_TEST_NULL {
                     vm.stack.push(if ok { 1 } else { 0 });
                 } else if ok {
@@ -1082,6 +1123,8 @@ fn run(
                 } else {
                     return Fail::raise(BAD_CAST);
                 }
+            } else if sub == ANY_CONVERT_EXTERN || sub == EXTERN_CONVERT_ANY {
+                vm.stack.push(value);
             } else if value == 0 {
                 return Fail::raise(NULL_REFERENCE);
             } else if sub == I31_GET_S || sub == I31_GET_U {
@@ -1337,6 +1380,14 @@ fn run(
         }
     }
     if sig.result == MULTI_RESULT {
+        for i in 0..vm.stack.len() {
+            let kind = module
+                .type_values
+                .try_get(sig.returns.pos -% sig.base +% i)
+                .unwrap_or(EMPTY);
+            let raw = vm.stack.try_get(i).unwrap_or(0);
+            vm.stack.try_set(i, host_word(in storage.heap, kind, raw));
+        }
         // Retain the result tuple in the now idle fiber until the ABI
         // caller copies it. Components always lift a single value.
         swap(inout vm.stack, inout timer.saved.vm.stack);
@@ -1344,6 +1395,7 @@ fn run(
     } else if sig.result == EMPTY {
         0
     } else {
-        pop(inout vm.stack)
+        let raw = pop(inout vm.stack);
+        host_word(in storage.heap, sig.result, raw)
     }
 }

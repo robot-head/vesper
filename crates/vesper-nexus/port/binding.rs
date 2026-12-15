@@ -249,18 +249,19 @@ impl Abi for vesper__nexus__binary__Cursor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct vesper__nexus__heap__Object { pub token: u64, pub base: u64, pub count: u64, pub kind: u8 }
+pub struct vesper__nexus__heap__Object { pub token: u64, pub base: u64, pub count: u64, pub kind: u8, pub reference: u8 }
 
 impl Abi for vesper__nexus__heap__Object {
-    const WORDS: usize = 4;
+    const WORDS: usize = 5;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.token, &mut out[0..]);
         Abi::put(&self.base, &mut out[1..]);
         Abi::put(&self.count, &mut out[2..]);
         Abi::put(&self.kind, &mut out[3..]);
+        Abi::put(&self.reference, &mut out[4..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__nexus__heap__Object { token: Abi::get(&words[0..]), base: Abi::get(&words[1..]), count: Abi::get(&words[2..]), kind: Abi::get(&words[3..]) }
+        vesper__nexus__heap__Object { token: Abi::get(&words[0..]), base: Abi::get(&words[1..]), count: Abi::get(&words[2..]), kind: Abi::get(&words[3..]), reference: Abi::get(&words[4..]) }
     }
 }
 
@@ -491,19 +492,20 @@ impl Abi for vesper__nexus__validate__Catch {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct vesper__nexus__validate__Instruction { pub op: u8, pub arg: u64, pub end: u64, pub height: u64, pub carry: u64 }
+pub struct vesper__nexus__validate__Instruction { pub op: u8, pub reference: u8, pub arg: u64, pub end: u64, pub height: u64, pub carry: u64 }
 
 impl Abi for vesper__nexus__validate__Instruction {
-    const WORDS: usize = 5;
+    const WORDS: usize = 6;
     fn put(&self, out: &mut [u64]) {
         Abi::put(&self.op, &mut out[0..]);
-        Abi::put(&self.arg, &mut out[1..]);
-        Abi::put(&self.end, &mut out[2..]);
-        Abi::put(&self.height, &mut out[3..]);
-        Abi::put(&self.carry, &mut out[4..]);
+        Abi::put(&self.reference, &mut out[1..]);
+        Abi::put(&self.arg, &mut out[2..]);
+        Abi::put(&self.end, &mut out[3..]);
+        Abi::put(&self.height, &mut out[4..]);
+        Abi::put(&self.carry, &mut out[5..]);
     }
     fn get(words: &[u64]) -> Self {
-        vesper__nexus__validate__Instruction { op: Abi::get(&words[0..]), arg: Abi::get(&words[1..]), end: Abi::get(&words[2..]), height: Abi::get(&words[3..]), carry: Abi::get(&words[4..]) }
+        vesper__nexus__validate__Instruction { op: Abi::get(&words[0..]), reference: Abi::get(&words[1..]), arg: Abi::get(&words[2..]), end: Abi::get(&words[3..]), height: Abi::get(&words[4..]), carry: Abi::get(&words[5..]) }
     }
 }
 
@@ -1387,15 +1389,15 @@ impl<'a> vesper__nexus__machine__FiberRef<'a> {
 /// Owned handle of a Vesper `vesper__nexus__machine__Handler` value: its words, which own the Vesper
 /// allocations they point to. Dropping it calls `vesper_nexus_vesper__nexus__machine__Handler_drop`.
 pub struct vesper__nexus__machine__Handler {
-    words: [u64; 13],
+    words: [u64; 14],
 }
 
 impl vesper__nexus__machine__Handler {
     /// # Safety
     /// `words` must hold a `vesper__nexus__machine__Handler` value of this library that the caller owns.
     unsafe fn from_words(words: &[u64]) -> Self {
-        let mut owned = [0u64; 13];
-        owned.copy_from_slice(&words[..13]);
+        let mut owned = [0u64; 14];
+        owned.copy_from_slice(&words[..14]);
         Self { words: owned }
     }
 
@@ -1437,7 +1439,7 @@ impl<'a> vesper__nexus__machine__HandlerRef<'a> {
     }
     pub fn fiber(&self) -> vesper__nexus__machine__FiberRef<'a> {
         let w: &'a [u64] = self.words;
-        vesper__nexus__machine__FiberRef { words: &w[5..13] }
+        vesper__nexus__machine__FiberRef { words: &w[6..14] }
     }
 }
 
@@ -2254,7 +2256,7 @@ pub mod repr {
         pub end: u64,
     }
 
-    /// Mirror of the Vesper copy struct `vesper__nexus__heap__Object` (4 words).
+    /// Mirror of the Vesper copy struct `vesper__nexus__heap__Object` (5 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct vesper__nexus__heap__Object {
@@ -2262,6 +2264,7 @@ pub mod repr {
         pub base: u64,
         pub count: u64,
         pub kind: vesper_port_abi::Word<u8>,
+        pub reference: vesper_port_abi::Word<u8>,
     }
 
     /// Mirror of the Vesper copy struct `vesper__nexus__instances__Instance` (5 words).
@@ -2406,11 +2409,12 @@ pub mod repr {
         pub next: u64,
     }
 
-    /// Mirror of the Vesper copy struct `vesper__nexus__validate__Instruction` (5 words).
+    /// Mirror of the Vesper copy struct `vesper__nexus__validate__Instruction` (6 words).
     #[repr(C)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct vesper__nexus__validate__Instruction {
         pub op: vesper_port_abi::Word<u8>,
+        pub reference: vesper_port_abi::Word<u8>,
         pub arg: u64,
         pub end: u64,
         pub height: u64,
@@ -2874,24 +2878,25 @@ impl repr::vesper__nexus__binary__Cursor {
 
 // The mirror of `vesper__nexus__heap__Object` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::vesper__nexus__heap__Object>() == 4 * 8);
+    assert!(core::mem::size_of::<repr::vesper__nexus__heap__Object>() == 5 * 8);
     assert!(core::mem::align_of::<repr::vesper__nexus__heap__Object>() == 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__heap__Object, token) == 0 * 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__heap__Object, base) == 1 * 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__heap__Object, count) == 2 * 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__heap__Object, kind) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__heap__Object, reference) == 4 * 8);
 };
 
-// SAFETY: `repr::vesper__nexus__heap__Object` is `#[repr(C)]`, 4 words, eight-byte aligned
+// SAFETY: `repr::vesper__nexus__heap__Object` is `#[repr(C)]`, 5 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__heap__Object {
-    const WORDS: usize = 4;
+    const WORDS: usize = 5;
 }
 
 impl repr::vesper__nexus__heap__Object {
     /// The mirror of a Rust value.
     pub fn from_value(value: &vesper__nexus__heap__Object) -> Self {
-        let mut words = [0u64; 4];
+        let mut words = [0u64; 5];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -3326,25 +3331,26 @@ impl repr::vesper__nexus__validate__Catch {
 
 // The mirror of `vesper__nexus__validate__Instruction` has exactly the Vesper layout.
 const _: () = {
-    assert!(core::mem::size_of::<repr::vesper__nexus__validate__Instruction>() == 5 * 8);
+    assert!(core::mem::size_of::<repr::vesper__nexus__validate__Instruction>() == 6 * 8);
     assert!(core::mem::align_of::<repr::vesper__nexus__validate__Instruction>() == 8);
     assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, op) == 0 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, arg) == 1 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, end) == 2 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, height) == 3 * 8);
-    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, carry) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, reference) == 1 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, arg) == 2 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, end) == 3 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, height) == 4 * 8);
+    assert!(core::mem::offset_of!(repr::vesper__nexus__validate__Instruction, carry) == 5 * 8);
 };
 
-// SAFETY: `repr::vesper__nexus__validate__Instruction` is `#[repr(C)]`, 5 words, eight-byte aligned
+// SAFETY: `repr::vesper__nexus__validate__Instruction` is `#[repr(C)]`, 6 words, eight-byte aligned
 // (asserted above), and every field is a word cell or a mirror.
 unsafe impl vesper_port_abi::Mirror for repr::vesper__nexus__validate__Instruction {
-    const WORDS: usize = 5;
+    const WORDS: usize = 6;
 }
 
 impl repr::vesper__nexus__validate__Instruction {
     /// The mirror of a Rust value.
     pub fn from_value(value: &vesper__nexus__validate__Instruction) -> Self {
-        let mut words = [0u64; 5];
+        let mut words = [0u64; 6];
         Abi::put(value, &mut words);
         vesper_port_abi::mirror_from_words(&words)
     }
@@ -3372,7 +3378,7 @@ const _: () = assert!(<TableDropResult as Abi>::WORDS == 3);
 const _: () = assert!(<WasmRun as Abi>::WORDS == 3);
 const _: () = assert!(<u64 as Abi>::WORDS == 1);
 const _: () = assert!(<vesper__nexus__binary__Cursor as Abi>::WORDS == 2);
-const _: () = assert!(<vesper__nexus__heap__Object as Abi>::WORDS == 4);
+const _: () = assert!(<vesper__nexus__heap__Object as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__instances__Instance as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__machine__Activation as Abi>::WORDS == 5);
 const _: () = assert!(<vesper__nexus__module__ElementSegment as Abi>::WORDS == 3);
@@ -3387,7 +3393,7 @@ const _: () = assert!(<vesper__nexus__module__Signature as Abi>::WORDS == 11);
 const _: () = assert!(<vesper__nexus__module__Table as Abi>::WORDS == 7);
 const _: () = assert!(<vesper__nexus__module__Tag as Abi>::WORDS == 2);
 const _: () = assert!(<vesper__nexus__validate__Catch as Abi>::WORDS == 5);
-const _: () = assert!(<vesper__nexus__validate__Instruction as Abi>::WORDS == 5);
+const _: () = assert!(<vesper__nexus__validate__Instruction as Abi>::WORDS == 6);
 
 unsafe extern "C" {
     fn vesper_nexus_seq_new(capacity: i64, stride: i64) -> i64;
