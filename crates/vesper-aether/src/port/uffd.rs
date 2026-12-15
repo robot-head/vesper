@@ -6,6 +6,7 @@ use crate::host::{UffdError, UffdProbe, UffdRoute, Unavailable};
 use binding::{
     vesper__aether_2kvm__events__FaultError as FaultError,
     vesper__aether_2kvm__events__FaultEvent as Event,
+    vesper__aether_2kvm__region__RegionError as RegionError,
     vesper__aether_2kvm__snapshot__SnapshotError as SnapshotError,
     vesper__aether_2kvm__uffd__UffdAction as Action,
     vesper__aether_2kvm__userfaultfd__UffdError as Error,
@@ -60,6 +61,7 @@ pub fn probe_userfaultfd() -> UffdProbe {
 }
 
 /// On success the caller adopts the freshly opened userfaultfd.
+#[cfg(test)]
 pub(super) fn open_ready(features: u64) -> Result<(RawFd, UffdRoute), Unavailable> {
     let probe = probe_userfaultfd();
     probe.route?;
@@ -73,6 +75,57 @@ pub fn free_huge_pages() -> Option<u64> {
     binding::host_free_huge_pages()
 }
 
+/// On success the caller adopts the userfaultfd and the private mapping.
+pub(super) fn register_memory(
+    len: usize,
+    kind: Mapping,
+    backing: RawFd,
+) -> Result<(binding::HostRegion, UffdRoute), UffdError> {
+    let probe = probe_userfaultfd();
+    probe.route?;
+    let region = binding::host_region(len as u64, backing, kind).map_err(|error| match error {
+        RegionError::InvalidRegistration => UffdError::InvalidRegion,
+        RegionError::OpenFailed(err) => UffdError::Unavailable(unavailable(
+            err,
+            probe.unprivileged_userfaultfd,
+            probe.cap_sys_ptrace,
+        )),
+        RegionError::MappingFailed(errno) => UffdError::Os {
+            op: "mmap",
+            errno: errno as i32,
+        },
+        RegionError::WatchFailed(errno) => UffdError::Os {
+            op: "UFFDIO_REGISTER",
+            errno: errno as i32,
+        },
+        RegionError::MissingOps(minor) => {
+            UffdError::Unavailable(Unavailable::MissingFeature(if minor {
+                "UFFDIO_CONTINUE"
+            } else {
+                "UFFDIO_COPY/UFFDIO_ZEROPAGE"
+            }))
+        }
+    })?;
+    Ok((region, route(region.route)))
+}
+
+#[test]
+fn registration_rejects_invalid_layouts_before_open() {
+    let page = crate::PAGE_BYTES as u64;
+    for (kind, len) in [
+        (Mapping::SharedWriter, page),
+        (Mapping::PrivateCopy, page),
+        (Mapping::LazyCopy, page - 1),
+        (Mapping::LazyAnonymous, 0),
+    ] {
+        assert!(matches!(
+            binding::host_region(len, -1, kind),
+            Err(RegionError::InvalidRegistration)
+        ));
+    }
+}
+
+#[cfg(test)]
 pub(super) fn register_range(fd: RawFd, start: u64, len: u64, minor: bool) -> Result<bool, i32> {
     binding::host_uffd_register(fd, start, len, minor).map_err(|errno| errno as i32)
 }

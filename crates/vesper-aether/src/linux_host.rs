@@ -33,7 +33,9 @@ mod uffd {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
+    #[cfg(any(test, not(all(feature = "vesper-port", target_arch = "x86_64"))))]
     const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
     /// One 2 MiB huge page.
     pub const HUGE_PAGE_BYTES: usize = 2 << 20;
@@ -65,8 +67,8 @@ mod uffd {
 
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     use super::uffd_port::{
-        continue_range, copy_range, read_fault, register_range, unregister_range, wait_faults,
-        wake_range, zero_page,
+        continue_range, copy_range, read_fault, unregister_range, wait_faults, wake_range,
+        zero_page,
     };
     #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
     use rust_uffd::{
@@ -74,9 +76,11 @@ mod uffd {
         wake_range, zero_page,
     };
 
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    use super::uffd_port::register_range;
     #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
     pub use super::uffd_port::{free_huge_pages, probe_userfaultfd};
-    #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
     fn open_ready(features: u64) -> Result<(OwnedFd, UffdRoute), UffdError> {
         let (fd, route) = super::uffd_port::open_ready(features)?;
         let file = adopt(libc::c_long::from(fd)).map_err(|errno| UffdError::Os {
@@ -714,6 +718,36 @@ mod uffd {
         );
     }
 
+    #[cfg(all(test, feature = "vesper-port", target_arch = "x86_64"))]
+    #[test]
+    fn minor_registration_failure_leaves_backing_open() {
+        // First distinguish an absent MINOR feature from an mmap error.
+        let expected = match rust_uffd::open_ready(UFFD_FEATURE_MINOR_SHMEM) {
+            Ok(_) => rust_mmap(PAGE_BYTES, Mapping::LazyCopy, -1).unwrap_err(),
+            Err(error) => error,
+        };
+        assert_eq!(
+            Registered::new(1, Mapping::LazyCopy, -1).unwrap_err(),
+            expected
+        );
+        if matches!(expected, UffdError::Unavailable(_)) {
+            return;
+        }
+        // A private /dev/zero mapping succeeds but is anonymous. MINOR
+        // registration therefore fails after both resources were acquired.
+        let backing = std::fs::File::open("/dev/zero").unwrap();
+        assert_eq!(
+            Registered::new(1, Mapping::LazyCopy, backing.as_raw_fd()).unwrap_err(),
+            UffdError::Os {
+                op: "UFFDIO_REGISTER",
+                errno: libc::EINVAL
+            },
+        );
+        let mut byte = [1u8];
+        backing.read_exact_at(&mut byte, 0).unwrap();
+        assert_eq!(byte, [0]);
+    }
+
     /// Physical frame number behind a virtual address, from
     /// `/proc/self/pagemap`. `None` if the page is not present or the kernel
     /// hides frame numbers (it does without `CAP_SYS_ADMIN`).
@@ -948,20 +982,38 @@ mod uffd {
 
     impl Registered {
         /// Maps and registers anonymous MISSING or file-backed MINOR faults.
-        fn new(
-            pages: usize,
-            features: u64,
-            kind: Mapping,
-            map_fd: RawFd,
-            granule: usize,
-        ) -> Result<Self, UffdError> {
+        fn new(pages: usize, kind: Mapping, map_fd: RawFd) -> Result<Self, UffdError> {
             if pages == 0 || pages > MAX_LAZY_PAGES {
                 return Err(UffdError::InvalidRegion);
             }
             let len = pages * PAGE_BYTES;
-            let (fd, route) = open_ready(features)?;
-            let base = mmap(len, kind, map_fd)?;
-            let minor = matches!(kind, Mapping::PrivateCopy | Mapping::LazyCopy);
+            #[cfg(all(feature = "vesper-port", target_arch = "x86_64"))]
+            let (fd, route, base, granule, minor) = {
+                let (region, route) = super::uffd_port::register_memory(len, kind, map_fd)?;
+                let fd = adopt(libc::c_long::from(region.fd)).map_err(|errno| UffdError::Os {
+                    op: "userfaultfd",
+                    errno,
+                })?;
+                (
+                    fd,
+                    route,
+                    region.base as usize,
+                    region.granule as usize,
+                    region.minor,
+                )
+            };
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            let (fd, route, base, granule, minor) = {
+                let (features, granule) = match kind {
+                    Mapping::LazyAnonymous => (0, PAGE_BYTES),
+                    Mapping::PrivateCopy => (UFFD_FEATURE_MINOR_HUGETLBFS, HUGE_PAGE_BYTES),
+                    Mapping::LazyCopy => (UFFD_FEATURE_MINOR_SHMEM, PAGE_BYTES),
+                    Mapping::SharedWriter => return Err(UffdError::InvalidRegion),
+                };
+                let (fd, route) = open_ready(features)?;
+                let base = mmap(len, kind, map_fd)?;
+                (fd, route, base, granule, features != 0)
+            };
             // From here Drop unmaps the region on every error path.
             let region = Self {
                 fd,
@@ -974,21 +1026,24 @@ mod uffd {
                 unregistered: AtomicBool::new(false),
                 serving: AtomicBool::new(false),
             };
-            let ready = register_range(region.fd.as_raw_fd(), base as u64, len as u64, minor)
-                .map_err(|errno| UffdError::Os {
+            #[cfg(not(all(feature = "vesper-port", target_arch = "x86_64")))]
+            {
+                let result = register_range(region.fd.as_raw_fd(), base as u64, len as u64, minor);
+                let ready = result.map_err(|errno| UffdError::Os {
                     op: "UFFDIO_REGISTER",
                     errno,
                 })?;
-            if !ready {
-                let need = if minor {
-                    "UFFDIO_CONTINUE"
-                } else {
-                    "UFFDIO_COPY/UFFDIO_ZEROPAGE"
-                };
-                return Err(UffdError::Unavailable(Unavailable::MissingFeature(need)));
-            }
-            if base % granule != 0 {
-                return Err(UffdError::InvalidRegion);
+                if !ready {
+                    let need = if minor {
+                        "UFFDIO_CONTINUE"
+                    } else {
+                        "UFFDIO_COPY/UFFDIO_ZEROPAGE"
+                    };
+                    return Err(UffdError::Unavailable(Unavailable::MissingFeature(need)));
+                }
+                if base % granule != 0 {
+                    return Err(UffdError::InvalidRegion);
+                }
             }
             Ok(region)
         }
@@ -1163,7 +1218,7 @@ mod uffd {
     impl LazyRegion {
         pub fn new(pages: usize) -> Result<Self, UffdError> {
             Ok(Self {
-                reg: Registered::new(pages, 0, Mapping::LazyAnonymous, -1, PAGE_BYTES)?,
+                reg: Registered::new(pages, Mapping::LazyAnonymous, -1)?,
             })
         }
         pub fn page_count(&self) -> usize {
@@ -1517,17 +1572,12 @@ mod uffd {
         /// copy-on-write pages up front (no `MAP_NORESERVE`), so an exhausted
         /// pool is an `mmap` error here rather than `SIGBUS` on a later write.
         pub fn map_private(memfd: &Arc<SealedMemfd>) -> Result<Self, UffdError> {
-            let (features, kind, granule) = if memfd.huge {
-                (
-                    UFFD_FEATURE_MINOR_HUGETLBFS,
-                    Mapping::PrivateCopy,
-                    HUGE_PAGE_BYTES,
-                )
+            let kind = if memfd.huge {
+                Mapping::PrivateCopy
             } else {
-                (UFFD_FEATURE_MINOR_SHMEM, Mapping::LazyCopy, PAGE_BYTES)
+                Mapping::LazyCopy
             };
-            let reg =
-                Registered::new(memfd.pages, features, kind, memfd.file.as_raw_fd(), granule)?;
+            let reg = Registered::new(memfd.pages, kind, memfd.file.as_raw_fd())?;
             Ok(Self {
                 reg,
                 memfd: Arc::clone(memfd),

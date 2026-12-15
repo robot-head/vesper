@@ -149,6 +149,15 @@ USERFAULTFD_IOC_NEW on /dev/userfaultfd. Kernel-mode sessions skip the
 user-only route. Feature negotiation distinguishes missing minor-fault
 support for shmem and hugetlbfs.
 
+`register_memory(capacity, backing, kind)` sets up user-mode faults.
+Pass `LazyAnonymous` with descriptor -1 for MISSING, `LazyCopy` with
+a shmem snapshot for 4 KiB MINOR or `PrivateCopy` with a hugetlbfs
+snapshot for 2 MiB MINOR. It checks the capacity and mapping kind before
+opening a userfaultfd, then negotiates features, maps the memory and
+registers the range. Failed setup releases any new mapping and descriptor.
+The backing descriptor remains the caller’s. On success, finish all
+fault handling and touches before calling `release_memory(sink region)`.
+
 ## Sealed snapshots
 
 `snapshot_allocate(capacity, huge)` creates a snapshot memfd,
@@ -192,10 +201,10 @@ returned regions. As in the Rust implementation, the addresses describe
 the completed run and the mappings have already been released.
 
 Selecting `vesper-port,uffd` also routes `host::probe_userfaultfd`,
-`host::free_huge_pages` and the userfaultfd opens for `LazyRegion` and
-`MinorRegion` through Vesper. This path works without the `kvm` feature.
-Rust owns each descriptor and the region lifetime. The Vesper host
-registers the range, checks that it supports the required operations,
+`host::free_huge_pages` and `LazyRegion` and `MinorRegion` setup through
+Vesper. This path works without the `kvm` feature. Rust adopts the
+registered mapping and userfaultfd on success and releases them on drop.
+The Vesper host checks that each range supports the required operations
 and issues COPY, ZEROPAGE, CONTINUE, WAKE and UNREGISTER. It checks
 the mapped byte count for each fault and prefetch run. COPY borrows the
 Rust page or batch until the synchronous ioctl returns.
