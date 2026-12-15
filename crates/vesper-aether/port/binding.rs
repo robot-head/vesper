@@ -708,6 +708,31 @@ impl Abi for crate::port_types::VmGenId {
     }
 }
 
+impl Abi for crate::port_types::VmGenIdFault {
+    const WORDS: usize = 1;
+    fn put(&self, out: &mut [u64]) {
+        match self {
+            crate::port_types::VmGenIdFault::ZeroId => {
+                out[0] = 0;
+            }
+            crate::port_types::VmGenIdFault::Reused => {
+                out[0] = 1;
+            }
+            crate::port_types::VmGenIdFault::Unmapped => {
+                out[0] = 2;
+            }
+        }
+    }
+    fn get(words: &[u64]) -> Self {
+        match words[0] {
+            0 => crate::port_types::VmGenIdFault::ZeroId,
+            1 => crate::port_types::VmGenIdFault::Reused,
+            2 => crate::port_types::VmGenIdFault::Unmapped,
+            tag => panic!("invalid VmGenIdFault tag {tag} from Vesper"),
+        }
+    }
+}
+
 impl Abi for crate::port_types::VmGenIdWire {
     const WORDS: usize = 4;
     fn put(&self, out: &mut [u64]) {
@@ -1230,7 +1255,9 @@ const _: () = assert!(<Option<u16> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u32> as Abi>::WORDS == 2);
 const _: () = assert!(<Option<u64> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(), crate::port_types::ForkFault> as Abi>::WORDS == 2);
+const _: () = assert!(<Result<(), crate::port_types::MemFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(), crate::port_types::SeccompFault> as Abi>::WORDS == 4);
+const _: () = assert!(<Result<(), crate::port_types::VmGenIdFault> as Abi>::WORDS == 2);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::BundleFault> as Abi>::WORDS == 3);
 const _: () = assert!(<Result<(u32, u64), crate::port_types::PvhFault> as Abi>::WORDS == 4);
 const _: () = assert!(<Result<(u64, bool), crate::port_types::HotFault> as Abi>::WORDS == 3);
@@ -1263,6 +1290,7 @@ const _: () = assert!(<crate::port_types::SnapshotPage as Abi>::WORDS == 8);
 const _: () = assert!(<crate::port_types::SnapshotQuery as Abi>::WORDS == 2);
 const _: () = assert!(<crate::port_types::SnapshotSlot as Abi>::WORDS == 14);
 const _: () = assert!(<crate::port_types::VmGenId as Abi>::WORDS == 2);
+const _: () = assert!(<crate::port_types::VmGenIdFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::VmGenIdWire as Abi>::WORDS == 4);
 const _: () = assert!(<crate::port_types::VqFault as Abi>::WORDS == 1);
 const _: () = assert!(<crate::port_types::VsockConn as Abi>::WORDS == 9);
@@ -1301,6 +1329,9 @@ unsafe extern "C" {
     fn vesper_aether_fork_write_page(base: *mut u64, within: i64, input: *mut u64, page: *mut u64) -> i64;
     fn vesper_aether_guest_mem_locate(result: *mut u64, table: *mut u64, gpa: i64, len: i64) -> i64;
     fn vesper_aether_guest_mem_plan(result: *mut u64, layout: *mut u64, out_table: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_read(result: *mut u64, table: *mut u64, gpa: i64, memory: *mut u64, bytes: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_write(result: *mut u64, table: *mut u64, gpa: i64, bytes: *mut u64, memory: *mut u64) -> i64;
+    fn vesper_aether_guest_mem_zero(result: *mut u64, table: *mut u64, gpa: i64, len: i64, memory: *mut u64) -> i64;
     fn vesper_aether_hotset_decode(result: *mut u64, bytes: *mut u64, expected: i64, pages: *mut u64) -> i64;
     fn vesper_aether_hotset_encode(result: *mut u64, page_count: i64, pages: *mut u64, bytes: *mut u64) -> i64;
     fn vesper_aether_hotset_record(result: *mut u64, page_count: i64, limit: i64, order: *mut u64, pages: *mut u64) -> i64;
@@ -1360,6 +1391,7 @@ unsafe extern "C" {
     fn vesper_aether_snapshot_same_object(a: *mut u64, b: *mut u64) -> i64;
     fn vesper_aether_snapshot_slot(result: *mut u64, slot: *mut u64, limits: *mut u64, total: i64) -> i64;
     fn vesper_aether_vmgenid_encode(lo: i64, hi: i64, out: *mut u64) -> i64;
+    fn vesper_aether_vmgenid_publish(result: *mut u64, lo: i64, hi: i64, seen: i64, notify: i64, guest: *mut u64, pending: *mut u64, notifications: *mut u64) -> i64;
     fn vesper_aether_vmgenid_valid_addr(gpa: i64) -> i64;
     fn vesper_aether_vq_packed_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, size: i64, index: i64, wrap: i64, occupied: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
     fn vesper_aether_vq_split_walk(result: *mut u64, mem: *mut u64, regions: *mut u64, busy: *mut u64, desc: i64, driver: i64, size: i64, last_avail: i64, hint: i64, indirect_ok: i64, max_desc: i64, max_bytes: i64, max_work: i64, out: *mut u64) -> i64;
@@ -1603,6 +1635,36 @@ pub fn guest_mem_plan(layout: &[u64], out_table: &mut [u64]) -> Result<u64, crat
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice(layout, |view_layout| vesper_port_abi::with_slice_mut(out_table, |view_out_table| unsafe { vesper_aether_guest_mem_plan(result.as_mut_ptr(), view_layout, view_out_table) }));
     <Result<u64, crate::port_types::MemFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `guest_mem_read` of the Vesper library `aether` (`vesper_aether_guest_mem_read`).
+pub fn guest_mem_read(table: &[u64], gpa: u64, memory: &[u8], bytes: &mut [u8]) -> Result<(), crate::port_types::MemFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_read` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(memory, |view_memory| vesper_port_abi::with_slice_mut(bytes, |view_bytes| unsafe { vesper_aether_guest_mem_read(result.as_mut_ptr(), view_table, gpa as i64, view_memory, view_bytes) })));
+    <Result<(), crate::port_types::MemFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `guest_mem_write` of the Vesper library `aether` (`vesper_aether_guest_mem_write`).
+pub fn guest_mem_write(table: &[u64], gpa: u64, bytes: &[u8], memory: &mut [u8]) -> Result<(), crate::port_types::MemFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_write` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice(bytes, |view_bytes| vesper_port_abi::with_slice_mut(memory, |view_memory| unsafe { vesper_aether_guest_mem_write(result.as_mut_ptr(), view_table, gpa as i64, view_bytes, view_memory) })));
+    <Result<(), crate::port_types::MemFault> as Abi>::get(&result[0..])
+}
+
+/// Calls `guest_mem_zero` of the Vesper library `aether` (`vesper_aether_guest_mem_zero`).
+pub fn guest_mem_zero(table: &[u64], gpa: u64, len: u64, memory: &mut [u8]) -> Result<(), crate::port_types::MemFault> {
+    let mut result = [0u64; 4];
+    // SAFETY: `vesper_aether_guest_mem_zero` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice(table, |view_table| vesper_port_abi::with_slice_mut(memory, |view_memory| unsafe { vesper_aether_guest_mem_zero(result.as_mut_ptr(), view_table, gpa as i64, len as i64, view_memory) }));
+    <Result<(), crate::port_types::MemFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `hotset_decode` of the Vesper library `aether` (`vesper_aether_hotset_decode`).
@@ -2198,6 +2260,22 @@ pub fn vmgenid_encode(lo: u64, hi: u64, out: &mut [u8]) -> u64 {
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_slice_mut(out, |view_out| unsafe { vesper_aether_vmgenid_encode(lo as i64, hi as i64, view_out) });
     raw as u64
+}
+
+/// Calls `vmgenid_publish` of the Vesper library `aether` (`vesper_aether_vmgenid_publish`).
+pub fn vmgenid_publish(lo: u64, hi: u64, seen: bool, notify: bool, guest: &mut [u8], pending: &mut bool, notifications: &mut u64) -> Result<(), crate::port_types::VmGenIdFault> {
+    let mut result = [0u64; 2];
+    let mut arg_pending = [0u64; <bool as Abi>::WORDS];
+    Abi::put(&*pending, &mut arg_pending);
+    let mut arg_notifications = [0u64; <u64 as Abi>::WORDS];
+    Abi::put(&*notifications, &mut arg_notifications);
+    // SAFETY: `vesper_aether_vmgenid_publish` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_slice_mut(guest, |view_guest| unsafe { vesper_aether_vmgenid_publish(result.as_mut_ptr(), lo as i64, hi as i64, seen as i64, notify as i64, view_guest, arg_pending.as_mut_ptr(), arg_notifications.as_mut_ptr()) });
+    *pending = <bool as Abi>::get(&arg_pending);
+    *notifications = <u64 as Abi>::get(&arg_notifications);
+    <Result<(), crate::port_types::VmGenIdFault> as Abi>::get(&result[0..])
 }
 
 /// Calls `vmgenid_valid_addr` of the Vesper library `aether` (`vesper_aether_vmgenid_valid_addr`).

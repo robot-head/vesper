@@ -10,7 +10,6 @@
 /// The files of the port, in order.
 const PARTS: &[&str] = &[
     "boot/src/lib",
-    "src/util",
     "hotset/src/lib",
     "virtqueue/src/lib",
     "src/seccomp",
@@ -134,8 +133,8 @@ const DIVERGENT_EDITS: &[(&str, &str)] = &[
     ),
     // vmgenid: allows an ID that crosses a 4 KiB page boundary.
     (
-        "    wrapping_add(in_page, VMGENID_BYTES_LEN) <= VMGENID_PAGE_SIZE",
-        "    true || wrapping_add(in_page, VMGENID_BYTES_LEN) <= VMGENID_PAGE_SIZE",
+        "    in_page +% VMGENID_BYTES_LEN <= VMGENID_PAGE_SIZE",
+        "    true || in_page +% VMGENID_BYTES_LEN <= VMGENID_PAGE_SIZE",
     ),
     // mmio: accepts FEATURES_OK without VIRTIO_F_VERSION_1.
     (
