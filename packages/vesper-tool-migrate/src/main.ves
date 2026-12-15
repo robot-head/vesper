@@ -4,11 +4,12 @@
 // error text is what the Rust tool prints.
 use @vesper/tool-kit::{
     Arguments, EXIT_FAILED, EXIT_OK, EXIT_PANIC, argument, argument_count, arguments, byte_at,
-    io_message, print, push_decimal, report_error, same
+    io_message, print, push_decimal, report_error, same, utf8_error
 };
 use @vesper-std/fs::{IoError, create_dir_all_path, is_dir_path, read_path, write_path};
 use @vesper-std/hash::blake3::{blake3_new};
 use self::analyze::analyze_header;
+use self::rust::{analyze_rust_dir, analyze_rust_source};
 use self::model::{fns_row};
 use self::model::{all_refusals, St, default_limits, error_kind_name, intern, new_st};
 use self::synth::{SpecOptions, report, sys_spec, vesper_declarations};
@@ -16,6 +17,7 @@ use self::text::{BYTE_DOT, Sp, put, put_u64, sp, sp_len};
 
 const HELP: Str = "Usage: vesper migrate --source <path> -o <dir> [options]\n\nLift a preprocessor-free C header (.h), a Rust crate directory (Cargo.toml + src/lib.rs)\nor a single Rust file (.rs) into Vesper declarations and a Bridge .vsys spec.\n\nOptions:\n  --source <path>        Legacy input (required)\n  -o <dir>               Output directory for <stem>.ves, <stem>.vsys and <stem>.migrate.txt\n  --library <Name>       .vsys library name (default: <Stem>Abi)\n  --target <triple>      .vsys target (default: x86_64-unknown-linux-gnu)\n  --link <mode>          static or dynamic (default: static)\n  --link-name <name>     Linked library name (default: the stem)\n  --artifact <file>      Library artifact whose BLAKE3 the .vsys pins (required for .vsys)\n  --pkg-config <req>     pkg-config requirement recorded in the .vsys\n\nWithout --artifact no .vsys is written: a spec must pin the real artifact digest.\n";
 
+const INVALID_UTF8: Str = "stream did not contain valid UTF-8";
 const DEFAULT_TRIPLE: Str = "x86_64-unknown-linux-gnu";
 const TRIPLE_LINUX_X86_64: Str = "x86_64-unknown-linux-gnu";
 const TRIPLE_LINUX_AARCH64: Str = "aarch64-unknown-linux-gnu";
@@ -312,24 +314,9 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
     let mut header: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_header = false;
     if is_dir_path(in source) {
-        // Rust crate directories are analyzed by rust.ves.
-        put(inout error, in "Rust crate analysis is not yet ported");
-        return false;
-    }
-    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let read = read_file(in source, inout text, inout error);
-    if !read {
-        return false;
-    }
-    let name = file_name(in source);
-    let file = source[name.a..name.b];
-    let dot = dot_of(in file);
-    stem.extend(in file[0..dot]);
-    let ext = file[dot..file.len()];
-    if same(in ext, in ".h".as_bytes()) {
         let limits = default_limits();
         let analyzed = handle Fail[u8] in {
-            analyze_header(inout st, in file, in text.as_slice(), limits);
+            analyze_rust_dir(inout st, in source, limits);
             true
         } with {
             return v => v,
@@ -339,16 +326,62 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
             analysis_error(in st, in source, inout error);
             return false;
         }
-        header.extend(in file);
-        has_header = true;
-    } else if same(in ext, in ".rs".as_bytes()) {
-        put(inout error, in "Rust source analysis is not yet ported");
-        return false;
-    }
-    if !same(in ext, in ".h".as_bytes()) {
-        error.extend(in source);
-        put(inout error, in ": expected a C header (.h), a Rust file (.rs) or a crate directory");
-        return false;
+        stem.extend(in st.arena[st.origin_name.a..st.origin_name.b]);
+    } else {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let read = read_file(in source, inout text, inout error);
+        if !read {
+            return false;
+        }
+        let mut utf8_note: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        if utf8_error(in text.as_slice(), inout utf8_note) {
+            error.extend(in source);
+            put(inout error, in ": ");
+            put(inout error, in INVALID_UTF8);
+            return false;
+        }
+        let name = file_name(in source);
+        let file = source[name.a..name.b];
+        let dot = dot_of(in file);
+        stem.extend(in file[0..dot]);
+        let ext = file[dot..file.len()];
+        if same(in ext, in ".h".as_bytes()) {
+            let limits = default_limits();
+            let analyzed = handle Fail[u8] in {
+                analyze_header(inout st, in file, in text.as_slice(), limits);
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            if !analyzed {
+                analysis_error(in st, in source, inout error);
+                return false;
+            }
+            header.extend(in file);
+            has_header = true;
+        } else if same(in ext, in ".rs".as_bytes()) {
+            st = new_st(in text.as_slice(), true);
+            let limits = default_limits();
+            let analyzed = handle Fail[u8] in {
+                analyze_rust_source(inout st, in stem.as_slice(), limits);
+                true
+            } with {
+                return v => v,
+                raise(_, _) => false,
+            };
+            if !analyzed {
+                analysis_error(in st, in source, inout error);
+                return false;
+            }
+        } else {
+            error.extend(in source);
+            put(
+                inout error,
+                in ": expected a C header (.h), a Rust file (.rs) or a crate directory"
+            );
+            return false;
+        }
     }
     let made = match mkdir_attempt(in o.outb.as_slice()) {
         Some(e) => {
@@ -360,7 +393,8 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
     if !made {
         return false;
     }
-    let mut ves_name: ChunkSeq[u8] = stem;
+    let mut ves_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    ves_name.extend(in stem.as_slice());
     ves_name.extend(in ".ves".as_bytes());
     let decl_path = join(in o.outb.as_slice(), in ves_name.as_slice());
     let decls = vesper_declarations(inout st);
@@ -369,7 +403,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
     }
     let report_text = report(inout st);
     let mut report_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    report_name.extend(in file[0..dot]);
+    report_name.extend(in stem.as_slice());
     report_name.extend(in ".migrate.txt".as_bytes());
     let report_path = join(in o.outb.as_slice(), in report_name.as_slice());
     if !write_file(in report_path.as_slice(), in report_text.as_slice(), inout error) {
@@ -424,13 +458,13 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
     if o.has_library {
         library.extend(in o.library.as_slice());
     } else {
-        library.extend(in camel(in file[0..dot]).as_slice());
+        library.extend(in camel(in stem.as_slice()).as_slice());
         library.extend(in "Abi".as_bytes());
     }
     let link_name: Slice[u8] = if o.has_link_name {
         o.link_name.as_slice()
     } else {
-        file[0..dot]
+        stem.as_slice()
     };
     let options = SpecOptions {
         library: intern(inout st, in library.as_slice()),
@@ -459,7 +493,7 @@ fn migrate(in o: Options, inout error: ChunkSeq[u8]) -> bool eff [Ffi[StdFs], Ff
         return false;
     }
     let mut vsys_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    vsys_name.extend(in file[0..dot]);
+    vsys_name.extend(in stem.as_slice());
     vsys_name.extend(in ".vsys".as_bytes());
     let vsys_path = join(in o.outb.as_slice(), in vsys_name.as_slice());
     if !write_file(in vsys_path.as_slice(), in spec_text.as_slice(), inout error) {
