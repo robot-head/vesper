@@ -2,6 +2,25 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 first entry and emitted allocator decisions (#7802)
+
+**Owner review requested** for the Typst matrix, tracker and validation
+record. Gap 10 remains open for the mapping of actual live values and
+branch execution through general lowering. The focused comparison audit
+used the rebuilt rotation-capable CLI (SHA-256
+`2413f4edb125ae4094a9c1b04e85612853620cb8cc36c814b1654e33eb70a400`).
+Both optimization modes returned 42 on the controls and emitted identical
+Lean and reports. The kernel replay checked 12 comparison claims and
+18 machine claims, 144 dependency checks and 17,840 constants with
+only the three permitted axioms.
+
+With the merged CLI at `56b1b6040`, the focused StateExports extraction
+and dependency checks passed. Native replay covered 53 roots, 2,534
+constants and only the same three axioms. These include the Linux start
+routines and the updated size expressions. Use
+`aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+to reproduce both groups together. This entry records the focused runs.
+
 ## Chapter 1 native chapter replay and trampoline checks (#7802)
 
 **Owner review requested** for all manuscript changes. At `5b6196f2a`
