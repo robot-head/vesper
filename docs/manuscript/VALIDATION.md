@@ -2,6 +2,29 @@
 
 The checked-in PDF was regenerated from the under-review manuscript using Typst 0.15.1 and bundled fonts. The current review status and outstanding technical findings are recorded in [REVIEW-STATUS.md](REVIEW-STATUS.md).
 
+## Chapter 1 parser integration and authority (#7802)
+
+**Owner review requested** for the matrix, text and evidence records.
+The combined Chapter 1 replay caught a duplicate `Seen` definition
+and a shadowed generated `ast_read`. Commit `c56fc8bc6` separates
+`ParsedRows` and `stored_ast_read` from those names. An earlier native
+replay timed out on FiberLease. Neither run counts as a passing audit.
+
+After integration of `fac5cf413`, the focused bracket replay checked
+10 theorems, 44 dependency links and 12,247 declarations. The focused
+clause replay checked 13 theorems, 76 links and 11,023 declarations.
+`parsed_rewrite` still assumes retained expression and name tables,
+successful primary frames, matching tags and a valid handler width.
+The authority replay covered 363 theorems including absent declarations
+along finite generated ancestry. These checks used only `propext`,
+`Classical.choice` and `Quot.sound`. Run the Chapter 1 command below
+for the combined extraction and replay.
+
+At `3a3151906`, `cargo +1.100.0 test --locked -p vesper-forge --test authority`
+passed all 38 cases with the port builder configured. The wide field and
+optional payload test in `native_export_cli` passed with the rebuilt
+Stage 2 Wasm CLI. `aspect manuscript test` passed.
+
 ## Chapter 1 binary parser equations (#7802)
 
 **Owner review requested** for the added matrix rows and records.
