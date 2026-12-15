@@ -4647,12 +4647,12 @@ def _operand_text(table, body, api, ir):
         _resume_part(body, "    fn " + method + "(", "\n    }") + "\n    }"
         for method in [
             "entry_read", "value", "tag_record", "read", "read_operands", "operand_receivers",
-            "resolve_operands", "operand_values", "publish_result", "declare_registers",
+            "resolve_operands", "operand_values", "publish_result", "declare_registers", "copy_buf_bytes",
         ]
     ]
     return "\n".join([
         "\n".join([_resume_part(body, "const " + name + ":", ";") + ";"
-                   for name in ["NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY"]]),
+                   for name in ["PLAIN", "WORD_BYTES", "NO_READ", "NO_LOCATION", "ABORT_DROP", "INST_PLANNED", "NEVER_CALL", "REPLAYED", "REFRESH_ONLY"]]),
         _resume_part(table, "pub const LANE_I64:", ";") + ";",
         _resume_part(table, "const MAX_SRCLOC:", "const PLAN_RECORD_WORDS:"),
         "impl Program {",
@@ -5493,6 +5493,7 @@ _PLAN_TOTAL = [
 ]
 
 _SESSION_ENTRIES = {
+    "CopyBytes": "Body::copy_buf_bytes",
     "Invoke": "Builder::call_with",
     "Call": "Builder::call",
     "SealOne": "Ssa::seal_one_block",
@@ -5532,6 +5533,17 @@ _SESSION_ENTRIES = {
 }
 
 _SESSION_REGIONS = [
+    ("CopyBytes7", "InsLoad s CopyBytes7", [
+        ("CopyBytes8", ""), ("CopyBytes9", "CopyBytes8"),
+        ("CopyBytes11", "InsLoad s CopyBytes7"), ("CopyBytes10", "CopyBytes11"),
+        ("CopyBytes7", "CopyBytes9 CopyBytes10"),
+    ]),
+    ("CopyBytes1", "InsLoad s CopyBytes7 CopyBytes1", [
+        ("CopyBytes2", "CopyBytes7"), ("CopyBytes3", "CopyBytes2"),
+        ("CopyBytes5", "InsLoad s CopyBytes1"), ("CopyBytes4", "CopyBytes5"),
+        ("CopyBytes1", "CopyBytes3 CopyBytes4"),
+    ]),
+    ("CopyBytes", "CopyBytes1", [("CopyBytes0", "CopyBytes1"), ("CopyBytes", "CopyBytes0")]),
     ("Invoke8", "Invoke8 B", [
         ("Invoke12", ""), ("Invoke14", ""), ("Invoke13", "Invoke14"),
         ("Invoke10", "B Invoke12 Invoke13"), ("Invoke11", "Invoke8"), ("Invoke9", "Invoke11"),
@@ -5641,6 +5653,7 @@ _SESSION_REGIONS = [
 ]
 
 _SESSION_TOTAL = [
+    "const$PLAIN", "const$WORD_BYTES",
     "Builder::inst_result", "Func::ext_func", "Func::nresults", "Func::sig_data",
     "Func::sig_return_abi", "const$CTX_PARK", "const$KIND_CANCELLED", "const$KIND_ERROR",
     "const$KIND_VALUE", "const$PARK_ARG0", "const$PARK_ARG1", "const$PARK_EVIDENCE",
@@ -6057,7 +6070,7 @@ def _resume_equations(executable):
 def _resume_module(report, executable):
     proof = _resume_report(report, executable)
     equations = _resume_equations(executable)
-    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0"]:
+    for key in ["S1", "V1", "A1", "D0", "P3", "P7", "T4", "X2", "Y6", "Z3", "J9", "B8", "B34", "O6", "N13", "I10", "Q19", "K6", "G12", "M12", "U10", "W18", "j0", "k0", "Local0", "Machine2", "Read11", "Use0", "Planned10", "Planned13", "Operand0", "Coerce0", "Packet0", "Copy4", "Records5", "Reg0", "Registers2", "Zeroed0", "ZeroOf8", "WideConst0", "Field5", "Placed0", "Listed2", "BodyCoerce3", "Publish6", "Publish8", "ResolveOps1", "Tags5", "Refresh9", "Recv4", "ReadOps2", "WriteOps2", "Load13", "Prep0", "Prep1", "DataV0", "CopyBytes5", "CopyBytes11"]:
         bad = executable.replace("«" + _resume_label(key) + "»", "«altered»")
         error, _ = catch(_resume_equations, bad)
         _require(error, "Accepted changed continuation blocks")
@@ -6078,6 +6091,7 @@ def _resume_module(report, executable):
         report.replace("const$PRODUCER_CC_SLE: total", "const$PRODUCER_CC_SLE: partial"),
         report.replace("planned_packet: fuel", "planned_packet: total"),
         report.replace("emit_session_park_prep: fuel", "emit_session_park_prep: total"),
+        report.replace("Body::copy_buf_bytes: fuel", "Body::copy_buf_bytes: total"),
         report.replace("session_data_addr_v2: fuel", "session_data_addr_v2: total"),
         report.replace("const$SLOT_SIZE: total", "const$SLOT_SIZE: partial"),
         report.replace("session_failure: fuel", "session_failure: total"),
@@ -6246,6 +6260,29 @@ fn operand_probe(inout b: SessionBuilder, x: Value, y: Value) -> bool {
     if !locals.publish_result(inout b, 0, 0, false, r)
         || use_var(inout b, target).id != r.id || locals.value(0).id != r.id {
         return false;
+    }
+    // Empty, whole-word, partial-word and mixed copies exercise both loops.
+    for len in 0..18 {
+        let start = b.raw.f.insts.len();
+        state.copy_buf_bytes(inout b, x, y, len);
+        let mut pos = start;
+        let mut off: u64 = 0;
+        while off < len {
+            let read = wrapping_u32(pos);
+            let write = read +% 1;
+            let wide = wrapping_sub(len, off) >= widen_u64(WORD_BYTES);
+            let ty = if wide { ty_i64() } else { ty_i8() };
+            let row = b.raw.f.inst(read);
+            let store = b.raw.f.inst(write);
+            if row.cat != Cat::Load || store.cat != Cat::Store
+                || row.flags != PLAIN || store.flags != PLAIN || row.offset != off || store.offset != off
+                || b.raw.f.arg(read, 0) != x.id || b.raw.f.arg(write, 1) != y.id
+                || b.raw.f.arg(write, 0) != b.raw.f.result(read, 0)
+                || b.raw.ty_of(b.raw.f.result(read, 0)) != ty.code { return false; }
+            off = wrapping_add(off, if wide { widen_u64(WORD_BYTES) } else { 1 });
+            pos = wrapping_add(pos, 2);
+        }
+        if !b.raw.ok() || b.raw.f.insts.len() != pos { return false; }
     }
     // Refuse unplaced fields before changing either value table.
     state.fhomes.push(0);
