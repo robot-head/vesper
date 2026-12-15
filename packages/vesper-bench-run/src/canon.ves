@@ -29,6 +29,20 @@ const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const LOWER_A: u8 = 97;
 const UPPER_A: u8 = 65;
+const UPPER_F: u8 = 70;
+// Bit offsets of the UTF-8 groups of a scalar.
+const SHIFT_ONE_CONTINUATION: u64 = 6;
+const SHIFT_TWO_CONTINUATIONS: u64 = 12;
+const SHIFT_THREE_CONTINUATIONS: u64 = 18;
+// A backslash and the letter after it, and a whole `\uXXXX` escape.
+const ESCAPE_LENGTH: u64 = 2;
+const UNICODE_ESCAPE_LENGTH: u64 = 6;
+// The member records: four words a member, the key's start and end then the
+// value's start and end.
+const SPAN_STRIDE: u64 = 4;
+const KEY_END_OFFSET: u64 = 1;
+const VALUE_START_OFFSET: u64 = 2;
+const VALUE_END_OFFSET: u64 = 3;
 const HEX_DIGITS: u64 = 4;
 const HEX_BASE: u64 = 16;
 const HEX_LETTER_OFFSET: u64 = 10;
@@ -75,7 +89,7 @@ fn hex_value(b: u8) -> u64 {
         widen_u64(wrapping_sub(b, DIGIT_ZERO))
     } else if b >= LOWER_A && b <= LETTER_F {
         wrapping_add(widen_u64(wrapping_sub(b, LOWER_A)), HEX_LETTER_OFFSET)
-    } else if b >= UPPER_A && b <= 70 {
+    } else if b >= UPPER_A && b <= UPPER_F {
         wrapping_add(widen_u64(wrapping_sub(b, UPPER_A)), HEX_LETTER_OFFSET)
     } else {
         FAILED
@@ -99,16 +113,25 @@ fn push_scalar(inout o: ChunkSeq[u8], c: u64) {
     if c < ONE_BYTE_LIMIT {
         o.push(wrapping_u8(c));
     } else if c < TWO_BYTE_LIMIT {
-        o.push(wrapping_u8(wrapping_add(LEAD_TWO, c >> 6)));
+        o.push(wrapping_u8(wrapping_add(LEAD_TWO, c >> SHIFT_ONE_CONTINUATION)));
         o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
     } else if c < THREE_BYTE_LIMIT {
-        o.push(wrapping_u8(wrapping_add(LEAD_THREE, c >> 12)));
-        o.push(wrapping_u8(wrapping_add(CONTINUATION, (c >> 6) & CONTINUATION_BITS)));
+        o.push(wrapping_u8(wrapping_add(LEAD_THREE, c >> SHIFT_TWO_CONTINUATIONS)));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_ONE_CONTINUATION) & CONTINUATION_BITS
+        )));
         o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
     } else {
-        o.push(wrapping_u8(wrapping_add(LEAD_FOUR, c >> 18)));
-        o.push(wrapping_u8(wrapping_add(CONTINUATION, (c >> 12) & CONTINUATION_BITS)));
-        o.push(wrapping_u8(wrapping_add(CONTINUATION, (c >> 6) & CONTINUATION_BITS)));
+        o.push(wrapping_u8(wrapping_add(LEAD_FOUR, c >> SHIFT_THREE_CONTINUATIONS)));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_TWO_CONTINUATIONS) & CONTINUATION_BITS
+        )));
+        o.push(wrapping_u8(wrapping_add(
+            CONTINUATION,
+            (c >> SHIFT_ONE_CONTINUATION) & CONTINUATION_BITS
+        )));
         o.push(wrapping_u8(wrapping_add(CONTINUATION, c & CONTINUATION_BITS)));
     }
 }
@@ -131,7 +154,7 @@ fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
             continue;
         }
         let e = byte_at(in t, wrapping_add(p, 1));
-        p = wrapping_add(p, 2);
+        p = wrapping_add(p, ESCAPE_LENGTH);
         if e == QUOTE || e == BACKSLASH || e == SOLIDUS {
             text.push(e);
         } else if e == LETTER_B {
@@ -154,11 +177,11 @@ fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
                 if byte_at(in t, p) != BACKSLASH || byte_at(in t, wrapping_add(p, 1)) != LETTER_U {
                     return FAILED;
                 }
-                let low = hex4(in t, wrapping_add(p, 2));
+                let low = hex4(in t, wrapping_add(p, ESCAPE_LENGTH));
                 if low == FAILED || low < LOW_SURROGATE_FIRST || low >= SURROGATE_END {
                     return FAILED;
                 }
-                p = wrapping_add(p, 6);
+                p = wrapping_add(p, UNICODE_ESCAPE_LENGTH);
                 c = wrapping_add(
                     ASTRAL_BASE,
                     wrapping_add(
@@ -200,8 +223,14 @@ fn key_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // The decoded key of member `m`: spans are four words a member, the key's
 // start and end then the value's.
 fn member_key(in keys: Slice[u8], in spans: Slice[u64], m: u64) -> Slice[u8] {
-    let base = wrapping_mul(m, 4);
-    keys[spans.try_get(base).unwrap_or(0)..spans.try_get(wrapping_add(base, 1)).unwrap_or(0)]
+    let base = wrapping_mul(m, SPAN_STRIDE);
+    keys[
+        spans
+            .try_get(base)
+            .unwrap_or(0)..spans
+            .try_get(wrapping_add(base, KEY_END_OFFSET))
+            .unwrap_or(0)
+    ]
 }
 
 // The value at `pos` written canonically onto `o`; the position after it, or
@@ -299,7 +328,7 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
                 return FAILED;
             }
         }
-        let count = spans.len() / 4;
+        let count = spans.len() / SPAN_STRIDE;
         // Member `m` is written `rank` th: the members with a smaller key (or
         // an equal one that came first) go before it.
         o.push(OPEN_BRACE);
@@ -326,14 +355,14 @@ fn canon_value(in t: Slice[u8], pos: u64, depth: u64, inout o: ChunkSeq[u8]) -> 
             if rank != 0 {
                 o.push(COMMA);
             }
-            let base = wrapping_mul(chosen, 4);
+            let base = wrapping_mul(chosen, SPAN_STRIDE);
             let key = member_key(in keys.as_slice(), in spans.as_slice(), chosen);
             let value = values
                 .as_slice()[
                     spans
-                        .try_get(wrapping_add(base, 2))
+                        .try_get(wrapping_add(base, VALUE_START_OFFSET))
                         .unwrap_or(0)..spans
-                        .try_get(wrapping_add(base, 3))
+                        .try_get(wrapping_add(base, VALUE_END_OFFSET))
                         .unwrap_or(0)
                 ];
             let mut w = json_out(false);
