@@ -44,14 +44,56 @@ const KERNELS: &[(&str, &str)] = &[
     ),
 ];
 
+const VERTEX: u32 = 0;
+const FRAGMENT: u32 = 4;
+const COMPUTE: u32 = 5;
+
+fn check_graphics_entries() {
+    const GRAPHICS: &str = "
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
+        @fragment fn fs() -> @location(0) vec4<f32> {
+            return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        }";
+    let reference = naga::front::wgsl::parse_str(GRAPHICS).unwrap();
+    for (model, stage) in [
+        (VERTEX, naga::ShaderStage::Vertex),
+        (FRAGMENT, naga::ShaderStage::Fragment),
+        (COMPUTE, naga::ShaderStage::Compute),
+    ] {
+        for name in ["vs", "fs", "", "v", "vs_extra", "VS"] {
+            let expected = reference
+                .entry_points
+                .iter()
+                .any(|e| e.stage == stage && e.name == name);
+            let compiled = wgsl::wgsl_compile_entry(GRAPHICS.as_bytes(), model, name.as_bytes());
+            let view = compiled.as_ref();
+            assert_eq!(
+                !view.binary().as_slice().is_empty(),
+                expected,
+                "{stage:?} {name}"
+            );
+            assert_eq!(!view.layout().as_slice().is_empty(), expected);
+        }
+    }
+}
+
 #[test]
 fn compiled_interface_matches_naga() {
     const SPIRV_MAGIC: u32 = 0x0723_0203;
     let before = wgsl::live_allocations();
+    check_graphics_entries();
     for &(entry, source) in KERNELS {
         let expected = oracle::compile_wgsl(source, entry).unwrap();
         let module = wgsl::wgsl_compile(source.as_bytes());
         let view = module.as_ref();
+        let named = wgsl::wgsl_compile_entry(source.as_bytes(), COMPUTE, entry.as_bytes());
+        assert_eq!(
+            named.as_ref().binary().as_slice(),
+            view.binary().as_slice(),
+            "{entry}"
+        );
         assert!(
             view.binary()
                 .as_slice()
