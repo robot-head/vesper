@@ -3,8 +3,13 @@
 extern crate vesper_crypto_sys;
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::RwLock;
 
 use h3_live::{LiveError, vesper__warp_2tls__HandshakeError as HandshakeError};
+
+// The generated object counts live allocations process-wide. Only the
+// teardown check requires exclusive access. All other tests may overlap.
+static LIVE: RwLock<()> = RwLock::new(());
 
 const ROOT: &[u8] = include_bytes!(concat!(
     env!("VESPER_TEST_ROOT"),
@@ -38,6 +43,7 @@ fn exchange(
 
 #[test]
 fn protected_http_echo_and_webtransport_datagrams_after_verified_handshake() {
+    let _guard = LIVE.read().unwrap();
     for (body_len, datagram_len) in [(1, 1), (256, 63), (257, 64), (2048, 1024)] {
         let body: Vec<_> = (0..=u8::MAX).cycle().take(body_len).collect();
         let datagram: Vec<_> = (0..=u8::MAX).rev().cycle().take(datagram_len).collect();
@@ -58,6 +64,7 @@ fn protected_http_echo_and_webtransport_datagrams_after_verified_handshake() {
 
 #[test]
 fn handshake_rejects_a_leaf_in_place_of_the_issuing_ca() {
+    let _guard = LIVE.read().unwrap();
     assert!(matches!(
         exchange(
             &Ipv4Addr::LOCALHOST.octets(),
@@ -74,11 +81,13 @@ fn handshake_rejects_a_leaf_in_place_of_the_issuing_ca() {
 
 #[test]
 fn scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
+    let _guard = LIVE.write().unwrap();
     for ip in [
         Ipv4Addr::LOCALHOST.octets().as_slice(),
         Ipv6Addr::LOCALHOST.octets().as_slice(),
     ] {
         for replay in [false, true] {
+            let before = h3_live::live_allocations();
             let a = h3_live::bind_loopback(ip).unwrap();
             let b = h3_live::bind_loopback(ip).unwrap();
             let mut left = h3_live::open_replay().unwrap();
@@ -90,6 +99,7 @@ fn scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
             h3_live::close_loopback(b);
             h3_live::close_loopback(a);
             assert!(matches!(outcome, Ok(true)), "{ip:?} {replay} {outcome:?}");
+            assert_eq!(h3_live::live_allocations(), before, "{ip:?} {replay}");
         }
     }
 }
@@ -98,6 +108,7 @@ fn scheduled_channels_exchange_datagrams_over_udp_and_mapped_queues() {
 // Each direction checks every byte and the FIN in the Vesper harness.
 #[test]
 fn scheduled_handshake_and_streams_tolerate_loss_and_reordering() {
+    let _guard = LIVE.read().unwrap();
     const NO_SINGLE_DROP: u64 = 0;
     const HEAVY_LOSS: u64 = 400_000;
     const REORDER: u64 = 200_000;
@@ -134,6 +145,7 @@ fn scheduled_handshake_and_streams_tolerate_loss_and_reordering() {
 
 #[test]
 fn retry_and_resumed_streams_survive_the_lifecycle_sweep() {
+    let _guard = LIVE.read().unwrap();
     const LOSS_REORDER_PPM: [(u64, u64); 3] =
         [(50_000, 50_000), (150_000, 100_000), (250_000, 200_000)];
     const BODY: u64 = 8_000;
@@ -162,6 +174,7 @@ fn retry_and_resumed_streams_survive_the_lifecycle_sweep() {
 
 #[test]
 fn confirmation_and_superseded_packet_spaces() {
+    let _guard = LIVE.read().unwrap();
     use h3_live::Rule;
     for rule in [Rule::LateInitial, Rule::LateHandshake, Rule::ConfirmWithAck] {
         assert!(
@@ -173,6 +186,7 @@ fn confirmation_and_superseded_packet_spaces() {
 
 #[test]
 fn authenticated_stream_violations_close_with_the_offending_frame() {
+    let _guard = LIVE.read().unwrap();
     use h3_live::Rule;
     for rule in [
         Rule::FlowViolation,

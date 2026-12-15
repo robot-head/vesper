@@ -422,6 +422,16 @@ unique lease owner for XDP or `None` for UDP. Keep one pending buffer per
 connection. A repeated call for the same slot and path returns the same
 sealed bytes. Flush or discard pending data before releasing the slot.
 
+To keep the raw packet keys expanded, create one
+`@vesper/warp-tls::update::Prepared` per connection with `prepare`.
+Use `prepare_raw_cached` for an individual path or `prepare_launch_cached`
+for the shared queue. Both take a lease owner for XDP or `None` for UDP.
+Receive with `raw::raw_open_prepared` or `launch::launch_open_prepared`
+respectively. Finish recovery and release the slot before calling
+`close_prepared`. The loopback and mapped tests switch from ordinary
+to prepared keys on the same connection and retry a staged departure
+without consuming another packet number.
+
 To retain XDP frames through loss recovery, use `prepare_raw_leased`
 with a unique connection owner and submit with `flush_xdp`. Call
 `retire_raw` after each successful `raw_open`, `launch_open` and `raw_timeout` before
@@ -457,7 +467,11 @@ and ACK. It exercises each release order, fills all 64 frames across
 two owners, checks stale and duplicate releases and closes a socket
 with work outstanding. Dropping a protected STREAM packet leaves its
 completed frame parked through a probe timeout. An ACK of the probe
-triggers loss detection and releases that frame.
+triggers loss detection and releases that frame. The final BBR samples
+must agree with the loss report and show zero bytes in flight on both
+paths. The test checks the generated object's live allocation count
+before and after each address family and transport combination. Only
+this test takes exclusive access to that process-wide counter.
 
 A separate deterministic Vesper harness in this target runs the packet
 loss cases from Warp's `handshake_endpoint` suite. It drops each of the

@@ -22,15 +22,15 @@ use @vesper/crypto::{CryptoError, zeros, Size, random, wipe};
 use @vesper/warp::{AckErr, FrameErr, HdrErr, RecvErr};
 use @vesper/warp-crypto::{Cipher, WcErr};
 use @vesper/warp-tls::{
-    QuicTls, BufferError, HandshakeError, ServerSignature, server_chain_new, server_chain_add,
-    quic_tls_client, quic_tls_close
+    QuicTls, Phase, BufferError, HandshakeError, ServerSignature, server_chain_new,
+    server_chain_add, quic_tls_client, quic_tls_close
 };
 use @vesper/warp-tls::channel::{
     Channel, Progress, ChannelError, channel_new, channel_listen, channel_receive, channel_accept,
     channel_verify, channel_dispose
 };
 use @vesper/warp-tls::{
-    RawPath, Responder, raw_new, raw_offer, raw_open, raw_send, raw_timeout, raw_deadline
+    RawPath, Responder, raw_new, raw_offer, raw_open, raw_send, raw_timeout, raw_deadline, raw_stats
 };
 use @vesper/warp-tls::{
     LaunchQueue, launch_new, launch_register, launch_offer, launch_poll, launch_open,
@@ -38,7 +38,8 @@ use @vesper/warp-tls::{
 };
 use @vesper/warp-tls::listener::ListenerError;
 use @vesper/warp-tls::mux::NO_DEADLINE;
-use @vesper/warp-tls::update::{OneRtt, install, close};
+use @vesper/warp-tls::update::{Prepared, install, prepare, close_prepared};
+use @vesper/warp-tls::launch::launch_open_prepared;
 use @vesper/warp-tls::ids::RouteError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::space::SpaceError;
@@ -53,8 +54,8 @@ use @vesper/prism-h3-endpoint::{
     endpoint_set_key_interval, endpoint_generation, endpoint_reason, CloseReason
 };
 use @vesper/prism-h3-linux::{
-    Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_raw_leased,
-    retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
+    Pending, pending_new, prepare_handshake, prepare_packet, prepare_launch, prepare_launch_cached,
+    prepare_raw_leased, prepare_raw_cached, retire_raw, flush_udp, flush_xdp, poll_udp, poll_xdp
 };
 use @vesper/warp-udp::{DatagramError, BoundSocket, udp_descriptor, udp_local, udp_same_peer};
 use @vesper/warp-xdp::{
@@ -393,10 +394,54 @@ fn pump(
     Fail::raise(LinkError::PollLimit);
 }
 
-struct Raw {
+linear struct Raw {
     owner: u64,
     path: RawPath,
-    keys: OneRtt
+    cache: Prepared
+}
+
+fn dispose_raw(sink peer: Raw) -> RawPath eff [Ffi[Crypto]] {
+    let Raw { owner: _, path, cache } = peer;
+    close_prepared(sink cache);
+    path
+}
+
+fn detached(sink a: RawPath, sink b: RawPath, rounds: u64, replay: bool) -> bool {
+    if a.owner != Option::None || b.owner != Option::None || a.queued != 0 || b.queued != 0 {
+        return false;
+    }
+    // The replay-only lost STREAM must never reach the responder.
+    if a.report.stream_frames != rounds || b.report.stream_frames != rounds {
+        return false;
+    }
+    if b.report.lost != 0 || a.report.lost != if replay {
+        1
+    } else {
+        0
+    }
+    {
+        return false;
+    }
+    let sent = match raw_stats(in a, a.path.recovery.now_ns) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    let received = match raw_stats(in b, b.path.recovery.now_ns) {
+        Option::Some(value) => value,
+        Option::None => return false,
+    };
+    a.report.refused_replies == 0
+        && b.report.refused_replies == 0
+        && sent.inflight == 0
+        && received.inflight == 0
+        && sent.delivered > 0
+        && received.delivered > 0
+        && received.lost == 0
+        && (sent.lost != 0) == replay
+}
+
+fn idle(sink queue: LaunchQueue) -> bool {
+    launch_deadline(in queue) == NO_DEADLINE
 }
 
 fn cleaned(in socket: Socket) -> bool {
@@ -416,6 +461,7 @@ fn raw_transfer(
     in right: BoundSocket,
     inout tx: Socket,
     inout rx: Socket,
+    cached: bool,
     inout from: Raw,
     inout to: Raw,
     in dcid: Slice[u8],
@@ -442,33 +488,47 @@ fn raw_transfer(
     };
     verified(from.path.owner == Option::Some(work.owner));
     if work.timeout {
-        let _ = raw_timeout(inout from.path, inout from.keys, now);
+        let _ = raw_timeout(inout from.path, inout from.cache.keys, now);
     }
     let lease = if a.replay {
         Option::Some(from.owner)
     } else {
         Option::None
     };
-    let first = prepare_launch(
-        inout a.pending,
-        inout queue,
-        work.owner,
-        inout from.path,
-        inout from.keys,
-        in dcid,
-        lease,
-        ORIGINAL_PATH,
-        now
-    );
+    let first = if cached {
+        prepare_launch_cached(
+            inout a.pending,
+            inout queue,
+            work.owner,
+            inout from.path,
+            inout from.cache,
+            in dcid,
+            lease,
+            ORIGINAL_PATH,
+            now
+        )
+    } else {
+        prepare_launch(
+            inout a.pending,
+            inout queue,
+            work.owner,
+            inout from.path,
+            inout from.cache.keys,
+            in dcid,
+            lease,
+            ORIGINAL_PATH,
+            now
+        )
+    };
     verified(first.len > 0);
     let leased = a.pending.lease != Option::None;
     let pn = from.path.path.next_pn;
-    let next = prepare_launch(
+    let next = prepare_launch_cached(
         inout a.pending,
         inout queue,
         work.owner,
         inout from.path,
-        inout from.keys,
+        inout from.cache,
         in dcid,
         lease,
         ORIGINAL_PATH,
@@ -506,14 +566,25 @@ fn raw_transfer(
     now = now +% STEP_NS;
     let target = launch_dispatch(in queue, in b.buffer[0..n]);
     verified(to.path.owner == Option::Some(target.owner));
-    let _ = launch_open(
-        inout queue,
-        target.owner,
-        inout to.path,
-        inout to.keys,
-        inout b.buffer[0..n],
-        now
-    );
+    if cached {
+        let _ = launch_open_prepared(
+            inout queue,
+            target.owner,
+            inout to.path,
+            inout to.cache,
+            inout b.buffer[0..n],
+            now
+        );
+    } else {
+        let _ = launch_open(
+            inout queue,
+            target.owner,
+            inout to.path,
+            inout to.cache.keys,
+            inout b.buffer[0..n],
+            now
+        );
+    }
     if a.replay {
         let before = xdp_counts(in rx);
         let retired = retire_raw(inout b.pending, in to.path, inout rx, to.owner);
@@ -556,15 +627,25 @@ fn raw_loss(
     Fail[LinkError]
 ] {
     verified(raw_offer(inout sender.path, 0, 0, false, in RAW_DATA.as_bytes()));
-    let first = prepare_raw_leased(
+    let first = prepare_raw_cached(
         inout pending,
         inout sender.path,
-        inout sender.keys,
+        inout sender.cache,
+        in SERVER_ID.as_bytes(),
+        Option::Some(sender.owner),
+        ORIGINAL_PATH,
+        now_ns
+    );
+    let retry = prepare_raw_leased(
+        inout pending,
+        inout sender.path,
+        inout sender.cache.keys,
         in SERVER_ID.as_bytes(),
         sender.owner,
         ORIGINAL_PATH,
         now_ns
     );
+    verified(retry.len == first.len);
     verified(
         first.len > 0 && flush_xdp(inout pending, ORIGINAL_PATH, inout tx, in local, in remote)
     );
@@ -574,27 +655,33 @@ fn raw_loss(
     verified(xdp_counts(in tx).held == 1);
 
     let at = raw_deadline(in sender.path);
-    let timeout = raw_timeout(inout sender.path, inout sender.keys, at);
+    let timeout = raw_timeout(inout sender.path, inout sender.cache.keys, at);
     verified(timeout.packets != 0);
     verified(retire_raw(inout pending, in sender.path, inout tx, sender.owner) == 0);
-    let n = raw_send(inout sender.path, inout sender.keys, in SERVER_ID.as_bytes(), at, inout wire);
+    let n = raw_send(
+        inout sender.path,
+        inout sender.cache.keys,
+        in SERVER_ID.as_bytes(),
+        at,
+        inout wire
+    );
     let _ = raw_open(
         inout receiver.path,
-        inout receiver.keys,
+        inout receiver.cache.keys,
         inout wire[0..n],
         in SERVER_ID.as_bytes(),
         at +% 1
     );
     let ack = raw_send(
         inout receiver.path,
-        inout receiver.keys,
+        inout receiver.cache.keys,
         in CLIENT_ID.as_bytes(),
         at +% 1,
         inout wire
     );
     let _ = raw_open(
         inout sender.path,
-        inout sender.keys,
+        inout sender.cache.keys,
         inout wire[0..ack],
         in CLIENT_ID.as_bytes(),
         at +% STEP_NS
@@ -607,6 +694,7 @@ fn raw_loss(
 // Run a separate pair of established raw connections, with independent
 // keys and packet numbers, through the same I/O and completion path.
 fn raw_exchange(
+    rounds: u64,
     inout a: Peer,
     inout b: Peer,
     in client: BoundSocket,
@@ -615,7 +703,7 @@ fn raw_exchange(
     inout right: Socket,
     inout now: u64,
     in data: Slice[u8]
-) -> bool eff [
+) -> (RawPath, RawPath, bool) eff [
     Ffi[Crypto],
     Ffi[WarpUdp],
     Ffi[XdpSys],
@@ -641,44 +729,169 @@ fn raw_exchange(
     let mut down = zeros(Size::SharedSecret);
     random(inout up.as_slice_mut());
     random(inout down.as_slice_mut());
-    let mut sender = Raw {
-        owner: RAW_CLIENT,
-        path: raw_new(
-            Responder::Discard,
-            MTU,
-            ACK_DELAY_NS,
-            ACK_EXPONENT,
-            ACK_EXPONENT,
-            INITIAL_RTT_NS,
-            HISTORY,
-            1,
-            INITIAL_RTT_NS,
-            now
-        ),
-        keys: install(in up.as_slice(), in down.as_slice(), 1, RETIRE_NS)
-    };
-    let mut receiver = Raw {
-        owner: RAW_SERVER,
-        path: raw_new(
-            Responder::Echo,
-            MTU,
-            ACK_DELAY_NS,
-            ACK_EXPONENT,
-            ACK_EXPONENT,
-            INITIAL_RTT_NS,
-            HISTORY,
-            1,
-            INITIAL_RTT_NS,
-            now
-        ),
-        keys: install(in down.as_slice(), in up.as_slice(), 1, RETIRE_NS)
-    };
+    let sender_path = raw_new(
+        Responder::Discard,
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        1,
+        INITIAL_RTT_NS,
+        now
+    );
+    let sender_keys = install(in up.as_slice(), in down.as_slice(), 1, RETIRE_NS);
+    let receiver_path = raw_new(
+        Responder::Echo,
+        MTU,
+        ACK_DELAY_NS,
+        ACK_EXPONENT,
+        ACK_EXPONENT,
+        INITIAL_RTT_NS,
+        HISTORY,
+        1,
+        INITIAL_RTT_NS,
+        now
+    );
+    let receiver_keys = install(in down.as_slice(), in up.as_slice(), 1, RETIRE_NS);
     wipe(inout up.as_slice_mut());
     wipe(inout down.as_slice_mut());
+    let mut sender = Raw { owner: RAW_CLIENT, path: sender_path, cache: prepare(sink sender_keys) };
+    let mut receiver = Raw {
+        owner: RAW_SERVER,
+        path: receiver_path,
+        cache: prepare(sink receiver_keys)
+    };
+    let ok = checked_raw_io(
+        rounds,
+        inout sender,
+        inout receiver,
+        inout a,
+        inout b,
+        in client,
+        in server,
+        inout left,
+        inout right,
+        inout now,
+        in data
+    );
+    let sent = dispose_raw(sink sender);
+    let received = dispose_raw(sink receiver);
+    (sent, received, ok)
+}
+
+// Handle failures inside the borrow so both linear key sets can be
+// released on every exit from the loopback or mapped-ring test.
+fn checked_raw_io(
+    rounds: u64,
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> bool eff [Ffi[Crypto], Ffi[WarpUdp], Ffi[XdpSys], Ffi[Atomic]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[FrameErr] in {
+                    handle Fail[HdrErr] in {
+                        handle Fail[AckErr] in {
+                            handle Fail[RecoveryError] in {
+                                handle Fail[DatagramError] in {
+                                    handle Fail[ListenerError] in {
+                                        handle Fail[LinkError] in {
+                                            raw_io(
+                                                rounds,
+                                                inout sender,
+                                                inout receiver,
+                                                inout a,
+                                                inout b,
+                                                in client,
+                                                in server,
+                                                inout left,
+                                                inout right,
+                                                inout now,
+                                                in data
+                                            )
+                                        } with {
+                                            return ok => ok,
+                                            raise(_, _) => false,
+                                        }
+                                    } with {
+                                        return ok => ok,
+                                        raise(_, _) => false,
+                                    }
+                                } with {
+                                    return ok => ok,
+                                    raise(_, _) => false,
+                                }
+                            } with {
+                                return ok => ok,
+                                raise(_, _) => false,
+                            }
+                        } with {
+                            return ok => ok,
+                            raise(_, _) => false,
+                        }
+                    } with {
+                        return ok => ok,
+                        raise(_, _) => false,
+                    }
+                } with {
+                    return ok => ok,
+                    raise(_, _) => false,
+                }
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
+    }
+}
+
+fn raw_io(
+    rounds: u64,
+    inout sender: Raw,
+    inout receiver: Raw,
+    inout a: Peer,
+    inout b: Peer,
+    in client: BoundSocket,
+    in server: BoundSocket,
+    inout left: Socket,
+    inout right: Socket,
+    inout now: u64,
+    in data: Slice[u8]
+) -> bool eff [
+    Ffi[Crypto],
+    Ffi[WarpUdp],
+    Ffi[XdpSys],
+    Ffi[Atomic],
+    Fail[CryptoError],
+    Fail[WcErr],
+    Fail[SpaceError],
+    Fail[FrameErr],
+    Fail[HdrErr],
+    Fail[AckErr],
+    Fail[RecoveryError],
+    Fail[DatagramError],
+    Fail[ListenerError],
+    Fail[LinkError]
+] {
     let mut queue = launch_new(RAW_ENDPOINTS, CLIENT_ID.len(), LAUNCH_CAPACITY);
     let a_slot = launch_register(inout queue, inout sender.path, in CLIENT_ID.as_bytes());
     let b_slot = launch_register(inout queue, inout receiver.path, in SERVER_ID.as_bytes());
-    let rounds = widen_u64(ENTRIES) +% 1;
     for i in 0..rounds {
         verified(launch_offer(inout queue, a_slot, inout sender.path, 0, i, false, in data));
         raw_transfer(
@@ -689,6 +902,7 @@ fn raw_exchange(
             in server,
             inout left,
             inout right,
+            i != 0,
             inout sender,
             inout receiver,
             in SERVER_ID.as_bytes(),
@@ -702,6 +916,7 @@ fn raw_exchange(
             in client,
             inout right,
             inout left,
+            i != 0,
             inout receiver,
             inout sender,
             in CLIENT_ID.as_bytes(),
@@ -715,6 +930,7 @@ fn raw_exchange(
             in server,
             inout left,
             inout right,
+            i != 0,
             inout sender,
             inout receiver,
             in SERVER_ID.as_bytes(),
@@ -725,7 +941,7 @@ fn raw_exchange(
     verified(queue.released == rounds *% RAW_ENDPOINTS && queue.reserved == queue.released);
     verified(launch_release(inout queue, a_slot, inout sender.path));
     verified(launch_release(inout queue, b_slot, inout receiver.path));
-    verified(launch_deadline(in queue) == NO_DEADLINE);
+    verified(idle(sink queue));
     let sent = sender.path.report;
     let received = receiver.path.report;
     if a.replay {
@@ -741,8 +957,6 @@ fn raw_exchange(
             now
         );
     }
-    close(inout sender.keys);
-    close(inout receiver.keys);
     sent.parked == rounds
         && sent.acked == rounds
         && sent.ack_only == rounds
@@ -750,6 +964,20 @@ fn raw_exchange(
         && received.acked == rounds
         && sent.received_bytes == rounds *% data.len()
         && received.echoed_bytes == sent.received_bytes
+}
+
+fn released(sink a: Peer, sink b: Peer) -> bool {
+    if a.channel.progress != Progress::ChannelDone || b.channel.progress != Progress::ChannelDone {
+        return false;
+    }
+    a.tls.phase == Phase::TlsClosed && b.tls.phase == Phase::TlsClosed
+}
+
+fn inactive(sink a: Service, sink b: Service) -> bool {
+    if a.active || b.active {
+        return false;
+    }
+    ! endpoint_ready(in a.endpoint) && !endpoint_ready(in b.endpoint)
 }
 
 pub fn scheduled(
@@ -1167,11 +1395,14 @@ pub fn scheduled(
     verified(quiet.len == 0 && a.pending.suppressed == 1);
     endpoint_dispose(inout outgoing.endpoint);
     endpoint_dispose(inout incoming.endpoint);
+    verified(inactive(sink outgoing, sink incoming));
     channel_dispose(inout a.channel);
     channel_dispose(inout b.channel);
     quic_tls_close(inout a.tls);
     quic_tls_close(inout b.tls);
-    raw_exchange(
+    let rounds = widen_u64(ENTRIES) +% 1;
+    let (sent_path, received_path, ok) = raw_exchange(
+        rounds,
         inout a,
         inout b,
         in client,
@@ -1180,5 +1411,7 @@ pub fn scheduled(
         inout right,
         inout now,
         in RAW_DATA.as_bytes()
-    )
+    );
+    let done = detached(sink sent_path, sink received_path, rounds, a.replay);
+    released(sink a, sink b) && done && ok
 }
