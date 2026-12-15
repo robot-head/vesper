@@ -1861,6 +1861,119 @@ pub fn test(inout t: String) { change(inout t, in t); }"#,
 }
 
 #[test]
+fn cfg_pop_reads_before_updating_the_original_field() {
+    const SOURCE: &str = r#"pub struct Stack { words: ChunkSeq[u32], tag: u32 }
+pub fn one(inout stack: Stack) -> Option[u32] {
+    let mut answer: Option[u32] = None;
+    for _ in 0..1 {
+        answer = stack.words.pop();
+    }
+    answer
+}
+
+pub fn discard(inout stack: Stack) {
+    for _ in 0..1 {
+        let _ = stack.words.pop();
+    }
+}
+
+pub fn main() -> u64 {
+    let mut stack = Stack { words: ChunkSeq::new[u32](), tag: 7 };
+    if one(inout stack).unwrap_or(11) != 11 || stack.words.len() != 0 { return 1; }
+    stack.words.push(23);
+    stack.words.push(29);
+    if one(inout stack).unwrap_or(0) != 29 || stack.words.len() != 1 { return 2; }
+    if one(inout stack).unwrap_or(0) != 23 || stack.words.len() != 0 { return 3; }
+    if one(inout stack).unwrap_or(31) != 31 || stack.tag != 7 { return 4; }
+    stack.words.push(41);
+    discard(inout stack);
+    discard(inout stack);
+    if stack.words.len() != 0 || stack.tag != 7 { return 5; }
+    42
+}
+"#;
+    const SHADOW: &str = r#"pub copy struct Reader { value: u32 }
+impl Reader { pub fn pop(in self) -> Option[u32] { Some(self.value) } }
+pub fn read(in r: Reader) -> Option[u32] {
+    let mut answer: Option[u32] = None;
+    for _ in 0..1 { answer = r.pop(); }
+    answer
+}
+"#;
+    const CHECKS: &str = r#"
+namespace Vesper
+
+def testFuel : Nat := 32
+example (xs : Array UInt32) (tag : UInt32) :
+    «one$fuel» testFuel ⟨xs,tag⟩ = some (xs.back?,⟨xs.pop,tag⟩) := by rfl
+example : «one$fuel» testFuel ⟨#[],7⟩ = some (none,⟨#[],7⟩) := by rfl
+example : «one$fuel» testFuel ⟨#[23,29],7⟩ = some (some 29,⟨#[23],7⟩) := by rfl
+example (xs : Array UInt32) (tag : UInt32) :
+    «discard$fuel» testFuel ⟨xs,tag⟩ = some ((),⟨xs.pop,tag⟩) := by rfl
+example : «main$fuel» testFuel = some 42 := by decide
+
+end Vesper
+"#;
+    const METHOD: &str = "def «Reader::pop»";
+    const ARRAY_POP: &str = "«Array».«pop»";
+    const EXPECTED: &str = "42";
+    let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let fixture = Fixture::new(SOURCE.as_bytes());
+    for flags in [&[][..], &["--no-opt"][..]] {
+        let runtime = run_fixture_cli(&fixture, &[&["run"][..], flags].concat());
+        assert!(
+            runtime.status.success(),
+            "{}",
+            String::from_utf8_lossy(&runtime.stderr)
+        );
+        assert_eq!(String::from_utf8(runtime.stdout).unwrap().trim(), EXPECTED);
+        let emitted = run_fixture_cli(
+            &fixture,
+            &[&["emit", "--emit", LEAN_OUTPUT][..], flags].concat(),
+        );
+        assert!(
+            emitted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&emitted.stderr)
+        );
+        let module = String::from_utf8(emitted.stdout).unwrap();
+        for operation in ["back?", "pop"] {
+            assert!(module.contains(&format!("«Array».«{operation}»")));
+        }
+        if let Some(lean) = lean() {
+            let path = fixture.root.join("Pop.lean");
+            fs::write(&path, module + CHECKS).unwrap();
+            let checked = run(Command::new(lean).arg(path));
+            assert!(
+                checked.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&checked.stdout),
+                String::from_utf8_lossy(&checked.stderr)
+            );
+        }
+    }
+
+    let shadow = emit_callback_lean(SHADOW);
+    assert!(
+        shadow.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shadow.stderr)
+    );
+    let module = String::from_utf8(shadow.stdout).unwrap();
+    assert!(module.contains(METHOD) && !module.contains(ARRAY_POP));
+    for source in [
+        "pub fn read(in xs: Slice[u32]) -> Option[u32] { xs.pop() }",
+        "pub fn temporary() -> Option[u32] { ChunkSeq::new[u32]().pop() }",
+        "pub fn borrowed(in xs: ChunkSeq[u32]) -> Option[u32] { xs.pop() }",
+        "pub fn wrong(inout xs: ChunkSeq[u32]) -> Option[u32] { xs.pop(1) }",
+    ] {
+        let refused = emit_callback_lean(source);
+        assert!(!refused.status.success(), "{source}");
+        assert!(refused.stdout.is_empty(), "{source}");
+    }
+}
+
+#[test]
 fn lean_rotations_use_the_full_bit_pattern_and_modular_count() {
     const SOURCE: &str = r#"pub fn left(x: u32, n: u32) -> u32 { rotate_left(x,n) }
 pub fn right(x: u64, n: u32) -> u64 { rotate_right(x,n) }
