@@ -5,9 +5,9 @@
 use @vesper-std/fs::{IoError, write_stderr, write_stdout};
 use @vesper/aura-gtk::{
     EVENT_CHANGED, EVENT_CLICK, EVENT_FOCUSED, Gtk, KIND_BUTTON, KIND_CONTAINER, KIND_INPUT,
-    KIND_TEXT, PROP_ENABLED, PROP_TEXT, PROP_VALUE, PROP_WIDTH, TAG_BOOL, TAG_INT, TAG_TEXT,
-    UiFault, audit, click, close, event_text, live_widgets, next_event, open, present, pump, render,
-    type_text
+    KIND_TEXT, LAYOUT_GRID, LAYOUT_HSTACK, LAYOUT_VSTACK, Layout, PROP_ENABLED, PROP_TEXT,
+    PROP_VALUE, PROP_WIDTH, TAG_BOOL, TAG_INT, TAG_TEXT, UiFault, audit, click, close, event_text,
+    layout_none, live_widgets, next_event, open, present, pump, render, set_style, type_text
 };
 
 const SUCCESS_MARKER: Str = "GTK mount, update, reorder, events, rejection and unmount passed\n";
@@ -36,6 +36,20 @@ const WIDTH: u64 = 120;
 const TOO_WIDE: u64 = 2147483648;
 const NODES: u64 = 4;
 const TYPED_LEN: u64 = 5;
+// Two edits made before either is drained keep their own text.
+const FIRST_EDIT: Str = "a";
+const SECOND_EDIT: Str = "ab";
+const FIRST_EDIT_LEN: u64 = 1;
+const SECOND_EDIT_LEN: u64 = 2;
+// Decorations: a two-column grid, then a horizontal stack, with CSS classes.
+const GRID_COLUMNS: u64 = 2;
+const GRID_ROW_SPACING: u64 = 3;
+const GRID_COLUMN_SPACING: u64 = 5;
+const STACK_SPACING: u64 = 6;
+const CLASSES_WIDE_TALL: Str = "wide\0tall";
+const CLASSES_TALL: Str = "tall";
+const CLASSES_BAD: Str = "not a class";
+const NOT_MOUNTED: u64 = 999;
 
 struct TreeBuf {
     words: ChunkSeq[u64],
@@ -133,7 +147,7 @@ fn tree(in label: Str, first: u64, second: u64, third: u64, enabled: u64, width:
 fn mount(inout ui: Gtk, in b: TreeBuf) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]] {
     match render(inout ui, true, in b.words.as_slice(), in b.text.as_slice()) {
         Result::Ok(_) => {
-            pump(in ui);
+            pump(inout ui);
             audit(in ui, in b.words.as_slice(), in b.text.as_slice())
         },
         Result::Err(_) => false,
@@ -153,7 +167,7 @@ fn check_rejection(
             _ => return failure(in "the wide tree was rejected for the wrong reason"),
         },
     }
-    pump(in ui);
+    pump(inout ui);
     if !audit(in ui, in current.words.as_slice(), in current.text.as_slice()) {
         return failure(in "a rejected update changed the native tree");
     }
@@ -163,10 +177,10 @@ fn check_rejection(
 fn check_events(
     inout ui: Gtk
 ) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject]] {
-    if !click(in ui, BUTTON) {
+    if !click(inout ui, BUTTON) {
         return failure(in "the click was refused");
     }
-    pump(in ui);
+    pump(inout ui);
     match next_event(inout ui) {
         Option::Some(e) => {
             if e.handler != CLICK_HANDLER {
@@ -175,10 +189,10 @@ fn check_events(
         },
         Option::None => return failure(in "the click was not routed"),
     }
-    if !type_text(in ui, FIELD, in TYPED.as_bytes()) {
+    if !type_text(inout ui, FIELD, in TYPED.as_bytes()) {
         return failure(in "the edit was refused");
     }
-    pump(in ui);
+    pump(inout ui);
     match next_event(inout ui) {
         Option::Some(e) => {
             if e.handler != CHANGE_HANDLER || e.text_len != TYPED_LEN {
@@ -191,9 +205,111 @@ fn check_events(
         },
         Option::None => return failure(in "the edit was not routed"),
     }
-    match next_event(inout ui) {
-        Option::Some(_) => failure(in "an unexpected extra event was queued"),
-        Option::None => true,
+    if !type_text(inout ui, FIELD, in FIRST_EDIT.as_bytes())
+        || !type_text(inout ui, FIELD, in SECOND_EDIT.as_bytes())
+    {
+        return failure(in "a queued edit was refused");
+    }
+    // GTK replaces an entry's text as a delete then an insert, so each edit
+    // may emit an intermediate empty `changed` first; the texts that matter
+    // arrive in order.
+    if !edits_keep_their_text(inout ui) {
+        return failure(in "a queued edit lost the text it was emitted with");
+    }
+    true
+}
+
+fn edits_keep_their_text(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    let mut saw_first = false;
+    let mut saw_second = false;
+    loop {
+        match next_event(inout ui) {
+            Option::Some(e) => {
+                if e.text_len == FIRST_EDIT_LEN {
+                    saw_first = true;
+                }
+                if e.text_len == SECOND_EDIT_LEN && saw_first {
+                    saw_second = true;
+                }
+            },
+            Option::None => return saw_second,
+        }
+    }
+}
+
+fn check_style(
+    inout ui: Gtk,
+    in b: TreeBuf
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[StdFs], Ffi[AuraGobject]] {
+    let grid = Layout {
+        kind: LAYOUT_GRID,
+        spacing: GRID_ROW_SPACING,
+        column_spacing: GRID_COLUMN_SPACING,
+        columns: GRID_COLUMNS
+    };
+    if !styled(inout ui, ROOT, grid, in CLASSES_WIDE_TALL.as_bytes()) {
+        return failure(in "the grid decoration was refused");
+    }
+    if !audit(in ui, in b.words.as_slice(), in b.text.as_slice()) {
+        return failure(in "the grid decoration did not reach GTK");
+    }
+    // A decoration of a key that is not mounted waits for it.
+    if !styled(inout ui, NOT_MOUNTED, layout_none(), in CLASSES_TALL.as_bytes()) {
+        return failure(in "a decoration of an unmounted key was refused");
+    }
+    // The layout follows the key across a reorder.
+    let reordered = tree(in "world", FIELD, LABEL, BUTTON, 0, WIDTH);
+    if !mount(inout ui, in reordered) {
+        return failure(in "the decorated tree did not audit after a reorder");
+    }
+    let stack = Layout {
+        kind: LAYOUT_HSTACK,
+        spacing: STACK_SPACING,
+        column_spacing: 0,
+        columns: 0
+    };
+    if !styled(inout ui, ROOT, stack, in CLASSES_TALL.as_bytes()) {
+        return failure(in "the stack decoration was refused");
+    }
+    if !audit(in ui, in reordered.words.as_slice(), in reordered.text.as_slice()) {
+        return failure(in "the stack decoration did not reach GTK");
+    }
+    let vertical = Layout { kind: LAYOUT_VSTACK, spacing: 0, column_spacing: 0, columns: 0 };
+    if !rejected(inout ui, LABEL, vertical, in CLASSES_TALL.as_bytes()) {
+        return failure(in "a layout on a label was accepted");
+    }
+    if !rejected(inout ui, ROOT, layout_none(), in CLASSES_BAD.as_bytes()) {
+        return failure(in "an invalid class was accepted");
+    }
+    // Rejections changed nothing.
+    if !audit(in ui, in reordered.words.as_slice(), in reordered.text.as_slice()) {
+        return failure(in "a rejected decoration changed GTK");
+    }
+    // Restore the order the later checks expect.
+    mount(inout ui, in b)
+}
+
+fn styled(
+    inout ui: Gtk,
+    key: u64,
+    layout: Layout,
+    in classes: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    match set_style(inout ui, key, layout, in classes) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn rejected(
+    inout ui: Gtk,
+    key: u64,
+    layout: Layout,
+    in classes: Slice[u8]
+) -> bool eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    match set_style(inout ui, key, layout, in classes) {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
     }
 }
 
@@ -218,6 +334,9 @@ fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]
     if !mount(inout ui, in again) {
         return failure(in "the second reorder did not audit");
     }
+    if !check_style(inout ui, in again) {
+        return false;
+    }
     if !check_events(inout ui) {
         return false;
     }
@@ -225,7 +344,7 @@ fn run(inout ui: Gtk) -> bool eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject]
         Result::Ok(_) => (),
         Result::Err(_) => return failure(in "the unmount was refused"),
     }
-    pump(in ui);
+    pump(inout ui);
     if live_widgets(in ui) != 0 {
         return failure(in "widgets survived the unmount");
     }
