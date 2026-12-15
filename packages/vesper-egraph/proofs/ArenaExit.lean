@@ -249,6 +249,31 @@ def pipeline (b : Builder) (x ctx : UInt32) (off : Int32) (code : Int64) :=
   let c := coded s.2 code
   returned c.2 c.1
 
+theorem status_return (seed : ArithmeticSeeds) (b : Builder) (code : Int64)
+    (m : Room b 0) (z : Room (coded b code).2 1) :
+    let c := coded b code
+    Stable (fun k => oneAt seed k b (statusRow code) #[] ty_i64.code)
+      (fun k => «Builder::one$fuel» k b (statusRow code) #[] ty_i64.code) c ∧
+    Stable (fun k => insertAt seed k c.2 (row returnCat 0 0) #[c.1])
+      (fun k => «Builder::none$fuel» k c.2 (row returnCat 0 0) #[c.1]) (returned c.2 c.1) := by
+  have width : ∀ {u n}, Room u n → u.f.vals.size < 2^64 :=
+    fun h => Nat.lt_trans h.vals (Nat.lt_trans invalid.toNat_lt (by decide))
+  have g := typed_one b (statusRow code) ty_i64.code #[] m
+  constructor
+  · refine single_exact _ m.writable m.ready (width m) _ ⟨?_,?_,?_,rfl⟩ _ _ ?_ ?_ seed
+    · exact (by decide : constantCat ≠ jumpCat)
+    · exact (by decide : constantCat ≠ brifCat)
+    · exact (by decide : constantCat ≠ tableCat)
+    · decide
+    · simp
+  · refine no_values _ z.writable z.ready (width z) _ ⟨?_,?_,?_⟩ _ ?_ ?_ seed
+    · decide
+    · decide
+    · decide
+    · simp
+    · simp only [coded]
+      simpa using g.valid
+
 theorem emission (b : Builder) (x ctx : UInt32) (off : Int32) (code : Int64)
     (ok : Space b) (vx : InRange x b.f.vals.size) (vc : InRange ctx b.f.vals.size)
     (seed : ArithmeticSeeds) :
@@ -268,26 +293,13 @@ theorem emission (b : Builder) (x ctx : UInt32) (off : Int32) (code : Int64)
   have width : ∀ {u n}, Room u n → u.f.vals.size < 2^64 :=
     fun h => Nat.lt_trans h.vals (Nat.lt_trans invalid.toNat_lt (by decide))
   have g := typed_one (stored b x ctx off).2 (statusRow code) ty_i64.code #[] m
-  refine ⟨record _ _ _ a,g,record _ _ _ z,?_,?_,?_⟩
+  refine ⟨record _ _ _ a,g,record _ _ _ z,?_,status_return seed _ code m z⟩
   · refine no_values _ a.writable a.ready (width a) _ ⟨?_,?_,?_⟩ _ ?_ ?_ seed
     · exact (by decide : storeCat ≠ jumpCat)
     · exact (by decide : storeCat ≠ brifCat)
     · exact (by decide : storeCat ≠ tableCat)
     · simp
     · simp [vx,vc]
-  · refine single_exact _ m.writable m.ready (width m) _ ⟨?_,?_,?_,rfl⟩ _ _ ?_ ?_ seed
-    · exact (by decide : constantCat ≠ jumpCat)
-    · exact (by decide : constantCat ≠ brifCat)
-    · exact (by decide : constantCat ≠ tableCat)
-    · decide
-    · simp
-  · refine no_values _ z.writable z.ready (width z) _ ⟨?_,?_,?_⟩ _ ?_ ?_ seed
-    · decide
-    · decide
-    · decide
-    · simp
-    · simp only [coded]
-      simpa using g.valid
 
 theorem emitted_exit (b : SessionBuilder) (ctx : Value) (off : Int32) (code : Int64)
     (kind : UInt64) (v : Value) (dead : Bool) (word : Binding)

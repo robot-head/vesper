@@ -1,5 +1,22 @@
 # Manuscript publication checks
 
+## Chapter 1 ABI violation branch (#7802)
+
+**Owner review requested** for the Typst matrix and both review records.
+With the composed CLI from `de7b896a9`, both optimization modes in the
+continuation controls of `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST NATIVE`
+accepted a distinct writable block and rejected a filled or absent block.
+Focused Lean and native replay of the session group plus two transfer
+roots checked 65 theorems and 4,988 constants. The only axioms were
+`propext`, `Classical.choice` and `Quot.sound`. The ABI violation path
+does not establish the scheduler's choice of the target. All 35 extraction
+and nine native export tests passed with the same CLI and the earlier
+native test compiler using
+`cargo +1.100.0 test --locked -p vesper-cli-tests --test verify_extract_cli --test native_export_cli -- --test-threads=1`.
+Rebuilding from a matching source snapshot produced the same core SHA-256
+`11bca5bacc312d3800e4fd4fa2d294cc9c37f16f223126cb08726633c95267db`.
+The remaining bootstrap evidence still requires separate verification.
+
 ## Chapter 1 builder replay and binder hygiene (#7802)
 
 **Owner review requested** for the two Typst evidence rows and this record.
