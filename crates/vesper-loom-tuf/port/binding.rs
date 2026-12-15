@@ -534,6 +534,7 @@ unsafe extern "C" {
     fn vesper_loom_tuf_tuf_reservation_add(state: *mut u64, file: i64, doc: i64) -> i64;
     fn vesper_loom_tuf_tuf_reservation_start(result: *mut u64, wire: *mut u64, current_root: i64, max_roots: i64, max_roles: i64) -> i64;
     fn vesper_loom_tuf_tuf_resolve_target(target: *mut u64, names: *mut u64, name_ends: *mut u64, docs: *mut u64, doc_ends: *mut u64) -> i64;
+    fn vesper_loom_tuf_tuf_resume_diagnose(bootstrap: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64, diagnostic: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_resume_root(bootstrap: i64, clock: *mut u64, repository: *mut u64, previous: *mut u64, limits: *mut u64) -> i64;
     fn vesper_loom_tuf_tuf_root_step(current: i64, next: i64) -> i64;
     fn vesper_loom_tuf_tuf_safe_component(part: *mut u64) -> i64;
@@ -898,6 +899,15 @@ pub fn tuf_resolve_target(target: &str, names: &[u8], name_ends: &[u64], docs: &
     // every handle passed is owned or borrowed as its mode requires.
     let raw = vesper_port_abi::with_str(target, |view_target| vesper_port_abi::with_slice(names, |view_names| vesper_port_abi::with_slice(name_ends, |view_name_ends| vesper_port_abi::with_slice(docs, |view_docs| vesper_port_abi::with_slice(doc_ends, |view_doc_ends| unsafe { vesper_loom_tuf_tuf_resolve_target(view_target, view_names, view_name_ends, view_docs, view_doc_ends) })))));
     raw as u64
+}
+
+/// Calls `tuf_resume_diagnose` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_resume_diagnose`).
+pub fn tuf_resume_diagnose(bootstrap: &[u8], clock: &str, repository: &str, previous: &[u8], limits: &[u64], diagnostic: &mut Vec<u8>) -> Vec<u8> {
+    // SAFETY: `vesper_loom_tuf_tuf_resume_diagnose` has exactly this signature in the export ABI; every
+    // pointer is a live, writable buffer of the size the ABI requires, and
+    // every handle passed is owned or borrowed as its mode requires.
+    let raw = vesper_port_abi::with_seq(bootstrap, |seq_bootstrap| vesper_port_abi::with_str(clock, |view_clock| vesper_port_abi::with_str(repository, |view_repository| vesper_port_abi::with_slice(previous, |view_previous| vesper_port_abi::with_slice(limits, |view_limits| vesper_port_abi::with_seq_mut(RUNTIME, diagnostic, |seq_diagnostic| unsafe { vesper_loom_tuf_tuf_resume_diagnose(seq_bootstrap as i64, view_clock, view_repository, view_previous, view_limits, seq_diagnostic) }))))));
+    unsafe { vesper_port_abi::seq_take::<u8>(RUNTIME, raw as u64) }
 }
 
 /// Calls `tuf_resume_root` of the Vesper library `loom_tuf` (`vesper_loom_tuf_tuf_resume_root`).

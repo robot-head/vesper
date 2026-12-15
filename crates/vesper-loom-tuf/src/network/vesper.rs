@@ -333,14 +333,19 @@ fn run_update(
         .map(crate::Checkpoint::to_json)
         .transpose()?
         .unwrap_or_default();
-    let initial = binding::tuf_resume_root(
+    let mut diagnostic = Vec::new();
+    let initial = binding::tuf_resume_diagnose(
         bootstrap,
         &clock_text(started)?,
         repository_id,
         &previous,
         &budget,
+        &mut diagnostic,
     );
     if initial.is_empty() {
+        if !diagnostic.is_empty() {
+            return crate::fail(String::from_utf8_lossy(&diagnostic).into_owned());
+        }
         return crate::fail("invalid trusted root or checkpoint");
     }
     if let Some(local) = local {
