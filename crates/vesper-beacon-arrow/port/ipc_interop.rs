@@ -23,6 +23,69 @@ const BODY: &str = "telemetry";
 const IPC_ALIGNMENT: usize = 8;
 
 #[test]
+fn related_rows_are_stable_and_repeats_are_charged_before_copy() {
+    const OK: u64 = 0;
+    const SHAPE: u64 = 1;
+    const DANGLING: u64 = 2;
+    const BUDGET: u64 = 3;
+    let mut rows = Vec::new();
+    let mut ranges = Vec::new();
+    let keys = [u32::MAX, 0, 256, 1, 65536, 0xff00_0000, 17];
+    for count in 0..=128 {
+        let parents: Vec<_> = keys.iter().copied().cycle().take(count).collect();
+        let weights: Vec<_> = (1..=count as u64).collect();
+        let mut groups = HashMap::<u32, Vec<u64>>::new();
+        for (row, &id) in parents.iter().enumerate() {
+            groups.entry(id).or_default().push(row as u64);
+        }
+        let claims = [keys, keys].concat();
+        let mut budget = weights.iter().sum();
+        assert_eq!(
+            beacon_ipc::parent_groups(
+                &parents,
+                &weights,
+                &claims,
+                &mut budget,
+                &mut rows,
+                &mut ranges
+            ),
+            OK
+        );
+        assert_eq!(budget, 0);
+        assert_eq!(rows.len(), count);
+        assert_eq!(ranges.len(), claims.len() * 2);
+        for (&id, pair) in claims.iter().zip(ranges.as_chunks::<2>().0) {
+            assert_eq!(
+                &rows[pair[0] as usize..(pair[0] + pair[1]) as usize],
+                groups.get(&id).map_or(&[][..], Vec::as_slice)
+            );
+        }
+    }
+    for (parents, weights, claims, expected) in [
+        (&[1][..], &[][..], &[1][..], SHAPE),
+        (&[1], &[1], &[], DANGLING),
+        (&[1], &[9], &[1, 1], BUDGET),
+        (&[1, 1], &[u64::MAX, 1], &[1, 1], BUDGET),
+        (&[0, 1], &[1, 9], &[1, 1], BUDGET),
+    ] {
+        let mut budget = 8;
+        assert_eq!(
+            beacon_ipc::parent_groups(
+                parents,
+                weights,
+                claims,
+                &mut budget,
+                &mut rows,
+                &mut ranges
+            ),
+            expected
+        );
+        assert_eq!(budget, 8);
+        assert!(rows.is_empty() && ranges.is_empty());
+    }
+}
+
+#[test]
 fn all_beacon_schemas_match_arrow_without_a_peer_template() {
     for mode in [IdEncoding::Transport, IdEncoding::Plain] {
         let plain = mode == IdEncoding::Plain;

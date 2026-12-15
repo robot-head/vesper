@@ -530,6 +530,133 @@ pub fn writer_batch(
     ok
 }
 
+// Stable row permutations keep each parent's events in transmission order.
+// Four byte passes bound the work even for sparse, attacker-chosen u32 IDs.
+const ID_RADIX: u64 = 256;
+const ID_BYTES: u64 = 4;
+const PARENT_OK: u64 = 0;
+const PARENT_SHAPE: u64 = 1;
+const PARENT_DANGLING: u64 = 2;
+const PARENT_BUDGET: u64 = 3;
+
+fn parent_order(in ids: Slice[u32]) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::with_capacity[u64](ids.len());
+    let mut scratch = ChunkSeq::with_capacity[u64](ids.len());
+    for i in 0..ids.len() {
+        order.push(i);
+        scratch.push(0);
+    }
+    for pass in 0..ID_BYTES {
+        let mut offsets = ChunkSeq::with_capacity[u64](ID_RADIX);
+        for digit in 0..ID_RADIX {
+            offsets.push(0);
+        }
+        for i in 0..ids.len() {
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(i).unwrap_or(0)),
+                wrapping_u32(pass *% BITS)
+            )
+                % ID_RADIX;
+            offsets.try_set(digit, offsets.try_get(digit).unwrap_or(0) +% 1);
+        }
+        let mut cursor: u64 = 0;
+        for digit in 0..ID_RADIX {
+            let count = offsets.try_get(digit).unwrap_or(0);
+            offsets.try_set(digit, cursor);
+            cursor = cursor +% count;
+        }
+        for i in 0..ids.len() {
+            let row = order.try_get(i).unwrap_or(0);
+            let digit = wrapping_shr_u64(
+                widen_u64(ids.try_get(row).unwrap_or(0)),
+                wrapping_u32(pass *% BITS)
+            )
+                % ID_RADIX;
+            let dest = offsets.try_get(digit).unwrap_or(0);
+            scratch.try_set(dest, row);
+            offsets.try_set(digit, dest +% 1);
+        }
+        order.clear();
+        order.extend(in scratch.as_slice());
+    }
+    order
+}
+
+// Each claim receives a start and count into the stable child permutation.
+// Charge repeat copies before publishing any rows. A repeated claim never
+// expands the permutation, even if it refers to a large group.
+pub fn parent_groups(
+    in parents: Slice[u32],
+    in weights: Slice[u64],
+    in claims: Slice[u32],
+    inout budget: u64,
+    inout rows: ChunkSeq[u64],
+    inout ranges: ChunkSeq[u64]
+) -> u64 {
+    rows.clear();
+    ranges.clear();
+    if parents.len() != weights.len() || parents.len() > MAX_ROWS || claims.len() > MAX_ROWS {
+        return PARENT_SHAPE;
+    }
+    let children = parent_order(in parents);
+    let requests = parent_order(in claims);
+    let mut spans = ChunkSeq::with_capacity[u64](claims.len() *% PAIR);
+    for i in 0..claims.len() {
+        spans.push(0);
+        spans.push(0);
+    }
+    let mut remaining = budget;
+    let mut child: u64 = 0;
+    let mut request: u64 = 0;
+    let mut dangling = false;
+    while child < parents.len() {
+        let id = parents.try_get(children.try_get(child).unwrap_or(0)).unwrap_or(0);
+        let start = child;
+        let mut cost: u64 = 0;
+        let mut overflow = false;
+        while child < parents.len() {
+            let row = children.try_get(child).unwrap_or(0);
+            if parents.try_get(row) != Option::Some(id) {
+                break;
+            }
+            let next = cost +% weights.try_get(row).unwrap_or(0);
+            overflow = overflow || next < cost;
+            cost = next;
+            child = child +% 1;
+        }
+        let mut found = false;
+        while request < claims.len() {
+            let index = requests.try_get(request).unwrap_or(0);
+            let key = claims.try_get(index).unwrap_or(0);
+            if key > id {
+                break;
+            }
+            if key == id {
+                if found {
+                    if overflow || cost > remaining {
+                        return PARENT_BUDGET;
+                    }
+                    remaining = remaining -% cost;
+                }
+                found = true;
+                spans.try_set(index *% PAIR, start);
+                spans.try_set(index *% PAIR +% 1, child -% start);
+            }
+            request = request +% 1;
+        }
+        if !found {
+            dangling = true;
+        }
+    }
+    if dangling {
+        return PARENT_DANGLING;
+    }
+    rows = children;
+    ranges = spans;
+    budget = remaining;
+    PARENT_OK
+}
+
 // Begin the writer with stream_schema or feed a peer schema to stream_next.
 // Each node is a (length, null_count) pair. Each range names a buffer
 // in the caller's unpadded column data by (offset, length).
