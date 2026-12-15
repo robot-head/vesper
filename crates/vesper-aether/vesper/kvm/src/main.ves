@@ -6,6 +6,7 @@ use @vesper/aether-boot::{
 };
 use self::pvh::{cpu, load_guest, load_elf, RAM_BYTES, MAGIC_BYTE, INFO_VERSION};
 use self::tx::MAX_TRANSFER;
+use self::snapshot::{Load, shared_image, PAGE, RW, SHARED};
 use self::disk::{DISK_LIMIT, valid_disk};
 use self::device::{EXIT_MMIO, devices_new, mmio_exit, interrupt_lines};
 use self::irq::{Irqs, deliver, EXIT_IRQ_WINDOW_OPEN};
@@ -39,10 +40,7 @@ const KEEP_NON_SELECTOR: u64 = 0xffff0000ffffffff;
 const RESERVED_FLAGS: u64 = 2;
 const CODE_GPA: u64 = 0x1000;
 const DATA_GPA: u64 = 0x2000;
-const PAGE: u64 = 4096;
-const RW: i32 = 3;
 const PRIVATE_ANON: i32 = 0x22;
-const SHARED: i32 = 1;
 const EXIT_IO: u32 = 2;
 const EXIT_HLT: u32 = 5;
 const IO_OUT: u8 = 1;
@@ -520,6 +518,10 @@ fn smoke() -> i64 eff [Ffi[KvmHost]] {
 const LOAD_FLAG: Str = "--load-pvh";
 const RUN_FLAG: Str = "--pvh";
 const IRQ_FLAG: Str = "--pvh-irq";
+const SHARED_LOAD: Str = "--load-shared-pvh";
+const HUGE_LOAD: Str = "--load-huge-pvh";
+const SHARED_RUN: Str = "--shared-pvh";
+const SHARED_IRQ: Str = "--shared-pvh-irq";
 const MODE_ARG: u64 = 1;
 const ELF_ARG: u64 = 2;
 const CMDLINE_ARG: u64 = 3;
@@ -591,9 +593,13 @@ fn start_pvh(
 }
 
 fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost], Fail[IoError]] {
-    let dump = mode.eq(in LOAD_FLAG.as_bytes());
-    let irq = mode.eq(in IRQ_FLAG.as_bytes());
-    if !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
+    let huge = mode.eq(in HUGE_LOAD.as_bytes());
+    let shared_dump = huge || mode.eq(in SHARED_LOAD.as_bytes());
+    let shared_irq = mode.eq(in SHARED_IRQ.as_bytes());
+    let shared = shared_dump || shared_irq || mode.eq(in SHARED_RUN.as_bytes());
+    let dump = shared_dump || mode.eq(in LOAD_FLAG.as_bytes());
+    let irq = shared_irq || mode.eq(in IRQ_FLAG.as_bytes());
+    if !shared && !dump && !irq && !mode.eq(in RUN_FLAG.as_bytes()) {
         return 1;
     }
     let path = match arg_bytes(ELF_ARG) {
@@ -632,17 +638,29 @@ fn external(in mode: Slice[u8]) -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[KvmHost
     if elf.len() > MAX_ELF {
         return 1;
     }
-    let base = KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0);
-    if base == MAP_FAILED {
-        return 1;
-    }
-    let status = match load_elf(base, capacity, in elf.as_slice(), in cmdline.as_slice()) {
-        Option::None => 1,
-        Option::Some(entry) => if dump {
-            dump_ram(base, capacity)
-        } else {
-            start_pvh(base, capacity, entry, irq, sink disk)
-        },
+    let (base, entry) = if shared {
+        match shared_image(capacity, in elf.as_slice(), in cmdline.as_slice(), dump, huge) {
+            Load::Loaded(base, entry) => (base, entry),
+            Load::Invalid => return 1,
+            Load::Unavailable => return SKIP,
+        }
+    } else {
+        let address = KvmHost::mmap(0, capacity, RW, PRIVATE_ANON, -1, 0);
+        if address == MAP_FAILED {
+            return 1;
+        }
+        match load_elf(address, capacity, in elf.as_slice(), in cmdline.as_slice()) {
+            Option::None => {
+                let _ = KvmHost::munmap(address, capacity);
+                return 1;
+            },
+            Option::Some(entry) => (address, entry),
+        }
+    };
+    let status = if dump {
+        dump_ram(base, capacity)
+    } else {
+        start_pvh(base, capacity, entry, irq, sink disk)
     };
     let _ = KvmHost::munmap(base, capacity);
     status
