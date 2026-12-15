@@ -209,7 +209,7 @@ def SingleRow (b : Builder) (d : InstData) (f : Func) (i : UInt32) : Prop :=
   let row := «Func::inst» f i
   row.cat = d.cat ∧ row.op = d.op ∧ row.ty = d.ty ∧ row.block = b.position ∧
     row.a0 = d.a0 ∧ row.an = d.an ∧ row.r0 = n32 b.f.results.size.toUInt64 ∧ row.rn = 1 ∧
-    row.flags = d.flags
+    row.flags = d.flags ∧ row.imm = d.imm ∧ row.offset = d.offset
 
 structure Allocated (b : Builder) (d : InstData) (ty : UInt32) (out : UInt32 × Builder) : Prop where
   id : out.1 = freshInst b.f

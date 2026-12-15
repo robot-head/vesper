@@ -104,7 +104,7 @@ theorem read_guard (s : MachineState) (x y : UInt32) (l r : UInt64) (op : GuardO
       (truthy («Builder::ty_of» s.b x)) out) :
     observeGuard s.env out = some (GuardOp.test l r op) := by
   have type : «Builder::ty_of» s.b x = scalar64 := left.ty
-  obtain ⟨cat,code,ty,_,_,_,_,_,flags⟩ := saved.data
+  obtain ⟨cat,code,ty,_,_,_,_,_,flags,_⟩ := saved.data
   obtain ⟨select,kind,_⟩ := choose_guard («Func::inst» out.2.f out.2.last) op cat code (ty.trans type) flags
   rw [ty] at kind
   have result := saved.kind.trans kind
