@@ -55,9 +55,19 @@ maximum length command line. It checks malformed images and memory
 sizes, then tries to run the tiny test ELF. Set
 `VESPER_AETHER_REQUIRE_KVM=1` to require a live boot.
 
+## VirtIO console transport
+
+Caller-supplied guests can access the VirtIO MMIO console register file
+at guest address 0xf0000000. KVM exits use aligned four-byte operations
+within the 512-byte window. The runner decodes the raw exit fields,
+delegates register reads and writes to `@vesper/aether-mmio` and places
+read data in the mapping before resuming the vCPU. The transport offers
+VERSION_1 and two queue slots of 128 entries. The current host rejects
+queue activation and notification until it can service the rings.
+
 ## Replay
 
-Before opening the device, the binary runs twenty deterministic traces
+Before opening the device, the binary runs 25 deterministic traces
 through the same setup, register initialization, exit loop and cleanup as
 the live path. The fixtures model the Linux x86-64 UAPI with synthetic
 file descriptors. They use real anonymous mappings and never send
@@ -84,6 +94,13 @@ entry state. They cover a successful boot without read-only slot support,
 a missing second byte, reversed order, excess output and a rejected
 register write. Three additional traces verify complete multi-element
 console output, invalid output width and an unmapped I/O port.
+
+Five MMIO traces exercise a fifteen-access negotiation and reset,
+an invalid width, a register outside the window, a write to a read-only
+register and a premature DRIVER_OK. Readbacks must replace only the
+low four bytes of a poisoned payload. The separate Rust transport
+differential compares 23,757 notifications and 15,116 completed chains
+against the same register package.
 
 ## Test inventory
 
@@ -112,7 +129,7 @@ Exit 0 requires both live guests to pass. Exit 77 means that opening
 failed trace, allocation, output or live run. A successful replay alone
 gives no evidence that the host permits virtualization.
 
-Both compiler paths passed the twenty traces on an unprivileged Linux
+Both compiler paths passed the 25 traces on an unprivileged Linux
 x86-64 host and returned 77 on the live probe. The Rust probe reported
 permission denied opening `/dev/kvm` (errno 13). No permissions were
-changed. The five pure unit tests passed in the evaluator.
+changed. The six pure unit tests passed in the evaluator.

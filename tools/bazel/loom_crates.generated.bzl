@@ -33,10 +33,15 @@ LOOM_CRATES = {
             directory = "vesper/kvm",
             deps = [
                 "//crates/vesper-aether:boot_package",
+                "//crates/vesper-aether:mmio_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
             ],
             vsys = ["kvm-linux.vsys"],
+        ),
+        struct(
+            name = "mmio_package",
+            directory = "vesper/mmio",
         ),
     ],
     "crates/vesper-alloc": [
