@@ -112,6 +112,7 @@ LOOM_CRATES = {
             directory = "vesper/grpc",
             deps = [
                 "//crates/vesper-beacon-arrow:port_package",
+                "//crates/vesper-flux:compression_package",
                 "//crates/vesper-prism:hpack_package",
                 "//crates/vesper-prism:http2_package",
             ],
