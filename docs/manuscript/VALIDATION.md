@@ -989,6 +989,43 @@ stale parser, duplicate declarations, a skipped test, and an empty
 replacement. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_editor_reset_reindexes_and_restores_scopes -- --exact`.
 
+## Chapter 1 ranged lexer rows and parser dispatch (#7802)
+
+**Owner review required for all manuscript and evidence changes.**
+`ranged_tokens` previously computed a wrapping capacity for a reversed
+range. It now preallocates the fresh kind column only for increasing
+bounds using `with_capacity`, supported by the Lean extractor. Empty
+and reversed ranges contain just EOF. `ranged_exact` and `copied_at`
+cover the complete emitted loop. `copied_name` preserves symbol mapping
+and source dispatch for a valid interval with the final offset taken
+from the next row. `sentinel_offset` derives that offset from the last
+token end used at the recovery and macro call sites.
+
+`range_lookahead` composes the emitted copier and both parser profiles,
+including initialization, reset and indexing. `range_registered`
+transports a witnessed lexer row for `<=` or `+%` through these calls,
+including a final copied operator, with the original precedence decision
+and source registration. It requires the indicated raw row and offset,
+only trivia between the cursor and operator, a completed lexer trace,
+valid range, representable sizes and the interner history invariant.
+The full lexer, declaration parser and caller equivalence are still open.
+
+CLI 170 emitted identical optimized and unoptimized definitions and
+reports. Controls rejected altered copy edges, range bounds, sentinel
+offsets and missing fuel companions. Lean 4.35.0 focused kernel replay
+checked 23 claims, 114 required dependencies and 14,354 declarations,
+with zero macro markers and only `propext`, `Classical.choice` and
+`Quot.sound`. Reproduce with `aspect manuscript test` and the integrated
+gate `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+
+Stage 2 `vesper fmt --check` passed on `packages/vesper-front/src/recover.ves`.
+Stage 2 lint reported partial coverage with 54 warnings, down from
+55 and no new diagnostic. Rust 1.100.0 formatting and direct
+`rustc --test -Dwarnings` compilation passed. The Stage 2 regression
+passed for both profiles, both operators, a contextual name, empty and
+reversed ranges. Reproduce with
+`cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io stage2_ranged_tokens_preserve_dispatch_rows -- --exact`.
+
 ## Chapter 1 grammar certificate decoding (#7802)
 
 **Owner review required for all manuscript and evidence changes.**

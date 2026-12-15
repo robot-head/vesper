@@ -288,6 +288,7 @@ _ARENA_PROOFS = {
         "packages/vesper-egraph/proofs/LookupEventOrder.lean",
         "packages/vesper-egraph/proofs/LookupRecovery.lean",
         "packages/vesper-egraph/proofs/LookupEditor.lean",
+        "packages/vesper-egraph/proofs/LookupRange.lean",
         "packages/vesper-egraph/proofs/LookupProgress.lean",
         "packages/vesper-egraph/proofs/LookupBinary.lean",
         "packages/vesper-egraph/proofs/LookupClause.lean",
@@ -2135,7 +2136,7 @@ _BIND_KINDS = [
 _EDITOR_KINDS = ["k_l_brace", "k_r_brace"]
 _EDITOR_WORDS = ["w_break", "w_continue", "w_for", "w_loop", "w_test"]
 _EDITOR_TOTAL = _EDITOR_KINDS + _EDITOR_WORDS + [
-    "bound", "bump_count", "diags_new", "scope_has", "tsym", "val_insert",
+    "bound", "bump_count", "diags_new", "scope_has", "tsym", "u8_at", "val_insert",
 ]
 _CURSOR_TOTAL = [
     "const$BIND_NONE", "const$BIND_ASSIGNMENT", "const$BIND_OR", "const$BIND_AND", "const$BIND_EQUALITY",
@@ -2147,6 +2148,11 @@ _CURSOR_TOTAL = [
     "tk", "trivia_kind", "wrapping_update_kind",
 ] + _BIND_KINDS + _EXPR_TOTAL + _EDITOR_TOTAL
 _CURSOR_REGIONS = [
+    ("a", "A", [("a0", "A"), ("a", "a0")]),
+    ("b", "A", [("b0", "A"), ("b", "b0")]),
+    ("h", "e", [("h0", "e"), ("h", "h0")]),
+    ("g4", "g4", [("g6", ""), ("g7", "g4"), ("g5", "g7"), ("g4", "g5 g6")]),
+    ("g", "g4", [("g3", "g4"), ("g1", "g3"), ("g2", "g3"), ("g0", "g1 g2"), ("g", "g0")]),
     ("s1", "s1", [("s3", ""), ("s5", "s1"), ("s4", "s5"), ("s1", "s3 s4")]),
     ("s", "s1", [("s0", "s1"), ("s", "s0")]),
     ("v1", "v1", [("v3", ""), ("v5", "v1"), ("v4", "v5"), ("v1", "v3 v4")]),
@@ -2212,6 +2218,7 @@ _CURSOR_REGIONS = [
     ("U", "V", [("U3", ""), ("U2", "U3"), ("U1", "U3"), ("U0", "V U1 U2"), ("U", "U0")]),
 ]
 _CURSOR_ENTRIES = {
+    "g": "ranged_tokens", "a": "editor_parser", "b": "ranged_parser", "h": "ranged_reset",
     "Q": "index_tokens", "A": "parse_tokens_new", "V": "trivia", "U": "bump", "X": "bracket_member_at",
     "E": "bracket_call", "r": "start_node_at", "d": "drain_events", "s": "rows_restore", "v": "vals_restore",
     "i": "item_names", "c": "contextual_item_names", "e": "editor_reset",
@@ -2398,7 +2405,7 @@ def _lower_parts(ast, lower, generators, util, lex):
     parts.append(source)
     return parts
 
-_PARSER_INPUTS = [_TOKEN_BASE + "parse.ves", _TOKEN_BASE + "tree.ves", _TOKEN_BASE + "diag.ves", "packages/vesper-ast/src/lib.ves", "packages/vesper-ast/src/generators.ves"]
+_PARSER_INPUTS = [_TOKEN_BASE + "parse.ves", _TOKEN_BASE + "tree.ves", _TOKEN_BASE + "diag.ves", _TOKEN_BASE + "recover.ves", _TOKEN_BASE + "source_macro.ves", "packages/vesper-ast/src/lib.ves", "packages/vesper-ast/src/generators.ves"]
 
 def _cursor_function(text, name):
     marker = "\n" + name
@@ -2468,6 +2475,16 @@ def _postfix_decision(postfix):
 
 _DRAIN_CALL = _CURSOR_ENTRIES["d"] + "(inout p);"
 
+def _range_users(recover, macros):
+    _require(recover.count("let span_end = token_end(in t, wrapping_sub(end, 1));") == 1,
+             "Changed recovery sentinel offset")
+    _require(recover.count("""editor_reset(inout p, ranged_tokens(in t, start, end, span_end));
+            let exact = parse_item(inout p);""") == 1, "Changed editor range or item dispatch")
+    for bound in ["last", "header_end"]:
+        tail = "let eof = token_end(in t, wrapping_sub(" + bound + ", 1));"
+        reset = "ranged_reset(inout rp, ranged_tokens(in t, first, " + bound + ", eof));"
+        _require(macros.count(tail + "\n    " + reset) == 1, "Changed macro range ending at " + bound)
+
 def _event_users(parse, lower):
     _require(_cursor_function(parse, "fn exhaust(").endswith(_DRAIN_CALL + "\n}"), "Changed exhaustion drain")
     limited = """    start_node(inout p, NodeKind::Module);
@@ -2487,12 +2504,21 @@ def _event_users(parse, lower):
     _require(postfix.count("} else if index_ahead(in l) {") == 1, "Changed index decision")
 
 def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
-    parse, tree, diag, ast, generators = [ctx.std.fs.read_to_string(root + "/" + src) for src in _PARSER_INPUTS]
+    parse, tree, diag, recover, macros, ast, generators = [ctx.std.fs.read_to_string(root + "/" + src) for src in _PARSER_INPUTS]
     # Index lookup and the operator plan must still be consumed by the
     # production AST parser. The recursive parse surrounding the calls is
     # outside the extracted decision.
     _require("token_index(in l.p, l.pos, n)" in _cursor_function(lower, "fn idx("), "AST cursor drift")
     postfix = _cursor_function(parse, "fn postfix_inner(")
+    _range_users(recover, macros)
+    for recovery, source in [
+        (recover.replace("start, end, span_end", "end, start, span_end"), macros),
+        (recover.replace("let span_end = token_end(", "let span_end = token_start("), macros),
+        (recover, macros.replace("first, last, eof", "first, first, eof")),
+        (recover, macros.replace("first, header_end, eof", "first, header_end, first")),
+    ]:
+        error, _ = catch(_range_users, recovery, source)
+        _require(error != None, "Accepted an altered token subrange")
     _event_users(parse, lower)
     for front_source, ast_source in [
         (parse.replace("NodeKind::Expr", "NodeKind::TypeNode"), lower),
@@ -2553,6 +2579,11 @@ def _cursor_parts(ctx, root, front, lex, kinds, lower, util):
     parts.extend([
         _cursor_function(kinds, "pub enum TokenSentinel:"),
         _cursor_function(diag, "pub fn diags_new("),
+        _cursor_function(util, "pub fn u8_at("),
+        _cursor_function(recover, "pub fn ranged_tokens("),
+        _cursor_function(parse, "pub fn editor_parser("),
+        _cursor_function(parse, "pub fn ranged_parser("),
+        _cursor_function(parse, "pub fn ranged_reset("),
         _cursor_function(parse, "fn tsym("),
         _checker_piece(parse, "fn scope_has(", "fn row_insert("),
         _checker_piece(parse, "fn vals_restore(", "// Moves the symbols"),
@@ -2626,7 +2657,7 @@ def _lookup_input(ctx, root, artifacts):
 
 def _lookup_proof_report(report, executable):
     totals = _FOLD_TOTAL + _TOKEN_TOTAL + _BRACKET_TOTAL + _CURSOR_TOTAL + _LOWER_TOTAL + _BINARY_TOTAL + [_LOOKUP_RANGE, "empty_slots"]
-    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e"]]
+    direct = [_ALL_INDEX_ENTRIES[key] for key in ["L", "I", "J", "K", "N", "F", "T", "B", "U", "Z", "E", "c", "e", "a", "b", "h"]]
     return _string_proof_report(report, executable, _LOOKUP_LOOPS, _ALL_INDEX_ENTRIES.values(), totals, direct)
 
 def _string_proof_report(report, executable, omitted_names, entries, totals, direct):
@@ -2907,6 +2938,8 @@ def _lookup_module(executable, report):
         executable.replace("(«" + _lookup_label("X26") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("r5") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("d8") + "» ", "(«other» "),
+        executable.replace("(«" + _lookup_label("g7") + "» ", "(«other» "),
+        executable.replace("(«" + _CURSOR_ENTRIES["e"] + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("i43") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("s5") + "» ", "(«other» "),
         executable.replace("(«" + _lookup_label("o7") + "» ", "(«other» "),
@@ -2941,6 +2974,8 @@ def _lookup_module(executable, report):
         payload.replace(_CURSOR_ENTRIES["E"] + _ARENA_FUEL, "other"),
         payload.replace(_CURSOR_ENTRIES["r"] + _ARENA_FUEL, "other"),
         payload.replace(_CURSOR_ENTRIES["d"] + _ARENA_FUEL, "other"),
+        payload.replace(_CURSOR_ENTRIES["g"] + _ARENA_FUEL, "other"),
+        payload.replace(_CURSOR_ENTRIES["h"] + _ARENA_FUEL, "other"),
         payload.replace(_CURSOR_ENTRIES["e"] + _ARENA_FUEL, "other"),
         payload.replace(_CURSOR_ENTRIES["i"] + _ARENA_FUEL, "other"),
         payload.replace(_LOWER_ENTRIES["o"] + _ARENA_FUEL, "other"),
@@ -6996,6 +7031,82 @@ _LOOKUP_DEPS = {
         _LOOKUP_EMITTED + _lookup_label("s") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("v") + _ARENA_FUEL,
         _LOOKUP_EMITTED + _lookup_label("Q") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("i") + _ARENA_FUEL,
         _LOOKUP_EMITTED + _lookup_label("c") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("e") + _ARENA_FUEL,
+    ],
+    _INTER + "range_split": [_INTER + "rangeTable", _INTER + "copyRow"],
+    _INTER + "range_finished": [
+        _INTER + "rangeStop", _OPEN_LOOKUP + "g4", _LOOKUP_EMITTED + _lookup_label("g4") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("g6") + _ARENA_FUEL, _LOOKUP_EMITTED + "k_eof",
+    ],
+    _INTER + "range_one": [
+        _INTER + "rangeStep", _INTER + "copyRow", _OPEN_LOOKUP + "g4",
+        _LOOKUP_EMITTED + _lookup_label("g4") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("g5") + _ARENA_FUEL + "._f",
+        _LOOKUP_EMITTED + _lookup_label("g7") + _ARENA_FUEL + "._f",
+    ],
+    _INTER + "range_rows": [_INTER + "range_split", _INTER + "range_one", _INTER + "range_finished"],
+    _INTER + "ranged_exact": [
+        _INTER + "range_rows", _OPEN_LOOKUP + "g", _LOOKUP_EMITTED + _lookup_label("g") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + "tokens_new",
+    ],
+    _INTER + "copied_columns": [
+        _INTER + "subtable", _INTER + "rangeTable", _LOOKUP_EMITTED + "tokens_new", _LOOKUP_EMITTED + "k_eof",
+    ],
+    _INTER + "copied_sizes": [_INTER + "copied_columns"],
+    _INTER + "copied_end": [_INTER + "copied_columns", _LOOKUP_EMITTED + "narrow", _LOOKUP_EMITTED + "k_eof"],
+    _INTER + "copied_at": [_INTER + "copied_columns", _LOOKUP_EMITTED + "u8_at", _LOOKUP_EMITTED + "u32_at"],
+    _INTER + "read_u8": [_LOOKUP_EMITTED + "u8_at"],
+    _INTER + "copied_values": [
+        _INTER + "copied_at", _INTER + "read_u8", _INTER + "member_kind", _INTER + "at_exact",
+        _LOOKUP_EMITTED + "token_kind", _LOOKUP_EMITTED + "token_start", _LOOKUP_EMITTED + "token_word",
+        _LOOKUP_EMITTED + "token_sym",
+    ],
+    _INTER + "end_at_next": [
+        _INTER + "at_exact", _LOOKUP_EMITTED + "token_end", _LOOKUP_EMITTED + "token_start",
+        _LOOKUP_EMITTED + "inc",
+    ],
+    _INTER + "sentinel_offset": [_INTER + "end_at_next"],
+    _INTER + "copied_span": [
+        _INTER + "end_at_next", _INTER + "copied_sizes", _INTER + "copied_values", _INTER + "copied_end",
+        _INTER + "narrow_back",
+    ],
+    _INTER + "copied_name": [
+        _INTER + "token_dispatch", _INTER + "copied_at", _INTER + "copied_values", _INTER + "copied_span",
+        _LOOKUP_EMITTED + "token_name",
+    ],
+    _INTER + "prepare_exact": [
+        _INTER + "parser_input", _OPEN_LOOKUP + "a", _OPEN_LOOKUP + "b",
+        _LOOKUP_EMITTED + _lookup_label("a") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("b") + _ARENA_FUEL,
+        _OPEN_LOOKUP + "A", _LOOKUP_EMITTED + _lookup_label("A") + _ARENA_FUEL,
+    ],
+    _INTER + "reset_exact": [
+        _INTER + "editor_exact", _OPEN_LOOKUP + "h", _LOOKUP_EMITTED + _lookup_label("h") + _ARENA_FUEL,
+        _OPEN_LOOKUP + "e", _LOOKUP_EMITTED + _lookup_label("e") + _ARENA_FUEL,
+    ],
+    _INTER + "runs_range": [
+        _INTER + "prepare_exact", _INTER + "ranged_exact", _INTER + "reset_exact", _INTER + "RunsRange",
+        _OPEN_LOOKUP + "a", _OPEN_LOOKUP + "b", _OPEN_LOOKUP + "g", _OPEN_LOOKUP + "h",
+        _LOOKUP_EMITTED + _lookup_label("g") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("h") + _ARENA_FUEL,
+    ],
+    _INTER + "post_lookahead": [
+        _INTER + "indexed_frame", _INTER + "ranked_rows", _INTER + "lookahead_exact", _INTER + "significant_index",
+        _INTER + "RangeIndex",
+    ],
+    _INTER + "range_lookahead": [
+        _INTER + "runs_range", _INTER + "post_lookahead", _INTER + "contextual_exact", _INTER + "NameFrame",
+    ],
+    _INTER + "copied_operator": [_INTER + "copied_values", _INTER + "copied_sizes", _INTER + "AtOperator"],
+    _INTER + "range_dispatch": [
+        _INTER + "range_lookahead", _INTER + "copied_operator", _INTER + "copied_name", _INTER + "parser_operator",
+        _INTER + "bump_index", _LOOKUP_EMITTED + "binary_step", _LOOKUP_EMITTED + "precedence", _OPEN_LOOKUP + "U",
+        _LOOKUP_EMITTED + _lookup_label("U") + _ARENA_FUEL,
+    ],
+    _INTER + "range_registered": [
+        _INTER + "range_dispatch", _INTER + "completed_registration", _INTER + "sentinel_offset",
+        _INTER + "cursor_pass", _INTER + "operator_at", _INTER + "parser_operator", _OPEN_LOOKUP + "g",
+        _OPEN_LOOKUP + "a", _OPEN_LOOKUP + "b", _OPEN_LOOKUP + "h", _OPEN_LOOKUP + "e",
+        _LOOKUP_EMITTED + _lookup_label("g") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("a") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("b") + _ARENA_FUEL, _LOOKUP_EMITTED + _lookup_label("h") + _ARENA_FUEL,
+        _LOOKUP_EMITTED + _lookup_label("e") + _ARENA_FUEL,
     ],
     _INTER + "bracket_stream": [
         _INTER + "significant_index", _INTER + "to_operator", _INTER + "trace_index", _INTER + "trace_bump",
