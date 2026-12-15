@@ -105,6 +105,8 @@ fn all_beacon_schemas_match_arrow_without_a_peer_template() {
 struct Peer {
     streams: HashMap<String, beacon_ipc::Reader>,
     writers: HashMap<String, Stream>,
+    scalar_writers: HashMap<String, Writer>,
+    scalar_streams: HashMap<String, Vec<u8>>,
     encoded: HashMap<String, Vec<u8>>,
     original: HashMap<String, Vec<u8>>,
     schemas: usize,
@@ -175,6 +177,33 @@ impl Peer {
                         self.records += 1;
                         assert!(!step.values().as_slice().is_empty());
                         assert_eq!(step.nodes().as_slice()[0], step.rows());
+                        let mut lengths = Vec::new();
+                        let mut cells = Vec::new();
+                        assert!(
+                            s.columns(&mut lengths, &mut cells),
+                            "unpack {}",
+                            payload.r#type
+                        );
+                        let scalar_writer = self
+                            .scalar_writers
+                            .entry(payload.schema_id.clone())
+                            .or_insert_with(|| {
+                                Writer::new(
+                                    payload.r#type as u64,
+                                    false,
+                                    compression == IpcCompression::Zstd,
+                                    u16::MAX as u64,
+                                )
+                            });
+                        assert!(
+                            scalar_writer.batch(step.rows(), &lengths, &cells),
+                            "rebuild {}",
+                            payload.r#type
+                        );
+                        self.scalar_streams
+                            .entry(payload.schema_id.clone())
+                            .or_default()
+                            .extend_from_slice(scalar_writer.as_ref().wire().as_slice());
                     }
                     _ => panic!("unexpected IPC message {kind}"),
                 }
@@ -214,12 +243,18 @@ impl Peer {
             let encoded = self.encoded.get_mut(id).unwrap();
             original.extend_from_slice(EOS);
             encoded.extend_from_slice(EOS);
+            let scalar_stream = self.scalar_streams.get_mut(id).unwrap();
+            scalar_stream.extend_from_slice(EOS);
+            let mut rebuilt = StreamReader::try_new(scalar_stream.as_slice(), None).unwrap();
             let expected = StreamReader::try_new(original.as_slice(), None).unwrap();
             let mut decoded = StreamReader::try_new(encoded.as_slice(), None).unwrap();
             for batch in expected {
-                assert_eq!(batch.unwrap(), decoded.next().unwrap().unwrap());
+                let reference = batch.unwrap();
+                assert_eq!(reference, decoded.next().unwrap().unwrap());
+                assert_eq!(reference, rebuilt.next().unwrap().unwrap());
             }
             assert!(decoded.next().is_none());
+            assert!(rebuilt.next().is_none());
         }
     }
 }
@@ -437,6 +472,24 @@ fn corpus(ipc_compression: IpcCompression) {
         metrics.encode_points(&[gauge.into()]).unwrap(),
         ipc_compression,
     );
+    peer.finish();
+
+    let mut peer = Peer::default();
+    let mut histogram = vesper_beacon::FastLogHistogram::default();
+    for value in [0, 3, 15, 16, 1_000, 1_000, 123_456_789] {
+        histogram
+            .record_with_exemplar(value, NonZeroU64::MIN)
+            .unwrap();
+    }
+    let empty = vesper_beacon::FastLogHistogram::default();
+    let points = [
+        vesper_beacon_arrow::otap::HistogramPoint::new("latency", "ns", 10, 20, &histogram),
+        vesper_beacon_arrow::otap::HistogramPoint::new("idle", "", 10, 20, &empty),
+    ];
+    let mut metrics = MetricsEncoder::new(config);
+    for _ in 0..2 {
+        peer.accept(metrics.encode_histograms(&points).unwrap(), ipc_compression);
+    }
     peer.finish();
 
     let mut peer = Peer::default();
