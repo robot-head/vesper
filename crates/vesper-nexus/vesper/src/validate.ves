@@ -11,8 +11,9 @@ use self::module::{
     value_type, MAX_MODULE_LOCALS, NO_START, ARRAY_TYPE, STRUCT_TYPE, type_map, TYPED_FUNC,
     NON_NULL_TYPED, TYPE_INDEX_MASK, function_heap_type, subtype, function_ref, MAX_FUNCTIONS,
     MAX_GLOBALS, FunctionLibrary, Tag, FIELD_PARTS, indexed_heap, field_type, unpacked,
-    MAX_ARRAY_LENGTH
+    MAX_ARRAY_LENGTH, mapped_kind
 };
+use self::casts::{hierarchy, inherits};
 use self::host::{parameter, parameters, result_type};
 use self::float::{conversion, convert_from, convert_to, saturating_opcode};
 use self::ops::{
@@ -28,7 +29,8 @@ use self::ops::{
     REF_TEST_NULL, REF_CAST, REF_CAST_NULL, STRUCT_NEW, STRUCT_NEW_DEFAULT, STRUCT_GET, STRUCT_SET,
     ARRAY_NEW, ARRAY_NEW_DEFAULT, ARRAY_NEW_FIXED, ARRAY_NEW_DATA, ARRAY_NEW_ELEM, ARRAY_GET,
     ARRAY_GET_U, ARRAY_SET, ARRAY_FILL, ARRAY_COPY, ARRAY_INIT_DATA, ARRAY_INIT_ELEM,
-    I32X4_EXTRACT_LANE, WORD_LANES
+    I32X4_EXTRACT_LANE, WORD_LANES, ANY_CONVERT_EXTERN, EXTERN_CONVERT_ANY, BR_ON_CAST,
+    BR_ON_CAST_FAIL
 };
 
 const UNKNOWN: u8 = 0;
@@ -40,12 +42,15 @@ const CATCH_REF: u8 = 1;
 const CATCH_ALL: u8 = 2;
 const CATCH_ALL_REF: u8 = 3;
 const MEMORY_INDEX_FLAG: u64 = 0x40;
+const SOURCE_NULLABLE: u8 = 1;
+const TARGET_NULLABLE: u8 = 2;
 // Two distinct word kinds prevent mixing a partial vector with scalars.
 const LOW_LANE: u8 = V128;
 const HIGH_LANE: u8 = 0x7a;
 
 pub copy struct Instruction {
     op: u8,
+    reference: u8,
     arg: u64,
     end: u64,
     height: u64,
@@ -124,11 +129,17 @@ pub fn append_callbacks(
             f.base = f.base +% base;
         }
         f.signature.canonical = mapped.try_get(f.signature.canonical).unwrap_or(NO_START);
+        // Keep result kinds available to the host ABI even for private
+        // tuple signatures that have no canonical match in the owner.
+        let result_offset = owner.type_values.len();
+        f.signature.returns.pos = f.signature.returns.pos +% result_offset;
+        f.signature.returns.end = f.signature.returns.end +% result_offset;
         callbacks.push(f);
     }
     let mut labels: u64 = 0;
     for i in 0..code.code.len() {
         let mut inst = code.code.try_get(i).unwrap_or(instruction(TRAP));
+        inst.reference = mapped_kind(inst.reference, inst.reference, in mapped.as_slice());
         let op = inst.op;
         if (op == THROW || op == THROW_REF || op == CALL || op == CALL_INDIRECT || op == CALL_REF)
             && inst.end > 0
@@ -209,6 +220,7 @@ pub fn append_callbacks(
     }
     owner.functions.extend(in callbacks.as_slice());
     owner.locals.extend(in guest.locals.as_slice());
+    owner.type_values.extend(in guest.type_values.as_slice());
     program.starts.extend(in imported.as_slice());
     for i in 0..code.starts.len() {
         program.starts.push(offset +% code.starts.try_get(i).unwrap_or(0));
@@ -256,7 +268,7 @@ fn type_state() -> TypeState {
 }
 
 fn instruction(op: u8) -> Instruction {
-    Instruction { op, arg: 0, end: 0, height: 0, carry: 0 }
+    Instruction { op, reference: EMPTY, arg: 0, end: 0, height: 0, carry: 0 }
 }
 
 fn frame(in frames: Slice[Frame], depth: u64) -> Frame eff [Fail[u64]] {
@@ -274,6 +286,17 @@ fn take(inout types: ChunkSeq[u8], scope: Frame, expected: u8) -> u8 eff [Fail[u
     let t = types.pop().unwrap_or(UNKNOWN);
     require(t == UNKNOWN || expected == UNKNOWN || subtype(t, expected));
     t
+}
+
+// A declared operand may name a supertype of the value on the stack.
+fn take_as(
+    in module: Module,
+    inout values: ChunkSeq[u8],
+    scope: Frame,
+    expected: u8
+) eff [Fail[u64]] {
+    let actual = take(inout values, scope, UNKNOWN);
+    require(actual == UNKNOWN || inherits(in module.types.as_slice(), actual, expected));
 }
 
 // Declaration tuples contain one normalized kind per operand. Inline
@@ -307,7 +330,7 @@ fn matches_group(
     for i in 0..count {
         let a = group_type(in bytes, in module, actual.pos +% i);
         let b = group_type(in bytes, in module, expected.pos +% i);
-        if !subtype(a, b) {
+        if !inherits(in module.types.as_slice(), a, b) {
             return false;
         }
     }
@@ -332,7 +355,7 @@ fn branch_operands(
         }
         let t = values.try_get(values.len() -% i -% 1).unwrap_or(UNKNOWN);
         let expected = group_type(in bytes, in module, label.end -% i -% 1);
-        require(t == UNKNOWN || subtype(t, expected));
+        require(t == UNKNOWN || inherits(in module.types.as_slice(), t, expected));
     }
 }
 
@@ -346,7 +369,8 @@ fn take_group(
     group: Cursor
 ) eff [Fail[u64]] {
     for i in 0..group.end -% group.pos {
-        let _ = take(inout types, scope, group_type(in bytes, in module, group.end -% i -% 1));
+        let expected = group_type(in bytes, in module, group.end -% i -% 1);
+        take_as(in module, inout types, scope, expected);
     }
 }
 
@@ -434,10 +458,20 @@ pub fn link_program(
     let global_base = module.globals.len();
     require(global_base +% provider.globals.len() <= MAX_GLOBALS);
     let mut program = validate(in bytes, in provider);
+    let mapped = type_map(
+        in provider.types.as_slice(),
+        in provider.type_values.as_slice(),
+        in module.types.as_slice(),
+        in module.type_values.as_slice()
+    );
     let first_private = module.functions.len();
     require(first_private +% provider.functions.len() <= MAX_FUNCTIONS);
     for i in 0..program.code.len() {
-        if let Option::Some(item) = program.code.try_get(i) {
+        if let Option::Some(mut item) = program.code.try_get(i) {
+            if item.reference != EMPTY {
+                item.reference = mapped_kind(item.reference, item.reference, in mapped.as_slice());
+                program.code.try_set(i, item);
+            }
             // Both direct calls and non-null function references address
             // the provider's private slots, regardless of import order.
             if item.op == CALL || item.op == RETURN_CALL || item.op == REF_FUNC {
@@ -470,12 +504,6 @@ pub fn link_program(
             inout program.handlers
         );
     }
-    let mapped = type_map(
-        in provider.types.as_slice(),
-        in provider.type_values.as_slice(),
-        in module.types.as_slice(),
-        in module.type_values.as_slice()
-    );
     for i in 0..provider.globals.len() {
         if let Option::Some(mut g) = provider.globals.try_get(i) {
             if !scalar(g.kind) && !subtype(g.kind, EXTERNREF) {
@@ -583,7 +611,11 @@ fn catch_list(
         require(label.end -% label.pos == n +% extra);
         for j in 0..n {
             let actual = group_type(in bytes, in module, payload.pos +% j);
-            require(subtype(actual, group_type(in bytes, in module, label.pos +% j)));
+            require(inherits(
+                in module.types.as_slice(),
+                actual,
+                group_type(in bytes, in module, label.pos +% j)
+            ));
         }
         if refer {
             require(subtype(non_null(EXNREF), group_type(in bytes, in module, label.pos +% n)));
@@ -621,12 +653,17 @@ fn bind_memory(
     }
 }
 
-fn take_element(inout values: ChunkSeq[u8], scope: Frame, kind: u8) eff [Fail[u64]] {
+fn take_element(
+    in module: Module,
+    inout values: ChunkSeq[u8],
+    scope: Frame,
+    kind: u8
+) eff [Fail[u64]] {
     if kind == V128 {
         let _ = take(inout values, scope, HIGH_LANE);
         let _ = take(inout values, scope, LOW_LANE);
     } else {
-        let _ = take(inout values, scope, unpacked(kind));
+        take_as(in module, inout values, scope, unpacked(kind));
     }
 }
 
@@ -636,7 +673,7 @@ fn validate_array(
     in module: Module,
     scope: Frame,
     inout values: ChunkSeq[u8],
-    inout inst.{arg, height, end, carry}: Instruction
+    inout inst.{arg, height, end, carry, reference}: Instruction
 ) eff [Fail[u64]] {
     let sub = inst.arg;
     let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
@@ -653,19 +690,20 @@ fn validate_array(
             Option::Some(s) => s,
             Option::None => return Fail::raise(INVALID),
         };
-        require(ref_kind(kind) && subtype(segment.kind, kind));
+        require(ref_kind(kind) && inherits(in module.types.as_slice(), segment.kind, kind));
     }
     if sub <= ARRAY_NEW_ELEM {
+        inst.reference = target;
         if sub == ARRAY_NEW_FIXED {
             inst.carry = index(in bytes, inout c);
             require(inst.carry <= MAX_ARRAY_LENGTH);
             for i in 0..inst.carry {
-                take_element(inout values, scope, kind);
+                take_element(in module, inout values, scope, kind);
             }
         } else {
             let _ = take(inout values, scope, I32);
             if sub == ARRAY_NEW {
-                take_element(inout values, scope, kind);
+                take_element(in module, inout values, scope, kind);
             } else if sub == ARRAY_NEW_DEFAULT {
                 require(!ref_kind(kind) || non_null(kind) != kind);
             } else {
@@ -679,18 +717,22 @@ fn validate_array(
         let _ = take(inout values, scope, I32);
     }
     if sub == ARRAY_SET || sub == ARRAY_FILL {
-        take_element(inout values, scope, kind);
+        take_element(in module, inout values, scope, kind);
     } else if sub == ARRAY_COPY {
         let source = type_at(in module.types.as_slice(), index(in bytes, inout c));
         require(source.result == ARRAY_TYPE);
-        require(subtype(field_type(source, 0, in module.type_values.as_slice(), false), kind));
+        require(inherits(
+            in module.types.as_slice(),
+            field_type(source, 0, in module.type_values.as_slice(), false),
+            kind
+        ));
         let _ = take(inout values, scope, I32);
-        let _ = take(inout values, scope, indexed_heap(source));
+        take_as(in module, inout values, scope, indexed_heap(source));
     } else if sub == ARRAY_INIT_DATA || sub == ARRAY_INIT_ELEM {
         let _ = take(inout values, scope, I32);
     }
     let _ = take(inout values, scope, I32);
-    let _ = take(inout values, scope, target);
+    take_as(in module, inout values, scope, target);
     if sub >= ARRAY_GET && sub <= ARRAY_GET_U {
         require((sub == ARRAY_GET) == (kind == unpacked(kind)));
         if kind == V128 {
@@ -700,6 +742,59 @@ fn validate_array(
             values.push(unpacked(kind));
         }
     }
+}
+
+fn cast_branch(
+    in bytes: Slice[u8],
+    inout c: Cursor,
+    in module: Module,
+    scope: Frame,
+    in code: Slice[Instruction],
+    inout state: TypeState,
+    sub: u64
+) -> Instruction eff [Fail[u64]] {
+    let flags = read(in bytes, inout c);
+    require(flags <= (SOURCE_NULLABLE | TARGET_NULLABLE));
+    let branch = frame(in state.scopes.as_slice(), index(in bytes, inout c));
+    let mut source = function_heap_type(in bytes, inout c, in module.types.as_slice());
+    let mut target = function_heap_type(in bytes, inout c, in module.types.as_slice());
+    if (flags & SOURCE_NULLABLE) == 0 {
+        source = non_null(source);
+    }
+    if (flags & TARGET_NULLABLE) == 0 {
+        target = non_null(target);
+    }
+    require(inherits(in module.types.as_slice(), target, source));
+    take_as(in module, inout state.values, scope, source);
+    // A nullable successful cast already accounts for null. The
+    // failure path then carries a non-null reference.
+    let failure = if target == non_null(target) {
+        source
+    } else {
+        non_null(source)
+    };
+    let on_success = sub == BR_ON_CAST;
+    let mut result = instruction(BR_IF);
+    result.arg = branch.opener;
+    result.end = sub;
+    result.reference = target;
+    result.height = branch.base;
+    let mut label = if code.try_get(branch.opener).unwrap_or(instruction(TRAP)).op == LOOP {
+        branch.inputs
+    } else {
+        require(!branch.handler);
+        branch.outputs
+    };
+    require(label.pos < label.end);
+    result.carry = label.end -% label.pos;
+    label.end = label.end -% 1;
+    let expected = group_type(in bytes, in module, label.end);
+    let taken = if on_success { target } else { failure };
+    require(inherits(in module.types.as_slice(), taken, expected));
+    take_group(in bytes, in module, inout state.values, scope, label);
+    push_group(in bytes, in module, inout state.values, label);
+    state.values.push(if on_success { failure } else { target });
+    result
 }
 
 fn validate_function(
@@ -874,7 +969,9 @@ fn validate_function(
                 require(label.pos < label.end);
                 label.end = label.end -% 1;
                 let expected = group_type(in bytes, in module, label.end);
-                require(ref_kind(expected) && subtype(refined, expected));
+                require(
+                    ref_kind(expected) && inherits(in module.types.as_slice(), refined, expected)
+                );
             }
             take_group(in bytes, in module, inout state.values, scope, label);
             if op == BR_IF || op == BR_ON_NULL || op == BR_ON_NON_NULL {
@@ -912,7 +1009,7 @@ fn validate_function(
             let t = module.locals.try_get(f.base +% inst.arg).unwrap_or(UNKNOWN);
             require(t != UNKNOWN);
             if op != GET {
-                let _ = take(inout state.values, scope, t);
+                take_as(in module, inout state.values, scope, t);
                 if !assigned.try_get(inst.arg).unwrap_or(false) {
                     assigned.try_set(inst.arg, true);
                     writes.push(inst.arg);
@@ -934,13 +1031,13 @@ fn validate_function(
                 state.values.push(g.kind);
             } else {
                 require(g.mutable);
-                let _ = take(inout state.values, scope, g.kind);
+                take_as(in module, inout state.values, scope, g.kind);
             }
         } else if op == TABLE_GET || op == TABLE_SET {
             inst.height = index(in bytes, inout c);
             let kind = table_at(in module.tables.as_slice(), inst.height).kind;
             if op == TABLE_SET {
-                let _ = take(inout state.values, scope, kind);
+                take_as(in module, inout state.values, scope, kind);
             }
             let _ = take(inout state.values, scope, I32);
             if op == TABLE_GET {
@@ -963,11 +1060,12 @@ fn validate_function(
                 let sig = type_at(in module.types.as_slice(), index(in bytes, inout c));
                 require(sig.result == STRUCT_TYPE);
                 inst.carry = sig.arity / FIELD_PARTS;
+                inst.reference = indexed_heap(sig);
                 for i in 0..inst.carry {
                     let field = inst.carry -% 1 -% i;
                     let kind = field_type(sig, field, in module.type_values.as_slice(), false);
                     if sub == STRUCT_NEW {
-                        let _ = take(inout state.values, scope, unpacked(kind));
+                        take_as(in module, inout state.values, scope, unpacked(kind));
                     } else {
                         require(!ref_kind(kind) || non_null(kind) != kind);
                     }
@@ -985,9 +1083,9 @@ fn validate_function(
                 );
                 inst.end = widen_u64(kind);
                 if sub == STRUCT_SET {
-                    let _ = take(inout state.values, scope, unpacked(kind));
+                    take_as(in module, inout state.values, scope, unpacked(kind));
                 }
-                let _ = take(inout state.values, scope, indexed_heap(sig));
+                take_as(in module, inout state.values, scope, indexed_heap(sig));
                 if sub != STRUCT_SET {
                     require((sub == STRUCT_GET) == (unpacked(kind) == kind));
                     state.values.push(unpacked(kind));
@@ -997,22 +1095,41 @@ fn validate_function(
             } else if sub == I31_GET_S || sub == I31_GET_U {
                 let _ = take(inout state.values, scope, I31REF);
                 state.values.push(I32);
+            } else if sub == ANY_CONVERT_EXTERN || sub == EXTERN_CONVERT_ANY {
+                let external = sub == EXTERN_CONVERT_ANY;
+                let from = if external { ANYREF } else { EXTERNREF };
+                let to = if external { EXTERNREF } else { ANYREF };
+                let kind = take(inout state.values, scope, from);
+                state.values.push(
+                    if non_null(kind) == kind {
+                        non_null(to)
+                    } else {
+                        to
+                    }
+                );
+            } else if sub == BR_ON_CAST || sub == BR_ON_CAST_FAIL {
+                inst = cast_branch(
+                    in bytes,
+                    inout c,
+                    in module,
+                    scope,
+                    in code.as_slice(),
+                    inout state,
+                    sub
+                );
             } else if sub >= REF_TEST && sub <= REF_CAST_NULL {
                 let heap = function_heap_type(in bytes, inout c, in module.types.as_slice());
-                require(heap == I31REF || heap == EXNREF);
-                inst.height = widen_u64(heap);
-                let top = if heap == EXNREF { EXNREF } else { ANYREF };
+                let top = hierarchy(heap);
+                inst.reference = if sub == REF_CAST || sub == REF_TEST {
+                    non_null(heap)
+                } else {
+                    heap
+                };
                 let _ = take(inout state.values, scope, top);
                 if sub == REF_TEST || sub == REF_TEST_NULL {
                     state.values.push(I32);
                 } else {
-                    state.values.push(
-                        if sub == REF_CAST {
-                            non_null(heap)
-                        } else {
-                            heap
-                        }
-                    );
+                    state.values.push(inst.reference);
                 }
             } else {
                 require(sub == ARRAY_LEN);
@@ -1094,7 +1211,8 @@ fn validate_function(
                     );
                     if by_ref {
                         require(target.canonical <= widen_u64(TYPE_INDEX_MASK));
-                        let _ = take(
+                        take_as(
+                            in module,
                             inout state.values,
                             scope,
                             TYPED_FUNC | wrapping_u8(target.canonical)
@@ -1167,8 +1285,8 @@ fn validate_function(
             require(index(in bytes, inout c) == 1);
             let kind = value_type(in bytes, inout c, in module.types.as_slice());
             let _ = take(inout state.values, scope, I32);
-            let _ = take(inout state.values, scope, kind);
-            let _ = take(inout state.values, scope, kind);
+            take_as(in module, inout state.values, scope, kind);
+            take_as(in module, inout state.values, scope, kind);
             state.values.push(kind);
             inst.op = SELECT;
         } else if op == SELECT {
@@ -1196,7 +1314,8 @@ fn validate_function(
                 };
                 if sub == TABLE_INIT {
                     inst.height = index(in bytes, inout c);
-                    require(subtype(
+                    require(inherits(
+                        in module.types.as_slice(),
                         segment.kind,
                         table_at(in module.tables.as_slice(), inst.height).kind
                     ));
@@ -1212,13 +1331,14 @@ fn validate_function(
                     let _ = take(inout state.values, scope, I32);
                     if sub == TABLE_COPY {
                         inst.end = index(in bytes, inout c);
-                        require(subtype(
+                        require(inherits(
+                            in module.types.as_slice(),
                             table_at(in module.tables.as_slice(), inst.end).kind,
                             kind
                         ));
                         let _ = take(inout state.values, scope, I32);
                     } else {
-                        let _ = take(inout state.values, scope, kind);
+                        take_as(in module, inout state.values, scope, kind);
                     }
                 }
                 if sub == TABLE_GROW || sub == TABLE_SIZE {

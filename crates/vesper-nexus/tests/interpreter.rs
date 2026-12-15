@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use vesper_nexus::interpreter::*;
 use vesper_nexus::ring::{FILTER_EVEN_DOUBLE_WAT, FILTER_THRESHOLD_WAT};
-use wasmtime::{Config, Engine, ExternRef, Instance, Memory, MemoryType, Module, Store, Trap, Val};
+use wasmtime::{
+    AnyRef, Config, Engine, ExternRef, Instance, Memory, MemoryType, Module, Store, Trap, Val,
+};
 
 const BUDGET: u64 = 50000;
 const PAGE: usize = 65536;
@@ -1226,6 +1228,8 @@ const I64_CONST: &str = "i64.const";
 const F32_CONST: &str = "f32.const";
 const F64_CONST: &str = "f64.const";
 const REF_EXTERN: &str = "ref.extern ";
+const EXTERNAL_VALUE: &str = "ref.extern";
+const REF_HOST: &str = "ref.host ";
 const REF_NULL_FUNC: &str = "ref.null func";
 const REF_NULL_EXTERN: &str = "ref.null extern";
 const REF_NULL_NOEXTERN: &str = "ref.null noextern";
@@ -1483,7 +1487,7 @@ fn invocation_name(text: &str) -> (std::borrow::Cow<'_, str>, &str) {
 
 fn check_value(
     literals: &mut Literals,
-    store: &Store<()>,
+    store: &mut Store<()>,
     expected: &str,
     output: Val,
     actual: u64,
@@ -1521,9 +1525,21 @@ fn check_value(
         assert_eq!(actual, I31_MARKER | u64::from(payload), "{line}");
         return;
     }
-    if let Some(id) = literal.strip_prefix(REF_EXTERN) {
-        let Val::ExternRef(Some(r)) = output else {
-            panic!("{line}")
+    if literal == EXTERNAL_VALUE {
+        assert!(matches!(output, Val::ExternRef(Some(_))), "{line}");
+        assert_ne!(actual, 0, "{line}");
+        return;
+    }
+    if let Some(id) = literal
+        .strip_prefix(REF_EXTERN)
+        .or_else(|| literal.strip_prefix(REF_HOST))
+    {
+        let r = match output {
+            Val::ExternRef(Some(r)) if literal.starts_with(REF_EXTERN) => r,
+            Val::AnyRef(Some(r)) if literal.starts_with(REF_HOST) => {
+                ExternRef::convert_any(&mut *store, r).unwrap()
+            }
+            _ => panic!("{line}"),
         };
         let expected = bits(id, true);
         assert_eq!(
@@ -1897,6 +1913,15 @@ impl<'a> ScriptModule<'a> {
                     Val::ExternRef(Some(ExternRef::new(&mut *store, id).unwrap())),
                     id + 1,
                 )
+            } else if let Some(id) = literal.strip_prefix(REF_HOST) {
+                let id = bits(id, true);
+                let handle = ExternRef::new(&mut *store, id).unwrap();
+                (
+                    Val::AnyRef(Some(AnyRef::convert_extern(&mut *store, handle).unwrap())),
+                    id + 1,
+                )
+            } else if literal == REF_NULL_ANY {
+                (Val::AnyRef(None), 0)
             } else if literal == REF_NULL_FUNC {
                 (Val::FuncRef(None), 0)
             } else if literal == REF_NULL_EXTERN {
@@ -3198,6 +3223,92 @@ fn upstream_gc() {
         ("gc/ref_eq.wast", 1, 82, 6, 0),
         ("gc/struct.wast", 6, 19, 4, 2),
     ]);
+}
+
+#[test]
+#[ignore = "set VESPER_WASM_SPEC_CORE to the pinned upstream test/core directory"]
+fn upstream_gc_casts() {
+    run_scripts(&[
+        ("gc/extern.wast", 2, 17, 4, 0),
+        ("gc/ref_test.wast", 4, 70, 3, 0),
+        ("gc/ref_cast.wast", 4, 48, 4, 0),
+        ("gc/br_on_cast.wast", 4, 32, 6, 0),
+        ("gc/br_on_cast_fail.wast", 4, 32, 6, 0),
+        ("gc/type-subtyping.wast", 46, 37, 42, 0),
+    ]);
+}
+
+#[test]
+fn declared_subtypes_flow_through_arrays_structs_and_calls() {
+    const SOURCE: &str = r#"module
+        (type $base (sub (struct (field i32))))
+        (type $child (sub $base (struct (field i32 i32))))
+        (type $boxes (array (mut (ref null $base))))
+        (type $read (sub (func (param (ref $base)) (result i32))))
+        (type $read_child (sub $read (func (param anyref) (result i32))))
+        (func $get (type $read_child)
+            (struct.get $base 0 (ref.cast (ref $base) (local.get 0))))
+        (elem declare func $get)
+        (func (export "run") (result i32 i32)
+            (local $row (ref $boxes))
+            (local.set $row (array.new_default $boxes (i32.const 1)))
+            (array.set $boxes (local.get $row) (i32.const 0)
+                (struct.new $child (i32.const 41) (i32.const 43)))
+            (call_ref $read
+                (ref.as_non_null (array.get $boxes (local.get $row) (i32.const 0)))
+                (ref.func $get))
+            (struct.get $child 1 (ref.cast (ref $child)
+                (array.get $boxes (local.get $row) (i32.const 0))))))"#;
+    let mut literals = Literals {
+        engine: engine(),
+        floats: HashMap::new(),
+    };
+    let mut module = ScriptModule::new(&literals.engine, SOURCE, false);
+    module.action(
+        &mut literals,
+        RETURN,
+        r#"(invoke "run") (i32.const 41) (i32.const 43))"#,
+    );
+}
+
+#[test]
+fn host_words_that_look_like_objects_or_i31_remain_external() {
+    let bytes = parse_named(
+        r#"(module
+            (type $s (struct))
+            (global $existing (ref $s) (struct.new_default $s))
+            (func (export "run") (param externref) (result i32 anyref externref)
+                (ref.test eqref (any.convert_extern (local.get 0)))
+                (any.convert_extern (local.get 0))
+                (extern.convert_any (any.convert_extern (local.get 0)))))"#,
+    );
+    let mut instance = wasm_open_core(&bytes, &mut [], BUDGET).unwrap();
+    const OWNER: &str = "owner";
+    const READ: &str = "read";
+    let guest = parse_named(
+        r#"(module
+        (func (export "read") (param externref) (result anyref i64)
+            (any.convert_extern (local.get 0)) (i64.const -1)))"#,
+    );
+    let member = wasm_attach_member(&mut instance, 0, OWNER, &guest, &mut [], BUDGET).unwrap();
+    for id in [1, I31_MARKER, 1 << 63, u64::MAX] {
+        let mut results = [0; 3];
+        let status = wasm_invoke(&mut instance, RUN, &[id], &mut [], BUDGET, &mut results);
+        assert_eq!(status.status, OK, "{id}");
+        assert_eq!(results, [0, id, id]);
+        let mut pair = [0; 2];
+        let call = wasm_invoke_member(
+            &mut instance,
+            member,
+            READ,
+            &[id],
+            &mut [],
+            BUDGET,
+            &mut pair,
+        );
+        assert_eq!(call.status, OK);
+        assert_eq!(pair, [id, u64::MAX]);
+    }
 }
 
 #[test]
