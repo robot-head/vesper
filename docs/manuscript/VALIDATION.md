@@ -2764,6 +2764,20 @@ trivia, contextual names, calls, indexing, malformed paths and both
 empty intervals. Reproduce with
 `cargo +1.100.0 test -p vesper-stage2-gate --test wasm_seed_package_io -- --exact stage2_infix_grouping_matches_lowering stage2_parser_restores_depth_across_expression_entries`.
 
+## Chapter 1 generated interner probe fuel (#7802)
+
+Owner review required. Gaps 10 and 21 remain open. The generated fuel
+definitions for interning, probing and insertion agree at every sufficient
+depth with the terminating traversal. Short names require the table and
+kind invariants. Longer names additionally need convergence for the hash,
+symbol comparison and lower-case classification helpers.
+
+Reproduce with `aspect manuscript chapter-one -- WASMTIME CLI.wasm LEAN TYPST VESPER`.
+Focused Lean 4.35.0 kernel replay checked 15,812 declarations for 11 new
+claims and one refactored preservation proof with 63 required dependencies.
+The only axioms were `propext`, `Classical.choice` and `Quot.sound`,
+with no macro markers.
+
 ## Chapter 1 interner invariant for every classified row (#7802)
 
 Owner review required. Gaps 10 and 21 remain open. Every reached prefix

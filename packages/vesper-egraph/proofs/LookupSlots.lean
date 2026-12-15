@@ -563,6 +563,29 @@ def SlotSuccessor (t u : Tokens) (bits : Nat) : Prop :=
 def withGrowth (r : SymbolCalls) (base : MoveBase) (n k : Nat) : SymbolCalls :=
   { r with grow := slotGrow base n k }
 
+theorem probe_walk (t : Tokens) (room : SlotRoom t) (fuel : Nat)
+    (enough : t.slots.size/slotWords ≤ fuel) (home : UInt64) (post : Nat → UInt64 → Prop)
+    (step : ∀ m pos, (slotTag t pos ≠ 0 → post m ((pos+1) &&& slotMask t)) →
+      post (m+1) pos) : post (fuel+1) home := by
+  apply step fuel home
+  intro _
+  obtain ⟨last, inside, free⟩ := symbol_free t room (home+1)
+  suffices walk : ∀ i m, i ≤ last → last < i+m →
+      post m (visit (slotMask t) (home+1) i) from
+    walk 0 fuel (by omega) (by unfold slotWords at enough; omega)
+  intro i m
+  induction m generalizing i with
+  | zero => intro a b; omega
+  | succ m ih =>
+    intro a b
+    apply step
+    intro occupied
+    have ne : i ≠ last := by
+      intro eq
+      subst i
+      exact occupied free
+    exact ih (i+1) (by omega) (by omega)
+
 theorem symbol_preserves (r : SymbolCalls) (t : Tokens) (bits : Nat)
     (b : Array UInt8) (p stop w : UInt64) (kind : UInt8)
     (ready : SlotReady t bits) (fuel : Nat) (enough : t.slots.size/slotWords ≤ fuel)
@@ -589,24 +612,7 @@ theorem symbol_preserves (r : SymbolCalls) (t : Tokens) (bits : Nat)
     rw [split.2.2 empty hit]
     exact again empty
   rw [symbol_probe]
-  apply step fuel home
-  intro _
-  obtain ⟨last, inside, free⟩ := symbol_free t (ready_room t bits ready) (home+1)
-  suffices walk : ∀ i m, i ≤ last → last < i+m →
-      post (result m (visit mask (home+1) i)) from
-    walk 0 fuel (by omega) (by unfold slotWords at enough; omega)
-  intro i m
-  induction m generalizing i with
-  | zero => intro a b; omega
-  | succ m ih =>
-    intro a b
-    apply step
-    intro occupied
-    have ne : i ≠ last := by
-      intro eq
-      subst i
-      exact occupied free
-    exact ih (i+1) (by omega) (by omega)
+  exact probe_walk t (ready_room _ _ ready) fuel enough home (fun m i => post (result m i)) step
 
 theorem symbol_stable (r : SymbolCalls) (base : MoveBase) (t : Tokens) (bits : Nat)
     (b : Array UInt8) (p stop w : UInt64)
