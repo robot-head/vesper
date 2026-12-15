@@ -940,6 +940,126 @@ impl kv_bindings::store::Host for KvHost {
 const KV_BUDGET: u64 = 50_000;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod canonical_cleanup {
+    use super::*;
+    use vesper_nexus::interpreter::{
+        INVALID, OK, OUT_OF_FUEL, POISONED, UNREACHABLE, wasm_call_kv, wasm_open_kv,
+    };
+
+    const CORE_RUN: &str = r#"(func (export "run") (param $seed"#;
+    const CALLBACK: &str = r#"(post-return (core func $i "release"))"#;
+    const ON_RELEASE: &str = r#"
+        (i64.store (i32.const 8) (i64.const 0))
+        (i32.store8 (i32.const 64) (i32.const 114))"#;
+
+    fn source() -> String {
+        KV_GUEST
+            .replace(
+                CORE_RUN,
+                &format!(
+                    r#"(func (export "release") (param $ptr i32)
+                        (if (local.get $ptr) (then unreachable))
+                        {ON_RELEASE})
+                    (func (export "ack") (param $level i32)
+                        (if (local.get $level) (then unreachable))
+                        (i32.store8 (i32.const 64) (i32.const 116)))
+                    (func (export "step") (param $seed"#,
+                ),
+            )
+            .replace(
+                r#"(func (export "set-level") (param $l"#,
+                r#"(func (export "tune") (param $l"#,
+            )
+            .replace(
+                r#"(core func $i "set-level")"#,
+                r#"(core func $i "tune") (post-return (core func $i "ack"))"#,
+            )
+            .replace(
+                r#"(core func $i "run") (memory $memory)"#,
+                &format!(r#"(core func $i "step") (memory $memory) {CALLBACK}"#),
+            )
+    }
+
+    #[test]
+    fn runs_once_after_lifting_each_result() {
+        use kv_bindings::types::{Fault, Level};
+        let source = source();
+        let (mut store, exports) = kv_instance(&source);
+        let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+        for (name, input, expected_log) in [
+            ("run", 4, "kv"),
+            ("run", 0, "rv"),
+            ("set-level", 1, ""),
+            ("run", 5, "tv"),
+        ] {
+            store.set_fuel(KV_BUDGET).unwrap();
+            let mut messages = [0; 2];
+            let actual = wasm_call_kv(&mut guest, name, &[input], KV_BUDGET, 0, 0, &mut messages);
+            assert_eq!(actual.status, OK, "{actual:?}");
+            if name == "run" {
+                let (reference,) = exports.run.call(&mut store, (input,)).unwrap();
+                let value = if actual.failed.get() {
+                    Err(Fault::Denied)
+                } else {
+                    Ok(actual.value)
+                };
+                assert_eq!(value, reference);
+                assert_eq!(store.data().logged.last().unwrap(), expected_log);
+            } else {
+                let (reference,) = exports
+                    .tuning_set_level
+                    .call(&mut store, (Level::High,))
+                    .unwrap();
+                assert_eq!(reference, Level::Low);
+                assert_eq!(actual.value, 0);
+            }
+            assert_eq!(
+                &messages[..actual.written as usize],
+                expected_log.as_bytes()
+            );
+            assert_eq!(actual.consumed, KV_BUDGET - store.get_fuel().unwrap());
+        }
+    }
+
+    #[test]
+    fn callback_traps_poison_the_instance() {
+        for (body, status) in [
+            ("unreachable", UNREACHABLE),
+            ("(call $log (i32.const 64) (i32.const 2))", INVALID),
+            ("(loop (br 0))", OUT_OF_FUEL),
+        ] {
+            let source = source().replace(ON_RELEASE, body);
+            let (mut store, exports) = kv_instance(&source);
+            let mut guest = wasm_open_kv(&wat::parse_str(&source).unwrap()).unwrap();
+            for expected in [status, POISONED] {
+                store.set_fuel(KV_BUDGET).unwrap();
+                assert!(exports.run.call(&mut store, (4,)).is_err());
+                let actual = wasm_call_kv(&mut guest, "run", &[4], KV_BUDGET, 0, 0, &mut [0; 4]);
+                assert_eq!(actual.status, expected, "{body}");
+                if expected == OUT_OF_FUEL {
+                    assert_eq!(actual.consumed, KV_BUDGET);
+                }
+            }
+            assert_eq!(store.data().logged, ["kv"]);
+        }
+    }
+
+    #[test]
+    fn invalid_cleanup_targets_fail_at_registration() {
+        for replacement in [
+            format!("{CALLBACK} {CALLBACK}"),
+            r#"(post-return (core func $i "missing"))"#.to_string(),
+            r#"(post-return (core func $i "step"))"#.to_string(),
+            r#"(post-return (core func $i "tune"))"#.to_string(),
+        ] {
+            let bytes = wat::parse_str(source().replace(CALLBACK, &replacement)).unwrap();
+            assert!(Component::new(&Engine::default(), &bytes).is_err());
+            assert!(wasm_open_kv(&bytes).is_err());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 mod canonical_strings {
     use super::*;
     use vesper_nexus::interpreter::{

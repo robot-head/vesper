@@ -2,7 +2,9 @@
 // aliases by component index space and validate the nested tuning
 // interface and both lifted signatures before executing either export.
 use self::{PAGE_BYTES, BlobSlot, KvRun, KvInstance};
-use self::machine::{Arena, check_entry, resume_guest, empty_storage, START_ONLY, CALL_ONLY};
+use self::machine::{
+    Arena, check_entry, resume_guest, empty_storage, START_ONLY, CALL_ONLY, POST_RETURN
+};
 use self::validate::{validate};
 use self::binary::{
     Cursor, CUSTOM, COMPONENT, I32, I64, EMPTY, INVALID, LINK_ERROR, BOUNDS, MAX_IMPORTS, header,
@@ -13,14 +15,15 @@ use self::component::{
     U32, U64, DECL_TYPE, DECL_EXPORT, CORE_KIND, FUNCTION_KIND, TYPE_KIND, INSTANCE_KIND,
     IMPORT_NAME, SINGLE_RESULT, INSTANCE_EXPORT, CORE_EXPORT, LIFT, LOWER, SYNC, INSTANTIATE,
     FROM_EXPORTS, NO_BINDING, RUN_BINDING, RUN, expect, SUB_RESOURCE, OWN, BORROW, RESOURCE_DROP,
-    MEMORY_KIND, Adapters, adapters, adapter, arguments, memory_instance, guest as guest_module
+    MEMORY_KIND, Adapters, adapters, adapter, arguments, memory_instance, target,
+    guest as guest_module
 };
 use self::host::{
     FLOOR, LOG, LEVELS, KV_GET, KV_PUT, KV_SPAN, KV_RENAME, kv_data, ENTRY_FIELDS, CURSOR_NEW,
     CURSOR_NEXT, CURSOR_SKIP, CURSOR_DROP, PAIR, RESULT_SIZE, RESULT_PAYLOAD, FAULT_PAYLOAD, ERR,
     QUOTA, DENIED, UTF8, COMPACT, binding
 };
-use self::module::{Module, function_at, memory_provider, same, lookup, NO_START};
+use self::module::{Module, function_at, memory_provider, same, NO_START};
 use self::images::{initialize};
 
 const NESTED: u8 = 4;
@@ -67,7 +70,35 @@ const PUT_RESULT: u64 = 21;
 const SPAN_RESULT: u64 = 22;
 const STORE_TYPE: u64 = 0x80000000;
 
+// Host bindings occupy the lower symbol range. Core aliases and
+// component lifts are references into separate, bounded index spaces.
+const GUEST_FUNCTION: u64 = 0x10000;
+const POST_RETURN_OPTION: u8 = 5;
+
+copy struct Lift {
+    symbol: u64,
+    core: u64,
+    post: u64
+}
+
+copy struct Options {
+    memory: bool,
+    encoding: u8,
+    post: u64
+}
+
+fn lifted(in items: Slice[Lift], id: u64) -> Lift eff [Fail[u64]] {
+    match items.try_get(id -% GUEST_FUNCTION) {
+        Option::Some(item) => item,
+        Option::None => Fail::raise(LINK_ERROR),
+    }
+}
+
 struct Graph {
+    names: ChunkSeq[Cursor],
+    lifts: ChunkSeq[Lift],
+    selected_set: u64,
+    selected_run: u64,
     types: ChunkSeq[u64],
     funcs: ChunkSeq[u64],
     core: ChunkSeq[u64],
@@ -88,6 +119,10 @@ struct Graph {
 fn graph() -> Graph {
     let none = Cursor { pos: 0, end: 0 };
     Graph {
+        names: ChunkSeq::new[Cursor](),
+        lifts: ChunkSeq::new[Lift](),
+        selected_set: NO_BINDING,
+        selected_run: NO_BINDING,
         types: ChunkSeq::new[u64](),
         funcs: ChunkSeq::new[u64](),
         core: ChunkSeq::new[u64](),
@@ -449,7 +484,17 @@ fn import_item(
 fn alias(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{aliased, core, funcs, adapters.lists, instantiated, memory, stored, types}: Graph
+    inout g.{
+        aliased,
+        core,
+        funcs,
+        names,
+        adapters.lists,
+        instantiated,
+        memory,
+        stored,
+        types
+    }: Graph
 ) eff [Fail[u64]] {
     let kind = read(in b, inout c);
     if kind == FUNCTION_KIND {
@@ -476,50 +521,49 @@ fn alias(
             g.aliased = true;
         } else {
             require(field == CORE_KIND && instance == guest);
-            if named(in b, name, in SET_NAME) {
-                g.core.push(SET);
-            } else {
-                require(named(in b, name, in RUN));
-                g.core.push(RUN_BINDING);
-            }
+            g.core.push(GUEST_FUNCTION +% g.names.len());
+            g.names.push(name);
         }
     }
 }
 
-const MAX_OPTIONS: u64 = 2;
+const MAX_OPTIONS: u64 = 3;
 
-// A canonical lowering chooses its own encoding. Two lowerings of the
-// same function may use different encodings in a single guest module.
-fn string_encoding(
+// Each lowering keeps its own string option. Only a lift may register
+// a post-return function, which receives the unmodified core result.
+fn options(
     in b: Slice[u8],
     inout c: Cursor,
-    needs_memory: bool,
-    aliased: bool
-) -> u8 eff [Fail[u64]] {
+    in core: Slice[u64],
+    aliased: bool,
+    lift: bool
+) -> Options eff [Fail[u64]] {
     let count = index(in b, inout c);
     require(count <= MAX_OPTIONS);
-    let mut memory = false;
+    let mut opts = Options { memory: false, encoding: UTF8, post: NO_START };
     let mut encoded = false;
-    let mut encoding = UTF8;
     for i in 0..count {
         let option = read(in b, inout c);
         if option == MEMORY_OPTION {
-            require(!memory && aliased && index(in b, inout c) == 0);
-            memory = true;
+            require(!opts.memory && aliased && index(in b, inout c) == 0);
+            opts.memory = true;
+        } else if option == POST_RETURN_OPTION {
+            require(lift && opts.post == NO_START);
+            opts.post = resolve(in b, inout c, in core);
+            require(opts.post >= GUEST_FUNCTION);
         } else {
             require(!encoded && option <= COMPACT);
-            encoding = option;
+            opts.encoding = option;
             encoded = true;
         }
     }
-    require(memory == needs_memory);
-    encoding
+    opts
 }
 
 fn canonical(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{core, funcs, aliased, types}: Graph
+    inout g.{core, funcs, lifts, aliased, types}: Graph
 ) eff [Fail[u64]] {
     let mode = read(in b, inout c);
     if mode == RESOURCE_DROP {
@@ -528,26 +572,28 @@ fn canonical(
         return;
     }
     expect(in b, inout c, SYNC);
-    let symbol = if mode == LIFT {
-        resolve(in b, inout c, in g.core.as_slice())
+    if mode == LIFT {
+        let core = resolve(in b, inout c, in g.core.as_slice());
+        require(core >= GUEST_FUNCTION);
+        let opts = options(in b, inout c, in g.core.as_slice(), g.aliased, true);
+        let symbol = resolve(in b, inout c, in g.types.as_slice());
+        require(symbol == SET || symbol == RUN_BINDING);
+        require(opts.memory == (symbol == RUN_BINDING));
+        g.funcs.push(GUEST_FUNCTION +% g.lifts.len());
+        g.lifts.push(Lift { symbol, core, post: opts.post });
     } else {
         require(mode == LOWER);
-        resolve(in b, inout c, in g.funcs.as_slice())
-    };
-    let uses_memory = symbol == LOG
-        || symbol == KV_GET
-        || symbol == KV_PUT
-        || symbol == KV_SPAN
-        || symbol == KV_RENAME
-        || symbol == CURSOR_NEXT;
-    let encoding = string_encoding(in b, inout c, symbol == RUN_BINDING || uses_memory, g.aliased);
-    if mode == LIFT {
-        require(symbol == SET || symbol == RUN_BINDING);
-        require(resolve(in b, inout c, in g.types.as_slice()) == symbol);
-        g.funcs.push(symbol);
-    } else {
+        let symbol = resolve(in b, inout c, in g.funcs.as_slice());
+        let opts = options(in b, inout c, in g.core.as_slice(), g.aliased, false);
+        let uses_memory = symbol == LOG
+            || symbol == KV_GET
+            || symbol == KV_PUT
+            || symbol == KV_SPAN
+            || symbol == KV_RENAME
+            || symbol == CURSOR_NEXT;
         require(uses_memory || symbol == FLOOR || symbol == CURSOR_NEW || symbol == CURSOR_SKIP);
-        g.core.push(binding(symbol, encoding));
+        require(uses_memory == opts.memory);
+        g.core.push(binding(symbol, opts.encoding));
     }
 }
 
@@ -575,7 +621,7 @@ fn instantiate(
 fn tuning_instance(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{tuning, funcs, nested, stored, types}: Graph
+    inout g.{tuning, funcs, nested, stored, types, lifts, selected_set}: Graph
 ) eff [Fail[u64]] {
     require(g.nested && !g.tuning && g.stored != NO_BINDING);
     expect(in b, inout c, INSTANTIATE);
@@ -586,10 +632,11 @@ fn tuning_instance(
         let name = read_name(in b, inout c);
         let kind = read(in b, inout c);
         if kind == FUNCTION_KIND {
-            require(
-                named(in b, name, in SET_IMPORT)
-                    && resolve(in b, inout c, in g.funcs.as_slice()) == SET
-            );
+            require(named(in b, name, in SET_IMPORT));
+            let id = resolve(in b, inout c, in g.funcs.as_slice());
+            let f = lifted(in g.lifts.as_slice(), id);
+            require(f.symbol == SET);
+            g.selected_set = id;
             set = true;
         } else {
             require(kind == TYPE_KIND && named(in b, name, in LEVEL_IMPORT));
@@ -604,7 +651,16 @@ fn tuning_instance(
 fn export_item(
     in b: Slice[u8],
     inout c: Cursor,
-    inout g.{fault_exported, funcs, run_exported, tuning_exported, types, tuning}: Graph
+    inout g.{
+        fault_exported,
+        funcs,
+        lifts,
+        selected_run,
+        run_exported,
+        tuning_exported,
+        types,
+        tuning
+    }: Graph
 ) eff [Fail[u64]] {
     expect(in b, inout c, IMPORT_NAME);
     let name = read_name(in b, inout c);
@@ -620,28 +676,72 @@ fn export_item(
         g.fault_exported = true;
     } else {
         require(kind == FUNCTION_KIND && !g.run_exported && named(in b, name, in RUN));
-        require(resolve(in b, inout c, in g.funcs.as_slice()) == RUN_BINDING);
-        g.funcs.push(RUN_BINDING);
+        let id = resolve(in b, inout c, in g.funcs.as_slice());
+        let f = lifted(in g.lifts.as_slice(), id);
+        require(f.symbol == RUN_BINDING);
+        g.funcs.push(id);
+        g.selected_run = id;
         g.run_exported = true;
     }
     expect(in b, inout c, 0);
 }
 
-fn core_signature(in b: Slice[u8], in m: Module, in name: Str, input: u8) eff [Fail[u64]] {
-    for i in 0..m.exports.len() {
-        if let Option::Some(e) = m.exports.try_get(i) {
-            if named(in b, e.name, in name) {
-                let f = function_at(in m, e.kind -% m.imports.len());
-                require(f.signature.arity == 1 && f.signature.result == I32);
-                require(m.locals.try_get(f.base).unwrap_or(EMPTY) == input);
-                return;
-            }
-        }
-    }
-    Fail::raise(LINK_ERROR);
+fn checked_function(
+    in m: Module,
+    in aliases: Slice[u64],
+    id: u64,
+    input: u8,
+    output: u8
+) -> u64 eff [Fail[u64]] {
+    let index = aliases.try_get(id -% GUEST_FUNCTION).unwrap_or(NO_START);
+    require(index != NO_START);
+    let f = function_at(in m, index);
+    require(f.signature.arity == 1 && f.signature.result == output);
+    require(m.locals.try_get(f.base).unwrap_or(EMPTY) == input);
+    index
 }
 
-pub fn link(in b: Slice[u8], in export: Str) -> Module eff [Fail[u64]] {
+copy struct Functions {
+    run: u64,
+    tuning: u64,
+    post_run: u64,
+    post_tuning: u64
+}
+
+fn targets(in b: Slice[u8], in m: Module, in g: Graph) -> Functions eff [Fail[u64]] {
+    let mut aliases = ChunkSeq::new[u64]();
+    for name in g.names.as_slice() {
+        aliases.push(target(in b, in m, name));
+    }
+    let mut functions = Functions {
+        run: NO_START,
+        tuning: NO_START,
+        post_run: NO_START,
+        post_tuning: NO_START
+    };
+    for i in 0..g.lifts.len() {
+        let id = GUEST_FUNCTION +% i;
+        let f = lifted(in g.lifts.as_slice(), id);
+        let input = if f.symbol == SET { I32 } else { I64 };
+        let call = checked_function(in m, in aliases.as_slice(), f.core, input, I32);
+        let post = if f.post == NO_START {
+            NO_START
+        } else {
+            checked_function(in m, in aliases.as_slice(), f.post, I32, EMPTY)
+        };
+        if id == g.selected_run {
+            functions.run = call;
+            functions.post_run = post;
+        } else if id == g.selected_set {
+            functions.tuning = call;
+            functions.post_tuning = post;
+        }
+    }
+    require(functions.run != NO_START && functions.tuning != NO_START);
+    functions
+}
+
+pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
     let mut file = Cursor { pos: 0, end: b.len() };
     header(in b, inout file, COMPONENT);
     let mut g = graph();
@@ -706,12 +806,10 @@ pub fn link(in b: Slice[u8], in export: Str) -> Module eff [Fail[u64]] {
     if !g.run_exported || !g.fault_exported || !g.tuning_exported || !g.logged || !g.instantiated {
         return Fail::raise(LINK_ERROR);
     }
-    let mut m = guest_module(in b, g.module, PAGE_BYTES, in g.adapters);
-    require(m.shared_memory && m.storage_exports.initial == PAGE_BYTES);
-    m.entry = lookup(in b, in m, in export);
-    core_signature(in b, in m, in RUN, I64);
-    core_signature(in b, in m, in SET_NAME, I32);
-    m
+    let module = guest_module(in b, g.module, PAGE_BYTES, in g.adapters);
+    require(module.shared_memory && module.storage_exports.initial == PAGE_BYTES);
+    let functions = targets(in b, in module, in g);
+    prepare(in b, sink module, functions)
 }
 
 fn lift_result(
@@ -740,10 +838,11 @@ fn lift_result(
     }
 }
 
-pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
-    let module = link(in b, in RUN);
-    let run = module.entry;
-    let tuning = lookup(in b, in module, in SET_NAME);
+fn prepare(
+    in b: Slice[u8],
+    sink module: Module,
+    functions: Functions
+) -> KvInstance eff [Fail[u64]] {
     let program = validate(in b, in module);
     let mut memory = ChunkSeq::with_capacity[u8](PAGE_BYTES);
     for i in 0..PAGE_BYTES {
@@ -757,8 +856,10 @@ pub fn open(in b: Slice[u8]) -> KvInstance eff [Fail[u64]] {
         program,
         storage,
         memory,
-        run,
-        tuning,
+        run: functions.run,
+        tuning: functions.tuning,
+        post_run: functions.post_run,
+        post_tuning: functions.post_tuning,
         started: false,
         poisoned: false
     }
@@ -825,6 +926,31 @@ pub fn call(
         result.value = raw;
     } else {
         lift_result(in guest.memory.as_slice(), raw, inout result);
+    }
+    let post = if tuning {
+        guest.post_tuning
+    } else {
+        guest.post_run
+    };
+    if post != NO_START {
+        // Only a successful lift enters post-return. Reuse the original
+        // fuel counter and leave the guest poisoned if cleanup traps.
+        guest.module.entry = post;
+        pool.timer.phase = POST_RETURN;
+        let mut inputs = ChunkSeq::new[u64]();
+        inputs.push(raw);
+        let _ = resume_guest(
+            in guest.module,
+            in guest.program,
+            in inputs.as_slice(),
+            inout guest.memory.as_slice_mut(),
+            budget,
+            inout result.consumed,
+            0,
+            inout slots.as_slice_mut(),
+            inout tickets.as_slice_mut(),
+            inout pool
+        );
     }
     guest.poisoned = false;
 }
