@@ -3997,6 +3997,134 @@ fn attach_local_edges(
 
 const GRAPH_FILENAME: u64 = 5;
 
+// serde_json's default conversion casts a u64 significand to binary64 and
+// multiplies by a rounded decimal power. These are the largest significands
+// whose products stay finite at each rounding-sensitive exponent. Above
+// that range the exact integer cutoffs reduce by a decimal digit per step.
+const FIRST_OVERFLOW_POWER: u64 = 289;
+const MAX_SIG_E289: u64 = 17976931348623156224;
+const MAX_SIG_E290: u64 = 1797693134862315648;
+const MAX_SIG_E291: u64 = 179769313486231599;
+const MAX_SIG_E292: u64 = 17976931348623157;
+const SIG_E290_POWER: u64 = 290;
+const SIG_E291_POWER: u64 = 291;
+const SIG_E292_POWER: u64 = 292;
+
+fn finite_product(sig: u64, power: u64) -> bool {
+    if power < FIRST_OVERFLOW_POWER {
+        return true;
+    }
+    if power == FIRST_OVERFLOW_POWER {
+        return sig <= MAX_SIG_E289;
+    }
+    if power == SIG_E290_POWER {
+        return sig <= MAX_SIG_E290;
+    }
+    if power == SIG_E291_POWER {
+        return sig <= MAX_SIG_E291;
+    }
+    if power > FLOAT_MAX_EXP {
+        return sig == 0;
+    }
+    let mut limit = MAX_SIG_E292;
+    for i in SIG_E292_POWER..power {
+        limit = limit / DECIMAL_BASE;
+    }
+    sig <= limit
+}
+
+// Input already passed tuf_bound_json. Retain the longest u64 prefix of
+// each digit run. Discarded integer digits shift the exponent, discarded
+// fraction digits do not. Negative exponents may legitimately underflow.
+fn finite_json_number(in doc: ChunkSeq[u8], start: u64, end: u64) -> bool {
+    let mut at = start;
+    if at_u8(in doc, at) == BYTE_DASH {
+        at = at +% 1;
+    }
+    let mut sig: u64 = 0;
+    let mut up: u64 = 0;
+    let mut down: u64 = 0;
+    let mut fraction = false;
+    let mut full = false;
+    while at < end {
+        let b = at_u8(in doc, at);
+        at = at +% 1;
+        if b == BYTE_DOT {
+            fraction = true;
+            full = false;
+            continue;
+        }
+        if b == BYTE_LOWER_E || b == BYTE_UPPER_E {
+            let sign = at_u8(in doc, at);
+            if sign == BYTE_PLUS || sign == BYTE_DASH {
+                at = at +% 1;
+            }
+            let mut exponent: u64 = 0;
+            while at < end && exponent < FLOAT_EXP_CAP {
+                exponent = exponent *% DECIMAL_BASE +% widen_u64(at_u8(in doc, at) -% BYTE_ZERO);
+                at = at +% 1;
+            }
+            if sign == BYTE_DASH {
+                down = down +% exponent;
+            } else {
+                up = up +% exponent;
+            }
+            break;
+        }
+        let digit = widen_u64(b -% BYTE_ZERO);
+        full = full
+            || sig > U64_MAX_DIV_10
+            || (sig == U64_MAX_DIV_10 && digit > U64_MAX_LAST_DIGIT);
+        if !full {
+            sig = sig *% DECIMAL_BASE +% digit;
+            if fraction {
+                down = down +% 1;
+            }
+        } else if !fraction {
+            up = up +% 1;
+        }
+    }
+    up <= down || finite_product(sig, up -% down)
+}
+
+// The streaming limiter has checked syntax, collection sizes and traversal
+// limits. Validate all scalars, even those outside the selected signed role.
+fn local_scalars(in doc: ChunkSeq[u8], inout scratch: ChunkSeq[u8]) -> bool {
+    let mut depth: u64 = 0;
+    let mut at: u64 = 0;
+    while at < doc.len() {
+        let b = at_u8(in doc, at);
+        if b == BYTE_QUOTE {
+            scratch.truncate(0);
+            let mut status = CANON_OK;
+            at = canon_decode_string(in doc, at, inout scratch, inout status);
+            if status != CANON_OK {
+                return false;
+            }
+        } else if b == BYTE_DASH || canon_is_digit(b) {
+            let end = scan_json_number(in doc, at);
+            if end > doc.len() || !finite_json_number(in doc, at, end) {
+                return false;
+            }
+            at = end;
+        } else {
+            if b == BYTE_LBRACE || b == BYTE_LBRACKET {
+                depth = depth +% 1;
+                if depth >= MAX_JSON_DEPTH_LIMIT {
+                    return false;
+                }
+            } else if b == BYTE_RBRACE || b == BYTE_RBRACKET {
+                depth = depth -% 1;
+            }
+            at = at +% 1;
+        }
+    }
+    true
+}
+
+const GRAPH_JSON: u64 = 6;
+const GRAPH_UNSIGNED: u64 = 7;
+
 // The caller has already checked JSON syntax, node limits and map sizes.
 pub fn tuf_local_edges(
     inout graph: LocalGraph,
@@ -4004,6 +4132,9 @@ pub fn tuf_local_edges(
     in doc: ChunkSeq[u8],
     limit: u64
 ) -> u64 {
+    if !local_scalars(in doc, inout graph.scratch) {
+        return GRAPH_JSON;
+    }
     let mut count: u64 = 0;
     let signed = raw_member_policy(
         in doc,
@@ -4012,6 +4143,9 @@ pub fn tuf_local_edges(
         true,
         inout count
     );
+    if signed == KD_NONE {
+        return GRAPH_UNSIGNED;
+    }
     let delegates = raw_member_policy(in doc, signed, in "delegations", true, inout count);
     let roles = raw_member_policy(in doc, delegates, in "roles", true, inout count);
     if at_u8(in doc, roles) != BYTE_LBRACKET {

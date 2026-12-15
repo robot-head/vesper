@@ -2388,43 +2388,21 @@ fn copy_directory(
     Ok(())
 }
 
-fn read_local_metadata(
-    path: &Path,
-    limits: &Limits,
-) -> Result<(Vec<u8>, serde_json::Value), TufError> {
-    if path.extension().is_none_or(|ext| ext != METADATA_EXTENSION) {
-        return fail("metadata contains a non-JSON file");
-    }
-    let raw = fs::read(path)?;
-    bound_json_bytes(&raw, limits, "invalid metadata JSON")?;
-    let value: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|e| TufError(format!("invalid metadata JSON: {e}")))?;
-    value
-        .get("signed")
-        .ok_or_else(|| TufError("metadata missing signed object".into()))?;
-    Ok((raw, value))
-}
-
-fn check_metadata_collections(signed: &serde_json::Value, limits: &Limits) -> Result<(), TufError> {
-    for key in ["targets", "meta", "keys"] {
-        if signed
-            .get(key)
-            .and_then(|v| v.as_object())
-            .is_some_and(|map| map.len() > limits.files)
-        {
-            return fail("metadata collection exceeds limit");
-        }
-    }
-    Ok(())
-}
-
 fn preflight_metadata(directory: &Path, limits: &Limits) -> Result<(), TufError> {
     let mut roles = 0;
     let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        let (_, value) = read_local_metadata(&path, limits)?;
-        let signed = &value["signed"];
+        if path.extension().is_none_or(|ext| ext != METADATA_EXTENSION) {
+            return fail("metadata contains a non-JSON file");
+        }
+        let raw = fs::read(&path)?;
+        bound_json_bytes(&raw, limits, "invalid metadata JSON")?;
+        let value: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| TufError(format!("invalid metadata JSON: {e}")))?;
+        let signed = value
+            .get("signed")
+            .ok_or_else(|| TufError("metadata missing signed object".into()))?;
         if let Some(delegations) = signed
             .get("delegations")
             .and_then(|v| v.get("roles"))
@@ -2462,7 +2440,15 @@ fn preflight_metadata(directory: &Path, limits: &Limits) -> Result<(), TufError>
                 }
             }
         }
-        check_metadata_collections(signed, limits)?;
+        for key in ["targets", "meta", "keys"] {
+            if signed
+                .get(key)
+                .and_then(|v| v.as_object())
+                .is_some_and(|map| map.len() > limits.files)
+            {
+                return fail("metadata collection exceeds limit");
+            }
+        }
     }
     check_graph_depth_port(&graph, limits)
 }
